@@ -1948,6 +1948,40 @@
         }
       ]
     },
+    "FileSigningSettings": {
+      "additionalProperties": false,
+      "description": "Public DER certificates and issuer-signed DER CRLs, in standard padded base64.\nRoots apply only to their listed purpose. All lists are replaced together.",
+      "properties": {
+        "code_roots": {
+          "description": "Trust anchors for code-signing chains. Up to 8 certificates of 16 KiB each.",
+          "items": {
+            "maxLength": 21848,
+            "type": "string"
+          },
+          "maxItems": 8,
+          "type": "array"
+        },
+        "crls": {
+          "description": "Up to 4 offline CRLs of 128 KiB each. File verification checks their issuer signatures.",
+          "items": {
+            "maxLength": 174764,
+            "type": "string"
+          },
+          "maxItems": 4,
+          "type": "array"
+        },
+        "tsa_roots": {
+          "description": "Trust anchors for timestamp authorities. Up to 8 certificates of 16 KiB each.",
+          "items": {
+            "maxLength": 21848,
+            "type": "string"
+          },
+          "maxItems": 8,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "FileUploadSettings": {
       "additionalProperties": false,
       "description": "Restrictions on binary retrieval. Only executable content is eligible.",
@@ -3927,6 +3961,17 @@
             }
           ],
           "description": "Optional event pipeline, filtering, and redaction settings (#63, #197)."
+        },
+        "file_signing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FileSigningSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Offline file-signing inputs for repository inventory. Omission trusts no publishers."
         },
         "file_upload": {
           "anyOf": [

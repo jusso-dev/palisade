@@ -1530,6 +1530,7 @@ version = "0.1.0"
 dependencies = [
  "allocation-counter",
  "arc-swap",
+ "base64 0.23.1",
  "boon",
  "criterion",
  "hdrhistogram",

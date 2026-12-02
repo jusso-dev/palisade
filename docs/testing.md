@@ -1440,24 +1440,50 @@ check, a revoked file hash, or a missing legacy field supplies no certificate
 revocation verdict. Catalog lookup’s separate fail-closed `signer_revoked` flag
 alone cannot establish one either.
 
-The enrolled agent uses `InventoryFiles::identity` for both inventory discovery
-uploads and server-requested recomputation. It identifies the file again with
-`IdentityContext::untrusted` and checks the requested SHA-256 before upload. The G010
-HTTPS test supplies its roots and CRLs directly to fileid before posting the
-record. It exercises server intake and proposal review.
+For enrolled inventory discovery and requested recomputation, provision public
+DER certificates and issuer-signed DER CRLs in `policy.settings.file_signing`.
+Use unwrapped, standard padded base64 for each entry. For example, given
+public fixture files in the current directory, this prints the setting value:
 
-Stock-agent verification depends on the policy delivery described in
-[#61](https://github.com/jusso-dev/palisade/issues/61). The signed bundle has no
-field for file-signing or TSA anchors, offline signer revocations or policy
-catalogs. The enrolment trust set authenticates Palisade keys and server pins.
-The relay CRL covers device credentials. Update publisher pins apply to
-Palisade release packages. The live telemetry
-identifier also uses empty trust and revocation sets. Inventory can report
-changes to catalog files, but the stock agent has no validity-checked catalog
-store attached. Repository identity generation needs those inputs for the
-enrolled tenant and active verified policy revision. Until then a missing
-catalog lookup leaves an otherwise unsigned file unverified. Existing stored
-identities need a fresh assessment to report new findings.
+```sh
+python3 - <<'PYTHON'
+import base64, json
+from pathlib import Path
+
+def der(name):
+    return base64.b64encode(Path(name).read_bytes()).decode("ascii")
+
+print(json.dumps({"code_roots": [der("root.der")], "tsa_roots": [der("tsa-root.der")],
+                  "crls": [der("crl-leaf-before.der")]}))
+PYTHON
+```
+
+Compile and sign the effective policy for the enrolled tenant and target at a
+higher policy version. The development server's `POST /dev/v1/policy` accepts
+the complete JSON policy document and performs this step for its development
+group. Each purpose accepts up to eight roots of 16 KiB each, plus up to four
+CRLs of 128 KiB each across the policy. File signatures supply any needed
+intermediates. Invalid base64 or oversized material fails policy validation.
+Malformed certificates or CRLs fail activation and preserve the current policy.
+The format-2 keys are critical. Readers predating them refuse an opted-in
+bundle and keep their current policy. Omitting the setting preserves the
+legacy encoding.
+
+The [enrolled uploader test](../crates/palisade-agent/src/comms/tests/inventory_signing.rs)
+delivers policies over loopback mTLS and inspects the uploaded identity of a
+synthetic timestamped PE. Fileid checks code and TSA chains separately, verifies
+each CRL against its issuer and uses local inputs throughout. Each identity
+uses one active signed revision and must match the requested SHA-256. A new
+revision replaces all three lists. Removing the setting, loading a tolerated
+unsigned policy or recovering to the previous policy supplies no file trust.
+Pending inventory records are reassessed on retry after a trust change.
+Already stored records require a fresh, server-requested assessment.
+
+Catalog members still depend on [policy catalog delivery and a validity-checked
+store](https://github.com/jusso-dev/palisade/issues/51). This setting carries
+only certificates and CRLs. An unsigned file with no catalog lookup supplies
+no signer finding. The live telemetry identifier also uses empty trust and
+revocation sets.
 
 The G003 route test uses inert process metadata for both ancestor depths.
 It changes the destination or its blocked list after intake, then verifies

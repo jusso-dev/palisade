@@ -1257,6 +1257,71 @@ fn live_log_filter_expires_the_signed_subsystem_and_restores_the_latest_baseline
 }
 
 #[test]
+fn file_signing_inputs_require_the_current_verified_target() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use palisade_policy::model::file_signing::FileSigningSettings;
+
+    let dir = TempDir::new("file-signing-gate");
+    let mode = EffectiveMode::resolve(
+        SignatureMode::Warn,
+        ModeGate {
+            dev_build: true,
+            group_opt_in: false,
+        },
+    );
+    let cache = cache_with(dir.path(), files(dir.path()), mode);
+    cache.load_startup(ts(T0));
+    let mut document = doc(0);
+    document.policy.settings.file_signing = Some(FileSigningSettings {
+        code_roots: vec![STANDARD.encode(include_bytes!(
+            "../../../palisade-fileid/tests/fixtures/timestamp/root.der"
+        ))],
+        ..Default::default()
+    });
+    let bytes = |device, version, doc| {
+        bundle_for(TargetScope::Device(uuid(device)), version, doc)
+            .to_bytes()
+            .unwrap()
+    };
+    let unsigned = sign_with(&bytes(2, 1, document.clone()), keys().unlisted);
+    cache.activate(&unsigned, ts(T0)).unwrap();
+    assert!(cache.current().file_signing.is_none());
+    cache
+        .activate(&sign(&bytes(2, 2, document.clone())), ts(T0))
+        .unwrap();
+    let active = cache.current();
+    assert_eq!(
+        active.file_signing.as_ref().unwrap().trust.anchors().len(),
+        1
+    );
+    assert!(
+        cache
+            .activate(&sign(&bytes(3, 3, document.clone())), ts(T0))
+            .is_err()
+    );
+    document
+        .policy
+        .settings
+        .file_signing
+        .as_mut()
+        .unwrap()
+        .crls
+        .push(STANDARD.encode(b"bad CRL"));
+    assert!(
+        cache
+            .activate(&sign(&bytes(2, 3, document)), ts(T0))
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&active, &cache.current()));
+    cache.activate(&signed(3), ts(T0)).unwrap();
+    assert!(cache.current().file_signing.is_none());
+    fs::remove_file(store(dir.path()).path(CacheFile::Active)).unwrap();
+    let (fallback, report) = started(dir.path());
+    assert!(matches!(report.load, Load::Previous(_)));
+    assert!(fallback.current().file_signing.is_none());
+}
+
+#[test]
 fn the_signature_mode_decides_whether_an_unsigned_bundle_loads() {
     let dir = TempDir::new("mode");
     // Signed by a key the trust set does not list: in enforce mode it

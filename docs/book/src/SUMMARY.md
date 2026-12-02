@@ -40,6 +40,7 @@
     - [EventFieldPredicate](reference/generated/policy/event-field-predicate.md)
     - [EventFilterExpr](reference/generated/policy/event-filter-expr.md)
     - [EventSettings](reference/generated/policy/event-settings.md)
+    - [FileSigningSettings](reference/generated/policy/file-signing-settings.md)
     - [FileUploadSettings](reference/generated/policy/file-upload-settings.md)
     - [GovernanceSettings](reference/generated/policy/governance-settings.md)
     - [InventorySettings](reference/generated/policy/inventory-settings.md)

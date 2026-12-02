@@ -30,6 +30,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`EventFieldPredicate`](event-field-predicate.md): Single event-field predicate inside an `EventFilterExpr` (#63, #197).
 - [`EventFilterExpr`](event-filter-expr.md): Boolean AND/OR/NOT expression matching event fields for exclusion of summarisable events (#63, #197).
 - [`EventSettings`](event-settings.md): Signed policy-delivered event pipeline settings: allowed-event upload mode, windows, per-type/per-extension/AND-OR exclusion filters, per-rule filter bypasses, and privacy/redaction controls (#63, #197).
+- [`FileSigningSettings`](file-signing-settings.md): Public DER certificates and issuer-signed DER CRLs, in standard padded base64. Roots apply only to their listed purpose. All lists are replaced together.
 - [`FileUploadSettings`](file-upload-settings.md): Restrictions on binary retrieval. Only executable content is eligible.
 - [`GovernanceSettings`](governance-settings.md): The tenant's governance settings (#40). Every field is optional.
 - [`InventorySettings`](inventory-settings.md): Policy-delivered inventory scanning settings (#60, #68).

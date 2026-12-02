@@ -45,8 +45,10 @@ pub mod policy;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Weak;
 use std::time::Instant;
 
+use crate::policy_cache::Active;
 use palisade_proto::comms::repo::{
     self, CHUNK_LEN, ChunkReply, Command, DiagnosticsRequest, FileChunk, FileRefused, FileRequest,
     HaveIdentities, HaveReply, IdentityContent, IdentityUnavailable, IdentityUpload, LibVersion,
@@ -627,6 +629,11 @@ pub trait OpenedFile: Send {
 /// How the agent finds and reads files for the repository. On Windows it is
 /// the inventory and `palisade_fileid`; tests use a map.
 pub trait FileAccess: Send + Sync {
+    /// The policy snapshot used to identify files. An empty reference means fixed inputs.
+    fn identity_policy(&self) -> Weak<Active> {
+        Weak::new()
+    }
+
     /// Displays the device's file retrieval notice to its interactive users.
     /// Returns false when delivery is unavailable.
     fn notify_upload(&self) -> bool {
@@ -655,6 +662,10 @@ pub trait FileAccess: Send + Sync {
 }
 
 impl FileAccess for std::sync::Arc<dyn FileAccess> {
+    fn identity_policy(&self) -> Weak<Active> {
+        (**self).identity_policy()
+    }
+
     fn notify_upload(&self) -> bool {
         (**self).notify_upload()
     }
@@ -677,6 +688,10 @@ impl FileAccess for std::sync::Arc<dyn FileAccess> {
 }
 
 impl FileAccess for Box<dyn FileAccess> {
+    fn identity_policy(&self) -> Weak<Active> {
+        (**self).identity_policy()
+    }
+
     fn notify_upload(&self) -> bool {
         (**self).notify_upload()
     }
@@ -767,6 +782,7 @@ pub struct RepoSync<F> {
     /// The `file_upload.*` policy.
     pub policy: FileUploadPolicy,
     files: F,
+    identity_policy: Weak<Active>,
     diagnostics: Option<std::sync::Arc<dyn DiagnosticsCollector>>,
     limit: HourlyLimit,
     /// File requests cut off mid-upload, resumed on later rounds until they
@@ -821,6 +837,7 @@ impl<F: FileAccess> RepoSync<F> {
             outbox,
             policy,
             files,
+            identity_policy: Weak::new(),
             diagnostics: None,
             limit: HourlyLimit::default(),
             interrupted: Vec::new(),
@@ -977,6 +994,27 @@ impl<F: FileAccess> RepoSync<F> {
                 identity_work.push((sha256, recompute));
             }
         };
+        // A failed upload can leave a prepared inventory record in the outbox.
+        // Re-identify it under the replacement policy. Server requests keep their
+        // refresh flag and the normal unavailable/deferred handling.
+        // Compare snapshot identity even when both policies omit the setting:
+        // a file may have been assessed under an intervening signed revision.
+        let policy = self.files.identity_policy();
+        if !self.identity_policy.ptr_eq(&policy) {
+            self.identity_policy = policy;
+            self.outbox.pending.retain(|hash, waiting| {
+                match waiting.trigger {
+                    Trigger::Inventory => waiting.record = None,
+                    Trigger::ServerRequest => {
+                        self.outbox.lacking.remove(hash);
+                        push_identity(*hash, waiting.refresh);
+                        return false;
+                    }
+                    _ => {}
+                }
+                true
+            });
+        }
         for (sha256, recompute) in std::mem::take(&mut self.deferred) {
             push_identity(sha256, recompute);
         }

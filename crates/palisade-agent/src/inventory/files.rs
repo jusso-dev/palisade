@@ -35,6 +35,7 @@ const PAGE: usize = 1_000;
 #[derive(Clone)]
 pub struct InventoryFiles {
     store: Arc<Mutex<dyn InventoryStore>>,
+    policy_cache: Option<Arc<crate::policy_cache::PolicyCache>>,
     /// Where the next discovery page starts.
     cursor: Arc<Mutex<Option<EntryKey>>>,
     /// Set once every volume's initial baseline scan has finished (#480).
@@ -68,9 +69,18 @@ impl InventoryFiles {
     ) -> Self {
         Self {
             store,
+            policy_cache: None,
             cursor: Arc::new(Mutex::new(None)),
             ready,
         }
+    }
+
+    pub(crate) fn with_policy_cache(
+        mut self,
+        cache: Option<Arc<crate::policy_cache::PolicyCache>>,
+    ) -> Self {
+        self.policy_cache = cache;
+        self
     }
 
     /// The first entry for `sha256`, or the one at `hint` if there is one;
@@ -183,6 +193,14 @@ fn executable_sha(e: &InvEntry) -> Option<Sha256Hex> {
 }
 
 impl FileAccess for InventoryFiles {
+    fn identity_policy(&self) -> std::sync::Weak<crate::policy_cache::Active> {
+        self.policy_cache
+            .as_ref()
+            .map_or_else(std::sync::Weak::new, |cache| {
+                Arc::downgrade(&cache.current())
+            })
+    }
+
     #[cfg(windows)]
     fn notify_upload(&self) -> bool {
         crate::ffi::notify_file_upload()
@@ -218,9 +236,18 @@ impl FileAccess for InventoryFiles {
         // Every record here is computed fresh, so `recompute` changes
         // nothing.
         let located = self.locate(sha256, None)?;
-        // The trust anchors and catalogs come with the policy cache (#61);
-        // until then nothing is trusted, which only fails closed.
-        let ctx = IdentityContext::untrusted(SystemClock.now_utc().unix_secs());
+        let active = self.policy_cache.as_ref().map(|cache| cache.current());
+        let mut ctx = IdentityContext::untrusted(SystemClock.now_utc().unix_secs());
+        if let Some(policy) = active.as_deref()
+            && let Some(trust) = &policy.file_signing
+        {
+            ctx.code_trust = &trust.trust;
+            ctx.tsa_trust = &trust.tsa_trust;
+            ctx.revocation = &trust.revocation;
+            ctx.clock_floor = policy
+                .header()
+                .map(|h| h.generated_at.div_euclid(1_000_000));
+        }
         let tiers = Tiers::only(Tier::Classify)
             .union(Tiers::only(Tier::Hash))
             .union(Tiers::only(Tier::Trust))

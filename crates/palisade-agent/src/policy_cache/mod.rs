@@ -75,6 +75,8 @@ use palisade_proto::{
     },
 };
 
+use crate::platform::SignatureSettings;
+
 pub use builtin::{AgentFacts, Builtin, Enforcement, SelfPin};
 pub use events::{BoundedSink, Detail, PolicyEvent, PolicyEventSink, Tamper};
 pub use protect::{MemoryProtector, Protector};
@@ -182,6 +184,7 @@ impl CacheSetup {
 /// The policy that decides, with what is known about it.
 #[derive(Debug)]
 pub struct Active {
+    pub(crate) file_signing: Option<Box<SignatureSettings>>,
     diagnostic_window: Option<palisade_policy::model::diagnostics::DiagnosticWindow>,
     engine: Engine,
     counters: Counters,
@@ -222,6 +225,7 @@ impl Active {
             },
             header: None,
             diagnostic_window: None,
+            file_signing: None,
             sections: None,
             profiles: None,
             file: None,
@@ -1322,7 +1326,20 @@ impl Candidate {
         .map_err(|e| {
             tracing::warn!(error = %e, "a verified policy bundle does not load");
         })?;
+        let file_signing = loaded
+            .policy()
+            .document()
+            .policy
+            .settings
+            .file_signing
+            .as_ref()
+            .map(SignatureSettings::from_file_signing)
+            .transpose()
+            .map_err(|error| {
+                tracing::warn!(%error, "invalid file-signing material");
+            })?;
         Ok(Compiled {
+            file_signing: file_signing.map(Box::new),
             header: *loaded.header(),
             sections: loaded.sections(),
             profiles: loaded.profiles().clone(),
@@ -1344,6 +1361,7 @@ impl Candidate {
 
 /// A bundle loaded and compiled, not yet running.
 struct Compiled {
+    file_signing: Option<Box<SignatureSettings>>,
     engine: Engine,
     header: Header,
     profiles: CompiledProfiles,
@@ -1353,9 +1371,11 @@ struct Compiled {
 impl Compiled {
     fn into_active(self, load: Load, file: Option<(Arc<[u8]>, std::ops::Range<usize>)>) -> Active {
         // Tolerated unsigned and previous bundles can still enforce policy.
-        // Only the current verified bundle may raise diagnostic verbosity.
+        // Only the current verified bundle supplies file trust or raises diagnostic verbosity.
+        let mut file_signing = None;
         let mut diagnostic_window = None;
         if matches!(load, Load::Active { signed: true, .. }) {
+            file_signing = self.file_signing;
             let snapshot = self.engine.snapshot();
             let settings = &snapshot.policy().document().policy.settings;
             diagnostic_window =
@@ -1368,6 +1388,7 @@ impl Compiled {
         }
         let counters = self.engine.snapshot().evaluator().counters();
         Active {
+            file_signing,
             diagnostic_window,
             engine: self.engine,
             counters,

@@ -40,6 +40,7 @@ use palisade_proto::events::Text;
 mod diagnostics;
 mod event_load;
 mod initial_learning;
+mod inventory_signing;
 mod renewal;
 mod rotation;
 #[cfg(not(windows))] // The disposable MSI signer is not in the Windows OS trust store.
@@ -230,6 +231,8 @@ struct State {
     commands: Vec<palisade_proto::comms::repo::Command>,
     /// Identities the repository holds.
     repo_held: std::collections::BTreeSet<Sha256Hex>,
+    fail_identity_upload: bool,
+    repo_identities: Vec<palisade_proto::comms::repo::IdentityUpload>,
     /// Bytes of the file being uploaded.
     repo_file: Vec<u8>,
     /// Refusals received.
@@ -778,10 +781,14 @@ impl Server {
                 })
             }
             PATH_REPO_IDENTITIES => {
+                if s.fail_identity_upload {
+                    return (503, "application/json", Vec::new());
+                }
                 let r: UploadIdentities = serde_json::from_slice(body).unwrap();
                 for i in r.identities.iter() {
                     assert!(!i.content.as_map().contains_key("path"));
                     s.repo_held.insert(i.sha256);
+                    s.repo_identities.push(i.clone());
                 }
                 json(&UploadReply {
                     stored: u32::try_from(r.identities.len()).unwrap(),

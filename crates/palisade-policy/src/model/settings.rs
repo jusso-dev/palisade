@@ -1171,6 +1171,9 @@ impl UpdateSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicySettings {
+    /// Offline file-signing inputs for repository inventory. Omission trusts no publishers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_signing: Option<super::file_signing::FileSigningSettings>,
     /// Optional transport settings delivered in the signed policy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comms: Option<CommsSettings>,
@@ -1404,6 +1407,7 @@ fn advanced_keys(schema: &mut schemars::Schema) {
 impl Default for PolicySettings {
     fn default() -> Self {
         Self {
+            file_signing: None,
             comms: None,
             file_upload: None,
             ui: None,

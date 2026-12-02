@@ -358,6 +358,7 @@ impl InventorySubsystem {
             Arc::clone(&self.store),
             Arc::clone(&self.baseline_complete),
         )
+        .with_policy_cache(self.policy_cache.clone())
     }
 
     /// Shared flag set once every volume's initial baseline inventory scan

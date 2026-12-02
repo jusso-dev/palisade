@@ -1251,6 +1251,15 @@ impl Validator {
                 3_600,
             );
         }
+        if let Some(material) = &s.file_signing
+            && let Err(error) = material.decode()
+        {
+            self.push(
+                ErrorCode::InvalidValue,
+                "/policy/settings/file_signing",
+                error,
+            );
+        }
         if let Some(upload) = &s.file_upload {
             let max = crate::model::perf::limits::MAX_EXCLUSIONS;
             range(

@@ -614,6 +614,7 @@ fn settings() -> impl Strategy<Value = PolicySettings> {
                 (poll, ttl, overrides, tz, cache_age, depth),
                 advanced,
             )| PolicySettings {
+                file_signing: None,
                 comms: None,
                 file_upload: None,
                 ui: None,

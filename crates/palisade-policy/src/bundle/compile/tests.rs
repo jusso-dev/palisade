@@ -1147,3 +1147,52 @@ fn learning_end_preserves_signed_inputs_and_requires_an_active_window() {
         assert!(compile_learning_end(&end, 1_000_000_001, &limits).is_err());
     }
 }
+
+#[test]
+fn file_signing_settings_survive_compilation_and_delta_removal() {
+    use crate::bundle::{apply, diff, load};
+    use crate::model::file_signing::FileSigningSettings;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let cat = catalogue();
+    let limits = &BundleLimits::DEFAULT;
+    let legacy = policy(json!(1));
+    let mut doc = legacy.document().clone();
+    let input = FileSigningSettings {
+        code_roots: vec![STANDARD.encode(include_bytes!(
+            "../../../../palisade-fileid/tests/fixtures/timestamp/root.der"
+        ))],
+        ..Default::default()
+    };
+    doc.policy.settings.file_signing = Some(input.clone());
+    let validated = doc.validate().unwrap();
+    let first = compile(&source(&validated, &cat), header(), limits).unwrap();
+    let loaded = load(&first.bytes, limits, None).unwrap();
+    assert_eq!(
+        loaded
+            .policy()
+            .document()
+            .policy
+            .settings
+            .file_signing
+            .as_ref(),
+        Some(&input)
+    );
+    let next = Header {
+        policy_version: header().policy_version + 1,
+        ..header()
+    };
+    let second = compile(&source(&legacy, &cat), next, limits).unwrap();
+    let delta = diff(&first.bundle, &second.bundle).unwrap();
+    assert_eq!(apply(&first.bytes, &delta, limits).unwrap().1, second.bytes);
+    assert!(
+        load(&second.bytes, limits, None)
+            .unwrap()
+            .policy()
+            .document()
+            .policy
+            .settings
+            .file_signing
+            .is_none()
+    );
+}

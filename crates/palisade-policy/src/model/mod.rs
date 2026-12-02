@@ -17,6 +17,7 @@
 pub mod action;
 pub mod diagnostics;
 pub mod effects;
+pub mod file_signing;
 pub mod learning;
 pub mod lifecycle;
 pub mod mode;
