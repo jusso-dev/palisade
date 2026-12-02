@@ -41,7 +41,7 @@ use palisade_policy::decision::{Outcome, ReasonCode, TraceId};
 use palisade_policy::evaluate::{self, Evaluator};
 use palisade_policy::facts::PathVariables;
 use palisade_policy::model::{Criterion, Field, Match, ObjectType, Operator, PolicyDocument, Rule};
-use palisade_policy::trace::simulate::{Candidate, FactsSnapshot, Simulator};
+use palisade_policy::trace::simulate::{Candidate, EventResult, FactsSnapshot, Simulator};
 use palisade_policy::validate::ValidatedPolicy;
 use palisade_proto::events::{Event, Sha256Hex, Uuid7};
 use serde::{Deserialize, Serialize};
@@ -760,14 +760,15 @@ fn under(path: &str, dir: &str) -> bool {
 
 /// Ancestor tests that contribute positive trust, including negated exclusions.
 pub(super) fn ancestor_trust(tree: &Match) -> impl Iterator<Item = &Criterion> {
+    positive_trust(tree).filter(|c| c.field.is_parent_context() || c.field.is_grandparent_context())
+}
+
+pub(super) fn positive_trust(tree: &Match) -> impl Iterator<Item = &Criterion> {
     let mut pending = vec![(tree, false)];
     std::iter::from_fn(move || {
         while let Some((node, negated)) = pending.pop() {
             match node {
-                Match::Criterion(c)
-                    if c.operator.is_positive() != negated
-                        && (c.field.is_parent_context() || c.field.is_grandparent_context()) =>
-                {
+                Match::Criterion(c) if c.operator.is_positive() != negated => {
                     return Some(c);
                 }
                 Match::Not(child) => pending.push((child, !negated)),
@@ -1046,21 +1047,37 @@ pub fn check_proposal(
     ctx: &Context<'_>,
     settings: &Settings,
 ) -> Vec<GuardrailResult> {
-    let mut out: Vec<GuardrailResult> = proposal
-        .rules
-        .iter()
-        .flat_map(|r| check_rule(r, settings))
-        .collect();
-    let files: Vec<&crate::apps::FileFacts> = rec
-        .evidence
+    check_evidence(
+        &rec.evidence,
+        Some(&rec.subject),
+        &proposal.rules,
+        &proposal.also_allows,
+        proposal.identity == super::Identity::Path,
+        ctx,
+        settings,
+    )
+}
+
+pub(super) fn check_evidence(
+    e: &super::EvidenceSummary,
+    subject: Option<&super::Subject>,
+    rules: &[Rule],
+    also_allows: &[Sha256Hex],
+    path_identity: bool,
+    ctx: &Context<'_>,
+    settings: &Settings,
+) -> Vec<GuardrailResult> {
+    let mut out: Vec<GuardrailResult> =
+        rules.iter().flat_map(|r| check_rule(r, settings)).collect();
+    let files: Vec<&crate::apps::FileFacts> = e
         .files
         .iter()
         .filter_map(|s| ctx.evidence.files.get(s))
         .collect();
 
     // G001 and G002 from the sightings of a path rule's own files.
-    if proposal.identity == super::Identity::Path {
-        for s in &rec.evidence.files {
+    if path_identity {
+        for s in &e.files {
             let sightings = ctx
                 .evidence
                 .sightings
@@ -1081,10 +1098,7 @@ pub fn check_proposal(
             }
         }
     }
-    if files
-        .iter()
-        .any(|f| f.kind == Some(FileKind::Driver) && proposal.identity == super::Identity::Path)
-    {
+    if files.iter().any(|f| f.kind == Some(FileKind::Driver)) && path_identity {
         out.push(settings.result(GuardId::KernelPath, "a path rule for a driver".to_owned()));
     }
 
@@ -1102,7 +1116,7 @@ pub fn check_proposal(
 
     // G007: nothing the rules allow may be denied by the policy in force.
     if let Some(current) = ctx.current {
-        let covered = rec.evidence.files.iter().chain(&proposal.also_allows);
+        let covered = e.files.iter().chain(also_allows);
         for s in covered {
             let Some(f) = ctx.evidence.files.get(s) else {
                 continue;
@@ -1117,19 +1131,18 @@ pub fn check_proposal(
     }
 
     // G008.
-    if proposal.also_allows.len() > settings.over_match_limit {
+    if also_allows.len() > settings.over_match_limit {
         out.push(settings.result(
             GuardId::OverMatch,
             format!(
                 "would allow {} other repository files (limit {})",
-                proposal.also_allows.len(),
+                also_allows.len(),
                 settings.over_match_limit
             ),
         ));
     }
     let products: BTreeSet<&str> = files.iter().filter_map(|f| f.product()).collect();
-    let foreign = proposal
-        .also_allows
+    let foreign = also_allows
         .iter()
         .filter_map(|s| ctx.evidence.files.get(s))
         .any(|f| f.product().is_none_or(|p| !products.contains(p)));
@@ -1141,7 +1154,6 @@ pub fn check_proposal(
     }
 
     // G012.
-    let e = &rec.evidence;
     if ctx.destination.global && ctx.destination.devices > 0 {
         let pct = e.devices.saturating_mul(100) / ctx.destination.devices;
         if pct < usize::from(settings.excessive_scope_percent) {
@@ -1194,7 +1206,7 @@ pub fn check_proposal(
     }
 
     // G014.
-    let build = rec.evidence.files.iter().any(|s| {
+    let build = e.files.iter().any(|s| {
         ctx.evidence
             .sightings
             .get(s)
@@ -1248,13 +1260,10 @@ pub fn check_proposal(
         }
     }
 
-    if ctx.malicious_files.is_some_and(|files| {
-        rec.evidence
-            .files
-            .iter()
-            .chain(&proposal.also_allows)
-            .any(|h| files.contains(h))
-    }) && !out.iter().any(|r| r.id == GuardId::KnownMalicious)
+    if ctx
+        .malicious_files
+        .is_some_and(|files| e.files.iter().chain(also_allows).any(|h| files.contains(h)))
+        && !out.iter().any(|r| r.id == GuardId::KnownMalicious)
     {
         out.push(settings.result(
             GuardId::KnownMalicious,
@@ -1264,9 +1273,9 @@ pub fn check_proposal(
 
     // G019: imported-only evidence is held so auto-apply never picks it.
     if let Some(provenance) = ctx.provenance {
-        let covered: Vec<Sha256Hex> = match &rec.subject {
-            super::Subject::File { sha256 } if rec.evidence.files.is_empty() => vec![*sha256],
-            _ => rec.evidence.files.clone(),
+        let covered: Vec<Sha256Hex> = match subject {
+            Some(super::Subject::File { sha256 }) if e.files.is_empty() => vec![*sha256],
+            _ => e.files.clone(),
         };
         let imported_only = covered.is_empty()
             || covered.iter().any(|s| {
@@ -1285,12 +1294,11 @@ pub fn check_proposal(
     // G003 evidence check: if a rule relies on parent/grandparent criteria,
     // verify observed ancestors are not blocked shells or interpreters even
     // when the rule pins the ancestor by SHA-256 hash.
-    let uses_ancestor = proposal
-        .rules
+    let uses_ancestor = rules
         .iter()
         .any(|r| ancestor_trust(&r.match_).next().is_some());
     if uses_ancestor {
-        for s in &rec.evidence.files {
+        for s in &e.files {
             for obs in ctx.evidence.ancestors.get(s).into_iter().flatten() {
                 if let Some(p) = obs.parent_path.as_deref()
                     && is_blocked_parent(p, &settings.blocked_parents)
@@ -1329,7 +1337,7 @@ pub fn check_proposal(
             && let Ok(compiled) = palisade_policy::condition::CompiledMatch::compile(tree)
         {
             let variables = PathVariables::default();
-            for s in rec.evidence.files.iter().chain(&proposal.also_allows) {
+            for s in e.files.iter().chain(also_allows) {
                 let Some(f) = ctx.evidence.files.get(s) else {
                     continue;
                 };
@@ -1523,6 +1531,40 @@ pub(crate) fn simulate_with_library(
     replay: Replay<'_>,
     new_id: &mut dyn FnMut() -> Uuid7,
 ) -> Result<Simulation, String> {
+    simulate_changes(current, library, allowlist, rules, own, replay, new_id)
+        .map(|(summary, _)| summary)
+}
+
+/// Resolve hash-bound repository facts identically for coverage and decision replay.
+pub(super) fn replay_snapshot(e: &Event, evidence: Option<&Evidence>) -> Option<FactsSnapshot> {
+    let mut snapshot = crate::lookback::replay::snapshot(e)?;
+    // The event envelope has no MSI properties. The exact file hash can
+    // supply its ProductCode. Keep the signer's verdict at event time.
+    if snapshot.object_type == ObjectType::Installer
+        && let Some(hash) = e.file.as_ref().and_then(|f| f.hashes.sha256)
+        && let Some(file) = evidence.and_then(|ev| ev.files.get(&hash))
+        && file.kind == Some(FileKind::Installer)
+        && let Some(code) = &file.product_code
+    {
+        snapshot
+            .facts
+            .values
+            .insert(Field::MsiProductCode, code.clone());
+    }
+    Some(snapshot)
+}
+
+/// Also return the actual decisions from placement in the current policy so
+/// authored coverage cannot be credited to a shadowed or out-of-scope rule.
+pub(super) fn simulate_changes(
+    current: &ValidatedPolicy,
+    library: &dyn palisade_policy::scope::ScopeLibrary,
+    allowlist: Option<palisade_policy::model::RuleSetId>,
+    rules: &[Rule],
+    own: &BTreeSet<Sha256Hex>,
+    replay: Replay<'_>,
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Result<(Simulation, Vec<EventResult>), String> {
     let mut snapshots: Vec<FactsSnapshot> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut unreplayable = 0u64;
@@ -1530,22 +1572,9 @@ pub(crate) fn simulate_with_library(
         if !seen.insert(e.event_id) {
             continue;
         }
-        let Some(mut snapshot) = crate::lookback::replay::snapshot(e) else {
+        let Some(snapshot) = replay_snapshot(e, replay.evidence) else {
             continue;
         };
-        // The event envelope has no MSI properties. The exact file hash can
-        // supply its ProductCode. Keep the signer's verdict at event time.
-        if snapshot.object_type == ObjectType::Installer
-            && let Some(hash) = e.file.as_ref().and_then(|f| f.hashes.sha256)
-            && let Some(file) = replay.evidence.and_then(|ev| ev.files.get(&hash))
-            && file.kind == Some(FileKind::Installer)
-            && let Some(code) = &file.product_code
-        {
-            snapshot
-                .facts
-                .values
-                .insert(Field::MsiProductCode, code.clone());
-        }
         if snapshot.inputs().is_ok() {
             snapshots.push(snapshot);
         } else {
@@ -1612,15 +1641,18 @@ pub(crate) fn simulate_with_library(
     if report.changes_omitted > 0 {
         outside.insert(format!("({} changes not listed)", report.changes_omitted));
     }
-    Ok(Simulation {
-        error: None,
-        events: report.summary.events,
-        newly_allowed,
-        newly_blocked,
-        overrides_deny,
-        outside: outside.into_iter().take(MAX_OUTSIDE).collect(),
-        unreplayable,
-    })
+    Ok((
+        Simulation {
+            error: None,
+            events: report.summary.events,
+            newly_allowed,
+            newly_blocked,
+            overrides_deny,
+            outside: outside.into_iter().take(MAX_OUTSIDE).collect(),
+            unreplayable,
+        },
+        report.changes,
+    ))
 }
 
 /// The identities auto-apply may ever use (#75): the strongest ones, an

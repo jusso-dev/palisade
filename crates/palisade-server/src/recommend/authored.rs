@@ -1,5 +1,7 @@
 //! Propose a new inline match on a stored recommendation under its destination group.
 
+mod replay;
+
 use std::sync::Arc;
 
 use axum::{
@@ -48,6 +50,22 @@ pub fn routes(
             get(read).post(propose),
         )
         .with_state(Api { db, tokens, clock })
+}
+
+pub(crate) fn production_routes(
+    db: Database,
+    authority: Arc<crate::enrol::Authority>,
+    tokens: Arc<dyn TokenStore>,
+    clock: Arc<dyn Clock + Send + Sync>,
+) -> Router {
+    let rules = routes(db.clone(), tokens.clone(), clock.clone());
+    let replay = Router::new()
+        .route(
+            "/api/v1/groups/{group}/recommendations/{item}/rules/{rule}/replay",
+            get(replay::read),
+        )
+        .with_state((Api { db, tokens, clock }, authority));
+    rules.merge(replay)
 }
 
 #[derive(Deserialize)]
@@ -175,6 +193,13 @@ async fn propose(
         .iter()
         .flat_map(|r| guard::check_rule(r, &profile.guardrails))
         .collect();
+    // Editing the rule text cannot change the baseline that originated it.
+    findings.extend(
+        item.guardrails
+            .iter()
+            .filter(|g| g.id == GuardId::UnverifiedBaseline)
+            .cloned(),
+    );
     // The previous replay and contextual checks describe a different body.
     // Persist the block so that earlier reviewers also require a fresh evaluation.
     let mut pending = profile.guardrails.result(

@@ -27,11 +27,14 @@ pub(crate) struct LiveEvidence {
 const MAX_LIVE_BYTES: usize = 64 * 1024 * 1024;
 
 impl DecisionWindow {
-    pub(crate) async fn live_evidence(
+    /// Scoped inventory, identities and journal on the policy snapshot. A partial
+    /// collection never escapes as complete evidence.
+    pub(crate) async fn group_evidence(
         &mut self,
-        bundle: &PolicyBundle,
+        since: i64,
         now: Timestamp,
-    ) -> Result<Result<LiveEvidence, &'static str>, AnalysisError> {
+        mut replay: Option<&mut Vec<Event>>,
+    ) -> Result<Result<Evidence, &'static str>, AnalysisError> {
         let tenant = uuid(self.tenant.0);
         let group = uuid(self.group);
         let mut evidence = Evidence::default();
@@ -44,7 +47,7 @@ impl DecisionWindow {
                JOIN palisade.device_inventory_state s ON (d.tenant_id,d.id)=(s.tenant_id,s.device_id)
                JOIN palisade.device_inventory_file f ON (s.tenant_id,s.device_id,s.active_generation)
                    =(f.tenant_id,f.device_id,f.generation)
-              WHERE d.tenant_id=$1 AND d.group_id=$2 AND NOT d.revoked AND s.complete AND f.removed_at IS NULL"
+              WHERE d.tenant_id=$1 AND d.group_id=$2 AND NOT d.revoked AND s.complete AND f.removed_at IS NULL ORDER BY d.id,f.path_hash"
         )
         .bind(tenant)
         .bind(group)
@@ -78,8 +81,8 @@ impl DecisionWindow {
         }
         drop(rows);
 
-        let mut events = sqlx::query_scalar::<_, String>(
-            "SELECT e.envelope FROM palisade.agent_event e JOIN palisade.device d
+        let mut events = sqlx::query_as::<_, (Uuid, i64, String)>(
+            "SELECT d.id, e.event_micros, e.envelope FROM palisade.agent_event e JOIN palisade.device d
                ON (d.tenant_id,d.id,d.group_id)=(e.tenant_id,e.device_id,e.group_id)
              WHERE e.tenant_id=$1 AND e.group_id=$2 AND NOT d.revoked
                AND e.event_micros > $3 AND e.event_micros <= $4
@@ -87,24 +90,36 @@ impl DecisionWindow {
         )
         .bind(tenant)
         .bind(group)
-        .bind(
-            now.unix_micros()
-                .saturating_sub(WINDOW_DAYS * 86_400_000_000),
-        )
+        .bind(since)
         .bind(now.unix_micros())
         .fetch(self.tx.conn());
         let mut seen = BTreeSet::new();
-        while let Some(raw) = events.try_next().await.map_err(storage)? {
+        while let Some((device, micros, raw)) = events.try_next().await.map_err(storage)? {
             let Some(left) = budget.checked_sub(raw.len()) else {
                 return Ok(Err("live_scan_limit"));
             };
             budget = left;
             let event = Event::from_json(&raw).map_err(storage)?;
-            if palisade_proto::discovery::is_forwarded_event(&event) || !seen.insert(event.event_id)
+            if event.tenant_id != self.tenant
+                || uuid(event.host.id.0) != device
+                || event.ts.unix_micros() != micros
+            {
+                return Ok(Err("decision_envelope_scope"));
+            }
+            if palisade_proto::discovery::is_forwarded_event(&event)
+                || (replay.is_some()
+                    && event.mode == Some(palisade_proto::events::EventMode::Simulate))
             {
                 continue;
             }
-            if crate::lookback::replay::is_replayable(&event) {
+            if !seen.insert(event.event_id) {
+                if replay.is_some() {
+                    return Ok(Err("ambiguous_event_id"));
+                }
+                continue;
+            }
+            let decision = crate::lookback::replay::is_replayable(&event);
+            if decision {
                 if event.file.as_ref().and_then(|f| f.hashes.sha256).is_none() {
                     return Ok(Err("execution_file_identity"));
                 }
@@ -114,6 +129,9 @@ impl DecisionWindow {
             }
             evidence.add_event(&event);
             evidence.add_learning_sighting(&event);
+            if decision && let Some(events) = replay.as_deref_mut() {
+                events.push(event);
+            }
         }
         drop(events);
 
@@ -137,6 +155,28 @@ impl DecisionWindow {
             }
         }
         drop(identities);
+        Ok(Ok(evidence))
+    }
+
+    pub(crate) async fn live_evidence(
+        &mut self,
+        bundle: &PolicyBundle,
+        now: Timestamp,
+    ) -> Result<Result<LiveEvidence, &'static str>, AnalysisError> {
+        let tenant = uuid(self.tenant.0);
+        let group = uuid(self.group);
+        let since = now
+            .unix_micros()
+            .saturating_sub(WINDOW_DAYS * 86_400_000_000);
+        let evidence = match self.group_evidence(since, now, None).await? {
+            Ok(evidence) => evidence,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let observed: Vec<_> = evidence
+            .files
+            .keys()
+            .map(|h| h.as_bytes().to_vec())
+            .collect();
         let apps = PgApplications::list_in(&mut self.tx, self.tenant, Some(&observed))
             .await
             .map_err(storage)?;

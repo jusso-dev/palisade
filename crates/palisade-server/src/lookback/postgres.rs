@@ -17,7 +17,7 @@ use crate::enrol::{PgEnrolStore, Published};
 
 /// A repeatable snapshot of the active group and its authenticated decision events.
 pub struct DecisionWindow {
-    tx: TenantTx,
+    pub(crate) tx: TenantTx,
     tenant: TenantId,
     group: Uuid7,
     members: BTreeSet<HostId>,

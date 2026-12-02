@@ -393,6 +393,28 @@ fn authorize_transition(
         .ok_or_else(|| conflict("expected a mode change"))
 }
 
+/// Verify the signed bytes and their binding to the row selected for this group.
+pub(crate) fn verified_group(
+    authority: &Authority,
+    published: &super::Published,
+    tenant: palisade_proto::events::TenantId,
+    group: Uuid7,
+    now: Timestamp,
+) -> Result<PolicyBundle, Problem> {
+    let bundle = verified(authority, &published.envelope, now)?;
+    if bundle.header.target
+        != (Target {
+            tenant: tenant.0,
+            scope: TargetScope::Group(group),
+        })
+        || bundle.header.policy_version != published.version
+        || content_hash(&bundle.to_bytes().map_err(unavailable)?) != published.bundle_hash
+    {
+        return Err(conflict("signed policy differs from group publication"));
+    }
+    Ok(bundle)
+}
+
 pub(super) fn verified(
     authority: &Authority,
     bytes: &[u8],

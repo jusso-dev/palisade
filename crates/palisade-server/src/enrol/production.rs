@@ -160,8 +160,9 @@ impl ProductionEnrol {
             server = server
                 .with_routes(
                     ListenerKind::Admin,
-                    crate::recommend::authored::routes(
+                    crate::recommend::authored::production_routes(
                         pg.db.clone(),
+                        self.authority.clone(),
                         self.tokens.clone(),
                         Arc::clone(&self.service.clock),
                     ),

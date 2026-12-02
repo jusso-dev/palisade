@@ -13,7 +13,7 @@ use palisade_server::{
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
 
-fn signed_policy(
+pub(super) fn signed_policy(
     stack: &ProductionEnrol,
     tenant: TenantId,
     group: Uuid7,

@@ -1351,12 +1351,29 @@ can read before editing. Global destinations require a tenant grant.
 The server validates the proposed rules and runs rule-text guardrails using
 the destination profile. It clears approvals and replay and stores the old and
 proposed matches in the append-only audit under the same transaction. A stale
-revision returns 409. A G016 block keeps the proposal in review until a
-production evaluator can recompute coverage, contextual guardrails and replay
-for the exact authored revision. Generated recommendation runs preserve it.
+revision returns 409. Generated recommendation runs preserve the pending edit.
 The PostgreSQL test `authored_match::propose_match_is_scoped_revision_checked_and_atomic`
 covers destination settings, scope checks, concurrent submissions and rollback
 when the audit insert fails.
+
+Read the stored proposal's replay with
+`GET /api/v1/groups/{group}/recommendations/{item}/rules/{rule}/replay?revision=N`.
+The response identifies the author, revision, proposal hash, signed policy hash,
+group membership, profile and observation window. Completed evaluations include
+an evidence digest, contextual findings and replay counts. PostgreSQL supplies
+these inputs from one repeatable-read snapshot. Each device must have completed
+inventory. The edited rule must decide recorded in-scope executions under the
+signed policy and meet the group's device and observation-day thresholds.
+Missing inputs produce a G016 block. Global proposals still need fleet-wide
+evidence. Replay reads leave the item's stored G016 and immutable audit intact.
+A production approval writer that revalidates the evidence when recording a
+human decision remains open.
+
+With disposable PostgreSQL configured, run
+`cargo test --locked -p palisade-server --test tls_compliance authored_replay`.
+The production TLS test checks the default guardrail thresholds with two enrolled
+devices, a sibling group, simulated and forwarded events, a changed ancestor
+observation, a racing edit and a signed bundle for the wrong destination.
 
 The production group Enforce endpoint requires a tenant or destination-group
 publish grant and readiness evidence bound to the signed base. It preserves

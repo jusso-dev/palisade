@@ -20,7 +20,12 @@ async fn agent_request(
     send(tls.clone(), port, &request).await.unwrap()
 }
 
-async fn post_agent(tls: &Arc<ClientConfig>, port: u16, path: &str, body: Value) -> Value {
+pub(super) async fn post_agent(
+    tls: &Arc<ClientConfig>,
+    port: u16,
+    path: &str,
+    body: Value,
+) -> Value {
     let reply = agent_request(tls, port, path, &body).await;
     assert_eq!(reply.status, 200, "{}", reply.body);
     reply.json()

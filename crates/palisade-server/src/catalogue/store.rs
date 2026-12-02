@@ -7,7 +7,7 @@ use serde::Serialize;
 use sqlx::types::{Json, Uuid};
 
 use super::State;
-use crate::db::{Database, DbError, TenantScope};
+use crate::db::{Database, DbError, TenantScope, TenantTx};
 
 /// A consistent view. Revision zero means this tenant has never saved a catalogue.
 #[derive(Clone, Debug, Serialize)]
@@ -65,18 +65,23 @@ impl Store {
             Backend::Postgres(db) => {
                 let id = Uuid::from_bytes(*tenant.0.as_bytes());
                 let mut tx = db.tenant_tx(&TenantScope::one(id)).await?;
-                let row: Option<(i64, Json<State>)> = sqlx::query_as(
-                    "SELECT revision, state FROM palisade.catalogue WHERE tenant_id = $1",
-                )
+                let snapshot = Self::read_in(&mut tx, tenant).await?;
+                tx.commit().await?;
+                Ok(snapshot)
+            }
+        }
+    }
+
+    pub(crate) async fn read_in(tx: &mut TenantTx, tenant: TenantId) -> Result<Snapshot, DbError> {
+        let id = Uuid::from_bytes(*tenant.0.as_bytes());
+        let row: Option<(i64, Json<State>)> =
+            sqlx::query_as("SELECT revision, state FROM palisade.catalogue WHERE tenant_id = $1")
                 .bind(id)
                 .fetch_optional(tx.conn())
                 .await?;
-                tx.commit().await?;
-                Ok(row
-                    .map(|(revision, Json(state))| Snapshot { revision, state })
-                    .unwrap_or_default())
-            }
-        }
+        Ok(row
+            .map(|(revision, Json(state))| Snapshot { revision, state })
+            .unwrap_or_default())
     }
 
     /// Saves a validated transition if its original revision is still current.

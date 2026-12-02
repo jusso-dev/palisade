@@ -7,11 +7,10 @@ use axum::{
     extract::{Path, RawQuery, State},
     http::{HeaderMap, Method, StatusCode, header},
 };
-use palisade_policy::bundle::{Target, TargetScope};
-use palisade_proto::{events::Uuid7, policy_bundle::content_hash};
+use palisade_proto::events::Uuid7;
 use serde_json::{Value, json};
 
-use super::{DeviceStore, EnrolService, publication::verified};
+use super::{DeviceStore, EnrolService, verified_group};
 use crate::{
     lookback::{
         NotReady, ReadinessParams,
@@ -96,18 +95,7 @@ pub(super) async fn collect(
         .ok_or_else(|| {
             Problem::for_status(StatusCode::NOT_FOUND).with_detail("no published group policy")
         })?;
-    let bundle = verified(&svc.authority, &published.envelope, now)?;
-    if bundle.header.target
-        != (Target {
-            tenant: caller.tenant.0,
-            scope: TargetScope::Group(group),
-        })
-        || bundle.header.policy_version != published.version
-        || content_hash(&bundle.to_bytes().map_err(unavailable)?) != published.bundle_hash
-    {
-        return Err(Problem::for_status(StatusCode::CONFLICT)
-            .with_detail("signed policy differs from group publication"));
-    }
+    let bundle = verified_group(&svc.authority, &published, caller.tenant, group, now)?;
     if promotion {
         window.use_group_gate().await.map_err(unavailable)?;
     }
