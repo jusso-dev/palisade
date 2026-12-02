@@ -280,6 +280,13 @@ pub const STEPS: &[Step] = &[
             "python3 -I -B .github/scripts/test_offline_capture.py",
         )
     },
+    Step {
+        only_on: Some("unix"),
+        ..step(
+            "runner-guard",
+            "python3 -I -B .github/scripts/test_audit_enforce_parity.py",
+        )
+    },
     step("doc-checks", "cargo xtask threat-coverage"),
     // `package` installs a service and writes to HKLM, so its smoke test
     // stays on the CI runner; locally only the packages are built.
@@ -575,6 +582,7 @@ mod tests {
             || command == "./.github/scripts/test-arm-emulation.ps1"
             // The VM harness installs a service too (#26); CI runners only.
             || command.starts_with("cargo xtask vm hosted ")
+            || command == "./.github/scripts/hosted-audit-enforce-parity.ps1"
             // Exercises a machine-wide kernel trace and real process storm on the hosted VM.
             || command == "cargo test -p palisade-agent --locked --lib telemetry::windows::tests::native_spawn_storm -- --exact --ignored --nocapture"
             // Measures real file identity on the hosted runner's journalled NTFS volume.

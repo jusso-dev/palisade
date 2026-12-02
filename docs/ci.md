@@ -55,6 +55,8 @@ its superseded run. The `ci-ok` check is reserved for full runs.
 | `snapshot-prepare`, `snapshot`, `snapshot-finish` | ubuntu-latest; windows-latest and windows-11-arm | Pushes to `main` only, after `ci-ok`: the [`main-snapshot`](#main-snapshot) pre-release |
 
 The merge policy requires **`ci-ok`** and the `PR title` check below.
+On ready PRs labelled `audit-enforce-pilot`, the x64 `package` job also runs the
+[controlled-device Audit/Enforce trial](testing.md#controlled-device-auditenforce-parity-71).
 On a full run, `ci-ok` depends on every validation job and fails if any
 failed, was cancelled or was skipped. Add `ci-ok` as a required check in the
 [`main` ruleset](repo-settings.md#branch-protection-for-main) to enforce it

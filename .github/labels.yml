@@ -91,3 +91,6 @@
 - name: installed-update-pilot
   color: "166b57"
   description: Test signed self-update commit and rollback on separate disposable Windows runners
+- name: audit-enforce-pilot
+  color: "166b57"
+  description: Compare Audit predictions with observed Enforce launches on disposable x64 Windows

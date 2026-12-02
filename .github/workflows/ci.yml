@@ -565,6 +565,7 @@ jobs:
       - run: cargo xtask check-workflows
       - run: bash .github/scripts/main-snapshot.test.sh
       - run: python3 -I -B .github/scripts/test_offline_capture.py
+      - run: python3 -I -B .github/scripts/test_audit_enforce_parity.py
       # ADR format, numbering, supersession links and index (docs/adr/PROCESS.md).
       - run: cargo xtask adr lint
 
@@ -698,6 +699,10 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: cargo xtask test-summary "vm-hosted $ARCH" target/vm-results/hosted/junit.xml
+      - name: Compare Audit predictions with observed Enforce launches (#71)
+        if: matrix.arch == 'x64' && github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'audit-enforce-pilot')
+        shell: pwsh
+        run: ./.github/scripts/hosted-audit-enforce-parity.ps1
 
   # Code signing, end to end, with throwaway certificates made on the runner
   # and deleted afterwards (#24): the packages built with every executable

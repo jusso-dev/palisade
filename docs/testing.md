@@ -320,6 +320,13 @@ Audit evaluator. Neither source supplies a paired Enforce run. The native match 
 remains unmeasured. [Pinned pilot archives](https://github.com/jusso-dev/palisade-catalogue/tree/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native),
 [hosted ETW fixture](../crates/palisade-agent/src/telemetry/windows/tests.rs).
 
+For CI, apply `audit-enforce-pilot` before marking the PR ready or pushing its
+next revision. Adding the label alone does not start CI. After the regular
+hosted suite uninstalls, the x64 package job reuses both MSIs with a fresh
+dev server and enrolment. The job summary shows each fixture's prediction,
+observed outcome, unknowns and both directions of mismatch. Detailed JSON
+stays on the disposable runner. A missing report or failed trial fails the job.
+
 On a clean disposable Windows guest with Python 3 and the hosted harness packages, run
 
 ```powershell
@@ -329,8 +336,8 @@ cargo xtask vm hosted --current target/dist/current --next target/dist/next --di
 The trial copies the installed `pal.exe` and `palisade-agent.exe` to a fresh directory.
 Both print their versions. One exact path and SHA-256 rule denies the CLI copy. A
 hash rule allows the agent copy, and a catch-all permits unrelated activity. The enrolled
-service must report each signed bundle at check-in before the launches. Only the mode
-and revision change between phases.
+service must report each signed bundle and its corresponding device mode together
+at check-in before the launches. Only the mode and revision change between phases.
 Each invocation uses the same paths, hashes, command, account and guest.
 
 `<out>/audit-enforce-parity.json` records the policy documents and receipts, two

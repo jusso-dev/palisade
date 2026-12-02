@@ -567,12 +567,13 @@ impl<'a> Run<'a> {
             None => build_server(root)?,
         };
         let trial = opts.scenarios.iter().any(|s| super::update_trial(s));
+        let parity = opts.scenarios.iter().any(|s| s == "audit-enforce-parity");
+        if (trial || parity)
+            && (service_registered()? || data_dir().exists() || opts.out.join("server").exists())
+        {
+            return Err("selected trial needs a fresh guest and fresh server directory".into());
+        }
         let source = if trial {
-            if service_registered()? || data_dir().exists() || opts.out.join("server").exists() {
-                return Err(
-                    "self-update trial needs a fresh guest and fresh server directory".into(),
-                );
-            }
             for dir in [&opts.current, &opts.next] {
                 crate::release::verify_dir(
                     root,
@@ -1305,11 +1306,13 @@ fn run_disposable(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
         .map_err(|e| format!("cannot create {}: {e}", opts.out.display()))?;
     if opts.scenarios.iter().any(|s| s == "audit-enforce-parity") {
         // A setup failure or skipped prerequisite must never leave an older qualification behind.
-        let report = opts.out.join("audit-enforce-parity.json");
-        if let Err(e) = std::fs::remove_file(&report)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(format!("cannot clear {}: {e}", report.display()));
+        for file in ["audit-enforce-parity.json", "audit-enforce-parity.md"] {
+            let report = opts.out.join(file);
+            if let Err(e) = std::fs::remove_file(&report)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("cannot clear {}: {e}", report.display()));
+            }
         }
     }
     let mut results = Vec::new();
@@ -1458,6 +1461,15 @@ mod tests {
         let results = run_disposable(&out, &opts).unwrap();
         let xml = std::fs::read_to_string(out.join("junit.xml")).unwrap();
         let summary = std::fs::read_to_string(out.join("summary.md")).unwrap();
+        opts.scenarios = vec!["audit-enforce-parity".into()];
+        let evidence =
+            ["audit-enforce-parity.json", "audit-enforce-parity.md"].map(|f| out.join(f));
+        for file in &evidence {
+            std::fs::write(file, "stale").unwrap();
+        }
+        let parity = run_disposable(&out, &opts).unwrap();
+        assert!(matches!(parity[0].outcome, Outcome::Failed(_)));
+        assert!(evidence.iter().all(|p| !p.exists()));
         std::fs::remove_dir_all(out).unwrap();
         let report = crate::junit::parse(&xml).unwrap();
         assert_eq!(report.failures, 1);

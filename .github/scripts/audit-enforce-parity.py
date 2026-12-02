@@ -147,6 +147,30 @@ def score(rows):
                           and predicted == {"deny"} and actual == {"deny"})}
 
 
+def public_summary(rows, phases, result):
+    # Only derived fixture results leave the guest. Paths, journal records, process
+    # output, policy documents and exception messages stay in the local report.
+    summary = ["### Controlled-device Audit/Enforce parity (#71)", "",
+               "| Fixture | Audit prediction | Enforce observation |",
+               "| --- | --- | --- |"]
+    for role in FIXTURES:
+        cells = []
+        for mode in ("audit", "enforce"):
+            attempt = phases.get(mode, {}).get("attempts", {}).get(role, {})
+            cells.append(f"{rows[role][mode]} ({attempt.get('reason', 'No observation')})")
+        summary.append(f"| {role} | {' | '.join(cells)} |")
+    percent = result["blocked_set_percent"]
+    match = f"{percent:g}%" if percent is not None else "unmeasured"
+    summary.extend([
+        "", f"Qualification: {'passed' if result['qualified'] else 'failed'}. Blocked-set match: {match}.",
+        f"Observed intersection: {result['observed_intersection']}. Observed union: {result['observed_union']}.",
+        f"Audit only: {', '.join(result['audit_only']) or 'none'}.",
+        f"Enforce only: {', '.join(result['enforce_only']) or 'none'}.",
+        f"Unknown pairs: {', '.join(result['unknown_pairs']) or 'none'}.",
+    ])
+    return "\n".join(summary) + "\n"
+
+
 def qualify(args, work):
     files = {}
     phases = {}
@@ -162,10 +186,11 @@ def qualify(args, work):
         for revision, mode in enumerate(("audit", "enforce"), 1):
             document = policy_for(files, mode, revision)
             phase = phases[mode] = {"document": document, "attempts": {}}
-            phase["receipt"] = publish_and_wait(args, document)
+            phase["receipt"] = publish_and_wait(args, document, require_device_mode=True)
             for role, file in files.items():
                 phase["attempts"][role] = launch(file)
-        time.sleep(UPLOAD_WAIT_SECONDS)
+            # Let post-start decisions drain under the policy that produced the launches.
+            time.sleep(UPLOAD_WAIT_SECONDS)
     except Exception as error:
         report["trial_error"] = str(error)
         raise
@@ -185,7 +210,9 @@ def qualify(args, work):
                 rows[role][mode], attempt["reason"] = observation(mode, attempt, candidates)
         report["score"] = score(rows)
         args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
-        print(json.dumps(report), flush=True)
+        markdown = public_summary(rows, phases, report["score"])
+        args.out.with_suffix(".md").write_text(markdown, encoding="utf-8")
+        print(markdown, flush=True)
     return report["score"]["qualified"]
 
 
@@ -199,8 +226,13 @@ def main():
     if os.name != "nt":
         parser.error("Requires the enrolled service on a disposable Windows guest")
     args.out.unlink(missing_ok=True)
+    args.out.with_suffix(".md").unlink(missing_ok=True)
     with tempfile.TemporaryDirectory() as work:
-        return 0 if qualify(args, Path(work)) else 1
+        try:
+            return 0 if qualify(args, Path(work)) else 1
+        except Exception as error:
+            print(f"Parity trial failed ({type(error).__name__}). See guest report.", file=sys.stderr)
+            return 1
 
 
 if __name__ == "__main__":

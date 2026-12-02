@@ -1650,6 +1650,7 @@ async fn check_in(
         policy_version = report.policy_version,
         bundle_hash = ?report.bundle_hash,
         signature_mode = ?report.signature_mode,
+        device_mode = ?report.mode.as_ref().map(|mode| mode.mode),
         policy_status = ?report.policy_status,
         trust_version = report.trust_version,
         health = ?report.health,
