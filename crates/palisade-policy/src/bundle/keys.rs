@@ -679,6 +679,7 @@ pub const KEYS: &[Key] = &[
     k2(623, "allowed"),
     k2(624, "exclude_paths"),
     k2(625, "require_user_notice"),
+    k2(626, "cpu_hard_cap_pct"),
     k(-1, "description"),
     k(-2, "hidden"),
     k(-3, "category_path"),

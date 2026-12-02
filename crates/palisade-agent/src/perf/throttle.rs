@@ -21,6 +21,7 @@
 //! estimates bytes for journal updates from completed identities. Execution
 //! uses its own identifier.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -68,6 +69,7 @@ impl SharedDecision {
 #[derive(Debug, Default)]
 pub struct Meter {
     bytes: AtomicU64,
+    total_bytes: AtomicU64,
     // An interrupted wait leaves the I/O debt with the inventory worker across ticks.
     io_ready_at_us: Mutex<u64>,
 }
@@ -76,6 +78,7 @@ impl Meter {
     /// Records `bytes` read.
     pub fn add(&self, bytes: u64) {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Takes the count, resetting it.
@@ -83,14 +86,185 @@ impl Meter {
         self.bytes.swap(0, Ordering::Relaxed)
     }
 
+    /// Bytes recorded since the last [`Self::take`], without resetting.
+    #[must_use]
+    pub fn pending(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative bytes recorded over this meter's lifetime.
+    #[must_use]
+    pub fn total_recorded(&self) -> u64 {
+        self.total_bytes.load(Ordering::Relaxed)
+    }
+
     fn io_wait(&self, now: MonotonicTime, bytes_per_sec: u64) -> Duration {
-        let charge_us = self.take().saturating_mul(1_000_000) / bytes_per_sec;
+        let rate = bytes_per_sec.max(1);
+        let charge_us = u64::try_from(u128::from(self.take()) * 1_000_000 / u128::from(rate))
+            .unwrap_or(u64::MAX);
         let mut ready = self
             .io_ready_at_us
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *ready = (*ready).max(now.0).saturating_add(charge_us);
         Duration::from_micros(ready.saturating_sub(now.0))
+    }
+}
+
+/// Identifies a storage volume or network share for per-volume I/O rate
+/// limiting (#65).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VolumeId {
+    /// A local or removable volume keyed by its volume serial number.
+    Serial(u64),
+    /// A network share or named mount path.
+    Share(String),
+}
+
+impl VolumeId {
+    /// A volume identified by its serial number.
+    #[must_use]
+    pub const fn serial(serial: u64) -> Self {
+        Self::Serial(serial)
+    }
+
+    /// A network share or named volume path.
+    #[must_use]
+    pub fn share(path: impl Into<String>) -> Self {
+        Self::Share(path.into())
+    }
+}
+
+/// Snapshot of one volume's I/O token-bucket queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeIoStats {
+    /// Bytes pending since the last bucket debit.
+    pub pending_bytes: u64,
+    /// Total bytes recorded against this volume.
+    pub total_bytes: u64,
+    /// Effective background read rate cap for this volume, in bytes/sec.
+    pub effective_rate_bps: u64,
+}
+
+#[derive(Debug)]
+struct VolumeQueue {
+    meter: Arc<Meter>,
+    /// `0` inherits the shared policy default rate.
+    rate_override_bps: AtomicU64,
+}
+
+/// Per-volume I/O token-bucket queues (#65).
+///
+/// Each volume owns an independent [`Meter`] and optional rate override so a
+/// slow network share or removable drive never stalls scanning or hashing on
+/// fast local volumes. The map lock is held only to look up or register a
+/// volume handle, never across I/O waits.
+#[derive(Debug)]
+pub struct VolumeIoQueues {
+    default_rate_bps: Arc<AtomicU64>,
+    queues: Mutex<BTreeMap<VolumeId, Arc<VolumeQueue>>>,
+}
+
+impl VolumeIoQueues {
+    /// Creates per-volume queues backed by a live policy `default_rate_bps`.
+    #[must_use]
+    pub fn new(default_rate_bps: Arc<AtomicU64>) -> Self {
+        Self {
+            default_rate_bps,
+            queues: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Creates per-volume queues with a fixed default rate in bytes/sec.
+    #[must_use]
+    pub fn with_fixed_rate(default_rate_bps: u64) -> Self {
+        Self::new(Arc::new(AtomicU64::new(default_rate_bps.max(1))))
+    }
+
+    fn queue_for(&self, volume: VolumeId) -> Arc<VolumeQueue> {
+        let mut map = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(map.entry(volume).or_insert_with(|| {
+            Arc::new(VolumeQueue {
+                meter: Arc::new(Meter::default()),
+                rate_override_bps: AtomicU64::new(0),
+            })
+        }))
+    }
+
+    /// Returns the isolated [`Meter`] for `volume`, creating it on first use.
+    #[must_use]
+    pub fn meter_for(&self, volume: VolumeId) -> Arc<Meter> {
+        Arc::clone(&self.queue_for(volume).meter)
+    }
+
+    /// Sets a dedicated read-rate cap for `volume` (`0` reverts to the shared
+    /// default rate).
+    pub fn set_volume_rate(&self, volume: VolumeId, bytes_per_sec: u64) {
+        self.queue_for(volume)
+            .rate_override_bps
+            .store(bytes_per_sec, Ordering::Relaxed);
+    }
+
+    /// Returns the effective read-rate cap for `volume` in bytes/sec.
+    #[must_use]
+    pub fn effective_rate(&self, volume: &VolumeId) -> u64 {
+        let default = self.default_rate_bps.load(Ordering::Relaxed).max(1);
+        let map = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(q) = map.get(volume) else {
+            return default;
+        };
+        let ov = q.rate_override_bps.load(Ordering::Relaxed);
+        if ov == 0 { default } else { ov }
+    }
+
+    /// Builds a [`BudgetThrottle`] bound exclusively to `volume`'s token bucket
+    /// and effective I/O rate.
+    #[must_use]
+    pub fn throttle_for<'a>(
+        &self,
+        volume: VolumeId,
+        stop: Arc<AtomicBool>,
+        decision: Arc<SharedDecision>,
+        clock: &'a dyn Clock,
+    ) -> BudgetThrottle<'a> {
+        let queue = self.queue_for(volume);
+        let ov = queue.rate_override_bps.load(Ordering::Relaxed);
+        let rate = if ov == 0 {
+            self.default_rate_bps.load(Ordering::Relaxed).max(1)
+        } else {
+            ov
+        };
+        BudgetThrottle::new(stop, decision, Arc::clone(&queue.meter), clock, rate)
+    }
+
+    /// Number of distinct volumes currently tracked.
+    #[must_use]
+    pub fn active_volumes(&self) -> usize {
+        self.queues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Per-volume I/O statistics for diagnostics.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<(VolumeId, VolumeIoStats)> {
+        let default = self.default_rate_bps.load(Ordering::Relaxed).max(1);
+        let map = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        map.iter()
+            .map(|(id, q)| {
+                let ov = q.rate_override_bps.load(Ordering::Relaxed);
+                let rate = if ov == 0 { default } else { ov };
+                (
+                    id.clone(),
+                    VolumeIoStats {
+                        pending_bytes: q.meter.pending(),
+                        total_bytes: q.meter.total_recorded(),
+                        effective_rate_bps: rate,
+                    },
+                )
+            })
+            .collect()
     }
 }
 
@@ -534,5 +708,158 @@ mod tests {
         assert_eq!(meter.take(), 4_096);
         // The thread sleeper really sleeps.
         ThreadSleeper.sleep(Duration::ZERO);
+    }
+
+    #[test]
+    fn per_volume_queues_isolate_slow_network_share_from_concurrent_local_volume() {
+        use std::sync::Barrier;
+
+        struct AtomicClock(AtomicU64);
+        impl Clock for AtomicClock {
+            fn now_utc(&self) -> UtcTime {
+                UtcTime(0)
+            }
+            fn monotonic(&self) -> MonotonicTime {
+                MonotonicTime(self.0.load(Ordering::Relaxed))
+            }
+        }
+
+        // Sleeper that enters a slow wait and holds until the fast local volume
+        // signals it has finished, proving zero cross-volume contention or lock
+        // holding across sleeps.
+        struct BlockingShareSleeper {
+            entered_wait: Arc<Barrier>,
+            release: Arc<Barrier>,
+            clock: Arc<AtomicClock>,
+            slept: Arc<Mutex<Vec<Duration>>>,
+        }
+        impl Sleeper for BlockingShareSleeper {
+            fn sleep(&mut self, d: Duration) {
+                let mut s = self.slept.lock().unwrap();
+                let first = s.is_empty();
+                s.push(d);
+                drop(s);
+                if first {
+                    self.entered_wait.wait();
+                    self.release.wait();
+                }
+                let us = u64::try_from(d.as_micros()).unwrap();
+                self.clock.0.fetch_add(us, Ordering::Relaxed);
+            }
+        }
+
+        struct FastSleeper {
+            clock: Arc<AtomicClock>,
+            slept: Arc<Mutex<Vec<Duration>>>,
+        }
+        impl Sleeper for FastSleeper {
+            fn sleep(&mut self, d: Duration) {
+                self.slept.lock().unwrap().push(d);
+                let us = u64::try_from(d.as_micros()).unwrap();
+                self.clock.0.fetch_add(us, Ordering::Relaxed);
+            }
+        }
+
+        let queues = Arc::new(VolumeIoQueues::with_fixed_rate(20_000_000));
+        let slow_share = VolumeId::share(r"\\nas\archive");
+        let fast_local = VolumeId::serial(0xC001);
+        // Cap the slow network share at 1 KiB/s while local SSD keeps 20 MB/s.
+        queues.set_volume_rate(slow_share.clone(), 1_000);
+        assert_eq!(queues.effective_rate(&slow_share), 1_000);
+        assert_eq!(queues.effective_rate(&fast_local), 20_000_000);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let decision = Arc::new(SharedDecision::new(10_000));
+        let entered_wait = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let slow_slept = Arc::new(Mutex::new(Vec::new()));
+        let fast_slept = Arc::new(Mutex::new(Vec::new()));
+        let fast_done = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            let slow_queues = Arc::clone(&queues);
+            let slow_id = slow_share.clone();
+            let slow_stop = Arc::clone(&stop);
+            let slow_dec = Arc::clone(&decision);
+            let slow_entered = Arc::clone(&entered_wait);
+            let slow_release = Arc::clone(&release);
+            let slow_slept_t = Arc::clone(&slow_slept);
+            let slow_handle = scope.spawn(move || {
+                let clock = Arc::new(AtomicClock(AtomicU64::new(0)));
+                let meter = slow_queues.meter_for(slow_id.clone());
+                // 2 KiB at 1 KiB/s -> 2 full seconds of I/O debt.
+                meter.add(2_000);
+                let mut throttle = slow_queues
+                    .throttle_for(slow_id, slow_stop, slow_dec, clock.as_ref())
+                    .with_sleeper(
+                        Box::new(BlockingShareSleeper {
+                            entered_wait: slow_entered,
+                            release: slow_release,
+                            clock: Arc::clone(&clock),
+                            slept: slow_slept_t,
+                        }),
+                        4,
+                    );
+                assert!(throttle.admit(1));
+            });
+
+            let fast_queues = Arc::clone(&queues);
+            let fast_id = fast_local.clone();
+            let fast_stop = Arc::clone(&stop);
+            let fast_dec = Arc::clone(&decision);
+            let fast_entered = Arc::clone(&entered_wait);
+            let fast_release = Arc::clone(&release);
+            let fast_slept_t = Arc::clone(&fast_slept);
+            let fast_done_t = Arc::clone(&fast_done);
+            let fast_handle = scope.spawn(move || {
+                // Wait until the slow share is actively stalled inside its wait.
+                fast_entered.wait();
+                let clock = Arc::new(AtomicClock(AtomicU64::new(0)));
+                let meter = fast_queues.meter_for(fast_id.clone());
+                let mut throttle = fast_queues
+                    .throttle_for(fast_id, fast_stop, fast_dec, clock.as_ref())
+                    .with_sleeper(
+                        Box::new(FastSleeper {
+                            clock: Arc::clone(&clock),
+                            slept: fast_slept_t,
+                        }),
+                        4,
+                    );
+                // Scan 10 local files (100 KiB each = 1 MiB total) while slow
+                // share is blocked.
+                for _ in 0..10 {
+                    assert!(throttle.admit_file());
+                    meter.add(100_000);
+                }
+                assert!(throttle.admit(10));
+                fast_done_t.store(true, Ordering::Release);
+                // Only now release the slow share thread.
+                fast_release.wait();
+            });
+
+            fast_handle.join().unwrap();
+            slow_handle.join().unwrap();
+        });
+
+        assert!(fast_done.load(Ordering::Acquire));
+        // Slow share waited 2 full seconds; fast local SSD waited only 50 ms
+        // for its own 1 MiB at 20 MB/s, completely unaffected by the slow share.
+        assert_eq!(
+            slow_slept.lock().unwrap().iter().sum::<Duration>(),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            fast_slept.lock().unwrap().iter().sum::<Duration>(),
+            Duration::from_millis(50)
+        );
+        assert_eq!(queues.active_volumes(), 2);
+        let snap = queues.snapshot();
+        assert_eq!(snap.len(), 2);
+        assert!(snap.iter().any(|(id, st)| {
+            *id == fast_local && st.total_bytes == 1_000_000 && st.effective_rate_bps == 20_000_000
+        }));
+        assert!(snap.iter().any(|(id, st)| {
+            *id == slow_share && st.total_bytes == 2_000 && st.effective_rate_bps == 1_000
+        }));
     }
 }

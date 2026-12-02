@@ -15,8 +15,8 @@
 use std::io;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_CTX_CLOSE_PENDING, ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND,
-    WIN32_ERROR,
+    ERROR_ALREADY_EXISTS, ERROR_CTX_CLOSE_PENDING, ERROR_MORE_DATA, ERROR_NO_SYSTEM_RESOURCES,
+    ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND, WIN32_ERROR,
 };
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
@@ -24,7 +24,7 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_LOGFILEW_0, EVENT_TRACE_LOGFILEW_1,
     EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, OpenTraceW,
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
-    ProcessTrace, StartTraceW, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
+    ProcessTrace, QueryAllTracesW, StartTraceW, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
 };
 use windows_sys::core::GUID;
 
@@ -152,6 +152,12 @@ impl Session {
                     if stop != ERROR_SUCCESS && stop != ERROR_WMI_INSTANCE_NOT_FOUND {
                         return Err(win32(stop, "stop the stale trace session"));
                     }
+                }
+                ERROR_NO_SYSTEM_RESOURCES => {
+                    return Err(win32(
+                        ERROR_NO_SYSTEM_RESOURCES,
+                        "ETW session limit reached (start the trace session)",
+                    ));
                 }
                 other => return Err(win32(other, "start the trace session")),
             }
@@ -321,4 +327,87 @@ pub(crate) fn consume(name: &str, on_event: &mut dyn FnMut(RawEvent)) -> io::Res
         return Err(win32(close, "close the trace session"));
     }
     Ok(())
+}
+
+/// Active ETW session summary returned by [`query_active_sessions`] (#65).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActiveEtwSessions {
+    pub(crate) active: usize,
+    pub(crate) palisade_active: bool,
+    pub(crate) kernel_logger_active: bool,
+}
+
+/// Queries the machine's active ETW sessions via `QueryAllTracesW` (#65).
+pub(crate) fn query_active_sessions(palisade_session: &str) -> io::Result<ActiveEtwSessions> {
+    const MAX_SLOTS: usize = 128;
+    const NAME_UNITS: usize = 256;
+    const LOGFILE_UNITS: usize = 256;
+
+    let head = size_of::<EVENT_TRACE_PROPERTIES>();
+    let logger_offset = head;
+    let logfile_offset = head + NAME_UNITS * 2;
+    let total_bytes = logfile_offset + LOGFILE_UNITS * 2;
+    let words_per_slot = total_bytes.div_ceil(8);
+
+    let mut backing: Vec<Vec<u64>> = (0..MAX_SLOTS)
+        .map(|_| {
+            let mut words = vec![0_u64; words_per_slot];
+            // SAFETY: `words` is 8-byte aligned and holds at least
+            // `size_of::<EVENT_TRACE_PROPERTIES>()` zero-initialised bytes.
+            let props = unsafe { &mut *words.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>() };
+            props.Wnode.BufferSize = u32::try_from(total_bytes).unwrap_or(u32::MAX);
+            props.LoggerNameOffset = u32::try_from(logger_offset).unwrap_or(u32::MAX);
+            props.LogFileNameOffset = u32::try_from(logfile_offset).unwrap_or(u32::MAX);
+            words
+        })
+        .collect();
+    let mut ptrs: Vec<*mut EVENT_TRACE_PROPERTIES> = backing
+        .iter_mut()
+        .map(|words| words.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>())
+        .collect();
+    let mut count = 0_u32;
+    // SAFETY: `ptrs` holds `MAX_SLOTS` pointers to distinct, live, aligned
+    // `EVENT_TRACE_PROPERTIES` buffers backed by `backing`, which stays alive
+    // and unmoved across the call; `count` is a live writable `u32`.
+    let status = unsafe {
+        QueryAllTracesW(
+            ptrs.as_mut_ptr(),
+            u32::try_from(ptrs.len()).unwrap_or(u32::MAX),
+            &raw mut count,
+        )
+    };
+    if status != ERROR_SUCCESS && status != ERROR_MORE_DATA {
+        return Err(win32(status, "query active ETW sessions"));
+    }
+    let active = usize::try_from(count).unwrap_or(MAX_SLOTS);
+    let inspected = active.min(backing.len());
+    let mut palisade_active = false;
+    let mut kernel_logger_active = false;
+    for words in backing.iter().take(inspected) {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        // SAFETY: `words` holds an initialized `EVENT_TRACE_PROPERTIES` header.
+        let props = unsafe { &*words.as_ptr().cast::<EVENT_TRACE_PROPERTIES>() };
+        let offset = usize::try_from(props.LoggerNameOffset).unwrap_or(bytes.len());
+        let Some(tail) = bytes.get(offset..) else {
+            continue;
+        };
+        let units: Vec<u16> = tail
+            .chunks_exact(2)
+            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        if let Ok(name) = String::from_utf16(&units) {
+            if name.eq_ignore_ascii_case(palisade_session) {
+                palisade_active = true;
+            }
+            if name.eq_ignore_ascii_case("NT Kernel Logger") {
+                kernel_logger_active = true;
+            }
+        }
+    }
+    Ok(ActiveEtwSessions {
+        active,
+        palisade_active,
+        kernel_logger_active,
+    })
 }

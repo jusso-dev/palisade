@@ -28,9 +28,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod coexistence;
+pub mod cpu_cap;
 pub mod exclusions;
 pub mod governor;
 pub mod schedule;
+pub mod signals;
 pub mod throttle;
 
 use std::fmt;
@@ -57,6 +60,9 @@ pub struct Budgets {
     pub cpu_avg_bp: u32,
     /// The most CPU background work may use while it runs.
     pub cpu_burst_bp: u32,
+    /// Optional OS-enforced hard CPU ceiling for the agent process tree, in
+    /// basis points (Windows Job Object `JOB_OBJECT_CPU_RATE_CONTROL`).
+    pub cpu_hard_cap_bp: Option<u32>,
     /// Above this resident memory, caches shrink.
     pub memory_soft_mb: u32,
     /// Above this, background work pauses and an alert is raised. The
@@ -86,6 +92,7 @@ impl Budgets {
         Self {
             cpu_avg_bp: avg,
             cpu_burst_bp: burst,
+            cpu_hard_cap_bp: None,
             memory_soft_mb: 150,
             memory_hard_mb: 400,
             io_read_mbps_background: io,
@@ -123,6 +130,13 @@ impl Budgets {
         if !cpu.contains(&self.cpu_burst_bp) || self.cpu_burst_bp < self.cpu_avg_bp {
             return Err(BudgetError(
                 "cpu_burst_pct must be 0.01 to 100 and at least cpu_avg_pct",
+            ));
+        }
+        if let Some(cap) = self.cpu_hard_cap_bp
+            && (!cpu.contains(&cap) || cap < self.cpu_avg_bp)
+        {
+            return Err(BudgetError(
+                "cpu_hard_cap_pct must be 0.01 to 100 and at least cpu_avg_pct",
             ));
         }
         if self.memory_soft_mb < 16 || self.memory_hard_mb <= self.memory_soft_mb {
@@ -170,6 +184,7 @@ impl Budgets {
             if let Some(v) = eff.cpu_burst_pct {
                 b.cpu_burst_bp = u32::from(v.as_bp());
             }
+            b.cpu_hard_cap_bp = eff.cpu_hard_cap_pct.map(|v| u32::from(v.as_bp()));
             if let Some(v) = eff.memory_soft_mb {
                 b.memory_soft_mb = v;
             }
@@ -238,11 +253,14 @@ mod tests {
     #[test]
     fn an_invalid_override_is_rejected_whole() {
         let base = Budgets::for_class(DeviceClass::Workstation);
-        let bad: [fn(&mut Budgets); 9] = [
+        let bad: [fn(&mut Budgets); 12] = [
             |b| b.cpu_avg_bp = 0,
             |b| b.cpu_avg_bp = 10_001,
             |b| b.cpu_burst_bp = 50,
             |b| b.cpu_burst_bp = 10_001,
+            |b| b.cpu_hard_cap_bp = Some(0),
+            |b| b.cpu_hard_cap_bp = Some(50),
+            |b| b.cpu_hard_cap_bp = Some(10_001),
             |b| b.memory_soft_mb = 15,
             |b| b.memory_hard_mb = 150,
             |b| b.io_read_mbps_background = 0,
@@ -256,10 +274,12 @@ mod tests {
         let ok = base
             .with(|b| {
                 b.cpu_burst_bp = 1_000;
+                b.cpu_hard_cap_bp = Some(3_000);
                 b.on_battery = OnBattery::Reduce;
             })
             .unwrap();
         assert_eq!(ok.cpu_burst_bp, 1_000);
+        assert_eq!(ok.cpu_hard_cap_bp, Some(3_000));
         assert_eq!(ok.on_battery, OnBattery::Reduce);
     }
 }
