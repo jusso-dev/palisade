@@ -154,6 +154,39 @@ pub fn verify(
     now: Timestamp,
     nonce_unavailable: impl FnOnce(&[u8; 16]) -> bool,
 ) -> Result<[u8; 16], RecoveryError> {
+    let grant = verify_grant(text, trust, tenant, device, expected, now)?;
+    if nonce_unavailable(&grant.nonce) {
+        return Err(RecoveryError::UnavailableNonce);
+    }
+    Ok(grant.nonce)
+}
+
+/// Receipt material from verified signed claims. The digest covers the entire
+/// signed payload, including identity, scope, nonce and validity window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VerifiedRecoveryGrant {
+    /// Nonce checked against delivered revocations and prior redemptions.
+    pub nonce: [u8; 16],
+    /// Earliest trusted floor at which the receipt can be pruned.
+    pub expires: Timestamp,
+    /// SHA-256 of the canonical signed payload, independent of text grouping.
+    pub payload_hash: Sha256Hex,
+}
+
+/// Verifies the signature and exact scope for a protected-state redeemer.
+/// The redeemer must check revocations and commit nonce consumption before use.
+///
+/// # Errors
+/// Rejects malformed, untrusted, out-of-scope or out-of-window grants.
+pub fn verify_grant(
+    text: &str,
+    trust: &TrustSet,
+    tenant: TenantId,
+    device: HostId,
+    expected: &RecoveryScope,
+    now: Timestamp,
+) -> Result<VerifiedRecoveryGrant, RecoveryError> {
     // Grouped Crockford needs fewer than two characters per input byte.
     if text.len() > MAX_BINARY * 2 {
         return Err(DecodeError::TooLong.into());
@@ -191,8 +224,9 @@ pub fn verify(
     if now < claims.not_before || now >= claims.expires {
         return Err(RecoveryError::OutsideWindow);
     }
-    if nonce_unavailable(&claims.nonce) {
-        return Err(RecoveryError::UnavailableNonce);
-    }
-    Ok(claims.nonce)
+    Ok(VerifiedRecoveryGrant {
+        nonce: claims.nonce,
+        expires: claims.expires,
+        payload_hash: Sha256Hex::from_bytes(crate::pki::crypto::sha256(payload)),
+    })
 }

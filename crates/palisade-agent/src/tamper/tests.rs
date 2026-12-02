@@ -1,6 +1,8 @@
 // Tests may index: a panic is a test failure.
 #![allow(clippy::indexing_slicing)]
 
+mod recovery;
+
 use std::{
     path::{Path, PathBuf},
     sync::{

@@ -68,6 +68,12 @@ pub fn platform() -> Box<dyn Protector> {
 pub struct MemoryProtector(Mutex<KeyRing>);
 
 impl MemoryProtector {
+    /// Opens a disposable test keyring shared across a simulated machine's processes.
+    #[cfg(test)]
+    pub(crate) fn from_test_keyring(ring: KeyRing) -> Self {
+        Self(Mutex::new(ring))
+    }
+
     /// A protector with a fresh key.
     ///
     /// # Errors

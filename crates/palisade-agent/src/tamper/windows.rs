@@ -30,6 +30,27 @@ fn data_dir() -> Option<PathBuf> {
     crate::comms::data_dir(|k| std::env::var(k).ok()).ok()
 }
 
+/// Installed updater entry point for a journal- and package-bound recovery
+/// approval. The caller holds the update transaction lock across redemption
+/// and the journaled installer operation.
+///
+/// # Errors
+/// Returns an error if enrollment, verification or durable redemption fails.
+pub fn redeem_recovery_approval(
+    text: &str,
+    scope: &palisade_proto::pki::unlock::recovery::RecoveryScope,
+) -> std::io::Result<super::state::RecoveryRedemption> {
+    let dir = crate::comms::data_dir(|k| std::env::var(k).ok()).map_err(std::io::Error::other)?;
+    StateStore::in_dir(&dir, Box::new(Dpapi))?.redeem_recovery(text, scope, &SystemClock, |now| {
+        enrolled_device(&dir, Box::new(Dpapi), now)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "recovery requires enrollment",
+            )
+        })
+    })
+}
+
 /// The service tamper guard, its optional concrete handle, and its subsystem.
 pub type ServiceGuard = (
     Arc<dyn TamperGuard>,

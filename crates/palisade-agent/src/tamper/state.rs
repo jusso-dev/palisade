@@ -51,6 +51,9 @@ use crate::policy_cache::{Protector, RecordSlot};
 
 use super::lockout::{LockoutPolicy, MAX_DAILY_USES};
 
+mod recovery;
+pub use recovery::RecoveryRedemption;
+
 /// The protection purpose of the state file.
 pub const STATE_PURPOSE: &[u8] = b"palisade-tamper-state-v1";
 /// The state file's name in the data folder.
@@ -806,18 +809,23 @@ impl StateStore {
         &self,
         change: impl FnOnce(&mut State) -> Result<T, E>,
     ) -> Result<T, E> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&self.lock)?;
-        lock.lock()?;
+        let _lock = self.lock_exclusive()?;
         let mut state = self.load()?;
         let stored_floor = state.floor;
         state.prune(stored_floor);
         let out = change(&mut state)?;
         self.save(&state)?;
         Ok(out)
+    }
+
+    fn lock_exclusive(&self) -> io::Result<std::fs::File> {
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&self.lock)?;
+        lock.lock()?;
+        Ok(lock)
     }
 
     /// The stored state, or the default if none was ever written.

@@ -8,6 +8,7 @@ use crate::pipeline::{
     crypto::SPOOL_KEYRING_FILE,
     storage::{FileStorage, SegmentId},
 };
+use crate::tamper::state::STATE_FILE;
 use palisade_proto::{
     events::{Sha256Hex, Timestamp},
     update::AgentVersion,
@@ -25,7 +26,7 @@ const LEGACY: &[&str] = &[
     "record",
     "identity.sealed",
     "identity.pending",
-    "tamper.state",
+    STATE_FILE,
 ];
 const DBS: &[&str] = &["inventory/inventory.sqlite3", "inventory.sqlite3"];
 const DB_SUFFIXES: &[&str] = &["", "-wal", "-journal", "-shm", ".latest", ".previous"];
@@ -494,7 +495,14 @@ impl RollbackCache {
             {
                 dir(parent)?;
             }
-            let (size, hash) = if spool_path(rel) {
+            // Rewinding tamper state would undo delivered revocations, spent
+            // nonces and the trusted-time floor. Verify its snapshot as evidence.
+            if rel == STATE_FILE
+                && !metadata(&self.data_dir.join(rel))?.is_some_and(|m| m.is_file())
+            {
+                return Err(invalid("live tamper state missing"));
+            }
+            let (size, hash) = if rel == STATE_FILE || spool_path(rel) {
                 stream(&src, &mut io::sink(), e.size)?
             } else {
                 copy(&src, &staged.join(rel), e.size)?
@@ -571,6 +579,9 @@ impl RollbackCache {
             }
         }
         for rel in live {
+            if rel == STATE_FILE {
+                continue;
+            }
             if keep.get(&rel.to_lowercase()) != Some(&&rel) {
                 let src = self.data_dir.join(&rel);
                 let trash = self.update_dir().join("restore.tmp/pruned").join(&rel);
@@ -586,7 +597,7 @@ impl RollbackCache {
             }
         }
         for e in &snapshot.files {
-            if spool_path(&e.relative_path) {
+            if e.relative_path == STATE_FILE || spool_path(&e.relative_path) {
                 continue;
             }
             let dst = self.data_dir.join(&e.relative_path);

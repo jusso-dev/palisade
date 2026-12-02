@@ -510,15 +510,23 @@ omit the credential.
 The v2 approval uses the unlock key under the `palisade-recovery-v2` signature
 domain. The recovery verifier requires the trusted tenant, device, transaction,
 architecture, both versions and all four digests from independent evidence.
-It checks trusted time and calls the consumer's nonce lookup for delivered
-revocations and prior redemption. Rechecking an unspent approval for the same
-transaction is safe. Version-1 unlocks keep their existing semantics. Their
+The installed updater can call `tamper::windows::redeem_recovery_approval`
+while holding the update journal lock. It loads the enrolled identity and trust
+set, checks time against the protected floor, and checks delivered revocations
+under the tamper lock. First redemption atomically seals the nonce, expiry and
+signed payload hash in `recovery-redemptions.sealed`. An interrupted caller
+must present the grant again. Only the same verified payload can return
+`Retry`. Store rollback preserves live receipts and tamper state, including
+revocations delivered since snapshot capture.
+
+Version-1 unlocks keep their existing semantics. Their
 verifier rejects a scoped approval and the recovery verifier rejects v1.
 Both issuance endpoints reject unknown request fields to prevent an accidental
 v1 request from silently discarding release constraints.
 
 ```sh
 cargo test --locked -p palisade-server -p palisade-proto --lib recovery_
+cargo test --locked -p palisade-agent --lib tamper::tests::recovery
 ```
 
 **Installed automatic recovery remains open.** The helper and MSI still use the
