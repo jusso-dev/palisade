@@ -365,6 +365,41 @@ fn signed_packages_recover_through_the_journal_and_installed_gate() {
             ts(0),
         )
         .unwrap();
+    // Close the window after the real verifier accepts both signed packages.
+    let helper_exe = dir.join("test-helper");
+    std::fs::write(&helper_exe, b"unused").unwrap();
+    let mut launcher = HelperLauncherInstaller::new(
+        dir,
+        helper_exe,
+        destination,
+        PublisherPin::by_cn("Disposable Recovery Signer"),
+        180,
+    )
+    .with_staged_msi(dir.join("candidate.msi"));
+    let target = release("0.2.0", arch, &candidate);
+    let mut update_offer = offer("0.2.0", 100);
+    update_offer.rollout = plan.rollout.unwrap();
+    launcher.set_offer_context(
+        &update_offer,
+        &plan.rollback_manifest,
+        Some(scope),
+        Duration::from_secs(180),
+        0,
+    );
+    let staged_plan = dir.join(format!(
+        "update/runner/v0_2_0-{}/plan.json",
+        std::process::id()
+    ));
+    assert!(
+        !launcher
+            .install_if(&target, &|| !staged_plan.exists())
+            .unwrap()
+    );
+    assert_eq!(
+        HelperPlan::load(&staged_plan).unwrap().recovery_scope,
+        Some(scope)
+    );
+
     let clock = StepClock::new(1_800_000_000);
     let fixture = std::rc::Rc::new(RecoveryFixture::new(dir, &scope, clock.clone()));
     let (mut services, installed) = LinkedServices::new(destination);

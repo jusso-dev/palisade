@@ -273,32 +273,12 @@ impl HelperLauncherInstaller {
         self.unlock_token_file = Some(path);
         self
     }
-}
 
-impl Installer for HelperLauncherInstaller {
-    fn set_offer_context(
-        &mut self,
-        offer: &UpdateOffer,
-        rollback_manifest: &UpdateManifest,
-        recovery_scope: Option<RecoveryScope>,
-        commit_timeout: std::time::Duration,
-        download_ms: u64,
-    ) {
-        self.recovery_scope = recovery_scope;
-        self.rollback_manifest = Some(rollback_manifest.clone());
-        self.rollout = Some(offer.rollout);
-        self.commit_timeout_secs = u32::try_from(commit_timeout.as_secs()).unwrap_or(u32::MAX);
-        self.download_ms = download_ms;
-    }
-
-    fn install(&mut self, manifest: &UpdateManifest) -> Result<(), String> {
-        self.install_if(manifest, &|| true).map(|_| ())
-    }
-
-    fn install_if(
+    pub(super) fn launch_in_window(
         &mut self,
         manifest: &UpdateManifest,
         window_open: &dyn Fn() -> bool,
+        verifier: &dyn PackageVerifier,
     ) -> Result<bool, String> {
         if !window_open() {
             return Ok(false);
@@ -327,7 +307,7 @@ impl Installer for HelperLauncherInstaller {
                 .verified_previous(prior, self.from_version, Some(scope.arch))
                 .map_err(|e| e.to_string())?;
             for (path, release) in [(&previous, prior), (&staged_msi, manifest)] {
-                super::FileidMsiVerifier
+                verifier
                     .verify_package(path, &self.publisher_pin)
                     .map_err(|e| e.to_string())?
                     .recovery_msi(release.version, release.arch)?;
@@ -379,6 +359,35 @@ impl Installer for HelperLauncherInstaller {
             .spawn()
             .map_err(|e| format!("cannot spawn updater helper: {e}"))?;
         Ok(true)
+    }
+}
+
+impl Installer for HelperLauncherInstaller {
+    fn set_offer_context(
+        &mut self,
+        offer: &UpdateOffer,
+        rollback_manifest: &UpdateManifest,
+        recovery_scope: Option<RecoveryScope>,
+        commit_timeout: std::time::Duration,
+        download_ms: u64,
+    ) {
+        self.recovery_scope = recovery_scope;
+        self.rollback_manifest = Some(rollback_manifest.clone());
+        self.rollout = Some(offer.rollout);
+        self.commit_timeout_secs = u32::try_from(commit_timeout.as_secs()).unwrap_or(u32::MAX);
+        self.download_ms = download_ms;
+    }
+
+    fn install(&mut self, manifest: &UpdateManifest) -> Result<(), String> {
+        self.install_if(manifest, &|| true).map(|_| ())
+    }
+
+    fn install_if(
+        &mut self,
+        manifest: &UpdateManifest,
+        window_open: &dyn Fn() -> bool,
+    ) -> Result<bool, String> {
+        self.launch_in_window(manifest, window_open, &FileidMsiVerifier)
     }
 
     fn roll_back(&mut self) -> Result<(), String> {

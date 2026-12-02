@@ -2234,28 +2234,36 @@ fn helper_launch_defers_when_window_closes_during_preparation() {
     let dir = TempDir::new("helper-window");
     let exe = dir.path().join("test-helper");
     std::fs::write(&exe, b"exit 0\n").unwrap();
-    let rollback = release("0.1.0", Arch::X86_64, b"installed");
-    let target = release("0.2.0", Arch::X86_64, b"candidate");
+    let arch = Arch::current().unwrap();
+    let rollback = release("0.1.0", arch, b"msi-v0.1.0");
+    let candidate = b"msi-v0.2.0";
+    let target = release("0.2.0", arch, candidate);
+    let staged = dir.path().join("candidate.msi");
+    let prior = dir.path().join("installed.msi");
+    std::fs::write(&staged, candidate).unwrap();
+    std::fs::write(&prior, b"msi-v0.1.0").unwrap();
+    RollbackCache::new(dir.path())
+        .cache_previous_msi(rollback.version, &prior, rollback.sha256, ts(0))
+        .unwrap();
     let mut launcher = HelperLauncherInstaller::new(
         dir.path(),
         exe,
         rollback.version,
         PublisherPin::by_cn("test"),
         600,
-    );
-    launcher.set_offer_context(
-        &offer("0.2.0", 100),
-        &rollback,
-        None,
-        Duration::from_secs(600),
-        0,
-    );
+    )
+    .with_staged_msi(staged);
+    let offer = offer("0.2.0", 100);
+    let scope = installed_recovery::trial_scope(&rollback, candidate, offer.rollout);
+    launcher.set_offer_context(&offer, &rollback, Some(scope), Duration::from_secs(600), 0);
     // Model the closing instant immediately after the helper plan is ready.
     let plan = dir.path().join(format!(
         "update/runner/v0_2_0-{}/plan.json",
         std::process::id()
     ));
-    let started = launcher.install_if(&target, &|| !plan.exists()).unwrap();
+    let started = launcher
+        .launch_in_window(&target, &|| !plan.exists(), &ReleaseVerifier)
+        .unwrap();
     assert_eq!(HelperPlan::load(&plan).unwrap().to_version, target.version);
     assert!(!started, "helper spawned after window closed");
 }
