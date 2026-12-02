@@ -316,31 +316,35 @@ fn catalog_files(dir: &Path) -> Vec<PathBuf> {
     select::list(dir, &["cat"], 4).0
 }
 
+/// Required columns from the hash, file and authenticode tables.
+fn missing_osquery_fields(row: Option<&Value>) -> impl Iterator<Item = &'static str> {
+    ["md5", "sha1", "sha256", "size", "result"]
+        .into_iter()
+        .filter(move |field| {
+            row.and_then(|r| r.get(*field))
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        })
+}
+
 /// osquery's rows for `paths`, merged by lower-case path.
 fn osquery(exe: &Path, paths: &[String]) -> Result<BTreeMap<String, Value>, String> {
-    let mut rows = osquery_pass(exe, paths)?;
+    let mut rows = osquery_pass(exe, paths, false)?;
     // Retry any file missing a hash/file/authenticode answer once: freshly
     // extracted corpus files on Windows runners can briefly hit sharing locks
     // (for example antivirus scanning) during the first `hash` table pass.
     let missing: Vec<String> = paths
         .iter()
         .filter(|p| {
-            let key = p.to_lowercase();
-            !rows.get(&key).is_some_and(|row| {
-                ["md5", "sha1", "sha256", "size", "result"]
-                    .iter()
-                    .all(|field| {
-                        row.get(*field)
-                            .and_then(Value::as_str)
-                            .is_some_and(|value| !value.is_empty())
-                    })
-            })
+            missing_osquery_fields(rows.get(&p.to_lowercase()))
+                .next()
+                .is_some()
         })
         .cloned()
         .collect();
     if !missing.is_empty() {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        for (key, row) in osquery_pass(exe, &missing)? {
+        for (key, row) in osquery_pass(exe, &missing, true)? {
             let entry = rows.entry(key).or_insert_with(|| json!({}));
             if let (Some(dest), Some(src)) = (entry.as_object_mut(), row.as_object()) {
                 for (k, v) in src {
@@ -354,7 +358,11 @@ fn osquery(exe: &Path, paths: &[String]) -> Result<BTreeMap<String, Value>, Stri
     Ok(rows)
 }
 
-fn osquery_pass(exe: &Path, paths: &[String]) -> Result<BTreeMap<String, Value>, String> {
+fn osquery_pass(
+    exe: &Path,
+    paths: &[String],
+    retry: bool,
+) -> Result<BTreeMap<String, Value>, String> {
     const TABLES: [(&str, &str); 3] = [
         ("hash", "path, md5, sha1, sha256"),
         (
@@ -392,6 +400,13 @@ fn osquery_pass(exe: &Path, paths: &[String]) -> Result<BTreeMap<String, Value>,
             let o = child
                 .wait_with_output()
                 .map_err(|e| format!("osquery failed: {e}"))?;
+            let diagnostic = String::from_utf8_lossy(&o.stderr);
+            if !o.status.success() {
+                return Err(format!("osquery {table} exited {}: {diagnostic}", o.status));
+            }
+            if retry && !diagnostic.trim().is_empty() {
+                eprintln!("osquery {table} retry: {}", diagnostic.trim());
+            }
             let text = String::from_utf8_lossy(&o.stdout);
             let start = text.find('[').ok_or_else(|| {
                 format!(
@@ -587,20 +602,14 @@ pub fn run(root: &Path, opts: &Options) -> Result<Outcome, String> {
         } else {
             os_errors += 1;
         }
-        if osquery_exe.is_some()
-            && !osq.get(&key).is_some_and(|row| {
-                ["md5", "sha1", "sha256", "size", "result"]
-                    .iter()
-                    .all(|field| {
-                        row.get(*field)
-                            .and_then(Value::as_str)
-                            .is_some_and(|value| !value.is_empty())
-                    })
-            })
-        {
-            failures.push(format!(
-                "{path}: missing osquery hash, file or authenticode answer"
-            ));
+        if osquery_exe.is_some() {
+            let missing = missing_osquery_fields(osq.get(&key)).collect::<Vec<_>>();
+            if !missing.is_empty() {
+                failures.push(format!(
+                    "{path}: missing osquery columns: {}",
+                    missing.join(", ")
+                ));
+            }
         }
         compare::file(&mut tally, &path, fid, os, osq.get(&key));
         compared += 1;
@@ -804,6 +813,13 @@ fn drift(old: &Value, now: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_and_signing_answer_still_requires_all_three_hashes() {
+        let row = json!({"size": "42", "result": "trusted", "md5": "", "sha1": null});
+        let missing: Vec<_> = missing_osquery_fields(Some(&row)).collect();
+        assert_eq!(missing, ["md5", "sha1", "sha256"]);
+    }
 
     #[test]
     fn drift_lists_changed_counts_only() {
