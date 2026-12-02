@@ -33,10 +33,12 @@ use crate::apps::{FileFacts, FileKind};
 use crate::recommend::draft;
 
 /// Schema version for exported [`SignedBaseline`] JSON envelopes.
-pub const SIGNED_BASELINE_SCHEMA: &str = "palisade.signed-baseline.v1";
+pub const SIGNED_BASELINE_SCHEMA: &str = "palisade.signed-baseline.v2";
 
-/// Domain-separation prefix embedded inside the signed baseline payload so a
-/// baseline signature can never collide with a policy bundle.
+const LEGACY_SCHEMA: &str = "palisade.signed-baseline.v1";
+
+/// Stable framing for the baseline fields. The outer PKI domain distinguishes
+/// current content signatures from legacy policy-domain signatures.
 const SIGNED_PAYLOAD_PREFIX: &[u8] = b"palisade.signed-baseline.v1\0";
 
 /// Hash-remainder size above which [`TrustSourceCompilation::large_hash_warning`]
@@ -269,7 +271,7 @@ const fn file_kind_label(kind: crate::apps::evidence::FileKind) -> &'static str 
     }
 }
 
-/// Signs `baseline` with `kid` from `signer`, returning a [`SignedBaseline`]
+/// Signs `baseline` with the P-384 content key `kid`, returning a [`SignedBaseline`]
 /// envelope (#481).
 ///
 /// # Errors
@@ -287,7 +289,7 @@ pub fn sign_baseline(
     }
     let payload = signing_payload(&baseline, signed_at);
     let sig = signer
-        .sign(kid, Domain::Policy, &payload)
+        .sign(kid, Domain::Baseline, &payload)
         .map_err(|e| SignedBaselineError::Signing(e.to_string()))?;
     let signature = Base64::new(sig.bytes().to_vec())
         .map_err(|e| SignedBaselineError::Signing(e.to_string()))?;
@@ -311,7 +313,10 @@ pub fn export_signed_json(signed: &SignedBaseline) -> Result<String, SignedBasel
 }
 
 /// Verifies `signed` against `trusted_keys` (keyed by [`Kid`]) and recomputes
-/// its entry digest, returning the verified [`Baseline`] (#481).
+/// its entry digest, returning the verified [`Baseline`] (#481). V1 reads use
+/// the legacy policy domain. V2 reads use the baseline content domain. The
+/// returned source describes the sender; persistent imports record local import
+/// provenance before using the entries for proposals.
 ///
 /// # Errors
 ///
@@ -321,11 +326,19 @@ pub fn verify_signed_baseline(
     signed: &SignedBaseline,
     trusted_keys: &BTreeMap<Kid, PublicKey>,
 ) -> Result<Baseline, SignedBaselineError> {
-    if signed.schema_version != SIGNED_BASELINE_SCHEMA {
-        return Err(SignedBaselineError::UnsupportedSchema(
-            signed.schema_version.clone(),
-        ));
-    }
+    verify(signed, trusted_keys)?;
+    Ok(signed.baseline.clone())
+}
+
+pub(super) fn verify(
+    signed: &SignedBaseline,
+    trusted_keys: &BTreeMap<Kid, PublicKey>,
+) -> Result<(), SignedBaselineError> {
+    let domain = match signed.schema_version.as_str() {
+        SIGNED_BASELINE_SCHEMA => Domain::Baseline,
+        LEGACY_SCHEMA => Domain::Policy,
+        other => return Err(SignedBaselineError::UnsupportedSchema(other.to_owned())),
+    };
     if digest(&signed.baseline.entries) != signed.baseline.digest {
         return Err(SignedBaselineError::DigestMismatch);
     }
@@ -337,14 +350,16 @@ pub fn verify_signed_baseline(
     let key = trusted_keys
         .get(&kid)
         .ok_or(SignedBaselineError::UnknownKey(kid))?;
-    if key.key_type() != alg.key_algorithm().key_type() {
+    if (domain == Domain::Baseline && alg != SignatureAlgorithm::EcdsaP384Sha384)
+        || key.key_type() != alg.key_algorithm().key_type()
+    {
         return Err(SignedBaselineError::AlgorithmMismatch);
     }
     let payload = signing_payload(&signed.baseline, signed.signed_at);
-    if !key.verify(alg, Domain::Policy, &payload, signed.signature.as_bytes()) {
+    if !key.verify(alg, domain, &payload, signed.signature.as_bytes()) {
         return Err(SignedBaselineError::InvalidSignature);
     }
-    Ok(signed.baseline.clone())
+    Ok(())
 }
 
 /// Parses and verifies a signed baseline JSON export against `trusted_keys`.
@@ -358,7 +373,8 @@ pub fn import_signed_json(
 ) -> Result<Baseline, SignedBaselineError> {
     let env: SignedBaseline =
         serde_json::from_str(json_str).map_err(|e| SignedBaselineError::Json(e.to_string()))?;
-    verify_signed_baseline(&env, trusted_keys)
+    verify(&env, trusted_keys)?;
+    Ok(env.baseline)
 }
 
 /// Why compiling a baseline into `TrustSource` allow rules failed.
@@ -759,7 +775,10 @@ mod tests {
     fn signed_baseline_round_trip_and_tamper_rejection() {
         let mut signer = SoftwareSigner::new();
         let kid = signer
-            .generate(KeyPurpose::PolicySigning, SignatureAlgorithm::Ed25519)
+            .generate(
+                KeyPurpose::ContentSigning,
+                SignatureAlgorithm::EcdsaP384Sha384,
+            )
             .unwrap();
         let pub_key = signer.public_key(&kid).unwrap();
         let mut trusted = BTreeMap::new();
@@ -825,6 +844,21 @@ mod tests {
             verify_signed_baseline(&signed, &BTreeMap::new()),
             Err(SignedBaselineError::UnknownKey(kid))
         );
+    }
+
+    #[test]
+    fn policy_keys_cannot_sign_for_content_export() {
+        let mut signer = SoftwareSigner::new();
+        let kid = signer
+            .generate(
+                KeyPurpose::PolicySigning,
+                SignatureAlgorithm::EcdsaP384Sha384,
+            )
+            .unwrap();
+        assert!(matches!(
+            sign_baseline(sample_baseline(), &signer, &kid, ts()),
+            Err(SignedBaselineError::Signing(_))
+        ));
     }
 
     #[test]

@@ -996,6 +996,9 @@ security). Baselines and runs are never updated, and an entry cannot be added to
 reading one checks its entries against the recorded count and digest. The development server serves `/dev/v1/baselines`
 and `/dev/v1/drift` (unauthenticated, loopback only, like the other dev routes).
 
+The `palisade-server baseline` CLI exports a stored capture as signed JSON and verifies it on
+import into a named tenant. [Signed baseline transfer](../../docs/book/src/concepts/reference-baselines.md#signed-baseline-transfer)
+
 ### Assign a capture to a group
 
 Start `dev-server` with `--baseline-db-config PATH` pointing to a migrated development

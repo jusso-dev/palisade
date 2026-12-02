@@ -13,6 +13,7 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
+use palisade_proto::pki::{KeyPurpose, Kid, SignatureAlgorithm, SoftwareSigner};
 use palisade_proto::secrets::constant_time_eq;
 use zeroize::Zeroize;
 
@@ -63,6 +64,33 @@ impl<T: Zeroize> fmt::Display for Secret<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(REDACTED)
     }
+}
+
+/// Load an offline P-384 content signer from a private PKCS#8 file or stdin (`-`).
+pub(crate) fn content_signer(key: &Path) -> Result<(SoftwareSigner, Kid), String> {
+    let private = if key == Path::new("-") {
+        let mut secret = Secret::new(Vec::with_capacity(4097));
+        std::io::stdin()
+            .lock()
+            .take(4097)
+            .read_to_end(secret.expose_mut())
+            .map_err(|_| "could not read the content key from standard input")?;
+        if secret.expose().len() > 4096 {
+            return Err("content key exceeds 4096 bytes".into());
+        }
+        secret
+    } else {
+        read_secret_file(key, 4096)?
+    };
+    let mut signer = SoftwareSigner::new();
+    let kid = signer
+        .import_pkcs8(
+            KeyPurpose::ContentSigning,
+            SignatureAlgorithm::EcdsaP384Sha384,
+            private.expose(),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((signer, kid))
 }
 
 /// Reads a secret file of at most `max_len` bytes.

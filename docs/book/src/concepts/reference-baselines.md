@@ -65,6 +65,31 @@ settings, and can never lower it below `hold`. The baseline recommendations endp
 tenant's saved recommendation profile for the default group. Pass `target_group=<group UUID>` to
 preview another destination group's guardrails. A group without a saved profile uses the defaults.
 
+## Signed baseline transfer
+
+The server CLI uses the configured runtime database login and an explicit tenant for each
+operation. Export signs the stored entry digest, baseline metadata and signing time with the
+project's P-384 content key. Import verifies the v2 envelope against an independently pinned
+SPKI public key and recomputes the entry digest before writing.
+
+```sh
+palisade-server -c server.toml baseline --tenant "$SOURCE_TENANT" export "$BASELINE_ID" \
+  --key content.pk8 > baseline.signed.json
+palisade-server -c server.toml baseline --tenant "$DESTINATION_TENANT" import baseline.signed.json \
+  --public-key content.spki.der --by "$OPERATOR"
+```
+
+Import keeps the signed name and version. A conflict leaves the existing capture intact.
+The receiving tenant gets a fresh ID, local importer and import time. Its source reference is
+the SHA-256 of the exact envelope file. Imported entries lose publisher and volume/write
+attestations, and the local entry digest reflects those changes. Proposals use offline-scan
+confidence and require manual review under G020.
+
+Existing stored captures remain readable. The library verifier still reads v1 community
+reference signatures with a pinned publisher key. The CLI accepts v2 project content signatures.
+For scanner-generated `.palscan` archives or raw offline inventories, use
+`POST /dev/v1/baselines/import?name=...`.
+
 ## Reproducible community reference baselines
 
 Community reference baselines are built from clean OS image roots with the deterministic builder

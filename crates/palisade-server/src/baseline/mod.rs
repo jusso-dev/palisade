@@ -48,6 +48,7 @@ pub mod signed;
 pub mod simulation;
 pub mod source;
 pub mod store;
+pub(crate) mod transfer;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -575,7 +576,7 @@ pub struct Baseline {
     pub created_at: Timestamp,
     /// Who made it.
     pub created_by: String,
-    /// The SHA-256 of its entries ([`digest`]). Not signed yet.
+    /// The SHA-256 of its entries ([`digest`]), authenticated on signed export.
     pub digest: Sha256Hex,
     /// How far it is trusted ([`BaselineSource::confidence`]).
     pub confidence: u8,

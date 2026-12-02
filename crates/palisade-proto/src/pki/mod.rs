@@ -117,6 +117,8 @@ pub enum Domain {
     Update,
     /// A curated application catalogue signed by a dedicated content key.
     Catalogue,
+    /// A baseline export signed by a dedicated content key.
+    Baseline,
     /// Offline scan archive. Only the fresh key generated for that scan may sign it.
     OfflineScan,
     /// A pre-generated install-time `agent.toml` bootstrap bundle (#57).
@@ -143,6 +145,7 @@ impl Domain {
         Self::Renew,
         Self::Update,
         Self::Catalogue,
+        Self::Baseline,
         Self::OfflineScan,
         Self::BootstrapConfig,
         Self::ChainReset,
@@ -162,6 +165,7 @@ impl Domain {
             Self::Renew => b"palisade-renew-v1\0",
             Self::Update => b"palisade-update-v1\0",
             Self::Catalogue => b"palisade-catalogue-v1\0",
+            Self::Baseline => b"palisade-baseline-v2\0",
             Self::OfflineScan => b"palisade-offline-scan-v1\0",
             Self::BootstrapConfig => b"palisade-bootstrap-config-v1\0",
             Self::ChainReset => b"palisade-chain-reset-v1\0",
@@ -182,6 +186,7 @@ impl Domain {
             Self::Renew => "palisade-renew-v1",
             Self::Update => "palisade-update-v1",
             Self::Catalogue => "palisade-catalogue-v1",
+            Self::Baseline => "palisade-baseline-v2",
             Self::OfflineScan => "palisade-offline-scan-v1",
             Self::BootstrapConfig => "palisade-bootstrap-config-v1",
             Self::ChainReset => "palisade-chain-reset-v1",
@@ -206,7 +211,7 @@ impl Domain {
                     KeyPurpose::UnlockToken
                 )
                 | (Self::Update, KeyPurpose::UpdateSigning)
-                | (Self::Catalogue, KeyPurpose::ContentSigning)
+                | (Self::Catalogue | Self::Baseline, KeyPurpose::ContentSigning)
         )
     }
 

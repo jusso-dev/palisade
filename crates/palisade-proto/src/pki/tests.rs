@@ -239,6 +239,10 @@ fn domain_prefixes_are_distinct_and_nul_terminated() {
     // inventory, so no purpose may.
     for purpose in KeyPurpose::ALL {
         assert!(!Domain::Enrol.signed_by(*purpose), "{purpose}");
+        assert_eq!(
+            Domain::Baseline.signed_by(*purpose),
+            *purpose == KeyPurpose::ContentSigning
+        );
         assert!(!Domain::OfflineScan.signed_by(*purpose), "{purpose}");
         assert_eq!(
             Domain::Catalogue.signed_by(*purpose),

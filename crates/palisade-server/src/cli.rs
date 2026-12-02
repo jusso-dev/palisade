@@ -48,6 +48,14 @@ enum Command {
     CaptureInstall(crate::apps::install::InstallArgs),
     /// Print the version.
     Version,
+    /// Transfer signed baseline JSON using the configured runtime database login.
+    Baseline {
+        /// Tenant whose baseline store to access.
+        #[arg(long)]
+        tenant: palisade_proto::events::Uuid7,
+        #[command(subcommand)]
+        action: crate::baseline::transfer::Action,
+    },
     /// Compile or validate an offline catalogue source with the server's importer.
     Catalogue {
         #[command(subcommand)]
@@ -267,6 +275,20 @@ pub fn run() -> ExitCode {
         Command::Migrate { action } => database_command(cli.config.as_deref(), async |settings| {
             migrate_async(settings, action).await
         }),
+        Command::Baseline { tenant, action } => {
+            database_command(cli.config.as_deref(), async |settings| {
+                let mut settings = settings.clone();
+                settings.auto_migrate = false;
+                let db = db::start(&settings).await?;
+                let store = crate::baseline::store::PgBaselines::new(db.clone());
+                let result = action
+                    .run(&store, palisade_proto::events::TenantId(tenant))
+                    .await;
+                db.close().await;
+                println!("{}", result?);
+                Ok(ExitCode::SUCCESS)
+            })
+        }
         Command::InventoryTop {
             tenant,
             group,

@@ -4309,6 +4309,9 @@ fn pdf_text(path: &Path) -> String {
     String::from_utf8(parsed.stdout).unwrap()
 }
 
+#[path = "postgres/baseline_transfer.rs"]
+mod baseline_transfer;
+
 #[path = "postgres/baseline_http.rs"]
 mod baseline_http;
 
