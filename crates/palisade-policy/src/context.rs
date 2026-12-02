@@ -56,6 +56,29 @@ pub struct EvaluationContext {
     pub process: ProcessContext,
 }
 
+/// Identity facts about an ancestor process (parent or grandparent) (#74, #75).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcessAncestor {
+    /// Normalised image path of the ancestor process.
+    pub path: Option<String>,
+    /// File name of the ancestor process image.
+    pub file_name: Option<String>,
+    /// SHA-256 digest of the ancestor process image, lowercase hex.
+    pub sha256: Option<String>,
+    /// Trusted signer publisher of the ancestor process image.
+    pub publisher: Option<String>,
+}
+
+impl ProcessAncestor {
+    /// No ancestor facts: every criterion on this ancestor is unknown.
+    pub const EMPTY: Self = Self {
+        path: None,
+        file_name: None,
+        sha256: None,
+        publisher: None,
+    };
+}
+
 /// The process a decision is about, as the agent saw it at creation (#8).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProcessContext {
@@ -64,13 +87,20 @@ pub struct ProcessContext {
     /// Its arguments, split by [`cmdline::split_args`]. Set together with
     /// `command_line` by [`ProcessContext::with_command_line`].
     pub args: Option<Vec<String>>,
+    /// Immediate parent process identity (#74, #75).
+    pub parent: ProcessAncestor,
+    /// Grandparent process identity (#74, #75).
+    pub grandparent: ProcessAncestor,
 }
 
 impl ProcessContext {
-    /// No process facts: every `process.*` criterion is unknown.
+    /// No process facts: every `process.*`, `parent.*` and `grandparent.*`
+    /// criterion is unknown.
     pub const EMPTY: Self = Self {
         command_line: None,
         args: None,
+        parent: ProcessAncestor::EMPTY,
+        grandparent: ProcessAncestor::EMPTY,
     };
 
     /// The command line, and its arguments split from it.
@@ -80,6 +110,8 @@ impl ProcessContext {
         Self {
             args: Some(cmdline::split_args(&command_line)),
             command_line: Some(command_line),
+            parent: ProcessAncestor::default(),
+            grandparent: ProcessAncestor::default(),
         }
     }
 }
@@ -619,6 +651,14 @@ impl EvaluationContext {
             Field::TimeDate => t.date.map(ContextFact::Date),
             Field::ProcessCommandLine => text(&self.process.command_line),
             Field::ProcessArgv => self.process.args.as_deref().map(ContextFact::Args),
+            Field::ParentPath => text(&self.process.parent.path),
+            Field::ParentFileName => text(&self.process.parent.file_name),
+            Field::ParentHashSha256 => text(&self.process.parent.sha256),
+            Field::ParentPublisher => text(&self.process.parent.publisher),
+            Field::GrandparentPath => text(&self.process.grandparent.path),
+            Field::GrandparentFileName => text(&self.process.grandparent.file_name),
+            Field::GrandparentHashSha256 => text(&self.process.grandparent.sha256),
+            Field::GrandparentPublisher => text(&self.process.grandparent.publisher),
             _ => None,
         }
     }

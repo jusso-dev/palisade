@@ -13,6 +13,7 @@ mod inbox;
 #[cfg(windows)]
 mod os_ids;
 mod output;
+mod recommend;
 mod scan;
 mod unlock;
 mod update;
@@ -56,6 +57,8 @@ enum Command {
     },
     /// List, inspect and triage applications on the admin listener.
     Inbox(inbox::Inbox),
+    /// Run, list, inspect, accept and dismiss rule recommendations on the admin listener.
+    Recommend(recommend::Recommend),
     /// Sign and verify the signed update manifest of a release.
     Update {
         #[command(subcommand)]
@@ -196,6 +199,7 @@ fn main() -> ExitCode {
         } => diagnostics::run(palisade_proto::local::Request::Subsystems, json),
         Command::Discover { command } => discover::run(command),
         Command::Inbox(args) => args.run(),
+        Command::Recommend(args) => args.run(),
         Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),
         Command::Unlock { command } => unlock::run(command),

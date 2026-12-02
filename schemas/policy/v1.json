@@ -1881,6 +1881,46 @@
           "const": "process.argv",
           "description": "Context (#329): the process's arguments, split as\n`CommandLineToArgvW` splits them. With `arg_index`, the argument at\nthat position (0 is the program name, -1 the last); without it, any\nargument after the program name. Attacker-controlled, as\n`process.command_line`.",
           "type": "string"
+        },
+        {
+          "const": "parent.path",
+          "description": "Context (#74, #75): the immediate parent process's normalised image path.",
+          "type": "string"
+        },
+        {
+          "const": "parent.file_name",
+          "description": "Context (#74, #75): the immediate parent process's image file name.",
+          "type": "string"
+        },
+        {
+          "const": "parent.hash_sha256",
+          "description": "Context (#74, #75): the immediate parent process image's SHA-256 hash.",
+          "type": "string"
+        },
+        {
+          "const": "parent.publisher",
+          "description": "Context (#74, #75): the immediate parent process image's trusted signer publisher.",
+          "type": "string"
+        },
+        {
+          "const": "grandparent.path",
+          "description": "Context (#74, #75): the grandparent process's normalised image path.",
+          "type": "string"
+        },
+        {
+          "const": "grandparent.file_name",
+          "description": "Context (#74, #75): the grandparent process's image file name.",
+          "type": "string"
+        },
+        {
+          "const": "grandparent.hash_sha256",
+          "description": "Context (#74, #75): the grandparent process image's SHA-256 hash.",
+          "type": "string"
+        },
+        {
+          "const": "grandparent.publisher",
+          "description": "Context (#74, #75): the grandparent process image's trusted signer publisher.",
+          "type": "string"
         }
       ]
     },

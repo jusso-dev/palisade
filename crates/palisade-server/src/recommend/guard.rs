@@ -25,10 +25,12 @@
 //! recommendation's own scope unless it names one of the recommendation's
 //! own files by hash.
 //!
-//! Not checked here yet: parent and grandparent trust (`G003`; the policy
-//! model has no parent criteria), advisory reputation (`G006` reads only
-//! the masquerade score until E16), and organisation-defined guardrails in
-//! the condition language.
+//! `G003` blocks shells, script interpreters and generic launchers as parent
+//! or grandparent trust criteria, custom tenant guardrails evaluate
+//! organisation-defined E02 match trees and catalogue categories, and
+//! [`Settings::require_dual_approval_for`] configures two-person review per
+//! guardrail ID. External advisory reputation providers arrive with E16
+//! (`G006` checks the masquerade score today).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,6 +71,9 @@ pub enum GuardId {
     /// `G002`: a path rule with a wildcard or prefix near the root, a drive
     /// or share root, or a path seen off a fixed disk.
     BroadPath,
+    /// `G003`: parent or grandparent trust naming a shell, script interpreter,
+    /// browser or generic launcher.
+    ShellOrInterpreterParent,
     /// `G004`: a rule whose only identity is a name or version-resource
     /// text.
     NameOnly,
@@ -111,13 +116,17 @@ pub enum GuardId {
     /// `G019`: at least one file of the recommendation has imported or
     /// offline evidence only, with no agent evidence (#475).
     ImportedOnlyEvidence,
+    /// `G900`: an organisation-defined custom guardrail expressed in the E02
+    /// condition language or by catalogue category (#75).
+    Custom,
 }
 
 impl GuardId {
     /// Every guardrail.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 21] = [
         Self::UserWritablePath,
         Self::BroadPath,
+        Self::ShellOrInterpreterParent,
         Self::NameOnly,
         Self::BarePublisher,
         Self::RestrictedPublisher,
@@ -135,6 +144,7 @@ impl GuardId {
         Self::CatalogueRisk,
         Self::KnownMalicious,
         Self::ImportedOnlyEvidence,
+        Self::Custom,
     ];
 
     /// The issue's short code, such as `G001`.
@@ -143,6 +153,7 @@ impl GuardId {
         match self {
             Self::UserWritablePath => "G001",
             Self::BroadPath => "G002",
+            Self::ShellOrInterpreterParent => "G003",
             Self::NameOnly => "G004",
             Self::BarePublisher => "G005",
             Self::RestrictedPublisher => "G005b",
@@ -160,6 +171,7 @@ impl GuardId {
             Self::CatalogueRisk => "G017",
             Self::KnownMalicious => "G018",
             Self::ImportedOnlyEvidence => "G019",
+            Self::Custom => "G900",
         }
     }
 
@@ -169,6 +181,7 @@ impl GuardId {
         match self {
             Self::UserWritablePath
             | Self::BroadPath
+            | Self::ShellOrInterpreterParent
             | Self::NameOnly
             | Self::RestrictedPublisher
             | Self::BlocklistConflict
@@ -183,7 +196,8 @@ impl GuardId {
             | Self::LowEvidence
             | Self::SimulationUnavailable
             | Self::CatalogueRisk
-            | Self::ImportedOnlyEvidence => Severity::Hold,
+            | Self::ImportedOnlyEvidence
+            | Self::Custom => Severity::Hold,
             Self::ExcessiveScope | Self::DeveloperArtifacts => Severity::Warn,
         }
     }
@@ -191,13 +205,13 @@ impl GuardId {
     /// The lowest severity a tenant may set. The guardrails that keep a
     /// rule within its evidence, keep blocklists authoritative or keep weak
     /// identities out cannot be lowered at all; the review guardrails
-    /// cannot be lowered below `Hold`, except over-match and low evidence,
-    /// which a tenant with good reason may make warnings.
+    /// cannot be lowered below `Hold`, except over-match, low evidence and
+    /// custom guardrails, which a tenant with good reason may make warnings.
     #[must_use]
     pub const fn floor(self) -> Severity {
         match self {
             Self::BroadPath => Severity::Hold,
-            Self::OverMatch | Self::LowEvidence => Severity::Warn,
+            Self::OverMatch | Self::LowEvidence | Self::Custom => Severity::Warn,
             other => other.default_severity(),
         }
     }
@@ -211,6 +225,9 @@ impl GuardId {
             }
             Self::BroadPath => {
                 "a wildcard near the root or a share root allows far more than the evidence"
+            }
+            Self::ShellOrInterpreterParent => {
+                "shells, script interpreters and generic launchers can run arbitrary payloads"
             }
             Self::NameOnly => {
                 "a file name or version-resource text is set by whoever builds the file (ISM-0955)"
@@ -243,6 +260,7 @@ impl GuardId {
             Self::ImportedOnlyEvidence => {
                 "imported or offline evidence alone cannot authorise a rule automatically"
             }
+            Self::Custom => "matched an organisation-defined guardrail",
         }
     }
 }
@@ -256,6 +274,9 @@ pub struct GuardrailResult {
     pub severity: Severity,
     /// For reading.
     pub message: String,
+    /// For [`GuardId::Custom`], the tenant-defined guardrail identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_id: Option<String>,
 }
 
 /// The most severe result, if any.
@@ -274,6 +295,15 @@ pub enum SettingsError {
         /// Its floor.
         floor: Severity,
     },
+    /// The blocked parent/interpreter list (`G003`) cannot be emptied.
+    EmptyBlockedParents,
+    /// A custom tenant guardrail is malformed or failed E02 compilation.
+    InvalidCustomGuardrail {
+        /// Custom guardrail identifier.
+        id: String,
+        /// What is wrong with it.
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for SettingsError {
@@ -284,11 +314,98 @@ impl std::fmt::Display for SettingsError {
                 "guardrail {} ({id:?}) cannot be set below {floor:?}",
                 id.code()
             ),
+            Self::EmptyBlockedParents => {
+                f.write_str("guardrail G003 blocked_parents list cannot be empty")
+            }
+            Self::InvalidCustomGuardrail { id, detail } => {
+                write!(f, "custom guardrail `{id}` is invalid: {detail}")
+            }
         }
     }
 }
 
 impl std::error::Error for SettingsError {}
+
+/// Default shells, script interpreters and generic launchers that `G003`
+/// refuses as parent or grandparent trust criteria (lower case).
+pub const DEFAULT_BLOCKED_PARENTS: &[&str] = &[
+    "explorer.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+    "rundll32.exe",
+    "regsvr32.exe",
+    "python.exe",
+    "python3.exe",
+    "pythonw.exe",
+    "node.exe",
+    "ruby.exe",
+    "perl.exe",
+    "bash.exe",
+    "sh.exe",
+    "wsl.exe",
+    "java.exe",
+    "javaw.exe",
+    "msiexec.exe",
+    "wmic.exe",
+    "schtasks.exe",
+    "svchost.exe",
+    "winrm.exe",
+    "ssh.exe",
+    "mstsc.exe",
+    "hh.exe",
+    "forfiles.exe",
+    "certutil.exe",
+    "bitsadmin.exe",
+];
+
+/// Whether `path_or_name` names (or wildcard-matches) a blocked shell,
+/// script interpreter or generic launcher (`G003`).
+#[must_use]
+pub fn is_blocked_parent(path_or_name: &str, blocked: &BTreeSet<String>) -> bool {
+    let trimmed = path_or_name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let last = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let lower = last.to_ascii_lowercase();
+    if lower == "*" || lower == "*.*" || lower == "*.exe" || lower == "**" {
+        return true;
+    }
+    let stripped = lower.trim_matches(['*', '?']);
+    if stripped.is_empty() {
+        return true;
+    }
+    blocked.iter().any(|entry| {
+        let entry_lc = entry.to_ascii_lowercase();
+        let entry_stem = entry_lc.strip_suffix(".exe").unwrap_or(&entry_lc);
+        let candidate_stem = stripped.strip_suffix(".exe").unwrap_or(stripped);
+        stripped == entry_lc || candidate_stem == entry_stem
+    })
+}
+
+/// An organisation-defined custom guardrail expressed using the policy E02
+/// condition language and/or catalogue categories (#75).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomGuardrail {
+    /// Stable tenant-chosen identifier, e.g. `no-remote-access`.
+    pub id: String,
+    /// Optional human-readable description shown in review findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Severity when the guardrail triggers.
+    pub severity: Severity,
+    /// Optional E02 condition tree evaluated against covered files and context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Match>,
+    /// Optional catalogue categories that trigger this guardrail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<crate::catalogue::Category>,
+}
 
 /// Folders users can write on a standard Windows install, below the
 /// system root or a profile. Lower case, without the drive. `G001` refuses
@@ -354,6 +471,98 @@ pub struct Settings {
     pub excessive_scope_percent: u8,
     /// A catalogue combined rating at or over this is held (`G017`).
     pub catalogue_risk_threshold: u8,
+    /// Shells, script interpreters and generic launchers refused as parent or
+    /// grandparent trust criteria (`G003`). Ships with [`DEFAULT_BLOCKED_PARENTS`]
+    /// and cannot be emptied.
+    #[serde(
+        default = "default_blocked_parents",
+        deserialize_with = "read_blocked_parents"
+    )]
+    pub blocked_parents: BTreeSet<String>,
+    /// Guardrail IDs whose findings require two distinct approvers in review (#75).
+    /// Defaults to every guardrail whose default severity is [`Severity::Hold`].
+    #[serde(default = "default_dual_approval")]
+    pub require_dual_approval_for: BTreeSet<GuardId>,
+    /// Organisation-defined guardrails expressed in the policy E02 condition
+    /// language or by catalogue category (#75).
+    #[serde(default, deserialize_with = "read_custom_guardrails")]
+    pub custom_guardrails: Vec<CustomGuardrail>,
+}
+
+fn default_blocked_parents() -> BTreeSet<String> {
+    DEFAULT_BLOCKED_PARENTS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+fn default_dual_approval() -> BTreeSet<GuardId> {
+    GuardId::ALL
+        .into_iter()
+        .filter(|id| id.default_severity() == Severity::Hold)
+        .collect()
+}
+
+fn read_blocked_parents<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeSet<String>, D::Error> {
+    let values = BTreeSet::<String>::deserialize(input)?;
+    check_blocked_parents(&values).map_err(serde::de::Error::custom)?;
+    Ok(values)
+}
+
+fn read_custom_guardrails<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Vec<CustomGuardrail>, D::Error> {
+    let values = Vec::<CustomGuardrail>::deserialize(input)?;
+    check_custom_guardrails(&values).map_err(serde::de::Error::custom)?;
+    Ok(values)
+}
+
+fn check_blocked_parents(values: &BTreeSet<String>) -> Result<(), SettingsError> {
+    if values.iter().all(|v| v.trim().is_empty()) {
+        return Err(SettingsError::EmptyBlockedParents);
+    }
+    Ok(())
+}
+
+fn check_custom_guardrails(values: &[CustomGuardrail]) -> Result<(), SettingsError> {
+    let mut seen = BTreeSet::new();
+    for cg in values {
+        let id = cg.id.trim();
+        if id.is_empty() || id.chars().any(char::is_control) {
+            return Err(SettingsError::InvalidCustomGuardrail {
+                id: cg.id.clone(),
+                detail: "id must be non-empty without control characters".to_owned(),
+            });
+        }
+        if !seen.insert(id.to_owned()) {
+            return Err(SettingsError::InvalidCustomGuardrail {
+                id: cg.id.clone(),
+                detail: "duplicate custom guardrail id".to_owned(),
+            });
+        }
+        if cg.condition.is_none() && cg.categories.is_empty() {
+            return Err(SettingsError::InvalidCustomGuardrail {
+                id: cg.id.clone(),
+                detail: "must specify a condition tree, categories, or both".to_owned(),
+            });
+        }
+        if let Some(tree) = &cg.condition
+            && let Err(errs) = palisade_policy::condition::CompiledMatch::compile(tree)
+        {
+            let detail = errs
+                .into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(SettingsError::InvalidCustomGuardrail {
+                id: cg.id.clone(),
+                detail,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn read_severities<'de, D: serde::Deserializer<'de>>(
@@ -390,6 +599,9 @@ impl Default for Settings {
             min_days_observed: 2,
             excessive_scope_percent: 10,
             catalogue_risk_threshold: 8,
+            blocked_parents: default_blocked_parents(),
+            require_dual_approval_for: default_dual_approval(),
+            custom_guardrails: Vec::new(),
         }
     }
 }
@@ -423,13 +635,21 @@ impl Settings {
         Ok(())
     }
 
+    /// Whether a finding from `id` requires two distinct approvers in review.
+    #[must_use]
+    pub fn requires_dual_approval(&self, id: GuardId) -> bool {
+        self.require_dual_approval_for.contains(&id)
+    }
+
     /// Checks settings read from storage or an API call.
     ///
     /// # Errors
     ///
     /// The first [`SettingsError`].
     pub fn check(&self) -> Result<(), SettingsError> {
-        check_floors(&self.severities)
+        check_floors(&self.severities)?;
+        check_blocked_parents(&self.blocked_parents)?;
+        check_custom_guardrails(&self.custom_guardrails)
     }
 
     pub(crate) fn result(&self, id: GuardId, message: String) -> GuardrailResult {
@@ -437,6 +657,16 @@ impl Settings {
             id,
             severity: self.severity(id),
             message,
+            custom_id: None,
+        }
+    }
+
+    pub(crate) fn custom_result(&self, cg: &CustomGuardrail, message: String) -> GuardrailResult {
+        GuardrailResult {
+            id: GuardId::Custom,
+            severity: cg.severity.max(GuardId::Custom.floor()),
+            message,
+            custom_id: Some(cg.id.clone()),
         }
     }
 }
@@ -572,6 +802,40 @@ pub fn check_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
             }
         }
     }
+    // G003: parent or grandparent context naming a shell, script interpreter
+    // or generic launcher.
+    for c in &cs {
+        if matches!(
+            c.field,
+            Field::ParentPath
+                | Field::ParentFileName
+                | Field::GrandparentPath
+                | Field::GrandparentFileName
+        ) {
+            for v in &c.values {
+                if is_blocked_parent(v, &settings.blocked_parents) {
+                    let who = if c.field.is_grandparent_context() {
+                        "grandparent"
+                    } else {
+                        "parent"
+                    };
+                    out.push(settings.result(
+                        GuardId::ShellOrInterpreterParent,
+                        format!("{who} trust `{v}` names a shell, interpreter or generic launcher"),
+                    ));
+                }
+            }
+        } else if matches!(
+            c.field,
+            Field::ParentHashSha256 | Field::GrandparentHashSha256
+        ) && c.values.iter().any(|v| v.contains('*') || v.contains('?'))
+        {
+            out.push(settings.result(
+                GuardId::ShellOrInterpreterParent,
+                "wildcard parent or grandparent hash trust is too broad".to_owned(),
+            ));
+        }
+    }
     let revoked = cs
         .iter()
         .filter(|c| c.field == Field::SignerPublisher)
@@ -656,7 +920,7 @@ fn path_value(
 }
 
 fn dedup(mut v: Vec<GuardrailResult>) -> Vec<GuardrailResult> {
-    v.sort_by(|a, b| (a.id, &a.message).cmp(&(b.id, &b.message)));
+    v.sort_by(|a, b| (a.id, &a.custom_id, &a.message).cmp(&(b.id, &b.custom_id, &b.message)));
     v.dedup();
     v
 }
@@ -913,6 +1177,105 @@ pub fn check_proposal(
         }
     }
 
+    // G003 evidence check: if a rule relies on parent/grandparent criteria,
+    // verify observed ancestors are not blocked shells or interpreters even
+    // when the rule pins the ancestor by SHA-256 hash.
+    let uses_ancestor = proposal.rules.iter().any(|r| {
+        criteria(&r.match_)
+            .into_iter()
+            .any(|c| c.field.is_parent_context() || c.field.is_grandparent_context())
+    });
+    if uses_ancestor {
+        for s in &rec.evidence.files {
+            for obs in ctx.evidence.ancestors.get(s).into_iter().flatten() {
+                if let Some(p) = obs.parent_path.as_deref()
+                    && is_blocked_parent(p, &settings.blocked_parents)
+                {
+                    out.push(settings.result(
+                        GuardId::ShellOrInterpreterParent,
+                        format!(
+                            "observed parent `{p}` is a shell, interpreter or generic launcher"
+                        ),
+                    ));
+                }
+                if let Some(gp) = obs.grandparent_path.as_deref()
+                    && is_blocked_parent(gp, &settings.blocked_parents)
+                {
+                    out.push(settings.result(
+                        GuardId::ShellOrInterpreterParent,
+                        format!(
+                            "observed grandparent `{gp}` is a shell, interpreter or generic launcher"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Custom tenant guardrails (E02 condition trees and/or catalogue categories).
+    for cg in &settings.custom_guardrails {
+        let mut matched = false;
+        if let Some(cat) = ctx.catalogue.map(|a| a.category)
+            && cg.categories.contains(&cat)
+        {
+            matched = true;
+        }
+        if !matched
+            && let Some(tree) = &cg.condition
+            && let Ok(compiled) = palisade_policy::condition::CompiledMatch::compile(tree)
+        {
+            let variables = PathVariables::default();
+            for s in rec.evidence.files.iter().chain(&proposal.also_allows) {
+                let Some(f) = ctx.evidence.files.get(s) else {
+                    continue;
+                };
+                let sighting_paths: Vec<Option<&str>> = ctx
+                    .evidence
+                    .sightings
+                    .get(s)
+                    .map(|v| v.iter().map(|x| x.path.as_deref()).collect())
+                    .filter(|v: &Vec<Option<&str>>| !v.is_empty())
+                    .unwrap_or_else(|| vec![None]);
+                let ancestors: Vec<Option<&crate::apps::evidence::AncestorObservation>> = ctx
+                    .evidence
+                    .ancestors
+                    .get(s)
+                    .map(|v| v.iter().map(Some).collect())
+                    .filter(
+                        |v: &Vec<Option<&crate::apps::evidence::AncestorObservation>>| {
+                            !v.is_empty()
+                        },
+                    )
+                    .unwrap_or_else(|| vec![None]);
+                'eval_loop: for path in &sighting_paths {
+                    let obj = draft::object_facts(f, *path);
+                    for anc in &ancestors {
+                        let eval_ctx = draft::ancestor_context(*anc);
+                        let ec = palisade_policy::ops::EvalContext {
+                            action: palisade_policy::model::ActionKind::Deny,
+                            variables: &variables,
+                            context: &eval_ctx,
+                        };
+                        if compiled.eval(&obj, &ec).matches() {
+                            matched = true;
+                            break 'eval_loop;
+                        }
+                    }
+                }
+                if matched {
+                    break;
+                }
+            }
+        }
+        if matched {
+            let detail = cg
+                .description
+                .clone()
+                .unwrap_or_else(|| format!("matched custom guardrail `{}`", cg.id));
+            out.push(settings.custom_result(cg, detail));
+        }
+    }
+
     // G015 and G016.
     match ctx.simulation {
         None => out.push(settings.result(
@@ -1145,12 +1508,16 @@ pub(crate) fn simulate_with_library(
 }
 
 /// The identities auto-apply may ever use (#75): the strongest ones, an
-/// exact hash or a publisher with product and a version floor.
+/// exact hash, publisher+product+version floor, verified catalog signer, or
+/// signed package family.
 #[must_use]
 pub fn auto_eligible_identity(identity: super::Identity) -> bool {
     matches!(
         identity,
-        super::Identity::Hash | super::Identity::PublisherProductVersion
+        super::Identity::Hash
+            | super::Identity::PublisherProductVersion
+            | super::Identity::CatalogSigner
+            | super::Identity::PackageFamily
     )
 }
 

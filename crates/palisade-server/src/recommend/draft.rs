@@ -74,9 +74,17 @@ pub fn object_facts(f: &FileFacts, path: Option<&str>) -> ObjectFacts {
         o.set(Field::PackageFamilyName, pfn.clone());
     }
     o.signers = f.publisher.as_ref().map(|p| {
-        let mut s = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
+        let (status, source) = if f.catalog_signed {
+            (SignerStatus::CatalogSigned, SignatureSource::Catalog)
+        } else {
+            (SignerStatus::Valid, SignatureSource::Embedded)
+        };
+        let mut s = SignerFact::new(status, source);
         s.publisher = Some(p.clone());
         s.details.leaf_tbs_hash.clone_from(&f.signer_tbs);
+        if !f.signer_ekus.is_empty() {
+            s.details.eku = Some(f.signer_ekus.clone());
+        }
         vec![s]
     });
     if let Some(p) = path {
@@ -162,20 +170,70 @@ pub fn validate(rules: &[Rule]) -> Result<ValidatedPolicy, Vec<String>> {
         .map_err(|errs| errs.into_iter().map(|e| e.to_string()).collect())
 }
 
+/// Builds an [`EvaluationContext`] carrying observed parent and grandparent
+/// process facts, if any (#74, #75).
+#[must_use]
+pub fn ancestor_context(
+    obs: Option<&crate::apps::evidence::AncestorObservation>,
+) -> EvaluationContext {
+    let mut ctx = EvaluationContext::default();
+    let Some(obs) = obs else {
+        return ctx;
+    };
+    ctx.process.parent.path.clone_from(&obs.parent_path);
+    ctx.process.parent.file_name = obs
+        .parent_path
+        .as_deref()
+        .and_then(|p| p.rsplit(['\\', '/']).next())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    ctx.process.parent.sha256 = obs.parent_sha256.map(|h| h.to_string());
+    ctx.process
+        .parent
+        .publisher
+        .clone_from(&obs.parent_publisher);
+    ctx.process
+        .grandparent
+        .path
+        .clone_from(&obs.grandparent_path);
+    ctx.process.grandparent.file_name = obs
+        .grandparent_path
+        .as_deref()
+        .and_then(|p| p.rsplit(['\\', '/']).next())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    ctx.process.grandparent.sha256 = obs.grandparent_sha256.map(|h| h.to_string());
+    ctx.process
+        .grandparent
+        .publisher
+        .clone_from(&obs.grandparent_publisher);
+    ctx
+}
+
 /// Whether `policy` allows a file with these facts, as enforce mode sees it.
 #[must_use]
 pub fn allows(evaluator: &Evaluator<'_>, f: &FileFacts, path: Option<&str>) -> bool {
+    allows_with_context(evaluator, f, path, &EvaluationContext::default())
+}
+
+/// Whether `policy` allows a file with these facts and execution context.
+#[must_use]
+pub fn allows_with_context(
+    evaluator: &Evaluator<'_>,
+    f: &FileFacts,
+    path: Option<&str>,
+    context: &EvaluationContext,
+) -> bool {
     let Some(object_type) = object_type(f) else {
         return false;
     };
     let facts = object_facts(f, path);
     let variables = PathVariables::default();
-    let context = EvaluationContext::default();
     let subject = Subject {
         object_type,
         facts: &facts,
         variables: &variables,
-        context: &context,
+        context,
     };
     evaluator.evaluate(&subject, TraceId([0; 16])).outcome() == Outcome::Allowed
 }

@@ -825,6 +825,30 @@ pub enum Field {
     /// `process.command_line`.
     #[serde(rename = "process.argv")]
     ProcessArgv,
+    /// Context (#74, #75): the immediate parent process's normalised image path.
+    #[serde(rename = "parent.path")]
+    ParentPath,
+    /// Context (#74, #75): the immediate parent process's image file name.
+    #[serde(rename = "parent.file_name")]
+    ParentFileName,
+    /// Context (#74, #75): the immediate parent process image's SHA-256 hash.
+    #[serde(rename = "parent.hash_sha256")]
+    ParentHashSha256,
+    /// Context (#74, #75): the immediate parent process image's trusted signer publisher.
+    #[serde(rename = "parent.publisher")]
+    ParentPublisher,
+    /// Context (#74, #75): the grandparent process's normalised image path.
+    #[serde(rename = "grandparent.path")]
+    GrandparentPath,
+    /// Context (#74, #75): the grandparent process's image file name.
+    #[serde(rename = "grandparent.file_name")]
+    GrandparentFileName,
+    /// Context (#74, #75): the grandparent process image's SHA-256 hash.
+    #[serde(rename = "grandparent.hash_sha256")]
+    GrandparentHashSha256,
+    /// Context (#74, #75): the grandparent process image's trusted signer publisher.
+    #[serde(rename = "grandparent.publisher")]
+    GrandparentPublisher,
 }
 
 /// The type of a field's value, which decides the operators it accepts and
@@ -932,7 +956,7 @@ pub enum Strength {
 
 impl Field {
     /// Every field, in declaration order.
-    pub const ALL: [Self; 100] = [
+    pub const ALL: [Self; 108] = [
         Self::HashSha256,
         Self::HashSha384,
         Self::HashSha512,
@@ -1033,7 +1057,39 @@ impl Field {
         Self::FsFolder,
         Self::ProcessCommandLine,
         Self::ProcessArgv,
+        Self::ParentPath,
+        Self::ParentFileName,
+        Self::ParentHashSha256,
+        Self::ParentPublisher,
+        Self::GrandparentPath,
+        Self::GrandparentFileName,
+        Self::GrandparentHashSha256,
+        Self::GrandparentPublisher,
     ];
+
+    /// Whether the field tests the immediate parent process context (#74, #75).
+    #[must_use]
+    pub const fn is_parent_context(self) -> bool {
+        matches!(
+            self,
+            Self::ParentPath
+                | Self::ParentFileName
+                | Self::ParentHashSha256
+                | Self::ParentPublisher
+        )
+    }
+
+    /// Whether the field tests the grandparent process context (#74, #75).
+    #[must_use]
+    pub const fn is_grandparent_context(self) -> bool {
+        matches!(
+            self,
+            Self::GrandparentPath
+                | Self::GrandparentFileName
+                | Self::GrandparentHashSha256
+                | Self::GrandparentPublisher
+        )
+    }
 
     /// Whether the field is read from the object's signatures
     /// ([`crate::facts::SignerFact`]), so the `signer` options apply.
@@ -1121,7 +1177,11 @@ impl Field {
             | Self::PathDriveType
             | Self::PathBus
             | Self::PathShare => Some(F::Path),
-            Self::SignerPublisher | Self::SignerIssuer | Self::SignerPca => Some(F::Signer),
+            Self::SignerPublisher
+            | Self::SignerIssuer
+            | Self::SignerPca
+            | Self::ParentPublisher
+            | Self::GrandparentPublisher => Some(F::Signer),
             Self::MetaOriginalFilename
             | Self::MetaInternalName
             | Self::MetaFileDescription
@@ -1147,7 +1207,14 @@ impl Field {
             | Self::DeviceArch => Some(F::Device),
             Self::SessionClientHostname => Some(F::Session),
             Self::NetDnsSuffix | Self::NetLocation => Some(F::Net),
-            Self::ProcessCommandLine | Self::ProcessArgv => Some(F::Process),
+            Self::ProcessCommandLine
+            | Self::ProcessArgv
+            | Self::ParentPath
+            | Self::ParentFileName
+            | Self::ParentHashSha256
+            | Self::GrandparentPath
+            | Self::GrandparentFileName
+            | Self::GrandparentHashSha256 => Some(F::Process),
             Self::EnvVar => Some(F::Env),
             Self::RegValue => Some(F::Reg),
             _ => None,
@@ -1242,7 +1309,16 @@ impl Field {
             Self::SignerEku => FieldClass::OidSet,
             Self::RegKey | Self::FsFile | Self::FsFolder => FieldClass::Presence,
             Self::EnvVar | Self::RegValue => FieldClass::ProbeValue,
-            Self::ProcessCommandLine | Self::ProcessArgv => FieldClass::Text,
+            Self::ProcessCommandLine
+            | Self::ProcessArgv
+            | Self::ParentPath
+            | Self::ParentFileName
+            | Self::ParentHashSha256
+            | Self::ParentPublisher
+            | Self::GrandparentPath
+            | Self::GrandparentFileName
+            | Self::GrandparentHashSha256
+            | Self::GrandparentPublisher => FieldClass::Text,
         }
     }
 
@@ -1371,7 +1447,15 @@ impl Field {
             | Self::FsFile
             | Self::FsFolder
             | Self::ProcessCommandLine
-            | Self::ProcessArgv => return None,
+            | Self::ProcessArgv
+            | Self::ParentPath
+            | Self::ParentFileName
+            | Self::ParentHashSha256
+            | Self::ParentPublisher
+            | Self::GrandparentPath
+            | Self::GrandparentFileName
+            | Self::GrandparentHashSha256
+            | Self::GrandparentPublisher => return None,
         })
     }
 }

@@ -98,6 +98,12 @@ pub struct FileFacts {
     pub signer_product: Option<String>,
     /// The leaf certificate's TBS hash (SHA-256), for the trusted signer.
     pub signer_tbs: Option<String>,
+    /// Whether the trusted signer vouches for the file via a signed catalog.
+    #[serde(default)]
+    pub catalog_signed: bool,
+    /// Dotted EKU OIDs on the trusted signer's leaf certificate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signer_ekus: Vec<String>,
     /// The version resource's `ProductName`.
     pub product_name: Option<String>,
     /// The version resource's `CompanyName`: free text, never a publisher.
@@ -184,6 +190,18 @@ impl FileFacts {
                 .and_then(|l| text(l.get("tbs_hash_sha256")))
                 .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
                 .map(|h| h.to_ascii_lowercase()),
+            catalog_signed: signer.and_then(|s| s.get("source")).and_then(Value::as_str)
+                == Some("catalog")
+                || signing
+                    .and_then(|s| s.get("catalog"))
+                    .and_then(Value::as_str)
+                    == Some("listed_trusted"),
+            signer_ekus: signer
+                .and_then(|s| s.get("leaf"))
+                .and_then(|l| l.get("extended_key_usage"))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(|v| text(Some(v))).collect())
+                .unwrap_or_default(),
             product_name: version.and_then(|v| text(v.get("product_name"))),
             company_name: version.and_then(|v| text(v.get("company_name"))),
             file_version: quad(version, "file_version_quad", "file_version"),
@@ -355,12 +373,11 @@ impl Execution {
         let file = e.file.as_ref()?;
         let sha256 = file.hashes.sha256?;
         let process = e.process.as_ref();
+        let parent = process.and_then(|p| p.parent.as_deref());
         let host = if load {
             process.and_then(|p| p.hashes.sha256)
         } else {
-            process
-                .and_then(|p| p.parent.as_deref())
-                .and_then(|p| p.hashes.sha256)
+            parent.and_then(|p| p.hashes.sha256)
         };
         let sighting = Sighting {
             device: e.host.id,
@@ -394,6 +411,23 @@ impl Execution {
     }
 }
 
+/// Observed parent and grandparent process context for a file's execution (#74, #75).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AncestorObservation {
+    /// Immediate parent image SHA-256, when known.
+    pub parent_sha256: Option<Sha256Hex>,
+    /// Immediate parent normalised image path, when known.
+    pub parent_path: Option<String>,
+    /// Immediate parent trusted signer publisher, when known.
+    pub parent_publisher: Option<String>,
+    /// Grandparent image SHA-256, when known.
+    pub grandparent_sha256: Option<Sha256Hex>,
+    /// Grandparent normalised image path, when known.
+    pub grandparent_path: Option<String>,
+    /// Grandparent trusted signer publisher, when known.
+    pub grandparent_publisher: Option<String>,
+}
+
 /// Everything grouping and recommendation know about one tenant's files.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Evidence {
@@ -405,6 +439,8 @@ pub struct Evidence {
     server_os: BTreeMap<HostId, (Timestamp, Uuid7, bool)>,
     /// Executions and loads, in any order.
     pub executions: Vec<Execution>,
+    /// Observed parent and grandparent execution context per file (#74, #75).
+    pub ancestors: BTreeMap<Sha256Hex, Vec<AncestorObservation>>,
 }
 
 impl Evidence {
@@ -566,6 +602,45 @@ impl Evidence {
         }
         if let Some(s) = sighting {
             self.add_sighting(exec.sha256, s);
+        }
+        if !exec.load
+            && let Some(proc_info) = e.process.as_ref()
+        {
+            let parent = proc_info.parent.as_deref();
+            let obs = AncestorObservation {
+                parent_sha256: parent.and_then(|p| p.hashes.sha256),
+                parent_path: parent
+                    .and_then(|p| p.image_path_normalised.as_ref().or(p.image_path.as_ref()))
+                    .map(|p| p.as_str().to_owned()),
+                parent_publisher: parent.and_then(|p| {
+                    p.signers
+                        .as_slice()
+                        .iter()
+                        .find(|s| {
+                            s.chain_valid == Some(true)
+                                && matches!(s.verification_error, None | Some(0))
+                        })
+                        .and_then(|s| s.publisher.as_ref())
+                        .map(|n| n.as_str().to_owned())
+                }),
+                grandparent_sha256: None,
+                grandparent_path: proc_info
+                    .grandparent
+                    .as_ref()
+                    .and_then(|g| g.image_path.as_ref())
+                    .map(|p| p.as_str().to_owned()),
+                grandparent_publisher: None,
+            };
+            if obs.parent_sha256.is_some()
+                || obs.parent_path.is_some()
+                || obs.parent_publisher.is_some()
+                || obs.grandparent_path.is_some()
+            {
+                let list = self.ancestors.entry(exec.sha256).or_default();
+                if !list.contains(&obs) {
+                    list.push(obs);
+                }
+            }
         }
         self.executions.push(exec);
     }
