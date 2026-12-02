@@ -15,6 +15,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "tls_compliance/events.rs"]
+mod events;
 #[path = "tls_compliance/inventory.rs"]
 mod inventory;
 #[path = "common/postgres.rs"]
@@ -418,6 +420,45 @@ fn default_client(root_der: &[u8], identity: Option<(Vec<Vec<u8>>, &Pkcs8)>) -> 
 
 fn addr(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+async fn enroll_test_device(
+    keys: &CeremonyFixture,
+    admin: u16,
+    operator: &str,
+    group: Uuid7,
+    nonce: u8,
+) -> (HostId, Arc<ClientConfig>) {
+    let tls = default_client(&keys.root_der, None);
+    let req = http_req(
+        "POST",
+        "/api/v1/enrol/codes",
+        Some(operator),
+        Some(&serde_json::to_vec(&serde_json::json!({"group": group})).unwrap()),
+    );
+    let code = send(tls.clone(), admin, &req).await.unwrap();
+    assert_eq!(code.status, 201);
+    let (key, der) = LeafKey::generate().unwrap();
+    let payload = EnrolPayload {
+        code: Text::new(code.json()["code"].as_str().unwrap()).unwrap(),
+        public_key: Base64::new(key.public_key().spki_der().to_vec()).unwrap(),
+        key_protection: KeyProtection::Software,
+        nonce: Base64::new(vec![nonce; 32]).unwrap(),
+        created_at: SystemClock.now(),
+        facts: device_facts(&format!("test-device-{nonce}"), None, None),
+        escrowed_secret: None,
+    };
+    let body = serde_json::to_vec(&EnrolRequest::sign(&payload, &key).unwrap()).unwrap();
+    let issued = send(tls, admin, &http_req("POST", PATH_ENROL, None, Some(&body)))
+        .await
+        .unwrap();
+    assert_eq!(issued.status, 200);
+    let device: EnrolResponse = serde_json::from_str(&issued.body).unwrap();
+    let chain = device.chain.iter().map(|c| c.as_bytes().to_vec()).collect();
+    (
+        device.device_id,
+        default_client(&keys.root_der, Some((chain, &der))),
+    )
 }
 
 async fn send(cfg: Arc<ClientConfig>, port: u16, req: &[u8]) -> Result<HttpResponse, String> {

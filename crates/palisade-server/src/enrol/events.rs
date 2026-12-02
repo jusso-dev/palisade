@@ -1,12 +1,8 @@
 //! Event ingest (#334, #63): `POST /v1/events` on the agent listener.
 //!
-//! This is the development ingest: it checks each event against the schema
-//! and the authenticated device, de-duplicates by `(tenant, host, seq)`,
-//! and keeps the events in an [`EventStore`]. The development server keeps
-//! them in memory and appends each new one to a JSON-lines file, so a
-//! developer can watch the fake agent's events arrive. The production
-//! ingest, with the database, chain verification (#202) and the server's
-//! `Throttle` answer, is the server's event pipeline (#126).
+//! The authenticated HTTP and gRPC handlers share validation and prefix
+//! acknowledgements. Development stores events in memory or a JSONL file.
+//! PostgreSQL deployments commit the batch before replying.
 //!
 //! The wire contract is `palisade_proto::comms::ingest`: the handler walks
 //! the batch in order and acknowledges the longest prefix whose sequence
@@ -22,9 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::analytics::alerts::{AlertSources, PropagationAlert, TenantAlerts};
 
-use palisade_proto::comms::ingest::{
-    EventAck, Item, MAX_BATCH_EVENTS, RejectReason, Rejected, read_batch,
-};
+use palisade_proto::comms::ingest::{EventAck, Item, RejectReason, Rejected, read_batch};
 use palisade_proto::events::{
     BoundedVec, Event, EventMode, EventType, HostId, Sha256Hex, TenantId, Uuid7,
 };
@@ -617,61 +611,91 @@ pub fn ingest(
     device: HostId,
     body: &[u8],
 ) -> Result<EventAck, BatchRefusal> {
-    let items = read_batch(body).map_err(|e| match e {
-        palisade_proto::comms::WireError::TooLarge => BatchRefusal::TooLarge,
-        _ => BatchRefusal::Malformed,
-    })?;
-    let mut ack = EventAck {
-        acked_seq: None,
-        stored: 0,
-        duplicates: 0,
-        rejected: BoundedVec::default(),
-    };
-    let mut rejected = Vec::new();
-    for item in &items {
-        let Some(seq) = item.seq() else { break };
-        if ack.acked_seq.is_some_and(|last| seq <= last) {
-            break;
-        }
-        match item {
-            Item::Event(event) if event.tenant_id != tenant || event.host.id != device => {
-                tracing::warn!(event = "events.rejected", device = %device.0, seq, reason = "wrong_device", "an event that names another device was refused");
-                rejected.push(Rejected {
+    let batch = Batch::read(tenant, device, body)?;
+    Ok(batch.acknowledge(device, |event| store.store(tenant, device, event)))
+}
+
+/// The longest valid sequence prefix. Rejections remain in their original positions.
+pub(super) struct Batch(Vec<Result<Box<Event>, Rejected>>);
+
+impl Batch {
+    pub(super) fn read(
+        tenant: TenantId,
+        device: HostId,
+        body: &[u8],
+    ) -> Result<Self, BatchRefusal> {
+        let items = read_batch(body).map_err(|e| match e {
+            palisade_proto::comms::WireError::TooLarge => BatchRefusal::TooLarge,
+            _ => BatchRefusal::Malformed,
+        })?;
+        let mut prefix = Vec::with_capacity(items.len());
+        let mut previous = None;
+        for item in items {
+            let Some(seq) = item.seq() else { break };
+            if previous.is_some_and(|last| seq <= last) {
+                break;
+            }
+            previous = Some(seq);
+            prefix.push(match item {
+                Item::Event(event) if event.tenant_id == tenant && event.host.id == device => {
+                    Ok(event)
+                }
+                Item::Event(_) => Err(Rejected {
                     seq,
                     reason: RejectReason::WrongDevice,
-                });
-            }
-            Item::Event(event) => match store.store(tenant, device, event) {
-                Ok(Stored::New) => {
-                    ack.stored = ack.stored.saturating_add(1);
-                    tracing::info!(
-                        event = "events.ingested",
-                        device = %device.0,
-                        seq,
-                        event_type = %event.event_type,
-                        outcome = ?event.outcome,
-                        "event"
-                    );
-                }
-                Ok(Stored::Duplicate) => ack.duplicates = ack.duplicates.saturating_add(1),
-                Err(e) => {
-                    tracing::error!(error = %e, device = %device.0, seq, "an event could not be stored");
-                    break;
-                }
-            },
-            Item::Invalid { .. } | Item::Unreadable => {
-                tracing::warn!(event = "events.rejected", device = %device.0, seq, reason = "invalid", "an event that is not valid was refused");
-                rejected.push(Rejected {
+                }),
+                Item::Invalid { .. } | Item::Unreadable => Err(Rejected {
                     seq,
                     reason: RejectReason::Invalid,
-                });
+                }),
+            });
+        }
+        Ok(Self(prefix))
+    }
+
+    pub(super) fn events(&self) -> impl Iterator<Item = &Event> {
+        self.0.iter().filter_map(|item| item.as_deref().ok())
+    }
+
+    /// One storage result per accepted event, in input order. A failed write ends the prefix.
+    pub(super) fn acknowledge(
+        &self,
+        device: HostId,
+        mut store: impl FnMut(&Event) -> Result<Stored, String>,
+    ) -> EventAck {
+        let mut ack = EventAck {
+            acked_seq: None,
+            stored: 0,
+            duplicates: 0,
+            rejected: BoundedVec::default(),
+        };
+        let mut rejected = Vec::new();
+        for item in &self.0 {
+            match item {
+                Ok(event) => {
+                    match store(event) {
+                        Ok(Stored::New) => {
+                            ack.stored += 1;
+                            tracing::info!(event = "events.ingested", device = %event.host.id.0, seq = event.seq, event_type = %event.event_type, outcome = ?event.outcome, "event");
+                        }
+                        Ok(Stored::Duplicate) => ack.duplicates += 1,
+                        Err(e) => {
+                            tracing::error!(error = %e, device = %event.host.id.0, seq = event.seq, "an event could not be stored");
+                            break;
+                        }
+                    }
+                    ack.acked_seq = Some(event.seq);
+                }
+                Err(r) => {
+                    tracing::warn!(event = "events.rejected", device = %device.0, seq = r.seq, reason = ?r.reason, "event refused");
+                    rejected.push(*r);
+                    ack.acked_seq = Some(r.seq);
+                }
             }
         }
-        ack.acked_seq = Some(seq);
+        ack.rejected = BoundedVec::new(rejected).unwrap_or_default();
+        ack
     }
-    rejected.truncate(MAX_BATCH_EVENTS);
-    ack.rejected = BoundedVec::new(rejected).unwrap_or_default();
-    Ok(ack)
 }
 
 #[cfg(test)]

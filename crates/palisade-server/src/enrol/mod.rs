@@ -22,8 +22,8 @@
 //!   The server returns the original issuance. Revocation ends recovery.
 //!
 //! - `POST /v1/events`, also on the agent listener and under the same
-//!   device check, ingests event batches into an [`EventStore`] when one is
-//!   configured ([`events`]; the development server's is in memory).
+//!   device check, commits event batches to PostgreSQL. Local services can
+//!   attach an [`EventStore`] for development ingest.
 //!
 //! - The file repository routes (#64) are in [`repo`], on the agent
 //!   listener with the same device check.
@@ -55,6 +55,7 @@ pub mod pg_store;
 pub mod production;
 mod publication;
 mod push;
+mod readiness;
 pub mod repo;
 pub mod store;
 
@@ -342,11 +343,11 @@ impl EnrolService {
         self.health.set(store).is_ok()
     }
 
-    /// Turns on event ingest into `events`. Until it is called,
+    /// Turns on local event ingest into `events`. Until it is called on a local store,
     /// `POST /v1/events` answers `not_found`. Returns `false`, changing
     /// nothing, if ingest was already on.
     pub fn set_events(&self, events: Arc<dyn EventStore>) -> bool {
-        self.events.set(events).is_ok()
+        matches!(&self.store, DeviceStore::Local(_)) && self.events.set(events).is_ok()
     }
 
     /// Attaches the per-rule hit-count store (#40, #63) for `POST /v1/hits`.
@@ -1936,12 +1937,25 @@ async fn ingest_events(
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
-    let Some(store) = svc.events.get().map(Arc::as_ref) else {
-        return refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound);
-    };
     let tenant = device.tenant;
     let id = device.device;
-    match events::ingest(store, tenant, id, &body) {
+    let ack = match &svc.store {
+        DeviceStore::Postgres(pg) => match events::Batch::read(tenant, id, &body) {
+            Ok(batch) => match pg.ingest_events(&device, &batch).await {
+                Ok(Some(ack)) => Ok(ack),
+                Ok(None) => return Refusal::Rejected.into_response(),
+                Err(e) => return store_failure(e).into_response(),
+            },
+            Err(e) => Err(e),
+        },
+        DeviceStore::Local(_) => {
+            let Some(store) = svc.events.get() else {
+                return refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound);
+            };
+            events::ingest(store.as_ref(), tenant, id, &body)
+        }
+    };
+    match ack {
         Ok(ack) => json_response(&ack),
         Err(events::BatchRefusal::TooLarge) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         Err(events::BatchRefusal::Malformed) => {

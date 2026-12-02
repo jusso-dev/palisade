@@ -286,7 +286,11 @@ fn authorize_transition(
         .ok_or_else(|| conflict("expected a mode change"))
 }
 
-fn verified(authority: &Authority, bytes: &[u8], now: Timestamp) -> Result<PolicyBundle, Problem> {
+pub(super) fn verified(
+    authority: &Authority,
+    bytes: &[u8],
+    now: Timestamp,
+) -> Result<PolicyBundle, Problem> {
     let mut anchor = TrustAnchor::new(authority.root_key().clone(), SkewTolerance::DEFAULT)
         .map_err(unavailable)?;
     let trust = anchor

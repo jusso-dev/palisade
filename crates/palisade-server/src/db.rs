@@ -286,7 +286,13 @@ impl Database {
 
     /// Begins a tenant-scoped transaction. See [`TenantTx`].
     pub async fn tenant_tx(&self, scope: &TenantScope) -> Result<TenantTx, DbError> {
-        TenantTx::begin(&self.pool, scope).await
+        TenantTx::begin(&self.pool, scope, false).await
+    }
+
+    /// Begins a read-only, repeatable-read tenant snapshot. Membership, policy and
+    /// event reads in this transaction all observe the same committed rows.
+    pub async fn tenant_snapshot(&self, scope: &TenantScope) -> Result<TenantTx, DbError> {
+        TenantTx::begin(&self.pool, scope, true).await
     }
 
     /// Closes every connection.
@@ -376,8 +382,13 @@ pub struct TenantTx {
 }
 
 impl TenantTx {
-    async fn begin(pool: &PgPool, scope: &TenantScope) -> Result<Self, DbError> {
+    async fn begin(pool: &PgPool, scope: &TenantScope, snapshot: bool) -> Result<Self, DbError> {
         let mut tx = pool.begin().await?;
+        if snapshot {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
             .bind(TENANT_SETTING)
             .bind(scope.setting_value())

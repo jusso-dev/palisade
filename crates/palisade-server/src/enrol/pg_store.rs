@@ -162,6 +162,7 @@ macro_rules! device_rows { () => { "SELECT tenant_id, id, group_id, key_sha256, 
                     replaced_by
              FROM palisade.device" }; }
 
+mod events;
 mod lifecycle;
 
 impl DeviceRow {
@@ -858,6 +859,16 @@ impl PgEnrolStore {
         group: Uuid7,
     ) -> Result<Option<Published>, DbError> {
         let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let published = Self::published_in(&mut tx, tenant, group).await?;
+        tx.commit().await?;
+        Ok(published)
+    }
+
+    pub(crate) async fn published_in(
+        tx: &mut TenantTx,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> Result<Option<Published>, DbError> {
         let row: Option<PublishedRow> = sqlx::query_as(
             "SELECT version, bundle_hash, envelope
              FROM palisade.published_policy
@@ -867,7 +878,6 @@ impl PgEnrolStore {
         .bind(uuid(group))
         .fetch_optional(tx.conn())
         .await?;
-        tx.commit().await?;
         row.map(|r| {
             let version = u64::try_from(r.version)
                 .map_err(|_| DbError("negative published policy version".to_owned()))?;

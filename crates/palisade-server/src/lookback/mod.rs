@@ -43,6 +43,7 @@ mod export;
 mod journal;
 pub use journal::analyse_journal;
 pub mod policy_test;
+pub mod postgres;
 pub mod replay;
 pub mod routes;
 mod scratch;

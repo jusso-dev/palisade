@@ -1053,6 +1053,15 @@ mandatory blocklist match against the retrieved policy verifies the deny.
 See [#69](https://github.com/jusso-dev/palisade/issues/69) and the
 [#36 mode decisions](https://github.com/jusso-dev/palisade/issues/36).
 
+#### Production decision replay
+
+Run `cargo test --locked -p palisade-server --test tls_compliance production_event_window`
+with `PALISADE_TEST_DATABASE_ADMIN_URL` pointing to disposable PostgreSQL.
+The test sends duplicate batches concurrently, injects a database write failure,
+then restarts the server and retries over gRPC. It checks both window boundaries,
+group moves, token scope, certificate revocation, unknown signer evidence and
+visibility of completed inventories.
+
 ## Historical policy replay at 10 million events
 
 Run the opt-in journal benchmark with about 10 GiB free in the temporary directory.
