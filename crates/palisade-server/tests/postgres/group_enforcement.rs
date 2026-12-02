@@ -241,13 +241,13 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
     let wrong_group = issue(tenant, format!("policy:group_publish:{}", uid(99)), "other");
     let wrong_tenant = issue(foreign, "policy:tenant_publish".into(), "foreign");
     let path = format!("/api/v1/groups/{group}/policy/enforce");
-    let submit = async |token: Option<&str>, body: &Value| {
+    let api = async |method: &str, path: &str, token: Option<&str>, body: Option<&Value>| {
         let auth = token
             .map(|t| format!("Authorization: Bearer {t}\r\n"))
             .unwrap_or_default();
-        let body = body.to_string();
+        let body = body.map(ToString::to_string).unwrap_or_default();
         let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let mut stream = common::connect(
@@ -260,6 +260,8 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
         let reply = common::http1(&mut stream, request.as_bytes()).await;
         (StatusCode::from_u16(reply.status).unwrap(), reply.json())
     };
+    let submit =
+        async |token: Option<&str>, body: &Value| api("POST", &path, token, Some(body)).await;
     let alice = Some(writer.token.expose().as_str());
     let bob = Some(other.token.expose().as_str());
     let readiness = dev.readiness_routes();
@@ -456,7 +458,7 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
             .fetch_all(tx.conn())
             .await
             .unwrap();
-    assert_eq!(rows, vec![archived_receipt, receipt.clone()]);
+    assert_eq!(rows, vec![archived_receipt.clone(), receipt.clone()]);
     tx.commit().await.unwrap();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let chain = std::iter::once(cert.der().to_vec())
@@ -577,11 +579,68 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
     assert_eq!(right, left);
     assert_eq!(left.1["version"], 6);
     assert_eq!(left.1["readiness_acked"], false);
-    assert_eq!(submit(winner, &body).await, (StatusCode::OK, receipt));
+    assert_eq!(
+        submit(winner, &body).await,
+        (StatusCode::OK, receipt.clone())
+    );
     assert_eq!(
         pg.published(tenant, group).await.unwrap().unwrap().version,
         6
     );
+
+    // Interleave the two action ledgers with ordinary signed publications.
+    // All requests share the same clock. Only signed policy version orders them.
+    let sec = now.unix_micros().div_euclid(1_000_000);
+    draft["policy"]["revision"] = json!(7);
+    draft["policy"]["mode_options"] = json!({"time_box": {
+        "mode":"learning", "from":palisade_policy::model::Timestamp(sec-60),
+        "until":palisade_policy::model::Timestamp(sec+7200), "reason":"Pilot inventory"
+    }});
+    dev.publish_input(draft.to_string().as_bytes()).unwrap();
+    let window = dev.store.published(tenant, group).unwrap();
+    pg.publish(tenant, group, &window, now).await.unwrap();
+    let end = format!("/api/v1/groups/{group}/policy/learning/end");
+    let close =
+        json!({"base_hash":window.bundle_hash, "reason":"Inventory complete", "ticket":"CHG-69"});
+    let ended = api("POST", &end, alice, Some(&close)).await;
+    assert_eq!(ended.0, StatusCode::OK, "{}", ended.1);
+    assert_eq!(ended.1["published_at"], json!(now));
+    assert_eq!(api("POST", &end, alice, Some(&close)).await, ended);
+
+    let reader = issue(tenant, format!("policy:group_read:{group}"), "auditor");
+    let history = format!("/api/v1/groups/{group}/policy/mode-history");
+    let get = async |suffix: &str| {
+        api(
+            "GET",
+            &format!("{history}{suffix}"),
+            Some(reader.token.expose()),
+            None,
+        )
+        .await
+    };
+    assert_eq!(
+        get("").await,
+        (
+            StatusCode::OK,
+            json!({"group_id":group,"transitions":[
+                {"version":8,"action":"learning_end","receipt":ended.1},
+                {"version":6,"action":"enforce","receipt":left.1},
+                {"version":4,"action":"enforce","receipt":receipt},
+                {"version":2,"action":"enforce","receipt":archived_receipt}
+            ]})
+        )
+    );
+    // A legacy omission survives alongside modern explicit nulls.
+    assert!(archived_receipt.get("published_at").is_none());
+    assert!(archived_receipt.get("reason").is_none());
+    assert!(archived_receipt.get("ticket").is_none());
+    assert_eq!(left.1.get("ticket"), Some(&Value::Null));
+    assert_eq!(
+        get("?before_version=4").await.1["transitions"],
+        json!([{"version":2,"action":"enforce","receipt":archived_receipt}])
+    );
+    assert_eq!(get("?before_version=2").await.1["transitions"], json!([]));
+    assert_eq!(get("?before_version=0").await.0, StatusCode::BAD_REQUEST);
     running.shutdown().await;
     db.close().await;
 }

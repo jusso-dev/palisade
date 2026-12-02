@@ -329,6 +329,36 @@ async fn optional_group_readiness_is_scoped_audited_and_serialized() {
     let mut different = body.clone();
     different["reason"] = json!("Changed intent");
     assert_eq!(promote(&publisher, &different).await.status, 409);
+    let history_path = "policy/mode-history";
+    let reader = token(&stack, tenant, format!("policy:group_read:{group}"));
+    let tenant_reader = token(&stack, tenant, "policy:tenant_read".into());
+    let foreign_reader = token(&stack, TenantId(id(85)), "policy:tenant_read".into());
+    for (target, grant, status) in [
+        (group, None, 401),
+        (group, Some(publisher.as_str()), 403),
+        (group, Some(editor.as_str()), 403),
+        (sibling, Some(reader.as_str()), 403),
+        (group, Some(foreign_reader.as_str()), 404),
+        (id(99), Some(tenant_reader.as_str()), 404),
+    ] {
+        assert_eq!(
+            api("GET", target, history_path, grant, None).await.status,
+            status
+        );
+    }
+    for grant in [&reader, &tenant_reader] {
+        let page = api("GET", group, history_path, Some(grant), None).await;
+        assert_eq!(page.status, 200);
+        assert_eq!(
+            page.json(),
+            json!({"group_id":group,"transitions":[
+                {"action":"enforce","version":4,"receipt":receipt}
+            ]})
+        );
+    }
+    let empty = api("GET", sibling, history_path, Some(&tenant_reader), None).await;
+    assert_eq!(empty.status, 200);
+    assert_eq!(empty.json(), json!({"group_id":sibling,"transitions":[]}));
     let mut tx = db
         .tenant_tx(&TenantScope::one(uid(tenant.0)))
         .await

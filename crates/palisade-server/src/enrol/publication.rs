@@ -25,6 +25,7 @@ use crate::problem::Problem;
 use crate::token::{TokenStore, VerifiedToken};
 
 pub(super) mod gate_settings;
+pub(super) mod history;
 mod learning_end;
 pub(super) use learning_end::end_learning;
 

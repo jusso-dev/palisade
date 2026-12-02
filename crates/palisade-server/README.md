@@ -1216,6 +1216,25 @@ Retrying the same request with the same credential returns the original receipt.
 Confirm adoption at the next authenticated check-in by comparing the reported
 bundle hash to the receipt. A fresh Audit-to-Enforce promotion uses the readiness gate.
 
+`GET /api/v1/groups/{group}/policy/mode-history` on the PostgreSQL-backed admin
+listener lists committed Enforce promotions and early Learning closures. Grant
+`policy:group_read:{group}` for one group or `policy:tenant_read` for the caller’s tenant.
+An existing group with no receipts returns an empty `transitions` array.
+An unknown group or a group outside the caller’s tenant returns HTTP 404 to an
+otherwise authorized reader.
+
+The response contains `group_id` and up to 100 `transitions`, newest signed version first.
+Each entry has a ledger `version`, an `action` of `enforce` or `learning_end`,
+and the original `receipt`. For older entries, request `?before_version=N` with
+the last returned version. The receipt carries `old_mode`, `new_mode`, `actor`,
+`published_at`, `reason` and `ticket` when recorded. A missing field means the
+historical receipt did not record it. An explicit JSON null remains null.
+
+Device-local expiry, initial learning, overrides and adoption are separate from
+group publication. Device check-ins and `policy.mode_changed` events describe
+observed device state. Readiness-setting edits have their own audit ledger.
+Direct bundle provisioning can leave gaps between versions in this history.
+
 The production admin HTTPS listener serves `GET /api/v1/groups/{group}/readiness/replay`.
 Grant `readiness:group_read:{group}` for one group or `readiness:tenant_read` for a tenant.
 Replay covers the 14 days before the exclusive `until` Unix second (default server time).
