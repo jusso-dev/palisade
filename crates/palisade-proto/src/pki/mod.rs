@@ -77,8 +77,8 @@ pub use lifecycle::{
 };
 #[cfg(feature = "pkcs11")]
 pub use pkcs11::{
-    InMemoryPkcs11Provider, Pkcs11Error, Pkcs11KeyBinding, Pkcs11KeyHandle, Pkcs11Mechanism,
-    Pkcs11Provider, Pkcs11Signer,
+    CryptokiProvider, InMemoryPkcs11Provider, Pkcs11Error, Pkcs11KeyBinding, Pkcs11KeyHandle,
+    Pkcs11Mechanism, Pkcs11Provider, Pkcs11Signer,
 };
 pub use sealed_key::{FileSigner, SealedKeyError, SealedKeyHeader};
 pub use signer::{Signature, Signer, SignerError, SoftwareSigner, signs_x509};

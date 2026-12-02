@@ -356,6 +356,16 @@ version = "0.7.2"
 criteria = "safe-to-run"
 notes = "Added by #25 (the test fixture generator: throwaway RSA test-CA keys and signatures, a dev-dependency of palisade-fileid only) when cargo-vet was already in place. Audit, or import an audit, before bumping."
 
+[[exemptions.cryptoki]]
+version = "0.12.1"
+criteria = "safe-to-deploy"
+notes = "#224 optional PKCS#11 signer: safe Rust session and object API. No pinned import covers this version; independent review remains pending. Revisit before bumping."
+
+[[exemptions.cryptoki-sys]]
+version = "0.5.0"
+criteria = "safe-to-deploy"
+notes = "#224 optional PKCS#11 signer: pre-generated native ABI bindings, without bindgen. No pinned import covers this version; independent review remains pending. Revisit before bumping."
+
 [[exemptions.ctutils]]
 version = "0.4.8"
 criteria = "safe-to-deploy"
@@ -726,6 +736,11 @@ version = "0.2.191"
 criteria = "safe-to-deploy"
 notes = "Baseline when cargo-vet was adopted (#23). Audit, or import an audit, before bumping."
 
+[[exemptions.libloading]]
+version = "0.8.9"
+criteria = "safe-to-deploy"
+notes = "#224 optional PKCS#11 signer: runtime loading of the operator-selected PKCS#11 module. No pinned import covers this version; independent review remains pending. Revisit before bumping."
+
 [[exemptions.libredox]]
 version = "0.1.25"
 criteria = "safe-to-deploy"
@@ -1095,6 +1110,11 @@ notes = "Baseline when cargo-vet was adopted (#23). Audit, or import an audit, b
 version = "1.2.0"
 criteria = "safe-to-deploy"
 notes = "Added by #127 (palisade-server Postgres layer: sqlx with the Postgres driver, migrations and rustls). Audit, or import an audit, before bumping."
+
+[[exemptions.secrecy]]
+version = "0.10.3"
+criteria = "safe-to-deploy"
+notes = "#224 optional PKCS#11 signer: zeroizing PIN storage for cryptoki login. No pinned import covers this version; independent review remains pending. Revisit before bumping."
 
 [[exemptions.security-framework]]
 version = "3.7.0"

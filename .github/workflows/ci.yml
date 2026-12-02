@@ -82,6 +82,12 @@ jobs:
       - run: cargo nextest run --workspace --all-features --locked --profile ci
         env:
           PALISADE_REQUIRE_INVENTORY_JOURNAL: ${{ matrix.os == 'windows-latest' && 'true' || 'false' }}
+      - name: Qualify PKCS#11 signing with a disposable SoftHSM token
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          brew install softhsm
+          PALISADE_SOFTHSM_MODULE="$(brew --prefix softhsm)/lib/softhsm/libsofthsm2.so" scripts/test-softhsm.sh
       - name: Observe an emulated x64 process on ARM64
         if: matrix.os == 'windows-11-arm'
         shell: pwsh

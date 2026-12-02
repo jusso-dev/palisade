@@ -161,7 +161,11 @@ locations. Commands that talk to a local agent will be Windows only.
 
 ## Feature flags
 
-None yet.
+- `pkcs11` enables an HSM-held root key for `pal pki root sign-intermediate`.
+  Select the key with `--pkcs11-module <absolute-path> --pkcs11-slot <decimal-id>
+  --pkcs11-token <token-label> --pkcs11-label <object-label> [--pkcs11-id <hex>]`
+  and supply the user PIN through `--root-passphrase-file <file|->`. The root
+  certificate must match the selected key. The feature is off by default.
 
 ## Stability
 

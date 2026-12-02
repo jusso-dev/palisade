@@ -18,8 +18,7 @@ encrypted `FileSigner`, feature-gated `KmsSigner` and `Pkcs11Signer`), renewal a
 schedules, certificate and revocation-list issuance, and stored CA loading. The offline ceremony
 and emergency rotation CLI lives in `pal pki` (`palisade-cli`), and the agent verifies signed
 trust sets, policy envelopes, unlock tokens, update manifests and mTLS chains against them.
-Items still pending outside this runbook — specifically persistent admin audit log entries for
-every ceremony (#132) and a hardware/SoftHSM2 CI job — are noted below rather than hidden.
+Persistent admin audit records for offline ceremonies remain a follow-up under #132.
 
 ## Contents
 
@@ -348,6 +347,13 @@ Rehearsed end-to-end through the real `pal pki` binary and agent/verifier stack 
   - `crates/palisade-agent/src/comms/tests/rotation.rs::one_hundred_agents_keep_working_through_pin_rotation_and_restart`
     verified 100 independently enrolled agents transitioning server CA pins with zero stranded
     agents.
-- **Follow-ups noted from rehearsal:** wire automatic admin audit log entries for every
-  `pal pki` ceremony once #132 lands, and add a dedicated SoftHSM2 `cryptoki` adapter job when
-  a vetted PKCS#11 FFI crate is approved under `cargo vet`.
+- **PKCS#11 intermediate issuance** (`scripts/test-softhsm.sh`): build `palisade-cli` with
+  `--features pkcs11`. For `pal pki root sign-intermediate`, supply `--pkcs11-module` (a
+  trusted absolute library path), `--pkcs11-slot` (decimal), `--pkcs11-token`, `--pkcs11-label`
+  and optionally `--pkcs11-id` (hex bytes) in place of `--root-key`. The public and private
+  token objects must match the selector uniquely. Supply the user PIN through
+  `--root-passphrase-file` or stdin. The existing `--root-cert` pins the expected root key.
+  The disposable SoftHSM test also covers domain signatures, token selection failures and
+  mismatched public/private objects. Physical HSM acceptance requires the vendor module and token.
+- **Ceremony audit follow-up (#132):** persist an admin audit event for each offline
+  `pal pki` ceremony. The CLI currently emits a local ceremony summary.

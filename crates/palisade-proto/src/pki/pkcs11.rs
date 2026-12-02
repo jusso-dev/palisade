@@ -5,11 +5,8 @@
 //! v2.40/v3.0 slots, token objects (`CKA_LABEL` / `CKA_ID`) and mechanisms
 //! (`CKM_ECDSA_SHA384` and `CKM_EDDSA`).
 //!
-//! Keeping the PKCS#11 FFI module binding behind [`Pkcs11Provider`] avoids
-//! pulling unvetted native FFI crates (`cryptoki` / `cryptoki-sys` / dynamic
-//! loaders) into `palisade-proto` while preserving the exact PKCS#11 signing
-//! contract so a production deployment or SoftHSM2 CI harness can plug in a
-//! `cryptoki` session adapter without changing any caller code.
+//! [`CryptokiProvider`] opens an authenticated session on a configured token.
+//! [`InMemoryPkcs11Provider`] implements the same interface for unit tests.
 //!
 //! Security invariants enforced by [`Pkcs11Signer`] before invoking the token:
 //!
@@ -24,6 +21,9 @@
 //! - [`Debug`] implementations never print token PINs or private key material.
 
 #![forbid(unsafe_code)]
+
+mod native;
+pub use native::CryptokiProvider;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -124,7 +124,7 @@ impl std::error::Error for Pkcs11Error {}
 
 /// Pluggable PKCS#11 module / HSM session seam (#224).
 ///
-/// An integration crate using `cryptoki` (or SoftHSM2) implements this trait
+/// [`CryptokiProvider`] implements this trait
 /// over an authenticated `Session` (`CKU_USER`), reading `CKA_EC_POINT` /
 /// `CKA_EC_PARAMS` into a canonical DER `SubjectPublicKeyInfo` and delegating
 /// `sign` to `C_Sign` with `CKM_ECDSA_SHA384` or `CKM_EDDSA`.
@@ -225,6 +225,33 @@ impl<P: Pkcs11Provider> Pkcs11Signer<P> {
         Ok(kid)
     }
 
+    // Labels and IDs are operator-assigned. A token may hold mismatched
+    // objects or the private object may have been replaced since registration.
+    fn sign_verified(
+        &self,
+        kid: Kid,
+        binding: &Pkcs11KeyBinding,
+        message: &[u8],
+    ) -> Result<Signature, SignerError> {
+        let mechanism = Pkcs11Mechanism::for_algorithm(binding.algorithm);
+        let bytes = self
+            .provider
+            .sign(&binding.handle, mechanism, message)
+            .map_err(|_| SignerError::Failed("PKCS#11 signing failed"))?;
+        let signature = Signature::new(kid, binding.algorithm, bytes)?;
+        if !crypto::verify(
+            binding.algorithm,
+            binding.public_key.raw(),
+            message,
+            signature.bytes(),
+        ) {
+            return Err(SignerError::Failed(
+                "PKCS#11 signature does not match registered key",
+            ));
+        }
+        Ok(signature)
+    }
+
     /// Returns the registered binding for `kid`, if present.
     #[must_use]
     pub fn binding(&self, kid: &Kid) -> Option<&Pkcs11KeyBinding> {
@@ -278,13 +305,7 @@ impl<P: Pkcs11Provider> Signer for Pkcs11Signer<P> {
                 domain,
             });
         }
-        let msg = domain.message(payload);
-        let mechanism = Pkcs11Mechanism::for_algorithm(binding.algorithm);
-        let bytes = self
-            .provider
-            .sign(&binding.handle, mechanism, &msg)
-            .map_err(|_| SignerError::Failed("PKCS#11 signing failed"))?;
-        Signature::new(*kid, binding.algorithm, bytes)
+        self.sign_verified(*kid, binding, &domain.message(payload))
     }
 
     fn sign_x509(&self, kid: &Kid, tbs: &[u8]) -> Result<Vec<u8>, SignerError> {
@@ -298,14 +319,8 @@ impl<P: Pkcs11Provider> Signer for Pkcs11Signer<P> {
         if binding.algorithm != SignatureAlgorithm::EcdsaP384Sha384 {
             return Err(SignerError::Failed("only P-384 keys sign X.509 structures"));
         }
-        let fixed = self
-            .provider
-            .sign(&binding.handle, Pkcs11Mechanism::EcdsaSha384, tbs)
-            .map_err(|_| SignerError::Failed("PKCS#11 X.509 signing failed"))?;
-        if fixed.len() != SignatureAlgorithm::EcdsaP384Sha384.signature_len() {
-            return Err(SignerError::BadSignatureLength);
-        }
-        Ok(crypto::ecdsa_fixed_to_der(&fixed))
+        let signature = self.sign_verified(*kid, binding, tbs)?;
+        Ok(crypto::ecdsa_fixed_to_der(signature.bytes()))
     }
 }
 

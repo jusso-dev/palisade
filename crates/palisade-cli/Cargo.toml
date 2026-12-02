@@ -13,6 +13,9 @@ publish.workspace = true
 name = "pal"
 path = "src/main.rs"
 
+[features]
+pkcs11 = ["palisade-proto/pkcs11"]
+
 [dependencies]
 # Encodes the update-signing key and public keys (`pal update`, #226).
 base64 = { workspace = true }

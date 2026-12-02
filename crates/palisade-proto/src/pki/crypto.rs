@@ -45,6 +45,14 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// SHA-384 for tokens exposing only the raw CKM_ECDSA mechanism.
+#[cfg(feature = "pkcs11")]
+pub(crate) fn sha384(data: &[u8]) -> [u8; 48] {
+    let mut out = [0; 48];
+    out.copy_from_slice(ring::digest::digest(&ring::digest::SHA384, data).as_ref());
+    out
+}
+
 /// SHA-512 of `data`.
 pub(crate) fn sha512(data: &[u8]) -> [u8; 64] {
     let digest = ring::digest::digest(&ring::digest::SHA512, data);

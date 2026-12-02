@@ -59,6 +59,8 @@ clap = { version = "4.6.9", default-features = false, features = ["std", "derive
 # moving to a newer release is a separate change. The default plotting and
 # parallel features are left out.
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+# Runtime module loading for the optional PKCS#11 signer (#224), using prebuilt bindings.
+cryptoki = { version = "0.12.1", default-features = false }
 form_urlencoded = { version = "1.2.3", default-features = false, features = ["alloc"] }
 # Benchmarks only (dev-dependency of palisade-policy): the percentile
 # harness of the performance budget (#42). The default serialisation and

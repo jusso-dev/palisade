@@ -89,7 +89,7 @@ All platforms.
 
 - `kms` (off by default): cloud key-management service `Signer` adapter (`pki::kms`, #224): `KmsSigner` implementing `Signer` and `sign_x509` over a pluggable `KmsClient` trait with ECDSA fixed/DER normalisation and an in-memory test provider (`InMemoryKmsClient`), with no cloud SDK dependencies.
 
-- `pkcs11` (off by default): PKCS#11 / HSM `Signer` adapter (`pki::pkcs11`, #224): `Pkcs11Signer` implementing `Signer` and `sign_x509` over a pluggable `Pkcs11Provider` trait modelled on PKCS#11 slots, handles and `CKM_ECDSA_SHA384`/`CKM_EDDSA` mechanisms, plus an in-memory token simulator (`InMemoryPkcs11Provider`) for unit and SoftHSM-style integration tests without pulling unvetted FFI crates into default builds.
+- `pkcs11` (off by default) enables `CryptokiProvider` and `Pkcs11Signer` for domain signatures and X.509 issuance (#224). Open an absolute module path with the slot ID, expected token label and user PIN, then register each key by object label, optional CKA_ID, purpose and algorithm. The adapter supports P-384/SHA-384 (combined mechanism or a SHA-384 digest with raw ECDSA) and pure Ed25519. It checks each signature against the registered public key before returning it.
 
 ## Stability
 

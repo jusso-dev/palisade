@@ -20,8 +20,8 @@ use palisade_proto::events::{Sha256Hex, Timestamp};
 use palisade_proto::pki::issue::{CaCertificate, RevocationReason, Revoked, revocation_list};
 use palisade_proto::pki::sealed_key::decode_header;
 use palisade_proto::pki::{
-    Clock as _, FileSigner, KeyPurpose, KeyStatus, KeyType, PublicKey, SignatureAlgorithm,
-    SignedTrustSet, Signer as _, SystemClock, TrustSet, TrustedKey, UpdateRootPointer, Validity,
+    Clock as _, FileSigner, KeyPurpose, KeyStatus, KeyType, Kid, PublicKey, SignatureAlgorithm,
+    SignedTrustSet, Signer, SystemClock, TrustSet, TrustedKey, UpdateRootPointer, Validity,
 };
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -96,12 +96,40 @@ pub struct RootInitArgs {
 #[derive(Debug, Args)]
 pub struct SignIntermediateArgs {
     /// Sealed offline root CA private key (`root-ca.key.plsk`).
+    #[cfg_attr(
+        feature = "pkcs11",
+        arg(
+            required_unless_present = "pkcs11_module",
+            conflicts_with = "pkcs11_module"
+        )
+    )]
+    #[cfg_attr(not(feature = "pkcs11"), arg(required = true))]
     #[arg(long)]
-    pub root_key: PathBuf,
+    pub root_key: Option<PathBuf>,
+    /// Trusted PKCS#11 module (absolute path) holding the offline root key.
+    #[cfg(feature = "pkcs11")]
+    #[arg(long, requires_all = ["pkcs11_slot", "pkcs11_token", "pkcs11_label"])]
+    pub pkcs11_module: Option<PathBuf>,
+    /// PKCS#11 slot ID in decimal.
+    #[cfg(feature = "pkcs11")]
+    #[arg(long, requires = "pkcs11_module")]
+    pub pkcs11_slot: Option<u64>,
+    /// Expected token label.
+    #[cfg(feature = "pkcs11")]
+    #[arg(long, requires = "pkcs11_module")]
+    pub pkcs11_token: Option<String>,
+    /// Label shared by the root public and private token objects.
+    #[cfg(feature = "pkcs11")]
+    #[arg(long, requires = "pkcs11_module")]
+    pub pkcs11_label: Option<String>,
+    /// Optional object ID as hexadecimal byte pairs.
+    #[cfg(feature = "pkcs11")]
+    #[arg(long, requires = "pkcs11_module")]
+    pub pkcs11_id: Option<String>,
     /// Offline root CA certificate (DER or PEM).
     #[arg(long)]
     pub root_cert: PathBuf,
-    /// File holding the root key passphrase, or `-` to read from stdin.
+    /// File holding the root key passphrase or token PIN, or `-` to read from stdin.
     #[arg(long)]
     pub root_passphrase_file: PathBuf,
     /// Output directory for the signed issuing CA artefacts.
@@ -427,6 +455,51 @@ fn root_init(args: &RootInitArgs) -> Result<(), String> {
     Ok(())
 }
 
+impl SignIntermediateArgs {
+    fn open_signer(&self, passphrase: &[u8]) -> Result<(Box<dyn Signer>, Kid), String> {
+        #[cfg(feature = "pkcs11")]
+        if let Some(module) = &self.pkcs11_module {
+            use palisade_proto::pki::{CryptokiProvider, Pkcs11KeyHandle, Pkcs11Signer};
+            let slot = self.pkcs11_slot.ok_or("missing --pkcs11-slot")?;
+            let token = self
+                .pkcs11_token
+                .as_deref()
+                .ok_or("missing --pkcs11-token")?;
+            let label = self
+                .pkcs11_label
+                .as_deref()
+                .ok_or("missing --pkcs11-label")?;
+            let mut id = Vec::new();
+            if let Some(hex) = &self.pkcs11_id {
+                if hex.is_empty()
+                    || hex.len() % 2 != 0
+                    || !hex.bytes().all(|c| c.is_ascii_hexdigit())
+                {
+                    return Err("--pkcs11-id requires hexadecimal byte pairs".into());
+                }
+                for pair in hex.as_bytes().as_chunks::<2>().0 {
+                    let digits = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
+                    id.push(u8::from_str_radix(digits, 16).map_err(|e| e.to_string())?);
+                }
+            }
+            let provider = CryptokiProvider::open(module, slot, token, passphrase)
+                .map_err(|e| e.to_string())?;
+            let mut signer = Pkcs11Signer::new(provider);
+            let kid = signer
+                .register(
+                    Pkcs11KeyHandle::new(slot, token, label, id),
+                    KeyPurpose::RootCa,
+                    SignatureAlgorithm::EcdsaP384Sha384,
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok((Box::new(signer), kid));
+        }
+        let path = self.root_key.as_deref().ok_or("missing --root-key")?;
+        let (signer, kid) = load_root_signer(path, passphrase)?;
+        Ok((Box::new(signer), kid))
+    }
+}
+
 fn root_sign_intermediate(args: &SignIntermediateArgs) -> Result<(), String> {
     if args.valid_days == 0 {
         return Err("--valid-days must be at least 1".to_owned());
@@ -449,11 +522,11 @@ fn root_sign_intermediate(args: &SignIntermediateArgs) -> Result<(), String> {
     let validity = validity_from_days(now, args.valid_days)?;
 
     let root_pass = read_passphrase(&args.root_passphrase_file)?;
-    let (root_signer, root_kid) = load_root_signer(&args.root_key, &root_pass)?;
+    let (root_signer, root_kid) = args.open_signer(&root_pass)?;
     let root_cert = read_ca_cert(&args.root_cert, KeyPurpose::RootCa)?;
     if root_cert.kid() != root_kid {
         return Err(format!(
-            "root certificate key ID {} does not match sealed root key {}",
+            "root certificate key ID {} does not match selected root key {}",
             root_cert.kid(),
             root_kid
         ));
@@ -480,9 +553,14 @@ fn root_sign_intermediate(args: &SignIntermediateArgs) -> Result<(), String> {
             return Err("missing subject key source".to_owned());
         };
 
-    let issuing =
-        CaCertificate::issuing_ca(&root_signer, &root_cert, &subject_pk, &args.name, validity)
-            .map_err(|e| format!("cannot sign issuing CA certificate: {e}"))?;
+    let issuing = CaCertificate::issuing_ca(
+        root_signer.as_ref(),
+        &root_cert,
+        &subject_pk,
+        &args.name,
+        validity,
+    )
+    .map_err(|e| format!("cannot sign issuing CA certificate: {e}"))?;
 
     fs::create_dir_all(&args.out_dir)
         .map_err(|e| format!("cannot create {}: {e}", args.out_dir.display()))?;
