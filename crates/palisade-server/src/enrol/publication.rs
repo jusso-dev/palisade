@@ -20,6 +20,7 @@ use sqlx::types::Uuid;
 
 use super::{EnrolService, authority::Authority};
 use crate::db::{TenantScope, TenantTx};
+use crate::lookback::{ReadinessParams, postgres::group_gate_params};
 use crate::problem::Problem;
 use crate::token::{TokenStore, VerifiedToken};
 
@@ -88,6 +89,9 @@ pub(super) async fn publish(
             crate::lookback::routes::group_devices(store, caller.tenant, group)
         }
     };
+    let gate = group_gate_params(&mut tx, caller.tenant, group)
+        .await
+        .map_err(unavailable)?;
     let (ack, report_created_at) = readiness_evidence(
         &mut tx,
         caller.tenant.0,
@@ -95,6 +99,7 @@ pub(super) async fn publish(
         &req,
         now,
         crate::lookback::routes::membership_hash(&members),
+        &gate,
     )
     .await?;
     let change = authorize_transition(&caller, &req, base.body.document().policy.mode, ack, now)?;
@@ -120,7 +125,7 @@ pub(super) async fn publish(
         "policy_id":draft.document().policy.id, "revision":draft.document().policy.revision,
         "base_hash":req.base_hash, "bundle_hash":bundle_hash, "version":version,
         "old_mode":change.old, "new_mode":change.new, "actor":change.actor, "token_id":caller.id,
-        "reason":change.reason, "ticket":change.ticket, "readiness_ack_required":ack,
+        "readiness_gate":gate, "reason":change.reason, "ticket":change.ticket, "readiness_ack_required":ack,
         "readiness_ack":req.readiness_ack, "readiness_acked":change.readiness_acked, "published_at":now
     });
     sqlx::query(
@@ -289,6 +294,7 @@ async fn readiness_evidence(
     req: &Promotion,
     now: Timestamp,
     members: Sha256Hex,
+    gate: &ReadinessParams,
 ) -> Result<(bool, String), Problem> {
     let base_revision = req
         .draft
@@ -300,8 +306,8 @@ async fn readiness_evidence(
     // Only a full live group observation can authorize a write. Fail closed on
     // legacy reports, simulations, superseded evidence, and a window so old it
     // no longer overlaps a lookback of the same duration ending now.
-    sqlx::query_as(
-        "SELECT report->'readiness_ack_required' = 'true'::jsonb, created_at::text
+    let (ack, created_at, params): (bool, String, Value) = sqlx::query_as(
+        "SELECT report->'readiness_ack_required' = 'true'::jsonb, created_at::text, report->'params'
          FROM palisade.readiness_report r
          WHERE tenant_id = $1 AND group_id = $2 AND id = $3 AND policy_id = $4
            AND policy_revision = $5 AND report->>'publication_base_hash' = $6
@@ -311,6 +317,9 @@ async fn readiness_evidence(
            AND report->'policy' = jsonb_build_array(policy_id::text, policy_revision)
            AND report->'candidate' = 'null'::jsonb
            AND report->'readiness_ack_required' = to_jsonb(devices = 0 OR devices_ready <> devices)
+           AND jsonb_typeof(report->'params') = 'object'
+           AND window_until - window_from = $9::bigint * interval '24 hours'
+           AND report->'window' = jsonb_build_array(extract(epoch FROM window_from), extract(epoch FROM window_until))
            AND window_until <= to_timestamp($7::bigint::double precision)
            AND window_until + (window_until - window_from) > to_timestamp($7::bigint::double precision)
            AND NOT EXISTS (
@@ -328,10 +337,32 @@ async fn readiness_evidence(
     .bind(req.base_hash.to_string())
     .bind(now.unix_micros().div_euclid(1_000_000))
     .bind(members.to_string())
+    .bind(i64::from(gate.period_days))
     .fetch_optional(tx.conn())
     .await
     .map_err(unavailable)?
-    .ok_or_else(|| conflict("current readiness evidence for this group and draft is required"))
+    .ok_or_else(|| conflict("current readiness evidence for this group and draft is required"))?;
+    if !matches_gate(&params, gate) {
+        return Err(conflict(
+            "readiness parameters do not satisfy the group promotion gate",
+        ));
+    }
+    Ok((ack, created_at))
+}
+
+// Saved evidence must explicitly attest each threshold. Request defaults are
+// for new analyses and cannot supply missing facts in historical reports.
+fn matches_gate(params: &Value, gate: &ReadinessParams) -> bool {
+    let count = |key: &str| params[key].as_u64();
+    count("period_days") == Some(u64::from(gate.period_days))
+        && count("max_would_blocks_per_device_per_day")
+            .is_some_and(|n| n <= u64::from(gate.max_would_blocks_per_device_per_day))
+        && count("max_distinct_new_items_per_day")
+            .is_some_and(|n| n <= u64::from(gate.max_distinct_new_items_per_day))
+        && count("min_observation_days").is_some_and(|n| {
+            (u64::from(gate.min_observation_days)..=u64::from(gate.period_days)).contains(&n)
+        })
+        && count("max_unresolved_triage_items") == gate.max_unresolved_triage_items
 }
 
 fn authorize_transition(

@@ -51,24 +51,25 @@ pub(super) async fn collect(
     {
         return Err(Problem::for_status(StatusCode::FORBIDDEN));
     }
-    let current = query.as_deref().is_none_or(str::is_empty);
+    let promotion = save && query.as_deref() == Some("purpose=enforce");
+    let current = promotion || query.as_deref().is_none_or(str::is_empty);
     if !body.is_empty() || (save && !current) {
         return Err(Problem::for_status(StatusCode::BAD_REQUEST)
-            .with_detail("saved reports take no query parameters or client evidence"));
+            .with_detail("saved reports accept only an empty body and optional purpose=enforce"));
     }
     let DeviceStore::Postgres(pg) = &svc.store else {
         return Err(Problem::for_status(StatusCode::SERVICE_UNAVAILABLE));
     };
     let now_secs = now.unix_micros().div_euclid(1_000_000);
     let until = match query.as_deref() {
-        None | Some("") => now_secs,
-        Some(q) => q
+        Some(q) if !current => q
             .strip_prefix("until=")
             .and_then(|s| s.parse::<i64>().ok())
             .ok_or_else(|| {
                 Problem::for_status(StatusCode::BAD_REQUEST)
                     .with_detail("expected until as Unix seconds")
             })?,
+        _ => now_secs,
     };
     if until > now_secs {
         return Err(
@@ -106,6 +107,9 @@ pub(super) async fn collect(
     {
         return Err(Problem::for_status(StatusCode::CONFLICT)
             .with_detail("signed policy differs from group publication"));
+    }
+    if promotion {
+        window.use_group_gate().await.map_err(unavailable)?;
     }
     let active_devices = window.members().len();
     let devices_with_inventory = window.devices_with_inventory().await.map_err(unavailable)?;

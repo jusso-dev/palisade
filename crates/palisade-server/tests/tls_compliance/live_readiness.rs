@@ -147,10 +147,39 @@ async fn saved_readiness_uses_scoped_live_inputs_and_durable_triage() {
             .status,
         404
     );
-    let base = stack
-        .authority
-        .sign_quarantine_lockdown_policy(tenant, group, now)
-        .unwrap();
+    use palisade_policy::{
+        bundle::{Body, Header, PolicyBundle, SourceRevisions, Target, TargetScope},
+        model::PolicyDocument,
+    };
+    use palisade_proto::policy_bundle::content_hash;
+    use palisade_server::enrol::store::Published;
+    let mut draft = json!({"schema_version":"1.0.0",
+        "policy":{"id":group, "name":"Pilot", "revision":1, "mode":"audit"}});
+    let doc: PolicyDocument = serde_json::from_value(draft.clone()).unwrap();
+    let source = SourceRevisions {
+        policies: vec![(doc.policy.id, 1)],
+        ..Default::default()
+    };
+    let bytes = PolicyBundle::new(
+        Header::new(
+            Target {
+                tenant: tenant.0,
+                scope: TargetScope::Group(group),
+            },
+            1,
+            now.unix_micros(),
+        ),
+        Body::new(doc, vec![], source).unwrap(),
+    )
+    .to_bytes()
+    .unwrap();
+    let base = Published {
+        version: 1,
+        bundle_hash: content_hash(&bytes),
+        envelope: stack.authority.sign_policy(&bytes).unwrap().into(),
+    };
+    draft["policy"]["mode"] = json!("enforce");
+    draft["policy"]["revision"] = json!(2);
     PgEnrolStore::new(db.clone())
         .publish(tenant, group, &base, now)
         .await
@@ -274,8 +303,13 @@ async fn saved_readiness_uses_scoped_live_inputs_and_durable_triage() {
 
     let mut previous = None;
     let mut batch = Vec::new();
-    for seq in 0u64..7 {
-        let day = 7 - i64::try_from(seq).unwrap();
+    for seq in 0u64..8 {
+        // The oldest decision belongs to the general report only.
+        let day = if seq == 0 {
+            10
+        } else {
+            8 - i64::try_from(seq).unwrap()
+        };
         let mut v = decision(
             tenant,
             device,
@@ -295,7 +329,7 @@ async fn saved_readiness_uses_scoped_live_inputs_and_durable_triage() {
     let mut forwarded = decision(
         tenant,
         device,
-        7,
+        8,
         now.unix_micros() - 8 * MICROS_PER_DAY,
         previous,
     );
@@ -308,13 +342,13 @@ async fn saved_readiness_uses_scoped_live_inputs_and_durable_triage() {
             .await
             .unwrap()
             .json()["stored"],
-        8
+        9
     );
     // A reviewed file with the same key in the sibling group must not remove the blocker.
     ignore(&db, tenant, other, 83, &first).await;
     let blocked = save().await;
-    assert_eq!(blocked["report"]["inbox_coverage"]["executions"], 7);
-    assert_eq!(blocked["report"]["devices"][0]["observation_days"], 7);
+    assert_eq!(blocked["report"]["inbox_coverage"]["executions"], 8);
+    assert_eq!(blocked["report"]["devices"][0]["observation_days"], 8);
     assert_eq!(blocked["report"]["readiness_status"], "not_ready");
     assert_eq!(
         blocked["report"]["devices"][0]["reasons"],
@@ -382,6 +416,16 @@ async fn saved_readiness_uses_scoped_live_inputs_and_durable_triage() {
             .len(),
         2
     );
+    check_promotion(
+        &keys,
+        admin,
+        &stack,
+        &db,
+        &draft,
+        base.bundle_hash,
+        &restored.json(),
+    )
+    .await;
     // Only the foreign tenant has an identity for the new local sighting.
     let foreign_only = json!({"identities":[{"sha256":missing,"trigger":"inventory",
         "content":{"schema":"fileid.v1","library_version":"1.0.0","content_sha256":missing,
@@ -404,6 +448,107 @@ async fn saved_readiness_uses_scoped_live_inputs_and_durable_triage() {
     running.shutdown().await;
     db.close().await;
     std::fs::remove_dir_all(keys.dir).unwrap();
+}
+
+async fn check_promotion(
+    keys: &CeremonyFixture,
+    admin: u16,
+    stack: &ProductionEnrol,
+    db: &Database,
+    draft: &Value,
+    base_hash: palisade_proto::events::Sha256Hex,
+    general: &Value,
+) {
+    let (tenant, group) = (keys.tenant, keys.group);
+    let writer = token(stack, tenant, format!("readiness:group_write:{group}"));
+    let publisher = token(stack, tenant, format!("policy:group_publish:{group}"));
+    let tls = default_client(&keys.root_der, None);
+    let enforce_path = format!("/api/v1/groups/{group}/policy/enforce");
+    let promote = async |id: &Value, acknowledgement: bool| {
+        let body = json!({"draft":draft,"report_id":id,"base_hash":base_hash,
+            "readiness_ack":acknowledgement,"reason":"Pilot reviewed"});
+        send(
+            tls.clone(),
+            admin,
+            &http_req(
+                "POST",
+                &enforce_path,
+                Some(&publisher),
+                Some(&serde_json::to_vec(&body).unwrap()),
+            ),
+        )
+        .await
+        .unwrap()
+    };
+    let gate_report = async || {
+        let path = format!("/api/v1/groups/{group}/readiness/reports?purpose=enforce");
+        let res = send(
+            tls.clone(),
+            admin,
+            &http_req("POST", &path, Some(&writer), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status, 201, "{}", res.body);
+        res.json()
+    };
+    let configure = async |days: i32, blocks: i32| {
+        let mut tx = db
+            .tenant_tx(&TenantScope::one(uid(tenant.0)))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE palisade.computer_group SET enforce_period_days=$2,
+            enforce_max_would_blocks_per_device_per_day=$3 WHERE id=$1",
+        )
+        .bind(uid(group))
+        .bind(days)
+        .bind(blocks)
+        .execute(tx.conn())
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    };
+    assert_eq!(general["report"]["params"]["period_days"], 14);
+    assert_eq!(promote(&general["id"], true).await.status, 409);
+    let seven = gate_report().await;
+    assert_eq!(seven["report"]["params"]["period_days"], 7);
+    assert_eq!(
+        seven["report"]["params"]["max_would_blocks_per_device_per_day"],
+        2
+    );
+    assert_eq!(seven["report"]["readiness_status"], "ready");
+    assert_eq!(seven["report"]["totals"]["events"], 7);
+    assert_eq!(general["report"]["totals"]["events"], 8);
+    configure(7, 0).await;
+    // A ready result at two per day cannot authorize after the group tightens its threshold.
+    assert_eq!(promote(&seven["id"], false).await.status, 409);
+    let strict = gate_report().await;
+    assert_eq!(
+        strict["report"]["params"]["max_would_blocks_per_device_per_day"],
+        0
+    );
+    assert_eq!(
+        strict["report"]["devices"][0]["reasons"],
+        json!(["too_many_would_blocks"])
+    );
+    assert_eq!(promote(&strict["id"], false).await.status, 409);
+    configure(8, 1).await;
+    assert_eq!(promote(&strict["id"], true).await.status, 409);
+    let eligible = gate_report().await;
+    assert_eq!(eligible["report"]["params"]["period_days"], 8);
+    assert_eq!(eligible["report"]["readiness_status"], "ready");
+    // A stricter report still qualifies. Keep both the applied setting in
+    // the receipt and the exact observed setting in its immutable report.
+    configure(8, 2).await;
+    let receipt = promote(&eligible["id"], false).await;
+    assert_eq!(receipt.status, 200, "{}", receipt.body);
+    let mut applied = eligible["report"]["params"].clone();
+    assert_eq!(applied["max_would_blocks_per_device_per_day"], 1);
+    applied["max_would_blocks_per_device_per_day"] = json!(2);
+    assert_eq!(receipt.json()["readiness_gate"], applied);
+    assert_eq!(receipt.json()["readiness_acked"], false);
+    assert_eq!(promote(&eligible["id"], false).await.json(), receipt.json());
 }
 
 #[tokio::test]

@@ -71,7 +71,9 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
     let Some(f) = Fixture::new("enforce").await else {
         return;
     };
-    f.migrate().await;
+    let mut owner = f.owner_conn().await;
+    db::migrator().run_to(30, &mut owner).await.unwrap();
+    owner.close().await.unwrap();
     let tenant = TenantId(DEV_TENANT.parse().unwrap());
     let group: Uuid7 = DEV_GROUP.parse().unwrap();
     let uid = |n| Uuid7::from_bytes(*id(n).as_bytes()).unwrap();
@@ -212,7 +214,33 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
     moved_source["policy"]["name"] = "Different source at revision 3".into();
     dev.publish_input(moved_source.to_string().as_bytes())
         .unwrap();
-    let moved_report = run(json!({})).await;
+    let moved_report = run(json!({"params":{"max_unresolved_triage_items":0}})).await;
+    f.migrate().await;
+    let migrated = dev
+        .reports
+        .get(
+            tenant,
+            moved_report["id"].as_str().unwrap().parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(migrated).unwrap()["report"],
+        moved_report["report"]
+    );
+    // Existing live reports were gathered over 14 days. They remain usable
+    // for a group configured for that interval, with all thresholds attested.
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(DEV_TENANT.parse().unwrap()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE palisade.computer_group SET enforce_period_days=14 WHERE id=$1")
+        .bind(DEV_GROUP.parse::<Uuid>().unwrap())
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     assert_ne!(
         moved_report["report"]["publication_base_hash"],
         json!(base.bundle_hash)
@@ -413,6 +441,10 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
     // days passes normally, without consuming an acknowledgement or reason.
     draft["policy"]["mode"] = "audit".into();
     draft["policy"]["revision"] = 5.into();
+    // The reviewed pilot file has an explicit allow and no unresolved inbox item.
+    draft["rule_sets"][1]["rules"][0]["match"] = json!({
+        "criterion":{"field":"hash.sha256","operator":"equals","values":["aa".repeat(32)]}
+    });
     dev.publish_input(draft.to_string().as_bytes()).unwrap();
     let next = dev.store.published(tenant, group).unwrap();
     pg.publish(tenant, group, &next, now).await.unwrap();
@@ -436,11 +468,41 @@ async fn scoped_group_enforcement_commits_the_signed_bundle_and_override_once() 
             )
             .unwrap();
     }
-    let ready = run(json!({})).await;
-    assert_eq!(ready["report"]["readiness_ack_required"], false);
     draft["policy"]["mode"] = "enforce".into();
     draft["policy"]["revision"] = 6.into();
-    let clean = json!({"draft":draft,"report_id":ready["id"],"base_hash":next.bundle_hash});
+    let legacy = run(json!({})).await;
+    let request = |id: &Value| json!({"draft":draft,"report_id":id,"base_hash":next.bundle_hash});
+    assert_eq!(legacy["report"]["readiness_ack_required"], false);
+    assert!(
+        legacy["report"]["params"]
+            .get("max_unresolved_triage_items")
+            .is_none()
+    );
+    assert_eq!(
+        submit(alice, &request(&legacy["id"])).await.0,
+        StatusCode::CONFLICT
+    );
+
+    // The declared period and all thresholds match, but the actual replay
+    // interval was shorter. A ready flag must not authorize this observation.
+    let mut short = dev
+        .reports
+        .get(tenant, legacy["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    short.id = uid(86);
+    short.report["params"]["max_unresolved_triage_items"] = json!(0);
+    short.window.0 += 86_400;
+    short.report["window"] = json!(short.window);
+    dev.reports.save(tenant, short).await.unwrap();
+    assert_eq!(
+        submit(alice, &request(&json!(uid(86)))).await.0,
+        StatusCode::CONFLICT
+    );
+    let ready = run(json!({"params":{"max_unresolved_triage_items":0}})).await;
+    assert_eq!(ready["report"]["readiness_ack_required"], false);
+    let clean = request(&ready["id"]);
     let (left, right) = tokio::join!(submit(alice, &clean), submit(alice, &clean));
     assert_eq!(left.0, StatusCode::OK);
     assert_eq!(right, left);

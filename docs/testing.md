@@ -1660,10 +1660,17 @@ returns the original receipt even after a subsequent publication.
 The writer consumes an existing signed group policy and a stored live-group
 report. The latest eligible report must still match the group membership,
 policy and bundle bytes. Its observation window must overlap a lookback of the
-same length ending now. The report producer uses the default lookback and
-allows stricter readiness thresholds. Older reports without the bundle and
-membership digests require a fresh analysis. Production report collection and
-scheduling are tracked separately in [#71](https://github.com/jusso-dev/palisade/issues/71).
+same length ending now. Collect a promotion observation with
+`POST /api/v1/groups/{group}/readiness/reports?purpose=enforce`. Its period and
+daily would-block limit come from the group (defaults 7 days and 2 per device).
+The stored bounds and declared period must agree. Stricter thresholds can qualify.
+Reports missing a required threshold or digest need a fresh observation.
+General-purpose reports still default to 14 days.
+
+The `saved_readiness_uses_scoped_live_inputs_and_durable_triage` test in
+`tls_compliance` collects both windows over authenticated device events,
+changes the group's settings between collection and promotion, and checks
+the gate settings recorded in the promotion receipt.
 
 Run `cargo test --locked -p palisade-server --test postgres scoped_group_enforcement`
 with `PALISADE_TEST_DATABASE_ADMIN_URL` pointing to disposable PostgreSQL.

@@ -1210,6 +1210,15 @@ the immutable report with HTTP 201. It takes an empty body and requires
 signed policy hash, membership hash and live coverage used by the publication gate.
 Incomplete observations supersede earlier reports and cannot authorize publication.
 
+For group Enforce promotion, append `?purpose=enforce` to the report POST.
+PostgreSQL supplies `enforce_period_days` (default 7, range 7–90) and
+`enforce_max_would_blocks_per_device_per_day` (default 2) from the selected
+`computer_group` row. Readiness uses each device’s average per observed day,
+requires at least seven observed days, allows at most two distinct new items
+per observed day and requires zero unresolved triage items. An ordinary report
+POST continues to use 14 days. Publication checks the saved window and thresholds
+against the current group settings and records those settings in its receipt.
+
 A missing inventory generation or file identity leaves coverage and triage unknown.
 The response names the gap in `missing_evidence` and uses JSON null for unknown triage
 counts. An observed zero is numeric. Production stores authenticated file identities in

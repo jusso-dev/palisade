@@ -29,7 +29,35 @@ fn uuid(id: Uuid7) -> Uuid {
     Uuid::from_bytes(*id.as_bytes())
 }
 
+/// Read the selected group's promotion settings inside the caller's snapshot or lock.
+pub(crate) async fn group_gate_params(
+    tx: &mut TenantTx,
+    tenant: TenantId,
+    group: Uuid7,
+) -> Result<ReadinessParams, DbError> {
+    let (days, blocks): (i32, i32) = sqlx::query_as(
+        "SELECT enforce_period_days, enforce_max_would_blocks_per_device_per_day
+         FROM palisade.computer_group WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(uuid(tenant.0))
+    .bind(uuid(group))
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(ReadinessParams {
+        period_days: u32::try_from(days).map_err(|e| DbError(e.to_string()))?,
+        max_would_blocks_per_device_per_day: u32::try_from(blocks)
+            .map_err(|e| DbError(e.to_string()))?,
+        max_unresolved_triage_items: Some(0),
+        ..ReadinessParams::default()
+    })
+}
+
 impl DecisionWindow {
+    pub(crate) async fn use_group_gate(&mut self) -> Result<(), DbError> {
+        self.params = group_gate_params(&mut self.tx, self.tenant, self.group).await?;
+        Ok(())
+    }
+
     /// Open a fixed lookback ending at the exclusive Unix second `until`.
     ///
     /// # Errors
