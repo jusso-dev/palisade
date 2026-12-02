@@ -8,7 +8,8 @@ use pdf_writer::{
     Content, Filter, Name, Pdf, Rect, Ref, Str, TextStr,
     types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap},
 };
-use ttf_parser::Face;
+
+use super::hack;
 
 const FONT: &[u8] = include_bytes!("Hack-Regular.ttf");
 static COMPRESSED_FONT: LazyLock<Vec<u8>> = LazyLock::new(|| compress_to_vec_zlib(FONT, 6));
@@ -27,9 +28,14 @@ const COLLECTION: SystemInfo = SystemInfo {
     supplement: 0,
 };
 
+fn glyph_index(ch: char) -> Option<u16> {
+    let codepoint = u16::try_from(u32::from(ch)).ok()?;
+    let index = hack::CODEPOINTS.binary_search(&codepoint).ok()?;
+    Some(hack::GLYPHS[index])
+}
+
 pub(super) struct Document {
     pdf: Pdf,
-    face: Face<'static>,
     used: BTreeMap<u16, char>,
     pages: Vec<Ref>,
     next: Ref,
@@ -39,7 +45,6 @@ pub(super) struct Document {
 
 impl Document {
     pub(super) fn new() -> Result<Self, &'static str> {
-        let face = Face::parse(FONT, 0).map_err(|_| "Invalid embedded PDF font")?;
         let mut pdf = Pdf::new();
         pdf.catalog(CATALOG).pages(PAGES);
         pdf.type1_font(HEADING).base_font(Name(b"Helvetica-Bold"));
@@ -55,21 +60,15 @@ impl Document {
             .cid_to_gid_map_predefined(Name(b"Identity"))
             .default_width(602.0)
             .font_descriptor(DESCRIPTOR);
-        let scale = |n: i16| 1000.0 * f32::from(n) / f32::from(face.units_per_em());
-        let bbox = face.global_bounding_box();
+        let [left, bottom, right, top] = hack::BBOX;
         pdf.font_descriptor(DESCRIPTOR)
             .name(BODY_NAME)
             .flags(FontFlags::FIXED_PITCH | FontFlags::SYMBOLIC)
-            .bbox(Rect::new(
-                scale(bbox.x_min),
-                scale(bbox.y_min),
-                scale(bbox.x_max),
-                scale(bbox.y_max),
-            ))
+            .bbox(Rect::new(left, bottom, right, top))
             .italic_angle(0.0)
-            .ascent(scale(face.ascender()))
-            .descent(scale(face.descender()))
-            .cap_height(scale(face.capital_height().unwrap_or(face.ascender())))
+            .ascent(hack::ASCENT)
+            .descent(hack::DESCENT)
+            .cap_height(hack::CAP_HEIGHT)
             .stem_v(80.0)
             .font_file2(PROGRAM);
         pdf.stream(PROGRAM, &COMPRESSED_FONT)
@@ -80,7 +79,6 @@ impl Document {
             );
         Ok(Self {
             pdf,
-            face,
             used: BTreeMap::new(),
             pages: Vec::new(),
             next: TO_UNICODE.next(),
@@ -102,7 +100,7 @@ impl Document {
             let escape;
             let (visible, width) = if ch.is_ascii_graphic()
                 || ch == ' '
-                || (!ch.is_control() && self.face.glyph_index(ch).is_some())
+                || (!ch.is_control() && glyph_index(ch).is_some())
             {
                 (&*literal, 1)
             } else {
@@ -126,10 +124,10 @@ impl Document {
         let mut glyphs = Vec::with_capacity(displayed.len() * 2);
         let mut actual_text = displayed != original;
         for ch in displayed.chars() {
-            if let Some(id) = self.face.glyph_index(ch) {
+            if let Some(id) = glyph_index(ch) {
                 // Multiple code points can share a glyph in this font.
-                actual_text |= *self.used.entry(id.0).or_insert(ch) != ch;
-                glyphs.extend(id.0.to_be_bytes());
+                actual_text |= *self.used.entry(id).or_insert(ch) != ch;
+                glyphs.extend(id.to_be_bytes());
             }
         }
         if self.row == 54 {
@@ -197,5 +195,20 @@ impl Document {
         let count = i32::try_from(self.pages.len()).map_err(|_| "Too many PDF pages")?;
         self.pdf.pages(PAGES).kids(self.pages).count(count);
         Ok(self.pdf.finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest as _, Sha256};
+
+    #[test]
+    fn precomputed_metrics_and_glyphs_match_the_bundled_font_version() {
+        let digest: [u8; 32] = Sha256::digest(super::FONT).into();
+        assert_eq!(
+            digest,
+            super::hack::FONT_SHA256,
+            "run scripts/generate-pdf-font.py with uv"
+        );
     }
 }

@@ -1431,11 +1431,6 @@ version = "0.2.5"
 criteria = "safe-to-deploy"
 notes = "Added by #62 for HTTP/2 client dispatch through hyper. The imported sets have no deploy audit covering this version; source audit pending."
 
-[[exemptions.ttf-parser]]
-version = "0.25.1"
-criteria = "safe-to-deploy"
-notes = "Reads glyphs and font metrics from the one bundled Hack font for drift PDFs (#481)."
-
 [[exemptions.twox-hash]]
 version = "2.1.5"
 criteria = "safe-to-deploy"

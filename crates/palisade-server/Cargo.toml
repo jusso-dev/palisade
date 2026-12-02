@@ -56,7 +56,6 @@ tower = { workspace = true, features = ["util"] }
 tower-http = { workspace = true, features = ["catch-panic", "limit", "timeout", "trace"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["json", "registry"] }
-ttf-parser = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

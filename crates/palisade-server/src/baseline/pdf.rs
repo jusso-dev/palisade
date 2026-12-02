@@ -1,6 +1,7 @@
 //! PDF views of resolved drift results. Rendering has no access to stores or credentials.
 
 mod document;
+mod hack;
 
 use axum::{
     http::{StatusCode, header},
