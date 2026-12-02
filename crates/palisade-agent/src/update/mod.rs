@@ -47,6 +47,7 @@ pub mod hooks;
 pub mod journal;
 pub mod manager;
 pub mod snapshot;
+pub mod tuf;
 #[cfg(windows)]
 pub mod windows;
 
@@ -90,6 +91,11 @@ pub use manager::{
     UpdateManager, UpdateTransport,
 };
 pub use snapshot::{CachedPackage, RollbackCache, SnapshotFile, StoreSnapshot, file_digests};
+pub use tuf::{
+    NullSignalSink, PlannedTufUpdate, RecordingSignalSink, TufBlocked, TufDownloadOutcome,
+    TufPlanInput, TufStaging, UpdateSignal, UpdateSignalSink, download_and_verify_tuf, install_tuf,
+    plan_tuf,
+};
 #[cfg(windows)]
 pub use windows::{WinCommitProbe, WinMsiRunner, WinServiceOps};
 

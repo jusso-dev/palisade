@@ -11,6 +11,7 @@ mod discover;
 mod enrol;
 mod fileid;
 mod inbox;
+mod local_file;
 #[cfg(windows)]
 mod os_ids;
 mod output;
@@ -20,6 +21,7 @@ mod recommend;
 mod scan;
 mod unlock;
 mod update;
+mod verify;
 
 /// Palisade command-line tool.
 #[derive(Debug, Parser)]
@@ -62,6 +64,8 @@ enum Command {
     Inbox(inbox::Inbox),
     /// Run, list, inspect, accept and dismiss rule recommendations on the admin listener.
     Recommend(recommend::Recommend),
+    /// Verify a release MSI against signed update metadata, provenance and its SBOM offline.
+    Verify(verify::Args),
     /// Sign and verify the signed update manifest of a release.
     Update {
         #[command(subcommand)]
@@ -829,6 +833,7 @@ fn main() -> ExitCode {
         Command::Inbox(args) => args.run(),
         Command::Recommend(args) => args.run(),
         Command::Scan(args) => scan::run(args),
+        Command::Verify(args) => verify::run(args),
         Command::Update { command } => update::run(command),
         Command::Unlock { command } => unlock::run(command),
         Command::Pki { command } => pki::run(command),

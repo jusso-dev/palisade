@@ -1,0 +1,1 @@
+{"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1, "serialNumber": "urn:uuid:65765b05-a479-4778-a249-13726e7cb53e", "components": [{"type": "application", "name": "fixture", "version": "0.2.0"}]}
