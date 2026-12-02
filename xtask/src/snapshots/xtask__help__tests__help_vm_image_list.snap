@@ -1,0 +1,16 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+List locally built Windows VM base images and their manifests
+
+Usage: cargo xtask vm image list [OPTIONS]
+
+Options:
+      --store <dir>
+          Directory storing built base images and manifests
+          
+          [default: target/vm-images]
+
+  -h, --help
+          Print help

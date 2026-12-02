@@ -1,0 +1,270 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://palisade.invalid/schemas/vm/scenario.v1.json",
+  "title": "Palisade VM Integration Test Scenario (v1)",
+  "description": "Declarative scenario specification executed by `cargo xtask vm test` against a disposable Windows VM.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "name", "description", "steps"],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Scenario DSL version (must be 1)."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-zA-Z0-9._-]+$",
+      "description": "Unique scenario identifier used in reports and evidence directories."
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable explanation of what this scenario verifies."
+    },
+    "local_only": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, hosted CI runners skip this scenario with `local_only_reason`."
+    },
+    "local_only_reason": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Skip reason recorded in JUnit XML when `local_only` is true on a hosted runner."
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional classification tags (for example `local-only`, `e8`, `audit`, `enforce`, `driver`)."
+    },
+    "os": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "win11-24h2",
+          "win11-23h2",
+          "win10-22h2",
+          "server2022-core",
+          "server2022",
+          "server2025-core",
+          "server2025"
+        ]
+      },
+      "description": "Optional OS allowlist; omitted means all configured guest OS images."
+    },
+    "arch": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["x64", "arm64"]
+      },
+      "description": "Optional CPU architecture allowlist."
+    },
+    "requires_test_signing": {
+      "type": "boolean",
+      "default": false,
+      "description": "Whether this scenario requires an image built with `--test-signing`."
+    },
+    "vars": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Scenario-local template variables merged into template expansion."
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/step"
+      }
+    }
+  },
+  "$defs": {
+    "principal": {
+      "type": "string",
+      "enum": ["paluser", "paladmin", "system"]
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["allowed", "blocked", "audited", "prompted"]
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "drop",
+            "run",
+            "run_script",
+            "install_msi",
+            "apply_policy",
+            "set_mode",
+            "reboot",
+            "wait",
+            "expect_event",
+            "expect_os_event",
+            "expect_file",
+            "expect_service",
+            "tamper",
+            "collect"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "as": {
+          "$ref": "#/$defs/principal"
+        },
+        "outcome": {
+          "$ref": "#/$defs/outcome"
+        },
+        "src": {
+          "type": "string"
+        },
+        "dest": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "launcher": {
+          "type": "string"
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "script": {
+          "type": "string"
+        },
+        "msi": {
+          "type": "string"
+        },
+        "policy": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["enforce", "audit", "prompt", "off"]
+        },
+        "seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3600
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "event_type": {
+          "type": "string"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "event_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "contains": {
+          "type": "string"
+        },
+        "exists": {
+          "type": "boolean"
+        },
+        "service": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "enum": ["running", "stopped", "absent"]
+        },
+        "action": {
+          "type": "string",
+          "enum": ["stop_service", "delete_service", "modify_binary", "corrupt_policy_cache"]
+        },
+        "target": {
+          "type": "string"
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "include_etw": {
+          "type": "boolean"
+        },
+        "marker": {
+          "type": "string"
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "drop" } } },
+          "then": { "required": ["dest"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "run" } } },
+          "then": { "required": ["path"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "run_script" } } },
+          "then": { "required": ["script"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "install_msi" } } },
+          "then": { "required": ["msi"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "apply_policy" } } },
+          "then": { "required": ["policy"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "set_mode" } } },
+          "then": { "required": ["mode"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "wait" } } },
+          "then": { "required": ["seconds"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "expect_event" } } },
+          "then": { "required": ["event_type"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "expect_os_event" } } },
+          "then": { "required": ["channel", "event_id"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "expect_file" } } },
+          "then": { "required": ["path", "exists"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "expect_service" } } },
+          "then": { "required": ["service", "state"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "tamper" } } },
+          "then": { "required": ["action", "target"] }
+        }
+      ]
+    }
+  }
+}

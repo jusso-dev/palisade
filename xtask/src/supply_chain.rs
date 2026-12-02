@@ -47,7 +47,7 @@ pub const SAFE_TO_DEPLOY: &[&str] = &[
 ];
 
 /// Workspace crates that only run on developer machines and in CI.
-pub const SAFE_TO_RUN: &[&str] = &["xtask"];
+pub const SAFE_TO_RUN: &[&str] = &["palisade-vmtest", "xtask"];
 
 /// Third-party crates that appear in more than one version, with their
 /// versions, from `cargo metadata` (all features, every platform).

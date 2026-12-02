@@ -384,10 +384,12 @@ local Windows VM, set that variable to the absolute path of a signed framework A
 Fixture updates require a verified APPX row with its package family name. Diagnostic
 runs can omit the package.
 
-### What still needs real VMs
+### Local hypervisor harness, scenario DSL, and E8 matrix
 
-These scenarios are listed and always skipped on hosted runners, with the reason. They need the
-hypervisor back ends, image builds and scenario DSL that the rest of #26 describes:
+Scenarios that need things a hosted runner cannot do (reboots, Server Core, a domain controller,
+a multi-session host, sysprep, or `--test-signing` kernel driver loads) are tagged `local-only` so
+hosted runners skip them with their recorded JUnit reason while local developers run them on real
+VMs through `crates/palisade-vmtest`:
 
 | Scenario | Why not on a hosted runner |
 |---|---|
@@ -398,8 +400,28 @@ hypervisor back ends, image builds and scenario DSL that the rest of #26 describ
 | `sysprep-clone` | Needs sysprep and a second VM |
 | `driver-test-signing` | Needs test signing on, Secure Boot off and a reboot (#8) |
 
-The E8 file-type by location matrix, run-as-user execution checks, ETW traces and the
-`VmBackend` trait are also still to come in #26.
+The dev-only crate [`crates/palisade-vmtest`](../crates/palisade-vmtest/README.md) (never linked
+into shipped binaries) implements the `VmBackend` trait (`QemuKvmBackend`, `HyperVBackend`,
+`VirtualizationBackend`, and `MockVmBackend`), unattended base-image provisioning, the declarative
+YAML scenario DSL validated against `schemas/vm/scenario.v1.json`, the test-only
+`pal-guest-helper` execution verifier, and the Essential Eight 16 file-type by location matrix:
+
+```sh
+cargo xtask vm image build --os win11-24h2 --arch x64 --iso /path/to/win11.iso [--test-signing]
+cargo xtask vm image list
+cargo xtask vm image delete win11-24h2-x64
+cargo xtask vm test --os win11-24h2 --arch x64 [--scenario <name|path>] [--jobs 2] [--keep]
+cargo xtask vm matrix --profile e8-ml2 --os win11-24h2 --arch x64
+```
+
+Declarative scenarios live under `tests/vm/scenarios/` and validate against
+`schemas/vm/scenario.v1.json` before execution. To prevent broken launchers from being mistaken for
+policy blocks, a `blocked` outcome requires all three proofs: the execution marker file was never
+created, the guest OS returned a policy-block or access-denied error code, and a matching Palisade
+deny event was recorded. Unexpected allows in the E8 matrix fail the command with a non-zero exit
+code and are highlighted in `matrix.html`, `summary.md`, and `junit.xml`. For Linux and Unix host
+setup (QEMU/KVM, ARM64 TCG fallback, and `vfkit`), see
+[docs/dev/unix.md](dev/unix.md#the-vm-test-harness).
 
 ## Property tests
 

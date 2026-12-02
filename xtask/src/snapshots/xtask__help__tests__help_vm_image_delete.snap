@@ -1,0 +1,20 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Delete a locally built Windows VM base image, its manifest, and its credentials
+
+Usage: cargo xtask vm image delete [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+          Name of the image to delete (from `cargo xtask vm image list`)
+
+Options:
+      --store <dir>
+          Directory storing built base images and manifests
+          
+          [default: target/vm-images]
+
+  -h, --help
+          Print help

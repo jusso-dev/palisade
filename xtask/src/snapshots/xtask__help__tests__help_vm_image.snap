@@ -1,0 +1,17 @@
+---
+source: xtask/src/help.rs
+expression: help_for(&path)
+---
+Build, list, or delete disposable Windows VM base images
+
+Usage: cargo xtask vm image <COMMAND>
+
+Commands:
+  build   Provision a disposable Windows base image from an ISO with autounattend.xml and a `clean` snapshot
+  list    List locally built Windows VM base images and their manifests
+  delete  Delete a locally built Windows VM base image, its manifest, and its credentials
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help

@@ -33,6 +33,7 @@
 //! `PALISADE_CORPUS_OUT` set to a folder inside `--out`. Without the
 //! option, it is skipped.
 
+pub mod harness;
 pub mod hosted;
 
 use std::fmt::Write as _;

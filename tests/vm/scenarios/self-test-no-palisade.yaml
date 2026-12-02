@@ -1,0 +1,26 @@
+version: 1
+name: self-test-no-palisade
+description: Harness self-test without Palisade installed; confirms the payload launcher and execution marker succeed cleanly.
+local_only: false
+tags:
+  - self-test
+vars:
+  payload_path: "{{env.TEMP}}\\selftest-probe.exe"
+  marker_path: "{{env.TEMP}}\\selftest-probe.marker"
+steps:
+  - id: drop-probe
+    kind: drop
+    as: paluser
+    dest: "{{vars.payload_path}}"
+    content: "SELFTEST-UNSIGNED-PAYLOAD"
+  - id: run-probe
+    kind: run
+    as: paluser
+    path: "{{vars.payload_path}}"
+    marker: "{{vars.marker_path}}"
+    outcome: allowed
+  - id: verify-marker
+    kind: expect_file
+    as: paladmin
+    path: "{{vars.marker_path}}"
+    exists: true

@@ -84,3 +84,4 @@ allow crates/palisade-agent/src/policy_cache/windows-os-publisher.txt Exact cert
 allow testdata/os-corpus/trust-source-signers.json Exact PE product name and certificate common name recorded for the native OS corpus (#77).
 allow crates/palisade-cli/src/os_ids.rs Windows uninstall registry key paths for offline software inventory enumeration, which the OS matches byte for byte (#73).
 allow packaging/eventlog/Palisade-Agent.man Windows Event Log instrumentation manifest XML namespace required verbatim by wevtutil (#56, #220).
+allow crates/palisade-vmtest/src/os_ids.rs Windows autounattend.xml schema namespaces, setup component names, and OS event-log channel names matched byte for byte (#26).

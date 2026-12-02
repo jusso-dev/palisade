@@ -53,6 +53,10 @@ dev-criteria = "safe-to-run"
 criteria = "safe-to-deploy"
 dev-criteria = "safe-to-run"
 
+[policy.palisade-vmtest]
+criteria = "safe-to-run"
+dev-criteria = "safe-to-run"
+
 [policy.xtask]
 criteria = "safe-to-run"
 dev-criteria = "safe-to-run"

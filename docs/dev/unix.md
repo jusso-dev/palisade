@@ -229,9 +229,78 @@ mock, change the contract with it, so mocks and real behaviour cannot drift apar
 
 ## The VM test harness
 
-End-to-end tests on real Windows run in VMs. The harness, and how to drive it from a Linux host,
-is [#26](https://github.com/jusso-dev/palisade/issues/26) (milestone M1). It is not built yet; this
-section will describe it when it lands.
+End-to-end tests on real Windows run in disposable VMs managed by `crates/palisade-vmtest` and
+driven through `cargo xtask vm` ([#26](https://github.com/jusso-dev/palisade/issues/26), see also
+[testing.md](../testing.md#windows-integration-harness)). From a Linux or Unix host you can run the
+full image builder, declarative scenario runner, and Essential Eight execution matrix without a
+Windows workstation.
+
+### Prerequisites on Linux and Unix hosts
+
+- **Linux x64 / ARM64 (QEMU/KVM):** install QEMU, `qemu-img`, UEFI firmware, and OpenSSH client:
+
+```sh
+# Debian / Ubuntu
+sudo apt install qemu-system-x86 qemu-system-arm qemu-utils ovmf qemu-efi-aarch64 openssh-client
+# Fedora
+sudo dnf install qemu-system-x86 qemu-system-aarch64 qemu-img edk2-ovmf edk2-aarch64 openssh-clients
+```
+
+Add your user to the `kvm` group so `/dev/kvm` is accessible without `sudo`. When running an ARM64
+guest on an x64 host (or without `/dev/kvm`), `QemuKvmBackend` falls back automatically to QEMU TCG
+software emulation and prints a slow-mode notice (expect 5x–15x slower boot and execution times).
+
+- **ARM64 desktop OS hosts:** `--backend virtualization` drives the native ARM64 virtualization
+  framework via `vfkit` (`brew install vfkit`) with UEFI firmware, isolated host-only networking,
+  and OpenSSH transport.
+- **Offline / CI logic checks:** `--backend mock` runs scenarios and the Essential Eight matrix
+  deterministically in memory on any OS without a hypervisor or Windows ISO.
+
+All hypervisor backends block guest internet egress by default (`restrict=on` or an isolated
+private switch) and never mount host-writable shared folders into the guest.
+
+### Building a disposable base image
+
+Supply a Windows installation ISO (evaluation media works) and choose one of the supported profiles
+(`win11-24h2`, `win11-23h2`, `win10-22h2`, `server2022-core`, `server2022`, `server2025-core`,
+`server2025`):
+
+```sh
+cargo xtask vm image build --os win11-24h2 --arch x64 --iso /path/to/win11-24h2.iso
+# For kernel driver testing (#8), enable test signing (turns Secure Boot off):
+cargo xtask vm image build --os win11-24h2 --arch x64 --iso /path/to/win11-24h2.iso --test-signing
+cargo xtask vm image list
+cargo xtask vm image delete win11-24h2-x64
+```
+
+`vm image build` generates `autounattend.xml` with per-image random passwords for `paladmin`
+(Administrators) and `paluser` (standard user), writes credentials host-side only with mode `0600`
+(never logged), enables OpenSSH and WinRM HTTPS, disables automatic Windows Update during tests,
+sets UTC with a `w32tm` time-sync check, trusts the #25 test CA, captures the `clean` snapshot, and
+writes `manifest.json` with SHA-256 digests of the ISO, answer file, and base disk.
+
+### Running scenarios and the E8 matrix
+
+```sh
+# Run one scenario (or omit --scenario to run all scenarios under tests/vm/scenarios/)
+cargo xtask vm test --scenario block-unsigned-exe-in-temp-standard-user --os win11-24h2 --arch x64
+
+# Run scenarios in parallel across linked copy-on-write overlays, keeping disks on failure
+cargo xtask vm test --os win11-24h2 --arch x64 --jobs 2 --keep
+
+# Run the Essential Eight 16 file-type x user-writable location matrix
+cargo xtask vm matrix --profile e8-ml2 --os win11-24h2 --arch x64
+
+# Run offline against the deterministic in-memory mock backend
+cargo xtask vm test --backend mock --os win11-24h2 --arch x64
+cargo xtask vm matrix --backend mock --profile e8-ml2 --os win11-24h2 --arch x64
+```
+
+Each scenario reverts to the `clean` snapshot on a per-run overlay disk and deletes the overlay
+automatically when finished unless `--keep` is passed. Reports (`junit.xml`, `summary.md`, and
+`matrix.html`) and per-scenario evidence (`agent.log`, `event-queue.json`, `evtx/*.evtx`, optional
+`trace.etl`, and failure screenshots) are written under `target/vm-results/<run>/` with all guest
+passwords redacted.
 
 ## Git hooks
 
