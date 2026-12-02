@@ -377,8 +377,7 @@ impl std::error::Error for UpdateStoreError {}
 
 #[derive(Clone, Copy, Debug)]
 struct Reservation {
-    offered_at: Timestamp,
-    reported: bool,
+    last_activity_at: Timestamp,
 }
 
 #[derive(Clone, Debug)]
@@ -546,7 +545,7 @@ impl RolloutRecord {
             .saturating_mul(1_000_000);
         let now_us = now.unix_micros();
         self.in_flight.retain(|_, res| {
-            res.reported || now_us.saturating_sub(res.offered_at.unix_micros()) < ttl_micros
+            now_us.saturating_sub(res.last_activity_at.unix_micros()) < ttl_micros
         });
     }
 
@@ -884,7 +883,7 @@ impl MemoryUpdateStore {
             // Devices already granted an in-flight offer keep receiving it without
             // consuming an extra concurrency or hourly quota slot.
             if let Some(res) = rollout.in_flight.get_mut(&ctx.device) {
-                res.offered_at = ctx.now;
+                res.last_activity_at = ctx.now;
             } else {
                 // Enforce max_concurrent_pct against fleet_size (100 means uncapped).
                 if rollout.throttle.max_concurrent_pct < 100 {
@@ -914,8 +913,7 @@ impl MemoryUpdateStore {
                 rollout.in_flight.insert(
                     ctx.device,
                     Reservation {
-                        offered_at: ctx.now,
-                        reported: false,
+                        last_activity_at: ctx.now,
                     },
                 );
                 rollout.recent_offers.push_back(ctx.now);
@@ -1015,10 +1013,9 @@ impl MemoryUpdateStore {
                 rollout
                     .in_flight
                     .entry(device)
-                    .and_modify(|res| res.reported = true)
+                    .and_modify(|res| res.last_activity_at = now)
                     .or_insert(Reservation {
-                        offered_at: now,
-                        reported: true,
+                        last_activity_at: now,
                     });
             }
 
@@ -1756,7 +1753,7 @@ mod tests {
                 })
                 .is_some()
         );
-        // Once d_active reports Downloading, its slot is NOT reclaimed even past TTL.
+        // Progress reports refresh the reservation TTL so active downloads keep holding the slot.
         store.record_report(
             tenant,
             d_active,
@@ -1765,7 +1762,7 @@ mod tests {
                 state: UpdateState::Downloading,
                 reason: None,
             },
-            ts(72),
+            ts(100),
         );
         assert!(
             store
@@ -1776,9 +1773,24 @@ mod tests {
                     running_version: "0.2.0".parse().unwrap(),
                     arch: Arch::X86_64,
                     fleet_size: 2,
-                    now: ts(500),
+                    now: ts(150),
                 })
                 .is_none()
+        );
+        // Once a non-terminal device stops reporting past TTL, its stale reservation is reclaimed
+        // so silent/decommissioned devices cannot stall the rollout indefinitely.
+        assert!(
+            store
+                .offer_for_device(&DeviceOfferContext {
+                    tenant,
+                    device: d_waiter,
+                    group: None,
+                    running_version: "0.2.0".parse().unwrap(),
+                    arch: Arch::X86_64,
+                    fleet_size: 2,
+                    now: ts(161),
+                })
+                .is_some()
         );
 
         // max_concurrent_pct == 100 bypasses the concurrency cap even when fleet_size == 1.

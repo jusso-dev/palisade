@@ -2211,6 +2211,7 @@ fn discovery_import(id_n: u128) -> palisade_server::discovery::Import {
         rejected_total: 1,
         skipped: 0,
         truncated: false,
+        partial: false,
     }
 }
 

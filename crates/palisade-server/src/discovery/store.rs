@@ -181,13 +181,14 @@ struct Row {
     rejected_count: i64,
     skipped_count: i64,
     truncated: bool,
+    partial: bool,
     rejected: serde_json::Value,
     programs: serde_json::Value,
 }
 
 const SELECT: &str = "SELECT id, source::text AS source, file_name, uploaded_by,
         (extract(epoch FROM uploaded_at) * 1000000)::bigint AS uploaded_at, bytes, sha256,
-        device_name, item_count, rejected_count, skipped_count, truncated, rejected, programs
+        device_name, item_count, rejected_count, skipped_count, truncated, partial, rejected, programs
     FROM palisade.discovery_import";
 
 fn summary(r: &Row) -> Result<ImportSummary, DbError> {
@@ -205,6 +206,7 @@ fn summary(r: &Row) -> Result<ImportSummary, DbError> {
         rejected: uint(r.rejected_count)?,
         skipped: uint(r.skipped_count)?,
         truncated: r.truncated,
+        partial: r.partial,
     })
 }
 
@@ -220,10 +222,10 @@ impl ImportStore for PgImports {
             sqlx::query(
                 "INSERT INTO palisade.discovery_import (id, tenant_id, source, file_name,
                     uploaded_by, uploaded_at, bytes, sha256, device_name, item_count,
-                    rejected_count, skipped_count, truncated, rejected, programs)
+                    rejected_count, skipped_count, truncated, partial, rejected, programs)
                  VALUES ($1, $2, $3::palisade.discovery_source, $4, $5,
                     'epoch'::timestamptz + $6 * interval '1 microsecond', $7, $8, $9, $10, $11,
-                    $12, $13, $14, $15)",
+                    $12, $13, $14, $15, $16)",
             )
             .bind(uuid(import.id))
             .bind(t)
@@ -238,6 +240,7 @@ impl ImportStore for PgImports {
             .bind(int(import.rejected_total)?)
             .bind(int(import.skipped)?)
             .bind(import.truncated)
+            .bind(import.partial)
             .bind(json(&import.rejected)?)
             .bind(json(&import.programs)?)
             .execute(tx.conn())
@@ -313,6 +316,7 @@ impl ImportStore for PgImports {
                 rejected_total: s.rejected,
                 skipped: s.skipped,
                 truncated: s.truncated,
+                partial: s.partial,
             }))
         })
     }

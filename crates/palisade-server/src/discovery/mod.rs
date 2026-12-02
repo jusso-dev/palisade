@@ -106,6 +106,9 @@ pub struct Import {
     pub skipped: u64,
     /// The item limit stopped the read.
     pub truncated: bool,
+    /// The offline scanner reported incomplete coverage (distinct from server truncation).
+    #[serde(default)]
+    pub partial: bool,
 }
 
 impl Import {
@@ -125,6 +128,7 @@ impl Import {
             rejected: self.rejected_total,
             skipped: self.skipped,
             truncated: self.truncated,
+            partial: self.partial,
         }
     }
 }
@@ -157,6 +161,9 @@ pub struct ImportSummary {
     pub skipped: u64,
     /// Whether the item limit stopped the read.
     pub truncated: bool,
+    /// Whether the offline scanner reported incomplete coverage.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// What an upload is and who sent it.
@@ -216,8 +223,12 @@ pub fn run(
         .device_name
         .map(|d| label_text("the device name", d))
         .transpose()?;
-    let (outcome, device_name) = match upload.source {
-        DiscoverySource::Evtx => (parse::evtx::import(data, mappings, limits)?, device_name),
+    let (outcome, device_name, partial) = match upload.source {
+        DiscoverySource::Evtx => (
+            parse::evtx::import(data, mappings, limits)?,
+            device_name,
+            false,
+        ),
         DiscoverySource::Csv => {
             let builtin;
             let profile = match upload.csv_profile {
@@ -227,15 +238,20 @@ pub fn run(
                     &builtin
                 }
             };
-            (parse::csv::import(data, profile, limits)?, device_name)
+            (
+                parse::csv::import(data, profile, limits)?,
+                device_name,
+                false,
+            )
         }
         DiscoverySource::Osquery => (
             parse::osquery::import(data, device_name.as_deref(), limits)?,
             device_name,
+            false,
         ),
         DiscoverySource::OfflineScan => {
             let scan = parse::scan::import_with_key(data, limits, upload.scan_key_sha256)?;
-            (scan.outcome, Some(scan.device.name))
+            (scan.outcome, Some(scan.device.name), scan.partial)
         }
     };
     Ok(Import {
@@ -253,6 +269,7 @@ pub fn run(
         rejected_total: outcome.rejected_total,
         skipped: outcome.skipped,
         truncated: outcome.truncated,
+        partial,
     })
 }
 

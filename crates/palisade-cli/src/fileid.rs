@@ -668,28 +668,29 @@ fn inspect_identity(
             return Err(identity::IdentifyError::NotAFile);
         }
         let mut file = open_for_hashing(path).map_err(identity::IdentifyError::Open)?;
-        if !file
-            .metadata()
-            .map_err(identity::IdentifyError::Open)?
-            .is_file()
-        {
+        let metadata = file.metadata().map_err(identity::IdentifyError::Open)?;
+        if !metadata.is_file() {
             return Err(identity::IdentifyError::NotAFile);
         }
-        let result = catalog_candidates(&mut file).and_then(|paths| {
-            let mut builder = CatalogStoreBuilder::new(StoreLimits::default());
-            for path in paths {
-                let report = builder.add_file(CatalogSource::System, &path);
-                if report.valid == 0 || !report.errors.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "cannot verify the registered catalog's signed contents",
-                    ));
+        let result = if metadata.len() > ctx.hash_options.max_hash_size {
+            None
+        } else {
+            Some(catalog_candidates(&mut file).and_then(|paths| {
+                let mut builder = CatalogStoreBuilder::new(StoreLimits::default());
+                for path in paths {
+                    let report = builder.add_file(CatalogSource::System, &path);
+                    if report.valid == 0 || !report.errors.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "cannot verify the registered catalog's signed contents",
+                        ));
+                    }
                 }
-            }
-            Ok(builder.build())
-        });
+                Ok(builder.build())
+            }))
+        };
         let context = IdentityContext {
-            catalogs: result.as_ref().ok(),
+            catalogs: result.as_ref().and_then(|res| res.as_ref().ok()),
             ..ctx.clone()
         };
         let mut record = identity::identify_open_with_hash_workers(
@@ -699,7 +700,7 @@ fn inspect_identity(
             &context,
             parallel_hashes,
         )?;
-        if let Err(error) = result {
+        if let Some(Err(error)) = result {
             record.errors.push(identity::IdentityError {
                 tier: Tier::Trust,
                 code: "system_catalog_lookup",
