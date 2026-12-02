@@ -30,7 +30,7 @@ Note: M1 keeps Administrators writable on `%ProgramData%\Palisade` and `HKLM\SOF
 
 The service exposes a single versioned, length-prefixed protobuf endpoint with
 `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, a 64 KiB frame
-cap, and a 3-tier DACL (`O:SYG:SYD:P(A;;GA;;;SY)(A;;0x00120003;;;BA)(A;;0x00120003;;;IU)`):
+cap, and a 3-tier DACL (`O:SYG:SYD:P(A;;GA;;;SY)(A;;0x00120083;;;BA)(A;;0x00120083;;;IU)`):
 
 | Tier | Caller Identity | Permitted Verbs |
 |---|---|---|

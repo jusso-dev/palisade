@@ -60,10 +60,10 @@ pub const MAX_LOGLEVEL_DURATION_SECS: u32 = 86_400;
 pub const MAX_ETL_DURATION_SECS: u32 = 600;
 
 /// Windows SDDL for [`PIPE`]: `LocalSystem` gets full control, built-in
-/// Administrators and Interactive Users get connect/read/write/read-control
-/// (`0x0012_0003`). `FILE_APPEND_DATA` (which aliases `FILE_CREATE_PIPE_INSTANCE`)
+/// Administrators and Interactive Users get connect/read/write/read-attributes/read-control
+/// (`0x0012_0083`). `FILE_APPEND_DATA` (which aliases `FILE_CREATE_PIPE_INSTANCE`)
 /// is never granted to non-SYSTEM callers.
-pub const PIPE_SDDL_V1: &str = "O:SYG:SYD:P(A;;GA;;;SY)(A;;0x00120003;;;BA)(A;;0x00120003;;;IU)";
+pub const PIPE_SDDL_V1: &str = "O:SYG:SYD:P(A;;GA;;;SY)(A;;0x00120083;;;BA)(A;;0x00120083;;;IU)";
 
 /// Caller privilege tier verified by the service from the OS pipe token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

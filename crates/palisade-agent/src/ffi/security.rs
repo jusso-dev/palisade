@@ -150,7 +150,7 @@ const PIPE_SDDL: &str = palisade_proto::local::PIPE_SDDL_V1;
 
 /// Creates the versioned local IPC endpoint (`\\.\pipe\palisade.agent.v1`)
 /// under the 3-tier DACL (`SYSTEM` full, `Administrators` and `Interactive`
-/// connect/read/write/read-control). `FILE_APPEND_DATA` aliases
+/// connect/read/write/read-attributes/read-control). `FILE_APPEND_DATA` aliases
 /// `FILE_CREATE_PIPE_INSTANCE` and is never granted to non-SYSTEM callers.
 pub(crate) fn diagnostic_pipe(
     first: bool,
@@ -618,9 +618,14 @@ mod tests {
         assert_eq!(acl[0].sid, Some(well_known::LOCAL_SYSTEM));
         assert_eq!(acl[0].mask, 0x1000_0000); // GENERIC_ALL
         assert_eq!(acl[1].sid, Some(well_known::ADMINISTRATORS));
-        assert_eq!(acl[1].mask, 0x0012_0003);
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, READ_CONTROL, SYNCHRONIZE,
+        };
+        let client_access =
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+        assert_eq!(acl[1].mask, client_access);
         assert_eq!(acl[2].sid, Some(well_known::INTERACTIVE));
-        assert_eq!(acl[2].mask, 0x0012_0003);
+        assert_eq!(acl[2].mask, client_access);
     }
 
     #[test]

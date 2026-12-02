@@ -16,7 +16,7 @@ use std::{
 use tokio::net::windows::named_pipe::NamedPipeClient;
 use windows_sys::Win32::{
     Storage::FileSystem::{
-        FILE_FLAG_OVERLAPPED, FILE_READ_DATA, FILE_WRITE_DATA, READ_CONTROL,
+        FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, READ_CONTROL,
         SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
     },
     System::{
@@ -26,6 +26,10 @@ use windows_sys::Win32::{
 };
 
 use crate::fsctx::{acl::SecurityDescriptor, sid::well_known};
+
+/// Individual client rights for opening the pipe and reading its identity.
+const CLIENT_ACCESS: u32 =
+    FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
 
 fn valid_local_pipe_name(name: &str) -> bool {
     name.strip_prefix(r"\\.\pipe\").is_some_and(|tail| {
@@ -84,20 +88,37 @@ impl PipeServerProcess {
         let file = File::options()
             .read(true)
             .write(true)
-            .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | READ_CONTROL | SYNCHRONIZE)
+            .access_mode(CLIENT_ACCESS)
             .share_mode(0)
             .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
             .custom_flags(FILE_FLAG_OVERLAPPED)
-            .open(name)?;
+            .open(name)
+            .map_err(|error| {
+                // Keep the native busy code for the caller's bounded retry.
+                if error.raw_os_error() == Some(231) {
+                    error
+                } else {
+                    io::Error::new(error.kind(), format!("open local diagnostic pipe: {error}"))
+                }
+            })?;
         let mut server_pid = 0;
         // SAFETY: live pipe handle and writable PID output. The handle remains open.
         if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &raw mut server_pid) } == 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!("query pipe server PID: {error}"),
+            ));
         }
         if server_pid != self.pid {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let descriptor = super::security::read_descriptor(&file)?;
+        let descriptor = super::security::read_descriptor(&file).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("read pipe security descriptor: {error}"),
+            )
+        })?;
         if SecurityDescriptor::from_self_relative(&descriptor)
             .ok()
             .and_then(|sd| sd.owner)
