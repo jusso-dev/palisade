@@ -25,6 +25,12 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// Largest per-listener request body limit, in bytes (1 GiB). Larger
 /// uploads belong to a streaming route class of their own.
 const MAX_BODY_LIMIT: u64 = 1024 * 1024 * 1024;
+/// Upper bound on configurable discovery import size cap (16 GiB; default is 2 GiB, #73).
+const MAX_DISCOVERY_IMPORT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Upper bound on configurable discovery items per import.
+const MAX_DISCOVERY_IMPORT_ITEMS: u64 = 10_000_000;
+/// Upper bound on configurable listed rejected rows per import.
+const MAX_DISCOVERY_REJECTED_LISTED: u64 = 100_000;
 const MAX_REQUEST_TIMEOUT_SECS: u64 = 3600;
 const MAX_GRACE_SECS: u64 = 3600;
 /// The clock health check (#224): the default largest offset from NTP
@@ -60,6 +66,15 @@ struct RawConfig {
     log: RawLog,
     database: Option<RawDatabase>,
     clock: RawClock,
+    discovery: RawDiscovery,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawDiscovery {
+    max_import_bytes: Option<u64>,
+    max_import_items: Option<u64>,
+    max_rejected_listed: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -398,6 +413,42 @@ pub struct Config {
     pub database: Option<DatabaseSettings>,
     /// The clock health check.
     pub clock: ClockSettings,
+    /// Imported and offline discovery settings (#73).
+    pub discovery: DiscoverySettings,
+}
+
+/// Validated `[discovery]` settings (#73).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscoverySettings {
+    /// Maximum upload size per discovery import, in bytes (default 2 GiB).
+    pub max_import_bytes: usize,
+    /// Maximum items retained per discovery import.
+    pub max_import_items: usize,
+    /// Maximum rejected rows listed in an import response.
+    pub max_rejected_listed: usize,
+}
+
+impl DiscoverySettings {
+    /// Converts these settings into [`palisade_proto::discovery::Limits`].
+    #[must_use]
+    pub const fn limits(self) -> palisade_proto::discovery::Limits {
+        palisade_proto::discovery::Limits {
+            max_bytes: self.max_import_bytes,
+            max_items: self.max_import_items,
+            max_rejected_listed: self.max_rejected_listed,
+        }
+    }
+}
+
+impl Default for DiscoverySettings {
+    fn default() -> Self {
+        let d = palisade_proto::discovery::Limits::DEFAULT;
+        Self {
+            max_import_bytes: d.max_bytes,
+            max_import_items: d.max_items,
+            max_rejected_listed: d.max_rejected_listed,
+        }
+    }
 }
 
 /// The clock health check (#224, ISM-0988): which NTP servers to compare
@@ -569,6 +620,15 @@ fn apply_env(
         }
         ["CLOCK", "CHECK_INTERVAL_SECS"] => {
             set_env_int(&mut raw.clock.check_interval_secs, name, value, errors);
+        }
+        ["DISCOVERY", "MAX_IMPORT_BYTES"] => {
+            set_env_int(&mut raw.discovery.max_import_bytes, name, value, errors);
+        }
+        ["DISCOVERY", "MAX_IMPORT_ITEMS"] => {
+            set_env_int(&mut raw.discovery.max_import_items, name, value, errors);
+        }
+        ["DISCOVERY", "MAX_REJECTED_LISTED"] => {
+            set_env_int(&mut raw.discovery.max_rejected_listed, name, value, errors);
         }
         ["DATABASE", "MIGRATION", key] => {
             if !matches!(*key, "USER" | "PASSWORD_FILE") {
@@ -750,6 +810,7 @@ fn validate(
     };
 
     let clock = validate_clock(raw.clock, errors);
+    let discovery = validate_discovery(raw.discovery, errors);
 
     let start = errors.len();
     let database = raw
@@ -765,8 +826,43 @@ fn validate(
         log_level: log_level?,
         database,
         clock: clock?,
+        discovery: discovery?,
     };
     database_ok.then_some(config)
+}
+
+fn validate_discovery(raw: RawDiscovery, errors: &mut Vec<String>) -> Option<DiscoverySettings> {
+    let start = errors.len();
+    let defaults = palisade_proto::discovery::Limits::DEFAULT;
+    let max_bytes_u64 = raw.max_import_bytes.unwrap_or(defaults.max_bytes as u64);
+    let max_bytes_cap = MAX_DISCOVERY_IMPORT_BYTES.min(usize::MAX as u64);
+    if max_bytes_u64 == 0 || max_bytes_u64 > max_bytes_cap {
+        errors.push(format!(
+            "discovery.max_import_bytes: must be between 1 and {max_bytes_cap}, got {max_bytes_u64}"
+        ));
+    }
+    let max_items_u64 = raw.max_import_items.unwrap_or(defaults.max_items as u64);
+    if max_items_u64 == 0 || max_items_u64 > MAX_DISCOVERY_IMPORT_ITEMS {
+        errors.push(format!(
+            "discovery.max_import_items: must be between 1 and {MAX_DISCOVERY_IMPORT_ITEMS}, got {max_items_u64}"
+        ));
+    }
+    let max_rejected_u64 = raw
+        .max_rejected_listed
+        .unwrap_or(defaults.max_rejected_listed as u64);
+    if max_rejected_u64 == 0 || max_rejected_u64 > MAX_DISCOVERY_REJECTED_LISTED {
+        errors.push(format!(
+            "discovery.max_rejected_listed: must be between 1 and {MAX_DISCOVERY_REJECTED_LISTED}, got {max_rejected_u64}"
+        ));
+    }
+    if errors.len() != start {
+        return None;
+    }
+    Some(DiscoverySettings {
+        max_import_bytes: usize::try_from(max_bytes_u64).ok()?,
+        max_import_items: usize::try_from(max_items_u64).ok()?,
+        max_rejected_listed: usize::try_from(max_rejected_u64).ok()?,
+    })
 }
 
 fn validate_clock(raw: RawClock, errors: &mut Vec<String>) -> Option<ClockSettings> {
@@ -1319,6 +1415,11 @@ impl Config {
                 "ntp_servers": self.clock.ntp_servers,
                 "max_offset_ms": self.clock.max_offset.as_millis(),
                 "check_interval_secs": self.clock.interval.as_secs(),
+            },
+            "discovery": {
+                "max_import_bytes": self.discovery.max_import_bytes,
+                "max_import_items": self.discovery.max_import_items,
+                "max_rejected_listed": self.discovery.max_rejected_listed,
             },
         })
     }
@@ -1972,5 +2073,50 @@ mod tests {
         let db = l.config.database.unwrap();
         assert!(db.auto_migrate && db.migration.is_some());
         assert_eq!(db.tls, DbTls::VerifyFull);
+    }
+
+    #[test]
+    fn discovery_limits_default_to_two_gib_and_are_configurable() {
+        let def = load_ok(MINIMAL, &[]).config;
+        assert_eq!(
+            def.discovery.max_import_bytes,
+            palisade_proto::discovery::Limits::DEFAULT.max_bytes
+        );
+        assert_eq!(
+            def.discovery.limits(),
+            palisade_proto::discovery::Limits::DEFAULT
+        );
+
+        let text = format!(
+            "{MINIMAL}\n[discovery]\nmax_import_bytes = 1048576\nmax_import_items = 500\nmax_rejected_listed = 50\n"
+        );
+        let cfg = load_ok(&text, &[]).config;
+        assert_eq!(cfg.discovery.max_import_bytes, 1_048_576);
+        assert_eq!(cfg.discovery.max_import_items, 500);
+        assert_eq!(cfg.discovery.max_rejected_listed, 50);
+        let json = cfg.effective_json();
+        assert_eq!(json["discovery"]["max_import_bytes"], 1_048_576);
+
+        let overridden = load_ok(
+            &text,
+            &[
+                ("PALISADE_DISCOVERY__MAX_IMPORT_BYTES", "2097152"),
+                ("PALISADE_DISCOVERY__MAX_IMPORT_ITEMS", "1000"),
+                ("PALISADE_DISCOVERY__MAX_REJECTED_LISTED", "25"),
+            ],
+        )
+        .config;
+        assert_eq!(overridden.discovery.max_import_bytes, 2_097_152);
+        assert_eq!(overridden.discovery.max_import_items, 1_000);
+        assert_eq!(overridden.discovery.max_rejected_listed, 25);
+
+        for (extra, want) in [
+            ("max_import_bytes = 0", "discovery.max_import_bytes"),
+            ("max_import_items = 0", "discovery.max_import_items"),
+            ("max_rejected_listed = 0", "discovery.max_rejected_listed"),
+        ] {
+            let errs = load_err(&format!("{MINIMAL}\n[discovery]\n{extra}\n"), &[]);
+            assert!(errs.iter().any(|m| m.contains(want)), "{errs:?}");
+        }
     }
 }

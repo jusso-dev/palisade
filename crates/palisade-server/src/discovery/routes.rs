@@ -25,11 +25,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::token::{TokenStore, VerifiedToken};
-use axum::body::Bytes;
-use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Router};
 use palisade_proto::discovery::csv::Profile;
 use palisade_proto::discovery::{DiscoverySource, ImportError, Limits};
@@ -39,7 +39,7 @@ use palisade_proto::pki::Clock;
 use serde_json::json;
 
 use super::store::ImportStore;
-use super::{Upload, files, label, merge, run};
+use super::{Upload, files, forwarded_items_from_events, label, merge, run};
 use crate::apps::{Evidence, grouping};
 use crate::enrol::MemoryEvents;
 use crate::enrol::repo::{FileRepository, MemoryRepository};
@@ -80,7 +80,7 @@ impl DevDiscovery {
         Router::new()
             .route(
                 &format!("/api/v1/groups/{group}/discovery/imports"),
-                axum::routing::post(upload),
+                post(upload).layer(DefaultBodyLimit::disable()),
             )
             .layer(Extension(group))
             .route_layer(axum::middleware::from_fn_with_state(
@@ -93,12 +93,46 @@ impl DevDiscovery {
     /// The routes.
     pub fn routes(self) -> Router {
         Router::new()
-            .route("/dev/v1/discovery/imports", get(list).post(upload))
+            .route(
+                "/dev/v1/discovery/imports",
+                get(list).post(upload).layer(DefaultBodyLimit::disable()),
+            )
+            .route(
+                "/dev/v1/ingest/forwarded",
+                post(ingest_forwarded).layer(DefaultBodyLimit::disable()),
+            )
             .route("/dev/v1/discovery/imports/{id}", get(one))
             .route("/dev/v1/discovery/files", get(discovered))
             .route("/dev/v1/discovery/recommendations", get(recommendations))
             .with_state(self)
     }
+}
+
+/// Reads a request body incrementally up to `max_bytes`, failing closed with
+/// `413 Payload Too Large` as soon as declared `Content-Length` or streamed
+/// bytes exceed `max_bytes`.
+pub(crate) async fn read_body_bounded(
+    headers: &HeaderMap,
+    body: Body,
+    max_bytes: usize,
+) -> Result<axum::body::Bytes, Box<Response>> {
+    if let Some(len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && len > max_bytes as u64
+    {
+        return Err(Box::new(problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("{len} bytes is over the import limit"),
+        )));
+    }
+    axum::body::to_bytes(body, max_bytes).await.map_err(|_| {
+        Box::new(problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("upload exceeds the {max_bytes}-byte import limit"),
+        ))
+    })
 }
 
 fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
@@ -162,23 +196,63 @@ pub(crate) fn new_id(now: Timestamp) -> Option<Uuid7> {
     Uuid7::from_bytes(bytes)
 }
 
+async fn ingest_forwarded(
+    State(s): State<DevDiscovery>,
+    RawQuery(raw): RawQuery,
+    group: Option<Extension<Uuid7>>,
+    caller: Option<Extension<VerifiedToken>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    upload_with_source(
+        s,
+        raw,
+        Some(DiscoverySource::Forwarded),
+        Some("forwarded.log"),
+        group,
+        caller,
+        headers,
+        body,
+    )
+    .await
+}
+
 async fn upload(
     State(s): State<DevDiscovery>,
     RawQuery(raw): RawQuery,
     group: Option<Extension<Uuid7>>,
     caller: Option<Extension<VerifiedToken>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
+) -> Response {
+    upload_with_source(s, raw, None, None, group, caller, headers, body).await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared Axum handler helper for discovery and forwarded HTTP ingest"
+)]
+async fn upload_with_source(
+    s: DevDiscovery,
+    raw: Option<String>,
+    forced_source: Option<DiscoverySource>,
+    default_file_name: Option<&str>,
+    group: Option<Extension<Uuid7>>,
+    caller: Option<Extension<VerifiedToken>>,
+    headers: HeaderMap,
+    body: Body,
 ) -> Response {
     let q = query(raw.as_deref());
     let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-    let Some(source) = get("source").as_deref().and_then(DiscoverySource::parse) else {
+    let Some(source) =
+        forced_source.or_else(|| get("source").as_deref().and_then(DiscoverySource::parse))
+    else {
         return problem(
             StatusCode::BAD_REQUEST,
-            "`source` must be evtx, csv, osquery or offline_scan",
+            "`source` must be evtx, csv, osquery, offline_scan or forwarded",
         );
     };
-    let Some(file_name) = get("file_name") else {
+    let Some(file_name) = get("file_name").or_else(|| default_file_name.map(str::to_owned)) else {
         return problem(StatusCode::BAD_REQUEST, "`file_name` is required");
     };
     let header = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
@@ -199,10 +273,6 @@ async fn upload(
         }
         None => None,
     };
-    let at = s.clock.now();
-    let Some(id) = new_id(at) else {
-        return problem(StatusCode::INTERNAL_SERVER_ERROR, "no import ID");
-    };
     let device = get("device");
     let scan_key_sha256 = match get("scan_key_sha256")
         .map(|pin| pin.parse::<Sha256Hex>())
@@ -210,6 +280,14 @@ async fn upload(
     {
         Ok(pin) => pin,
         Err(_) => return problem(StatusCode::BAD_REQUEST, "invalid scan_key_sha256"),
+    };
+    let body = match read_body_bounded(&headers, body, s.limits.max_bytes).await {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
+    let at = s.clock.now();
+    let Some(id) = new_id(at) else {
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, "no import ID");
     };
     let (mappings, limits) = (Arc::clone(&s.mappings), s.limits);
     let imported = tokio::task::spawn_blocking(move || {
@@ -291,16 +369,21 @@ async fn discovered(State(s): State<DevDiscovery>) -> Response {
 }
 
 async fn recommendations(State(s): State<DevDiscovery>) -> Response {
-    let items = match s.imports.items(s.tenant).await {
+    let mut items = match s.imports.items(s.tenant).await {
         Ok(i) => i,
         Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, e.0),
     };
     let mut evidence = Evidence::default();
-    for e in s.events.events() {
-        if e.tenant_id == s.tenant {
-            evidence.add_event(&e);
-        }
+    let tenant_events: Vec<_> = s
+        .events
+        .events()
+        .into_iter()
+        .filter(|e| e.tenant_id == s.tenant)
+        .collect();
+    for e in &tenant_events {
+        evidence.add_event(e);
     }
+    items.extend(forwarded_items_from_events(&tenant_events));
     // One lookup per file. Only a whole-file SHA-256 names a stored
     // identity: an Authenticode digest never does.
     let shas: BTreeSet<Sha256Hex> = evidence

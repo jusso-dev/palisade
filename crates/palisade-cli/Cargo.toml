@@ -30,10 +30,11 @@ zeroize = { workspace = true }
 libc = { workspace = true }
 
 # On Windows, the OS-backed reads: the final path, the mark-of-the-web, the
-# file system context and the OS trust cross-check.
+# file system context, writable-path ACLs, installed software and OS trust.
 [target.'cfg(windows)'.dependencies]
-palisade-fileid = { workspace = true, features = ["content-rules", "os-trust", "pipe-client"] }
+palisade-fileid = { workspace = true, features = ["content-rules", "file-security", "os-trust", "pipe-client"] }
 tokio = { workspace = true, features = ["rt", "time", "io-util", "net"] }
+windows-registry = { workspace = true }
 windows-service = { workspace = true }
 
 [dev-dependencies]

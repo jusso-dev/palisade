@@ -779,9 +779,87 @@ async fn dev_routes_refuse_bad_uploads() {
     )
     .await;
     assert_eq!(res.0, StatusCode::CREATED, "{}", res.1);
-    // Over the limit.
+    // Over the limit (both unannounced streaming body and declared Content-Length).
     let mut small = dev();
     small.limits.max_bytes = 4;
-    let (s, _) = call(&small.routes(), post("source=csv&file_name=a", "Timestamp")).await;
+    let small_app = small.routes();
+    let (s, _) = call(&small_app, post("source=csv&file_name=a", "Timestamp")).await;
     assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    let declared_req = Request::post("/dev/v1/discovery/imports?source=csv&file_name=a")
+        .header(axum::http::header::CONTENT_LENGTH, "1024")
+        .body(Body::from("ab"))
+        .unwrap();
+    let (s, _) = call(&small_app, declared_req).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn forwarded_http_ingest_tags_source_forwarded_and_triggers_imported_only_guardrail() {
+    use crate::recommend::guard::{self, Context, Destination, GuardId, Settings, Severity};
+
+    let state = dev();
+    let app = state.clone().routes();
+    let hash = hex(11);
+    let payload = format!(
+        "<134>1 2026-11-30T12:00:00Z EDGE-A collector - - - \
+         CEF:0|Collector|Sensor|1.0|3076|AppBlock|7|filePath=C:\\\\Tools\\\\app.exe fileHashSha256={hash} act=block\n\
+         <134>1 2026-11-30T12:00:01Z EDGE-B collector - - - \
+         CEF:0|Collector|Sensor|1.0|3076|AppBlock|7|filePath=C:\\\\Tools\\\\app.exe fileHashSha256={hash} act=block\n\
+         <134>1 2026-11-30T12:00:02Z EDGE-A collector - - - \
+         CEF:0|Collector|Sensor|1.0|3076|AppBlock|7|filePath=C:\\\\Tools\\\\app.exe fileHashSha256={hash} act=block\n\
+         <134>1 2026-11-30T12:00:03Z EDGE-B collector - - - \
+         CEF:0|Collector|Sensor|1.0|3076|AppBlock|7|filePath=C:\\\\Tools\\\\app.exe fileHashSha256={hash} act=block\n\
+         <134>1 2026-11-30T12:00:04Z EDGE-A collector - - - \
+         CEF:0|Collector|Sensor|1.0|3076|AppBlock|7|filePath=C:\\\\Tools\\\\app.exe fileHashSha256={hash} act=block\n\
+         <134>1 2026-11-30T12:00:05Z EDGE-B collector - - - \
+         CEF:0|Collector|Sensor|1.0|3076|AppBlock|7|filePath=C:\\\\Tools\\\\app.exe fileHashSha256={hash} act=block\n"
+    );
+
+    let req = Request::post("/dev/v1/ingest/forwarded")
+        .header("x-palisade-uploader", "syslog-relay")
+        .body(Body::from(payload))
+        .unwrap();
+    let (status, body) = call(&app, req).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["import"]["source"], "forwarded");
+    assert_eq!(body["import"]["items"], 6);
+
+    let (status, recs) = call(
+        &app,
+        Request::get("/dev/v1/discovery/recommendations")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recs}");
+    let rec = &recs["recommendations"][0];
+    assert_eq!(rec["sources"], serde_json::json!(["forwarded"]));
+    assert_eq!(rec["imported_only"], true);
+    assert_eq!(rec["auto_approvable"], false);
+    assert_eq!(rec["confidence"], confidence(DiscoverySource::Forwarded));
+
+    // Verify guardrail G019 holds forwarded-only evidence.
+    let items = state.imports.items(tenant()).await.unwrap();
+    let mut ev = Evidence::default();
+    let prov = merge(&mut ev, tenant(), &items);
+    let report = recommend_all(&ev);
+    let results = guard::check(
+        &report.recommendations[0],
+        &Context {
+            evidence: &ev,
+            current: None,
+            destination: &Destination::default(),
+            simulation: None,
+            catalogue: None,
+            malicious_files: None,
+            provenance: Some(&prov),
+        },
+        &Settings::default(),
+    );
+    assert!(
+        results
+            .iter()
+            .any(|r| r.id == GuardId::ImportedOnlyEvidence && r.severity == Severity::Hold),
+        "{results:?}"
+    );
 }

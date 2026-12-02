@@ -47,7 +47,7 @@ use palisade_proto::discovery::{
     self as parse, Action, DiscoveryItem, DiscoverySource, ImportError, InstalledProgram, Limits,
     Rejected,
 };
-use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
+use palisade_proto::events::{Event, HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use palisade_proto::mapping::MappingSet;
 use serde::{Deserialize, Serialize};
 
@@ -68,9 +68,22 @@ pub const fn confidence(source: DiscoverySource) -> u8 {
     match source {
         DiscoverySource::Evtx => 70,
         DiscoverySource::OfflineScan => 60,
-        DiscoverySource::Osquery => 50,
+        DiscoverySource::Osquery | DiscoverySource::Forwarded => 50,
         DiscoverySource::Csv => 40,
     }
+}
+
+/// Extracts [`DiscoveryItem`]s tagged [`DiscoverySource::Forwarded`] from any
+/// forwarded canonical events stored in an event journal (#73).
+#[must_use]
+pub fn forwarded_items_from_events<'a>(
+    events: impl IntoIterator<Item = &'a Event>,
+) -> Vec<DiscoveryItem> {
+    events
+        .into_iter()
+        .filter(|e| parse::is_forwarded_event(e))
+        .filter_map(parse::forwarded::item_from_event)
+        .collect()
 }
 
 /// One stored upload.
@@ -244,6 +257,10 @@ pub fn run(
             let scan = parse::scan::import_with_key(data, limits, upload.scan_key_sha256)?;
             (scan.outcome, Some(scan.device.name))
         }
+        DiscoverySource::Forwarded => (
+            parse::forwarded::import(data, device_name.as_deref(), upload.at, limits)?,
+            device_name,
+        ),
     };
     Ok(Import {
         group: None,

@@ -41,8 +41,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{Path, RawQuery, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -101,7 +101,10 @@ impl DevBaselines {
         Router::new()
             .route("/dev/v1/baselines", get(list))
             .route("/dev/v1/baselines/capture", post(capture_device))
-            .route("/dev/v1/baselines/import", post(import_scan))
+            .route(
+                "/dev/v1/baselines/import",
+                post(import_scan).layer(DefaultBodyLimit::disable()),
+            )
             .route("/dev/v1/baselines/{id}", get(one))
             .route("/dev/v1/baselines/{a}/diff/{b}", get(diff))
             .route(
@@ -439,7 +442,7 @@ async fn import_scan(
     State(s): State<DevBaselines>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let q = query(raw.as_deref());
     let Some(name) = q.get("name") else {
@@ -454,6 +457,11 @@ async fn import_scan(
         Ok(pin) => pin,
         Err(_) => return problem(StatusCode::BAD_REQUEST, "invalid scan_key_sha256"),
     };
+    let body =
+        match crate::discovery::routes::read_body_bounded(&headers, body, limits.max_bytes).await {
+            Ok(b) => b,
+            Err(resp) => return *resp,
+        };
     let parsed = tokio::task::spawn_blocking(move || {
         palisade_proto::discovery::scan::import_with_key(&body, limits, scan_key_sha256).map(
             |scan| {

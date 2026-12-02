@@ -111,6 +111,9 @@ struct DevServerArgs {
     /// Operator-owned TOML file pinning the dev update root and staged releases.
     #[arg(long, value_name = "PATH")]
     update_source: Option<PathBuf>,
+    /// Maximum upload size in bytes accepted by discovery and offline-scan import routes (default 2 GiB).
+    #[arg(long, value_name = "BYTES")]
+    discovery_max_bytes: Option<usize>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -431,6 +434,7 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
         databases,
         catalogue,
         update_source,
+        discovery_max_bytes,
     } = args;
     use crate::enrol::{EnrolSettings, dev::DevServer};
     use palisade_proto::events::DnsName;
@@ -468,6 +472,13 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(max_bytes) = *discovery_max_bytes {
+        if max_bytes == 0 {
+            eprintln!("error: --discovery-max-bytes must be at least 1");
+            return ExitCode::from(EXIT_CONFIG);
+        }
+        dev.discovery_limits.max_bytes = max_bytes;
+    }
     if let Some(policy_path) = policy {
         let bytes = match std::fs::read(policy_path) {
             Ok(b) => b,

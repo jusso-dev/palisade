@@ -29,17 +29,31 @@
 
 pub mod archive;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
-    Action, DiscoveryItem, DiscoverySource, ImportError, Limits, MAX_NAME_CHARS, MAX_PATH_CHARS,
-    Outcome, bounded, check_size,
+    Action, DiscoveryItem, DiscoverySource, ImportError, InstalledProgram, Limits, MAX_NAME_CHARS,
+    MAX_PATH_CHARS, Outcome, bounded, check_size,
 };
 use crate::comms::repo::IdentityContent;
 use crate::events::{Sha256Hex, Timestamp};
 
 /// The `schema` of an offline scan.
 pub const SCAN_SCHEMA: &str = "palisade.offline-scan.v1";
+
+/// Maximum roles listed on a scanned device.
+const MAX_DEVICE_ROLES: usize = 64;
+
+/// A user-writable directory discovered by an offline scan (#54, #73).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanWritablePath {
+    /// The directory path (remapped to target drive form when `--root` is used).
+    pub path: String,
+    /// `true` when the directory's ACL could not be read and writability was assumed fail-closed.
+    #[serde(default)]
+    pub unreadable: bool,
+}
 
 /// The scanned device.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -53,6 +67,9 @@ pub struct ScanDevice {
     /// The OS build.
     #[serde(default)]
     pub os_build: Option<String>,
+    /// Server or workstation roles recorded for the device.
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +94,10 @@ struct ScanFile {
     #[serde(default)]
     partial: bool,
     entries: Vec<Entry>,
+    #[serde(default)]
+    programs: Vec<InstalledProgram>,
+    #[serde(default)]
+    writable_paths: Vec<ScanWritablePath>,
 }
 
 /// What a scan file says about the device.
@@ -88,7 +109,9 @@ pub struct Scan {
     pub scanned_at: Timestamp,
     /// The scanner could not inspect every requested file.
     pub partial: bool,
-    /// The entries read, and the rejected ones.
+    /// Optional user-writable directories enumerated during the scan (#54).
+    pub writable_paths: Vec<ScanWritablePath>,
+    /// The entries read, software records, and the rejected ones.
     pub outcome: Outcome,
 }
 
@@ -168,6 +191,19 @@ pub fn import_with_key(
     let name = bounded("device.name", &f.device.name, MAX_NAME_CHARS)
         .map_err(ImportError::Format)?
         .ok_or_else(|| ImportError::Format("device.name is empty".to_owned()))?;
+    if f.device.roles.len() > MAX_DEVICE_ROLES {
+        return Err(ImportError::Format(format!(
+            "device.roles has more than {MAX_DEVICE_ROLES} entries"
+        )));
+    }
+    let mut roles = Vec::with_capacity(f.device.roles.len());
+    for role in &f.device.roles {
+        if let Some(clean) =
+            bounded("device.roles", role, MAX_NAME_CHARS).map_err(ImportError::Format)?
+        {
+            roles.push(clean);
+        }
+    }
     let mut out = Outcome::default();
     for (i, e) in f.entries.into_iter().enumerate() {
         let at = u64::try_from(i).unwrap_or(u64::MAX).saturating_add(1);
@@ -180,10 +216,60 @@ pub fn import_with_key(
             Err(e) => out.reject(&limits, at, e),
         }
     }
+    for program in f.programs.into_iter().take(limits.max_items) {
+        let Ok(Some(prog_name)) = bounded("program.name", &program.name, MAX_NAME_CHARS) else {
+            continue;
+        };
+        let device_name = program
+            .device_name
+            .as_deref()
+            .and_then(|d| {
+                bounded("program.device_name", d, MAX_NAME_CHARS)
+                    .ok()
+                    .flatten()
+            })
+            .or_else(|| Some(name.clone()));
+        let version = program
+            .version
+            .as_deref()
+            .and_then(|v| bounded("program.version", v, MAX_NAME_CHARS).ok().flatten());
+        let publisher = program.publisher.as_deref().and_then(|p| {
+            bounded("program.publisher", p, MAX_NAME_CHARS)
+                .ok()
+                .flatten()
+        });
+        let install_location = program.install_location.as_deref().and_then(|l| {
+            bounded("program.install_location", l, MAX_PATH_CHARS)
+                .ok()
+                .flatten()
+        });
+        out.programs.push(InstalledProgram {
+            device_name,
+            name: prog_name,
+            version,
+            publisher,
+            install_location,
+        });
+    }
+    let mut writable_paths = Vec::with_capacity(f.writable_paths.len().min(limits.max_items));
+    for wp in f.writable_paths.into_iter().take(limits.max_items) {
+        let path = bounded("writable_paths.path", &wp.path, MAX_PATH_CHARS)
+            .map_err(ImportError::Format)?
+            .ok_or_else(|| ImportError::Format("writable_paths.path is empty".to_owned()))?;
+        writable_paths.push(ScanWritablePath {
+            path,
+            unreadable: wp.unreadable,
+        });
+    }
     Ok(Scan {
-        device: ScanDevice { name, ..f.device },
+        device: ScanDevice {
+            name,
+            roles,
+            ..f.device
+        },
         partial: f.partial,
         scanned_at,
+        writable_paths,
         outcome: out,
     })
 }
@@ -271,5 +357,31 @@ mod tests {
             let e = import(s.as_bytes(), Limits::DEFAULT).unwrap_err();
             assert!(e.to_string().contains(what), "{e}");
         }
+    }
+
+    #[test]
+    fn scan_reads_roles_programs_and_writable_paths() {
+        let doc = format!(
+            r#"{{
+                "schema": "{SCAN_SCHEMA}",
+                "scanned_at": "2026-11-24T03:15:22Z",
+                "device": {{"name": "AIRGAP-02", "os": "Windows Server", "os_build": "26100", "roles": ["workstation", "build"]}},
+                "entries": [{{"path": "C:\\Apps\\tool.exe", "sha256": "{a}"}}],
+                "programs": [{{"name": "Example Suite", "version": "2.1.0", "publisher": "Example Org", "install_location": "C:\\Program Files\\Example"}}],
+                "writable_paths": [{{"path": "C:\\Apps\\writable", "unreadable": false}}]
+            }}"#,
+            a = sha('a')
+        );
+        let parsed = import(doc.as_bytes(), Limits::DEFAULT).unwrap();
+        assert_eq!(parsed.device.roles, ["workstation", "build"]);
+        assert_eq!(parsed.outcome.programs.len(), 1);
+        assert_eq!(parsed.outcome.programs[0].name, "Example Suite");
+        assert_eq!(
+            parsed.outcome.programs[0].device_name.as_deref(),
+            Some("AIRGAP-02")
+        );
+        assert_eq!(parsed.writable_paths.len(), 1);
+        assert_eq!(parsed.writable_paths[0].path, r"C:\Apps\writable");
+        assert!(!parsed.writable_paths[0].unreadable);
     }
 }
