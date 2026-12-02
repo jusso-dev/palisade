@@ -1549,7 +1549,7 @@ pub(super) fn has_checked_in_between(
 
 /// A fresh snapshot must carry fresh, explicit results for all three candidate checks.
 #[cfg(any(windows, test))]
-pub(super) fn passes_candidate_checks(
+pub(crate) fn passes_candidate_checks(
     snapshot: &crate::health::Snapshot,
     version: AgentVersion,
     installed_at: Timestamp,

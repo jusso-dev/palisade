@@ -144,13 +144,20 @@ impl HealthSubsystem {
             .then_some(window)
     }
 
-    pub(super) fn check_candidate(
+    // During verification, regular health ticks write the same live checks as
+    // update ticks. Otherwise a regular tick can erase the helper's evidence.
+    pub(super) fn sample(
         &self,
         previous: Option<CommitWindow>,
         report: &ReportSource,
+        regular: bool,
     ) -> Option<CommitWindow> {
-        let window = self.candidate_window()?;
-        let probe = self.selftest_probe.as_ref()?;
+        let (Some(window), Some(probe)) = (self.candidate_window(), &self.selftest_probe) else {
+            if regular && let Some(report) = report() {
+                self.check(&report);
+            }
+            return None;
+        };
         if previous != Some(window) {
             self.nudge.notify_one();
         }
@@ -301,21 +308,13 @@ impl Subsystem for HealthSubsystem {
             update_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_window = None;
             loop {
-                tokio::select! {
+                let regular = tokio::select! {
                     _ = ctx.stopped() => return Ok(()),
-                    _ = update_ticks.tick(), if self.update_journal.is_some() && self.selftest_probe.is_some() => {
-                        if let Some(report) = ctx.report_source() {
-                            let this = Arc::clone(&self);
-                            last_window = tokio::task::spawn_blocking(move || this.check_candidate(last_window, &report))
-                                .await.unwrap_or_default();
-                        }
-                    }
+                    _ = update_ticks.tick(), if self.update_journal.is_some() && self.selftest_probe.is_some() => false,
                     _ = daily_selftest.tick(), if self.selftest_probe.is_some() => {
                         let this = Arc::clone(&self);
                         let _ = tokio::task::spawn_blocking(move || this.run_selftest()).await;
-                        if let Some(report) = ctx.health_report() {
-                            self.check(&report);
-                        }
+                        true
                     }
                     _ = ticks.tick() => {
                         #[cfg(windows)]
@@ -326,10 +325,16 @@ impl Subsystem for HealthSubsystem {
                                 () = probe.refresh(now) => {}
                             }
                         }
-                        if let Some(report) = ctx.health_report() {
-                            self.check(&report);
-                        }
+                        true
                     }
+                };
+                if let Some(report) = ctx.report_source() {
+                    let this = Arc::clone(&self);
+                    last_window = tokio::task::spawn_blocking(move || {
+                        this.sample(last_window, &report, regular)
+                    })
+                    .await
+                    .unwrap_or_default();
                 }
             }
         })

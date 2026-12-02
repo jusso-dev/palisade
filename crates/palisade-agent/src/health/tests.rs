@@ -450,7 +450,15 @@ fn journal_requests_live_checks_only_for_the_candidate_and_retries_failures() {
     )
     .with_selftest_probe(Arc::new(probe))
     .watch_update_journal();
-    let report: ReportSource = Arc::new(|| Some(healthy_report()));
+    let report: ReportSource = Arc::new(|| {
+        let mut report = healthy_report();
+        report.subsystems.push(row(
+            crate::telemetry::NAME,
+            SubsystemStatus::Running,
+            Some(Health::Healthy),
+        ));
+        Some(report)
+    });
     let journal = TransactionJournal::in_dir(&dir);
     let mut tx = UpdateTransaction {
         recovery_instance: None,
@@ -466,20 +474,20 @@ fn journal_requests_live_checks_only_for_the_candidate_and_retries_failures() {
         phase: TransactionPhase::Installing,
         commit_timeout_secs: Some(180),
     };
-    assert!(sub.check_candidate(None, &report).is_none());
+    assert!(sub.sample(None, &report, false).is_none());
     journal.save(&tx).unwrap();
-    assert!(sub.check_candidate(None, &report).is_none());
+    assert!(sub.sample(None, &report, false).is_none());
     tx.phase = TransactionPhase::VerifyingCommit {
         installed_at: started,
         commit_timeout_secs: 180,
     };
     std::mem::swap(&mut tx.from_version, &mut tx.to_version);
     journal.save(&tx).unwrap();
-    assert!(sub.check_candidate(None, &report).is_none());
+    assert!(sub.sample(None, &report, false).is_none());
     assert!(read_snapshot(&dir).unwrap().is_none());
     std::mem::swap(&mut tx.from_version, &mut tx.to_version);
     journal.save(&tx).unwrap();
-    let window = sub.check_candidate(None, &report);
+    let window = sub.sample(None, &report, false);
     assert!(window.is_some());
     let summary = || {
         read_snapshot(&dir)
@@ -491,19 +499,37 @@ fn journal_requests_live_checks_only_for_the_candidate_and_retries_failures() {
     };
     assert_eq!(summary().overall, CheckStatus::Fail);
     std::fs::remove_file(&spool).unwrap();
-    assert_eq!(sub.check_candidate(window, &report), window);
+    // A minute tick can fall between the update tick and the detached
+    // helper's next poll. It must publish the newly healthy checks.
+    assert_eq!(sub.sample(window, &report, true), window);
     let passed = summary();
     assert_eq!(passed.overall, CheckStatus::Ok);
     assert_eq!(passed.checks.len(), 3);
     assert!(passed.ran_at >= started);
     assert!(spool.is_dir());
+    let snapshot = read_snapshot(&dir).unwrap().unwrap();
+    assert!(crate::update::helper::passes_candidate_checks(
+        &snapshot,
+        tx.to_version,
+        started,
+        snapshot.written_at,
+    ));
     tx.phase = TransactionPhase::VerifyingCommit {
         installed_at: palisade_proto::events::Timestamp::MIN,
         commit_timeout_secs: 180,
     };
     journal.save(&tx).unwrap();
-    assert!(sub.check_candidate(window, &report).is_none());
+    assert!(sub.sample(window, &report, false).is_none());
     assert_eq!(passed, summary());
     assert!(sub.last_selftest().is_none());
+    assert!(sub.sample(window, &report, true).is_none());
+    assert!(
+        read_snapshot(&dir)
+            .unwrap()
+            .unwrap()
+            .detail
+            .selftest
+            .is_none()
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
