@@ -77,6 +77,12 @@ function unlockCustomStore() {
     }
 }
 
+function refuseRecovery(stage) {
+    // Only fixed stage names enter the log. Never record arguments or exceptions.
+    Session.Property("PalisadeRecoveryRefusal") = stage;
+    return 3;
+}
+
 // The signed prior MSI invokes the verifier installed by the candidate. The
 // transaction is public. The approval stays in the protected device store.
 function authorizeRecoveryV2() {
@@ -84,18 +90,22 @@ function authorizeRecoveryV2() {
     var database = Session.Property("OriginalDatabase");
     var product = readValue(saved + "ProductCode");
     if (!product || Session.Property("PALISADE_DOWNGRADE_DETECTED").toUpperCase() !== product.toUpperCase() ||
-        Session.Property("WIX_UPGRADE_DETECTED").toUpperCase() !== product.toUpperCase() ||
-        Session.Property("ALLOWDOWNGRADE") !== "1" ||
+        Session.Property("WIX_UPGRADE_DETECTED").toUpperCase() !== product.toUpperCase())
+        return refuseRecovery("related-products");
+    if (Session.Property("ALLOWDOWNGRADE") !== "1" ||
         Session.Property("Installed") || Session.Property("REMOVE") || Session.Property("TRANSFORMS") ||
         Session.Property("PATCH") || Session.Property("UNLOCK_TOKEN") ||
-        !/^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(tx)) return 3;
+        !/^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(tx))
+        return refuseRecovery("entry-properties");
     var oldDir = readValue(saved + "InstallDir") || Session.Property("ProgramFiles64Folder") + "Palisade";
     if (!validators.PALISADE_DATA_DIR.test(oldDir) || !validators.PALISADE_DATA_DIR.test(database) ||
-        /["%\x00-\x1f]/.test(oldDir + database)) return 3;
+        /["%\x00-\x1f]/.test(oldDir + database)) return refuseRecovery("verifier-path");
     try {
         var exe = oldDir.replace(/[\\\/]$/, "") + "\\palisade-updater.exe";
-        return shell.Run('"' + exe + '" --authorize-recovery ' + tx + ' "' + database + '"', 0, true) === 0 ? 1 : 3;
+        if (shell.Run('"' + exe + '" --authorize-recovery ' + tx + ' "' + database + '"', 0, true) !== 0)
+            return refuseRecovery("installed-verifier");
+        return 1;
     } catch (error) {
-        return 3;
+        return refuseRecovery("verifier-launch");
     }
 }

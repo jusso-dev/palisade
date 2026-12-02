@@ -3,12 +3,14 @@
 import argparse
 from datetime import datetime, timedelta
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import ssl
 import subprocess
+import tempfile
 import time
 from urllib.request import Request, urlopen
 
@@ -30,6 +32,71 @@ def read(path):
 
 def timestamp(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+# The package enables Windows Installer logging. Never copy a log or an MSI
+# property into trial evidence: either can contain enrolment or unlock material.
+MSI_ACTIONS = {
+    "FindRelatedProducts", "LaunchConditions", "PreventDowngrade", "KeepServiceTransport",
+    "AuthorizeRecoveryV2", "UnlockCustomStore", "AuthorizeDowngrade", "UnlockForUpgrade",
+    "InstallValidate", "InstallInitialize", "RemoveExistingProducts", "UnlockForUninstall",
+    "StopServices", "DeleteServices", "RemoveFiles", "InstallFiles", "InstallServices",
+    "ConfigureRecovery", "ConfigureRecoveryFlag", "ConfigureWatchdogRecovery", "ConfigureWatchdogRecoveryFlag",
+    "StartServices", "InstallFinalize", "ExecuteAction", "INSTALL",
+}
+
+
+def parse_recovery_msi_log(lines, source, transaction):
+    matched = False
+    actions = []
+    policies = {}
+    refusal = None
+    for line in lines:
+        line = line.strip()
+        matched = matched or bool(source.fullmatch(line)) or (
+            transaction is not None and line == f"Property(S): PALISADE_RECOVERY = {transaction}")
+        action = re.fullmatch(r"Action ended [\d:]+: (\w+)\. Return value 3\.", line)
+        if action and action[1] in MSI_ACTIONS and action[1] not in actions:
+            actions.append(action[1])
+        policy = re.fullmatch(
+            r"MSI \([sc]\) \([^)]*\) \[[\d:.]+\]: Machine policy value "
+            r"'(DisableMsi|DisableRollback|DisableUserInstalls)' is ([012])", line, re.I | re.ASCII)
+        if policy:
+            policies[policy[1].lower()] = int(policy[2])
+        stage = re.fullmatch(r"Property\([SC]\): PalisadeRecoveryRefusal = "
+                             r"(related-products|entry-properties|verifier-path|installed-verifier|verifier-launch)", line)
+        if stage:
+            refusal = stage[1]
+    if matched:
+        return {"log": "matched", "failed_actions": actions, "machine_policy": policies, "refusal": refusal}
+    return None
+
+
+def recovery_msi_diagnostics(folders, previous, since, transaction=None):
+    source = re.compile(
+        r"(?:\*{7} Product: |Property\([SC]\): OriginalDatabase = |"
+        r"MSI \([sc]\) \([^)]*\) \[[\d:.]+\]: Original package ==> )"
+        + re.escape(str(previous)), re.IGNORECASE)
+    for folder in folders:
+        for path in folder.glob("MSI*.LOG"):
+            try:
+                if path.stat().st_mtime < since:
+                    continue
+                with path.open("rb") as stream:
+                    prefix = stream.read(2)
+                    stream.seek(0)
+                    encoding = "utf-8-sig"
+                    if prefix in (b"\xff\xfe", b"\xfe\xff"):
+                        encoding = "utf-16"
+                    elif prefix.endswith(b"\0"):
+                        encoding = "utf-16-le"
+                    with io.TextIOWrapper(stream, encoding=encoding, errors="replace") as lines:
+                        diagnostic = parse_recovery_msi_log(lines, source, transaction)
+                    if diagnostic:
+                        return diagnostic
+            except OSError:
+                continue
+    return {"log": "unavailable"}
 
 
 def fields(stream):
@@ -246,7 +313,13 @@ def trial(args, evidence):
                 if state in ("failed", "succeeded", "rolled_back"):
                     evidence["terminal"] = state
                     if state != outcome:
-                        raise ValueError(f"expected {outcome}, got {state}: {entry.get('reason')}")
+                        reason = entry.get("reason") or ""
+                        if "commit timed out: self-tests failed;" in reason:
+                            evidence["commit_timeout"] = "self_tests"
+                        code = re.search(r"rollback incomplete: previous MSI msiexec failed with exit code (\d{1,5})\b", reason)
+                        if code:
+                            evidence["rollback_msi_exit"] = int(code[1])
+                        raise ValueError(f"expected {outcome}, got {state}")
                     terminal = entry
 
             if terminal and after_terminal:
@@ -295,10 +368,19 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     evidence = {"scenario": args.scenario, "result": "failed"}
+    started = time.time()
     try:
         trial(args, evidence)
     except Exception as error:
-        evidence["error"] = str(error)
+        if args.scenario == "self-update-rollback":
+            windows = Path(os.environ["SystemRoot"])
+            previous = Path(os.environ["ProgramData"]) / "Palisade/data/update/previous/previous.msi"
+            diagnostic = recovery_msi_diagnostics(
+                [windows / "Temp", windows / "SystemTemp", Path(tempfile.gettempdir())],
+                previous, started, evidence.get("recovery_transaction"))
+            evidence["recovery_msi"] = diagnostic
+            print("Recovery MSI diagnostics", json.dumps(diagnostic), flush=True)
+        evidence["error"] = type(error).__name__
         raise
     finally:
         (args.out / "installed-update.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")

@@ -21,6 +21,7 @@ New-Item -ItemType Directory $Out | Out-Null
 $oldTarget = $env:CARGO_TARGET_DIR
 $env:CARGO_TARGET_DIR = Join-Path $work 'target'
 $source = Join-Path $work 'src'
+$guestResults = Join-Path $work 'guest-results'
 $cert = $null
 $pushed = $false
 
@@ -79,7 +80,20 @@ try {
   }
   cargo update --workspace --offline
   Package 'next'
-  cargo xtask vm hosted --disposable --scenario "self-update-$Trial" --current "$work/current" --next "$work/next" --out $Out
+  try {
+    cargo xtask vm hosted --disposable --scenario "self-update-$Trial" --current "$work/current" --next "$work/next" --out $guestResults
+  } finally {
+    # Keep only trial evidence and scenario outcomes. The guest tree holds
+    # signing material, installer logs and the enrolment server's state.
+    $evidence = Join-Path $guestResults 'installed-update.json'
+    if (Test-Path -LiteralPath $evidence) { Copy-Item -LiteralPath $evidence -Destination $Out }
+    $junit = Join-Path $guestResults 'junit.xml'
+    if (Test-Path -LiteralPath $junit) {
+      [xml]$report = Get-Content -LiteralPath $junit -Raw
+      foreach ($node in $report.SelectNodes('//failure|//skipped')) { $node.RemoveAll() }
+      $report.Save((Join-Path $Out 'junit.xml'))
+    }
+  }
 } finally {
   if ($cert) {
     if (Test-Path "Cert:\LocalMachine\Root\$($cert.Thumbprint)") { Remove-Item "Cert:\LocalMachine\Root\$($cert.Thumbprint)" }

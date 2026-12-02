@@ -91,7 +91,7 @@
       <!-- The helper starts both services after publishing N's store snapshot. -->
       <StartServices Condition="NOT PALISADE_RECOVERY" />
       <Custom Action="AuthorizeRecoveryV2" Before="UnlockCustomStore" Condition="PALISADE_RECOVERY" />
-      <Custom Action="UnlockCustomStore" Before="AuthorizeDowngrade" Condition="Keep_PALISADE_DATA_DIR AND NOT PALISADE_RECOVERY AND (Installed OR WIX_UPGRADE_DETECTED OR PALISADE_DOWNGRADE_DETECTED) AND NOT (REMOVE ~= &quot;ALL&quot;) AND ((UNLOCK_TOKEN AND NOT PALISADE_DOWNGRADE_DETECTED) OR (PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot;))" />
+      <Custom Action="UnlockCustomStore" Before="AuthorizeDowngrade" Condition="Keep_PALISADE_DATA_DIR AND NOT PALISADE_RECOVERY AND NOT (REMOVE ~= &quot;ALL&quot;) AND (((Installed OR WIX_UPGRADE_DETECTED) AND UNLOCK_TOKEN AND NOT PALISADE_DOWNGRADE_DETECTED) OR (PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot;))" />
     </InstallExecuteSequence>
     <Property Id="R_SERVER_URL" Secure="yes">
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="ServerUrl" Type="raw" Bitness="always64" />

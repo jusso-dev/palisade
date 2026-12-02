@@ -29,6 +29,12 @@ if ($evidence.last_phase -in @('staging', 'snapshotted', 'stopping_service', 'in
 if ($evidence.terminal -in @('succeeded', 'rolled_back', 'failed')) {
   "- Update history — $($evidence.terminal)" >> $env:GITHUB_STEP_SUMMARY
 }
+if ($evidence.commit_timeout -ceq 'self_tests') {
+  '- Commit window expired with failed self-tests' >> $env:GITHUB_STEP_SUMMARY
+}
+if ($evidence.rollback_msi_exit -is [long] -and $evidence.rollback_msi_exit -ge 0 -and $evidence.rollback_msi_exit -le 65535) {
+  "- Rollback msiexec exit — $($evidence.rollback_msi_exit)" >> $env:GITHUB_STEP_SUMMARY
+}
 if ($evidence.ring -in @('canary', 'early', 'broad')) {
   "- Rollout ring — $($evidence.ring)" >> $env:GITHUB_STEP_SUMMARY
 }

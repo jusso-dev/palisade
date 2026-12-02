@@ -576,7 +576,7 @@ mod tests {
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-stop=[UNLOCK_TOKEN]" />"#;
         let alias = r#"<SetProperty Action="UnlockTokenFromAllowUninstall" Id="UNLOCK_TOKEN" Value="[ALLOW_UNINSTALL]" After="AppSearch" Sequence="execute" Condition="NOT UNLOCK_TOKEN AND ALLOW_UNINSTALL" />"#;
         let upgrade_condition = r#"Condition="NOT Keep_PALISADE_DATA_DIR AND UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND NOT PALISADE_DOWNGRADE_DETECTED AND (Installed OR WIX_UPGRADE_DETECTED)""#;
-        let custom_store_condition = r#"Condition="Keep_PALISADE_DATA_DIR AND NOT PALISADE_RECOVERY AND (Installed OR WIX_UPGRADE_DETECTED OR PALISADE_DOWNGRADE_DETECTED) AND NOT (REMOVE ~= &quot;ALL&quot;) AND ((UNLOCK_TOKEN AND NOT PALISADE_DOWNGRADE_DETECTED) OR (PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot;))""#;
+        let custom_store_condition = r#"Condition="Keep_PALISADE_DATA_DIR AND NOT PALISADE_RECOVERY AND NOT (REMOVE ~= &quot;ALL&quot;) AND (((Installed OR WIX_UPGRADE_DETECTED) AND UNLOCK_TOKEN AND NOT PALISADE_DOWNGRADE_DETECTED) OR (PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot;))""#;
         for (what, text) in [
             ("UnlockForUninstall", unlock_uninstall),
             ("AuthorizeDowngrade", unlock_downgrade),

@@ -490,8 +490,11 @@ session on its own clean, disposable Windows guest. Install the pinned Rust
 toolchain, MSVC, Windows SDK SignTool, the .NET runtime and Python 3
 (`python.exe`). The packaging command fetches and checksum-verifies its pinned WiX.
 Each command builds two packages, installs a service and temporarily trusts a
-guest-only Authenticode certificate. It writes the hosted harness reports under
-`-Out`. The certificate and temporary build tree are removed on exit.
+guest-only Authenticode certificate. Under `-Out` it keeps trial evidence and
+JUnit scenario outcomes. On rollback failure it checks the Windows Installer
+log before uninstall and records only recognized failed actions, recovery
+refusal stages and numeric installer policy settings. The certificate,
+private guest results and temporary build tree are removed on exit.
 
 ```powershell
 ./packaging/wix/test-installed-update.ps1 -Trial commit -Disposable -Out C:\trial-results\commit

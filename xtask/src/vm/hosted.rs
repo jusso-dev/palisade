@@ -1332,6 +1332,9 @@ pub fn run_hosted(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
 
 fn run_disposable(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, String> {
     let plan = super::plan(&opts.scenarios)?;
+    // Installed trials extract allowlisted evidence in the guest before uninstall.
+    // Generic dumps can include verbose MSI properties and service logs.
+    let installed_trial = opts.scenarios.iter().any(|s| super::update_trial(s));
     std::fs::create_dir_all(&opts.out)
         .map_err(|e| format!("cannot create {}: {e}", opts.out.display()))?;
     // A setup failure or skipped prerequisite must never leave an older qualification behind.
@@ -1374,7 +1377,7 @@ fn run_disposable(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
     for scenario in plan {
         if let Some(state) = &mut state {
             results.push(run_one(state, scenario, &results));
-            if let Some(suffix) = super::failure_snapshot(&results) {
+            if !installed_trial && let Some(suffix) = super::failure_snapshot(&results) {
                 state.save_failure_state(scenario.name, suffix);
             }
         } else {
@@ -1388,7 +1391,7 @@ fn run_disposable(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
         }
         print_result(results.last());
     }
-    if let Some(state) = state {
+    if !installed_trial && let Some(state) = state {
         state.collect();
         if results
             .iter()
