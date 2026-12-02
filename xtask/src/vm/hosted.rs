@@ -24,6 +24,9 @@ use std::time::{Duration, Instant};
 
 use super::{EnrolStep, Outcome, Scenario, ScenarioResult, UpgradeStep};
 
+#[cfg(test)]
+mod diagnostics;
+
 /// The service the package installs.
 const SERVICE: &str = "PalisadeAgent";
 /// How long enrolment and the first check-in may take.
