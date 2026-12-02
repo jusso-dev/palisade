@@ -223,7 +223,7 @@ fn templating_expands_artefacts_fixtures_env_and_rejects_unknowns() {
 
 #[test]
 fn autounattend_generation_and_credential_redaction() {
-    let creds = GuestCredentials::from_parts("Adm!nSecret987654", "Us3rSecret123456");
+    let creds = GuestCredentials::from_parts("Adm!nSecret987654", "Us3rSecret123456"); // TEST-ONLY
 
     // Debug and Display must NEVER reveal passwords.
     let dbg = format!("{creds:?}");

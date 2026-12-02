@@ -540,7 +540,7 @@ impl UpdateManager {
         self.history.load().ok().and_then(|s| s.pending_report)
     }
 
-    /// Handles an [`UpdateOffer`] delivered in a [`CheckInResponse`].
+    /// Handles an [`UpdateOffer`] delivered in a check-in response.
     ///
     /// Executes trust-root & manifest verification, policy/target/window
     /// pre-flight, resumable chunked download, digest + Authenticode publisher

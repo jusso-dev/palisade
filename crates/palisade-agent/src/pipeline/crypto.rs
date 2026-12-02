@@ -7,7 +7,7 @@
 //!
 //! To keep high-rate event spooling fast without rewriting the protected
 //! keyring file on every single record, [`SpoolCipher`] reserves seal counts
-//! in batches ([`RESERVE_BATCH`]) and persists the updated keyring **before**
+//! in batches (`RESERVE_BATCH`) and persists the updated keyring **before**
 //! sealing any record in the batch (strictly preserving ADR 0017's
 //! persist-before-seal invariant).
 

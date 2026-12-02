@@ -2,7 +2,7 @@
 //! device identity.
 //!
 //! 1. Provision a device key via [`DeviceKeyProvider`] (Windows TPM 2.0 CNG
-//!    KSP non-exportable key when available, or software [`LeafKey`]).
+//!    KSP non-exportable key when available, or software `LeafKey`).
 //! 2. Connect to the server with TLS, authenticating it by the installed CA
 //!    pin (or `pinned+os` when configured) and the configured crypto profile
 //!    (`default` | `asd-strict`).

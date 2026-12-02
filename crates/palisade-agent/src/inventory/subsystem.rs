@@ -9,7 +9,7 @@
 //!
 //! The resource budgets (#65): with a [`crate::perf`] governor attached
 //! ([`InventorySubsystem::with_budgets`]), each tick's scan runs under a
-//! [`BudgetThrottle`] (CPU duty cycle, I/O token bucket, and the governor's
+//! `BudgetThrottle` (CPU duty cycle, I/O token bucket, and the governor's
 //! pauses) on a background-mode thread, and the identifiers are metered.
 //! Without one, the [`PacedThrottle`] waits between batches at low
 //! priority. Every throttle stops at once when a stop is requested; the

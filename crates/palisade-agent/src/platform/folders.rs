@@ -34,7 +34,7 @@ const DOWNLOADS_GUID: &str = "{374DE290-123F-4565-9164-39C4925E467B}";
 /// Resolves per-user known folders from a [`Registry`] and [`Environment`]
 /// (#70).
 ///
-/// On Windows, pair this with [`crate::platform::windows::WindowsRegistry`]
+/// On Windows, pair this with `crate::platform::windows::WindowsRegistry`
 /// and [`crate::platform::StdEnvironment`]; in tests on any OS, pair it with
 /// `MockRegistry` and `MockEnvironment`.
 #[derive(Clone, Debug)]

@@ -30,6 +30,13 @@ fn data_dir() -> Option<PathBuf> {
     crate::comms::data_dir(|k| std::env::var(k).ok()).ok()
 }
 
+/// The service tamper guard, its optional concrete handle, and its subsystem.
+pub type ServiceGuard = (
+    Arc<dyn TamperGuard>,
+    Option<Arc<Guard>>,
+    Option<GuardSubsystem>,
+);
+
 /// The guard, its optional concrete handle (for comms check-in anchoring and
 /// revocation persistence), and its subsystem for the service, if the device is
 /// enrolled. `None` (with the reason logged) means tamper protection is off:
@@ -39,11 +46,7 @@ fn data_dir() -> Option<PathBuf> {
 /// guard is built locked anyway, with no initial floor, so `STOP` stays
 /// closed (fail closed); a token cannot be verified until the identity is
 /// repaired.
-pub fn service_guard() -> Option<(
-    Arc<dyn TamperGuard>,
-    Option<Arc<Guard>>,
-    Option<GuardSubsystem>,
-)> {
+pub fn service_guard() -> Option<ServiceGuard> {
     let dir = data_dir()?;
     let initial_floor = match enrolled_device(&dir, Box::new(Dpapi), now()) {
         Ok(None) => {

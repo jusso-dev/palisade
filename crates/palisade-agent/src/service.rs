@@ -258,7 +258,8 @@ fn run(
     crate::bootstrap::on_start();
     // The platform profile and the golden-image identity state (#68).
     crate::image::on_start();
-    let guard_handle = tamper.as_ref().map(crate::tamper::GuardSubsystem::guard);
+    let guard_handle =
+        guard_handle.or_else(|| tamper.as_ref().map(crate::tamper::GuardSubsystem::guard));
     let mut extra: Vec<Arc<dyn crate::subsystem::Subsystem>> = tamper
         .into_iter()
         .map(|t| Arc::new(t) as Arc<dyn crate::subsystem::Subsystem>)

@@ -4,7 +4,7 @@
 //! At enrolment, the server generates a single-use ephemeral P-384 keypair
 //! ([`EscrowSession`]) and publishes its public point and random 16-byte key
 //! identifier ([`EscrowOffer`]). The device generates its 256-bit
-//! [`DeviceSecret`](super::daily_code::DeviceSecret), runs ECDH P-384 with
+//! [`DeviceSecret`], runs ECDH P-384 with
 //! the server's offered point, derives an AES-256-GCM wrapping key via
 //! HKDF-SHA384 bound to both public points, the key identifier, and the
 //! device's SPKI SHA-256, and sends the sealed envelope ([`EscrowSealed`])

@@ -20,7 +20,7 @@
 //! - `default`: TLS 1.3 and 1.2, AES-GCM only, X25519 / P-256 / P-384.
 //! - `asd-strict`: TLS 1.3 and 1.2, AES-256-GCM with SHA-384 only, P-384 only.
 //!
-//! The client certificate is signed via [`DeviceKey::sign_tls`], so the private
+//! The client certificate is signed via `DeviceKey`, so the private
 //! key stays inside either [`LeafKey`] (software) or the TPM 2.0 CNG KSP
 //! ([`super::key_provider::HardwareDeviceKey`]).
 

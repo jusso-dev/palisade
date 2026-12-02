@@ -23,7 +23,7 @@ const MAX_SBOM: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// Palisade-<version>-<arch>.msi, beside its release update manifest and .cdx.json.
+    /// `Palisade-<version>-<arch>.msi`, beside its release update manifest and .cdx.json.
     artifact: PathBuf,
     /// Independently trusted update-signing public key (PEM or DER). Repeat for a threshold.
     #[arg(long = "key", required_unless_present = "tuf_repo")]

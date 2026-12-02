@@ -2,7 +2,7 @@
 //!
 //! Volumes without an NTFS/ReFS USN journal (FAT32, exFAT, SMB/UNC network
 //! shares) use [`DirectoryWatcher`] for incremental change notifications
-//! (`ReadDirectoryChangesW` on Windows via [`WindowsDirectoryWatcher`], or
+//! (`ReadDirectoryChangesW` on Windows via `WindowsDirectoryWatcher`, or
 //! [`PollingWatcher`] as a portable fallback) combined with periodic rescans
 //! and [`DirectoryVolumeSource`] enumeration that never follows symlinks or
 //! junctions.

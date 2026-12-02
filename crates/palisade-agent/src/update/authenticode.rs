@@ -1,6 +1,6 @@
 //! MSI Authenticode signature and pinned-publisher verification prior to install (#66).
 //!
-//! Verification runs through [`palisade_fileid::installer::parse`] on every platform
+//! Verification runs through [`palisade_fileid::installer::parse_installer`] on every platform
 //! (checking the MSI `\u{5}DigitalSignature` stream, SHA-256+ algorithms per ADR 0008,
 //! signer certificate Common Name, and signer SPKI SHA-256) and adds an OS
 //! `WinVerifyTrust` cross-check on Windows via `palisade_fileid::win::trust::verify_file`.

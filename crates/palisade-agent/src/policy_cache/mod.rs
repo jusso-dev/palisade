@@ -571,7 +571,7 @@ impl PolicyCache {
     }
 
     /// Re-queues rule-hit reports that could not yet be delivered to the
-    /// server, preserving order within [`MAX_PENDING_HIT_REPORTS`].
+    /// server, preserving order within `MAX_PENDING_HIT_REPORTS`.
     pub fn requeue_hit_reports(&self, reports: Vec<HitReport>) {
         let mut locked = self.lock();
         for report in reports.into_iter().rev() {

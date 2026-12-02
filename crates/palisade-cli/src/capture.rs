@@ -125,7 +125,7 @@ impl ProcessModuleReader for SystemProcessReader {
             .map_err(|err| format!("failed to enumerate modules for PID {pid}: {err}"))?;
         Ok(ProcessSnapshot {
             image_path: mods.image_path,
-            module_paths: mods.module_paths,
+            module_paths: mods.modules,
         })
     }
 

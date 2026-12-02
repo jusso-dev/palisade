@@ -484,8 +484,10 @@ pub(crate) fn query_active_sessions(palisade_session: &str) -> io::Result<Active
             continue;
         };
         let units: Vec<u16> = tail
-            .chunks_exact(2)
-            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_ne_bytes(c))
             .take_while(|&u| u != 0)
             .collect();
         if let Ok(name) = String::from_utf16(&units) {

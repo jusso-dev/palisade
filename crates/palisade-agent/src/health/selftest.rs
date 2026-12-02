@@ -141,7 +141,7 @@ impl SelftestReport {
         }
     }
 
-    /// Converts into the bounded wire [`SelftestSummary`] carried in [`HealthDetail`].
+    /// Converts into the bounded wire [`SelftestSummary`] carried in `HealthDetail`.
     #[must_use]
     pub fn to_summary(&self) -> SelftestSummary {
         let mut checks = Vec::with_capacity(self.checks.len().min(MAX_SELFTEST_CHECKS));

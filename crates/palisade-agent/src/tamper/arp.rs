@@ -9,7 +9,7 @@
 //! `0` when explicitly unhidden).
 //!
 //! The logic is pure against [`ArpRegistry`] so every branch is tested on all
-//! platforms, with [`WindowsArpRegistry`] wired on Windows.
+//! platforms, with `WindowsArpRegistry` wired on Windows.
 
 #![forbid(unsafe_code)]
 

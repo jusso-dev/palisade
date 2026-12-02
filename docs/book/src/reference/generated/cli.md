@@ -1327,7 +1327,7 @@ Verify a release MSI against signed update metadata, provenance and its SBOM off
 Usage: pal verify [OPTIONS] --bundle <BUNDLE> --trusted-root <TRUSTED_ROOT> <ARTIFACT>
 
 Arguments:
-  <ARTIFACT>  Palisade-<version>-<arch>.msi, beside its release update manifest and .cdx.json
+  <ARTIFACT>  `Palisade-<version>-<arch>.msi`, beside its release update manifest and .cdx.json
 
 Options:
       --key <KEYS>
