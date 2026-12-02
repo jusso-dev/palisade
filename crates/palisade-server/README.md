@@ -743,6 +743,21 @@ For development, start `dev-server` with `--inventory-db-config PATH`. The
 development directory's `inventory-admin.token` grants tenant read access to
 completed inventories in that database. Development agent uploads use memory.
 
+Production inventory uploads also record `PropagatingFile` alerts. Read the newest
+alerts with `GET /api/v1/analytics/inventory/propagation/alerts`. This endpoint
+accepts the same inventory read scopes, group filter and limit as the ranking.
+Each alert includes its group, SHA-256, emission time, blocked flag and ordered
+device timeline. The default threshold is five devices or 2% of active group
+members (rounded up), whichever is lower, within 24 hours.
+
+Only directly reported copies in committed inventories count toward a crossing.
+The server evaluates the current signed group policy and typed file identity.
+If identity arrives later, the original cohort must still qualify. Template
+copies need direct confirmation from the clone. Migration preserves known
+non-clone copies with unknown first-seen times. Those copies become eligible
+for a new crossing after removal and reappearance. Legacy clone rows
+require fresh direct observations because their provenance was not recorded.
+
 ### Production rule hygiene
 
 With PostgreSQL and enrolment configured, the admin listener serves

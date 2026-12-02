@@ -941,11 +941,18 @@ pub(super) async fn identities(
         },
         DeviceStore::Local(_) => None,
     };
+    let mut new_hashes = Vec::new();
     for upload in request.identities.iter() {
         let result = match (upload_version(upload), tx.as_mut()) {
-            (Ok(lib), Some(tx)) => Ok(store_result!(
-                PgEnrolStore::store_identity(tx, &device, upload, &lib, now).await
-            )),
+            (Ok(lib), Some(tx)) => {
+                let stored = store_result!(
+                    PgEnrolStore::store_identity(tx, &device, upload, &lib, now).await
+                );
+                if stored == Stored::New {
+                    new_hashes.push(upload.sha256.as_bytes().to_vec());
+                }
+                Ok(stored)
+            }
             (Ok(lib), None) => {
                 let stored = svc
                     .repo
@@ -977,7 +984,19 @@ pub(super) async fn identities(
             }
         }
     }
-    if let Some(tx) = tx {
+    if let Some(mut tx) = tx {
+        if !new_hashes.is_empty() {
+            store_result!(
+                crate::analytics::pg_propagation::identities(
+                    &mut tx,
+                    &svc.authority,
+                    device.tenant,
+                    &new_hashes,
+                    now
+                )
+                .await
+            );
+        }
         store_result!(tx.commit().await);
     }
     // At most as many as the request held, which is bounded the same way.

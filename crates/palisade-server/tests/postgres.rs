@@ -3627,6 +3627,16 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
     .await
     .unwrap();
     assert_eq!(ground_truth, (100_000, 199_999));
+    // Legacy observations prove presence, but provide no continuous first-seen
+    // time. Upgrading a fleet must never turn those rows into fresh crossings.
+    let migrated: (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*),count(since_micros),(SELECT count(*) FROM palisade.propagation_alert)
+         FROM palisade.propagation_presence",
+    )
+    .fetch_one(tx.conn())
+    .await
+    .unwrap();
+    assert_eq!(migrated, (199_999, 0, 0));
     let incorrect: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM generate_series(0,99999) n
         LEFT JOIN palisade.inventory_presence_rank r ON r.sha256 = decode(lpad(to_hex(n),64,'0'),'hex')

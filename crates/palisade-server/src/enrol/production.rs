@@ -128,7 +128,10 @@ impl ProductionEnrol {
             let _ = service.set_health_store(health::Store::postgres(db.clone()));
         }
         if let DeviceStore::Postgres(pg) = &service.store {
-            service.set_inventory(Arc::new(PgDeviceInventory::new(pg.db.clone())));
+            service.set_inventory(Arc::new(PgDeviceInventory::with_authority(
+                pg.db.clone(),
+                authority.clone(),
+            )));
         }
         if let Some(unlock_svc) = &unlock {
             let _ = service.set_unlock(Arc::clone(unlock_svc));

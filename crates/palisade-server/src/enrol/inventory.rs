@@ -25,7 +25,7 @@ use palisade_proto::events::{BoundedVec, HostId, Sha256Hex, TenantId, Text, Time
 use sqlx::types::Uuid;
 
 use super::{EnrolService, refuse};
-use crate::analytics::inventory_alerts::InventoryChanges;
+use crate::analytics::{inventory_alerts::InventoryChanges, pg_propagation};
 use crate::db::{Database, DbError, TenantScope};
 use crate::discovery::store::BoxFuture;
 use crate::http::ClientCert;
@@ -613,13 +613,24 @@ impl DeviceInventoryStore for MemoryDeviceInventory {
 #[derive(Clone, Debug)]
 pub struct PgDeviceInventory {
     db: Database,
+    authority: Option<Arc<super::Authority>>,
 }
 
 impl PgDeviceInventory {
     /// Wraps `db`.
     #[must_use]
     pub const fn new(db: Database) -> Self {
-        Self { db }
+        Self {
+            db,
+            authority: None,
+        }
+    }
+
+    pub(super) fn with_authority(db: Database, authority: Arc<super::Authority>) -> Self {
+        Self {
+            db,
+            authority: Some(authority),
+        }
     }
 }
 
@@ -705,6 +716,7 @@ async fn apply_entries_pg(
     generation: i64,
     mut live_count: u64,
     batch: &InventoryBatch,
+    now: Timestamp,
 ) -> Result<i64, DbError> {
     for delta in batch.entries.as_slice() {
         let path = delta.path.as_str();
@@ -732,9 +744,9 @@ async fn apply_entries_pg(
                     "INSERT INTO palisade.device_inventory_file
                         (tenant_id, device_id, generation, path_hash, path, sha256,
                          authenticode_sha256, size_bytes, fixed_volume, user_writable,
-                         observed_at, removed_at)
+                         observed_at, removed_at, directly_reported)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                         'epoch'::timestamptz + $11 * interval '1 microsecond', NULL)
+                         'epoch'::timestamptz + $11 * interval '1 microsecond', NULL, $12)
                      ON CONFLICT (tenant_id, device_id, generation, path_hash)
                      DO UPDATE SET
                          path = EXCLUDED.path,
@@ -744,6 +756,7 @@ async fn apply_entries_pg(
                          fixed_volume = EXCLUDED.fixed_volume,
                          user_writable = EXCLUDED.user_writable,
                          observed_at = EXCLUDED.observed_at,
+                         directly_reported = EXCLUDED.directly_reported,
                          removed_at = NULL",
                 )
                 .bind(t)
@@ -757,6 +770,7 @@ async fn apply_entries_pg(
                 .bind(delta.fixed_volume)
                 .bind(delta.user_writable)
                 .bind(delta.observed_at.unix_micros())
+                .bind(matches!(batch.kind, BatchKind::Snapshot { .. }) || delta.observed_at <= now)
                 .execute(&mut *conn)
                 .await?;
                 if was_live != Some(true) {
@@ -960,10 +974,28 @@ impl DeviceInventoryStore for PgDeviceInventory {
                                 resync_required: false,
                             }
                         } else {
-                            let new_count =
-                                apply_entries_pg(tx.conn(), t, d, batch_gen, staging_count, batch)
-                                    .await?;
+                            let group = if final_batch {
+                                pg_propagation::lock_group(&mut tx, t, d).await?
+                            } else {
+                                None
+                            };
+                            let new_count = apply_entries_pg(
+                                tx.conn(),
+                                t,
+                                d,
+                                batch_gen,
+                                staging_count,
+                                batch,
+                                now,
+                            )
+                            .await?;
                             if final_batch {
+                                // All staged observations become visible at this commit.
+                                // Permanently exclude timestamps still in the future.
+                                sqlx::query("UPDATE palisade.device_inventory_file SET directly_reported=false
+                                    WHERE tenant_id=$1 AND device_id=$2 AND generation=$3 AND directly_reported
+                                    AND observed_at > 'epoch'::timestamptz + $4::bigint * interval '1 microsecond'")
+                                    .bind(t).bind(d).bind(batch_gen).bind(now.unix_micros()).execute(tx.conn()).await?;
                                 sqlx::query(
                                     "UPDATE palisade.device_inventory_state
                                      SET active_generation = $3,
@@ -993,6 +1025,18 @@ impl DeviceInventoryStore for PgDeviceInventory {
                                 .bind(batch_gen)
                                 .execute(tx.conn())
                                 .await?;
+                                if let Some(group) = group {
+                                    pg_propagation::committed(
+                                        &mut tx,
+                                        self.authority.as_deref(),
+                                        tenant,
+                                        group,
+                                        d,
+                                        None,
+                                        now,
+                                    )
+                                    .await?;
+                                }
                                 InventoryReply {
                                     generation: batch.generation,
                                     acked_seq: batch.seq,
@@ -1042,8 +1086,11 @@ impl DeviceInventoryStore for PgDeviceInventory {
                             resync_required: false,
                         }
                     } else {
+                        let group = pg_propagation::lock_group(&mut tx, t, d).await?;
+                        let affected =
+                            pg_propagation::delta_hashes(&mut tx, t, d, batch_gen, batch).await?;
                         let new_count =
-                            apply_entries_pg(tx.conn(), t, d, batch_gen, active_count, batch)
+                            apply_entries_pg(tx.conn(), t, d, batch_gen, active_count, batch, now)
                                 .await?;
                         // One bounded set of physical hashes. Read their final state from
                         // PostgreSQL, so duplicate paths and conflicting retries stay idempotent.
@@ -1073,6 +1120,18 @@ impl DeviceInventoryStore for PgDeviceInventory {
                         .bind(hashes)
                         .execute(tx.conn())
                         .await?;
+                        if let Some(group) = group {
+                            pg_propagation::committed(
+                                &mut tx,
+                                self.authority.as_deref(),
+                                tenant,
+                                group,
+                                d,
+                                Some(&affected),
+                                now,
+                            )
+                            .await?;
+                        }
                         InventoryReply {
                             generation: active_gen,
                             acked_seq: batch.seq,

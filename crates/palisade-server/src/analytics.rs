@@ -1438,6 +1438,7 @@ fn excludes_risky_files(rule: &Rule, risky: &BTreeSet<Sha256Hex>, evidence: &Evi
 pub mod alerts;
 pub mod inventory;
 pub(crate) mod inventory_alerts;
+pub(crate) mod pg_propagation;
 pub(crate) mod retirement;
 pub mod routes;
 

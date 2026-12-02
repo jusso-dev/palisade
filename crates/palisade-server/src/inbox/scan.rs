@@ -111,28 +111,60 @@ pub(crate) fn decide_sightings<S: std::borrow::Borrow<crate::apps::Sighting>>(
     let Some(e) = current else {
         return FileDecision::Unhandled;
     };
-    let plain = evaluate(e, f, None);
-    if plain != FileDecision::Unhandled {
-        return plain;
-    }
-    let mut out: Option<FileDecision> = None;
-    for location in sightings {
-        let s = location.borrow();
-        let safe = s.user_writable == Some(false) && s.fixed_volume == Some(true);
-        let Some(path) = s.path.as_deref().filter(|_| safe) else {
-            return FileDecision::Unhandled;
-        };
-        let d = evaluate(e, f, Some(path));
-        let same_kind = |a: FileDecision, b: FileDecision| {
-            std::mem::discriminant(&a) == std::mem::discriminant(&b)
-        };
-        match out {
-            _ if d == FileDecision::Unhandled => return FileDecision::Unhandled,
-            Some(prev) if !same_kind(prev, d) => return FileDecision::Unhandled,
-            _ => out = Some(out.unwrap_or(d)),
+    let mut decision = SightingDecision::new(e, f);
+    if !decision.complete {
+        for location in sightings {
+            let s = location.borrow();
+            decision.observe(e, f, s.path.as_deref(), s.fixed_volume, s.user_writable);
+            if decision.complete {
+                break;
+            }
         }
     }
-    out.unwrap_or(FileDecision::Unhandled)
+    decision.result()
+}
+
+/// Incremental form of the path-coverage check for streamed inventory reads.
+pub(crate) struct SightingDecision {
+    matched: Option<FileDecision>,
+    pub(crate) complete: bool,
+}
+
+impl SightingDecision {
+    pub(crate) fn new(e: &Evaluator<'_>, f: &FileFacts) -> Self {
+        let plain = evaluate(e, f, None);
+        Self {
+            matched: (plain != FileDecision::Unhandled).then_some(plain),
+            complete: plain != FileDecision::Unhandled,
+        }
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        e: &Evaluator<'_>,
+        f: &FileFacts,
+        path: Option<&str>,
+        fixed: Option<bool>,
+        writable: Option<bool>,
+    ) {
+        let next = path
+            .filter(|_| fixed == Some(true) && writable == Some(false))
+            .map_or(FileDecision::Unhandled, |path| evaluate(e, f, Some(path)));
+        if next == FileDecision::Unhandled
+            || self.matched.is_some_and(|previous| {
+                std::mem::discriminant(&previous) != std::mem::discriminant(&next)
+            })
+        {
+            self.matched = None;
+            self.complete = true;
+        } else {
+            self.matched.get_or_insert(next);
+        }
+    }
+
+    pub(crate) fn result(&self) -> FileDecision {
+        self.matched.unwrap_or(FileDecision::Unhandled)
+    }
 }
 
 /// The devices and time an inbox build looks at.

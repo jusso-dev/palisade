@@ -1,6 +1,8 @@
 //! Production HTTP listeners backed by disposable PostgreSQL and real certificates.
 #[path = "authored_replay.rs"]
 mod authored_replay;
+#[path = "inventory_propagation.rs"]
+mod inventory_propagation;
 #[path = "recommendation_draft.rs"]
 mod recommendation_draft;
 #[path = "rule_hygiene.rs"]

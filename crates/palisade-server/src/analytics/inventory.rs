@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get};
 use palisade_proto::events::{Sha256Hex, TenantId, Uuid7};
 use palisade_proto::pki::Clock;
@@ -113,6 +112,10 @@ pub fn admin_routes(
 ) -> Router {
     Router::new()
         .route("/api/v1/analytics/inventory/top", get(read_top))
+        .route(
+            "/api/v1/analytics/inventory/propagation/alerts",
+            get(read_alerts),
+        )
         .with_state(InventoryApi {
             database,
             tokens,
@@ -121,12 +124,12 @@ pub fn admin_routes(
 }
 
 #[derive(Default)]
-struct TopQuery {
+struct InventoryQuery {
     group: Option<Uuid7>,
     limit: Option<u16>,
 }
 
-impl TopQuery {
+impl InventoryQuery {
     fn parse(raw: &str) -> Option<Self> {
         let mut query = Self::default();
         for (key, value) in form_urlencoded::parse(raw.as_bytes()) {
@@ -140,42 +143,66 @@ impl TopQuery {
     }
 }
 
-async fn read_top(
-    State(api): State<InventoryApi>,
-    headers: HeaderMap,
-    RawQuery(raw): RawQuery,
-) -> Response {
+fn read_scope(
+    api: &InventoryApi,
+    headers: &HeaderMap,
+    raw: &str,
+) -> Result<(TenantId, Option<Uuid7>, u16), Problem> {
     let Some(bearer) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     else {
-        return Problem::for_status(StatusCode::UNAUTHORIZED).into_response();
+        return Err(Problem::for_status(StatusCode::UNAUTHORIZED));
     };
     let Ok(caller) = api
         .tokens
         .verify_authorization_header(bearer, None, api.clock.now())
     else {
-        return Problem::for_status(StatusCode::UNAUTHORIZED).into_response();
+        return Err(Problem::for_status(StatusCode::UNAUTHORIZED));
     };
-    let Some(query) = TopQuery::parse(raw.as_deref().unwrap_or_default()) else {
-        return Problem::for_status(StatusCode::BAD_REQUEST).into_response();
+    let Some(query) = InventoryQuery::parse(raw) else {
+        return Err(Problem::for_status(StatusCode::BAD_REQUEST));
     };
     if !caller.has_scope(TENANT_READ)
         && !query
             .group
             .is_some_and(|group| caller.has_scope(&group_read_scope(group)))
     {
-        return Problem::for_status(StatusCode::FORBIDDEN).into_response();
+        return Err(Problem::for_status(StatusCode::FORBIDDEN));
     }
     let limit = query.limit.unwrap_or(20);
     if !(1..=MAX_TOP).contains(&limit) {
-        return Problem::for_status(StatusCode::BAD_REQUEST).into_response();
+        return Err(Problem::for_status(StatusCode::BAD_REQUEST));
     }
-    match top_inventory_files(&api.database, caller.tenant, query.group, limit).await {
-        Ok(files) => Json(files).into_response(),
-        Err(err) => {
+    Ok((caller.tenant, query.group, limit))
+}
+
+async fn read_alerts(
+    State(api): State<InventoryApi>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Vec<serde_json::Value>>, Problem> {
+    let (tenant, group, limit) = read_scope(&api, &headers, raw.as_deref().unwrap_or_default())?;
+    super::pg_propagation::latest(&api.database, tenant, group, limit)
+        .await
+        .map(Json)
+        .map_err(|err| {
+            tracing::error!(error = %err, "propagation alert read failed");
+            Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR)
+        })
+}
+
+async fn read_top(
+    State(api): State<InventoryApi>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<Vec<InventoryPrevalence>>, Problem> {
+    let (tenant, group, limit) = read_scope(&api, &headers, raw.as_deref().unwrap_or_default())?;
+    top_inventory_files(&api.database, tenant, group, limit)
+        .await
+        .map(Json)
+        .map_err(|err| {
             tracing::error!(error = %err, "inventory ranking read failed");
-            Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR).into_response()
-        }
-    }
+            Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR)
+        })
 }

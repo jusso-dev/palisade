@@ -261,7 +261,11 @@ fn classify(
         .iter()
         .filter(|(id, _)| members.contains_key(id))
         .flat_map(|(_, d)| d.paths.values());
-    match decide_sightings(Some(eval), facts, paths) {
+    classification(eval, decide_sightings(Some(eval), facts, paths))
+}
+
+pub(super) fn classification(eval: &Evaluator<'_>, decision: FileDecision) -> Option<bool> {
+    match decision {
         FileDecision::Denied { .. } => Some(true),
         FileDecision::Allowed { .. } => None,
         _ if matches!(eval.policy().mode, Mode::Audit | Mode::Learning) => Some(false),
