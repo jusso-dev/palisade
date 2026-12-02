@@ -903,3 +903,139 @@ fn check_scoped_window(duration: u32) {
     assert_eq!(learning.location.as_str(), "denied_user_profile");
     assert_eq!(learning.ancestry.as_slice()[0].as_str(), SETUP);
 }
+
+#[test]
+fn logon_grace_is_bounded_per_session_ends_on_shell_and_never_relaxes_mandatory_deny() {
+    use palisade_policy::decision::Outcome as PolicyOutcome;
+    use palisade_policy::model::LogonGraceSettings;
+
+    const UNKNOWN_APP: &str = r"C:\Apps\logon-tool.exe";
+    const MANDATORY_BLOCKED: &str = r"C:\Apps\malware.exe";
+    const SHELL: &str = r"C:\Windows\explorer.exe";
+
+    let make_proc = |pid: u32, path: &str, session_id: u32, at_micros: i64| {
+        let mut p = proc_info(pid, path);
+        p.key.created = UtcTime(at_micros);
+        p.session_id = Some(session_id);
+        p
+    };
+
+    let build_policy = |grace: Option<LogonGraceSettings>| {
+        let mut doc = PolicyBuilder::new()
+            .mode(Mode::Enforce)
+            .rule_set(RuleSetBuilder::blocklist(1).rule(RuleBuilder::deny(
+                1,
+                criterion(
+                    PolicyField::PathFull,
+                    Operator::Equals,
+                    &[MANDATORY_BLOCKED],
+                ),
+            )))
+            .build();
+        doc.rule_sets[0].mandatory = true;
+        doc.policy.settings.logon_grace = grace;
+        doc
+    };
+
+    let mut ident = SyntheticFileIdentifier::new();
+    for path in [UNKNOWN_APP, MANDATORY_BLOCKED, SHELL] {
+        ident.add(path, b"pe-placeholder".to_vec(), None);
+    }
+    let ident: Arc<dyn FileIdentifier> = Arc::new(ident);
+    let clock: Arc<dyn Clock + Send + Sync> = Arc::new(TestClock {
+        utc: Y2030_MICROS,
+        mono: AtomicU64::new(0),
+    });
+
+    // 1. Default off: logon_grace unset -> Enforce blocks immediately after logon.
+    let dir_off = TempDir::new("logon-grace-off");
+    let cache_off = activate_policy(dir_off.path(), build_policy(None), 1);
+    let eval_off = ExecutionEvaluator::new(
+        cache_off,
+        Arc::clone(&ident),
+        Arc::clone(&clock),
+        VolumeMap::new(),
+        PathVariables::new(),
+    );
+    eval_off.on_session_logon(10, Y2030_MICROS);
+    let dec = eval_off
+        .evaluate_event(&TelemetryEvent::ProcessStart {
+            process: Box::new(make_proc(100, UNKNOWN_APP, 10, Y2030_MICROS + 2_000_000)),
+            ancestry: Vec::new(),
+        })
+        .decision
+        .unwrap();
+    assert_eq!(dec.outcome(), PolicyOutcome::Blocked);
+    assert_eq!(
+        eval_off
+            .counters()
+            .logon_grace_applied
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    // 2. Enabled with 30 s window and end_on_shell_start = true.
+    let dir_on = TempDir::new("logon-grace-on");
+    let cache_on = activate_policy(
+        dir_on.path(),
+        build_policy(Some(LogonGraceSettings {
+            enabled: true,
+            max_duration_secs: 30,
+            end_on_shell_start: true,
+        })),
+        2,
+    );
+    let eval = ExecutionEvaluator::new(
+        cache_on,
+        ident,
+        clock,
+        VolumeMap::new(),
+        PathVariables::new(),
+    );
+    let eval_start = |pid, path, session_id, offset_secs: i64| {
+        eval.evaluate_event(&TelemetryEvent::ProcessStart {
+            process: Box::new(make_proc(
+                pid,
+                path,
+                session_id,
+                Y2030_MICROS + offset_secs * 1_000_000,
+            )),
+            ancestry: Vec::new(),
+        })
+        .decision
+        .unwrap()
+    };
+
+    eval.on_session_logon(10, Y2030_MICROS);
+    eval.on_session_logon(30, Y2030_MICROS);
+    eval.on_session_logon(40, Y2030_MICROS);
+
+    // Within grace window for session 10 -> relaxed to AllowedAudit.
+    let in_grace = eval_start(201, UNKNOWN_APP, 10, 5);
+    assert_eq!(in_grace.outcome(), PolicyOutcome::AllowedAudit);
+    assert_eq!(in_grace.would_have_been(), PolicyOutcome::Blocked);
+
+    // Other session (20) without a recent logon stays strictly Enforced.
+    let other_session = eval_start(202, UNKNOWN_APP, 20, 5);
+    assert_eq!(other_session.outcome(), PolicyOutcome::Blocked);
+
+    // Mandatory deny STILL blocks even inside session 10's grace window.
+    let mandatory = eval_start(203, MANDATORY_BLOCKED, 10, 6);
+    assert_eq!(mandatory.outcome(), PolicyOutcome::Blocked);
+
+    // Explorer shell starts in session 10 at T+10s -> ends grace window early.
+    let _shell = eval_start(204, SHELL, 10, 10);
+    let after_shell = eval_start(205, UNKNOWN_APP, 10, 11);
+    assert_eq!(after_shell.outcome(), PolicyOutcome::Blocked);
+
+    // Session 30 (no shell start) expires after max_duration_secs (30 s).
+    let still_in_window = eval_start(206, UNKNOWN_APP, 30, 29);
+    assert_eq!(still_in_window.outcome(), PolicyOutcome::AllowedAudit);
+    let expired = eval_start(207, UNKNOWN_APP, 30, 31);
+    assert_eq!(expired.outcome(), PolicyOutcome::Blocked);
+
+    // Session 40 logs off -> grace state cleared immediately.
+    eval.on_session_logoff(40);
+    let after_logoff = eval_start(208, UNKNOWN_APP, 40, 2);
+    assert_eq!(after_logoff.outcome(), PolicyOutcome::Blocked);
+}

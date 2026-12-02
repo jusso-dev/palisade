@@ -62,6 +62,9 @@ pub const DEFAULT_IDENTITY_CACHE_CAPACITY: usize = 16_384;
 /// Maximum active processes tracked for `ImageMismatch` and `capture_modules`.
 pub const MAX_TRACKED_PROCESSES: usize = 65_536;
 
+/// Maximum concurrent sessions tracked for optional `logon_grace` (#68).
+pub const MAX_LOGON_GRACE_SESSIONS: usize = 4_096;
+
 /// Maximum lazy fact-demand escalation rounds per evaluation (matches
 /// `FactSet::ROUNDS.len() + 1`).
 const MAX_EVAL_ROUNDS: usize = 4;
@@ -432,6 +435,12 @@ pub struct EvalOutput {
     pub learning: Option<Observed>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LogonGraceSession {
+    started_at_micros: i64,
+    shell_started: bool,
+}
+
 /// Counters maintained by [`ExecutionEvaluator`].
 #[derive(Debug, Default)]
 pub struct EvalCounters {
@@ -445,6 +454,8 @@ pub struct EvalCounters {
     pub image_mismatches: AtomicU64,
     /// `ParentSpoof` signals forwarded.
     pub parent_spoofs: AtomicU64,
+    /// Process starts evaluated under an active `logon_grace` window (#68).
+    pub logon_grace_applied: AtomicU64,
 }
 
 struct EngineClockAdapter<'a> {
@@ -476,6 +487,7 @@ pub struct ExecutionEvaluator {
     variables: PathVariables,
     cache: Mutex<IdentityCache>,
     processes: Mutex<BTreeMap<ProcessKey, TrackedProcess>>,
+    logon_grace: Mutex<BTreeMap<u32, LogonGraceSession>>,
     trace_seq: AtomicU64,
     counters: EvalCounters,
 }
@@ -509,6 +521,7 @@ impl ExecutionEvaluator {
             variables,
             cache: Mutex::new(IdentityCache::new(DEFAULT_IDENTITY_CACHE_CAPACITY)),
             processes: Mutex::new(BTreeMap::new()),
+            logon_grace: Mutex::new(BTreeMap::new()),
             trace_seq: AtomicU64::new(1),
             counters: EvalCounters::default(),
         }
@@ -548,6 +561,38 @@ impl ExecutionEvaluator {
     pub fn cache_stats(&self) -> (u64, u64, usize) {
         let g = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         (g.hits(), g.misses(), g.len())
+    }
+
+    /// Records the logon timestamp for `session_id` (UTC microseconds) so
+    /// optional `settings.logon_grace` can apply a bounded audit-only window
+    /// for that session (#68).
+    pub fn on_session_logon(&self, session_id: u32, at_micros: i64) {
+        let mut sessions = self
+            .logon_grace
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sessions.len() >= MAX_LOGON_GRACE_SESSIONS
+            && !sessions.contains_key(&session_id)
+            && let Some(oldest) = sessions.keys().next().copied()
+        {
+            sessions.remove(&oldest);
+        }
+        sessions.insert(
+            session_id,
+            LogonGraceSession {
+                started_at_micros: at_micros,
+                shell_started: false,
+            },
+        );
+    }
+
+    /// Clears any tracked `logon_grace` state when `session_id` logs off or
+    /// terminates (#68).
+    pub fn on_session_logoff(&self, session_id: u32) {
+        self.logon_grace
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&session_id);
     }
 
     /// Evaluates one [`TelemetryEvent`] end-to-end and returns the resulting
@@ -610,8 +655,15 @@ impl ExecutionEvaluator {
         let at = Timestamp::from_unix_micros(process.key.created.0).unwrap_or(Timestamp::MIN);
         let active = self.policy_cache.current();
         let trusted_secs = self.trusted_now_secs();
-        let state = self.device_state(&active, trusted_secs);
+        let mut state = self.device_state(&active, trusted_secs);
         let snap = active.policy();
+        self.apply_logon_grace(
+            &snap.policy().document().policy.settings,
+            process.session_id,
+            path,
+            process.key.created.0,
+            &mut state,
+        );
         let view = PolicyView {
             snapshot: &snap,
             state: &state,
@@ -1066,6 +1118,61 @@ impl ExecutionEvaluator {
         }
         procs.insert(key, info);
     }
+
+    /// Applies optional `settings.logon_grace` for `session_id`: caps the
+    /// effective mode to [`Mode::Audit`] for the bounded grace window while
+    /// leaving lockdown, mandatory rule sets, and `AlwaysEnforce` denies
+    /// enforced (#68).
+    fn apply_logon_grace(
+        &self,
+        settings: &palisade_policy::model::PolicySettings,
+        session_id: Option<u32>,
+        path: &str,
+        at_micros: i64,
+        state: &mut DeviceState,
+    ) -> bool {
+        let Some(grace) = settings.logon_grace.as_ref().filter(|g| g.enabled) else {
+            return false;
+        };
+        let Some(session_id) = session_id else {
+            return false;
+        };
+        let max_micros = i64::from(grace.max_duration_secs.clamp(1, 300)).saturating_mul(1_000_000);
+        let mut sessions = self
+            .logon_grace
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = sessions.get_mut(&session_id) else {
+            return false;
+        };
+        let elapsed = at_micros.checked_sub(entry.started_at_micros);
+        if entry.shell_started {
+            return false;
+        }
+        if !elapsed.is_some_and(|e| (0..=max_micros).contains(&e)) {
+            if elapsed.is_some_and(|e| e > max_micros) {
+                sessions.remove(&session_id);
+            }
+            return false;
+        }
+        if grace.end_on_shell_start && is_shell_image(path) {
+            entry.shell_started = true;
+        }
+        drop(sessions);
+        // Cap only the device mode to Audit: lockdown, mandatory rule sets, and
+        // AlwaysEnforce denies still enforce inside `palisade_policy::mode::resolve`.
+        state.mode = palisade_policy::mode::capped(state.mode, palisade_policy::model::Mode::Audit);
+        self.counters
+            .logon_grace_applied
+            .fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
+fn is_shell_image(path: &str) -> bool {
+    path.rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
 }
 
 fn extract_decision(outcome: EngineOutcome) -> Option<Decision> {
@@ -1215,6 +1322,20 @@ impl TelemetrySink for EvaluatingSink {
             }
         }
         all_ok
+    }
+
+    fn on_session_change(&self, change: crate::control::SessionChange, session_id: u32) {
+        use crate::control::SessionChange;
+        match change {
+            SessionChange::Logon => {
+                self.evaluator
+                    .on_session_logon(session_id, self.evaluator.clock.now_utc().0);
+            }
+            SessionChange::Logoff | SessionChange::Terminate => {
+                self.evaluator.on_session_logoff(session_id);
+            }
+            _ => {}
+        }
     }
 }
 

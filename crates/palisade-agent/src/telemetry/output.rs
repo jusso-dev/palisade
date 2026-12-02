@@ -139,6 +139,10 @@ pub trait TelemetrySink: Send + Sync {
     /// Offers an event. Returns `false` if it was not accepted; the caller
     /// counts the drop.
     fn offer(&self, event: TelemetryEvent) -> bool;
+
+    /// Notifies the sink of a Windows session lifecycle transition (used by
+    /// `logon_grace` on multi-session hosts, #68).
+    fn on_session_change(&self, _change: crate::control::SessionChange, _session_id: u32) {}
 }
 
 /// A bounded channel, for tests.
@@ -183,6 +187,10 @@ impl TelemetrySink for DiscardSink {
 impl<T: TelemetrySink + ?Sized> TelemetrySink for Arc<T> {
     fn offer(&self, event: TelemetryEvent) -> bool {
         (**self).offer(event)
+    }
+
+    fn on_session_change(&self, change: crate::control::SessionChange, session_id: u32) {
+        (**self).on_session_change(change, session_id);
     }
 }
 

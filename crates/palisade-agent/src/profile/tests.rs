@@ -226,4 +226,116 @@ fn other_oses_are_a_plain_workstation() {
     let p = Profile::current();
     assert_eq!(p.device_class(), DeviceClass::Workstation);
     assert!(p.interactive_helpers());
+    assert!(PlatformServerRoleDetector.detect_roles().is_empty());
+}
+
+#[test]
+fn server_role_detector_detects_all_eight_roles_and_ignores_disabled_services() {
+    let mut r = reg(
+        Some("LanmanNT"),
+        Some("Server"),
+        Some("ServerDatacenter"),
+        Some(1),
+    );
+    // Enabled services (Start = 2 Automatic, 3 Manual).
+    for svc in [
+        os_keys::SVC_W3SVC,
+        os_keys::SVC_MSSQLSERVER,
+        os_keys::SVC_VMMS,
+        os_keys::SVC_DFSR,
+        os_keys::SVC_DNS,
+        os_keys::SVC_DHCP,
+        os_keys::SVC_NTDS,
+    ] {
+        r.set_value(Hive::LocalMachine, svc, "Start", RegistryValue::Dword(2));
+    }
+    let detector = RegistryServerRoleDetector::new(&r);
+    let roles = detector.detect_roles();
+    assert_eq!(roles, ServerRole::ALL.to_vec());
+
+    // Disabled services (Start = 4) are not reported as active roles.
+    let mut disabled = reg(
+        Some("ServerNT"),
+        Some("Server"),
+        Some("ServerStandard"),
+        Some(0),
+    );
+    for svc in [
+        os_keys::SVC_W3SVC,
+        os_keys::SVC_MSSQLSERVER,
+        os_keys::SVC_VMMS,
+        os_keys::SVC_DFSR,
+        os_keys::SVC_SRMSVC,
+        os_keys::SVC_TSSDIS,
+        os_keys::SVC_TSGATEWAY,
+        os_keys::SVC_DNS,
+        os_keys::SVC_DHCP,
+        os_keys::SVC_NTDS,
+    ] {
+        disabled.set_value(Hive::LocalMachine, svc, "Start", RegistryValue::Dword(4));
+    }
+    assert!(
+        RegistryServerRoleDetector::new(&disabled)
+            .detect_roles()
+            .is_empty()
+    );
+
+    // Secondary feature indicators (InetStp, SQL InstalledInstances, FileServer component, RD Gateway).
+    let mut secondary = reg(
+        Some("ServerNT"),
+        Some("Server Core"),
+        Some("ServerStandard"),
+        Some(1),
+    );
+    secondary.set_value(
+        Hive::LocalMachine,
+        os_keys::INET_STP,
+        "MajorVersion",
+        RegistryValue::Dword(10),
+    );
+    secondary.set_value(
+        Hive::LocalMachine,
+        os_keys::SQL_INSTANCES,
+        "InstalledInstances",
+        RegistryValue::MultiString(vec!["SQLEXPRESS".to_owned()]),
+    );
+    secondary.set_value(
+        Hive::LocalMachine,
+        os_keys::SERVER_COMPONENT_FILE_SERVER,
+        "InstallState",
+        RegistryValue::Dword(1),
+    );
+    secondary.set_value(
+        Hive::LocalMachine,
+        os_keys::SVC_TSGATEWAY,
+        "Start",
+        RegistryValue::Dword(3),
+    );
+    assert_eq!(
+        RegistryServerRoleDetector::new(&secondary).detect_roles(),
+        vec![
+            ServerRole::Iis,
+            ServerRole::SqlServer,
+            ServerRole::FileServer,
+            ServerRole::Rds,
+        ]
+    );
+
+    // Unreadable registry never panics and returns empty roles.
+    assert!(
+        RegistryServerRoleDetector::new(&Broken)
+            .detect_roles()
+            .is_empty()
+    );
+
+    // StaticServerRoleDetector deduplicates and sorts.
+    let static_det = StaticServerRoleDetector::new([
+        ServerRole::Dns,
+        ServerRole::DomainController,
+        ServerRole::Dns,
+    ]);
+    assert_eq!(
+        static_det.detect_roles(),
+        vec![ServerRole::Dns, ServerRole::DomainController]
+    );
 }

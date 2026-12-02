@@ -17,11 +17,12 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 use palisade_core::platform::Clock;
 use palisade_proto::events::Timestamp;
+use tokio::sync::{broadcast, oneshot, watch};
 
 use super::core::{ClockState, Identity, Pipeline, PipelineSettings, PipelineStats};
 use super::intake::{self, Intake, Outlet, WallClock};
@@ -29,6 +30,9 @@ use super::spool::{SegmentSpool, Spool, SpoolLimits, SpoolStats, StateStatus};
 use super::storage::{FileStorage, MemoryStorage};
 use super::upload::{Delivery, DeliverySettings, OfflineUploader, Uploader};
 use crate::clock::ClockJump;
+use crate::control::{HostEvent, SessionChange};
+use crate::image::MAX_LOGOFF_FLUSH_TIMEOUT;
+use crate::policy_cache::PolicyCache;
 use crate::subsystem::{
     BoxFuture, Criticality, Health, Subsystem, SubsystemContext, SubsystemError,
 };
@@ -36,8 +40,26 @@ use crate::subsystem::{
 /// How often the pipeline ticks: the longest a non-priority batch waits
 /// for its sync.
 pub const TICK: Duration = Duration::from_millis(250);
+/// Poll granularity on the worker thread so bounded VDI logoff flushes start
+/// promptly without delaying normal ticks.
+const WORKER_POLL: Duration = Duration::from_millis(25);
 /// How often delivery is attempted.
 pub const UPLOAD_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Result of a bounded flush-on-logoff attempt for a non-persistent VDI
+/// session (#68).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogoffFlushOutcome {
+    /// Number of spooled events acknowledged by the server during the flush.
+    pub flushed: u64,
+    /// Events still pending in the spool when the bounded flush ended.
+    pub remaining: u64,
+    /// Whether the flush stopped because the bounded timeout (at most 10 s)
+    /// expired before the spool drained.
+    pub timed_out: bool,
+    /// Whether the upload stopped because the server was offline or throttled.
+    pub offline: bool,
+}
 
 /// Event spool folder relative to the install root.
 pub(crate) const SPOOL_DIR: &str = "spool";
@@ -76,6 +98,10 @@ struct Status {
     /// Present when server-anchored check-in time shows clock skew over the
     /// threshold (`#62`, `#63`).
     clock_skew_ms: Option<i64>,
+    /// Outcome of the most recent non-persistent VDI flush-on-logoff (#68).
+    last_logoff_flush: Option<LogoffFlushOutcome>,
+    /// Total number of bounded logoff flushes completed (#68).
+    logoff_flushes: u64,
 }
 
 /// The `event-pipeline` subsystem.
@@ -93,6 +119,9 @@ pub struct EventPipeline<C> {
     status: Arc<Mutex<Status>>,
     clock_jumps: Option<tokio::sync::watch::Receiver<Option<ClockJump>>>,
     server_time: Option<tokio::sync::watch::Receiver<Option<Timestamp>>>,
+    policy_cache: Arc<OnceLock<Arc<PolicyCache>>>,
+    non_persistent_vdi: bool,
+    logoff_flush_timeout: Duration,
 }
 
 impl<C> std::fmt::Debug for EventPipeline<C> {
@@ -126,6 +155,9 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
             status: Arc::new(Mutex::new(Status::default())),
             clock_jumps: None,
             server_time: None,
+            policy_cache: Arc::new(OnceLock::new()),
+            non_persistent_vdi: false,
+            logoff_flush_timeout: MAX_LOGOFF_FLUSH_TIMEOUT,
         }
     }
 
@@ -200,6 +232,76 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
     ) -> Self {
         self.server_time = Some(server_time);
         self
+    }
+
+    /// Reads `settings.vdi` from the active policy cache so non-persistent VDI
+    /// hosts flush buffered audit events on session logoff (#68).
+    #[must_use]
+    pub fn with_policy_cache(self, cache: Arc<PolicyCache>) -> Self {
+        let _ = self.policy_cache.set(cache);
+        self
+    }
+
+    /// Attaches the [`PolicyCache`] after construction (used by the host when
+    /// the cache itself is constructed with [`EventPipeline::policy_sink`]).
+    pub fn attach_policy_cache(&self, cache: Arc<PolicyCache>) {
+        let _ = self.policy_cache.set(cache);
+    }
+
+    /// Explicitly marks this host as a non-persistent VDI session so logoff
+    /// triggers a bounded flush even when policy does not set `vdi.non_persistent`
+    /// (#68).
+    #[must_use]
+    pub const fn with_non_persistent_vdi(mut self, enabled: bool) -> Self {
+        self.non_persistent_vdi = enabled;
+        self
+    }
+
+    /// Bounds the flush-on-logoff wait duration for non-persistent VDI
+    /// sessions. Clamped to `1 ms..=10 s` ([`MAX_LOGOFF_FLUSH_TIMEOUT`]) (#68).
+    #[must_use]
+    pub fn with_logoff_flush_timeout(mut self, timeout: Duration) -> Self {
+        self.logoff_flush_timeout =
+            timeout.clamp(Duration::from_millis(1), MAX_LOGOFF_FLUSH_TIMEOUT);
+        self
+    }
+
+    /// Outcome of the most recent non-persistent VDI flush-on-logoff, if any (#68).
+    #[must_use]
+    pub fn last_logoff_flush(&self) -> Option<LogoffFlushOutcome> {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_logoff_flush
+    }
+
+    /// Total number of bounded logoff flushes completed (#68).
+    #[must_use]
+    pub fn logoff_flush_count(&self) -> u64 {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .logoff_flushes
+    }
+
+    fn vdi_flush_budget(&self) -> Option<Duration> {
+        if let Some(cache) = self.policy_cache.get() {
+            let active = cache.current();
+            let snapshot = active.policy();
+            if let Some(vdi) = snapshot.policy().document().policy.settings.vdi.as_ref()
+                && vdi.non_persistent
+            {
+                let policy_secs =
+                    Duration::from_secs(u64::from(vdi.logoff_flush_timeout_secs.clamp(1, 10)));
+                return Some(
+                    policy_secs
+                        .min(self.logoff_flush_timeout)
+                        .min(MAX_LOGOFF_FLUSH_TIMEOUT),
+                );
+            }
+        }
+        self.non_persistent_vdi
+            .then(|| self.logoff_flush_timeout.min(MAX_LOGOFF_FLUSH_TIMEOUT))
     }
 
     /// The producers' handle.
@@ -323,6 +425,15 @@ fn now_ts<C: Clock>(clock: &C) -> Timestamp {
     Timestamp::from_unix_micros(clock.now_utc().0).unwrap_or(Timestamp::MIN)
 }
 
+/// A bounded flush request triggered by session logoff on a non-persistent VDI
+/// host (#68).
+struct FlushRequest {
+    session_id: u32,
+    timeout: Duration,
+    cancel: watch::Receiver<bool>,
+    done: oneshot::Sender<LogoffFlushOutcome>,
+}
+
 /// The worker thread's state.
 struct Worker<C> {
     clock: C,
@@ -332,6 +443,7 @@ struct Worker<C> {
     uploader: Arc<dyn Uploader>,
     status: Arc<Mutex<Status>>,
     stop: tokio::sync::watch::Receiver<bool>,
+    flush_rx: mpsc::Receiver<FlushRequest>,
     jumps: Option<tokio::sync::watch::Receiver<Option<ClockJump>>>,
     server_time: Option<tokio::sync::watch::Receiver<Option<Timestamp>>>,
     last_server_time: Option<Timestamp>,
@@ -363,7 +475,16 @@ impl<C: Clock> Worker<C> {
                 std::thread::sleep(TICK);
                 continue;
             }
-            let wait = if stopping { Duration::ZERO } else { TICK };
+            if !stopping {
+                while let Ok(req) = self.flush_rx.try_recv() {
+                    self.flush_for_logoff(req);
+                }
+            }
+            let wait = if stopping {
+                Duration::ZERO
+            } else {
+                WORKER_POLL
+            };
             let next = self
                 .outlet
                 .lock()
@@ -380,6 +501,9 @@ impl<C: Clock> Worker<C> {
                 // Persist everything the producers already offered. A later run
                 // resumes delivery from the durable per-class acknowledgement.
                 continue;
+            }
+            while let Ok(req) = self.flush_rx.try_recv() {
+                self.flush_for_logoff(req);
             }
             let mono = self.clock.monotonic().0;
             if mono.saturating_sub(last_tick) >= tick {
@@ -411,6 +535,112 @@ impl<C: Clock> Worker<C> {
         self.publish(None);
     }
 
+    /// Drains queued events, syncs the spool, and uploads buffered events for a
+    /// non-persistent VDI session logoff within the bounded `req.timeout`
+    /// (at most 10 s) (#68).
+    fn flush_for_logoff(&mut self, mut req: FlushRequest) {
+        let budget = req.timeout.min(MAX_LOGOFF_FLUSH_TIMEOUT);
+        let deadline = Instant::now() + budget;
+        // 1. Drain everything currently queued in the intake channels.
+        loop {
+            let next = self
+                .outlet
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv(Duration::ZERO);
+            let Some(event) = next else {
+                break;
+            };
+            self.sync_owner();
+            self.pipeline
+                .submit_captured(event, self.clock.monotonic().0);
+        }
+        let refused = self
+            .outlet
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_refused();
+        for (class, n) in refused {
+            self.pipeline.record_queue_loss(class, n);
+        }
+        self.sync_owner();
+        let mono = self.clock.monotonic().0;
+        self.pipeline.flush(now_ts(&self.clock), mono);
+
+        // 2. Upload all classes until drained, offline/throttled, cancelled, or
+        //    the bounded deadline expires.
+        let mut flushed = 0u64;
+        let mut timed_out = false;
+        let mut offline = false;
+        loop {
+            if self.pending_events() == 0 {
+                break;
+            }
+            let cancelled = *req.cancel.borrow()
+                || req.cancel.has_changed().is_err()
+                || *self.stop.borrow()
+                || self.stop.has_changed().is_err();
+            if cancelled || Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+            let mono = self.clock.monotonic().0;
+            let pumped = self.delivery.pump_classes(
+                self.pipeline.spool_mut(),
+                self.uploader.as_ref(),
+                mono,
+                false,
+                Some(&mut req.cancel),
+            );
+            flushed = flushed.saturating_add(pumped.acked.values().copied().sum::<u64>());
+            let rejected = pumped.rejected.values().copied().sum::<u64>();
+            if rejected > 0 {
+                let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+                s.rejected = s.rejected.saturating_add(rejected);
+            }
+            if *req.cancel.borrow()
+                || req.cancel.has_changed().is_err()
+                || Instant::now() >= deadline
+            {
+                timed_out = self.pending_events() > 0;
+                break;
+            }
+            if pumped.offline || pumped.throttled.is_some() || pumped.spool_error.is_some() {
+                offline = true;
+                break;
+            }
+            if pumped.batches == 0 {
+                let remaining_time = deadline.saturating_duration_since(Instant::now());
+                if remaining_time.is_zero() {
+                    timed_out = self.pending_events() > 0;
+                    break;
+                }
+                std::thread::sleep(remaining_time.min(Duration::from_millis(10)));
+            }
+        }
+        let outcome = LogoffFlushOutcome {
+            flushed,
+            remaining: self.pending_events(),
+            timed_out,
+            offline,
+        };
+        tracing::info!(
+            session_id = req.session_id,
+            flushed = outcome.flushed,
+            remaining = outcome.remaining,
+            timed_out = outcome.timed_out,
+            offline = outcome.offline,
+            "completed bounded non-persistent VDI flush-on-logoff"
+        );
+        {
+            let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+            s.last_logoff_flush = Some(outcome);
+            s.logoff_flushes = s.logoff_flushes.saturating_add(1);
+        }
+        self.publish(Some(offline));
+        let _ = req.done.send(outcome);
+    }
+
     #[cfg(windows)]
     fn native_events(&mut self, stopping: bool) -> std::io::Result<()> {
         let mono = self.clock.monotonic().0;
@@ -429,6 +659,10 @@ impl<C: Clock> Worker<C> {
             }
         }
         Ok(())
+    }
+
+    fn pending_events(&self) -> u64 {
+        self.pipeline.spool_stats().pending.values().copied().sum()
     }
 
     fn sync_owner(&mut self) {
@@ -609,6 +843,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 salt,
             );
             let (stop, stopping) = tokio::sync::watch::channel(false);
+            let (flush_tx, flush_rx) = mpsc::sync_channel::<FlushRequest>(4);
             let worker = Worker {
                 clock: self.clock.clone(),
                 pipeline,
@@ -616,7 +851,8 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 delivery: Delivery::new(self.delivery),
                 uploader: Arc::clone(&self.uploader),
                 status: Arc::clone(&self.status),
-                stop: stopping,
+                stop: stopping.clone(),
+                flush_rx,
                 jumps: self.clock_jumps.clone(),
                 server_time: self.server_time.clone(),
                 last_server_time: None,
@@ -627,11 +863,48 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 .name("palisade-events".into())
                 .spawn(move || worker.run())
                 .map_err(|e| SubsystemError::new(format!("event pipeline thread: {e}")))?;
+            let mut host_events = ctx.host_events();
+            let mut host_events_open = true;
             ctx.set_ready();
             let mut check = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tokio::select! {
                     _ = ctx.stopped() => break,
+                    event = host_events.recv(), if host_events_open => match event {
+                        Ok(HostEvent::Session {
+                            change: SessionChange::Logoff | SessionChange::Terminate,
+                            session_id,
+                        }) => {
+                            if let Some(budget) = self.vdi_flush_budget() {
+                                let (cancel_tx, cancel_rx) = watch::channel(false);
+                                let (done_tx, done_rx) = oneshot::channel();
+                                let req = FlushRequest {
+                                    session_id,
+                                    timeout: budget,
+                                    cancel: cancel_rx,
+                                    done: done_tx,
+                                };
+                                if flush_tx.try_send(req).is_ok() {
+                                    let mut stop_watch = stopping.clone();
+                                    tokio::spawn(async move {
+                                        tokio::select! {
+                                            _ = done_rx => {}
+                                            _ = tokio::time::sleep(budget) => {
+                                                cancel_tx.send_replace(true);
+                                            }
+                                            _ = stop_watch.wait_for(|&s| s) => {
+                                                cancel_tx.send_replace(true);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => {
+                            host_events_open = false;
+                        }
+                    },
                     _ = check.tick() => {
                         if handle.is_finished() {
                             return Err(SubsystemError::new("the event pipeline thread ended unexpectedly"));
@@ -639,6 +912,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                     }
                 }
             }
+            drop(flush_tx);
             stop.send_replace(true);
             let joined = tokio::task::spawn_blocking(move || handle.join()).await;
             match joined {
@@ -823,6 +1097,203 @@ mod tests {
         })
         .await
         .expect("pipeline health should recover when clock is back in sync");
+
+        let _ = stop_tx.send(Some(tokio::time::Instant::now()));
+        handle.await.unwrap().unwrap();
+    }
+
+    #[derive(Debug)]
+    struct SlowIntervalUploader {
+        inner: crate::pipeline::upload::RecordingUploader,
+        interval: Duration,
+    }
+
+    impl Uploader for SlowIntervalUploader {
+        fn upload(
+            &self,
+            batch: &crate::pipeline::upload::Batch,
+        ) -> Result<crate::pipeline::upload::Ack, crate::pipeline::upload::UploadError> {
+            self.inner.upload(batch)
+        }
+
+        fn normal_interval(&self) -> Duration {
+            self.interval
+        }
+    }
+
+    #[derive(Debug)]
+    struct StallingUploader;
+
+    impl Uploader for StallingUploader {
+        fn upload(
+            &self,
+            _batch: &crate::pipeline::upload::Batch,
+        ) -> Result<crate::pipeline::upload::Ack, crate::pipeline::upload::UploadError> {
+            Err(crate::pipeline::upload::UploadError::Offline)
+        }
+
+        fn upload_cancellable(
+            &self,
+            _batch: &crate::pipeline::upload::Batch,
+            stop: &mut watch::Receiver<bool>,
+        ) -> Result<crate::pipeline::upload::Ack, crate::pipeline::upload::UploadError> {
+            while !*stop.borrow() && stop.has_changed().is_ok() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(crate::pipeline::upload::UploadError::Offline)
+        }
+
+        fn normal_interval(&self) -> Duration {
+            Duration::from_secs(3600)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_persistent_vdi_logoff_flushes_buffered_events_immediately() {
+        use crate::pipeline::testing::{at, event};
+        use palisade_proto::events::{EventType, Outcome};
+
+        let uploader = Arc::new(SlowIntervalUploader {
+            inner: crate::pipeline::upload::RecordingUploader::default(),
+            interval: Duration::from_secs(3600),
+        });
+        let clock = FixedTestClock {
+            utc: at(10).unix_micros(),
+            mono: Arc::new(std::sync::atomic::AtomicU64::new(1_000_000)),
+        };
+        let pipeline = Arc::new(
+            EventPipeline::new(clock, None, Arc::clone(&uploader) as Arc<dyn Uploader>)
+                .with_non_persistent_vdi(true)
+                .with_logoff_flush_timeout(Duration::from_secs(60)), // clamped to 10 s
+        );
+        assert_eq!(pipeline.vdi_flush_budget(), Some(MAX_LOGOFF_FLUSH_TIMEOUT));
+
+        let intake = pipeline.intake();
+        for i in 0..3 {
+            assert!(intake.offer(event(EventType::ProcessCreated, Outcome::Info, i)));
+        }
+
+        let (ready_tx, mut ready_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(None);
+        let (host_tx, _host_rx) = broadcast::channel(8);
+        let ctx = SubsystemContext::new("event-pipeline", ready_tx, stop_rx, host_tx.clone());
+        let handle = tokio::spawn(Arc::clone(&pipeline).run(ctx));
+        ready_rx.wait_for(|&r| r).await.unwrap();
+
+        // Publish VDI session logoff; events should flush immediately without
+        // waiting for the 1-hour normal upload interval.
+        host_tx
+            .send(HostEvent::Session {
+                change: SessionChange::Logoff,
+                session_id: 7,
+            })
+            .unwrap();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(outcome) = pipeline.last_logoff_flush() {
+                    return outcome;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("non-persistent VDI logoff should trigger an immediate flush");
+
+        assert_eq!(outcome.flushed, 3);
+        assert_eq!(outcome.remaining, 0);
+        assert!(!outcome.timed_out);
+        assert!(!outcome.offline);
+        assert_eq!(pipeline.logoff_flush_count(), 1);
+        let uploaded: usize = uploader
+            .inner
+            .batches()
+            .iter()
+            .map(|b| b.events.len())
+            .sum();
+        assert_eq!(uploaded, 3);
+
+        let _ = stop_tx.send(Some(tokio::time::Instant::now()));
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_persistent_vdi_logoff_flush_is_bounded_when_upload_stalls() {
+        use crate::pipeline::testing::{at, event};
+        use palisade_proto::events::{EventType, Outcome};
+
+        let clock = FixedTestClock {
+            utc: at(20).unix_micros(),
+            mono: Arc::new(std::sync::atomic::AtomicU64::new(1_000_000)),
+        };
+        let pipeline = Arc::new(
+            EventPipeline::new(clock, None, Arc::new(StallingUploader))
+                .with_non_persistent_vdi(true)
+                .with_logoff_flush_timeout(Duration::from_millis(150)),
+        );
+        let intake = pipeline.intake();
+        assert!(intake.offer(event(EventType::ProcessCreated, Outcome::Info, 1)));
+
+        let (ready_tx, mut ready_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(None);
+        let (host_tx, _host_rx) = broadcast::channel(8);
+        let ctx = SubsystemContext::new("event-pipeline", ready_tx, stop_rx, host_tx.clone());
+        let handle = tokio::spawn(Arc::clone(&pipeline).run(ctx));
+        ready_rx.wait_for(|&r| r).await.unwrap();
+
+        let started = Instant::now();
+        host_tx
+            .send(HostEvent::Session {
+                change: SessionChange::Logoff,
+                session_id: 9,
+            })
+            .unwrap();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(outcome) = pipeline.last_logoff_flush() {
+                    return outcome;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("stalled upload must stop at the bounded logoff flush timeout");
+
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(outcome.flushed, 0);
+        assert!(outcome.remaining >= 1);
+        assert!(outcome.timed_out);
+
+        let _ = stop_tx.send(Some(tokio::time::Instant::now()));
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persistent_host_ignores_logoff_flush_trigger() {
+        let clock = FixedTestClock {
+            utc: 1_764_000_000_000_000,
+            mono: Arc::new(std::sync::atomic::AtomicU64::new(1_000_000)),
+        };
+        let pipeline = Arc::new(EventPipeline::new(clock, None, Arc::new(OfflineUploader)));
+        assert_eq!(pipeline.vdi_flush_budget(), None);
+
+        let (ready_tx, mut ready_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(None);
+        let (host_tx, _host_rx) = broadcast::channel(8);
+        let ctx = SubsystemContext::new("event-pipeline", ready_tx, stop_rx, host_tx.clone());
+        let handle = tokio::spawn(Arc::clone(&pipeline).run(ctx));
+        ready_rx.wait_for(|&r| r).await.unwrap();
+
+        host_tx
+            .send(HostEvent::Session {
+                change: SessionChange::Logoff,
+                session_id: 3,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(pipeline.logoff_flush_count(), 0);
+        assert_eq!(pipeline.last_logoff_flush(), None);
 
         let _ = stop_tx.send(Some(tokio::time::Instant::now()));
         handle.await.unwrap().unwrap();

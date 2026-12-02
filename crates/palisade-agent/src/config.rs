@@ -215,11 +215,23 @@ impl Default for EventLogConfig {
     }
 }
 
+/// Inventory scanning settings (#60, #68).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InventoryConfig {
+    /// Include Hyper-V Cluster Shared Volumes (CSV, classified as `OtherFixed`)
+    /// during inventory scans. Off by default so failover clusters are not
+    /// disturbed unless opted in.
+    pub scan_cluster_shared_volumes: bool,
+}
+
 /// The effective agent configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentConfig {
     /// Native event-channel capture on this host.
     pub eventlog: EventLogConfig,
+    /// Inventory scanning settings (#60, #68).
+    pub inventory: InventoryConfig,
     /// Policy cache settings.
     pub policy: PolicyConfig,
     /// Cached policy read protection.
@@ -244,6 +256,8 @@ pub struct AgentConfig {
 pub struct ConfigLayer {
     /// First-start backfill for native event-channel capture.
     pub eventlog: Option<EventLogLayer>,
+    /// `[inventory]`.
+    pub inventory: Option<InventoryLayer>,
     /// `[policy]`.
     pub policy: Option<PolicyLayer>,
     /// `[tamper]`.
@@ -264,6 +278,14 @@ pub struct ConfigLayer {
 pub struct EventLogLayer {
     /// Days of retained events to read before subscribing to future events.
     pub backfill_days: Option<u16>,
+}
+
+/// Optional settings from the `[inventory]` table (#68).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryLayer {
+    /// Include Hyper-V Cluster Shared Volumes (`OtherFixed`) in inventory scans.
+    pub scan_cluster_shared_volumes: Option<bool>,
 }
 
 /// The install-time `[policy]` table.
@@ -324,6 +346,14 @@ impl ConfigLayer {
         if let Some(days) = self.eventlog.as_ref().and_then(|s| s.backfill_days) {
             config.eventlog.backfill_days = days;
             set("eventlog.backfill_days");
+        }
+        if let Some(scan_csv) = self
+            .inventory
+            .as_ref()
+            .and_then(|s| s.scan_cluster_shared_volumes)
+        {
+            config.inventory.scan_cluster_shared_volumes = scan_csv;
+            set("inventory.scan_cluster_shared_volumes");
         }
         if let Some(policy) = &self.policy {
             if let Some(strategy) = policy.enforcement_strategy {
@@ -688,6 +718,15 @@ mod tests {
             }
         );
         assert_eq!(config.log_files.max_bytes(), 1024 * 1024);
+        assert!(!config.inventory.scan_cluster_shared_volumes);
+    }
+
+    #[test]
+    fn inventory_cluster_shared_volumes_setting_parses() {
+        assert!(!AgentConfig::default().inventory.scan_cluster_shared_volumes);
+        let cfg =
+            AgentConfig::from_toml("[inventory]\nscan_cluster_shared_volumes = true\n").unwrap();
+        assert!(cfg.inventory.scan_cluster_shared_volumes);
     }
 
     #[test]

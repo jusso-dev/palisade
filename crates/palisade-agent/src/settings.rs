@@ -122,6 +122,7 @@ impl PolicySettings {
         Ok(Self {
             layer: ConfigLayer {
                 eventlog: parsed.eventlog,
+                inventory: None,
                 policy: None,
                 tamper: None,
                 fail_mode: parsed.fail_mode,

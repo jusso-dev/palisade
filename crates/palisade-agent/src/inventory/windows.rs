@@ -25,7 +25,7 @@ use palisade_fileid::win::links::{final_path_of, open_link_itself, read_meta};
 use super::changes_from_journal;
 use super::engine::{Identified, Identifier, Listed, SourceError, VolumeSource};
 use super::entry::{EntryKey, IdentitySummary};
-use super::scope::{InventoryScope, VolumeScope};
+use super::scope::{InventoryScope, should_scan_volume};
 use super::store::JournalCursor;
 use super::subsystem::{Volume, VolumeProvider};
 use super::track::Change;
@@ -55,19 +55,12 @@ impl VolumeProvider for FixedVolumes {
             };
             let info = palisade_fileid::win::volume::read_volume(&dir);
             let location = info.location_class();
-            let fixed = matches!(
+            let (wanted, fixed) = should_scan_volume(
+                scope,
                 location,
-                palisade_fileid::fsctx::volume::LocationClass::OsVolume
-                    | palisade_fileid::fsctx::volume::LocationClass::OtherFixed
+                info.fs_type.as_ref(),
+                info.is_os_volume == Some(true),
             );
-            let wanted = match scope.volumes {
-                VolumeScope::OsOnly => info.is_os_volume == Some(true),
-                VolumeScope::AllFixed => fixed,
-                VolumeScope::AllFixedAndRemovable => {
-                    fixed || location == palisade_fileid::fsctx::volume::LocationClass::Removable
-                }
-                VolumeScope::Custom => false,
-            };
             if !wanted || info.supports_usn != Some(true) {
                 continue;
             }

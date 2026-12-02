@@ -6,8 +6,8 @@
 use palisade_core::RuleId;
 
 use super::{
-    Action, Criterion, Effects, EnforcementOverride, Field, Match, OnExpire, Operator, Rule,
-    RuleMetadata,
+    Action, Criterion, Effects, EnforcementOverride, Field, Match, OnExpire, Operator,
+    PerfExclusion, PerfExclusions, Rule, RuleMetadata, Timestamp,
 };
 
 /// The publisher rule `publisher_product` (#31, ISM-1471): a signer's
@@ -278,4 +278,76 @@ pub fn post_allow_attribute(
         scope: None,
         metadata: RuleMetadata::default(),
     })
+}
+
+/// Guidance note for Domain Controller SYSVOL and NETLOGON logon scripts (#68).
+///
+/// E05 learning captures scripts executing from `SYSVOL` and `NETLOGON` shares
+/// so administrators can review and pin them by hash or Authenticode signer
+/// rather than blanket-allowing the share path.
+pub const DOMAIN_CONTROLLER_SYSVOL_NETLOGON_NOTE: &str = "Domain Controller SYSVOL and NETLOGON \
+    logon scripts must be reviewed through learning mode and pinned by SHA-256 hash or trusted \
+    signer; never add blanket path allows or enforcement exclusions for SYSVOL or NETLOGON.";
+
+/// Recommended background performance exclusions for a Windows Domain
+/// Controller whose Active Directory database (`NTDS`), transaction logs, and
+/// `SYSVOL` DFSR staging reside on a dedicated non-`%SystemRoot%` data volume
+/// (such as `D:\AD\NTDS` and `D:\AD\SYSVOL\staging`) (#68, #65).
+///
+/// These exclusions only narrow background inventory scanning and non-executable
+/// content hashing (`inventory_exclusions` and `hash_skip_paths`). They never
+/// bypass execution decisions, and executable files are still hashed on
+/// execution. Paths under `C:\Windows` (such as the default `C:\Windows\NTDS`)
+/// are protected OS locations and are intentionally refused by validation; move
+/// high-churn directory databases onto a dedicated data folder before excluding
+/// them.
+#[must_use]
+pub fn domain_controller_exclusions(
+    ntds_dir: impl Into<String>,
+    sysvol_staging_dir: Option<impl Into<String>>,
+    owner: impl Into<String>,
+    created_at: Timestamp,
+    expires_at: Timestamp,
+) -> PerfExclusions {
+    let owner = owner.into();
+    let ntds = ntds_dir.into();
+    let mut hash_skip_paths = vec![PerfExclusion {
+        pattern: ntds.clone(),
+        owner: owner.clone(),
+        reason: "Active Directory NTDS database and transaction logs (non-executable churn)"
+            .to_owned(),
+        created_at: Some(created_at),
+        expires_at,
+    }];
+    let mut inventory_exclusions = vec![PerfExclusion {
+        pattern: ntds,
+        owner: owner.clone(),
+        reason: "Active Directory NTDS database directory (no executable binaries expected)"
+            .to_owned(),
+        created_at: Some(created_at),
+        expires_at,
+    }];
+    if let Some(staging) = sysvol_staging_dir {
+        let staging = staging.into();
+        hash_skip_paths.push(PerfExclusion {
+            pattern: staging.clone(),
+            owner: owner.clone(),
+            reason: "DFSR SYSVOL replication staging area (compressed staging churn)".to_owned(),
+            created_at: Some(created_at),
+            expires_at,
+        });
+        inventory_exclusions.push(PerfExclusion {
+            pattern: staging,
+            owner,
+            reason: "DFSR SYSVOL replication staging area (excluded from background walk)"
+                .to_owned(),
+            created_at: Some(created_at),
+            expires_at,
+        });
+    }
+    PerfExclusions {
+        inventory_exclusions,
+        hash_skip_paths,
+        monitoring_exclusions: Vec::new(),
+    }
 }

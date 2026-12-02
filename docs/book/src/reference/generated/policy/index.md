@@ -28,10 +28,12 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`Effects`](effects.md): The effect flags of one rule. Unset fields take the action's default.
 - [`FileUploadSettings`](file-upload-settings.md): Restrictions on binary retrieval. Only executable content is eligible.
 - [`GovernanceSettings`](governance-settings.md): The tenant's governance settings (#40). Every field is optional.
+- [`InventorySettings`](inventory-settings.md): Policy-delivered inventory scanning settings (#60, #68).
 - [`LearningScope`](learning-scope.md): What a learning window learns from. Every filter is optional, and the filters that are set must all hold. Any one trigger is enough: with any trigger set, learning starts only once one fires, and lasts `post_trigger_secs`.
 - [`LearningTrigger`](learning-trigger.md): What starts learning in a window that has triggers.
 - [`LibraryRef`](library-ref.md): A reference to a library from a match tree or a hierarchy assignment.
 - [`LocationProfile`](location-profile.md): A named network location, such as `corporate`: every test must match (#38). The agent evaluates the profiles when the network changes and on every heartbeat, and scopes test the result with `location_profile`.
+- [`LogonGraceSettings`](logon-grace-settings.md): Session logon grace window for multi-session hosts (#68).
 - [`Match`](match.md): A condition tree (#33).
 - [`Metadata`](metadata.md): Governance metadata (#40), on a policy, a rule set or a rule. Every field is optional. Metadata is not decision-relevant: it never changes what a rule decides (`PolicyDocument::decision_relevant`).
 - [`ModeOptions`](mode-options.md): Mode settings besides the base `mode`. Each is optional in a document.
@@ -61,6 +63,7 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`SessionFilter`](session-filter.md): Session criteria (#38).
 - [`SignerOptions`](signer-options.md): The options of a signer criterion (#31).
 - [`UnknownPolicy`](unknown-policy.md): The unknown-application policy (#39). Every field is optional in a document; the defaults block every unknown object.
+- [`VdiSettings`](vdi-settings.md): Virtual desktop infrastructure (VDI) and non-persistent image settings (#68).
 - [`Window`](window.md): One weekly window.
 
 Enumerations and string formats: [Value types](types.md).
@@ -71,6 +74,7 @@ Each example passes this schema and full validation (`cargo test -p palisade-pol
 
 - [`actions-and-effects.yaml`](../../../../../examples/policies/actions-and-effects.yaml): Rule actions and effect flags (#34). Each rule set kind holds the actions it is for; a `mixed` set holds any. Effect flags are optional: an unset flag takes the action's default (see the palisade-policy README).
 - [`context-criteria.yaml`](../../../../../examples/policies/context-criteria.yaml): Context criteria narrow an identity: who runs the object, where and when (#32, #33). Every rule still names the object by a hash, signer or path; the context only narrows it.
+- [`domain-controller-baseline.yaml`](../../../../../examples/policies/domain-controller-baseline.yaml): Domain Controller baseline (#68): recommended performance exclusions for dedicated Active Directory database and SYSVOL staging paths, plus hash/signer-pinned logon scripts. Never blanket path-allow SYSVOL or NETLOGON, and never exclude them from execution control.
 - [`finance-workstations.yaml`](../../../../../examples/policies/finance-workstations.yaml): Finance workstations: allow one line-of-business suite by publisher, product and minimum version, and keep PowerShell in audit while scripts are reviewed. `signer.publisher` is the signer's common name (the `CN` of the leaf certificate's subject), not the whole distinguished name.
 - [`first-match.yaml`](../../../../../examples/policies/first-match.yaml): A firewall-style policy: rules are ordered, and the first rule that matches and does not defer decides (#35). Curated rule sets come first (curated_first, the default). The mandatory blocklist is checked before every ordered rule, whatever its order.
 - [`minimal.yaml`](../../../../../examples/policies/minimal.yaml): The smallest valid policy: no rule sets, so nothing is allowed and every file is reported (audit mode) by the implicit deny.

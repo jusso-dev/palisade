@@ -295,6 +295,57 @@ profile at every start (`palisade_agent::profile`) and logs it; enforcement is n
 A fact that cannot be read is logged and never switches a feature off: an unknown product type is a
 `Workstation` with a desktop.
 
+### Server role detection
+
+On Windows Server hosts, the agent detects installed server roles through `ServerRoleDetector`
+(`palisade_agent::profile::roles`) using read-only registry and service queries and reports them in
+enrolment `DeviceFacts.server_roles` and check-in `CheckIn.server_roles` so administrators can
+target role-specific policies and performance exclusions:
+
+| Role | Wire value | Detected from (`HKLM`) |
+|---|---|---|
+| IIS | `iis` | `W3SVC` service enabled or `InetStp` installed |
+| SQL Server | `sql_server` | `MSSQLSERVER` service enabled or `SQL Server\Instance Names\SQL` key present |
+| Hyper-V | `hyper_v` | `vmms` service enabled |
+| File Server | `file_server` | `LanmanServer` service enabled on Server editions (or `SRMSVC` / `DFSR`) |
+| Remote Desktop Services | `rds` | `TermServLicensing`, `Tssdis`, or `TSAppCompat = 1` |
+| DNS Server | `dns` | `DNS` service enabled |
+| DHCP Server | `dhcp` | `DHCPServer` service enabled |
+| Domain Controller | `domain_controller` | `ProductType = LanmanNT` or `NTDS` service enabled |
+
+### Domain controllers (SYSVOL, NETLOGON and default exclusions)
+
+Domain Controllers require special care for both Active Directory performance and script security:
+
+- **SYSVOL and NETLOGON logon scripts.** Never blanket-allow `SYSVOL` or `NETLOGON` by local or
+  UNC path, and never add execution exclusions for them. Run the Domain Controller in learning mode
+  (E05) to inventory legitimate logon scripts, then pin those scripts by content hash (`hash.sha256`)
+  or internal code-signing certificate (`signer.publisher` / `signer.spki_sha256`).
+- **Default performance exclusions.** `palisade_policy::model::preset::domain_controller_exclusions`
+  provides a validated `PerfExclusions` preset for the Active Directory database directory
+  (`NTDS`), `ntds.dit`, and the DFSR `SYSVOL\staging` directory. Place `NTDS` and `SYSVOL` staging
+  on a dedicated data volume (for example `D:\AD\NTDS` and `D:\AD\SYSVOL\staging`) rather than
+  under `%SystemRoot%`, because Palisade rejects performance exclusions that target `%SystemRoot%`.
+  Performance exclusions suppress file-access hashing churn and static inventory walks only; they
+  never bypass execution control.
+
+```yaml
+{{#include examples/policies/domain-controller-baseline.yaml}}
+```
+
+### Hyper-V Cluster Shared Volumes
+
+Cluster Shared Volumes (`CSVFS` volumes and `\ClusterStorage\...` mount points) are classified as
+`OtherFixed` even when mounted under `C:\ClusterStorage`. To avoid walking multi-terabyte virtual
+machine disk images, inventory scans exclude Cluster Shared Volumes by default. Hosts that store
+deployable software on a Cluster Shared Volume can opt in through either policy
+(`settings.inventory.scan_cluster_shared_volumes: true`) or local configuration:
+
+```toml
+[inventory]
+scan_cluster_shared_volumes = true
+```
+
 ### Golden images, VDI and clones
 
 A device identity must never be shared by two machines. Before an image is generalised and
@@ -337,11 +388,48 @@ At every start the agent decides its identity state (`image::identity_state`):
 | `Unknown` | The GUID cannot be read | Not used | Does not enrol |
 | `Normal` | Otherwise | Used | As configured |
 
-A non-persistent desktop that resets to the sealed image at every sign-out is a first-boot clone
-each time, and gets a new identity at each boot; stale-record clean-up and reuse by host name are
-the server's (#10, #223). The policy-driven VDI identity modes, logoff flush settings and
-further clone signals (SMBIOS UUID, machine SID) come with
-enrolment and the event pipeline.
+A non-persistent desktop that resets to the sealed image at every sign-out is detected via
+multi-signal clone detection (`palisade_agent::image::vdi::assess_clone`), which evaluates four
+independent signals and requires at least two before classifying a host as a clone (preventing
+false clones on single-signal hardware or domain changes while catching VDI platforms that preserve
+hostnames or machine SIDs):
+
+1. SMBIOS system UUID changed (`SmbiosUuidChanged`).
+2. Local machine domain SID changed (`MachineSidChanged`).
+3. Active Directory computer object GUID changed (`AdComputerGuidChanged`).
+4. Golden-image seal marker (`image.sealed`) is present (`SealFlagPresent`).
+
+Policy controls non-persistent VDI behaviour under `settings.vdi`:
+
+- `vdi.non_persistent`: marks the pool as non-persistent (also auto-detected from local OS VDI
+  hints such as `MiniNT`, `VhdBoot`, or `RDVGuestAgent`).
+- `vdi.identity_mode`: selects server-side device-record handling — `per_clone` (default; each
+  clone enrols a fresh record and stale records expire after `vdi.stale_after_hours`),
+  `reuse_by_hostname`, or `reuse_by_persistent_id` (read from `HKLM\SOFTWARE\Palisade\Agent\VdiPersistentId`
+  or `PALISADE_VDI_PERSISTENT_ID`).
+- `vdi.logoff_flush_timeout_secs`: bounds the flush-on-logoff deadline (`1..=10` seconds, default
+  `10`). When Windows delivers a session logoff or terminate notification to a non-persistent VDI
+  host, `EventPipeline` drains queued events, syncs the spool, and pumps uploads immediately up to
+  this bound so audit records reach the server before VM teardown without stalling shutdown.
+
+### Multi-session hosts and logon grace
+
+On multi-session hosts (Remote Desktop Session Host and multi-session client editions), one agent
+service monitors every user session. Process and decision events carry each session's ID, user SID,
+`TerminalSessionKind`, and available `WTSClient*` client hostname, address, and build.
+
+To accommodate complex logon-script storms during initial multi-session rollouts, policy provides
+an optional `settings.logon_grace` block (disabled by default; policy validation emits a
+`LogonGraceEnabled` security warning whenever it is enabled):
+
+- `logon_grace.enabled`: defaults to `false`.
+- `logon_grace.max_duration_secs`: bounded grace window (`1..=300` seconds, default `60`).
+- `logon_grace.end_on_shell_start`: defaults to `true`, terminating the session's grace window as
+  soon as `explorer.exe` launches in that session.
+
+`logon_grace` applies strictly to the individual session that logged on, never affects concurrent
+sessions on the same host, only relaxes standard `enforce` decisions to `audit`, and **never**
+relaxes lockdown mode, mandatory rule sets, or `always_enforce` deny rules.
 
 ### What is verified where
 
@@ -349,6 +437,8 @@ enrolment and the event pipeline.
 |---|---|
 | Package install, upgrade, repair, removal, service, ACLs, token hand-over | CI `package` job, Windows x64 (`windows-latest`, a Server edition with a desktop) and Windows 11 ARM64 (`windows-11-arm`), natively |
 | Server Core 2022 | The x64 package job runs the agent test executables, package smoke test and installed-agent harness in a process-isolated Server Core image. The package check verifies the guest build and absence of the notifier file and sign-in entry. If the container layer cannot establish a trusted volume for its file ACLs, the smoke test requires the MSI to roll back the filesystem token handoff and the installed agent to report the permission error. The installed-service harness then enrols through the service’s protected registry environment and verifies check-in and identity after upgrade. |
+| Server role detection, DC presets, Hyper-V CSV (`OtherFixed`), multi-signal VDI clone detection, bounded flush-on-logoff, `logon_grace` | Cross-platform unit and integration tests in `palisade-policy`, `palisade-proto`, and `palisade-agent` (`cargo test`). |
+| Multi-session RDS throughput and attribution | `crates/palisade-agent/tests/multi_session_throughput.rs` exercises ≥500 process starts/s across 50 concurrent RDS user sessions with exact per-session `WTSClient*` attribution, session-conditioned policy rules, and zero drops. |
 | Profile detection, device class, seal and clone states | The mTLS suite enrols five simulated clones with distinct keys and device IDs. Each verifies the inherited signed group policy, allows and denies a test hash before its first check-in, and uploads two changes using under 1% of the 800-file template's HTTP inventory request bytes. |
 | Install, enrolment with a server, check-in, upgrade keeping the identity, service and program-folder protection, removal | CI `package` job, after the smoke test: `cargo xtask vm hosted` ([testing.md](testing.md#windows-integration-harness)) |
 | Domain controller, RDS and generalised VDI guests | The VM scenarios in #26 require Windows hosts for a 50-session RDS CPU measurement, sysprep and differencing VHD boot, and cache-key portability under machine-scope data protection. |

@@ -128,6 +128,7 @@ pub struct InventorySubsystem {
     health: Arc<Mutex<Health>>,
     baseline_complete: Arc<AtomicBool>,
     budget: Option<Budget>,
+    policy_cache: Option<Arc<crate::policy_cache::PolicyCache>>,
 }
 
 /// The resource budget a scan follows (#65, #446).
@@ -162,7 +163,24 @@ impl InventorySubsystem {
             health: Arc::new(Mutex::new(Health::Degraded("Baseline: not started".into()))),
             baseline_complete: Arc::new(AtomicBool::new(false)),
             budget: None,
+            policy_cache: None,
         }
+    }
+
+    /// Configures whether Hyper-V Cluster Shared Volumes (`OtherFixed`) are
+    /// included in inventory scans (#68).
+    #[must_use]
+    pub const fn with_scan_cluster_shared_volumes(mut self, enabled: bool) -> Self {
+        self.scope.scan_cluster_shared_volumes = enabled;
+        self
+    }
+
+    /// Reads policy-delivered inventory settings (such as
+    /// `settings.inventory.scan_cluster_shared_volumes`) from `cache` (#68).
+    #[must_use]
+    pub fn with_policy_cache(mut self, cache: Arc<crate::policy_cache::PolicyCache>) -> Self {
+        self.policy_cache = Some(cache);
+        self
     }
 
     /// Runs the scans under the resource budgets (#65): the governor's
@@ -494,6 +512,24 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
             Health::Degraded("no accessible inventory volumes".into()),
         );
         return;
+    }
+    let scan_csv = this
+        .policy_cache
+        .as_ref()
+        .and_then(|c| {
+            c.current()
+                .policy()
+                .policy()
+                .document()
+                .policy
+                .settings
+                .inventory
+                .as_ref()
+                .map(|inv| inv.scan_cluster_shared_volumes)
+        })
+        .unwrap_or(this.scope.scan_cluster_shared_volumes);
+    for engine in &mut w.engines {
+        engine.set_scan_cluster_shared_volumes(scan_csv);
     }
     let h = {
         let mut s = this.store.lock().unwrap_or_else(PoisonError::into_inner);

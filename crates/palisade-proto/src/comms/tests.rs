@@ -23,6 +23,7 @@ fn facts() -> DeviceFacts {
         macs: BoundedVec::new(vec![Text::new("aa:bb:cc:dd:ee:ff").unwrap()]).unwrap(),
         domain: None,
         agent_version: Text::new("0.1.0").unwrap(),
+        server_roles: BoundedVec::default(),
     }
 }
 
@@ -140,6 +141,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: None,
         update_report: None,
+        server_roles: BoundedVec::default(),
     };
     let json = serde_json::to_string(&check_in).unwrap();
     assert!(!json.contains("\"mode\""), "{json}");
@@ -670,10 +672,15 @@ fn check_in_update_fields_round_trip_and_omit_when_none() {
             state: UpdateState::Downloading,
             reason: None,
         }),
+        server_roles: BoundedVec::new(vec![ServerRole::Dns, ServerRole::DomainController]).unwrap(),
     };
     let raw = serde_json::to_string(&ci).unwrap();
     assert!(raw.contains("\"arch\":\"aarch64\""), "{raw}");
     assert!(raw.contains("\"update_report\""), "{raw}");
+    assert!(
+        raw.contains("\"server_roles\":[\"dns\",\"domain_controller\"]"),
+        "{raw}"
+    );
     assert_eq!(serde_json::from_str::<CheckIn>(&raw).unwrap(), ci);
 
     let resp = CheckInResponse {

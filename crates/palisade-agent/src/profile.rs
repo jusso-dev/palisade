@@ -27,6 +27,12 @@ use std::fmt;
 use palisade_core::platform::{Hive, Registry, RegistryValue};
 
 pub mod os_ids;
+pub mod roles;
+
+pub use roles::{
+    PlatformServerRoleDetector, RegistryServerRoleDetector, ServerRole, ServerRoleDetector,
+    StaticServerRoleDetector, detect_roles_from_registry,
+};
 
 use os_ids as os_keys;
 

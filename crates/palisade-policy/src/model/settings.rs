@@ -48,14 +48,32 @@ pub mod ranges {
     pub const CONDITION_BUDGET_DEFAULT: u16 = 50;
     /// Most extra administrator SIDs in `admin_sids` (#328).
     pub const ADMIN_SIDS_MAX: usize = 64;
+    /// Shortest stale-clone cleanup age for `per_clone` VDI devices, in hours (#68).
+    pub const VDI_STALE_HOURS_MIN: u32 = 1;
+    /// Longest stale-clone cleanup age for `per_clone` VDI devices, in hours (30 days) (#68).
+    pub const VDI_STALE_HOURS_MAX: u32 = 720;
+    /// Default stale-clone cleanup age for `per_clone` VDI devices, in hours (#68).
+    pub const VDI_STALE_HOURS_DEFAULT: u32 = 24;
+    /// Shortest bounded flush-on-logoff wait for non-persistent VDI, in seconds (#68).
+    pub const VDI_LOGOFF_FLUSH_MIN_SECS: u8 = 1;
+    /// Longest bounded flush-on-logoff wait for non-persistent VDI, in seconds (#68).
+    pub const VDI_LOGOFF_FLUSH_MAX_SECS: u8 = 10;
+    /// Shortest session logon grace window, in seconds (#68).
+    pub const LOGON_GRACE_SECS_MIN: u16 = 1;
+    /// Longest session logon grace window, in seconds (5 minutes) (#68).
+    pub const LOGON_GRACE_SECS_MAX: u16 = 300;
+    /// Default session logon grace window when enabled, in seconds (#68).
+    pub const LOGON_GRACE_SECS_DEFAULT: u16 = 60;
 }
 
 use ranges::{
     ADMIN_SIDS_MAX, ADVANCED_KEYS_MAX, ANCESTOR_DEPTH_MAX, ANCESTOR_DEPTH_MIN,
     CONDITION_BUDGET_DEFAULT, CONDITION_BUDGET_MAX, CONDITION_BUDGET_MIN, CRITERIA_PER_RULE_MAX,
-    DECISION_CACHE_TTL_MAX, GROUP_CACHE_MAX_AGE_MAX, GROUP_CACHE_MAX_AGE_MIN, OVERRIDE_MINUTES_MAX,
+    DECISION_CACHE_TTL_MAX, GROUP_CACHE_MAX_AGE_MAX, GROUP_CACHE_MAX_AGE_MIN,
+    LOGON_GRACE_SECS_DEFAULT, LOGON_GRACE_SECS_MAX, LOGON_GRACE_SECS_MIN, OVERRIDE_MINUTES_MAX,
     OVERRIDE_SLOTS_MAX, POLL_INTERVAL_MAX, POLL_INTERVAL_MIN, TREE_DEPTH_MAX,
-    VALUES_PER_CRITERION_MAX,
+    VALUES_PER_CRITERION_MAX, VDI_LOGOFF_FLUSH_MAX_SECS, VDI_LOGOFF_FLUSH_MIN_SECS,
+    VDI_STALE_HOURS_DEFAULT, VDI_STALE_HOURS_MAX, VDI_STALE_HOURS_MIN,
 };
 
 /// A family of cased policy fields for [`PolicySettings::case_sensitivity_defaults`] (#328).
@@ -344,6 +362,108 @@ impl FileUploadSettings {
     }
 }
 
+/// Policy-delivered inventory scanning settings (#60, #68).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct InventorySettings {
+    /// Include Hyper-V Cluster Shared Volumes (CSV, classified as `OtherFixed`)
+    /// during inventory scans (#68). Disabled by default so Hyper-V failover
+    /// clusters are not disturbed unless explicitly opted in.
+    pub scan_cluster_shared_volumes: bool,
+}
+
+/// How the server manages device records for VDI clones (#68).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum VdiIdentityMode {
+    /// Each clone boot enrols as a new device; offline clones are cleaned up
+    /// after `stale_after_hours`.
+    #[default]
+    PerClone,
+    /// Clones with the same hostname reuse the existing server device record,
+    /// matching pooled-desktop naming.
+    ReuseByHostname,
+    /// Clones reuse the server device record keyed by a platform-supplied
+    /// persistent identifier (registry key or environment variable).
+    ReuseByPersistentId,
+}
+
+/// Virtual desktop infrastructure (VDI) and non-persistent image settings (#68).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct VdiSettings {
+    /// Treat devices in this policy scope as non-persistent VDI sessions that
+    /// reset on logoff or reboot. Tunes event spooling and enables bounded
+    /// flush-on-logoff.
+    pub non_persistent: bool,
+    /// How the management server handles device records for clones.
+    pub identity_mode: VdiIdentityMode,
+    /// Hours an offline `per_clone` device is kept before cleanup (1 to 720,
+    /// default 24).
+    #[schemars(range(min = VDI_STALE_HOURS_MIN, max = VDI_STALE_HOURS_MAX))]
+    pub stale_after_hours: u32,
+    /// Maximum seconds to wait when flushing buffered audit events on session
+    /// logoff in non-persistent VDI mode (1 to 10, default 10).
+    #[schemars(range(min = VDI_LOGOFF_FLUSH_MIN_SECS, max = VDI_LOGOFF_FLUSH_MAX_SECS))]
+    pub logoff_flush_timeout_secs: u8,
+}
+
+impl Default for VdiSettings {
+    fn default() -> Self {
+        Self {
+            non_persistent: false,
+            identity_mode: VdiIdentityMode::PerClone,
+            stale_after_hours: VDI_STALE_HOURS_DEFAULT,
+            logoff_flush_timeout_secs: VDI_LOGOFF_FLUSH_MAX_SECS,
+        }
+    }
+}
+
+/// Session logon grace window for multi-session hosts (#68).
+///
+/// Disabled by default. When enabled, logon scripts and shell startup processes
+/// in a newly logged-on interactive session run in audit-only mode for at most
+/// `max_duration_secs` (or until the shell starts if `end_on_shell_start` is
+/// set). Mandatory denies and lockdown always enforce (ADR 0004). Validation
+/// emits a warning whenever enabled because relaxing enforcement during logon
+/// reduces security coverage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct LogonGraceSettings {
+    /// Whether session logon grace is enabled. Off by default.
+    pub enabled: bool,
+    /// Maximum grace window after session logon, in seconds (1 to 300,
+    /// default 60).
+    #[schemars(range(min = LOGON_GRACE_SECS_MIN, max = LOGON_GRACE_SECS_MAX))]
+    pub max_duration_secs: u16,
+    /// End the grace window early as soon as the interactive shell starts in
+    /// that session.
+    pub end_on_shell_start: bool,
+}
+
+impl Default for LogonGraceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_duration_secs: LOGON_GRACE_SECS_DEFAULT,
+            end_on_shell_start: true,
+        }
+    }
+}
+
 /// Settings that apply to the whole policy. Every field is optional in a
 /// document and has the default shown in the schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -355,6 +475,15 @@ pub struct PolicySettings {
     /// Optional restrictions applied before a requested file may leave the device.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_upload: Option<FileUploadSettings>,
+    /// Optional inventory scanning settings (#60, #68).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<InventorySettings>,
+    /// Optional VDI and non-persistent image settings (#68).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vdi: Option<VdiSettings>,
+    /// Optional multi-session logon grace window (#68). Disabled by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logon_grace: Option<LogonGraceSettings>,
     /// Control level for scripts of a kind not listed in `script_control_by_kind`.
     pub script_control: ControlLevel,
     /// Control level per script kind, overriding `script_control`.
@@ -533,6 +662,9 @@ impl Default for PolicySettings {
         Self {
             comms: None,
             file_upload: None,
+            inventory: None,
+            vdi: None,
+            logon_grace: None,
             script_control: ControlLevel::Enforce,
             script_control_by_kind: BTreeMap::new(),
             dll_control: ControlLevel::Enforce,
@@ -752,6 +884,100 @@ mod comms_tests {
                     .iter()
                     .any(|e| e.path == format!("/policy/settings/comms/{field}")),
                 "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn platform_settings_validate_defaults_ranges_and_cbor_roundtrip() {
+        use crate::bundle::serial;
+        use crate::validate::{ErrorCode, Severity};
+
+        // Defaults are safe and off.
+        assert!(!InventorySettings::default().scan_cluster_shared_volumes);
+        let vdi_default = VdiSettings::default();
+        assert!(!vdi_default.non_persistent);
+        assert_eq!(vdi_default.identity_mode, VdiIdentityMode::PerClone);
+        assert_eq!(vdi_default.stale_after_hours, 24);
+        assert_eq!(vdi_default.logoff_flush_timeout_secs, 10);
+        let grace_default = LogonGraceSettings::default();
+        assert!(!grace_default.enabled);
+        assert_eq!(grace_default.max_duration_secs, 60);
+        assert!(grace_default.end_on_shell_start);
+
+        // Valid configuration with all three platform settings round-trips via CBOR.
+        for mode in [
+            VdiIdentityMode::PerClone,
+            VdiIdentityMode::ReuseByHostname,
+            VdiIdentityMode::ReuseByPersistentId,
+        ] {
+            let mut doc = PolicyBuilder::new().build();
+            doc.policy.settings.inventory = Some(InventorySettings {
+                scan_cluster_shared_volumes: true,
+            });
+            doc.policy.settings.vdi = Some(VdiSettings {
+                non_persistent: true,
+                identity_mode: mode,
+                stale_after_hours: 48,
+                logoff_flush_timeout_secs: 8,
+            });
+            doc.policy.settings.logon_grace = Some(LogonGraceSettings {
+                enabled: true,
+                max_duration_secs: 120,
+                end_on_shell_start: true,
+            });
+            let validated = doc.clone().validate().expect("valid policy with warning");
+            assert!(validated.warnings().iter().any(|w| {
+                w.code == ErrorCode::LogonGraceEnabled
+                    && w.severity == Severity::Warning
+                    && w.path == "/policy/settings/logon_grace/enabled"
+            }));
+            let cbor = serial::to_value(validated.document()).expect("cbor encode");
+            let back: crate::model::PolicyDocument = serial::from_value(cbor).expect("cbor decode");
+            assert_eq!(
+                back.policy.settings.inventory,
+                doc.policy.settings.inventory
+            );
+            assert_eq!(back.policy.settings.vdi, doc.policy.settings.vdi);
+            assert_eq!(
+                back.policy.settings.logon_grace,
+                doc.policy.settings.logon_grace
+            );
+        }
+
+        // Disabled logon_grace produces no LogonGraceEnabled warning.
+        let mut doc = PolicyBuilder::new().build();
+        doc.policy.settings.logon_grace = Some(LogonGraceSettings::default());
+        let validated = doc.validate().expect("valid");
+        assert!(
+            !validated
+                .warnings()
+                .iter()
+                .any(|w| w.code == ErrorCode::LogonGraceEnabled)
+        );
+
+        // Out-of-range VDI and logon_grace values fail validation.
+        let mut bad = PolicyBuilder::new().build();
+        bad.policy.settings.vdi = Some(VdiSettings {
+            non_persistent: true,
+            identity_mode: VdiIdentityMode::PerClone,
+            stale_after_hours: 0,
+            logoff_flush_timeout_secs: 11,
+        });
+        bad.policy.settings.logon_grace = Some(LogonGraceSettings {
+            enabled: false,
+            max_duration_secs: 301,
+            end_on_shell_start: true,
+        });
+        let errs = bad.validate().unwrap_err();
+        for path in [
+            "/policy/settings/vdi/stale_after_hours",
+            "/policy/settings/vdi/logoff_flush_timeout_secs",
+            "/policy/settings/logon_grace/max_duration_secs",
+        ] {
+            assert!(
+                errs.iter().any(|e| e.path == path),
+                "missing {path}: {errs:?}"
             );
         }
     }

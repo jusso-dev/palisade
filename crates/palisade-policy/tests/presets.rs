@@ -188,3 +188,43 @@ fn post_allow_attribute_expands_to_a_stage_five_rule() {
     );
     assert!(!PresetError::InvalidAttributeAction.to_string().is_empty());
 }
+
+#[test]
+fn domain_controller_exclusions_preset_validates_on_dedicated_data_paths() {
+    use palisade_policy::model::Timestamp;
+    use palisade_policy::model::preset::{
+        DOMAIN_CONTROLLER_SYSVOL_NETLOGON_NOTE, domain_controller_exclusions,
+    };
+
+    assert!(DOMAIN_CONTROLLER_SYSVOL_NETLOGON_NOTE.contains("SYSVOL"));
+    assert!(DOMAIN_CONTROLLER_SYSVOL_NETLOGON_NOTE.contains("NETLOGON"));
+
+    let created = Timestamp(1_764_000_000);
+    let expires = Timestamp(1_764_000_000 + 180 * 86_400);
+    let exclusions = domain_controller_exclusions(
+        r"D:\AD\NTDS",
+        Some(r"D:\AD\SYSVOL\staging"),
+        "identity-ops",
+        created,
+        expires,
+    );
+    assert_eq!(exclusions.inventory_exclusions.len(), 2);
+    assert_eq!(exclusions.hash_skip_paths.len(), 2);
+    assert!(exclusions.monitoring_exclusions.is_empty());
+
+    let json = serde_json::json!({
+        "schema_version": "1.0.0",
+        "policy": {
+            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f",
+            "name": "Domain Controller Baseline",
+            "revision": 1,
+            "mode": "enforce",
+            "exclusions": exclusions,
+            "rule_sets": []
+        },
+        "rule_sets": []
+    });
+    let doc = palisade_policy::model::PolicyDocument::from_json(&json.to_string()).unwrap();
+    let validated = doc.validate().expect("DC exclusions preset validates");
+    assert!(!validated.warnings().is_empty());
+}

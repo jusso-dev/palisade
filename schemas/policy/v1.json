@@ -1725,6 +1725,18 @@
         }
       ]
     },
+    "InventorySettings": {
+      "additionalProperties": false,
+      "description": "Policy-delivered inventory scanning settings (#60, #68).",
+      "properties": {
+        "scan_cluster_shared_volumes": {
+          "default": false,
+          "description": "Include Hyper-V Cluster Shared Volumes (CSV, classified as `OtherFixed`)\nduring inventory scans (#68). Disabled by default so Hyper-V failover\nclusters are not disturbed unless explicitly opted in.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "LearningScope": {
       "additionalProperties": false,
       "description": "What a learning window learns from. Every filter is optional, and the\nfilters that are set must all hold. Any one trigger is enough: with any\ntrigger set, learning starts only once one fires, and lasts\n`post_trigger_secs`.",
@@ -1946,6 +1958,31 @@
           "type": "string"
         }
       ]
+    },
+    "LogonGraceSettings": {
+      "additionalProperties": false,
+      "description": "Session logon grace window for multi-session hosts (#68).\n\nDisabled by default. When enabled, logon scripts and shell startup processes\nin a newly logged-on interactive session run in audit-only mode for at most\n`max_duration_secs` (or until the shell starts if `end_on_shell_start` is\nset). Mandatory denies and lockdown always enforce (ADR 0004). Validation\nemits a warning whenever enabled because relaxing enforcement during logon\nreduces security coverage.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Whether session logon grace is enabled. Off by default.",
+          "type": "boolean"
+        },
+        "end_on_shell_start": {
+          "default": true,
+          "description": "End the grace window early as soon as the interactive shell starts in\nthat session.",
+          "type": "boolean"
+        },
+        "max_duration_secs": {
+          "default": 60,
+          "description": "Maximum grace window after session logon, in seconds (1 to 300,\ndefault 60).",
+          "format": "uint16",
+          "maximum": 300,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
     },
     "Match": {
       "description": "A condition tree (#33).\n\nEach node is an object with exactly one key: `all`, `any`, `not`,\n`criterion` or `ref`.",
@@ -3387,6 +3424,28 @@
           "$ref": "#/$defs/GroupResolutionOffline",
           "description": "Handling for directory membership while disconnected. OS token groups\nremain available. The default uses the ordinary signed freshness limit."
         },
+        "inventory": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InventorySettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional inventory scanning settings (#60, #68)."
+        },
+        "logon_grace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LogonGraceSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional multi-session logon grace window (#68). Disabled by default."
+        },
         "max_ancestor_depth": {
           "default": 8,
           "description": "How many ancestors process criteria may inspect (#31).",
@@ -3466,6 +3525,17 @@
           "$ref": "#/$defs/TimeZoneBasis",
           "default": "device_local",
           "description": "Which clock schedules use, unless a schedule sets its own (#38)."
+        },
+        "vdi": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VdiSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional VDI and non-persistent image settings (#68)."
         }
       },
       "type": "object"
@@ -5046,6 +5116,59 @@
       "description": "A UUID version 7 in canonical lowercase form.",
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
       "type": "string"
+    },
+    "VdiIdentityMode": {
+      "description": "How the server manages device records for VDI clones (#68).",
+      "oneOf": [
+        {
+          "const": "per_clone",
+          "description": "Each clone boot enrols as a new device; offline clones are cleaned up\nafter `stale_after_hours`.",
+          "type": "string"
+        },
+        {
+          "const": "reuse_by_hostname",
+          "description": "Clones with the same hostname reuse the existing server device record,\nmatching pooled-desktop naming.",
+          "type": "string"
+        },
+        {
+          "const": "reuse_by_persistent_id",
+          "description": "Clones reuse the server device record keyed by a platform-supplied\npersistent identifier (registry key or environment variable).",
+          "type": "string"
+        }
+      ]
+    },
+    "VdiSettings": {
+      "additionalProperties": false,
+      "description": "Virtual desktop infrastructure (VDI) and non-persistent image settings (#68).",
+      "properties": {
+        "identity_mode": {
+          "$ref": "#/$defs/VdiIdentityMode",
+          "default": "per_clone",
+          "description": "How the management server handles device records for clones."
+        },
+        "logoff_flush_timeout_secs": {
+          "default": 10,
+          "description": "Maximum seconds to wait when flushing buffered audit events on session\nlogoff in non-persistent VDI mode (1 to 10, default 10).",
+          "format": "uint8",
+          "maximum": 10,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "non_persistent": {
+          "default": false,
+          "description": "Treat devices in this policy scope as non-persistent VDI sessions that\nreset on logoff or reboot. Tunes event spooling and enables bounded\nflush-on-logoff.",
+          "type": "boolean"
+        },
+        "stale_after_hours": {
+          "default": 24,
+          "description": "Hours an offline `per_clone` device is kept before cleanup (1 to 720,\ndefault 24).",
+          "format": "uint32",
+          "maximum": 720,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
     },
     "Weekday": {
       "description": "A day of the week.",

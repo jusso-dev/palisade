@@ -49,6 +49,7 @@ message CheckInReport {
   repeated string confirmed_unlock_revocations = 14;
   optional string arch = 15;
   UpdateReport update_report = 16;
+  repeated string server_roles = 17;
 }
 
 message LocalPolicyStatus {

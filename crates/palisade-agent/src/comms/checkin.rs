@@ -163,6 +163,8 @@ pub struct CheckInContext {
     /// Unlock-token revocation nonces applied locally and awaiting confirmation
     /// to the server on the next check-in (#222).
     pub pending_revocation_acks: Vec<[u8; 16]>,
+    /// Detects installed Windows Server roles to report on check-in (#68).
+    pub role_detector: Arc<dyn crate::profile::ServerRoleDetector>,
 }
 
 /// Whether the primary connection is cellular, which is the only metered
@@ -317,6 +319,18 @@ impl CheckInContext {
             // agents that cannot yet act on offers (#66).
             arch: None,
             update_report: None,
+            server_roles: if minimal {
+                BoundedVec::default()
+            } else {
+                BoundedVec::new(
+                    self.role_detector
+                        .detect_roles()
+                        .into_iter()
+                        .take(comms::MAX_SERVER_ROLES)
+                        .collect(),
+                )
+                .unwrap_or_default()
+            },
         })
     }
 

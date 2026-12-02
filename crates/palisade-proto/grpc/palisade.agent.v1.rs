@@ -101,6 +101,8 @@ pub struct CheckInReport {
     pub arch: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "16")]
     pub update_report: ::core::option::Option<UpdateReport>,
+    #[prost(string, repeated, tag = "17")]
+    pub server_roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]

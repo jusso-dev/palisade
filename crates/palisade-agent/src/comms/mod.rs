@@ -168,9 +168,27 @@ impl std::fmt::Display for StartError {
 impl std::error::Error for StartError {}
 
 /// The facts the agent reports at enrolment. Development builds report
-/// what they can; the platform layer fills in the rest (#60).
+/// what they can; the platform layer fills in the rest (#60, #68).
 #[must_use]
 pub fn device_facts(hostname: &str) -> Option<DeviceFacts> {
+    device_facts_with_roles(hostname, &[])
+}
+
+/// The facts the agent reports at enrolment, including detected Windows Server
+/// roles (#68).
+#[must_use]
+pub fn device_facts_with_roles(
+    hostname: &str,
+    roles: &[palisade_proto::comms::ServerRole],
+) -> Option<DeviceFacts> {
+    let server_roles = palisade_proto::events::BoundedVec::new(
+        roles
+            .iter()
+            .copied()
+            .take(palisade_proto::comms::MAX_SERVER_ROLES)
+            .collect(),
+    )
+    .ok()?;
     Some(DeviceFacts {
         hostname: Text::new(hostname).ok()?,
         fqdn: None,
@@ -182,6 +200,7 @@ pub fn device_facts(hostname: &str) -> Option<DeviceFacts> {
         macs: palisade_proto::events::BoundedVec::default(),
         domain: None,
         agent_version: Text::new(env!("CARGO_PKG_VERSION")).ok()?,
+        server_roles,
     })
 }
 
@@ -363,6 +382,7 @@ fn context_with_environment(
         guard: None,
         on_server_time: None,
         pending_revocation_acks: Vec::new(),
+        role_detector: Arc::new(crate::profile::PlatformServerRoleDetector),
     })
 }
 

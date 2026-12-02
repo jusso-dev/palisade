@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 
 use palisade_fileid::filetype::{ExtensionKind, FileKind, classify_bytes};
 use palisade_fileid::fsctx::fold_case;
+use palisade_fileid::fsctx::volume::{FsType, LocationClass};
 
 /// Which volumes the inventory scans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,6 +65,10 @@ pub struct InventoryScope {
     pub scan_priority: ScanPriority,
     /// Days a deleted entry is kept before it is purged.
     pub deleted_retention_days: u32,
+    /// Include Hyper-V Cluster Shared Volumes (`\ClusterStorage`, `CSVFS`,
+    /// classified as `OtherFixed`) during inventory scans (#68). Disabled by
+    /// default so failover cluster shared storage is not disturbed.
+    pub scan_cluster_shared_volumes: bool,
 }
 
 impl Default for InventoryScope {
@@ -88,8 +93,72 @@ impl Default for InventoryScope {
             ads_scan: true,
             scan_priority: ScanPriority::default(),
             deleted_retention_days: 14,
+            scan_cluster_shared_volumes: false,
         }
     }
+}
+
+/// Whether `path` lies under a Hyper-V Cluster Shared Volume mount point
+/// (`\ClusterStorage` at a volume root, such as `C:\ClusterStorage\Volume1\...`) (#68).
+#[must_use]
+pub fn is_cluster_shared_volume_path(path: &str) -> bool {
+    let folded = fold_case(&path.replace('/', "\\"));
+    let prefix = fold_case(r"\ClusterStorage");
+    folded
+        .match_indices(prefix.as_str())
+        .any(|(at, _)| is_root_end(&folded[..at]) && component_ends(&folded, at + prefix.len()))
+}
+
+/// Whether a Windows volume filesystem type denotes a Cluster Shared Volume
+/// (`CSVFS`) (#68).
+#[must_use]
+pub fn is_cluster_shared_volume_fs(fs_type: Option<&FsType>) -> bool {
+    matches!(fs_type, Some(FsType::Other(name)) if name.eq_ignore_ascii_case("CSVFS"))
+}
+
+/// Classifies `path` for inventory location reporting: Cluster Shared Volume
+/// paths are always treated as [`LocationClass::OtherFixed`] even when mounted
+/// under the OS volume's `C:\ClusterStorage` directory (#68).
+#[must_use]
+pub fn location_class_for_path(path: &str, base: LocationClass) -> LocationClass {
+    if is_cluster_shared_volume_path(path) {
+        LocationClass::OtherFixed
+    } else {
+        base
+    }
+}
+
+/// Whether a volume with `location` and `fs_type` should be included for
+/// `scope` (#60, #68). Cluster Shared Volumes (`CSVFS`) are treated as
+/// [`LocationClass::OtherFixed`] and scanned only when
+/// [`InventoryScope::scan_cluster_shared_volumes`] is enabled.
+#[must_use]
+pub fn should_scan_volume(
+    scope: &InventoryScope,
+    location: LocationClass,
+    fs_type: Option<&FsType>,
+    is_os_volume: bool,
+) -> (bool, bool) {
+    let is_csv = is_cluster_shared_volume_fs(fs_type);
+    if is_csv {
+        let wanted = scope.scan_cluster_shared_volumes
+            && matches!(
+                scope.volumes,
+                VolumeScope::AllFixed | VolumeScope::AllFixedAndRemovable
+            );
+        return (wanted, true);
+    }
+    let fixed = matches!(
+        location,
+        LocationClass::OsVolume | LocationClass::OtherFixed
+    );
+    let wanted = match scope.volumes {
+        VolumeScope::OsOnly => is_os_volume,
+        VolumeScope::AllFixed => fixed,
+        VolumeScope::AllFixedAndRemovable => fixed || location == LocationClass::Removable,
+        VolumeScope::Custom => false,
+    };
+    (wanted, fixed)
 }
 
 /// What the name alone says about a file, before its content is read.
@@ -114,6 +183,9 @@ impl InventoryScope {
     /// Whether `path` (a Win32 path, with its volume root) is left out.
     #[must_use]
     pub fn excludes(&self, path: &str) -> bool {
+        if !self.scan_cluster_shared_volumes && is_cluster_shared_volume_path(path) {
+            return true;
+        }
         let folded = fold_case(path);
         let name = folded.rsplit(['\\', '/']).next().unwrap_or_default();
         if self.exclude_names.iter().any(|n| fold_case(n) == name) {
@@ -254,5 +326,51 @@ mod tests {
         assert!(Candidate::Pe < Candidate::Script);
         assert!(Candidate::Script < Candidate::Installer);
         assert!(Candidate::Installer < Candidate::OtherExecutable);
+    }
+
+    #[test]
+    fn cluster_shared_volumes_are_other_fixed_and_excluded_by_default() {
+        let default = InventoryScope::default();
+        assert!(!default.scan_cluster_shared_volumes);
+        for csv in [
+            r"C:\ClusterStorage\Volume1\VMs\disk.vhdx",
+            r"c:\clusterstorage\volume2\app.exe",
+            r"\\?\Volume{abc}\ClusterStorage\Volume1\tool.exe",
+        ] {
+            assert!(is_cluster_shared_volume_path(csv), "{csv}");
+            assert!(default.excludes(csv), "{csv}");
+            assert_eq!(
+                location_class_for_path(csv, LocationClass::OsVolume),
+                LocationClass::OtherFixed
+            );
+        }
+        assert!(!is_cluster_shared_volume_path(
+            r"C:\Data\ClusterStorage\app.exe"
+        ));
+        assert!(!is_cluster_shared_volume_path(
+            r"C:\ClusterStorage2\app.exe"
+        ));
+        assert_eq!(
+            location_class_for_path(r"C:\Windows\System32\cmd.exe", LocationClass::OsVolume),
+            LocationClass::OsVolume
+        );
+
+        let opted_in = InventoryScope {
+            scan_cluster_shared_volumes: true,
+            ..InventoryScope::default()
+        };
+        assert!(!opted_in.excludes(r"C:\ClusterStorage\Volume1\app.exe"));
+
+        let csv_fs = FsType::from_name("CSVFS");
+        assert!(is_cluster_shared_volume_fs(Some(&csv_fs)));
+        assert!(!is_cluster_shared_volume_fs(Some(&FsType::Ntfs)));
+        assert_eq!(
+            should_scan_volume(&default, LocationClass::Unknown, Some(&csv_fs), false),
+            (false, true)
+        );
+        assert_eq!(
+            should_scan_volume(&opted_in, LocationClass::Unknown, Some(&csv_fs), false),
+            (true, true)
+        );
     }
 }

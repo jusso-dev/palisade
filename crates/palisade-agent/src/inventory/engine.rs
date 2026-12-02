@@ -232,6 +232,11 @@ impl Engine {
         self.scope.exclude_paths = paths;
     }
 
+    /// Updates whether Hyper-V Cluster Shared Volumes are included in scans (#68).
+    pub fn set_scan_cluster_shared_volumes(&mut self, enabled: bool) {
+        self.scope.scan_cluster_shared_volumes = enabled;
+    }
+
     /// Scans `source` into `store`, resuming from a saved checkpoint.
     /// `discovery` is [`Discovery::InitialScan`] for the first scan and
     /// [`Discovery::Rescan`] for a reconciliation, which also marks entries
