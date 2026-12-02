@@ -683,6 +683,7 @@ fn learning_mode_propagates_learned_process_to_loaded_libraries_and_detects_imag
 
     let dir = TempDir::new("learn");
     let cache = activate_policy(dir.path(), doc, 2);
+    let expected_hash = cache.current().bundle_sha256().unwrap();
 
     let app_path = r"C:\Program Files\App\app.exe";
     let dll_path = r"C:\Program Files\App\helper.dll";
@@ -780,6 +781,7 @@ fn learning_mode_propagates_learned_process_to_loaded_libraries_and_detects_imag
     let mut library_actors = Vec::new();
     while let Some(ev) = outlet.recv(Duration::from_millis(5)) {
         if ev.event_type == EventType::LearningItem {
+            assert_eq!(ev.policy.unwrap().hash, Some(expected_hash));
             assert_eq!(
                 ev.learning.unwrap().status,
                 palisade_proto::events::LearningStatus::Learned
@@ -931,6 +933,10 @@ fn check_scoped_window(duration: u32) {
     let rejected = outlet.recv(Duration::ZERO).unwrap();
     assert!(outlet.recv(Duration::ZERO).is_none());
     assert_eq!(rejected.validate(), Ok(()));
+    assert_eq!(
+        rejected.policy.unwrap().hash,
+        cache.current().bundle_sha256()
+    );
     let file = rejected.file.unwrap();
     assert!(file.hashes.sha256.is_some());
     assert_eq!(file.hashes.sha256, app.file.unwrap().hashes.sha256);
@@ -1545,6 +1551,7 @@ fn kernel_file_activity_feeds_writer_provenance_and_learning_path_write_trigger(
     });
     let dir = TempDir::new("kernel-file-writer");
     let cache = activate_policy(dir.path(), doc, 15);
+    let expected_hash = cache.current().bundle_sha256().unwrap();
     let clock = Arc::new(TestClock {
         utc: Y2030_MICROS,
         mono: AtomicU64::new(0),
@@ -1680,6 +1687,7 @@ fn kernel_file_activity_feeds_writer_provenance_and_learning_path_write_trigger(
     let item = outlet.recv(Duration::ZERO).unwrap();
     assert_eq!(item.validate(), Ok(()));
     assert_eq!(item.event_type, EventType::LearningItem);
+    assert_eq!(item.policy.unwrap().hash, Some(expected_hash));
     let evidence = item.learning.unwrap();
     assert!(evidence.written_by_window_process);
     assert_eq!(evidence.window_revision, Some(15));

@@ -803,6 +803,7 @@ impl ExecutionEvaluator {
             snapshot: &snap,
             state: &state,
             revision: active.policy_version(),
+            bundle_hash: active.bundle_sha256(),
             trusted_now: trusted_secs,
         };
 
@@ -1103,6 +1104,7 @@ impl ExecutionEvaluator {
             snapshot: &snap,
             state: &state,
             revision: active.policy_version(),
+            bundle_hash: active.bundle_sha256(),
             trusted_now: trusted_secs,
         };
         let reported_sid = load
@@ -1236,6 +1238,7 @@ impl ExecutionEvaluator {
             snapshot: &snap,
             state: &state,
             revision: active.policy_version(),
+            bundle_hash: active.bundle_sha256(),
             trusted_now: trusted_secs,
         };
         if state.mode != palisade_policy::model::Mode::Learning
@@ -1326,7 +1329,9 @@ impl ExecutionEvaluator {
             trusted_now: trusted_secs,
             ..view
         };
-        if self.policy_cache.current().policy_version() != view.revision
+        let current = self.policy_cache.current();
+        if current.policy_version() != view.revision
+            || current.bundle_sha256() != view.bundle_hash
             || !learning.open_at(&view, at)
         {
             return skipped(Observed::Skipped);

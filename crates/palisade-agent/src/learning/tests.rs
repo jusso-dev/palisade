@@ -117,6 +117,7 @@ fn view<'a>(s: &'a Snapshot, st: &'a DeviceState, now: Option<i64>) -> PolicyVie
         snapshot: s,
         state: st,
         revision: 4,
+        bundle_hash: None,
         trusted_now: now,
     }
 }
@@ -401,6 +402,31 @@ fn a_new_policy_revision_starts_a_new_window() {
         "reported again in the new window"
     );
     assert_eq!(r.health(), Health::Healthy);
+}
+
+#[test]
+fn same_version_distinct_bundles_keep_separate_learning_evidence() {
+    let snapshot = snapshot(None);
+    let learning = state(Mode::Learning);
+    let (sink, recorder) = recorder(Limits::default());
+    let obs = obs(r"C:\Program Files\V\a.exe", &sha(40), false);
+    let mut policy = view(&snapshot, &learning, Some(1));
+    for hash in [
+        None,
+        Some(sha(1).parse().unwrap()),
+        Some(sha(2).parse().unwrap()),
+    ] {
+        policy.bundle_hash = hash;
+        assert_eq!(recorder.observe(&policy, &obs), Observed::Learned);
+        assert_eq!(recorder.observe(&policy, &obs), Observed::Seen);
+        let events = sink.events.lock().unwrap();
+        let actual = events.last().unwrap().policy.as_ref();
+        assert_eq!(actual.and_then(|p| p.hash), hash);
+        assert_eq!(
+            actual.and_then(|p| p.version),
+            hash.map(|_| policy.revision)
+        );
+    }
 }
 
 #[test]

@@ -57,7 +57,7 @@ use palisade_policy::model::{Field, Mode, ObjectType};
 use palisade_policy::unknown::VolumeKind;
 use palisade_proto::events::{
     BoundedVec, DeviceType, Event, EventType, File, Hashes, Learning, LearningStatus, LongText,
-    Outcome, Sha256Hex, Sid, Timestamp, Token, User,
+    Outcome, PolicyRef, Sha256Hex, Sid, Timestamp, Token, User,
 };
 
 use crate::pipeline::core::new_event;
@@ -111,6 +111,8 @@ pub struct PolicyView<'a> {
     pub state: &'a DeviceState,
     /// The policy's revision, which names the window.
     pub revision: u64,
+    /// Digest of the bundle used for this observation, absent for a built-in policy.
+    pub bundle_hash: Option<Sha256Hex>,
     /// Trusted time, in seconds since the epoch, if the agent has it.
     pub trusted_now: Option<i64>,
 }
@@ -202,6 +204,7 @@ pub enum Observed {
 #[derive(Debug, Default)]
 struct Window {
     revision: u64,
+    bundle_hash: Option<Sha256Hex>,
     scope: Option<Arc<CompiledScope>>,
     trigger: TriggerState,
     /// Every item reported in the window, with its count.
@@ -283,11 +286,11 @@ impl LearningRecorder {
         self.window.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Starts a new window when the policy revision changes, and compiles
+    /// Starts a new window when the policy revision or bundle changes, and compiles
     /// its scope. A scope that does not compile (validation rules this out)
     /// leaves learning closed.
     fn sync(&self, w: &mut Window, view: &PolicyView<'_>) {
-        if w.scope.is_some() && w.revision == view.revision {
+        if w.scope.is_some() && w.revision == view.revision && w.bundle_hash == view.bundle_hash {
             return;
         }
         let scope = match &view
@@ -303,6 +306,7 @@ impl LearningRecorder {
         };
         *w = Window {
             revision: view.revision,
+            bundle_hash: view.bundle_hash,
             scope: scope.map(Arc::new),
             ..Window::default()
         };
@@ -602,7 +606,7 @@ impl LearningRecorder {
         }
         if self.over_limit(w, view.trusted_now) {
             w.paused = true;
-            let event = item_event(view.revision, o, &assessment, Some("over_limit"));
+            let event = item_event(view, o, &assessment, Some("over_limit"));
             if let Some(e) = event
                 && !self.sink.offer(e)
             {
@@ -616,7 +620,7 @@ impl LearningRecorder {
             );
             return (Observed::OverLimit, false);
         }
-        let Some(event) = item_event(view.revision, o, &assessment, None) else {
+        let Some(event) = item_event(view, o, &assessment, None) else {
             return (Observed::Dropped, false);
         };
         if !self.sink.offer(event) {
@@ -845,7 +849,7 @@ fn item_key(facts: &ObjectFacts) -> String {
 
 /// The `learning.item` event for `o`. `reason` overrides the assessment's.
 fn item_event(
-    revision: u64,
+    view: &PolicyView<'_>,
     o: &Observation,
     assessment: &Assessment,
     reason: Option<&str>,
@@ -888,6 +892,11 @@ fn item_event(
         description,
         o.at,
     )?;
+    e.policy = view.bundle_hash.map(|hash| PolicyRef {
+        version: Some(view.revision),
+        hash: Some(hash),
+        ..PolicyRef::default()
+    });
     e.mode = Some(palisade_proto::events::EventMode::Learning);
     let path = o
         .facts
@@ -942,7 +951,7 @@ fn item_event(
         ancestry: BoundedVec::new(ancestry).ok()?,
         count: core::num::NonZeroU64::MIN,
         first_seen: o.at,
-        window_revision: Some(revision),
+        window_revision: Some(view.revision),
         written_by_window_process: o.written_by_window_process,
         denied_location_exception: exception.and_then(|ex| ex.as_str().parse::<Token>().ok()),
     });

@@ -1971,8 +1971,8 @@ The development learning report reads its own capture record.
 
 The `scoped_learning_end` TLS/PostgreSQL test signs two overlapping group
 windows with the same bundle version and different hashes. A device fetches
-its source group's policy over mTLS, moves group, and uploads a fixture in the
-stock agent's `learning.item` format before fetching the destination policy.
+its source group's policy over mTLS, moves group, and uploads a legacy
+`learning.item` without a policy digest before fetching the destination policy.
 PostgreSQL records the destination group at ingest. The observation time falls
 inside that group's membership and window. The recorded `window_revision`
 also matches the destination because the execution evaluator supplies
@@ -1981,12 +1981,11 @@ is 30. The envelope carries no policy digest. Closing the destination window
 with `on_window_end` yields one receipt across concurrent retries and zero
 review items or drafts.
 
-The missing input is the **observed bundle hash on each learned item**.
-The live execution, image-load and file-write callers can pass
-`Active::bundle_sha256()` from the same snapshot into `learning::PolicyView`.
-`item_event` can then record it in the existing `Event.policy.hash` field.
-A later check-in reports the device's current bundle and cannot attribute an
-earlier observation. Version-only records remain ambiguous.
+The agent now records the observed bundle hash in `learning.item` events.
+Process starts, image loads and file writes carry `policy.hash` and `policy.version`
+from the same snapshot used for evaluation. Equal version numbers with different
+hashes start distinct recorder windows. Built-in policies have no bundle digest.
+Earlier hashless events cannot be attributed from a later check-in.
 
 For operator closure, `enrol::publication::learning_end::end_learning` holds
 the verified base and owns the retry receipt. With attributed candidates,
