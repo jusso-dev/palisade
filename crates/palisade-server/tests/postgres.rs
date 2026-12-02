@@ -1589,6 +1589,7 @@ async fn legacy_reviewer_hold_is_recovered_from_the_items_audit_history() {
                 let proposed = action == Action::Proposed;
                 AuditEntry {
                     match_edit: None,
+                    authored_approval: None,
                     item: item.id,
                     key: item.key.clone(),
                     at: item.created_at,
@@ -1704,6 +1705,7 @@ async fn recommendation_review_is_tenant_scoped_and_append_only() {
     let item = review_item(0x100);
     let entry = AuditEntry {
         match_edit: None,
+        authored_approval: None,
         item: item.id,
         key: item.key.clone(),
         at: now,

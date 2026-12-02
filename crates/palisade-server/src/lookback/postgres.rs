@@ -82,12 +82,22 @@ impl DecisionWindow {
     ) -> Result<Self, AnalysisError> {
         params.check()?;
         let scope = TenantScope::one(uuid(tenant.0));
-        let mut tx = if save {
+        let tx = if save {
             db.report_snapshot(&scope).await
         } else {
             db.tenant_snapshot(&scope).await
         }
         .map_err(storage)?;
+        Self::in_transaction(tx, tenant, group, until, params).await
+    }
+
+    pub(crate) async fn in_transaction(
+        mut tx: TenantTx,
+        tenant: TenantId,
+        group: Uuid7,
+        until: i64,
+        params: ReadinessParams,
+    ) -> Result<Self, AnalysisError> {
         let members = PgEnrolStore::group_members(&mut tx, tenant, group)
             .await
             .map_err(storage)?;

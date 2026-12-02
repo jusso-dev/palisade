@@ -1362,18 +1362,26 @@ The response identifies the author, revision, proposal hash, signed policy hash,
 group membership, profile and observation window. Completed evaluations include
 an evidence digest, contextual findings and replay counts. PostgreSQL supplies
 these inputs from one repeatable-read snapshot. Each device must have completed
-inventory. The edited rule must decide recorded in-scope executions under the
+inventory. Each enabled rule must decide recorded in-scope executions under the
 signed policy and meet the group's device and observation-day thresholds.
+Positive trust alternatives need witnesses from the same matching branch.
+An execution whose object type disagrees with its stored identity blocks review.
 Missing inputs produce a G016 block. Global proposals still need fleet-wide
 evidence. Replay reads leave the item's stored G016 and immutable audit intact.
-A production approval writer that revalidates the evidence when recording a
-human decision remains open.
+A writer can submit the displayed revision and evaluation hash to the sibling
+`/approve` endpoint. The server replays current inputs under a tenant transaction
+lock shared by evidence writers, then saves the item and attributed audit receipt
+atomically. Each previous signoff must match the current evidence and authored
+body. A block or stale replay leaves the item and audit untouched.
 
 With disposable PostgreSQL configured, run
 `cargo test --locked -p palisade-server --test tls_compliance authored_replay`.
 The production TLS test checks the default guardrail thresholds with two enrolled
 devices, a sibling group, simulated and forwarded events, a changed ancestor
-observation, a racing edit and a signed bundle for the wrong destination.
+observation, a racing edit and a signed bundle for the wrong destination. It also
+checks approval scopes, author separation, a concurrent membership change, stale
+policy and profile receipts, duplicate retries, two independent reviewers on a
+manual hold and rollback after a failed audit insert.
 
 The production group Enforce endpoint requires a tenant or destination-group
 publish grant and readiness evidence bound to the signed base. It preserves

@@ -1,5 +1,6 @@
 //! Propose a new inline match on a stored recommendation under its destination group.
 
+mod approval;
 mod replay;
 
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
-    routing::get,
+    routing::{get, post},
 };
 use palisade_policy::model::{Match, RuleId};
 use palisade_proto::{events::Uuid7, pki::Clock};
@@ -64,6 +65,10 @@ pub(crate) fn production_routes(
             "/api/v1/groups/{group}/recommendations/{item}/rules/{rule}/replay",
             get(replay::read),
         )
+        .route(
+            "/api/v1/groups/{group}/recommendations/{item}/rules/{rule}/approve",
+            post(approval::approve),
+        )
         .with_state((Api { db, tokens, clock }, authority));
     rules.merge(replay)
 }
@@ -83,31 +88,23 @@ struct Target {
     rule: RuleId,
 }
 
+struct ScopedItem {
+    caller: VerifiedToken,
+    item: Item,
+    index: usize,
+}
+
 impl Api {
     async fn load(
         &self,
         headers: &HeaderMap,
         target: Target,
         write: bool,
-    ) -> Result<(VerifiedToken, Item, usize), Problem> {
-        let auth = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let caller = self
-            .tokens
-            .verify_authorization_header(auth, None, self.clock.now())
-            .map_err(|_| Problem::for_status(StatusCode::UNAUTHORIZED))?;
+    ) -> Result<ScopedItem, Problem> {
+        let caller = self.authorize(headers, target.group, write)?;
         let group = target.group;
         let tenant_grant =
             caller.has_scope("recommend:write") || (!write && caller.has_scope("recommend:read"));
-        let group_grant = caller.has_scope(&format!("recommend:group_write:{group}"))
-            || (!write && caller.has_scope(&format!("recommend:group_read:{group}")));
-        if !(tenant_grant || group_grant)
-            || (write && review::check_actor(&caller.created_by).is_err())
-        {
-            return Err(Problem::for_status(StatusCode::FORBIDDEN));
-        }
         let missing = || Problem::for_status(StatusCode::NOT_FOUND);
         let item = PgReview::new(self.db.clone())
             .group_item(caller.tenant, group, target.item)
@@ -122,7 +119,37 @@ impl Api {
             .iter()
             .position(|r| r.id == target.rule)
             .ok_or_else(missing)?;
-        Ok((caller, item, index))
+        Ok(ScopedItem {
+            caller,
+            item,
+            index,
+        })
+    }
+
+    fn authorize(
+        &self,
+        headers: &HeaderMap,
+        group: Uuid7,
+        write: bool,
+    ) -> Result<VerifiedToken, Problem> {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let caller = self
+            .tokens
+            .verify_authorization_header(auth, None, self.clock.now())
+            .map_err(|_| Problem::for_status(StatusCode::UNAUTHORIZED))?;
+        let tenant_grant =
+            caller.has_scope("recommend:write") || (!write && caller.has_scope("recommend:read"));
+        let group_grant = caller.has_scope(&format!("recommend:group_write:{group}"))
+            || (!write && caller.has_scope(&format!("recommend:group_read:{group}")));
+        if !(tenant_grant || group_grant)
+            || (write && review::check_actor(&caller.created_by).is_err())
+        {
+            return Err(Problem::for_status(StatusCode::FORBIDDEN));
+        }
+        Ok(caller)
     }
 }
 
@@ -136,7 +163,7 @@ async fn read(
     Path(target): Path<Target>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, Problem> {
-    let (_, item, index) = api.load(&headers, target, false).await?;
+    let ScopedItem { item, index, .. } = api.load(&headers, target, false).await?;
     Ok(Json(json!({
         "revision": item.revision,
         "rule": item.rules[index],
@@ -151,7 +178,11 @@ async fn propose(
     headers: HeaderMap,
     Json(req): Json<Proposal>,
 ) -> Result<Json<Value>, Problem> {
-    let (caller, mut item, index) = api.load(&headers, target, true).await?;
+    let ScopedItem {
+        caller,
+        mut item,
+        index,
+    } = api.load(&headers, target, true).await?;
     let conflict = |detail: &str| Problem::for_status(StatusCode::CONFLICT).with_detail(detail);
     if item.revision != req.base_revision || req.base_revision == 0 {
         return Err(conflict("review revision changed"));
@@ -172,7 +203,7 @@ async fn propose(
     let tenant = Uuid::from_bytes(*caller.tenant.0.as_bytes());
     let mut tx = api
         .db
-        .tenant_tx(&TenantScope::one(tenant))
+        .read_committed_tx(&TenantScope::one(tenant))
         .await
         .map_err(unavailable)?;
     let row: Option<(Option<DbJson<GroupProfile>>,)> = sqlx::query_as(

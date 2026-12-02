@@ -11,6 +11,14 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
         return;
     };
     f.migrate().await;
+    let mut owner = f.owner_conn().await;
+    owner
+        .execute(sqlx::AssertSqlSafe(format!(
+            "ALTER DATABASE {} SET default_transaction_isolation='repeatable read'",
+            f.database
+        )))
+        .await
+        .unwrap();
     let db = Database::connect_runtime(&f.settings).unwrap();
     let [admin, agent] = free_ports();
     let clock = Arc::new(MutableClock::new(SystemClock.now()));
@@ -31,7 +39,7 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let (running, stack, _) = start_with_db(&config, clock, Some(&db)).await;
+    let (running, stack, _) = start_with_db(&config, clock.clone(), Some(&db)).await;
     let pg = PgEnrolStore::new(db.clone());
     let store = PgReview::new(db.clone());
     let hash = "11".repeat(32);
@@ -42,14 +50,25 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
         "id":item_id, "key":format!("file:{hash}"),"cluster":format!("file:{hash}"),"files":[hash],
         "identity":"hash","rules":[{"id":rule,"name":"pilot","action":{"type":"allow"},
         "object_types":["executable"],"match":anchor}], "explanation":"pilot review","guardrails":[],
-        "destination":{"group":group,"global":false,"devices":0},"status":"proposed",
+        "destination":{"group":group,"global":false,"devices":0},"status":"held","reviewer_hold":true,
         "approvals":[],"created_at":now
     })).unwrap();
+    let mut single = item.clone();
+    single.id = id(84);
+    single.key = "single-review".into();
+    single.status = palisade_server::recommend::review::Status::Proposed;
+    single.reviewer_hold = Some(false);
+    let mut multiple = single.clone();
+    multiple.id = id(85);
+    multiple.key = "sibling-review".into();
+    let mut sibling_rule = multiple.rules[0].clone();
+    sibling_rule.id = serde_json::from_value(json!(id(86))).unwrap();
+    multiple.rules.push(sibling_rule);
     store
         .commit(
             tenant,
             Step {
-                items: vec![item],
+                items: vec![item, single, multiple],
                 ..Default::default()
             },
         )
@@ -59,6 +78,21 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     let reader = token(&stack, tenant, format!("recommend:group_read:{group}"));
     let foreign = token(&stack, TenantId(id(90)), "recommend:read".into());
     let sibling_reader = token(&stack, tenant, format!("recommend:group_read:{sibling}"));
+    let reviewer = actor_token(
+        &stack,
+        tenant,
+        format!("recommend:group_write:{group}"),
+        "Ann",
+    );
+    let bob = actor_token(&stack, tenant, "recommend:write".into(), "Bob");
+    let duplicate = actor_token(&stack, tenant, "recommend:write".into(), " ann ");
+    let sibling_writer = actor_token(
+        &stack,
+        tenant,
+        format!("recommend:group_write:{sibling}"),
+        "Away",
+    );
+    let foreign_writer = actor_token(&stack, TenantId(id(90)), "recommend:write".into(), "Away");
     let tls = default_client(&keys.root_der, None);
     let path = format!("/api/v1/groups/{group}/recommendations/{item_id}/rules/{rule}");
     let api = async |method: &str, path: &str, grant: &str, body: Option<Value>| {
@@ -71,25 +105,38 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
         .await
         .unwrap()
     };
-    let parent = "aa".repeat(32);
-    let narrowed = json!({"all":[anchor,{"criterion":{"field":"parent.hash_sha256","operator":"equals","values":[parent]}}]});
-    let edit = async |revision: u64, new_match: &Value| {
+    let approve_at = async |p: &str, grant: &str, display: &Value| {
+        let receipt = json!({"revision":display["revision"], "evaluation_hash":display["evaluation_hash"], "reason":"reviewed replay"});
+        api("POST", &format!("{p}/approve"), grant, Some(receipt)).await
+    };
+    let edit_at = async |p: &str, revision: u64, proposed: &Value| {
         api(
             "POST",
-            &path,
+            p,
             &auth,
-            Some(json!({"match":new_match,"base_revision":revision})),
+            Some(json!({"base_revision":revision,"match":proposed})),
         )
         .await
     };
+    let read_at = async |p: &str, revision: u64| {
+        let response = api(
+            "GET",
+            &format!("{p}/replay?revision={revision}"),
+            &reader,
+            None,
+        )
+        .await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        response.json()
+    };
+    let approve = async |grant: &str, replay: &Value| approve_at(&path, grant, replay).await;
+    let edit = async |revision: u64, proposed: &Value| edit_at(&path, revision, proposed).await;
+    let read = async |revision: u64| read_at(&path, revision).await;
+    let parent = "aa".repeat(32);
+    let narrowed = json!({"all":[anchor,{"criterion":{"field":"parent.hash_sha256","operator":"equals","values":[parent]}}]});
     let rep = edit(1, &narrowed).await;
     assert_eq!(rep.status, 200, "{}", rep.body);
     let route = format!("{path}/replay?revision=2");
-    let read = async || {
-        let rep = api("GET", &route, &reader, None).await;
-        assert_eq!(rep.status, 200, "{}", rep.body);
-        rep.json()
-    };
     assert_eq!(api("GET", &route, &sibling_reader, None).await.status, 403);
     assert_eq!(api("GET", &route, &foreign, None).await.status, 404);
     assert_eq!(
@@ -98,7 +145,7 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
             .status,
         400
     );
-    assert_eq!(read().await["status"], "blocked");
+    assert_eq!(read(2).await["status"], "blocked");
     let base = super::super::device_modes::signed_policy(&stack, tenant, group, 1, now);
     pg.publish(tenant, group, &base, now).await.unwrap();
 
@@ -158,7 +205,7 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
             local.push((device, mtls, prev));
         }
         if ordinal < 2 {
-            blocked = read().await;
+            blocked = read(2).await;
             assert_eq!(blocked["status"], "blocked", "{blocked}");
         }
     }
@@ -176,7 +223,8 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
             .iter()
             .any(|g| g["id"] == "simulation_unavailable" && g["severity"] == "block")
     );
-    let positive = read().await;
+    assert_eq!(approve(&reviewer, &blocked).await.status, 409);
+    let positive = read(2).await;
     assert_eq!(positive["status"], "manual_review", "{positive}");
     assert_eq!(positive["simulation"]["newly_allowed"], 4);
     assert_eq!(positive["simulation"]["events"], 4);
@@ -186,10 +234,71 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     assert!(positive["proposal_hash"].is_string());
     assert!(positive["evidence_hash"].is_string());
     assert_ne!(positive["evidence_hash"], blocked["evidence_hash"]);
-    assert_eq!(read().await, positive);
+    assert_eq!(read(2).await, positive);
+    // Only attributed executions of each enabled rule can cover its alternatives.
+    let resource = |item| format!("/api/v1/groups/{group}/recommendations/{item}/rules/{rule}");
+    let single = resource(id(84));
+    let multiple = resource(id(85));
+    let mut extra_parent = narrowed.clone();
+    extra_parent["all"][1]["criterion"]["values"] = json!([parent, "ff".repeat(32)]);
+    for (path, proposed, gap) in [
+        (&single, &extra_parent, "unobserved_authored_hash"),
+        (&multiple, &narrowed, "authored_match_execution"),
+    ] {
+        assert_eq!(edit_at(path, 1, proposed).await.status, 200);
+        let replay = read_at(path, 2).await;
+        assert!(
+            replay["missing_evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m == gap),
+            "{replay}"
+        );
+        assert_eq!(approve_at(path, &bob, &replay).await.status, 409);
+    }
+    assert_eq!(edit_at(&single, 2, &narrowed).await.status, 200);
+    let clean = read_at(&single, 3).await;
+    let accepted = approve_at(&single, &bob, &clean).await;
+    assert_eq!(accepted.status, 200, "{}", accepted.body);
+    assert_eq!(accepted.json()["status"], "approved");
+
+    // Reopen review and race a valid signoff against another real edit.
+    let alternate = json!({"all":[narrowed,anchor]});
+    assert_eq!(edit_at(&single, 4, &alternate).await.status, 200);
+    let current = read_at(&single, 5).await;
+    let (signoff, change) = tokio::join!(
+        approve_at(&single, &bob, &current),
+        edit_at(&single, 5, &narrowed)
+    );
+    assert!(matches!(
+        (signoff.status, change.status),
+        (409, 200) | (200, 409)
+    ));
+    let stored = store.item(tenant, id(84)).await.unwrap().unwrap();
+    assert_eq!(stored.revision, 6);
+    assert_eq!(stored.approvals.len(), usize::from(signoff.status == 200));
+
+    // Both positive facts exist. They cannot witness a branch that also excludes the observed parent.
+    let parent_hash = narrowed["all"][1].clone();
+    let parent_name = json!({"criterion":{"field":"parent.file_name","operator":"equals","values":["updater.exe"]}});
+    let crossed =
+        json!({"all":[anchor,{"any":[parent_hash,{"all":[parent_name,{"not":parent_hash}]}]}]});
+    assert_eq!(edit_at(&single, 6, &crossed).await.status, 200);
+    let crossed = read_at(&single, 7).await;
+    assert!(
+        crossed["missing_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "unobserved_authored_alternative"),
+        "{crossed}"
+    );
+    assert_eq!(approve_at(&single, &bob, &crossed).await.status, 409);
+
     let next = super::super::device_modes::signed_policy(&stack, tenant, group, 2, now);
     pg.publish(tenant, group, &next, now).await.unwrap();
-    let updated = read().await;
+    let updated = read(2).await;
     assert_eq!(updated["policy_hash"], json!(next.bundle_hash));
     assert_eq!(updated["evidence_hash"], positive["evidence_hash"]);
     assert_ne!(updated["evaluation_hash"], positive["evaluation_hash"]);
@@ -204,6 +313,188 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].actor, "test");
 
+    for (grant, code) in [
+        (&reader, 403),
+        (&sibling_writer, 403),
+        (&foreign_writer, 404),
+        (&auth, 403),
+    ] {
+        assert_eq!(approve(grant, &updated).await.status, code);
+    }
+    assert_eq!(approve(&reviewer, &positive).await.status, 409); // replaced publication
+    assert_eq!(approve("invalid", &updated).await.status, 401);
+    let reserved = actor_token(&stack, tenant, "recommend:write".into(), "auto");
+    assert_eq!(approve(&reserved, &updated).await.status, 403);
+    let injected =
+        json!({"revision":2, "evaluation_hash":updated["evaluation_hash"], "actor":"Bob"});
+    assert_eq!(
+        api(
+            "POST",
+            &format!("{path}/approve"),
+            &reviewer,
+            Some(injected)
+        )
+        .await
+        .status,
+        422
+    );
+
+    owner.execute("ALTER TABLE palisade.recommendation_audit ADD CONSTRAINT test_approval_audit CHECK (actor <> 'Ann')").await.unwrap();
+    assert_eq!(approve(&reviewer, &updated).await.status, 503);
+    assert_eq!(
+        store.item(tenant, item_id).await.unwrap().unwrap().revision,
+        2
+    );
+    assert_eq!(store.history(tenant, item_id).await.unwrap(), history);
+    owner
+        .execute("ALTER TABLE palisade.recommendation_audit DROP CONSTRAINT test_approval_audit")
+        .await
+        .unwrap();
+
+    let mut identity = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    let original: String =
+        sqlx::query_scalar("SELECT content FROM palisade.file_identity WHERE tenant_id=$1")
+            .bind(uid(tenant.0))
+            .fetch_one(identity.conn())
+            .await
+            .unwrap();
+    sqlx::query(r#"UPDATE palisade.file_identity SET content=jsonb_set(content::jsonb,'{kind,value,pe_sub_kind}','"dll"')::text WHERE tenant_id=$1"#)
+        .bind(uid(tenant.0)).execute(identity.conn()).await.unwrap();
+    stale_after_writer(identity, approve(&reviewer, &updated), || {}).await;
+    let mismatch = read(2).await;
+    assert!(
+        mismatch["missing_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "execution_file_type")
+    );
+    assert_eq!(approve(&reviewer, &mismatch).await.status, 409);
+    let mut identity = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE palisade.file_identity SET content=$2 WHERE tenant_id=$1")
+        .bind(uid(tenant.0))
+        .bind(original)
+        .execute(identity.conn())
+        .await
+        .unwrap();
+    identity.commit().await.unwrap();
+
+    // A membership writer already in flight must win before replay starts.
+    let mut membership = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE palisade.device SET group_id=$1 WHERE id=$2")
+        .bind(uid(sibling))
+        .bind(uid(local[0].0.0))
+        .execute(membership.conn())
+        .await
+        .unwrap();
+    stale_after_writer(membership, approve(&reviewer, &updated), || {}).await;
+    let reduced = read(2).await;
+    assert_eq!(reduced["status"], "blocked");
+    assert_eq!(approve(&reviewer, &reduced).await.status, 409);
+    let mut membership = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE palisade.device SET group_id=$1 WHERE id=$2")
+        .bind(uid(group))
+        .bind(uid(local[0].0.0))
+        .execute(membership.conn())
+        .await
+        .unwrap();
+    membership.commit().await.unwrap();
+
+    // Time can invalidate already-loaded evidence while the item CAS waits.
+    // The oldest execution leaves the 14-day window in six days.
+    let mut row = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM palisade.recommendation_item WHERE id=$1 FOR UPDATE")
+        .bind(uid(item_id))
+        .fetch_one(row.conn())
+        .await
+        .unwrap();
+    stale_after_writer(row, approve(&reviewer, &updated), || clock.advance_days(7)).await;
+    clock.advance_days(-7);
+    assert_eq!(
+        store.item(tenant, item_id).await.unwrap().unwrap().revision,
+        2
+    );
+    assert_eq!(store.history(tenant, item_id).await.unwrap(), history);
+
+    // Different wall time, identical substantive replay. Two concurrent retries
+    // yield exactly one immutable signoff at revision 2.
+    clock.advance_days(1);
+    let (a, b) = tokio::join!(approve(&reviewer, &updated), approve(&reviewer, &updated));
+    let (first, retry) = if a.status == 200 { (a, b) } else { (b, a) };
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(retry.status, 409);
+    assert_eq!(first.json()["status"], "held");
+    let first_receipt = first.json()["audit"].clone();
+    assert_eq!(
+        first_receipt["authored_approval"]["evaluation_hash"],
+        updated["evaluation_hash"]
+    );
+    let same = read(3).await;
+    assert_eq!(same["current_approvals"][0]["actor"], "Ann");
+    assert_eq!(approve(&duplicate, &same).await.status, 409);
+    let mut generic = store.item(tenant, item_id).await.unwrap().unwrap();
+    assert!(review::act(&mut generic, Action::Approve, "Bob", None, now).is_err());
+    assert!(review::auto_approve(&mut generic, now).is_err());
+
+    let mut profile = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE palisade.tenant SET settings=settings || jsonb_build_object('recommend_groups',jsonb_build_object($2::text,$3::jsonb)) WHERE id=$1")
+        .bind(uid(tenant.0)).bind(group.to_string())
+        .bind(json!({"guardrails":{"min_days_observed":1}})).execute(profile.conn()).await.unwrap();
+    profile.commit().await.unwrap();
+    assert_eq!(approve(&bob, &same).await.status, 409);
+    let changed = read(3).await;
+    assert_eq!(changed["current_approvals"], json!([]));
+    let replacement = approve(&bob, &changed).await;
+    assert_eq!(replacement.status, 200, "{}", replacement.body);
+    assert_eq!(replacement.json()["status"], "held");
+    let second = read(4).await;
+    assert_eq!(second["current_approvals"][0]["actor"], "Bob");
+    let accepted = approve(&reviewer, &second).await;
+    assert_eq!(accepted.status, 200, "{}", accepted.body);
+    assert_eq!(accepted.json()["status"], "approved");
+    assert_eq!(approve(&reviewer, &second).await.status, 409);
+    let approved = store.item(tenant, item_id).await.unwrap().unwrap();
+    assert_eq!(approved.revision, 5);
+    assert_eq!(approved.approvals.len(), 2);
+    assert!(approved.change.is_none());
+    assert_eq!(
+        approved.rules[0].match_,
+        serde_json::from_value(narrowed.clone()).unwrap()
+    );
+    assert_eq!(
+        pg.published(tenant, group)
+            .await
+            .unwrap()
+            .unwrap()
+            .bundle_hash,
+        next.bundle_hash
+    );
+    let audit = store.history(tenant, item_id).await.unwrap();
+    assert_eq!(audit.len(), 4);
+    assert_eq!(json!(audit[1]), first_receipt);
+
+    assert_eq!(edit(5, &anchor).await.status, 200);
+    assert_eq!(edit(6, &narrowed).await.status, 200);
+    let pending = read(7).await;
+    assert_eq!(pending["current_approvals"], json!([]));
     // Same bytes in the proposal. New authenticated ancestor observations change G003.
     let (host, mtls, prev) = &local[0];
     let mut sparse = decision(tenant, *host, 4, now.unix_micros(), prev.clone());
@@ -225,7 +516,7 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
             .json()["stored"],
         1
     );
-    let insufficient = read().await;
+    let insufficient = read(7).await;
     assert_eq!(insufficient["status"], "blocked");
     assert!(
         insufficient["missing_evidence"]
@@ -234,6 +525,8 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
             .iter()
             .any(|m| m == "ancestor_image_path")
     );
+    assert_eq!(approve(&reviewer, &pending).await.status, 409);
+    assert_eq!(approve(&reviewer, &insufficient).await.status, 409);
     let mut e = decision(tenant, *host, 5, now.unix_micros(), Some(next_link));
     e["event_id"] = json!(id(5000));
     e["file"]["hashes"] = json!({"sha256":hash});
@@ -246,7 +539,7 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
             .json()["stored"],
         1
     );
-    let held = read().await;
+    let held = read(7).await;
     assert_eq!(held["status"], "blocked", "{held}");
     assert!(
         held["guardrails"]
@@ -261,7 +554,9 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     // Racing GET may observe the old snapshot or conflict. It cannot certify the new edit.
     let different =
         json!({"criterion":{"field":"hash.sha256","operator":"equals","values":["99".repeat(32)]}});
-    let (old, edited) = tokio::join!(api("GET", &route, &reader, None), edit(2, &different));
+    assert_eq!(approve(&reviewer, &held).await.status, 409);
+    let route = format!("{path}/replay?revision=7");
+    let (old, edited) = tokio::join!(api("GET", &route, &reader, None), edit(7, &different));
     assert_eq!(edited.status, 200);
     if old.status == 200 {
         assert_eq!(old.json(), held);
@@ -269,15 +564,15 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
         assert_eq!(old.status, 409);
     }
     assert_eq!(api("GET", &route, &reader, None).await.status, 409);
-    let fresh = api("GET", &format!("{path}/replay?revision=3"), &reader, None)
+    let fresh = api("GET", &format!("{path}/replay?revision=8"), &reader, None)
         .await
         .json();
     assert_eq!(fresh["status"], "blocked", "{fresh}");
     assert_ne!(fresh["proposal_hash"], held["proposal_hash"]);
     assert_eq!(fresh["simulation"]["newly_allowed"], 0);
     let expanded = json!({"criterion":{"field":"hash.sha256","operator":"equals","values":[hash,"99".repeat(32)]}});
-    assert_eq!(edit(3, &expanded).await.status, 200);
-    let partial = api("GET", &format!("{path}/replay?revision=4"), &reader, None)
+    assert_eq!(edit(8, &expanded).await.status, 200);
+    let partial = api("GET", &format!("{path}/replay?revision=9"), &reader, None)
         .await
         .json();
     assert_eq!(partial["status"], "blocked");
@@ -289,19 +584,52 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
             .iter()
             .any(|m| m == "unobserved_authored_hash")
     );
+    assert_eq!(approve(&reviewer, &partial).await.status, 409);
+    assert_eq!(approve(&reviewer, &held).await.status, 409);
     let wrong = stack
         .authority
         .sign_quarantine_lockdown_policy(tenant, sibling, now)
         .unwrap();
     pg.publish(tenant, group, &wrong, now).await.unwrap();
     assert_eq!(
-        api("GET", &format!("{path}/replay?revision=4"), &reader, None)
+        api("GET", &format!("{path}/replay?revision=9"), &reader, None)
             .await
             .status,
         409
     );
+    assert_eq!(approve(&reviewer, &partial).await.status, 409);
     assert_eq!(store.history(tenant, item_id).await.unwrap()[0], history[0]);
     running.shutdown().await;
     db.close().await;
     std::fs::remove_dir_all(keys.dir).unwrap();
+}
+
+async fn stale_after_writer(
+    mut writer: palisade_server::db::TenantTx,
+    pending: impl Future<Output = HttpResponse>,
+    while_blocked: impl FnOnce(),
+) {
+    tokio::pin!(pending);
+    let waiting = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks l WHERE NOT l.granted
+                 AND pg_backend_pid()=ANY(pg_blocking_pids(l.pid)))",
+            )
+            .fetch_one(writer.conn())
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        early = &mut pending => panic!("approval raced past uncommitted input write: {}",early.status),
+        observed = tokio::time::timeout(std::time::Duration::from_secs(5),waiting) => observed.unwrap(),
+    }
+    while_blocked();
+    writer.commit().await.unwrap();
+    assert_eq!(pending.await.status, 409);
 }

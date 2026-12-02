@@ -1,4 +1,5 @@
-//! Point-in-time inspection only. A replay result is never accepted as an approval.
+//! Shared evaluation of a pending authored revision against durable group inputs.
+mod witness;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -14,7 +15,8 @@ use palisade_policy::{
     bundle::{BundleSets, PolicyBundle},
     decision::{ReasonCode, TraceId},
     evaluate::{Evaluator, Subject as EvalSubject},
-    model::{Field, Operator, Rule, RuleId},
+    model::{ActionKind, Rule, RuleId},
+    ops::EvalContext,
     trace::{TraceLevel, TraceOptions, Tracer, fidelity::FidelityIndex},
     validate::ValidatedPolicy,
 };
@@ -27,7 +29,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::types::{Json as DbJson, Uuid};
 
-use super::{Api, Target, unavailable};
+use super::{Api, ScopedItem, Target, unavailable};
 use crate::{
     apps::{Application, Evidence, PgApplications},
     catalogue,
@@ -51,7 +53,7 @@ fn digest(value: &impl Serialize) -> Result<Sha256Hex, Problem> {
         .map_err(unavailable)
 }
 
-fn conflict(detail: &str) -> Problem {
+pub(super) fn conflict(detail: &str) -> Problem {
     Problem::for_status(StatusCode::CONFLICT).with_detail(detail)
 }
 
@@ -62,7 +64,7 @@ pub(super) async fn read(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Result<([(header::HeaderName, &'static str); 1], Json<Value>), Problem> {
-    let (caller, item, index) = api.load(&headers, target, false).await?;
+    let scoped = api.load(&headers, target, false).await?;
     if !body.is_empty() {
         return Err(Problem::for_status(StatusCode::BAD_REQUEST)
             .with_detail("replay takes no client evidence"));
@@ -75,6 +77,47 @@ pub(super) async fn read(
             Problem::for_status(StatusCode::BAD_REQUEST)
                 .with_detail("expected revision as an unsigned integer")
         })?;
+    let now = api.clock.now();
+    let tenant = scoped.caller.tenant;
+    let window = DecisionWindow::open(
+        &api.db,
+        tenant,
+        target.group,
+        now.unix_micros().div_euclid(1_000_000),
+        ReadinessParams::default(),
+    )
+    .await
+    .map_err(unavailable)?;
+    let replay = inspect(window, &authority, target, &scoped, revision, now, false).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(replay.display)))
+}
+
+pub(super) struct Evaluation {
+    pub display: Value,
+    pub evaluation_hash: Sha256Hex,
+    pub context_hash: Sha256Hex,
+    pub evidence_hash: Option<Sha256Hex>,
+    pub published: Option<crate::enrol::Published>,
+    pub simulation: Option<guard::Simulation>,
+    pub findings: Vec<guard::GuardrailResult>,
+    pub settings: guard::Settings,
+    pub authors: BTreeMap<RuleId, String>,
+    pub carry_approval: bool,
+    pub valid_until: Option<i64>,
+    pub tx: Option<crate::db::TenantTx>,
+}
+
+pub(super) async fn inspect(
+    mut window: DecisionWindow,
+    authority: &crate::enrol::Authority,
+    target: Target,
+    scoped: &ScopedItem,
+    revision: u64,
+    now: Timestamp,
+    committing: bool,
+) -> Result<Evaluation, Problem> {
+    let item = &scoped.item;
+    let tenant = scoped.caller.tenant;
     let base = item
         .authored_from_revision
         .ok_or_else(|| conflict("no pending authored match"))?;
@@ -84,37 +127,54 @@ pub(super) async fn read(
     {
         return Err(conflict("authored revision is no longer pending"));
     }
-    let now = api.clock.now();
-    let tenant = caller.tenant;
-    let mut window = DecisionWindow::open(
-        &api.db,
-        tenant,
-        target.group,
-        now.unix_micros().div_euclid(1_000_000),
-        ReadinessParams::default(),
-    )
-    .await
-    .map_err(unavailable)?;
     // Recheck the row in the evidence snapshot. A sibling rule, a move, or a
     // different edit of the same rule cannot borrow the original actor's audit.
-    let row: Option<(Option<DbJson<GroupProfile>>, String)> = sqlx::query_as(
-        "SELECT NULLIF(t.settings->'recommend_groups'->$2, 'null'::jsonb), a.actor
-         FROM palisade.tenant t
-         JOIN palisade.recommendation_item i ON i.tenant_id=t.id
-         JOIN palisade.recommendation_audit a ON (a.tenant_id,a.item_id)=(i.tenant_id,i.id)
-         WHERE t.id=$1 AND i.item->'destination'->>'group'=$2 AND i.id=$3 AND i.revision=$4
-           AND a.entry->'match_edit' @> $5::jsonb AND a.entry->'match_edit'->'proposed'=$6::jsonb",
+    type ReplayRow = (
+        Option<DbJson<GroupProfile>>,
+        Option<DbJson<review::AuditEntry>>,
+    );
+    let row: Option<ReplayRow> = sqlx::query_as(
+        "SELECT NULLIF(t.settings->'recommend_groups'->$2, 'null'::jsonb),
+           (SELECT entry FROM palisade.recommendation_audit WHERE tenant_id=t.id AND item_id=i.id
+            ORDER BY id DESC LIMIT 1)
+         FROM palisade.tenant t JOIN palisade.recommendation_item i ON i.tenant_id=t.id
+         WHERE t.id=$1 AND i.item->'destination'->>'group'=$2 AND i.id=$3 AND i.revision=$4",
     )
     .bind(Uuid::from_bytes(*tenant.0.as_bytes()))
     .bind(target.group.to_string())
     .bind(Uuid::from_bytes(*item.id.as_bytes()))
     .bind(i64::try_from(revision).map_err(unavailable)?)
-    .bind(json!({"base_revision":base,"group":target.group,"rule":target.rule}))
-    .bind(json!(item.rules[index].match_))
     .fetch_optional(window.tx.conn())
     .await
     .map_err(unavailable)?;
-    let (profile, actor) = row.ok_or_else(|| conflict("authored rule or revision changed"))?;
+    let (profile, latest) = row.ok_or_else(|| conflict("authored rule or revision changed"))?;
+    // Approval covers all rules in the item. An edit to one sibling must not
+    // inherit another sibling's author or execution evidence.
+    let edits: Vec<(String, DbJson<review::MatchEdit>)> = sqlx::query_as(
+        "SELECT DISTINCT ON (entry->'match_edit'->>'rule') actor, entry->'match_edit'
+           FROM palisade.recommendation_audit WHERE tenant_id=$1 AND item_id=$2
+             AND jsonb_typeof(entry->'match_edit')='object' ORDER BY entry->'match_edit'->>'rule', id DESC",
+    )
+    .bind(Uuid::from_bytes(*tenant.0.as_bytes()))
+    .bind(Uuid::from_bytes(*item.id.as_bytes()))
+    .fetch_all(window.tx.conn())
+    .await
+    .map_err(unavailable)?;
+    let mut authors = BTreeMap::new();
+    for (actor, edit) in edits {
+        if let Some(rule) = item.rules.iter().find(|r| r.id == edit.rule) {
+            if edit.group != target.group
+                || edit.proposed != rule.match_
+                || (edit.rule == target.rule && edit.base_revision != base)
+            {
+                return Err(conflict("authored rule or revision changed"));
+            }
+            authors.insert(edit.rule, actor);
+        }
+    }
+    let author = authors
+        .get(&target.rule)
+        .ok_or_else(|| conflict("missing authored rule audit"))?;
     let profile = profile.map(|p| p.0).unwrap_or_default();
     profile.check().map_err(unavailable)?;
     let period = profile.config.analysis_period_days;
@@ -127,23 +187,21 @@ pub(super) async fn read(
     let published = window.published().await.map_err(unavailable)?;
     let bundle = published
         .as_ref()
-        .map(|p| verified_group(&authority, p, tenant, target.group, now))
+        .map(|p| verified_group(authority, p, tenant, target.group, now))
         .transpose()?;
-    if bundle
-        .as_ref()
-        .and_then(|b| b.header.expires_at)
-        .is_some_and(|end| end <= now.unix_micros())
-    {
+    let expires_at = bundle.as_ref().and_then(|b| b.header.expires_at);
+    if expires_at.is_some_and(|end| end <= now.unix_micros()) {
         return Err(conflict("published group policy has expired"));
     }
     let inventories = window.devices_with_inventory().await.map_err(unavailable)?;
     let members = window.members();
+    let policy_hash = published.as_ref().map(|p| p.bundle_hash);
     let mut result = json!({
         "tenant":tenant, "group":target.group, "item":item.id, "rule":target.rule,
-        "revision":revision, "authored_by":actor, "match":item.rules[index].match_,
+        "authored_from_revision":base, "authored_by":author, "rule_authors":authors, "match":item.rules[scoped.index].match_,
         "proposal_hash":digest(&(&item.rules,&item.files,&item.cluster,&item.identity,&item.destination))?,
-        "policy_hash":published.map(|p| p.bundle_hash), "profile_hash":digest(&profile.guardrails)?,
-        "window_start_exclusive_micros":since, "window_end_inclusive":now,
+        "policy_hash":policy_hash, "profile_hash":digest(&profile.guardrails)?,
+        "analysis_period_days":period,
         "members_hash":crate::lookback::routes::membership_hash(members),
         "active_devices":members.len(), "completed_inventories":inventories,
     });
@@ -166,6 +224,10 @@ pub(super) async fn read(
         .iter()
         .filter(|g| g.id == GuardId::UnverifiedBaseline)
         .cloned()
+        .map(|mut g| {
+            g.severity = g.severity.max(profile.guardrails.severity(g.id));
+            g
+        })
         .collect();
     let mut findings: Vec<_> = item
         .rules
@@ -183,10 +245,40 @@ pub(super) async fn read(
     } else {
         None
     };
-    // Release the database connection before CPU-bound replay. An in-flight edit
-    // can only make this immutable observation historical.
-    window.finish(None).await.map_err(unavailable)?;
+    // With writers fenced, only a clock boundary can alter the event set.
+    // Check the next boundary again immediately before committing the approval.
+    let valid_until = if committing {
+        let (enters, first): (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT min(event_micros) FILTER (WHERE event_micros > $3),
+                    min(event_micros) FILTER (WHERE event_micros <= $3)
+             FROM palisade.agent_event e JOIN palisade.device d
+               ON (d.tenant_id,d.id,d.group_id)=(e.tenant_id,e.device_id,e.group_id)
+             WHERE e.tenant_id=$1 AND e.group_id=$2 AND NOT d.revoked AND event_micros > $4",
+        )
+        .bind(Uuid::from_bytes(*tenant.0.as_bytes()))
+        .bind(Uuid::from_bytes(*target.group.as_bytes()))
+        .bind(now.unix_micros())
+        .bind(since)
+        .fetch_one(window.tx.conn())
+        .await
+        .map_err(unavailable)?;
+        let leaves = first
+            .filter(|_| period > 0)
+            .map(|t| t.saturating_add(period.saturating_mul(86_400_000_000)));
+        [expires_at, enters, leaves].into_iter().flatten().min()
+    } else {
+        None
+    };
+    let tx = if committing {
+        Some(window.tx)
+    } else {
+        window.finish(None).await.map_err(unavailable)?;
+        None
+    };
+    let mut evidence_hash = None;
+    let mut simulation = None;
     if let Some(inputs) = inputs {
+        let item = item.clone();
         let settings = profile.guardrails.clone();
         let checked = tokio::task::spawn_blocking(move || {
             evaluate(&item, target.rule, &settings, now, inputs)
@@ -197,6 +289,8 @@ pub(super) async fn read(
         result["evidence"] = json!(checked.summary);
         result["also_allows"] = json!(checked.also_allows);
         result["simulation"] = json!(checked.simulation);
+        evidence_hash = Some(checked.evidence_hash);
+        simulation = Some(checked.simulation);
         findings = checked.findings;
         missing.extend(checked.missing);
     }
@@ -218,9 +312,52 @@ pub(super) async fn read(
         "manual_review"
     });
     result["missing_evidence"] = json!(missing);
-    result["guardrails"] = json!(guard::dedup(findings));
-    result["evaluation_hash"] = json!(digest(&result)?);
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+    let findings = guard::dedup(findings);
+    result["guardrails"] = json!(findings);
+    // Two independent signoffs may span revisions and clock ticks. Bind them to
+    // identical substantive inputs and each request to its own displayed state.
+    result["reviewer_hold"] = json!(
+        item.reviewer_hold
+            .unwrap_or(item.status == review::Status::Held)
+    );
+    let context_hash = digest(&result)?;
+    let carry_approval = latest.is_some_and(|entry| {
+        let [approval] = item.approvals.as_slice() else {
+            return false;
+        };
+        entry.actor == approval.actor
+            && entry.at == approval.at
+            && entry.action == review::Action::Approve
+            && entry.authored_approval.as_ref().is_some_and(|receipt| {
+                receipt.context_hash == context_hash
+                    && receipt.reviewed_revision.checked_add(1) == Some(revision)
+            })
+    });
+    result["revision"] = json!(revision);
+    result["review_status"] = json!(item.status);
+    result["current_approvals"] = if carry_approval {
+        json!(item.approvals)
+    } else {
+        json!([])
+    };
+    let evaluation_hash = digest(&result)?;
+    result["evaluation_hash"] = json!(evaluation_hash);
+    result["window_start_exclusive_micros"] = json!(since);
+    result["window_end_inclusive"] = json!(now);
+    Ok(Evaluation {
+        display: result,
+        evaluation_hash,
+        context_hash,
+        simulation,
+        evidence_hash,
+        published,
+        settings: profile.guardrails,
+        findings,
+        authors,
+        tx,
+        carry_approval,
+        valid_until,
+    })
 }
 
 struct Checked {
@@ -294,6 +431,32 @@ impl GroupEvidence {
     }
 }
 
+/// Coverage from runs actually attributed to this rule in the candidate policy.
+struct RuleWitness {
+    runs: Evidence,
+    parent: bool,
+    grandparent: bool,
+    action: ActionKind,
+    unseen: witness::Witness,
+}
+
+impl RuleWitness {
+    fn new(rule: &Rule, policy: &ValidatedPolicy) -> Result<Self, Problem> {
+        let unseen = witness::Witness::new(
+            &rule.match_,
+            &policy.document().policy.settings.case_sensitivity_defaults,
+        )?;
+        Ok(Self {
+            action: rule.action.kind(),
+            runs: Evidence::default(),
+            parent: guard::ancestor_trust(&rule.match_).any(|c| c.field.is_parent_context()),
+            grandparent: guard::ancestor_trust(&rule.match_)
+                .any(|c| c.field.is_grandparent_context()),
+            unseen,
+        })
+    }
+}
+
 fn evaluate(
     item: &Item,
     rule: RuleId,
@@ -347,9 +510,15 @@ fn evaluate(
     let mut missing = BTreeSet::new();
     let mut witnessed = BTreeSet::new();
     let mut devices = BTreeSet::new();
-    let mut edited_runs = Evidence::default();
+    let mut witnesses: BTreeMap<_, _> = item
+        .rules
+        .iter()
+        .filter(|r| r.enabled || r.id == rule)
+        .map(|r| Ok((r.id, RuleWitness::new(r, &policy)?)))
+        .collect::<Result<_, Problem>>()?;
     let mut outside = BTreeSet::new();
     let mut denied = false;
+    let mut blocked_ancestors = BTreeSet::new();
     // Each proposed rule has a fresh ID relative to this publication. If it
     // decided an event, even a change only in attribution appears here.
     let hits: BTreeMap<_, _> = changes
@@ -363,15 +532,6 @@ fn evaluate(
                 .then_some((change.event_id.as_str(), after.rule?.rule_id))
         })
         .collect();
-    let placed: BTreeSet<_> = item.rules.iter().map(|r| r.id).collect();
-    let edited = item
-        .rules
-        .iter()
-        .find(|r| r.id == rule)
-        .ok_or_else(|| conflict("authored rule changed"))?;
-    let parent = guard::ancestor_trust(&edited.match_).any(|c| c.field.is_parent_context());
-    let grandparent =
-        guard::ancestor_trust(&edited.match_).any(|c| c.field.is_grandparent_context());
     let base_fidelity = FidelityIndex::new(&policy);
     let draft_fidelity = FidelityIndex::new(&draft);
     let base_trace = Tracer::with_library(&policy, &library).map_err(unavailable)?;
@@ -412,6 +572,9 @@ fn evaluate(
             missing.insert("execution_file_identity");
             continue;
         };
+        if evidence.files.get(&hash).and_then(draft::object_type) != Some(s.object_type) {
+            missing.insert("execution_file_type");
+        }
         if proposed
             .decision
             .as_ref()
@@ -428,45 +591,48 @@ fn evaluate(
             });
         }
         if let Some(hit) = hits.get(s.event_id.as_str())
-            && placed.contains(hit)
             && own.contains(&hash)
+            && let Some(witness) = witnesses.get_mut(hit)
         {
             witnessed.insert(hash);
-            if *hit == rule {
-                edited_runs.add_event(event);
-                let ctx = &inputs.context.process;
-                if (parent && ctx.parent.path.is_none())
-                    || (grandparent && ctx.grandparent.path.is_none())
-                {
-                    missing.insert("ancestor_image_path");
+            witness.runs.add_event(event);
+            let ctx = &inputs.context.process;
+            for (needed, name, ancestor) in [
+                (witness.parent, "parent", &ctx.parent),
+                (witness.grandparent, "grandparent", &ctx.grandparent),
+            ] {
+                if needed {
+                    match ancestor.path.as_deref() {
+                        None => {
+                            missing.insert("ancestor_image_path");
+                        }
+                        Some(path) if guard::is_blocked_parent(path, &settings.blocked_parents) => {
+                            blocked_ancestors.insert(format!("observed {name} `{path}` is a shell, interpreter or generic launcher"));
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
+            let context = EvalContext {
+                action: witness.action,
+                context: &inputs.context,
+                variables: &inputs.variables,
+            };
+            witness.unseen.observe(&inputs.facts, &context);
         }
     }
     if devices != members {
         missing.insert("group_decision_coverage");
     }
-    if own.is_empty() || witnessed != own || edited_runs.executions.is_empty() {
+    if own.is_empty()
+        || witnessed != own
+        || witnesses.values().any(|w| w.runs.executions.is_empty())
+    {
         missing.insert("authored_match_execution");
     }
 
-    // One observed SHA-256 cannot vouch for a second literal newly named
-    // by the same rule, including one in another branch.
-    let edited_hashes: BTreeSet<_> = edited_runs
-        .executions
-        .iter()
-        .map(|run| run.sha256)
-        .collect();
-    if guard::positive_trust(&edited.match_)
-        .filter(|c| c.field == Field::HashSha256 && c.operator.positive() == Operator::Equals)
-        .flat_map(|c| &c.values)
-        .any(|value| {
-            !value
-                .parse::<Sha256Hex>()
-                .is_ok_and(|h| edited_hashes.contains(&h))
-        })
-    {
-        missing.insert("unobserved_authored_hash");
+    for witness in witnesses.values() {
+        witness.unseen.missing(&mut missing);
     }
 
     check_inventory(
@@ -479,7 +645,7 @@ fn evaluate(
     )?;
     // Incidental runs of the same hash under other parents or sibling rules
     // cannot satisfy the authored rule's device/day thresholds.
-    let mut summary = summarise(&edited_runs, &item.files, &BTreeSet::new());
+    let mut summary = summarise(&witnesses[&rule].runs, &item.files, &BTreeSet::new());
     summary.publishers = item
         .files
         .iter()
@@ -517,27 +683,47 @@ fn evaluate(
         devices: members.len(),
         ..item.destination.clone()
     };
+    let context = guard::Context {
+        evidence: &evidence,
+        current: Some(&current),
+        destination: &destination,
+        simulation: Some(&simulation),
+        catalogue: subject.as_ref().and_then(|s| matching.for_subject(s)),
+        malicious_files: Some(&matching.malicious_files),
+        provenance: Some(&provenance),
+        reference_baseline: None,
+    };
     let mut findings = guard::check_evidence(
         &summary,
         subject.as_ref(),
         &item.rules,
         &also_allows,
         path_identity,
-        &guard::Context {
-            evidence: &evidence,
-            current: Some(&current),
-            destination: &destination,
-            simulation: Some(&simulation),
-            catalogue: subject.as_ref().and_then(|s| matching.for_subject(s)),
-            malicious_files: Some(&matching.malicious_files),
-            provenance: Some(&provenance),
-            reference_baseline: None,
-        },
+        &context,
         settings,
     );
+    for sibling in item.rules.iter().filter(|r| r.id != rule && r.enabled) {
+        let mut sibling_summary =
+            summarise(&witnesses[&sibling.id].runs, &item.files, &BTreeSet::new());
+        sibling_summary.publishers.clone_from(&summary.publishers);
+        findings.extend(guard::check_evidence(
+            &sibling_summary,
+            subject.as_ref(),
+            std::slice::from_ref(sibling),
+            &also_allows,
+            path_identity,
+            &context,
+            settings,
+        ));
+    }
     if findings.iter().any(|f| f.id == GuardId::LowEvidence) {
         missing.insert("observation_threshold");
     }
+    findings.extend(
+        blocked_ancestors
+            .into_iter()
+            .map(|message| settings.result(GuardId::ShellOrInterpreterParent, message)),
+    );
     if denied {
         findings.push(settings.result(
             GuardId::BlocklistConflict,

@@ -298,6 +298,27 @@ pub struct MatchEdit {
     pub proposed: Match,
 }
 
+/// Evidence receipt for a human approval of a particular authored revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthoredApproval {
+    /// Destination and edited rule.
+    pub group: Uuid7,
+    /// Rule within the recommendation.
+    pub rule: palisade_policy::model::RuleId,
+    /// Revision from which the author proposed this edit.
+    pub authored_from_revision: u64,
+    /// Stored item revision displayed to the reviewer.
+    pub reviewed_revision: u64,
+    /// Digest of the displayed replay and review state.
+    pub evaluation_hash: Sha256Hex,
+    /// Digest of proposal, settings, membership, evidence, policy and findings.
+    pub context_hash: Sha256Hex,
+    /// Signed policy against which the proposal was replayed.
+    pub policy_hash: Sha256Hex,
+    /// Durable evidence used by the evaluation.
+    pub evidence_hash: Sha256Hex,
+}
+
 /// One entry of an item's history, for the policy change history (E10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -314,6 +335,9 @@ pub struct AuditEntry {
     /// Body change for an authored match proposal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_edit: Option<Box<MatchEdit>>,
+    /// Replay receipt for a scoped human approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_approval: Option<Box<AuthoredApproval>>,
     /// Why, when given.
     pub reason: Option<String>,
     /// The status before.
@@ -418,6 +442,7 @@ fn entry(
         actor: actor.to_owned(),
         action,
         match_edit: None,
+        authored_approval: None,
         reason: reason.map(str::to_owned),
         from,
         to: item.status,
@@ -658,6 +683,41 @@ pub fn act(
 ///
 /// [`ReviewError`]; `item` is unchanged then.
 pub fn act_with_settings(
+    item: &mut Item,
+    action: Action,
+    actor: &str,
+    reason: Option<&str>,
+    now: Timestamp,
+    settings: &Settings,
+) -> Result<AuditEntry, ReviewError> {
+    if action == Action::Approve && item.authored_from_revision.is_some() {
+        return Err(ReviewError::Items(
+            "authored approval requires current scoped replay".into(),
+        ));
+    }
+    transition(item, action, actor, reason, now, settings)
+}
+
+/// Record the replay receipt on the same transition used by ordinary review.
+pub(super) fn approve_authored(
+    item: &mut Item,
+    receipt: AuthoredApproval,
+    actor: &str,
+    reason: Option<&str>,
+    now: Timestamp,
+    settings: &Settings,
+) -> Result<AuditEntry, ReviewError> {
+    if item.authored_from_revision != Some(receipt.authored_from_revision)
+        || item.revision != receipt.reviewed_revision
+    {
+        return Err(ReviewError::Items("authored revision changed".into()));
+    }
+    let mut audit = transition(item, Action::Approve, actor, reason, now, settings)?;
+    audit.authored_approval = Some(Box::new(receipt));
+    Ok(audit)
+}
+
+fn transition(
     item: &mut Item,
     action: Action,
     actor: &str,
@@ -1475,6 +1535,8 @@ pub fn auto_select(items: &[Item], settings: &AutoApply, applied_last_day: usize
             .filter(|s| *s >= Severity::Hold || (*s == Severity::Warn && !settings.allow_warnings))
         {
             Some(format!("a guardrail result of {s:?}"))
+        } else if i.authored_from_revision.is_some() {
+            Some("authored rules require scoped human approval".to_owned())
         } else if i.status == Status::Held || i.has_reviewer_hold() {
             Some("a reviewer requested two approvals".to_owned())
         } else if trusts_ancestor(i) {
@@ -1520,6 +1582,11 @@ pub fn auto_select(items: &[Item], settings: &AutoApply, applied_last_day: usize
 /// [`ReviewError`] if the item is not in review or has a `block` or
 /// `hold` result, or its rules require manual ancestor review.
 pub fn auto_approve(item: &mut Item, now: Timestamp) -> Result<AuditEntry, ReviewError> {
+    if item.authored_from_revision.is_some() {
+        return Err(ReviewError::Items(
+            "authored rules require scoped human approval".into(),
+        ));
+    }
     let from = item.status;
     if !matches!(from, Status::Proposed | Status::Held) {
         return Err(ReviewError::Transition {

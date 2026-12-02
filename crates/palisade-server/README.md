@@ -606,6 +606,17 @@ policy and the group's recorded evidence. Inspect `guardrails` and `missing_evid
 for a blocked result. A `manual_review` result leaves the stored approvals and audit history
 untouched. An HTTP 409 requires checking the revision and current group policy.
 
+Inspect the edited rule at `GET .../rules/{rule}/replay?revision=N`. A human reviewer
+with a destination write grant can POST the returned `revision` and `evaluation_hash`
+to `.../rules/{rule}/approve`, with an optional `reason`. Each reviewer must use their
+own token. The server checks the stored proposal against the current signed group
+policy, settings, membership and evidence before saving the actor and replay receipt.
+An author cannot approve the item. A manual hold or configured dual-review finding
+requires two distinct reviewers of the same evaluation. After the first approval, read
+the replay at the returned revision. Its `current_approvals` lists the signoffs that
+still count. HTTP 409 requires inspecting the current item before retrying. Approval
+records a review decision. Publication is a separate operation.
+
 Auto-apply is **off by default** (`Mode::Disabled`) and opt-in per group (`Mode::AutoApply`). It
 picks only items that:
 

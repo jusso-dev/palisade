@@ -289,6 +289,17 @@ impl Database {
         TenantTx::begin(&self.pool, scope, None).await
     }
 
+    /// Begin a writable transaction whose next statement sees commits made
+    /// while waiting on locks. Used for authored item CAS and evidence fencing.
+    pub(crate) async fn read_committed_tx(&self, scope: &TenantScope) -> Result<TenantTx, DbError> {
+        TenantTx::begin(
+            &self.pool,
+            scope,
+            Some("SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE"),
+        )
+        .await
+    }
+
     /// Begins a read-only, repeatable-read tenant snapshot. Membership, policy and
     /// event reads in this transaction all observe the same committed rows.
     pub async fn tenant_snapshot(&self, scope: &TenantScope) -> Result<TenantTx, DbError> {

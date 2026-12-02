@@ -27,6 +27,10 @@ fn id(n: u128) -> Uuid7 {
 }
 
 fn token(stack: &ProductionEnrol, tenant: TenantId, scope: String) -> String {
+    actor_token(stack, tenant, scope, "test")
+}
+
+fn actor_token(stack: &ProductionEnrol, tenant: TenantId, scope: String, actor: &str) -> String {
     stack
         .tokens
         .issue(
@@ -35,7 +39,7 @@ fn token(stack: &ProductionEnrol, tenant: TenantId, scope: String) -> String {
                 env: "test".into(),
                 scopes: vec![scope],
                 description: "test".into(),
-                created_by: "test".into(),
+                created_by: actor.into(),
                 expires_at: None,
             },
             SystemClock.now(),
