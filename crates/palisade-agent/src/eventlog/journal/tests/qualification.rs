@@ -234,15 +234,14 @@ fn inspect(path: &Path, owner: EventOwner, urgent: u64) -> Received {
     result
 }
 
-fn trial(mode: AllowedMode, days: u64, cap: u64) -> Received {
-    let start = Instant::now();
-    let files = Files::new();
-    let (_server, config) = server(&files.root);
-    let rt = tokio::runtime::Runtime::new().unwrap();
+fn enrol(
+    rt: &tokio::runtime::Runtime,
+    config: &crate::comms::CommsConfig,
+) -> (EventOwner, crate::comms::transport::Client) {
     let now = Timestamp::from_unix_micros(crate::platform::SystemClock.now_utc().0).unwrap();
     let (id, store) = rt
         .block_on(load_or_enrol(
-            &config,
+            config,
             Box::new(MemoryProtector::new().unwrap()),
             device_facts("qualification").unwrap(),
             now,
@@ -252,9 +251,16 @@ fn trial(mode: AllowedMode, days: u64, cap: u64) -> Received {
         tenant: id.tenant,
         device: id.device,
     };
-    let client = context(&id, store, &config, None, None, now)
-        .unwrap()
-        .client;
+    let client = context(&id, store, config, None, None, now).unwrap().client;
+    (owner, client)
+}
+
+fn trial(mode: AllowedMode, days: u64, cap: u64) -> Received {
+    let start = Instant::now();
+    let files = Files::new();
+    let (_server, config) = server(&files.root);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (owner, client) = enrol(&rt, &config);
     let limits = SpoolLimits {
         max_bytes: cap,
         ..SpoolLimits::default()
@@ -460,3 +466,5 @@ fn offline_reconnect_at_capacity() {
         summary.allowed_bytes, complete.allowed_bytes
     );
 }
+
+mod recorded;

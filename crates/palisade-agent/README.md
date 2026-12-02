@@ -176,7 +176,7 @@ The same pilot measures process-start evaluation from strong NTFS file-version l
 - `eventlog::ingest` maps groups through the shipped mapping files and adds the process key, parent, grandparent and command line from the #59 process tree when the tree knew that process at the record's time. Rule-collection records accept both manifest buffer names and their rendered XML names for the collection, rule, package and paths. The ingest counters report malformed optional fields dropped during mapping.
 - Every code-integrity and legacy rule-collection event ID listed in #58 has a mapping or a signature-companion decoder. Diagnostic records retain their source event ID and available OS fields. The fixture suite checks mapped events against the canonical schema.
 - `eventlog::reconcile` samples native policies during the Windows health cycle. Check-in and local health report active GUIDs from the OS policy list, or installed GUID filenames from the active directory if the tool fails. If both sources fail, health reports the query as unavailable. Each GUID can carry the latest same-device 3099 observation, with its own timestamp, raw options and SHA-256. The journal retains up to 256 observations and counts evictions. Each health report carries up to 64 current GUIDs and an omitted count.
-- `eventlog::CHANNEL_SUFFIXES` lists the channels by name suffix, marking which ones are optional (MSI and Script is absent on Server Core).
+- `eventlog::CHANNEL_SUFFIXES` lists the channels by name suffix, marking which ones are optional (MSI and Script can be absent on Server Core).
 
 On a Windows host with the OS policy management tool and retained 3099 records, `cargo test -p palisade-agent --test eventlog native_policy_activation_inventory -- --ignored --nocapture` compares decoded activation GUIDs with the active OS policy list. Set `PALISADE_TEST_NATIVE_POLICY_XML` to the deployed XML revision and run the ignored `native_activation_options_match_deployed_xml` test in that suite to compare seven named 3099 options by policy GUID. The portable XML test uses the repository’s synthetic 3099 fixture.
 
@@ -185,6 +185,19 @@ The Windows service enumerates channel names by suffix and subscribes to the ope
 The service commits rendered XML and its bookmark in the same SQLite transaction in `%ProgramData%\Palisade\eventlog.sqlite3`. Machine-bound protection seals XML and mapped events. A 64 MiB backlog pauses the affected subscription. Collection resumes from its last committed bookmark. Health reports interruptions, unavailable channel record IDs, malformed records, incomplete signature groups and spool loss. A prepared record retains its exact sequence, bytes and hash across a crash between segment sync and journal acknowledgement. The native path flushes summary-mode allowed records individually. Each record retains its captured owner. Historical records that predate the current credential binding use the unenrolled identity.
 
 The portable restart test injects faults before bookmark commit and after segment sync. The Windows unit suite also resubscribes from a real System log bookmark. The unsigned-binary audit-policy test, live process-tree enrichment, optional verbose and analytic channel configuration, channel-size management and binary policy-header parsing remain tracked in #58.
+
+The opt-in restart qualification replays 242 records from a Windows evaluation client's MSI and Script channel. It closes the SQLite journal and segment spool between decision 235 and companion 236, reopens both, and replays records 230–235 before continuing. A loopback server receives 234 allowed decisions and four audited installer decisions over enrolled mTLS. Each expected source record ID appears once. The four audits retain their Authenticode and catalog digests. Two companions lack a count and index, and two report one signature with empty signer fields. The journal counts two incomplete groups and two invalid companions. [Fixture and independent verification](../palisade-proto/tests/fixtures/native-import/README.md)
+
+The test supplies bookmark XML and binds the replay timeline to the enrolled test device. Live Windows bookmark resumption has separate x64 and ARM64 coverage. The three-second unsigned-executable criterion still needs a live 3076 observation. The Server Core run registered one MSI and Script channel, so the absent-channel branch still needs a qualifying host. [Windows x64 bookmark test](https://github.com/jusso-dev/palisade/actions/runs/46892152779/job/143500165518) · [Windows ARM64 bookmark test](https://github.com/jusso-dev/palisade/actions/runs/46892152779/job/143500165397) · [Server Core channel count](https://github.com/jusso-dev/palisade/actions/runs/46892152779/job/143500165709)
+
+Run from the workspace root. The test starts its own loopback server.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked -p palisade-server
+PALISADE_QUALIFICATION_SERVER="$CARGO_TARGET_DIR/debug/palisade-server" \
+  cargo test --locked -p palisade-agent --lib recorded_installer_burst -- --ignored
+```
 
 ## Event pipeline (#63, #197)
 
