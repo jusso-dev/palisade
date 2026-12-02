@@ -67,7 +67,7 @@ pub struct DevServer {
     /// Discovery uploads shared with group triage.
     pub imports: Arc<dyn crate::discovery::store::ImportStore>,
     /// Shared application inbox store (#79).
-    pub inbox: Arc<crate::inbox::store::MemoryInbox>,
+    pub inbox: Arc<dyn crate::inbox::store::InboxStore>,
     /// Shared readiness report history, including observed group coverage.
     pub reports: Arc<crate::lookback::store::MemoryReports>,
     /// Shared rule hit-report store for analytics hygiene (#76).
@@ -458,10 +458,7 @@ impl DevServer {
             .merge(discovery.admin_routes(group, self.unlock_tokens.clone()))
     }
 
-    /// The development inbox routes (#79), over the development tenant,
-    /// group, devices, events and stored identities, with applications,
-    /// review items and the inbox in memory ([`crate::inbox::routes`]).
-    /// Like [`Self::dev_routes`], they have no authentication.
+    /// Loopback development routes and authenticated admin routes for the configured inbox (#79).
     pub fn inbox_routes(&self) -> axum::Router {
         let (Some(tenant), Ok(group)) = (dev_tenant(), DEV_GROUP.parse::<Uuid7>()) else {
             return axum::Router::new();
@@ -486,7 +483,7 @@ impl DevServer {
                 as Arc<dyn crate::recommend::review::store::ReviewStore>,
             catalogues: Arc::clone(&self.catalogues),
             imports: self.imports.clone(),
-            inbox: Arc::clone(&self.inbox) as Arc<dyn crate::inbox::store::InboxStore>,
+            inbox: Arc::clone(&self.inbox),
             reports: self.reports.clone(),
             clock: Arc::clone(&self.clock),
         }

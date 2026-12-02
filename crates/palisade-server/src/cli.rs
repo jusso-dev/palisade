@@ -115,6 +115,9 @@ struct DevServerArgs {
 
 #[derive(Debug, clap::Args)]
 struct DevDatabases {
+    /// Persist inbox items, ticket requests and audit history in this migrated development database.
+    #[arg(long, value_name = "PATH")]
+    inbox_db_config: Option<PathBuf>,
     /// Read inventory rankings from this already migrated development database.
     #[arg(long, value_name = "PATH")]
     inventory_db_config: Option<PathBuf>,
@@ -547,6 +550,15 @@ fn dev_server(args: &DevServerArgs) -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        if let Some(path) = databases.inbox_db_config.as_deref() {
+            match dev_database(path).await {
+                Ok(db) => dev.inbox = std::sync::Arc::new(crate::inbox::store::PgInbox::new(db)),
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::FAILURE;

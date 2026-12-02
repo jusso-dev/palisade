@@ -1,10 +1,8 @@
 //! The development server's inbox routes (#79).
 //!
-//! Like the other `/dev/v1` routes they have **no authentication**: the
-//! development server binds to loopback only, and the real admin API, with
-//! RBAC, is #229. They read the development tenant's ingested events and
-//! stored identities, group them into applications, and check them against
-//! the policy published for the development group.
+//! The authenticated `/api/v1/inbox` routes act on the configured tenant
+//! and group. The loopback `/dev/v1/inbox` routes support development.
+//! Ticket requests require the authenticated admin route.
 //!
 //! - `POST /dev/v1/inbox/refresh` scans and merges the result into the
 //!   inbox. Optional JSON body: `until` (a timestamp; default now),
@@ -24,6 +22,8 @@
 //!   results into review, and links each item to the review items covering
 //!   it; it never adds a rule. **Deny** stores validated deny-rule drafts
 //!   on the item.
+
+mod ticket;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -887,6 +887,7 @@ enum ActionBody {
         entry: String,
         revision: i64,
     },
+    OpenTicket {},
     RequestFile {
         #[serde(default)]
         sha256: Option<Sha256Hex>,
@@ -1141,6 +1142,9 @@ async fn actions(
         Ok(b) => b,
         Err(e) => return problem(StatusCode::BAD_REQUEST, format!("bad body: {e}")),
     };
+    if matches!(b.action, ActionBody::OpenTicket {}) && caller.is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if let Some(Extension(caller)) = caller {
         if !b.actor.is_empty() && b.actor != caller.created_by {
             return problem(
@@ -1282,6 +1286,10 @@ async fn actions(
                         &mut ids,
                     )
                 }),
+            ActionBody::OpenTicket {} => {
+                results.push(ticket::request(&s, item, &b.actor, reason, now, b.preview).await);
+                continue;
+            }
             ActionBody::Triage(t) => super::act(&mut item, t.clone(), &b.actor, reason, now),
         };
         let id = item.id;

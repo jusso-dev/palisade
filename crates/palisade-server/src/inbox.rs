@@ -323,6 +323,27 @@ pub struct Retrieval {
     pub request: palisade_proto::comms::repo::FileRequest,
 }
 
+/// A local ticket request keyed by its inbox item. External delivery belongs to E16.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketRequest {
+    /// Verified operator who first requested this ticket.
+    pub requested_by: String,
+    /// Time of the first request.
+    pub requested_at: Timestamp,
+    /// Context supplied by the operator.
+    pub reason: Option<String>,
+    /// Current state of delivery to ITSM.
+    pub delivery: TicketDelivery,
+}
+
+/// Delivery state exposed to inbox clients.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketDelivery {
+    /// The request is recorded locally and no ITSM connector is available.
+    Unavailable,
+}
+
 /// One inbox item.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
@@ -384,6 +405,9 @@ pub struct Item {
     /// Last file retrieval requested, if any.
     #[serde(default)]
     pub retrieval: Option<Retrieval>,
+    /// First ticket request for this item, retained across refreshes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_request: Option<TicketRequest>,
     /// How it was resolved.
     pub resolution: Option<Resolution>,
     /// The stored revision: 0 until first saved.
@@ -421,6 +445,7 @@ impl Item {
             ignore: None,
             decision: None,
             retrieval: None,
+            ticket_request: None,
             resolution: None,
             revision: 0,
         };
@@ -509,6 +534,8 @@ pub enum Action {
     },
     /// Asked an enrolled device to upload an observed file through the repository.
     RequestFile(Retrieval),
+    /// Recorded a local request for an ITSM ticket.
+    TicketRequested,
     /// Reopened by a person.
     Reopen,
 }

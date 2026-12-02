@@ -4382,3 +4382,6 @@ async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
 
 #[path = "postgres/trust_source.rs"]
 mod trust_source;
+
+#[path = "postgres/inbox_ticket.rs"]
+mod inbox_ticket;
