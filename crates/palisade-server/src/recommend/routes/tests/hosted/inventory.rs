@@ -1,8 +1,57 @@
 //! Calibrate file-level scoring against real independent Windows labels, without inventing starts.
 use super::*;
 use crate::apps::{FileFacts, FileKind};
-use crate::recommend::Config;
+use crate::recommend::{Config, draft};
+use palisade_policy::model::{Field, Match, Rule};
+use palisade_policy::ops::{CompiledCriterion, EvalContext, Tri};
 use serde_json::Value;
+
+// Diagnose the chosen rule without changing either the rule or the independent snapshot.
+fn failing_criterion(probe: &FactsSnapshot, rules: &[Rule], facts: &FileFacts) -> (Field, String) {
+    let [rule] = rules else {
+        panic!("expected one rule for {}", probe.event_id)
+    };
+    assert_eq!(
+        rule.match_,
+        draft::publisher_tree(
+            facts.publisher.as_ref().unwrap(),
+            facts.product_name.as_ref().unwrap(),
+            Some(facts.file_version.as_ref().unwrap()),
+        )
+    );
+    let policy = draft::validate(rules).unwrap();
+    assert!(draft::allows(
+        &Evaluator::new(&policy).unwrap(),
+        facts,
+        None
+    ));
+    let inputs = probe.inputs().unwrap();
+    let ctx = EvalContext {
+        action: rule.action.kind(),
+        variables: &inputs.variables,
+        context: &inputs.context,
+    };
+    let Match::All(parts) = &rule.match_ else {
+        unreachable!()
+    };
+    let mut failures = Vec::new();
+    for part in parts {
+        let Match::Criterion(c) = part else {
+            unreachable!()
+        };
+        match CompiledCriterion::compile(c)
+            .unwrap()
+            .eval(&inputs.facts, &ctx)
+            .result
+        {
+            Tri::NoMatch => failures.push((c.field, c.values[0].clone())),
+            Tri::Match => (),
+            Tri::Unknown => panic!("missing or untrusted {:?} for {}", c.field, probe.event_id),
+        }
+    }
+    let [failure] = failures.try_into().expect("exactly one failing criterion");
+    failure
+}
 
 #[test]
 #[ignore = "requires pinned Server 2022 observations; see docs/testing.md"]
@@ -60,6 +109,7 @@ fn archived_file_investigations_match_native_labels() {
         let mut covered = 0;
         let mut covered_signed = 0;
         let mut product_signed = 0;
+        let mut misses = BTreeMap::new();
         for (&hash, probe) in &probes {
             let result = recommend_for_item(
                 &evidence,
@@ -74,21 +124,53 @@ fn archived_file_investigations_match_native_labels() {
             for recommendation in result.recommendations {
                 assert_eq!(recommendation.evidence.executions, 0);
                 assert_eq!(recommendation.evidence.files, [hash]);
+                if preference == Preference::default() {
+                    assert_eq!(recommendation.chosen.identity, Identity::Hash);
+                }
                 rules.extend(recommendation.chosen.rules);
             }
-            let probe = std::slice::from_ref(probe);
-            let matched = !allowed(probe, &rules).is_empty();
+            let matched = !allowed(std::slice::from_ref(probe), &rules).is_empty();
             if !matched {
-                println!("unmatched native reference {hash}");
+                let failure = failing_criterion(probe, &rules, &evidence.files[&hash]);
+                println!(
+                    "unmatched native reference {hash}: {:?} {:?}",
+                    failure.0, failure.1
+                );
+                misses.insert(hash.to_string(), failure);
             }
             covered += usize::from(matched);
             if signed.contains(&hash) {
                 covered_signed += usize::from(matched);
                 rules.retain(publisher_product);
-                product_signed += usize::from(!allowed(probe, &rules).is_empty());
+                product_signed +=
+                    usize::from(!allowed(std::slice::from_ref(probe), &rules).is_empty());
             }
         }
         assert_eq!((covered, covered_signed, product_signed), expected);
+        if preference == Preference::UpdateTolerant {
+            assert_eq!(
+                misses,
+                [
+                    (
+                        "4ddac0767cb3cf7196d5c3c5fad7fb0a83413453d59ff49a71168311455e1df2",
+                        Field::MetaFileVersion,
+                        "160.0.1.575"
+                    ),
+                    (
+                        "bbd69b6a26fe46cbc91d3fda18da7fcc09e7cd71b0a066648d1e27e70108031b",
+                        Field::MetaFileVersion,
+                        "10.0.20348.5622"
+                    ),
+                    (
+                        "9e74aca0b905fcc765f9539eb7913556ae4d99bf4d08252c716fa25f18aa107a",
+                        Field::SignerPublisher,
+                        "Microsoft Windows Publisher"
+                    ),
+                ]
+                .map(|(hash, field, value)| (hash.into(), (field, value.into())))
+                .into()
+            );
+        }
         println!(
             "native inventory only {preference:?}: covered={covered}/55 signed={covered_signed}/51 publisher_product_signed={product_signed}/{covered_signed}"
         );
