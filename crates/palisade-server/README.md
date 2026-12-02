@@ -774,6 +774,24 @@ counts and dates describe evidence observed by the service.
   It can exceed 100 when stale devices retain copies. An empty denominator
   returns null. `active_devices_present` counts copies within the active cohort.
   Tenant-wide rarity uses the current copy count (at most two devices for `rare`, exactly one for `singleton`).
+- `approval_by_group` contains one entry per group in `groups_present`. It
+  evaluates the signed policy published for that tenant and group at `as_of`.
+  An explicit rule returns its ID in `rule` and its decision in `by`
+  (`allowed`, `denied`, or `other`). When every applicable deciding rule can
+  be evaluated and none matches, the
+  entry is `{"by":"unhandled"}`. Missing or unverifiable policy, insufficient
+  file or runtime facts, or copies with different deciding rules yield `null`.
+  A file with only historical evidence has an empty map.
+  The evaluator uses the repository's content-based file kind and metadata.
+  Where a rule needs copy-specific evidence, it uses the enrolled device ID
+  and hostname, inventory size and Authenticode hash, and resolved fixed-volume
+  paths with their reported writability. Path rules must agree under both
+  directory case modes. Ambiguous invocation types return unknown. Signer rules
+  can use a confirmed unsigned identity or a complete set of trusted embedded
+  signatures with no catalog matches. A preferred publisher alone cannot
+  establish the full signer list.
+  These decisions describe explicit policy coverage. Device enforcement mode,
+  execution outcomes and recommendation review status are separate.
 - `device_count_executed_{1d,7d,30d,all}`, `execution_count_{7d,30d}` and
   `user_count` use successful execution and module-load decisions from
   authenticated event uploads. User counts cover distinct reported SIDs.
@@ -798,7 +816,7 @@ uses indexed journal rows for that hash and device. If raw retention removes
 evidence needed to split a day, that window returns null. Whole-day aggregates
 and sequence receipts survive pruning. Counts saturate at the wire limit of
 an unsigned 64-bit integer. The existing inventory top-N and development
-prevalence routes keep their response formats. Per-group policy approval remains available in the development report.
+prevalence routes keep their response formats.
 
 ### Production publisher, product and application prevalence
 

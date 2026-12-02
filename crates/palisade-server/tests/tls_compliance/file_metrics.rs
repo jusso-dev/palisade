@@ -143,6 +143,7 @@ async fn production_file_metrics_follow_commits_and_observation_time() {
     ingest(&tls, agent, &history, 0).await;
     let whole = read(None, Some(&all)).await.json();
     assert_eq!(whole["device_count_present"], 0);
+    assert_eq!(whole["approval_by_group"], json!({}));
     assert_eq!(whole["first_seen_tenant"], json!(stamp(now - 40 * D)));
     assert_eq!(whole["last_seen"], json!(stamp(now)));
     assert_eq!(whole["device_count_executed_1d"], 1);
@@ -267,6 +268,256 @@ async fn upgrading_file_metrics_preserves_only_dated_evidence() {
     assert_eq!(seed["first_seen_device"], json!({}));
     assert_eq!(seed["last_seen"], Value::Null);
     assert_eq!(read("12").await.status, 404);
+    running.shutdown().await;
+    db.close().await;
+    std::fs::remove_dir_all(keys.dir).unwrap();
+}
+
+#[tokio::test]
+async fn file_approval_follows_verified_group_heads_and_current_copies() {
+    use live_readiness::{post_agent, signed_document};
+    let Some(f) = pg_fixture::Fixture::new("file_approval").await else {
+        return;
+    };
+    f.migrate().await;
+    let db = Database::connect_runtime(&f.settings).unwrap();
+    let [admin, agent] = free_ports();
+    let now = SystemClock.now();
+    let clock = Arc::new(MutableClock::new(now));
+    let (keys, config) =
+        write_ceremony_fixture("file-approval", now, "asd-strict", "", admin, agent);
+    let (tenant, home, sibling, foreign) = (keys.tenant, keys.group, id(65), TenantId(id(66)));
+    let hash = "ab".repeat(32);
+    let target = json!({"by":"file", "sha256":hash});
+    pg_fixture::seed(&f, pg_fixture::id(1), uid(tenant.0), uid(home), "home").await;
+    pg_fixture::seed(&f, pg_fixture::id(1), uid(foreign.0), uid(id(67)), "away").await;
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO palisade.computer_group (tenant_id,id,name) VALUES ($1,$2,'Sibling')")
+        .bind(uid(tenant.0))
+        .bind(uid(sibling))
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO palisade.recommendation_item (id,tenant_id,key,status,item)
+        VALUES ($1,$2,$3,'approved',$4)",
+    )
+    .bind(uid(id(68)))
+    .bind(uid(tenant.0))
+    .bind(format!("file:{hash}"))
+    .bind(json!({"files":[hash],"group":home}))
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let (running, stack, _) = start_with_db(&config, clock.clone(), Some(&db)).await;
+    let (_, a) = enroll_test_device(&keys, admin, &keys.operator_token, home, 61).await;
+    let (_, b) = enroll_test_device(&keys, admin, &keys.operator_token, sibling, 62).await;
+    let all = token(&stack, tenant, "analytics:tenant_read".into());
+    let grant = token(&stack, tenant, format!("analytics:group_read:{home}"));
+    let away = token(&stack, foreign, "analytics:tenant_read".into());
+    let read = async |g, bearer: &str| report(&keys, admin, &hash, g, Some(bearer)).await;
+    let approvals = async |g, bearer: &str| {
+        let r = read(g, bearer).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        r.json().get("approval_by_group").unwrap().clone()
+    };
+    let entry = |path: &str| {
+        json!({"op":"present","path":path,"sha256":hash,"observed_at":now,
+                                      "fixed_volume":true,"user_writable":false})
+    };
+    let snap = |path: &str| json!({"generation":1,"seq":1,"kind":{"type":"snapshot","final_batch":true},"entries":[entry(path)]});
+    let put = super::super::inventory::upload;
+    let safe = r"C:\Tools\app.exe";
+    let blocked = r"C:\Quarantine\app.exe";
+    let home_snap = snap(safe);
+    put(&a, agent, &home_snap).await;
+    put(&a, agent, &home_snap).await;
+    put(&b, agent, &snap(blocked)).await;
+    let foreign_enrol = token(&stack, foreign, "enrol:write".into());
+    let (_, c) = enroll_test_device(&keys, admin, &foreign_enrol, id(67), 63).await;
+    put(&c, agent, &home_snap).await;
+    assert_eq!(read(None, &grant).await.status, 403);
+    assert_eq!(read(Some(sibling), &grant).await.status, 403);
+    assert_eq!(read(Some(home), &away).await.status, 404);
+    let unknown = json!({home.to_string():null,sibling.to_string():null});
+    assert_eq!(approvals(None, &all).await, unknown);
+
+    let rule = |n, action: &str, field: &str, value: &str| {
+        json!({"id":id(n),"name":"Fixture","action":{"type":action},"object_types":["executable"],
+                                      "match":{"criterion":{"field":field,"operator":"equals","values":[value]}}})
+    };
+    let mut policy = json!({"schema_version":"1.0.0","policy":{"id":home,"name":"Pilot","revision":1,"mode":"audit","rule_sets":[id(70),id(71)]},
+        "rule_sets":[{"id":id(70),"name":"Allow","kind":"allowlist","rules":[rule(72,"allow","hash.sha256",&hash)]},
+                     {"id":id(71),"name":"Quarantine","kind":"blocklist","mandatory":true,"rules":[rule(73,"deny","path.full",blocked)]}]});
+    let pg = PgEnrolStore::new(db.clone());
+    let home_head = signed_document(&stack, tenant, home, 1, now, &policy);
+    pg.publish(tenant, home, &home_head, now).await.unwrap();
+    pg.publish(
+        foreign,
+        id(67),
+        &signed_document(&stack, foreign, id(67), 1, now, &policy),
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(approvals(None, &all).await, unknown);
+    let mut identity = json!({"sha256":hash,"trigger":"inventory",
+                                 "content":{"schema":"fileid.v1","library_version":"1.0.0","content_sha256":hash}});
+    let upload = async |record: &Value| {
+        post_agent(
+            &a,
+            agent,
+            "/v1/repo/identities",
+            json!({"identities":[record]}),
+        )
+        .await
+    };
+    assert_eq!(upload(&identity).await["stored"], 1);
+    assert_eq!(approvals(None, &all).await, unknown); // missing object type
+    identity["content"]["library_version"] = json!("1.1.0");
+    identity["content"]["kind"] =
+        json!({"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}});
+    assert_eq!(upload(&identity).await["stored"], 1);
+    assert_eq!(upload(&identity).await["already_known"], 1);
+    assert_eq!(
+        approvals(None, &away).await,
+        json!({id(67).to_string():null})
+    );
+    let allow = json!({"by":"allowed","rule":id(72)});
+    let deny = json!({"by":"denied","rule":id(73)});
+    assert_eq!(
+        approvals(None, &all).await,
+        json!({home.to_string():allow,sibling.to_string():null})
+    );
+    pg.publish(tenant, sibling, &home_head, now).await.unwrap(); // wrong signed target
+    assert_eq!(
+        approvals(None, &all).await,
+        json!({home.to_string():allow,sibling.to_string():null})
+    );
+
+    // Identical paths and hashes, distinct signed group policies.
+    policy["rule_sets"][1]["rules"][0] = rule(73, "deny", "hash.sha256", &hash);
+    let sibling_head = signed_document(&stack, tenant, sibling, 2, now, &policy);
+    pg.publish(tenant, sibling, &sibling_head, now)
+        .await
+        .unwrap();
+    let same = json!({"generation":2,"seq":1,"kind":{"type":"snapshot","final_batch":true},"entries":[entry(safe)]});
+    put(&b, agent, &same).await;
+    let split = json!({home.to_string():allow,sibling.to_string():deny});
+    assert_eq!(approvals(None, &all).await, split);
+    let scoped = super::prevalence::read(&keys, admin, Some(home), Some(&grant), &target).await;
+    assert_eq!(
+        scoped.json()["approval_by_group"],
+        json!({home.to_string():allow})
+    );
+
+    // A second active alias changes the winning rule on this device.
+    let alias = json!({"generation":1,"seq":2,"kind":{"type":"delta"},"entries":[entry(blocked)]});
+    put(&a, agent, &alias).await;
+    assert_eq!(
+        approvals(None, &all).await,
+        json!({home.to_string():null,sibling.to_string():deny})
+    );
+    let remove = json!({"generation":1,"seq":3,"kind":{"type":"delta"},"entries":[{"op":"removed","path":blocked,"observed_at":now}]});
+    put(&a, agent, &remove).await;
+    assert_eq!(approvals(None, &all).await, split);
+    // A possible higher-precedence deny needs user facts inventory cannot supply.
+    policy["rule_sets"][1]["rules"][0] = rule(73, "deny", "user.sid", "S-1-5-18");
+    pg.publish(
+        tenant,
+        home,
+        &signed_document(&stack, tenant, home, 2, now, &policy),
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        approvals(Some(home), &grant).await,
+        json!({home.to_string():null})
+    );
+    // This allow needs both the actual host and a path with proven ACLs.
+    policy["rule_sets"][1]["rules"] = json!([]);
+    let criterion =
+        |field, value| json!({"criterion":{"field":field,"operator":"equals","values":[value]}});
+    policy["rule_sets"][0]["rules"][0]["match"] = json!({"all":[
+        criterion("path.full",safe),criterion("device.hostname","test-device-61")]});
+    pg.publish(
+        tenant,
+        home,
+        &signed_document(&stack, tenant, home, 3, now, &policy),
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        approvals(Some(home), &grant).await,
+        json!({home.to_string():allow})
+    );
+    let mut incomplete = entry(safe);
+    incomplete.as_object_mut().unwrap().remove("user_writable");
+    let delta = json!({"generation":1,"seq":4,"kind":{"type":"delta"},"entries":[incomplete]});
+    put(&a, agent, &delta).await;
+    assert_eq!(
+        approvals(Some(home), &grant).await,
+        json!({home.to_string():null})
+    );
+    policy["rule_sets"][0]["rules"][0] = rule(72, "allow", "signer.publisher", "Example Ltd");
+    pg.publish(
+        tenant,
+        home,
+        &signed_document(&stack, tenant, home, 4, now, &policy),
+        now,
+    )
+    .await
+    .unwrap();
+    let computed = |value| json!({"status":"computed","value":value});
+    identity["content"]["library_version"] = json!("1.2.0");
+    identity["content"]["signing_state"] =
+        computed(json!({"state":"trusted","catalog":"not_listed",
+        "signer":{"source":"embedded","publisher_name":"Example Ltd"}}));
+    assert_eq!(upload(&identity).await["stored"], 1);
+    assert_eq!(
+        approvals(Some(home), &grant).await,
+        json!({home.to_string():null})
+    );
+    identity["content"]["library_version"] = json!("1.3.0");
+    identity["content"]["catalog_matches"] = computed(json!([]));
+    identity["content"]["signatures"] = computed(
+        json!([{"status":"valid","trusted":true,"validity_error":"ok",
+        "digest_alg":"sha256","signer_digest_alg":"sha256","expired_now":false,
+        "chain":{"certs":[{"subject_cn":"Example Ltd"}]}}]),
+    );
+    assert_eq!(upload(&identity).await["stored"], 1);
+    assert_eq!(
+        approvals(Some(home), &grant).await,
+        json!({home.to_string():allow})
+    );
+
+    // An explicit hash mismatch is known; no explicit rule decides the file.
+    policy["rule_sets"][0]["rules"][0] = rule(72, "allow", "hash.sha256", &"cd".repeat(32));
+    pg.publish(
+        tenant,
+        home,
+        &signed_document(&stack, tenant, home, 5, now, &policy),
+        now,
+    )
+    .await
+    .unwrap();
+    let expected = json!({home.to_string():{"by":"unhandled"},sibling.to_string():deny});
+    assert_eq!(approvals(None, &all).await, expected);
+    running.shutdown().await;
+    drop(stack);
+    db.close().await;
+    let db = Database::connect_runtime(&f.settings).unwrap();
+    let (running, stack, _) = start_with_db(&config, clock, Some(&db)).await;
+    let all = token(&stack, tenant, "analytics:tenant_read".into());
+    let after = super::prevalence::read(&keys, admin, None, Some(&all), &target).await;
+    assert_eq!(after.json()["approval_by_group"], expected);
     running.shutdown().await;
     db.close().await;
     std::fs::remove_dir_all(keys.dir).unwrap();

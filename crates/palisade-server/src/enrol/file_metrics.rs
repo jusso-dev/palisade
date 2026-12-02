@@ -1,4 +1,6 @@
 //! Production prevalence from incremental enrolled-device and repository evidence.
+mod approval;
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
@@ -183,7 +185,6 @@ async fn read(
         .await
         .map_err(unavailable)?
         .ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))?;
-    tx.commit().await.map_err(unavailable)?;
     let first = row.first_at.map(timestamp).transpose()?;
     let first_devices = row
         .first_devices
@@ -217,7 +218,21 @@ async fn read(
         "execution_count_30d": row.runs30.map(|v| v.parse::<u64>()).transpose().map_err(unavailable)?
     });
     match target {
-        Target::File { sha256 } => report["sha256"] = json!(sha256),
+        Target::File { sha256 } => {
+            report["sha256"] = json!(sha256);
+            report["approval_by_group"] = json!(
+                approval::by_group(
+                    &mut tx,
+                    &svc.authority,
+                    caller.tenant,
+                    sha256,
+                    &row.groups,
+                    now,
+                )
+                .await
+                .map_err(unavailable)?
+            );
+        }
         _ => {
             report["target"] = json!(target);
             report["distinct_files"] = json!(row.distinct_files);
@@ -227,5 +242,6 @@ async fn read(
             report["devices_without_version"] = json!(row.devices_without_version);
         }
     }
+    tx.commit().await.map_err(unavailable)?;
     Ok(Json(report))
 }

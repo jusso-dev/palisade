@@ -53,6 +53,15 @@ pub enum FileDecision {
 }
 
 impl FileDecision {
+    pub(crate) fn from_decision(d: &palisade_policy::decision::Decision) -> Self {
+        match d.matched_rule() {
+            None => Self::Unhandled,
+            Some(r) if d.action().permits() => Self::Allowed { rule: r.rule_id },
+            Some(r) if d.action() == ActionKind::Deny => Self::Denied { rule: r.rule_id },
+            Some(r) => Self::Other { rule: r.rule_id },
+        }
+    }
+
     /// The deciding rule, if a rule decides.
     #[must_use]
     pub const fn rule(self) -> Option<RuleId> {
@@ -79,12 +88,7 @@ fn evaluate(e: &Evaluator<'_>, f: &FileFacts, path: Option<&str>) -> FileDecisio
         },
         TraceId([0; 16]),
     );
-    match d.matched_rule() {
-        None => FileDecision::Unhandled,
-        Some(r) if d.action().permits() => FileDecision::Allowed { rule: r.rule_id },
-        Some(r) if d.action() == ActionKind::Deny => FileDecision::Denied { rule: r.rule_id },
-        Some(r) => FileDecision::Other { rule: r.rule_id },
-    }
+    FileDecision::from_decision(&d)
 }
 
 /// How `current` decides the file. Without a policy every file is
