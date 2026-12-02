@@ -49,6 +49,7 @@ pub const BULK_CAPACITY: usize = 50_000;
 struct Shared {
     priority: SyncSender<Event>,
     bulk: SyncSender<Event>,
+    accepting: tokio::sync::RwLock<bool>,
     refused: [AtomicU64; 7],
     unmapped: AtomicU64,
 }
@@ -82,6 +83,7 @@ pub fn channel(priority: usize, bulk: usize) -> (Intake, Outlet) {
     let shared = Arc::new(Shared {
         priority: ptx,
         bulk: btx,
+        accepting: tokio::sync::RwLock::new(true),
         refused: Default::default(),
         unmapped: AtomicU64::new(0),
     });
@@ -99,6 +101,12 @@ pub fn channel(priority: usize, bulk: usize) -> (Intake, Outlet) {
 }
 
 impl Intake {
+    /// Seal both queues before the final drain. Offers already inside
+    /// `try_send` finish first. Later offers return false without waiting.
+    pub(super) async fn close(&self) {
+        *self.shared.accepting.write().await = false;
+    }
+
     pub(crate) fn with_uploader(mut self, uploader: Arc<dyn Uploader>) -> Self {
         self.uploader = Some(uploader);
         self
@@ -107,6 +115,7 @@ impl Intake {
     /// Offers a canonical event. Success transfers ownership to an in-memory
     /// queue. The worker applies policy and appends eligible events later.
     /// A full or disconnected queue counts the refusal and returns `false`.
+    /// Offers after shutdown closes intake also return `false`.
     pub fn offer(&self, mut event: Event) -> bool {
         if EventOwner::of(&event) == EventOwner::UNENROLLED
             && let Some(owner) = self.uploader.as_ref().and_then(|u| u.event_owner())
@@ -120,6 +129,12 @@ impl Intake {
         } else {
             &self.shared.bulk
         };
+        let Ok(accepting) = self.shared.accepting.try_read() else {
+            return false;
+        };
+        if !*accepting {
+            return false;
+        }
         match queue.try_send(event) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {

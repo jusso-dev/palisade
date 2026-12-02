@@ -1264,6 +1264,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 }
             }
             drop(flush_tx);
+            self.intake.close().await;
             stop.send_replace(true);
             result.await.map_err(|_| {
                 SubsystemError::new("the event pipeline thread failed while stopping")

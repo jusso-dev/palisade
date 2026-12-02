@@ -14,6 +14,7 @@ use crate::subsystem::{Subsystem, SubsystemContext};
 use palisade_proto::events::{Event, EventType, Outcome, Process};
 
 mod crash;
+mod stop;
 
 const RATE: usize = 10_000;
 const CAP: u64 = 128 << 20;
