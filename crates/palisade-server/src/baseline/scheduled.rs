@@ -266,7 +266,7 @@ async fn compare_member(
     let mut rows = PgEnrolStore::file_identities_in(tx, tenant, &hashes);
     let mut identities = BTreeMap::new();
     while let Some(row) = rows.try_next().await? {
-        if let Some((hash, content)) = row {
+        if let Some((hash, content, _)) = row {
             identities.insert(hash, content);
         }
     }

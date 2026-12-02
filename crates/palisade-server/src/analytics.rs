@@ -731,10 +731,7 @@ fn meter_files(
         MeterTarget::Product { publisher, product } => evidence
             .files
             .iter()
-            .filter(|(_, f)| {
-                f.publisher.as_deref() == Some(publisher.as_str())
-                    && f.product() == Some(product.as_str())
-            })
+            .filter(|(_, f)| f.matches_product(publisher, product))
             .map(|(s, _)| *s)
             .collect(),
         MeterTarget::Application { id } => applications
@@ -754,7 +751,7 @@ fn meter_files(
     }
 }
 
-fn file_name_matcher(name: &str, directory: Option<&str>) -> impl Fn(&str) -> bool {
+pub(crate) fn file_name_matcher(name: &str, directory: Option<&str>) -> impl Fn(&str) -> bool {
     let name = name.to_lowercase();
     let directory = directory.map(|dir| dir.trim_end_matches(['\\', '/']).to_lowercase());
     move |path| {
@@ -831,7 +828,23 @@ pub fn meter(
     from: Timestamp,
     until: Timestamp,
 ) -> MeterReport {
-    let mut files = meter_files(target, evidence, applications);
+    meter_for_files(
+        target,
+        meter_files(target, evidence, applications),
+        evidence,
+        from,
+        until,
+    )
+}
+
+/// Count an already scoped set of meter files using the same observation rules.
+pub(crate) fn meter_for_files(
+    target: &MeterTarget,
+    mut files: BTreeSet<Sha256Hex>,
+    evidence: &Evidence,
+    from: Timestamp,
+    until: Timestamp,
+) -> MeterReport {
     let mut r = MeterReport::default();
     let mut users = BTreeSet::new();
     let mut daily: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();

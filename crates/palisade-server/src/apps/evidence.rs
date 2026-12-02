@@ -256,6 +256,10 @@ impl FileFacts {
             .as_deref()
             .or(self.product_name.as_deref())
     }
+
+    pub(crate) fn matches_product(&self, publisher: &str, product: &str) -> bool {
+        self.publisher.as_deref() == Some(publisher) && self.product() == Some(product)
+    }
 }
 
 /// The value of a `{ "status": "computed", "value": ... }` member.

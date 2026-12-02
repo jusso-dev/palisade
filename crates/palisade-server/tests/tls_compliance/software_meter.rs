@@ -11,6 +11,7 @@ fn summary(tenant: TenantId, host: HostId, count: u64, first: i64, last: i64) ->
     let mut ev = decision(tenant, host, 0, first, None);
     ev["outcome"] = json!("allowed");
     ev["file"]["hashes"] = json!({"sha256":"ab".repeat(32)});
+    ev["file"]["path_normalised"] = json!(r"C:\Apps\bin\editor.exe");
     ev["user"] = json!({"sid":SID});
     ev["aggregate"] = json!({"kind":"summary","window_secs":300,"count":count,
         "first_seen":stamp(first), "last_seen":stamp(last)});
@@ -48,22 +49,55 @@ async fn read(
     admin: u16,
     group: Uuid7,
     grant: Option<&str>,
-    from: i64,
-    until: i64,
+    window: (i64, i64),
+    target: &Value,
+    query: &str,
 ) -> HttpResponse {
-    let body = json!({"target":{"by":"hash","sha256":"ab".repeat(32)}, "from":stamp(from), "until":stamp(until)});
+    let body = json!({"target":target, "from":stamp(window.0), "until":stamp(window.1)});
     send(
         default_client(&keys.root_der, None),
         admin,
         &http_req(
             "POST",
-            &format!("/api/v1/groups/{group}/analytics/meter"),
+            &format!("/api/v1/groups/{group}/analytics/meter{query}"),
             grant,
             Some(&serde_json::to_vec(&body).unwrap()),
         ),
     )
     .await
     .unwrap()
+}
+
+// Persist application membership the operator would have assigned. The journal
+// and file identities below enter through the authenticated agent listener.
+async fn application(db: &Database, tenant: TenantId, app: Uuid7, hashes: &[String]) {
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO palisade.application (tenant_id,id,name,source,confidence)
+        VALUES ($1,$2,'Editor','manual',100)",
+    )
+    .bind(uid(tenant.0))
+    .bind(uid(app))
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    for hash in hashes {
+        sqlx::query("INSERT INTO palisade.application_member (tenant_id,application_id,sha256,role,confidence)
+            VALUES ($1,$2,decode($3,'hex'),'exe',100)")
+            .bind(uid(tenant.0)).bind(uid(app)).bind(hash).execute(tx.conn()).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+fn identity(hash: &str, state: &str) -> Value {
+    json!({"sha256":hash,"trigger":"inventory","content":{
+        "schema":"fileid.v1","library_version":"1.0.0","content_sha256":hash,
+        "signing_state":{"status":"computed","value":{"state":state,
+            "signer":{"publisher_name":"Fixture Vendor","product_name":"Editor"}}}
+    }})
 }
 
 #[tokio::test]
@@ -112,7 +146,12 @@ async fn production_group_meter_reads_enrolled_summaries_after_restart() {
     simulated["mode"] = json!("simulate");
     let mut other_file = summary(tenant, device, 13, day, day);
     other_file["file"]["hashes"] = json!({"sha256":"cd".repeat(32)});
-    events.extend([simulated, other_file]);
+    other_file["file"]["path_normalised"] = json!(r"C:\Apps-old\editor.exe");
+    let mut outside = summary(tenant, device, 1, day + 4, day + 4);
+    outside["file"]["hashes"] = other_file["file"]["hashes"].clone();
+    let mut missing = summary(tenant, device, 9, day, day);
+    missing["file"] = json!({"hashes":{"sha256":"12".repeat(32)}});
+    events.extend([simulated, other_file, outside, missing]);
     let decisions = events.len();
     // A completed process can span both ends of the requested window.
     for (kind, action, at) in [
@@ -126,6 +165,7 @@ async fn production_group_meter_reads_enrolled_summaries_after_restart() {
         event["outcome"] = json!("info");
         event["process"] = json!({"pid":7, "process_key":format!("7-{}",day-10)});
         if kind == "process.created" {
+            event["file"]["path_normalised"] = json!(r"C:\Apps\bin\editor.exe");
             event["user"] = json!({"sid":SID});
             event["file"]["hashes"] = json!({"sha256":"ab".repeat(32)});
         }
@@ -134,13 +174,14 @@ async fn production_group_meter_reads_enrolled_summaries_after_restart() {
     sequence(&mut events);
     ingest(&tls, agent, &events[..decisions], decisions).await;
     ingest(&tls, agent, &events[..decisions], 0).await;
-    ingest(
-        &other_tls,
-        agent,
-        &[summary(tenant, other_device, 17, day, day)],
-        1,
-    )
-    .await;
+    let (primary, unmatched, sibling_only) = ("ab".repeat(32), "cd".repeat(32), "ef".repeat(32));
+    let mut sibling_events = vec![
+        summary(tenant, other_device, 17, day, day),
+        summary(tenant, other_device, 23, day, day),
+    ];
+    sibling_events[1]["file"]["hashes"] = json!({"sha256":sibling_only});
+    sequence(&mut sibling_events);
+    ingest(&other_tls, agent, &sibling_events, 2).await;
     ingest(
         &away_tls,
         agent,
@@ -149,7 +190,41 @@ async fn production_group_meter_reads_enrolled_summaries_after_restart() {
     )
     .await;
     let grant = token(&stack, tenant, format!("analytics:group_read:{group}"));
-    let unknown = read(&keys, admin, group, Some(&grant), day - 5, day + 4).await;
+    let hash = json!({"by":"hash","sha256":primary});
+    let window = (day - 5, day + 4);
+    let product = json!({"by":"product","publisher":"Fixture Vendor","product":"Editor"});
+    let filename = json!({"by":"file_name","name":"EDITOR.exe","directory":r"c:\Apps"});
+    let app = json!({"by":"application","id":id(82)});
+    let foreign_app = json!({"by":"application","id":id(83)});
+    let unknown = read(&keys, admin, group, Some(&grant), window, &hash, "").await;
+    let missing_product = read(&keys, admin, group, Some(&grant), window, &product, "")
+        .await
+        .json();
+    assert_eq!(missing_product["files"], json!([]));
+    assert_eq!(missing_product["concurrency_coverage"], "unknown");
+    application(
+        &db,
+        tenant,
+        id(82),
+        &[primary.clone(), sibling_only.clone()],
+    )
+    .await;
+    application(&db, foreign, id(83), &[primary.clone(), unmatched.clone()]).await;
+    let identities = json!({"identities":[identity(&primary,"trusted"), identity(&unmatched,"untrusted"),
+        identity(&sibling_only,"trusted")]});
+    let put = async |client: &Arc<ClientConfig>, body: Value| {
+        live_readiness::post_agent(client, agent, "/v1/repo/identities", body).await
+    };
+    assert_eq!(put(&other_tls, identities.clone()).await["stored"], 3);
+    assert_eq!(put(&other_tls, identities).await["already_known"], 3);
+    assert_eq!(
+        put(
+            &away_tls,
+            json!({"identities":[identity(&unmatched,"trusted")]})
+        )
+        .await["stored"],
+        1
+    );
     assert_eq!(unknown.status, 200, "{}", unknown.body);
     assert_eq!(unknown.json()["concurrency_coverage"], "unknown");
     assert_eq!(unknown.json()["peak_concurrent_users"], Value::Null);
@@ -162,8 +237,18 @@ async fn production_group_meter_reads_enrolled_summaries_after_restart() {
     let grant = token(&stack, tenant, format!("analytics:group_read:{group}"));
     let all = token(&stack, tenant, "analytics:tenant_read".into());
     let away_grant = token(&stack, foreign, "analytics:tenant_read".into());
-    let get =
-        async |g, bearer, from, until| read(&keys, admin, g, bearer, day + from, day + until).await;
+    let get = async |g, bearer, from, until| {
+        read(
+            &keys,
+            admin,
+            g,
+            bearer,
+            (day + from, day + until),
+            &hash,
+            "",
+        )
+        .await
+    };
     assert_eq!(get(group, None, -5, 4).await.status, 401);
     assert_eq!(get(sibling, Some(&grant), -5, 4).await.status, 403);
     assert_eq!(get(group, Some(&away_grant), -5, 4).await.status, 404);
@@ -212,6 +297,95 @@ async fn production_group_meter_reads_enrolled_summaries_after_restart() {
     let away_report = get(away, Some(&away_grant), -5, 4).await.json();
     assert_eq!(away_report["executions"], 29);
     assert!(away_report["by_user"].get(user).is_none());
+
+    // All four targets select the same eight launches. CSV exposes the same
+    // tenant pseudonym and exact UTC buckets that the original JSON returned.
+    let query = async |g, bearer, target: &Value, format: &str| {
+        read(&keys, admin, g, bearer, window, target, format).await
+    };
+    for target in [&hash, &product, &filename, &app] {
+        let json = query(group, Some(&grant), target, "?format=json").await;
+        assert_eq!(json.status, 200, "{}", json.body);
+        assert_eq!(json.json(), report);
+        let process_only = read(
+            &keys,
+            admin,
+            group,
+            Some(&grant),
+            (day - 9, day - 5),
+            target,
+            "",
+        )
+        .await
+        .json();
+        assert_eq!(process_only["files"], json!([primary]));
+        assert_eq!(process_only["executions"], 0);
+        assert_eq!(process_only["peak_concurrent_users"], 1);
+        let csv = query(group, Some(&grant), target, "?format=csv").await;
+        assert_eq!(
+            csv.header("content-type").as_deref(),
+            Some("text/csv; charset=utf-8")
+        );
+        assert_eq!(
+            csv.body,
+            format!(
+                "\"dimension\",\"key\",\"executions\"\n\"day\",\"{}\",\"3\"\n\"day\",\"{}\",\"5\"\n\"user\",\"{user}\",\"8\"\n\"device\",\"{}\",\"8\"\n\"group\",\"{group}\",\"8\"\n",
+                (day - MICROS_PER_DAY) / 1_000_000,
+                day / 1_000_000,
+                device.0
+            )
+        );
+        assert_eq!(
+            query(group, Some(&grant), target, "?format=summary_csv")
+                .await
+                .body,
+            "executions,unique_users,peak_daily_users,peak_concurrent_users,concurrency_coverage\n8,1,1,1,observed_lower_bound\n"
+        );
+    }
+    assert_eq!(
+        query(sibling, Some(&grant), &app, "?format=csv")
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        query(group, Some(&away_grant), &product, "?format=csv")
+            .await
+            .status,
+        404
+    );
+    for target in [&product, &app, &filename] {
+        let sibling = query(sibling, Some(&all), target, "").await.json();
+        assert_eq!(sibling["executions"], 40);
+        assert_eq!(sibling["files"], json!([primary, sibling_only]));
+        assert_eq!(sibling["concurrency_coverage"], "unknown");
+    }
+    for target in [
+        &foreign_app,
+        &json!({"by":"file_name","name":"missing.exe"}),
+    ] {
+        let empty = query(group, Some(&grant), target, "").await.json();
+        assert_eq!(empty["files"], json!([]));
+        assert_eq!(empty["executions"], 0);
+        assert_eq!(empty["peak_concurrent_users"], Value::Null);
+        assert_eq!(empty["concurrency_coverage"], "unknown");
+    }
+    assert_eq!(
+        query(away, Some(&away_grant), &product, "").await.json()["executions"],
+        0
+    );
+    assert_eq!(
+        query(away, Some(&away_grant), &foreign_app, "")
+            .await
+            .json()["executions"],
+        29
+    );
+    assert_eq!(
+        query(group, Some(&grant), &hash, "?format=pdf")
+            .await
+            .status,
+        400
+    );
 
     // Moving the device must not carry its past launches into the sibling group.
     let mut tx = db

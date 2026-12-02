@@ -97,7 +97,7 @@ impl DecisionWindow {
         let mut identities = PgEnrolStore::file_identities_in(&mut self.tx, self.tenant, &observed);
         let mut missing = None;
         while let Some(identity) = identities.try_next().await.map_err(storage)? {
-            let Some((hash, content)) = identity else {
+            let Some((hash, content, _)) = identity else {
                 missing.get_or_insert("file_identity");
                 continue;
             };

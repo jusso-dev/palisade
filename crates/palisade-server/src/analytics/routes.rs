@@ -472,22 +472,49 @@ struct MeterRequest {
     pseudonymise_users: bool,
 }
 
+pub(crate) enum MeterFormat {
+    Json,
+    Csv,
+    SummaryCsv,
+}
+
+impl MeterFormat {
+    pub(crate) fn parse(query: Option<&str>) -> Result<Self, &'static str> {
+        let params = parse_query(query)?;
+        match params.get("format").map(String::as_str) {
+            None | Some("json") => Ok(Self::Json),
+            Some("csv") => Ok(Self::Csv),
+            Some("summary_csv") => Ok(Self::SummaryCsv),
+            _ => Err("format must be `json`, `csv` or `summary_csv`"),
+        }
+    }
+
+    pub(crate) fn response(self, report: MeterReport) -> Response {
+        let csv = match self {
+            Self::Json => return axum::Json(report).into_response(),
+            Self::Csv => report.to_csv(),
+            Self::SummaryCsv => report.summary_csv(),
+        };
+        (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/csv; charset=utf-8"),
+            )],
+            csv,
+        )
+            .into_response()
+    }
+}
+
 async fn post_meter(
     State(s): State<DevAnalytics>,
     RawQuery(query): RawQuery,
     axum::Json(req): axum::Json<MeterRequest>,
 ) -> Response {
-    let params_map = match parse_query(query.as_deref()) {
-        Ok(m) => m,
+    let format = match MeterFormat::parse(query.as_deref()) {
+        Ok(format) => format,
         Err(msg) => return problem(StatusCode::BAD_REQUEST, msg),
     };
-    let format = params_map.get("format").map_or("json", String::as_str);
-    if !matches!(format, "json" | "csv" | "summary_csv") {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "format must be `json`, `csv` or `summary_csv`",
-        );
-    }
 
     let now = s.clock.now();
     let until = req.until.unwrap_or(now);
@@ -567,20 +594,7 @@ async fn post_meter(
     })
     .await;
     match result {
-        Ok(report) if format != "json" => (
-            StatusCode::OK,
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/csv; charset=utf-8"),
-            )],
-            if format == "summary_csv" {
-                report.summary_csv()
-            } else {
-                report.to_csv()
-            },
-        )
-            .into_response(),
-        Ok(report) => (StatusCode::OK, axum::Json(report)).into_response(),
+        Ok(report) => format.response(report),
         Err(_) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "metering calculation failed",

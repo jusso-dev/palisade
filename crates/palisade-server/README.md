@@ -763,7 +763,7 @@ require fresh direct observations because their provenance was not recorded.
 With PostgreSQL and enrolment configured, the management HTTPS listener accepts
 `POST /api/v1/groups/{group}/analytics/meter`. Grant the operator token
 `analytics:group_read:UUID` for that group or `analytics:tenant_read` for its tenant.
-Request one file hash and an explicit half-open UTC window.
+Supply a target and an explicit half-open UTC window.
 
 ```json
 {
@@ -772,6 +772,19 @@ Request one file hash and an explicit half-open UTC window.
   "until": "2026-11-25T00:00:00.000000Z"
 }
 ```
+
+Supported target objects include:
+
+- `{"by":"hash","sha256":"..."}` for one SHA-256 digest.
+- `{"by":"product","publisher":"Example Ltd","product":"Editor"}` for an exact trusted publisher and product from the tenant's stored file identity.
+- `{"by":"file_name","name":"editor.exe","directory":"C:\\Apps"}` for hashes seen at a matching decision path. Name and optional directory match case-insensitively. Completed process intervals match their own start path.
+- `{"by":"application","id":"..."}` for the tenant's stored application member hashes.
+
+Product and application lookups use the current database snapshot and only hashes
+in scoped decisions or completed process intervals overlapping the window.
+Missing attribution contributes no matching files. JSON is the default response.
+Use `?format=csv` for day, user, device and group counts or `?format=summary_csv`
+for one row with totals and concurrency coverage.
 
 The JSON report counts executions from enrolled `/v1/events` uploads by UTC day,
 device, group and tenant-salted user pseudonym. Only events recorded for the
@@ -785,7 +798,7 @@ Without an attributable overlapping pair, the peak is null and coverage is `unkn
 
 This read scans the group's retained journal because aggregate observation times
 and process endpoints can straddle the requested window. It returns HTTP 422
-if the scoped envelopes exceed 64 MiB, without returning partial totals.
+if scoped envelopes and attribution records together exceed 64 MiB.
 
 ### Production rule hygiene
 

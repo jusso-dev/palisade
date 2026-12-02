@@ -17,12 +17,12 @@ fn version(raw: &str) -> Result<LibVersion, DbError> {
 }
 
 impl PgEnrolStore {
-    /// Read only requested tenant hashes, on the caller's existing snapshot.
+    /// Read requested hashes on this snapshot, with stored byte lengths for scan budgets.
     pub(crate) fn file_identities_in<'a>(
         tx: &'a mut TenantTx,
         tenant: TenantId,
         hashes: &'a [Vec<u8>],
-    ) -> impl Stream<Item = Result<Option<(Sha256Hex, IdentityContent)>, DbError>> + Unpin + 'a
+    ) -> impl Stream<Item = Result<Option<(Sha256Hex, IdentityContent, usize)>, DbError>> + Unpin + 'a
     {
         sqlx::query_as::<_, (Vec<u8>, Option<String>)>(
             "SELECT wanted.sha256,i.content FROM unnest($2::bytea[]) AS wanted(sha256)
@@ -41,7 +41,7 @@ impl PgEnrolStore {
             if content.sha256() != Some(hash) || content.lib_version().is_none() {
                 return Err(DbError("invalid stored file identity".into()));
             }
-            Ok(Some((hash, content)))
+            Ok(Some((hash, content, raw.len())))
         })
     }
 
