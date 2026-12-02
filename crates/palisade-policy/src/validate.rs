@@ -289,6 +289,10 @@ pub enum ErrorCode {
     /// A performance exclusion (`exclusions.*`) narrows background scanning or
     /// telemetry and therefore weakens visibility (#65, #446, #10). A warning.
     ExclusionWeakensVisibility,
+    /// `logon_grace.enabled` is set to `true`: enforcement is relaxed to
+    /// audit-only for logon scripts and shell startup processes during the
+    /// bounded grace window (#68). A warning.
+    LogonGraceEnabled,
 }
 
 impl ErrorCode {
@@ -379,6 +383,7 @@ impl ErrorCode {
             Self::InvalidAttributeRule => "invalid_attribute_rule",
             Self::InvalidExclusion => "invalid_exclusion",
             Self::ExclusionWeakensVisibility => "exclusion_weakens_visibility",
+            Self::LogonGraceEnabled => "logon_grace_enabled",
         }
     }
 
@@ -397,7 +402,8 @@ impl ErrorCode {
             | Self::UnindexedRules
             | Self::CatchAllMissing
             | Self::UserControlledContext
-            | Self::ExclusionWeakensVisibility => Severity::Warning,
+            | Self::ExclusionWeakensVisibility
+            | Self::LogonGraceEnabled => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -1504,6 +1510,38 @@ impl Validator {
                 1,
                 86400,
             );
+        }
+        if let Some(vdi) = &s.vdi {
+            range(
+                self,
+                "vdi/stale_after_hours",
+                vdi.stale_after_hours.into(),
+                ranges::VDI_STALE_HOURS_MIN.into(),
+                ranges::VDI_STALE_HOURS_MAX.into(),
+            );
+            range(
+                self,
+                "vdi/logoff_flush_timeout_secs",
+                vdi.logoff_flush_timeout_secs.into(),
+                ranges::VDI_LOGOFF_FLUSH_MIN_SECS.into(),
+                ranges::VDI_LOGOFF_FLUSH_MAX_SECS.into(),
+            );
+        }
+        if let Some(grace) = &s.logon_grace {
+            range(
+                self,
+                "logon_grace/max_duration_secs",
+                grace.max_duration_secs.into(),
+                ranges::LOGON_GRACE_SECS_MIN.into(),
+                ranges::LOGON_GRACE_SECS_MAX.into(),
+            );
+            if grace.enabled {
+                self.push(
+                    ErrorCode::LogonGraceEnabled,
+                    &format!("{base}/logon_grace/enabled"),
+                    "`logon_grace` relaxes enforcement to audit-only during interactive session logon; mandatory denies still enforce, but disabling it once logon scripts are allowlisted is recommended",
+                );
+            }
         }
         range(
             self,

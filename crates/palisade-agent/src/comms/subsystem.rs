@@ -24,7 +24,7 @@ use super::enrol::EnrolError;
 use super::events::LiveEventUploader;
 use super::inventory::{InventorySource, InventorySync};
 use super::repo::FileAccess;
-use super::{CommsConfig, StartError, context, device_facts, load_or_enrol, run};
+use super::{CommsConfig, StartError, context, device_facts_with_roles, load_or_enrol, run};
 use crate::mode::ModeController;
 use crate::policy_cache::{PolicyCache, Protector, SharedTrust};
 use crate::subsystem::{
@@ -62,6 +62,7 @@ pub struct CommsSubsystem {
     event_uploader: Option<LiveEventUploader>,
     guard: Option<Arc<Guard>>,
     server_time: Option<Arc<dyn Fn(Timestamp) + Send + Sync>>,
+    role_detector: Arc<dyn crate::profile::ServerRoleDetector>,
     health: Mutex<Health>,
 }
 
@@ -107,6 +108,7 @@ impl CommsSubsystem {
             event_uploader: None,
             guard: None,
             server_time: None,
+            role_detector: Arc::new(crate::profile::PlatformServerRoleDetector),
             health: Mutex::new(Health::Degraded("not checked in yet".into())),
         }
     }
@@ -233,6 +235,17 @@ impl CommsSubsystem {
         self
     }
 
+    /// Uses `detector` to report installed Windows Server roles at enrolment
+    /// and check-in (#68).
+    #[must_use]
+    pub fn with_role_detector(
+        mut self,
+        detector: Arc<dyn crate::profile::ServerRoleDetector>,
+    ) -> Self {
+        self.role_detector = detector;
+        self
+    }
+
     #[cfg(windows)]
     pub(crate) fn with_native(
         mut self,
@@ -281,7 +294,8 @@ impl CommsSubsystem {
     }
 
     async fn start(&self) -> Result<checkin::CheckInContext, StartError> {
-        let facts = device_facts(&self.hostname)
+        let roles = self.role_detector.detect_roles();
+        let facts = device_facts_with_roles(&self.hostname, &roles)
             .ok_or_else(|| StartError::BadIdentity("the device facts are invalid".to_owned()))?;
         let protector = (self.protector)().map_err(StartError::Identity)?;
         let (identity, store) = load_or_enrol(&self.config, protector, facts, self.now()).await?;
@@ -293,6 +307,7 @@ impl CommsSubsystem {
             self.cache.clone(),
             self.now(),
         )?;
+        ctx.role_detector = Arc::clone(&self.role_detector);
         if ctx.cache.is_none()
             && let Some(cache) = self.enrolling_cache.clone()
         {

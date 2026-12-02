@@ -157,6 +157,7 @@ pub struct InventorySubsystem {
     catalog_sink: Option<Arc<dyn CatalogChangeSink>>,
     pending_consistency: Arc<Mutex<Option<ConsistencyOptions>>>,
     pending_volume_events: Arc<Mutex<Vec<VolumeChange>>>,
+    policy_cache: Option<Arc<crate::policy_cache::PolicyCache>>,
 }
 
 /// The resource budget a scan follows (#65, #446).
@@ -194,6 +195,7 @@ impl InventorySubsystem {
             catalog_sink: None,
             pending_consistency: Arc::new(Mutex::new(None)),
             pending_volume_events: Arc::new(Mutex::new(Vec::new())),
+            policy_cache: None,
         }
     }
 
@@ -240,6 +242,21 @@ impl InventorySubsystem {
         record_writer_by_path(&mut *store, path, writer).unwrap_or(0)
     }
 
+    /// Configures whether Hyper-V Cluster Shared Volumes (`OtherFixed`) are
+    /// included in inventory scans (#68).
+    #[must_use]
+    pub const fn with_scan_cluster_shared_volumes(mut self, enabled: bool) -> Self {
+        self.scope.scan_cluster_shared_volumes = enabled;
+        self
+    }
+
+    /// Reads policy-delivered inventory settings (such as
+    /// `settings.inventory.scan_cluster_shared_volumes`) from `cache` (#68).
+    #[must_use]
+    pub fn with_policy_cache(mut self, cache: Arc<crate::policy_cache::PolicyCache>) -> Self {
+        self.policy_cache = Some(cache);
+        self
+    }
     /// Runs the scans under the resource budgets (#65): the governor's
     /// `decision`, and at most `io_bytes_per_sec` read. `exclusions` are
     /// validated inventory exclusions ([`crate::perf::exclusions`]) added
@@ -915,6 +932,24 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
             Health::Degraded("no accessible inventory volumes".into()),
         );
         return;
+    }
+    let scan_csv = this
+        .policy_cache
+        .as_ref()
+        .and_then(|c| {
+            c.current()
+                .policy()
+                .policy()
+                .document()
+                .policy
+                .settings
+                .inventory
+                .as_ref()
+                .map(|inv| inv.scan_cluster_shared_volumes)
+        })
+        .unwrap_or(this.scope.scan_cluster_shared_volumes);
+    for engine in &mut w.engines {
+        engine.set_scan_cluster_shared_volumes(scan_csv);
     }
     let h = {
         let mut s = this.store.lock().unwrap_or_else(PoisonError::into_inner);

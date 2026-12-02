@@ -183,6 +183,8 @@ pub struct CheckInContext {
     pub(super) last_health_sent: Option<(u64, palisade_proto::comms::health::HealthDetail)>,
     /// Set when the server asks for a full health resync (`CheckInResponse::resync_health`).
     pub(super) force_full_health: bool,
+    /// Detects installed Windows Server roles to report on check-in (#68).
+    pub role_detector: Arc<dyn crate::profile::ServerRoleDetector>,
 }
 
 /// Whether the primary connection is cellular, which is the only metered
@@ -450,6 +452,18 @@ impl CheckInContext {
             macs: BoundedVec::default(),
             confirmed_cli_lockout_reset: self.pending_cli_lockout_reset_ack,
             confirmed_release_nonce,
+            server_roles: if minimal {
+                BoundedVec::default()
+            } else {
+                BoundedVec::new(
+                    self.role_detector
+                        .detect_roles()
+                        .into_iter()
+                        .take(comms::MAX_SERVER_ROLES)
+                        .collect(),
+                )
+                .unwrap_or_default()
+            },
         };
         Some((check_in, next_health_state))
     }

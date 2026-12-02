@@ -51,6 +51,7 @@ message CheckInReport {
   UpdateReport update_report = 16;
   optional string confirmed_cli_lockout_reset = 17;
   optional string confirmed_release_nonce = 18;
+  repeated string server_roles = 19;
 }
 
 message LocalPolicyStatus {

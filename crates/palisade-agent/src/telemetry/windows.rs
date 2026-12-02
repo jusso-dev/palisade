@@ -361,12 +361,23 @@ impl Subsystem for EtwProcessMonitor {
                 .name("palisade-procmon".into())
                 .spawn(move || worker(rx, monitor, enricher))
                 .map_err(|e| SubsystemError::new(format!("process monitor thread: {e}")))?;
+            let mut host_events = ctx.host_events();
+            let mut host_events_open = true;
             ctx.set_ready();
 
             let mut tick = tokio::time::interval(TICK);
             loop {
                 tokio::select! {
                     _ = ctx.stopped() => break,
+                    event = host_events.recv(), if host_events_open => match event {
+                        Ok(crate::control::HostEvent::Session { change, session_id }) => {
+                            this.sink.on_session_change(change, session_id);
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            host_events_open = false;
+                        }
+                    },
                     _ = tick.tick() => {
                         match session.stats() {
                             Ok(s) => {

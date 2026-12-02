@@ -35,6 +35,7 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
             macs: BoundedVec::default(),
             domain: None,
             agent_version: Text::new("0.1.0").unwrap(),
+            server_roles: BoundedVec::default(),
         },
         escrowed_secret: None,
     };
@@ -62,6 +63,7 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         macs: BoundedVec::default(),
         confirmed_cli_lockout_reset: None,
         confirmed_release_nonce: None,
+        server_roles: BoundedVec::default(),
     })
     .unwrap();
     let reply = serde_json::to_vec(&CheckInResponse {

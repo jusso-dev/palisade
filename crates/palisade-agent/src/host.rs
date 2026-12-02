@@ -523,11 +523,16 @@ fn with_events(
         crate::perf::governor::ResourceGovernor::for_platform(profile.device_class())
             .with_policy_cache(Arc::clone(&cache)),
     );
-    let inventory = Arc::new(inventory.with_live_budgets(
-        resources.decision(),
-        resources.io_bytes_per_sec(),
-        resources.exclusions(),
-    ));
+    let inventory = Arc::new(
+        inventory
+            .with_scan_cluster_shared_volumes(loaded.config.inventory.scan_cluster_shared_volumes)
+            .with_policy_cache(Arc::clone(&cache))
+            .with_live_budgets(
+                resources.decision(),
+                resources.io_bytes_per_sec(),
+                resources.exclusions(),
+            ),
+    );
     // The device's mode over time (#69, #447), from the running policy.
     let mode_controller = Arc::new(crate::mode::ModeController::new(
         Arc::new(SystemClock),

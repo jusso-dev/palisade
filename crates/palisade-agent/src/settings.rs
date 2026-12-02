@@ -158,6 +158,7 @@ impl PolicySettings {
                 offline: None,
                 telemetry_level: parsed.telemetry_level,
                 eventlog: parsed.eventlog,
+                inventory: None,
                 policy: None,
                 tamper: parsed.tamper,
                 crypto: None,

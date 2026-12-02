@@ -49,6 +49,16 @@ use palisade_proto::events::HostId;
 
 use crate::profile::os_ids as os_keys;
 
+pub mod vdi;
+
+pub use vdi::{
+    CloneAssessment, CloneSignal, CloneSignalProvider, DEFAULT_LOGOFF_FLUSH_TIMEOUT,
+    MAX_LOGOFF_FLUSH_TIMEOUT, MIN_CLONE_SIGNALS, MachineSignals, PlatformCloneSignalProvider,
+    RegistryCloneSignalProvider, RegistryVdiHintProvider, StaticCloneSignalProvider,
+    VDI_PERSISTENT_ID_ENV, VdiHint, VdiHintProvider, VdiProfile, assess_clone, detect_vdi_profile,
+    finish_reidentify_signals, record_identity_signals, write_sealed_signals,
+};
+
 /// The seal marker, in the data folder.
 pub const SEAL_FILE: &str = "image.sealed";
 /// During cleanup neither a template nor a copied image may enrol.

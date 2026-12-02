@@ -775,6 +775,16 @@ A UUID version 7 in canonical lowercase form.
 
 Type: string; matches `^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`.
 
+## VdiIdentityMode
+
+How the server manages device records for VDI clones (#68).
+
+| Value | Meaning |
+|---|---|
+| `per_clone` | Each clone boot enrols as a new device; offline clones are cleaned up after `stale_after_hours`. |
+| `reuse_by_hostname` | Clones with the same hostname reuse the existing server device record, matching pooled-desktop naming. |
+| `reuse_by_persistent_id` | Clones reuse the server device record keyed by a platform-supplied persistent identifier (registry key or environment variable). |
+
 ## Weekday
 
 A day of the week.

@@ -2687,3 +2687,61 @@ async fn delta_health_checkins_and_server_resync() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn enrolment_and_checkin_report_detected_server_roles() {
+    use crate::profile::{ServerRole, ServerRoleDetector as _, StaticServerRoleDetector};
+
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("server-roles");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let expected = vec![
+        ServerRole::HyperV,
+        ServerRole::Dns,
+        ServerRole::DomainController,
+    ];
+    let detector = Arc::new(StaticServerRoleDetector::new(expected.clone()));
+    let facts = device_facts_with_roles("dc-01", &detector.detect_roles()).unwrap();
+    assert_eq!(facts.server_roles.as_slice(), expected.as_slice());
+
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        facts,
+        now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        env.server
+            .state
+            .lock()
+            .unwrap()
+            .last_enrol_facts
+            .as_ref()
+            .unwrap()
+            .server_roles
+            .as_slice(),
+        expected.as_slice()
+    );
+
+    let mut ctx = context(&identity, store, &config, None, None, now()).unwrap();
+    ctx.role_detector = detector;
+    let round = ctx.round(now()).await;
+    assert!(matches!(round, Round::Ok { .. }), "{round:?}");
+    let checkin = env
+        .server
+        .state
+        .lock()
+        .unwrap()
+        .last_checkin
+        .clone()
+        .unwrap();
+    assert_eq!(checkin.server_roles.as_slice(), expected.as_slice());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -196,6 +196,65 @@ pub const MAX_CHAIN: usize = 4;
 pub const MAX_CERT_DER: usize = 8 * 1024;
 /// Most MAC or IP addresses reported.
 pub const MAX_ADDRESSES: usize = 32;
+/// Most detected Windows Server roles reported on enrolment or check-in (#68).
+pub const MAX_SERVER_ROLES: usize = 16;
+
+/// A Windows Server role detected on the host (#68).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerRole {
+    /// Internet Information Services web server (`W3SVC` / `InetStp`).
+    Iis,
+    /// Relational database engine (`MSSQLSERVER` / SQL instance registry).
+    SqlServer,
+    /// Hyper-V virtualisation host (`vmms`).
+    HyperV,
+    /// File Server role (`FS-FileServer`, `DFSR`, or `SrmSvc`).
+    FileServer,
+    /// Remote Desktop Services (`TSAppCompat`, RD Connection Broker, or RD Gateway).
+    Rds,
+    /// Domain Name System server (`DNS`).
+    Dns,
+    /// Dynamic Host Configuration Protocol server (`DHCPServer`).
+    Dhcp,
+    /// Active Directory Domain Controller (`LanmanNT` / `NTDS`).
+    DomainController,
+}
+
+impl ServerRole {
+    /// Every supported server role in canonical order.
+    pub const ALL: [Self; 8] = [
+        Self::Iis,
+        Self::SqlServer,
+        Self::HyperV,
+        Self::FileServer,
+        Self::Rds,
+        Self::Dns,
+        Self::Dhcp,
+        Self::DomainController,
+    ];
+
+    /// The canonical `snake_case` wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Iis => "iis",
+            Self::SqlServer => "sql_server",
+            Self::HyperV => "hyper_v",
+            Self::FileServer => "file_server",
+            Self::Rds => "rds",
+            Self::Dns => "dns",
+            Self::Dhcp => "dhcp",
+            Self::DomainController => "domain_controller",
+        }
+    }
+}
+
+impl fmt::Display for ServerRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Bytes carried as standard base64 with padding, at most `MAX` bytes once
 /// decoded.
@@ -303,6 +362,9 @@ pub struct DeviceFacts {
     pub domain: Option<Text<255>>,
     /// The agent's version.
     pub agent_version: Text<64>,
+    /// Detected Windows Server roles (#68). Left out when empty.
+    #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
+    pub server_roles: BoundedVec<ServerRole, MAX_SERVER_ROLES>,
 }
 
 /// Single-use P-384 ECDH escrow offer returned by `GET /v1/enrol/escrow-key`
@@ -790,6 +852,9 @@ pub struct CheckIn {
     /// locally (#222 unmanaged uninstall). Left out when none is being confirmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed_release_nonce: Option<Base64<16>>,
+    /// Detected Windows Server roles (#68). Left out when empty.
+    #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
+    pub server_roles: BoundedVec<ServerRole, MAX_SERVER_ROLES>,
 }
 
 /// The enforcement mode a device reports at check-in (#69), so device
