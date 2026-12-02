@@ -302,6 +302,38 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         }
     }
 
+    /// Consumes the ETW queue until the producer closes after its final flush.
+    #[cfg(any(windows, test))]
+    pub(super) fn run_queue(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<RawEvent>,
+        enricher: &dyn Enricher,
+        ctx: &crate::subsystem::SubsystemContext,
+        tick: std::time::Duration,
+    ) {
+        use palisade_core::platform::Clock;
+        use std::sync::mpsc::RecvTimeoutError;
+
+        loop {
+            match rx.recv_timeout(tick) {
+                Ok(_) if ctx.stop_deadline().is_some() => {
+                    // ControlTrace stops the producer after its final flush. Count
+                    // everything left without starting another enrichment or file hash.
+                    let discarded = 1 + rx.iter().count() as u64;
+                    self.counters
+                        .queue_dropped
+                        .fetch_add(discarded, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(discarded, "process monitor stopped with queued ETW records");
+                    return;
+                }
+                Ok(raw) => self.handle(&raw, enricher),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            self.tick(crate::platform::SystemClock.now_utc());
+        }
+    }
+
     /// Handles one raw record. A record that does not decode is counted
     /// and skipped.
     pub fn handle(&mut self, raw: &RawEvent, enricher: &dyn Enricher) {
@@ -738,6 +770,30 @@ mod tests {
             pid,
             created: UtcTime(created),
         }
+    }
+
+    #[test]
+    fn stop_during_enrichment_skips_the_remaining_etw_queue() {
+        struct StopOnEnrich(crate::subsystem::TestControl);
+        impl Enricher for StopOnEnrich {
+            fn enrich(&self, _: ProcessKey) -> Enrichment {
+                self.0.stop();
+                Enrichment::default()
+            }
+        }
+
+        let (ctx, stop) = crate::subsystem::SubsystemContext::for_test();
+        let sink = Collect::default();
+        let mut monitor = monitor(&sink, MonitorSettings::default());
+        let (tx, rx) = std::sync::mpsc::sync_channel(3);
+        for pid in 10..13 {
+            tx.send(encode::process_start(&start(pid, 1, 0, 0), 4, 0))
+                .unwrap();
+        }
+        drop(tx);
+        monitor.run_queue(&rx, &StopOnEnrich(stop), &ctx, Duration::from_secs(5));
+        assert_eq!(sink.0.lock().unwrap().len(), 1);
+        assert_eq!(Counters::get(&monitor.counters.queue_dropped), 2);
     }
 
     #[test]

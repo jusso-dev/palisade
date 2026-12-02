@@ -18,12 +18,12 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use palisade_core::path::VolumeMap;
-use palisade_core::platform::{Clock, ProcessInfo, ProcessKey, SessionKind};
+use palisade_core::platform::{ProcessInfo, ProcessKey, SessionKind};
 
 use super::kernel::RawEvent;
 use super::monitor::{Enricher, Enrichment, MonitorSettings, ProcessMonitor, SnapshotProcess};
@@ -34,7 +34,6 @@ use super::session::{
 use super::tree::{DEFAULT_CAPACITY, DEFAULT_RETENTION, ProcessTree, TokenFacts};
 use super::{SESSION_NAME, health_of};
 use crate::ffi::{etw, snapshot};
-use crate::platform::SystemClock;
 use crate::platform::windows::{WindowsIdentity, WindowsProcesses};
 use crate::subsystem::{
     BoxFuture, Criticality, Health, Subsystem, SubsystemContext, SubsystemError,
@@ -351,22 +350,6 @@ fn consumer(name: &str, tx: SyncSender<RawEvent>, counters: &Counters) -> std::i
 #[cfg(test)]
 mod tests;
 
-fn worker(
-    rx: Receiver<RawEvent>,
-    mut monitor: ProcessMonitor<Arc<dyn TelemetrySink>>,
-    enricher: OsEnricher,
-) {
-    let clock = SystemClock;
-    loop {
-        match rx.recv_timeout(TICK) {
-            Ok(raw) => monitor.handle(&raw, &enricher),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-        monitor.tick(clock.now_utc());
-    }
-}
-
 impl Subsystem for EtwProcessMonitor {
     fn name(&self) -> &'static str {
         super::NAME
@@ -422,9 +405,11 @@ impl Subsystem for EtwProcessMonitor {
             // during the snapshot is seen by one or the other (or both,
             // and merged).
             monitor.snapshot(startup_snapshot(&enricher));
+            let ctx = Arc::new(ctx);
+            let worker_ctx = Arc::clone(&ctx);
             let worker = std::thread::Builder::new()
                 .name("palisade-procmon".into())
-                .spawn(move || worker(rx, monitor, enricher))
+                .spawn(move || monitor.run_queue(&rx, &enricher, &worker_ctx, TICK))
                 .map_err(|e| SubsystemError::new(format!("process monitor thread: {e}")))?;
             let mut host_events = ctx.host_events();
             let mut host_events_open = true;
@@ -474,9 +459,9 @@ impl Subsystem for EtwProcessMonitor {
                     }
                 }
             }
-            stopper.stop();
-            drop(session);
             let _ = tokio::task::spawn_blocking(move || {
+                stopper.stop();
+                drop(session);
                 let _ = consumer.join();
                 let _ = worker.join();
             })

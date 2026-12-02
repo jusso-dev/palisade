@@ -41,7 +41,8 @@ fn native_spawn_storm() {
         Arc::clone(&counters),
     );
     monitor.snapshot(startup_snapshot(&enricher));
-    let decode = std::thread::spawn(move || worker(rx, monitor, enricher));
+    let (ctx, _stop) = SubsystemContext::for_test();
+    let decode = std::thread::spawn(move || monitor.run_queue(&rx, &enricher, &ctx, TICK));
     // `set /p` waits for stdin, so the worker can safely query the live child's
     // command line. On assertion failure the pipes close and the children exit.
     let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");

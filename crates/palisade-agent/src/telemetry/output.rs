@@ -159,7 +159,7 @@ pub enum TelemetryEvent {
 pub struct Counters {
     /// Events the sink could not accept.
     pub dropped: AtomicU64,
-    /// Raw records the consumer could not queue for decoding.
+    /// Raw records refused by the queue or discarded from it at shutdown.
     pub queue_dropped: AtomicU64,
     /// Raw records that did not decode.
     pub decode_errors: AtomicU64,
