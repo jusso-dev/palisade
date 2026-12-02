@@ -141,9 +141,9 @@ token. [Enrolment token](#enrolment-token)
   Administrators ACL to the custom directory).
 - **Upgrades.** One upgrade code per architecture (`xtask/src/dist/msi.rs`) and a new product
   code every build. Installing a newer package replaces the older one in place, inside the same
-  transaction, so a failed upgrade rolls back to the old version; installing an older one is
-  refused with a message unless `ALLOWDOWNGRADE=1` is accompanied by a verified signed downgrade
-  `UNLOCK_TOKEN`. Packages of the same version replace each other, so
+  transaction, so a failed upgrade rolls back to the old version. Operator downgrades require
+  `ALLOWDOWNGRADE=1` and a verified signed downgrade `UNLOCK_TOKEN`. The detached
+  updater uses a signed grant scoped to the device, transaction, and both packages. Packages of the same version replace each other, so
   snapshot builds of `main` can be installed in turn. The service is stopped before files change
   and started again afterwards.
 - **Service.** `PalisadeAgent` ("Palisade Agent"), started automatically, without a delayed
@@ -209,7 +209,7 @@ block it.
 | `SKIP_ENROLL` | `1`: offline install, no server |
 | `GOLDENIMAGE` | `1`: prepare a golden-image template without enrolling (`--seal-image` runs at install time; clones enrol with distinct identities on first boot) |
 | `KEEPDATA` | `1`: preserve `%ProgramData%\Palisade` on uninstall for diagnostics; otherwise authorised removal purges `%ProgramData%\Palisade` contents |
-| `ALLOWDOWNGRADE` | `1`: permit installing an older version over a newer one, gated by a verified signed downgrade `UNLOCK_TOKEN` (unsigned downgrades are always refused) |
+| `ALLOWDOWNGRADE` | Operator downgrades require `1` and a signed downgrade `UNLOCK_TOKEN`. Installed automatic recovery requires the transaction-scoped approval and the verified cached package. |
 | `CONFIGFILE` | Path to a signature-verified bootstrap `agent.toml` envelope (`Domain::BootstrapConfig`); secrets are stripped into DPAPI files and any bundled offline policy is activated before service startup |
 | `POLICY_BUNDLE` | Path to a signed offline policy bundle activated into the local policy cache before service startup (for air-gapped immediate enforcement) |
 | `TAGS` | Comma-separated `key=value` device tags |

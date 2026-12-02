@@ -197,7 +197,7 @@ $ca = MsiQuery $CurrentMsi 'SELECT `Action` FROM `CustomAction`'
 $serviceActions = @($ca | Where-Object { $_ -like 'Configure*Recovery*' })
 $agentActions = @(
   'SealGoldenImage', 'ImportBootstrapConfig', 'StageOfflinePolicy',
-  'StashEnrollToken', 'StashProxyAuth', 'KeepServiceTransport', 'UnlockCustomStore',
+  'StashEnrollToken', 'StashProxyAuth', 'KeepServiceTransport', 'UnlockCustomStore', 'AuthorizeRecoveryV2',
   'UnlockForUninstall', 'DeregisterOnUninstall', 'PurgeDataOnUninstall',
   'AuthorizeDowngrade', 'UnlockForUpgrade'
 )
@@ -276,10 +276,13 @@ foreach ($u in @(
 }
 $binaries = MsiQuery $CurrentMsi 'SELECT `Name` FROM `Binary`'
 Check ($binaries.Count -eq 1 -and $binaries[0] -eq 'KeepTransport') 'only the service settings migration script is embedded'
-foreach ($action in 'KeepServiceTransport', 'UnlockCustomStore') {
+foreach ($action in 'KeepServiceTransport', 'UnlockCustomStore', 'AuthorizeRecoveryV2') {
   $type = MsiQuery $CurrentMsi "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$action'"
   Check (($type[0] -band 0x047f) -eq 5) "$action is an immediate, checked JScript action"
 }
+
+$recoveryCondition = MsiQuery $CurrentMsi "SELECT ``Condition`` FROM ``InstallExecuteSequence`` WHERE ``Action`` = 'AuthorizeRecoveryV2'"
+Check ($recoveryCondition.Count -eq 1 -and $recoveryCondition[0] -eq 'PALISADE_RECOVERY') 'every recovery selector requires the checked installed verifier'
 
 # --- Refused before anything is installed ---------------------------------
 $r = Msiexec 'bad-mode' @('/i', "`"$CurrentMsi`"", 'MODE=strict')
@@ -499,6 +502,8 @@ $r = Msiexec 'downgrade' @('/i', "`"$CurrentMsi`"")
 Check ($r.Code -eq 1603) "a downgrade is refused ($($r.Code))"
 Check ((Get-Content -Raw $r.Log) -match 'A newer version of Palisade is already installed') 'the downgrade log explains why'
 Check ((Installed $UpgradeCode).Count -eq 1 -and (Get-Service $Service).Status -eq 'Running') 'the refused downgrade changes nothing'
+$r = Msiexec 'downgrade-no-journal' @('/i', "`"$CurrentMsi`"", 'ALLOWDOWNGRADE=1', 'PALISADE_RECOVERY=019a0000-0000-7000-8000-000000000001')
+Check ($r.Code -eq 1603) "a recovery transaction without the locked journal is refused ($($r.Code))"
 $r = Msiexec 'downgrade-unsigned' @('/i', "`"$CurrentMsi`"", 'ALLOWDOWNGRADE=1')
 Check ($r.Code -eq 1603) "an unsigned ALLOWDOWNGRADE=1 downgrade is refused ($($r.Code))"
 Check ((Installed $UpgradeCode).Count -eq 1 -and (Get-Service $Service).Status -eq 'Running') 'the refused unsigned downgrade changes nothing'

@@ -453,6 +453,8 @@ fn journal_requests_live_checks_only_for_the_candidate_and_retries_failures() {
     let report: ReportSource = Arc::new(|| Some(healthy_report()));
     let journal = TransactionJournal::in_dir(&dir);
     let mut tx = UpdateTransaction {
+        recovery_instance: None,
+        publisher_pin: None,
         recovery_scope: None,
         from_version: "0.0.0".parse().unwrap(),
         to_version: env!("CARGO_PKG_VERSION").parse().unwrap(),

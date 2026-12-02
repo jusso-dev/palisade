@@ -16,10 +16,10 @@ use std::path::Path;
 
 use palisade_fileid::authenticode::{AttributeKind, CertSummary};
 use palisade_fileid::installer::{InstallerKind, parse_installer};
-use palisade_proto::update::MAX_PACKAGE;
+use palisade_proto::update::{AgentVersion, Arch, MAX_PACKAGE};
 
 /// Expected Authenticode publisher pin for Palisade update MSI packages.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PublisherPin {
     /// Expected signer certificate Common Name (`CN`), if pinned.
     pub publisher_cn: Option<String>,
@@ -64,12 +64,84 @@ impl PublisherPin {
 /// Verified Authenticode identity extracted from an MSI package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedPackage {
+    /// Trusted package metadata for the installed recovery protocol, when supported.
+    pub recovery_msi: Option<RecoveryMsi>,
     /// Common Name of the verified signer certificate.
     pub publisher_cn: String,
     /// Lowercase hex SHA-256 of the signer certificate's SubjectPublicKeyInfo DER.
     pub signer_spki_sha256: String,
     /// Whether the Windows OS trust API also verified the package.
     pub os_verified: bool,
+}
+
+/// Identity of an MSI carrying the checked recovery custom action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryMsi {
+    /// Windows Installer product registration.
+    pub product_code: String,
+    /// Unique build identity within this product.
+    pub package_code: String,
+    /// Version in the MSI database.
+    pub version: AgentVersion,
+    /// Platform from the MSI summary information.
+    pub arch: Arch,
+}
+
+impl RecoveryMsi {
+    fn from_installer(
+        msi: &palisade_fileid::installer::InstallerIdentity,
+        bytes: &[u8],
+    ) -> Option<Self> {
+        // The release signature covers both the action and its script. Legacy
+        // packages expose only the v1 operator-token action.
+        if !msi.embedded.custom_actions.iter().any(|a| {
+            a.action == "AuthorizeRecoveryV2"
+                && a.raw_type == 0x1005 // synchronous checked 64-bit JScript from Binary
+                && a.source.as_deref() == Some("KeepTransport")
+                && a.target.as_deref() == Some("authorizeRecoveryV2")
+        }) {
+            return None;
+        }
+        if !msi
+            .embedded
+            .binaries
+            .iter()
+            .any(|b| b.name == "KeepTransport" && b.size.is_some_and(|s| s > 0))
+            || !palisade_fileid::installer::action_scheduled_before(
+                bytes,
+                "AuthorizeRecoveryV2",
+                "PALISADE_RECOVERY",
+                "InstallInitialize",
+            )
+        {
+            return None;
+        }
+        let platform = msi.summary.platform()?;
+        let arch = if platform.eq_ignore_ascii_case("x64") {
+            Arch::X86_64
+        } else if platform.eq_ignore_ascii_case("Arm64") {
+            Arch::Aarch64
+        } else {
+            return None;
+        };
+        Some(Self {
+            arch,
+            product_code: msi.properties.product_code.as_ref()?.canonical()?,
+            package_code: msi.package_code.as_ref()?.canonical()?,
+            version: msi.properties.product_version_text.as_ref()?.parse().ok()?,
+        })
+    }
+}
+
+impl VerifiedPackage {
+    pub(super) fn recovery_msi(
+        &self,
+        version: AgentVersion,
+        arch: Arch,
+    ) -> Result<&RecoveryMsi, String> {
+        self.recovery_msi.as_ref().filter(|msi| msi.version == version && msi.arch == arch)
+            .ok_or_else(|| format!("unsupported recovery for MSI {version}: missing trusted verification path or release identity mismatch"))
+    }
 }
 
 /// Why an MSI package failed Authenticode or publisher-pin verification.
@@ -228,6 +300,7 @@ impl FileidMsiVerifier {
             });
         }
         Ok(VerifiedPackage {
+            recovery_msi: RecoveryMsi::from_installer(&identity, bytes),
             publisher_cn: cn.value.clone(),
             signer_spki_sha256: cert.spki_sha256,
             os_verified: false,

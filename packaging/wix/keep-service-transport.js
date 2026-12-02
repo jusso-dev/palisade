@@ -76,3 +76,26 @@ function unlockCustomStore() {
         env("PalisadeUpgradeAgent") = previousExe;
     }
 }
+
+// The signed prior MSI invokes the verifier installed by the candidate. The
+// transaction is public. The approval stays in the protected device store.
+function authorizeRecoveryV2() {
+    var tx = Session.Property("PALISADE_RECOVERY");
+    var database = Session.Property("OriginalDatabase");
+    var product = readValue(saved + "ProductCode");
+    if (!product || Session.Property("PALISADE_DOWNGRADE_DETECTED").toUpperCase() !== product.toUpperCase() ||
+        Session.Property("WIX_UPGRADE_DETECTED").toUpperCase() !== product.toUpperCase() ||
+        Session.Property("ALLOWDOWNGRADE") !== "1" ||
+        Session.Property("Installed") || Session.Property("REMOVE") || Session.Property("TRANSFORMS") ||
+        Session.Property("PATCH") || Session.Property("UNLOCK_TOKEN") ||
+        !/^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(tx)) return 3;
+    var oldDir = readValue(saved + "InstallDir") || Session.Property("ProgramFiles64Folder") + "Palisade";
+    if (!validators.PALISADE_DATA_DIR.test(oldDir) || !validators.PALISADE_DATA_DIR.test(database) ||
+        /["%\x00-\x1f]/.test(oldDir + database)) return 3;
+    try {
+        var exe = oldDir.replace(/[\\\/]$/, "") + "\\palisade-updater.exe";
+        return shell.Run('"' + exe + '" --authorize-recovery ' + tx + ' "' + database + '"', 0, true) === 0 ? 1 : 3;
+    } catch (error) {
+        return 3;
+    }
+}

@@ -13,8 +13,8 @@ import time
 from urllib.request import Request, urlopen
 
 
-def digest(path):
-    result = hashlib.sha256()
+def digest(path, algorithm="sha256"):
+    result = hashlib.new(algorithm)
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             result.update(chunk)
@@ -132,12 +132,25 @@ def trial(args, evidence):
     policy = data / "policy" / "active"
     verify_services()
     verify_protection([data, identity, policy])
+    if broken and (data / "recovery-redemptions.sealed").exists():
+        raise ValueError("trial requires a fresh recovery receipt store")
     if (update / "previous" / "previous.msi").exists():
         raise ValueError("expected an empty rollback cache on the initial release")
     policy_hash, helper_hash, target_hash, initial_hash = map(digest, (policy, helper, args.next, args.current))
     if subprocess.check_output([agent, "--version"], text=True).strip() != f"palisade-agent {old}":
         raise ValueError("installed service binary does not report N")
 
+    def allow_service_stop():
+        # Separate one-use operator STOP, through the installed guard. A v2
+        # downgrade grant never opens a general service-control window.
+        issued = subprocess.run([args.server, "dev-unlock", args.ca.parent, "--device", args.device,
+                                 "--op", "stop"], capture_output=True, check=True, text=True)
+        token = issued.stdout.strip()
+        if not token or subprocess.run([agent, "--unlock-stop=" + token], capture_output=True).returncode:
+            raise ValueError("installed service refused the signed stop authorization")
+
+    allow_service_stop()
+    approval = None
     with args.log.open("rb") as log:
         prior = list(fields(log))
         bundles = [f["bundle_hash"] for f in prior if f.get("event") == "agent.checkin"
@@ -152,6 +165,23 @@ def trial(args, evidence):
             "health_gate": {"soak_hours": 0, "min_succeeded": 1, "max_failure_rate_bps": 0,
                             "halt_on_any_rollback": True},
         })["id"]
+        if broken:
+            request = Request(f"https://localhost:{args.port}/api/v1/devices/{args.device}/recovery-approvals",
+                              data=json.dumps({"rollout": rollout, "arch": arch, "source_version": target,
+                                               "destination_version": old, "reason": "installed rollback trial",
+                                               "lifetime_secs": 1800}).encode(),
+                              headers={"Content-Type": "application/json",
+                                       "Authorization": "Bearer " + args.ca.with_name("recovery-admin.token").read_text().strip()})
+            with urlopen(request, context=context, timeout=10) as reply:
+                if reply.status != 201:
+                    raise ValueError("trial requires an approved recovery grant")
+                approval = json.load(reply)["record"]["recovery"]
+            for field, version, msi in [("source", target, args.next), ("destination", old, args.current)]:
+                if approval[field] != {"version": version, "sha256": digest(msi), "sha512": digest(msi, "sha512")}:
+                    raise ValueError("issued recovery scope differs from qualification packages")
+            if approval["arch"] != arch:
+                raise ValueError("issued recovery architecture mismatch")
+            evidence["recovery_transaction"] = approval["transaction"]
         evidence.update(device=args.device, rollout=rollout, source=old, target=target, sha256=target_hash)
         verification = None
         candidate_snapshot = candidate_checkin = None
@@ -182,6 +212,10 @@ def trial(args, evidence):
                     if (release.get("version"), release.get("arch"), release.get("size"), release.get("sha256")) != (
                             old, arch, args.current.stat().st_size, initial_hash):
                         raise ValueError("detached helper plan does not bind rollback to the initial release MSI")
+                    if broken:
+                        if plan.get("recovery_scope") != approval:
+                            raise ValueError("detached plan differs from approved recovery scope")
+                        verify_protection([update / "recovery.grant"])
                     evidence["rollback_sha256"] = initial_hash
                     evidence["detached_plan"] = True
             journal = read(update / "transaction.json")
@@ -189,12 +223,16 @@ def trial(args, evidence):
                 phase = journal["phase"]
                 evidence["last_phase"] = phase["phase"]
                 if phase["phase"] == "verifying_commit" and journal["package_sha256"] == target_hash:
+                    if broken and journal.get("recovery_scope") != approval:
+                        raise ValueError("active journal differs from approved recovery scope")
                     verification = timestamp(phase["installed_at"])
             marker = read(update / "last-checkin.json")
             if verification:
                 if candidate_checkin is None and marker.get("version") == target and timestamp(marker["at"]) >= verification:
                     candidate_checkin = timestamp(marker["at"])
                     evidence["candidate_checkin_at"] = marker["at"]
+                    if broken:
+                        allow_service_stop()
                 snap = read(data / "health.json")
                 if candidate_snapshot is None and snapshot_checks(snap, target, verification, datetime.now(verification.tzinfo), broken):
                     candidate_snapshot = timestamp(snap["written_at"])
@@ -234,6 +272,8 @@ def trial(args, evidence):
         else:
             raise TimeoutError(f"missing signed rollout evidence: {evidence}")
 
+    if broken:
+        verify_protection([data / "recovery-redemptions.sealed"])
     verify_protection([identity, policy, update / "history.json"])
     if digest(policy) != policy_hash:
         raise ValueError("active policy bytes changed")
@@ -246,7 +286,7 @@ def trial(args, evidence):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("scenario", choices=["self-update-commit", "self-update-rollback"])
-    for name in ["current", "next"]:
+    for name in ["server", "current", "next"]:
         parser.add_argument(name, type=Path)
     parser.add_argument("port", type=int)
     parser.add_argument("ca", type=Path)

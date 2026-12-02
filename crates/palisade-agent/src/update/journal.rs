@@ -109,6 +109,12 @@ pub struct UpdateTransaction {
     /// Older plans and journals omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_scope: Option<palisade_proto::pki::unlock::recovery::RecoveryScope>,
+    /// Fresh when a helper starts a new plan, retained only across retries of this journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_instance: Option<[u8; 16]>,
+    /// Publisher policy used for both signed releases at handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_pin: Option<super::PublisherPin>,
     /// Version installed before the update started (`N`).
     pub from_version: AgentVersion,
     /// Target version being installed (`N+1`).
@@ -175,19 +181,31 @@ impl TransactionJournal {
 
     /// Excludes another helper across journal decisions and all store mutations.
     pub(super) fn lock(&self) -> io::Result<fs::File> {
+        let file = self.lock_file("transaction.lock")?;
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(file)
+    }
+
+    // The helper owns transaction.lock across msiexec. The installed custom
+    // action takes this shorter lock, also held by every phase writer.
+    pub(super) fn phase_lock(&self) -> io::Result<fs::File> {
+        let file = self.lock_file("transaction-phase.lock")?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn lock_file(&self, name: &str) -> io::Result<fs::File> {
         let dir = self
             .path
             .parent()
             .ok_or_else(|| io::Error::other("missing journal parent"))?;
         fs::create_dir_all(dir)?;
-        let file = fs::OpenOptions::new()
+        fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(dir.join("transaction.lock"))?;
-        file.try_lock().map_err(io::Error::from)?;
-        Ok(file)
+            .open(dir.join(name))
     }
 
     /// Path to the backing file.
@@ -249,6 +267,7 @@ impl TransactionJournal {
     ///
     /// Returns an I/O error if serialisation or atomic write fails.
     pub fn save(&self, tx: &UpdateTransaction) -> io::Result<()> {
+        let _phase = self.phase_lock()?;
         let bytes = serde_json::to_vec_pretty(tx)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let dir = self
@@ -265,6 +284,7 @@ impl TransactionJournal {
     ///
     /// Returns an I/O error if removal fails for any reason other than NotFound.
     pub fn clear(&self) -> io::Result<()> {
+        let _phase = self.phase_lock()?;
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),

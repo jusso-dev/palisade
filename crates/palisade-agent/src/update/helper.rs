@@ -51,6 +51,9 @@ pub enum MsiInstallMode {
     /// In-place reinstall / minor upgrade / rollback:
     /// `msiexec /i <msi> /qn REINSTALL=ALL REINSTALLMODE=vomus /norestart`.
     Reinstall,
+    /// Major downgrade gated by the installed verifier in the prior MSI.
+    #[serde(skip)]
+    Recovery(Uuid7),
 }
 
 impl MsiInstallMode {
@@ -67,6 +70,10 @@ impl MsiInstallMode {
         if matches!(self, Self::Reinstall) {
             args.push("REINSTALL=ALL".to_owned());
             args.push("REINSTALLMODE=vomus".to_owned());
+        }
+        if let Self::Recovery(transaction) = self {
+            args.push("ALLOWDOWNGRADE=1".to_owned());
+            args.push(format!("PALISADE_RECOVERY={transaction}"));
         }
         args
     }
@@ -148,6 +155,22 @@ pub trait ServiceOps {
 
     /// Returns the currently installed agent version on disk, if determinable.
     fn installed_version(&self) -> Option<AgentVersion>;
+
+    /// Matches the currently installed product and package registration.
+    fn matches_installed_msi(&self, _msi: &super::authenticode::RecoveryMsi) -> bool {
+        false
+    }
+
+    /// Redeems the sealed grant against the verified releases and live enrollment.
+    fn redeem_recovery(
+        &self,
+        _dir: &Path,
+        _rollout: Uuid7,
+        _scope: &palisade_proto::pki::unlock::recovery::RecoveryScope,
+        _journal: crate::tamper::state::JournalRecovery,
+    ) -> Result<(), String> {
+        Err("unsupported recovery verifier".into())
+    }
 }
 
 /// Platform MSI execution under a watchdog timeout.
@@ -506,21 +529,24 @@ where
             }
         }
         let pin = plan.publisher_pin();
-        if let Err(sig_err) = self.verifier.verify_package(&plan.staged_msi, &pin) {
-            let _ = fs::remove_file(&plan.staged_msi);
-            return self.finish_failed(
-                plan,
-                &history,
-                &journal,
-                started_at,
-                UpdateTimings {
-                    total_ms: self.elapsed_ms(total_start),
-                    download_ms: plan.download_ms,
-                    ..UpdateTimings::default()
-                },
-                sig_err.to_string(),
-            );
-        }
+        let candidate = match self.verifier.verify_package(&plan.staged_msi, &pin) {
+            Ok(candidate) => candidate,
+            Err(sig_err) => {
+                let _ = fs::remove_file(&plan.staged_msi);
+                return self.finish_failed(
+                    plan,
+                    &history,
+                    &journal,
+                    started_at,
+                    UpdateTimings {
+                        total_ms: self.elapsed_ms(total_start),
+                        download_ms: plan.download_ms,
+                        ..UpdateTimings::default()
+                    },
+                    sig_err.to_string(),
+                );
+            }
+        };
 
         let rollback_ready = cache
             .verified_previous(&plan.rollback_manifest, plan.from_version, Arch::current())
@@ -529,24 +555,49 @@ where
                 if self.services.installed_version() != Some(plan.from_version) {
                     return Err("installed version differs from rollback release".into());
                 }
-                self.verifier
+                let previous = self
+                    .verifier
                     .verify_package(&path, &pin)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                if let Some(scope) = plan.recovery_scope {
+                    candidate.recovery_msi(plan.to_version, plan.rollback_manifest.arch)?;
+                    let prior =
+                        previous.recovery_msi(plan.from_version, plan.rollback_manifest.arch)?;
+                    if !self.services.matches_installed_msi(prior)
+                        || scope.arch != prior.arch
+                        || scope.destination != (&plan.rollback_manifest).into()
+                        || scope.source.version != plan.to_version
+                        || scope.source.sha256 != plan.expected_sha256
+                        || scope.source.sha512 != plan.expected_sha512
+                        || plan.rollout.is_none()
+                    {
+                        return Err(
+                            "installed release or transaction differs from recovery plan".into(),
+                        );
+                    }
+                }
+                plan.recovery_scope
+                    .map(|_| palisade_proto::pki::unlock::random_nonce())
+                    .transpose()
+                    .map_err(|_| "cannot generate local recovery journal identity".to_owned())
             });
-        if let Err(reason) = rollback_ready {
-            return self.finish_failed(
-                plan,
-                &history,
-                &journal,
-                started_at,
-                UpdateTimings {
-                    total_ms: self.elapsed_ms(total_start),
-                    download_ms: plan.download_ms,
-                    ..UpdateTimings::default()
-                },
-                format!("rollback preflight failed: {reason}"),
-            );
-        }
+        let recovery_instance = match rollback_ready {
+            Ok(instance) => instance,
+            Err(reason) => {
+                return self.finish_failed(
+                    plan,
+                    &history,
+                    &journal,
+                    started_at,
+                    UpdateTimings {
+                        total_ms: self.elapsed_ms(total_start),
+                        download_ms: plan.download_ms,
+                        ..UpdateTimings::default()
+                    },
+                    format!("rollback preflight failed: {reason}"),
+                );
+            }
+        };
 
         // 2. Run pre_update hooks before mutating service or store.
         let hook_ctx = HookContext {
@@ -574,6 +625,8 @@ where
 
         // Staging recovery restarts N. Keep this phase until cold capture has completed.
         let mut tx = UpdateTransaction {
+            recovery_instance,
+            publisher_pin: Some(plan.publisher_pin()),
             recovery_scope: plan.recovery_scope,
             from_version: plan.from_version,
             to_version: plan.to_version,
@@ -1285,28 +1338,14 @@ where
                 reason: reason.into(),
             };
             journal.save(tx).map_err(|e| e.to_string())?;
-            self.stop_writers()?;
-            if let Some(manifest) = &tx.rollback_manifest {
-                let path = cache
-                    .verified_previous(manifest, tx.from_version, Arch::current())
-                    .map_err(|e| format!("cached previous MSI invalid: {e}"))?;
-                let code = self
-                    .msi
-                    .run_msi(&path, MsiInstallMode::Reinstall, msi_timeout)?;
-                if !code.is_success() {
-                    return Err(format!("previous MSI {code}"));
-                }
-            } else if self.services.installed_version() != Some(tx.from_version) {
-                return Err("missing verified rollback release in journal".into());
-            }
+            self.restore_previous_msi(tx, cache, msi_timeout)?;
             tx.phase = TransactionPhase::RestoringStore {
                 reason: reason.into(),
             };
             journal.save(tx).map_err(|e| e.to_string())?;
         }
         if matches!(tx.phase, TransactionPhase::RestoringStore { .. }) {
-            // WiX starts both services during install. Re-establish quiescence
-            // here, including when resuming an interrupted restore.
+            // Re-establish quiescence, including legacy installs and interrupted restores.
             self.stop_writers()?;
             cache
                 .restore(self.installed_spool.as_deref(), Some(tx.from_version))
@@ -1321,6 +1360,88 @@ where
         let _ = self
             .services
             .start_service(WATCHDOG_SERVICE, self.service_timeout);
+        Ok(())
+    }
+
+    fn restore_previous_msi(
+        &mut self,
+        tx: &UpdateTransaction,
+        cache: &RollbackCache,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let Some(manifest) = &tx.rollback_manifest else {
+            return if tx.recovery_scope.is_none()
+                && self.services.installed_version() == Some(tx.from_version)
+            {
+                Ok(())
+            } else {
+                Err("missing verified rollback release in journal".into())
+            };
+        };
+
+        // The child verifier and Windows Installer must see the same bytes.
+        // Keep both files read-only until msiexec exits.
+        #[cfg(windows)]
+        let _packages = if tx.recovery_scope.is_some() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut read = fs::OpenOptions::new();
+            read.read(true)
+                .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+            Some((
+                read.open(&tx.staged_msi).map_err(|e| e.to_string())?,
+                read.open(cache.previous_msi_path())
+                    .map_err(|e| e.to_string())?,
+            ))
+        } else {
+            None
+        };
+        let path = cache
+            .verified_previous(manifest, tx.from_version, Arch::current())
+            .map_err(|e| format!("cached previous MSI invalid: {e}"))?;
+        let (mode, expected) = if let Some(scope) = tx.recovery_scope {
+            let pin = tx
+                .publisher_pin
+                .as_ref()
+                .filter(|p| p.require_sha2 && p.is_configured())
+                .ok_or("unsupported recovery: missing journal publisher pin")?;
+            let verified = self
+                .verifier
+                .verify_package(&path, pin)
+                .map_err(|e| e.to_string())?;
+            let prior = verified.recovery_msi(tx.from_version, manifest.arch)?;
+            if self.services.matches_installed_msi(prior) {
+                // MSI never replaced N, or completed just before a crash.
+                return Ok(());
+            }
+            super::recovery::authorize(
+                cache.data_dir(),
+                scope.transaction,
+                false,
+                &path,
+                &self.services,
+                &self.verifier,
+            )?;
+            (
+                MsiInstallMode::Recovery(scope.transaction),
+                Some(prior.clone()),
+            )
+        } else {
+            match self.services.installed_version() {
+                Some(installed) if installed == tx.from_version => return Ok(()),
+                Some(installed) if installed < tx.from_version => (MsiInstallMode::Reinstall, None),
+                _ => return Err("unsupported recovery: cannot downgrade without a scoped journal and verified installed candidate".into()),
+            }
+        };
+        self.stop_writers()?;
+        let code = self.msi.run_msi(&path, mode, timeout)?;
+        if !code.is_success() {
+            return Err(format!("previous MSI {code}"));
+        }
+        if expected.is_some_and(|msi| !self.services.matches_installed_msi(&msi)) {
+            return Err(
+                "rollback MSI finished without registering the verified prior release".into(),
+            );
+        }
         Ok(())
     }
 

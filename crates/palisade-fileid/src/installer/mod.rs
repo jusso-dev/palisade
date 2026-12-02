@@ -1012,6 +1012,47 @@ fn read_transform(summary: &SummaryFields) -> TransformInfo {
     out
 }
 
+/// Whether exactly one checked execute-sequence row with the given condition
+/// runs before the named standard action. Missing or malformed rows fail closed.
+#[must_use]
+pub fn action_scheduled_before(data: &[u8], action: &str, condition: &str, before: &str) -> bool {
+    let positions = || {
+        if u64::try_from(data.len()).ok()? > MAX_INSTALLER_SIZE {
+            return None;
+        }
+        let cf = CompoundFile::parse(data).ok()?;
+        let root = cf.root.clone();
+        let db = Database::open(cf, &root);
+        let table = db.table("InstallExecuteSequence").ok()??;
+        let name = table.string_column("Action").ok()?;
+        let guard = table.string_column("Condition").ok()?;
+        let seq = table.int_column("Sequence").ok()?;
+        let (mut first, mut last) = (None, None);
+        for row in table.rows() {
+            let entry = db.text(*row.get(name)?)?;
+            if entry != action && entry != before {
+                continue;
+            }
+            let Value::Int(position) = *row.get(seq)? else {
+                return None;
+            };
+            let slot = if entry == action {
+                if db.text(*row.get(guard)?) != Some(condition) {
+                    return None;
+                }
+                &mut first
+            } else {
+                &mut last
+            };
+            if slot.replace(position).is_some() {
+                return None;
+            }
+        }
+        Some((first?, last?))
+    };
+    positions().is_some_and(|(first, last)| first > 0 && first < last)
+}
+
 fn read_embedded(db: &Database<'_>, warnings: &mut Vec<InstallerWarning>) -> EmbeddedContent {
     let mut out = EmbeddedContent::default();
     let stream_size = |name: &str| db.stream_entry(name, false).map(|e| e.size);

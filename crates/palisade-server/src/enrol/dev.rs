@@ -296,6 +296,11 @@ impl DevServer {
         let unlock_tokens = Arc::new(crate::token::MemoryTokenStore::default());
         for (feature, description, scopes) in [
             (
+                "recovery",
+                "Development signed-update qualification",
+                &[crate::unlock::PERM_UNLOCK_ISSUE][..],
+            ),
+            (
                 "baseline",
                 "Development group baseline administrator",
                 &[
@@ -325,6 +330,19 @@ impl DevServer {
                 &["inbox:read", "inbox:write", "inbox:tenant_read"][..],
             ),
         ] {
+            let expires_at = if feature == "recovery" {
+                if source.is_none()
+                    || std::env::var("PALISADE_TEST_INSTALLED_RECOVERY").as_deref() != Ok("1")
+                {
+                    continue;
+                }
+                Some(
+                    Timestamp::from_unix_micros(now.unix_micros() + 3_600_000_000)
+                        .unwrap_or(Timestamp::MAX),
+                )
+            } else {
+                None
+            };
             let issued = crate::token::TokenStore::issue(
                 &*unlock_tokens,
                 crate::token::CreateTokenRequest {
@@ -333,7 +351,7 @@ impl DevServer {
                     scopes: scopes.iter().copied().map(String::from).collect(),
                     description: description.into(),
                     created_by: DEV_ADMIN.into(),
-                    expires_at: None,
+                    expires_at,
                 },
                 clock.now(),
             )

@@ -486,8 +486,9 @@ records its completion time, recovery counts elapsed time from the durable
 transaction start. A candidate recovered after that budget expires rolls back.
 Portable tests cover these checks. The installed Windows trial remains outstanding.
 
-The enrolled service constructs `HelperLauncherInstaller` without a stop-token
-file. The existing external-upgrade scenario requests an authorized token itself.
+The installed trials open the ordinary signed STOP window before rollout.
+The rollback trial requests another STOP window after the candidate checks
+in. Each service restart closes its previous window.
 The external scenario now requires the enrolled service to reconnect on its own. Native
 verification of this path is pending.
 
@@ -548,14 +549,36 @@ in the installer's private data directory. The helper plan and transaction
 journal carry `recovery_scope` with the transaction, architecture, both
 versions and both pairs of digests. An older journal omits the field.
 
-**Installed automatic recovery remains open.** The helper and MSI still use
-the existing downgrade gate. WiX requires both `ALLOWDOWNGRADE=1` and
-a successful `--unlock-downgrade` check by the enrolled agent. The portable
-helper test models MSI refusal (1603) twice and checks the snapshot and journal
-survive. The installed gate must independently verify the failed candidate and
-cached MSI, bind durable nonce redemption to the transaction, and handle
-interrupted retries while honoring expiry and delivered revocations. The TUF target's `allow_downgrade`
-flag remains a separate release policy.
+**Installed rollback authorization (#66).** Both releases must include the
+checked `AuthorizeRecoveryV2` MSI action. The launcher reports unsupported
+recovery before starting a detached helper for an older package. A supported
+helper verifies N's installed product and package registration before capture.
+On rollback it checks the active journal, hashes both MSIs, verifies their
+publishers, matches N+1's Windows Installer product and package codes, and
+redeems the sealed approval. The prior MSI runs as a major downgrade with
+`ALLOWDOWNGRADE=1` and a public transaction ID. Its checked action calls
+the candidate's installed verifier with Windows Installer's original database
+path. The verifier repeats the checks against the protected installed store
+while the helper owns the transaction. The MSI requires the helper's durable
+receipt. That receipt binds the signed payload to a fresh, locally generated
+journal ID, so replaying a saved plan cannot reopen a consumed approval.
+Expiry and delivered revocations apply to every retry. An interrupted downgrade keeps its journal, package and
+snapshot. After Windows registers N, recovery can resume store restoration
+without another downgrade. Ordinary operator downgrades still require their
+signed v1 token. TUF's `allow_downgrade` remains a separate release policy.
+
+The native rollback fixture requests a scoped approval through the development
+server's authenticated management endpoint and checks the sealed grant, exact
+release scope and durable receipt. Only that fixture opts into the short-lived
+development issuer credential. Windows execution remains pending.
+
+The portable signed-package fixture uses OpenSSL and osslsigncode to make
+two disposable MSIs. It exercises both authorization calls with the real
+package verifier and simulated Windows Installer registration.
+
+```sh
+cargo test --locked -p palisade-agent --lib signed_packages_recover -- --ignored
+```
 
 The portable store rollback fixture exercises the helper with a disposable sealed
 `identity.bin`, a committed SQLite WAL, and encrypted file-backed spools in both

@@ -105,7 +105,7 @@ fn interrupted_restore_keeps_enrolment_inventory_and_forward_spool() {
         append(&mut spool, 1);
         append(&mut spool, 2);
     }
-    let plan = make_helper_plan(&data, "0.1.0", "0.2.0", b"fixture msi", 1);
+    let mut plan = make_helper_plan(&data, "0.1.0", "0.2.0", b"fixture msi", 1);
     let previous = temp.path().join("previous.msi");
     fs::write(&previous, b"msi-v0.1.0").unwrap();
     cache
@@ -116,7 +116,20 @@ fn interrupted_restore_keeps_enrolment_inventory_and_forward_spool() {
             ts(0),
         )
         .unwrap();
-    let (services, installed) = LinkedServices::new(plan.from_version);
+    let (mut services, installed) = LinkedServices::new(plan.from_version);
+    let scope = installed_recovery::trial_scope(
+        &plan.rollback_manifest,
+        b"fixture msi",
+        plan.rollout.unwrap(),
+    );
+    let clock = StepClock::new(1_800_000_000);
+    fs::remove_file(data.join(crate::tamper::state::STATE_FILE)).unwrap();
+    services.recovery = Some(std::rc::Rc::new(RecoveryFixture::new(
+        &data,
+        &scope,
+        clock.clone(),
+    )));
+    plan.recovery_scope = Some(scope);
     let msi = MockMsi {
         upgrade_version: plan.to_version,
         rollback_version: plan.from_version,
@@ -163,12 +176,11 @@ fn interrupted_restore_keeps_enrolment_inventory_and_forward_spool() {
         fs::remove_file(&blocker).unwrap();
         fs::create_dir(&blocker).unwrap();
     };
-    let clock = StepClock::new(1_800_000_000);
     let mut runner = UpdaterRunner::new(
         services,
         msi,
         Candidate(Some(candidate)),
-        StubVerifier::ok(),
+        ReleaseVerifier,
         clock.clone(),
         clock,
     )

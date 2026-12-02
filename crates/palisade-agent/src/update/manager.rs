@@ -314,6 +314,25 @@ impl Installer for HelperLauncherInstaller {
                 .staging_dir()
                 .join(format!("palisade-{}.msi", manifest.version))
         });
+        if manifest.version > self.from_version {
+            let scope = self
+                .recovery_scope
+                .ok_or("unsupported recovery: missing release scope")?;
+            let cache = RollbackCache::new(&self.data_dir);
+            let prior = self
+                .rollback_manifest
+                .as_ref()
+                .ok_or("missing rollback release")?;
+            let previous = cache
+                .verified_previous(prior, self.from_version, Some(scope.arch))
+                .map_err(|e| e.to_string())?;
+            for (path, release) in [(&previous, prior), (&staged_msi, manifest)] {
+                super::FileidMsiVerifier
+                    .verify_package(path, &self.publisher_pin)
+                    .map_err(|e| e.to_string())?
+                    .recovery_msi(release.version, release.arch)?;
+            }
+        }
         let run_id = format!(
             "v{}-{}",
             manifest.version.to_string().replace('.', "_"),

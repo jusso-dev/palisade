@@ -252,6 +252,7 @@ fn start_server(
     exe: PathBuf,
     work: &Path,
     update_source: Option<&Path>,
+    recovery_trial: bool,
 ) -> Result<DevServer, String> {
     let (admin, agent) = crate::e2e::free_ports()?;
     // The dev server writes its TLS file paths into its configuration as
@@ -270,6 +271,9 @@ fn start_server(
         .args(["--agent-port", &agent.to_string()]);
     if let Some(path) = update_source {
         command.arg("--update-source").arg(path);
+    }
+    if recovery_trial {
+        command.env("PALISADE_TEST_INSTALLED_RECOVERY", "1");
     }
     let mut child = command
         .stdout(Stdio::piped())
@@ -599,7 +603,8 @@ impl<'a> Run<'a> {
         } else {
             None
         };
-        let server = start_server(exe, &opts.out, source.as_deref())?;
+        let recovery_trial = opts.scenarios.iter().any(|s| s == "self-update-rollback");
+        let server = start_server(exe, &opts.out, source.as_deref(), recovery_trial)?;
         Ok(Self {
             root,
             opts,
@@ -762,6 +767,7 @@ impl<'a> Run<'a> {
                     .arg("-I")
                     .arg(self.root.join(".github/scripts/installed-update.py"))
                     .arg(trial)
+                    .arg(&self.server.exe)
                     .arg(&self.current)
                     .arg(&self.next)
                     .arg(self.server.admin_port.to_string())

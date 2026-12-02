@@ -9,6 +9,9 @@ use palisade_proto::update::{Channel, UpdateManifest};
 
 use super::*;
 
+mod installed_recovery;
+use installed_recovery::{RecoveryFixture, RecoveryInstaller, ReleaseVerifier};
+
 const SEC: i64 = 1_000_000;
 
 fn ts(s: i64) -> Timestamp {
@@ -853,7 +856,7 @@ impl MsiRunner for MockMsi {
                 }
                 Ok(self.upgrade_exit)
             }
-            MsiInstallMode::Reinstall => {
+            MsiInstallMode::Reinstall | MsiInstallMode::Recovery(_) => {
                 if self.rollback_exit.is_success() {
                     *self.installed_version_sink.lock().unwrap() = Some(self.rollback_version);
                 }
@@ -865,6 +868,7 @@ impl MsiRunner for MockMsi {
 
 /// Service controller sharing installed version state with [`MockMsi`].
 struct LinkedServices {
+    recovery: Option<std::rc::Rc<RecoveryFixture>>,
     inner: MockServices,
     installed: std::sync::Arc<std::sync::Mutex<Option<AgentVersion>>>,
 }
@@ -876,6 +880,7 @@ impl LinkedServices {
         let installed = std::sync::Arc::new(std::sync::Mutex::new(Some(version)));
         (
             Self {
+                recovery: None,
                 inner: MockServices::new(version),
                 installed: std::sync::Arc::clone(&installed),
             },
@@ -885,6 +890,22 @@ impl LinkedServices {
 }
 
 impl ServiceOps for LinkedServices {
+    fn matches_installed_msi(&self, msi: &authenticode::RecoveryMsi) -> bool {
+        self.installed_version()
+            .is_some_and(|v| ReleaseVerifier::identity(v) == *msi)
+    }
+    fn redeem_recovery(
+        &self,
+        dir: &Path,
+        rollout: Uuid7,
+        scope: &palisade_proto::pki::unlock::recovery::RecoveryScope,
+        journal: crate::tamper::state::JournalRecovery,
+    ) -> Result<(), String> {
+        self.recovery
+            .as_ref()
+            .unwrap()
+            .redeem(dir, rollout, scope, journal)
+    }
     fn unlock_for_update(&mut self, token: &str) -> Result<(), String> {
         self.inner.unlock_for_update(token)
     }
@@ -935,6 +956,7 @@ impl StubVerifier {
     fn ok() -> Self {
         Self {
             result: Ok(VerifiedPackage {
+                recovery_msi: None,
                 publisher_cn: "Palisade Project".to_owned(),
                 signer_spki_sha256: "a".repeat(64),
                 os_verified: false,
@@ -1138,6 +1160,11 @@ fn refused_rollback_msi_keeps_journal_and_snapshot_on_retry() {
     check_broken_build_rollback(MsiExitCode::Failed(1603));
 }
 
+#[test]
+fn interrupted_installed_downgrade_reopens_journal_and_receipt() {
+    check_broken_build_rollback(MsiExitCode::TimedOut);
+}
+
 fn check_broken_build_rollback(rollback_exit: MsiExitCode) {
     let dir = TempDir::new("helper-rollback");
     seed_store(dir.path());
@@ -1163,7 +1190,15 @@ fn check_broken_build_rollback(rollback_exit: MsiExitCode) {
         destination: (&plan.rollback_manifest).into(),
     };
     plan.recovery_scope = Some(scope);
-    let (services, installed) = LinkedServices::new(v("0.1.0"));
+    let (mut services, installed) = LinkedServices::new(v("0.1.0"));
+    let clock = StepClock::new(1_800_000_000);
+    // seed_store's opaque v1 tamper fixture is not valid live protected state.
+    std::fs::remove_file(dir.path().join(crate::tamper::state::STATE_FILE)).unwrap();
+    let fixture = std::rc::Rc::new(RecoveryFixture::new(dir.path(), &scope, clock.clone()));
+    services.recovery = Some(fixture.clone());
+    let mut gate_services = LinkedServices::new(plan.from_version).0;
+    gate_services.installed = installed.clone();
+    gate_services.recovery = Some(fixture.clone());
     let msi = MockMsi {
         upgrade_version: v("0.2.0"),
         rollback_version: v("0.1.0"),
@@ -1186,7 +1221,12 @@ fn check_broken_build_rollback(rollback_exit: MsiExitCode) {
             self_tests: false,
         },
     };
-    let clock = StepClock::new(1_800_000_000);
+    let msi = RecoveryInstaller {
+        verifier: ReleaseVerifier,
+        inner: msi,
+        dir: dir.path().into(),
+        services: gate_services,
+    };
     let mut hooks = HookChain::new();
     hooks.push(Box::new(EnforcementContinuityHook));
 
@@ -1194,9 +1234,9 @@ fn check_broken_build_rollback(rollback_exit: MsiExitCode) {
         services,
         msi,
         probe,
-        StubVerifier::ok(),
+        ReleaseVerifier,
         clock.clone(),
-        clock,
+        clock.clone(),
     )
     .with_hooks(hooks);
     let outcome = runner.apply(&plan);
@@ -1204,12 +1244,71 @@ fn check_broken_build_rollback(rollback_exit: MsiExitCode) {
     if !rollback_exit.is_success() {
         assert_eq!(outcome.state, UpdateState::Failed);
         assert_eq!(outcome.active_version, plan.to_version);
-        assert_eq!(runner.msi().calls.len(), 2);
+        assert_eq!(runner.msi().inner.calls.len(), 2);
+        if rollback_exit == MsiExitCode::TimedOut {
+            drop(runner);
+            let (mut services, installed) = LinkedServices::new(plan.to_version);
+            services.recovery = Some(fixture.clone());
+            let mut gate = LinkedServices::new(plan.to_version).0;
+            gate.installed = installed.clone();
+            gate.recovery = Some(fixture);
+            let msi = RecoveryInstaller {
+                verifier: ReleaseVerifier,
+                dir: dir.path().into(),
+                services: gate,
+                inner: MockMsi {
+                    upgrade_version: plan.to_version,
+                    rollback_version: plan.from_version,
+                    installed_version_sink: installed,
+                    upgrade_exit: MsiExitCode::Failed(1603),
+                    rollback_exit: MsiExitCode::Success,
+                    calls: vec![],
+                    corrupt_store_file: None,
+                },
+            };
+            let mut restarted = UpdaterRunner::new(
+                services,
+                msi,
+                RecoveredServiceProbe {
+                    clock: clock.clone(),
+                    healthy: false,
+                },
+                ReleaseVerifier,
+                clock.clone(),
+                clock,
+            );
+            let outcome = restarted
+                .recover_interrupted(dir.path(), DEFAULT_MSI_TIMEOUT)
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome.state, UpdateState::RolledBack);
+            assert_eq!(
+                restarted.msi().inner.calls,
+                [(
+                    cache.previous_msi_path(),
+                    MsiInstallMode::Recovery(scope.transaction)
+                )]
+            );
+            assert!(
+                TransactionJournal::in_dir(dir.path())
+                    .load()
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                std::fs::read(dir.path().join("policy/active.bundle")).unwrap(),
+                b"policy-v1-bytes"
+            );
+            return;
+        }
         let err = runner
             .recover_interrupted(dir.path(), DEFAULT_MSI_TIMEOUT)
             .unwrap_err();
         assert!(err.to_string().contains("1603"));
-        assert_eq!(runner.msi().calls[2..], runner.msi().calls[1..2]);
+        assert_eq!(
+            runner.msi().inner.calls[2..],
+            runner.msi().inner.calls[1..2]
+        );
         let tx = TransactionJournal::in_dir(dir.path())
             .load()
             .unwrap()
@@ -1223,6 +1322,100 @@ fn check_broken_build_rollback(rollback_exit: MsiExitCode) {
         );
         let hist = UpdateHistoryStore::in_dir(dir.path()).load().unwrap();
         assert_eq!(hist.pending_report.unwrap().state, UpdateState::Failed);
+        let journal = TransactionJournal::in_dir(dir.path());
+        let gate = |id, path: &Path| {
+            recovery::authorize(
+                dir.path(),
+                id,
+                true,
+                path,
+                runner.services(),
+                &ReleaseVerifier,
+            )
+        };
+        let previous = cache.previous_msi_path();
+        assert!(
+            gate(scope.transaction, &previous).is_err(),
+            "released helper lock"
+        );
+        {
+            let _owner = journal.lock().unwrap();
+            let receipt = dir.path().join("recovery-redemptions.sealed");
+            let saved = receipt.with_extension("saved");
+            std::fs::rename(&receipt, &saved).unwrap();
+            assert!(
+                gate(scope.transaction, &previous)
+                    .unwrap_err()
+                    .contains("missing helper recovery receipt")
+            );
+            assert!(!receipt.exists());
+            std::fs::rename(saved, receipt).unwrap();
+            assert!(
+                gate(plan.rollout.unwrap(), &previous).is_err(),
+                "wrong transaction"
+            );
+            assert!(
+                gate(scope.transaction, &prev_msi).is_err(),
+                "non-cached database"
+            );
+            let mut replay = tx.clone();
+            replay.recovery_instance = Some([0; 16]);
+            journal.save(&replay).unwrap();
+            assert!(
+                recovery::authorize(
+                    dir.path(),
+                    scope.transaction,
+                    false,
+                    &previous,
+                    runner.services(),
+                    &ReleaseVerifier
+                )
+                .is_err(),
+                "a new journal for the same plan cannot reuse a consumed grant"
+            );
+            let mut inactive = tx.clone();
+            inactive.phase = TransactionPhase::Committed;
+            journal.save(&inactive).unwrap();
+            assert!(
+                gate(scope.transaction, &previous).is_err(),
+                "terminal journal"
+            );
+            journal.save(&tx).unwrap();
+            std::fs::write(&plan.staged_msi, b"different candidate").unwrap();
+            assert!(
+                gate(scope.transaction, &previous).is_err(),
+                "different candidate MSI"
+            );
+            std::fs::write(&plan.staged_msi, candidate).unwrap();
+            let original = std::fs::read(&previous).unwrap();
+            std::fs::write(&previous, b"different destination").unwrap();
+            assert!(
+                gate(scope.transaction, &previous).is_err(),
+                "different prior MSI"
+            );
+            std::fs::write(&previous, original).unwrap();
+            // The installed verifier also checks expiry on a previously redeemed grant.
+            clock.advance(Duration::from_secs(3600));
+            assert!(
+                gate(scope.transaction, &previous).is_err(),
+                "expired approval"
+            );
+            clock
+                .utc
+                .store(ts(660).unix_micros(), std::sync::atomic::Ordering::Relaxed);
+            assert!(gate(scope.transaction, &previous).is_ok());
+        }
+        // Retry after a delivered revocation must fail before another MSI launch.
+        fixture.revoke(dir.path());
+        let err = runner
+            .recover_interrupted(dir.path(), DEFAULT_MSI_TIMEOUT)
+            .unwrap_err();
+        assert!(err.to_string().contains("rollback incomplete"));
+        assert_eq!(runner.msi().inner.calls.len(), 3);
+        assert_eq!(
+            TransactionJournal::in_dir(dir.path()).load().unwrap(),
+            Some(tx)
+        );
         return;
     }
 
@@ -1240,11 +1433,14 @@ fn check_broken_build_rollback(rollback_exit: MsiExitCode) {
             .contains("self-tests failed")
     );
     assert!(runner.services().is_running(AGENT_SERVICE).unwrap());
-    // First MSI call was MajorUpgrade (0.2.0), second was Reinstall (cached 0.1.0).
-    assert_eq!(runner.msi().calls.len(), 2);
-    assert_eq!(runner.msi().calls[0].1, MsiInstallMode::MajorUpgrade);
-    assert_eq!(runner.msi().calls[1].1, MsiInstallMode::Reinstall);
-    assert_eq!(runner.msi().calls[1].0, cache.previous_msi_path());
+    // The prior product installs as a scoped major downgrade after the failed upgrade.
+    assert_eq!(runner.msi().inner.calls.len(), 2);
+    assert_eq!(runner.msi().inner.calls[0].1, MsiInstallMode::MajorUpgrade);
+    assert_eq!(
+        runner.msi().inner.calls[1].1,
+        MsiInstallMode::Recovery(scope.transaction)
+    );
+    assert_eq!(runner.msi().inner.calls[1].0, cache.previous_msi_path());
     // Store snapshot was restored byte-for-byte!
     assert_eq!(
         std::fs::read(dir.path().join("policy/active.bundle")).unwrap(),
@@ -1276,7 +1472,7 @@ impl CommitProbe for RecoveredServiceProbe {
 }
 
 #[test]
-fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
+fn power_loss_recovers_each_phase_or_retains_an_unverifiable_rollback() {
     let phases = [
         (
             "staging",
@@ -1413,19 +1609,27 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
                 ts(0),
             )
             .unwrap();
+        std::fs::remove_file(dir.path().join(crate::tamper::state::STATE_FILE)).unwrap();
         cache.take_snapshot(v("0.1.0"), ts(1)).unwrap();
 
         let staged = cache.staging_dir().join("palisade-0.2.0.msi");
         std::fs::create_dir_all(cache.staging_dir()).unwrap();
         std::fs::write(&staged, b"msi-v0.2.0").unwrap();
 
+        let clock = StepClock::new(1_800_000_020);
+        let rollout = offer("0.2.0", 100).rollout;
+        let prior = release("0.1.0", Arch::current().unwrap(), b"msi-v0.1.0");
+        let scope = (label != "legacy_install_without_signed_timeout")
+            .then(|| installed_recovery::trial_scope(&prior, b"msi-v0.2.0", rollout));
         let tx = UpdateTransaction {
-            recovery_scope: None,
+            recovery_instance: Some([17; 16]),
+            publisher_pin: Some(PublisherPin::by_cn("Palisade Project")),
+            recovery_scope: scope,
             from_version: v("0.1.0"),
             to_version: v("0.2.0"),
-            rollout: None,
+            rollout: Some(rollout),
             staged_msi: staged,
-            rollback_manifest: Some(release("0.1.0", Arch::current().unwrap(), b"msi-v0.1.0")),
+            rollback_manifest: Some(prior),
             package_sha256: PackageDigests::of(b"msi-v0.2.0").sha256,
             started_at: match label {
                 "installing_recovered_after_window" => ts(-580),
@@ -1440,6 +1644,8 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
         // Simulate host reboot: service is stopped until recovery runs.
         let (mut services, installed) = LinkedServices::new(v("0.1.0"));
         services.inner.running = false;
+        services.recovery =
+            scope.map(|s| std::rc::Rc::new(RecoveryFixture::new(dir.path(), &s, clock.clone())));
         *installed.lock().unwrap() = installed_after_crash;
         let msi = MockMsi {
             upgrade_version: v("0.2.0"),
@@ -1450,20 +1656,13 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
             calls: Vec::new(),
             corrupt_store_file: None,
         };
-        let clock = StepClock::new(1_800_000_020);
         let probe = RecoveredServiceProbe {
             clock: clock.clone(),
             healthy: n_plus_1_healthy,
         };
         let elapsed = clock.clone();
-        let mut runner = UpdaterRunner::new(
-            services,
-            msi,
-            probe,
-            StubVerifier::ok(),
-            clock.clone(),
-            clock,
-        );
+        let mut runner =
+            UpdaterRunner::new(services, msi, probe, ReleaseVerifier, clock.clone(), clock);
 
         if label == "rolling_back" {
             // Even a consistent cache cannot replace the release bound to this journal.
@@ -1492,6 +1691,30 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
                     ts(4),
                 )
                 .unwrap();
+        }
+        if installed_after_crash.is_none() || scope.is_none() {
+            let error = runner
+                .recover_interrupted(dir.path(), DEFAULT_MSI_TIMEOUT)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(if scope.is_none() {
+                    "unsupported recovery"
+                } else {
+                    "installed candidate differs"
+                }),
+                "{label}: {error}"
+            );
+            assert!(runner.msi().calls.is_empty());
+            assert!(cache.load_snapshot().unwrap().is_some());
+            assert!(matches!(
+                TransactionJournal::in_dir(dir.path())
+                    .load()
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                TransactionPhase::RollingBack { .. }
+            ));
+            continue;
         }
         let outcome = runner
             .recover_interrupted(dir.path(), DEFAULT_MSI_TIMEOUT)

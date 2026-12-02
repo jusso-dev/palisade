@@ -52,7 +52,7 @@ use crate::policy_cache::{Protector, RecordSlot};
 use super::lockout::{LockoutPolicy, MAX_DAILY_USES};
 
 mod recovery;
-pub use recovery::RecoveryRedemption;
+pub use recovery::{JournalRecovery, RecoveryRedemption};
 
 /// The protection purpose of the state file.
 pub const STATE_PURPOSE: &[u8] = b"palisade-tamper-state-v1";

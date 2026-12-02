@@ -57,6 +57,7 @@
     <Property Id="SKIP_ENROLL" Secure="yes" />
     <Property Id="GOLDENIMAGE" Secure="yes" />
     <Property Id="KEEPDATA" Secure="yes" />
+    <Property Id="PALISADE_RECOVERY" Secure="yes" />
     <Property Id="ALLOWDOWNGRADE" Secure="yes" />
     <Property Id="CONFIGFILE" Secure="yes" />
     <Property Id="POLICY_BUNDLE" Secure="yes" />
@@ -83,10 +84,14 @@
          then skip the search and write those empty values back. -->
     <Binary Id="KeepTransport" SourceFile="$(var.RepoRoot)\packaging\wix\keep-service-transport.js" />
     <CustomAction Id="KeepServiceTransport" BinaryRef="KeepTransport" JScriptCall="keepServiceTransport" Bitness="always64" Return="check" />
+    <CustomAction Id="AuthorizeRecoveryV2" BinaryRef="KeepTransport" JScriptCall="authorizeRecoveryV2" Bitness="always64" Return="check" />
     <CustomAction Id="UnlockCustomStore" BinaryRef="KeepTransport" JScriptCall="unlockCustomStore" Bitness="always64" HideTarget="yes" Return="check" />
     <InstallExecuteSequence>
-      <Custom Action="KeepServiceTransport" Before="UnlockCustomStore" Condition="(Installed OR WIX_UPGRADE_DETECTED) AND NOT (REMOVE ~= &quot;ALL&quot;)" />
-      <Custom Action="UnlockCustomStore" Before="AuthorizeDowngrade" Condition="Keep_PALISADE_DATA_DIR AND (Installed OR WIX_UPGRADE_DETECTED) AND NOT (REMOVE ~= &quot;ALL&quot;) AND ((UNLOCK_TOKEN AND NOT PALISADE_DOWNGRADE_DETECTED) OR (PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot;))" />
+      <Custom Action="KeepServiceTransport" Before="AuthorizeRecoveryV2" Condition="(Installed OR WIX_UPGRADE_DETECTED OR PALISADE_DOWNGRADE_DETECTED) AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <!-- The helper starts both services after publishing N's store snapshot. -->
+      <StartServices Condition="NOT PALISADE_RECOVERY" />
+      <Custom Action="AuthorizeRecoveryV2" Before="UnlockCustomStore" Condition="PALISADE_RECOVERY" />
+      <Custom Action="UnlockCustomStore" Before="AuthorizeDowngrade" Condition="Keep_PALISADE_DATA_DIR AND NOT PALISADE_RECOVERY AND (Installed OR WIX_UPGRADE_DETECTED OR PALISADE_DOWNGRADE_DETECTED) AND NOT (REMOVE ~= &quot;ALL&quot;) AND ((UNLOCK_TOKEN AND NOT PALISADE_DOWNGRADE_DETECTED) OR (PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot;))" />
     </InstallExecuteSequence>
     <Property Id="R_SERVER_URL" Secure="yes">
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="ServerUrl" Type="raw" Bitness="always64" />
@@ -395,7 +400,7 @@
       <Custom Action="UnlockForUninstall" Before="DeregisterOnUninstall" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="DeregisterOnUninstall" Before="StopServices" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="PurgeDataOnUninstall" Before="RemoveFiles" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT (KEEPDATA = &quot;1&quot;)" />
-      <Custom Action="AuthorizeDowngrade" Before="UnlockForUpgrade" Condition="NOT Keep_PALISADE_DATA_DIR AND PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot; AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="AuthorizeDowngrade" Before="UnlockForUpgrade" Condition="NOT PALISADE_RECOVERY AND NOT Keep_PALISADE_DATA_DIR AND PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot; AND NOT (REMOVE ~= &quot;ALL&quot;)" />
       <Custom Action="UnlockForUpgrade" Before="InstallInitialize" Condition="NOT Keep_PALISADE_DATA_DIR AND UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND NOT PALISADE_DOWNGRADE_DETECTED AND (Installed OR WIX_UPGRADE_DETECTED)" />
     </InstallExecuteSequence>
 
@@ -466,6 +471,7 @@
            the key that holds a value, and does not apply one given on the
            key-creation row. -->
       <RegistryKey Root="HKLM" Key="SOFTWARE\Palisade\Agent" ForceCreateOnInstall="yes" ForceDeleteOnUninstall="yes">
+        <RegistryValue Name="ProductCode" Type="string" Value="[ProductCode]" />
         <RegistryValue Name="Version" Type="string" Value="$(var.SemVer)" KeyPath="yes">
           <PermissionEx Sddl="O:SYG:SYD:PAI(A;CI;KA;;;SY)(A;CI;KA;;;BA)" />
         </RegistryValue>

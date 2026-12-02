@@ -163,6 +163,53 @@ impl ServiceOps for WinServiceOps {
         Ok(Self::poll_state(service_name)? == Some(ServiceState::Running))
     }
 
+    fn matches_installed_msi(&self, msi: &super::authenticode::RecoveryMsi) -> bool {
+        use crate::inventory::software::unpack_msi_guid;
+        let matches = || {
+            let settings = windows_registry::LOCAL_MACHINE
+                .open(r"SOFTWARE\Palisade\Agent")
+                .ok()?;
+            let product = settings.get_string("ProductCode").ok()?;
+            if !product.eq_ignore_ascii_case(&msi.product_code)
+                || self.installed_version() != Some(msi.version)
+            {
+                return None;
+            }
+            // Installer registers the exact package code under the packed product
+            // GUID, independently of the updater's staging or rollback cache.
+            let products = windows_registry::LOCAL_MACHINE
+                .open(r"SOFTWARE\Classes\Installer\Products")
+                .ok()?;
+            let key = products
+                .keys()
+                .ok()?
+                .find(|k| unpack_msi_guid(k).as_ref() == Some(&msi.product_code))?;
+            let package = products.open(key).ok()?.get_string("PackageCode").ok()?;
+            unpack_msi_guid(&package)
+        };
+        matches().as_ref() == Some(&msi.package_code)
+    }
+
+    fn redeem_recovery(
+        &self,
+        dir: &Path,
+        rollout: palisade_proto::events::Uuid7,
+        scope: &palisade_proto::pki::unlock::recovery::RecoveryScope,
+        journal: crate::tamper::state::JournalRecovery,
+    ) -> Result<(), String> {
+        use crate::policy_cache::protect::Dpapi;
+        super::recovery::redeem_sealed(
+            dir,
+            rollout,
+            scope,
+            journal,
+            || Box::new(Dpapi),
+            &SystemClock,
+            |at| crate::tamper::unlock_cli::enrolled_device(dir, Box::new(Dpapi), at),
+        )
+        .map_err(|e| e.to_string())
+    }
+
     fn installed_version(&self) -> Option<AgentVersion> {
         let key = windows_registry::LOCAL_MACHINE
             .open(r"SOFTWARE\Palisade\Agent")
@@ -256,4 +303,34 @@ impl CommitProbe for WinCommitProbe {
             self_tests,
         }
     }
+}
+
+/// Runs the checked custom action from the failed candidate's installed helper.
+/// The action supplies Windows Installer's original database and the transaction ID.
+pub fn authorize_installed_recovery(
+    transaction: palisade_proto::events::Uuid7,
+    database: &Path,
+) -> Result<(), String> {
+    crate::tamper::memory::harden_process_crash_dumps();
+    // Both the SCM override and the default common application data folder
+    // come from machine configuration. MSI properties and the calling
+    // process environment cannot substitute a different enrolled store.
+    let dir = crate::comms::data_dir(|key| {
+        if key != "ProgramData" {
+            return None;
+        }
+        windows_registry::LOCAL_MACHINE
+            .open(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders")
+            .ok()?
+            .get_string("Common AppData")
+            .ok()
+    })?;
+    super::recovery::authorize(
+        &dir,
+        transaction,
+        true,
+        database,
+        &WinServiceOps,
+        &super::FileidMsiVerifier,
+    )
 }

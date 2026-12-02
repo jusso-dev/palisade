@@ -45,6 +45,26 @@ fn main() -> ExitCode {
             }
             run_apply(&plan_path)
         }
+        #[cfg(windows)]
+        "--authorize-recovery" => {
+            let transaction = args.next().and_then(|arg| arg.to_str()?.parse().ok());
+            let database = args.next().map(PathBuf::from);
+            if let (Some(transaction), Some(database), None) = (transaction, database, args.next())
+            {
+                match palisade_agent::update::windows::authorize_installed_recovery(
+                    transaction,
+                    &database,
+                ) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("palisade-updater: recovery refused: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                ExitCode::from(2)
+            }
+        }
         "--recover" => {
             let Some(data_dir) = args.next().map(PathBuf::from) else {
                 eprintln!("palisade-updater: --recover requires a data directory path");
@@ -113,6 +133,10 @@ fn run_apply(plan_path: &std::path::Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if plan.to_version > plan.from_version && plan.recovery_scope.is_none() {
+        eprintln!("palisade-updater: unsupported recovery: upgrade plan lacks a scoped rollback");
+        return ExitCode::FAILURE;
+    }
     let mut runner = match runner(&plan.data_dir) {
         Ok(r) => r,
         Err(code) => return code,

@@ -43,7 +43,7 @@ mod rotation;
 mod update_window;
 
 #[derive(Clone, Debug)]
-struct Machine(Arc<MemoryProtector>);
+pub(crate) struct Machine(pub(crate) Arc<MemoryProtector>);
 
 impl Protector for Machine {
     fn protect(&self, data: &[u8], purpose: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -3207,6 +3207,7 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
             _pin: &crate::update::PublisherPin,
         ) -> Result<crate::update::VerifiedPackage, crate::update::PackageSignatureError> {
             Ok(crate::update::VerifiedPackage {
+                recovery_msi: None,
                 publisher_cn: "Palisade Project".into(),
                 signer_spki_sha256: "a".repeat(64),
                 os_verified: false,
