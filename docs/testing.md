@@ -1343,8 +1343,52 @@ and stale replay receipts, group and tenant isolation, incomplete evidence and d
 The explicit per-item advisory confirmation criterion remains open. Current malicious
 classifications in the inbox carry a mandatory catalogue block. Tenant-scoped advisory
 verdicts are still needed to qualify a confirmable item. Bulk signoff ends at review approval.
-The 50-application single policy change and pilot coverage criteria remain unqualified.
+The separate draft operation below takes the approved revisions.
 [Advisory reputation dependency (#206)](https://github.com/jusso-dev/palisade/issues/206).
+
+### One group draft from 50 approved applications (#79)
+
+On the PostgreSQL-backed production admin listener, send
+`POST /api/v1/groups/{group}/recommendations/drafts` with the signed publication's
+`base_hash` and an `items` array. Copy `id`, `rule` and the **approved** `revision`
+from each successful signoff. Select 1–500 distinct items. The caller needs
+`policy:group_draft:{group}` or `policy:tenant_draft`. The optional `source` is the
+original single-policy authoring document. Supply it when the signed bundle carries
+a digest of stripped governance metadata. The source must reproduce the signed body.
+
+The server rechecks each item's scoped signoff against current evidence under the approval
+writer lock, adds its reviewed rules to one next-revision document and commits the
+change, item revisions and apply audits together. The response includes the draft under
+`change.document`. Retrying the same selection, source and base with the same token
+returns the saved record in any selection order. A policy reader with
+`policy:group_read:{group}` or `policy:tenant_read` can retrieve it at
+`GET /api/v1/groups/{group}/recommendations/drafts/{id}`. An applied review item
+means its rules entered this draft. Signing and deploying a rule change remain separate.
+
+With `PALISADE_TEST_DATABASE_ADMIN_URL` pointing at disposable PostgreSQL, run
+
+```sh
+cargo test --locked -p palisade-server --test tls_compliance recommendation_draft_from_fifty_approved_applications -- --nocapture
+```
+
+The fixture starts with a signed base, stored application groups, an accepted synthetic
+catalogue and 50 seeded proposal rows. Two enrolled test devices upload synthetic file
+identities, inventory and 200 decisions over mTLS. A production group inbox refresh finds
+50 distinct applications whose publisher and product match an assessed entry with a
+combined rating of at most 3. The test checks each stored inbox application ID and file
+hash against the proposal manifest. All 50 rule edits, replays and approvals go through
+the operator listener. A separate policy editor assembles the draft. Direct database
+counts give 50 applied application clusters, one change and 50 apply audits. The saved
+document contains the 50 exact reviewed matches. Concurrent retries return the same ID.
+The test checks stale revisions, missing source metadata, changed guardrails, scope
+refusals and rollback on audit failure. The signed base remains at revision 1.
+
+This qualifies assembly from **existing proposals** with constructed risk assessments.
+Production inbox refresh can project application groups for triage. The fixture supplies
+durable application groups and initial proposal rows separately. The held-out Windows
+capture above has zero execution events and no catalogue assessment for its selected
+50 applications. Live pilot intake, independently assessed customer applications and
+publication of a customer rule change remain unmeasured.
 
 ### Recommendation review acceptance (#75)
 

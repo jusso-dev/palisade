@@ -124,8 +124,16 @@ async fn approve_one(
     )
     .await
     .map_err(unavailable)?;
-    let checked =
-        replay::inspect(window, authority, target, &scoped, req.revision, now, true).await?;
+    let checked = replay::inspect(
+        window,
+        authority,
+        target,
+        &scoped,
+        req.revision,
+        now,
+        replay::Purpose::Signoff,
+    )
+    .await?;
     if req.evaluation_hash != checked.evaluation_hash {
         return Err(replay::conflict(
             "replay changed; inspect the current revision",

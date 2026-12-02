@@ -1,6 +1,7 @@
 //! Propose a new inline match on a stored recommendation under its destination group.
 
 mod approval;
+mod assembly;
 mod replay;
 
 use std::sync::Arc;
@@ -72,6 +73,14 @@ pub(crate) fn production_routes(
         .route(
             "/api/v1/groups/{group}/recommendations/bulk/approve",
             post(approval::approve_bulk),
+        )
+        .route(
+            "/api/v1/groups/{group}/recommendations/drafts",
+            post(assembly::create),
+        )
+        .route(
+            "/api/v1/groups/{group}/recommendations/drafts/{change}",
+            get(assembly::read),
         )
         .with_state((Api { db, tokens, clock }, authority));
     rules.merge(replay)

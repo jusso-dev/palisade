@@ -54,7 +54,7 @@ pub mod inventory;
 pub mod limit;
 pub mod pg_store;
 pub mod production;
-mod publication;
+pub(crate) mod publication;
 pub(crate) use publication::verified_group;
 mod push;
 mod readiness;

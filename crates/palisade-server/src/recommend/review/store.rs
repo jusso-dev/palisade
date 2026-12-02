@@ -452,6 +452,27 @@ async fn pg_auto_applied_since(
     usize::try_from(n.unwrap_or(0)).map_err(|e| StoreError::Database(e.to_string()))
 }
 
+/// Insert the immutable draft document before linking its review items in the same transaction.
+pub(in crate::recommend) async fn insert_change_in(
+    tx: &mut crate::db::TenantTx,
+    tenant: TenantId,
+    change: &ChangeRecord,
+    record: &serde_json::Value,
+) -> Result<bool, StoreError> {
+    let result = sqlx::query(
+        "INSERT INTO palisade.recommendation_change (id, tenant_id, actor, auto, record)
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(uuid(change.id))
+    .bind(uuid(tenant.0))
+    .bind(&change.actor)
+    .bind(change.actor == AUTO_ACTOR)
+    .bind(record)
+    .execute(tx.conn())
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// Save item revisions and their append-only audit entries on the caller's transaction.
 pub(crate) async fn save_items_in(
     tx: &mut crate::db::TenantTx,
@@ -626,17 +647,7 @@ impl ReviewStore for PgReview {
             for c in &step.changes {
                 let mut record = c.clone();
                 let reverted = record.reverted_by.take();
-                sqlx::query(
-                    "INSERT INTO palisade.recommendation_change (id, tenant_id, actor, auto, record)
-                     VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
-                )
-                .bind(uuid(c.id))
-                .bind(t)
-                .bind(&c.actor)
-                .bind(c.actor == AUTO_ACTOR)
-                .bind(json(&record)?)
-                .execute(tx.conn())
-                .await?;
+                insert_change_in(&mut tx, tenant, c, &json(&record)?).await?;
                 if let Some(r) = reverted {
                     // The forward change is in the same step, inserted
                     // first when it is listed first.

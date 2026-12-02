@@ -88,7 +88,16 @@ pub(super) async fn read(
     )
     .await
     .map_err(unavailable)?;
-    let replay = inspect(window, &authority, target, &scoped, revision, now, false).await?;
+    let replay = inspect(
+        window,
+        &authority,
+        target,
+        &scoped,
+        revision,
+        now,
+        Purpose::Display,
+    )
+    .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(replay.display)))
 }
 
@@ -107,6 +116,13 @@ pub(super) struct Evaluation {
     pub tx: Option<crate::db::TenantTx>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Display,
+    Signoff,
+    Assemble,
+}
+
 pub(super) async fn inspect(
     mut window: DecisionWindow,
     authority: &crate::enrol::Authority,
@@ -114,7 +130,7 @@ pub(super) async fn inspect(
     scoped: &ScopedItem,
     revision: u64,
     now: Timestamp,
-    committing: bool,
+    purpose: Purpose,
 ) -> Result<Evaluation, Problem> {
     let item = &scoped.item;
     let tenant = scoped.caller.tenant;
@@ -123,9 +139,12 @@ pub(super) async fn inspect(
         .ok_or_else(|| conflict("no pending authored match"))?;
     if item.revision != revision
         || item.change.is_some()
-        || !matches!(item.status, review::Status::Proposed | review::Status::Held)
+        || match purpose {
+            Purpose::Assemble => item.status != review::Status::Approved,
+            _ => !matches!(item.status, review::Status::Proposed | review::Status::Held),
+        }
     {
-        return Err(conflict("authored revision is no longer pending"));
+        return Err(conflict("authored revision or review status changed"));
     }
     // Recheck the row in the evidence snapshot. A sibling rule, a move, or a
     // different edit of the same rule cannot borrow the original actor's audit.
@@ -247,7 +266,7 @@ pub(super) async fn inspect(
     };
     // With writers fenced, only a clock boundary can alter the event set.
     // Check the next boundary again immediately before committing the approval.
-    let valid_until = if committing {
+    let valid_until = if purpose != Purpose::Display {
         let (enters, first): (Option<i64>, Option<i64>) = sqlx::query_as(
             "SELECT min(event_micros) FILTER (WHERE event_micros > $3),
                     min(event_micros) FILTER (WHERE event_micros <= $3)
@@ -269,7 +288,7 @@ pub(super) async fn inspect(
     } else {
         None
     };
-    let tx = if committing {
+    let tx = if purpose != Purpose::Display {
         Some(window.tx)
     } else {
         window.finish(None).await.map_err(unavailable)?;
@@ -321,18 +340,29 @@ pub(super) async fn inspect(
             .unwrap_or(item.status == review::Status::Held)
     );
     let context_hash = digest(&result)?;
-    let carry_approval = latest.is_some_and(|entry| {
-        let [approval] = item.approvals.as_slice() else {
-            return false;
-        };
-        entry.actor == approval.actor
-            && entry.at == approval.at
-            && entry.action == review::Action::Approve
+    let current_signoff = latest.is_some_and(|entry| {
+        entry.action == review::Action::Approve
+            && entry.to == item.status
+            && item
+                .approvals
+                .last()
+                .is_some_and(|a| a.actor == entry.actor && a.at == entry.at)
             && entry.authored_approval.as_ref().is_some_and(|receipt| {
-                receipt.context_hash == context_hash
-                    && receipt.reviewed_revision.checked_add(1) == Some(revision)
+                receipt.reviewed_revision.checked_add(1) == Some(revision)
+                    && receipt.authored_from_revision == base
+                    && receipt.rule == target.rule
+                    && receipt.group == target.group
+                    && receipt.context_hash == context_hash
+                    && Some(receipt.policy_hash) == policy_hash
+                    && Some(receipt.evidence_hash) == evidence_hash
             })
     });
+    if purpose == Purpose::Assemble && !current_signoff {
+        return Err(conflict(
+            "exact approved revision and current scoped signoff required",
+        ));
+    }
+    let carry_approval = current_signoff && item.approvals.len() == 1;
     result["revision"] = json!(revision);
     result["review_status"] = json!(item.status);
     result["current_approvals"] = if carry_approval {

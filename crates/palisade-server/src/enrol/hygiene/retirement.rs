@@ -6,10 +6,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use palisade_policy::{
-    bundle::Body,
-    model::{PolicyDocument, RuleId},
-};
+use palisade_policy::model::{PolicyDocument, RuleId};
 use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,7 +18,9 @@ use crate::{
     db::TenantScope,
     enrol::{
         DeviceStore, EnrolService, PgEnrolStore,
-        publication::{group_operator, request_digest, require_current, verified_group},
+        publication::{
+            authored_source, group_operator, request_digest, require_current, verified_group,
+        },
     },
     problem::Problem,
     token::TokenStore,
@@ -135,23 +134,8 @@ pub(in crate::enrol) async fn create(
     }
     let base = verified_group(&svc.authority, &published, caller.tenant, group, now)?;
     require_current(&base, now)?;
-    let sources = base.body.source_revisions();
-    let doc = req
-        .source
-        .unwrap_or_else(|| base.body.document().clone())
-        .validate()
-        .map_err(|_| conflict("invalid authored source"))?
-        .into_document();
+    let doc = authored_source(&base, req.source)?;
     let revision = doc.policy.revision;
-    if sources.policies != [(doc.policy.id, revision)]
-        || Body::new(doc.clone(), base.body.libraries().to_vec(), sources.clone())
-            .map_err(|_| conflict("invalid authored source"))?
-            != base.body
-    {
-        return Err(conflict(
-            "authored source must reproduce the signed single-policy group body including governance metadata",
-        ));
-    }
     let members = PgEnrolStore::group_members(&mut tx, caller.tenant, group)
         .await
         .map_err(unavailable)?;

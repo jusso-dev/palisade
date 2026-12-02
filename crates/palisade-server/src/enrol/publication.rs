@@ -6,7 +6,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use palisade_policy::bundle::{
-    AgentVersion, BundleLimits, Compiled, PolicyBundle, Target, TargetScope,
+    AgentVersion, Body, BundleLimits, Compiled, PolicyBundle, Target, TargetScope,
     compile::compile_enforce_draft,
 };
 use palisade_policy::mode::machine::{Governance, ModeMachine, Now, Request};
@@ -162,7 +162,31 @@ pub(super) async fn publish(
     Ok(Json(receipt))
 }
 
-pub(super) fn request_digest(
+/// Recover a single authoring document only when it reproduces the complete signed body.
+pub(crate) fn authored_source(
+    base: &PolicyBundle,
+    source: Option<PolicyDocument>,
+) -> Result<PolicyDocument, Problem> {
+    let sources = base.body.source_revisions();
+    let doc = source
+        .unwrap_or_else(|| base.body.document().clone())
+        .validate()
+        .map_err(|_| conflict("invalid authored source"))?
+        .into_document();
+    let revision = doc.policy.revision;
+    if sources.policies != [(doc.policy.id, revision)]
+        || Body::new(doc.clone(), base.body.libraries().to_vec(), sources.clone())
+            .map_err(|_| conflict("invalid authored source"))?
+            != base.body
+    {
+        return Err(conflict(
+            "authored source must reproduce the signed single-policy group body including governance metadata",
+        ));
+    }
+    Ok(doc)
+}
+
+pub(crate) fn request_digest(
     caller: &VerifiedToken,
     request: &impl Serialize,
 ) -> Result<Sha256Hex, Problem> {
@@ -180,7 +204,7 @@ fn publisher(
     group_operator(tokens, headers, group, now, "publish")
 }
 
-pub(super) fn group_operator(
+pub(crate) fn group_operator(
     tokens: &dyn TokenStore,
     headers: &HeaderMap,
     group: Uuid7,

@@ -126,7 +126,7 @@ fn audit_base(
     (base, draft)
 }
 
-fn signed_document(
+pub(super) fn signed_document(
     stack: &ProductionEnrol,
     tenant: TenantId,
     group: Uuid7,
