@@ -720,6 +720,9 @@ pub enum CatalogState {
 /// The signing state: embedded signatures and catalogs folded together.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SigningState {
+    /// Strongest confirmed signer issue among embedded signatures and SHA-2 catalog matches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signer_issue: Option<crate::authenticode::SignerIssue>,
     /// The verdict.
     pub state: SigningStateKind,
     /// The embedded signatures.

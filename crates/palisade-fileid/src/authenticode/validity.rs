@@ -76,7 +76,7 @@
 #![forbid(unsafe_code)]
 
 use palisade_core::VerificationError;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::chain::{CertificatePin, ChainReport, TrustConfig};
 use super::eku;
@@ -84,8 +84,8 @@ use super::revocation::{
     CertRevocation, Coverage, CrlCache, RevocationFailure, RevocationSet, RevokedCertificate,
 };
 use super::signature::{
-    BadSignature, KeyAlgorithm, SignatureInfo, SignatureReport, SignatureStatus, SigningState,
-    Unsupported,
+    BadSignature, KeyAlgorithm, SignatureInfo, SignatureReport, SignatureStatus, SignatureWarning,
+    SigningState, Unsupported,
 };
 use super::timestamp::{TimestampBudget, TimestampInfo, TimestampStatus, verify_timestamps_within};
 use super::trust::{
@@ -366,11 +366,25 @@ pub enum ValidityWarning {
     },
 }
 
+/// Positive evidence about an authenticated signer at verification time, for review.
+/// Ordered so an effective certificate revocation takes precedence over expiry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignerIssue {
+    /// The leaf expired without a verified timestamp inside its validity period.
+    ExpiredLeaf,
+    /// An effective revocation of a certificate in the signing chain.
+    RevokedChain,
+}
+
 /// One signature's validity verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SignatureValidity {
     /// The signature: an index into [`SignatureReport::signatures`].
     pub signature: usize,
+    /// A confirmed signer issue. Absence makes no assertion of trust.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signer_issue: Option<SignerIssue>,
     /// Every timestamp, verified.
     pub timestamps: Vec<TimestampInfo>,
     /// The timestamp that gives the trusted signing time: an index into
@@ -698,8 +712,10 @@ impl Judge<'_, '_> {
         }
 
         let error = v.failures.first().copied().unwrap_or(VerificationError::Ok);
+        let signer_issue = signer_issue(sig, signer, &v.failures, &timestamps, self.effective_now);
         SignatureValidity {
             signature: sig.index,
+            signer_issue,
             timestamps,
             trusted_timestamp: trusted,
             signing_time,
@@ -980,6 +996,46 @@ impl Judge<'_, '_> {
         }
         v.fail_unless(error, IgnoreFlag::IgnoreExpiry);
     }
+}
+
+/// Review evidence uses the leaf's own dates and every verified timestamp. A
+/// chain-wide expiry error could instead describe an intermediate or a future leaf.
+fn signer_issue(
+    sig: &SignatureInfo,
+    signer: Option<&SignerTrust>,
+    failures: &[VerificationError],
+    timestamps: &[TimestampInfo],
+    now: i64,
+) -> Option<SignerIssue> {
+    let signer = signer.filter(|s| s.trusted && sig.status.is_valid())?;
+    if failures.contains(&VerificationError::Revoked) {
+        return Some(SignerIssue::RevokedChain);
+    }
+    let leaf = signer.chain.as_ref()?.leaf_cert()?;
+    if now <= leaf.not_after
+        || sig.warnings.iter().any(|w| {
+            matches!(
+                w,
+                SignatureWarning::LimitReached | SignatureWarning::WarningsTruncated
+            )
+        })
+    {
+        return None;
+    }
+    for ts in timestamps {
+        match ts.status {
+            TimestampStatus::NotChecked
+            | TimestampStatus::Unsupported(_)
+            | TimestampStatus::TsaRevocationUnknown => return None,
+            TimestampStatus::Valid
+                if ts.earliest()? >= leaf.not_before && ts.latest()? <= leaf.not_after =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    Some(SignerIssue::ExpiredLeaf)
 }
 
 /// The certificates whose validity periods are checked: the full chain,

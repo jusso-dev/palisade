@@ -81,6 +81,29 @@ fn signing_presence_requires_observed_evidence() {
 }
 
 #[test]
+fn signer_issue_requires_an_explicit_computed_verdict() {
+    let mut m = Rec::pe(sha(1), "exe").map().clone();
+    for state in [
+        json!({"status":"computed","value":{"verification_error":"expired", "expired_now":true}}),
+        json!({"status":"unavailable","value":{"signer_issue":"revoked_chain"}}),
+        json!({"status":"computed","value":{"state":"unsigned","signer_issue":"revoked_chain"}}),
+        json!({"status":"computed","value":{"state":"untrusted","signer_issue":"future_value"}}),
+        json!({"status":"computed","value":{"state":"untrusted","signer_issue":{"revoked_chain":null}}}),
+    ] {
+        m.insert("signing_state".to_owned(), state);
+        assert_eq!(FileFacts::from_map(&m).signer_issue, None);
+    }
+    let legacy = serde_json::to_value(FileFacts::default()).unwrap();
+    assert!(legacy.get("signer_issue").is_none());
+    assert_eq!(
+        serde_json::from_value::<FileFacts>(legacy)
+            .unwrap()
+            .signer_issue,
+        None
+    );
+}
+
+#[test]
 fn kinds_follow_the_classifier() {
     let k = |r: Rec| FileFacts::from_content(&r.content()).kind;
     assert_eq!(k(Rec::pe(sha(1), "dll")), Some(FileKind::Dll));

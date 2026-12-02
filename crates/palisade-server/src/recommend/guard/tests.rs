@@ -165,7 +165,7 @@ fn g009_weak_hashes_alone_are_blocked() {
 }
 
 #[test]
-fn g010_revoked_signers_are_held() {
+fn g010_configured_publisher_list_is_a_separate_reason_for_review() {
     let r = rule(json!({"all": [
         crit("signer.publisher", "equals", &["Vendor"]),
         crit("meta.product_name", "equals", &["Suite"]),
@@ -173,10 +173,9 @@ fn g010_revoked_signers_are_held() {
     let mut s = Settings::default();
     assert!(check_rule(&r, &s).is_empty());
     s.revoked_publishers.insert("Vendor".into());
-    assert_eq!(
-        ids_of(&check_rule(&r, &s)),
-        [GuardId::RevokedOrExpiredSigner]
-    );
+    let results = check_rule(&r, &s);
+    assert_eq!(ids_of(&results), [GuardId::RevokedOrExpiredSigner]);
+    assert!(results[0].message.contains("configured"));
 }
 
 #[test]
@@ -497,6 +496,49 @@ fn g006_checks_the_files_each_proposal_would_allow() {
     assert!(risk[0].message.contains(&sha(2).to_string()));
     ev.files.get_mut(&sha(2)).unwrap().masquerade = 49;
     assert!(findings(&ev, publisher).is_empty());
+}
+
+#[test]
+fn g010_checks_each_covered_hash_including_additional_matches() {
+    use palisade_fileid::authenticode::SignerIssue;
+    let mut ev = signed_ev(&[1, 2], 3);
+    // An agent's per-certificate expiry relaxation can retain publisher facts
+    // while still reporting an expired leaf for review.
+    let mut other = ev.files[&sha(1)].clone();
+    other.sha256 = Some(sha(2));
+    other.signer_issue = Some(SignerIssue::ExpiredLeaf);
+    ev.files.insert(sha(2), other);
+    let rec = rec_of(&ev);
+    assert_eq!(rec.evidence.files, [sha(1)]);
+    let proposals = || std::iter::once(&rec.chosen).chain(&rec.alternatives);
+    let hash = proposals().find(|p| p.identity == Identity::Hash).unwrap();
+    let publisher = proposals()
+        .find(|p| p.identity == Identity::PublisherProduct)
+        .unwrap();
+    assert!(hash.also_allows.is_empty());
+    assert_eq!(publisher.also_allows, [sha(2)]);
+    let dest = Destination::default();
+    let settings = Settings::default();
+    let findings = |ev: &Evidence, proposal: &Proposal| {
+        check_proposal(&rec, proposal, &ctx(ev, &dest, None, None), &settings)
+            .into_iter()
+            .filter(|r| r.id == GuardId::RevokedOrExpiredSigner)
+            .collect::<Vec<_>>()
+    };
+    assert!(findings(&ev, hash).is_empty());
+    let extra = findings(&ev, publisher);
+    assert_eq!(extra.len(), 1);
+    assert!(extra[0].message.contains(&sha(2).to_string()));
+    // Recheck the same proposal after its own file also reports a revocation.
+    ev.files.get_mut(&sha(1)).unwrap().signer_issue = Some(SignerIssue::RevokedChain);
+    let both = findings(&ev, publisher);
+    assert_eq!(both.len(), 2);
+    for hash in [sha(1), sha(2)] {
+        assert!(
+            both.iter()
+                .any(|r| r.severity == Severity::Hold && r.message.contains(&hash.to_string()))
+        );
+    }
 }
 
 #[test]

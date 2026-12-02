@@ -35,6 +35,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_core::path::{PathKind, normalize};
+use palisade_fileid::authenticode::SignerIssue;
 use palisade_fileid::identity::MASQUERADE_THRESHOLD;
 use palisade_policy::analysis::identity::{Guaranteed, weakest_identity};
 use palisade_policy::decision::{Outcome, ReasonCode, TraceId};
@@ -248,7 +249,9 @@ impl GuardId {
             }
             Self::OverMatch => "the rule would allow files nobody asked for",
             Self::WeakHash => "SHA-1 and MD5 collisions can be made (ISM-0955)",
-            Self::RevokedOrExpiredSigner => "the signer's certificate is no longer trustworthy",
+            Self::RevokedOrExpiredSigner => {
+                "a covered signer or a listed publisher requires review"
+            }
             Self::KernelPath => "drivers are allowed by signer and hash only (ISM-1746)",
             Self::ExcessiveScope => "evidence from a few devices applied to the whole fleet",
             Self::LowEvidence => "seen on too few devices or days to be sure",
@@ -482,7 +485,7 @@ pub struct Settings {
     /// living-off-the-land binaries. Empty until the tenant or a catalogue
     /// (#78) fills it.
     pub restricted_publishers: BTreeSet<String>,
-    /// Revoked or expired signers, by publisher name (`G010`).
+    /// Tenant-configured publisher names requiring review (`G010`).
     pub revoked_publishers: BTreeSet<String>,
     /// Folders the writable-path scanner (#54) found writable on some
     /// device in scope (`G001`).
@@ -928,7 +931,7 @@ pub fn check_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
     if revoked {
         out.push(settings.result(
             GuardId::RevokedOrExpiredSigner,
-            "the rule trusts a revoked or expired signer".to_owned(),
+            "the rule names a publisher on the configured revoked/expired list".to_owned(),
         ));
     }
     dedup(out)
@@ -1157,6 +1160,27 @@ pub(super) fn check_evidence(
             GuardId::OverMatch,
             "would allow files of another product".to_owned(),
         ));
+    }
+
+    // G010 also applies to a hash fallback for a file whose signer failed.
+    if rules.iter().any(|r| r.action.kind().needs_identity()) {
+        for hash in e.files.iter().chain(also_allows) {
+            let Some(issue) = ctx.evidence.files.get(hash).and_then(|f| f.signer_issue) else {
+                continue;
+            };
+            let reason = match issue {
+                SignerIssue::RevokedChain => {
+                    "a signing certificate chain with an effective revocation"
+                }
+                SignerIssue::ExpiredLeaf => {
+                    "an expired signing leaf without a verified timestamp in its validity period"
+                }
+            };
+            out.push(settings.result(
+                GuardId::RevokedOrExpiredSigner,
+                format!("the file identity for {hash} reports {reason}"),
+            ));
+        }
     }
 
     // G012.

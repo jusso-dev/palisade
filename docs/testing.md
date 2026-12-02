@@ -1335,7 +1335,7 @@ in this test.
 | G007 | Block | Proposed hash denied by the current policy | Current deny names a different hash |
 | G008 | Warn | Other product or more additional matches than the limit | Same product with additional matches exactly at the limit |
 | G009 | Block | MD5 or SHA-1 alone | SHA-256 |
-| G010 | Hold | Trusted publisher named on the revoked/expired list | Same publisher and product before listing |
+| G010 | Hold | Covered file with effective signing-chain revocation or expired leaf lacking an in-period verified timestamp. A configured publisher name also triggers review. | Expired leaf with an in-period verified timestamp and no effective revocation |
 | G011 | Block | Path rule applies to drivers, including an unrestricted object class | Same path limited to executables |
 | G012 | Warn | Global destination with evidence on 2 of 100 devices | Same evidence on 2 of 10 |
 | G013 | Warn | Observation period below minimum | Captured evidence or sufficient devices and days |
@@ -1355,6 +1355,27 @@ See the [rule and recommendation fixtures](../crates/palisade-server/src/recomme
 [G017–G018 catalogue fixtures](../crates/palisade-server/src/catalogue/tests.rs),
 [G020 baseline route fixtures](../crates/palisade-server/src/baseline/tests.rs)
 and [HTTP floor matrix](../crates/palisade-server/src/recommend/routes/tests/guardrail_floors.rs).
+
+The [G010 HTTPS test](../crates/palisade-server/tests/enrol/signer_evidence.rs)
+uses signed PE fixtures, test code-signing and timestamp roots, and signed CRLs.
+An enrolled device uploads `IdentityContent` to `/v1/repo/identities`. The server
+checks the reported content hash against the upload key and stores the record
+for the tenant. Investigation reads the computed `signing_state.signer_issue`
+for each covered hash. The message identifies the affected file. Checks also
+cover additional files matched by the selected proposal and SHA-2 catalog
+members whose catalog signature received a validity assessment.
+
+This evidence describes the agent's verification time. Fileid checks the leaf’s
+own validity period, including the accuracy bounds of verified RFC 3161 and
+legacy timestamps. A signer’s claimed signing time cannot excuse expiry.
+An effective certificate revocation takes precedence. An unavailable revocation
+check, a revoked file hash, or a missing legacy field supplies no certificate
+revocation verdict. Catalog lookup’s separate fail-closed `signer_revoked` flag
+alone cannot establish one either. The stock repository uploader’s
+`InventoryFiles::identity` constructs `IdentityContext::untrusted`. Production
+coverage requires wiring policy code-signing and TSA anchors, revocation data,
+and a validity-checked catalog store for catalog members into that path.
+Existing stored identities need a fresh assessment to report new findings.
 
 The G003 route test uses inert process metadata for both ancestor depths.
 It changes the destination or its blocked list after intake, then verifies
@@ -1446,7 +1467,7 @@ the pilot must also contain more eligible items than the configured budget.
 | --- | --- |
 | Guardrails at every rule origin | Recommendation runs, inbox proposals, baseline proposals and scoped authored edits use the server checker. Policy analysis and learning also have their own safety checks. General policy import and consistent qualification across all learning and CLI lint paths remain open. |
 | G001–G004 | G001 checks known writable paths, supplied scanner directories and sighting ACLs. The MachineKeys directory depends on scanner input. G002 checks wildcard depth, roots, share trust and volume type. G004 checks weak name identities. G003 checks proposed parent and grandparent image names against the group’s configured launcher list and checks recorded ancestor paths at intake. Its severity floor is Block. The proposed trusted-launcher exception registry remains open. |
-| G005–G010 | G005/G005b support tenant broad-trust and restricted publisher lists. The restricted list defaults to empty. G006 checks masquerade scores. Advisory reputation and the unsigned, single-device unknown-reputation warning remain open. G007 checks policy denies and replay overrides. G008 checks repository over-match. G009 rejects weak hashes. G010 uses a configured publisher list and needs revoked-leaf and timestamp-aware expiry evidence. |
+| G005–G010 | G005/G005b support tenant broad-trust and restricted publisher lists. The restricted list defaults to empty. G006 checks masquerade scores. Advisory reputation and the unsigned, single-device unknown-reputation warning remain open. G007 checks policy denies and replay overrides. G008 checks repository over-match. G009 rejects weak hashes. G010 checks verified signer evidence on covered files and reports configured publisher-list matches separately. Stock agent trust inputs remain open as described above. |
 | G011–G014 and custom predicates | Driver path, excessive scope, low evidence and developer artifact checks have fixtures. G013 also accepts administrative assertions. G900 evaluates tenant condition trees and catalogue categories. |
 | Queue and review | The development API lists by status and returns history. Inbox supports scoped views, bulk actions with combined replay, identity and allowlist selection. The recommendation queue still needs authenticated administration, group/trust/risk/application/category filters and console views. |
 | Review actions and history | Approval, reasoned hold/reject/dismiss, three dismissal scopes, restore and two distinct approvers for a hold have core support. Editing clears approvals. Generated rules have names and review dates. Review-time name/date editing, configured second-approval guard IDs, and policy-editor integration of review history remain open. |

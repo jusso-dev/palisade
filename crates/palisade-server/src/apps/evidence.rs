@@ -94,6 +94,9 @@ pub struct FileFacts {
     /// Signature presence from the computed signing state.
     #[serde(default)]
     pub signature: SignaturePresence,
+    /// Positive signer evidence reported at fileid verification time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_issue: Option<palisade_fileid::authenticode::SignerIssue>,
     /// The publisher of the trusted signer, if one vouches for the file.
     pub publisher: Option<String>,
     /// The product name the trusted signer's rule would use.
@@ -148,6 +151,7 @@ impl FileFacts {
     pub fn from_map(m: &Map<String, Value>) -> Self {
         let hashes = computed(m.get("hashes"));
         let signing = computed(m.get("signing_state"));
+        let signature = SignaturePresence::from_signing_state(signing);
         let signer = signing
             .filter(|s| s.get("state").and_then(Value::as_str) == Some("trusted"))
             .and_then(|s| s.get("signer"))
@@ -183,7 +187,12 @@ impl FileFacts {
         Self {
             sha256: content_sha256(m),
             kind: file_kind,
-            signature: SignaturePresence::from_signing_state(signing),
+            signature,
+            signer_issue: signing
+                .filter(|_| signature == SignaturePresence::Signed)
+                .and_then(|s| s.get("signer_issue"))
+                .filter(|v| v.is_string())
+                .and_then(|v| Deserialize::deserialize(v).ok()),
             script_kind: kind.and_then(|k| text(k.get("script_kind"))),
             publisher: signer.and_then(|s| text(s.get("publisher_name"))),
             signer_product: signer.and_then(|s| text(s.get("product_name"))),

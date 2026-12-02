@@ -7,6 +7,8 @@
 #[path = "enrol/clone_inventory.rs"]
 mod clone_inventory;
 mod common;
+#[path = "enrol/signer_evidence.rs"]
+mod signer_evidence;
 
 use std::str::FromStr;
 use std::sync::Arc;

@@ -950,6 +950,10 @@ fn expired_catalogs_and_sha1_signatures_vouch_for_nothing() {
     );
     let s = driver.signing_state.computed().unwrap();
     assert_eq!(s.state, SigningStateKind::Untrusted, "{s:?}");
+    assert_eq!(
+        s.signer_issue,
+        Some(palisade_fileid::authenticode::SignerIssue::ExpiredLeaf)
+    );
     assert!(s.signer.is_none());
     let m = &driver.catalog_matches.computed().unwrap()[0];
     assert!(m.trusted, "the signer chains to the trusted CA");

@@ -974,6 +974,7 @@ fn trust_tier(
     let mut matches = Vec::new();
     // Which matches a revoked catalog signer disqualifies.
     let mut usable = Vec::new();
+    let mut signer_issue = None;
     let catalog = match (ctx.catalogs, &found) {
         (Some(store), Some(found)) => {
             for m in &found.matches {
@@ -985,6 +986,11 @@ fn trust_tier(
                 // key sizes, timestamps) was judged and passed: a catalog
                 // whose validity was never judged does not vouch (#50).
                 let validity_ok = m.usable();
+                if !m.relies_on_sha1()
+                    && let Some(v) = &m.record.validity
+                {
+                    signer_issue = signer_issue.max(v.signer_issue);
+                }
                 usable.push(validity_ok && !m.relies_on_sha1() && !signer_revoked && !file_revoked);
                 matches.push(CatalogMatchSummary {
                     catalog_id: m.record.id.as_ref().map(Digest::to_string),
@@ -1070,6 +1076,7 @@ fn trust_tier(
                 .signatures
                 .iter()
                 .find(|v| v.signature == sig.index);
+            signer_issue = signer_issue.max(v.and_then(|v| v.signer_issue));
             summaries.push(SignatureSummary {
                 index: sig.index,
                 kind: match sig.kind {
@@ -1218,6 +1225,7 @@ fn trust_tier(
     );
 
     id.signing_state = Field::Computed(SigningState {
+        signer_issue,
         state,
         embedded,
         embedded_invalid_reason,
