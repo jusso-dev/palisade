@@ -217,6 +217,7 @@ impl Subsystem for Diagnostics {
     fn run(self: Arc<Self>, ctx: SubsystemContext) -> BoxFuture<Result<(), SubsystemError>> {
         Box::pin(async move {
             let err = |e| SubsystemError::new(format!("diagnostic pipe: {e}"));
+            security::allow_interactive_process_query().map_err(err)?;
             let mut listener = security::diagnostic_pipe(true).map_err(err)?;
             let pin = tokio::task::spawn_blocking(CliPin::load)
                 .await

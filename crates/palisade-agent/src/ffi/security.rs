@@ -146,6 +146,101 @@ fn descriptor(sddl: &str) -> io::Result<LocalBuf> {
     Ok(owned)
 }
 
+/// The client pins the service PID and queries the executable through a limited-query
+/// handle. The SCM service ACL and the process object's DACL are separate.
+pub(crate) fn allow_interactive_process_query() -> io::Result<()> {
+    use palisade_fileid::fsctx::{
+        acl::{AceKind, SecurityDescriptor},
+        sid::well_known,
+    };
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Security::{
+            Authorization::{
+                EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SE_KERNEL_OBJECT,
+                SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP,
+                TRUSTEE_W,
+            },
+            CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WinInteractiveSid,
+        },
+        System::Threading::{GetCurrentProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+
+    // SAFETY: the current process pseudo-handle takes no arguments and needs no close.
+    let process = unsafe { GetCurrentProcess() };
+    let mut descriptor = null_mut();
+    let mut acl = null_mut();
+    // SAFETY: both output pointers are valid. The returned descriptor owns
+    // the DACL and stays live until after the merged ACL is applied.
+    win32(unsafe {
+        GetSecurityInfo(
+            process,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &raw mut acl,
+            null_mut(),
+            &raw mut descriptor,
+        )
+    })?;
+    let descriptor = LocalBuf(descriptor);
+    // A null DACL already grants access. Never turn it into a one-entry DACL.
+    if acl.is_null() {
+        return Ok(());
+    }
+    let sd = SecurityDescriptor::from_self_relative(&descriptor_bytes(&descriptor)?)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid service process DACL"))?;
+    if sd.dacl.iter().flatten().any(|ace| {
+        ace.kind == AceKind::Allow
+            && ace.sid == Some(well_known::INTERACTIVE)
+            && ace.mask & PROCESS_QUERY_LIMITED_INFORMATION != 0
+    }) {
+        return Ok(());
+    }
+    let mut bytes = SECURITY_MAX_SID_SIZE;
+    let mut sid = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+    // SAFETY: the aligned SID buffer holds the reported maximum number of bytes.
+    if unsafe {
+        CreateWellKnownSid(
+            WinInteractiveSid,
+            null_mut(),
+            sid.as_mut_ptr().cast(),
+            &raw mut bytes,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: PROCESS_QUERY_LIMITED_INFORMATION,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: 0,
+        Trustee: TRUSTEE_W {
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+            ptstrName: sid.as_mut_ptr().cast(),
+            ..Default::default()
+        },
+    };
+    let mut merged = null_mut();
+    // SAFETY: both ACL and SID outlive this call. Windows allocates the result.
+    win32(unsafe { SetEntriesInAclW(1, &raw const entry, acl, &raw mut merged) })?;
+    let merged = LocalBuf(merged.cast());
+    // SAFETY: the merged ACL stays live. Only this process's DACL is updated.
+    win32(unsafe {
+        SetSecurityInfo(
+            process,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            merged.0.cast(),
+            null(),
+        )
+    })
+}
+
 const PIPE_SDDL: &str = palisade_proto::local::PIPE_SDDL_V1;
 
 /// Creates the versioned local IPC endpoint (`\\.\pipe\palisade.agent.v1`)

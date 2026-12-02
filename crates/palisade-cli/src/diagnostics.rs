@@ -223,8 +223,14 @@ fn live(request: &Request) -> std::io::Result<Reply> {
             .ok_or_else(|| Error::other("PalisadeAgent is not running in its own process"))
     };
     let pid = running_pid()?;
-    let process = PipeServerProcess::open(pid)?;
-    let path = process.image_path()?;
+    let at = |stage: &'static str| {
+        move |error: Error| Error::new(error.kind(), format!("{stage}: {error}"))
+    };
+    let process =
+        PipeServerProcess::open(pid).map_err(at("open service process for identity check"))?;
+    let path = process
+        .image_path()
+        .map_err(at("query service executable path"))?;
     let unverified = || {
         Error::new(
             ErrorKind::PermissionDenied,
@@ -245,8 +251,8 @@ fn live(request: &Request) -> std::io::Result<Reply> {
             .share_mode(1 /* FILE_SHARE_READ */)
             .open(path)
     };
-    let cli = pin(std::env::current_exe()?)?;
-    let image = pin(path)?;
+    let cli = pin(std::env::current_exe()?).map_err(at("open CLI executable"))?;
+    let image = pin(path).map_err(at("open service executable"))?;
     let key = |file: &File| {
         signed_image(file, true)
             .map(|image| image.signer_spki)
