@@ -639,6 +639,8 @@ impl DevServer {
         Some(crate::baseline::routes::DevBaselines {
             tenant: dev_tenant()?,
             store: self.baselines.clone(),
+            review: self.review.clone(),
+            default_group: DEV_GROUP.parse().ok()?,
             devices: Arc::clone(&self.store),
             events: Arc::clone(&self.events),
             repo: Arc::clone(&self.repo),

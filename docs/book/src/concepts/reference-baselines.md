@@ -61,7 +61,9 @@ or execution update, avoiding full recomputation across large baselines.
 Proposals generated from an imported offline scan or a partial inventory are never
 auto-approvable. They carry the dedicated guardrail `G020` (`unverified_baseline`), which has a
 default severity and floor of `hold`. Tenants may raise `G020` to `block` in their guardrail
-settings, and can never lower it below `hold`.
+settings, and can never lower it below `hold`. The baseline recommendations endpoint reads the
+tenant's saved recommendation profile for the default group. Pass `target_group=<group UUID>` to
+preview another destination group's guardrails. A group without a saved profile uses the defaults.
 
 ## Reproducible community reference baselines
 

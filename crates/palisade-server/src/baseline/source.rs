@@ -10,10 +10,9 @@
 //!
 //! Each [`Proposal`] says how far its baseline is trusted. One from an
 //! imported offline scan, or from a partial inventory, is never
-//! auto-approvable, and [`guardrails`] adds a `hold` result to it whatever
-//! the tenant's settings, so auto-apply (#75) never picks it and a person
-//! must approve it. Nothing here publishes: proposals go through
-//! [`crate::recommend::review::intake`] like any other.
+//! auto-approvable. [`guardrails`] emits G020 at the destination profile's
+//! severity. Its `hold` floor requires manual review and a `block` prevents
+//! approval.
 
 use std::collections::BTreeSet;
 

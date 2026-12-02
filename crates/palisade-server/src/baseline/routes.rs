@@ -21,7 +21,8 @@
 //! - `GET /dev/v1/baselines/{a}/diff/{b}`: what image `b` changes against
 //!   image `a`.
 //! - `GET /dev/v1/baselines/{id}/recommendations`: the baseline's rule
-//!   proposals and guardrail results. Add `?simulate=true` to preview the proposed
+//!   proposals and guardrail results for the default group or the `target_group`
+//!   query parameter. Add `simulate=true` to preview the proposed
 //!   allowlist against the baseline's distinct file identities.
 //! - `POST /dev/v1/baselines/{id}/trust-source` with `{"target_arch":"x64"}`:
 //!   compile rules for review from a complete device capture of matching architecture.
@@ -67,7 +68,8 @@ use crate::enrol::inventory::DeviceInventoryStore;
 use crate::enrol::repo::{FileRepository, MemoryRepository};
 use crate::enrol::store::{DeviceRecord, EnrolStore, MemoryStore};
 use crate::problem::Problem;
-use crate::recommend::guard::{self, Destination, Settings};
+use crate::recommend::guard::{self, Destination};
+use crate::recommend::review::store::ReviewStore;
 
 /// What the routes read and write.
 #[derive(Clone)]
@@ -76,6 +78,10 @@ pub struct DevBaselines {
     pub tenant: TenantId,
     /// Where baselines and reports go.
     pub store: Arc<dyn BaselineStore>,
+    /// Recommendation profiles shared with the review routes.
+    pub review: Arc<dyn ReviewStore>,
+    /// Destination for proposals when no target group is requested.
+    pub default_group: Uuid7,
     /// The enrolled devices.
     pub devices: Arc<MemoryStore>,
     /// The agents' events.
@@ -660,14 +666,34 @@ async fn recommendations(
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let simulate = match query(raw.as_deref()).get("simulate").map(String::as_str) {
+    let query = query(raw.as_deref());
+    let simulate = match query.get("simulate").map(String::as_str) {
         None | Some("false") => false,
         Some("true") => true,
         Some(_) => return problem(StatusCode::BAD_REQUEST, "`simulate` must be true or false"),
     };
+    let group = match query.get("target_group").map(|id| id.parse()).transpose() {
+        Ok(group) => group.unwrap_or(s.default_group),
+        Err(_) => return problem(StatusCode::BAD_REQUEST, "`target_group` must be a UUIDv7"),
+    };
     let b = match load(&s, &id).await {
         Ok(b) => b,
         Err(r) => return r.into_response(),
+    };
+    let settings = match s.review.group_profile(s.tenant, group).await {
+        Ok(profile) => profile.map(|p| p.guardrails).unwrap_or_default(),
+        Err(e) => {
+            tracing::error!(error = %e, "recommendation profile lookup failed");
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The review store failed.",
+            );
+        }
+    };
+    let destination = Destination {
+        group: Some(group),
+        devices: crate::lookback::routes::group_devices(&s.devices, s.tenant, group).len(),
+        ..Destination::default()
     };
     let now = s.clock.now();
     let ran = tokio::task::spawn_blocking(move || {
@@ -679,8 +705,6 @@ async fn recommendations(
             })
         };
         let (proposals, ev) = source::propose(&b, None, now, &mut next);
-        let destination = Destination::default();
-        let settings = Settings::default();
         let out: Vec<serde_json::Value> = proposals
             .iter()
             .map(|p| {

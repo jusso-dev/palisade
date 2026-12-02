@@ -13,6 +13,8 @@ use super::*;
 use crate::apps::fixture::{Rec, at, device, sha, uuid};
 use crate::enrol::repo::{FileRepository, MemoryRepository};
 use crate::enrol::store::{DeviceRecord, EnrolStore, MemoryStore};
+use crate::recommend::guard::{GuardId, Severity};
+use crate::recommend::profile::GroupProfile;
 use palisade_proto::comms::KeyProtection;
 
 fn tenant() -> TenantId {
@@ -787,6 +789,8 @@ fn dev() -> Dev {
         routes: routes::DevBaselines {
             tenant: tenant(),
             store: Arc::new(MemoryBaselines::default()),
+            review: Arc::new(crate::recommend::review::store::MemoryReview::default()),
+            default_group: uuid(0xbb),
             devices: Arc::clone(&devices),
             events: Arc::new(crate::enrol::MemoryEvents::default()),
             repo: Arc::clone(&repo),
@@ -841,6 +845,92 @@ fn preview_trust(id: &str, arch: &str) -> Request<Body> {
     request
 }
 
+async fn assert_baseline_guardrail(
+    app: &axum::Router,
+    id: &str,
+    query: &str,
+    source: BaselineSource,
+    severity: Option<&str>,
+) {
+    let (status, result, _) = call(
+        app,
+        get(&format!("/dev/v1/baselines/{id}/recommendations{query}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let proposals = result["recommendations"].as_array().unwrap();
+    assert!(!proposals.is_empty());
+    for row in proposals {
+        let p = &row["proposal"];
+        assert_eq!(p["baseline"], id);
+        assert_eq!(p["source"], source.as_str());
+        assert_eq!(p["confidence"], source.confidence());
+        assert_eq!(p["auto_approvable"], severity.is_none());
+        let findings: Vec<_> = row["guardrails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|g| g["id"] == "unverified_baseline")
+            .map(|g| g["severity"].as_str().unwrap())
+            .collect();
+        assert_eq!(findings.as_slice(), severity.as_slice());
+    }
+}
+
+async fn save_baseline_severity(routes: &routes::DevBaselines, group: Uuid7, severity: Severity) {
+    let mut profile = GroupProfile::default();
+    profile
+        .guardrails
+        .set_severity(GuardId::UnverifiedBaseline, severity)
+        .unwrap();
+    routes
+        .review
+        .save_group_profile(routes.tenant, group, profile)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn imported_baseline_uses_the_destination_profile_in_its_own_tenant() {
+    let first = dev().routes;
+    let second = routes::DevBaselines {
+        tenant: TenantId(uuid(0xcc)),
+        ..first.clone()
+    };
+    let group = uuid(0xdd);
+    // Use the same destination ID in both tenants and share the profile store.
+    // A complete offline scan still requires G020.
+    let scan = serde_json::json!({
+        "schema": "palisade.offline-scan.v1", "scanned_at": "2026-11-24T03:15:22Z",
+        "device": {"name": "LAB"}, "entries": [{"path": "tool.exe", "sha256": sha(1)}]
+    });
+    for (routes, severity) in [(&first, Severity::Block), (&second, Severity::Hold)] {
+        save_baseline_severity(routes, group, severity).await;
+    }
+    for (routes, expected) in [(first, "block"), (second, "hold")] {
+        let app = routes.routes();
+        let (status, body, _) = call(
+            &app,
+            post("/dev/v1/baselines/import?name=Lab", scan.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["baseline"]["partial"], false);
+        let id = body["baseline"]["id"].as_str().unwrap();
+        assert_baseline_guardrail(
+            &app,
+            id,
+            &format!("?target_group={group}"),
+            BaselineSource::OfflineScan,
+            Some(expected),
+        )
+        .await;
+        assert_baseline_guardrail(&app, id, "", BaselineSource::OfflineScan, Some("hold")).await;
+        let bad = format!("/dev/v1/baselines/{id}/recommendations?target_group=invalid");
+        assert_eq!(call(&app, get(&bad)).await.0, StatusCode::BAD_REQUEST);
+    }
+}
+
 /// The acceptance scenario of #77: capture a baseline from a template
 /// device, assign it to a group of clones, install an extra application
 /// on two of them, and the drift report lists exactly that application's
@@ -848,6 +938,7 @@ fn preview_trust(id: &str, arch: &str) -> Request<Body> {
 #[tokio::test]
 async fn dev_routes_capture_drift_and_alert() {
     let d = dev();
+    save_baseline_severity(&d.routes, d.routes.default_group, Severity::Block).await;
     let app = d.routes.clone().routes();
     let image = [
         (1, r"C:\Windows\System32\kernel.dll", "dll"),
@@ -884,6 +975,7 @@ async fn dev_routes_capture_drift_and_alert() {
     assert_eq!(v["baseline"]["partial"], true);
     assert_eq!(v["reports"].as_array().unwrap().len(), 2);
     let id = v["baseline"]["id"].as_str().unwrap().to_owned();
+    assert_baseline_guardrail(&app, &id, "", BaselineSource::TemplateImage, Some("block")).await;
 
     let (status, refused, _) = call(&app, preview_trust(&id, "x64")).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
@@ -1648,6 +1740,7 @@ async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
     assert_eq!(s, StatusCode::CREATED, "{cap}");
     assert_eq!(cap["baseline"]["partial"], false);
     let baseline_id = cap["baseline"]["id"].as_str().unwrap().to_owned();
+    assert_baseline_guardrail(&app, &baseline_id, "", BaselineSource::TemplateImage, None).await;
 
     let (status, preview, _) = call(&app, preview_trust(&baseline_id, "AMD64")).await;
     assert_eq!(status, StatusCode::OK, "{preview}");
