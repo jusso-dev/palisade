@@ -254,10 +254,22 @@ impl Subsystem for EtwProcessMonitor {
                                 this.counters.os_lost.store(lost, std::sync::atomic::Ordering::Relaxed);
                                 this.set_status(None);
                             }
-                            Err(e) => this.set_status(Some(format!("session query failed: {e}"))),
+                            Err(_) => {
+                                this.set_status(Some(
+                                    palisade_proto::comms::health::ETW_SESSION_LOST.to_owned(),
+                                ));
+                                return Err(SubsystemError::new(
+                                    palisade_proto::comms::health::ETW_SESSION_LOST,
+                                ));
+                            }
                         }
                         if consumer.is_finished() || worker.is_finished() {
-                            return Err(SubsystemError::new("the trace session ended unexpectedly"));
+                            this.set_status(Some(
+                                palisade_proto::comms::health::ETW_SESSION_LOST.to_owned(),
+                            ));
+                            return Err(SubsystemError::new(
+                                palisade_proto::comms::health::ETW_SESSION_LOST,
+                            ));
                         }
                     }
                 }

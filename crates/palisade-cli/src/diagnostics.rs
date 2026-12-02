@@ -1,11 +1,55 @@
-//! Read-only operator diagnostics over `\\.\pipe\palisade.agent.v1`.
-//! Keep caller authorization in the service.
+//! Local admin CLI client over `\\.\pipe\palisade.agent.v1` (#56, #67).
+//!
+//! All caller privilege and break-glass authorisation checks stay in the
+//! service. This module frames canonical v1 requests, enforces bounded replies,
+//! reads auth codes only from files or stdin (never inline flags, #227), and
+//! formats replies in human-readable tables or `--json`.
+use std::path::Path;
 use std::process::ExitCode;
 
 use palisade_proto::local::Request;
+use zeroize::Zeroizing;
 
 #[cfg(any(windows, test))]
 use palisade_proto::local::{MAX_FRAME, Outcome, Reply};
+
+/// Reads a single-line secret/code from `path` (or stdin when `path == "-"`),
+/// trimming trailing CR/LF and wiping the buffer on drop (#227).
+///
+/// # Errors
+///
+/// Returns an error if the file/stdin cannot be read or exceeds 4 KiB.
+pub fn read_secret_file(path: &Path) -> Result<Zeroizing<String>, String> {
+    use std::io::Read as _;
+    let mut buf = Zeroizing::new(String::new());
+    if path == Path::new("-") {
+        std::io::stdin()
+            .take(4096)
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("cannot read secret from stdin: {e}"))?;
+    } else {
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        file.take(4096)
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    }
+    Ok(Zeroizing::new(
+        buf.trim_end_matches(['\r', '\n']).to_owned(),
+    ))
+}
+
+/// Loads an optional `--auth-code-file` into a [`Zeroizing<String>`].
+///
+/// # Errors
+///
+/// Propagates file/stdin read errors.
+pub fn read_auth_code(path: Option<&Path>) -> Result<Zeroizing<String>, String> {
+    match path {
+        Some(p) => read_secret_file(p),
+        None => Ok(Zeroizing::new(String::new())),
+    }
+}
 
 #[cfg(any(windows, test))]
 async fn exchange(
@@ -78,7 +122,48 @@ fn render(request: &Request, reply: &Reply, json: bool) -> String {
                 reply.detail.clone()
             }
         }
+        req if req.uses_json_payload() => render_json_payload(&reply.payload_json, json),
+        _ => reply.detail.clone(),
     }
+}
+
+/// Renders a JSON reply payload either verbatim (pretty JSON) or as a clean
+/// human-readable key/value table.
+pub fn render_json_payload(payload_json: &str, json: bool) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload_json) else {
+        return payload_json.to_owned();
+    };
+    if json {
+        return serde_json::to_string_pretty(&value).unwrap_or_else(|_| payload_json.to_owned());
+    }
+    let Some(map) = value.as_object() else {
+        return payload_json.to_owned();
+    };
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (k, v) in map {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        match v {
+            serde_json::Value::String(s) => {
+                let _ = write!(out, "{k:<18} {s}");
+            }
+            serde_json::Value::Null => {
+                let _ = write!(out, "{k:<18} -");
+            }
+            serde_json::Value::Bool(b) => {
+                let _ = write!(out, "{k:<18} {b}");
+            }
+            serde_json::Value::Number(n) => {
+                let _ = write!(out, "{k:<18} {n}");
+            }
+            other => {
+                let _ = write!(out, "{k:<18} {other}");
+            }
+        }
+    }
+    out
 }
 
 #[cfg(any(windows, test))]
@@ -198,6 +283,7 @@ fn live(request: &Request) -> std::io::Result<Reply> {
         })
 }
 
+/// Runs `request` over the live Windows local IPC pipe (`\\.\pipe\palisade.agent.v1`).
 #[cfg(windows)]
 pub fn run(request: Request, json: bool) -> ExitCode {
     match live(&request) {
@@ -212,10 +298,45 @@ pub fn run(request: Request, json: bool) -> ExitCode {
     }
 }
 
+/// Live IPC is Windows-only; offline fallbacks are handled by the caller when applicable.
 #[cfg(not(windows))]
 pub fn run(_: Request, _: bool) -> ExitCode {
     eprintln!("Live agent diagnostics require the local Windows service.");
     ExitCode::FAILURE
+}
+
+/// Prints version information locally when offline / non-Windows.
+pub fn run_version_offline(json: bool) -> ExitCode {
+    let payload = serde_json::json!({
+        "cli": env!("CARGO_PKG_VERSION"),
+        "ipc_protocol": palisade_proto::local::PROTOCOL_VERSION,
+        "event_schema": palisade_proto::events::CURRENT.to_string(),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+    });
+    println!("{}", render_json_payload(&payload.to_string(), json));
+    ExitCode::SUCCESS
+}
+
+/// Runs local file identity inspection as offline fallback for `pal agent identity <path>`.
+pub fn run_identity_offline(path: &Path, json: bool) -> ExitCode {
+    let ctx = palisade_fileid::identity::IdentityContext::untrusted(0);
+    match palisade_fileid::identity::identify(path, palisade_fileid::identity::Tiers::ALL, &ctx) {
+        Ok(id) => match serde_json::to_string(&id) {
+            Ok(raw) => {
+                println!("{}", render_json_payload(&raw, json));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Cannot serialise file identity: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(e) => {
+            eprintln!("Cannot inspect {}: {e}", path.display());
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +404,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn json_payload_admin_verbs_round_trip_and_render() {
+        let (mut client, mut service) = tokio::io::duplex(512);
+        let req = Request::CommsStatus;
+        let response =
+            Reply::json_ok(r#"{"endpoint":"https://srv:8443","push_connected":true}"#.into());
+        let expected_req = req.encode_frame().unwrap();
+        let server = async {
+            let mut frame = vec![0; expected_req.len()];
+            service.read_exact(&mut frame).await.unwrap();
+            assert_eq!(frame, expected_req);
+            let out = response.encode_frame().unwrap();
+            service.write_all(&out).await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(exchange(&mut client, &req), server);
+        let reply = reply.unwrap();
+        assert_eq!(reply, response);
+        let table = render(&req, &reply, false);
+        assert!(table.contains("endpoint"));
+        assert!(table.contains("https://srv:8443"));
+        let json_out = render(&req, &reply, true);
+        assert!(json_out.contains("\"push_connected\": true"));
+    }
+
+    #[tokio::test]
     async fn refuses_oversize_and_truncated_frames() {
         for length in [0, 65537, u32::MAX, 2] {
             let (mut client, mut service) = tokio::io::duplex(64);
@@ -329,6 +474,7 @@ mod tests {
             (Request::Subsystems, vec![Reconnect, Reconnect], false),
             (Request::Subsystems, vec![Reconnect, Success], true),
             (Request::ConfigShow, vec![Reconnect, Success], true),
+            (Request::Version, vec![Reconnect, Success], true),
         ] {
             let mut remaining = outcomes.into_iter();
             let result = query(&request, || {

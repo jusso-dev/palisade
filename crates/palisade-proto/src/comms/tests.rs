@@ -138,6 +138,8 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: None,
         update_report: None,
@@ -188,6 +190,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         quarantined: false,
         cli_lockout_reset_id: None,
         release_command: None,
+        resync_health: false,
     };
     assert_eq!(reply.interval_s(), MIN_CHECKIN_INTERVAL_S);
     reply.next_checkin_s = u32::MAX;
@@ -533,6 +536,7 @@ fn a_health_detail_round_trips_summarises_and_is_optional() {
         protection: ProtectionStatus::Protected,
         degraded_reasons: BoundedVec::default(),
         subsystems: BoundedVec::new(vec![row(CheckStatus::Ok)]).unwrap(),
+        selftest: None,
     };
     assert_eq!(d.summary(), HealthSummary::Healthy);
     let json = serde_json::to_string(&d).unwrap();
@@ -651,6 +655,7 @@ fn renew_request_signs_opens_and_separates_domains() {
         quarantined: false,
         cli_lockout_reset_id: None,
         release_command: None,
+        resync_health: false,
     };
     let raw = serde_json::to_string(&resp).unwrap();
     assert!(raw.contains("revoked_unlock_nonces"), "{raw}");
@@ -676,6 +681,8 @@ fn check_in_update_fields_round_trip_and_omit_when_none() {
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: Some(Arch::Aarch64),
         update_report: Some(UpdateReport {
@@ -710,11 +717,13 @@ fn check_in_update_fields_round_trip_and_omit_when_none() {
         quarantined: true,
         cli_lockout_reset_id: None,
         release_command: None,
+        resync_health: false,
     };
     let raw = serde_json::to_string(&resp).unwrap();
     assert!(raw.contains("\"update_offer\""), "{raw}");
     assert!(raw.contains("\"revocation_version\":3"), "{raw}");
     assert!(raw.contains("\"quarantined\":true"), "{raw}");
+    assert!(!raw.contains("resync_health"), "{raw}");
     assert_eq!(serde_json::from_str::<CheckInResponse>(&raw).unwrap(), resp);
 }
 
@@ -745,4 +754,104 @@ fn reenrol_request_requires_dual_proof_of_possession() {
     // Wrong new key fails proof check.
     let bad_new = ReenrolRequest::sign(&payload, &other_key, &old_key).unwrap();
     assert_eq!(bad_new.open().unwrap_err(), WireError::BadProof);
+}
+
+#[test]
+fn health_delta_diffs_applies_and_detects_version_mismatch() {
+    use health::{
+        AgentStatus, CheckStatus, HealthDeltaError, HealthDetail, ProtectionStatus, SelftestCheck,
+        SelftestSummary, SubsystemHealth,
+    };
+    let row = |name: &str, status: CheckStatus, msg: Option<&str>, restarts: u32| SubsystemHealth {
+        name: Text::new(name).unwrap(),
+        status,
+        message: msg.map(|m| Text::new(m).unwrap()),
+        restarts,
+    };
+    let base = HealthDetail {
+        native_policies: None,
+        state: AgentStatus::Running,
+        protection: ProtectionStatus::Protected,
+        degraded_reasons: BoundedVec::default(),
+        subsystems: BoundedVec::new(vec![
+            row("config", CheckStatus::Ok, None, 0),
+            row("comms", CheckStatus::Ok, None, 0),
+        ])
+        .unwrap(),
+        selftest: None,
+    };
+    let empty_delta = base.diff(&base, 1);
+    assert!(empty_delta.is_empty());
+    assert_eq!(base.apply_delta(&empty_delta, 1).unwrap(), base);
+
+    let next = HealthDetail {
+        native_policies: None,
+        state: AgentStatus::Degraded,
+        protection: ProtectionStatus::Protected,
+        degraded_reasons: BoundedVec::new(vec![Text::new(health::ETW_SESSION_LOST).unwrap()])
+            .unwrap(),
+        subsystems: BoundedVec::new(vec![
+            row("config", CheckStatus::Ok, None, 0),
+            row(
+                "process-monitor",
+                CheckStatus::Warn,
+                Some("EtwSessionLost"),
+                1,
+            ),
+        ])
+        .unwrap(),
+        selftest: Some(SelftestSummary {
+            ran_at: Timestamp::from_unix_micros(1_800_000_000_000_000).unwrap(),
+            overall: CheckStatus::Warn,
+            checks: BoundedVec::new(vec![SelftestCheck {
+                name: Text::new("etw_liveness").unwrap(),
+                status: CheckStatus::Warn,
+                message: Some(Text::new("session restarted").unwrap()),
+                duration_ms: 12,
+            }])
+            .unwrap(),
+        }),
+    };
+    let delta = base.diff(&next, 1);
+    assert!(!delta.is_empty());
+    assert_eq!(delta.state, Some(AgentStatus::Degraded));
+    assert_eq!(delta.protection, None);
+    assert_eq!(delta.subsystems_changed.len(), 1);
+    assert_eq!(delta.subsystems_removed.len(), 1);
+    assert_eq!(delta.subsystems_removed.as_slice()[0].as_str(), "comms");
+    let json = serde_json::to_string(&delta).unwrap();
+    let decoded: health::HealthDelta = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, delta);
+    assert_eq!(base.apply_delta(&decoded, 1).unwrap(), next);
+    assert_eq!(
+        base.apply_delta(&decoded, 2),
+        Err(HealthDeltaError::VersionMismatch)
+    );
+}
+
+#[test]
+fn collect_diagnostics_command_round_trips_and_clamps_limits() {
+    use repo::{Command, DiagnosticsRequest, MAX_DIAG_BUNDLE_BYTES, MAX_DIAG_ETL_DURATION_S};
+    let id: Uuid7 = "019a0000-0000-7000-8000-000000000042".parse().unwrap();
+    let cmd = Command::CollectDiagnostics(DiagnosticsRequest {
+        id,
+        include_policy: false,
+        redact_pii: true,
+        include_etl: true,
+        etl_duration_s: 9999,
+        support_public_key: Some(Base64::new(vec![0x11; 32]).unwrap()),
+        max_size: u64::MAX,
+        reason: Text::new("incident-123").unwrap(),
+        requested_by: Text::new("secops@example").unwrap(),
+    });
+    let json = serde_json::to_string(&cmd).unwrap();
+    assert!(json.contains("\"collect_diagnostics\""), "{json}");
+    let decoded: Command = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, cmd);
+    assert_eq!(decoded.id(), id);
+    let Command::CollectDiagnostics(req) = decoded else {
+        panic!("expected CollectDiagnostics");
+    };
+    assert_eq!(req.size_limit(), MAX_DIAG_BUNDLE_BYTES);
+    assert_eq!(req.etl_duration_secs(), MAX_DIAG_ETL_DURATION_S);
 }

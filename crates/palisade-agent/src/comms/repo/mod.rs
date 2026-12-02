@@ -48,9 +48,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use palisade_proto::comms::repo::{
-    self, CHUNK_LEN, ChunkReply, Command, FileChunk, FileRefused, FileRequest, HaveIdentities,
-    HaveReply, IdentityContent, IdentityUnavailable, IdentityUpload, LibVersion, MAX_HAVE,
-    MAX_UPLOAD, Observation, RefusalReason, Trigger, UploadIdentities, UploadReply, UploadState,
+    self, CHUNK_LEN, ChunkReply, Command, DiagnosticsRequest, FileChunk, FileRefused, FileRequest,
+    HaveIdentities, HaveReply, IdentityContent, IdentityUnavailable, IdentityUpload, LibVersion,
+    MAX_HAVE, MAX_UPLOAD, Observation, RefusalReason, Trigger, UploadIdentities, UploadReply,
+    UploadState, content_sha256,
 };
 use palisade_proto::comms::{Base64, WireError};
 use palisade_proto::events::{BoundedVec, Sha256Hex, Text, Timestamp};
@@ -746,6 +747,18 @@ pub enum FileOutcome {
     Interrupted(String),
 }
 
+/// Callback used by [`RepoSync`] to collect a redacted (and encrypted) support
+/// bundle when the server sends [`Command::CollectDiagnostics`] (#67).
+pub trait DiagnosticsCollector: Send + Sync {
+    /// Produces the redacted (and encrypted when requested) bundle bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RefusalReason`] reported back to the server if diagnostics
+    /// cannot be collected.
+    fn collect(&self, request: &DiagnosticsRequest) -> Result<Vec<u8>, RefusalReason>;
+}
+
 /// The repository client: the outbox, the upload policy and the file
 /// access.
 pub struct RepoSync<F> {
@@ -754,6 +767,7 @@ pub struct RepoSync<F> {
     /// The `file_upload.*` policy.
     pub policy: FileUploadPolicy,
     files: F,
+    diagnostics: Option<std::sync::Arc<dyn DiagnosticsCollector>>,
     limit: HourlyLimit,
     /// File requests cut off mid-upload, resumed on later rounds until they
     /// complete or are refused.
@@ -807,6 +821,7 @@ impl<F: FileAccess> RepoSync<F> {
             outbox,
             policy,
             files,
+            diagnostics: None,
             limit: HourlyLimit::default(),
             interrupted: Vec::new(),
             unreported: Vec::new(),
@@ -814,6 +829,12 @@ impl<F: FileAccess> RepoSync<F> {
             deferred: Vec::new(),
             misses: BTreeMap::new(),
         }
+    }
+
+    /// Attaches a [`DiagnosticsCollector`] for server-commanded
+    /// [`Command::CollectDiagnostics`] uploads (#67).
+    pub fn set_diagnostics(&mut self, collector: std::sync::Arc<dyn DiagnosticsCollector>) {
+        self.diagnostics = Some(collector);
     }
 
     /// Replaces the file access.
@@ -984,6 +1005,9 @@ impl<F: FileAccess> RepoSync<F> {
                 Command::UploadFile(request) => {
                     Some(self.upload_file(request, transport, now).await)
                 }
+                Command::CollectDiagnostics(request) => {
+                    Some(self.upload_diagnostics(request, transport).await)
+                }
             };
             out.push((c.clone(), outcome));
         }
@@ -1068,6 +1092,131 @@ impl<F: FileAccess> RepoSync<F> {
         tracing::warn!(event = "repo.identity.deferred", sha256 = %sha256, "this identity request waits for the next round");
         self.deferred.push((sha256, recompute));
         true
+    }
+
+    /// Collects and uploads a support bundle requested by
+    /// [`Command::CollectDiagnostics`] over the `#64` chunked upload seam (#67).
+    pub async fn upload_diagnostics(
+        &mut self,
+        request: &DiagnosticsRequest,
+        transport: &impl RepoTransport,
+    ) -> FileOutcome {
+        match self.diagnostics.as_ref() {
+            Some(collector) => match collector.collect(request) {
+                Ok(bytes) => {
+                    let total_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    if total_size > request.size_limit() {
+                        self.refuse_diagnostics(request, RefusalReason::TooLarge, transport)
+                            .await
+                    } else {
+                        let sha256 = content_sha256(&bytes);
+                        self.send_diagnostics_chunks(request, sha256, &bytes, transport)
+                            .await
+                    }
+                }
+                Err(reason) => self.refuse_diagnostics(request, reason, transport).await,
+            },
+            None => {
+                self.refuse_diagnostics(request, RefusalReason::NotAllowed, transport)
+                    .await
+            }
+        }
+    }
+
+    async fn send_diagnostics_chunks(
+        &mut self,
+        request: &DiagnosticsRequest,
+        sha256: Sha256Hex,
+        bytes: &[u8],
+        transport: &impl RepoTransport,
+    ) -> FileOutcome {
+        let total_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let mut offset = 0usize;
+        let mut sent = 0u64;
+        loop {
+            let end = offset.saturating_add(CHUNK_LEN).min(bytes.len());
+            let slice = bytes.get(offset..end).unwrap_or_default();
+            let Ok(data) = Base64::new(slice.to_vec()) else {
+                return FileOutcome::Interrupted("chunk encoding overflow".into());
+            };
+            let chunk = FileChunk {
+                request_id: request.id,
+                sha256,
+                total_size,
+                offset: u64::try_from(offset).unwrap_or(u64::MAX),
+                data,
+            };
+            let reply = match transport.chunk(&chunk).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(
+                        event = "diagnostics.bundle.interrupted",
+                        request = %request.id,
+                        error = %e,
+                        "diagnostics bundle chunk upload interrupted"
+                    );
+                    return FileOutcome::Interrupted(e.to_string());
+                }
+            };
+            sent = sent.saturating_add(u64::try_from(slice.len()).unwrap_or(0));
+            match reply.state {
+                UploadState::Verified => {
+                    tracing::info!(
+                        event = "diagnostics.bundle.uploaded",
+                        request = %request.id,
+                        sha256 = %sha256,
+                        bytes = total_size,
+                        requested_by = request.requested_by.as_str(),
+                        reason = request.reason.as_str(),
+                        "support bundle uploaded"
+                    );
+                    return FileOutcome::Uploaded { sent };
+                }
+                UploadState::HashMismatch => {
+                    tracing::warn!(
+                        event = "diagnostics.bundle.mismatch",
+                        request = %request.id,
+                        "server rejected uploaded support bundle digest"
+                    );
+                    return FileOutcome::ServerMismatch;
+                }
+                UploadState::Partial => {
+                    let Ok(next) = usize::try_from(reply.next_offset) else {
+                        return FileOutcome::Interrupted("invalid server offset".into());
+                    };
+                    if next > bytes.len() || (next == offset && !slice.is_empty()) {
+                        return FileOutcome::Interrupted("server offset did not advance".into());
+                    }
+                    offset = next;
+                }
+            }
+        }
+    }
+
+    async fn refuse_diagnostics(
+        &mut self,
+        request: &DiagnosticsRequest,
+        reason: RefusalReason,
+        transport: &impl RepoTransport,
+    ) -> FileOutcome {
+        tracing::warn!(
+            event = "diagnostics.bundle.refused",
+            request = %request.id,
+            ?reason,
+            requested_by = request.requested_by.as_str(),
+            "support bundle collection refused"
+        );
+        let msg = FileRefused {
+            request_id: request.id,
+            reason,
+        };
+        if let Err(e) = transport.refused(&msg).await {
+            tracing::warn!(error = %e, request = %request.id, "could not report diagnostics refusal");
+            self.unreported.push(msg);
+            FileOutcome::RefusalUnreported(reason)
+        } else {
+            FileOutcome::Refused(reason)
+        }
     }
 
     /// The identity requests waiting for room in the outbox.

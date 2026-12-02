@@ -198,6 +198,8 @@ fn check_in_body() -> Vec<u8> {
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: None,
         update_report: None,
@@ -2928,6 +2930,8 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::new(vec![
             Base64::new(issued.record.nonce.to_vec()).unwrap(),
         ])
@@ -3569,6 +3573,8 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: Some(Arch::X86_64),
         update_report: None,
@@ -3636,6 +3642,8 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: Some(Arch::X86_64),
         update_report: Some(UpdateReport {

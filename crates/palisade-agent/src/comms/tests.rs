@@ -234,6 +234,8 @@ struct State {
     cli_lockout_reset_id: Option<Uuid7>,
     /// Signed release command bytes to deliver on the next check-in (#222).
     release_command: Option<Vec<u8>>,
+    /// Ask the agent for a full health resync on the next check-in reply (#67).
+    resync_health: bool,
 }
 
 struct Server {
@@ -427,6 +429,7 @@ impl Server {
                     quarantined: false,
                     cli_lockout_reset_id,
                     release_command,
+                    resync_health: std::mem::take(&mut s.resync_health),
                 };
                 (200, "application/json", serde_json::to_vec(&reply).unwrap())
             }
@@ -2084,6 +2087,7 @@ async fn check_ins_carry_health_and_a_nudge_checks_in_early() {
         ])
         .unwrap(),
         subsystems: BoundedVec::default(),
+        selftest: None,
     };
     let sent = degraded.clone();
     ctx.health = Some(Arc::new(move || Some(sent.clone())));
@@ -2486,6 +2490,11 @@ async fn deregister_best_effort_notifies_server_and_never_blocks_offline() {
 async fn checkin_propagates_durable_revocations_and_remote_lockout_reset() {
     let env = start("ABCDEFGHJKMN").await;
     let dir = data_dir("checkin-breakglass");
+async fn delta_health_checkins_and_server_resync() {
+    use palisade_proto::comms::health::{AgentStatus, HealthDetail, ProtectionStatus};
+
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("health-delta-resync");
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
@@ -2497,6 +2506,10 @@ async fn checkin_propagates_durable_revocations_and_remote_lockout_reset() {
         &config,
         Box::new(MemoryProtector::new().unwrap()),
         device_facts("ws-01").unwrap(),
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("ws-delta").unwrap(),
         now(),
     )
     .await
@@ -2585,6 +2598,89 @@ async fn checkin_propagates_durable_revocations_and_remote_lockout_reset() {
             .is_empty()
     );
     assert!(ctx.pending_cli_lockout_reset_ack.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn delta_health_checkins_and_server_resync() {
+    use palisade_proto::comms::health::{AgentStatus, HealthDetail, ProtectionStatus};
+
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("health-delta-resync");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let (identity, store) = load_or_enrol(
+        &config,
+        Box::new(MemoryProtector::new().unwrap()),
+        device_facts("ws-01").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    let mut ctx = context_with_environment(
+        &identity,
+        store,
+        &config,
+        None,
+        None,
+        now(),
+        Box::new(palisade_core::test_util::MockEnvironment::default()),
+    )
+    .unwrap();
+
+    let v1 = HealthDetail {
+        native_policies: None,
+        state: AgentStatus::Running,
+        protection: ProtectionStatus::Protected,
+        degraded_reasons: BoundedVec::default(),
+        subsystems: BoundedVec::default(),
+        selftest: None,
+    };
+    let current = Arc::new(Mutex::new(v1.clone()));
+    let reader = Arc::clone(&current);
+    ctx.health = Some(Arc::new(move || Some(reader.lock().unwrap().clone())));
+
+    // 1st check-in: full detail + health_version = 1.
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+
+    // 2nd check-in (state changed to Degraded): sends compact delta, detail = None.
+    // Server replies with resync_health = true.
+    let mut v2 = v1.clone();
+    v2.state = AgentStatus::Degraded;
+    v2.degraded_reasons = BoundedVec::new(vec![Text::new("ETW session lost").unwrap()]).unwrap();
+    *current.lock().unwrap() = v2.clone();
+    env.server.state.lock().unwrap().resync_health = true;
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+
+    // 3rd check-in: honours resync_health and sends full detail again!
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+
+    let check_ins = env.server.state.lock().unwrap().check_ins.clone();
+    assert_eq!(check_ins.len(), 3);
+    // Check-in 0: full detail, no delta, version 1.
+    assert_eq!(check_ins[0].health_version, Some(1));
+    assert_eq!(check_ins[0].detail.as_ref(), Some(&v1));
+    assert!(check_ins[0].health_delta.is_none());
+
+    // Check-in 1: compact delta from 1 -> 2, no full detail.
+    assert!(check_ins[1].health_version.is_none());
+    assert!(check_ins[1].detail.is_none());
+    let delta = check_ins[1]
+        .health_delta
+        .as_ref()
+        .expect("second check-in carries health_delta");
+    assert_eq!(delta.base_version, 1);
+    assert_eq!(delta.version, 2);
+    assert_eq!(v1.apply_delta(delta, 1).unwrap(), v2);
+
+    // Check-in 2: forced full resync at version 3.
+    assert_eq!(check_ins[2].health_version, Some(3));
+    assert_eq!(check_ins[2].detail.as_ref(), Some(&v2));
+    assert!(check_ins[2].health_delta.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

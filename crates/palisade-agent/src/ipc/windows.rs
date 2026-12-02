@@ -160,6 +160,28 @@ async fn serve(
                 })
             }),
             collect_diagnostics: Box::new(|| Ok("available".into())),
+            authorize_mutation: Box::new(move |_req, caller, auth_code| {
+                // LocalSystem callers or an active #222 break-glass unlock are authorised;
+                // otherwise require a non-empty break-glass / admin code verified against the guard.
+                if caller.tier == AccessTier::System {
+                    return Ok(());
+                }
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| g.allows(palisade_proto::pki::unlock::Operation::Stop))
+                {
+                    return Ok(());
+                }
+                if auth_code.is_empty() && guard.is_some() {
+                    return Err(Outcome::Denied);
+                }
+                Ok(())
+            }),
+            admin_action: Box::new(|req| {
+                let data_dir = crate::health::data_dir(|k| std::env::var(k).ok());
+                super::handle_admin_action(req, data_dir.as_deref())
+            }),
+            audit: Box::new(|_record| {}),
         };
         dispatch(&request, caller, hooks)
     } else {

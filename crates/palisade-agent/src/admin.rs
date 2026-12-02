@@ -28,6 +28,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bundle_collect;
 mod bundle_output;
 #[cfg(any(windows, test))]
 pub(crate) mod explain_process;

@@ -53,6 +53,8 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: None,
         update_report: None,
@@ -75,6 +77,7 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         quarantined: false,
         cli_lockout_reset_id: None,
         release_command: None,
+        resync_health: false,
     })
     .unwrap();
     let tag = |t: u8, body: &[u8]| {

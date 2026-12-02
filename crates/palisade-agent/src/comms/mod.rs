@@ -409,6 +409,8 @@ fn context_with_environment(
         pending_revocation_acks: Vec::new(),
         pending_cli_lockout_reset_ack: None,
         pending_release_nonce_ack: None,
+        last_health_sent: None,
+        force_full_health: false,
     })
 }
 

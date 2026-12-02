@@ -14,7 +14,7 @@ use axum::{
 use palisade_proto::{
     comms::{
         HealthSummary,
-        health::{HealthDetail, privacy},
+        health::{HealthDelta, HealthDetail, privacy},
     },
     events::{HostId, TenantId, Timestamp},
 };
@@ -47,7 +47,12 @@ enum Backend {
 }
 
 /// Tenant-scoped storage with one bounded row per authenticated device.
-pub struct Store(Backend);
+pub struct Store {
+    backend: Backend,
+    /// Last applied monotonic health version per `(tenant, device)` for
+    /// delta-only check-in updates (#67).
+    versions: Mutex<BTreeMap<(TenantId, HostId), u64>>,
+}
 
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -57,14 +62,82 @@ impl std::fmt::Debug for Store {
 
 impl Default for Store {
     fn default() -> Self {
-        Self(Backend::Memory(Mutex::default()))
+        Self {
+            backend: Backend::Memory(Mutex::default()),
+            versions: Mutex::default(),
+        }
     }
 }
 
 impl Store {
     /// Uses the migrated runtime database and its tenant-scoped transactions.
     pub fn postgres(db: Database) -> Self {
-        Self(Backend::Postgres(db))
+        Self {
+            backend: Backend::Postgres(db),
+            versions: Mutex::default(),
+        }
+    }
+
+    /// Records a check-in health payload: either a full [`HealthDetail`], a
+    /// compact [`HealthDelta`], or coarse summary only (#67).
+    ///
+    /// Returns `Ok(true)` when the server needs a full resync on the next
+    /// check-in (for example, a delta arrived with no prior baseline or a
+    /// version mismatch).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if scrubbing or persistence fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_checkin(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        now: Timestamp,
+        summary: HealthSummary,
+        detail: Option<&HealthDetail>,
+        health_version: Option<u64>,
+        delta: Option<&HealthDelta>,
+    ) -> Result<bool, DbError> {
+        if let Some(full) = detail {
+            self.record(tenant, device, now, summary, Some(full))
+                .await?;
+            let ver = health_version.unwrap_or(1);
+            self.versions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert((tenant, device), ver);
+            return Ok(false);
+        }
+        if let Some(delta) = delta {
+            let redactor = privacy::health_redactor()
+                .map_err(|_| DbError("health redaction unavailable".into()))?;
+            let scrubbed_delta = privacy::redact_health_delta(redactor, delta);
+            let current_ver = self
+                .versions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&(tenant, device))
+                .copied();
+            let existing = self.read(tenant, device).await?;
+            if let (Some(ver), Some(Some(prev_detail))) =
+                (current_ver, existing.map(|snap| snap.detail))
+                && let Ok(updated) = prev_detail.apply_delta(&scrubbed_delta, ver)
+            {
+                self.record(tenant, device, now, summary, Some(&updated))
+                    .await?;
+                self.versions
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert((tenant, device), scrubbed_delta.version);
+                return Ok(false);
+            }
+            // No matching baseline or version mismatch: record coarse summary and ask for resync.
+            self.record(tenant, device, now, summary, None).await?;
+            return Ok(true);
+        }
+        self.record(tenant, device, now, summary, None).await?;
+        Ok(false)
     }
 
     /// Records an authenticated report. An older or repeated receipt cannot
@@ -85,7 +158,7 @@ impl Store {
             .transpose()
             .map_err(|_| DbError("health redaction unavailable".into()))?;
         let detail_at = detail.as_ref().map(|_| now);
-        match &self.0 {
+        match &self.backend {
             Backend::Memory(rows) => {
                 let mut rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
                 let row = rows.entry((tenant, device)).or_insert_with(|| Snapshot {
@@ -141,7 +214,7 @@ impl Store {
         tenant: TenantId,
         device: HostId,
     ) -> Result<Option<Snapshot>, DbError> {
-        match &self.0 {
+        match &self.backend {
             Backend::Memory(rows) => Ok(rows
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -228,5 +301,129 @@ async fn read(
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use std::str::FromStr;
+
+    use palisade_proto::comms::health::{
+        AgentStatus, CheckStatus, HealthDetail, ProtectionStatus, SubsystemHealth,
+    };
+    use palisade_proto::events::{BoundedVec, Text, Uuid7};
+
+    use super::*;
+
+    fn tenant() -> TenantId {
+        TenantId(Uuid7::from_str("019a0000-0000-7000-8000-0000000000aa").unwrap())
+    }
+
+    fn device() -> HostId {
+        HostId(Uuid7::from_str("019a0000-0000-7000-8000-0000000000bb").unwrap())
+    }
+
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_unix_micros(secs * 1_000_000).unwrap()
+    }
+
+    fn base_detail() -> HealthDetail {
+        HealthDetail {
+            native_policies: None,
+            state: AgentStatus::Running,
+            protection: ProtectionStatus::Protected,
+            degraded_reasons: BoundedVec::default(),
+            subsystems: BoundedVec::new(vec![SubsystemHealth {
+                name: Text::new("etw").unwrap(),
+                status: CheckStatus::Ok,
+                message: None,
+                restarts: 0,
+            }])
+            .unwrap(),
+            selftest: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delta_checkin_applies_and_version_mismatch_requests_resync() {
+        let store = Store::default();
+        let v1 = base_detail();
+
+        // Full check-in establishes baseline v1.
+        let resync = store
+            .record_checkin(
+                tenant(),
+                device(),
+                ts(100),
+                HealthSummary::Healthy,
+                Some(&v1),
+                Some(1),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!resync);
+
+        // Delta from v1 -> v2 transitions state to Degraded without sending a full report.
+        let mut v2 = v1.clone();
+        v2.state = AgentStatus::Degraded;
+        v2.degraded_reasons =
+            BoundedVec::new(vec![Text::new("ETW session lost").unwrap()]).unwrap();
+        let delta = v1.diff(&v2, 1);
+        let resync = store
+            .record_checkin(
+                tenant(),
+                device(),
+                ts(160),
+                HealthSummary::Degraded,
+                None,
+                Some(2),
+                Some(&delta),
+            )
+            .await
+            .unwrap();
+        assert!(!resync);
+
+        let snap = store.read(tenant(), device()).await.unwrap().unwrap();
+        assert_eq!(snap.summary, HealthSummary::Degraded);
+        assert_eq!(snap.detail.as_ref().unwrap(), &v2);
+
+        // Out-of-sync delta (wrong base version 99) triggers resync_health = true.
+        let bad_delta = v2.diff(&v1, 99);
+        let resync = store
+            .record_checkin(
+                tenant(),
+                device(),
+                ts(220),
+                HealthSummary::Healthy,
+                None,
+                Some(100),
+                Some(&bad_delta),
+            )
+            .await
+            .unwrap();
+        assert!(resync);
+        // Stored detail stays at last consistent v2 until resync arrives.
+        let snap = store.read(tenant(), device()).await.unwrap().unwrap();
+        assert_eq!(snap.detail.as_ref().unwrap(), &v2);
+
+        // Full resync restores v1 at version 101 cleanly.
+        let resync = store
+            .record_checkin(
+                tenant(),
+                device(),
+                ts(230),
+                HealthSummary::Healthy,
+                Some(&v1),
+                Some(101),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!resync);
+        let snap = store.read(tenant(), device()).await.unwrap().unwrap();
+        assert_eq!(snap.detail.as_ref().unwrap(), &v1);
     }
 }
