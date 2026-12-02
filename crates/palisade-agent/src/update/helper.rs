@@ -26,7 +26,7 @@ use super::history::{
     LocalUpdateRecord, UpdateEvent, UpdateHistoryStore, UpdateSource, UpdateTimings, clip_reason,
 };
 use super::hooks::{HookChain, HookContext, HookOutcome};
-use super::journal::{TransactionJournal, TransactionPhase, UpdateTransaction};
+use super::journal::{CommitWindow, TransactionJournal, TransactionPhase, UpdateTransaction};
 use super::snapshot::{RollbackCache, file_digests, write_atomic};
 
 /// Default timeout for `msiexec` execution under the helper watchdog (5 minutes).
@@ -686,7 +686,7 @@ where
 
         let installed_at = self.now_ts();
         let commit_start = self.clock.monotonic().0;
-        let window = super::journal::CommitWindow {
+        let window = CommitWindow {
             installed_at,
             timeout_secs: plan.commit_timeout_secs,
         };
@@ -882,9 +882,18 @@ where
                 } else if let Some(window) = tx.commit_window() {
                     Some(window)
                 } else if let Some(timeout_secs) = tx.commit_timeout_secs {
+                    // MSI completed before its completion time was journaled. Bound the
+                    // remaining budget by the durable transaction start, and require
+                    // fresh evidence from recovery. Round down to whole journal seconds.
+                    let recovered_at = self.now_ts();
+                    let remaining = CommitWindow {
+                        installed_at: tx.started_at,
+                        timeout_secs,
+                    }
+                    .remaining(recovered_at);
                     tx.phase = TransactionPhase::VerifyingCommit {
-                        installed_at: self.now_ts(),
-                        commit_timeout_secs: timeout_secs,
+                        installed_at: recovered_at,
+                        commit_timeout_secs: u32::try_from(remaining.as_secs()).unwrap_or(0),
                     };
                     journal.save(&tx)?;
                     tx.commit_window()
@@ -1007,7 +1016,7 @@ where
         Ok(Some(outcome))
     }
 
-    fn commit_deadline(&self, window: super::journal::CommitWindow) -> u64 {
+    fn commit_deadline(&self, window: CommitWindow) -> u64 {
         let remaining = window.remaining(self.now_ts());
         self.clock
             .monotonic()
@@ -1018,7 +1027,7 @@ where
     fn await_commit(
         &mut self,
         expected_version: AgentVersion,
-        window: super::journal::CommitWindow,
+        window: CommitWindow,
         evidence_since: Timestamp,
         deadline: u64,
     ) -> Result<(), String> {

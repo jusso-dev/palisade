@@ -1255,6 +1255,22 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
             UpdateState::Succeeded,
         ),
         (
+            "installing_recovered_one_second_left",
+            TransactionPhase::Installing,
+            Some(v("0.2.0")),
+            true,
+            v("0.1.0"),
+            UpdateState::RolledBack,
+        ),
+        (
+            "installing_recovered_after_window",
+            TransactionPhase::Installing,
+            Some(v("0.2.0")),
+            true,
+            v("0.1.0"),
+            UpdateState::RolledBack,
+        ),
+        (
             "legacy_install_without_signed_timeout",
             TransactionPhase::Installing,
             Some(v("0.2.0")),
@@ -1340,7 +1356,11 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
             rollout: None,
             staged_msi: staged,
             package_sha256: PackageDigests::of(b"msi-v0.2.0").sha256,
-            started_at: ts(2),
+            started_at: match label {
+                "installing_recovered_after_window" => ts(-580),
+                "installing_recovered_one_second_left" => ts(-579),
+                _ => ts(2),
+            },
             commit_timeout_secs: (label != "legacy_install_without_signed_timeout").then_some(600),
             phase,
         };

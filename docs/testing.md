@@ -441,8 +441,10 @@ services and MSI execution. The new one-guest trials still need Windows executio
 During candidate verification the service now checks its live ETW session,
 active policy engine and event spool. The helper requires a fresh check-in and
 passing evidence for the installed candidate within the signed window. Retry
-and restart retain the journaled deadline. Portable tests cover these checks.
-The installed Windows trial remains outstanding.
+and restart retain the journaled deadline. If MSI completes before the helper
+records its completion time, recovery counts elapsed time from the durable
+transaction start. A candidate recovered after that budget expires rolls back.
+Portable tests cover these checks. The installed Windows trial remains outstanding.
 
 Other installed-path dependencies traced at that base include the following.
 
