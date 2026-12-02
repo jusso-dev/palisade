@@ -327,7 +327,7 @@ impl CommsSubsystem {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = health;
     }
 
-    async fn start(&self) -> Result<checkin::CheckInContext, StartError> {
+    pub(super) async fn start(&self) -> Result<checkin::CheckInContext, StartError> {
         let roles = self.role_detector.detect_roles();
         let facts = device_facts_with_roles(&self.hostname, &roles)
             .ok_or_else(|| StartError::BadIdentity("the device facts are invalid".to_owned()))?;

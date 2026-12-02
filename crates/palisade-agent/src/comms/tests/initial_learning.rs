@@ -39,8 +39,6 @@ async fn start_then_disconnect(
         Default::default(),
         Arc::new(BoundedSink::default()),
     ));
-    let contacted = Arc::new(tokio::sync::Notify::new());
-    let reply = contacted.clone();
     let machine = machine.clone();
     let comms = subsystem::CommsSubsystem::new(
         config.clone(),
@@ -49,15 +47,12 @@ async fn start_then_disconnect(
         "pilot".into(),
     )
     .with_mode(mode.clone())
-    .with_enrolling_cache(cache.clone())
-    .with_server_time(Arc::new(move |_| reply.notify_one()));
-    let (ctx, stop) = test_context("comms");
-    let task = tokio::spawn(Arc::new(comms).run(ctx));
-    tokio::time::timeout(Duration::from_secs(15), contacted.notified())
-        .await
-        .unwrap();
-    stop();
-    task.await.unwrap().unwrap();
+    .with_enrolling_cache(cache.clone());
+    // Disconnect after one authenticated round. Only the offline expiry
+    // assertions below depend on elapsed time.
+    let mut checkin = comms.start().await.unwrap();
+    let round = checkin.round(now()).await;
+    assert!(matches!(round, Round::Ok { .. }), "{round:?}");
     assert_eq!(cache.current().policy_version(), 7);
     (mode, cache)
 }
