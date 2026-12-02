@@ -18,7 +18,7 @@ use crate::mode::TrustedTime;
 use crate::policy_cache::{Protector, SharedTrust};
 use palisade_core::platform::Clock;
 use palisade_policy::model::UpdateSettings;
-use palisade_proto::events::{HostId, TenantId, Timestamp};
+use palisade_proto::events::{HostId, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::unlock::recovery::{self, RecoveryScope};
 use palisade_proto::pki::{SkewTolerance, UpdateRootPointer};
 use palisade_proto::update::{
@@ -471,7 +471,7 @@ pub struct UpdateManager {
     recovery: Option<RecoveryIntake>,
     cached_root: Option<(UpdateRootPointer, Vec<u8>)>,
     pending_report: Option<UpdateReport>,
-    last_reported: Option<UpdateReport>,
+    last_reported: Option<(Uuid7, UpdateReport)>,
     admin_requested: bool,
     downgrade_authorised: bool,
     event_sink: Option<UpdateEventSink>,
@@ -763,7 +763,7 @@ impl UpdateManager {
         let started_mono = self.clock.monotonic().0;
         let Some(pointer) = pointer else {
             return self.queue_report(
-                offer.version,
+                offer,
                 UpdateState::Blocked,
                 Some("the trust set names no update root".to_owned()),
             );
@@ -779,7 +779,7 @@ impl UpdateManager {
                 }
                 Err(e) => {
                     return self.queue_report(
-                        offer.version,
+                        offer,
                         UpdateState::Blocked,
                         Some(format!("cannot fetch update root: {e}")),
                     );
@@ -792,7 +792,7 @@ impl UpdateManager {
             Ok(b) => b,
             Err(e) => {
                 return self.queue_report(
-                    offer.version,
+                    offer,
                     UpdateState::Blocked,
                     Some(format!("cannot fetch update manifest: {e}")),
                 );
@@ -800,7 +800,7 @@ impl UpdateManager {
         };
         let Some(now) = time.timestamp(self.clock.monotonic()) else {
             return self.queue_report(
-                offer.version,
+                offer,
                 UpdateState::Blocked,
                 Some("update time unavailable".into()),
             );
@@ -810,7 +810,7 @@ impl UpdateManager {
             Err(e) => {
                 let reason = e.to_string();
                 self.record_terminal_failure(offer, now, started_mono, 0, &reason);
-                return self.queue_report(offer.version, UpdateState::Failed, Some(reason));
+                return self.queue_report(offer, UpdateState::Failed, Some(reason));
             }
         };
 
@@ -836,14 +836,10 @@ impl UpdateManager {
             Err(Blocked::Refused(e)) => {
                 let reason = e.to_string();
                 self.record_terminal_failure(offer, now, started_mono, 0, &reason);
-                return self.queue_report(offer.version, UpdateState::Failed, Some(reason));
+                return self.queue_report(offer, UpdateState::Failed, Some(reason));
             }
             Err(blocked) => {
-                return self.queue_report(
-                    offer.version,
-                    UpdateState::Blocked,
-                    Some(blocked.to_string()),
-                );
+                return self.queue_report(offer, UpdateState::Blocked, Some(blocked.to_string()));
             }
         };
 
@@ -860,7 +856,7 @@ impl UpdateManager {
             Ok(release) => release,
             Err(error) => {
                 let reason = format!("rollback preflight failed: {error}");
-                return self.queue_report(offer.version, UpdateState::Blocked, Some(reason));
+                return self.queue_report(offer, UpdateState::Blocked, Some(reason));
             }
         };
         let staged_path = cache
@@ -877,7 +873,7 @@ impl UpdateManager {
             Downloaded::Verified => {}
             Downloaded::Interrupted(why) => {
                 return self.queue_report(
-                    manifest.version,
+                    offer,
                     UpdateState::Downloading,
                     Some(format!("download interrupted: {why}")),
                 );
@@ -886,7 +882,7 @@ impl UpdateManager {
                 let reason = "downloaded package failed digest verification".to_owned();
                 let dl_ms = self.elapsed_ms(dl_start);
                 self.record_terminal_failure(offer, now, started_mono, dl_ms, &reason);
-                return self.queue_report(manifest.version, UpdateState::Failed, Some(reason));
+                return self.queue_report(offer, UpdateState::Failed, Some(reason));
             }
         }
         let download_ms = self.elapsed_ms(dl_start);
@@ -904,7 +900,7 @@ impl UpdateManager {
                 .stage(&self.data_dir, self.device, scope, transport, now)
                 .await
         {
-            return self.queue_report(manifest.version, UpdateState::Blocked, Some(error));
+            return self.queue_report(offer, UpdateState::Blocked, Some(error));
         }
         let result = match verify_staged(
             &manifest,
@@ -936,7 +932,7 @@ impl UpdateManager {
         let install_ms = self.elapsed_ms(install_start);
         match result {
             Ok(false) => self.queue_report(
-                manifest.version,
+                offer,
                 UpdateState::Blocked,
                 Some(Blocked::OutsideWindow.to_string()),
             ),
@@ -970,7 +966,7 @@ impl UpdateManager {
                     None,
                 );
                 self.admin_requested = false;
-                self.queue_report(manifest.version, UpdateState::Installing, Some(summary))
+                self.queue_report(offer, UpdateState::Installing, Some(summary))
             }
             Err((state, reason)) => {
                 let timings = UpdateTimings {
@@ -1003,7 +999,7 @@ impl UpdateManager {
                     reason: full_reason.clone(),
                     at: finished_at,
                 });
-                self.queue_report(manifest.version, state, Some(full_reason))
+                self.queue_report(offer, state, Some(full_reason))
             }
         }
     }
@@ -1134,19 +1130,20 @@ impl UpdateManager {
 
     fn queue_report(
         &mut self,
-        version: AgentVersion,
+        offer: &UpdateOffer,
         state: UpdateState,
         reason: Option<String>,
     ) -> Option<UpdateReport> {
         let report = UpdateReport {
-            version,
+            version: offer.version,
             state,
             reason: reason.as_deref().and_then(clip_reason),
         };
-        if self.last_reported.as_ref() == Some(&report) {
+        let observation = (offer.rollout, report.clone());
+        if self.last_reported.as_ref() == Some(&observation) {
             return None;
         }
-        self.last_reported = Some(report.clone());
+        self.last_reported = Some(observation);
         self.pending_report = Some(report.clone());
         let _ = self.history.set_pending_report(Some(report.clone()));
         Some(report)

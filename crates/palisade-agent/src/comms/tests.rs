@@ -42,6 +42,8 @@ mod event_load;
 mod initial_learning;
 mod renewal;
 mod rotation;
+#[cfg(not(windows))] // The disposable MSI signer is not in the Windows OS trust store.
+mod update_refusal;
 mod update_window;
 
 #[derive(Clone, Debug)]

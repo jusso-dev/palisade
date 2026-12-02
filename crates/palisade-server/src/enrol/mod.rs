@@ -1786,8 +1786,22 @@ async fn check_in(
         if let (Some(ur), Some(outcome)) = (update_report, outcome)
             && outcome.recorded
         {
+            // Reasons are bounded endpoint diagnostics. Use the same credential
+            // scrubber as health reports before admitting them to server logs.
+            let failure_reason = ur
+                .reason
+                .as_ref()
+                .filter(|_| ur.state == palisade_proto::update::UpdateState::Failed)
+                .and_then(|reason| {
+                    comms::health::privacy::health_redactor()
+                        .ok()
+                        .map(|r| r.redact(reason.as_str()))
+                });
             tracing::info!(
                 event = "agent.update_report",
+                tenant = %device.tenant.0,
+                rollout = outcome.matched_rollout.as_ref().map(tracing::field::display),
+                reason = failure_reason.as_deref(),
                 device = %device.device.0,
                 version = %ur.version,
                 state = ?ur.state,

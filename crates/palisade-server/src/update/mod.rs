@@ -903,7 +903,9 @@ impl MemoryUpdateStore {
         &self,
         ctx: &DeviceOfferContext,
     ) -> Result<Option<UpdateOffer>, UpdateStoreError> {
-        self.change(ctx.tenant, |state, releases| state.offer(ctx, releases))
+        self.change(ctx.tenant, |state, releases| {
+            state.offer(ctx, releases, None)
+        })
     }
 
     /// Checks the device's committed reservation and both currently verified releases.
@@ -962,7 +964,13 @@ impl MemoryUpdateStore {
         }
         self.change(tenant, |state, releases| {
             let outcome = report.map(|r| state.report(device, r, now));
-            let offer = ctx.and_then(|c| state.offer(c, releases));
+            // A failed report identifies only its version. Until the device
+            // acknowledges this reply, its retry could otherwise count as a
+            // failure of a newly assigned rollout for the same version.
+            let failed_version = report
+                .filter(|r| r.state == UpdateState::Failed)
+                .map(|r| r.version);
+            let offer = ctx.and_then(|c| state.offer(c, releases, failed_version));
             (outcome, offer)
         })
     }
@@ -1090,7 +1098,12 @@ impl MemoryUpdateStore {
 }
 
 impl Decisions {
-    fn offer(&mut self, ctx: &DeviceOfferContext, releases: &Releases) -> Option<UpdateOffer> {
+    fn offer(
+        &mut self,
+        ctx: &DeviceOfferContext,
+        releases: &Releases,
+        failed_version: Option<AgentVersion>,
+    ) -> Option<UpdateOffer> {
         // Evaluate before testing ring membership: the first heartbeat from a
         // wider ring after the soak can receive the offer in this response.
         for rollout in self.rollouts.values_mut().filter(|r| {
@@ -1121,6 +1134,7 @@ impl Decisions {
                     && r.arch == ctx.arch
                     && r.status == RolloutStatus::Active
                     && ctx.running_version >= r.min_from_version
+                    && Some(r.target_version) != failed_version
                     && ctx.running_version < r.target_version
                     && r.device_eligible(ctx.device, ctx.group)
             })

@@ -408,6 +408,33 @@ original device IDs. A reservation with reported progress needs a terminal
 report from that identity to release its slot. The stock agent needs
 the Windows updater helper before it can advertise update capability.
 
+### Verify candidate package refusal
+
+With an update source configured, the agent sends a pending failure on its
+next authenticated check-in. Look for the server's JSON event
+`agent.update_report` with `state=Failed`. Its fields identify the enrolled
+tenant and device, target version, matched rollout and scrubbed failure reason.
+On the development admin listener, `GET /dev/v1/updates/devices/{id}/history`
+returns the device's recorded reason and time. That history survives a server
+restart with the same rollout database.
+
+Run the portable trial on macOS or Linux with the disposable signed installer fixtures.
+
+```sh
+cargo build --locked -p palisade-server --bin palisade-server --example vm_update_source
+cargo test --locked -p palisade-agent --lib enrolled_candidate_verification_failure_reaches_operator -- --ignored
+```
+
+The first trial signs the release manifest over an MSI with a changed cabinet
+stream. Package hashes match and the agent reports
+`update MSI Authenticode signature invalid: no valid primary signature`.
+The second resumes an intact release from a changed partial download and
+reports `downloaded package failed digest verification`. Both trials check
+staging cleanup and zero installer calls. Each reopens the enrolled client,
+replays the pending failure with a competing rollout present, then verifies
+that a fresh attempt on that rollout records its own failure. The native
+Windows trust and installer paths require a Windows guest.
+
 ### Deliver approved recovery grants in production
 
 For `palisade-server serve`, apply PostgreSQL migration 0026 and configure the
