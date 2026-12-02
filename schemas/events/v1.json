@@ -165,6 +165,10 @@
           "$ref": "#/$defs/CacheStats",
           "description": "Identity cache counters."
         },
+        "chain_reset": {
+          "$ref": "#/$defs/ChainReset",
+          "description": "Signed attestation that the device's event hash chain was initialised\nor reset (for example after an agent reinstall) (#63, #220). Since 1.9."
+        },
         "dropped_count": {
           "description": "Events dropped since the last report. Drops are always counted, never\nsilent.",
           "format": "uint64",
@@ -683,6 +687,38 @@
         }
       ]
     },
+    "ChainReset": {
+      "additionalProperties": false,
+      "description": "Signed attestation that the device's event hash chain was initialised or\nrestarted (for example after an agent reinstall) (#63, #220). Since 1.9.",
+      "properties": {
+        "key_spki_sha256": {
+          "description": "SHA-256 of the device public key's DER `SubjectPublicKeyInfo` that\nproduced `signature`.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "previous_seq": {
+          "description": "Previous highest sequence number known before the reset, if any.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "$ref": "#/$defs/Token",
+          "description": "Why the chain was initialised or reset (for example `initial`,\n`reinstall`, `state_lost`)."
+        },
+        "signature": {
+          "description": "Fixed-length ECDSA P-384 (`r ‖ s`, 96 bytes) signature over the\ndomain-separated payload ([`ChainReset::signing_payload`]), encoded\nas lowercase hex.",
+          "pattern": "^[0-9a-f]{192}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason",
+        "key_spki_sha256",
+        "signature"
+      ],
+      "type": "object"
+    },
     "Change": {
       "additionalProperties": false,
       "description": "One change to an object.",
@@ -1179,7 +1215,8 @@
         "tamper.policy.rollback_suspected",
         "learning.item",
         "policy.mode_changed",
-        "policy.native_diagnostic"
+        "policy.native_diagnostic",
+        "agent.chain_reset"
       ],
       "type": "string"
     },
@@ -3325,6 +3362,21 @@
         }
       ]
     },
+    "TimeSource": {
+      "description": "Where an event's timestamp (`ts`) came from (#63). Since 1.9.",
+      "oneOf": [
+        {
+          "const": "system",
+          "description": "The device's local wall clock (the default when omitted).",
+          "type": "string"
+        },
+        {
+          "const": "server_corrected",
+          "description": "Server-corrected UTC timestamp; `local_ts` preserves the original\nunadjusted local wall-clock reading.",
+          "type": "string"
+        }
+      ]
+    },
     "Timestamp": {
       "description": "An RFC 3339 UTC timestamp with exactly six fractional digits and `Z`.",
       "format": "date-time",
@@ -4824,6 +4876,28 @@
       }
     },
     {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "agent.chain_reset"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "category": {
+            "const": "agent"
+          }
+        },
+        "required": [
+          "agent"
+        ]
+      }
+    },
+    {
       "else": {
         "required": [
           "prev_hash"
@@ -5357,6 +5431,67 @@
       "if": {
         "properties": {
           "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "time_source"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "local_ts"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "agent": {
+            "not": {
+              "required": [
+                "chain_reset"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
             "pattern": "^1\\.(0)\\.(0|[1-9][0-9]*)$"
           }
         },
@@ -5510,6 +5645,29 @@
       "if": {
         "properties": {
           "schema_version": {
+            "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "event_type": {
+            "not": {
+              "enum": [
+                "agent.chain_reset"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
             "pattern": "^1\\.(0)\\.(0|[1-9][0-9]*)$"
           }
         },
@@ -5640,6 +5798,30 @@
           }
         }
       }
+    },
+    {
+      "else": {
+        "not": {
+          "required": [
+            "local_ts"
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "time_source": {
+            "const": "server_corrected"
+          }
+        },
+        "required": [
+          "time_source"
+        ]
+      },
+      "then": {
+        "required": [
+          "local_ts"
+        ]
+      }
     }
   ],
   "description": "One canonical event.\n\nField order here is the serialisation order, so [`Event::to_canonical_json`]\nis deterministic.",
@@ -5727,6 +5909,10 @@
       "$ref": "#/$defs/Learning",
       "description": "A learning candidate and what happened to it. Since 1.5."
     },
+    "local_ts": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "The device's unadjusted local wall-clock timestamp when `time_source`\nis `server_corrected` (#63). Since 1.9."
+    },
     "mode": {
       "$ref": "#/$defs/EventMode",
       "description": "The enforcement mode, where one applies."
@@ -5775,7 +5961,7 @@
     "schema_version": {
       "$ref": "#/$defs/SchemaVersion",
       "description": "The schema version of this event.",
-      "pattern": "^1\\.(0|1|2|3|4|5|6|7|8)\\.(0|[1-9][0-9]*)$"
+      "pattern": "^1\\.(0|1|2|3|4|5|6|7|8|9)\\.(0|[1-9][0-9]*)$"
     },
     "script": {
       "$ref": "#/$defs/Script",
@@ -5798,6 +5984,10 @@
     "tenant_id": {
       "$ref": "#/$defs/TenantId",
       "description": "The tenant."
+    },
+    "time_source": {
+      "$ref": "#/$defs/TimeSource",
+      "description": "Where `ts` came from: absent (or `system`) means the device's own wall\nclock; `server_corrected` means the agent adjusted `ts` using an\nauthenticated server offset because local skew exceeded 2 minutes, and\npreserved the device's raw wall clock in `local_ts` (#63). Since 1.9."
     },
     "ts": {
       "$ref": "#/$defs/Timestamp",
@@ -5831,5 +6021,5 @@
   ],
   "title": "Palisade canonical event",
   "type": "object",
-  "x-schema-version": "1.8.0"
+  "x-schema-version": "1.9.0"
 }

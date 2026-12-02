@@ -392,6 +392,7 @@ fn context_with_environment(
         inventory_worker: None,
         last_identity_sync: None,
         last_inventory_sync: None,
+        last_hits_sync: None,
         metered: checkin::cellular,
         health: None,
         tenant_id: Some(identity.tenant),

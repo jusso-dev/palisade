@@ -129,11 +129,13 @@ pub enum EventType {
     PolicyModeChanged,
     /// `policy.native_diagnostic`: The OS reported a code integrity or rule-collection diagnostic.
     PolicyNativeDiagnostic,
+    /// `agent.chain_reset`: The device event hash chain was initialised or reset (for example after reinstall), signed by the device key.
+    AgentChainReset,
 }
 
 impl EventType {
     /// Every registered type, in registry order.
-    pub const ALL: [Self; 61] = [
+    pub const ALL: [Self; 62] = [
         Self::ExecDecision,
         Self::LibraryDecision,
         Self::DriverDecision,
@@ -195,6 +197,7 @@ impl EventType {
         Self::LearningItem,
         Self::PolicyModeChanged,
         Self::PolicyNativeDiagnostic,
+        Self::AgentChainReset,
     ];
 
     /// The dotted name.
@@ -262,6 +265,7 @@ impl EventType {
             Self::LearningItem => "learning.item",
             Self::PolicyModeChanged => "policy.mode_changed",
             Self::PolicyNativeDiagnostic => "policy.native_diagnostic",
+            Self::AgentChainReset => "agent.chain_reset",
         }
     }
 
@@ -330,6 +334,7 @@ impl EventType {
             Self::LearningItem => Category::Policy,
             Self::PolicyModeChanged => Category::Policy,
             Self::PolicyNativeDiagnostic => Category::Policy,
+            Self::AgentChainReset => Category::Agent,
         }
     }
 
@@ -398,6 +403,7 @@ impl EventType {
             Self::LearningItem => Severity::clamped(2),
             Self::PolicyModeChanged => Severity::clamped(5),
             Self::PolicyNativeDiagnostic => Severity::clamped(2),
+            Self::AgentChainReset => Severity::clamped(7),
         }
     }
 
@@ -466,6 +472,7 @@ impl EventType {
             Self::LearningItem => &[FieldSet::File, FieldSet::Learning],
             Self::PolicyModeChanged => &[FieldSet::ModeChange],
             Self::PolicyNativeDiagnostic => &[],
+            Self::AgentChainReset => &[FieldSet::Agent],
         }
     }
 
@@ -534,6 +541,7 @@ impl EventType {
             Self::LearningItem => false,
             Self::PolicyModeChanged => false,
             Self::PolicyNativeDiagnostic => false,
+            Self::AgentChainReset => false,
         }
     }
 
@@ -602,6 +610,7 @@ impl EventType {
             Self::LearningItem => SchemaVersion::new(1, 5, 0),
             Self::PolicyModeChanged => SchemaVersion::new(1, 6, 0),
             Self::PolicyNativeDiagnostic => SchemaVersion::new(1, 8, 0),
+            Self::AgentChainReset => SchemaVersion::new(1, 9, 0),
         }
     }
 
@@ -670,6 +679,7 @@ impl EventType {
             Self::LearningItem => "A file seen during a learning window was learned, or put in the not-learned queue for a decision.",
             Self::PolicyModeChanged => "The device's enforcement mode changed.",
             Self::PolicyNativeDiagnostic => "The OS reported a code integrity or rule-collection diagnostic.",
+            Self::AgentChainReset => "The device event hash chain was initialised or reset (for example after reinstall), signed by the device key.",
         }
     }
 }

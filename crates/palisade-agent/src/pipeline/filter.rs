@@ -17,14 +17,19 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
+use palisade_policy::model::{
+    AllowedEventsMode, EventFieldPredicate, EventFilterExpr, EventFilterOp, LogLevel,
+    PolicyDocument,
+};
 use palisade_policy::trace::privacy::{RedactionError, Redactor};
 use palisade_proto::events::{
     Event, EventType, LongText, Name, Outcome, RuleId, TenantId, Timestamp,
 };
 use palisade_proto::secrets::sha256_hex;
 
-use super::aggregate::AllowedMode;
+use super::aggregate::{AggregateSettings, AllowedMode};
 use super::segment::Class;
 use crate::telemetry::cmdline::{DEFAULT_PATTERNS, MAX_CMDLINE_CHARS};
 
@@ -56,6 +61,26 @@ pub enum DropField {
     HostFqdn,
     /// `script.text`.
     ScriptText,
+}
+
+impl DropField {
+    /// Parses a dotted policy field name into a [`DropField`].
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim() {
+            "process.cmdline" => Some(Self::ProcessCmdline),
+            "process.parent.cmdline" => Some(Self::ParentCmdline),
+            "user.session.client_hostname" => Some(Self::ClientHostname),
+            "user.session.client_ip" => Some(Self::ClientIp),
+            "user.name" => Some(Self::UserName),
+            "user.domain" => Some(Self::UserDomain),
+            "user.upn" => Some(Self::UserUpn),
+            "host.name" => Some(Self::HostName),
+            "host.fqdn" => Some(Self::HostFqdn),
+            "script.text" => Some(Self::ScriptText),
+            _ => None,
+        }
+    }
 }
 
 /// Privacy and redaction profile applied inside the pipeline before
@@ -111,6 +136,44 @@ impl RedactionProfile {
             username_salt,
             drop_fields,
         })
+    }
+
+    /// Builds a redaction profile from signed policy `settings.events` (#63).
+    /// Invalid regex patterns fall back to mandatory built-in patterns rather
+    /// than weakening redaction.
+    #[must_use]
+    pub fn from_policy(doc: &PolicyDocument, username_salt: String) -> Self {
+        let Some(events) = doc.policy.settings.events.as_ref() else {
+            return Self {
+                username_salt,
+                ..Self::default()
+            };
+        };
+        let drop_fields: BTreeSet<DropField> = events
+            .drop_fields
+            .iter()
+            .filter_map(|name| DropField::parse(name))
+            .collect();
+        match Self::new(
+            &events.redact_cmdline_patterns,
+            events.hash_usernames,
+            username_salt.clone(),
+            drop_fields.clone(),
+        ) {
+            Ok(profile) => profile,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "policy redact_cmdline_patterns failed to compile; keeping mandatory built-in patterns"
+                );
+                Self {
+                    hash_usernames: events.hash_usernames,
+                    username_salt,
+                    drop_fields,
+                    ..Self::default()
+                }
+            }
+        }
     }
 
     /// Applies redaction, username pseudonymisation, and field drops in place
@@ -193,7 +256,8 @@ fn pseudonymize_user(tenant: TenantId, salt: &str, raw: &str) -> Option<Name> {
     Name::new(format!("sha256:{prefix}")).ok()
 }
 
-/// Per-event-type, per-extension, and per-rule event filtering (#63, #197).
+/// Per-event-type, per-extension, AND/OR field exclusion, and per-rule event
+/// filtering (#63, #197).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EventFilter {
     /// Event types disabled for non-security/non-block/non-audit traffic.
@@ -201,15 +265,62 @@ pub struct EventFilter {
     /// File extensions (lowercase, with leading `.`, e.g. `".tmp"`) excluded
     /// from non-security/non-block/non-audit traffic.
     pub excluded_extensions: BTreeSet<String>,
+    /// Policy-delivered AND/OR/NOT field exclusion filters applied only to
+    /// non-security/non-block/non-audit traffic (#63, #197).
+    pub exclude_filters: Vec<EventFilterExpr>,
     /// Per-rule `log_allowed` overrides (`AllowedMode`) applied to allowed
     /// decisions matching that rule (#63).
     pub per_rule_log_allowed: BTreeMap<RuleId, AllowedMode>,
-    /// Rules whose events bypass `disabled_types` and `excluded_extensions`
-    /// (`ignore_filters`, #197).
+    /// Rules whose events bypass `disabled_types`, `excluded_extensions`, and
+    /// `exclude_filters` (`ignore_filters`, #197).
     pub ignore_filters_rules: BTreeSet<RuleId>,
 }
 
 impl EventFilter {
+    /// Builds an [`EventFilter`] from a signed [`PolicyDocument`] (#63, #197).
+    #[must_use]
+    pub fn from_policy(doc: &PolicyDocument) -> Self {
+        let mut filter = Self::default();
+        let Some(events) = doc.policy.settings.events.as_ref() else {
+            return filter;
+        };
+        for ty_str in &events.disabled_types {
+            if let Ok(ty) = ty_str.trim().parse::<EventType>() {
+                filter.disabled_types.insert(ty);
+            }
+        }
+        for ext in &events.excluded_extensions {
+            filter.exclude_extension(ext);
+        }
+        filter.exclude_filters = events
+            .exclude_filters
+            .iter()
+            .filter(|expr| expr.valid())
+            .cloned()
+            .collect();
+        for &rule_id in &events.ignore_filters_rules {
+            filter.ignore_filters_rules.insert(rule_id);
+        }
+        if events.allowed_mode == Some(AllowedEventsMode::PerRule) {
+            for rule in doc.rule_sets.iter().flat_map(|rs| &rs.rules) {
+                match rule.effects.log {
+                    Some(LogLevel::Always) => {
+                        filter
+                            .per_rule_log_allowed
+                            .insert(rule.id, AllowedMode::Complete);
+                    }
+                    Some(LogLevel::Never) => {
+                        filter
+                            .per_rule_log_allowed
+                            .insert(rule.id, AllowedMode::Off);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        filter
+    }
+
     /// Normalises and inserts a file extension (for example `"tmp"` or
     /// `".TMP"` → `".tmp"`).
     pub fn exclude_extension(&mut self, ext: &str) {
@@ -246,7 +357,7 @@ impl EventFilter {
             && let Some(path) = event
                 .file
                 .as_ref()
-                .and_then(|f| f.path.as_ref())
+                .and_then(|f| f.path.as_ref().or(f.path_normalised.as_ref()))
                 .map(palisade_proto::events::Text::as_str)
                 .or_else(|| {
                     event
@@ -260,7 +371,9 @@ impl EventFilter {
         {
             return true;
         }
-        false
+        self.exclude_filters
+            .iter()
+            .any(|expr| eval_filter_expr(expr, event, 0))
     }
 
     /// Returns any per-rule `log_allowed` [`AllowedMode`] override for `event`.
@@ -268,6 +381,140 @@ impl EventFilter {
     pub fn allowed_mode_override(&self, event: &Event) -> Option<AllowedMode> {
         let rule_id = event.policy.as_ref().and_then(|p| p.rule_id)?;
         self.per_rule_log_allowed.get(&rule_id).copied()
+    }
+}
+
+/// Derives [`AggregateSettings`] and the `first_seen_ever_full` flag from a
+/// signed [`PolicyDocument`]'s `settings.events` (#63, #197).
+#[must_use]
+pub fn aggregate_settings_from_policy(doc: &PolicyDocument) -> (AggregateSettings, bool) {
+    let mut settings = AggregateSettings::default();
+    let Some(events) = doc.policy.settings.events.as_ref() else {
+        return (settings, false);
+    };
+    if let Some(mode) = events.allowed_mode {
+        settings.allowed = match mode {
+            AllowedEventsMode::Complete => AllowedMode::Complete,
+            AllowedEventsMode::FirstSeen => AllowedMode::FirstSeen,
+            AllowedEventsMode::Summary | AllowedEventsMode::PerRule => AllowedMode::Summary,
+            AllowedEventsMode::Off => AllowedMode::Off,
+        };
+    }
+    if let Some(secs) = events.summary_window_secs {
+        settings.summary_window = Duration::from_secs(u64::from(secs))
+            .clamp(AggregateSettings::MIN_WINDOW, AggregateSettings::MAX_WINDOW);
+    }
+    if let Some(secs) = events.block_dedup_window_secs {
+        settings.dedup_window = Duration::from_secs(u64::from(secs));
+    }
+    (settings, events.first_seen_ever_full)
+}
+
+fn eval_filter_expr(expr: &EventFilterExpr, event: &Event, depth: usize) -> bool {
+    if depth > EventFilterExpr::MAX_DEPTH {
+        return false;
+    }
+    match expr {
+        EventFilterExpr::All(items) => {
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|child| eval_filter_expr(child, event, depth + 1))
+        }
+        EventFilterExpr::Any(items) => items
+            .iter()
+            .any(|child| eval_filter_expr(child, event, depth + 1)),
+        EventFilterExpr::Not(child) => !eval_filter_expr(child, event, depth + 1),
+        EventFilterExpr::Predicate(pred) => eval_predicate(pred, event),
+    }
+}
+
+fn eval_predicate(pred: &EventFieldPredicate, event: &Event) -> bool {
+    let owned: Option<String>;
+    let actual: Option<&str> = match pred.field.as_str() {
+        "event_type" => Some(event.event_type.as_str()),
+        "file.path" => event
+            .file
+            .as_ref()
+            .and_then(|f| f.path.as_ref().or(f.path_normalised.as_ref()))
+            .map(palisade_proto::events::Text::as_str),
+        "file.sha256" => {
+            owned = event
+                .file
+                .as_ref()
+                .and_then(|f| f.hashes.sha256)
+                .map(|h| h.to_string());
+            owned.as_deref()
+        }
+        "file.package_name" => event
+            .file
+            .as_ref()
+            .and_then(|f| f.package_name.as_ref())
+            .map(palisade_proto::events::Text::as_str),
+        "process.image_path" => event
+            .process
+            .as_ref()
+            .and_then(|p| p.image_path.as_ref())
+            .map(palisade_proto::events::Text::as_str),
+        "process.cmdline" => event
+            .process
+            .as_ref()
+            .and_then(|p| p.cmdline.as_ref())
+            .map(palisade_proto::events::Text::as_str),
+        "process.sha256" => {
+            owned = event
+                .process
+                .as_ref()
+                .and_then(|p| p.hashes.sha256)
+                .map(|h| h.to_string());
+            owned.as_deref()
+        }
+        "process.parent.image_path" => event
+            .process
+            .as_ref()
+            .and_then(|p| p.parent.as_ref())
+            .and_then(|p| p.image_path.as_ref())
+            .map(palisade_proto::events::Text::as_str),
+        "user.sid" => event
+            .user
+            .as_ref()
+            .and_then(|u| u.sid.as_ref())
+            .map(|s| s.as_str()),
+        "user.name" => event
+            .user
+            .as_ref()
+            .and_then(|u| u.name.as_ref())
+            .map(palisade_proto::events::Text::as_str),
+        "user.domain" => event
+            .user
+            .as_ref()
+            .and_then(|u| u.domain.as_ref())
+            .map(palisade_proto::events::Text::as_str),
+        "script.path" => event
+            .script
+            .as_ref()
+            .and_then(|s| s.path.as_ref())
+            .map(palisade_proto::events::Text::as_str),
+        "policy.rule_id" => {
+            owned = event
+                .policy
+                .as_ref()
+                .and_then(|p| p.rule_id)
+                .map(|id| id.to_string());
+            owned.as_deref()
+        }
+        _ => None,
+    };
+    let Some(actual) = actual else {
+        return false;
+    };
+    let actual_lower = actual.to_ascii_lowercase();
+    let expected_lower = pred.value.to_ascii_lowercase();
+    match pred.op {
+        EventFilterOp::Equals => actual_lower == expected_lower,
+        EventFilterOp::StartsWith => actual_lower.starts_with(&expected_lower),
+        EventFilterOp::EndsWith => actual_lower.ends_with(&expected_lower),
+        EventFilterOp::Contains => actual_lower.contains(&expected_lower),
     }
 }
 

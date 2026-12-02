@@ -343,7 +343,8 @@ fn with_events(
         Arc::new(live_uploader.clone()),
     )
     .with_clock_jumps(clock.subscribe())
-    .with_server_time(server_time_rx);
+    .with_server_time(server_time_rx)
+    .with_time_sync(Arc::new(crate::platform::OsTimeSync));
     #[cfg(windows)]
     let events = events.with_native_channels(monitor_os, loaded.config.eventlog);
     let events = Arc::new(events);
@@ -364,6 +365,7 @@ fn with_events(
         }
     });
     let cache = Arc::new(cache);
+    events.attach_policy_cache(Arc::clone(&cache));
     let diagnostics = Arc::new(diagnostics::DebugSource::new(&cache));
     if let Some(filter) = LOG_LEVEL.get() {
         filter.attach(Arc::clone(&diagnostics));

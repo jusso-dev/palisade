@@ -358,7 +358,7 @@ fn versions_are_checked_before_fields() {
         Err(LoadError::UnsupportedSchemaVersion(_))
     ));
     assert!(matches!(
-        read("1.9.0"),
+        read("1.10.0"),
         Err(LoadError::NewerMinorVersion(_))
     ));
     for older_or_same in [
@@ -958,6 +958,15 @@ fn every_added_pointer_raises_the_minimum_version() {
                 });
                 "aggregate"
             }
+            ["time_source"] => {
+                value["time_source"] = serde_json::json!("system");
+                "time_source"
+            }
+            ["local_ts"] => {
+                value["time_source"] = serde_json::json!("server_corrected");
+                value["local_ts"] = serde_json::json!("2026-11-24T03:15:22.123456Z");
+                "local_ts"
+            }
             [set] => {
                 value[*set] = serde_json::json!({});
                 *set
@@ -987,6 +996,16 @@ fn every_added_pointer_raises_the_minimum_version() {
                     "losses": [{ "class": "allowed", "reason": "spool_full", "count": 1 }]
                 });
                 "losses"
+            }
+            ["agent", "chain_reset"] => {
+                value["agent"] = serde_json::json!({
+                    "chain_reset": {
+                        "reason": "reinstall",
+                        "key_spki_sha256": "00".repeat(32),
+                        "signature": "00".repeat(96)
+                    }
+                });
+                "chain_reset"
             }
             other => panic!("add a case for {other:?}"),
         };
@@ -1247,4 +1266,69 @@ fn mode_change_needs_a_1_6_label() {
         missing.validate().is_err(),
         "policy.mode_changed requires mode_change"
     );
+}
+
+#[test]
+fn server_corrected_time_and_chain_reset_validate_and_verify() {
+    use crate::pki::leaf_key::LeafKey;
+
+    let mut corrected = Event::from_json(
+        &with(serde_json::json!({
+            "schema_version": "1.9.0",
+            "time_source": "server_corrected",
+            "local_ts": "2026-11-24T03:20:22.123456Z",
+        }))
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(corrected.validate(), Ok(()));
+    assert_eq!(corrected.min_version(), V1_9);
+
+    // Missing local_ts fails validation.
+    corrected.local_ts = None;
+    assert!(corrected.validate().is_err());
+
+    // local_ts without server_corrected fails validation.
+    let mut stray = Event::from_json(
+        &with(serde_json::json!({
+            "schema_version": "1.9.0",
+            "time_source": "system",
+            "local_ts": "2026-11-24T03:20:22.123456Z",
+        }))
+        .to_string(),
+    )
+    .unwrap();
+    assert!(stray.validate().is_err());
+    stray.local_ts = None;
+    assert_eq!(stray.validate(), Ok(()));
+
+    // Signed ChainReset verifies with the issuing device key and rejects tampering.
+    let (key, _) = LeafKey::generate().unwrap();
+    let (other_key, _) = LeafKey::generate().unwrap();
+    let tenant = corrected.tenant_id;
+    let host = corrected.host.id;
+    let ts = corrected.ts;
+    let reason: Token = "reinstall".parse().unwrap();
+    let reset = ChainReset::sign(&key, tenant, host, 0, reason, Some(42), ts).unwrap();
+    assert!(reset.verify(key.public_key(), tenant, host, 0, ts));
+    assert!(!reset.verify(other_key.public_key(), tenant, host, 0, ts));
+    let mut tampered = reset.clone();
+    tampered.previous_seq = Some(43);
+    assert!(!tampered.verify(key.public_key(), tenant, host, 0, ts));
+
+    let reset_event = Event::from_json(
+        &with(serde_json::json!({
+            "schema_version": "1.9.0",
+            "event_type": "agent.chain_reset",
+            "category": "agent",
+            "action": "chain_reset",
+            "outcome": "info",
+            "severity": 7,
+            "agent": { "chain_reset": reset },
+        }))
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(reset_event.validate(), Ok(()));
+    assert_eq!(reset_event.min_version(), V1_9);
 }

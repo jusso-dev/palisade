@@ -142,6 +142,8 @@ pub struct CheckInContext {
     pub(super) last_identity_sync: Option<tokio::time::Instant>,
     /// Last inventory upload round.
     pub(super) last_inventory_sync: Option<tokio::time::Instant>,
+    /// Last periodic per-rule hit-count report upload (#40, #63).
+    pub(super) last_hits_sync: Option<tokio::time::Instant>,
     /// Whether the connection is metered now (#62 caps): only server
     /// requests are uploaded then.
     pub metered: fn() -> bool,
@@ -662,6 +664,7 @@ impl CheckInContext {
                 self.sync_inventory(now).await;
                 self.last_inventory_sync = Some(tokio::time::Instant::now());
             }
+            let _ = self.sync_hits(now, false).await;
         } else {
             if !reply.commands.is_empty() {
                 // A server can have delivered commands before this round applied a
@@ -849,6 +852,78 @@ impl CheckInContext {
                 tracing::warn!(error = %e, "file repository sync failed; retrying next round")
             }
         }
+    }
+
+    /// Uploads pending policy-change per-rule [`palisade_policy::lifecycle::counters::HitReport`]s
+    /// and, once every `counter_report_hours` (default 24 hours; or immediately
+    /// when `force` is `true`), the active policy's live hit counts to
+    /// `POST /v1/hits` (#40, #63). Returns the number of reports accepted by
+    /// the server.
+    pub async fn sync_hits(&mut self, now: Timestamp, force: bool) -> usize {
+        let Some(cache) = self.cache.clone() else {
+            return 0;
+        };
+        let mut reports = cache.take_pending_hit_reports();
+        let interval = cache.counter_report_interval();
+        let now_instant = tokio::time::Instant::now();
+        let periodic_due = match self.last_hits_sync {
+            None => {
+                if force {
+                    true
+                } else {
+                    self.last_hits_sync = Some(now_instant);
+                    false
+                }
+            }
+            Some(prev) => force || now_instant.saturating_duration_since(prev) >= interval,
+        };
+        if periodic_due {
+            if let Some(current) = cache.report_current_hits(now) {
+                reports.push(current);
+            }
+            self.last_hits_sync = Some(now_instant);
+        }
+        if reports.is_empty() {
+            return 0;
+        }
+        let mut uploaded = 0usize;
+        let mut retry = Vec::new();
+        for report in reports {
+            let Ok(body) = serde_json::to_vec(&report) else {
+                continue;
+            };
+            match self
+                .client
+                .request("POST", comms::PATH_HITS, Some(&body), comms::MAX_HITS_BODY)
+                .await
+            {
+                Ok(resp) if resp.status == 200 => {
+                    uploaded += 1;
+                }
+                Ok(resp) => {
+                    tracing::warn!(
+                        status = resp.status,
+                        policy_id = %report.policy_id,
+                        revision = report.revision,
+                        "rule hit report upload refused; retrying next check-in"
+                    );
+                    retry.push(report);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        policy_id = %report.policy_id,
+                        revision = report.revision,
+                        "rule hit report upload failed; retrying next check-in"
+                    );
+                    retry.push(report);
+                }
+            }
+        }
+        if !retry.is_empty() {
+            cache.requeue_hit_reports(retry);
+        }
+        uploaded
     }
 
     async fn sync_inventory(&mut self, now: Timestamp) {

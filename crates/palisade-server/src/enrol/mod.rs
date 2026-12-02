@@ -171,6 +171,7 @@ pub struct EnrolService {
     quarantine_policies: Mutex<BTreeMap<(TenantId, Uuid7), Published>>,
     health: std::sync::OnceLock<health::Store>,
     events: std::sync::OnceLock<Arc<dyn EventStore>>,
+    hits: std::sync::OnceLock<Arc<crate::analytics::routes::MemoryHitStore>>,
     inventory: std::sync::OnceLock<Arc<dyn DeviceInventoryStore>>,
     unlock: std::sync::OnceLock<Arc<crate::unlock::UnlockService>>,
     updates: std::sync::OnceLock<Arc<crate::update::MemoryUpdateStore>>,
@@ -211,6 +212,7 @@ impl EnrolService {
             quarantine_policies: Mutex::default(),
             health: std::sync::OnceLock::new(),
             events: std::sync::OnceLock::new(),
+            hits: std::sync::OnceLock::new(),
             inventory: std::sync::OnceLock::new(),
             unlock: std::sync::OnceLock::new(),
             updates: std::sync::OnceLock::new(),
@@ -231,6 +233,12 @@ impl EnrolService {
     /// nothing, if ingest was already on.
     pub fn set_events(&self, events: Arc<dyn EventStore>) -> bool {
         self.events.set(events).is_ok()
+    }
+
+    /// Attaches the per-rule hit-count store (#40, #63) for `POST /v1/hits`.
+    /// Until it is called, `POST /v1/hits` answers `not_found`.
+    pub fn set_hits(&self, hits: Arc<crate::analytics::routes::MemoryHitStore>) -> bool {
+        self.hits.set(hits).is_ok()
     }
 
     /// Turns on full per-device inventory ingest (#480). Until it is called,
@@ -332,6 +340,7 @@ impl EnrolService {
             )
             .route(comms::PATH_CHECKIN, post(check_in))
             .route(comms::PATH_DEREGISTER, post(deregister))
+            .route(comms::PATH_HITS, post(ingest_hits))
             .route(comms::PATH_RENEW, post(renew))
             .route(comms::PATH_POLICY, get(policy))
             .route(comms::PATH_TRUST, get(trust))
@@ -1554,4 +1563,35 @@ async fn ingest_events(
             refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest)
         }
     }
+}
+
+async fn ingest_hits(
+    State(svc): State<Arc<EnrolService>>,
+    cert: Option<Extension<ClientCert>>,
+    body: Bytes,
+) -> Response {
+    let device = match svc.device(cert.as_ref().map(|e| &e.0)) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    let Some(store) = svc.hits.get() else {
+        return refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound);
+    };
+    if body.len() > comms::MAX_HITS_BODY {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(report) =
+        serde_json::from_slice::<palisade_policy::lifecycle::counters::HitReport>(&body)
+    else {
+        return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
+    };
+    store.record(
+        device.tenant,
+        device.group,
+        crate::analytics::DeviceHits {
+            device: device.device,
+            report,
+        },
+    );
+    json_response(&serde_json::json!({ "recorded": true }))
 }

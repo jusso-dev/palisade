@@ -1023,6 +1023,19 @@ impl ExecutionEvaluator {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(key, have_tiers, id.clone());
         }
+        if let Some(dec) = decision.as_ref() {
+            let object_bytes = bridged
+                .facts
+                .get(PolicyField::HashSha256)
+                .unwrap_or(path)
+                .as_bytes();
+            let at_secs = self.clock.now_utc().0.div_euclid(1_000_000);
+            active.counters().record(
+                dec,
+                object_bytes,
+                palisade_policy::model::Timestamp(at_secs),
+            );
+        }
         (identity, bridged, decision)
     }
 

@@ -51,14 +51,17 @@ pub mod verify;
 pub(crate) mod tests;
 
 use std::{
+    collections::VecDeque,
     fmt, io,
     sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 
 use arc_swap::ArcSwap;
 use palisade_policy::{
     bundle::{self, BundleLimits, Header},
     engine::{self, Engine, EngineConfig, Outcome, Request},
+    lifecycle::counters::{Counters, HitReport},
     scope::CompiledProfiles,
 };
 use palisade_proto::{
@@ -113,6 +116,7 @@ pub struct CacheSetup {
 pub struct Active {
     diagnostic_window: Option<palisade_policy::model::diagnostics::DiagnosticWindow>,
     engine: Engine,
+    counters: Counters,
     load: Load,
     header: Option<Header>,
     sections: Option<bundle::SectionHashes>,
@@ -140,8 +144,10 @@ impl Active {
             }), config)
             .expect("the built-in policies build")
         });
+        let counters = engine.snapshot().evaluator().counters();
         Self {
             engine,
+            counters,
             load: match which {
                 Builtin::FirstInstall => Load::FirstInstall,
                 Builtin::Emergency => Load::Emergency,
@@ -163,6 +169,11 @@ impl Active {
     /// The engine.
     pub const fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// Lock-free per-rule hit counters for this active policy revision (#40, #63).
+    pub const fn counters(&self) -> &Counters {
+        &self.counters
     }
 
     /// What is running: which file, or which built-in policy.
@@ -362,6 +373,9 @@ pub enum Reverified {
     Reloaded(StartupReport),
 }
 
+/// Maximum policy-change hit reports queued while offline.
+const MAX_PENDING_HIT_REPORTS: usize = 16;
+
 /// State changed only under the activation lock.
 #[derive(Debug)]
 struct Locked {
@@ -377,6 +391,9 @@ struct Locked {
     last_received: Option<Timestamp>,
     last_rejection: Option<Rejection>,
     advertised: Option<u64>,
+    /// Final per-rule hit reports captured when a previous policy revision was
+    /// swapped out and awaiting server upload (#40, #63).
+    pending_hits: VecDeque<HitReport>,
 }
 
 /// The policy cache. `Send + Sync`; share it in an `Arc`.
@@ -437,6 +454,7 @@ impl PolicyCache {
                 last_received: None,
                 last_rejection: None,
                 advertised: None,
+                pending_hits: VecDeque::new(),
             }),
             setup: cell,
             signature_notice: None,
@@ -545,6 +563,49 @@ impl PolicyCache {
     /// decision, so the decision and its stamp come from the same policy.
     pub fn current(&self) -> Arc<Active> {
         self.active.load_full()
+    }
+
+    /// Drains any pending rule-hit reports captured on policy changes (#40, #63).
+    pub fn take_pending_hit_reports(&self) -> Vec<HitReport> {
+        self.lock().pending_hits.drain(..).collect()
+    }
+
+    /// Re-queues rule-hit reports that could not yet be delivered to the
+    /// server, preserving order within [`MAX_PENDING_HIT_REPORTS`].
+    pub fn requeue_hit_reports(&self, reports: Vec<HitReport>) {
+        let mut locked = self.lock();
+        for report in reports.into_iter().rev() {
+            if locked.pending_hits.len() >= MAX_PENDING_HIT_REPORTS {
+                locked.pending_hits.pop_back();
+            }
+            locked.pending_hits.push_front(report);
+        }
+    }
+
+    /// Takes a periodic [`HitReport`] from the currently active policy bundle
+    /// at `now`, advancing its `hits_since_report` watermark. Returns `None`
+    /// while running a built-in policy or when no rules have hits.
+    pub fn report_current_hits(&self, now: Timestamp) -> Option<HitReport> {
+        let active = self.current();
+        active.bundle()?;
+        let report = active.counters().report(policy_timestamp(now));
+        (!report.rules.is_empty()).then_some(report)
+    }
+
+    /// Periodic rule-hit upload interval from active policy governance
+    /// (`counter_report_hours`, default 24 hours; #40, #63).
+    #[must_use]
+    pub fn counter_report_interval(&self) -> Duration {
+        let hours = self
+            .current()
+            .policy()
+            .policy()
+            .document()
+            .policy
+            .governance
+            .counter_report_hours
+            .max(1);
+        Duration::from_secs(u64::from(hours).saturating_mul(3600))
     }
 
     fn lock(&self) -> MutexGuard<'_, Locked> {
@@ -770,6 +831,7 @@ impl PolicyCache {
             last_received: next.header.map(|h| clamp_timestamp(h.generated_at)),
             last_rejection: None,
             advertised: locked.advertised,
+            pending_hits: std::mem::take(&mut locked.pending_hits),
         };
         self.active.store(Arc::new(next));
         self.notify_signature(setup, selection.load);
@@ -908,8 +970,18 @@ impl PolicyCache {
             bundle: plan.bundle,
             signed: plan.signed,
         };
-        self.active
-            .store(Arc::new(compiled.into_active(load, candidate.clone_file())));
+        let prev = self
+            .active
+            .swap(Arc::new(compiled.into_active(load, candidate.clone_file())));
+        if prev.bundle().is_some() {
+            let final_report = prev.counters().report(policy_timestamp(now));
+            if !final_report.rules.is_empty() {
+                if locked.pending_hits.len() >= MAX_PENDING_HIT_REPORTS {
+                    locked.pending_hits.pop_front();
+                }
+                locked.pending_hits.push_back(final_report);
+            }
+        }
         self.notify_signature(setup, load);
         if !plan.signed {
             self.emit(Detail::Finding(Finding::LoadedUnsigned));
@@ -1207,9 +1279,11 @@ impl Compiled {
                 window.ends_at = window.ends_at.min(expiry);
             }
         }
+        let counters = self.engine.snapshot().evaluator().counters();
         Active {
             diagnostic_window,
             engine: self.engine,
+            counters,
             load,
             header: Some(self.header),
             sections: Some(self.sections),
@@ -1217,6 +1291,10 @@ impl Compiled {
             file,
         }
     }
+}
+
+fn policy_timestamp(ts: Timestamp) -> palisade_policy::model::Timestamp {
+    palisade_policy::model::Timestamp(ts.unix_micros().div_euclid(1_000_000))
 }
 
 /// `clock`'s UTC time as a [`Timestamp`], clamped to the representable

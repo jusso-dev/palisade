@@ -23,15 +23,23 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
+use palisade_core::platform::TimeSyncStatus;
+use palisade_policy::model::PolicyDocument;
 use palisade_proto::events::{
-    AgentInfo, BoundedVec, Description, Event, EventType, Host, Loss, LossClass, LossReason,
-    Outcome, TenantId, Timestamp, Token, Uuid7,
+    AgentInfo, BoundedVec, ChainReset, Description, Event, EventType, Host, Loss, LossClass,
+    LossReason, Outcome, TenantId, TimeSource, Timestamp, Token, Uuid7,
 };
+use palisade_proto::pki::leaf_key::LeafKey;
 
-use super::aggregate::{AggregateSettings, Aggregator, Disposition, classify};
+use super::aggregate::{AggregateSettings, Aggregator, AllowedMode, Disposition, classify};
 use super::chain::Chainer;
-use super::filter::{EventFilter, RedactionProfile, RuleHitCounts, RuleHits};
+use super::file_sink::LocalEventSink;
+use super::filter::{
+    EventFilter, RedactionProfile, RuleHitCounts, RuleHits, aggregate_settings_from_policy,
+};
+use super::seen_hashes::{SeenHashTracker, event_object_hash};
 use super::segment::{Class, StoredRecord};
 use super::spool::{DropReason, Dropped, Recovery, Spool, SpoolStats};
 use super::throttle::{Admit, Throttle, ThrottleSettings, Transition};
@@ -40,6 +48,15 @@ use super::throttle::{Admit, Throttle, ThrottleSettings, Transition};
 /// time before marking `clock_synced = false` and raising `agent.clock_unsynced`
 /// (5 minutes, #62 / #220).
 pub const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
+
+/// Threshold of measured server clock skew above which events carry
+/// `time_source = server_corrected` with both `local_ts` and server-corrected
+/// `ts` (2 minutes, #63).
+pub const SERVER_CORRECTED_SKEW_MS: i64 = 2 * 60 * 1000;
+
+/// Maximum tolerated OS time-service drift before raising
+/// `agent.clock_unsynced` (5 seconds, #197).
+pub const OS_TIME_DRIFT_THRESHOLD_MS: i64 = 5 * 1000;
 
 /// Ownership captured before an event enters the queue or its hash chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -352,6 +369,8 @@ pub fn new_event(
         aggregate: None,
         learning: None,
         mode_change: None,
+        time_source: None,
+        local_ts: None,
     })
 }
 
@@ -363,6 +382,9 @@ pub struct Pipeline {
     redaction: RedactionProfile,
     filter: EventFilter,
     rule_hits: RuleHitCounts,
+    first_seen_ever_full: bool,
+    seen_hashes: Option<SeenHashTracker>,
+    local_sink: Option<Arc<dyn LocalEventSink>>,
     aggregator: Aggregator,
     throttle: Throttle,
     chainer: Chainer,
@@ -375,6 +397,8 @@ impl std::fmt::Debug for Pipeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pipeline")
             .field("head", &self.chainer.head().map(|h| h.0))
+            .field("first_seen_ever_full", &self.first_seen_ever_full)
+            .field("has_local_sink", &self.local_sink.is_some())
             .field("stats", &self.stats)
             .finish_non_exhaustive()
     }
@@ -402,6 +426,9 @@ impl Pipeline {
             redaction: RedactionProfile::default(),
             filter: EventFilter::default(),
             rule_hits: RuleHitCounts::default(),
+            first_seen_ever_full: false,
+            seen_hashes: None,
+            local_sink: None,
             aggregator: Aggregator::new(settings.aggregate),
             throttle: Throttle::new(settings.throttle),
             chainer: Chainer::resume(spool.head()),
@@ -470,6 +497,164 @@ impl Pipeline {
         next
     }
 
+    /// Attaches a durable per-host seen-hash tracker and enables
+    /// `first_seen_ever_full` mode (#197): the first execution on this host
+    /// of a previously unseen SHA-256 emits a full event before subsequent
+    /// runs collapse into summaries.
+    #[must_use]
+    pub fn with_seen_hashes(mut self, tracker: SeenHashTracker) -> Self {
+        self.seen_hashes = Some(tracker);
+        self.first_seen_ever_full = true;
+        self
+    }
+
+    /// Toggles `first_seen_ever_full` emission when a [`SeenHashTracker`] is
+    /// attached (#197).
+    pub fn set_first_seen_ever_full(&mut self, enabled: bool) {
+        self.first_seen_ever_full = enabled;
+    }
+
+    /// Attaches a local fallback JSON-lines sink (such as [`super::file_sink::FileSink`])
+    /// that mirrors every kept canonical event independent of server
+    /// reachability (#197).
+    #[must_use]
+    pub fn with_local_sink(mut self, sink: Arc<dyn LocalEventSink>) -> Self {
+        self.local_sink = Some(sink);
+        self
+    }
+
+    /// Installs or removes the local fallback event sink (#197).
+    pub fn set_local_sink(&mut self, sink: Option<Arc<dyn LocalEventSink>>) {
+        self.local_sink = sink;
+    }
+
+    /// Applies signed policy `settings.events` (allowed mode, windows,
+    /// `first_seen_ever_full`, exclusion filters, per-rule `log_allowed`, and
+    /// privacy/redaction controls) to the live pipeline (#63, #197).
+    pub fn apply_policy(
+        &mut self,
+        doc: &PolicyDocument,
+        username_salt: String,
+        now: Timestamp,
+        monotonic: u64,
+    ) {
+        let (agg, first_seen_ever_full) = aggregate_settings_from_policy(doc);
+        self.first_seen_ever_full = first_seen_ever_full;
+        self.filter = EventFilter::from_policy(doc);
+        self.redaction = RedactionProfile::from_policy(doc, username_salt);
+        if agg != self.aggregator.settings() {
+            for e in self.aggregator.reconfigure(agg) {
+                let e = self.envelope(e, monotonic);
+                self.keep(e, now);
+            }
+        }
+    }
+
+    /// Updates clock state from an OS time-service health probe (`w32tm` on
+    /// Windows, #197). Emits `agent.clock_unsynced` on transition into an
+    /// unsynced state or when measured drift exceeds
+    /// [`OS_TIME_DRIFT_THRESHOLD_MS`] (5 seconds). Returns `true` when the OS
+    /// time service is healthy.
+    pub fn apply_os_time_sync(
+        &mut self,
+        status: &TimeSyncStatus,
+        now: Timestamp,
+        monotonic: u64,
+    ) -> bool {
+        let healthy = status.synced
+            && status
+                .drift_ms
+                .is_none_or(|drift| drift.abs() <= OS_TIME_DRIFT_THRESHOLD_MS);
+        let was_synced = self.clock.synced;
+        if !healthy {
+            self.clock.synced = false;
+            if self.clock.skew_ms.is_none() {
+                self.clock.skew_ms = status.drift_ms;
+            }
+            if was_synced {
+                let detail = match (status.drift_ms, status.source.as_deref()) {
+                    (Some(drift), Some(src)) => format!(
+                        "OS time service ({src}) reports unsynced clock or drift of {drift} ms (threshold {} ms).",
+                        OS_TIME_DRIFT_THRESHOLD_MS
+                    ),
+                    (Some(drift), None) => format!(
+                        "OS time service reports drift of {drift} ms (threshold {} ms).",
+                        OS_TIME_DRIFT_THRESHOLD_MS
+                    ),
+                    (None, Some(src)) => {
+                        format!("OS time service ({src}) reports unsynchronised system clock.")
+                    }
+                    (None, None) => "OS time service reports unsynchronised system clock.".into(),
+                };
+                if let Some(mut e) = self.agent_event(
+                    EventType::AgentClockUnsynced,
+                    now,
+                    &detail,
+                    AgentInfo::default(),
+                ) {
+                    e.clock_skew_ms = status.drift_ms.or(self.clock.skew_ms);
+                    let e = self.envelope(e, monotonic);
+                    self.keep(e, now);
+                }
+            }
+        } else if self
+            .clock
+            .skew_ms
+            .is_none_or(|s| s.abs() <= MAX_CLOCK_SKEW_MS)
+        {
+            self.clock.synced = true;
+        }
+        healthy
+    }
+
+    /// Emits a signed `agent.chain_reset` attestation event (#63, #197) when
+    /// initialising a fresh hash chain (for example after reinstall or spool
+    /// reset). The signature binds `(tenant, device, seq, reason, previous_seq, ts)`
+    /// under the device's [`LeafKey`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if `reason` is not a valid token, if signing
+    /// fails, or if the event cannot be constructed.
+    pub fn emit_chain_reset(
+        &mut self,
+        reason: &str,
+        previous_seq: Option<u64>,
+        key: &LeafKey,
+        now: Timestamp,
+        monotonic: u64,
+    ) -> Result<(), String> {
+        let reason_token: Token = reason
+            .parse()
+            .map_err(|e| format!("invalid chain_reset reason '{reason}': {e}"))?;
+        let next_seq = self.chainer.head().map_or(0, |(s, _)| s.saturating_add(1));
+        let desc = match previous_seq {
+            Some(prev) => format!("Event hash chain reset ({reason}; previous seq {prev})."),
+            None => format!("Event hash chain initialised ({reason})."),
+        };
+        let base = self
+            .agent_event(EventType::AgentChainReset, now, &desc, AgentInfo::default())
+            .ok_or_else(|| "failed to build agent.chain_reset event".to_owned())?;
+        let mut event = self.envelope(base, monotonic);
+        let reset = ChainReset::sign(
+            key,
+            event.tenant_id,
+            event.host.id,
+            next_seq,
+            reason_token,
+            previous_seq,
+            event.ts,
+        )
+        .map_err(|e| format!("signing chain_reset failed: {e}"))?;
+        event.agent = Some(AgentInfo {
+            chain_reset: Some(reset),
+            ..AgentInfo::default()
+        });
+        event.schema_version = event.schema_version.max(event.min_version());
+        self.keep(event, now);
+        Ok(())
+    }
+
     /// Installs the privacy/redaction profile applied before spooling (#63).
     pub fn set_redaction(&mut self, redaction: RedactionProfile) {
         self.redaction = redaction;
@@ -510,6 +695,20 @@ impl Pipeline {
 
     /// Stamps what the agent owns on `event`.
     fn envelope(&mut self, mut event: Event, monotonic: u64) -> Event {
+        if event.time_source.is_none()
+            && let Some(skew_ms) = self.clock.skew_ms
+            && skew_ms.abs() > SERVER_CORRECTED_SKEW_MS
+            && let Some(corrected) = Timestamp::from_unix_micros(
+                event
+                    .ts
+                    .unix_micros()
+                    .saturating_sub(skew_ms.saturating_mul(1000)),
+            )
+        {
+            event.local_ts = Some(event.ts);
+            event.ts = corrected;
+            event.time_source = Some(TimeSource::ServerCorrected);
+        }
         event.event_id = self.ids.next(event.ts);
         event.ts_agent_monotonic = Some(monotonic);
         event.clock_synced = self.clock.synced;
@@ -548,15 +747,33 @@ impl Pipeline {
 
     /// A queued event already carries its owner, even across enrolment changes.
     pub(crate) fn submit_captured(&mut self, event: Event, monotonic: u64) {
-        let Ok((event, allowed_override)) = self.admit_captured(event, monotonic) else {
+        let Ok((event, mut allowed_override)) = self.admit_captured(event, monotonic) else {
             return;
         };
+        let throttling = self.throttle.is_throttling();
+        if self.first_seen_ever_full
+            && !throttling
+            && classify(&event) == Class::Allowed
+            && event.outcome == Outcome::Allowed
+        {
+            let effective_mode = allowed_override.unwrap_or(self.aggregator.settings().allowed);
+            if matches!(
+                effective_mode,
+                AllowedMode::Summary | AllowedMode::FirstSeen
+            ) && let Some(hash) = event_object_hash(&event)
+                && let Some(tracker) = &mut self.seen_hashes
+                && tracker.observe(hash)
+            {
+                // First execution of this hash ever seen on this host:
+                // emit this sighting in full; subsequent runs collapse.
+                allowed_override = Some(AllowedMode::Complete);
+            }
+        }
         let ts = event.ts;
-        match self.aggregator.offer_with_override(
-            event,
-            self.throttle.is_throttling(),
-            allowed_override,
-        ) {
+        match self
+            .aggregator
+            .offer_with_override(event, throttling, allowed_override)
+        {
             Disposition::Forward(event) => self.keep(*event, ts),
             Disposition::Folded => {}
             Disposition::Suppressed => {
@@ -687,6 +904,11 @@ impl Pipeline {
             chain: stamped.chain,
             payload: stamped.canonical,
         };
+        if let Some(sink) = &self.local_sink
+            && let Err(error) = sink.write_event(&record.payload)
+        {
+            tracing::warn!(%error, "local event file sink write failed");
+        }
         match self.spool.append(record) {
             Ok(appended) => {
                 // The number is issued even when the record was refused.
@@ -792,6 +1014,16 @@ impl Pipeline {
         }
         self.stats.throttling = self.throttle.is_throttling();
         self.report_losses(now, monotonic);
+        if let Some(tracker) = &mut self.seen_hashes
+            && let Err(error) = tracker.sync()
+        {
+            tracing::warn!(%error, "seen-hash store sync failed");
+        }
+        if let Some(sink) = &self.local_sink
+            && let Err(error) = sink.flush()
+        {
+            tracing::warn!(%error, "local event file sink flush failed");
+        }
         if let Err(e) = self.spool.sync() {
             self.spool_error(Class::Diagnostic, &e.to_string());
         }

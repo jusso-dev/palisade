@@ -154,6 +154,27 @@ pub trait Clock {
     fn monotonic(&self) -> MonotonicTime;
 }
 
+/// Status of the operating system's time-synchronisation service (for example
+/// Windows Time / `w32tm`, #197).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeSyncStatus {
+    /// Whether the OS time service reports being synchronised to an external
+    /// or domain time source (not `Local CMOS Clock` / `Free-running`).
+    pub synced: bool,
+    /// Estimated offset / drift from the time source in milliseconds, if
+    /// reported by the OS.
+    pub drift_ms: Option<i64>,
+    /// Human-readable time source name (for example `time.windows.com` or
+    /// `NT5DS`), if reported.
+    pub source: Option<String>,
+}
+
+/// Queries the operating system's time-synchronisation service (#197).
+pub trait TimeSync {
+    /// Returns the current OS time-service health status.
+    fn status(&self) -> Result<TimeSyncStatus>;
+}
+
 // ---------------------------------------------------------------------------
 // File system
 // ---------------------------------------------------------------------------

@@ -1286,6 +1286,125 @@ impl Validator {
                 );
             }
         }
+        if let Some(ev) = &s.events {
+            if let Some(secs) = ev.summary_window_secs {
+                range(self, "events/summary_window_secs", secs.into(), 300, 86_400);
+            }
+            if let Some(secs) = ev.block_dedup_window_secs {
+                range(
+                    self,
+                    "events/block_dedup_window_secs",
+                    secs.into(),
+                    0,
+                    86_400,
+                );
+            }
+            range(
+                self,
+                "events/disabled_types",
+                ev.disabled_types.len() as u64,
+                0,
+                64,
+            );
+            for (i, ty) in ev.disabled_types.iter().enumerate() {
+                if ty.is_empty()
+                    || ty.len() > 64
+                    || ty.chars().any(char::is_control)
+                    || !ty.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_'
+                    })
+                {
+                    self.push(
+                        ErrorCode::SettingOutOfRange,
+                        &format!("{base}/events/disabled_types/{i}"),
+                        "disabled event type must be a lowercase dotted identifier",
+                    );
+                }
+            }
+            range(
+                self,
+                "events/excluded_extensions",
+                ev.excluded_extensions.len() as u64,
+                0,
+                128,
+            );
+            for (i, ext) in ev.excluded_extensions.iter().enumerate() {
+                let trimmed = ext.trim();
+                if trimmed.is_empty() || trimmed.len() > 32 || trimmed.chars().any(char::is_control)
+                {
+                    self.push(
+                        ErrorCode::SettingOutOfRange,
+                        &format!("{base}/events/excluded_extensions/{i}"),
+                        "excluded extension must be 1 to 32 non-control characters",
+                    );
+                }
+            }
+            range(
+                self,
+                "events/exclude_filters",
+                ev.exclude_filters.len() as u64,
+                0,
+                32,
+            );
+            for (i, expr) in ev.exclude_filters.iter().enumerate() {
+                if !expr.valid() {
+                    self.push(
+                        ErrorCode::SettingOutOfRange,
+                        &format!("{base}/events/exclude_filters/{i}"),
+                        "event exclusion filter exceeds depth/predicate bounds or uses an unsupported field",
+                    );
+                }
+            }
+            range(
+                self,
+                "events/ignore_filters_rules",
+                ev.ignore_filters_rules.len() as u64,
+                0,
+                256,
+            );
+            range(
+                self,
+                "events/redact_cmdline_patterns",
+                ev.redact_cmdline_patterns.len() as u64,
+                0,
+                32,
+            );
+            if !ev.redact_cmdline_patterns.is_empty() {
+                for (i, pat) in ev.redact_cmdline_patterns.iter().enumerate() {
+                    if pat.is_empty() || pat.len() > 512 || pat.chars().any(char::is_control) {
+                        self.push(
+                            ErrorCode::SettingOutOfRange,
+                            &format!("{base}/events/redact_cmdline_patterns/{i}"),
+                            "redaction pattern must be 1 to 512 non-control characters",
+                        );
+                    }
+                }
+                if let Err(err) = crate::trace::privacy::Redactor::new(&ev.redact_cmdline_patterns)
+                {
+                    self.push(
+                        ErrorCode::InvalidRegex,
+                        &format!("{base}/events/redact_cmdline_patterns/{}", err.index),
+                        err.to_string(),
+                    );
+                }
+            }
+            range(
+                self,
+                "events/drop_fields",
+                ev.drop_fields.len() as u64,
+                0,
+                16,
+            );
+            for (i, f) in ev.drop_fields.iter().enumerate() {
+                if f.is_empty() || f.len() > 64 || f.chars().any(char::is_control) {
+                    self.push(
+                        ErrorCode::SettingOutOfRange,
+                        &format!("{base}/events/drop_fields/{i}"),
+                        "drop field name must be 1 to 64 non-control characters",
+                    );
+                }
+            }
+        }
         if let Some(c) = &s.comms {
             range(
                 self,

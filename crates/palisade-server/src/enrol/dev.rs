@@ -354,6 +354,7 @@ impl DevServer {
         let review = Arc::new(crate::recommend::review::store::MemoryReview::default());
         let inbox = Arc::new(crate::inbox::store::MemoryInbox::default());
         let hits = Arc::new(crate::analytics::routes::MemoryHitStore::default());
+        service.set_hits(Arc::clone(&hits));
         service.set_updates(Arc::clone(&updates));
         Ok(Self {
             service,

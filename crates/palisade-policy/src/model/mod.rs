@@ -48,9 +48,10 @@ pub use perf::{
 };
 pub use precedence::{AllowTiebreak, PrecedenceOptions, PriorityDirection, TierTiebreak};
 pub use settings::{
-    AdvancedValue, BreakGlassSettings, CaseSensitivityFamily, CommsEndpoint, CommsSettings,
-    ControlLevel, EndpointMode, FileUploadSettings, GroupResolutionOffline, MeteredPolicy,
-    PolicySettings, TimeZoneBasis, UiSettings, UninstallSettings,
+    AdvancedValue, AllowedEventsMode, BreakGlassSettings, CaseSensitivityFamily, CommsEndpoint,
+    CommsSettings, ControlLevel, EndpointMode, EventFieldPredicate, EventFilterExpr, EventFilterOp,
+    EventSettings, FileUploadSettings, GroupResolutionOffline, MeteredPolicy, PolicySettings,
+    TimeZoneBasis, UiSettings, UninstallSettings,
 };
 pub use tree::{
     Cadence, CostClass, Criterion, Field, FieldClass, MAX_KEY_BITS, MAX_SIGNATURE_INDEX, Match,

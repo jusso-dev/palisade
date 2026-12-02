@@ -446,6 +446,7 @@ fn agent() -> BoxedStrategy<AgentInfo> {
             dropped_count: d,
             tamper_attempts: ta,
             losses: BoundedVec::new(losses).unwrap(),
+            chain_reset: None,
         })
         .boxed()
 }
@@ -1432,6 +1433,8 @@ pub fn event() -> BoxedStrategy<Event> {
                     aggregate,
                     learning,
                     mode_change,
+                    time_source: None,
+                    local_ts: None,
                 };
                 // Only allowed decisions of a summarisable type are
                 // summarised.

@@ -139,7 +139,7 @@ pub use value::{
 };
 
 /// The event schema version this crate writes, and the newest it reads.
-pub const CURRENT: SchemaVersion = V1_8;
+pub const CURRENT: SchemaVersion = V1_9;
 
 /// The first version of the current major: every part of the schema that
 /// has no later `since` version is in it.
@@ -173,6 +173,10 @@ pub const V1_7: SchemaVersion = SchemaVersion::new(1, 7, 0);
 
 /// Native policy diagnostics and provider-reported values (#58).
 pub const V1_8: SchemaVersion = SchemaVersion::new(1, 8, 0);
+
+/// Schema version 1.9: `time_source` and `local_ts` for server-corrected
+/// timestamps, and `agent.chain_reset` signed chain-reset attestations (#63, #197).
+pub const V1_9: SchemaVersion = SchemaVersion::new(1, 9, 0);
 
 /// Most signatures recorded for one file or process image.
 pub const MAX_SIGNERS: usize = 64;
@@ -476,6 +480,9 @@ pub const ADDED: &[(&str, SchemaVersion)] = &[
     ("/user/session", V1_7),
     ("/process/process_arch", V1_7),
     ("/process/emulated", V1_7),
+    ("/time_source", V1_9),
+    ("/local_ts", V1_9),
+    ("/agent/chain_reset", V1_9),
 ];
 
 /// The schema version that added the field at `pointer`: the newest entry
@@ -768,6 +775,49 @@ pub struct Event {
         deserialize_with = "present"
     )]
     pub mode_change: Option<ModeChange>,
+    /// Where `ts` came from: absent (or `system`) means the device's own wall
+    /// clock; `server_corrected` means the agent adjusted `ts` using an
+    /// authenticated server offset because local skew exceeded 2 minutes, and
+    /// preserved the device's raw wall clock in `local_ts` (#63). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub time_source: Option<TimeSource>,
+    /// The device's unadjusted local wall-clock timestamp when `time_source`
+    /// is `server_corrected` (#63). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub local_ts: Option<Timestamp>,
+}
+
+/// Where an event's timestamp (`ts`) came from (#63). Since 1.9.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeSource {
+    /// The device's local wall clock (the default when omitted).
+    #[default]
+    System,
+    /// Server-corrected UTC timestamp; `local_ts` preserves the original
+    /// unadjusted local wall-clock reading.
+    ServerCorrected,
 }
 
 /// The device an event is about.
@@ -2124,6 +2174,115 @@ pub struct AgentInfo {
     /// `seq` is never unexplained. Since 1.4.
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub losses: BoundedVec<Loss, 16>,
+    /// Signed attestation that the device's event hash chain was initialised
+    /// or reset (for example after an agent reinstall) (#63, #220). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub chain_reset: Option<ChainReset>,
+}
+
+/// Signed attestation that the device's event hash chain was initialised or
+/// restarted (for example after an agent reinstall) (#63, #220). Since 1.9.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChainReset {
+    /// Why the chain was initialised or reset (for example `initial`,
+    /// `reinstall`, `state_lost`).
+    pub reason: Token,
+    /// Previous highest sequence number known before the reset, if any.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub previous_seq: Option<u64>,
+    /// SHA-256 of the device public key's DER `SubjectPublicKeyInfo` that
+    /// produced `signature`.
+    pub key_spki_sha256: Sha256Hex,
+    /// Fixed-length ECDSA P-384 (`r ‖ s`, 96 bytes) signature over the
+    /// domain-separated payload ([`ChainReset::signing_payload`]), encoded
+    /// as lowercase hex.
+    pub signature: Hex<96>,
+}
+
+impl ChainReset {
+    /// Deterministic byte payload signed under [`crate::pki::Domain::ChainReset`].
+    #[must_use]
+    pub fn signing_payload(
+        tenant: TenantId,
+        device: HostId,
+        seq: u64,
+        reason: &Token,
+        previous_seq: Option<u64>,
+        ts: Timestamp,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + reason.as_str().len());
+        out.extend_from_slice(tenant.0.as_bytes());
+        out.extend_from_slice(device.0.as_bytes());
+        out.extend_from_slice(&seq.to_be_bytes());
+        match previous_seq {
+            Some(prev) => {
+                out.push(1);
+                out.extend_from_slice(&prev.to_be_bytes());
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&ts.unix_micros().to_be_bytes());
+        out.extend_from_slice(reason.as_str().as_bytes());
+        out
+    }
+
+    /// Signs a chain-reset attestation with the device's [`crate::pki::leaf_key::LeafKey`].
+    ///
+    /// # Errors
+    ///
+    /// [`crate::pki::SignerError`] if the device key fails to sign.
+    pub fn sign(
+        key: &crate::pki::leaf_key::LeafKey,
+        tenant: TenantId,
+        device: HostId,
+        seq: u64,
+        reason: Token,
+        previous_seq: Option<u64>,
+        ts: Timestamp,
+    ) -> Result<Self, crate::pki::SignerError> {
+        let payload = Self::signing_payload(tenant, device, seq, &reason, previous_seq, ts);
+        let raw_sig = key.sign_chain_reset(&payload)?;
+        let sig_arr: [u8; 96] = raw_sig
+            .try_into()
+            .map_err(|_| crate::pki::SignerError::Failed("unexpected signature length"))?;
+        let key_spki_sha256 = crate::pki::spki_sha256(key.public_key().spki_der());
+        Ok(Self {
+            reason,
+            previous_seq,
+            key_spki_sha256,
+            signature: Hex::from_bytes(sig_arr),
+        })
+    }
+
+    /// Verifies this attestation against `public_key` for the given event envelope
+    /// fields. Checks both `key_spki_sha256` and the ECDSA P-384 signature.
+    #[must_use]
+    pub fn verify(
+        &self,
+        public_key: &crate::pki::PublicKey,
+        tenant: TenantId,
+        device: HostId,
+        seq: u64,
+        ts: Timestamp,
+    ) -> bool {
+        let expected_spki = crate::pki::spki_sha256(public_key.spki_der());
+        if self.key_spki_sha256 != expected_spki {
+            return false;
+        }
+        let payload =
+            Self::signing_payload(tenant, device, seq, &self.reason, self.previous_seq, ts);
+        crate::pki::leaf_key::verify_chain_reset(public_key, &payload, self.signature.as_bytes())
+            .is_ok()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2348,6 +2507,9 @@ pub enum EventErrorCode {
     /// A summary on an event that is not an allowed decision of a
     /// summarisable type. Since 1.4.
     SummaryNotAllowed,
+    /// `local_ts` is required exactly when `time_source` is `server_corrected`.
+    /// Since 1.9.
+    ServerCorrectedTime,
 }
 
 impl fmt::Display for EventError {
@@ -2412,6 +2574,11 @@ impl fmt::Display for EventError {
             EventErrorCode::SummaryNotAllowed => write!(
                 f,
                 "{}: only allowed decisions of a summarisable type are summarised",
+                self.path
+            ),
+            EventErrorCode::ServerCorrectedTime => write!(
+                f,
+                "{}: `local_ts` is required exactly when `time_source` is `server_corrected`",
                 self.path
             ),
         }
@@ -2537,6 +2704,9 @@ impl Event {
         {
             fail(EventErrorCode::SummaryNotAllowed, "/aggregate/kind");
         }
+        if (self.time_source == Some(TimeSource::ServerCorrected)) != self.local_ts.is_some() {
+            fail(EventErrorCode::ServerCorrectedTime, "/local_ts");
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -2624,6 +2794,15 @@ impl Event {
         }
         if self.agent.as_ref().is_some_and(|a| !a.losses.is_empty()) {
             need(pointer_since("/agent/losses"));
+        }
+        if self.agent.as_ref().is_some_and(|a| a.chain_reset.is_some()) {
+            need(pointer_since("/agent/chain_reset"));
+        }
+        if self.time_source.is_some() {
+            need(pointer_since("/time_source"));
+        }
+        if self.local_ts.is_some() {
+            need(pointer_since("/local_ts"));
         }
         version
     }

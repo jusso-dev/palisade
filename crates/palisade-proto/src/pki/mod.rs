@@ -102,6 +102,9 @@ pub enum Domain {
     /// A pre-generated install-time `agent.toml` bootstrap bundle (#57).
     /// Signed by `policy-signing` keys.
     BootstrapConfig,
+    /// A signed event hash-chain initialisation or reset attestation (#63, #220).
+    /// Signed by a device key ([`leaf_key::LeafKey`]), never by a key in a [`Signer`].
+    ChainReset,
 }
 
 impl Domain {
@@ -117,6 +120,7 @@ impl Domain {
         Self::Catalogue,
         Self::OfflineScan,
         Self::BootstrapConfig,
+        Self::ChainReset,
     ];
 
     /// The domain-separation prefix, including its terminating NUL byte.
@@ -133,6 +137,7 @@ impl Domain {
             Self::Catalogue => b"palisade-catalogue-v1\0",
             Self::OfflineScan => b"palisade-offline-scan-v1\0",
             Self::BootstrapConfig => b"palisade-bootstrap-config-v1\0",
+            Self::ChainReset => b"palisade-chain-reset-v1\0",
         }
     }
 
@@ -150,6 +155,7 @@ impl Domain {
             Self::Catalogue => "palisade-catalogue-v1",
             Self::OfflineScan => "palisade-offline-scan-v1",
             Self::BootstrapConfig => "palisade-bootstrap-config-v1",
+            Self::ChainReset => "palisade-chain-reset-v1",
         }
     }
 

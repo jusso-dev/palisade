@@ -28,7 +28,7 @@ use crate::platform::{
     EventSink, FileMetadata, FileSystem, Hive, IdentityProvider, InterfaceAddress, MonotonicTime,
     OpenFile, OsVersion, Platform, PlatformError, ProcessInfo, ProcessKey, ProcessRecord, Registry,
     RegistryValue, Result, SignatureResult, SignatureVerifier, SoftwareEntry,
-    SoftwareInventoryReader, StreamInfo, TokenInfo, UtcTime,
+    SoftwareInventoryReader, StreamInfo, TimeSync, TimeSyncStatus, TokenInfo, UtcTime,
 };
 
 /// The case-insensitive comparison key of a name.
@@ -79,6 +79,44 @@ impl Clock for MockClock {
 
     fn monotonic(&self) -> MonotonicTime {
         MonotonicTime(self.monotonic.get())
+    }
+}
+
+/// An in-memory mock of [`TimeSync`] for testing OS time-service health checks
+/// cross-platform (#197).
+#[derive(Debug)]
+pub struct MockTimeSync {
+    status: RefCell<Result<TimeSyncStatus>>,
+}
+
+impl Default for MockTimeSync {
+    fn default() -> Self {
+        Self::new(TimeSyncStatus {
+            synced: true,
+            drift_ms: Some(0),
+            source: Some("mock-ntp".to_string()),
+        })
+    }
+}
+
+impl MockTimeSync {
+    /// A mock returning `status`.
+    #[must_use]
+    pub const fn new(status: TimeSyncStatus) -> Self {
+        Self {
+            status: RefCell::new(Ok(status)),
+        }
+    }
+
+    /// Replaces the status returned by [`TimeSync::status`].
+    pub fn set_status(&self, status: Result<TimeSyncStatus>) {
+        *self.status.borrow_mut() = status;
+    }
+}
+
+impl TimeSync for MockTimeSync {
+    fn status(&self) -> Result<TimeSyncStatus> {
+        self.status.borrow().clone()
     }
 }
 
