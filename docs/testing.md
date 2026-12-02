@@ -484,13 +484,35 @@ records its completion time, recovery counts elapsed time from the durable
 transaction start. A candidate recovered after that budget expires rolls back.
 Portable tests cover these checks. The installed Windows trial remains outstanding.
 
-Other installed-path dependencies traced at that base include the following.
+The enrolled service constructs `HelperLauncherInstaller` without a stop-token
+file. The existing external-upgrade scenario requests an authorized token itself.
+The external scenario now requires the enrolled service to reconnect on its own. Native
+verification of this path is pending.
 
-- The enrolled service constructs `HelperLauncherInstaller` without a stop-token
-  file. The existing external-upgrade scenario requests an authorized token itself.
-  The external scenario now requires the enrolled service to reconnect on its own. Native
-  verification of this path is pending.
-- Reinstalling older N still needs the downgrade authorization required by WiX.
+**Automatic downgrade authorization remains open (#66, base `057a0c694`).**
+
+- Check-in offers carry the candidate version, rollout ID and percentage.
+  Before handoff, the manager verifies N's signed manifest and cached MSI.
+  The detached helper rechecks the cached package against the journal and
+  invokes MSI in reinstall mode. WiX requires both `ALLOWDOWNGRADE=1` and a successful
+  `--unlock-downgrade` check by the enrolled agent, including for a custom data directory.
+- The management unlock issuer supports per-device `Downgrade` grants and
+  second-admin approval when configured. Its signed claims identify the
+  tenant, device, operations, validity window and nonce. They omit the source
+  and destination releases. The signed TUF target's `allow_downgrade` flag
+  expresses release policy separately. The MSI authorization call receives
+  only the token. A single-use nonce redeemed before a later MSI failure is
+  spent on retry.
+- Automatic recovery needs a grant from the unlock issuer that binds the
+  approved device and rollback transaction to the exact N+1 and N releases,
+  including versions, architecture and package digests. The helper needs
+  protected delivery before the upgrade. The installer must check the package against that
+  approval even when N's cached MSI predates the recovery protocol. Keep the
+  credential out of logs and reports. Recovery after interruption must honor
+  expiry, delivered revocations and nonce redemption while allowing only that
+  transaction to resume. The portable helper test models MSI refusal (1603)
+  on the first rollback and on retry, and checks that the snapshot and
+  journal survive.
 
 The portable store rollback fixture exercises the helper with a disposable sealed
 `identity.bin`, a committed SQLite WAL, and encrypted file-backed spools in both

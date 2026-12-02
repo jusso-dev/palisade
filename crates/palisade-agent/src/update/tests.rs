@@ -1128,6 +1128,16 @@ fn helper_commits_healthy_update_with_unlock_hooks_and_snapshot_cleanup() {
 
 #[test]
 fn broken_build_rolls_back_within_commit_timeout_and_restores_store_snapshot() {
+    check_broken_build_rollback(MsiExitCode::Success);
+}
+
+#[test]
+fn refused_rollback_msi_keeps_journal_and_snapshot_on_retry() {
+    // WiX returns 1603 when its downgrade gate refuses the install.
+    check_broken_build_rollback(MsiExitCode::Failed(1603));
+}
+
+fn check_broken_build_rollback(rollback_exit: MsiExitCode) {
     let dir = TempDir::new("helper-rollback");
     seed_store(dir.path());
     let prev_msi = dir.path().join("prev-0.1.0.msi");
@@ -1149,7 +1159,7 @@ fn broken_build_rolls_back_within_commit_timeout_and_restores_store_snapshot() {
         rollback_version: v("0.1.0"),
         installed_version_sink: installed,
         upgrade_exit: MsiExitCode::Success,
-        rollback_exit: MsiExitCode::Success,
+        rollback_exit,
         calls: Vec::new(),
         // Simulate the broken v0.2.0 mutating the local policy bundle on disk!
         corrupt_store_file: Some((
@@ -1180,6 +1190,30 @@ fn broken_build_rolls_back_within_commit_timeout_and_restores_store_snapshot() {
     )
     .with_hooks(hooks);
     let outcome = runner.apply(&plan);
+
+    if !rollback_exit.is_success() {
+        assert_eq!(outcome.state, UpdateState::Failed);
+        assert_eq!(outcome.active_version, plan.to_version);
+        assert_eq!(runner.msi().calls.len(), 2);
+        let err = runner
+            .recover_interrupted(dir.path(), DEFAULT_MSI_TIMEOUT)
+            .unwrap_err();
+        assert!(err.to_string().contains("1603"));
+        assert_eq!(runner.msi().calls[2..], runner.msi().calls[1..2]);
+        let tx = TransactionJournal::in_dir(dir.path())
+            .load()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(tx.phase, TransactionPhase::RollingBack { .. }));
+        assert!(cache.load_snapshot().unwrap().is_some());
+        assert_eq!(
+            std::fs::read(dir.path().join("policy/active.bundle")).unwrap(),
+            b"corrupted-by-v0.2.0"
+        );
+        let hist = UpdateHistoryStore::in_dir(dir.path()).load().unwrap();
+        assert_eq!(hist.pending_report.unwrap().state, UpdateState::Failed);
+        return;
+    }
 
     assert_eq!(outcome.state, UpdateState::RolledBack);
     assert_eq!(outcome.active_version, v("0.1.0"));
