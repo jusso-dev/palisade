@@ -70,6 +70,9 @@ pub(in crate::enrol) async fn end_learning(
     // readiness gate applies to a new promotion (mode::machine), not restoration.
     let compiled = compile_learning_end(&base, now.unix_micros(), &BundleLimits::DEFAULT)
         .map_err(|e| conflict(&e.to_string()))?;
+    let (mut tx, review_items) =
+        crate::learning::close_review::save(tx, caller.tenant, group, &base, req.base_hash, now)
+            .await?;
     // Closing the time box preserves every rule and the signed governance digest.
     let (version, bundle_hash) =
         write_signed(&mut tx, &svc.authority, tenant, group, &compiled, None, now).await?;
@@ -79,7 +82,7 @@ pub(in crate::enrol) async fn end_learning(
         "base_version":base.header.policy_version, "base_hash":req.base_hash, "base_revision":policy.revision,
         "version":version, "bundle_hash":bundle_hash, "revision":compiled.bundle.body.document().policy.revision,
         "window":policy.mode_options.time_box, "old_mode":Mode::Learning, "new_mode":policy.mode,
-        "actor":caller.created_by, "token_id":caller.id, "reason":req.reason, "ticket":req.ticket, "published_at":now
+        "review_items":review_items, "actor":caller.created_by, "token_id":caller.id, "reason":req.reason, "ticket":req.ticket, "published_at":now
     });
     sqlx::query(
         "INSERT INTO palisade.group_learning_end

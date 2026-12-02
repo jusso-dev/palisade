@@ -331,3 +331,29 @@ pub(super) fn id(n: u128) -> Uuid {
     // Version-7-shaped constants, distinct per test value.
     Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0000 | n)
 }
+
+/// Wait for a chain of blocked writers behind the given transaction.
+pub(super) async fn wait_for_waiter(conn: &mut sqlx::PgConnection, depth: i32) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "WITH RECURSIVE waiters(pid, depth) AS (
+                    SELECT pg_backend_pid(), 0
+                    UNION ALL SELECT a.pid, w.depth + 1
+                    FROM waiters w JOIN pg_locks a ON w.pid = ANY(pg_blocking_pids(a.pid))
+                    WHERE NOT a.granted AND w.depth < $1
+                 ) SELECT EXISTS (SELECT 1 FROM waiters WHERE depth=$1)",
+            )
+            .bind(depth)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected database writer to wait for the transaction");
+}

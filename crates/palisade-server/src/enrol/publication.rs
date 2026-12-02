@@ -41,16 +41,16 @@ pub(super) struct Promotion {
     ticket: Option<String>,
 }
 
-fn conflict(detail: &str) -> Problem {
+pub(crate) fn conflict(detail: &str) -> Problem {
     Problem::for_status(StatusCode::CONFLICT).with_detail(detail)
 }
 
-fn unavailable(e: impl std::fmt::Display) -> Problem {
+pub(crate) fn unavailable(e: impl std::fmt::Display) -> Problem {
     tracing::error!(error = %e, "group policy publication unavailable");
     Problem::for_status(StatusCode::SERVICE_UNAVAILABLE)
 }
 
-fn uuid(id: Uuid7) -> Uuid {
+pub(crate) fn uuid(id: Uuid7) -> Uuid {
     Uuid::from_bytes(*id.as_bytes())
 }
 
@@ -245,7 +245,7 @@ async fn lock_group(
     };
     let mut tx = pg
         .db
-        .tenant_tx(&TenantScope::one(uuid(tenant)))
+        .read_committed_tx(&TenantScope::one(uuid(tenant)))
         .await
         .map_err(unavailable)?;
     // The group lock conflicts with the FK check for a new report, so a

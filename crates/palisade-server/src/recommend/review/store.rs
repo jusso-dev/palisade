@@ -352,6 +352,31 @@ impl PgReview {
         Self { db }
     }
 
+    pub(crate) async fn group_profile_in(
+        tx: &mut crate::db::TenantTx,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> Result<Option<GroupProfile>, StoreError> {
+        let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(
+            "SELECT settings->'recommend_groups'->$2
+                 FROM palisade.tenant
+                 WHERE id = $1",
+        )
+        .bind(uuid(tenant.0))
+        .bind(group.to_string())
+        .fetch_optional(tx.conn())
+        .await?;
+        match row.and_then(|(v,)| v) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(v) => {
+                let profile: GroupProfile = serde_json::from_value(v)
+                    .map_err(|e| StoreError::Database(format!("a group profile: {e}")))?;
+                profile.check().map_err(StoreError::Database)?;
+                Ok(Some(profile))
+            }
+        }
+    }
+
     pub(in crate::recommend) async fn group_item(
         &self,
         tenant: TenantId,
@@ -377,8 +402,20 @@ impl PgReview {
         limit: Option<i64>,
         group: Option<Uuid7>,
     ) -> Result<Vec<Item>, StoreError> {
-        let names: Vec<_> = statuses.iter().map(|s| s.as_str()).collect();
         let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
+        let items = Self::read_items_in(&mut tx, id, statuses, limit, group).await?;
+        tx.commit().await?;
+        Ok(items)
+    }
+
+    pub(crate) async fn read_items_in(
+        tx: &mut crate::db::TenantTx,
+        id: Option<Uuid7>,
+        statuses: &[Status],
+        limit: Option<i64>,
+        group: Option<Uuid7>,
+    ) -> Result<Vec<Item>, StoreError> {
+        let names: Vec<_> = statuses.iter().map(|s| s.as_str()).collect();
         let rows: Vec<(serde_json::Value, i64, Option<bool>)> = sqlx::query_as(
             "SELECT i.item, i.revision,
                     CASE WHEN i.item->>'reviewer_hold' IS NULL THEN (
@@ -405,7 +442,6 @@ impl PgReview {
         .bind(group.map(uuid))
         .fetch_all(tx.conn())
         .await?;
-        tx.commit().await?;
         rows.into_iter()
             .map(|(v, revision, historical_hold)| item_of(v, revision, historical_hold))
             .collect()
@@ -678,25 +714,9 @@ impl ReviewStore for PgReview {
     ) -> BoxFuture<'_, Result<Option<GroupProfile>, StoreError>> {
         Box::pin(async move {
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(
-                "SELECT settings->'recommend_groups'->$2
-                 FROM palisade.tenant
-                 WHERE id = $1",
-            )
-            .bind(uuid(tenant.0))
-            .bind(group.to_string())
-            .fetch_optional(tx.conn())
-            .await?;
+            let profile = Self::group_profile_in(&mut tx, tenant, group).await?;
             tx.commit().await?;
-            match row.and_then(|(v,)| v) {
-                None | Some(serde_json::Value::Null) => Ok(None),
-                Some(v) => {
-                    let profile: GroupProfile = serde_json::from_value(v)
-                        .map_err(|e| StoreError::Database(format!("a group profile: {e}")))?;
-                    profile.check().map_err(StoreError::Database)?;
-                    Ok(Some(profile))
-                }
-            }
+            Ok(profile)
         })
     }
 

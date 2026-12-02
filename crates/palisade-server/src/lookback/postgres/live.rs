@@ -25,7 +25,7 @@ pub(crate) struct LiveEvidence {
 
 // Replay streams to scratch storage. The live inbox scanner retains its input in memory.
 // Decline this projection when a group's source exceeds the budget, never truncate it.
-const MAX_LIVE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_LIVE_BYTES: usize = 64 * 1024 * 1024;
 
 impl DecisionWindow {
     /// Live paths from completed generations of current, unrevoked members.
@@ -117,7 +117,26 @@ impl DecisionWindow {
         &mut self,
         since: i64,
         now: Timestamp,
+        replay: Option<&mut Vec<Event>>,
+    ) -> Result<Result<Evidence, &'static str>, AnalysisError> {
+        let mut evidence = match self.collect_evidence(since, now, replay, true).await? {
+            Ok(evidence) => evidence,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if let Some(reason) = self.resolve_identities(&mut evidence).await? {
+            return Ok(Err(reason));
+        }
+        Ok(Ok(evidence))
+    }
+
+    /// Inventory and authenticated journal before identity enrichment. Learning closure
+    /// supplies its own exact-window sightings and uses decision events for replay only.
+    pub(crate) async fn collect_evidence(
+        &mut self,
+        since: i64,
+        now: Timestamp,
         mut replay: Option<&mut Vec<Event>>,
+        include_learning: bool,
     ) -> Result<Result<Evidence, &'static str>, AnalysisError> {
         let tenant = uuid(self.tenant.0);
         let group = uuid(self.group);
@@ -130,12 +149,15 @@ impl DecisionWindow {
                ON (d.tenant_id,d.id,d.group_id)=(e.tenant_id,e.device_id,e.group_id)
              WHERE e.tenant_id=$1 AND e.group_id=$2 AND NOT d.revoked
                AND e.event_micros > $3 AND e.event_micros <= $4
+               AND ($5 OR (e.event_micros >= greatest((extract(epoch FROM d.enrolled_at)*1000000)::bigint, d.counter_group_since)
+                           AND e.envelope::jsonb->>'event_type' <> 'learning.item'))
              ORDER BY e.device_id,e.seq",
         )
         .bind(tenant)
         .bind(group)
         .bind(since)
         .bind(now.unix_micros())
+        .bind(include_learning)
         .fetch(self.tx.conn());
         let mut seen = BTreeSet::new();
         while let Some((device, micros, raw)) = events.try_next().await.map_err(storage)? {
@@ -178,10 +200,6 @@ impl DecisionWindow {
             }
         }
         drop(events);
-
-        if let Some(reason) = self.resolve_identities(&mut evidence).await? {
-            return Ok(Err(reason));
-        }
         Ok(Ok(evidence))
     }
 

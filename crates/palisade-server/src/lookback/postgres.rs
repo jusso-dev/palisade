@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 mod live;
-pub(crate) use live::LiveEvidence;
+pub(crate) use live::{LiveEvidence, MAX_LIVE_BYTES};
 
 use palisade_policy::bundle::{BundleSets, PolicyBundle};
 use palisade_proto::comms::ingest::MAX_EVENTS_BODY;

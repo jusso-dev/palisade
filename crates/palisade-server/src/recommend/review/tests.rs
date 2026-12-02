@@ -131,6 +131,23 @@ fn intake_proposes_new_recommendations_and_holds_held_ones() {
 }
 
 #[test]
+fn group_intake_preserves_a_global_review_with_the_same_key() {
+    let recommendations = recs();
+    let mut existing = items(vec![hold()]).remove(0);
+    existing.destination.global = true;
+    let scoped = checked(&recommendations[..1], vec![]);
+    let intake = intake(
+        std::slice::from_ref(&existing),
+        &scoped,
+        uuid(901),
+        at(21),
+        &mut ids(),
+    );
+    assert_eq!(intake.destination_conflicts, [existing.key]);
+    assert!(intake.items.is_empty() && intake.entries.is_empty());
+}
+
+#[test]
 fn regeneration_preserves_pending_authored_matches_and_their_audit_revision() {
     let recommendations = recs();
     let mut pending = items(vec![block()]).remove(0);

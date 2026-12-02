@@ -1963,23 +1963,14 @@ successor version, `policy_changed` cause and `learning_ended` flag.
 
 #### Learned candidates at group window end
 
-On the production admin listener, `end_learning` verifies the current signed
-group bundle, restores its base mode and commits the publication and receipt
-in one transaction. Only unit tests call
-`recommend::promote::auto_promote_learned` with the window-end trigger.
-The development learning report reads its own capture record.
-
-The `scoped_learning_end` TLS/PostgreSQL test signs two overlapping group
-windows with the same bundle version and different hashes. A device fetches
-its source group's policy over mTLS, moves group, and uploads a legacy
-`learning.item` without a policy digest before fetching the destination policy.
-PostgreSQL records the destination group at ingest. The observation time falls
-inside that group's membership and window. The recorded `window_revision`
-also matches the destination because the execution evaluator supplies
-`Active::policy_version()` (4 in this test), while the signed document revision
-is 30. The envelope carries no policy digest. Closing the destination window
-with `on_window_end` yields one receipt across concurrent retries and zero
-review items or drafts.
+Operator closure uses the signed base’s `mode_options.learning.auto_promote`.
+With `on_window_end`, the server reads authenticated `learning.item` rows for
+the closing tenant and group. The device must still belong to the group and be
+active. The observation and its first sighting must fall within its current
+membership, after the bundle was generated, and within the window up to closure.
+The item must report `learned`, the same bundle version in `window_revision`,
+and the exact bundle digest in `policy.hash`. Legacy version-only events stay
+in the journal.
 
 The agent now records the observed bundle hash in `learning.item` events.
 Process starts, image loads and file writes carry `policy.hash` and `policy.version`
@@ -1987,13 +1978,21 @@ from the same snapshot used for evaluation. Equal version numbers with different
 hashes start distinct recorder windows. Built-in policies have no bundle digest.
 Earlier hashless events cannot be attributed from a later check-in.
 
-For operator closure, `enrol::publication::learning_end::end_learning` holds
-the verified base and owns the retry receipt. With attributed candidates,
-that caller could select learned observations from current group members in
-the same tenant, recorded under that group and signed bundle during the open
-window. The existing review intake can preserve manual holds and dismissals
-after the destination guardrails run. Saving items and audit in the closure
-transaction would let an exact retry return the original result.
+The server rechecks the signed Learning filters and policy denies, then runs
+the destination recommendation guardrails and review intake. The receipt’s
+`review_items` lists new or refreshed review IDs. Dismissals and reviewer holds
+survive subsequent windows. Missing replay evidence carries its guardrail finding.
+With `never` or `daily`, operator closure produces an empty list. The signed
+successor restores the base mode with its existing rules.
+
+The `scoped_learning_end` mounted TLS/PostgreSQL test moves an enrolled
+device between groups with equally numbered, differently signed windows. It
+uploads dated, hash-bound, legacy and denied items over mTLS and checks the
+persisted files, audits and receipt. A failed receipt write rolls back the
+publication and review changes. A competing evidence writer or changed review
+revision returns 409 and allows a fresh attempt. The test races reviewer hold
+and dismissal writes against closure, then checks the retry. Concurrent
+identical closures return the same receipt and audit history.
 
 For offline expiry, authenticated event ingest receives individual device
 transitions on reconnect. Both group time-box expiry and initial-learning

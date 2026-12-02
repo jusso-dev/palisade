@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod close_review;
 pub mod routes;
 pub mod store;
 #[cfg(test)]
@@ -35,9 +36,7 @@ use palisade_fileid::identity::MASQUERADE_THRESHOLD;
 use palisade_policy::context::EvaluationContext;
 use palisade_policy::decision::{Outcome as PolicyOutcome, TraceId};
 use palisade_policy::evaluate::{Evaluator, Subject as PolicySubject};
-use palisade_policy::facts::{
-    ObjectFacts, PathFact, PathVariable, PathVariables, SignatureSource, SignerFact, SignerStatus,
-};
+use palisade_policy::facts::{ObjectFacts, PathFact, PathVariable, PathVariables};
 use palisade_policy::learning::{
     Assessment, Candidate, CompiledScope, DeniedLocationException, DeniedLocationExceptions,
     LearnAs, Location,
@@ -691,14 +690,7 @@ pub fn evaluate_window<R: FileRepository>(
         // Libraries captured via `capture_modules` may not match the root
         // executable filter directly, so run location rules when the agent
         // captured a library under a process ancestry.
-        let is_captured_module = compiled.capture_modules()
-            && object_type == ObjectType::Library
-            && !ancestry.is_empty();
-        let assessment = if is_captured_module {
-            compiled.place_with_exceptions(&cand, &policy_exceptions)
-        } else {
-            compiled.assess_with_exceptions(&cand, &policy_exceptions)
-        };
+        let assessment = assess(&compiled, &cand, &policy_exceptions);
 
         let agent_status_label = match learning.status {
             LearningStatus::Learned => format!(
@@ -746,7 +738,7 @@ pub fn evaluate_window<R: FileRepository>(
         }
 
         if let Some(evaluator) = inputs.current_policy
-            && is_explicitly_denied(evaluator, object_type, &obj_facts, &eval_vars)
+            && is_explicitly_denied(evaluator, &cand, event)
         {
             if learning.status == LearningStatus::Learned {
                 set.audit_overrides.push(AuditOverride {
@@ -1376,12 +1368,29 @@ fn object_type_to_file_kind(obj: Option<ObjectType>) -> (FileKind, Option<String
     }
 }
 
+fn assess(
+    scope: &CompiledScope,
+    candidate: &Candidate<'_>,
+    exceptions: &DeniedLocationExceptions,
+) -> Assessment {
+    if scope.capture_modules()
+        && candidate.object_type == ObjectType::Library
+        && candidate.ancestors.is_some_and(|a| !a.is_empty())
+    {
+        scope.place_with_exceptions(candidate, exceptions)
+    } else {
+        scope.assess_with_exceptions(candidate, exceptions)
+    }
+}
+
 fn reconstruct_object_facts(
     path: Option<&str>,
     file: &palisade_proto::events::File,
     repo_facts: Option<&FileFacts>,
 ) -> ObjectFacts {
-    let mut facts = ObjectFacts::new();
+    let mut facts = repo_facts
+        .map(|f| recommend::draft::object_facts(f, None))
+        .unwrap_or_default();
     if let Some(path_str) = path {
         let mut p = PathFact::new(path_str, &VolumeMap::new());
         p.user_writable = file.user_writable_location;
@@ -1395,14 +1404,6 @@ fn reconstruct_object_facts(
     }
     if let Some(sha) = file.hashes.sha256 {
         facts.set(Field::HashSha256, sha.to_string());
-    }
-    if let Some(rf) = repo_facts
-        && let Some(publisher) = &rf.publisher
-    {
-        let mut signer = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
-        signer.publisher = Some(publisher.clone());
-        signer.details.leaf_tbs_hash = rf.signer_tbs.clone();
-        facts.signers = Some(vec![signer]);
     }
     facts
 }
@@ -1436,15 +1437,33 @@ fn variables_for_path(base: &PathVariables, path: Option<&str>) -> PathVariables
 
 fn is_explicitly_denied(
     evaluator: &Evaluator<'_>,
-    object_type: ObjectType,
-    facts: &ObjectFacts,
-    variables: &PathVariables,
+    candidate: &Candidate<'_>,
+    event: &Event,
 ) -> bool {
-    let context = EvaluationContext::default();
+    let mut context = EvaluationContext::default();
+    context.scope.device_id = Some(event.host.id.0);
+    context.scope.time = Some(palisade_policy::scope::TrustedTime {
+        unix_secs: event.ts.unix_micros().div_euclid(1_000_000),
+        trusted: event.clock_synced,
+    });
+    context.device.hostname = event.host.name.as_ref().map(|n| n.as_str().to_owned());
+    if let Some(sid) = candidate.user_sid {
+        context.user.sid = Some(sid.to_owned());
+        context.scope.process_token =
+            Some(palisade_policy::scope::Token::new().with_user(Some(sid), None));
+    }
+    let ancestors = candidate.ancestors.unwrap_or_default();
+    for (source, target) in ancestors.iter().zip([
+        &mut context.process.parent,
+        &mut context.process.grandparent,
+    ]) {
+        target.path = Some(source.clone());
+        target.file_name = source.rsplit(['/', '\\']).next().map(str::to_owned);
+    }
     let subject = PolicySubject {
-        object_type,
-        facts,
-        variables,
+        object_type: candidate.object_type,
+        facts: candidate.facts,
+        variables: candidate.variables,
         context: &context,
     };
     let decision = evaluator.evaluate(&subject, TraceId([0; 16]));

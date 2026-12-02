@@ -524,7 +524,10 @@ pub fn intake_with_settings(
     for c in checked {
         let rec = c.recommendation;
         let prior = existing.iter().find(|i| i.key == rec.key);
-        if prior.is_some_and(|i| i.destination.group != c.destination.group) {
+        if prior.is_some_and(|i| {
+            i.destination.group != c.destination.group
+                || i.destination.global != c.destination.global
+        }) {
             out.destination_conflicts.push(rec.key.clone());
             continue;
         }

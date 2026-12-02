@@ -1,33 +1,6 @@
 //! Explicit per-group opt-out on the production admin listener.
 use super::*;
 
-// Wait until an authenticated request is blocked behind this transaction
-// (directly or through the settings writer). Avoid timing a lock race with sleeps.
-async fn wait_for_waiter(conn: &mut sqlx::PgConnection, depth: i32) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "WITH RECURSIVE waiters(pid, depth) AS (
-                    SELECT pg_backend_pid(), 0
-                    UNION ALL SELECT a.pid, w.depth + 1
-                    FROM waiters w JOIN pg_locks a ON w.pid = ANY(pg_blocking_pids(a.pid))
-                    WHERE NOT a.granted AND w.depth < $1
-                 ) SELECT EXISTS (SELECT 1 FROM waiters WHERE depth=$1)",
-            )
-            .bind(depth)
-            .fetch_one(&mut *conn)
-            .await
-            .unwrap();
-            if waiting {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("expected request to wait for the group transaction");
-}
-
 #[tokio::test]
 async fn optional_group_readiness_is_scoped_audited_and_serialized() {
     let Some(f) = pg_fixture::Fixture::new("optional_gate").await else {
@@ -265,9 +238,9 @@ async fn optional_group_readiness_is_scoped_audited_and_serialized() {
     let on = change(true, 1);
     let setting = api("PUT", group, settings, Some(&tenant_editor), Some(&on));
     let pending_publish = async {
-        wait_for_waiter(&mut owner, 1).await;
+        pg_fixture::wait_for_waiter(&mut owner, 1).await;
         let release = async {
-            wait_for_waiter(&mut owner, 2).await;
+            pg_fixture::wait_for_waiter(&mut owner, 2).await;
             owner.execute("COMMIT").await.unwrap();
         };
         let (result, ()) = tokio::join!(promote(&publisher, &body), release);
