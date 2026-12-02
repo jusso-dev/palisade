@@ -239,6 +239,8 @@ event journal for three minutes after the writes. The job log and
 `<out>/installer-learning.json` contain the expected identities, observed learning
 items and discrepancies. The report also counts authenticated process starts for each
 writer image during its install and how many carried the active learning policy.
+The PowerShell writer stays alive during observation so delayed token enrichment can
+read its SID. Its start counts use the launched PID and report missing or mismatched SIDs.
 Both payloads require matching paths, hashes, writers, device,
 window revision and in-window timestamps. The per-user item also requires the installing
 user's SID and hash-or-publisher treatment. Missing items, unverified identities and

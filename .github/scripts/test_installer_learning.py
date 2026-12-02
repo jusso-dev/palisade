@@ -5,7 +5,10 @@ from collections import Counter
 import importlib.util
 from io import BytesIO
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -52,19 +55,52 @@ class InstallerLearning(unittest.TestCase):
                    for role in self.writers}
         starts = {role: Counter() for role in self.writers}
         for role, writer in self.writers.items():
+            pid = 31 if role == "user" else 42
             event = {"event_type": "process.created", "ts": "2026-01-01T01:01:10Z", "host": {"id": "device"},
-                     "process": {"image_path_normalised": writer}, "mode": "learning", "user": {"sid": "sid"},
+                     "process": {"image_path_normalised": writer, "pid": pid}, "mode": "learning", "user": {"sid": "sid"},
                      "policy": {"hash": self.policy["bundle_hash"], "version": 2}}
             for changes in ({}, {"mode": "audit"}, {"policy": {"version": 1}}, {"user": {}},
+                            {"user": {"sid": "other"}},
                             {"host": {"id": "foreign"}}, {"ts": self.policy["from"]},
                             {"process": {"image_path_normalised": r"C:\other\writer.exe"}}):
-                fixture.count_writer_start({**event, **changes}, starts, self.writers, periods, self.policy, "sid")
-            self.assertEqual(starts[role]["starts"], 4)
-            self.assertEqual(starts[role]["signed_learning_starts"], 2)
+                fixture.count_writer_start({**event, **changes}, starts, self.writers, periods, self.policy, "sid", 31)
+            if role == "user":
+                other_pid = {**event, "process": {**event["process"], "pid": 32}}
+                fixture.count_writer_start(other_pid, starts, self.writers, periods, self.policy, "sid", 31)
+            self.assertEqual(starts[role]["starts"], 5)
+            self.assertEqual(starts[role]["signed_learning_starts"], 3)
         self.assertEqual(starts["user"]["installing_user_starts"], 1)
+        self.assertEqual(starts["user"]["missing_sid_starts"], 1)
+        self.assertEqual(starts["user"]["different_sid_starts"], 1)
         report = self.report([])
         report["diagnostics"] = {"writer_starts_during_install": starts}
         self.assertFalse(fixture.passed(report))
+
+    def test_user_writer_stays_available_from_copy_completion_through_observation(self):
+        shell = shutil.which("powershell.exe" if os.name == "nt" else "pwsh")
+        if not shell:
+            self.skipTest("PowerShell unavailable")
+        local = subprocess.check_output([shell, "-NoProfile", "-NonInteractive", "-Command",
+                                         "[Environment]::GetFolderPath('LocalApplicationData', 'Create')"],
+                                        text=True, timeout=30).strip()
+        self.assertTrue(Path(local).is_absolute())
+        programs = Path(local) / "Programs"
+        try:
+            programs.mkdir()
+        except FileExistsError:
+            pass
+        else:
+            self.addCleanup(programs.rmdir)
+        with (tempfile.TemporaryDirectory(dir=programs, prefix="PalisadeLearning-") as dest,
+              tempfile.TemporaryDirectory() as work):
+            source = Path(work) / "sample.bin"
+            source.write_bytes(b"benign fixture")
+            with fixture.installed_user_writer(shell, source, Path(dest).name) as process:
+                self.assertEqual((Path(dest) / "user.exe").read_bytes(), source.read_bytes())
+                # The previous two-second sleep had already released the PID at this point.
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    process.wait(timeout=3)
+            self.assertEqual(process.returncode, 0)
 
     def test_pass_requires_both_files_and_no_unrelated_capture(self):
         self.assertTrue(fixture.passed(self.report(self.rows)))

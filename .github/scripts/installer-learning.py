@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 import csv
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -131,7 +132,7 @@ def passed(report):
         for role, status in (("machine", "captured"), ("user", "captured"), ("outside", "no_capture_observed"))))
 
 
-def count_writer_start(event, counts, writers, periods, policy, sid):
+def count_writer_start(event, counts, writers, periods, policy, sid, user_pid):
     """Count uploaded starts during each install, including the separately launched MSI service."""
     if event["host"]["id"] != policy["device"]:
         return
@@ -139,14 +140,22 @@ def count_writer_start(event, counts, writers, periods, policy, sid):
     for role, writer in writers.items():
         if image != path_key(str(writer)) or not periods[role][0] <= utc(event["ts"]) <= periods[role][1]:
             continue
+        if role == "user" and event["process"].get("pid") != user_pid:
+            continue
         row = counts[role]
         row["starts"] += 1
         receipt = event.get("policy", {})
         if (event.get("mode") == "learning" and receipt.get("hash") == policy["bundle_hash"]
                 and receipt.get("version") == policy["revision"]):
             row["signed_learning_starts"] += 1
-            if role == "user" and event.get("user", {}).get("sid") == sid:
-                row["installing_user_starts"] += 1
+            if role == "user":
+                observed_sid = event.get("user", {}).get("sid")
+                if observed_sid == sid:
+                    row["installing_user_starts"] += 1
+                elif observed_sid is None:
+                    row["missing_sid_starts"] += 1
+                else:
+                    row["different_sid_starts"] += 1
 
 
 def trial_diagnostics(agent_dir, server_log, activated_at, device, installed):
@@ -208,6 +217,45 @@ def trial_diagnostics(agent_dir, server_log, activated_at, device, installed):
     return evidence
 
 
+@contextmanager
+def installed_user_writer(writer, source, tag):
+    # Token enrichment opens the live PID and verifies its creation time. Keep the
+    # writer available while the service consumes delayed ETW records.
+    ready = source.with_name("user-installed")
+    install_user = """
+$ErrorActionPreference = 'Stop'
+$dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('Programs/' + $env:FIXTURE_NAME)
+[void][IO.Directory]::CreateDirectory($dir)
+[IO.File]::Copy($env:FIXTURE_SOURCE, (Join-Path $dir 'user.exe'))
+[IO.File]::WriteAllText($env:FIXTURE_READY, '')
+[void][Console]::ReadLine()
+"""
+    with subprocess.Popen([writer, "-NoProfile", "-NonInteractive", "-Command", install_user],
+                          env={**os.environ, "FIXTURE_NAME": tag, "FIXTURE_SOURCE": str(source),
+                               "FIXTURE_READY": str(ready)}, stdin=subprocess.PIPE) as process:
+        try:
+            deadline = time.monotonic() + 45
+            while not ready.is_file():
+                if process.poll() is not None:
+                    raise RuntimeError(f"Per-user writer exited before completing its copy ({process.returncode})")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Per-user writer did not complete its copy within 45 seconds")
+                time.sleep(0.1)
+            yield process
+            if process.poll() is not None:
+                raise RuntimeError(f"Per-user writer exited during observation ({process.returncode})")
+        finally:
+            process.stdin.close()
+            try:
+                status = process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise
+        if status:
+            raise subprocess.CalledProcessError(status, process.args)
+
+
 def qualify(args, work):
     tag = "PalisadeLearning-" + uuid.uuid4().hex
     machine_root = Path(os.environ["ProgramFiles"]) / tag
@@ -233,49 +281,40 @@ def qualify(args, work):
         subprocess.run([writers["machine"], "/i", msi, "/qn", "/norestart"], check=True, timeout=120)
         machine_end = datetime.now(timezone.utc)
         installed_msi = True
-        # Install as the current user, resolving the destination with the user's known folder.
-        install_user = """
-$ErrorActionPreference = 'Stop'
-$dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('Programs/' + $env:FIXTURE_NAME)
-[void][IO.Directory]::CreateDirectory($dir)
-[IO.File]::Copy($env:FIXTURE_SOURCE, (Join-Path $dir 'user.exe'))
-Start-Sleep -Seconds 2
-"""
         user_start = datetime.now(timezone.utc)
-        subprocess.run([writers["user"], "-NoProfile", "-NonInteractive", "-Command", install_user],
-                       env={**os.environ, "FIXTURE_NAME": tag, "FIXTURE_SOURCE": str(work / "user.exe")},
-                       check=True, timeout=45)
-        periods = {"machine": (machine_start, machine_end), "user": (user_start, datetime.now(timezone.utc))}
-        # A fresh, unscoped process writes a distinct PE beside the per-user application.
-        subprocess.run([sys.executable, "-I", "-c",
-                        "import shutil,sys; shutil.copyfile(sys.argv[1], sys.argv[2])",
-                        work / "outside.exe", paths["outside"]], check=True, timeout=30)
-        installed = {role: {"path": str(path), "sha256": digest(path) if path.is_file() else None,
-                            "source_sha256": digest(work / path.name)} for role, path in paths.items()}
-        # Read only service uploads. A file existing on disk alone cannot pass.
-        deadline = time.monotonic() + 180
-        items = []
-        starts = {role: Counter() for role in writers}
-        with args.events.open("rb") as stream:
-            while True:
-                for event in records(stream):
-                    if event.get("event_type") == "learning.item":
-                        if event["learning"].get("window_revision") == policy["revision"]:
-                            items.append(event)
-                    elif event.get("event_type") == "process.created":
-                        count_writer_start(event, starts, writers, periods, policy, sid)
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(2)
-        report = evaluate(items, installed, policy, writers, sid)
-        report["observation_wait_seconds"] = 180
-        report["diagnostics"] = trial_diagnostics(Path(os.environ["ProgramData"]) / "Palisade", args.server_log,
-                                                  activated_at, policy["device"], installed)
-        report["diagnostics"]["writer_starts_during_install"] = starts
-        args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
-        print(json.dumps(report), flush=True)
-        if not passed(report):
-            raise RuntimeError("Uploaded learning items did not match both installed payloads and the control")
+        with installed_user_writer(writers["user"], work / "user.exe", tag) as user_writer:
+            periods = {"machine": (machine_start, machine_end), "user": (user_start, datetime.now(timezone.utc))}
+            # A fresh, unscoped process writes a distinct PE beside the per-user application.
+            subprocess.run([sys.executable, "-I", "-c",
+                            "import shutil,sys; shutil.copyfile(sys.argv[1], sys.argv[2])",
+                            work / "outside.exe", paths["outside"]], check=True, timeout=30)
+            installed = {role: {"path": str(path), "sha256": digest(path) if path.is_file() else None,
+                                "source_sha256": digest(work / path.name)} for role, path in paths.items()}
+            # Read only service uploads. A file existing on disk alone cannot pass.
+            deadline = time.monotonic() + 180
+            items = []
+            starts = {role: Counter() for role in writers}
+            with args.events.open("rb") as stream:
+                while True:
+                    for event in records(stream):
+                        if event.get("event_type") == "learning.item":
+                            if event["learning"].get("window_revision") == policy["revision"]:
+                                items.append(event)
+                        elif event.get("event_type") == "process.created":
+                            count_writer_start(event, starts, writers, periods, policy, sid, user_writer.pid)
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(2)
+            report = evaluate(items, installed, policy, writers, sid)
+            report["observation_wait_seconds"] = 180
+            report["diagnostics"] = trial_diagnostics(Path(os.environ["ProgramData"]) / "Palisade", args.server_log,
+                                                      activated_at, policy["device"], installed)
+            report["diagnostics"]["user_writer_pid"] = user_writer.pid
+            report["diagnostics"]["writer_starts_during_install"] = starts
+            args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+            print(json.dumps(report), flush=True)
+            if not passed(report):
+                raise RuntimeError("Uploaded learning items did not match both installed payloads and the control")
     finally:
         try:
             if installed_msi:
