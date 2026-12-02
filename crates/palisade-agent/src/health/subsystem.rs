@@ -19,7 +19,10 @@ use super::selftest::{DAILY_SELFTEST_INTERVAL, SelftestProbe, SelftestReport};
 use super::{Snapshot, detail, policy_facts, write_snapshot};
 use crate::eventlog::audit_check::{AuditConfigChecker, AuditConfigReport};
 use crate::policy_cache::PolicyCache;
-use crate::subsystem::{BoxFuture, Criticality, Subsystem, SubsystemContext, SubsystemError};
+use crate::subsystem::{
+    BoxFuture, Criticality, ReportSource, Subsystem, SubsystemContext, SubsystemError,
+};
+use crate::update::{TransactionJournal, journal::CommitWindow};
 
 /// How often health is checked (#67: every 60 s).
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -37,6 +40,7 @@ pub struct HealthSubsystem {
     last: Mutex<Option<HealthDetail>>,
     selftest_probe: Option<Arc<dyn SelftestProbe>>,
     last_selftest: Mutex<Option<SelftestSummary>>,
+    update_journal: Option<TransactionJournal>,
 }
 
 impl std::fmt::Debug for HealthSubsystem {
@@ -96,6 +100,7 @@ impl HealthSubsystem {
             last: Mutex::new(None),
             selftest_probe: None,
             last_selftest: Mutex::new(None),
+            update_journal: None,
         }
     }
 
@@ -124,6 +129,38 @@ impl HealthSubsystem {
     pub fn with_selftest_probe(mut self, probe: Arc<dyn SelftestProbe>) -> Self {
         self.selftest_probe = Some(probe);
         self
+    }
+
+    pub(crate) fn watch_update_journal(mut self) -> Self {
+        self.update_journal = self.dir.as_deref().map(TransactionJournal::in_dir);
+        self
+    }
+
+    fn candidate_window(&self) -> Option<CommitWindow> {
+        let tx = self.update_journal.as_ref()?.load().ok()??;
+        let window = tx.commit_window()?;
+        let now = crate::policy_cache::clamp_now(self.clock.as_ref());
+        (tx.to_version.to_string() == env!("CARGO_PKG_VERSION") && !window.remaining(now).is_zero())
+            .then_some(window)
+    }
+
+    pub(super) fn check_candidate(
+        &self,
+        previous: Option<CommitWindow>,
+        report: &ReportSource,
+    ) -> Option<CommitWindow> {
+        let window = self.candidate_window()?;
+        let probe = self.selftest_probe.as_ref()?;
+        if previous != Some(window) {
+            self.nudge.notify_one();
+        }
+        let tests = super::selftest::run_checks(probe.as_ref(), self.clock.as_ref(), true);
+        if self.candidate_window() == Some(window)
+            && let Some(report) = report()
+        {
+            self.check_with_selftest(&report, Some(tests.to_summary()));
+        }
+        Some(window)
     }
 
     /// Runs the configured self-test probe immediately and records its
@@ -167,6 +204,14 @@ impl HealthSubsystem {
 
     /// One check: build, compare, log, nudge and write.
     pub fn check(&self, report: &crate::supervisor::HealthReport) -> HealthDetail {
+        self.check_with_selftest(report, self.last_selftest())
+    }
+
+    fn check_with_selftest(
+        &self,
+        report: &crate::supervisor::HealthReport,
+        selftest: Option<SelftestSummary>,
+    ) -> HealthDetail {
         let now = crate::policy_cache::clamp_now(self.clock.as_ref());
         let facts = self.cache.as_ref().map(|c| policy_facts(c, now));
         let mut next = detail(report, facts.as_ref());
@@ -190,10 +235,7 @@ impl HealthSubsystem {
             native_policies: self.native.as_ref().and_then(|p| p.current()),
             ..next
         };
-        let next = HealthDetail {
-            selftest: self.last_selftest(),
-            ..next
-        };
+        let next = HealthDetail { selftest, ..next };
         let previous = self
             .last
             .lock()
@@ -255,9 +297,19 @@ impl Subsystem for HealthSubsystem {
             // Defer the first automatic self-test until after the initial interval,
             // or run on demand via `run_selftest()`.
             daily_selftest.tick().await;
+            let mut update_ticks = tokio::time::interval(crate::update::DEFAULT_COMMIT_POLL);
+            update_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_window = None;
             loop {
                 tokio::select! {
                     _ = ctx.stopped() => return Ok(()),
+                    _ = update_ticks.tick(), if self.update_journal.is_some() && self.selftest_probe.is_some() => {
+                        if let Some(report) = ctx.report_source() {
+                            let this = Arc::clone(&self);
+                            last_window = tokio::task::spawn_blocking(move || this.check_candidate(last_window, &report))
+                                .await.unwrap_or_default();
+                        }
+                    }
                     _ = daily_selftest.tick(), if self.selftest_probe.is_some() => {
                         let this = Arc::clone(&self);
                         let _ = tokio::task::spawn_blocking(move || this.run_selftest()).await;

@@ -511,6 +511,7 @@ where
             staged_msi: plan.staged_msi.clone(),
             package_sha256: plan.expected_sha256,
             started_at,
+            commit_timeout_secs: Some(plan.commit_timeout_secs),
             phase: TransactionPhase::Staging,
         };
         if let Err(e) = journal.save(&tx) {
@@ -685,15 +686,22 @@ where
 
         let installed_at = self.now_ts();
         let commit_start = self.clock.monotonic().0;
-        let commit_timeout = Duration::from_secs(u64::from(plan.commit_timeout_secs));
+        let window = super::journal::CommitWindow {
+            installed_at,
+            timeout_secs: plan.commit_timeout_secs,
+        };
+        let deadline = self.commit_deadline(window);
         tx.phase = TransactionPhase::VerifyingCommit {
             installed_at,
             commit_timeout_secs: plan.commit_timeout_secs,
         };
-        let _ = journal.save(&tx);
 
-        // 7. Wait for Running + server check-in + self-tests within commit_timeout.
-        match self.await_commit(plan.to_version, installed_at, commit_start, commit_timeout) {
+        // Publish the request before accepting any candidate evidence.
+        let decision = journal
+            .save(&tx)
+            .map_err(|e| format!("cannot journal commit window: {e}"))
+            .and_then(|()| self.await_commit(plan.to_version, window, installed_at, deadline));
+        match decision {
             Ok(()) => {
                 let commit_ms = self.elapsed_ms(commit_start);
                 let total_ms = self.elapsed_ms(total_start);
@@ -867,17 +875,28 @@ where
             TransactionPhase::StoppingService
             | TransactionPhase::Installing
             | TransactionPhase::VerifyingCommit { .. } => {
-                let commit_timeout_secs = match &tx.phase {
-                    TransactionPhase::VerifyingCommit {
-                        commit_timeout_secs,
-                        ..
-                    } => *commit_timeout_secs,
-                    _ => 600,
+                // With no verification record yet, only a journal carrying the signed
+                // timeout can open a window. Persist it before starting or probing.
+                let window = if self.services.installed_version() != Some(tx.to_version) {
+                    None
+                } else if let Some(window) = tx.commit_window() {
+                    Some(window)
+                } else if let Some(timeout_secs) = tx.commit_timeout_secs {
+                    tx.phase = TransactionPhase::VerifyingCommit {
+                        installed_at: self.now_ts(),
+                        commit_timeout_secs: timeout_secs,
+                    };
+                    journal.save(&tx)?;
+                    tx.commit_window()
+                } else {
+                    None
                 };
-                // Determine whether N+1 is actually installed and healthy; otherwise roll back to N.
-                let installed = self.services.installed_version();
-                if installed == Some(tx.to_version) {
+                if let Some(window) = window.filter(|w| !w.remaining(self.now_ts()).is_zero()) {
+                    let deadline = self.commit_deadline(window);
+                    let mut evidence_since = window.installed_at;
                     if !self.services.is_running(AGENT_SERVICE).unwrap_or(false) {
+                        // The stopped instance's snapshot and check-in cannot prove the new one.
+                        evidence_since = self.now_ts().max(evidence_since);
                         let _ = self
                             .services
                             .start_service(AGENT_SERVICE, self.service_timeout);
@@ -885,16 +904,17 @@ where
                     let _ = self
                         .services
                         .start_service(WATCHDOG_SERVICE, self.service_timeout);
-                    let probe_start = self.clock.monotonic().0;
-                    let installed_at = self.now_ts();
-                    let timeout = Duration::from_secs(u64::from(commit_timeout_secs));
                     if self
-                        .await_commit(tx.to_version, installed_at, probe_start, timeout)
+                        .await_commit(tx.to_version, window, evidence_since, deadline)
                         .is_ok()
                     {
                         let timings = UpdateTimings {
                             total_ms: self.elapsed_ms(total_start),
-                            commit_ms: self.elapsed_ms(probe_start),
+                            commit_ms: u64::try_from(
+                                (self.now_ts().unix_micros() - window.installed_at.unix_micros())
+                                    / 1_000,
+                            )
+                            .unwrap_or(0),
                             ..UpdateTimings::default()
                         };
                         if tx.staged_msi.is_file() {
@@ -987,21 +1007,38 @@ where
         Ok(Some(outcome))
     }
 
+    fn commit_deadline(&self, window: super::journal::CommitWindow) -> u64 {
+        let remaining = window.remaining(self.now_ts());
+        self.clock
+            .monotonic()
+            .0
+            .saturating_add(u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX))
+    }
+
     fn await_commit(
         &mut self,
         expected_version: AgentVersion,
-        installed_at: Timestamp,
-        commit_start: u64,
-        commit_timeout: Duration,
+        window: super::journal::CommitWindow,
+        evidence_since: Timestamp,
+        deadline: u64,
     ) -> Result<(), String> {
-        let timeout_micros = u64::try_from(commit_timeout.as_micros()).unwrap_or(u64::MAX);
+        let remaining = |this: &Self| {
+            Duration::from_micros(deadline.saturating_sub(this.clock.monotonic().0))
+                .min(window.remaining(this.now_ts()))
+        };
+        let mut health = Health::default();
         loop {
-            let health = self.probe.probe(expected_version, installed_at);
-            if health.running && health.checked_in && health.self_tests {
-                return Ok(());
+            if !remaining(self).is_zero() {
+                health = self.probe.probe(expected_version, evidence_since);
+                if health.ok() && !remaining(self).is_zero() {
+                    return Ok(());
+                }
             }
-            let elapsed_micros = self.clock.monotonic().0.saturating_sub(commit_start);
-            if elapsed_micros >= timeout_micros {
+            let left = remaining(self);
+            if left.is_zero() {
+                if health.ok() {
+                    return Err("commit window expired".into());
+                }
                 let missing = [
                     (!health.running).then_some("not running"),
                     (!health.checked_in).then_some("no check-in"),
@@ -1013,9 +1050,7 @@ where
                 .join(", ");
                 return Err(missing);
             }
-            let remaining_micros = timeout_micros.saturating_sub(elapsed_micros);
-            let step = Duration::from_micros(remaining_micros).min(self.commit_poll);
-            self.waiter.sleep(step);
+            self.waiter.sleep(left.min(self.commit_poll));
         }
     }
 
@@ -1292,8 +1327,52 @@ pub fn record_checkin_marker(data_dir: &Path, version: AgentVersion, at: Timesta
 /// Returns whether `version` has recorded an authenticated check-in at or after `since`.
 #[must_use]
 pub fn has_checked_in_since(data_dir: &Path, version: AgentVersion, since: Timestamp) -> bool {
+    has_checked_in_between(data_dir, version, since, Timestamp::MAX)
+}
+
+pub(super) fn has_checked_in_between(
+    data_dir: &Path,
+    version: AgentVersion,
+    since: Timestamp,
+    now: Timestamp,
+) -> bool {
     fs::read(data_dir.join("update").join(CHECKIN_MARKER_FILE))
         .ok()
         .and_then(|b| serde_json::from_slice::<CheckInMarker>(&b).ok())
-        .is_some_and(|m| m.version == version && m.at >= since)
+        .is_some_and(|m| m.version == version && (since..=now).contains(&m.at))
+}
+
+/// A fresh snapshot must carry fresh, explicit results for all three candidate checks.
+#[cfg(any(windows, test))]
+pub(super) fn passes_candidate_checks(
+    snapshot: &crate::health::Snapshot,
+    version: AgentVersion,
+    installed_at: Timestamp,
+    now: Timestamp,
+) -> bool {
+    use palisade_proto::comms::health::{AgentStatus, CheckStatus};
+    let detail = &snapshot.detail;
+    let Some(tests) = &detail.selftest else {
+        return false;
+    };
+    snapshot.agent_version == version.to_string()
+        && (installed_at..=now).contains(&snapshot.written_at)
+        && (installed_at..=snapshot.written_at).contains(&tests.ran_at)
+        && now.unix_micros() - tests.ran_at.unix_micros() < 120_000_000
+        && detail.state == AgentStatus::Running
+        && detail
+            .subsystems
+            .iter()
+            .any(|row| row.name.as_str() == crate::telemetry::NAME && row.status == CheckStatus::Ok)
+        && detail
+            .subsystems
+            .iter()
+            .all(|row| row.status != CheckStatus::Fail)
+        && ["etw_liveness", "policy_vectors", "spool_rw"]
+            .iter()
+            .all(|&name| {
+                let mut rows = tests.checks.iter().filter(|row| row.name.as_str() == name);
+                rows.next().is_some_and(|row| row.status == CheckStatus::Ok)
+                    && rows.next().is_none()
+            })
 }

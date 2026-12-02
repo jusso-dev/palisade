@@ -215,6 +215,14 @@ impl SelftestReport {
 /// Runs all seven self-test checks through `probe`, timestamped by `clock`.
 #[must_use]
 pub fn run(probe: &dyn SelftestProbe, clock: &dyn Clock) -> SelftestReport {
+    run_checks(probe, clock, false)
+}
+
+pub(super) fn run_checks(
+    probe: &dyn SelftestProbe,
+    clock: &dyn Clock,
+    commit_only: bool,
+) -> SelftestReport {
     let ran_at = crate::policy_cache::clamp_now(clock);
     let mut checks = Vec::with_capacity(7);
     let mut overall = CheckStatus::Ok;
@@ -231,14 +239,18 @@ pub fn run(probe: &dyn SelftestProbe, clock: &dyn Clock) -> SelftestReport {
         });
     };
     run_one("etw_liveness", &|| probe.etw_liveness());
-    run_one("ci_subscription", &|| probe.ci_subscription());
+    if !commit_only {
+        run_one("ci_subscription", &|| probe.ci_subscription());
+    }
     run_one("policy_vectors", &|| probe.policy_vectors());
     run_one("spool_rw", &|| probe.spool_rw());
-    run_one("store_integrity", &|| probe.store_integrity());
-    run_one("server_reachability", &|| probe.server_reachability());
-    run_one("certificate_validity", &|| {
-        probe.certificate_validity(ran_at)
-    });
+    if !commit_only {
+        run_one("store_integrity", &|| probe.store_integrity());
+        run_one("server_reachability", &|| probe.server_reachability());
+        run_one("certificate_validity", &|| {
+            probe.certificate_validity(ran_at)
+        });
+    }
     SelftestReport {
         ran_at,
         overall,
@@ -347,8 +359,10 @@ pub type LiveCheckHook = Arc<dyn Fn() -> CheckOutcome + Send + Sync>;
 pub struct LocalSelftestProbe {
     /// Active policy cache, if loaded.
     pub cache: Option<Arc<PolicyCache>>,
-    /// Agent data/spool directory for R/W and SQLite store integrity checks.
+    /// Agent data directory for local store integrity checks.
     pub data_dir: Option<PathBuf>,
+    /// Directory used by the event pipeline for persistent storage.
+    pub spool_dir: Option<PathBuf>,
     /// Configured server endpoint text, if any.
     pub server_endpoint: Option<String>,
     /// Optional leaf certificate DER for validity-window checking.
@@ -380,6 +394,7 @@ impl LocalSelftestProbe {
     ) -> Self {
         Self {
             cache,
+            spool_dir: data_dir.as_ref().map(|dir| dir.join("spool")),
             data_dir,
             server_endpoint,
             leaf_cert_der: None,
@@ -421,15 +436,15 @@ impl SelftestProbe for LocalSelftestProbe {
     }
 
     fn spool_rw(&self) -> CheckOutcome {
-        let dir = match &self.data_dir {
-            Some(d) => d.join("spool"),
+        let dir = match &self.spool_dir {
+            Some(d) => d,
             None => {
                 return CheckOutcome::warn(
                     "no persistent data directory configured on this OS (in-memory spool)",
                 );
             }
         };
-        if let Err(e) = std::fs::create_dir_all(&dir) {
+        if let Err(e) = std::fs::create_dir_all(dir) {
             return CheckOutcome::fail(format!("cannot create spool dir: {}", e.kind()));
         }
         let probe_path = dir.join(format!(".selftest-{}.tmp", std::process::id()));

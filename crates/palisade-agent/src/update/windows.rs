@@ -13,8 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use palisade_core::platform::Clock as _;
-use palisade_proto::comms::health::{AgentStatus, CheckStatus};
 use palisade_proto::events::Timestamp;
 use palisade_proto::pki::unlock::Operation;
 use palisade_proto::update::AgentVersion;
@@ -26,7 +24,7 @@ use windows_service::{
 use super::Health;
 use super::helper::{
     AGENT_SERVICE, CommitProbe, MsiExitCode, MsiInstallMode, MsiRunner, ServiceOps,
-    has_checked_in_since,
+    has_checked_in_between, passes_candidate_checks,
 };
 use crate::health::read_snapshot;
 use crate::platform::SystemClock;
@@ -234,22 +232,14 @@ impl CommitProbe for WinCommitProbe {
     fn probe(&mut self, expected_version: AgentVersion, installed_at: Timestamp) -> Health {
         let running = WinServiceOps.is_running(AGENT_SERVICE).unwrap_or(false)
             && WinServiceOps.installed_version() == Some(expected_version);
-        let checked_in = has_checked_in_since(&self.data_dir, expected_version, installed_at);
-        let now_micros = SystemClock.now_utc().0;
-        let expected_text = expected_version.to_string();
+        let now = crate::policy_cache::clamp_now(&SystemClock);
+        let checked_in =
+            has_checked_in_between(&self.data_dir, expected_version, installed_at, now);
         let self_tests = read_snapshot(&self.data_dir)
             .ok()
             .flatten()
-            .is_some_and(|snap| {
-                snap.agent_version == expected_text
-                    && snap.written_at >= installed_at
-                    && now_micros.saturating_sub(snap.written_at.unix_micros()) < 120_000_000
-                    && snap.detail.state == AgentStatus::Running
-                    && !snap
-                        .detail
-                        .subsystems
-                        .iter()
-                        .any(|s| s.status == CheckStatus::Fail)
+            .is_some_and(|snapshot| {
+                passes_candidate_checks(&snapshot, expected_version, installed_at, now)
             });
         Health {
             running,

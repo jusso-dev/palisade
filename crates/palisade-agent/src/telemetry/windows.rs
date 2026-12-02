@@ -295,6 +295,7 @@ pub struct EtwProcessMonitor {
     settings: MonitorSettings,
     counters: Arc<Counters>,
     status: Mutex<Option<String>>,
+    live_session: Mutex<std::sync::Weak<ActiveSession<etw::Session>>>,
 }
 
 impl std::fmt::Debug for EtwProcessMonitor {
@@ -311,6 +312,25 @@ impl EtwProcessMonitor {
             settings,
             counters: Arc::new(Counters::default()),
             status: Mutex::new(None),
+            live_session: Mutex::default(),
+        }
+    }
+
+    /// Query the session opened by this monitor, including the kernel logger fallback.
+    pub(crate) fn etw_liveness(&self) -> crate::health::selftest::CheckOutcome {
+        use crate::health::selftest::CheckOutcome;
+        let session = self
+            .live_session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        match session.map(|session| session.stats()) {
+            Some(Ok(_)) => match self.health() {
+                Health::Healthy => CheckOutcome::ok("process monitor ETW session active"),
+                Health::Degraded(reason) | Health::Unhealthy(reason) => CheckOutcome::fail(reason),
+            },
+            Some(Err(error)) => CheckOutcome::fail(format!("ETW session query failed: {error}")),
+            None => CheckOutcome::fail("process monitor has no active ETW session"),
         }
     }
 
@@ -378,6 +398,7 @@ impl Subsystem for EtwProcessMonitor {
                 &self.settings,
             )
             .map_err(|e| SubsystemError::new(format!("trace session: {e}")))?;
+            let session = Arc::new(session);
             let stopper = session.handle().stopper();
             let active_name = session.session_name().to_owned();
 
@@ -407,6 +428,10 @@ impl Subsystem for EtwProcessMonitor {
                 .map_err(|e| SubsystemError::new(format!("process monitor thread: {e}")))?;
             let mut host_events = ctx.host_events();
             let mut host_events_open = true;
+            *this
+                .live_session
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&session);
             ctx.set_ready();
 
             let mut tick = tokio::time::interval(TICK);

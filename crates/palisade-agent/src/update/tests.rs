@@ -1194,6 +1194,23 @@ fn broken_build_rolls_back_within_commit_timeout_and_restores_store_snapshot() {
     assert_eq!(hist.pending_report.unwrap().state, UpdateState::RolledBack);
 }
 
+struct RecoveredServiceProbe {
+    clock: StepClock,
+    healthy: bool,
+}
+
+impl CommitProbe for RecoveredServiceProbe {
+    fn probe(&mut self, _: AgentVersion, since: Timestamp) -> Health {
+        assert_eq!(since, ts(20), "require evidence from the restarted service");
+        self.clock.advance(Duration::from_secs(1));
+        Health {
+            running: true,
+            checked_in: self.healthy,
+            self_tests: self.healthy,
+        }
+    }
+}
+
 #[test]
 fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
     let phases = [
@@ -1238,6 +1255,25 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
             UpdateState::Succeeded,
         ),
         (
+            "legacy_install_without_signed_timeout",
+            TransactionPhase::Installing,
+            Some(v("0.2.0")),
+            true,
+            v("0.1.0"),
+            UpdateState::RolledBack,
+        ),
+        (
+            "probe_finishes_at_deadline",
+            TransactionPhase::VerifyingCommit {
+                installed_at: ts(-159),
+                commit_timeout_secs: 180,
+            },
+            Some(v("0.2.0")),
+            true,
+            v("0.1.0"),
+            UpdateState::RolledBack,
+        ),
+        (
             "verifying_healthy",
             TransactionPhase::VerifyingCommit {
                 installed_at: ts(10),
@@ -1247,6 +1283,17 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
             true,
             v("0.2.0"),
             UpdateState::Succeeded,
+        ),
+        (
+            "verifying_expired_healthy",
+            TransactionPhase::VerifyingCommit {
+                installed_at: ts(-160),
+                commit_timeout_secs: 180,
+            },
+            Some(v("0.2.0")),
+            true,
+            v("0.1.0"),
+            UpdateState::RolledBack,
         ),
         (
             "verifying_unhealthy",
@@ -1294,6 +1341,7 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
             staged_msi: staged,
             package_sha256: PackageDigests::of(b"msi-v0.2.0").sha256,
             started_at: ts(2),
+            commit_timeout_secs: (label != "legacy_install_without_signed_timeout").then_some(600),
             phase,
         };
         TransactionJournal::in_dir(dir.path()).save(&tx).unwrap();
@@ -1311,16 +1359,12 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
             calls: Vec::new(),
             corrupt_store_file: None,
         };
-        let probe = MockProbe {
-            polls: 0,
-            healthy_after_poll: n_plus_1_healthy.then_some(1),
-            unhealthy_state: Health {
-                running: true,
-                checked_in: false,
-                self_tests: false,
-            },
+        let clock = StepClock::new(1_800_000_020);
+        let probe = RecoveredServiceProbe {
+            clock: clock.clone(),
+            healthy: n_plus_1_healthy,
         };
-        let clock = StepClock::new(1_800_000_000);
+        let elapsed = clock.clone();
         let mut runner = UpdaterRunner::new(
             services,
             msi,
@@ -1334,6 +1378,15 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
             .recover_interrupted(dir.path(), DEFAULT_MSI_TIMEOUT)
             .unwrap()
             .expect("incomplete transaction must be recovered");
+        let waited = elapsed.mono.load(std::sync::atomic::Ordering::Relaxed) - 1_000_000;
+        if label == "verifying_unhealthy" {
+            assert_eq!(
+                waited, 590_000_000,
+                "resume with only the original remaining budget"
+            );
+        } else if label == "verifying_expired_healthy" {
+            assert_eq!(waited, 0, "never reopen an expired window");
+        }
         assert_eq!(outcome.active_version, want_version, "{label}");
         assert_eq!(outcome.state, want_state, "{label}");
         // Invariant: NEVER left with no running agent!
@@ -1900,4 +1953,49 @@ fn update_manager_handles_offer_downloads_verifies_and_reports_via_transport() {
     mgr.on_checkin_succeeded(ts(65), Some(&rep2));
     assert!(mgr.pending_report().is_none());
     assert!(has_checked_in_since(dir.path(), v("0.1.0"), ts(65)));
+}
+
+#[test]
+fn candidate_gate_requires_fresh_named_evidence_from_the_installed_version() {
+    use serde_json::json;
+    let snapshot = json!({
+        "written_at": ts(150), "agent_version": "0.2.0",
+        "detail": {
+            "state": "running", "protection": "audit_only",
+            "subsystems": [{"name": "process-monitor", "status": "ok"}],
+            "selftest": { "ran_at": ts(149), "overall": "warn", "checks": [
+                {"name": "etw_liveness", "status": "ok"},
+                {"name": "policy_vectors", "status": "ok"},
+                {"name": "spool_rw", "status": "ok"},
+                {"name": "ci_subscription", "status": "warn"}
+            ]}
+        }
+    });
+    let accepts = |snap| {
+        helper::passes_candidate_checks(
+            &serde_json::from_value(snap).unwrap(),
+            v("0.2.0"),
+            ts(1),
+            ts(151),
+        )
+    };
+    assert!(accepts(snapshot.clone()));
+    for (field, value) in [
+        ("/written_at", json!(ts(152))),
+        ("/agent_version", json!("0.1.0")),
+        ("/detail/state", json!("degraded")),
+        ("/detail/subsystems", json!([])),
+        ("/detail/subsystems/0/status", json!("warn")),
+        ("/detail/selftest", json!(null)),
+        ("/detail/selftest/ran_at", json!(ts(0))),
+        ("/detail/selftest/ran_at", json!(ts(31))),
+        ("/detail/selftest/ran_at", json!(ts(151))),
+        ("/detail/selftest/checks/0/status", json!("warn")),
+        ("/detail/selftest/checks/1/name", json!("other")),
+        ("/detail/selftest/checks/2/status", json!("fail")),
+    ] {
+        let mut bad = snapshot.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        assert!(!accepts(bad), "{field}");
+    }
 }

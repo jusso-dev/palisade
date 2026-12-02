@@ -466,7 +466,7 @@ fn with_events(
         });
     let events = crate::pipeline::subsystem::EventPipeline::new(
         SystemClock,
-        spool_dir,
+        spool_dir.clone(),
         Arc::new(live_uploader.clone()),
     )
     .with_clock_jumps(clock.subscribe())
@@ -549,18 +549,30 @@ fn with_events(
         Arc::clone(&cache),
     ));
     let nudge = Arc::new(tokio::sync::Notify::new());
-    let selftest_probe = Arc::new(crate::health::selftest::LocalSelftestProbe::offline(
+    let mut selftest_probe = crate::health::selftest::LocalSelftestProbe::offline(
         Some(Arc::clone(&cache)),
         data_dir.clone(),
         std::env::var("PALISADE_SERVER").ok(),
-    ));
+    );
+    selftest_probe.spool_dir = spool_dir;
+    #[cfg(windows)]
+    let monitor = monitor_os.then(|| {
+        let monitor = Arc::new(crate::telemetry::evaluating_monitor(
+            events.intake(),
+            Arc::clone(&cache),
+            Arc::clone(&mode_controller),
+        ));
+        let live = Arc::clone(&monitor);
+        selftest_probe.etw_hook = Some(Arc::new(move || live.etw_liveness()));
+        monitor
+    });
     let health = crate::health::subsystem::HealthSubsystem::new(
         Some(Arc::clone(&cache)),
         Arc::new(SystemClock),
         data_dir,
         Arc::clone(&nudge),
     )
-    .with_selftest_probe(selftest_probe);
+    .with_selftest_probe(Arc::new(selftest_probe));
     #[cfg(windows)]
     let health = {
         let eventlog_cfg = loaded.config.eventlog;
@@ -576,8 +588,11 @@ fn with_events(
             .with_native(native.clone())
             .with_audit_check(audit_checker)
     };
-    let health = Arc::new(health);
-    let intake = events.intake();
+    let health = Arc::new(if monitor_os {
+        health.watch_update_journal()
+    } else {
+        health
+    });
     let mut subsystems: Vec<Arc<dyn Subsystem>> = vec![
         config,
         clock,
@@ -588,12 +603,9 @@ fn with_events(
         mode,
         health,
     ];
-    if monitor_os {
-        subsystems.extend(crate::telemetry::evaluating_subsystems(
-            intake,
-            Arc::clone(&cache),
-            Arc::clone(&mode_controller),
-        ));
+    #[cfg(windows)]
+    if let Some(monitor) = monitor {
+        subsystems.push(monitor);
     }
     // Server communication (#223, #62), when an install-time server URL is
     // set. A bad value stops nothing else: it is logged and comms stays off.

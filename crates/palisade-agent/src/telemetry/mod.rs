@@ -52,46 +52,39 @@ pub fn os_subsystems(intake: crate::pipeline::intake::Intake) -> Vec<Arc<dyn Sub
     os_subsystems_with_sink(Arc::new(intake))
 }
 
-pub(crate) fn evaluating_subsystems(
+#[cfg(windows)]
+pub(crate) fn evaluating_monitor(
     intake: crate::pipeline::intake::Intake,
     cache: Arc<crate::policy_cache::PolicyCache>,
     mode: Arc<crate::mode::ModeController>,
-) -> Vec<Arc<dyn Subsystem>> {
-    #[cfg(windows)]
-    {
-        use crate::platform::SystemClock;
+) -> windows::EtwProcessMonitor {
+    use crate::platform::SystemClock;
 
-        let clock: Arc<dyn palisade_core::platform::Clock + Send + Sync> = Arc::new(SystemClock);
-        let identifier = Arc::new(eval::FsFileIdentifier::new(Arc::clone(&clock)));
-        let learning = Arc::new(crate::learning::LearningRecorder::new(
-            Arc::new(intake.clone()),
-            crate::learning::Limits::default(),
-        ));
-        let settings = monitor::MonitorSettings::from_policy(
-            &cache.current().policy().policy().document().policy.settings,
-        );
-        let learning_source = Arc::clone(&learning);
-        mode.set_learned_source(Arc::new(move || learning_source.learned_candidates()));
-        let evaluator = eval::ExecutionEvaluator::new(
-            cache,
-            identifier,
-            clock,
-            windows::volume_map(),
-            windows::learning_path_variables(),
-        )
-        .with_mode(mode)
-        .with_learning(learning)
-        .with_user_folders(Arc::new(crate::platform::windows::user_folder_resolver()));
-        vec![Arc::new(windows::EtwProcessMonitor::new(
-            Arc::new(eval::EvaluatingSink::new(Arc::new(evaluator), intake)),
-            settings,
-        ))]
-    }
-    #[cfg(not(windows))]
-    {
-        drop((intake, cache, mode));
-        Vec::new()
-    }
+    let clock: Arc<dyn palisade_core::platform::Clock + Send + Sync> = Arc::new(SystemClock);
+    let identifier = Arc::new(eval::FsFileIdentifier::new(Arc::clone(&clock)));
+    let learning = Arc::new(crate::learning::LearningRecorder::new(
+        Arc::new(intake.clone()),
+        crate::learning::Limits::default(),
+    ));
+    let settings = monitor::MonitorSettings::from_policy(
+        &cache.current().policy().policy().document().policy.settings,
+    );
+    let learning_source = Arc::clone(&learning);
+    mode.set_learned_source(Arc::new(move || learning_source.learned_candidates()));
+    let evaluator = eval::ExecutionEvaluator::new(
+        cache,
+        identifier,
+        clock,
+        windows::volume_map(),
+        windows::learning_path_variables(),
+    )
+    .with_mode(mode)
+    .with_learning(learning)
+    .with_user_folders(Arc::new(crate::platform::windows::user_folder_resolver()));
+    windows::EtwProcessMonitor::new(
+        Arc::new(eval::EvaluatingSink::new(Arc::new(evaluator), intake)),
+        settings,
+    )
 }
 
 /// Like [`os_subsystems`], wiring any [`output::TelemetrySink`] (such as

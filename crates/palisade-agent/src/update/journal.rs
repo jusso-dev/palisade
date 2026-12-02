@@ -12,6 +12,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
 use palisade_proto::update::AgentVersion;
@@ -57,6 +58,23 @@ pub enum TransactionPhase {
     },
 }
 
+/// Original candidate verification window, shared by the service and detached helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommitWindow {
+    pub installed_at: Timestamp,
+    pub timeout_secs: u32,
+}
+
+impl CommitWindow {
+    pub fn remaining(self, now: Timestamp) -> Duration {
+        let elapsed = now.unix_micros() - self.installed_at.unix_micros();
+        u64::try_from(elapsed).map_or(Duration::ZERO, |elapsed| {
+            Duration::from_secs(self.timeout_secs.into())
+                .saturating_sub(Duration::from_micros(elapsed))
+        })
+    }
+}
+
 /// Complete durable record of one self-update transaction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateTransaction {
@@ -73,11 +91,27 @@ pub struct UpdateTransaction {
     pub package_sha256: Sha256Hex,
     /// When the transaction started.
     pub started_at: Timestamp,
+    /// Signed timeout for recovery if installation completed before verification was journaled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_timeout_secs: Option<u32>,
     /// Current durable phase.
     pub phase: TransactionPhase,
 }
 
 impl UpdateTransaction {
+    pub(crate) fn commit_window(&self) -> Option<CommitWindow> {
+        match self.phase {
+            TransactionPhase::VerifyingCommit {
+                installed_at,
+                commit_timeout_secs,
+            } => Some(CommitWindow {
+                installed_at,
+                timeout_secs: commit_timeout_secs,
+            }),
+            _ => None,
+        }
+    }
+
     /// Whether this transaction has reached a terminal state.
     #[must_use]
     pub const fn is_terminal(&self) -> bool {
