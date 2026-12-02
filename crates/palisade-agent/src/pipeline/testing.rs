@@ -79,3 +79,18 @@ pub fn exec(outcome: Outcome, secs: i64, path: &str) -> Event {
     }
     e
 }
+
+pub(crate) struct TrialDir(pub std::path::PathBuf);
+impl Drop for TrialDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+pub(crate) struct Writer(pub std::process::Child);
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}

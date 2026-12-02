@@ -87,6 +87,22 @@ fn events_are_stamped_chained_and_spooled_by_class() {
 }
 
 #[test]
+fn full_bulk_batch_survives_loss_of_all_unsynced_bytes_without_a_tick() {
+    let storage = MemoryStorage::default();
+    let mut p = pipeline(&storage);
+    let bulk = event(EventType::ProcessCreated, Outcome::Info, 0);
+    for i in 0..999 {
+        p.submit(bulk.clone(), i);
+    }
+    drop(p);
+    storage.crash(|_| 0);
+    let mut reopened = pipeline(&storage);
+    let recovered = spooled(&mut reopened);
+    assert_eq!(recovered.len(), 500);
+    assert!(chain::verify(None, &recovered));
+}
+
+#[test]
 fn the_chain_continues_after_a_restart() {
     let storage = MemoryStorage::default();
     let mut p = pipeline(&storage);

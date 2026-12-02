@@ -13,6 +13,8 @@ use crate::platform::SystemClock;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use palisade_proto::events::{Event, EventType, Outcome, Process};
 
+mod crash;
+
 const RATE: usize = 10_000;
 const CAP: u64 = 128 << 20;
 
@@ -25,6 +27,8 @@ pub(super) struct Receipts {
     first_bulk: Option<Instant>,
     priority: Vec<Option<Instant>>,
     reports: LossReports,
+    // Only short crash trials need a complete set of issued sequences.
+    sequences: Option<std::collections::BTreeSet<u64>>,
 }
 
 // Security records arrive oldest first, including replay of an ACK-lost
@@ -60,8 +64,23 @@ impl LossReports {
 }
 
 impl Receipts {
+    fn new(target: usize) -> Self {
+        Self {
+            seen: vec![false; target],
+            unique: 0,
+            duplicates: 0,
+            first_bulk: None,
+            priority: vec![None; target.div_ceil(RATE)],
+            reports: LossReports::default(),
+            sequences: None,
+        }
+    }
+
     pub(super) fn record(&mut self, event: &Event) {
         self.reports.record(event);
+        if let Some(sequences) = &mut self.sequences {
+            sequences.insert(event.seq);
+        }
         if let Some(id) = workload_id(event) {
             if std::mem::replace(&mut self.seen[id], true) {
                 self.duplicates += 1;
@@ -105,6 +124,18 @@ fn template(priority: bool) -> Event {
     }
 }
 
+fn workload_event(id: usize, bulk: &Event, marker: &Event) -> Event {
+    let mut e = if id.is_multiple_of(RATE) {
+        marker
+    } else {
+        bulk
+    }
+    .clone();
+    e.description = format!("load {id}").parse().unwrap();
+    e.ts = now();
+    e
+}
+
 struct Offers {
     start: Instant,
     peak_sampled_bytes: u64,
@@ -134,13 +165,7 @@ fn produce(pipe: &EventPipeline<SystemClock>, seconds: usize) -> Offers {
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
         }
         let priority = id.is_multiple_of(RATE);
-        let mut e = if priority {
-            marker.clone()
-        } else {
-            bulk.clone()
-        };
-        e.description = format!("load {id}").parse().unwrap();
-        e.ts = now();
+        let e = workload_event(id, &bulk, &marker);
         let before = Instant::now();
         let second = usize::try_from((before - start).as_secs()).unwrap();
         let Some(count) = offers.buckets.get_mut(second) else {
@@ -170,6 +195,25 @@ fn produce(pipe: &EventPipeline<SystemClock>, seconds: usize) -> Offers {
     offers
 }
 
+fn visit_pending(spool: &mut dyn Spool, mut visit: impl FnMut(&Event)) {
+    for class in Class::ALL {
+        let mut after = None;
+        loop {
+            let rows = spool.pending(class, after, 1000, 1 << 20).unwrap();
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                after = Some(row.seq);
+                let e = Event::from_json(std::str::from_utf8(&row.payload).unwrap()).unwrap();
+                assert_eq!(row.seq, e.seq);
+                e.validate().unwrap();
+                visit(&e);
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "10,000 offers/s for 600 real seconds; use scripts/event-pipeline-load.py"]
 async fn sustained_event_load() {
@@ -182,14 +226,7 @@ async fn sustained_event_load() {
     let dir = root.join("spool");
     std::fs::create_dir(&dir).unwrap();
     let env = start("ABCDEFGHJKMN").await;
-    env.server.state.lock().unwrap().load_receipts = Some(Receipts {
-        seen: vec![false; target],
-        unique: 0,
-        duplicates: 0,
-        first_bulk: None,
-        priority: vec![None; seconds],
-        reports: LossReports::default(),
-    });
+    env.server.state.lock().unwrap().load_receipts = Some(Receipts::new(target));
     let config = CommsConfig {
         data_dir: root.join("device"),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
@@ -255,27 +292,16 @@ async fn sustained_event_load() {
     let mut accounted = peer.seen;
     let mut disk_only = 0;
     let mut overlap = 0;
-    for class in Class::ALL {
-        let mut after = None;
-        loop {
-            let rows = spool.pending(class, after, 1000, 1 << 20).unwrap();
-            if rows.is_empty() {
-                break;
-            }
-            for row in rows {
-                after = Some(row.seq);
-                let e = Event::from_json(std::str::from_utf8(&row.payload).unwrap()).unwrap();
-                reports.record(&e);
-                if let Some(id) = workload_id(&e) {
-                    if std::mem::replace(&mut accounted[id], true) {
-                        overlap += 1
-                    } else {
-                        disk_only += 1
-                    }
-                }
+    visit_pending(&mut spool, |e| {
+        reports.record(e);
+        if let Some(id) = workload_id(e) {
+            if std::mem::replace(&mut accounted[id], true) {
+                overlap += 1
+            } else {
+                disk_only += 1
             }
         }
-    }
+    });
     for (id, &seen) in accounted.iter().enumerate() {
         assert!(
             !seen || offers.accepted.get(id) == Some(&true),

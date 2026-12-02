@@ -8,9 +8,9 @@
 //! 3. passes it through the [`Aggregator`] (summary, first-seen or
 //!    de-duplication), which may hold it in an aggregate;
 //! 4. numbers and chains what is kept ([`Chainer`]) and appends it to the
-//!    [`Spool`]. Priority events are synced at once; the rest at the next
-//!    [`Pipeline::tick`] (every 250 ms in the subsystem), so a crash loses
-//!    at most that batch (#63).
+//!    [`Spool`]. Priority appends sync immediately. Bulk appends sync after
+//!    500 records or on the next [`Pipeline::tick`] (250 ms budget).
+//!    Events waiting in the producer queues are still volatile.
 //!
 //! Every loss (a full producer queue, the throttle, the spool's caps or a
 //! failed write) is counted per class and reason and reported by
@@ -43,6 +43,9 @@ use super::seen_hashes::{SeenHashTracker, event_object_hash};
 use super::segment::{Class, StoredRecord};
 use super::spool::{DropReason, Dropped, Recovery, Spool, SpoolStats};
 use super::throttle::{Admit, Throttle, ThrottleSettings, Transition};
+
+/// Bulk record count that triggers a segment sync between timed ticks (#63).
+pub(crate) const SYNC_BATCH_RECORDS: u64 = 500;
 
 /// Maximum tolerated difference between local wall clock and server check-in
 /// time before marking `clock_synced = false` and raising `agent.clock_unsynced`
@@ -920,7 +923,7 @@ impl Pipeline {
                 }
                 if appended.stored {
                     self.stats.spooled = self.stats.spooled.saturating_add(1);
-                    if class.is_priority()
+                    if (class.is_priority() || self.spool.unsynced() >= SYNC_BATCH_RECORDS)
                         && let Err(e) = self.spool.sync()
                     {
                         self.spool_error(class, &e.to_string());

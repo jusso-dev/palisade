@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead as _, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use crate::pipeline::core::new_event;
 use crate::pipeline::segment::Class;
 use crate::pipeline::spool::{SegmentSpool, Spool, SpoolLimits};
 use crate::pipeline::storage::{FileStorage, MemoryStorage, Storage as _};
+use crate::pipeline::testing::{TrialDir, Writer};
 use crate::pipeline::upload::{Ack, Batch, OfflineUploader, UploadError, Uploader};
 use crate::platform::SystemClock;
 use crate::subsystem::{Subsystem, test_context};
@@ -90,21 +91,6 @@ async fn writer(dir: &Path, mode: &str) {
         std::thread::sleep(Duration::from_millis(4));
     }
     panic!("parent did not kill writer");
-}
-
-struct TrialDir(std::path::PathBuf);
-impl Drop for TrialDir {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
-struct Writer(Child);
-impl Drop for Writer {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

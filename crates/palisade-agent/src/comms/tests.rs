@@ -212,6 +212,7 @@ struct State {
     /// Event batch bodies received.
     batches: Vec<Vec<u8>>,
     load_receipts: Option<event_load::Receipts>,
+    withhold_event_ack: bool,
     /// The next answers to event batches, as (status, body); then a full
     /// acknowledgement.
     event_replies: std::collections::VecDeque<(u16, String)>,
@@ -372,6 +373,13 @@ async fn serve(listener: TcpListener, config: Arc<ArcSwap<ServerConfig>>, server
                 }
             }
             let (status, ctype, out, retry_after) = server.reply(&line, body, cert.as_deref());
+            if line.starts_with("POST /v1/events ")
+                && server.state.lock().unwrap().withhold_event_ack
+            {
+                // Keep the validated request outstanding until the writer dies.
+                let _ = tls.read(&mut chunk).await;
+                return;
+            }
             let retry_after =
                 retry_after.map_or(String::new(), |s| format!("Retry-After: {s}\r\n"));
             let summary_header = if status == 200
@@ -853,8 +861,12 @@ async fn start_with_pki(code: &'static str, pki: Pki) -> Env {
 }
 
 fn enrol_config(env: &Env, code: &str, pin: Sha256Hex) -> EnrolConfig {
+    loopback_enrol(env.enrol_addr.port(), code, pin)
+}
+
+fn loopback_enrol(port: u16, code: &str, pin: Sha256Hex) -> EnrolConfig {
     EnrolConfig {
-        server: Endpoint::parse(&format!("https://localhost:{}", env.enrol_addr.port())).unwrap(),
+        server: Endpoint::parse(&format!("https://localhost:{port}")).unwrap(),
         code: code.to_owned(),
         ca_pin: pin,
         proxy: None,

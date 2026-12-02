@@ -287,6 +287,11 @@ pub trait Spool: Send {
     /// The chain head.
     fn head(&self) -> Option<(u64, [u8; 32])>;
 
+    /// Appended records awaiting a segment sync.
+    fn unsynced(&self) -> u64 {
+        self.stats().unsynced
+    }
+
     /// Counts for health and metrics.
     fn stats(&self) -> SpoolStats;
 }
@@ -925,6 +930,10 @@ impl<S: Storage> Spool for SegmentSpool<S> {
 
     fn head(&self) -> Option<(u64, [u8; 32])> {
         self.state.head
+    }
+
+    fn unsynced(&self) -> u64 {
+        self.unsynced
     }
 
     fn stats(&self) -> SpoolStats {

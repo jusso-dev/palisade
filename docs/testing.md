@@ -1374,8 +1374,9 @@ marker bytes. A separate loopback proxy test fills the bulk queue, witnesses
 one refusal, and admits a priority event. While the proxy withholds its
 response, the writer syncs both accepted priority events, the accepted bulk
 event and a `queue_full` report. All four replay after restart. The 250 ms
-measurement covers the paced workload on this host. Sustained input above
-the writer's throughput and stalled local storage remain unqualified.
+measurement covers the paced workload on this host. The backlog trials below
+exercise input above the writer's throughput. Stalled local storage remains
+unqualified.
 
 A five-kill rerun on the combined branch recovered 596 of 598 bulk offers.
 One offline offer and one retrying offer were missing, with loss-age upper
@@ -1386,6 +1387,87 @@ Delivery now syncs issued records before a network call can expose a sequence.
 The regression test discards an acknowledgement and discards every unsynced
 storage byte. On the original code the head disappeared. With the fix, reopen
 returns the exact sequence, chain and bytes for retry.
+
+#### Abrupt termination with an intake backlog
+
+On agent base `b0d3b7a70`, the oldest accepted event missing after a process
+kill was **at least 593.5 ms old**. The 250 ms acceptance criterion fails for
+offers waiting in the default in-memory intake queues. Every spool reopened.
+
+The parent runs the sustained-load fixture’s loopback mTLS peer. Each child
+enrols, opens a fresh file spool with the **default 512 MiB cap**, and offers
+the same numbered process and security events. The parent records a ten-bit
+acceptance mask and monotonic time interval per ten offers. It kills the writer
+at a fixed offer count. Normal delivery returns validated ACKs. The stalled
+peer validates its first request and withholds the response. Cold reopen uses
+the parent process and fresh spool handles after the writer exits.
+
+| Base trial | Cut (offers) | Refused | Unique peer receipts | Additional IDs on disk | Accepted IDs missing | Oldest missing, ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Online, 10,000/s | 7,930 | 0 | 7,000 | 928 | 2 | 0–7.9 |
+| Online, 10,000/s | 14,410 | 0 | 14,000 | 410 | 0 | — |
+| Stalled, 10,000/s | 7,930 | 0 | 1 | 7,929 | 0 | — |
+| Stalled, 10,000/s | 14,410 | 0 | 1 | 14,406 | 3 | 0–6.5 |
+| Online, burst | 73,130 | 10,600 | 16,999 | 1,842 | 43,689 | 342.9–350.4 |
+| Online, burst | 75,670 | 11,099 | 23,998 | 1,355 | 39,218 | 593.5–600.4 |
+| Stalled, burst | 73,130 | 10,542 | 1 | 38,841 | 23,746 | 329.4–335.9 |
+| Stalled, burst | 75,670 | 10,632 | 1 | 55,398 | 9,639 | 574.5–581.7 |
+
+Burst trials first offer 10,000 events in one second, inject 60,000 unpaced
+offers, then resume ten per millisecond. Each row reconciles all offers.
+Refused IDs come directly from the producer. Peer receipts and reopened
+records together cover every sequence from zero to the recovered head, and
+no informational spool eviction was reported. The remaining IDs had been
+accepted by intake. Neither the peer nor the reopened spool had their data.
+
+The lower age bound runs from the end of an offer group to the final witness
+on the child clock. The upper bound runs from the start of that group to
+observed child exit, conservatively including the parent-to-child start
+handshake. Printed checkpoint ages also include recovered IDs above the last
+synced head. A process kill can leave unsynced writes in the OS page cache.
+
+The 500-record sync trigger in #63 was also missing. In a separate test,
+999 informational appends with no intervening tick left zero recoverable
+records on the base when the storage model discarded every unsynced byte.
+The worker now syncs at the 500th unsynced append as well as on its existing
+timed and priority paths. The same test recovers 500 records with a valid
+chain. Queue capacities, upload settings, spool caps and timer retain their
+defaults.
+
+Two repeats after the change on the Apple M5 Max (macOS 27.2.1 arm64,
+rustc 1.100.0, optimized build) yielded these totals across both delivery
+modes. Other build activity overlapped the measurements.
+
+| Workload | Kills | Offers | Refused | Peer | Additional on disk | Accepted missing | Largest loss-age upper bound |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000/s | 8 | 89,360 | 0 | 42,004 | 46,906 | 450 | 24.7 ms |
+| 10,000/s plus burst | 8 | 595,200 | 84,859 | 64,000 | 81,118 | 365,223 | 619.1 ms |
+
+All 16 spools reopened with intact state, zero torn tails, no sequence gaps
+and at most 500 appended records beyond the saved head. The largest
+checkpoint age at 10,000/s was 48.4 ms. Every burst cut lost accepted offers
+already at least 338 ms old. The worst online cut bracketed the age at
+610.1–619.1 ms. More frequent spool sync cannot recover events still waiting
+in RAM. Covering that queue requires a durable handoff at intake that preserves
+capture ownership, filtering, redaction and optional encryption. Producers
+currently receive success as soon as the nonblocking queue accepts the event.
+
+A separate five-second run of `scripts/event-pipeline-load.py --seconds 5`
+offered and accepted 50,000 IDs. The peer had 48,999 at cutoff and all
+50,000 after 25.166 seconds of drain and stop. There were no refusals,
+evictions, duplicate receipts or pending records on reopen.
+
+These trials cover process termination and spool reopen on macOS. Physical
+power loss and native Windows SCM termination remain unmeasured. The simulated
+discard of unsynced bytes exercises the storage contract in isolation.
+
+Run all eight cuts on macOS or Linux using locked dependencies. The final
+assertion checks the age bound after printing the result of every cut.
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=false cargo test --locked --offline --release -j 4 \
+  -p palisade-agent --lib process_kill_under_load -- --ignored --nocapture
+```
 
 ### Reproduction
 
