@@ -43,7 +43,10 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     let pg = PgEnrolStore::new(db.clone());
     let store = PgReview::new(db.clone());
     let hash = "11".repeat(32);
-    let anchor = json!({"criterion":{"field":"hash.sha256","operator":"equals","values":[hash]}});
+    let ordinary_hash = "22".repeat(32);
+    let hash_match =
+        |h: &str| json!({"criterion":{"field":"hash.sha256","operator":"equals","values":[h]}});
+    let anchor = hash_match(&hash);
     let item_id = id(82);
     let rule = id(83);
     let item: Item = serde_json::from_value(json!({
@@ -61,6 +64,13 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     single.key = "single-review".into();
     single.status = palisade_server::recommend::review::Status::Proposed;
     single.reviewer_hold = Some(false);
+    let ordinary_id = id(88);
+    let mut ordinary = single.clone();
+    ordinary.id = ordinary_id;
+    ordinary.cluster = format!("file:{ordinary_hash}");
+    ordinary.key = ordinary.cluster.clone();
+    ordinary.files = vec![ordinary_hash.parse().unwrap()];
+    ordinary.rules[0].match_ = serde_json::from_value(hash_match(&ordinary_hash)).unwrap();
     let mut multiple = single.clone();
     multiple.id = id(85);
     multiple.key = "sibling-review".into();
@@ -71,7 +81,7 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
         .commit(
             tenant,
             Step {
-                items: vec![item, single, multiple, twin],
+                items: vec![item, single, multiple, twin, ordinary],
                 ..Default::default()
             },
         )
@@ -133,6 +143,15 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
         response.json()
     };
     let approve = async |grant: &str, replay: &Value| approve_at(&path, grant, replay).await;
+    let bulk_path = |g| format!("/api/v1/groups/{g}/recommendations/bulk/approve");
+    let bulk = async |g, grant: &str, items: &Value| {
+        api("POST", &bulk_path(g), grant, Some(json!({"items":items}))).await
+    };
+    let approval_entry = |id, display: &Value| {
+        json!({"id":id,"rule":rule,"approval":{
+            "revision":display["revision"], "evaluation_hash":display["evaluation_hash"], "reason":"reviewed replay"
+        }})
+    };
     let edit = async |revision: u64, proposed: &Value| edit_at(&path, revision, proposed).await;
     let read = async |revision: u64| read_at(&path, revision).await;
     let parent = "aa".repeat(32);
@@ -159,30 +178,46 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     for (ordinal, g) in [(0, sibling), (1, group), (2, group)] {
         let (device, mtls) =
             enroll_test_device(&keys, admin, &keys.operator_token, g, 20 + ordinal).await;
-        let inventory = json!({"generation":1,"seq":1,"kind":{"type":"snapshot","final_batch":true},
-            "entries":[{"op":"present","path":"pilot.exe","sha256":hash,"observed_at":now}]});
+        let files = [(&hash, "pilot.exe"), (&ordinary_hash, "ordinary.exe")];
+        let entries =
+            files.map(|(h, path)| json!({"op":"present","path":path,"sha256":h,"observed_at":now}));
+        let inventory = json!({"generation":1,"seq":1,"kind":{"type":"snapshot","final_batch":true},"entries":entries});
         live_readiness::post_agent(&mtls, agent, "/v1/inventory", inventory).await;
-        let identity = json!({"identities":[{"sha256":hash,"trigger":"inventory","content":{
-            "schema":"fileid.v1","library_version":"1.0.0","content_sha256":hash,
-            "kind":{"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}}}}]});
+        let identities = files.map(|(h, _)| {
+            json!({"sha256":h,"trigger":"inventory","content":{
+            "schema":"fileid.v1","library_version":"1.0.0","content_sha256":h,
+            "kind":{"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}}}})
+        });
+        let identity = json!({"identities":identities});
         live_readiness::post_agent(&mtls, agent, "/v1/repo/identities", identity).await;
         let mut batch = Vec::new();
         let mut prev = None;
-        for seq in 0..4 {
+        for (index, (h, days_ago)) in [
+            (&hash, 8),
+            (&ordinary_hash, 8),
+            (&hash, 6),
+            (&ordinary_hash, 6),
+            (&hash, 4),
+            (&hash, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seq = u64::try_from(index).unwrap();
             let mut e = decision(
                 tenant,
                 device,
                 seq,
-                now.unix_micros() - (8 - 2 * i64::try_from(seq).unwrap()) * MICROS_PER_DAY,
+                now.unix_micros() - days_ago * MICROS_PER_DAY,
                 prev,
             );
             e["event_id"] = json!(id(1000 + u128::from(ordinal) * 10 + u128::from(seq)));
-            e["file"]["hashes"] = json!({"sha256":hash});
+            e["file"]["hashes"] = json!({"sha256":h});
             e["process"] = json!({"parent":{"image_path":r"C:\Program Files\Pilot\updater.exe","hashes":{"sha256":parent}}});
-            if seq == 2 {
+            if seq == 4 {
                 e["mode"] = json!("simulate");
             }
-            if seq == 3 {
+            if seq == 5 {
                 e["labels"] = json!({palisade_proto::discovery::FORWARDED_SOURCE_LABEL_KEY:palisade_proto::discovery::FORWARDED_SOURCE_LABEL_VALUE});
             }
             prev = Some(
@@ -202,7 +237,7 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
                 .await
                 .unwrap()
                 .json()["stored"],
-            4
+            6
         );
         if g == group {
             local.push((device, mtls, prev));
@@ -230,7 +265,7 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     let positive = read(2).await;
     assert_eq!(positive["status"], "manual_review", "{positive}");
     assert_eq!(positive["simulation"]["newly_allowed"], 4);
-    assert_eq!(positive["simulation"]["events"], 4);
+    assert_eq!(positive["simulation"]["events"], 8);
     assert_eq!(positive["evidence"]["devices"], 2);
     assert_eq!(positive["match"], narrowed);
     assert_eq!(positive["policy_hash"], json!(base.bundle_hash));
@@ -247,6 +282,11 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     assert_eq!(twin_replay["proposal_hash"], positive["proposal_hash"]);
     assert_ne!(twin_replay["evaluation_hash"], positive["evaluation_hash"]);
     assert_eq!(approve_at(&twin, &reviewer, &positive).await.status, 409);
+    let copied = json!([approval_entry(id(87), &positive)]);
+    assert_eq!(
+        bulk(group, &reviewer, &copied).await.json()["results"][0]["status"],
+        409
+    );
     assert_eq!(
         store.item(tenant, id(87)).await.unwrap().unwrap().revision,
         2
@@ -255,9 +295,9 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     let multiple = resource(id(85));
     let mut extra_parent = narrowed.clone();
     extra_parent["all"][1]["criterion"]["values"] = json!([parent, "ff".repeat(32)]);
-    for (path, proposed, gap) in [
-        (&single, &extra_parent, "unobserved_authored_hash"),
-        (&multiple, &narrowed, "authored_match_execution"),
+    for (item, path, proposed, gap) in [
+        (id(84), &single, &extra_parent, "unobserved_authored_hash"),
+        (id(85), &multiple, &narrowed, "authored_match_execution"),
     ] {
         assert_eq!(edit_at(path, 1, proposed).await.status, 200);
         let replay = read_at(path, 2).await;
@@ -270,6 +310,8 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
             "{replay}"
         );
         assert_eq!(approve_at(path, &bob, &replay).await.status, 409);
+        let denied = bulk(group, &bob, &json!([approval_entry(item, &replay)])).await;
+        assert_eq!(denied.json()["results"][0]["status"], 409);
     }
     assert_eq!(edit_at(&single, 2, &narrowed).await.status, 200);
     let clean = read_at(&single, 3).await;
@@ -369,14 +411,16 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
         .tenant_tx(&TenantScope::one(uid(tenant.0)))
         .await
         .unwrap();
-    let original: String =
-        sqlx::query_scalar("SELECT content FROM palisade.file_identity WHERE tenant_id=$1")
-            .bind(uid(tenant.0))
-            .fetch_one(identity.conn())
-            .await
-            .unwrap();
-    sqlx::query(r#"UPDATE palisade.file_identity SET content=jsonb_set(content::jsonb,'{kind,value,pe_sub_kind}','"dll"')::text WHERE tenant_id=$1"#)
-        .bind(uid(tenant.0)).execute(identity.conn()).await.unwrap();
+    let original: String = sqlx::query_scalar(
+        "SELECT content FROM palisade.file_identity WHERE tenant_id=$1 AND sha256=decode($2,'hex')",
+    )
+    .bind(uid(tenant.0))
+    .bind(&hash)
+    .fetch_one(identity.conn())
+    .await
+    .unwrap();
+    sqlx::query(r#"UPDATE palisade.file_identity SET content=jsonb_set(content::jsonb,'{kind,value,pe_sub_kind}','"dll"')::text WHERE tenant_id=$1 AND sha256=decode($2,'hex')"#)
+        .bind(uid(tenant.0)).bind(&hash).execute(identity.conn()).await.unwrap();
     stale_after_writer(identity, approve(&reviewer, &updated), || {}).await;
     let mismatch = read(2).await;
     assert!(
@@ -391,9 +435,10 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
         .tenant_tx(&TenantScope::one(uid(tenant.0)))
         .await
         .unwrap();
-    sqlx::query("UPDATE palisade.file_identity SET content=$2 WHERE tenant_id=$1")
+    sqlx::query("UPDATE palisade.file_identity SET content=$2 WHERE tenant_id=$1 AND sha256=decode($3,'hex')")
         .bind(uid(tenant.0))
         .bind(original)
+        .bind(&hash)
         .execute(identity.conn())
         .await
         .unwrap();
@@ -481,9 +526,9 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     assert_eq!(replacement.json()["status"], "held");
     let second = read(4).await;
     assert_eq!(second["current_approvals"][0]["actor"], "Bob");
-    let accepted = approve(&reviewer, &second).await;
+    let accepted = bulk(group, &reviewer, &json!([approval_entry(item_id, &second)])).await;
     assert_eq!(accepted.status, 200, "{}", accepted.body);
-    assert_eq!(accepted.json()["status"], "approved");
+    assert_eq!(accepted.json()["results"][0]["review_status"], "approved");
     assert_eq!(approve(&reviewer, &second).await.status, 409);
     let approved = store.item(tenant, item_id).await.unwrap().unwrap();
     assert_eq!(approved.revision, 5);
@@ -532,10 +577,76 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     for receipt in [&pre_indicator, &flagged] {
         assert_eq!(approve(&reviewer, receipt).await.status, 409);
     }
+    let ordinary = resource(ordinary_id);
+    let proposed = json!({"all":[hash_match(&ordinary_hash),narrowed["all"][1]]});
+    assert_eq!(edit_at(&ordinary, 1, &proposed).await.status, 200);
+    let ready = read_at(&ordinary, 2).await;
+    let items = json!([
+        approval_entry(item_id, &flagged),
+        approval_entry(ordinary_id, &ready)
+    ]);
+    for (grant, code) in [("invalid", 401), (&reader, 403), (&sibling_writer, 403)] {
+        assert_eq!(bulk(group, grant, &items).await.status, code);
+    }
+    assert_eq!(bulk(group, &reviewer, &json!([])).await.status, 400);
+    let oversized = json!(vec![
+        items[1].clone();
+        palisade_server::inbox::routes::MAX_BULK + 1
+    ]);
+    assert_eq!(bulk(group, &reviewer, &oversized).await.status, 400);
+    for (g, grant, code) in [
+        (group, &foreign_writer, 404),
+        (sibling, &sibling_writer, 404),
+        (group, &auth, 403),
+    ] {
+        let denied = bulk(g, grant, &items).await;
+        assert_eq!(denied.status, 200);
+        let denied = denied.json();
+        assert_eq!(denied["results"][0]["status"], code);
+        assert_eq!(denied["results"][1]["status"], code);
+    }
+    let mut override_attempt = items.clone();
+    override_attempt[0]["approval"]["confirm"] = json!(true);
+    assert_eq!(bulk(group, &reviewer, &override_attempt).await.status, 422);
+    let stale = bulk(
+        group,
+        &reviewer,
+        &json!([approval_entry(item_id, &pre_indicator)]),
+    )
+    .await;
+    assert_eq!(stale.json()["results"][0]["status"], 409);
+
+    let mixed = bulk(group, &reviewer, &items).await;
+    assert_eq!(mixed.status, 200, "{}", mixed.body);
+    let body = mixed.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["id"], json!(item_id));
+    assert_eq!(results[0]["status"], 409);
+    assert!(results[0]["error"].as_str().unwrap().contains("G018"));
+    assert_eq!(results[1]["id"], json!(ordinary_id));
+    assert_eq!(results[1]["status"], 200, "{}", mixed.body);
+    assert_eq!(results[1]["review_status"], "approved");
+    assert_eq!(results[1]["revision"], 3);
+    let ordinary_audits = store.history(tenant, ordinary_id).await.unwrap();
+    assert_eq!(ordinary_audits.len(), 2);
+    assert_eq!(json!(ordinary_audits[1]), results[1]["audit"]);
+    assert_eq!(results[1]["audit"]["actor"], "Ann");
     assert_eq!(
-        store.item(tenant, item_id).await.unwrap().unwrap().revision,
-        7
+        results[1]["audit"]["authored_approval"]["evaluation_hash"],
+        ready["evaluation_hash"]
     );
+    let retry = bulk(group, &reviewer, &items).await;
+    assert_eq!(retry.json()["results"][0]["status"], 409);
+    assert_eq!(retry.json()["results"][1]["status"], 409);
+    assert_eq!(
+        store.history(tenant, ordinary_id).await.unwrap(),
+        ordinary_audits
+    );
+    let held = store.item(tenant, item_id).await.unwrap().unwrap();
+    assert_eq!(held.status, review::Status::Held);
+    assert_eq!(held.revision, 7);
+    assert!(held.approvals.is_empty());
     assert_eq!(store.history(tenant, item_id).await.unwrap(), history);
     let mut snapshot = catalogues.read(tenant).await.unwrap();
     snapshot.state = original_catalogue;
@@ -544,7 +655,7 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     assert_eq!(pending["current_approvals"], json!([]));
     // Same bytes in the proposal. New authenticated ancestor observations change G003.
     let (host, mtls, prev) = &local[0];
-    let mut sparse = decision(tenant, *host, 4, now.unix_micros(), prev.clone());
+    let mut sparse = decision(tenant, *host, 6, now.unix_micros(), prev.clone());
     sparse["event_id"] = json!(id(4999));
     sparse["file"]["hashes"] = json!({"sha256":hash});
     sparse["process"] = json!({"parent":{"hashes":{"sha256":parent}}});
@@ -574,7 +685,7 @@ async fn authored_replay_binds_the_stored_revision_to_live_group_evidence() {
     );
     assert_eq!(approve(&reviewer, &pending).await.status, 409);
     assert_eq!(approve(&reviewer, &insufficient).await.status, 409);
-    let mut e = decision(tenant, *host, 5, now.unix_micros(), Some(next_link));
+    let mut e = decision(tenant, *host, 7, now.unix_micros(), Some(next_link));
     e["event_id"] = json!(id(5000));
     e["file"]["hashes"] = json!({"sha256":hash});
     e["process"] =

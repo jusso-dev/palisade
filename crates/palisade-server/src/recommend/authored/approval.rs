@@ -1,4 +1,4 @@
-//! Commit one human signoff on the displayed authored revision.
+//! Commit human signoffs on individually replayed authored revisions.
 use super::{Api, Target, replay, review, save_items_in, unavailable};
 use crate::{
     db::TenantScope,
@@ -12,7 +12,8 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use palisade_proto::events::Sha256Hex;
+use palisade_policy::model::RuleId;
+use palisade_proto::events::{Sha256Hex, Uuid7};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
@@ -32,7 +33,65 @@ pub(super) async fn approve(
     headers: HeaderMap,
     Json(req): Json<Request>,
 ) -> Result<Json<Value>, Problem> {
-    let scoped = api.load(&headers, target, true).await?;
+    let (revision, audit) = approve_one(&api, &authority, target, &headers, req).await?;
+    Ok(Json(
+        json!({"revision":revision,"status":audit.to,"audit":audit}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BulkRequest {
+    items: Vec<BulkItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkItem {
+    id: Uuid7,
+    rule: RuleId,
+    approval: Request,
+}
+
+pub(super) async fn approve_bulk(
+    State((api, authority)): State<(Api, Arc<Authority>)>,
+    Path(group): Path<Uuid7>,
+    headers: HeaderMap,
+    Json(req): Json<BulkRequest>,
+) -> Result<Json<Value>, Problem> {
+    api.authorize(&headers, group, true)?;
+    let limit = crate::inbox::routes::MAX_BULK;
+    if !(1..=limit).contains(&req.items.len()) {
+        return Err(Problem::for_status(StatusCode::BAD_REQUEST)
+            .with_detail(format!("items must contain 1 to {limit} entries")));
+    }
+    let mut results = Vec::with_capacity(req.items.len());
+    for BulkItem { id, rule, approval } in req.items {
+        let target = Target {
+            group,
+            item: id,
+            rule,
+        };
+        let result = match approve_one(&api, &authority, target, &headers, approval).await {
+            Ok((revision, audit)) => json!({
+                "id":id, "rule":rule, "status":200, "revision":revision,
+                "review_status":audit.to, "audit":audit,
+            }),
+            Err(e) => json!({"id":id, "rule":rule, "status":e.status.as_u16(), "error":e.detail}),
+        };
+        results.push(result);
+    }
+    Ok(Json(json!({"results":results})))
+}
+
+async fn approve_one(
+    api: &Api,
+    authority: &Authority,
+    target: Target,
+    headers: &HeaderMap,
+    req: Request,
+) -> Result<(u64, review::AuditEntry), Problem> {
+    let scoped = api.load(headers, target, true).await?;
     let caller = &scoped.caller;
     let tenant = caller.tenant;
     let item = &scoped.item;
@@ -66,7 +125,7 @@ pub(super) async fn approve(
     .await
     .map_err(unavailable)?;
     let checked =
-        replay::inspect(window, &authority, target, &scoped, req.revision, now, true).await?;
+        replay::inspect(window, authority, target, &scoped, req.revision, now, true).await?;
     if req.evaluation_hash != checked.evaluation_hash {
         return Err(replay::conflict(
             "replay changed; inspect the current revision",
@@ -124,9 +183,9 @@ pub(super) async fn approve(
     // membership of the sliding time window can still advance during replay.
     let verified_at = api.clock.now();
     if verified_at != now {
-        crate::enrol::verified_group(&authority, published, tenant, target.group, verified_at)?;
+        crate::enrol::verified_group(authority, published, tenant, target.group, verified_at)?;
     }
-    if &api.authorize(&headers, target.group, true)? != caller {
+    if &api.authorize(headers, target.group, true)? != caller {
         return Err(Problem::for_status(StatusCode::FORBIDDEN));
     }
     let end = api.clock.now();
@@ -140,7 +199,5 @@ pub(super) async fn approve(
         ));
     }
     tx.commit().await.map_err(unavailable)?;
-    Ok(Json(
-        json!({"revision":saved[0].revision,"status":audit.to,"audit":audit}),
-    ))
+    Ok((saved[0].revision, audit))
 }

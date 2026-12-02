@@ -69,6 +69,10 @@ pub(crate) fn production_routes(
             "/api/v1/groups/{group}/recommendations/{item}/rules/{rule}/approve",
             post(approval::approve),
         )
+        .route(
+            "/api/v1/groups/{group}/recommendations/bulk/approve",
+            post(approval::approve_bulk),
+        )
         .with_state((Api { db, tokens, clock }, authority));
     rules.merge(replay)
 }
