@@ -1025,9 +1025,19 @@ scan. It reports median and p95 launch time, resumes the checkpoint, and verifie
 The volume listing and input signal are fixtures.
 
 The **Benchmarks** workflow accepts `windows_foreground_only=true` on a manual dispatch.
-That selection runs one x64 Windows job. It builds the release agent and measures a short
-headless document workload on the hosted machine. The job retains the full JSON in its
-log and step summary, including measured regressions and partial results from failed runs.
+One x64 Windows runner builds two release agents in separate target directories. The reference is
+pinned to `03aa186e62cf851cbcfbdc0c9f3899330a0dce32`, the revision from the archived native run
+below. After both builds finish, the job runs that revision's collector and document script
+first with the reference agent, then with the candidate. Each gets fresh inventory storage.
+The Linux Criterion job uses the dispatch's `base` input independently.
+
+The Windows job fails if mean normalized agent CPU, active launch p50 or p95, or p99 working
+set increases by **more than 10%** over the freshly measured reference. Exactly 10% passes
+this comparison. Each trial also enforces its own strict foreground limit against launches
+with the agent stopped. The job checks workload hashes, host details, sample counts and a
+common initial-scan volume. A checkpoint advancing in only one trial makes the comparison
+inconclusive and fails the job. Logs and the job summary retain both raw reports and the
+comparison when measurements complete.
 
 For the foreground reference test, use an elevated terminal on a disposable Windows
 workstation with a logged-on user and no agent running. Build the same release binary and run:
@@ -1062,6 +1072,12 @@ the agent averaged 1.55% normalized CPU and its p99 working set was 296.11 MiB.
 Interactive launch latency, eight-hour workstation CPU and memory, and two-hour server
 CPU and ETW loss still require reference-host runs.
 [Native job and raw measurements](https://github.com/jusso-dev/palisade/actions/runs/46757137882/job/143035675883).
+
+Those archived values establish provenance for the reference revision. Hosted runner hardware,
+image contents and cache state can change between jobs. The paired gate covers the short
+scripted document workload. The unchanged checkpoint in the archive shows no observed
+inventory progress during that interval. Nightly execution and a measured build/file-churn
+workload remain open alongside the reference-host trials.
 
 On Windows the governor samples every five seconds. It pauses background scans when any active
 interactive session recorded input in the past 30 seconds. The governor compares the

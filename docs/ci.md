@@ -189,6 +189,7 @@ input is in the failed job's summary.
 | Job | Runners | What it runs |
 |---|---|---|
 | `compare` | ubuntu-latest | `cargo xtask bench-compare --base <commit>`: every criterion bench at the base commit and at the head, in the same job, twice each, alternating, keeping each side's faster median; fails if any median is more than 10% slower with non-overlapping 95% confidence intervals |
+| `windows-foreground` | windows-latest | Manual dispatch with `windows_foreground_only=true`. Measures a pinned reference agent and the candidate on the same runner. Fails if CPU, active launch p50/p95, or p99 working set regresses by more than 10%. |
 
 The weekly run compares `main` with `main` a week earlier. Run it on demand
 from the Actions tab for any branch, with `base` (default `main`) to compare

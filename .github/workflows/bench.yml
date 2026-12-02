@@ -21,7 +21,7 @@ on:
         default: false
         type: boolean
       base:
-        description: Branch, tag or commit to compare against
+        description: Branch, tag or commit for the Linux Criterion comparison
         required: true
         default: main
         type: string
@@ -72,17 +72,33 @@ jobs:
   windows-foreground:
     if: github.event_name == 'workflow_dispatch' && inputs.windows_foreground_only
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      # Rebuild the revision from successful native foreground run 46757137882.
+      # Both binaries use that revision's collector and document workload.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 03aa186e62cf851cbcfbdc0c9f3899330a0dce32
+          path: bench-reference
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: false
       - run: python.exe -I -B .github/scripts/test_windows_foreground_perf.py
-      - run: cargo build --release --locked --bin palisade-agent
-      - name: Measure native initial-scan foreground workload
-        shell: pwsh
-        run: python.exe -I .github/scripts/windows-foreground-perf.py --agent target/release/palisade-agent.exe --out target/foreground-perf.json --mode headless-smoke --disposable
+      - run: python.exe -I -B .github/scripts/test_windows_foreground_regression.py
+      - name: Build reference agent
+        working-directory: bench-reference
+        run: cargo build --release --locked --bin palisade-agent --target-dir target
+      - name: Build candidate agent
+        run: cargo build --release --locked --bin palisade-agent --target-dir target
+      - name: Compare native foreground CPU, latency and working set
+        run: >-
+          python.exe -I .github/scripts/windows-foreground-regression.py
+          --reference-checkout bench-reference
+          --candidate-agent target/release/palisade-agent.exe
+          --out target/foreground-regression
+          --disposable
