@@ -40,8 +40,11 @@
 //! over-report would-blocks.
 
 mod export;
+mod journal;
+pub use journal::analyse_journal;
 pub mod replay;
 pub mod routes;
+mod scratch;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,7 +54,7 @@ use palisade_policy::mode::machine::Governance;
 use palisade_policy::model::PolicyDocument;
 use palisade_policy::scope::{NoLibrary, ScopeLibrary};
 use palisade_policy::trace::simulate::{
-    Candidate, Change, DiffSummary, FactsSnapshot, MAX_SNAPSHOTS, SimOutcome, Simulator,
+    Candidate, Change, DiffSummary, FactsSnapshot, SimOutcome, Simulator,
 };
 use palisade_policy::validate::ValidatedPolicy;
 use palisade_proto::events::{Event, HostId};
@@ -68,6 +71,10 @@ pub const MAX_DEVICE_BLOCKERS: usize = 5;
 pub const MAX_DIFF_ITEMS: usize = 100;
 /// The longest lookback window, in days.
 pub const MAX_PERIOD_DAYS: u32 = 90;
+
+/// Most replayable events accepted in one historical report.
+pub const MAX_REPLAY_EVENTS: usize = 10_000_000;
+const PAGE_SIZE: std::num::NonZeroUsize = std::num::NonZeroUsize::MIN.saturating_add(2047);
 
 const DAY: i64 = 86_400;
 
@@ -111,6 +118,10 @@ pub enum AnalysisError {
     Params(String),
     /// More events than one run replays: narrow the scope or the window.
     TooManyEvents(usize),
+    /// A recorded journal entry could not be read.
+    Journal(String),
+    /// Local temporary replay storage is unavailable.
+    Storage(String),
     /// The policy or the candidate cannot be used.
     Policy(String),
 }
@@ -118,10 +129,12 @@ pub enum AnalysisError {
 impl std::fmt::Display for AnalysisError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Params(m) | Self::Policy(m) => f.write_str(m),
+            Self::Params(m) | Self::Policy(m) | Self::Storage(m) | Self::Journal(m) => {
+                f.write_str(m)
+            }
             Self::TooManyEvents(n) => write!(
                 f,
-                "{n} events are more than one analysis replays ({MAX_SNAPSHOTS}); narrow the scope or the window"
+                "{n} events are more than one analysis replays ({MAX_REPLAY_EVENTS}); narrow the scope or the window"
             ),
         }
     }
@@ -412,23 +425,10 @@ impl ReadinessParams {
 }
 
 #[derive(Default)]
-struct ItemTally {
-    object_type: String,
-    publisher: Option<String>,
-    path: Option<String>,
-    totals: Totals,
-    devices: BTreeSet<String>,
-    first_seen: i64,
-    last_seen: i64,
-    rule_id: Option<String>,
-}
-
-#[derive(Default)]
 struct DeviceTally {
     totals: Totals,
     days: BTreeSet<i64>,
     allowed_by_rule: u64,
-    items: BTreeMap<String, u64>,
 }
 
 /// Replays `events` and reports (see the module docs). Events outside the
@@ -440,101 +440,118 @@ struct DeviceTally {
 /// [`AnalysisError`] if a parameter is out of range, there are too many
 /// events, or the policy or the candidate cannot be used.
 pub fn analyse(req: &Request<'_>, events: &[Event]) -> Result<Report, AnalysisError> {
+    analyse_pages(req, events.chunks(PAGE_SIZE.get()).map(Ok))
+}
+
+/// The journal and the slice adapter supply bounded pages, in stable source order.
+fn analyse_pages<B: AsRef<[Event]>>(
+    req: &Request<'_>,
+    pages: impl IntoIterator<Item = Result<B, AnalysisError>>,
+) -> Result<Report, AnalysisError> {
     req.params.check()?;
     let (from, until) = req.params.window(req.until);
-    let mut seen = BTreeSet::new();
-    let mut snapshots = Vec::new();
+    let scratch = scratch::Scratch::open()?;
     let mut unreplayable = 0u64;
-    for e in events {
-        let t = replay::event_secs(e);
-        if t < from || t >= until || !req.devices.contains(&e.host.id) {
-            continue;
-        }
-        if !seen.insert(e.event_id) {
-            continue;
-        }
-        match replay::snapshot(e) {
-            Some(s) if s.inputs().is_ok() => snapshots.push((s, e.policy.as_ref())),
-            Some(_) => unreplayable += 1,
-            None => {}
-        }
-    }
-    if snapshots.len() > MAX_SNAPSHOTS {
-        return Err(AnalysisError::TooManyEvents(snapshots.len()));
-    }
     let library = req.library.unwrap_or(&NoLibrary);
     let sim = Simulator::with_library(req.policy, library)
         .map_err(|e| AnalysisError::Policy(format!("the policy does not compile: {e:?}")))?;
-    let plain: Vec<FactsSnapshot> = snapshots.iter().map(|(s, _)| s.clone()).collect();
-    let decisions = sim
-        .decide_all(&plain)
-        .map_err(|e| AnalysisError::Policy(e.to_string()))?;
+    let candidate_policy = req
+        .candidate
+        .as_ref()
+        .map(|doc| Candidate::Document(Box::new(doc.clone())).resolve(req.policy))
+        .transpose()
+        .map_err(|e| AnalysisError::Policy(format!("the candidate cannot be used: {e}")))?;
+    let candidate_sim = candidate_policy
+        .as_ref()
+        .map(|p| Simulator::with_library(p, library))
+        .transpose()
+        .map_err(|e| AnalysisError::Policy(format!("the candidate cannot be used: {e:?}")))?;
     let doc = &req.policy.document().policy;
+    let mut newly_blocked = BTreeSet::new();
+    let mut newly_allowed = BTreeSet::new();
+    let mut summary = DiffSummary::default();
 
     let mut totals = Totals::default();
     let mut by_day: BTreeMap<i64, Daily> = BTreeMap::new();
     let mut by_class: BTreeMap<String, Totals> = BTreeMap::new();
-    let mut items: BTreeMap<String, ItemTally> = BTreeMap::new();
     let mut devices: BTreeMap<String, DeviceTally> = BTreeMap::new();
     let mut allowed_by_rule = 0u64;
     let mut replay_mismatches = 0u64;
-    for ((s, recorded_policy), d) in snapshots.iter().zip(&decisions) {
-        let (would, blocked) = classify(d.as_ref());
-        let add = |t: &mut Totals| {
-            t.events += 1;
-            t.would_block += u64::from(would);
-            t.blocked += u64::from(blocked);
-        };
-        add(&mut totals);
-        add(by_class.entry(s.object_type.to_string()).or_default());
-        let device = s.device_id.clone().unwrap_or_default();
-        let t = s.timestamp.unwrap_or(from);
-        let dev = devices.entry(device.clone()).or_default();
-        add(&mut dev.totals);
-        dev.days.insert(t.div_euclid(DAY));
-        let by_rule = d
-            .as_ref()
-            .is_some_and(|d| d.reason_code() == ReasonCode::ExplicitAllow);
-        let day = by_day.entry(t.div_euclid(DAY) * DAY).or_default();
-        add(&mut day.totals);
-        day.allowed_by_rule += u64::from(by_rule);
-        dev.allowed_by_rule += u64::from(by_rule);
-        allowed_by_rule += u64::from(by_rule);
-        if recorded_policy.is_some_and(|p| p.version == Some(doc.revision))
-            && let Some(r) = s.recorded
-            && r.outcome != SimOutcome::of(d.as_ref())
-        {
-            replay_mismatches += 1;
+    for page in pages {
+        let page = page?;
+        scratch.begin_page()?;
+        let mut snapshots = Vec::new();
+        let mut revisions = Vec::new();
+        for e in page.as_ref() {
+            let t = replay::event_secs(e);
+            if t < from || t >= until || !req.devices.contains(&e.host.id) {
+                continue;
+            }
+            if scratch.first_event(e.event_id)?
+                && let Some(s) = replay::snapshot(e)
+            {
+                snapshots.push(s);
+                revisions.push(e.policy.as_ref().and_then(|p| p.version));
+            }
         }
-        if !(would || blocked) {
-            continue;
-        }
-        let key = item_key(s);
-        if would {
-            *dev.items.entry(key.clone()).or_default() += 1;
-        }
-        let item = items.entry(key).or_insert_with(|| ItemTally {
-            object_type: s.object_type.to_string(),
-            first_seen: t,
-            last_seen: t,
-            ..ItemTally::default()
-        });
-        add(&mut item.totals);
-        item.devices.insert(device);
-        item.first_seen = item.first_seen.min(t);
-        item.last_seen = item.last_seen.max(t);
-        if item.publisher.is_none() {
-            item.publisher = publisher(s);
-        }
-        if item.path.is_none() {
-            item.path = s.facts.path.as_ref().map(|p| p.path.clone());
-        }
-        if item.rule_id.is_none() {
-            item.rule_id = d
+        let decisions = sim
+            .replay_batch(&snapshots, candidate_sim.as_ref())
+            .map_err(|e| AnalysisError::Policy(e.to_string()))?;
+        for ((s, revision), result) in snapshots.iter().zip(revisions).zip(decisions) {
+            let Ok(result) = result else {
+                unreplayable += 1;
+                continue;
+            };
+            if totals.events >= MAX_REPLAY_EVENTS as u64 {
+                return Err(AnalysisError::TooManyEvents(MAX_REPLAY_EVENTS + 1));
+            }
+            if candidate_sim.is_some() {
+                summary.record(result.change);
+                let list = match result.change {
+                    Change::NewlyBlocked => Some(&mut newly_blocked),
+                    Change::NewlyAllowed => Some(&mut newly_allowed),
+                    _ => None,
+                };
+                if let Some(list) = list {
+                    list.insert(item_key(s));
+                    if list.len() > MAX_DIFF_ITEMS {
+                        list.pop_last();
+                    }
+                }
+            }
+            let d = result.current;
+            let (would, blocked) = classify(d.as_ref());
+            let add = |t: &mut Totals| {
+                t.events += 1;
+                t.would_block += u64::from(would);
+                t.blocked += u64::from(blocked);
+            };
+            add(&mut totals);
+            add(by_class.entry(s.object_type.to_string()).or_default());
+            let device = s.device_id.clone().unwrap_or_default();
+            let t = s.timestamp.unwrap_or(from);
+            let dev = devices.entry(device.clone()).or_default();
+            add(&mut dev.totals);
+            dev.days.insert(t.div_euclid(DAY));
+            let by_rule = d
                 .as_ref()
-                .and_then(Decision::matched_rule)
-                .map(|r| r.rule_id.to_string());
+                .is_some_and(|d| d.reason_code() == ReasonCode::ExplicitAllow);
+            let day = by_day.entry(t.div_euclid(DAY) * DAY).or_default();
+            add(&mut day.totals);
+            day.allowed_by_rule += u64::from(by_rule);
+            dev.allowed_by_rule += u64::from(by_rule);
+            allowed_by_rule += u64::from(by_rule);
+            if revision == Some(doc.revision)
+                && let Some(r) = s.recorded
+                && r.outcome != SimOutcome::of(d.as_ref())
+            {
+                replay_mismatches += 1;
+            }
+            if would || blocked {
+                scratch.block(s, d.as_ref(), &device, t, would)?;
+            }
         }
+        scratch.commit_page()?;
     }
 
     let unresolved_by_id: BTreeMap<String, u64> = req
@@ -542,23 +559,26 @@ pub fn analyse(req: &Request<'_>, events: &[Event]) -> Result<Report, AnalysisEr
         .iter()
         .map(|(h, &count)| (h.0.to_string(), count))
         .collect();
-    let device_reports = device_reports(devices, &req.params, &unresolved_by_id);
+
     let devices_without_events: Vec<String> = req
         .devices
         .iter()
         .map(|d| d.0.to_string())
-        .filter(|d| !device_reports.iter().any(|r| &r.device_id == d))
+        .filter(|d| !devices.contains_key(d))
         .collect();
+    let device_reports = device_reports(devices, &req.params, &unresolved_by_id, &scratch)?;
     let devices_ready = device_reports.iter().filter(|d| d.ready).count() as u64;
     let devices_insufficient_data = device_reports
         .iter()
         .filter(|d| d.reasons.contains(&NotReady::InsufficientData))
         .count() as u64
         + devices_without_events.len() as u64;
-    let candidate = match &req.candidate {
-        Some(doc) => Some(diff(&sim, &plain, doc)?),
-        None => None,
-    };
+    let candidate = candidate_policy.as_ref().map(|p| CandidateDiff {
+        revision: Some(p.document().policy.revision),
+        newly_blocked: newly_blocked.into_iter().collect(),
+        newly_allowed: newly_allowed.into_iter().collect(),
+        summary,
+    });
     Ok(Report {
         policy: (doc.id.to_string(), doc.revision),
         window: (from, until),
@@ -568,18 +588,9 @@ pub fn analyse(req: &Request<'_>, events: &[Event]) -> Result<Report, AnalysisEr
         by_class,
         unreplayable,
         replay_mismatches,
-        by_publisher: group(&items, |i| {
-            i.publisher
-                .clone()
-                .unwrap_or_else(|| "(unsigned or unknown)".to_owned())
-        }),
-        by_directory: group(&items, |i| {
-            i.path
-                .as_deref()
-                .and_then(|p| p.rsplit_once('\\'))
-                .map_or_else(|| "(unknown)".to_owned(), |(d, _)| d.to_owned())
-        }),
-        top_items: top_items(items),
+        by_publisher: scratch.groups(true)?,
+        by_directory: scratch.groups(false)?,
+        top_items: scratch.top_items()?,
         ready_share: share(devices_ready, req.devices.len() as u64),
         coverage: share(allowed_by_rule, totals.events),
         inbox_coverage: req.inbox_coverage.clone(),
@@ -642,12 +653,13 @@ fn device_reports(
     devices: BTreeMap<String, DeviceTally>,
     params: &ReadinessParams,
     unresolved_triage: &BTreeMap<String, u64>,
-) -> Vec<DeviceReport> {
+    scratch: &scratch::Scratch,
+) -> Result<Vec<DeviceReport>, AnalysisError> {
     devices
         .into_iter()
         .map(|(device_id, d)| {
             let days = u32::try_from(d.days.len()).unwrap_or(u32::MAX);
-            let distinct = d.items.len() as u64;
+            let (distinct, top_blockers) = scratch.blockers(&device_id)?;
             let unresolved = unresolved_triage.get(&device_id).copied().unwrap_or(0);
             let mut reasons = Vec::new();
             if days < params.min_observation_days {
@@ -668,99 +680,20 @@ fn device_reports(
             {
                 reasons.push(NotReady::UnresolvedTriageItems);
             }
-            let mut blockers: Vec<(String, u64)> = d.items.into_iter().collect();
-            blockers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            blockers.truncate(MAX_DEVICE_BLOCKERS);
-            DeviceReport {
+            Ok(DeviceReport {
                 device_id,
                 totals: d.totals,
                 observation_days: days,
                 would_block_per_day: share(d.totals.would_block, u64::from(days)),
                 distinct_items: distinct,
                 coverage: share(d.allowed_by_rule, d.totals.events),
-                top_blockers: blockers.into_iter().map(|(k, _)| k).collect(),
+                top_blockers,
                 unresolved_triage_items: unresolved,
                 ready: reasons.is_empty(),
                 reasons,
-            }
+            })
         })
         .collect()
-}
-
-fn group(items: &BTreeMap<String, ItemTally>, key: impl Fn(&ItemTally) -> String) -> Vec<Group> {
-    let mut groups: BTreeMap<String, (Totals, u64)> = BTreeMap::new();
-    for i in items.values() {
-        let g = groups.entry(key(i)).or_default();
-        g.0.events += i.totals.events;
-        g.0.would_block += i.totals.would_block;
-        g.0.blocked += i.totals.blocked;
-        g.1 += 1;
-    }
-    let mut out: Vec<Group> = groups
-        .into_iter()
-        .map(|(key, (totals, items))| Group { key, totals, items })
-        .collect();
-    out.sort_by(|a, b| {
-        (b.totals.would_block, b.totals.blocked)
-            .cmp(&(a.totals.would_block, a.totals.blocked))
-            .then_with(|| a.key.cmp(&b.key))
-    });
-    out.truncate(MAX_TOP);
-    out
-}
-
-fn top_items(items: BTreeMap<String, ItemTally>) -> Vec<Item> {
-    let mut out: Vec<Item> = items
-        .into_iter()
-        .map(|(key, i)| Item {
-            key,
-            object_type: i.object_type,
-            publisher: i.publisher,
-            path: i.path,
-            totals: i.totals,
-            devices: i.devices.len() as u64,
-            first_seen: i.first_seen,
-            last_seen: i.last_seen,
-            rule_id: i.rule_id,
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        (b.totals.would_block, b.totals.blocked)
-            .cmp(&(a.totals.would_block, a.totals.blocked))
-            .then_with(|| a.key.cmp(&b.key))
-    });
-    out.truncate(MAX_TOP);
-    out
-}
-
-fn diff(
-    sim: &Simulator<'_>,
-    snapshots: &[FactsSnapshot],
-    doc: &PolicyDocument,
-) -> Result<CandidateDiff, AnalysisError> {
-    let candidate = Candidate::Document(Box::new(doc.clone()));
-    let report = sim
-        .run(snapshots, Some(&candidate))
-        .map_err(|e| AnalysisError::Policy(format!("the candidate cannot be used: {e}")))?;
-    let keys: BTreeMap<&str, String> = snapshots
-        .iter()
-        .map(|s| (s.event_id.as_str(), item_key(s)))
-        .collect();
-    let list = |change: Change| -> Vec<String> {
-        let set: BTreeSet<String> = report
-            .changes
-            .iter()
-            .filter(|c| c.change == change)
-            .filter_map(|c| keys.get(c.event_id.as_str()).cloned())
-            .collect();
-        set.into_iter().take(MAX_DIFF_ITEMS).collect()
-    };
-    Ok(CandidateDiff {
-        revision: report.candidate_revision,
-        newly_blocked: list(Change::NewlyBlocked),
-        newly_allowed: list(Change::NewlyAllowed),
-        summary: report.summary,
-    })
 }
 
 #[cfg(test)]

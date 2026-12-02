@@ -67,6 +67,8 @@ pub struct MemoryEvents {
 #[derive(Debug)]
 pub(crate) struct JournalEntry {
     pub event: Event,
+    // Position in this append-only tenant journal, independent of device sequence.
+    insertion: usize,
     // Future-dated, simulated or unverified evidence must stay ineligible on cache rebuild.
     pub propagation_observation: bool,
 }
@@ -80,6 +82,14 @@ struct Inner {
     /// Set when a failed append could not be rolled back: the file may end
     /// in a partial line, so nothing more is appended to it.
     broken: Option<String>,
+}
+
+/// Stable boundary of a tenant's append-only journal for a historical read.
+#[derive(Clone, Copy)]
+pub(crate) struct JournalCut {
+    tenant: TenantId,
+    count: usize,
+    last: Option<(HostId, u64)>,
 }
 
 impl MemoryEvents {
@@ -156,6 +166,50 @@ impl MemoryEvents {
             .collect()
     }
 
+    pub(crate) fn journal_cut(&self, tenant: TenantId) -> JournalCut {
+        let (count, last) = self.lock().events.get(&tenant).map_or((0, None), |rows| {
+            (rows.len(), rows.last_key_value().map(|(key, _)| *key))
+        });
+        JournalCut {
+            tenant,
+            count,
+            last,
+        }
+    }
+
+    /// Pages the immutable prefix in `cut`. Each page scans
+    /// at most `size` journal keys under the lock, including rows excluded by
+    /// the predicate. Ingest can continue between pages, even at lower keys.
+    pub(crate) fn pages<'a>(
+        &'a self,
+        cut: JournalCut,
+        size: std::num::NonZeroUsize,
+        keep: impl Fn(&Event) -> bool + 'a,
+    ) -> impl Iterator<Item = Vec<Event>> + 'a {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let JournalCut {
+            tenant,
+            count,
+            last,
+        } = cut;
+        let mut after = Unbounded;
+        std::iter::from_fn(move || {
+            let inner = self.lock();
+            let rows = inner.events.get(&tenant)?;
+            let mut scanned = false;
+            let mut page = Vec::new();
+            for (key, entry) in rows.range((after, Included(last?))).take(size.get()) {
+                scanned = true;
+                after = Excluded(*key);
+                if entry.insertion < count && entry.event.tenant_id == tenant && keep(&entry.event)
+                {
+                    page.push(entry.event.clone());
+                }
+            }
+            scanned.then_some(page)
+        })
+    }
+
     /// Every `policy.mode_changed` event stored for `device` of `tenant`, in
     /// sequence order (#447).
     #[must_use]
@@ -230,6 +284,7 @@ impl EventStore for MemoryEvents {
             key,
             JournalEntry {
                 event: event.clone(),
+                insertion: rows.len(),
                 propagation_observation,
             },
         );

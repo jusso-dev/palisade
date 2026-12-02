@@ -1930,6 +1930,7 @@ dependencies = [
  "bitflags",
  "fallible-iterator",
  "fallible-streaming-iterator",
+ "hashlink 0.12.2",
  "libsqlite3-sys",
  "smallvec",
 ]

@@ -662,3 +662,5 @@ fn unresolved_triage_and_coverage_gate_enforce_transition() {
             .readiness_ack_required
     );
 }
+
+mod scale;

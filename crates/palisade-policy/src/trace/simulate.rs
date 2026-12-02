@@ -922,6 +922,20 @@ pub struct DiffSummary {
     pub unchanged: u64,
 }
 
+impl DiffSummary {
+    /// Counts one replayed event.
+    pub fn record(&mut self, change: Change) {
+        self.events += 1;
+        match change {
+            Change::NewlyBlocked => self.newly_blocked += 1,
+            Change::NewlyAllowed => self.newly_allowed += 1,
+            Change::ChangedAttribution => self.changed_attribution += 1,
+            Change::ChangedOutcome => self.changed_outcome += 1,
+            Change::Unchanged => self.unchanged += 1,
+        }
+    }
+}
+
 /// The report of a simulation run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SimulationReport {
@@ -944,6 +958,15 @@ pub struct SimulationReport {
     pub by_rule: Vec<Aggregate>,
     /// By object.
     pub by_object: Vec<Aggregate>,
+}
+
+/// A historical replay decision and its comparison with an optional draft.
+#[derive(Debug)]
+pub struct ReplayDecision {
+    /// Decision under the current policy, absent on a disabled device.
+    pub current: Option<Decision>,
+    /// Difference from the current decision, unchanged without a candidate.
+    pub change: Change,
 }
 
 /// A simulation over one current policy.
@@ -1011,6 +1034,42 @@ impl<'p> Simulator<'p> {
         let mode = self.current.document().policy.mode;
         Ok(parallel(snapshots, self.threads, |s| {
             decide(&self.evaluator, s, mode)
+        }))
+    }
+
+    /// Replay one page in input order. The caller deduplicates event IDs across
+    /// pages. Both compiled policies use the same recorded inputs for each event.
+    /// A malformed snapshot has its own error so historical reports can count it.
+    ///
+    /// # Errors
+    ///
+    /// An oversized page exceeds the ordinary simulator input limit.
+    pub fn replay_batch(
+        &self,
+        snapshots: &[FactsSnapshot],
+        candidate: Option<&Self>,
+    ) -> Result<Vec<Result<ReplayDecision, SnapshotError>>, SnapshotError> {
+        if snapshots.len() > MAX_SNAPSHOTS {
+            return Err(SnapshotError::TooMany(snapshots.len()));
+        }
+        Ok(parallel(snapshots, self.threads, |s| {
+            let inputs = s.inputs()?;
+            let evaluate = |sim: &Self| {
+                decide_inputs(
+                    &sim.evaluator,
+                    s,
+                    sim.current.document().policy.mode,
+                    &inputs,
+                )
+            };
+            let current = evaluate(self);
+            let change = candidate.map_or(Change::Unchanged, |sim| {
+                classify(
+                    &SimDecision::of(current.as_ref()),
+                    &SimDecision::of(evaluate(sim).as_ref()),
+                )
+            });
+            Ok(ReplayDecision { current, change })
         }))
     }
 
@@ -1149,6 +1208,15 @@ pub fn trace_id(event_id: &str) -> TraceId {
 /// (`check_snapshots`), so `inputs` cannot fail here.
 fn decide(e: &Evaluator<'_>, s: &FactsSnapshot, policy_mode: Mode) -> Option<Decision> {
     let inputs = s.inputs().ok()?;
+    decide_inputs(e, s, policy_mode, &inputs)
+}
+
+fn decide_inputs(
+    e: &Evaluator<'_>,
+    s: &FactsSnapshot,
+    policy_mode: Mode,
+    inputs: &Inputs,
+) -> Option<Decision> {
     let subject = Subject {
         object_type: s.object_type,
         facts: &inputs.facts,
@@ -1258,14 +1326,7 @@ fn report(
     let mut by_rule: BTreeMap<String, Counts> = BTreeMap::new();
     let mut by_object: BTreeMap<String, Counts> = BTreeMap::new();
     for r in &results {
-        summary.events += 1;
-        match r.change {
-            Change::NewlyBlocked => summary.newly_blocked += 1,
-            Change::NewlyAllowed => summary.newly_allowed += 1,
-            Change::ChangedAttribution => summary.changed_attribution += 1,
-            Change::ChangedOutcome => summary.changed_outcome += 1,
-            Change::Unchanged => summary.unchanged += 1,
-        }
+        summary.record(r.change);
         let add = |c: &mut Counts| {
             c.events += 1;
             c.blocked += u64::from(r.current.outcome == SimOutcome::Blocked);

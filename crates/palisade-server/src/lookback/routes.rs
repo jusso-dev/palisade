@@ -37,7 +37,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::store::{ReportStore, StoredReport, created_at};
-use super::{ReadinessParams, Report, Request, analyse};
+use super::{PAGE_SIZE, ReadinessParams, Report, Request, analyse_pages};
 use crate::enrol::{EnrolStore, MemoryEvents, MemoryStore};
 use crate::problem::Problem;
 
@@ -213,22 +213,45 @@ async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
     let now = created_at(timestamp);
     let observed_policy = body.candidate.is_none();
     let live_group = body.until.is_none() && body.devices.is_none() && body.policy.is_none();
+    let group = s.devices();
     let devices = body
         .devices
-        .map_or_else(|| s.devices(), |d| d.into_iter().collect());
-    let events: Vec<_> = s
-        .events
-        .events()
-        .into_iter()
-        .filter(|e| e.tenant_id == s.tenant)
-        .collect();
+        .map_or_else(|| group.clone(), |v| v.into_iter().collect());
+    if !devices.is_subset(&group) {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "requested devices must belong to the active group",
+        );
+    }
     let until = body.until.unwrap_or(now);
     let params = body.params;
+    if let Err(e) = params.check() {
+        return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    }
+    let cut = s.events.journal_cut(s.tenant);
     let mut unresolved_triage_by_device = body.unresolved_triage_by_device;
     let mut inbox_coverage = body.inbox_coverage;
     if live_group && let Some(library) = &sets {
+        let store = s.events.clone();
+        let evidence = tokio::task::spawn_blocking(move || {
+            let mut evidence = crate::apps::Evidence::default();
+            for page in store.pages(cut, PAGE_SIZE, |_| true) {
+                for event in &page {
+                    evidence.add_event(event);
+                    evidence.add_learning_sighting(event);
+                }
+            }
+            evidence
+        })
+        .await;
+        let Ok(evidence) = evidence else {
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the evidence scan failed",
+            );
+        };
         let snapshot = crate::inbox::routes::readiness_snapshot(
-            &s.inbox, &events, &policy, library, &devices, timestamp,
+            &s.inbox, evidence, &policy, library, &devices, timestamp,
         )
         .await;
         let (coverage, counts) = match snapshot {
@@ -239,6 +262,7 @@ async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
         unresolved_triage_by_device = counts;
         inbox_coverage = Some(coverage);
     }
+    let store = s.events.clone();
     let analysed = tokio::task::spawn_blocking(move || {
         let req = Request {
             policy: &policy,
@@ -250,11 +274,23 @@ async fn run(State(s): State<DevReadiness>, body: Bytes) -> Response {
             unresolved_triage_by_device,
             inbox_coverage,
         };
-        analyse(&req, &events)
+        let (from, until) = params.window(until);
+        let pages = store.pages(cut, PAGE_SIZE, |event| {
+            req.devices.contains(&event.host.id)
+                && (from..until).contains(&super::replay::event_secs(event))
+        });
+        analyse_pages(&req, pages.map(Ok))
     })
     .await;
     let report: Report = match analysed {
         Ok(Ok(r)) => r,
+        Ok(Err(super::AnalysisError::Storage(e))) => {
+            tracing::error!(error = %e, "historical replay scratch storage unavailable");
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the analysis could not be completed",
+            );
+        }
         Ok(Err(e)) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
         Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "the analysis failed"),
     };
