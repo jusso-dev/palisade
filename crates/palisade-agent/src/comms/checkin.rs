@@ -425,9 +425,10 @@ impl CheckInContext {
                 .collect()
         };
         let snapshot = self.cache.as_ref().map(|c| c.status_and_active(now));
-        let mode = snapshot
-            .as_ref()
-            .and_then(|(_, active)| self.mode.as_ref()?.checkin_report(active, self.class_modes));
+        let mode = self.mode.as_ref().and_then(|controller| match &snapshot {
+            Some((_, active)) => controller.checkin_report(active, self.class_modes),
+            None => controller.report(),
+        });
         let cache = snapshot.map(|(status, _)| status);
         let (policy_version, bundle_hash) = match cache.as_ref().map(|s| s.load) {
             Some(Load::Active { bundle, .. } | Load::Previous(bundle)) => {

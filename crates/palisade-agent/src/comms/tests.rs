@@ -1153,6 +1153,22 @@ async fn the_agent_enrols_checks_in_and_takes_trust_sets_and_policy() {
         "{round:?}"
     );
 
+    // A host can attach the mode controller without attaching a policy cache to comms.
+    let attached_cache = ctx.cache.take();
+    assert!(matches!(ctx.round(now()).await, Round::Ok { .. }));
+    let cacheless = env
+        .server
+        .state
+        .lock()
+        .unwrap()
+        .last_checkin
+        .clone()
+        .unwrap();
+    let aggregate = mode.report().unwrap();
+    assert!(aggregate.class_defaults.is_none());
+    assert_eq!(cacheless.mode, Some(aggregate));
+    ctx.cache = attached_cache;
+
     // The server publishes trust version 2 and a policy: the next round
     // takes both, through the anchor and the cache's own checks.
     let (hash, envelope) = policy_envelope(&env.server.pki, 7);
