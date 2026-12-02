@@ -1419,6 +1419,34 @@ fn power_loss_at_every_phase_recovers_to_n_or_n_plus_1_never_no_agent() {
             clock,
         );
 
+        if label == "rolling_back" {
+            // Even a consistent cache cannot replace the release bound to this journal.
+            let other = dir.path().join("other.msi");
+            let bytes = b"another build of the same version";
+            std::fs::write(&other, bytes).unwrap();
+            cache
+                .cache_previous_msi(
+                    tx.from_version,
+                    &other,
+                    PackageDigests::of(bytes).sha256,
+                    ts(3),
+                )
+                .unwrap();
+            let err = runner
+                .recover_interrupted(dir.path(), DEFAULT_MSI_TIMEOUT)
+                .unwrap_err();
+            assert!(err.to_string().contains("differs from signed release"));
+            assert!(runner.msi().calls.is_empty());
+            assert!(cache.load_snapshot().unwrap().is_some());
+            cache
+                .cache_previous_msi(
+                    tx.from_version,
+                    &prev_msi,
+                    PackageDigests::of(b"msi-v0.1.0").sha256,
+                    ts(4),
+                )
+                .unwrap();
+        }
         let outcome = runner
             .recover_interrupted(dir.path(), DEFAULT_MSI_TIMEOUT)
             .unwrap()

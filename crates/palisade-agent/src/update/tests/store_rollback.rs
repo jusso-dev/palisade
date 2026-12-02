@@ -206,6 +206,19 @@ fn interrupted_restore_keeps_enrolment_inventory_and_forward_spool() {
         "pending restore owns the snapshot"
     );
 
+    let retry_error = runner
+        .recover_interrupted(&data, DEFAULT_MSI_TIMEOUT)
+        .expect_err("recovery must report an unfinished store restore");
+    assert!(
+        retry_error
+            .to_string()
+            .contains("store snapshot restore failed")
+    );
+    assert_eq!(
+        TransactionJournal::in_dir(&data).store_boot().unwrap(),
+        journal::StoreBoot::RecoverFirst
+    );
+
     fs::remove_dir(&blocker).unwrap();
     assert_eq!(runner.msi().calls.len(), 2);
     drop(runner);
