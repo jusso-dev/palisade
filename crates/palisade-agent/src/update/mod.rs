@@ -38,6 +38,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod tuf;
+
 use std::time::Duration;
 
 use palisade_proto::events::{HostId, Timestamp};
@@ -45,6 +47,12 @@ use palisade_proto::pki::{SkewTolerance, UpdateRootPointer};
 use palisade_proto::update::{
     Accepted, AgentVersion, Arch, Decision, PackageDigests, SignedManifest, UpdateError,
     UpdateManifest, UpdateOffer, UpdateRoot, UpdateState, decide, in_rollout,
+};
+
+pub use tuf::{
+    NullSignalSink, PlannedTufUpdate, RecordingSignalSink, TufBlocked, TufDownloadOutcome,
+    TufPlanInput, TufStaging, UpdateSignal, UpdateSignalSink, download_and_verify_tuf, install_tuf,
+    plan_tuf,
 };
 
 #[cfg(test)]

@@ -52,6 +52,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod publisher;
+pub mod tuf;
+
 use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;

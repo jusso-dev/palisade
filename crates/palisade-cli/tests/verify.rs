@@ -5,8 +5,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use palisade_proto::events::Timestamp;
+use palisade_proto::events::{BoundedVec, Text, Timestamp};
 use palisade_proto::pki::{KeyPurpose, SignatureAlgorithm, Signer as _, SoftwareSigner};
+use palisade_proto::update::publisher::extract_authenticode_spkis;
+use palisade_proto::update::tuf::{
+    MetaFileRef, RoleDelegation, RootMetadata, RootRoles, SignedTufMetadata, SnapshotMetadata,
+    TUF_SPEC_VERSION, TargetEntry, TargetsMetadata, TimestampMetadata, TufChannel, TufKeyPair,
+    TufPlatform, TufRole,
+};
 use palisade_proto::update::{Arch, Channel, PackageDigests, SignedManifest, UpdateManifest};
 use serde_json::Value;
 
@@ -173,4 +179,321 @@ fn verifies_real_signatures_and_requires_both_attestations_and_matching_sbom() {
     release.failure("provenance does not cover");
     fs::remove_file(release.0.join(SBOM)).unwrap();
     release.failure(SBOM);
+}
+
+fn write_tuf_repo(dir: &std::path::Path, expired_timestamp: bool, pin_publisher: bool) -> String {
+    let spki = extract_authenticode_spkis(MSI).unwrap().leaf_spki_sha256;
+    let r1 = TufKeyPair::generate(SignatureAlgorithm::EcdsaP384Sha384).unwrap();
+    let r2 = TufKeyPair::generate(SignatureAlgorithm::EcdsaP384Sha384).unwrap();
+    let r3 = TufKeyPair::generate(SignatureAlgorithm::EcdsaP384Sha384).unwrap();
+    let tk = TufKeyPair::generate(SignatureAlgorithm::EcdsaP384Sha384).unwrap();
+    let sk = TufKeyPair::generate(SignatureAlgorithm::EcdsaP384Sha384).unwrap();
+    let tsk = TufKeyPair::generate(SignatureAlgorithm::EcdsaP384Sha384).unwrap();
+
+    let all_pub: Vec<_> = [&r1, &r2, &r3, &tk, &sk, &tsk]
+        .iter()
+        .map(|k| k.public_key().clone())
+        .collect();
+    let roles = RootRoles {
+        root: RoleDelegation::new(&[r1.kid(), r2.kid(), r3.kid()], 2).unwrap(),
+        targets: RoleDelegation::new(&[tk.kid()], 1).unwrap(),
+        snapshot: RoleDelegation::new(&[sk.kid()], 1).unwrap(),
+        timestamp: RoleDelegation::new(&[tsk.kid()], 1).unwrap(),
+    };
+    let issued = Timestamp::from_unix_micros(0).unwrap();
+    let far_future = Timestamp::from_unix_micros(4_102_444_800_000_000).unwrap();
+    let pins = if pin_publisher {
+        vec![spki]
+    } else {
+        Vec::new()
+    };
+    let root_doc = RootMetadata::new(1, issued, far_future, &all_pub, roles, pins).unwrap();
+    let root_bytes = SignedTufMetadata::sign(TufRole::Root, &root_doc, &[&r1, &r2])
+        .unwrap()
+        .encode(TufRole::Root)
+        .unwrap();
+
+    let digests = PackageDigests::of(MSI);
+    let targets_doc = TargetsMetadata {
+        spec_version: TUF_SPEC_VERSION,
+        role: TufRole::Targets,
+        version: 1,
+        issued_at: issued,
+        expires_at: far_future,
+        targets: BoundedVec::new(vec![TargetEntry {
+            name: Text::new(PACKAGE.to_owned()).unwrap(),
+            length: digests.size,
+            sha256: digests.sha256,
+            sha512: digests.sha512,
+            version: "0.2.0".parse().unwrap(),
+            platform: TufPlatform::WindowsX64,
+            channel: TufChannel::Stable,
+            min_from_version: "0.1.0".parse().unwrap(),
+            allow_downgrade: false,
+            requires_reboot: false,
+            release_notes_url: None,
+            publisher_spki_pins: BoundedVec::default(),
+        }])
+        .unwrap(),
+    };
+    let targets_bytes = SignedTufMetadata::sign(TufRole::Targets, &targets_doc, &[&tk])
+        .unwrap()
+        .encode(TufRole::Targets)
+        .unwrap();
+
+    let snapshot_doc = SnapshotMetadata {
+        spec_version: TUF_SPEC_VERSION,
+        role: TufRole::Snapshot,
+        version: 1,
+        issued_at: issued,
+        expires_at: far_future,
+        targets: MetaFileRef::of(TufRole::Targets, 1, &targets_bytes).unwrap(),
+    };
+    let snapshot_bytes = SignedTufMetadata::sign(TufRole::Snapshot, &snapshot_doc, &[&sk])
+        .unwrap()
+        .encode(TufRole::Snapshot)
+        .unwrap();
+
+    let ts_expires = if expired_timestamp {
+        Timestamp::from_unix_micros(1).unwrap()
+    } else {
+        far_future
+    };
+    let timestamp_doc = TimestampMetadata {
+        spec_version: TUF_SPEC_VERSION,
+        role: TufRole::Timestamp,
+        version: 1,
+        issued_at: issued,
+        expires_at: ts_expires,
+        snapshot: MetaFileRef::of(TufRole::Snapshot, 1, &snapshot_bytes).unwrap(),
+    };
+    let timestamp_bytes = SignedTufMetadata::sign(TufRole::Timestamp, &timestamp_doc, &[&tsk])
+        .unwrap()
+        .encode(TufRole::Timestamp)
+        .unwrap();
+
+    let meta = dir.join("tuf-repo").join("metadata");
+    fs::create_dir_all(&meta).unwrap();
+    fs::write(meta.join("1.root.json"), &root_bytes).unwrap();
+    fs::write(meta.join("root.json"), &root_bytes).unwrap();
+    fs::write(meta.join("targets.json"), &targets_bytes).unwrap();
+    fs::write(meta.join("snapshot.json"), &snapshot_bytes).unwrap();
+    fs::write(meta.join("timestamp.json"), &timestamp_bytes).unwrap();
+    spki.to_string()
+}
+
+#[test]
+fn rejects_wrong_publisher_spki_and_stale_tuf_metadata() {
+    let release = Release::new(false);
+    let wrong_pin = "0".repeat(64);
+    let out = Command::new(env!("CARGO_BIN_EXE_pal"))
+        .current_dir(&release.0)
+        .args([
+            "verify",
+            PACKAGE,
+            "--key",
+            "update.der",
+            "--publisher-spki",
+            &wrong_pin,
+            "--bundle",
+            "package.jsonl",
+            "--trusted-root",
+            "trusted-root.jsonl",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verified"], false);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("Authenticode publisher pin check failed"),
+        "{report}"
+    );
+
+    // Stale TUF timestamp fails with update.metadata_stale.
+    let stale_release = Release::new(false);
+    write_tuf_repo(&stale_release.0, true, true);
+    let out = Command::new(env!("CARGO_BIN_EXE_pal"))
+        .current_dir(&stale_release.0)
+        .args([
+            "verify",
+            PACKAGE,
+            "--tuf-repo",
+            "tuf-repo",
+            "--tuf-root",
+            "tuf-repo/metadata/1.root.json",
+            "--bundle",
+            "package.jsonl",
+            "--trusted-root",
+            "trusted-root.jsonl",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verified"], false);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("update.metadata_stale"),
+        "{report}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn genuine_artefacts_pass_and_missing_attestation_fails_with_tuf_and_publisher_pin() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let release = Release::new(false);
+    let expected_spki = write_tuf_repo(&release.0, false, true);
+
+    // Install a local test-only `gh` shim in temp PATH that reads the local
+    // DSSE bundle JSONL and emits matching statements for the requested
+    // predicate type, letting us test the full `pal verify` pipeline
+    // deterministically offline without requiring network or external gh CLI.
+    let bin_dir = release.0.join("fake-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let gh_shim = bin_dir.join("gh");
+    let script = r#"#!/bin/sh
+predicate=""
+bundle=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --predicate-type) predicate="$2"; shift 2 ;;
+    --bundle) bundle="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+python3 - "$bundle" "$predicate" <<'PY'
+import base64, json, sys
+bundle, predicate = sys.argv[1], sys.argv[2]
+out = []
+with open(bundle, "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        doc = json.loads(line)
+        payload = base64.b64decode(doc["dsseEnvelope"]["payload"]).decode("utf-8")
+        stmt = json.loads(payload)
+        if stmt.get("predicateType") == predicate:
+            out.append(stmt)
+if not out:
+    sys.stderr.write(f"no attestation for {predicate}\n")
+    sys.exit(1)
+print(json.dumps(out))
+PY
+"#;
+    fs::write(&gh_shim, script).unwrap();
+    let mut perms = fs::metadata(&gh_shim).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&gh_shim, perms).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. Genuine MSI + TUF repo (with embedded publisher SPKI pin) + matching SBOM & bundle -> PASS!
+    let out = Command::new(env!("CARGO_BIN_EXE_pal"))
+        .current_dir(&release.0)
+        .env("PATH", &path_env)
+        .args([
+            "verify",
+            PACKAGE,
+            "--tuf-repo",
+            "tuf-repo",
+            "--tuf-root",
+            "tuf-repo/metadata/1.root.json",
+            "--bundle",
+            "package.jsonl",
+            "--trusted-root",
+            "trusted-root.jsonl",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verified"], true);
+    assert_eq!(report["authenticode"], "verified");
+    assert_eq!(report["publisher_spki_sha256"], expected_spki);
+    assert_eq!(report["publisher_pin_match"], "leaf");
+    assert_eq!(report["tuf_root_version"], 1);
+    assert_eq!(report["tuf_snapshot_version"], 1);
+    assert_eq!(report["tuf_timestamp_version"], 1);
+
+    // 2. Missing attestation (drop SBOM predicate from bundle) -> FAIL!
+    let (provenance_only, _sbom_att) = BUNDLE.split_once('\n').unwrap();
+    release.write("package.jsonl", provenance_only);
+    let out = Command::new(env!("CARGO_BIN_EXE_pal"))
+        .current_dir(&release.0)
+        .env("PATH", &path_env)
+        .args([
+            "verify",
+            PACKAGE,
+            "--tuf-repo",
+            "tuf-repo",
+            "--tuf-root",
+            "tuf-repo/metadata/1.root.json",
+            "--bundle",
+            "package.jsonl",
+            "--trusted-root",
+            "trusted-root.jsonl",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verified"], false);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("cyclonedx.org/bom attestation"),
+        "{report}"
+    );
+
+    // 3. Restore bundle and tamper one byte of the MSI -> FAIL!
+    release.write("package.jsonl", BUNDLE);
+    let mut tampered = MSI.to_vec();
+    *tampered.last_mut().unwrap() ^= 1;
+    release.write(PACKAGE, tampered);
+    let out = Command::new(env!("CARGO_BIN_EXE_pal"))
+        .current_dir(&release.0)
+        .env("PATH", &path_env)
+        .args([
+            "verify",
+            PACKAGE,
+            "--tuf-repo",
+            "tuf-repo",
+            "--tuf-root",
+            "tuf-repo/metadata/1.root.json",
+            "--bundle",
+            "package.jsonl",
+            "--trusted-root",
+            "trusted-root.jsonl",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verified"], false);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not match TUF targets"),
+        "{report}"
+    );
 }

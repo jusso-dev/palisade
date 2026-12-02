@@ -1,0 +1,119 @@
+# Nightly release-attestation re-verification and scheduled TUF timestamp
+# refresh (#226), on GitHub-hosted runners only. See docs/releasing.md.
+name: Update metadata and attestation check
+
+on:
+  schedule:
+    # Daily at 04:23 UTC, well inside the 7-day TUF timestamp expiry window.
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Re-verifies the latest published release's SLSA provenance and CycloneDX
+  # SBOM attestations every night. Needs no secrets and writes nothing.
+  verify-attestations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Re-verify latest published release attestations
+        run: |
+          tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
+          if [ -z "$tag" ]; then
+            echo "No published stable release yet; skipping attestation re-verification."
+            exit 0
+          fi
+          work="$RUNNER_TEMP/release-verify"
+          mkdir -p "$work"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern 'Palisade-*.msi' --pattern 'palisade-*.cdx.json' --dir "$work"
+          found=0
+          for msi in "$work"/Palisade-*.msi; do
+            [ -f "$msi" ] || continue
+            found=1
+            echo "Verifying SLSA provenance for $(basename "$msi") ($tag)"
+            gh attestation verify "$msi" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "refs/tags/$tag" \
+              --deny-self-hosted-runners
+            echo "Verifying CycloneDX SBOM attestation for $(basename "$msi") ($tag)"
+            gh attestation verify "$msi" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "refs/tags/$tag" \
+              --deny-self-hosted-runners \
+              --predicate-type https://cyclonedx.org/bom
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::Published release $tag has no Palisade-*.msi packages to verify"
+            exit 1
+          fi
+
+  # Refreshes the short-lived TUF timestamp.json role when enabled via
+  # TUF_TIMESTAMP_REFRESH_ENABLED=true and the release-signing environment.
+  refresh-timestamp:
+    if: vars.TUF_TIMESTAMP_REFRESH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release-signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Build pal CLI
+        run: cargo build --locked --release -p palisade-cli
+      - name: Refresh TUF timestamp metadata
+        env:
+          PALISADE_TUF_TIMESTAMP_KEY: ${{ secrets.PALISADE_TUF_TIMESTAMP_KEY }}
+          TUF_REPO_DIR: ${{ vars.TUF_REPO_DIR }}
+          TUF_TRUSTED_ROOT: ${{ vars.TUF_TRUSTED_ROOT }}
+        run: |
+          if [ -z "$TUF_REPO_DIR" ] || [ ! -d "$TUF_REPO_DIR" ]; then
+            echo "::error::Set TUF_REPO_DIR to the checked-out TUF repository directory before enabling TUF_TIMESTAMP_REFRESH_ENABLED"
+            exit 1
+          fi
+          args=(update tuf-refresh "$TUF_REPO_DIR" --expires-days 7)
+          if [ -n "$TUF_TRUSTED_ROOT" ]; then
+            args+=(--trusted-root "$TUF_TRUSTED_ROOT")
+          fi
+          target/release/pal "${args[@]}"
+          target/release/pal update tuf-verify "$TUF_REPO_DIR" \
+            --trusted-root "${TUF_TRUSTED_ROOT:-$TUF_REPO_DIR/metadata/root.json}"
+
+  # Opens a tracking issue when the nightly check fails, or comments on the
+  # existing one. Only this job can write issues; it runs no repository code.
+  report:
+    needs: [verify-attestations]
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TITLE: "Nightly release attestation check is failing"
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open or update the tracking issue
+        run: |
+          body="The nightly release attestation check failed: $RUN_URL"
+          number=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&labels=area:security&per_page=100" \
+            --jq '[.[] | select(.pull_request == null and .title == env.TITLE)][0].number // empty')
+          if [ -n "$number" ]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$number/comments" -f body="$body" > /dev/null
+            echo "Commented on #$number"
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues" -f title="$TITLE" -f body="$body" \
+              -f 'labels[]=area:security' --jq '"Opened #\(.number)"'
+          fi

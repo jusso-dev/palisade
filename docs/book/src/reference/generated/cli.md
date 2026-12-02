@@ -339,3 +339,332 @@ Options:
       --config <CONFIG>  Agent install-time configuration
   -h, --help             Print help
 ```
+
+## `pal verify`
+
+```text
+Verify a release MSI against signed update metadata, provenance and its SBOM offline
+
+Usage: pal verify [OPTIONS] --bundle <BUNDLE> --trusted-root <TRUSTED_ROOT> <ARTIFACT>
+
+Arguments:
+  <ARTIFACT>  Palisade-<version>-<arch>.msi, beside its release update manifest and .cdx.json
+
+Options:
+      --key <KEYS>
+          Independently trusted update-signing public key (PEM or DER). Repeat for a threshold
+      --threshold <THRESHOLD>
+          Number of trusted update keys required to sign (legacy manifest mode) [default: 1]
+      --tuf-repo <TUF_REPO>
+          Local TUF repository or exported bundle directory (`metadata/` + `targets/`)
+      --tuf-root <TUF_ROOT>
+          Independently trusted pinned TUF `root.json` (used with `--tuf-repo`)
+      --publisher-spki <PUBLISHER_SPKI>
+          Pinned Authenticode publisher SPKI SHA-256 (leaf or intermediate cert). Repeat for multiple pins
+      --bundle <BUNDLE>
+          Local JSONL from gh attestation download for this MSI (both predicate types)
+      --trusted-root <TRUSTED_ROOT>
+          Independently trusted local Sigstore roots from gh attestation trusted-root
+      --json
+          Print the result as JSON, including verification failures
+  -h, --help
+          Print help
+```
+
+## `pal update`
+
+```text
+Sign and verify the signed update manifest of a release
+
+Usage: pal update <COMMAND>
+
+Commands:
+  sign         Write a manifest for each package in a directory and sign it with the key in the PALISADE_UPDATE_SIGNING_KEY environment variable
+  verify       Verify manifests' signatures and dates, and the package each names if it is in the same directory. Exits non-zero on any failure
+  keygen       Write a new update-signing key pair: the private key as base64 PKCS#8 (the value of PALISADE_UPDATE_SIGNING_KEY) and the public key as PEM. For the one-time setup; see docs/releasing.md
+  tuf-init     Initialize a 4-role TUF update repository (`root`, `targets`, `snapshot`, `timestamp`)
+  tuf-refresh  Refresh the short-lived TUF `timestamp.json` role in a repository
+  tuf-verify   Verify a TUF repository chain (`root` rotation -> `timestamp` -> `snapshot` -> `targets`)
+  bundle       Manage air-gapped TUF update bundles for untrusted mirrors and relays
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal update sign`
+
+```text
+Write a manifest for each package in a directory and sign it with the key in the PALISADE_UPDATE_SIGNING_KEY environment variable
+
+Usage: pal update sign [OPTIONS] --version <VERSION> --manifest-version <MANIFEST_VERSION> <DIR>
+
+Arguments:
+  <DIR>
+          The directory with `Palisade-<version>-<arch>.msi` for x64 and arm64. Each manifest is written there as `palisade-<version>-<arch>-update.json`
+
+Options:
+      --version <VERSION>
+          The release version (`major.minor.patch`; the agent updates to releases only)
+
+      --manifest-version <MANIFEST_VERSION>
+          The manifest version: higher than every manifest published before, re-signings included (for example the signing time in seconds)
+
+      --expires-days <EXPIRES_DAYS>
+          Days until the manifests expire
+          
+          [default: 7]
+
+      --channel <CHANNEL>
+          The release channel
+
+          Possible values:
+          - stable:  The default channel
+          - lts:     Long-term support
+          - preview: Early builds
+          
+          [default: stable]
+
+      --min-from-version <MIN_FROM_VERSION>
+          The oldest installed version that may upgrade straight to this one. The default lets every version upgrade
+          
+          [default: 0.0.0]
+
+      --requires-reboot
+          Whether installing the packages needs a restart
+
+      --release-notes-url <RELEASE_NOTES_URL>
+          The release notes URL (https)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `pal update verify`
+
+```text
+Verify manifests' signatures and dates, and the package each names if it is in the same directory. Exits non-zero on any failure
+
+Usage: pal update verify [OPTIONS] --key <KEYS> <MANIFESTS>...
+
+Arguments:
+  <MANIFESTS>...  The manifest files
+
+Options:
+      --key <KEYS>             An update-signing public key (DER or PEM SubjectPublicKeyInfo). Repeat it to trust several keys
+      --threshold <THRESHOLD>  How many of the keys must have signed [default: 1]
+      --require-all            Fail if a package a manifest names is missing
+  -h, --help                   Print help
+```
+
+## `pal update keygen`
+
+```text
+Write a new update-signing key pair: the private key as base64 PKCS#8 (the value of PALISADE_UPDATE_SIGNING_KEY) and the public key as PEM. For the one-time setup; see docs/releasing.md
+
+Usage: pal update keygen [OPTIONS] --private <PRIVATE> --public <PUBLIC>
+
+Options:
+      --private <PRIVATE>
+          The private key file to write; it must not exist
+
+      --public <PUBLIC>
+          The public key file to write; it must not exist
+
+      --algorithm <ALGORITHM>
+          Key algorithm (`p384` default per ADR 0017, or `ed25519` for TUF roles)
+
+          Possible values:
+          - p384:    ECDSA P-384 with SHA-384 (default, ADR 0017)
+          - ed25519: Pure Ed25519 (RFC 8032)
+          
+          [default: p384]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `pal update tuf-init`
+
+```text
+Initialize a 4-role TUF update repository (`root`, `targets`, `snapshot`, `timestamp`)
+
+Usage: pal update tuf-init [OPTIONS] --out <OUT> --packages-dir <PACKAGES_DIR> --version <VERSION> --root-key <ROOT_KEYS> --targets-key <TARGETS_KEYS> --snapshot-key <SNAPSHOT_KEYS> --timestamp-key <TIMESTAMP_KEYS>
+
+Options:
+      --out <OUT>
+          Output directory for the TUF repository (`metadata/` + `targets/`)
+
+      --packages-dir <PACKAGES_DIR>
+          Directory containing release packages (`Palisade-<version>-<arch>.msi`)
+
+      --version <VERSION>
+          Release version (`major.minor.patch`)
+
+      --channel <CHANNEL>
+          Release channel
+
+          Possible values:
+          - stable: Production stable release channel
+          - beta:   Pre-release beta channel
+          - canary: Early canary channel
+          
+          [default: stable]
+
+      --min-from-version <MIN_FROM_VERSION>
+          Oldest installed version that may upgrade directly
+          
+          [default: 0.0.0]
+
+      --allow-downgrade
+          Mark targets as eligible for downgrade (still requires a #222 unlock token)
+
+      --requires-reboot
+          Whether installing the package requires a reboot
+
+      --root-threshold <ROOT_THRESHOLD>
+          Offline root signing threshold (default 2-of-3)
+          
+          [default: 2]
+
+      --root-expires-days <ROOT_EXPIRES_DAYS>
+          Root metadata lifetime in days
+          
+          [default: 365]
+
+      --targets-expires-days <TARGETS_EXPIRES_DAYS>
+          Targets metadata lifetime in days
+          
+          [default: 30]
+
+      --snapshot-expires-days <SNAPSHOT_EXPIRES_DAYS>
+          Snapshot metadata lifetime in days
+          
+          [default: 14]
+
+      --timestamp-expires-days <TIMESTAMP_EXPIRES_DAYS>
+          Timestamp metadata lifetime in days (default 7)
+          
+          [default: 7]
+
+      --publisher-spki <PUBLISHER_SPKI>
+          Authenticode publisher SPKI SHA-256 pin (leaf or intermediate). Repeat for multiple pins
+
+      --root-key <ROOT_KEYS>
+          Base64 PKCS#8 private key files for the `root` role. Repeat for threshold signing
+
+      --targets-key <TARGETS_KEYS>
+          Base64 PKCS#8 private key files for the `targets` role
+
+      --snapshot-key <SNAPSHOT_KEYS>
+          Base64 PKCS#8 private key files for the `snapshot` role
+
+      --timestamp-key <TIMESTAMP_KEYS>
+          Base64 PKCS#8 private key files for the `timestamp` role
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `pal update tuf-refresh`
+
+```text
+Refresh the short-lived TUF `timestamp.json` role in a repository
+
+Usage: pal update tuf-refresh [OPTIONS] <REPO>
+
+Arguments:
+  <REPO>  TUF repository directory (containing `metadata/` or top-level role JSON files)
+
+Options:
+      --trusted-root <TRUSTED_ROOT>    Independently trusted pinned `root.json` (defaults to `<repo>/metadata/root.json`)
+      --expires-days <EXPIRES_DAYS>    New timestamp lifetime in days (default 7) [default: 7]
+      --timestamp-key <TIMESTAMP_KEY>  Base64 PKCS#8 timestamp private key file (falls back to PALISADE_TUF_TIMESTAMP_KEY)
+  -h, --help                           Print help
+```
+
+## `pal update tuf-verify`
+
+```text
+Verify a TUF repository chain (`root` rotation -> `timestamp` -> `snapshot` -> `targets`)
+
+Usage: pal update tuf-verify [OPTIONS] --trusted-root <TRUSTED_ROOT> <REPO>
+
+Arguments:
+  <REPO>  TUF repository directory (or exported bundle directory)
+
+Options:
+      --trusted-root <TRUSTED_ROOT>
+          Independently trusted pinned `root.json` (e.g. `1.root.json`)
+      --publisher-spki <PUBLISHER_SPKI>
+          Additional Authenticode publisher SPKI SHA-256 pins (leaf or intermediate)
+      --require-all
+          Fail if any target listed in `targets.json` is missing from `targets/`
+      --json
+          Print verification results as JSON
+  -h, --help
+          Print help
+```
+
+## `pal update bundle`
+
+```text
+Manage air-gapped TUF update bundles for untrusted mirrors and relays
+
+Usage: pal update bundle <COMMAND>
+
+Commands:
+  export  Export a verified TUF metadata and artefact bundle for air-gapped mirrors or relays
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal update bundle export`
+
+```text
+Export a verified TUF metadata and artefact bundle for air-gapped mirrors or relays
+
+Usage: pal update bundle export [OPTIONS] --repo <REPO> --trusted-root <TRUSTED_ROOT> --out <OUT>
+
+Options:
+      --repo <REPO>
+          Source TUF repository directory
+
+      --trusted-root <TRUSTED_ROOT>
+          Independently trusted pinned `root.json` to verify the repository before export
+
+      --out <OUT>
+          Destination directory for the air-gapped mirror bundle (created if absent)
+
+      --channel <CHANNEL>
+          Export only targets matching this release channel
+
+          Possible values:
+          - stable: Production stable release channel
+          - beta:   Pre-release beta channel
+          - canary: Early canary channel
+
+      --platform <PLATFORM>
+          Export only targets matching this platform (`windows-x64` or `windows-arm64`)
+
+          Possible values:
+          - windows-x64:   64-bit x86 Windows (`windows-x64`)
+          - windows-arm64: 64-bit Arm Windows (`windows-arm64`)
+
+      --version <VERSION>
+          Export only targets matching this release version (`major.minor.patch`)
+
+      --publisher-spki <PUBLISHER_SPKI>
+          Additional Authenticode publisher SPKI SHA-256 pins to enforce before export
+
+      --require-all
+          Fail if a matching target file is missing from the source repository
+
+      --json
+          Print the export summary as JSON
+
+  -h, --help
+          Print help (see a summary with '-h')
+```

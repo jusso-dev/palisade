@@ -94,6 +94,38 @@ and verifies them.
 There is no publicly trusted code-signing certificate yet. That is the one step only the
 maintainer can do; everything else is in place.
 
+### Hardware-token vs cloud-HSM code signing
+
+Publicly trusted code-signing certificate authorities require private keys to be generated and
+kept inside FIPS-compliant hardware rather than exportable software files. Organisations choosing
+a signing backend typically compare two models:
+
+| Option | Operational model | Pros | Cons |
+|---|---|---|---|
+| **Hardware security token (USB HSM / smart card)** | Private key generated on a physical token held by the maintainer; signing runs on an operator-attended machine or offline ceremony | One-time hardware purchase, no recurring HSM hosting fee, physical possession required for every signature | Cannot run unattended on GitHub-hosted runners; requires manual signing or shipping artefacts to a maintainer workstation |
+| **Remote signing service / cloud HSM** | Private key generated inside a managed HSM; CI invokes the signing client through `PALISADE_SIGN_COMMAND` (`--signer cloud-hsm`) after environment approval | Works directly from GitHub-hosted runners with audit logs, role-based access control, and no private key material on the runner | Recurring monthly HSM and certificate-subscription fees plus cloud identity configuration |
+
+**Educational cost note:** Palisade is a personal, educational project (ADR 0014). Both publicly
+trusted code-signing certificates on hardware tokens and managed cloud-HSM signing services carry
+ongoing commercial identity-verification and hosting costs (typically hundreds of dollars per year
+and up) that are out of scope for an unfunded educational repository. The release pipeline therefore
+keeps the signing interface pluggable (`test-ca` in CI dry runs, `pfx` for internal enterprise CAs,
+and `cloud-hsm` for managed HSMs) without bundling or requiring a paid subscription.
+
+### Enterprise and kernel-mode driver signing
+
+The optional kernel-mode driver (`palisade-driver`) is governed by stricter OS loader rules than
+user-mode executables and MSI packages:
+
+- **Publicly distributed kernel drivers** require an Extended Validation (EV) / hardware-backed
+  code-signing identity enrolled in the OS hardware developer portal so the driver package can be
+  countersigned via OS kernel-mode attestation signing or formal hardware certification testing.
+- **Internal enterprise deployments** can sign drivers with an internal enterprise CA whose root
+  and code-signing policy are deployed to managed endpoints through OS code-integrity policy
+  (SIPolicy), avoiding external submission for private fleets.
+- **Development and CI testing** uses isolated disposable VMs with test-signing enabled and a
+  throwaway per-run test CA (`test-ca`), never installing test roots on production hosts.
+
 ### What the maintainer sets up
 
 1. **A code-signing certificate.** Either:
@@ -285,9 +317,53 @@ This checks the signature and expiry, and the package the manifest names if it i
 folder. Add `--require-all` to fail if the package is missing. With several `--key` files,
 `--threshold` sets how many must have signed.
 
-The full TUF-style chain (offline root with a 2-of-3 threshold, targets, snapshot and a
-scheduled timestamp role), root rotation, publishing the update root and its pointer in trust
-sets, and pinning the Authenticode publisher in the agent are later #226 work.
+### TUF update metadata chain and air-gapped bundles
+
+In addition to the single-file release manifests above, `palisade_proto::update::tuf` and
+`palisade-cli` implement the full four-role TUF-style update metadata chain
+([ADR 0020](adr/0020-tuf-update-metadata-and-release-signing.md), #226):
+
+| Role | Signing model | Lifetime | What it protects |
+|---|---|---|---|
+| `root` | Offline threshold (default 2-of-3 maintainer keys, ECDSA P-384 or Ed25519) | Long-lived (e.g. 1 year) | Delegates keys/thresholds for all four roles and carries optional Authenticode publisher SPKI pins; rotates consecutively (`v1 -> v2 -> ...`) requiring both old and new root thresholds |
+| `targets` | Release targets key(s) | Medium (e.g. 30 days) | Lists artefact name, exact length, SHA-256, SHA-512, version, platform (`windows-x64`, `windows-arm64`), channel (`stable`, `beta`, `canary`), `min_from_version`, and optional `allow_downgrade` |
+| `snapshot` | Snapshot key(s) | Short/medium (e.g. 14 days) | Pins exact `targets` version, length, and SHA-256 (mix-and-match protection) |
+| `timestamp` | Online timestamp key | Short-lived (default 7 days) | Pins exact `snapshot` version, length, and SHA-256 (freeze protection); expiry refuses updates while enforcement continues and raises `update.metadata_stale` |
+
+Every role enforces a strict per-role byte cap before JSON parsing (endless-data protection),
+monotonic version numbers and equivocation checks across all four roles (rollback protection), and
+role-separated signing prefixes under `Domain::Update`. Downgrades require **both**
+`allow_downgrade: true` in the signed `targets` entry and a verified `#222` unlock token carrying
+`Operation::Downgrade`.
+
+To initialize, refresh, verify, or export an air-gapped TUF bundle for an untrusted mirror or
+relay:
+
+```sh
+# Generate keys (ECDSA P-384 default, or --algorithm ed25519)
+pal update keygen --private root-1.b64 --public root-1.pem
+
+# Initialize a TUF repository with 2-of-3 root keys and an Authenticode publisher SPKI pin
+pal update tuf-init --out tuf-repo --packages-dir dist --version 0.2.0 \
+  --root-threshold 2 --root-key root-1.b64 --root-key root-2.b64 --root-key root-3.b64 \
+  --targets-key targets.b64 --snapshot-key snapshot.b64 --timestamp-key timestamp.b64 \
+  --publisher-spki <64-hex-spki-sha256>
+
+# Refresh the short-lived 7-day timestamp role (reads PALISADE_TUF_TIMESTAMP_KEY from env)
+pal update tuf-refresh tuf-repo --expires-days 7
+
+# Verify the repository chain and target artefacts against an independently trusted root
+pal update tuf-verify tuf-repo --trusted-root 1.root.json --require-all
+
+# Export a verified bundle for an untrusted air-gapped mirror or relay
+pal update bundle export --repo tuf-repo --trusted-root 1.root.json \
+  --out airgap-bundle --channel stable --require-all
+```
+
+`.github/workflows/update-metadata.yml` runs daily on `ubuntu-latest` to re-verify the latest
+published release's SLSA provenance and CycloneDX SBOM attestations, and optionally refreshes the
+short-lived TUF `timestamp.json` role when `TUF_TIMESTAMP_REFRESH_ENABLED=true` is configured in
+the `release-signing` environment.
 
 ### Stage releases on the development server
 
@@ -480,25 +556,35 @@ local GitHub CLI supporting the offline flags above, run:
 
 ```sh
 pal verify Palisade-0.2.0-x64.msi --key update-signing.pem \
+  --publisher-spki <64-hex-spki-sha256> \
+  --bundle package.jsonl --trusted-root trusted-root.jsonl
+```
+
+Alternatively, verify against a local TUF repository or air-gapped bundle instead of `--key`:
+
+```sh
+pal verify Palisade-0.2.0-x64.msi --tuf-repo airgap-bundle --tuf-root 1.root.json \
   --bundle package.jsonl --trusted-root trusted-root.jsonl
 ```
 
 Here `package.jsonl` is the downloaded attestation file. Repeat `--key` and set
-`--threshold N` for multiple trusted update signers. The command checks the signed
-manifest's time window against the local clock, package name, size, SHA-256 and SHA-512.
-It requires signed SLSA provenance covering the exact MSI and SBOM bytes, and compares
-the local SBOM with the signed CycloneDX predicate for that MSI. Both attestations must
-come from this repository's release workflow on the version tag and a GitHub-hosted runner.
-A missing file or failed check exits non-zero. Add `--json` for machine-readable results.
+`--threshold N` for multiple trusted update signers, or pass `--tuf-repo` and `--tuf-root` to
+verify the full four-role TUF chain (including chained root rotations). Repeat `--publisher-spki`
+to pin the expected Authenticode leaf or intermediate certificate SPKI SHA-256 (pins declared in
+verified TUF root or target metadata are also enforced automatically). The command checks the
+signed metadata's time window against the local clock, package name, size, SHA-256, SHA-512, and
+(when pins are supplied) the Authenticode signature and verified leaf/intermediate certificate
+SPKI. It requires signed SLSA provenance covering the exact MSI and SBOM bytes, and compares the
+local SBOM with the signed CycloneDX predicate for that MSI. Both attestations must come from this
+repository's release workflow on the version tag and a GitHub-hosted runner. A missing file or
+failed check exits non-zero. Add `--json` for machine-readable results.
 
-Authenticode publisher and timestamp verification still require a separate check on
-Windows. Verify the detached checksum signature as described under
+Verify OS trust-store revocation and RFC 3161 timestamps on Windows as part of host verification,
+and verify the detached checksum signature as described under
 [Checksum signing key](#checksum-signing-key).
 
 ## Not covered here
 
-- The full TUF role chain for update metadata, publisher pinning in the agent,
-  and a nightly re-check of the last release's attestations: #226.
 - Signing the server's container image: #18.
 - Installing a release on clean VMs as part of the release: #26.
-- Driver catalog signing: #8.
+- Driver catalog signing automation: #8.

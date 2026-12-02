@@ -10,6 +10,8 @@
 //! Anyone can run `pal update verify` to check downloaded manifests, and the
 //! packages beside them, against the published public keys.
 
+pub mod tuf;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,12 +22,15 @@ use base64::Engine as _;
 use clap::{Subcommand, ValueEnum};
 use palisade_proto::events::Timestamp;
 use palisade_proto::pki::{
-    KeyPurpose, PublicKey, SignatureAlgorithm, Signer as _, SkewTolerance, SoftwareSigner,
+    KeyPurpose, PublicKey, SignatureAlgorithm, SkewTolerance, SoftwareSigner,
 };
+use palisade_proto::update::tuf::TufKeyPair;
 use palisade_proto::update::{
     AgentVersion, Arch, Channel, PackageDigests, SignedManifest, UpdateManifest, UpdateRoot,
 };
 use zeroize::Zeroizing;
+
+pub use tuf::{BundleCommand, KeyAlgorithmArg};
 
 /// The environment variable that holds the signing key: the base64 of an
 /// unencrypted PKCS#8 P-384 private key.
@@ -100,6 +105,20 @@ pub enum Command {
         /// The public key file to write; it must not exist.
         #[arg(long)]
         public: PathBuf,
+        /// Key algorithm (`p384` default per ADR 0017, or `ed25519` for TUF roles).
+        #[arg(long, value_enum, default_value_t = KeyAlgorithmArg::P384)]
+        algorithm: KeyAlgorithmArg,
+    },
+    /// Initialize a 4-role TUF update repository (`root`, `targets`, `snapshot`, `timestamp`).
+    TufInit(tuf::TufInitArgs),
+    /// Refresh the short-lived TUF `timestamp.json` role in a repository.
+    TufRefresh(tuf::TufRefreshArgs),
+    /// Verify a TUF repository chain (`root` rotation -> `timestamp` -> `snapshot` -> `targets`).
+    TufVerify(tuf::TufVerifyArgs),
+    /// Manage air-gapped TUF update bundles for untrusted mirrors and relays.
+    Bundle {
+        #[command(subcommand)]
+        command: BundleCommand,
     },
 }
 
@@ -151,7 +170,17 @@ pub fn run(command: Command) -> ExitCode {
             threshold,
             require_all,
         } => verify(&manifests, &keys, threshold, require_all),
-        Command::Keygen { private, public } => keygen(&private, &public),
+        Command::Keygen {
+            private,
+            public,
+            algorithm,
+        } => keygen(&private, &public, algorithm.into()),
+        Command::TufInit(args) => tuf::run_tuf_init(args),
+        Command::TufRefresh(args) => tuf::run_tuf_refresh(args),
+        Command::TufVerify(args) => tuf::run_tuf_verify(args),
+        Command::Bundle {
+            command: BundleCommand::Export(args),
+        } => tuf::run_bundle_export(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -386,26 +415,16 @@ fn verify_one(
     }
 }
 
-fn keygen(private: &Path, public: &Path) -> Result<(), String> {
+fn keygen(private: &Path, public: &Path, alg: SignatureAlgorithm) -> Result<(), String> {
     for path in [private, public] {
         if path.exists() {
             return Err(format!("{} exists; not overwriting it", path.display()));
         }
     }
-    let pkcs8 = palisade_proto::pki::leaf_key::generate_pkcs8(SignatureAlgorithm::EcdsaP384Sha384)
-        .map_err(|e| e.to_string())?;
-    let mut signer = SoftwareSigner::new();
-    let kid = signer
-        .import_pkcs8(
-            KeyPurpose::UpdateSigning,
-            SignatureAlgorithm::EcdsaP384Sha384,
-            pkcs8.expose(),
-        )
-        .map_err(|e| e.to_string())?;
-    let key = signer
-        .public_key(&kid)
-        .ok_or("the generated key is missing")?;
-    let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(pkcs8.expose()));
+    let (pkcs8, pair) = TufKeyPair::generate_with_pkcs8(alg).map_err(|e| e.to_string())?;
+    let kid = pair.kid();
+    let key = pair.public_key();
+    let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&*pkcs8));
     write_new(private, encoded.as_bytes(), true)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(key.spki_der());
     let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
@@ -416,7 +435,8 @@ fn keygen(private: &Path, public: &Path) -> Result<(), String> {
     pem.push_str("-----END PUBLIC KEY-----\n");
     write_new(public, pem.as_bytes(), false)?;
     println!(
-        "pal update: key {kid}; secret in {}, public key in {}",
+        "pal update: key {kid} ({}); secret in {}, public key in {}",
+        alg.label(),
         private.display(),
         public.display()
     );
