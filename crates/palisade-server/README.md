@@ -758,6 +758,50 @@ non-clone copies with unknown first-seen times. Those copies become eligible
 for a new crossing after removal and reappearance. Legacy clone rows
 require fresh direct observations because their provenance was not recorded.
 
+### Production per-file prevalence
+
+The management HTTPS listener serves one SHA-256 at
+`GET /api/v1/analytics/files/{sha256}` for `analytics:tenant_read`.
+Use `GET /api/v1/groups/{group}/analytics/files/{sha256}` with either that
+tenant grant or `analytics:group_read:UUID`. A hash without evidence in the
+requested scope returns 404. Both routes read one PostgreSQL snapshot. The
+counts and dates describe evidence observed by the service.
+
+- `device_count_present` and `groups_present` use distinct unrevoked devices
+  with a copy in their completed inventory, including template copies. The
+  last 30 days of enrolment or check-in determine `active_devices`.
+  `prevalence_pct` is 100 times `device_count_present / active_devices`.
+  It can exceed 100 when stale devices retain copies. An empty denominator
+  returns null. `active_devices_present` counts copies within the active cohort.
+  Tenant-wide rarity uses the current copy count (at most two devices for `rare`, exactly one for `singleton`).
+- `device_count_executed_{1d,7d,30d,all}`, `execution_count_{7d,30d}` and
+  `user_count` use successful execution and module-load decisions from
+  authenticated event uploads. User counts cover distinct reported SIDs.
+  Summary and Repeat counts fall at their last reported observation, in
+  `(as_of - window, as_of]`. A summary crossing a cutoff has no exact
+  individual launch times. Simulated, forwarded and future-dated observations
+  are excluded. A blocked decision supplies dated evidence only.
+- `first_seen_device`, `first_seen` and `last_seen` use dated decisions,
+  committed direct inventory and explicit repository observations. Historical
+  dates survive file removal. Staging, template seeding and a repository
+  insertion time supply no sighting date. Legacy mutable inventory can establish
+  a last sighting while its first remains unknown. An unknown first has a null
+  scalar and no entry in the per-device map.
+- Tenant history spans membership changes. The group route includes current,
+  unrevoked members' evidence attributable to their current membership period.
+  A decision window crossing a reassignment remains tenant-only. Group reports
+  return null for tenant-wide `first_seen_tenant`, `rare` and `singleton`.
+
+A newly inserted decision updates its device, distinct-user membership and UTC
+day in the journal transaction. A rolling cutoff inside a day's observations
+uses indexed journal rows for that hash and device. If raw retention removes
+evidence needed to split a day, that window returns null. Whole-day aggregates
+and sequence receipts survive pruning. Counts saturate at the wire limit of
+an unsigned 64-bit integer. The existing inventory top-N and development
+prevalence routes keep their response formats. The development route also
+computes approval by group and publisher, product and application prevalence.
+These fields have no production prevalence report yet.
+
 ### Production software metering
 
 With PostgreSQL and enrolment configured, the management HTTPS listener accepts

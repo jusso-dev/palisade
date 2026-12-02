@@ -707,6 +707,40 @@ impl FileRow {
     }
 }
 
+/// Record direct observations only when the generation is committed. For a delta,
+/// inspect just its final touched paths, including repeated observations of the same hash.
+async fn observe_committed_files(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    device: Uuid,
+    generation: i64,
+    paths: Option<&[Vec<u8>]>,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "WITH live AS NOT MATERIALIZED (
+            SELECT path_hash,sha256,(extract(epoch FROM observed_at)*1000000)::bigint AS at
+            FROM palisade.device_inventory_file WHERE tenant_id=$1 AND device_id=$2 AND generation=$3
+              AND directly_reported AND removed_at IS NULL
+        ), touched AS (
+            SELECT sha256,at FROM live WHERE $4::bytea[] IS NULL
+            UNION ALL
+            SELECT f.sha256,f.at FROM unnest($4::bytea[]) p(path_hash)
+            CROSS JOIN LATERAL (SELECT sha256,at FROM live WHERE path_hash=p.path_hash LIMIT 1) f
+        ), dated AS (
+            SELECT sha256,at,CASE WHEN counter_group_since>at THEN -1 ELSE coalesce(counter_group_since,0) END AS period
+            FROM touched CROSS JOIN palisade.device WHERE tenant_id=$1 AND id=$2
+        ) SELECT palisade.observe_file($1,$2,sha256,period,min(at),max(at))
+          FROM dated GROUP BY sha256,period ORDER BY sha256,period",
+    )
+    .bind(tenant)
+    .bind(device)
+    .bind(generation)
+    .bind(paths)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Applies `batch` entries in `O(batch_len)` and returns the updated live file
 /// count (rejecting before commit if it would exceed [`MAX_DEVICE_FILES`]).
 async fn apply_entries_pg(
@@ -1026,6 +1060,8 @@ impl DeviceInventoryStore for PgDeviceInventory {
                                 .execute(tx.conn())
                                 .await?;
                                 if let Some(group) = group {
+                                    observe_committed_files(tx.conn(), t, d, batch_gen, None)
+                                        .await?;
                                     pg_propagation::committed(
                                         &mut tx,
                                         self.authority.as_deref(),
@@ -1094,16 +1130,14 @@ impl DeviceInventoryStore for PgDeviceInventory {
                                 .await?;
                         // One bounded set of physical hashes. Read their final state from
                         // PostgreSQL, so duplicate paths and conflicting retries stay idempotent.
-                        let hashes = (batch.entries.len() <= MAX_PG_DELTA_PATHS).then(|| {
-                            batch
-                                .entries
-                                .iter()
-                                .map(|e| {
-                                    let key = device_path_key(e.path.as_str());
-                                    palisade_proto::comms::inventory::path_key_hash(&key).to_vec()
-                                })
-                                .collect::<Vec<_>>()
-                        });
+                        let paths: Vec<_> = batch
+                            .entries
+                            .iter()
+                            .map(|entry| {
+                                let key = device_path_key(entry.path.as_str());
+                                palisade_proto::comms::inventory::path_key_hash(&key).to_vec()
+                            })
+                            .collect();
                         sqlx::query(
                             "UPDATE palisade.device_inventory_state
                              SET active_seq = $3,
@@ -1117,10 +1151,12 @@ impl DeviceInventoryStore for PgDeviceInventory {
                         .bind(batch_seq)
                         .bind(new_count)
                         .bind(now.unix_micros())
-                        .bind(hashes)
+                        .bind((paths.len() <= MAX_PG_DELTA_PATHS).then_some(paths.as_slice()))
                         .execute(tx.conn())
                         .await?;
                         if let Some(group) = group {
+                            observe_committed_files(tx.conn(), t, d, batch_gen, Some(&paths))
+                                .await?;
                             pg_propagation::committed(
                                 &mut tx,
                                 self.authority.as_deref(),

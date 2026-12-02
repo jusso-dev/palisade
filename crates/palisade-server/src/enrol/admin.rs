@@ -68,6 +68,14 @@ pub(super) fn routes(service: Arc<EnrolService>, tokens: Arc<dyn TokenStore>) ->
                 post(super::readiness::refresh_inbox),
             )
             .route(
+                "/api/v1/groups/{group}/analytics/files/{sha256}",
+                get(super::file_metrics::report),
+            )
+            .route(
+                "/api/v1/analytics/files/{sha256}",
+                get(super::file_metrics::report),
+            )
+            .route(
                 "/api/v1/groups/{group}/analytics/meter",
                 post(super::meter::report),
             )

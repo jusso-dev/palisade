@@ -48,6 +48,7 @@ pub mod authority;
 pub mod commands;
 pub mod dev;
 pub mod events;
+mod file_metrics;
 pub mod health;
 mod hygiene;
 pub mod inventory;

@@ -3648,7 +3648,42 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
     .await
     .unwrap();
     assert_eq!(incorrect, 0);
+    // Legacy inventory proves a dated copy, while its first sighting and
+    // execution history remain unavailable. Check every hash's distinct hosts.
+    let incorrect_metrics: i64 = sqlx::query_scalar(
+        "WITH hashes AS (
+            SELECT sha256,count(DISTINCT device_id) AS devices,count(first_micros) AS firsts,count(last_run) AS runs
+            FROM palisade.file_metric_device WHERE tenant_id=$1 GROUP BY sha256
+        ) SELECT count(*) FROM generate_series(0,99999) n
+          LEFT JOIN hashes h ON h.sha256=decode(lpad(to_hex(n),64,'0'),'hex')
+          WHERE h.devices IS DISTINCT FROM (1+n%3)::bigint OR h.firsts<>0 OR h.runs<>0",
+    ).bind(a).fetch_one(tx.conn()).await.unwrap();
+    assert_eq!(incorrect_metrics, 0);
+    let as_of: i64 = sqlx::query_scalar("SELECT (extract(epoch FROM now())*1000000)::bigint")
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
     for group in [None, Some(g)] {
+        use sqlx::Row as _;
+        let mut digest = [0_u8; 32];
+        digest[31] = 2;
+        let started = std::time::Instant::now();
+        let metrics = sqlx::query(include_str!("../src/enrol/file_metrics.sql"))
+            .bind(a)
+            .bind(group)
+            .bind(digest.as_slice())
+            .bind(as_of)
+            .fetch_one(tx.conn())
+            .await
+            .unwrap();
+        eprintln!(
+            "local per-file detail query ({group:?}): {:?}",
+            started.elapsed()
+        );
+        assert_eq!(metrics.get::<i64, _>("present"), 3);
+        assert_eq!(metrics.get::<i64, _>("active_devices"), 10_000);
+        assert_eq!(metrics.get::<Option<i64>, _>("first_at"), None);
+        assert_eq!(metrics.get::<i64, _>("ever"), 0);
         let plan = match group {
             None => sqlx::query_scalar::<_,String>("EXPLAIN (ANALYZE,BUFFERS) SELECT sha256,devices_present
                 FROM palisade.inventory_presence_rank WHERE tenant_id=$1 AND group_id IS NULL AND devices_present>0

@@ -43,10 +43,16 @@ impl PgEnrolStore {
         }
         let inserted: Vec<String> = sqlx::query_scalar(
             "INSERT INTO palisade.agent_event
-             (tenant_id,device_id,group_id,seq,event_micros,replayable,digest,prev_hash,envelope,received_micros)
-             SELECT $1,$2,$3,seq::numeric,ts,replayable,digest,prev_hash,envelope,$10
+             (tenant_id,device_id,group_id,seq,event_micros,replayable,digest,prev_hash,envelope,received_micros,
+              metric_hash,metric_first,metric_last,metric_runs,metric_user,metric_period)
+             SELECT $1,$2,$3,seq::numeric,ts,replayable,digest,prev_hash,envelope,$11,
+                    m.hash,m.first_at,m.last_at,m.runs,m.user_hash,m.period
              FROM unnest($4::text[], $5::bigint[], $6::boolean[], $7::bytea[], $8::bytea[], $9::text[])
                 AS e(seq,ts,replayable,digest,prev_hash,envelope)
+             LEFT JOIN LATERAL palisade.file_decision_metric($1,e.envelope,e.ts,$10,$11) m ON true
+             WHERE NOT EXISTS (SELECT FROM palisade.retired_event_sequence r
+                WHERE r.tenant_id=$1 AND r.device_id=$2 AND r.block=div(e.seq::numeric,1024)::bigint
+                  AND get_bit(r.claimed,mod(e.seq::numeric,1024)::integer)=1)
              ON CONFLICT (tenant_id,device_id,seq) DO NOTHING RETURNING seq::text",
         )
         .bind(tenant)
@@ -58,6 +64,7 @@ impl PgEnrolStore {
         .bind(digests)
         .bind(previous)
         .bind(envelopes)
+        .bind(membership_since.unwrap_or(0))
         .bind(now.unix_micros())
         .fetch_all(tx.conn())
         .await?;

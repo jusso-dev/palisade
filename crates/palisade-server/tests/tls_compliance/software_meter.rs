@@ -3,11 +3,11 @@ use super::*;
 
 const SID: &str = "S-1-5-21-1001";
 
-fn stamp(micros: i64) -> Timestamp {
+pub(super) fn stamp(micros: i64) -> Timestamp {
     Timestamp::from_unix_micros(micros).unwrap()
 }
 
-fn summary(tenant: TenantId, host: HostId, count: u64, first: i64, last: i64) -> Value {
+pub(super) fn summary(tenant: TenantId, host: HostId, count: u64, first: i64, last: i64) -> Value {
     let mut ev = decision(tenant, host, 0, first, None);
     ev["outcome"] = json!("allowed");
     ev["file"]["hashes"] = json!({"sha256":"ab".repeat(32)});
@@ -18,7 +18,7 @@ fn summary(tenant: TenantId, host: HostId, count: u64, first: i64, last: i64) ->
     ev
 }
 
-fn sequence(events: &mut [Value]) {
+pub(super) fn sequence(events: &mut [Value]) {
     let mut prev = None;
     for (seq, event) in events.iter_mut().enumerate() {
         event["seq"] = json!(seq);
@@ -34,7 +34,7 @@ fn sequence(events: &mut [Value]) {
     }
 }
 
-async fn ingest(tls: &Arc<ClientConfig>, agent: u16, events: &[Value], stored: usize) {
+pub(super) async fn ingest(tls: &Arc<ClientConfig>, agent: u16, events: &[Value], stored: usize) {
     let response = send(tls.clone(), agent, &upload(events)).await.unwrap();
     assert_eq!(response.status, 200, "{}", response.body);
     let ack: palisade_proto::comms::ingest::EventAck =

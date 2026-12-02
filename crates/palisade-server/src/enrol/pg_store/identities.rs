@@ -214,6 +214,12 @@ impl PgEnrolStore {
             .await?;
         }
         if let Some(observation) = &upload.observation {
+            if let Some(at) = observation.first_seen.filter(|at| *at <= now) {
+                sqlx::query("SELECT palisade.observe_file($1,$2,$3,
+                    CASE WHEN counter_group_since>$4 THEN -1 ELSE coalesce(counter_group_since,0) END,$4,$4)
+                    FROM palisade.device WHERE tenant_id=$1 AND id=$2")
+                    .bind(tenant).bind(host).bind(hash).bind(at.unix_micros()).execute(tx.conn()).await?;
+            }
             sqlx::query(
                 "INSERT INTO palisade.file_observation (tenant_id,device_id,sha256,observation)
                  VALUES ($1,$2,$3,$4) ON CONFLICT (tenant_id,device_id,sha256) DO UPDATE
