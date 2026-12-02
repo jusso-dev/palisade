@@ -807,10 +807,10 @@ mod tests {
             "subject": "session_user",
             "principals": {"include": [
                 {"well_known": "administrators"}, {"directory_group":{"sid": "S-1-5-32-544"}},
-                {"local_group":"admins"}, {"user_pattern":"CORP\\*"},
+                {"local_group":"admins"},
                 {"cloud_group":{"tenant_id":"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001",
                                 "object_id":"01936b2e-8c4a-7b3d-9f21-0a1b2c3d0002"}}
-            ]},
+            ], "exclude":[{"user_pattern":"CORP\\svc_*"}]},
             "devices": {"include": [
                 {"device_id":"01936b2e-8c4a-7b3d-9f21-0a1b2c3d1111"}, {"hostname_pattern":"HQ-*"},
                 {"directory_computer_group":"S-1-5-32-544"}, {"tag":"HQ"},
@@ -821,7 +821,7 @@ mod tests {
             "schedule":{"dates":[{"from":"2026-01-01","to":"2026-01-31"}]},
             "max_instances_per_session":2
         })).unwrap());
-        let index = FidelityIndex::from_document(&doc);
+        let index = FidelityIndex::new(&doc.validate().unwrap());
         let mut recorded = event("empty");
         let sparse = index.check_snapshot(&recorded);
         let gap = &sparse[0];
