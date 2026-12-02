@@ -36,6 +36,8 @@ async fn run_until_starts_then_stops_on_request() {
     let mut started = false;
     let (request, report) = host::run_until(supervisor, || started = true, async {
         tokio::time::sleep(Duration::from_secs(5)).await;
+        // The spool runs on an OS thread. Give it the real shutdown budget.
+        tokio::time::resume();
         StopRequest::SYSTEM_SHUTDOWN
     })
     .await;
@@ -717,7 +719,7 @@ mod boot_and_clock {
 
     use super::*;
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_safe_mode_boot_reports_safe_mode() {
         let loaded = LoadedConfig {
             config: AgentConfig::default(),
