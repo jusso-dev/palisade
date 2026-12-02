@@ -36,7 +36,7 @@
             const path_to_root = "../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../searchindex-d4dbb0d5.js";
+            window.path_to_searchindex_js = "../../../../../searchindex-390d9309.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../../../toc-5120532b.js"></script>
@@ -296,8 +296,8 @@ Options:
        palisade-agent --stash-enroll-token=&lt;token&gt;
        palisade-agent --seal-image
        palisade-agent --unlock-stop=&lt;token&gt; | --unlock-uninstall=&lt;token&gt;
-       palisade-agent --status | --show-config [--config &lt;path&gt;]
-       palisade-agent --explain &lt;file&gt; [--json] [--config &lt;path&gt;]
+       palisade-agent --status [--json] | --show-config [--config &lt;path&gt;]
+       palisade-agent --explain &lt;file|pid&gt; [--user &lt;sid&gt;] [--json] [--config &lt;path&gt;]
        palisade-agent --policy-import &lt;bundle&gt; [--config &lt;path&gt;]
        palisade-agent --support-bundle &lt;dir&gt; [--config &lt;path&gt;]
        palisade-agent --help | --version
@@ -330,8 +330,9 @@ Modes:
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
-  --explain &lt;file&gt;   Explain what the active policy decides for &lt;file&gt;,
-                     including matching rules and recent 24h traces (#61, #67).
+  --explain &lt;file|pid&gt;
+                     Explain a file or a running Windows process. A bare
+                     decimal selects a PID. Use a path for a numeric filename.
   --policy-import &lt;bundle&gt;
                      Verify and activate an offline signed policy bundle (#61).
   --support-bundle &lt;dir&gt;
@@ -343,7 +344,9 @@ Options:
   --config &lt;path&gt;    Configuration file. Without it, the agent reads
                      %ProgramData%\Palisade\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
-  --json             Format --explain output as JSON.
+  --json             Format --status or --explain output as JSON.
+  --user &lt;sid&gt;       Evaluate --explain with this user SID. Token groups,
+                     elevation and other session facts remain unknown.
   --scenario &lt;path&gt;  The scenario for --simulate. Without it, the built-in
                      scenario runs.
   -h, --help         Print this help.
@@ -358,6 +361,7 @@ Commands:
   fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
   scan     Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
   explain  Explain the active policy decision for a file and record its redacted trace
+  agent    Read diagnostics from the installed endpoint agent
   policy   Manage the installed agent's local policy
   inbox    List, inspect and triage applications on the admin listener
   update   Sign and verify the signed update manifest of a release
@@ -367,15 +371,52 @@ Options:
   -h, --help     Print help
   -V, --version  Print version
 </code></pre>
+<h2 id="pal-agent"><a class="header" href="#pal-agent"><code>pal agent</code></a></h2>
+<pre><code class="language-text">Read diagnostics from the installed endpoint agent
+
+Usage: pal agent &lt;COMMAND&gt;
+
+Commands:
+  explain  Explain the installed policy's decision for a file
+  health   Show the latest redacted health snapshot and return its health exit code
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-health"><a class="header" href="#pal-agent-health"><code>pal agent health</code></a></h2>
+<pre><code class="language-text">Show the latest redacted health snapshot and return its health exit code
+
+Usage: pal agent health [OPTIONS]
+
+Options:
+      --json  Print the exit code and snapshot as JSON
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-explain"><a class="header" href="#pal-agent-explain"><code>pal agent explain</code></a></h2>
+<pre><code class="language-text">Explain the installed policy's decision for a file
+
+Usage: pal agent explain [OPTIONS] &lt;FILE_OR_PID&gt;
+
+Arguments:
+  &lt;FILE_OR_PID&gt;  File path, or a decimal PID of a running Windows process
+
+Options:
+      --user &lt;SID&gt;       Evaluate for this Windows user SID, without recording a hypothetical decision
+      --json             Print a structured trace
+      --config &lt;CONFIG&gt;  Agent install-time configuration
+  -h, --help             Print help
+</code></pre>
 <h2 id="pal-explain"><a class="header" href="#pal-explain"><code>pal explain</code></a></h2>
 <pre><code class="language-text">Explain the active policy decision for a file and record its redacted trace
 
-Usage: pal explain [OPTIONS] &lt;FILE&gt;
+Usage: pal explain [OPTIONS] &lt;FILE_OR_PID&gt;
 
 Arguments:
-  &lt;FILE&gt;  File to evaluate
+  &lt;FILE_OR_PID&gt;  File path, or a decimal PID of a running Windows process
 
 Options:
+      --user &lt;SID&gt;       Evaluate for this Windows user SID, without recording a hypothetical decision
       --json             Print a structured trace
       --config &lt;CONFIG&gt;  Agent install-time configuration
   -h, --help             Print help

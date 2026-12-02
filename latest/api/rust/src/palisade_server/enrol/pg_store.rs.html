@@ -572,7 +572,7 @@
 <a href=#572 id=572 data-nosnippet>572</a>        <span class="kw">let </span><span class="kw-2">mut </span>tx = <span class="self">self</span>.db.tenant_tx(<span class="kw-2">&amp;</span>scope(tenant)).<span class="kw">await</span><span class="question-mark">?</span>;
 <a href=#573 id=573 data-nosnippet>573</a>        <span class="kw">let </span>res = sqlx::query(
 <a href=#574 id=574 data-nosnippet>574</a>            <span class="string">"UPDATE palisade.device AS child
-<a href=#575 id=575 data-nosnippet>575</a>             SET last_seen = 'epoch'::timestamptz + $3 * interval '1 microsecond',
+<a href=#575 id=575 data-nosnippet>575</a>             SET last_seen = GREATEST(child.last_seen, 'epoch'::timestamptz + $3 * interval '1 microsecond'),
 <a href=#576 id=576 data-nosnippet>576</a>                 vdi_clone = child.vdi_clone OR $4,
 <a href=#577 id=577 data-nosnippet>577</a>                 template_id = COALESCE(child.template_id, (SELECT t.id FROM palisade.device t
 <a href=#578 id=578 data-nosnippet>578</a>                    WHERE t.tenant_id=child.tenant_id AND t.group_id=child.group_id AND t.id=$5 AND t.id&lt;&gt;child.id))

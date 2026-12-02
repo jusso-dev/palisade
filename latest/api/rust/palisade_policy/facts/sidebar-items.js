@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["DigestAlgorithm","KeyKind","PathLocation","PathVariable","SignatureSource","SignerStatus"],"struct":["KeyFact","ObjectFacts","PathFact","PathVariables","SignerDetails","SignerFact"]};
+window.SIDEBAR_ITEMS = {"enum":["DigestAlgorithm","KeyKind","PathLocation","PathVariable","SignatureSource","SignerStatus"],"struct":["KeyFact","MediaMount","ObjectFacts","PathFact","PathVariables","SignerDetails","SignerFact"]};

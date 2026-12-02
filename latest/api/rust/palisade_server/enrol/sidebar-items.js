@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["CODE_LIMIT_PER_HOUR","DEFAULT_CERT_DAYS","SOURCE_LIMIT_PER_MINUTE"],"mod":["authority","dev","events","inventory","limit","pg_store","repo","store"],"struct":["EnrolService","EnrolSettings"]};
+window.SIDEBAR_ITEMS = {"constant":["CODE_LIMIT_PER_HOUR","DEFAULT_CERT_DAYS","SOURCE_LIMIT_PER_MINUTE"],"mod":["authority","dev","events","health","inventory","limit","pg_store","repo","store"],"struct":["EnrolService","EnrolSettings"]};

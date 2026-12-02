@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-d4dbb0d5.js";
+            window.path_to_searchindex_js = "searchindex-390d9309.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-5120532b.js"></script>
@@ -315,6 +315,7 @@ hard-linked into an allowed folder from somewhere else is the same content under
 a path rule sees only the name it was started by. Only a hash or signer criterion follows the
 content across its names. Write those rules for files that must never run, and do not rely on a
 path deny alone to stop a file that users can hard-link elsewhere.</p>
+<p>On Windows, the agent checks the open file’s volume and mount root on each launch when a policy uses a media variable. For a volume mounted at <code>C:\Media\External</code>, <code>%REMOVABLE%</code> expands to that folder if the volume is removable or optical. <code>%HOT%</code> uses the same root when the device reports hot-plug support. When Windows supplies only a volume-relative name, a folder-mounted volume needs one verified mount. Multiple aliases leave the final path unknown. Missing mount or classification evidence leaves the criterion unknown.</p>
 <p>A workstation baseline with hash, publisher and path rules (ISM-0955), validated in CI:</p>
 <pre><code class="language-yaml"># yaml-language-server: $schema=https://raw.githubusercontent.com/jusso-dev/palisade/main/schemas/policy/v1.json
 #
@@ -1422,7 +1423,9 @@ checks references across categories, and emits entries in ID order.</p>
 asset <code>catalogue.signed.json</code>. Supply a dedicated P-384 key in PKCS#8 DER format from
 the signing account. Use <code>-</code> for the key path to read the DER from standard input.
 Publish the release and distribute its public key through the
-organisation's trusted configuration. The importer verifies the signature before staging.</p>
+organisation's trusted configuration. Both offline import and scheduled refresh verify
+the signature and stage the release. An administrator reviews the diff and accepts
+the staged revision before it affects matching, ratings or recommendation holds.</p>
 <h2 id="contributing-a-data-entry"><a class="header" href="#contributing-a-data-entry">Contributing a data entry</a></h2>
 <p>The <a href="https://github.com/jusso-dev/palisade-catalogue">public data repository</a> contains
 named products, per-entry evidence, and licence and attribution files.
@@ -6046,8 +6049,8 @@ Options:
        palisade-agent --stash-enroll-token=&lt;token&gt;
        palisade-agent --seal-image
        palisade-agent --unlock-stop=&lt;token&gt; | --unlock-uninstall=&lt;token&gt;
-       palisade-agent --status | --show-config [--config &lt;path&gt;]
-       palisade-agent --explain &lt;file&gt; [--json] [--config &lt;path&gt;]
+       palisade-agent --status [--json] | --show-config [--config &lt;path&gt;]
+       palisade-agent --explain &lt;file|pid&gt; [--user &lt;sid&gt;] [--json] [--config &lt;path&gt;]
        palisade-agent --policy-import &lt;bundle&gt; [--config &lt;path&gt;]
        palisade-agent --support-bundle &lt;dir&gt; [--config &lt;path&gt;]
        palisade-agent --help | --version
@@ -6080,8 +6083,9 @@ Modes:
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
-  --explain &lt;file&gt;   Explain what the active policy decides for &lt;file&gt;,
-                     including matching rules and recent 24h traces (#61, #67).
+  --explain &lt;file|pid&gt;
+                     Explain a file or a running Windows process. A bare
+                     decimal selects a PID. Use a path for a numeric filename.
   --policy-import &lt;bundle&gt;
                      Verify and activate an offline signed policy bundle (#61).
   --support-bundle &lt;dir&gt;
@@ -6093,7 +6097,9 @@ Options:
   --config &lt;path&gt;    Configuration file. Without it, the agent reads
                      %ProgramData%\Palisade\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
-  --json             Format --explain output as JSON.
+  --json             Format --status or --explain output as JSON.
+  --user &lt;sid&gt;       Evaluate --explain with this user SID. Token groups,
+                     elevation and other session facts remain unknown.
   --scenario &lt;path&gt;  The scenario for --simulate. Without it, the built-in
                      scenario runs.
   -h, --help         Print this help.
@@ -6108,6 +6114,7 @@ Commands:
   fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
   scan     Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
   explain  Explain the active policy decision for a file and record its redacted trace
+  agent    Read diagnostics from the installed endpoint agent
   policy   Manage the installed agent's local policy
   inbox    List, inspect and triage applications on the admin listener
   update   Sign and verify the signed update manifest of a release
@@ -6117,15 +6124,52 @@ Options:
   -h, --help     Print help
   -V, --version  Print version
 </code></pre>
+<h2 id="pal-agent"><a class="header" href="#pal-agent"><code>pal agent</code></a></h2>
+<pre><code class="language-text">Read diagnostics from the installed endpoint agent
+
+Usage: pal agent &lt;COMMAND&gt;
+
+Commands:
+  explain  Explain the installed policy's decision for a file
+  health   Show the latest redacted health snapshot and return its health exit code
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-health"><a class="header" href="#pal-agent-health"><code>pal agent health</code></a></h2>
+<pre><code class="language-text">Show the latest redacted health snapshot and return its health exit code
+
+Usage: pal agent health [OPTIONS]
+
+Options:
+      --json  Print the exit code and snapshot as JSON
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-explain"><a class="header" href="#pal-agent-explain"><code>pal agent explain</code></a></h2>
+<pre><code class="language-text">Explain the installed policy's decision for a file
+
+Usage: pal agent explain [OPTIONS] &lt;FILE_OR_PID&gt;
+
+Arguments:
+  &lt;FILE_OR_PID&gt;  File path, or a decimal PID of a running Windows process
+
+Options:
+      --user &lt;SID&gt;       Evaluate for this Windows user SID, without recording a hypothetical decision
+      --json             Print a structured trace
+      --config &lt;CONFIG&gt;  Agent install-time configuration
+  -h, --help             Print help
+</code></pre>
 <h2 id="pal-explain"><a class="header" href="#pal-explain"><code>pal explain</code></a></h2>
 <pre><code class="language-text">Explain the active policy decision for a file and record its redacted trace
 
-Usage: pal explain [OPTIONS] &lt;FILE&gt;
+Usage: pal explain [OPTIONS] &lt;FILE_OR_PID&gt;
 
 Arguments:
-  &lt;FILE&gt;  File to evaluate
+  &lt;FILE_OR_PID&gt;  File path, or a decimal PID of a running Windows process
 
 Options:
+      --user &lt;SID&gt;       Evaluate for this Windows user SID, without recording a hypothetical decision
       --json             Print a structured trace
       --config &lt;CONFIG&gt;  Agent install-time configuration
   -h, --help             Print help
@@ -7817,7 +7861,7 @@ names for its identity backend, #29); the CLI may, for local diagnostics.</li>
 <p><strong>Effective view.</strong> <code>trace::effective::effective_view(policy, state, clock)</code> lists what a device enforces: every rule with its provenance and whether it is active (a disabled rule, a rule outside its activity window at <code>clock</code> as the evaluator judges it, with <code>expired</code> or <code>not_yet_active</code>, or every rule on a disabled device, is not), the settings with their source, the mode of every object type, the session, lockdown and the protection status. <code>effective_view_with_groups</code> adds each rule's group provenance, as in a trace, and reports a rule a node suppressed as <code>suppressed</code> rather than <code>disabled</code>.</p>
 <h2 id="performance"><a class="header" href="#performance">Performance</a></h2>
 <p>Evaluation is not linear in the number of rules (#42). When a policy is compiled, each rule is filed under its <strong>anchor</strong>: keys that the facts must hold for the rule to match. They come from a positive hash, leaf thumbprint, leaf TBS hash (<code>signer.tbs_hash</code> with <code>position: leaf</code>; a CA-position TBS hash is shared by everything that CA signed, so it is evaluated for every object), publisher, issuer, version-resource string, file name, extension, path prefix or principal criterion, outside any <code>not</code>. <code>all</code> takes the anchored child on the cheapest facts (the path and the context before hashes, signers and the version resource), then the most selective, so a rule's expensive facts are only asked for once its cheap ones match; <code>any</code> takes the union of its children, if each has one. Hash sets are sorted arrays of raw digests, searched by bisection, so a million-entry set costs one lookup and 36 bytes an entry. A rule that is a single hash test is matched from the validated document's values, without a second compiled copy. Paths are filed by their literal prefix, cut at a separator: a wildcard <code>C:\Program Files\*\x.exe</code> under <code>C:\PROGRAM FILES</code>. A rule with no anchor, and a deny with <code>unknown_as: match</code>, is evaluated for every object of its types; validation warns when a policy has more than 500 of them (<code>unindexed_rules</code>). Mandatory denies have their own indexes, and are evaluated before every other rule. A fact that rules are indexed on but that is missing, malformed or unresolved makes the decision rest on an unknown fact, so it is never cached. A property test checks that the indexed evaluator gives exactly the decision of a linear scan, and the same deciding rule, for random policies, facts and device states.</p>
-<p><strong>Lazy facts.</strong> <code>Evaluator::evaluate_with</code> takes the classes of facts computed so far (<code>demand::FactSet</code>): the path, process and user are always known. If a rule that could still match reads a class that is missing, it answers <code>NeedFacts</code> with the classes of the next round, in a fixed order: hashes, then signatures and the version resource, then the path ACL. It only asks for a class that a rule not yet ruled out by the facts computed so far reads, so a decision takes at most three rounds, and none if no rule could match. <code>Evaluator::required_facts</code> says what a policy reads at all, so the agent can hash eagerly when hash rules exist.</p>
+<p><strong>Lazy facts.</strong> <code>Evaluator::evaluate_with</code> takes the classes of facts computed so far (<code>demand::FactSet</code>): the path, process and user are always known. If a rule that could still match reads a class that is missing, it answers <code>NeedFacts</code> with the classes of the next round, in a fixed order: hashes, then signatures and the version resource, then the path ACL and opened-volume evidence. It only asks for a class that a rule not yet ruled out by the facts computed so far reads, so a decision takes at most three rounds, and none if no rule could match. <code>Evaluator::required_facts</code> says what a policy reads at all, so the agent can hash eagerly when hash rules exist.</p>
 <p><strong>Decision cache</strong> (<code>engine::cache</code>). Keyed, with a random SipHash key, by the file's identity (volume, file ID, change stamp and size, or its SHA-256), the object type, a hash of only the principals and context facts the policy tests, the object's path facts, the device state and the policy snapshot. A bounded, sharded LRU (32 MiB by default, counting each whole decision). Entries go on a policy swap, on a file change notification (<code>Engine::invalidate_file</code>), on logoff (<code>Engine::invalidate_session</code>), at a deadline such as the next schedule boundary, and after <code>decision_cache_ttl_secs</code>. A decision is never cached if it rests on an unknown fact, prompts the user (an approval request, a reason prompt, re-authentication or a custom notification), is made in an override session or in <code>learning</code>, or while the clock is not trusted. A property test checks that a hit is always the decision a fresh evaluation gives.</p>
 <p><strong>Watchdog.</strong> The budget (50 ms by default) is checked after each match tree; once it is spent, no further tree is evaluated. A mandatory deny that already matched then decides, as always (ADR 0004), and if the mandatory tier was not finished the object is blocked. Otherwise the decision falls back to <code>on_eval_timeout</code>: <code>block</code> when the object's type is enforced, <code>allow_audit</code> otherwise, either one configurable. The result names the slow rule for the <code>policy.eval_timeout</code> health event. <code>PerfProfile</code> (<code>workstation</code>, <code>server</code>, <code>multi_session</code>) only tunes the cache and eager hashing; decisions never change.</p>
 <p><strong>No allocation per decision.</strong> Evaluation folds text into thread-local buffers and keeps the lists of a decision inline, so a warm decision allocates nothing on the cached and uncached paths. <code>tests/allocations.rs</code> checks this with a counting allocator. The decision trace's <code>standard</code> and <code>full</code> levels (#41) allocate by design; a rule's notification text, help URL, tags or trust-grant paths are copied into a fresh decision.</p>
@@ -8105,10 +8149,24 @@ palisade-agent --service [--config &lt;path&gt;]   # Windows only, started by th
 palisade-agent --simulate [--scenario &lt;path&gt;] # development builds only: the fake agent, see below
 palisade-agent --stash-enroll-token=&lt;token&gt;  # Windows; run by the installer as SYSTEM (#57)
 palisade-agent --seal-image                  # Windows; seal a golden image before capture (#68)
-palisade-agent --status                      # the health from the running agent's last check (#67)
+pal agent health [--json]                    # read the installed agent's latest health check (#67)
+pal agent explain &lt;file|pid&gt; [--user &lt;sid&gt;] [--json] # evaluate a file or running Windows process
 palisade-agent --show-config [--config &lt;path&gt;]          # the effective configuration, secrets redacted
 palisade-agent --support-bundle &lt;dir&gt; [--config &lt;path&gt;] # a redacted support bundle in a new directory
 </code></pre>
+<p><code>pal explain</code> and <code>pal agent explain</code> accept the same options. Pass
+<code>--user S-1-5-21-1-2-3-1001</code> to preview the file for that SID. Other user
+and session facts stay unknown. The preview uses the current policy and
+leaves decision history untouched.</p>
+<p>On Windows, a bare decimal selects a running PID. Use a path such as
+<code>.\123</code> for a numeric filename. The PID command requires an enabled local
+Administrators membership or SYSTEM. It evaluates the current file at the
+process's OS-reported image path and labels the preview with PID and creation
+time. It checks that identity again before returning. When available, the
+process token supplies user and session facts. <code>--user</code> replaces those facts
+with the supplied SID. Command-line facts require the installed policy's
+capture setting. The command reads the current policy and keeps previews
+separate from historical execution events.</p>
 <p>Without <code>--config</code>, the agent reads <code>%ProgramData%\Palisade\agent.toml</code> on Windows if it exists, and uses built-in defaults otherwise. If the file exists but is invalid, the agent does not start. The OS-native policy keeps enforcing while it is down (<a href="#0012-fail-open-versus-fail-closed-defaults">ADR 0012</a>).</p>
 <h2 id="configuration"><a class="header" href="#configuration">Configuration</a></h2>
 <p>Strict TOML. Unknown keys, wrong types and out-of-range values are errors. The file is limited to 64 KiB.</p>
@@ -8179,9 +8237,9 @@ file_size_mib = 10                    # 1..=1024; size limit of one log file
 <h3 id="health-and-local-diagnostics-67"><a class="header" href="#health-and-local-diagnostics-67">Health and local diagnostics (#67)</a></h3>
 <ul>
 <li>Model (<code>health</code>): the supervisor's report and the policy status become a <code>HealthDetail</code> (<code>palisade_proto::comms::health</code>): the agent state and degraded reasons, one row per subsystem, up to 64 with the last standing for any beyond with their worst status (<code>ok</code>, <code>warn</code> when degraded, starting or restarting, <code>fail</code> when unhealthy or stopped by the circuit breaker, with its restart count), and a coarse <code>protection</code> status. Protection fails closed: <code>protected</code> only for an enforcing, current, active bundle; <code>audit_only</code> for the first-install defaults or a <code>monitor</code>, <code>audit</code> or <code>learning</code> policy; <code>out_of_date</code> for the emergency policy, a <code>previous</code> bundle or a stale one; <code>unprotected</code> when fail-safe, stopping or <code>disabled</code>; <code>unknown</code> otherwise.</li>
-<li>Check-in: every check-in carries the detail, and its <code>health</code> summary is derived from it. Subsystems read the agent's health through <code>SubsystemContext::health_report</code>.</li>
+<li>Check-in: every check-in carries the detail, and its <code>health</code> summary is derived from it. Diagnostics redact credentials and native-policy paths before transport or snapshot storage. Subsystems read the agent's health through <code>SubsystemContext::health_report</code>.</li>
 <li>Subsystem (<code>health::subsystem::HealthSubsystem</code>, non-critical): checks every 60 s, logs <code>health.changed</code> when the summary or protection changes, asks the comms loop for a priority check-in when it gets worse (no more often than every 5 s, and never inside a failed round's backoff or <code>Retry-After</code> wait), and rewrites <code>health.json</code> in the data directory (<code>PALISADE_DATA_DIR</code>, or <code>%ProgramData%\Palisade\data</code> on Windows; none elsewhere).</li>
-<li>Admin commands (<code>admin</code>): with no IPC to the running agent yet (#56), they read what it leaves on disk. <code>--status</code> prints the snapshot and exits 0 healthy, 1 degraded, 3 unhealthy or unprotected, 4 unknown (no snapshot, or one older than three minutes). <code>--show-config</code> prints the file-layer configuration through <code>Effective::render</code> (secret settings <code>&lt;redacted&gt;</code>) and the server settings with the registration code redacted and the server and proxy URLs shown only as the agent parses them, so credentials in either are never shown. <code>--support-bundle &lt;dir&gt;</code> creates <code>&lt;dir&gt;</code> (it must not exist; mode 0700 on Unix) with <code>versions.json</code>, <code>config.txt</code>, <code>health.json</code>, the rotated logs under <code>logs/</code> and <code>MANIFEST.txt</code>. Logs, configuration and the snapshot's free text (subsystem messages, degraded reasons) pass a redactor (the command-line patterns plus credentials, registration codes, tokens, quoted JSON-style members with those names, and PEM private keys) first; the identity file, device key and enrolment token are never read.</li>
+<li>Admin commands (<code>admin</code>): with no IPC to the running agent yet (#56), they read what it leaves on disk. <code>--status</code> prints the snapshot and exits 0 healthy, 1 degraded, 3 unhealthy or unprotected, 4 unknown (no snapshot, or one older than three minutes). <code>--status --json</code> returns the same exit code and a redacted snapshot. A missing or unreadable snapshot is <code>null</code>. <code>--show-config</code> prints the file-layer configuration through <code>Effective::render</code> (secret settings <code>&lt;redacted&gt;</code>) and the server settings with the registration code redacted and the server and proxy URLs shown only as the agent parses them, so credentials in either are never shown. <code>--support-bundle &lt;dir&gt;</code> creates <code>&lt;dir&gt;</code> (it must not exist; mode 0700 on Unix) with <code>versions.json</code>, <code>config.txt</code>, <code>health.json</code>, the rotated logs under <code>logs/</code> and <code>MANIFEST.txt</code>. Logs, configuration and the snapshot's free text (subsystem messages, degraded reasons) pass a redactor (the command-line patterns plus credentials, registration codes, tokens, quoted JSON-style members with those names, and PEM private keys) first; the identity file, device key and enrolment token are never read.</li>
 <li><code>--explain &lt;file&gt; [--json]</code> evaluates the file against the active policy and includes up to five matching recent decisions. A support bundle includes retained, redacted decision traces in <code>decision-traces.jsonl</code>. Structured redaction preserves JSON syntax and replaces credential values, including nested objects. The manifest identifies unreadable inputs by error category. Collection limits the combined file contents, including the manifest, to 200,000,000 bytes. Versions, configuration, health and decision traces take priority, followed by logs from newest to oldest. A log must fit before and after redaction. The manifest names whole files omitted for size.</li>
 <li>The service can raise logging for one subsystem from an active signed policy. Under <code>policy.settings.advanced</code>, set <code>diagnostics.subsystem</code> to <code>clock</code>, <code>comms</code>, <code>health</code>, <code>inventory</code>, <code>perf</code>, <code>pipeline</code>, <code>policy_cache</code> or <code>telemetry</code>, and set <code>diagnostics.start_unix_secs</code> to the absolute UTC start in seconds. <code>diagnostics.level</code> defaults to <code>debug</code> and also accepts <code>trace</code>. <code>diagnostics.duration_secs</code> defaults to 3,600 and accepts 1–86,400. At the deadline, the service uses the latest configured level. Replacing the policy removes its window. After a restart or power resume, the service waits for an authenticated check-in to establish UTC before it applies a window. During a disconnection, elapsed monotonic time continues to bound it.</li>
 <li>Not yet: the rest of #67's model (inventory, spool, comms counters, performance, clock skew, platform flags, tamper), self-tests, <code>palctl</code> over IPC with its access control and mutating commands including local log-level changes, and the encrypted bundle archive and server-commanded collection.</li>
@@ -8810,14 +8868,16 @@ items (<code>intake</code>): <code>proposed</code>, or <code>held</code> when a 
 dismissal hides, or that were already decided, are left out. Reviewers <code>approve</code>, <code>reject</code>, <code>hold</code>,
 <code>dismiss</code> (scope: this recommendation, its cluster, or its files forever) and <code>restore</code>; reject,
 hold, dismiss and revert need a reason. An item with a <code>block</code> result can never be approved. A held
-item needs two approvals by different people. Editing an item clears its approvals. Every action
+item needs two approvals by different people. A reviewer can request a hold with a reason
+through the development review action endpoint. It survives edits, subsequent recommendation
+runs and dismissal followed by restoration. Editing an item clears its approvals. Every action
 returns an attributed history entry carrying the guardrail and replay summary at the time.
 <code>apply</code> puts approved items into one draft, with <code>approved_by</code>, <code>approved_at</code> and a justification
 on each rule; <code>revert</code> undoes a recorded change with a forward draft.</p>
 <p>Auto-apply is <strong>off by default</strong> (<code>Mode::Disabled</code>) and opt-in per group (<code>Mode::AutoApply</code>). It
 picks only items that:</p>
 <ul>
-<li>have no <code>block</code> or <code>hold</code> result (and no <code>warn</code> result, unless allowed);</li>
+<li>have neither a reviewer hold nor a <code>block</code> or <code>hold</code> guardrail result (warnings require opt-in);</li>
 <li>use hash or publisher + product + version rules (settings naming any weaker identity are
 refused);</li>
 <li>go to a named destination group (the global group only if allowed);</li>
@@ -8854,9 +8914,11 @@ included. The combined rating is the risk if it is higher than the business valu
 recommendations for priority-review categories (remote access, file transfer, password
 managers, AI assistants, games, interpreters, admin tools), end-of-life entries, files below
 the supported version, and combined ratings of 8 or more. <code>G018</code> blocks known malicious tools.</li>
-<li><strong>Updates</strong> carry a P-384 signature from a pinned catalogue content key. The default
-<code>notify_only</code> policy stages a signed release for review. <code>auto_accept</code> accepts verified
-updates and <code>off</code> disables staging. All modes preserve local overrides.</li>
+<li><strong>Updates</strong> carry a P-384 signature from a pinned catalogue content key. Under the default
+<code>notify_only</code> policy, both offline imports and scheduled downloads stage verified releases.
+An administrator must accept the reviewed revision before it changes ratings or holds.
+Older settings containing <code>auto_accept</code> load as <code>notify_only</code>. The <code>off</code> setting disables
+staging. Existing accepted releases and tenant overrides survive the upgrade.</li>
 <li><strong>Identity-only entries</strong> declare <code>unassessed: true</code> and omit both ratings. The inbox
 prioritises these matches and G017 holds any recommendation.</li>
 </ul>
@@ -8922,6 +8984,23 @@ The bearer token in the development directory's <code>inventory-admin.token</cod
 requires that exact group. The JSON array contains <code>sha256</code> and <code>devices_present</code>.
 Development agent check-ins continue to write inventory in memory. Production <code>serve</code>
 requires an operator token provider before it can mount this endpoint.</p>
+<h3 id="device-health"><a class="header" href="#device-health">Device health</a></h3>
+<p>The admin listener serves <code>GET /api/v1/devices/{device}/health</code>. A bearer
+token needs <code>health:tenant_read</code> or <code>health:group_read:UUID</code> for the
+device's current group. The endpoint resolves the tenant from the token and
+returns HTTP 404 for unknown devices, revoked devices, devices outside the
+granted group or tenant, and devices awaiting their first check-in.</p>
+<p>The JSON response contains the latest coarse <code>summary</code> and its server
+receipt time <code>received_at</code>. The <code>detail</code> and <code>detail_at</code> fields refer to
+the latest check-in that included bounded diagnostics. Older agents can
+send just the summary. Both detail fields are null until the first detailed
+report arrives. The server scrubs diagnostic credentials before storage.</p>
+<p><code>dev-server</code> issues a private <code>health-admin.token</code> in its development
+directory. It stores one snapshot per enrolled device in memory by default.
+Pass <code>--health-db-config PATH</code> to store health in a migrated development
+database containing the development tenant. Development enrolments and
+their certificates remain specific to that server instance. Production
+composition requires the enrolment service and an operator token provider.</p>
 <p><code>palisade_server::analytics</code> (<a href="https://github.com/jusso-dev/palisade/issues/76">#76</a>) computes,
 from the evidence, the applications, the policy and agents' rule hit reports, with the time given
 by the caller:</p>
@@ -9107,10 +9186,16 @@ Proposals go through review (#75), and nothing is applied.</li>
 <li><strong>Imported baselines are weaker.</strong> An offline-scan baseline has confidence 60, below the agent's
 100, and never records a trusted signer. Its proposals, like those from a partial baseline, are
 never auto-approvable and always get a <code>hold</code> guardrail result.</li>
-<li><strong>Inventories are partial today.</strong> The server reads a device's files from the file repository's
-observations (#64) and from events. A device sends an observation only with an identity the
-repository lacked, so drift never reports <code>missing</code> for such an inventory
-(<code>missing_unknown: true</code>).</li>
+<li><strong>Trust-source preview.</strong> Set <code>meta.arch</code> when capturing an enrolled device or template. On
+the development server, POST <code>{"target_arch":"x64"}</code> as JSON to
+<code>/dev/v1/baselines/{id}/trust-source</code>. A complete capture of matching architecture returns
+validated publisher-and-product rules, SHA-256 rules for the remaining files, counts of both,
+skipped entries and a warning above 10,000 distinct remainder hashes. The response is a preview.
+An administrator still chooses which rules to put in a policy draft.</li>
+<li><strong>Inventory completeness.</strong> A committed full upload can support a trust-source preview and
+missing-file drift. With only repository observations or events, the server marks the capture
+partial and reports <code>missing_unknown: true</code>. Partial captures and offline imports remain
+available for recommendation review.</li>
 </ul>
 <p>Baselines, report definitions and runs are kept behind <code>BaselineStore</code>: in memory, or in Postgres
 in <code>baseline</code>, <code>baseline_entry</code>, <code>drift_report</code> and <code>drift_run</code> (migration <code>0008</code>, row-level
@@ -16005,8 +16090,20 @@ cargo xtask vm hosted --current target/dist/current --next target/dist/next --di
 </tbody>
 </table>
 </div>
+<p>Run 46645682585 passed all ten hosted scenarios on both architectures. Each
+package job compared 552 paths in <code>corpus-check</code> and recorded twelve
+local-only skips with reasons. The separate native agent unit jobs also
+exercised writer termination around rename, corrupt-generation fallback and
+simulated thirty-day offline recovery on both filesystems.
+<a href="https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483912">Hosted x64</a>,
+<a href="https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483634">hosted ARM64</a>,
+<a href="https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483143">x64 unit tests</a>,
+<a href="https://github.com/jusso-dev/palisade/actions/runs/46645682585/job/142698483201">ARM64 unit tests</a>.</p>
 <p>A selection of local-only scenarios alone (<code>--scenario server-core</code>) only reports their skips: it
 builds and starts nothing and needs no packages.</p>
+<p>If package discovery or development server startup fails, the report records one
+<code>harness-setup</code> failure and a skip for each planned scenario. The harness replaces
+the previous JUnit and Markdown reports in the output directory.</p>
 <p>A scenario whose prerequisite did not pass is skipped with that reason; it is never run on a
 broken machine. The service reads its server settings from its environment until the installer
 writes them to the agent configuration (#57). The harness sets them in the service's
@@ -16401,6 +16498,30 @@ fails on any breach.</p>
 <p>Bundle-loading benchmarks arrive with the code they measure (#43). The gate covers the policy
 benchmarks (<code>policy_eval</code>, over whole policies and the decision cache) as it does every
 <code>crates/*/benches/*.rs</code>. The 100 MB and 1 GB file hashing runs stay local and on demand.</p>
+<h3 id="full-identity-of-a-50-mb-pe"><a class="header" href="#full-identity-of-a-50-mb-pe">Full identity of a 50 MB PE</a></h3>
+<p>Run the #3 workload locally with an optimized build. Set <code>PALISADE_BUDGET=enforce</code>
+to fail the test if the full identity takes 150 ms or more at p50, or if the
+cached record lookup takes 50 µs or more at p50.</p>
+<pre><code class="language-sh">cargo test --locked --release -p palisade-agent --features palisade-fileid/content-rules \
+  --test eval latency::full_identity_50mb_budget -- --ignored --exact --nocapture
+</code></pre>
+<p>The workload creates a 50,000,000-byte unsigned PE32+ with a file-backed code
+section. After a serial reference read, it measures 21 calls through the single-file
+<code>pal fileid inspect</code> identification path. All six tiers and all five flat digests
+are requested. The built-in content scanner uses its standard 32 MiB limit and tail
+scan. Each call reopens and reads the file with a warm OS file cache. The test
+checks the hashes, signing state and content tags against the serial result.
+The second measurement
+times 1,001 lookups of that complete record in the agent's in-memory identity
+cache, including cloning the returned record. The separate native execution
+workload includes the NTFS change-stamp lookup and policy evaluation.</p>
+<p>Single-file inspection can distribute independent digests across cores for
+files of at least 32 MiB on hosts with four or more available CPUs. Agent
+background scans, directory walks and file lists use serial hashing.</p>
+<p>On 2 December 2026, an 18-core Apple M5 Max running macOS 27.2.1 and Rust
+1.100.0 recorded <strong>118.48 ms</strong> at p50 for full identification and <strong>0.75 µs</strong>
+at p50 for the in-memory lookup. Both passed with the budgets enforced.
+Windows-specific filesystem and OS trust fields require a Windows run.</p>
 <h3 id="foreground-process-launches-during-an-inventory-scan"><a class="header" href="#foreground-process-launches-during-an-inventory-scan">Foreground process launches during an inventory scan</a></h3>
 <p>Run the #65 workload on an idle machine with the same build profile for each comparison.</p>
 <pre><code class="language-sh">cargo test --locked -p palisade-agent --lib foreground_launches_during_an_initial_scan -- --ignored --nocapture

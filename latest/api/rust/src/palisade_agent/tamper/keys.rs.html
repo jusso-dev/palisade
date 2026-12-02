@@ -71,86 +71,72 @@
 <a href=#71 id=71 data-nosnippet>71</a>    <span class="kw">use </span>palisade_proto::policy_bundle::{Scope, Target, record::Record};
 <a href=#72 id=72 data-nosnippet>72</a>
 <a href=#73 id=73 data-nosnippet>73</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#74 id=74 data-nosnippet>74</a>    <span class="kw">use </span><span class="kw">crate</span>::policy_cache::MemoryProtector;
+<a href=#74 id=74 data-nosnippet>74</a>    <span class="kw">use crate</span>::{policy_cache::MemoryProtector, tamper::tests::MemorySlot};
 <a href=#75 id=75 data-nosnippet>75</a>
-<a href=#76 id=76 data-nosnippet>76</a>    <span class="attr">#[derive(Debug, Default)]
-<a href=#77 id=77 data-nosnippet>77</a>    </span><span class="kw">struct </span>Mem(std::sync::Mutex&lt;<span class="prelude-ty">Option</span>&lt;Vec&lt;u8&gt;&gt;&gt;);
-<a href=#78 id=78 data-nosnippet>78</a>
-<a href=#79 id=79 data-nosnippet>79</a>    <span class="kw">impl </span>RecordSlot <span class="kw">for </span>Mem {
-<a href=#80 id=80 data-nosnippet>80</a>        <span class="kw">fn </span>read(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; io::Result&lt;<span class="prelude-ty">Option</span>&lt;Vec&lt;u8&gt;&gt;&gt; {
-<a href=#81 id=81 data-nosnippet>81</a>            <span class="prelude-val">Ok</span>(<span class="self">self</span>.<span class="number">0</span>.lock().unwrap().clone())
-<a href=#82 id=82 data-nosnippet>82</a>        }
-<a href=#83 id=83 data-nosnippet>83</a>
-<a href=#84 id=84 data-nosnippet>84</a>        <span class="kw">fn </span>write(<span class="kw-2">&amp;</span><span class="self">self</span>, b: <span class="kw-2">&amp;</span>[u8]) -&gt; io::Result&lt;()&gt; {
-<a href=#85 id=85 data-nosnippet>85</a>            <span class="kw-2">*</span><span class="self">self</span>.<span class="number">0</span>.lock().unwrap() = <span class="prelude-val">Some</span>(b.to_vec());
-<a href=#86 id=86 data-nosnippet>86</a>            <span class="prelude-val">Ok</span>(())
-<a href=#87 id=87 data-nosnippet>87</a>        }
-<a href=#88 id=88 data-nosnippet>88</a>    }
-<a href=#89 id=89 data-nosnippet>89</a>
-<a href=#90 id=90 data-nosnippet>90</a>    <span class="kw">fn </span>target() -&gt; Target {
-<a href=#91 id=91 data-nosnippet>91</a>        <span class="kw">let </span><span class="kw-2">mut </span>b = [<span class="number">1u8</span>; <span class="number">16</span>];
-<a href=#92 id=92 data-nosnippet>92</a>        b[<span class="number">6</span>] = <span class="number">0x71</span>;
-<a href=#93 id=93 data-nosnippet>93</a>        b[<span class="number">8</span>] = <span class="number">0x81</span>;
-<a href=#94 id=94 data-nosnippet>94</a>        <span class="kw">let </span>id = palisade_proto::events::Uuid7::from_bytes(b).unwrap();
-<a href=#95 id=95 data-nosnippet>95</a>        Target {
-<a href=#96 id=96 data-nosnippet>96</a>            tenant: palisade_proto::events::TenantId(id),
-<a href=#97 id=97 data-nosnippet>97</a>            scope: Scope::Group(id),
-<a href=#98 id=98 data-nosnippet>98</a>        }
-<a href=#99 id=99 data-nosnippet>99</a>    }
-<a href=#100 id=100 data-nosnippet>100</a>
-<a href=#101 id=101 data-nosnippet>101</a>    <span class="attr">#[test]
-<a href=#102 id=102 data-nosnippet>102</a>    </span><span class="kw">fn </span>the_key_is_made_once_sealed_and_then_reused() {
-<a href=#103 id=103 data-nosnippet>103</a>        <span class="kw">let </span>slot = Mem::default();
-<a href=#104 id=104 data-nosnippet>104</a>        <span class="kw">let </span>p = MemoryProtector::new().unwrap();
-<a href=#105 id=105 data-nosnippet>105</a>        <span class="kw">let </span>first = load_or_make(<span class="kw-2">&amp;</span>slot, <span class="kw-2">&amp;</span>p, |b| {
-<a href=#106 id=106 data-nosnippet>106</a>            b.fill(<span class="number">7</span>);
-<a href=#107 id=107 data-nosnippet>107</a>            <span class="prelude-val">Ok</span>(())
-<a href=#108 id=108 data-nosnippet>108</a>        })
-<a href=#109 id=109 data-nosnippet>109</a>        .unwrap();
-<a href=#110 id=110 data-nosnippet>110</a>        <span class="kw">let </span>sealed = slot.<span class="number">0</span>.lock().unwrap().clone().unwrap();
-<a href=#111 id=111 data-nosnippet>111</a>        <span class="macro">assert!</span>(!sealed.windows(<span class="number">32</span>).any(|w| w == [<span class="number">7</span>; <span class="number">32</span>]));
-<a href=#112 id=112 data-nosnippet>112</a>        <span class="comment">// The second call must not draw new randomness.
-<a href=#113 id=113 data-nosnippet>113</a>        </span><span class="kw">let </span>second = load_or_make(<span class="kw-2">&amp;</span>slot, <span class="kw-2">&amp;</span>p, |<span class="kw">_</span>| <span class="prelude-val">Err</span>(io::Error::other(<span class="string">"no"</span>))).unwrap();
-<a href=#114 id=114 data-nosnippet>114</a>        <span class="kw">let </span>record = Record::new(target(), <span class="number">3</span>, <span class="prelude-val">None</span>).unwrap().seal(<span class="kw-2">&amp;</span>first);
-<a href=#115 id=115 data-nosnippet>115</a>        <span class="macro">assert!</span>(Record::unseal(<span class="kw-2">&amp;</span>record, <span class="kw-2">&amp;</span>second, target()).is_ok());
-<a href=#116 id=116 data-nosnippet>116</a>        <span class="macro">assert!</span>(!<span class="macro">format!</span>(<span class="string">"{second:?}"</span>).contains(<span class="string">'7'</span>));
-<a href=#117 id=117 data-nosnippet>117</a>    }
-<a href=#118 id=118 data-nosnippet>118</a>
-<a href=#119 id=119 data-nosnippet>119</a>    <span class="attr">#[test]
-<a href=#120 id=120 data-nosnippet>120</a>    </span><span class="kw">fn </span>a_key_that_does_not_unseal_is_an_error_not_a_new_key() {
-<a href=#121 id=121 data-nosnippet>121</a>        <span class="kw">let </span>slot = Mem::default();
-<a href=#122 id=122 data-nosnippet>122</a>        <span class="kw">let </span>p = MemoryProtector::new().unwrap();
-<a href=#123 id=123 data-nosnippet>123</a>        load_or_make(<span class="kw-2">&amp;</span>slot, <span class="kw-2">&amp;</span>p, |b| {
-<a href=#124 id=124 data-nosnippet>124</a>            b.fill(<span class="number">1</span>);
-<a href=#125 id=125 data-nosnippet>125</a>            <span class="prelude-val">Ok</span>(())
-<a href=#126 id=126 data-nosnippet>126</a>        })
-<a href=#127 id=127 data-nosnippet>127</a>        .unwrap();
-<a href=#128 id=128 data-nosnippet>128</a>        <span class="kw">let </span>other = MemoryProtector::new().unwrap();
-<a href=#129 id=129 data-nosnippet>129</a>        <span class="macro">assert!</span>(load_or_make(<span class="kw-2">&amp;</span>slot, <span class="kw-2">&amp;</span>other, |<span class="kw">_</span>| <span class="prelude-val">Ok</span>(())).is_err());
-<a href=#130 id=130 data-nosnippet>130</a>        <span class="comment">// A blob of the wrong length.
-<a href=#131 id=131 data-nosnippet>131</a>        </span>slot.write(<span class="kw-2">&amp;</span>p.protect(<span class="kw-2">&amp;</span>[<span class="number">1</span>; <span class="number">16</span>], RECORD_KEY_PURPOSE).unwrap())
-<a href=#132 id=132 data-nosnippet>132</a>            .unwrap();
-<a href=#133 id=133 data-nosnippet>133</a>        <span class="macro">assert_eq!</span>(
-<a href=#134 id=134 data-nosnippet>134</a>            load_or_make(<span class="kw-2">&amp;</span>slot, <span class="kw-2">&amp;</span>p, |<span class="kw">_</span>| <span class="prelude-val">Ok</span>(())).err().unwrap().kind(),
-<a href=#135 id=135 data-nosnippet>135</a>            io::ErrorKind::InvalidData
-<a href=#136 id=136 data-nosnippet>136</a>        );
-<a href=#137 id=137 data-nosnippet>137</a>        <span class="comment">// A random source that fails makes nothing.
-<a href=#138 id=138 data-nosnippet>138</a>        </span><span class="kw">let </span>empty = Mem::default();
-<a href=#139 id=139 data-nosnippet>139</a>        <span class="macro">assert!</span>(load_or_make(<span class="kw-2">&amp;</span>empty, <span class="kw-2">&amp;</span>p, |<span class="kw">_</span>| <span class="prelude-val">Err</span>(io::Error::other(<span class="string">"rng"</span>))).is_err());
-<a href=#140 id=140 data-nosnippet>140</a>        <span class="macro">assert!</span>(empty.<span class="number">0</span>.lock().unwrap().is_none());
-<a href=#141 id=141 data-nosnippet>141</a>    }
-<a href=#142 id=142 data-nosnippet>142</a>
-<a href=#143 id=143 data-nosnippet>143</a>    <span class="attr">#[test]
-<a href=#144 id=144 data-nosnippet>144</a>    </span><span class="kw">fn </span>the_file_store_round_trips() {
-<a href=#145 id=145 data-nosnippet>145</a>        <span class="kw">let </span>dir = std::env::temp_dir().join(<span class="macro">format!</span>(<span class="string">"palisade-record-key-{}"</span>, std::process::id()));
-<a href=#146 id=146 data-nosnippet>146</a>        <span class="kw">let _ </span>= std::fs::remove_dir_all(<span class="kw-2">&amp;</span>dir);
-<a href=#147 id=147 data-nosnippet>147</a>        std::fs::create_dir_all(<span class="kw-2">&amp;</span>dir).unwrap();
-<a href=#148 id=148 data-nosnippet>148</a>        <span class="kw">let </span>p = Arc::new(MemoryProtector::new().unwrap());
-<a href=#149 id=149 data-nosnippet>149</a>        <span class="kw">let </span>a = record_key(<span class="kw-2">&amp;</span>dir, p.as_ref()).unwrap();
-<a href=#150 id=150 data-nosnippet>150</a>        <span class="kw">let </span>b = record_key(<span class="kw-2">&amp;</span>dir, p.as_ref()).unwrap();
-<a href=#151 id=151 data-nosnippet>151</a>        <span class="kw">let </span>sealed = Record::new(target(), <span class="number">1</span>, <span class="prelude-val">None</span>).unwrap().seal(<span class="kw-2">&amp;</span>a);
-<a href=#152 id=152 data-nosnippet>152</a>        <span class="macro">assert!</span>(Record::unseal(<span class="kw-2">&amp;</span>sealed, <span class="kw-2">&amp;</span>b, target()).is_ok());
-<a href=#153 id=153 data-nosnippet>153</a>        <span class="kw">let _ </span>= std::fs::remove_dir_all(<span class="kw-2">&amp;</span>dir);
-<a href=#154 id=154 data-nosnippet>154</a>    }
-<a href=#155 id=155 data-nosnippet>155</a>}
+<a href=#76 id=76 data-nosnippet>76</a>    <span class="kw">fn </span>target() -&gt; Target {
+<a href=#77 id=77 data-nosnippet>77</a>        <span class="kw">let </span><span class="kw-2">mut </span>b = [<span class="number">1u8</span>; <span class="number">16</span>];
+<a href=#78 id=78 data-nosnippet>78</a>        b[<span class="number">6</span>] = <span class="number">0x71</span>;
+<a href=#79 id=79 data-nosnippet>79</a>        b[<span class="number">8</span>] = <span class="number">0x81</span>;
+<a href=#80 id=80 data-nosnippet>80</a>        <span class="kw">let </span>id = palisade_proto::events::Uuid7::from_bytes(b).unwrap();
+<a href=#81 id=81 data-nosnippet>81</a>        Target {
+<a href=#82 id=82 data-nosnippet>82</a>            tenant: palisade_proto::events::TenantId(id),
+<a href=#83 id=83 data-nosnippet>83</a>            scope: Scope::Group(id),
+<a href=#84 id=84 data-nosnippet>84</a>        }
+<a href=#85 id=85 data-nosnippet>85</a>    }
+<a href=#86 id=86 data-nosnippet>86</a>
+<a href=#87 id=87 data-nosnippet>87</a>    <span class="attr">#[test]
+<a href=#88 id=88 data-nosnippet>88</a>    </span><span class="kw">fn </span>the_key_is_made_once_sealed_and_then_reused() {
+<a href=#89 id=89 data-nosnippet>89</a>        <span class="kw">let </span>slot = MemorySlot::default();
+<a href=#90 id=90 data-nosnippet>90</a>        <span class="kw">let </span>p = MemoryProtector::new().unwrap();
+<a href=#91 id=91 data-nosnippet>91</a>        <span class="kw">let </span>first = load_or_make(<span class="kw-2">&amp;</span>slot, <span class="kw-2">&amp;</span>p, |b| {
+<a href=#92 id=92 data-nosnippet>92</a>            b.fill(<span class="number">7</span>);
+<a href=#93 id=93 data-nosnippet>93</a>            <span class="prelude-val">Ok</span>(())
+<a href=#94 id=94 data-nosnippet>94</a>        })
+<a href=#95 id=95 data-nosnippet>95</a>        .unwrap();
+<a href=#96 id=96 data-nosnippet>96</a>        <span class="kw">let </span>sealed = slot.read().unwrap().unwrap();
+<a href=#97 id=97 data-nosnippet>97</a>        <span class="macro">assert!</span>(!sealed.windows(<span class="number">32</span>).any(|w| w == [<span class="number">7</span>; <span class="number">32</span>]));
+<a href=#98 id=98 data-nosnippet>98</a>        <span class="comment">// The second call must not draw new randomness.
+<a href=#99 id=99 data-nosnippet>99</a>        </span><span class="kw">let </span>second = load_or_make(<span class="kw-2">&amp;</span>slot, <span class="kw-2">&amp;</span>p, |<span class="kw">_</span>| <span class="prelude-val">Err</span>(io::Error::other(<span class="string">"no"</span>))).unwrap();
+<a href=#100 id=100 data-nosnippet>100</a>        <span class="kw">let </span>record = Record::new(target(), <span class="number">3</span>, <span class="prelude-val">None</span>).unwrap().seal(<span class="kw-2">&amp;</span>first);
+<a href=#101 id=101 data-nosnippet>101</a>        <span class="macro">assert!</span>(Record::unseal(<span class="kw-2">&amp;</span>record, <span class="kw-2">&amp;</span>second, target()).is_ok());
+<a href=#102 id=102 data-nosnippet>102</a>        <span class="macro">assert!</span>(!<span class="macro">format!</span>(<span class="string">"{second:?}"</span>).contains(<span class="string">'7'</span>));
+<a href=#103 id=103 data-nosnippet>103</a>    }
+<a href=#104 id=104 data-nosnippet>104</a>
+<a href=#105 id=105 data-nosnippet>105</a>    <span class="attr">#[test]
+<a href=#106 id=106 data-nosnippet>106</a>    </span><span class="kw">fn </span>a_key_that_does_not_unseal_is_an_error_not_a_new_key() {
+<a href=#107 id=107 data-nosnippet>107</a>        <span class="kw">let </span>slot = MemorySlot::default();
+<a href=#108 id=108 data-nosnippet>108</a>        <span class="kw">let </span>p = MemoryProtector::new().unwrap();
+<a href=#109 id=109 data-nosnippet>109</a>        load_or_make(<span class="kw-2">&amp;</span>slot, <span class="kw-2">&amp;</span>p, |b| {
+<a href=#110 id=110 data-nosnippet>110</a>            b.fill(<span class="number">1</span>);
+<a href=#111 id=111 data-nosnippet>111</a>            <span class="prelude-val">Ok</span>(())
+<a href=#112 id=112 data-nosnippet>112</a>        })
+<a href=#113 id=113 data-nosnippet>113</a>        .unwrap();
+<a href=#114 id=114 data-nosnippet>114</a>        <span class="kw">let </span>other = MemoryProtector::new().unwrap();
+<a href=#115 id=115 data-nosnippet>115</a>        <span class="macro">assert!</span>(load_or_make(<span class="kw-2">&amp;</span>slot, <span class="kw-2">&amp;</span>other, |<span class="kw">_</span>| <span class="prelude-val">Ok</span>(())).is_err());
+<a href=#116 id=116 data-nosnippet>116</a>        <span class="comment">// A blob of the wrong length.
+<a href=#117 id=117 data-nosnippet>117</a>        </span>slot.write(<span class="kw-2">&amp;</span>p.protect(<span class="kw-2">&amp;</span>[<span class="number">1</span>; <span class="number">16</span>], RECORD_KEY_PURPOSE).unwrap())
+<a href=#118 id=118 data-nosnippet>118</a>            .unwrap();
+<a href=#119 id=119 data-nosnippet>119</a>        <span class="macro">assert_eq!</span>(
+<a href=#120 id=120 data-nosnippet>120</a>            load_or_make(<span class="kw-2">&amp;</span>slot, <span class="kw-2">&amp;</span>p, |<span class="kw">_</span>| <span class="prelude-val">Ok</span>(())).err().unwrap().kind(),
+<a href=#121 id=121 data-nosnippet>121</a>            io::ErrorKind::InvalidData
+<a href=#122 id=122 data-nosnippet>122</a>        );
+<a href=#123 id=123 data-nosnippet>123</a>        <span class="comment">// A random source that fails makes nothing.
+<a href=#124 id=124 data-nosnippet>124</a>        </span><span class="kw">let </span>empty = MemorySlot::default();
+<a href=#125 id=125 data-nosnippet>125</a>        <span class="macro">assert!</span>(load_or_make(<span class="kw-2">&amp;</span>empty, <span class="kw-2">&amp;</span>p, |<span class="kw">_</span>| <span class="prelude-val">Err</span>(io::Error::other(<span class="string">"rng"</span>))).is_err());
+<a href=#126 id=126 data-nosnippet>126</a>        <span class="macro">assert!</span>(empty.read().unwrap().is_none());
+<a href=#127 id=127 data-nosnippet>127</a>    }
+<a href=#128 id=128 data-nosnippet>128</a>
+<a href=#129 id=129 data-nosnippet>129</a>    <span class="attr">#[test]
+<a href=#130 id=130 data-nosnippet>130</a>    </span><span class="kw">fn </span>the_file_store_round_trips() {
+<a href=#131 id=131 data-nosnippet>131</a>        <span class="kw">let </span>dir = std::env::temp_dir().join(<span class="macro">format!</span>(<span class="string">"palisade-record-key-{}"</span>, std::process::id()));
+<a href=#132 id=132 data-nosnippet>132</a>        <span class="kw">let _ </span>= std::fs::remove_dir_all(<span class="kw-2">&amp;</span>dir);
+<a href=#133 id=133 data-nosnippet>133</a>        std::fs::create_dir_all(<span class="kw-2">&amp;</span>dir).unwrap();
+<a href=#134 id=134 data-nosnippet>134</a>        <span class="kw">let </span>p = Arc::new(MemoryProtector::new().unwrap());
+<a href=#135 id=135 data-nosnippet>135</a>        <span class="kw">let </span>a = record_key(<span class="kw-2">&amp;</span>dir, p.as_ref()).unwrap();
+<a href=#136 id=136 data-nosnippet>136</a>        <span class="kw">let </span>b = record_key(<span class="kw-2">&amp;</span>dir, p.as_ref()).unwrap();
+<a href=#137 id=137 data-nosnippet>137</a>        <span class="kw">let </span>sealed = Record::new(target(), <span class="number">1</span>, <span class="prelude-val">None</span>).unwrap().seal(<span class="kw-2">&amp;</span>a);
+<a href=#138 id=138 data-nosnippet>138</a>        <span class="macro">assert!</span>(Record::unseal(<span class="kw-2">&amp;</span>sealed, <span class="kw-2">&amp;</span>b, target()).is_ok());
+<a href=#139 id=139 data-nosnippet>139</a>        <span class="kw">let _ </span>= std::fs::remove_dir_all(<span class="kw-2">&amp;</span>dir);
+<a href=#140 id=140 data-nosnippet>140</a>    }
+<a href=#141 id=141 data-nosnippet>141</a>}
 </code></pre></div></section></main></body></html>

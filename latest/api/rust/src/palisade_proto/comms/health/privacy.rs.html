@@ -1,0 +1,161 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/palisade-proto/src/comms/health/privacy.rs`."><title>privacy.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../../" data-static-root-path="../../../../static.files/" data-current-crate="palisade_proto" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0 (0ef1bc386 2026-11-09)" data-channel="1.100.0" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../../static.files/src-script-813739b1.js"></script><script defer src="../../../../src-files.js"></script><script defer src="../../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">palisade_proto/comms/health/</div>privacy.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Shared diagnostic scrubbing for local snapshots and authenticated health reports.
+<a href=#2 id=2 data-nosnippet>2</a></span><span class="kw">use </span>palisade_policy::trace::privacy::Redactor;
+<a href=#3 id=3 data-nosnippet>3</a>
+<a href=#4 id=4 data-nosnippet>4</a><span class="comment">// Quoted values can contain escapes or end mid-value when a diagnostic is clipped.
+<a href=#5 id=5 data-nosnippet>5</a></span><span class="macro">macro_rules!</span> credential_pattern {
+<a href=#6 id=6 data-nosnippet>6</a>    (<span class="macro-nonterminal">$prefix</span>:literal) =&gt; {
+<a href=#7 id=7 data-nosnippet>7</a>        <span class="macro">concat!</span>(
+<a href=#8 id=8 data-nosnippet>8</a>            <span class="macro-nonterminal">$prefix</span>,
+<a href=#9 id=9 data-nosnippet>9</a>            <span class="string">r#"(?:"(?:[^"\\\r\n]|\\[^\r\n])*["\\]?|'(?:[^'\\\r\n]|\\[^\r\n])*['\\]?|\S+)"#
+<a href=#10 id=10 data-nosnippet>10</a>        </span>)
+<a href=#11 id=11 data-nosnippet>11</a>    };
+<a href=#12 id=12 data-nosnippet>12</a>}
+<a href=#13 id=13 data-nosnippet>13</a>
+<a href=#14 id=14 data-nosnippet>14</a><span class="doccomment">/// Built-in patterns for credentials in command lines.
+<a href=#15 id=15 data-nosnippet>15</a></span><span class="kw">pub const </span>DEFAULT_PATTERNS: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str] = <span class="kw-2">&amp;</span>[
+<a href=#16 id=16 data-nosnippet>16</a>    <span class="comment">// `password=x`, `pwd: x`, `token=x`, `secret=x`, `apikey=x`, ...
+<a href=#17 id=17 data-nosnippet>17</a>    </span><span class="macro">credential_pattern!</span>(
+<a href=#18 id=18 data-nosnippet>18</a>        <span class="string">r"(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)\s*[=:]\s*"
+<a href=#19 id=19 data-nosnippet>19</a>    </span>),
+<a href=#20 id=20 data-nosnippet>20</a>    <span class="comment">// `-p x`, `/p x`, `--password x`, `-password x`, `/password:x`
+<a href=#21 id=21 data-nosnippet>21</a>    </span><span class="macro">credential_pattern!</span>(<span class="string">r"(?:^|\s)(?:-p|/p|--?password|/password)(?:\s+|:)"</span>),
+<a href=#22 id=22 data-nosnippet>22</a>];
+<a href=#23 id=23 data-nosnippet>23</a>
+<a href=#24 id=24 data-nosnippet>24</a><span class="doccomment">/// The secret patterns removed from logs: the command-line defaults, plus
+<a href=#25 id=25 data-nosnippet>25</a>/// credentials and tokens in headers and settings.
+<a href=#26 id=26 data-nosnippet>26</a></span><span class="kw">pub const </span>LOG_PATTERNS: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str] = <span class="kw-2">&amp;</span>[
+<a href=#27 id=27 data-nosnippet>27</a>    <span class="comment">// A bare Palisade API token in a diagnostic from an older endpoint.
+<a href=#28 id=28 data-nosnippet>28</a>    </span><span class="string">r"pal_[a-z0-9]+_[a-z0-9]{8}_[a-z0-9]+"</span>,
+<a href=#29 id=29 data-nosnippet>29</a>    <span class="comment">// HTTP credentials.
+<a href=#30 id=30 data-nosnippet>30</a>    </span><span class="string">r"(?:bearer|basic)\s+[A-Za-z0-9+/=._~-]+"</span>,
+<a href=#31 id=31 data-nosnippet>31</a>    <span class="comment">// User information in a proxy or endpoint URL echoed by a component.
+<a href=#32 id=32 data-nosnippet>32</a>    </span><span class="string">r#"https?://[^\s/"'?#@]+@"#</span>,
+<a href=#33 id=33 data-nosnippet>33</a>    <span class="comment">// Registration codes, enrolment tokens and other named secrets.
+<a href=#34 id=34 data-nosnippet>34</a>    </span><span class="macro">credential_pattern!</span>(
+<a href=#35 id=35 data-nosnippet>35</a>        <span class="string">r"(?:regcode|reg[_-]?code|registration[_ -]?code|(?:enrol|enroll|enrolment|enrollment)[_ -]?token|authorization|private[_ -]?key)\s*[=:]\s*"
+<a href=#36 id=36 data-nosnippet>36</a>    </span>),
+<a href=#37 id=37 data-nosnippet>37</a>    <span class="comment">// A size-bounded diagnostic or a rotated log may end before the footer.
+<a href=#38 id=38 data-nosnippet>38</a>    </span><span class="string">r"-----BEGIN[^-\r\n]*PRIVATE KEY-----(?s:.*?)(?:-----END[^-\r\n]*PRIVATE KEY-----|\z)"</span>,
+<a href=#39 id=39 data-nosnippet>39</a>    <span class="comment">// The same names as quoted keys, as in JSON (`{"authToken":"x"}`,
+<a href=#40 id=40 data-nosnippet>40</a>    // `"password": "x"`, `'apiKey': 'x'`, or `\"token\":\"x\"` escaped
+<a href=#41 id=41 data-nosnippet>41</a>    // inside a JSON string), with any prefix or suffix on the name. A
+<a href=#42 id=42 data-nosnippet>42</a>    // quoted value is removed up to its closing quote, or to the end of the
+<a href=#43 id=43 data-nosnippet>43</a>    // line when it is cut off.
+<a href=#44 id=44 data-nosnippet>44</a>    </span><span class="macro">concat!</span>(
+<a href=#45 id=45 data-nosnippet>45</a>        <span class="string">r#"\\?["'][A-Za-z0-9_.-]*"#</span>,
+<a href=#46 id=46 data-nosnippet>46</a>        <span class="string">r"(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|regcode|reg[_-]?code|registration[_-]?code|authorization|credentials?)"</span>,
+<a href=#47 id=47 data-nosnippet>47</a>        <span class="string">r#"[A-Za-z0-9_.-]*\\?["']\s*[=:]\s*"#</span>,
+<a href=#48 id=48 data-nosnippet>48</a>        <span class="string">r#"(?:\\?"(?:[^"\\\n]|\\[^\n])*"?|'[^'\n]*'?|[^\s,;}\]]+)"#</span>,
+<a href=#49 id=49 data-nosnippet>49</a>    ),
+<a href=#50 id=50 data-nosnippet>50</a>];
+<a href=#51 id=51 data-nosnippet>51</a>
+<a href=#52 id=52 data-nosnippet>52</a><span class="doccomment">/// The redactor for logs and other text that goes into a bundle.
+<a href=#53 id=53 data-nosnippet>53</a>///
+<a href=#54 id=54 data-nosnippet>54</a>/// # Errors
+<a href=#55 id=55 data-nosnippet>55</a>///
+<a href=#56 id=56 data-nosnippet>56</a>/// Diagnostics must stop if a built-in pattern fails to compile.
+<a href=#57 id=57 data-nosnippet>57</a></span><span class="kw">pub fn </span>redactor() -&gt; <span class="prelude-ty">Result</span>&lt;Redactor, String&gt; {
+<a href=#58 id=58 data-nosnippet>58</a>    <span class="kw">let </span><span class="kw-2">mut </span>patterns: Vec&lt;<span class="kw-2">&amp;</span>str&gt; = DEFAULT_PATTERNS.to_vec();
+<a href=#59 id=59 data-nosnippet>59</a>    patterns.extend(LOG_PATTERNS);
+<a href=#60 id=60 data-nosnippet>60</a>    Redactor::new(<span class="kw-2">&amp;</span>patterns).map_err(|<span class="kw">_</span>| <span class="string">"diagnostic redaction unavailable"</span>.to_owned())
+<a href=#61 id=61 data-nosnippet>61</a>}
+<a href=#62 id=62 data-nosnippet>62</a>
+<a href=#63 id=63 data-nosnippet>63</a><span class="doccomment">/// Compile the built-in diagnostic redaction rules once for periodic checks.
+<a href=#64 id=64 data-nosnippet>64</a></span><span class="kw">pub fn </span>health_redactor() -&gt; std::io::Result&lt;<span class="kw-2">&amp;</span><span class="lifetime">'static </span>Redactor&gt; {
+<a href=#65 id=65 data-nosnippet>65</a>    <span class="kw">static </span>RULES: std::sync::LazyLock&lt;<span class="prelude-ty">Result</span>&lt;Redactor, String&gt;&gt; =
+<a href=#66 id=66 data-nosnippet>66</a>        std::sync::LazyLock::new(redactor);
+<a href=#67 id=67 data-nosnippet>67</a>    RULES
+<a href=#68 id=68 data-nosnippet>68</a>        .as_ref()
+<a href=#69 id=69 data-nosnippet>69</a>        .map_err(|<span class="kw">_</span>| std::io::Error::other(<span class="string">"diagnostic redaction unavailable"</span>))
+<a href=#70 id=70 data-nosnippet>70</a>}
+<a href=#71 id=71 data-nosnippet>71</a>
+<a href=#72 id=72 data-nosnippet>72</a><span class="doccomment">/// The same privacy policy applies to check-ins and locally collected snapshots.
+<a href=#73 id=73 data-nosnippet>73</a></span><span class="kw">pub fn </span>redact_health_detail(redactor: <span class="kw-2">&amp;</span>Redactor, d: <span class="kw-2">&amp;</span><span class="kw">super</span>::HealthDetail) -&gt; <span class="kw">super</span>::HealthDetail {
+<a href=#74 id=74 data-nosnippet>74</a>    <span class="kw">use super</span>::{HealthDetail, NativePolicy, NativePolicyInventory, SubsystemHealth, clip};
+<a href=#75 id=75 data-nosnippet>75</a>    <span class="kw">use </span><span class="kw">crate</span>::events::{BoundedVec, Text};
+<a href=#76 id=76 data-nosnippet>76</a>    <span class="kw">fn </span>scrub&lt;<span class="kw">const </span>MAX: usize&gt;(r: <span class="kw-2">&amp;</span>Redactor, t: <span class="kw-2">&amp;</span>Text&lt;MAX&gt;) -&gt; <span class="prelude-ty">Option</span>&lt;Text&lt;MAX&gt;&gt; {
+<a href=#77 id=77 data-nosnippet>77</a>        clip(<span class="kw-2">&amp;</span>r.redact(t.as_str()))
+<a href=#78 id=78 data-nosnippet>78</a>    }
+<a href=#79 id=79 data-nosnippet>79</a>    <span class="comment">// Friendly names and native tool errors are arbitrary OS text. A path
+<a href=#80 id=80 data-nosnippet>80</a>    // can contain a username or share name with no credential-shaped token.
+<a href=#81 id=81 data-nosnippet>81</a>    </span><span class="kw">fn </span>native_text&lt;<span class="kw">const </span>MAX: usize&gt;(r: <span class="kw-2">&amp;</span>Redactor, t: <span class="kw-2">&amp;</span>Text&lt;MAX&gt;) -&gt; <span class="prelude-ty">Option</span>&lt;Text&lt;MAX&gt;&gt; {
+<a href=#82 id=82 data-nosnippet>82</a>        <span class="kw">if </span>t.as_str().contains([<span class="string">'\\'</span>, <span class="string">'/'</span>]) {
+<a href=#83 id=83 data-nosnippet>83</a>            <span class="kw">return </span>clip(palisade_policy::trace::privacy::REDACTED);
+<a href=#84 id=84 data-nosnippet>84</a>        }
+<a href=#85 id=85 data-nosnippet>85</a>        scrub(r, t)
+<a href=#86 id=86 data-nosnippet>86</a>    }
+<a href=#87 id=87 data-nosnippet>87</a>    <span class="kw">let </span>marker = || palisade_policy::trace::privacy::REDACTED;
+<a href=#88 id=88 data-nosnippet>88</a>    <span class="kw">let </span>reasons = d
+<a href=#89 id=89 data-nosnippet>89</a>        .degraded_reasons
+<a href=#90 id=90 data-nosnippet>90</a>        .iter()
+<a href=#91 id=91 data-nosnippet>91</a>        .filter_map(|t| scrub(redactor, t))
+<a href=#92 id=92 data-nosnippet>92</a>        .collect();
+<a href=#93 id=93 data-nosnippet>93</a>    <span class="kw">let </span>rows = d
+<a href=#94 id=94 data-nosnippet>94</a>        .subsystems
+<a href=#95 id=95 data-nosnippet>95</a>        .iter()
+<a href=#96 id=96 data-nosnippet>96</a>        .filter_map(|row| {
+<a href=#97 id=97 data-nosnippet>97</a>            <span class="prelude-val">Some</span>(SubsystemHealth {
+<a href=#98 id=98 data-nosnippet>98</a>                name: scrub(redactor, <span class="kw-2">&amp;</span>row.name).or_else(|| clip(marker()))<span class="question-mark">?</span>,
+<a href=#99 id=99 data-nosnippet>99</a>                status: row.status,
+<a href=#100 id=100 data-nosnippet>100</a>                message: row.message.as_ref().and_then(|m| scrub(redactor, m)),
+<a href=#101 id=101 data-nosnippet>101</a>                restarts: row.restarts,
+<a href=#102 id=102 data-nosnippet>102</a>            })
+<a href=#103 id=103 data-nosnippet>103</a>        })
+<a href=#104 id=104 data-nosnippet>104</a>        .collect();
+<a href=#105 id=105 data-nosnippet>105</a>    HealthDetail {
+<a href=#106 id=106 data-nosnippet>106</a>        native_policies: d
+<a href=#107 id=107 data-nosnippet>107</a>            .native_policies
+<a href=#108 id=108 data-nosnippet>108</a>            .as_ref()
+<a href=#109 id=109 data-nosnippet>109</a>            .map(|inventory| NativePolicyInventory {
+<a href=#110 id=110 data-nosnippet>110</a>                policies: BoundedVec::new(
+<a href=#111 id=111 data-nosnippet>111</a>                    inventory
+<a href=#112 id=112 data-nosnippet>112</a>                        .policies
+<a href=#113 id=113 data-nosnippet>113</a>                        .iter()
+<a href=#114 id=114 data-nosnippet>114</a>                        .map(|policy| NativePolicy {
+<a href=#115 id=115 data-nosnippet>115</a>                            name: policy.name.as_ref().and_then(|s| native_text(redactor, s)),
+<a href=#116 id=116 data-nosnippet>116</a>                            ..policy.clone()
+<a href=#117 id=117 data-nosnippet>117</a>                        })
+<a href=#118 id=118 data-nosnippet>118</a>                        .collect(),
+<a href=#119 id=119 data-nosnippet>119</a>                )
+<a href=#120 id=120 data-nosnippet>120</a>                .unwrap_or_default(),
+<a href=#121 id=121 data-nosnippet>121</a>                detail: inventory
+<a href=#122 id=122 data-nosnippet>122</a>                    .detail
+<a href=#123 id=123 data-nosnippet>123</a>                    .as_ref()
+<a href=#124 id=124 data-nosnippet>124</a>                    .and_then(|s| native_text(redactor, s)),
+<a href=#125 id=125 data-nosnippet>125</a>                ..inventory.clone()
+<a href=#126 id=126 data-nosnippet>126</a>            }),
+<a href=#127 id=127 data-nosnippet>127</a>        state: d.state,
+<a href=#128 id=128 data-nosnippet>128</a>        protection: d.protection,
+<a href=#129 id=129 data-nosnippet>129</a>        <span class="comment">// Never longer than the lists they come from.
+<a href=#130 id=130 data-nosnippet>130</a>        </span>degraded_reasons: BoundedVec::new(reasons).unwrap_or_default(),
+<a href=#131 id=131 data-nosnippet>131</a>        subsystems: BoundedVec::new(rows).unwrap_or_default(),
+<a href=#132 id=132 data-nosnippet>132</a>    }
+<a href=#133 id=133 data-nosnippet>133</a>}
+<a href=#134 id=134 data-nosnippet>134</a>
+<a href=#135 id=135 data-nosnippet>135</a><span class="attr">#[cfg(test)]
+<a href=#136 id=136 data-nosnippet>136</a></span><span class="kw">mod </span>tests {
+<a href=#137 id=137 data-nosnippet>137</a>    <span class="kw">use </span><span class="kw">super</span>::health_redactor;
+<a href=#138 id=138 data-nosnippet>138</a>
+<a href=#139 id=139 data-nosnippet>139</a>    <span class="attr">#[test]
+<a href=#140 id=140 data-nosnippet>140</a>    </span><span class="kw">fn </span>quoted_credentials_are_scrubbed_through_escapes_and_clipping() {
+<a href=#141 id=141 data-nosnippet>141</a>        <span class="kw">let </span>rules = health_redactor().unwrap();
+<a href=#142 id=142 data-nosnippet>142</a>        <span class="kw">for </span>prefix <span class="kw">in </span>[<span class="string">"password="</span>, <span class="string">"--password "</span>, <span class="string">"regcode: "</span>] {
+<a href=#143 id=143 data-nosnippet>143</a>            <span class="kw">for </span>value <span class="kw">in </span>[<span class="string">r#""one \"Sensitive tail""#</span>, <span class="string">r#"'one \'Sensitive tail'"#</span>] {
+<a href=#144 id=144 data-nosnippet>144</a>                <span class="kw">let </span>text = <span class="macro">format!</span>(<span class="string">"{prefix}{value} visible"</span>);
+<a href=#145 id=145 data-nosnippet>145</a>                <span class="kw">let </span>safe = rules.redact(<span class="kw-2">&amp;</span>text);
+<a href=#146 id=146 data-nosnippet>146</a>                <span class="macro">assert!</span>(safe.ends_with(<span class="string">" visible"</span>));
+<a href=#147 id=147 data-nosnippet>147</a>                <span class="macro">assert!</span>(!safe.contains(<span class="string">"Sensitive"</span>));
+<a href=#148 id=148 data-nosnippet>148</a>            }
+<a href=#149 id=149 data-nosnippet>149</a>            <span class="kw">for </span>value <span class="kw">in </span>[
+<a href=#150 id=150 data-nosnippet>150</a>                <span class="string">r#""one \"Sensitive tail"#</span>,
+<a href=#151 id=151 data-nosnippet>151</a>                <span class="string">"'one Sensitive tail"</span>,
+<a href=#152 id=152 data-nosnippet>152</a>                <span class="string">"\"one Sensitive\\"</span>,
+<a href=#153 id=153 data-nosnippet>153</a>            ] {
+<a href=#154 id=154 data-nosnippet>154</a>                <span class="kw">let </span>safe = rules.redact(<span class="kw-2">&amp;</span><span class="macro">format!</span>(<span class="string">"{prefix}{value}\nnext line"</span>));
+<a href=#155 id=155 data-nosnippet>155</a>                <span class="macro">assert!</span>(safe.ends_with(<span class="string">"\nnext line"</span>));
+<a href=#156 id=156 data-nosnippet>156</a>                <span class="macro">assert!</span>(!safe.contains(<span class="string">"Sensitive"</span>));
+<a href=#157 id=157 data-nosnippet>157</a>            }
+<a href=#158 id=158 data-nosnippet>158</a>        }
+<a href=#159 id=159 data-nosnippet>159</a>    }
+<a href=#160 id=160 data-nosnippet>160</a>}
+</code></pre></div></section></main></body></html>

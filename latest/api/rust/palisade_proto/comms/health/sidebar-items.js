@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MAX_HEALTH_ITEMS","MAX_HEALTH_TEXT"],"enum":["AgentStatus","CheckStatus","NativePolicySource","ProtectionStatus"],"fn":["clip"],"struct":["HealthDetail","NativeActivation","NativePolicy","NativePolicyInventory","SubsystemHealth"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_HEALTH_ITEMS","MAX_HEALTH_TEXT"],"enum":["AgentStatus","CheckStatus","NativePolicySource","ProtectionStatus"],"fn":["clip"],"mod":["privacy"],"struct":["HealthDetail","NativeActivation","NativePolicy","NativePolicyInventory","SubsystemHealth"]};

@@ -265,185 +265,200 @@
 <a href=#265 id=265 data-nosnippet>265</a>    cache: <span class="prelude-ty">Option</span>&lt;Arc&lt;PolicyCache&gt;&gt;,
 <a href=#266 id=266 data-nosnippet>266</a>    now: Timestamp,
 <a href=#267 id=267 data-nosnippet>267</a>) -&gt; <span class="prelude-ty">Result</span>&lt;CheckInContext, StartError&gt; {
-<a href=#268 id=268 data-nosnippet>268</a>    <span class="kw">let </span>(anchor, set) = anchor_of(identity, now)<span class="question-mark">?</span>;
-<a href=#269 id=269 data-nosnippet>269</a>    <span class="kw">let </span>endpoint = Endpoint::parse(<span class="kw-2">&amp;</span>identity.checkin_url).map_err(StartError::BadIdentity)<span class="question-mark">?</span>;
-<a href=#270 id=270 data-nosnippet>270</a>    <span class="kw">let </span>trust = <span class="kw">match </span>trust {
-<a href=#271 id=271 data-nosnippet>271</a>        <span class="prelude-val">Some</span>(t) =&gt; {
-<a href=#272 id=272 data-nosnippet>272</a>            t.store(Arc::new(set));
-<a href=#273 id=273 data-nosnippet>273</a>            t
-<a href=#274 id=274 data-nosnippet>274</a>        }
-<a href=#275 id=275 data-nosnippet>275</a>        <span class="prelude-val">None </span>=&gt; Arc::new(ArcSwap::from_pointee(set)),
-<a href=#276 id=276 data-nosnippet>276</a>    };
-<a href=#277 id=277 data-nosnippet>277</a>    <span class="kw">let </span>shared_cert = tls::SharedClientIdentity::new(identity.chain.clone(), identity.key.clone());
-<a href=#278 id=278 data-nosnippet>278</a>    <span class="kw">let </span>tls = tls::enrolled_config(trust.clone(), shared_cert.clone())
-<a href=#279 id=279 data-nosnippet>279</a>        .map_err(StartError::BadIdentity)<span class="question-mark">?</span>;
-<a href=#280 id=280 data-nosnippet>280</a>    <span class="kw">let </span>store = Arc::new(store);
-<a href=#281 id=281 data-nosnippet>281</a>    <span class="kw">let </span>renew_store = Arc::clone(<span class="kw-2">&amp;</span>store);
-<a href=#282 id=282 data-nosnippet>282</a>    <span class="kw">let </span>origin = store.image_origin().unwrap_or_else(|e| {
-<a href=#283 id=283 data-nosnippet>283</a>        <span class="macro">tracing::warn!</span>(error=%e,<span class="string">"cannot read clone provenance"</span>);
-<a href=#284 id=284 data-nosnippet>284</a>        <span class="prelude-val">None
-<a href=#285 id=285 data-nosnippet>285</a>    </span>});
-<a href=#286 id=286 data-nosnippet>286</a>    <span class="kw">use </span>palisade_core::platform::Environment <span class="kw">as _</span>;
-<a href=#287 id=287 data-nosnippet>287</a>    <span class="kw">let </span>os_build = <span class="kw">crate</span>::platform::StdEnvironment::default()
-<a href=#288 id=288 data-nosnippet>288</a>        .os_version()
-<a href=#289 id=289 data-nosnippet>289</a>        .ok()
-<a href=#290 id=290 data-nosnippet>290</a>        .and_then(|os| Text::new(os.to_string()).ok());
-<a href=#291 id=291 data-nosnippet>291</a>    <span class="kw">let </span>client = Client::new(endpoint, tls, config.proxy.clone())
-<a href=#292 id=292 data-nosnippet>292</a>        .with_bypass(config.no_proxy.clone())
-<a href=#293 id=293 data-nosnippet>293</a>        .with_image_origin(origin)
-<a href=#294 id=294 data-nosnippet>294</a>        .with_event_owner(<span class="kw">crate</span>::pipeline::core::EventOwner {
-<a href=#295 id=295 data-nosnippet>295</a>            tenant: identity.tenant,
-<a href=#296 id=296 data-nosnippet>296</a>            device: identity.device,
-<a href=#297 id=297 data-nosnippet>297</a>        });
-<a href=#298 id=298 data-nosnippet>298</a>    <span class="prelude-val">Ok</span>(CheckInContext {
-<a href=#299 id=299 data-nosnippet>299</a>        client,
-<a href=#300 id=300 data-nosnippet>300</a>        anchor,
-<a href=#301 id=301 data-nosnippet>301</a>        trust,
-<a href=#302 id=302 data-nosnippet>302</a>        cache,
-<a href=#303 id=303 data-nosnippet>303</a>        on_trust: Box::new(<span class="kw">move </span>|envelope| {
-<a href=#304 id=304 data-nosnippet>304</a>            <span class="kw">if let </span><span class="prelude-val">Err</span>(e) = store.update_trust_set(envelope) {
-<a href=#305 id=305 data-nosnippet>305</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"the new trust set could not be stored"</span>);
-<a href=#306 id=306 data-nosnippet>306</a>            }
-<a href=#307 id=307 data-nosnippet>307</a>        }),
-<a href=#308 id=308 data-nosnippet>308</a>        os_build,
-<a href=#309 id=309 data-nosnippet>309</a>        clock_skew: <span class="bool-val">false</span>,
-<a href=#310 id=310 data-nosnippet>310</a>        certificate_generation: <span class="number">0</span>,
-<a href=#311 id=311 data-nosnippet>311</a>        started: std::time::Instant::now(),
-<a href=#312 id=312 data-nosnippet>312</a>        mode: <span class="prelude-val">None</span>,
-<a href=#313 id=313 data-nosnippet>313</a>        repo: repo::fileid_lib_version().map(|lib| {
-<a href=#314 id=314 data-nosnippet>314</a>            repo::RepoSync::new(
-<a href=#315 id=315 data-nosnippet>315</a>                repo::Outbox::new(lib),
-<a href=#316 id=316 data-nosnippet>316</a>                repo::policy::FileUploadPolicy::default(),
-<a href=#317 id=317 data-nosnippet>317</a>                Box::new(repo::NoFiles) <span class="kw">as </span>Box&lt;<span class="kw">dyn </span>repo::FileAccess&gt;,
-<a href=#318 id=318 data-nosnippet>318</a>            )
-<a href=#319 id=319 data-nosnippet>319</a>        }),
-<a href=#320 id=320 data-nosnippet>320</a>        inventory: <span class="prelude-val">None</span>,
-<a href=#321 id=321 data-nosnippet>321</a>        inventory_worker: <span class="prelude-val">None</span>,
-<a href=#322 id=322 data-nosnippet>322</a>        last_identity_sync: <span class="prelude-val">None</span>,
-<a href=#323 id=323 data-nosnippet>323</a>        last_inventory_sync: <span class="prelude-val">None</span>,
-<a href=#324 id=324 data-nosnippet>324</a>        metered: checkin::cellular,
-<a href=#325 id=325 data-nosnippet>325</a>        health: <span class="prelude-val">None</span>,
-<a href=#326 id=326 data-nosnippet>326</a>        device_id: <span class="prelude-val">Some</span>(identity.device),
-<a href=#327 id=327 data-nosnippet>327</a>        current_leaf_der: identity.chain.first().cloned(),
-<a href=#328 id=328 data-nosnippet>328</a>        client_cert: <span class="prelude-val">Some</span>(shared_cert),
-<a href=#329 id=329 data-nosnippet>329</a>        on_renewed: <span class="prelude-val">Some</span>(Box::new(<span class="kw">move </span>|chain, pkcs8| {
-<a href=#330 id=330 data-nosnippet>330</a>            renew_store.update_certificate(chain, pkcs8)
-<a href=#331 id=331 data-nosnippet>331</a>        })),
-<a href=#332 id=332 data-nosnippet>332</a>        guard: <span class="prelude-val">None</span>,
-<a href=#333 id=333 data-nosnippet>333</a>        on_server_time: <span class="prelude-val">None</span>,
-<a href=#334 id=334 data-nosnippet>334</a>        pending_revocation_acks: Vec::new(),
-<a href=#335 id=335 data-nosnippet>335</a>    })
-<a href=#336 id=336 data-nosnippet>336</a>}
-<a href=#337 id=337 data-nosnippet>337</a>
-<a href=#338 id=338 data-nosnippet>338</a><span class="attr">#[cfg(any(windows, test))]
-<a href=#339 id=339 data-nosnippet>339</a></span><span class="kw">async fn </span>interface_nudges(
-<a href=#340 id=340 data-nosnippet>340</a>    <span class="kw-2">mut </span>changes: tokio::sync::watch::Receiver&lt;()&gt;,
-<a href=#341 id=341 data-nosnippet>341</a>    nudge: Arc&lt;tokio::sync::Notify&gt;,
-<a href=#342 id=342 data-nosnippet>342</a>    network_changed: <span class="kw">impl </span>Fn(),
-<a href=#343 id=343 data-nosnippet>343</a>) {
-<a href=#344 id=344 data-nosnippet>344</a>    <span class="kw">let </span><span class="kw-2">mut </span>next = tokio::time::Instant::now();
-<a href=#345 id=345 data-nosnippet>345</a>    <span class="kw">while </span>changes.changed().<span class="kw">await</span>.is_ok() {
-<a href=#346 id=346 data-nosnippet>346</a>        tokio::time::sleep_until(next).<span class="kw">await</span>;
-<a href=#347 id=347 data-nosnippet>347</a>        changes.borrow_and_update();
-<a href=#348 id=348 data-nosnippet>348</a>        network_changed();
-<a href=#349 id=349 data-nosnippet>349</a>        nudge.notify_one();
-<a href=#350 id=350 data-nosnippet>350</a>        next = tokio::time::Instant::now() + std::time::Duration::from_secs(<span class="number">30</span>);
-<a href=#351 id=351 data-nosnippet>351</a>    }
-<a href=#352 id=352 data-nosnippet>352</a>}
-<a href=#353 id=353 data-nosnippet>353</a>
-<a href=#354 id=354 data-nosnippet>354</a><span class="doccomment">/// Checks in until `stop` resolves, sleeping between rounds. `now` gives
-<a href=#355 id=355 data-nosnippet>355</a>/// trusted time. A `nudge` cuts the wait after a successful round short for
-<a href=#356 id=356 data-nosnippet>356</a>/// a priority check-in (#67: health got worse), at most once per
-<a href=#357 id=357 data-nosnippet>357</a>/// [`checkin::MIN_NUDGE_GAP`]. It never shortens the backoff or
-<a href=#358 id=358 data-nosnippet>358</a>/// `Retry-After` wait after a failed round; a nudge that arrives then is
-<a href=#359 id=359 data-nosnippet>359</a>/// kept for the wait after the next successful round.
-<a href=#360 id=360 data-nosnippet>360</a></span><span class="kw">pub async fn </span>run(
-<a href=#361 id=361 data-nosnippet>361</a>    <span class="kw-2">mut </span>ctx: CheckInContext,
-<a href=#362 id=362 data-nosnippet>362</a>    now: <span class="kw">impl </span>Fn() -&gt; Timestamp,
-<a href=#363 id=363 data-nosnippet>363</a>    stop: <span class="kw">impl </span>std::future::Future&lt;Output = ()&gt;,
-<a href=#364 id=364 data-nosnippet>364</a>    nudge: <span class="prelude-ty">Option</span>&lt;Arc&lt;tokio::sync::Notify&gt;&gt;,
-<a href=#365 id=365 data-nosnippet>365</a>) -&gt; Round {
-<a href=#366 id=366 data-nosnippet>366</a>    ctx.inventory_worker = <span class="prelude-val">Some</span>(tokio::task::JoinSet::new());
-<a href=#367 id=367 data-nosnippet>367</a>    <span class="kw">let </span>nudge = nudge.unwrap_or_default();
-<a href=#368 id=368 data-nosnippet>368</a>    <span class="attr">#[cfg(windows)]
-<a href=#369 id=369 data-nosnippet>369</a>    </span><span class="kw">let </span><span class="kw-2">mut </span>interface_watch = tokio::task::JoinSet::new();
-<a href=#370 id=370 data-nosnippet>370</a>    <span class="attr">#[cfg(windows)]
-<a href=#371 id=371 data-nosnippet>371</a>    </span><span class="kw">match </span><span class="kw">crate</span>::ffi::network::Subscription::open() {
-<a href=#372 id=372 data-nosnippet>372</a>        <span class="prelude-val">Ok</span>((registration, changes)) =&gt; {
-<a href=#373 id=373 data-nosnippet>373</a>            <span class="kw">let </span>nudge = nudge.clone();
-<a href=#374 id=374 data-nosnippet>374</a>            <span class="kw">let </span>client = ctx.client.clone();
-<a href=#375 id=375 data-nosnippet>375</a>            interface_watch.spawn(<span class="kw">async move </span>{
-<a href=#376 id=376 data-nosnippet>376</a>                <span class="kw">let </span>_registration = registration;
-<a href=#377 id=377 data-nosnippet>377</a>                interface_nudges(changes, nudge, || client.network_changed()).<span class="kw">await</span>;
-<a href=#378 id=378 data-nosnippet>378</a>            });
-<a href=#379 id=379 data-nosnippet>379</a>        }
-<a href=#380 id=380 data-nosnippet>380</a>        <span class="prelude-val">Err</span>(error) =&gt; <span class="macro">tracing::warn!</span>(%error, <span class="string">"interface-change notifications unavailable"</span>),
-<a href=#381 id=381 data-nosnippet>381</a>    }
-<a href=#382 id=382 data-nosnippet>382</a>    <span class="macro">tokio::pin!</span>(stop);
-<a href=#383 id=383 data-nosnippet>383</a>    <span class="kw">let </span><span class="kw-2">mut </span>interval = checkin::DEFAULT_INTERVAL;
-<a href=#384 id=384 data-nosnippet>384</a>    <span class="kw">let </span><span class="kw-2">mut </span>streams = tokio::task::JoinSet::new();
-<a href=#385 id=385 data-nosnippet>385</a>    <span class="kw">let </span><span class="kw-2">mut </span>stream_trust = <span class="prelude-val">None</span>;
-<a href=#386 id=386 data-nosnippet>386</a>    <span class="kw">let </span>rapid = Arc::new(std::sync::atomic::AtomicBool::new(<span class="bool-val">false</span>));
-<a href=#387 id=387 data-nosnippet>387</a>    <span class="kw">let </span><span class="kw-2">mut </span>rapid_until = <span class="prelude-val">None</span>;
-<a href=#388 id=388 data-nosnippet>388</a>    <span class="kw">let </span><span class="kw-2">mut </span>failures = <span class="number">0u32</span>;
-<a href=#389 id=389 data-nosnippet>389</a>    <span class="kw">loop </span>{
-<a href=#390 id=390 data-nosnippet>390</a>        <span class="kw">let </span>round = ctx.round(now()).<span class="kw">await</span>;
-<a href=#391 id=391 data-nosnippet>391</a>        <span class="kw">let </span>nudgeable = <span class="macro">matches!</span>(round, Round::Ok { .. });
-<a href=#392 id=392 data-nosnippet>392</a>        <span class="kw">if </span>nudgeable {
-<a href=#393 id=393 data-nosnippet>393</a>            <span class="kw">let </span>wanted = (ctx.client.supports_push()
-<a href=#394 id=394 data-nosnippet>394</a>                &amp;&amp; ctx.settings().is_none_or(|s| s.push_enabled))
-<a href=#395 id=395 data-nosnippet>395</a>            .then(|| (ctx.anchor.trust_version(), ctx.certificate_generation));
-<a href=#396 id=396 data-nosnippet>396</a>            <span class="kw">if </span>wanted != stream_trust {
-<a href=#397 id=397 data-nosnippet>397</a>                streams.shutdown().<span class="kw">await</span>;
-<a href=#398 id=398 data-nosnippet>398</a>                <span class="kw">if </span>wanted.is_some() {
-<a href=#399 id=399 data-nosnippet>399</a>                    streams.spawn(push::listen(
-<a href=#400 id=400 data-nosnippet>400</a>                        ctx.client.clone(),
-<a href=#401 id=401 data-nosnippet>401</a>                        ctx.cache.clone(),
-<a href=#402 id=402 data-nosnippet>402</a>                        nudge.clone(),
-<a href=#403 id=403 data-nosnippet>403</a>                        rapid.clone(),
-<a href=#404 id=404 data-nosnippet>404</a>                    ));
-<a href=#405 id=405 data-nosnippet>405</a>                }
-<a href=#406 id=406 data-nosnippet>406</a>                stream_trust = wanted;
-<a href=#407 id=407 data-nosnippet>407</a>            }
-<a href=#408 id=408 data-nosnippet>408</a>        }
-<a href=#409 id=409 data-nosnippet>409</a>        <span class="kw">if </span>rapid.swap(<span class="bool-val">false</span>, std::sync::atomic::Ordering::AcqRel) {
-<a href=#410 id=410 data-nosnippet>410</a>            rapid_until = <span class="prelude-val">Some</span>(tokio::time::Instant::now() + std::time::Duration::from_secs(<span class="number">300</span>));
-<a href=#411 id=411 data-nosnippet>411</a>        }
-<a href=#412 id=412 data-nosnippet>412</a>
-<a href=#413 id=413 data-nosnippet>413</a>        <span class="kw">let </span>wait = <span class="kw">match </span><span class="kw-2">&amp;</span>round {
-<a href=#414 id=414 data-nosnippet>414</a>            Round::Ok { interval: i, .. } =&gt; {
-<a href=#415 id=415 data-nosnippet>415</a>                failures = <span class="number">0</span>;
-<a href=#416 id=416 data-nosnippet>416</a>                interval = <span class="kw-2">*</span>i;
-<a href=#417 id=417 data-nosnippet>417</a>                <span class="kw">if </span>rapid_until.is_some_and(|until| until &gt; tokio::time::Instant::now()) {
-<a href=#418 id=418 data-nosnippet>418</a>                    std::time::Duration::from_secs(<span class="number">5</span>)
-<a href=#419 id=419 data-nosnippet>419</a>                } <span class="kw">else </span>{
-<a href=#420 id=420 data-nosnippet>420</a>                    checkin::jittered(
-<a href=#421 id=421 data-nosnippet>421</a>                        interval,
-<a href=#422 id=422 data-nosnippet>422</a>                        checkin::random_unit(),
-<a href=#423 id=423 data-nosnippet>423</a>                        ctx.settings().map_or(<span class="number">20</span>, |s| s.jitter_pct),
-<a href=#424 id=424 data-nosnippet>424</a>                    )
-<a href=#425 id=425 data-nosnippet>425</a>                }
-<a href=#426 id=426 data-nosnippet>426</a>            }
-<a href=#427 id=427 data-nosnippet>427</a>            Round::Retry { reason, after } =&gt; {
-<a href=#428 id=428 data-nosnippet>428</a>                <span class="macro">tracing::warn!</span>(reason, failures, <span class="string">"check-in failed"</span>);
-<a href=#429 id=429 data-nosnippet>429</a>                <span class="kw">let </span>backoff = checkin::backoff(failures, interval, checkin::random_unit());
-<a href=#430 id=430 data-nosnippet>430</a>                failures = failures.saturating_add(<span class="number">1</span>);
-<a href=#431 id=431 data-nosnippet>431</a>                after.map_or(backoff, |a| a.max(backoff))
-<a href=#432 id=432 data-nosnippet>432</a>            }
-<a href=#433 id=433 data-nosnippet>433</a>            Round::Rejected =&gt; <span class="kw">return </span>round,
-<a href=#434 id=434 data-nosnippet>434</a>        };
-<a href=#435 id=435 data-nosnippet>435</a>        <span class="kw">let </span>sleep = tokio::time::sleep(wait);
-<a href=#436 id=436 data-nosnippet>436</a>        <span class="macro">tokio::pin!</span>(sleep);
-<a href=#437 id=437 data-nosnippet>437</a>        <span class="macro">tokio::select!</span> {
-<a href=#438 id=438 data-nosnippet>438</a>            () = <span class="kw-2">&amp;mut </span>sleep =&gt; {}
-<a href=#439 id=439 data-nosnippet>439</a>            () = <span class="kw">async </span>{
-<a href=#440 id=440 data-nosnippet>440</a>                nudge.notified().<span class="kw">await</span>;
-<a href=#441 id=441 data-nosnippet>441</a>                <span class="comment">// Never more often than the gap, so a flapping subsystem
-<a href=#442 id=442 data-nosnippet>442</a>                // cannot turn check-ins into a flood.
-<a href=#443 id=443 data-nosnippet>443</a>                </span>tokio::time::sleep(checkin::MIN_NUDGE_GAP).<span class="kw">await</span>;
-<a href=#444 id=444 data-nosnippet>444</a>            }, <span class="kw">if </span>nudgeable =&gt; {}
-<a href=#445 id=445 data-nosnippet>445</a>            () = <span class="kw-2">&amp;mut </span>stop =&gt; <span class="kw">return </span>round,
-<a href=#446 id=446 data-nosnippet>446</a>        }
-<a href=#447 id=447 data-nosnippet>447</a>    }
-<a href=#448 id=448 data-nosnippet>448</a>}
+<a href=#268 id=268 data-nosnippet>268</a>    context_with_environment(
+<a href=#269 id=269 data-nosnippet>269</a>        identity,
+<a href=#270 id=270 data-nosnippet>270</a>        store,
+<a href=#271 id=271 data-nosnippet>271</a>        config,
+<a href=#272 id=272 data-nosnippet>272</a>        trust,
+<a href=#273 id=273 data-nosnippet>273</a>        cache,
+<a href=#274 id=274 data-nosnippet>274</a>        now,
+<a href=#275 id=275 data-nosnippet>275</a>        Box::new(<span class="kw">crate</span>::platform::StdEnvironment::for_check_in()),
+<a href=#276 id=276 data-nosnippet>276</a>    )
+<a href=#277 id=277 data-nosnippet>277</a>}
+<a href=#278 id=278 data-nosnippet>278</a>
+<a href=#279 id=279 data-nosnippet>279</a><span class="kw">fn </span>context_with_environment(
+<a href=#280 id=280 data-nosnippet>280</a>    identity: <span class="kw-2">&amp;</span>Identity,
+<a href=#281 id=281 data-nosnippet>281</a>    store: IdentityStore,
+<a href=#282 id=282 data-nosnippet>282</a>    config: <span class="kw-2">&amp;</span>CommsConfig,
+<a href=#283 id=283 data-nosnippet>283</a>    trust: <span class="prelude-ty">Option</span>&lt;SharedTrust&gt;,
+<a href=#284 id=284 data-nosnippet>284</a>    cache: <span class="prelude-ty">Option</span>&lt;Arc&lt;PolicyCache&gt;&gt;,
+<a href=#285 id=285 data-nosnippet>285</a>    now: Timestamp,
+<a href=#286 id=286 data-nosnippet>286</a>    environment: Box&lt;<span class="kw">dyn </span>palisade_core::platform::Environment + Send + Sync&gt;,
+<a href=#287 id=287 data-nosnippet>287</a>) -&gt; <span class="prelude-ty">Result</span>&lt;CheckInContext, StartError&gt; {
+<a href=#288 id=288 data-nosnippet>288</a>    <span class="kw">let </span>(anchor, set) = anchor_of(identity, now)<span class="question-mark">?</span>;
+<a href=#289 id=289 data-nosnippet>289</a>    <span class="kw">let </span>endpoint = Endpoint::parse(<span class="kw-2">&amp;</span>identity.checkin_url).map_err(StartError::BadIdentity)<span class="question-mark">?</span>;
+<a href=#290 id=290 data-nosnippet>290</a>    <span class="kw">let </span>trust = <span class="kw">match </span>trust {
+<a href=#291 id=291 data-nosnippet>291</a>        <span class="prelude-val">Some</span>(t) =&gt; {
+<a href=#292 id=292 data-nosnippet>292</a>            t.store(Arc::new(set));
+<a href=#293 id=293 data-nosnippet>293</a>            t
+<a href=#294 id=294 data-nosnippet>294</a>        }
+<a href=#295 id=295 data-nosnippet>295</a>        <span class="prelude-val">None </span>=&gt; Arc::new(ArcSwap::from_pointee(set)),
+<a href=#296 id=296 data-nosnippet>296</a>    };
+<a href=#297 id=297 data-nosnippet>297</a>    <span class="kw">let </span>shared_cert = tls::SharedClientIdentity::new(identity.chain.clone(), identity.key.clone());
+<a href=#298 id=298 data-nosnippet>298</a>    <span class="kw">let </span>tls = tls::enrolled_config(trust.clone(), shared_cert.clone())
+<a href=#299 id=299 data-nosnippet>299</a>        .map_err(StartError::BadIdentity)<span class="question-mark">?</span>;
+<a href=#300 id=300 data-nosnippet>300</a>    <span class="kw">let </span>store = Arc::new(store);
+<a href=#301 id=301 data-nosnippet>301</a>    <span class="kw">let </span>renew_store = Arc::clone(<span class="kw-2">&amp;</span>store);
+<a href=#302 id=302 data-nosnippet>302</a>    <span class="kw">let </span>origin = store.image_origin().unwrap_or_else(|e| {
+<a href=#303 id=303 data-nosnippet>303</a>        <span class="macro">tracing::warn!</span>(error=%e,<span class="string">"cannot read clone provenance"</span>);
+<a href=#304 id=304 data-nosnippet>304</a>        <span class="prelude-val">None
+<a href=#305 id=305 data-nosnippet>305</a>    </span>});
+<a href=#306 id=306 data-nosnippet>306</a>    <span class="kw">let </span>client = Client::new(endpoint, tls, config.proxy.clone())
+<a href=#307 id=307 data-nosnippet>307</a>        .with_bypass(config.no_proxy.clone())
+<a href=#308 id=308 data-nosnippet>308</a>        .with_image_origin(origin)
+<a href=#309 id=309 data-nosnippet>309</a>        .with_event_owner(<span class="kw">crate</span>::pipeline::core::EventOwner {
+<a href=#310 id=310 data-nosnippet>310</a>            tenant: identity.tenant,
+<a href=#311 id=311 data-nosnippet>311</a>            device: identity.device,
+<a href=#312 id=312 data-nosnippet>312</a>        });
+<a href=#313 id=313 data-nosnippet>313</a>    <span class="prelude-val">Ok</span>(CheckInContext {
+<a href=#314 id=314 data-nosnippet>314</a>        client,
+<a href=#315 id=315 data-nosnippet>315</a>        anchor,
+<a href=#316 id=316 data-nosnippet>316</a>        trust,
+<a href=#317 id=317 data-nosnippet>317</a>        cache,
+<a href=#318 id=318 data-nosnippet>318</a>        on_trust: Box::new(<span class="kw">move </span>|envelope| {
+<a href=#319 id=319 data-nosnippet>319</a>            <span class="kw">if let </span><span class="prelude-val">Err</span>(e) = store.update_trust_set(envelope) {
+<a href=#320 id=320 data-nosnippet>320</a>                <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"the new trust set could not be stored"</span>);
+<a href=#321 id=321 data-nosnippet>321</a>            }
+<a href=#322 id=322 data-nosnippet>322</a>        }),
+<a href=#323 id=323 data-nosnippet>323</a>        environment,
+<a href=#324 id=324 data-nosnippet>324</a>        clock_skew: <span class="bool-val">false</span>,
+<a href=#325 id=325 data-nosnippet>325</a>        certificate_generation: <span class="number">0</span>,
+<a href=#326 id=326 data-nosnippet>326</a>        started: std::time::Instant::now(),
+<a href=#327 id=327 data-nosnippet>327</a>        mode: <span class="prelude-val">None</span>,
+<a href=#328 id=328 data-nosnippet>328</a>        repo: repo::fileid_lib_version().map(|lib| {
+<a href=#329 id=329 data-nosnippet>329</a>            repo::RepoSync::new(
+<a href=#330 id=330 data-nosnippet>330</a>                repo::Outbox::new(lib),
+<a href=#331 id=331 data-nosnippet>331</a>                repo::policy::FileUploadPolicy::default(),
+<a href=#332 id=332 data-nosnippet>332</a>                Box::new(repo::NoFiles) <span class="kw">as </span>Box&lt;<span class="kw">dyn </span>repo::FileAccess&gt;,
+<a href=#333 id=333 data-nosnippet>333</a>            )
+<a href=#334 id=334 data-nosnippet>334</a>        }),
+<a href=#335 id=335 data-nosnippet>335</a>        inventory: <span class="prelude-val">None</span>,
+<a href=#336 id=336 data-nosnippet>336</a>        inventory_worker: <span class="prelude-val">None</span>,
+<a href=#337 id=337 data-nosnippet>337</a>        last_identity_sync: <span class="prelude-val">None</span>,
+<a href=#338 id=338 data-nosnippet>338</a>        last_inventory_sync: <span class="prelude-val">None</span>,
+<a href=#339 id=339 data-nosnippet>339</a>        metered: checkin::cellular,
+<a href=#340 id=340 data-nosnippet>340</a>        health: <span class="prelude-val">None</span>,
+<a href=#341 id=341 data-nosnippet>341</a>        device_id: <span class="prelude-val">Some</span>(identity.device),
+<a href=#342 id=342 data-nosnippet>342</a>        current_leaf_der: identity.chain.first().cloned(),
+<a href=#343 id=343 data-nosnippet>343</a>        client_cert: <span class="prelude-val">Some</span>(shared_cert),
+<a href=#344 id=344 data-nosnippet>344</a>        on_renewed: <span class="prelude-val">Some</span>(Box::new(<span class="kw">move </span>|chain, pkcs8| {
+<a href=#345 id=345 data-nosnippet>345</a>            renew_store.update_certificate(chain, pkcs8)
+<a href=#346 id=346 data-nosnippet>346</a>        })),
+<a href=#347 id=347 data-nosnippet>347</a>        guard: <span class="prelude-val">None</span>,
+<a href=#348 id=348 data-nosnippet>348</a>        on_server_time: <span class="prelude-val">None</span>,
+<a href=#349 id=349 data-nosnippet>349</a>        pending_revocation_acks: Vec::new(),
+<a href=#350 id=350 data-nosnippet>350</a>    })
+<a href=#351 id=351 data-nosnippet>351</a>}
+<a href=#352 id=352 data-nosnippet>352</a>
+<a href=#353 id=353 data-nosnippet>353</a><span class="attr">#[cfg(any(windows, test))]
+<a href=#354 id=354 data-nosnippet>354</a></span><span class="kw">async fn </span>interface_nudges(
+<a href=#355 id=355 data-nosnippet>355</a>    <span class="kw-2">mut </span>changes: tokio::sync::watch::Receiver&lt;()&gt;,
+<a href=#356 id=356 data-nosnippet>356</a>    nudge: Arc&lt;tokio::sync::Notify&gt;,
+<a href=#357 id=357 data-nosnippet>357</a>    network_changed: <span class="kw">impl </span>Fn(),
+<a href=#358 id=358 data-nosnippet>358</a>) {
+<a href=#359 id=359 data-nosnippet>359</a>    <span class="kw">let </span><span class="kw-2">mut </span>next = tokio::time::Instant::now();
+<a href=#360 id=360 data-nosnippet>360</a>    <span class="kw">while </span>changes.changed().<span class="kw">await</span>.is_ok() {
+<a href=#361 id=361 data-nosnippet>361</a>        tokio::time::sleep_until(next).<span class="kw">await</span>;
+<a href=#362 id=362 data-nosnippet>362</a>        changes.borrow_and_update();
+<a href=#363 id=363 data-nosnippet>363</a>        network_changed();
+<a href=#364 id=364 data-nosnippet>364</a>        nudge.notify_one();
+<a href=#365 id=365 data-nosnippet>365</a>        next = tokio::time::Instant::now() + std::time::Duration::from_secs(<span class="number">30</span>);
+<a href=#366 id=366 data-nosnippet>366</a>    }
+<a href=#367 id=367 data-nosnippet>367</a>}
+<a href=#368 id=368 data-nosnippet>368</a>
+<a href=#369 id=369 data-nosnippet>369</a><span class="doccomment">/// Checks in until `stop` resolves, sleeping between rounds. `now` gives
+<a href=#370 id=370 data-nosnippet>370</a>/// trusted time. A `nudge` cuts the wait after a successful round short for
+<a href=#371 id=371 data-nosnippet>371</a>/// a priority check-in (#67: health got worse), at most once per
+<a href=#372 id=372 data-nosnippet>372</a>/// [`checkin::MIN_NUDGE_GAP`]. It never shortens the backoff or
+<a href=#373 id=373 data-nosnippet>373</a>/// `Retry-After` wait after a failed round; a nudge that arrives then is
+<a href=#374 id=374 data-nosnippet>374</a>/// kept for the wait after the next successful round.
+<a href=#375 id=375 data-nosnippet>375</a></span><span class="kw">pub async fn </span>run(
+<a href=#376 id=376 data-nosnippet>376</a>    <span class="kw-2">mut </span>ctx: CheckInContext,
+<a href=#377 id=377 data-nosnippet>377</a>    now: <span class="kw">impl </span>Fn() -&gt; Timestamp,
+<a href=#378 id=378 data-nosnippet>378</a>    stop: <span class="kw">impl </span>std::future::Future&lt;Output = ()&gt;,
+<a href=#379 id=379 data-nosnippet>379</a>    nudge: <span class="prelude-ty">Option</span>&lt;Arc&lt;tokio::sync::Notify&gt;&gt;,
+<a href=#380 id=380 data-nosnippet>380</a>) -&gt; Round {
+<a href=#381 id=381 data-nosnippet>381</a>    ctx.inventory_worker = <span class="prelude-val">Some</span>(tokio::task::JoinSet::new());
+<a href=#382 id=382 data-nosnippet>382</a>    <span class="kw">let </span>nudge = nudge.unwrap_or_default();
+<a href=#383 id=383 data-nosnippet>383</a>    <span class="attr">#[cfg(windows)]
+<a href=#384 id=384 data-nosnippet>384</a>    </span><span class="kw">let </span><span class="kw-2">mut </span>interface_watch = tokio::task::JoinSet::new();
+<a href=#385 id=385 data-nosnippet>385</a>    <span class="attr">#[cfg(windows)]
+<a href=#386 id=386 data-nosnippet>386</a>    </span><span class="kw">match </span><span class="kw">crate</span>::ffi::network::Subscription::open() {
+<a href=#387 id=387 data-nosnippet>387</a>        <span class="prelude-val">Ok</span>((registration, changes)) =&gt; {
+<a href=#388 id=388 data-nosnippet>388</a>            <span class="kw">let </span>nudge = nudge.clone();
+<a href=#389 id=389 data-nosnippet>389</a>            <span class="kw">let </span>client = ctx.client.clone();
+<a href=#390 id=390 data-nosnippet>390</a>            interface_watch.spawn(<span class="kw">async move </span>{
+<a href=#391 id=391 data-nosnippet>391</a>                <span class="kw">let </span>_registration = registration;
+<a href=#392 id=392 data-nosnippet>392</a>                interface_nudges(changes, nudge, || client.network_changed()).<span class="kw">await</span>;
+<a href=#393 id=393 data-nosnippet>393</a>            });
+<a href=#394 id=394 data-nosnippet>394</a>        }
+<a href=#395 id=395 data-nosnippet>395</a>        <span class="prelude-val">Err</span>(error) =&gt; <span class="macro">tracing::warn!</span>(%error, <span class="string">"interface-change notifications unavailable"</span>),
+<a href=#396 id=396 data-nosnippet>396</a>    }
+<a href=#397 id=397 data-nosnippet>397</a>    <span class="macro">tokio::pin!</span>(stop);
+<a href=#398 id=398 data-nosnippet>398</a>    <span class="kw">let </span><span class="kw-2">mut </span>interval = checkin::DEFAULT_INTERVAL;
+<a href=#399 id=399 data-nosnippet>399</a>    <span class="kw">let </span><span class="kw-2">mut </span>streams = tokio::task::JoinSet::new();
+<a href=#400 id=400 data-nosnippet>400</a>    <span class="kw">let </span><span class="kw-2">mut </span>stream_trust = <span class="prelude-val">None</span>;
+<a href=#401 id=401 data-nosnippet>401</a>    <span class="kw">let </span>rapid = Arc::new(std::sync::atomic::AtomicBool::new(<span class="bool-val">false</span>));
+<a href=#402 id=402 data-nosnippet>402</a>    <span class="kw">let </span><span class="kw-2">mut </span>rapid_until = <span class="prelude-val">None</span>;
+<a href=#403 id=403 data-nosnippet>403</a>    <span class="kw">let </span><span class="kw-2">mut </span>failures = <span class="number">0u32</span>;
+<a href=#404 id=404 data-nosnippet>404</a>    <span class="kw">loop </span>{
+<a href=#405 id=405 data-nosnippet>405</a>        <span class="kw">let </span>round = ctx.round(now()).<span class="kw">await</span>;
+<a href=#406 id=406 data-nosnippet>406</a>        <span class="kw">let </span>nudgeable = <span class="macro">matches!</span>(round, Round::Ok { .. });
+<a href=#407 id=407 data-nosnippet>407</a>        <span class="kw">if </span>nudgeable {
+<a href=#408 id=408 data-nosnippet>408</a>            <span class="kw">let </span>wanted = (ctx.client.supports_push()
+<a href=#409 id=409 data-nosnippet>409</a>                &amp;&amp; ctx.settings().is_none_or(|s| s.push_enabled))
+<a href=#410 id=410 data-nosnippet>410</a>            .then(|| (ctx.anchor.trust_version(), ctx.certificate_generation));
+<a href=#411 id=411 data-nosnippet>411</a>            <span class="kw">if </span>wanted != stream_trust {
+<a href=#412 id=412 data-nosnippet>412</a>                streams.shutdown().<span class="kw">await</span>;
+<a href=#413 id=413 data-nosnippet>413</a>                <span class="kw">if </span>wanted.is_some() {
+<a href=#414 id=414 data-nosnippet>414</a>                    streams.spawn(push::listen(
+<a href=#415 id=415 data-nosnippet>415</a>                        ctx.client.clone(),
+<a href=#416 id=416 data-nosnippet>416</a>                        ctx.cache.clone(),
+<a href=#417 id=417 data-nosnippet>417</a>                        nudge.clone(),
+<a href=#418 id=418 data-nosnippet>418</a>                        rapid.clone(),
+<a href=#419 id=419 data-nosnippet>419</a>                    ));
+<a href=#420 id=420 data-nosnippet>420</a>                }
+<a href=#421 id=421 data-nosnippet>421</a>                stream_trust = wanted;
+<a href=#422 id=422 data-nosnippet>422</a>            }
+<a href=#423 id=423 data-nosnippet>423</a>        }
+<a href=#424 id=424 data-nosnippet>424</a>        <span class="kw">if </span>rapid.swap(<span class="bool-val">false</span>, std::sync::atomic::Ordering::AcqRel) {
+<a href=#425 id=425 data-nosnippet>425</a>            rapid_until = <span class="prelude-val">Some</span>(tokio::time::Instant::now() + std::time::Duration::from_secs(<span class="number">300</span>));
+<a href=#426 id=426 data-nosnippet>426</a>        }
+<a href=#427 id=427 data-nosnippet>427</a>
+<a href=#428 id=428 data-nosnippet>428</a>        <span class="kw">let </span>wait = <span class="kw">match </span><span class="kw-2">&amp;</span>round {
+<a href=#429 id=429 data-nosnippet>429</a>            Round::Ok { interval: i, .. } =&gt; {
+<a href=#430 id=430 data-nosnippet>430</a>                failures = <span class="number">0</span>;
+<a href=#431 id=431 data-nosnippet>431</a>                interval = <span class="kw-2">*</span>i;
+<a href=#432 id=432 data-nosnippet>432</a>                <span class="kw">if </span>rapid_until.is_some_and(|until| until &gt; tokio::time::Instant::now()) {
+<a href=#433 id=433 data-nosnippet>433</a>                    std::time::Duration::from_secs(<span class="number">5</span>)
+<a href=#434 id=434 data-nosnippet>434</a>                } <span class="kw">else </span>{
+<a href=#435 id=435 data-nosnippet>435</a>                    checkin::jittered(
+<a href=#436 id=436 data-nosnippet>436</a>                        interval,
+<a href=#437 id=437 data-nosnippet>437</a>                        checkin::random_unit(),
+<a href=#438 id=438 data-nosnippet>438</a>                        ctx.settings().map_or(<span class="number">20</span>, |s| s.jitter_pct),
+<a href=#439 id=439 data-nosnippet>439</a>                    )
+<a href=#440 id=440 data-nosnippet>440</a>                }
+<a href=#441 id=441 data-nosnippet>441</a>            }
+<a href=#442 id=442 data-nosnippet>442</a>            Round::Retry { reason, after } =&gt; {
+<a href=#443 id=443 data-nosnippet>443</a>                <span class="macro">tracing::warn!</span>(reason, failures, <span class="string">"check-in failed"</span>);
+<a href=#444 id=444 data-nosnippet>444</a>                <span class="kw">let </span>backoff = checkin::backoff(failures, interval, checkin::random_unit());
+<a href=#445 id=445 data-nosnippet>445</a>                failures = failures.saturating_add(<span class="number">1</span>);
+<a href=#446 id=446 data-nosnippet>446</a>                after.map_or(backoff, |a| a.max(backoff))
+<a href=#447 id=447 data-nosnippet>447</a>            }
+<a href=#448 id=448 data-nosnippet>448</a>            Round::Rejected =&gt; <span class="kw">return </span>round,
+<a href=#449 id=449 data-nosnippet>449</a>        };
+<a href=#450 id=450 data-nosnippet>450</a>        <span class="kw">let </span>sleep = tokio::time::sleep(wait);
+<a href=#451 id=451 data-nosnippet>451</a>        <span class="macro">tokio::pin!</span>(sleep);
+<a href=#452 id=452 data-nosnippet>452</a>        <span class="macro">tokio::select!</span> {
+<a href=#453 id=453 data-nosnippet>453</a>            () = <span class="kw-2">&amp;mut </span>sleep =&gt; {}
+<a href=#454 id=454 data-nosnippet>454</a>            () = <span class="kw">async </span>{
+<a href=#455 id=455 data-nosnippet>455</a>                nudge.notified().<span class="kw">await</span>;
+<a href=#456 id=456 data-nosnippet>456</a>                <span class="comment">// Never more often than the gap, so a flapping subsystem
+<a href=#457 id=457 data-nosnippet>457</a>                // cannot turn check-ins into a flood.
+<a href=#458 id=458 data-nosnippet>458</a>                </span>tokio::time::sleep(checkin::MIN_NUDGE_GAP).<span class="kw">await</span>;
+<a href=#459 id=459 data-nosnippet>459</a>            }, <span class="kw">if </span>nudgeable =&gt; {}
+<a href=#460 id=460 data-nosnippet>460</a>            () = <span class="kw-2">&amp;mut </span>stop =&gt; <span class="kw">return </span>round,
+<a href=#461 id=461 data-nosnippet>461</a>        }
+<a href=#462 id=462 data-nosnippet>462</a>    }
+<a href=#463 id=463 data-nosnippet>463</a>}
 </code></pre></div></section></main></body></html>

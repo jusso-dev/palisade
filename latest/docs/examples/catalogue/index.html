@@ -36,7 +36,7 @@
             const path_to_root = "../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../searchindex-d4dbb0d5.js";
+            window.path_to_searchindex_js = "../../../searchindex-390d9309.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../toc-5120532b.js"></script>
@@ -206,7 +206,9 @@ checks references across categories, and emits entries in ID order.</p>
 asset <code>catalogue.signed.json</code>. Supply a dedicated P-384 key in PKCS#8 DER format from
 the signing account. Use <code>-</code> for the key path to read the DER from standard input.
 Publish the release and distribute its public key through the
-organisation's trusted configuration. The importer verifies the signature before staging.</p>
+organisation's trusted configuration. Both offline import and scheduled refresh verify
+the signature and stage the release. An administrator reviews the diff and accepts
+the staged revision before it affects matching, ratings or recommendation holds.</p>
 <h2 id="contributing-a-data-entry"><a class="header" href="#contributing-a-data-entry">Contributing a data entry</a></h2>
 <p>The <a href="https://github.com/jusso-dev/palisade-catalogue">public data repository</a> contains
 named products, per-entry evidence, and licence and attribution files.

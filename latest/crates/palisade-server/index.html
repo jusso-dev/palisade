@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-d4dbb0d5.js";
+            window.path_to_searchindex_js = "../../searchindex-390d9309.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-5120532b.js"></script>
@@ -622,14 +622,16 @@ items (<code>intake</code>): <code>proposed</code>, or <code>held</code> when a 
 dismissal hides, or that were already decided, are left out. Reviewers <code>approve</code>, <code>reject</code>, <code>hold</code>,
 <code>dismiss</code> (scope: this recommendation, its cluster, or its files forever) and <code>restore</code>; reject,
 hold, dismiss and revert need a reason. An item with a <code>block</code> result can never be approved. A held
-item needs two approvals by different people. Editing an item clears its approvals. Every action
+item needs two approvals by different people. A reviewer can request a hold with a reason
+through the development review action endpoint. It survives edits, subsequent recommendation
+runs and dismissal followed by restoration. Editing an item clears its approvals. Every action
 returns an attributed history entry carrying the guardrail and replay summary at the time.
 <code>apply</code> puts approved items into one draft, with <code>approved_by</code>, <code>approved_at</code> and a justification
 on each rule; <code>revert</code> undoes a recorded change with a forward draft.</p>
 <p>Auto-apply is <strong>off by default</strong> (<code>Mode::Disabled</code>) and opt-in per group (<code>Mode::AutoApply</code>). It
 picks only items that:</p>
 <ul>
-<li>have no <code>block</code> or <code>hold</code> result (and no <code>warn</code> result, unless allowed);</li>
+<li>have neither a reviewer hold nor a <code>block</code> or <code>hold</code> guardrail result (warnings require opt-in);</li>
 <li>use hash or publisher + product + version rules (settings naming any weaker identity are
 refused);</li>
 <li>go to a named destination group (the global group only if allowed);</li>
@@ -666,9 +668,11 @@ included. The combined rating is the risk if it is higher than the business valu
 recommendations for priority-review categories (remote access, file transfer, password
 managers, AI assistants, games, interpreters, admin tools), end-of-life entries, files below
 the supported version, and combined ratings of 8 or more. <code>G018</code> blocks known malicious tools.</li>
-<li><strong>Updates</strong> carry a P-384 signature from a pinned catalogue content key. The default
-<code>notify_only</code> policy stages a signed release for review. <code>auto_accept</code> accepts verified
-updates and <code>off</code> disables staging. All modes preserve local overrides.</li>
+<li><strong>Updates</strong> carry a P-384 signature from a pinned catalogue content key. Under the default
+<code>notify_only</code> policy, both offline imports and scheduled downloads stage verified releases.
+An administrator must accept the reviewed revision before it changes ratings or holds.
+Older settings containing <code>auto_accept</code> load as <code>notify_only</code>. The <code>off</code> setting disables
+staging. Existing accepted releases and tenant overrides survive the upgrade.</li>
 <li><strong>Identity-only entries</strong> declare <code>unassessed: true</code> and omit both ratings. The inbox
 prioritises these matches and G017 holds any recommendation.</li>
 </ul>
@@ -734,6 +738,23 @@ The bearer token in the development directory's <code>inventory-admin.token</cod
 requires that exact group. The JSON array contains <code>sha256</code> and <code>devices_present</code>.
 Development agent check-ins continue to write inventory in memory. Production <code>serve</code>
 requires an operator token provider before it can mount this endpoint.</p>
+<h3 id="device-health"><a class="header" href="#device-health">Device health</a></h3>
+<p>The admin listener serves <code>GET /api/v1/devices/{device}/health</code>. A bearer
+token needs <code>health:tenant_read</code> or <code>health:group_read:UUID</code> for the
+device's current group. The endpoint resolves the tenant from the token and
+returns HTTP 404 for unknown devices, revoked devices, devices outside the
+granted group or tenant, and devices awaiting their first check-in.</p>
+<p>The JSON response contains the latest coarse <code>summary</code> and its server
+receipt time <code>received_at</code>. The <code>detail</code> and <code>detail_at</code> fields refer to
+the latest check-in that included bounded diagnostics. Older agents can
+send just the summary. Both detail fields are null until the first detailed
+report arrives. The server scrubs diagnostic credentials before storage.</p>
+<p><code>dev-server</code> issues a private <code>health-admin.token</code> in its development
+directory. It stores one snapshot per enrolled device in memory by default.
+Pass <code>--health-db-config PATH</code> to store health in a migrated development
+database containing the development tenant. Development enrolments and
+their certificates remain specific to that server instance. Production
+composition requires the enrolment service and an operator token provider.</p>
 <p><code>palisade_server::analytics</code> (<a href="https://github.com/jusso-dev/palisade/issues/76">#76</a>) computes,
 from the evidence, the applications, the policy and agents' rule hit reports, with the time given
 by the caller:</p>
@@ -919,10 +940,16 @@ Proposals go through review (#75), and nothing is applied.</li>
 <li><strong>Imported baselines are weaker.</strong> An offline-scan baseline has confidence 60, below the agent's
 100, and never records a trusted signer. Its proposals, like those from a partial baseline, are
 never auto-approvable and always get a <code>hold</code> guardrail result.</li>
-<li><strong>Inventories are partial today.</strong> The server reads a device's files from the file repository's
-observations (#64) and from events. A device sends an observation only with an identity the
-repository lacked, so drift never reports <code>missing</code> for such an inventory
-(<code>missing_unknown: true</code>).</li>
+<li><strong>Trust-source preview.</strong> Set <code>meta.arch</code> when capturing an enrolled device or template. On
+the development server, POST <code>{"target_arch":"x64"}</code> as JSON to
+<code>/dev/v1/baselines/{id}/trust-source</code>. A complete capture of matching architecture returns
+validated publisher-and-product rules, SHA-256 rules for the remaining files, counts of both,
+skipped entries and a warning above 10,000 distinct remainder hashes. The response is a preview.
+An administrator still chooses which rules to put in a policy draft.</li>
+<li><strong>Inventory completeness.</strong> A committed full upload can support a trust-source preview and
+missing-file drift. With only repository observations or events, the server marks the capture
+partial and reports <code>missing_unknown: true</code>. Partial captures and offline imports remain
+available for recommendation review.</li>
 </ul>
 <p>Baselines, report definitions and runs are kept behind <code>BaselineStore</code>: in memory, or in Postgres
 in <code>baseline</code>, <code>baseline_entry</code>, <code>drift_report</code> and <code>drift_run</code> (migration <code>0008</code>, row-level

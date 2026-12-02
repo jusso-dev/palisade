@@ -58,46 +58,46 @@
 <a href=#58 id=58 data-nosnippet>58</a>    serde_json::from_slice(<span class="kw-2">&amp;</span>bytes).map_err(|e| e.to_string())
 <a href=#59 id=59 data-nosnippet>59</a>}
 <a href=#60 id=60 data-nosnippet>60</a>
-<a href=#61 id=61 data-nosnippet>61</a><span class="kw">async fn </span>refresh(
+<a href=#61 id=61 data-nosnippet>61</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">async fn </span>refresh(
 <a href=#62 id=62 data-nosnippet>62</a>    store: <span class="kw-2">&amp;</span>Store,
 <a href=#63 id=63 data-nosnippet>63</a>    tenant: TenantId,
 <a href=#64 id=64 data-nosnippet>64</a>    keys: <span class="kw-2">&amp;</span>[PublicKey],
-<a href=#65 id=65 data-nosnippet>65</a>    url: <span class="kw-2">&amp;</span>str,
+<a href=#65 id=65 data-nosnippet>65</a>    fetch_release: <span class="kw">impl </span>FnOnce() -&gt; <span class="prelude-ty">Result</span>&lt;Release, String&gt; + Send + <span class="lifetime">'static</span>,
 <a href=#66 id=66 data-nosnippet>66</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(), String&gt; {
 <a href=#67 id=67 data-nosnippet>67</a>    <span class="kw">let </span><span class="kw-2">mut </span>snapshot = store.read(tenant).<span class="kw">await</span>.map_err(|e| e.to_string())<span class="question-mark">?</span>;
 <a href=#68 id=68 data-nosnippet>68</a>    <span class="kw">if </span>snapshot.state.auto_update == AutoUpdate::Off {
 <a href=#69 id=69 data-nosnippet>69</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(());
 <a href=#70 id=70 data-nosnippet>70</a>    }
-<a href=#71 id=71 data-nosnippet>71</a>    <span class="kw">let </span>url = url.to_owned();
-<a href=#72 id=72 data-nosnippet>72</a>    <span class="kw">let </span>release = tokio::task::spawn_blocking(<span class="kw">move </span>|| fetch(<span class="kw-2">&amp;</span>url))
-<a href=#73 id=73 data-nosnippet>73</a>        .<span class="kw">await
-<a href=#74 id=74 data-nosnippet>74</a>        </span>.map_err(|e| e.to_string())<span class="question-mark">??</span>;
-<a href=#75 id=75 data-nosnippet>75</a>    <span class="comment">// Daily fetches of the same signed document do not invalidate a reviewer's revision.
-<a href=#76 id=76 data-nosnippet>76</a>    </span><span class="kw">if </span>[
-<a href=#77 id=77 data-nosnippet>77</a>        snapshot.state.pending.as_ref(),
-<a href=#78 id=78 data-nosnippet>78</a>        snapshot.state.accepted.as_ref(),
-<a href=#79 id=79 data-nosnippet>79</a>    ]
-<a href=#80 id=80 data-nosnippet>80</a>    .contains(<span class="kw-2">&amp;</span><span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>release.catalogue))
-<a href=#81 id=81 data-nosnippet>81</a>    {
-<a href=#82 id=82 data-nosnippet>82</a>        <span class="kw">return </span>release.verify(keys).map_err(|e| e.to_string());
-<a href=#83 id=83 data-nosnippet>83</a>    }
-<a href=#84 id=84 data-nosnippet>84</a>    release
-<a href=#85 id=85 data-nosnippet>85</a>        .stage(<span class="kw-2">&amp;mut </span>snapshot.state, keys)
-<a href=#86 id=86 data-nosnippet>86</a>        .map_err(|e| e.to_string())<span class="question-mark">?</span>;
-<a href=#87 id=87 data-nosnippet>87</a>    store
-<a href=#88 id=88 data-nosnippet>88</a>        .save(tenant, snapshot)
-<a href=#89 id=89 data-nosnippet>89</a>        .<span class="kw">await
-<a href=#90 id=90 data-nosnippet>90</a>        </span>.map_err(|e| e.to_string())<span class="question-mark">?
-<a href=#91 id=91 data-nosnippet>91</a>        </span>.ok_or(<span class="string">"catalogue changed during refresh"</span>)<span class="question-mark">?</span>;
-<a href=#92 id=92 data-nosnippet>92</a>    <span class="prelude-val">Ok</span>(())
-<a href=#93 id=93 data-nosnippet>93</a>}
-<a href=#94 id=94 data-nosnippet>94</a>
-<a href=#95 id=95 data-nosnippet>95</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">async fn </span>run(store: Arc&lt;Store&gt;, tenant: TenantId, keys: Vec&lt;PublicKey&gt;, url: String) {
-<a href=#96 id=96 data-nosnippet>96</a>    <span class="kw">let </span><span class="kw-2">mut </span>daily = tokio::time::interval(Duration::from_secs(<span class="number">24 </span>* <span class="number">60 </span>* <span class="number">60</span>));
-<a href=#97 id=97 data-nosnippet>97</a>    daily.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-<a href=#98 id=98 data-nosnippet>98</a>    <span class="kw">loop </span>{
-<a href=#99 id=99 data-nosnippet>99</a>        daily.tick().<span class="kw">await</span>;
-<a href=#100 id=100 data-nosnippet>100</a>        <span class="kw">if let </span><span class="prelude-val">Err</span>(e) = refresh(<span class="kw-2">&amp;</span>store, tenant, <span class="kw-2">&amp;</span>keys, <span class="kw-2">&amp;</span>url).<span class="kw">await </span>{
+<a href=#71 id=71 data-nosnippet>71</a>    <span class="kw">let </span>release = tokio::task::spawn_blocking(fetch_release)
+<a href=#72 id=72 data-nosnippet>72</a>        .<span class="kw">await
+<a href=#73 id=73 data-nosnippet>73</a>        </span>.map_err(|e| e.to_string())<span class="question-mark">??</span>;
+<a href=#74 id=74 data-nosnippet>74</a>    <span class="comment">// Daily fetches of the same signed document do not invalidate a reviewer's revision.
+<a href=#75 id=75 data-nosnippet>75</a>    </span><span class="kw">if </span>[
+<a href=#76 id=76 data-nosnippet>76</a>        snapshot.state.pending.as_ref(),
+<a href=#77 id=77 data-nosnippet>77</a>        snapshot.state.accepted.as_ref(),
+<a href=#78 id=78 data-nosnippet>78</a>    ]
+<a href=#79 id=79 data-nosnippet>79</a>    .contains(<span class="kw-2">&amp;</span><span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>release.catalogue))
+<a href=#80 id=80 data-nosnippet>80</a>    {
+<a href=#81 id=81 data-nosnippet>81</a>        <span class="kw">return </span>release.verify(keys).map_err(|e| e.to_string());
+<a href=#82 id=82 data-nosnippet>82</a>    }
+<a href=#83 id=83 data-nosnippet>83</a>    release
+<a href=#84 id=84 data-nosnippet>84</a>        .stage(<span class="kw-2">&amp;mut </span>snapshot.state, keys)
+<a href=#85 id=85 data-nosnippet>85</a>        .map_err(|e| e.to_string())<span class="question-mark">?</span>;
+<a href=#86 id=86 data-nosnippet>86</a>    store
+<a href=#87 id=87 data-nosnippet>87</a>        .save(tenant, snapshot)
+<a href=#88 id=88 data-nosnippet>88</a>        .<span class="kw">await
+<a href=#89 id=89 data-nosnippet>89</a>        </span>.map_err(|e| e.to_string())<span class="question-mark">?
+<a href=#90 id=90 data-nosnippet>90</a>        </span>.ok_or(<span class="string">"catalogue changed during refresh"</span>)<span class="question-mark">?</span>;
+<a href=#91 id=91 data-nosnippet>91</a>    <span class="prelude-val">Ok</span>(())
+<a href=#92 id=92 data-nosnippet>92</a>}
+<a href=#93 id=93 data-nosnippet>93</a>
+<a href=#94 id=94 data-nosnippet>94</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">async fn </span>run(store: Arc&lt;Store&gt;, tenant: TenantId, keys: Vec&lt;PublicKey&gt;, url: String) {
+<a href=#95 id=95 data-nosnippet>95</a>    <span class="kw">let </span><span class="kw-2">mut </span>daily = tokio::time::interval(Duration::from_secs(<span class="number">24 </span>* <span class="number">60 </span>* <span class="number">60</span>));
+<a href=#96 id=96 data-nosnippet>96</a>    daily.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+<a href=#97 id=97 data-nosnippet>97</a>    <span class="kw">loop </span>{
+<a href=#98 id=98 data-nosnippet>98</a>        daily.tick().<span class="kw">await</span>;
+<a href=#99 id=99 data-nosnippet>99</a>        <span class="kw">let </span>url = url.clone();
+<a href=#100 id=100 data-nosnippet>100</a>        <span class="kw">if let </span><span class="prelude-val">Err</span>(e) = refresh(<span class="kw-2">&amp;</span>store, tenant, <span class="kw-2">&amp;</span>keys, <span class="kw">move </span>|| fetch(<span class="kw-2">&amp;</span>url)).<span class="kw">await </span>{
 <a href=#101 id=101 data-nosnippet>101</a>            <span class="macro">tracing::warn!</span>(error = %e, <span class="string">"catalogue refresh failed"</span>);
 <a href=#102 id=102 data-nosnippet>102</a>        }
 <a href=#103 id=103 data-nosnippet>103</a>    }
