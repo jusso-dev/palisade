@@ -17,6 +17,8 @@
 #[path = "tls_compliance/assignment_arch.rs"]
 mod assignment_arch;
 mod common;
+#[path = "tls_compliance/device_modes.rs"]
+mod device_modes;
 #[path = "tls_compliance/events.rs"]
 mod events;
 #[path = "tls_compliance/inventory.rs"]

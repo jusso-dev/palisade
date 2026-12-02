@@ -4,16 +4,20 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use palisade_proto::comms::{KeyProtection, code};
-use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
+use palisade_policy::bundle::{Target, TargetScope};
+use palisade_policy::model::{Mode, ObjectType, mode::limits::DISCONNECTED_AFTER_POLLS};
+use palisade_proto::comms::{KeyProtection, ModeReport, code};
+use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
+use palisade_proto::policy_bundle::content_hash;
 use serde::{Deserialize, Serialize};
 
 use super::DeviceStore;
@@ -177,6 +181,25 @@ struct DeviceView {
     cert_expires_at: Option<Timestamp>,
     stale_at: Option<Timestamp>,
     replaced_by: Option<HostId>,
+    last_reported_mode: Option<ReportedMode>,
+    desired_policy_mode: Option<DesiredMode>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportedMode {
+    received_at: Timestamp,
+    stale: bool,
+    #[serde(flatten)]
+    report: ModeReport,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct DesiredMode {
+    source: &'static str,
+    policy_version: u64,
+    bundle_hash: Sha256Hex,
+    base_mode: Mode,
+    mode_by_type: BTreeMap<ObjectType, Mode>,
 }
 
 impl From<DeviceRecord> for DeviceView {
@@ -197,6 +220,8 @@ impl From<DeviceRecord> for DeviceView {
             cert_expires_at: d.cert_expires_at,
             stale_at: d.stale_at,
             replaced_by: d.replaced_by,
+            last_reported_mode: None,
+            desired_policy_mode: None,
         }
     }
 }
@@ -359,18 +384,109 @@ async fn list_devices(State((service, tokens)): State<AdminState>, headers: Head
         Ok(c) => c,
         Err(r) => return r.into_response(),
     };
-    let devices: Vec<DeviceView> = match &service.store {
+    let mut devices: Vec<DeviceView> = match &service.store {
         DeviceStore::Postgres(pg) => store_result!(pg.devices(caller.tenant).await),
         DeviceStore::Local(store) => store.list_devices(caller.tenant),
     }
     .into_iter()
     .map(DeviceView::from)
     .collect();
+    let ids: Vec<_> = devices
+        .iter()
+        .filter(|d| !d.revoked && super::health::can_read(&caller, d.group_id))
+        .map(|d| d.device_id)
+        .collect();
+    let mut observations =
+        store_result!(service.health().reported_modes(caller.tenant, &ids).await);
+    let now = service.clock.now();
+    let stale_micros = i64::from(service.settings.checkin_interval_s)
+        * i64::from(DISCONNECTED_AFTER_POLLS)
+        * 1_000_000;
+    let can_read_policy = caller.has_scope("policy:read");
+    let mut policies = BTreeMap::new();
+    for device in &mut devices {
+        // A check-in racing the list may belong to a newer group membership.
+        if let Some((received_at, report)) = observations.remove(&device.device_id)
+            && Some(received_at) <= device.last_seen
+        {
+            let age = now.unix_micros().saturating_sub(received_at.unix_micros());
+            let stale = age < 0
+                || age >= stale_micros
+                || Some(received_at) < device.last_seen
+                || device.stale_at.is_some()
+                || report.until.is_some_and(|until| until <= now);
+            device.last_reported_mode = Some(ReportedMode {
+                received_at,
+                stale,
+                report,
+            });
+        }
+        if !device.revoked && can_read_policy {
+            let desired = match policies.entry((device.group_id, device.quarantined)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let policy = desired_mode(&service, caller.tenant, device, now).await;
+                    entry.insert(store_result!(policy))
+                }
+            };
+            device.desired_policy_mode.clone_from(desired);
+        }
+    }
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(ListDevicesResponse { devices }),
     )
         .into_response()
+}
+
+async fn desired_mode(
+    service: &EnrolService,
+    tenant: TenantId,
+    device: &DeviceView,
+    now: Timestamp,
+) -> Result<Option<DesiredMode>, crate::db::DbError> {
+    let group = device.group_id;
+    let (source, published) = if device.quarantined {
+        // A list read must not trigger policy signing. Delivery caches the signed lockdown bundle.
+        let cached = service
+            .quarantine_policies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ("quarantine", cached.get(&(tenant, group)).cloned())
+    } else {
+        let group_policy = match service.policy_store() {
+            DeviceStore::Postgres(pg) => pg.published(tenant, group).await?,
+            DeviceStore::Local(store) => store.published(tenant, group),
+        };
+        ("group", group_policy)
+    };
+    let Some(published) = published else {
+        return Ok(None);
+    };
+    let Ok(bundle) = super::publication::verified(&service.authority, &published.envelope, now)
+    else {
+        return Ok(None);
+    };
+    let target = Target {
+        tenant: tenant.0,
+        scope: TargetScope::Group(group),
+    };
+    if bundle.header.target != target
+        || bundle.header.policy_version != published.version
+        || !bundle
+            .to_bytes()
+            .is_ok_and(|bytes| content_hash(&bytes) == published.bundle_hash)
+    {
+        return Ok(None);
+    }
+    let policy = &bundle.body.document().policy;
+    Ok(Some(DesiredMode {
+        source,
+        policy_version: published.version,
+        bundle_hash: published.bundle_hash,
+        base_mode: policy.mode,
+        mode_by_type: policy.mode_options.mode_by_type.clone(),
+    }))
 }
 
 async fn revoke_device(

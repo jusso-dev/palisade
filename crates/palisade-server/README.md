@@ -715,6 +715,31 @@ For development, start `dev-server` with `--inventory-db-config PATH`. The
 development directory's `inventory-admin.token` grants tenant read access to
 completed inventories in that database. Development agent uploads use memory.
 
+### Mode on the device list
+
+`GET /api/v1/devices` requires `devices:read` and lists the caller's tenant.
+Each device row includes two nullable fields.
+
+- **`last_reported_mode`** comes from the latest stored, authenticated check-in.
+  It includes the device's base `mode`, protection `status`, any reported time-box
+  details, and the server receipt time `received_at`. Read access requires
+  `health:tenant_read` or `health:group_read:UUID` for the current group. A device
+  awaiting its first report or whose latest check-in omitted mode shows null.
+  `stale` becomes true after three configured check-in intervals, when the
+  reported window expires, when a later device contact supersedes the receipt,
+  or when the device is marked stale. A receipt ahead of server time is also stale.
+- **`desired_policy_mode`** requires `policy:read`. It gives the verified signed
+  bundle's `base_mode`, explicit `mode_by_type` overrides, `policy_version` and
+  `bundle_hash`. The source is `group` for a group publication or `quarantine`
+  for a signed lockdown bundle already cached for delivery. It stays null until a
+  signed bundle matches the device's tenant, group and publication metadata.
+
+Both fields are null on revoked devices. A missing read grant leaves its field
+null. For example, `last_reported_mode.mode = learning` alongside
+`desired_policy_mode.base_mode = enforce` means the device last reported Learning.
+Current agents report aggregate protection status. Per-class overrides on this
+list describe the policy configuration only.
+
 ### Device health
 
 The admin listener serves `GET /api/v1/devices/{device}/health`. A bearer

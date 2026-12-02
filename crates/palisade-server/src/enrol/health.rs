@@ -2,7 +2,7 @@
 use super::EnrolService;
 use crate::{
     db::{Database, DbError, TenantScope},
-    token::TokenStore,
+    token::{TokenStore, VerifiedToken},
 };
 use axum::{
     Json, Router,
@@ -16,7 +16,7 @@ use palisade_proto::{
         HealthSummary, ModeReport,
         health::{HealthDelta, HealthDetail, privacy},
     },
-    events::{HostId, TenantId, Timestamp},
+    events::{HostId, TenantId, Timestamp, Uuid7},
 };
 use serde::Serialize;
 use sqlx::types::{Json as DbJson, Uuid};
@@ -232,6 +232,55 @@ impl Store {
         Ok(())
     }
 
+    /// Fetch only mode observations for the list's authorised devices.
+    pub(super) async fn reported_modes(
+        &self,
+        tenant: TenantId,
+        devices: &[HostId],
+    ) -> Result<BTreeMap<HostId, (Timestamp, ModeReport)>, DbError> {
+        if devices.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        match &self.backend {
+            Backend::Memory(rows) => {
+                let rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
+                Ok(devices
+                    .iter()
+                    .filter_map(|id| {
+                        let snapshot = rows.get(&(tenant, *id))?;
+                        Some((*id, (snapshot.received_at, snapshot.mode.clone()?)))
+                    })
+                    .collect())
+            }
+            Backend::Postgres(db) => {
+                let tenant = Uuid::from_bytes(*tenant.0.as_bytes());
+                let ids: Vec<_> = devices
+                    .iter()
+                    .map(|id| Uuid::from_bytes(*id.0.as_bytes()))
+                    .collect();
+                let mut tx = db.tenant_tx(&TenantScope::one(tenant)).await?;
+                let rows: Vec<(Uuid, i64, DbJson<ModeReport>)> = sqlx::query_as(
+                    "SELECT device_id, received_us, mode FROM palisade.device_health
+                     WHERE tenant_id=$1 AND device_id=ANY($2) AND mode IS NOT NULL",
+                )
+                .bind(tenant)
+                .bind(ids)
+                .fetch_all(tx.conn())
+                .await?;
+                tx.commit().await?;
+                rows.into_iter()
+                    .map(|(id, at, mode)| {
+                        let device = Uuid7::from_bytes(*id.as_bytes())
+                            .ok_or_else(|| DbError("invalid device health UUID".into()))?;
+                        let at = Timestamp::from_unix_micros(at)
+                            .ok_or_else(|| DbError("invalid health receipt timestamp".into()))?;
+                        Ok((HostId(device), (at, mode.0)))
+                    })
+                    .collect()
+            }
+        }
+    }
+
     /// Reads a device only in the authenticated tenant.
     ///
     /// # Errors
@@ -294,6 +343,10 @@ pub fn admin_routes(service: Arc<EnrolService>, tokens: Arc<dyn TokenStore>) -> 
 
 type AdminState = (Arc<EnrolService>, Arc<dyn TokenStore>);
 
+pub(super) fn can_read(caller: &VerifiedToken, group: Uuid7) -> bool {
+    caller.has_scope(TENANT_READ) || caller.has_scope(&format!("health:group_read:{group}"))
+}
+
 async fn read(
     State((service, tokens)): State<AdminState>,
     Path(id): Path<HostId>,
@@ -317,11 +370,9 @@ async fn read(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(device) = store_result!(service.scoped_device(caller.tenant, id).await).filter(|d| {
-        !d.revoked
-            && d.tenant == caller.tenant
-            && (tenant_read || caller.has_scope(&format!("health:group_read:{}", d.group)))
-    }) else {
+    let Some(device) = store_result!(service.scoped_device(caller.tenant, id).await)
+        .filter(|d| !d.revoked && d.tenant == caller.tenant && can_read(&caller, d.group))
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
     match service.health().read(caller.tenant, device.device).await {
