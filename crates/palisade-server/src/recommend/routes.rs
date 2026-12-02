@@ -1752,6 +1752,7 @@ mod tests {
     }
 
     mod every_recommendation;
+    mod paired_pilot;
 
     #[tokio::test]
     async fn run_list_and_validation_over_http() {

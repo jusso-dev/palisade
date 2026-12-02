@@ -938,7 +938,61 @@ plus product using a separate replay of rules requiring both fields. Report
 its share of distinct covered signed hashes per capture and the number of
 all independently signed hashes. Replay extra inventory executables as
 collateral controls, outside the recommendation input. This retrospective
-measurement scores proposed rules before human review.
+measurement scores proposed rules before human review. The AD log contains
+the same short host name before and after domain join and counts as one device.
+
+| Seven independent capture scopes | Default | Update-tolerant |
+| --- | ---: | ---: |
+| Newly allowed benign starts | 13,879 / 15,092 (91.96%) | 13,879 / 15,092 (91.96%) |
+| Signed files covered by any proposal | 493 / 1,318 | 493 / 1,318 |
+| Publisher+product share of covered signed files | 0 / 493 | 1 / 493 (0.20%) |
+| Bare-publisher rules | 0 / 454 | 0 / 454 |
+| Extra observed hashes matched outside a proposal's subject | 0 | 0 |
+| Unobserved inventory executables matched | 0 / 1,418 | 1 / 1,418 |
+| Proposals held for review | 454 / 454 | 454 / 454 |
+
+The 98% execution and 70% signed-file targets remain open. File counts in
+the table count a hash once per capture, since each capture generated its
+own rules. The 15,092 starts span 1,259 distinct hashes globally. Five starts
+across three Server captures share one verified image, `TextInputHost.exe`
+(SHA-256 `2492bf020877275d0ebd0c2f3b01c956e3dbcfc739e85410ac0304c1796053c8`).
+The AD capture observed it three times and qualified for a publisher+product
+proposal with update-tolerant preference. The other two captures observed
+one start each. Unpaired images retain their hashes, with unknown signer
+facts in the evaluator. The signed-file labels do not estimate how many
+would qualify if the corresponding binaries had been inspected.
+
+The three archives contain 1,250 distinct inventory hashes. The 993 with
+concordant fileid records include 203 executable hashes. Each capture tests
+those executables outside its observed set, giving 202 or 203 controls.
+The one collateral match was another executable registered to
+`MicrosoftWindows.Client.CBS`, SHA-256
+`69a06b2c7b8de4e247546dfdfb45ed4f9b2051bc8ff842e88ccd972638c76c5a`.
+The replay checks the [per-capture counts and matched hashes](../crates/palisade-server/tests/fixtures/recommend/paired-results.jsonl).
+The original Windows 10 replay and its digest remain independently reproducible.
+
+Reproduce from the [upstream goodware release](https://github.com/NextronSystems/evtx-baseline/releases/tag/v0.8.5)
+and the [published native observations](https://github.com/jusso-dev/palisade-catalogue/tree/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native).
+Run from the repository root in Bash with Python 3.11 or later. Allow about
+8 GiB for the uncompressed event logs. The input directory contains logs and
+JSON only.
+
+```sh
+inputs=$(mktemp -d)
+assets=https://api.github.com/repos/NextronSystems/evtx-baseline/releases/assets
+native=https://raw.githubusercontent.com/jusso-dev/palisade-catalogue/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native
+while read -r name asset digest; do
+  curl -fsSL -H 'Accept: application/octet-stream' "$assets/$asset" -o "$inputs/archive.tgz" || exit 1
+  member=$(tar -tzf "$inputs/archive.tgz" | grep -i 'windows-sysmon%4operational\.evtx$')
+  tar -xOzf "$inputs/archive.tgz" "$member" > "$inputs/$name.evtx" || exit 1
+done < crates/palisade-server/tests/fixtures/recommend/paired-archives.tsv
+curl -fsSL "$native/held-out-windows-2022/observations.jsonl.gz" -o "$inputs/native.jsonl.gz"
+for arch in x64 arm64; do
+  curl -fsSL "$native/development/$arch/observations.jsonl.gz" -o "$inputs/$arch.jsonl.gz"
+done
+uv run --no-project --python 3.12 --with evtx==0.15.0 python crates/palisade-server/tests/fixtures/recommend/project_paired.py "$inputs" > "$inputs/paired.json"
+PAL_PAIRED_PILOT="$inputs/paired.json" cargo test --locked -p palisade-server --lib independently_labelled_windows_recommendation_coverage -- --ignored --nocapture
+```
 
 ### Mode lifecycle acceptance (#69)
 

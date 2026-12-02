@@ -4,7 +4,7 @@ use crate::enrol::dev::{DEV_TENANT, DevServer};
 use palisade_proto::comms::repo::{IdentityUpload, LibVersion, Trigger};
 use serde_json::Value;
 
-async fn post(app: &Router, path: &str, body: Value) -> Value {
+pub(super) async fn post(app: &Router, path: &str, body: Value) -> Value {
     let response = app
         .clone()
         .oneshot(
