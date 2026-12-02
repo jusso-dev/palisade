@@ -920,3 +920,21 @@ override atomically with publication. The loopback development publisher has
 no operator identity. See [#69](https://github.com/jusso-dev/palisade/issues/69),
 [the #36 owner decisions](https://github.com/jusso-dev/palisade/issues/36)
 and [the #71 report scope](https://github.com/jusso-dev/palisade/issues/71).
+
+## Historical policy replay at 10 million events
+
+Run the opt-in journal benchmark with about 10 GiB free in the temporary directory.
+
+```sh
+cargo test --release --locked -p palisade-server --lib replay_ten_million_recorded_events -- --ignored --nocapture
+```
+
+On an 18-core Apple M5 Max with 128 GiB of memory, the fixture wrote 10 million
+synthetic event envelopes for 64 devices in 23.61 seconds (8,051,388,897 bytes).
+Reading the journal and replaying the policies took **89.217 seconds**. The test
+process reached a peak memory footprint of 503.7 MiB. Replay reported 5,000,000
+blocked and 2,500,000 would-block events, with zero recorded-decision mismatches
+and zero unreplayable events. The draft newly allowed 2,500,000 and left
+7,500,000 unchanged. These timings cover journal replay on this host. Live
+readiness requests also construct inbox coverage data, whose memory use is
+outside this measurement. [Issue #71](https://github.com/jusso-dev/palisade/issues/71)
