@@ -225,34 +225,50 @@ impl LockedBase {
         if self.bundle_hash != base_hash.as_bytes() {
             return Err(conflict("published group policy changed"));
         }
-        let verification = verify_envelope(authority, &self.envelope, now)?;
-        if !matches!(verification.examined(), Examined::Parsed { meta, signature_valid: true, .. } if meta.sha256 == base_hash)
-        {
-            return Err(conflict(
-                "signed payload differs from the observed bundle hash",
-            ));
-        }
-        let base = verification
-            .into_bundle()
-            .ok_or_else(|| conflict("a trusted signed group bundle is required"))?;
-        let target = Target {
-            tenant,
-            scope: TargetScope::Group(group),
-        };
-        if base.header.target != target
-            || i64::try_from(base.header.policy_version).ok() != Some(self.version)
-            || base
-                .header
-                .expires_at
-                .is_some_and(|t| t <= now.unix_micros())
-            || content_hash(&base.to_bytes().map_err(unavailable)?) != base_hash
-        {
-            return Err(conflict(
-                "signed base differs from the observed group policy or has expired",
-            ));
-        }
-        Ok(base)
+        let bundle = verify_group_envelope(
+            authority,
+            &self.envelope,
+            Target {
+                tenant,
+                scope: TargetScope::Group(group),
+            },
+            u64::try_from(self.version).map_err(|_| conflict("invalid group policy version"))?,
+            base_hash,
+            now,
+        )?;
+        require_current(&bundle, now)?;
+        Ok(bundle)
     }
+}
+
+/// Verify both the signed payload and its binding to the durable publication.
+fn verify_group_envelope(
+    authority: &Authority,
+    envelope: &[u8],
+    target: Target,
+    version: u64,
+    base_hash: Sha256Hex,
+    now: Timestamp,
+) -> Result<PolicyBundle, Problem> {
+    let verification = verify_envelope(authority, envelope, now)?;
+    if !matches!(verification.examined(), Examined::Parsed { meta, signature_valid: true, .. } if meta.sha256 == base_hash)
+    {
+        return Err(conflict(
+            "signed payload differs from the observed bundle hash",
+        ));
+    }
+    let base = verification
+        .into_bundle()
+        .ok_or_else(|| conflict("a trusted signed group bundle is required"))?;
+    if base.header.target != target
+        || base.header.policy_version != version
+        || content_hash(&base.to_bytes().map_err(unavailable)?) != base_hash
+    {
+        return Err(conflict(
+            "signed base differs from the observed group policy",
+        ));
+    }
+    Ok(base)
 }
 
 async fn write_signed(
@@ -401,18 +417,28 @@ pub(crate) fn verified_group(
     group: Uuid7,
     now: Timestamp,
 ) -> Result<PolicyBundle, Problem> {
-    let bundle = verified(authority, &published.envelope, now)?;
-    if bundle.header.target
-        != (Target {
+    verify_group_envelope(
+        authority,
+        &published.envelope,
+        Target {
             tenant: tenant.0,
             scope: TargetScope::Group(group),
-        })
-        || bundle.header.policy_version != published.version
-        || content_hash(&bundle.to_bytes().map_err(unavailable)?) != published.bundle_hash
+        },
+        published.version,
+        published.bundle_hash,
+        now,
+    )
+}
+
+pub(crate) fn require_current(bundle: &PolicyBundle, now: Timestamp) -> Result<(), Problem> {
+    if bundle
+        .header
+        .expires_at
+        .is_some_and(|end| end <= now.unix_micros())
     {
-        return Err(conflict("signed policy differs from group publication"));
+        return Err(conflict("published group policy has expired"));
     }
-    Ok(bundle)
+    Ok(())
 }
 
 pub(super) fn verified(

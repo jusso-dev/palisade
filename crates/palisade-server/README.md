@@ -732,6 +732,27 @@ For development, start `dev-server` with `--inventory-db-config PATH`. The
 development directory's `inventory-admin.token` grants tenant read access to
 completed inventories in that database. Development agent uploads use memory.
 
+### Production rule hygiene
+
+With PostgreSQL and enrolment configured, the admin listener serves
+`GET /api/v1/groups/{group}/analytics/hygiene`. Grant the operator token
+`analytics:group_read:UUID` for that group or `analytics:tenant_read` for its tenant.
+The report verifies the signed group publication and reads its enabled rules,
+current unrevoked membership and counter history in one database snapshot.
+It returns the publication hash, version, policy revision and per-rule evidence.
+
+Agents upload counters over mTLS at `POST /v1/hits`. The server records the group
+at ingestion and deduplicates retries. Moving or reactivating a device starts a
+new membership period. Counters spanning that boundary can establish a dated
+match within the new group. Their deltas and observation window cannot establish
+group totals or inactivity. Existing enrollments begin a known membership period
+when migration 0033 runs. A rule qualifies as unused after 90 days
+of continuous observations on every current group device at the published policy
+revision. Missing, legacy, stale or conflicting evidence leaves activity unknown
+unless a recent match establishes use. The report lists `stale` (authoring
+review dates) and `risky_coverage` (catalogue-to-file risk matches) in
+`unassessed_flags` because these evidence sources are outside this read path.
+
 ### Mode on the device list
 
 `GET /api/v1/devices` requires `devices:read` and lists the caller's tenant.

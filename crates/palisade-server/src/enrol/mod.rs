@@ -49,6 +49,7 @@ pub mod commands;
 pub mod dev;
 pub mod events;
 pub mod health;
+mod hygiene;
 pub mod inventory;
 pub mod limit;
 pub mod pg_store;
@@ -351,10 +352,9 @@ impl EnrolService {
         matches!(&self.store, DeviceStore::Local(_)) && self.events.set(events).is_ok()
     }
 
-    /// Attaches the per-rule hit-count store (#40, #63) for `POST /v1/hits`.
-    /// Until it is called, `POST /v1/hits` answers `not_found`.
+    /// Enables local hit ingestion. PostgreSQL-backed devices always use durable history.
     pub fn set_hits(&self, hits: Arc<crate::analytics::routes::MemoryHitStore>) -> bool {
-        self.hits.set(hits).is_ok()
+        matches!(&self.store, DeviceStore::Local(_)) && self.hits.set(hits).is_ok()
     }
 
     /// Turns on full per-device inventory ingest (#480). Until it is called,
@@ -2082,9 +2082,6 @@ async fn ingest_hits(
         Ok(d) => d,
         Err(r) => return r.into_response(),
     };
-    let Some(store) = svc.hits.get() else {
-        return refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound);
-    };
     if body.len() > comms::MAX_HITS_BODY {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
@@ -2093,13 +2090,25 @@ async fn ingest_hits(
     else {
         return refuse(StatusCode::BAD_REQUEST, ErrorCode::BadRequest);
     };
-    store.record(
-        device.tenant,
-        device.group,
-        crate::analytics::DeviceHits {
-            device: device.device,
-            report,
+    match &svc.store {
+        DeviceStore::Postgres(pg) => match pg.record_hits(&device, &report).await {
+            Ok(true) => {}
+            Ok(false) => return Refusal::Rejected.into_response(),
+            Err(e) => return store_failure(e).into_response(),
         },
-    );
+        DeviceStore::Local(_) => {
+            let Some(store) = svc.hits.get() else {
+                return refuse(StatusCode::NOT_FOUND, ErrorCode::NotFound);
+            };
+            store.record(
+                device.tenant,
+                device.group,
+                crate::analytics::DeviceHits {
+                    device: device.device,
+                    report,
+                },
+            );
+        }
+    }
     json_response(&serde_json::json!({ "recorded": true }))
 }

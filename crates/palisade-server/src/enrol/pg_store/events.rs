@@ -2,7 +2,7 @@
 //! serializes neighboring chain checks, renewal and group changes with ingestion.
 use std::collections::HashSet;
 
-use super::{DbError, DeviceRecord, PgEnrolStore, Uuid, scope, uuid};
+use super::{DbError, DeviceRecord, PgEnrolStore, scope, uuid};
 use crate::enrol::events::{Batch, Stored};
 use palisade_proto::comms::ingest::EventAck;
 use sha2::{Digest, Sha256};
@@ -16,17 +16,10 @@ impl PgEnrolStore {
         let mut tx = self.db.tenant_tx(&scope(device.tenant)).await?;
         let tenant = uuid(device.tenant.0);
         let host = uuid(device.device.0);
-        let group: Option<Uuid> = sqlx::query_scalar(
-            "SELECT group_id FROM palisade.device WHERE tenant_id=$1 AND id=$2 AND NOT revoked
-             AND cert_serial=$3 AND key_sha256=$4 FOR UPDATE",
-        )
-        .bind(tenant)
-        .bind(host)
-        .bind(&device.serial)
-        .bind(device.key_sha256.as_bytes().as_slice())
-        .fetch_optional(tx.conn())
-        .await?;
-        let Some(group) = group else { return Ok(None) };
+        let group = Self::lock_device_group(&mut tx, device).await?;
+        let Some((group, _)) = group else {
+            return Ok(None);
+        };
         let mut sequences = Vec::new();
         let mut timestamps = Vec::new();
         let mut replayable = Vec::new();

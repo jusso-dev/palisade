@@ -972,24 +972,29 @@ fn proto_time(t: palisade_policy::model::Timestamp) -> Option<Timestamp> {
 /// establish observation coverage for a hygiene review.
 #[must_use]
 pub fn usage(reports: &[DeviceHits], now: Timestamp) -> BTreeMap<RuleId, RuleUsage> {
-    usage_iter(reports.iter(), now)
+    let mut usage = UsageTotals::default();
+    for r in reports {
+        usage.record(r.device, &r.report, now);
+    }
+    usage.finish()
 }
 
-fn usage_iter<'a>(
-    reports: impl Iterator<Item = &'a DeviceHits>,
-    now: Timestamp,
-) -> BTreeMap<RuleId, RuleUsage> {
-    let mut out: BTreeMap<RuleId, RuleUsage> = BTreeMap::new();
-    let mut devices: BTreeMap<RuleId, BTreeSet<HostId>> = BTreeMap::new();
-    for r in reports.filter(|r| !r.report.snapshot) {
-        let Some(at) = proto_time(r.report.at) else {
-            continue;
+#[derive(Default)]
+struct UsageTotals {
+    rules: BTreeMap<RuleId, RuleUsage>,
+    devices: BTreeMap<RuleId, BTreeSet<HostId>>,
+}
+
+impl UsageTotals {
+    fn record(&mut self, device: HostId, report: &HitReport, now: Timestamp) {
+        let Some(at) = proto_time(report.at) else {
+            return;
         };
-        if at > now {
-            continue;
+        if report.snapshot || at > now {
+            return;
         }
-        for h in &r.report.rules {
-            let u = out.entry(h.rule_id).or_default();
+        for h in &report.rules {
+            let u = self.rules.entry(h.rule_id).or_default();
             if within(at, now, 7) {
                 u.hits_7d = u.hits_7d.saturating_add(h.hits_since_report);
             }
@@ -1005,16 +1010,136 @@ fn usage_iter<'a>(
                 u.undated_hit_report = Some(u.undated_hit_report.map_or(at, |l| l.max(at)));
             }
             if h.hits_total > 0 {
-                devices.entry(h.rule_id).or_default().insert(r.device);
+                self.devices.entry(h.rule_id).or_default().insert(device);
             }
         }
     }
-    for (id, d) in devices {
-        if let Some(u) = out.get_mut(&id) {
-            u.devices_hit = d.len();
+
+    fn finish(mut self) -> BTreeMap<RuleId, RuleUsage> {
+        for (id, devices) in self.devices {
+            if let Some(rule) = self.rules.get_mut(&id) {
+                rule.devices_hit = devices.len();
+            }
+        }
+        self.rules
+    }
+}
+
+/// Accumulates one group's history incrementally. Keep only the identity and
+/// coverage of each member's latest report so PostgreSQL can stream large reports.
+pub(crate) struct GroupUsage<'a, K> {
+    doc: &'a PolicyDocument,
+    members: &'a BTreeSet<HostId>,
+    now: Timestamp,
+    usage: UsageTotals,
+    latest: BTreeMap<HostId, LatestReport<K>>,
+    coverage_floor: Option<Timestamp>,
+}
+
+struct LatestReport<K> {
+    at: palisade_policy::model::Timestamp,
+    identity: K,
+    coverage: Option<ObservationWindow>,
+}
+
+impl<'a, K: Eq> GroupUsage<'a, K> {
+    pub(crate) fn new(
+        doc: &'a PolicyDocument,
+        members: &'a BTreeSet<HostId>,
+        now: Timestamp,
+    ) -> Self {
+        Self {
+            doc,
+            members,
+            now,
+            usage: UsageTotals::default(),
+            latest: BTreeMap::new(),
+            coverage_floor: None,
         }
     }
-    out
+
+    pub(crate) fn require_observation_after(&mut self, at: palisade_policy::model::Timestamp) {
+        if let Some(at) = proto_time(at) {
+            self.coverage_floor = Some(self.coverage_floor.map_or(at, |t| t.max(at)));
+        }
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        device: HostId,
+        report: &HitReport,
+        identity: K,
+        current_membership: bool,
+    ) {
+        if report.policy_id == self.doc.policy.id {
+            self.usage.record(device, report, self.now);
+        }
+        if !current_membership || !self.members.contains(&device) {
+            return;
+        }
+        if let Some(previous) = self.latest.get_mut(&device) {
+            if previous.at == report.at && previous.identity != identity {
+                previous.coverage = None;
+            }
+            if previous.at >= report.at {
+                return;
+            }
+        }
+        let cadence = i64::from(self.doc.policy.governance.counter_report_hours) * 3_600_000_000;
+        let coverage = report
+            .observed_since
+            .and_then(proto_time)
+            .zip(proto_time(report.at))
+            .filter(|(start, end)| {
+                !report.snapshot
+                    && report.policy_id == self.doc.policy.id
+                    && report.revision == self.doc.policy.revision
+                    && start <= end
+                    && *end <= self.now
+                    && self.now.unix_micros() - end.unix_micros() <= cadence
+            })
+            .map(|(since, through)| ObservationWindow { since, through });
+        self.latest.insert(
+            device,
+            LatestReport {
+                at: report.at,
+                identity,
+                coverage,
+            },
+        );
+    }
+
+    pub(crate) fn finish(self) -> BTreeMap<RuleId, RuleUsage> {
+        let mut usage = self.usage.finish();
+        let mut since = None;
+        let mut through = self.now;
+        for device in self.members {
+            let Some(w) = self.latest.get(device).and_then(|r| r.coverage) else {
+                return usage;
+            };
+            since = Some(since.map_or(w.since, |t: Timestamp| t.max(w.since)));
+            through = through.min(w.through);
+        }
+        if let Some(since) = since.filter(|t| *t <= through) {
+            let since = self.coverage_floor.map_or(since, |floor| floor.max(since));
+            if since > through {
+                return usage;
+            }
+            let window = ObservationWindow { since, through };
+            for set in &self.doc.rule_sets {
+                if self.doc.policy.rule_sets.contains(&set.id) {
+                    for rule in &set.rules {
+                        if rule.enabled
+                            && !matches!(rule.action, palisade_policy::model::Action::Defer {})
+                        {
+                            usage.entry(rule.id).or_default().coverage = Some(window);
+                        }
+                    }
+                }
+            }
+        }
+        usage
+    }
 }
 
 /// Usage of one policy across revisions, and coverage from the most recent
@@ -1024,68 +1149,15 @@ fn usage_iter<'a>(
 #[must_use]
 pub fn group_usage<'a>(
     doc: &PolicyDocument,
-    reports: impl Iterator<Item = &'a DeviceHits> + Clone,
+    reports: impl Iterator<Item = &'a DeviceHits>,
     devices: &BTreeSet<HostId>,
     now: Timestamp,
 ) -> BTreeMap<RuleId, RuleUsage> {
-    let mut usage = usage_iter(
-        reports
-            .clone()
-            .filter(|r| r.report.policy_id == doc.policy.id),
-        now,
-    );
-    let mut latest = BTreeMap::new();
-    for r in reports.filter(|r| devices.contains(&r.device)) {
-        let entry = latest
-            .entry(r.device)
-            .or_insert((r.report.at, Some(&r.report)));
-        if r.report.at > entry.0 {
-            *entry = (r.report.at, Some(&r.report));
-        } else if r.report.at == entry.0 && entry.1 != Some(&r.report) {
-            entry.1 = None;
-        }
+    let mut usage = GroupUsage::new(doc, devices, now);
+    for r in reports {
+        usage.record(r.device, &r.report, &r.report, true);
     }
-    let cadence = i64::from(doc.policy.governance.counter_report_hours) * 3_600_000_000;
-    let mut since = None;
-    let mut through = now;
-    for device in devices {
-        let Some(report) = latest.get(device).and_then(|(_, report)| *report) else {
-            return usage;
-        };
-        let Some((start, end)) = report
-            .observed_since
-            .and_then(proto_time)
-            .zip(proto_time(report.at))
-        else {
-            return usage;
-        };
-        if report.snapshot
-            || report.policy_id != doc.policy.id
-            || report.revision != doc.policy.revision
-            || start > end
-            || end > now
-            || now.unix_micros() - end.unix_micros() > cadence
-        {
-            return usage;
-        }
-        since = Some(since.map_or(start, |t: Timestamp| t.max(start)));
-        through = through.min(end);
-    }
-    if let Some(since) = since.filter(|t| *t <= through) {
-        let window = ObservationWindow { since, through };
-        for set in &doc.rule_sets {
-            if doc.policy.rule_sets.contains(&set.id) {
-                for rule in &set.rules {
-                    if rule.enabled
-                        && !matches!(rule.action, palisade_policy::model::Action::Defer {})
-                    {
-                        usage.entry(rule.id).or_default().coverage = Some(window);
-                    }
-                }
-            }
-        }
-    }
-    usage
+    usage.finish()
 }
 
 /// A hygiene flag.

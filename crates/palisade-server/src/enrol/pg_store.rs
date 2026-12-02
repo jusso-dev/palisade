@@ -163,6 +163,7 @@ macro_rules! device_rows { () => { "SELECT tenant_id, id, group_id, key_sha256, 
              FROM palisade.device" }; }
 
 mod events;
+mod hits;
 mod identities;
 mod lifecycle;
 
@@ -235,6 +236,23 @@ struct PublishedRow {
 }
 
 impl PgEnrolStore {
+    /// Recheck the authenticated certificate and hold membership stable until ingest commits.
+    async fn lock_device_group(
+        tx: &mut TenantTx,
+        device: &DeviceRecord,
+    ) -> Result<Option<(Uuid, Option<i64>)>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT group_id, counter_group_since FROM palisade.device WHERE tenant_id=$1 AND id=$2 AND NOT revoked
+             AND cert_serial=$3 AND key_sha256=$4 FOR UPDATE",
+        )
+        .bind(uuid(device.tenant.0))
+        .bind(uuid(device.device.0))
+        .bind(&device.serial)
+        .bind(device.key_sha256.as_bytes().as_slice())
+        .fetch_optional(tx.conn())
+        .await?)
+    }
+
     /// Creates a store backed by `db` (runtime role).
     #[must_use]
     pub fn new(db: Database) -> Self {
