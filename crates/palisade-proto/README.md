@@ -79,6 +79,8 @@ All platforms.
 
 ## Feature flags
 
+- `local-ipc` (off by default): enables the `prost`-encoded local diagnostic IPC wire types (`palisade_proto::local`) shared by the Windows agent pipe server and `pal agent`.
+
 - `grpc` enables the generated protobuf messages, tonic client and server for authenticated device notifications. Regenerate the committed bindings with `python3 crates/palisade-proto/grpc/generate.py` and a local `protoc`.
 
 - `local-ipc` (off by default): enables the `prost`-encoded local IPC wire messages without pulling in the tonic gRPC client or server.

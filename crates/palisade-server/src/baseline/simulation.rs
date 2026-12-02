@@ -122,6 +122,9 @@ fn snapshot(index: usize, e: &Entry) -> Option<FactsSnapshot> {
             publisher: Some(publisher.clone()),
             issuer: None,
             leaf_thumbprint_sha256: None,
+            leaf_thumbprint_sha1: None,
+            leaf_tbs_hash: None,
+            timestamp: None,
         }]
     });
     Some(FactsSnapshot {

@@ -37,7 +37,7 @@ palisade-fileid = { workspace = true }
 # recommendations (#74), and the evaluator that replays recorded events for
 # the lookback and readiness report (#71).
 palisade-policy = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["cache", "fallible_uint"] }
 rustls = { workspace = true }
 schemars = { workspace = true }
 semver = { workspace = true }

@@ -1580,6 +1580,9 @@ fn to_snapshot(i: usize, f: &ObjectFacts, s: &DeviceState, t: ObjectType) -> Fac
                         publisher: s.publisher.clone(),
                         issuer: None,
                         leaf_thumbprint_sha256: None,
+                        leaf_thumbprint_sha1: None,
+                        leaf_tbs_hash: None,
+                        timestamp: None,
                     })
                     .collect()
             }),
@@ -2315,6 +2318,9 @@ fn object_keys_identify_one_object_across_spellings() {
             publisher: Some(p.to_owned()),
             issuer: None,
             leaf_thumbprint_sha256: None,
+            leaf_thumbprint_sha1: None,
+            leaf_tbs_hash: None,
+            timestamp: None,
         }]),
         ..SnapshotFacts::default()
     };
@@ -2529,6 +2535,9 @@ fn an_unexpanded_short_name_is_not_an_object_identity() {
         publisher: Some("Example Ltd".to_owned()),
         issuer: None,
         leaf_thumbprint_sha256: None,
+        leaf_thumbprint_sha1: None,
+        leaf_tbs_hash: None,
+        timestamp: None,
     };
     let short = SnapshotFacts {
         path: Some(SnapshotPath {

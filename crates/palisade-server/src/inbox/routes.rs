@@ -370,6 +370,15 @@ async fn grouped_evidence(
         evidence.add_event(e);
         evidence.add_learning_sighting(e);
     }
+    group_evidence(s, evidence, now, persist_groups).await
+}
+
+async fn group_evidence(
+    s: &DevInbox,
+    mut evidence: Evidence,
+    now: Timestamp,
+    persist_groups: bool,
+) -> Result<(Evidence, Vec<Application>), Fail> {
     let devices = s
         .store
         .devices()
@@ -542,13 +551,13 @@ async fn project_refresh(
 /// Project current triage in memory so producing a report does not change the inbox.
 pub(crate) async fn readiness_snapshot(
     s: &DevInbox,
-    events: &[Event],
+    evidence: Evidence,
     policy: &ValidatedPolicy,
     library: &BundleSets,
     devices: &BTreeSet<HostId>,
     now: Timestamp,
 ) -> Result<(Coverage, BTreeMap<HostId, u64>), Fail> {
-    let (evidence, applications) = grouped_evidence(s, events, now, false).await?;
+    let (evidence, applications) = group_evidence(s, evidence, now, false).await?;
     let scope = Scope {
         group: Some(s.group),
         devices: Some(devices.clone()),

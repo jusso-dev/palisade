@@ -581,6 +581,10 @@ fn lookback_report(blocked: Sha256Hex) -> crate::lookback::Report {
                 first_seen: 0,
                 last_seen: 1,
                 rule_id: None,
+                simulated: true,
+                decision_trace_ref: None,
+                rule_ids: vec![],
+                mode_source: None,
             },
             LItem {
                 key: "path:c:\\x.exe".into(),
@@ -592,6 +596,10 @@ fn lookback_report(blocked: Sha256Hex) -> crate::lookback::Report {
                 first_seen: 0,
                 last_seen: 1,
                 rule_id: None,
+                simulated: false,
+                decision_trace_ref: None,
+                rule_ids: vec![],
+                mode_source: None,
             },
         ],
         by_publisher: vec![],
@@ -604,6 +612,7 @@ fn lookback_report(blocked: Sha256Hex) -> crate::lookback::Report {
         coverage: 0.0,
         inbox_coverage: None,
         candidate: None,
+        unsimulatable_rules: vec![],
     }
 }
 

@@ -4465,3 +4465,347 @@ async fn agent_rule_hit_reports_upload_over_mtls_to_v1_hits() {
 
     env.running.shutdown().await;
 }
+
+#[tokio::test]
+async fn policy_test_endpoint_and_simulated_event_queries_work_end_to_end() {
+    use palisade_policy::bundle::compile::{Compiled, Source, compile};
+    use palisade_policy::bundle::{BundleLimits, Header, SourceRevisions, Target, TargetScope};
+    use palisade_policy::library::{Catalogue, Visibility};
+    use palisade_policy::model::PolicyDocument;
+    use serde_json::json;
+
+    let env = start().await;
+    let admin = || client(&env, None);
+    let allowed = "aa".repeat(32);
+    let unknown = "cc".repeat(32);
+    let denied = "dd".repeat(32);
+
+    // Publish an audit policy with a hash allow, an explicit deny, and two
+    // rules relying on runtime facts (user.groups and %PROGRAMFILES%).
+    let policy_doc = PolicyDocument::from_json(
+        &json!({
+            "schema_version": "1.0.0",
+            "policy": {
+                "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f",
+                "name": "InteractiveTest",
+                "revision": 5,
+                "mode": "audit",
+                "rule_sets": [
+                    "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001",
+                    "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0002"
+                ]
+            },
+            "rule_sets": [
+                {
+                    "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001",
+                    "name": "Allow",
+                    "kind": "allowlist",
+                    "rules": [
+                        {
+                            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0001",
+                            "name": "allow-hash",
+                            "object_types": ["executable"],
+                            "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [allowed]}},
+                            "action": {"type": "allow"}
+                        },
+                        {
+                            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0002",
+                            "name": "allow-group",
+                            "object_types": ["executable"],
+                            "match": {"all": [
+                                {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [unknown]}},
+                                {"criterion": {"field": "user.groups", "operator": "member_of", "values": ["S-1-5-32-544"]}}
+                            ]},
+                            "action": {"type": "allow"}
+                        },
+                        {
+                            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0003",
+                            "name": "allow-var-path",
+                            "object_types": ["executable"],
+                            "match": {"criterion": {"field": "path.full", "operator": "wildcard", "values": ["%PROGRAMFILES%\\Corp\\*.exe"]}},
+                            "action": {"type": "allow"}
+                        }
+                    ]
+                },
+                {
+                    "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0002",
+                    "name": "Deny",
+                    "kind": "blocklist",
+                    "rules": [
+                        {
+                            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0009",
+                            "name": "deny-hash",
+                            "object_types": ["executable"],
+                            "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [denied]}},
+                            "action": {"type": "deny"}
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let validated = policy_doc.clone().validate().unwrap();
+    let cat = Catalogue::new(Vec::new()).unwrap();
+    let p = &validated.document().policy;
+    let source = Source {
+        policy: &validated,
+        catalogue: &cat,
+        from: Visibility::Global,
+        sources: SourceRevisions {
+            policies: vec![(p.id, p.revision)],
+            libraries: Vec::new(),
+        },
+        facts: palisade_policy::analysis::Facts::default(),
+        admin: None,
+    };
+    let tenant =
+        palisade_proto::events::Uuid7::from_str(palisade_server::enrol::dev::DEV_TENANT).unwrap();
+    let group =
+        palisade_proto::events::Uuid7::from_str(palisade_server::enrol::dev::DEV_GROUP).unwrap();
+    let header = Header::new(
+        Target {
+            tenant,
+            scope: TargetScope::Group(group),
+        },
+        5,
+        now().unix_micros(),
+    );
+    let Compiled { bytes: bundle, .. } = compile(&source, header, &BundleLimits::DEFAULT).unwrap();
+    env.dev.publish(&bundle, 5).unwrap();
+
+    let (mtls, device) = enrolled(&env, 48).await;
+    // Ingest 3 events: 1 allowed (audit), 1 would-block (audit), 1 enforced block.
+    let ev_allowed: serde_json::Value =
+        serde_json::from_str(&audited(device, 0, 0, &allowed)).unwrap();
+    let ev_would: serde_json::Value =
+        serde_json::from_str(&audited(device, 1, 0, &unknown)).unwrap();
+    let mut ev_blocked: serde_json::Value =
+        serde_json::from_str(&audited(device, 2, 0, &denied)).unwrap();
+    ev_blocked["mode"] = json!("enforce");
+    ev_blocked["outcome"] = json!("blocked");
+
+    let would_id = ev_would["event_id"].as_str().unwrap().to_owned();
+    let blocked_id = ev_blocked["event_id"].as_str().unwrap().to_owned();
+
+    let body = palisade_proto::comms::ingest::write_batch([
+        ev_allowed.to_string().as_bytes(),
+        ev_would.to_string().as_bytes(),
+        ev_blocked.to_string().as_bytes(),
+    ]);
+    let r = send(mtls, env.agent, &post("/v1/events", &body))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // 1. Verify GET /dev/v1/events?simulated=true|false|any and metadata fields.
+    let sim_true = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/events?simulated=true"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sim_true.status, 200, "{}", sim_true.body);
+    let sim_events = sim_true.json()["events"].as_array().unwrap().clone();
+    assert_eq!(sim_events.len(), 1);
+    assert_eq!(sim_events[0]["event_id"], would_id);
+    assert_eq!(sim_events[0]["simulated"], true);
+    assert_eq!(
+        sim_events[0]["decision_trace_ref"].as_str().unwrap().len(),
+        32
+    );
+    assert_eq!(sim_events[0]["rule_ids"], json!([]));
+    assert_eq!(sim_events[0]["mode_source"], "device_mode");
+
+    let sim_false = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/events?simulated=false"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sim_false.status, 200, "{}", sim_false.body);
+    let real_events = sim_false.json()["events"].as_array().unwrap().clone();
+    assert_eq!(real_events.len(), 2);
+    assert!(real_events.iter().all(|e| e["simulated"] == false));
+    let enforced_ev = real_events
+        .iter()
+        .find(|e| e["event_id"] == blocked_id)
+        .unwrap();
+    assert_eq!(
+        enforced_ev["rule_ids"],
+        json!(["01936b2e-8c4a-7b3d-9f21-0a1b2c3e0009"])
+    );
+
+    let sim_any = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/events?simulated=any"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sim_any.status, 200);
+    assert_eq!(sim_any.json()["events"].as_array().unwrap().len(), 3);
+
+    let bad_filter = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/events?simulated=bogus"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_filter.status, 400);
+
+    // 2. Verify readiness items also carry simulated, decision_trace_ref, rule_ids, mode_source.
+    let rep = send(admin(), env.admin, &post("/dev/v1/readiness", b"{}"))
+        .await
+        .unwrap();
+    assert_eq!(rep.status, 201, "{}", rep.body);
+    let rep_id = rep.json()["id"].as_str().unwrap().to_owned();
+    let items_sim = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/readiness/{rep_id}/items?simulated=true")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(items_sim.status, 200);
+    let sim_items = items_sim.json()["items"].as_array().unwrap().clone();
+    assert_eq!(sim_items.len(), 1);
+    assert_eq!(sim_items[0]["simulated"], true);
+    assert!(sim_items[0]["decision_trace_ref"].is_string());
+    assert!(sim_items[0]["rule_ids"].is_array());
+    assert_eq!(sim_items[0]["mode_source"], "device_mode");
+
+    let items_real = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/readiness/{rep_id}/items?simulated=false")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(items_real.status, 200);
+    let real_items = items_real.json()["items"].as_array().unwrap().clone();
+    assert_eq!(real_items.len(), 1);
+    assert_eq!(real_items[0]["simulated"], false);
+    assert_eq!(
+        real_items[0]["rule_ids"],
+        json!(["01936b2e-8c4a-7b3d-9f21-0a1b2c3e0009"])
+    );
+
+    // 3. Verify POST /dev/v1/policy/test with event_ids, hashes, paths, policy_version & draft candidate.
+    let mut draft = serde_json::to_value(&policy_doc).unwrap();
+    draft["policy"]["revision"] = json!(6);
+    draft["policy"]["mode"] = json!("enforce");
+    draft["rule_sets"][0]["rules"][0]["match"]["criterion"]["values"] = json!([allowed, unknown]);
+
+    let req_body = json!({
+        "policy_version": 5,
+        "candidate": draft,
+        "event_ids": [would_id],
+        "hashes": [allowed, denied],
+        "paths": ["C:\\Program Files\\Corp\\app.exe"],
+        "user_writable": false,
+        "volume": "fixed"
+    });
+    let test_resp = send(
+        admin(),
+        env.admin,
+        &post(
+            "/dev/v1/policy/test",
+            &serde_json::to_vec(&req_body).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(test_resp.status, 200, "{}", test_resp.body);
+    let payload = test_resp.json();
+    assert_eq!(payload["policy"][1], 5);
+    assert_eq!(payload["candidate_policy"][1], 6);
+    let results = payload["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+
+    // Item 0: recorded would-block event -> allowed under candidate draft.
+    assert_eq!(results[0]["input_kind"], "event");
+    assert_eq!(results[0]["simulated"], true);
+    assert_eq!(results[0]["decision"]["outcome"], "allowed_audit");
+    assert_eq!(results[0]["candidate"]["outcome"], "allowed");
+    assert_eq!(results[0]["change"], "changed_outcome");
+    assert_eq!(results[0]["trace"]["level"], "full");
+    assert!(results[0]["trace"]["stages"].is_array());
+    assert!(!results[0]["explanation"].as_str().unwrap().is_empty());
+
+    // Item 1: allowed hash.
+    assert_eq!(results[1]["input_kind"], "hash");
+    assert_eq!(results[1]["decision"]["outcome"], "allowed");
+    assert_eq!(results[1]["simulated"], false);
+    assert_eq!(
+        results[1]["rule_ids"],
+        json!(["01936b2e-8c4a-7b3d-9f21-0a1b2c3e0001"])
+    );
+
+    // Item 2: denied hash -> allowed_audit under audit policy, blocked under enforce candidate.
+    assert_eq!(results[2]["input_kind"], "hash");
+    assert_eq!(results[2]["simulated"], true);
+    assert_eq!(results[2]["candidate"]["outcome"], "blocked");
+    assert_eq!(results[2]["change"], "newly_blocked");
+
+    // Item 3: path item without %PROGRAMFILES% variable bound -> flagged unsimulatable.
+    assert_eq!(results[3]["input_kind"], "path");
+    assert!(
+        results[3]["unsimulatable_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["rule_name"] == "allow-var-path")
+    );
+    assert!(
+        payload["unsimulatable_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["rule_name"] == "allow-group")
+    );
+
+    // Version mismatch returns 409; missing event ID returns 404; bad hash returns 422.
+    let wrong_ver = send(
+        admin(),
+        env.admin,
+        &post(
+            "/dev/v1/policy/test",
+            &serde_json::to_vec(&json!({"policy_version": 99, "hashes": [allowed]})).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong_ver.status, 409);
+
+    let missing_ev = send(
+        admin(),
+        env.admin,
+        &post(
+            "/dev/v1/policy/test",
+            &serde_json::to_vec(&json!({"event_ids": ["019a0000-0000-7000-8000-00000000dead"]}))
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing_ev.status, 404);
+
+    let bad_hash = send(
+        admin(),
+        env.admin,
+        &post(
+            "/dev/v1/policy/test",
+            &serde_json::to_vec(&json!({"hashes": ["not-a-sha256"]})).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_hash.status, 422);
+
+    env.running.shutdown().await;
+}

@@ -15,6 +15,7 @@ mod inbox;
 mod os_ids;
 mod output;
 mod pki;
+mod policy;
 mod recommend;
 mod scan;
 mod unlock;
@@ -52,7 +53,7 @@ enum Command {
         #[command(subcommand)]
         command: AgentCommand,
     },
-    /// Manage the installed agent's local policy.
+    /// Manage or test policies.
     Policy {
         #[command(subcommand)]
         command: PolicyCommand,
@@ -485,6 +486,8 @@ enum PolicyCommand {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Evaluate events, file hashes, or paths against a policy with full decision traces.
+    Test(Box<policy::TestArgs>),
 }
 
 fn spawn_agent(args: &[OsString]) -> std::io::Result<ExitCode> {
@@ -543,6 +546,7 @@ fn run_mutating(
 
 fn run_agent(command: AgentCommand) -> ExitCode {
     match command {
+        AgentCommand::Enrol(args) => enrol::run(args),
         AgentCommand::Explain(args) => agent_command(
             "--explain",
             Some(args.file),
@@ -806,6 +810,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             },
         ),
+        Command::Policy {
+            command: PolicyCommand::Test(args),
+        } => policy::run(*args),
         Command::Explain(args) => agent_command(
             "--explain",
             Some(args.file),
@@ -817,9 +824,6 @@ fn main() -> ExitCode {
             eprintln!("Cannot run the installed agent: {error}");
             ExitCode::FAILURE
         }),
-        Command::Agent {
-            command: AgentCommand::Enrol(args),
-        } => enrol::run(args),
         Command::Discover { command } => discover::run(command),
         Command::Agent { command } => run_agent(command),
         Command::Inbox(args) => args.run(),
