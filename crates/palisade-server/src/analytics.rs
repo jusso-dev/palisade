@@ -1272,7 +1272,7 @@ pub fn hygiene(
     params: &HygieneParams,
     now: Timestamp,
 ) -> HygieneReport {
-    hygiene_with_review_dates(doc, usage, risky, evidence, params, now, analysis::due)
+    hygiene_with_review_dates(doc, usage, risky, evidence, params, now, analysis::due).0
 }
 
 pub(crate) fn hygiene_with_review_dates(
@@ -1283,7 +1283,7 @@ pub(crate) fn hygiene_with_review_dates(
     params: &HygieneParams,
     now: Timestamp,
     due: impl Fn(&Rule) -> Option<Date>,
-) -> HygieneReport {
+) -> (HygieneReport, bool) {
     let secs = now.unix_micros().div_euclid(1_000_000);
     let findings = analysis::analyse(
         doc,
@@ -1308,6 +1308,7 @@ pub(crate) fn hygiene_with_review_dates(
                 .push((flag, f.message.clone()));
         }
     }
+    let mut risk_assessed = true;
     // Risky coverage: evaluate each rule alone against each risky file.
     for set in &doc.rule_sets {
         for rule in set
@@ -1315,11 +1316,16 @@ pub(crate) fn hygiene_with_review_dates(
             .iter()
             .filter(|r| r.enabled && r.action.kind().permits())
         {
+            if risky.is_empty() {
+                break;
+            }
             let Ok(validated) = crate::recommend::draft::validate(std::slice::from_ref(rule))
             else {
+                risk_assessed = false;
                 continue;
             };
             let Ok(e) = Evaluator::new(&validated) else {
+                risk_assessed = false;
                 continue;
             };
             let hits: Vec<&Sha256Hex> = risky
@@ -1336,6 +1342,8 @@ pub(crate) fn hygiene_with_review_dates(
                     Flag::RiskyCoverage,
                     format!("allows {} risky file(s), such as {first}", hits.len()),
                 ));
+            } else if risk_assessed {
+                risk_assessed = excludes_risky_files(rule, risky, evidence);
             }
         }
     }
@@ -1387,13 +1395,44 @@ pub(crate) fn hygiene_with_review_dates(
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.rule_id.cmp(&b.rule_id))
     });
-    HygieneReport {
-        unused: rules
-            .iter()
-            .filter(|r| r.flags.contains(&Flag::Unused))
-            .count(),
-        rules,
-    }
+    (
+        HygieneReport {
+            unused: rules
+                .iter()
+                .filter(|r| r.flags.contains(&Flag::Unused))
+                .count(),
+            rules,
+        },
+        risk_assessed,
+    )
+}
+
+/// A missing path, signer or execution context cannot establish a negative.
+fn excludes_risky_files(rule: &Rule, risky: &BTreeSet<Sha256Hex>, evidence: &Evidence) -> bool {
+    use crate::recommend::draft;
+    use palisade_policy::{
+        condition::CompiledMatch,
+        ops::{EvalContext, Tri},
+    };
+
+    let Ok(tree) = CompiledMatch::compile(&rule.match_) else {
+        return false;
+    };
+    let context = EvalContext {
+        action: rule.action.kind(),
+        variables: &Default::default(),
+        context: &Default::default(),
+    };
+    risky.iter().all(|hash| {
+        let Some(file) = evidence.files.get(hash) else {
+            return false;
+        };
+        let Some(kind) = draft::object_type(file) else {
+            return false;
+        };
+        (!rule.object_types.is_empty() && !rule.object_types.contains(&kind))
+            || tree.eval(&draft::object_facts(file, None), &context).result == Tri::NoMatch
+    })
 }
 
 pub mod alerts;

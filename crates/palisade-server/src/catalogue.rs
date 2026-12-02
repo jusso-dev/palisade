@@ -1036,6 +1036,14 @@ pub struct Matching {
 }
 
 impl Matching {
+    /// Observed files within an advisory's affected product versions.
+    pub(crate) fn vulnerable_files(&self) -> impl Iterator<Item = Sha256Hex> + '_ {
+        self.assessed
+            .iter()
+            .flat_map(|a| &a.version_risks)
+            .flat_map(|r| r.files.iter().copied())
+    }
+
     /// The assessment for a recommendation about a grouped application.
     #[must_use]
     pub fn for_subject(&self, subject: &crate::recommend::Subject) -> Option<&Assessment> {

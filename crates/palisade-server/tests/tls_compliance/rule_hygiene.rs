@@ -387,3 +387,250 @@ async fn stale_requires_review_dates_from_the_exact_publication() {
     db.close().await;
     std::fs::remove_dir_all(keys.dir).unwrap();
 }
+
+fn advisory_catalogue(version: &str, affected: &str) -> palisade_server::catalogue::Catalogue {
+    let mut source: Value = serde_json::from_str(include_str!(
+        "../../../../docs/examples/catalogue/catalogue.json"
+    ))
+    .unwrap();
+    source["version"] = json!(version);
+    let editor = &mut source["entries"][0];
+    editor["advisories"] = json!([{"cpe":editor["cpe"][0], "cve":"CVE-2025-1001",
+        "cvss_tenths":91, "first":affected, "last":affected}]);
+    serde_json::from_value(source).unwrap()
+}
+
+#[tokio::test]
+async fn risky_coverage_uses_accepted_advisories_and_current_group_files() {
+    use super::live_readiness::post_agent;
+    use palisade_server::{
+        apps::{ApplicationStore as _, PgApplications},
+        catalogue::store::Store,
+    };
+    let Some(f) = pg_fixture::Fixture::new("hygiene_risk").await else {
+        return;
+    };
+    f.migrate().await;
+    let db = Database::connect_runtime(&f.settings).unwrap();
+    let [admin, agent] = free_ports();
+    let now = SystemClock.now();
+    let clock = Arc::new(MutableClock::new(now));
+    let (keys, path) = write_ceremony_fixture("hygiene-risk", now, "asd-strict", "", admin, agent);
+    let (tenant, group, sibling) = (keys.tenant, keys.group, id(42));
+    let foreign = TenantId(id(43));
+    let foreign_group = id(44);
+    for (owner, target, name) in [
+        (tenant, group, "hygiene"),
+        (foreign, foreign_group, "foreign"),
+    ] {
+        pg_fixture::seed(&f, pg_fixture::id(1), uid(owner.0), uid(target), name).await;
+    }
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO palisade.computer_group (tenant_id,id,name) VALUES ($1,$2,'Sibling')")
+        .bind(uid(tenant.0))
+        .bind(uid(sibling))
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (running, stack, _) = start_with_db(&path, clock.clone(), Some(&db)).await;
+    let pg = PgEnrolStore::new(db.clone());
+    let base = publication(&stack, tenant, group, 3, now, policy());
+    pg.publish(tenant, group, &base, now).await.unwrap();
+    let reader = token(&stack, tenant, format!("analytics:group_read:{group}"));
+    let (_, local) = enroll_test_device(&keys, admin, &keys.operator_token, group, 20).await;
+    let (_, other) = enroll_test_device(&keys, admin, &keys.operator_token, sibling, 21).await;
+    let foreign_admin = token(&stack, foreign, "enrol:write".into());
+    let (_, abroad) = enroll_test_device(&keys, admin, &foreign_admin, foreign_group, 22).await;
+    let (affected, fixed) = (format!("{:064x}", 82), format!("{:064x}", 83));
+    let get = async || {
+        let result = read(&keys, admin, group, Some(&reader)).await;
+        assert_eq!(result.status, 200, "{}", result.body);
+        result.json()
+    };
+    let risk = |values: &Value| {
+        values
+            .as_array()
+            .unwrap()
+            .contains(&json!("risky_coverage"))
+    };
+    let check = |report: &Value, first, second, unknown| {
+        assert_eq!(risk(&row(report, 82)["flags"]), first, "{report}");
+        assert_eq!(risk(&row(report, 83)["flags"]), second, "{report}");
+        assert_eq!(risk(&report["unassessed_flags"]), unknown, "{report}");
+    };
+    let present = |hash: &str| json!({"op":"present","path":format!("{hash}.exe"),"sha256":hash,"observed_at":now});
+    let inventory = |generation, seq, done, entries: Vec<Value>| {
+        json!({"generation":generation,"seq":seq,
+        "kind":{"type":"snapshot","final_batch":done},"entries":entries})
+    };
+    let identity = |hash: &str, version: &str, lib: &str| {
+        json!({"identities":[{"sha256":hash,"trigger":"inventory",
+        "content":{"schema":"fileid.v1","library_version":lib,"content_sha256":hash,
+        "kind":{"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}},
+        "signing_state":{"status":"computed","value":{"state":"trusted","signer":{"publisher_name":"Example Org"}}},
+        "pe":{"status":"computed","value":{"version":{"product_name":"Example Editor","product_version":version}}}}}]})
+    };
+    let store = Store::postgres(db.clone());
+    let update = async |owner, version: &str, product: &str, accept| {
+        let mut snap = store.read(owner).await.unwrap();
+        snap.state
+            .stage(advisory_catalogue(version, product))
+            .unwrap();
+        if accept {
+            snap.state.accept("reviewer").unwrap();
+        }
+        assert!(store.save(owner, snap).await.unwrap().is_some());
+    };
+    update(foreign, "1.0.0", "2", true).await;
+    update(tenant, "1.0.0", "1", false).await;
+    post_agent(
+        &other,
+        agent,
+        "/v1/inventory",
+        inventory(1, 1, true, vec![present(&affected)]),
+    )
+    .await;
+    post_agent(
+        &other,
+        agent,
+        "/v1/repo/identities",
+        identity(&affected, "1", "1.0.0"),
+    )
+    .await;
+    post_agent(
+        &local,
+        agent,
+        "/v1/inventory",
+        inventory(1, 1, true, vec![present(&fixed)]),
+    )
+    .await;
+    post_agent(
+        &abroad,
+        agent,
+        "/v1/repo/identities",
+        identity(&fixed, "1", "1.0.0"),
+    )
+    .await;
+    check(&get().await, false, false, true); // Pending tenant catalogue.
+    let mut snap = store.read(tenant).await.unwrap();
+    snap.state.accept("reviewer").unwrap();
+    assert!(store.save(tenant, snap).await.unwrap().is_some());
+    check(&get().await, false, false, true); // Only the foreign tenant knows this identity.
+    post_agent(
+        &local,
+        agent,
+        "/v1/repo/identities",
+        identity(&fixed, "2", "1.0.0"),
+    )
+    .await;
+    check(&get().await, false, false, false); // In-range file lives only in the sibling.
+    post_agent(
+        &local,
+        agent,
+        "/v1/inventory",
+        inventory(2, 1, false, vec![present(&affected)]),
+    )
+    .await;
+    check(&get().await, false, false, false); // Staging has not replaced generation 1.
+    post_agent(
+        &local,
+        agent,
+        "/v1/inventory",
+        inventory(2, 2, true, vec![present(&fixed)]),
+    )
+    .await;
+    update(tenant, "2.0.0", "2", false).await;
+    check(&get().await, true, false, false); // Pending update cannot replace accepted risk.
+    running.shutdown().await;
+    drop(stack);
+
+    let (running, stack, _) = start_with_db(&path, clock, Some(&db)).await;
+    let reader = token(&stack, tenant, format!("analytics:group_read:{group}"));
+    let get = async || read(&keys, admin, group, Some(&reader)).await.json();
+    let restored = get().await;
+    assert_eq!(restored["policy_hash"], json!(base.bundle_hash));
+    assert_eq!(
+        restored["risky_coverage_source"],
+        "catalogue_version_advisories"
+    );
+    check(&restored, true, false, false);
+    let (_, new_member) = enroll_test_device(&keys, admin, &keys.operator_token, group, 23).await;
+    check(&get().await, true, false, true); // Partial inventory preserves a confirmed hit.
+    post_agent(
+        &new_member,
+        agent,
+        "/v1/inventory",
+        inventory(1, 1, true, vec![]),
+    )
+    .await;
+    check(&get().await, true, false, false);
+    assert!(
+        PgApplications::new(db.clone())
+            .list(tenant)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut doc = policy();
+    doc.policy.revision += 1;
+    // Keep each ID, but switch which file it allows in the new signed revision.
+    let rules = &mut doc.rule_sets[0].rules;
+    let (a, b) = rules.split_at_mut(1);
+    std::mem::swap(&mut a[0].match_, &mut b[0].match_);
+    let next = publication(&stack, tenant, group, 4, now, doc);
+    pg.publish(tenant, group, &next, now).await.unwrap();
+    let changed = get().await;
+    assert_eq!(changed["revision"], 8);
+    check(&changed, false, true, false);
+    let mut snap = store.read(tenant).await.unwrap();
+    snap.state.accept("reviewer").unwrap();
+    assert!(store.save(tenant, snap).await.unwrap().is_some());
+    check(&get().await, true, false, false);
+    post_agent(
+        &local,
+        agent,
+        "/v1/repo/identities",
+        identity(&affected, "1-preview", "1.1.0"),
+    )
+    .await;
+    check(&get().await, true, false, true); // Known hit survives the other file's unknown version.
+    let delta = json!({"generation":2,"seq":3,"kind":{"type":"delta"},
+        "entries":[{"op":"removed","path":format!("{fixed}.exe"),"observed_at":now}]});
+    post_agent(&local, agent, "/v1/inventory", delta).await;
+    check(&get().await, false, false, true); // A removed file's identity still exists in the repository.
+    // A hash match is verified, but a parent-process condition needs execution evidence.
+    post_agent(
+        &local,
+        agent,
+        "/v1/repo/identities",
+        identity(&affected, "2", "1.2.0"),
+    )
+    .await;
+    let mut scoped = policy();
+    scoped.policy.revision = 9;
+    scoped.rule_sets[0].rules[1].match_ = serde_json::from_value(json!({"all":[
+        {"criterion":{"field":"hash.sha256","operator":"equals","values":[affected]}},
+        {"criterion":{"field":"parent.hash_sha256","operator":"equals","values":[fixed]}}
+    ]}))
+    .unwrap();
+    pg.publish(
+        tenant,
+        group,
+        &publication(&stack, tenant, group, 5, now, scoped),
+        now,
+    )
+    .await
+    .unwrap();
+    check(&get().await, true, false, true);
+    let mut snap = store.read(tenant).await.unwrap();
+    snap.state.enabled = false;
+    assert!(store.save(tenant, snap).await.unwrap().is_some());
+    check(&get().await, false, false, true);
+    running.shutdown().await;
+    db.close().await;
+    std::fs::remove_dir_all(keys.dir).unwrap();
+}

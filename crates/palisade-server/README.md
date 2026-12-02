@@ -769,7 +769,21 @@ retains these dates with the exact publication hash after verifying the draft
 against the signed base and governance digest. Closing its Learning window
 preserves them. Legacy and envelope-only publications usually carry only the
 digest. The report lists `stale` in `unassessed_flags` whenever any reported
-rule lacks a date. Catalogue risk matches remain unassessed (`risky_coverage`).
+rule lacks a date.
+
+For `risky_coverage`, the report checks version advisories in the tenant's
+accepted catalogue, including its enabled overrides. It reads live files from
+the active inventory generations of current group members, resolves their
+tenant-scoped identities, and checks each enabled permit rule against files
+whose observed product versions fall in an advisory's affected range. The
+response identifies this source as `catalogue_version_advisories`.
+
+A rule can have a confirmed hit while `unassessed_flags` still includes
+`risky_coverage`. This happens when other evidence is incomplete, for example
+when a member lacks inventory, a file lacks a unique catalogue match or a
+parseable version, or an unflagged rule needs missing execution facts. An
+absent or disabled advisory source also leaves the flag unassessed. A complete
+result covers the accepted version advisories only.
 
 ### Mode on the device list
 

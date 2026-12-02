@@ -690,11 +690,7 @@ async fn post_hygiene(
     };
     let out = tokio::task::spawn_blocking(move || {
         let matching = crate::catalogue::match_with_weight(&catalogue, &apps, &ev, business_weight);
-        for assessment in matching.assessed {
-            for risk in assessment.version_risks {
-                risky.extend(risk.files);
-            }
-        }
+        risky.extend(matching.vulnerable_files());
         let observed = if observed_policy {
             devices
         } else {

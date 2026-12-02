@@ -27,17 +27,14 @@ pub(crate) struct LiveEvidence {
 const MAX_LIVE_BYTES: usize = 64 * 1024 * 1024;
 
 impl DecisionWindow {
-    /// Scoped inventory, identities and journal on the policy snapshot. A partial
-    /// collection never escapes as complete evidence.
-    pub(crate) async fn group_evidence(
+    /// Live paths from completed generations of current, unrevoked members.
+    /// Returns the remaining scan budget, or None if the group exceeds it.
+    pub(crate) async fn inventory_sightings(
         &mut self,
-        since: i64,
-        now: Timestamp,
-        mut replay: Option<&mut Vec<Event>>,
-    ) -> Result<Result<Evidence, &'static str>, AnalysisError> {
+        evidence: &mut Evidence,
+    ) -> Result<Option<usize>, AnalysisError> {
         let tenant = uuid(self.tenant.0);
         let group = uuid(self.group);
-        let mut evidence = Evidence::default();
         let mut budget = MAX_LIVE_BYTES;
         type InventoryRow = (Uuid, String, Vec<u8>, Option<bool>, Option<bool>, i64);
         let mut rows = sqlx::query_as::<_, InventoryRow>(
@@ -56,7 +53,7 @@ impl DecisionWindow {
             rows.try_next().await.map_err(storage)?
         {
             let Some(left) = budget.checked_sub(128 + path.len()) else {
-                return Ok(Err("live_scan_limit"));
+                return Ok(None);
             };
             budget = left;
             let device = HostId(
@@ -81,6 +78,52 @@ impl DecisionWindow {
         }
         drop(rows);
 
+        Ok(Some(budget))
+    }
+
+    /// Resolve observed hashes through the authenticated tenant repository.
+    pub(crate) async fn resolve_identities(
+        &mut self,
+        evidence: &mut Evidence,
+    ) -> Result<Option<&'static str>, AnalysisError> {
+        let hashes: BTreeSet<_> = evidence
+            .sightings
+            .keys()
+            .chain(evidence.files.keys())
+            .copied()
+            .collect();
+        let observed: Vec<_> = hashes.iter().map(|h| h.as_bytes().to_vec()).collect();
+        let mut identities = PgEnrolStore::file_identities_in(&mut self.tx, self.tenant, &observed);
+        let mut missing = None;
+        while let Some(identity) = identities.try_next().await.map_err(storage)? {
+            let Some((hash, content)) = identity else {
+                missing.get_or_insert("file_identity");
+                continue;
+            };
+            evidence.add_identity(hash, &content);
+            // Unclassified files are omitted from the inbox denominator.
+            let facts = &evidence.files[&hash];
+            if !facts.empty && draft::object_type(facts).is_none() {
+                missing.get_or_insert("file_policy_type");
+            }
+        }
+        Ok(missing)
+    }
+
+    /// Scoped inventory, identities and journal on the policy snapshot. A partial
+    /// collection never escapes as complete evidence.
+    pub(crate) async fn group_evidence(
+        &mut self,
+        since: i64,
+        now: Timestamp,
+        mut replay: Option<&mut Vec<Event>>,
+    ) -> Result<Result<Evidence, &'static str>, AnalysisError> {
+        let tenant = uuid(self.tenant.0);
+        let group = uuid(self.group);
+        let mut evidence = Evidence::default();
+        let Some(mut budget) = self.inventory_sightings(&mut evidence).await? else {
+            return Ok(Err("live_scan_limit"));
+        };
         let mut events = sqlx::query_as::<_, (Uuid, i64, String)>(
             "SELECT d.id, e.event_micros, e.envelope FROM palisade.agent_event e JOIN palisade.device d
                ON (d.tenant_id,d.id,d.group_id)=(e.tenant_id,e.device_id,e.group_id)
@@ -135,26 +178,9 @@ impl DecisionWindow {
         }
         drop(events);
 
-        let hashes: BTreeSet<_> = evidence
-            .sightings
-            .keys()
-            .chain(evidence.files.keys())
-            .copied()
-            .collect();
-        let observed: Vec<_> = hashes.iter().map(|h| h.as_bytes().to_vec()).collect();
-        let mut identities = PgEnrolStore::file_identities_in(&mut self.tx, self.tenant, &observed);
-        while let Some(identity) = identities.try_next().await.map_err(storage)? {
-            let Some((hash, content)) = identity else {
-                return Ok(Err("file_identity"));
-            };
-            evidence.add_identity(hash, &content);
-            // Unclassified files are omitted from the inbox denominator.
-            let facts = &evidence.files[&hash];
-            if !facts.empty && draft::object_type(facts).is_none() {
-                return Ok(Err("file_policy_type"));
-            }
+        if let Some(reason) = self.resolve_identities(&mut evidence).await? {
+            return Ok(Err(reason));
         }
-        drop(identities);
         Ok(Ok(evidence))
     }
 
