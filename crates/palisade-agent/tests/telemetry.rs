@@ -615,7 +615,7 @@ fn nt_kernel_logger_classic_records_drive_process_monitor() {
     )));
     assert!(events.iter().any(|e| matches!(
         e,
-        TelemetryEvent::ProcessStop { process }
+        TelemetryEvent::ProcessStop { process, keyed: false }
             if process.key.pid == 900 && process.end_time == Some(UtcTime(T0 + 50))
     )));
     assert!(m.tree().alive_at(900, UtcTime(T0 + 51)).is_none());

@@ -132,6 +132,8 @@ pub enum TelemetryEvent {
     },
     /// A process stopped.
     ProcessStop {
+        /// The stop record supplied the creation time, identifying the exact instance.
+        keyed: bool,
         /// The process.
         process: Box<ProcInfo>,
     },

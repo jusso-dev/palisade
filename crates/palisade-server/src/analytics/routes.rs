@@ -10,7 +10,7 @@
 //! - `GET /dev/v1/analytics/propagation`: unapproved/blocked files spreading
 //!   in the published policy group, with tenant-first sightings on servers, beyond thresholds (`?min_new_devices=N&min_new_percent=P&window_hours=H`).
 //! - `POST /dev/v1/analytics/meter`: software metering over `[from, until)` in
-//!   JSON or formula-safe CSV (`?format=csv`), with optional tenant-salted user
+//!   JSON, dimension CSV (`?format=csv`) or summary CSV (`?format=summary_csv`), with optional tenant-salted user
 //!   pseudonymisation and a group filter (`pseudonymise_users: true`).
 //! - `POST /dev/v1/analytics/hits`: stores an agent rule [`HitReport`] for
 //!   hygiene aggregation.
@@ -35,7 +35,7 @@ use palisade_policy::evaluate::Evaluator;
 use palisade_policy::lifecycle::counters::HitReport;
 use palisade_policy::lifecycle::{BulkOp, RuleLocation, bulk};
 use palisade_policy::model::{PolicyDocument, PolicyId, RuleId};
-use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
+use palisade_proto::events::{EventType, HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::Clock;
 use serde::Deserialize;
 use serde_json::json;
@@ -46,7 +46,9 @@ use super::{
     group_usage, hygiene, meter, propagation,
 };
 use crate::apps::{ApplicationStore as _, Evidence, MemoryApplications};
-use crate::enrol::{EnrolStore as _, MemoryEvents, MemoryRepository, MemoryStore};
+use crate::enrol::{
+    EnrolStore as _, FileRepository as _, MemoryEvents, MemoryRepository, MemoryStore,
+};
 use crate::lookback::routes::{group_devices, published};
 use crate::problem::Problem;
 
@@ -199,11 +201,20 @@ impl DevAnalytics {
 
     fn evidence(&self, devices: Option<&BTreeSet<HostId>>) -> Evidence {
         let mut ev = Evidence::default();
+        let now = self.clock.now();
         for event in self.events.events() {
             if event.tenant_id == self.tenant
                 && event.mode != Some(palisade_proto::events::EventMode::Simulate)
                 && devices.is_none_or(|ids| ids.contains(&event.host.id))
             {
+                // A future-dated exit cannot prove that an ongoing process has ended.
+                if matches!(
+                    event.event_type,
+                    EventType::ProcessCreated | EventType::ProcessExited
+                ) && event.ts > now
+                {
+                    continue;
+                }
                 ev.add_event(&event);
                 ev.add_learning_sighting(&event);
             }
@@ -471,11 +482,13 @@ async fn post_meter(
         Ok(m) => m,
         Err(msg) => return problem(StatusCode::BAD_REQUEST, msg),
     };
-    let as_csv = match params_map.get("format").map(String::as_str) {
-        None | Some("json") => false,
-        Some("csv") => true,
-        Some(_) => return problem(StatusCode::BAD_REQUEST, "format must be `json` or `csv`"),
-    };
+    let format = params_map.get("format").map_or("json", String::as_str);
+    if !matches!(format, "json" | "csv" | "summary_csv") {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "format must be `json`, `csv` or `summary_csv`",
+        );
+    }
 
     let now = s.clock.now();
     let until = req.until.unwrap_or(now);
@@ -495,7 +508,22 @@ async fn post_meter(
     let devices = req
         .group
         .map(|group| group_devices(&s.store, s.tenant, group));
-    let ev = s.evidence(devices.as_ref());
+    let mut ev = s.evidence(devices.as_ref());
+    let process_images: BTreeSet<_> = ev
+        .lifetimes
+        .intervals()
+        .filter(|(start, end)| from.max(start.at) < until.min(*end))
+        .filter_map(|(start, _)| start.image)
+        .collect();
+    if matches!(req.target, MeterTarget::Product { .. }) {
+        for sha in &process_images {
+            if !ev.files.contains_key(sha)
+                && let Some(identity) = s.repo.identity(s.tenant, sha)
+            {
+                ev.add_identity(*sha, &identity.content);
+            }
+        }
+    }
     let groups: BTreeMap<_, _> = s
         .store
         .devices()
@@ -516,7 +544,9 @@ async fn post_meter(
     if req.group.is_some() {
         for app in &mut apps {
             app.members.retain(|m| {
-                ev.files.contains_key(&m.sha256) || ev.sightings.contains_key(&m.sha256)
+                ev.files.contains_key(&m.sha256)
+                    || ev.sightings.contains_key(&m.sha256)
+                    || process_images.contains(&m.sha256)
             });
         }
     }
@@ -538,13 +568,17 @@ async fn post_meter(
     })
     .await;
     match result {
-        Ok(report) if as_csv => (
+        Ok(report) if format != "json" => (
             StatusCode::OK,
             [(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/csv; charset=utf-8"),
             )],
-            report.to_csv(),
+            if format == "summary_csv" {
+                report.summary_csv()
+            } else {
+                report.to_csv()
+            },
         )
             .into_response(),
         Ok(report) => (StatusCode::OK, axum::Json(report)).into_response(),
@@ -802,6 +836,8 @@ fn retirement_draft(s: &DevAnalytics, req: RetireRequest) -> Response {
 
 #[cfg(test)]
 mod tests {
+    mod concurrency;
+
     use axum::body::Body;
     use axum::http::Request;
     use palisade_proto::events::Event;
@@ -1256,6 +1292,11 @@ mod tests {
         )
         .await;
         assert_eq!(all["executions"], 13);
+        assert_eq!(
+            all.get("peak_concurrent_users"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(all["concurrency_coverage"], "unknown");
         assert_eq!(
             all["by_group"],
             json!({home.to_string():4, away.to_string():9})

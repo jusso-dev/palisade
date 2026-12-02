@@ -97,10 +97,30 @@ fn process_starts_become_process_created_and_the_rest_is_counted() {
     ));
     let e = outlet.recv(Duration::ZERO).unwrap();
     assert!(e.user.is_none() && e.process.as_ref().unwrap().parent.is_none());
-    // No canonical type yet: counted, not lost.
+    // A keyed stop carries the same instance and the kernel's exit time.
+    let mut stopped = ProcInfo::new(key(10), 4, "x".into());
+    let end = key(11).created;
+    stopped.end_time = Some(end);
     assert!(TelemetrySink::offer(
         &intake,
         TelemetryEvent::ProcessStop {
+            keyed: true,
+            process: Box::new(stopped),
+        }
+    ));
+    let exit = outlet.recv(Duration::ZERO).unwrap();
+    assert_eq!(exit.validate(), Ok(()));
+    assert_eq!(exit.event_type, EventType::ProcessExited);
+    assert_eq!(exit.ts.unix_micros(), end.0);
+    assert_eq!(
+        exit.process.unwrap().process_key.unwrap(),
+        process.process_key.clone().unwrap()
+    );
+    // A PID-only stop cannot attest the process instance.
+    assert!(TelemetrySink::offer(
+        &intake,
+        TelemetryEvent::ProcessStop {
+            keyed: false,
             process: Box::new(ProcInfo::new(key(10), 4, "x".into())),
         }
     ));

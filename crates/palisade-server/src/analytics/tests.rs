@@ -338,6 +338,18 @@ fn meters_count_executions_users_and_peaks() {
 }
 
 #[test]
+fn historical_meter_reports_have_unknown_concurrency() {
+    let report: MeterReport = serde_json::from_value(serde_json::json!({
+        "files": [], "executions": 10, "unique_users": 3, "peak_daily_users": 3,
+        "by_day": {}, "by_user": {}, "by_device": {}
+    }))
+    .unwrap();
+    assert_eq!(report.peak_daily_users, 3);
+    assert_eq!(report.peak_concurrent_users, None);
+    assert_eq!(report.concurrency_coverage, ConcurrencyCoverage::Unknown);
+}
+
+#[test]
 fn meter_csv_quotes_and_defuses_formulas() {
     let mut r = MeterReport::default();
     r.by_day.insert(86_400, 2);

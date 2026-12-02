@@ -728,7 +728,7 @@ impl ExecutionEvaluator {
                 self.handle_file_activity(activity);
                 EvalOutput::default()
             }
-            TelemetryEvent::ProcessStop { process } => {
+            TelemetryEvent::ProcessStop { process, .. } => {
                 self.processes
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1679,6 +1679,9 @@ impl TelemetrySink for EvaluatingSink {
             } else {
                 all_ok = false;
             }
+        }
+        if matches!(event, TelemetryEvent::ProcessStop { .. }) {
+            all_ok &= TelemetrySink::offer(&self.intake, event);
         }
         for ev in output.events {
             if self.intake.offer(ev) {

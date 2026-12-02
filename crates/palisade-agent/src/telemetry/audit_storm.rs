@@ -45,7 +45,7 @@ impl TelemetrySink for ChildrenOfTest {
     fn offer(&self, event: TelemetryEvent) -> bool {
         match &event {
             TelemetryEvent::ProcessStart { process, .. }
-            | TelemetryEvent::ProcessStop { process }
+            | TelemetryEvent::ProcessStop { process, .. }
                 if process.parent_pid == self.parent =>
             {
                 self.audit.offer(event)
@@ -101,7 +101,7 @@ pub(super) fn verify_batch(
                 assert!(matches!(event.outcome, Outcome::Allowed | Outcome::Audited));
                 &mut decisions
             }
-            EventType::AgentTamper => continue,
+            EventType::AgentTamper | EventType::ProcessExited => continue,
             other => panic!("unexpected event {other:?}"),
         };
         let process = event.process.as_ref().unwrap();

@@ -772,7 +772,18 @@ by the caller:
   These live alerts use the development ingest path and process-local history.
 - **Software meters** by hash, publisher and product, application, or file name (optionally under
   a directory). Reports include executions by day, user, device and enrolled group, unique
-  users, peak daily users and CSV export. Allowed summaries and repeats carry their reported
+  users and peak daily users. The JSON field `peak_concurrent_users` counts distinct SIDs
+  whose observed process lifetimes overlap inside `[from, until)`. Each SID counts once
+  across processes and devices. The meter pairs synchronised `process.created` and
+  `process.exited` events by tenant, device and process instance (PID plus creation time).
+  A start supplies the user and target image or path. Native Kernel-Process stops carry
+  the instance key. PID-only OS audit or classic kernel stops cannot close an interval.
+  The numeric peak has `concurrency_coverage: observed_lower_bound` because collection
+  can miss processes. With no matching, completed intervals the peak is `null` and
+  coverage is `unknown`. This includes summary-only, start-only and inventory-only evidence.
+  Use `?format=summary_csv` for a row of totals with both peaks and coverage. An empty peak
+  cell means unknown. The existing `?format=csv` exports execution counts by dimension.
+  Allowed summaries and repeats carry their reported
   counts. The agent groups allowed Summary-mode decisions by UTC day. Meters assign each
   batch to its last observation and report counts crossing the requested interval in
   `boundary_occurrences`. Enforced blocks, module loads and simulated

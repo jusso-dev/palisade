@@ -94,10 +94,13 @@ fn native_spawn_storm() {
     assert_eq!(Counters::get(&counters.dropped), 0);
     assert!(outlet.take_refused().is_empty());
     while let Some(event) = outlet.recv(Duration::ZERO) {
-        assert_eq!(
-            event.event_type,
-            EventType::AgentTamper,
-            "extra event after last batch"
+        assert!(
+            matches!(
+                event.event_type,
+                EventType::AgentTamper | EventType::ProcessExited
+            ),
+            "unexpected event after last batch: {:?}",
+            event.event_type
         );
     }
     assert_eq!((start_count, decision_count), (1000, 1000));

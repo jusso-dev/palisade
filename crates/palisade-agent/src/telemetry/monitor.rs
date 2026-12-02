@@ -445,7 +445,10 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         };
         if self.settings.process_stop_events {
             let process = Box::new(info.clone());
-            self.emit(TelemetryEvent::ProcessStop { process });
+            self.emit(TelemetryEvent::ProcessStop {
+                keyed: s.created != UtcTime(0),
+                process,
+            });
         }
     }
 

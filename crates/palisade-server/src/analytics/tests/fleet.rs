@@ -146,6 +146,8 @@ pub(super) fn check_summary_meter() {
             .collect()
     );
     assert_eq!((report.unique_users, report.peak_daily_users), (2, 2));
+    assert_eq!(report.peak_concurrent_users, None);
+    assert_eq!(report.concurrency_coverage, ConcurrencyCoverage::Unknown);
     for (from, until, expected) in [(D - 80, D, 1400), (D, D + 2, 2000)] {
         let window = meter(&target, &ev, &[], at(from), at(until));
         assert_eq!(

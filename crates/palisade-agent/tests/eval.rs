@@ -578,10 +578,21 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
         ancestry: vec![proc_info(4, "parent").key, proc_info(3, "grandparent").key],
     }));
 
+    let mut stopped = proc_info(100, allowed_path);
+    stopped.end_time = Some(UtcTime(stopped.key.created.0 + 10));
+    assert!(sink.offer(TelemetryEvent::ProcessStop {
+        keyed: true,
+        process: Box::new(stopped)
+    }));
+    let mut found_exit = false;
     let mut decisions = Vec::new();
     let mut found_created = false;
     let mut found_signal = false;
     while let Some(ev) = outlet.recv(Duration::from_millis(5)) {
+        if ev.event_type == EventType::ProcessExited {
+            assert_eq!(ev.process.as_ref().unwrap().pid, Some(100));
+            found_exit = true;
+        }
         if ev.process.as_ref().and_then(|p| p.pid) == Some(102) {
             let user = ev.user.as_ref().unwrap();
             assert!(user.sid.is_none());
@@ -610,7 +621,7 @@ fn live_execution_path_evaluates_signer_spki_end_to_end_and_caches_tiers() {
             decisions.push(ev);
         }
     }
-    assert!(found_created && found_signal);
+    assert!(found_created && found_signal && found_exit);
     assert_eq!(decisions.len(), 3);
     assert_eq!(
         decisions
@@ -891,6 +902,7 @@ fn check_scoped_window(duration: u32) {
     );
     assert_eq!(start(proc_info(16, CHILD), vec![root]), Observed::Seen);
     eval.evaluate_event(&TelemetryEvent::ProcessStop {
+        keyed: true,
         process: Box::new(proc_info(10, SETUP)),
     });
     let child = proc_info(15, CHILD).key;

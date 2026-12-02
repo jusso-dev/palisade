@@ -10,10 +10,8 @@
 //! The producers' sink traits are implemented on [`Intake`]:
 //!
 //! - the process monitor (#59): [`TelemetrySink`]. A process start becomes
-//!   a `process.created` event. Stops, image loads and parent-spoof
-//!   signals have no canonical event type yet (their identity and audit
-//!   evaluation is #59's remaining work), so they are counted as
-//!   `unmapped`, not as losses;
+//!   a `process.created` event. An instance-keyed stop becomes `process.exited`.
+//!   Unresolved stops, image loads and parent-spoof signals count as `unmapped`;
 //! - event-log ingest (#58): [`EventSink`] and [`EnvelopeSource`];
 //! - the policy cache (#61, #326): [`PolicyEventSink`].
 //!
@@ -198,7 +196,33 @@ impl TelemetrySink for Intake {
             TelemetryEvent::ProcessStart { process, ancestry } => {
                 Self::process_created(&process, &ancestry).is_some_and(|e| Self::offer(self, e))
             }
-            TelemetryEvent::ProcessStop { .. }
+            TelemetryEvent::ProcessStop {
+                keyed: true,
+                process,
+            } => {
+                let Some(at) = process
+                    .end_time
+                    .and_then(|t| Timestamp::from_unix_micros(t.0))
+                else {
+                    return false;
+                };
+                let Some(mut event) = new_event(
+                    EventType::ProcessExited,
+                    Outcome::Info,
+                    "exit_process",
+                    "A process exited.",
+                    at,
+                ) else {
+                    return false;
+                };
+                event.process = Some(palisade_proto::events::Process {
+                    pid: Some(process.key.pid),
+                    process_key: palisade_proto::events::Name::new(process.process_key()).ok(),
+                    ..Default::default()
+                });
+                Self::offer(self, event)
+            }
+            TelemetryEvent::ProcessStop { keyed: false, .. }
             | TelemetryEvent::ImageLoad(_)
             | TelemetryEvent::ParentSpoof { .. }
             | TelemetryEvent::FileActivity(_) => {

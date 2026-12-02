@@ -15,7 +15,7 @@
 //!   timeline.
 //! - [`meter`]: executions over time for a file, a publisher and product,
 //!   an application or a file name, by day, user and device, with unique
-//!   users and peak daily users, and a CSV export.
+//!   users, peak daily users, observed peak concurrent users and a CSV export.
 //! - [`hygiene`]: per rule, hits in 7, 30 and 90 days, devices hit and
 //!   last hit, merged across hit reports; and the rules that are unused
 //!   (no hits for N days), stale (past `review_by`), over-broad (the
@@ -678,6 +678,17 @@ pub enum MeterTarget {
     },
 }
 
+/// How much the observed process intervals establish about concurrent use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConcurrencyCoverage {
+    /// No attributable, completed interval overlapped the window.
+    #[default]
+    Unknown,
+    /// Peak over the completed intervals. Other processes may also have run.
+    ObservedLowerBound,
+}
+
 /// A software meter's report over a window.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeterReport {
@@ -693,6 +704,12 @@ pub struct MeterReport {
     pub unique_users: usize,
     /// The most users observed on one day. Batch counts belong to their last observed day.
     pub peak_daily_users: usize,
+    /// Maximum distinct SIDs with overlapping observed process lifetimes.
+    #[serde(default)]
+    pub peak_concurrent_users: Option<usize>,
+    /// Whether paired process evidence supplied a lower bound.
+    #[serde(default)]
+    pub concurrency_coverage: ConcurrencyCoverage,
     /// Executions per day, by the day's first second (Unix seconds).
     pub by_day: BTreeMap<i64, u64>,
     /// Executions per user.
@@ -726,31 +743,83 @@ fn meter_files(
             .flat_map(|a| a.members.iter().map(|m| m.sha256))
             .collect(),
         MeterTarget::FileName { name, directory } => {
-            let name = name.to_lowercase();
-            let dir = directory
-                .as_deref()
-                .map(|d| d.trim_end_matches(['\\', '/']).to_lowercase());
+            let matches = file_name_matcher(name, directory.as_deref());
             evidence
                 .sightings
                 .iter()
-                .filter(|(_, list)| {
-                    list.iter().any(|s| {
-                        let Some(p) = s.path.as_deref() else {
-                            return false;
-                        };
-                        let p = p.to_lowercase();
-                        let file = p.rsplit(['\\', '/']).next().unwrap_or_default();
-                        file == name
-                            && dir.as_ref().is_none_or(|d| {
-                                s.folder()
-                                    .is_some_and(|f| f == *d || f.starts_with(&format!("{d}\\")))
-                            })
-                    })
-                })
+                .filter(|(_, list)| list.iter().any(|s| s.path.as_deref().is_some_and(&matches)))
                 .map(|(s, _)| *s)
                 .collect()
         }
     }
+}
+
+fn file_name_matcher(name: &str, directory: Option<&str>) -> impl Fn(&str) -> bool {
+    let name = name.to_lowercase();
+    let directory = directory.map(|dir| dir.trim_end_matches(['\\', '/']).to_lowercase());
+    move |path| {
+        let path = path.to_lowercase();
+        let (folder, file) = path
+            .rsplit_once(['\\', '/'])
+            .map_or((None, path.as_str()), |(dir, file)| (Some(dir), file));
+        file == name
+            && directory.as_ref().is_none_or(|dir| {
+                folder.is_some_and(|f| {
+                    f == dir
+                        || f.strip_prefix(dir)
+                            .is_some_and(|suffix| suffix.starts_with('\\'))
+                })
+            })
+    }
+}
+
+fn observed_peak(
+    target: &MeterTarget,
+    files: &mut BTreeSet<Sha256Hex>,
+    evidence: &Evidence,
+    from: Timestamp,
+    until: Timestamp,
+) -> Option<usize> {
+    let path_filter = match target {
+        MeterTarget::FileName { name, directory } => {
+            Some(file_name_matcher(name, directory.as_deref()))
+        }
+        _ => None,
+    };
+    let mut endpoints = Vec::new();
+    for (start, end) in evidence.lifetimes.intervals() {
+        let (left, right) = (from.max(start.at), until.min(end));
+        if left >= right {
+            continue;
+        }
+        let matches = match &path_filter {
+            Some(matches_path) => start.path.as_deref().is_some_and(matches_path),
+            None => start.image.is_some_and(|hash| files.contains(&hash)),
+        };
+        if matches {
+            if path_filter.is_some() {
+                files.extend(start.image);
+            }
+            endpoints.push((left, true, &start.user));
+            endpoints.push((right, false, &start.user));
+        }
+    }
+    // Exits sort before starts at the same instant for half-open intervals.
+    endpoints.sort_unstable();
+    let mut active = BTreeMap::new();
+    let mut peak = None;
+    for (_, entering, sid) in endpoints {
+        if entering {
+            *active.entry(sid).or_insert(0usize) += 1;
+            peak = peak.max(Some(active.len()));
+        } else if let std::collections::btree_map::Entry::Occupied(mut entry) = active.entry(sid) {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+    peak
 }
 
 /// Meters `target` over `[from, until)`.
@@ -762,11 +831,8 @@ pub fn meter(
     from: Timestamp,
     until: Timestamp,
 ) -> MeterReport {
-    let files = meter_files(target, evidence, applications);
-    let mut r = MeterReport {
-        files: files.iter().copied().collect(),
-        ..MeterReport::default()
-    };
+    let mut files = meter_files(target, evidence, applications);
+    let mut r = MeterReport::default();
     let mut users = BTreeSet::new();
     let mut daily: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
     for x in evidence
@@ -797,6 +863,11 @@ pub fn meter(
             daily.entry(day).or_default().insert(u.clone());
         }
     }
+    r.peak_concurrent_users = observed_peak(target, &mut files, evidence, from, until);
+    r.files = files.into_iter().collect();
+    if r.peak_concurrent_users.is_some() {
+        r.concurrency_coverage = ConcurrencyCoverage::ObservedLowerBound;
+    }
     r.unique_users = users.len();
     r.peak_daily_users = daily.values().map(BTreeSet::len).max().unwrap_or(0);
     r
@@ -815,6 +886,23 @@ pub(crate) fn csv_field(s: &str) -> String {
 }
 
 impl MeterReport {
+    /// Single-row software meter totals, including the coverage of the observed peak.
+    #[must_use]
+    pub fn summary_csv(&self) -> String {
+        let peak = self
+            .peak_concurrent_users
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let coverage = match self.concurrency_coverage {
+            ConcurrencyCoverage::Unknown => "unknown",
+            ConcurrencyCoverage::ObservedLowerBound => "observed_lower_bound",
+        };
+        format!(
+            "executions,unique_users,peak_daily_users,peak_concurrent_users,concurrency_coverage\n{},{},{},{peak},{coverage}\n",
+            self.executions, self.unique_users, self.peak_daily_users
+        )
+    }
+
     /// The report as CSV: one row per day, user and device.
     #[must_use]
     pub fn to_csv(&self) -> String {

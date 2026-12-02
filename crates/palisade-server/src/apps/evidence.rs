@@ -9,6 +9,8 @@
 //! not a fact, so a malformed record yields fewer facts and never a
 //! stronger identity than the evidence holds.
 
+mod lifetimes;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_proto::comms::repo::{IdentityContent, Observation};
@@ -437,6 +439,8 @@ pub struct Evidence {
     pub sightings: BTreeMap<Sha256Hex, Vec<Sighting>>,
     /// Server edition in each host's latest OS report, ordered by event time and ID.
     server_os: BTreeMap<HostId, (Timestamp, Uuid7, bool)>,
+    /// Observed process endpoints for software metering.
+    pub(crate) lifetimes: lifetimes::Lifetimes,
     /// Executions and loads, in any order.
     pub executions: Vec<Execution>,
     /// Observed parent and grandparent execution context per file (#74, #75).
@@ -560,6 +564,7 @@ impl Evidence {
             // `crate::discovery::merge` with `DiscoverySource::Forwarded`.
             return;
         }
+        self.lifetimes.observe(e);
         if let Some(os) = &e.host.os {
             let mut words = os.as_str().split_ascii_whitespace();
             let server = words.any(|word| word.eq_ignore_ascii_case("windows"))
