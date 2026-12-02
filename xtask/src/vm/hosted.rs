@@ -980,21 +980,27 @@ impl<'a> Run<'a> {
                     Err(format!("the corpus command exited {status}"))
                 }
             }
-            "installer-learning" => {
-                if !self.opts.scenarios.iter().any(|s| s == name)
+            "installer-learning" | "audit-enforce-parity" => {
+                if name == "installer-learning"
+                    && !self.opts.scenarios.iter().any(|s| s == name)
                     && !std::env::var("PALISADE_TEST_INSTALLER_LEARNING").is_ok_and(|v| v == "true")
                 {
                     return Err("skip: select installer-learning or enable the ETW pilot".into());
                 }
-                let wix = crate::dist::msi::ensure_wix(&crate::dist::target_dir(self.root)?)?;
+                let mut command = Command::new("python.exe");
+                command
+                    .arg("-I")
+                    .arg(self.root.join(format!(".github/scripts/{name}.py")));
+                if name == "installer-learning" {
+                    let wix = crate::dist::msi::ensure_wix(&crate::dist::target_dir(self.root)?)?;
+                    command.arg("--wix").arg(wix);
+                } else {
+                    command.arg("--pal").arg(installed_pal());
+                }
                 let device = server_log(&self.server)
                     .and_then(|log| super::enrolled_device_id(&log))
                     .ok_or("missing enrolled service identity")?;
-                let status = Command::new("python.exe")
-                    .arg("-I")
-                    .arg(self.root.join(".github/scripts/installer-learning.py"))
-                    .arg("--wix")
-                    .arg(wix)
+                let status = command
                     .arg("--port")
                     .arg(self.server.admin_port.to_string())
                     .arg("--ca")
@@ -1006,13 +1012,13 @@ impl<'a> Run<'a> {
                     .arg("--device")
                     .arg(device)
                     .arg("--out")
-                    .arg(self.opts.out.join("installer-learning.json"))
+                    .arg(self.opts.out.join(format!("{name}.json")))
                     .status()
-                    .map_err(|e| format!("cannot run installer learning fixture: {e}"))?;
+                    .map_err(|e| format!("cannot run {name}: {e}"))?;
                 if status.success() {
                     Ok(())
                 } else {
-                    Err(format!("installer learning fixture exited {status}"))
+                    Err(format!("{name} exited {status}"))
                 }
             }
             "uninstall" => {
@@ -1313,6 +1319,15 @@ fn run_disposable(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
     let plan = super::plan(&opts.scenarios)?;
     std::fs::create_dir_all(&opts.out)
         .map_err(|e| format!("cannot create {}: {e}", opts.out.display()))?;
+    if opts.scenarios.iter().any(|s| s == "audit-enforce-parity") {
+        // A setup failure or skipped prerequisite must never leave an older qualification behind.
+        let report = opts.out.join("audit-enforce-parity.json");
+        if let Err(e) = std::fs::remove_file(&report)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("cannot clear {}: {e}", report.display()));
+        }
+    }
     let mut results = Vec::new();
     let mut state = if super::needs_server(&plan) {
         let start = Instant::now();

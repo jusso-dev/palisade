@@ -312,6 +312,42 @@ line): `palisade-server dev-unlock <out>/server --device <id> --op uninstall`, t
 error 1060 and that `%ProgramFiles%\Palisade` is gone. If the dev server's directory is gone too,
 no token can be issued: discard the VM.
 
+### Controlled-device Audit/Enforce parity (#71)
+
+The Windows pilot archives contain 986 x64 development records, 1,209 ARM64 development
+records and 1,387 held-out Windows Server 2022 records. These cover installation inventory
+and file identity. The hosted ETW fixture exercises 1,000 real process starts under one
+Audit evaluator. Neither source supplies a paired Enforce run. The native match percentage
+remains unmeasured. [Pinned pilot archives](https://github.com/jusso-dev/palisade-catalogue/tree/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native),
+[hosted ETW fixture](../crates/palisade-agent/src/telemetry/windows/tests.rs).
+
+On a clean disposable Windows guest with Python 3 and the hosted harness packages, run
+
+```powershell
+cargo xtask vm hosted --current target/dist/current --next target/dist/next --disposable --scenario audit-enforce-parity
+```
+
+The trial copies the installed `pal.exe` and `palisade-agent.exe` to a fresh directory.
+Both print their versions. One exact path and SHA-256 rule denies the CLI copy. A
+hash rule allows the agent copy, and a catch-all permits unrelated activity. The enrolled
+service must report each signed bundle at check-in before the launches. Only the mode
+and revision change between phases.
+Each invocation uses the same paths, hashes, command, account and guest.
+
+`<out>/audit-enforce-parity.json` records the policy documents and receipts, two
+planned pairs, launch results, matching journal event IDs and reasons. A completed
+version command proves execution. A qualifying block needs a Windows policy error at
+process creation and a blocked Enforce event from the enrolled device matching the
+launch window, path, hash, signed policy revision, bundle hash and rule ID. An ETW
+would-block for a fixture that ran in Enforce counts as a missed block if Audit
+predicted a deny. Missing or ambiguous evidence leaves the pair unknown.
+
+For complete pairs, the numerator is the number of fixtures both predicted and
+actually blocked. The denominator is the number in either blocked set. The allow
+control cannot inflate the percentage. An empty union or any unknown pair leaves
+the percentage unset. Passing requires at least 99% and both controls behaving as
+expected. A complete passing run would establish 1/1 on this two-executable workload.
+
 ### Corpus hook (#331)
 
 `--corpus-command <powershell>` runs that command after the upgrade, on the runner, as

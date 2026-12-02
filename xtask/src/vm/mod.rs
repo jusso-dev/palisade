@@ -139,6 +139,11 @@ pub const SCENARIOS: &[Scenario] = &[
         &["upgrade"],
     ),
     scenario(
+        "audit-enforce-parity",
+        "Compare Audit predictions with launches of the same packaged executables in Enforce (#71)",
+        &["check-in"],
+    ),
+    scenario(
         "installer-learning",
         "Verify installed MSI and per-user payloads against signed-window learning events (#70)",
         &["check-in"],
@@ -220,7 +225,13 @@ pub fn find(name: &str) -> Option<&'static Scenario> {
 /// the plan, `uninstall` is too, so the runner is left clean.
 pub fn plan(selected: &[String]) -> Result<Vec<&'static Scenario>, String> {
     if selected.is_empty() {
-        return Ok(SCENARIOS.iter().filter(|s| !update_trial(s.name)).collect());
+        return Ok(SCENARIOS
+            .iter()
+            .filter(|s| !update_trial(s.name) && s.name != "audit-enforce-parity")
+            .collect());
+    }
+    if selected.len() != 1 && selected.iter().any(|s| s == "audit-enforce-parity") {
+        return Err("select audit-enforce-parity alone on a clean disposable guest".into());
     }
     if selected.len() != 1 && selected.iter().any(|s| update_trial(s)) {
         return Err("select one self-update trial per clean disposable guest".into());
@@ -984,6 +995,13 @@ mod tests {
     #[test]
     fn plans_add_prerequisites_and_cleanup() {
         assert!(plan(&[]).unwrap().iter().all(|s| !update_trial(s.name)));
+        let parity = "audit-enforce-parity";
+        assert!(!names(&plan(&[]).unwrap()).contains(&parity));
+        assert_eq!(
+            names(&plan(&[parity.into()]).unwrap()),
+            ["install", "enrol", "check-in", parity, "uninstall"]
+        );
+        assert!(plan(&[parity.into(), "installer-learning".into()]).is_err());
         for trial in ["self-update-commit", "self-update-rollback"] {
             assert_eq!(
                 names(&plan(&[trial.into()]).unwrap()),
