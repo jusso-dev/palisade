@@ -391,6 +391,204 @@ impl Process {
         )
     }
 
+    /// The `PS_PROTECTION` byte from `ProcessProtectionInformation` (class 61).
+    pub(crate) fn protection(&self) -> io::Result<u8> {
+        /// `ProcessProtectionInformation` (`PROCESSINFOCLASS = 61`).
+        const PROCESS_PROTECTION_INFORMATION: PROCESSINFOCLASS = 61;
+        let mut level = 0_u8;
+        let mut needed = 0_u32;
+        // SAFETY: `self.handle` is an open process handle with
+        // `PROCESS_QUERY_LIMITED_INFORMATION`; `level` is a live writable byte
+        // of size 1, and `needed` is a live local.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                self.handle,
+                PROCESS_PROTECTION_INFORMATION,
+                (&raw mut level).cast(),
+                1,
+                &raw mut needed,
+            )
+        };
+        if status >= 0 {
+            Ok(level)
+        } else {
+            Err(nt_error(status, "ProcessProtectionInformation"))
+        }
+    }
+
+    /// The package full name via `GetPackageFullName`, resolved dynamically
+    /// from `kernel32.dll` so older builds remain supported. Returns `Ok(None)`
+    /// for unpackaged processes (`APPMODEL_ERROR_NO_PACKAGE`).
+    pub(crate) fn package_full_name(&self) -> io::Result<Option<String>> {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+        /// `APPMODEL_ERROR_NO_PACKAGE` (15700).
+        const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700;
+        /// Maximum package full name length in UTF-16 code units (including NUL).
+        const MAX_PACKAGE_NAME_UNITS: usize = 512;
+
+        type Query = unsafe extern "system" fn(HANDLE, *mut u32, *mut u16) -> u32;
+        static QUERY: OnceLock<Option<Query>> = OnceLock::new();
+        let Some(query) = *QUERY.get_or_init(|| {
+            // SAFETY: `kernel32.dll` is always loaded in the current process.
+            let module = unsafe { GetModuleHandleW(windows_sys::w!("kernel32.dll")) };
+            if module.is_null() {
+                return None;
+            }
+            // SAFETY: NUL-terminated ASCII export name valid for the call.
+            let address = unsafe { GetProcAddress(module, c"GetPackageFullName".as_ptr().cast()) }?;
+            // SAFETY: `GetPackageFullName` has the documented
+            // `LONG(HANDLE, UINT32*, PWSTR)` system ABI and `kernel32.dll`
+            // stays loaded for the process lifetime.
+            Some(unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, Query>(address)
+            })
+        }) else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "GetPackageFullName unavailable",
+            ));
+        };
+
+        let mut len = 0_u32;
+        // SAFETY: `self.handle` has `PROCESS_QUERY_LIMITED_INFORMATION`; a null
+        // buffer with `len = 0` queries the required buffer length.
+        let status = unsafe { query(self.handle, &raw mut len, std::ptr::null_mut()) };
+        if status == APPMODEL_ERROR_NO_PACKAGE {
+            return Ok(None);
+        }
+        if status != ERROR_INSUFFICIENT_BUFFER {
+            return Err(io::Error::from_raw_os_error(
+                i32::try_from(status).unwrap_or(i32::MAX),
+            ));
+        }
+        let units = usize::try_from(len).unwrap_or(0);
+        if units == 0 || units > MAX_PACKAGE_NAME_UNITS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected package full name length",
+            ));
+        }
+        let mut buf = vec![0_u16; units];
+        // SAFETY: `buf` is a live writable buffer of `len` UTF-16 code units.
+        let status = unsafe { query(self.handle, &raw mut len, buf.as_mut_ptr()) };
+        if status == APPMODEL_ERROR_NO_PACKAGE {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(
+                i32::try_from(status).unwrap_or(i32::MAX),
+            ));
+        }
+        let used = usize::try_from(len).unwrap_or(buf.len()).min(buf.len());
+        let slice = buf
+            .get(..used)
+            .unwrap_or(&[])
+            .split(|&u| u == 0)
+            .next()
+            .unwrap_or(&[]);
+        if slice.is_empty() {
+            return Ok(None);
+        }
+        String::from_utf16(slice)
+            .map(Some)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-16 package name"))
+    }
+
+    /// Best-effort read of another process's current working directory from its
+    /// PEB (`RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath`), bounded to
+    /// 32 KiB. Requires `PROCESS_VM_READ` and matching native pointer width;
+    /// returns `None` when access is denied, the process exited, or it runs
+    /// under a different pointer width.
+    pub(crate) fn current_directory(pid: u32, expected_created: u64, peb: usize) -> Option<String> {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::PROCESS_VM_READ;
+
+        // `PEB.ProcessParameters` offset and `RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath`
+        // (`UNICODE_STRING`) offset are fixed in the Windows ABI per pointer width.
+        let (params_offset, cwd_offset) = match size_of::<usize>() {
+            8 => (0x20_usize, 0x38_usize),
+            4 => (0x10_usize, 0x24_usize),
+            _ => return None,
+        };
+        const MAX_CWD_BYTES: usize = 32 * 1024;
+
+        // SAFETY: plain integer arguments; handle is wrapped in `Process` and closed on drop.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_VM_READ,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        let proc = Self {
+            handle,
+            pseudo: false,
+        };
+        if proc.has_exited().ok()? || proc.creation_time().ok()? != expected_created {
+            return None;
+        }
+        let read_mem = |addr: usize, out: &mut [u8]| -> bool {
+            let mut read = 0_usize;
+            // SAFETY: `proc.handle` has `PROCESS_VM_READ`; `addr` is a remote
+            // process address checked by the kernel; `out` is a live writable
+            // slice of `out.len()` bytes and `read` is a live local.
+            let ok = unsafe {
+                ReadProcessMemory(
+                    proc.handle,
+                    addr as *const core::ffi::c_void,
+                    out.as_mut_ptr().cast(),
+                    out.len(),
+                    &raw mut read,
+                )
+            };
+            ok != 0 && read == out.len()
+        };
+
+        let mut params_bytes = [0_u8; size_of::<usize>()];
+        if !read_mem(peb.checked_add(params_offset)?, &mut params_bytes) {
+            return None;
+        }
+        let params_addr = usize::from_ne_bytes(params_bytes);
+        if params_addr == 0 {
+            return None;
+        }
+        // Read `UNICODE_STRING`: Length (u16), MaximumLength (u16), padding, Buffer (usize).
+        let header_len = size_of::<usize>() * 2;
+        let mut hdr = vec![0_u8; header_len];
+        if !read_mem(params_addr.checked_add(cwd_offset)?, &mut hdr) {
+            return None;
+        }
+        let byte_len = usize::from(u16::from_le_bytes([*hdr.first()?, *hdr.get(1)?]));
+        if byte_len == 0 || byte_len % 2 != 0 || byte_len > MAX_CWD_BYTES {
+            return None;
+        }
+        let mut ptr_bytes = [0_u8; size_of::<usize>()];
+        ptr_bytes.copy_from_slice(hdr.get(size_of::<usize>()..header_len)?);
+        let buf_addr = usize::from_ne_bytes(ptr_bytes);
+        if buf_addr == 0 {
+            return None;
+        }
+        let mut raw = vec![0_u8; byte_len];
+        if !read_mem(buf_addr, &mut raw) {
+            return None;
+        }
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        if units.is_empty() {
+            return None;
+        }
+        String::from_utf16(&units).ok()
+    }
+
     /// The process's primary token, opened for `TOKEN_QUERY`.
     pub(crate) fn token(&self) -> io::Result<Token> {
         let mut handle: HANDLE = std::ptr::null_mut();

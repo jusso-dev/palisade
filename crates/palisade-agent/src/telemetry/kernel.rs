@@ -36,10 +36,42 @@ use crate::platform::nt;
 /// Bind by GUID; the provider's name is for display only.
 pub const KERNEL_PROCESS: u128 = 0x22fb_2cd6_0e7b_422b_a0c7_2fad_1fd0_e716;
 
+/// The kernel file provider's GUID, `{EDD08927-9CC4-4E65-B970-C2560FB5C289}`.
+pub const KERNEL_FILE: u128 = 0xedd0_8927_9cc4_4e65_b970_c256_0fb5_c289;
+
+/// The classic NT kernel logger process event class GUID,
+/// `{3D6FA8D0-FE05-11D0-9DDA-00C04FD7BA7C}` (fallback for older builds).
+pub const NT_KERNEL_PROCESS: u128 = 0x3d6f_a8d0_fe05_11d0_9dda_00c0_4fd7_ba7c;
+
+/// The classic NT kernel logger image-load event class GUID,
+/// `{2CB15D1D-5FC1-11D2-ABE1-00A0C911F518}` (fallback for older builds).
+pub const NT_KERNEL_IMAGE: u128 = 0x2cb1_5d1d_5fc1_11d2_abe1_00a0_c911_f518;
+
 /// The provider's keyword for process start and stop events.
 pub const KEYWORD_PROCESS: u64 = 0x10;
 /// The provider's keyword for image load and unload events.
 pub const KEYWORD_IMAGE: u64 = 0x40;
+
+/// Kernel-File keyword for file-name rundown and creation mappings.
+pub const KEYWORD_FILE_FILENAME: u64 = 0x10;
+/// Kernel-File keyword for file create/open events.
+pub const KEYWORD_FILE_CREATE: u64 = 0x80;
+/// Kernel-File keyword for file write events.
+pub const KEYWORD_FILE_WRITE: u64 = 0x200;
+/// Kernel-File keyword for delete-path events.
+pub const KEYWORD_FILE_DELETE_PATH: u64 = 0x400;
+/// Kernel-File keyword for rename/set-link path events.
+pub const KEYWORD_FILE_RENAME_SETLINK_PATH: u64 = 0x800;
+/// Kernel-File keyword for new-file creation events.
+pub const KEYWORD_FILE_CREATE_NEW_FILE: u64 = 0x1000;
+/// Combined Kernel-File keyword mask for create, write, rename, and delete
+/// provenance monitoring (#59, #60, #70).
+pub const KEYWORD_FILE_MONITOR: u64 = KEYWORD_FILE_FILENAME
+    | KEYWORD_FILE_CREATE
+    | KEYWORD_FILE_WRITE
+    | KEYWORD_FILE_DELETE_PATH
+    | KEYWORD_FILE_RENAME_SETLINK_PATH
+    | KEYWORD_FILE_CREATE_NEW_FILE;
 
 /// The process start event ID.
 pub const EVENT_PROCESS_START: u16 = 1;
@@ -49,6 +81,36 @@ pub const EVENT_PROCESS_STOP: u16 = 2;
 pub const EVENT_IMAGE_LOAD: u16 = 5;
 /// The image unload event ID.
 pub const EVENT_IMAGE_UNLOAD: u16 = 6;
+
+/// Kernel-File `NameCreate` event ID.
+pub const EVENT_FILE_NAME_CREATE: u16 = 10;
+/// Kernel-File `NameDelete` event ID.
+pub const EVENT_FILE_NAME_DELETE: u16 = 11;
+/// Kernel-File `Create` event ID.
+pub const EVENT_FILE_CREATE: u16 = 12;
+/// Kernel-File `Close` event ID.
+pub const EVENT_FILE_CLOSE: u16 = 14;
+/// Kernel-File `Write` event ID.
+pub const EVENT_FILE_WRITE: u16 = 16;
+/// Kernel-File `Rename` (handle-only) event ID.
+pub const EVENT_FILE_RENAME: u16 = 19;
+/// Kernel-File `SetDelete` (handle-only) event ID.
+pub const EVENT_FILE_SET_DELETE: u16 = 20;
+/// Kernel-File `DeletePath` event ID.
+pub const EVENT_FILE_DELETE_PATH: u16 = 26;
+/// Kernel-File `RenamePath` event ID.
+pub const EVENT_FILE_RENAME_PATH: u16 = 27;
+/// Kernel-File `CreateNewFile` event ID.
+pub const EVENT_FILE_CREATE_NEW_FILE: u16 = 30;
+
+/// Classic NT kernel logger opcode for process start (`EVENT_TRACE_TYPE_START`).
+pub const OPCODE_NT_PROCESS_START: u16 = 1;
+/// Classic NT kernel logger opcode for process stop (`EVENT_TRACE_TYPE_END`).
+pub const OPCODE_NT_PROCESS_END: u16 = 2;
+/// Classic NT kernel logger opcode for image unload (`EVENT_TRACE_TYPE_END`).
+pub const OPCODE_NT_IMAGE_UNLOAD: u16 = 2;
+/// Classic NT kernel logger opcode for image load (`EVENT_TRACE_TYPE_LOAD`).
+pub const OPCODE_NT_IMAGE_LOAD: u16 = 10;
 
 /// The longest string field accepted, in UTF-16 code units: the longest
 /// path or name the OS writes (`UNICODE_STRING` holds 32,767 units).
@@ -171,7 +233,49 @@ impl ImageEvent {
     }
 }
 
-/// A decoded kernel process event.
+/// Which kernel file record was decoded from [`KERNEL_FILE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileRecordKind {
+    /// A file-key-to-name mapping was added (`NameCreate`, ID 10).
+    NameCreate,
+    /// A file-key-to-name mapping was removed (`NameDelete`, ID 11).
+    NameDelete,
+    /// A file was created or opened (`Create` ID 12 / `CreateNewFile` ID 30).
+    Create,
+    /// A file object was closed (`Close`, ID 14).
+    Close,
+    /// Bytes were written to a file (`Write`, ID 16).
+    Write,
+    /// A file was renamed (`Rename` ID 19 / `RenamePath` ID 27).
+    Rename,
+    /// A file was marked or unlinked for deletion (`SetDelete` ID 20 / `DeletePath` ID 26).
+    Delete,
+}
+
+/// A decoded record from the kernel file provider ([`KERNEL_FILE`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEvent {
+    /// The kind of file record.
+    pub kind: FileRecordKind,
+    /// The process ID from the ETW record header (the acting process).
+    pub pid: u32,
+    /// The issuing thread ID (from the payload when present, else the header).
+    pub tid: u32,
+    /// The kernel `FILE_OBJECT` address, when present (`0` otherwise).
+    pub file_object: u64,
+    /// The kernel file key (`FsContext`), when present (`0` otherwise).
+    pub file_key: u64,
+    /// The NT file path, when carried directly by the record.
+    pub file_name: Option<String>,
+    /// The byte offset of a write, when applicable.
+    pub byte_offset: Option<u64>,
+    /// The I/O size in bytes of a write, when applicable.
+    pub io_size: Option<u32>,
+    /// When the event was logged.
+    pub timestamp: UtcTime,
+}
+
+/// A decoded kernel process or file event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KernelEvent {
     /// A process started.
@@ -182,6 +286,8 @@ pub enum KernelEvent {
     ImageLoad(ImageEvent),
     /// An image was unmapped.
     ImageUnload(ImageEvent),
+    /// A kernel file-system record (`Kernel-File`).
+    FileEvent(FileEvent),
 }
 
 /// Why a record could not be decoded.
@@ -307,6 +413,26 @@ impl<'a> Reader<'a> {
         Ok(sid)
     }
 
+    /// A classic MOF `UserSID`: either a 4-byte zero (null SID) or an inline
+    /// `TOKEN_USER` (`2 * pointer_size` header) followed by a binary SID.
+    fn mof_sid(&mut self, field: &'static str) -> Result<Option<Sid>, DecodeError> {
+        let head = self
+            .bytes
+            .get(..4)
+            .ok_or(DecodeError::Malformed(field, "truncated"))?;
+        if head == [0, 0, 0, 0] {
+            self.take(4, field)?;
+            return Ok(None);
+        }
+        // Skip the inline `SID_AND_ATTRIBUTES` (`pointer + u32 + pad`).
+        let header = self
+            .pointer_size
+            .checked_mul(2)
+            .ok_or(DecodeError::Malformed(field, "overflow"))?;
+        self.take(header, field)?;
+        self.sid(field).map(Some)
+    }
+
     fn finish(&self) -> Result<(), DecodeError> {
         if self.bytes.is_empty() {
             Ok(())
@@ -338,14 +464,18 @@ fn optional(text: String) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Decodes one record.
+/// Decodes one record from [`KERNEL_PROCESS`], [`KERNEL_FILE`], or the classic
+/// NT kernel logger providers ([`NT_KERNEL_PROCESS`], [`NT_KERNEL_IMAGE`]).
 ///
 /// # Errors
 ///
 /// [`DecodeError`] for a record of another provider, an unknown event or
 /// version, or malformed user data.
 pub fn decode(raw: &RawEvent) -> Result<KernelEvent, DecodeError> {
-    if raw.provider != KERNEL_PROCESS {
+    if !matches!(
+        raw.provider,
+        KERNEL_PROCESS | KERNEL_FILE | NT_KERNEL_PROCESS | NT_KERNEL_IMAGE
+    ) {
         return Err(DecodeError::WrongProvider);
     }
     if raw.data.len() > MAX_USER_DATA {
@@ -364,31 +494,37 @@ pub fn decode(raw: &RawEvent) -> Result<KernelEvent, DecodeError> {
         id: raw.id,
         version: raw.version,
     };
-    let event = match raw.id {
-        EVENT_PROCESS_START => {
-            if raw.version > 4 {
-                return Err(unknown());
+    let event = match raw.provider {
+        KERNEL_PROCESS => match raw.id {
+            EVENT_PROCESS_START => {
+                if raw.version > 4 {
+                    return Err(unknown());
+                }
+                KernelEvent::ProcessStart(process_start(&mut r, raw)?)
             }
-            KernelEvent::ProcessStart(process_start(&mut r, raw)?)
-        }
-        EVENT_PROCESS_STOP => {
-            if raw.version > 2 {
-                return Err(unknown());
+            EVENT_PROCESS_STOP => {
+                if raw.version > 2 {
+                    return Err(unknown());
+                }
+                KernelEvent::ProcessStop(process_stop(&mut r, raw.version)?)
             }
-            KernelEvent::ProcessStop(process_stop(&mut r, raw.version)?)
-        }
-        EVENT_IMAGE_LOAD | EVENT_IMAGE_UNLOAD => {
-            if raw.version != 0 {
-                return Err(unknown());
+            EVENT_IMAGE_LOAD | EVENT_IMAGE_UNLOAD => {
+                if raw.version != 0 {
+                    return Err(unknown());
+                }
+                let image = image(&mut r, raw.timestamp)?;
+                if raw.id == EVENT_IMAGE_LOAD {
+                    KernelEvent::ImageLoad(image)
+                } else {
+                    KernelEvent::ImageUnload(image)
+                }
             }
-            let image = image(&mut r, raw.timestamp)?;
-            if raw.id == EVENT_IMAGE_LOAD {
-                KernelEvent::ImageLoad(image)
-            } else {
-                KernelEvent::ImageUnload(image)
-            }
-        }
-        other => return Err(DecodeError::UnknownEvent(other)),
+            other => return Err(DecodeError::UnknownEvent(other)),
+        },
+        KERNEL_FILE => KernelEvent::FileEvent(kernel_file(&mut r, raw)?),
+        NT_KERNEL_PROCESS => nt_kernel_process(&mut r, raw)?,
+        NT_KERNEL_IMAGE => nt_kernel_image(&mut r, raw)?,
+        _ => return Err(DecodeError::WrongProvider),
     };
     r.finish()?;
     Ok(event)
@@ -515,11 +651,249 @@ fn image(r: &mut Reader<'_>, timestamp: u64) -> Result<ImageEvent, DecodeError> 
     })
 }
 
+fn kernel_file(r: &mut Reader<'_>, raw: &RawEvent) -> Result<FileEvent, DecodeError> {
+    if raw.version != 0 {
+        return Err(DecodeError::UnknownVersion {
+            id: raw.id,
+            version: raw.version,
+        });
+    }
+    let timestamp = nt::filetime_to_utc(raw.timestamp);
+    match raw.id {
+        EVENT_FILE_NAME_CREATE | EVENT_FILE_NAME_DELETE => {
+            let file_key = r.pointer("FileKey")?;
+            let file_name = optional(r.unicode("FileName")?);
+            Ok(FileEvent {
+                kind: if raw.id == EVENT_FILE_NAME_CREATE {
+                    FileRecordKind::NameCreate
+                } else {
+                    FileRecordKind::NameDelete
+                },
+                pid: raw.header_pid,
+                tid: raw.header_tid,
+                file_object: 0,
+                file_key,
+                file_name,
+                byte_offset: None,
+                io_size: None,
+                timestamp,
+            })
+        }
+        EVENT_FILE_CREATE | EVENT_FILE_CREATE_NEW_FILE => {
+            r.pointer("Irp")?;
+            let file_object = r.pointer("FileObject")?;
+            let tid = r.u32("IssuingThreadId")?;
+            r.u32("CreateOptions")?;
+            r.u32("CreateAttributes")?;
+            r.u32("ShareAccess")?;
+            let file_name = optional(r.unicode("OpenPath")?);
+            Ok(FileEvent {
+                kind: FileRecordKind::Create,
+                pid: raw.header_pid,
+                tid,
+                file_object,
+                file_key: 0,
+                file_name,
+                byte_offset: None,
+                io_size: None,
+                timestamp,
+            })
+        }
+        EVENT_FILE_CLOSE => {
+            r.pointer("Irp")?;
+            let file_object = r.pointer("FileObject")?;
+            let file_key = r.pointer("FileKey")?;
+            let tid = r.u32("IssuingThreadId")?;
+            Ok(FileEvent {
+                kind: FileRecordKind::Close,
+                pid: raw.header_pid,
+                tid,
+                file_object,
+                file_key,
+                file_name: None,
+                byte_offset: None,
+                io_size: None,
+                timestamp,
+            })
+        }
+        EVENT_FILE_WRITE => {
+            let byte_offset = r.u64("ByteOffset")?;
+            r.pointer("Irp")?;
+            let file_object = r.pointer("FileObject")?;
+            let file_key = r.pointer("FileKey")?;
+            let tid = r.u32("IssuingThreadId")?;
+            let io_size = r.u32("IoSize")?;
+            r.u32("IoFlags")?;
+            Ok(FileEvent {
+                kind: FileRecordKind::Write,
+                pid: raw.header_pid,
+                tid,
+                file_object,
+                file_key,
+                file_name: None,
+                byte_offset: Some(byte_offset),
+                io_size: Some(io_size),
+                timestamp,
+            })
+        }
+        EVENT_FILE_RENAME | EVENT_FILE_SET_DELETE => {
+            r.pointer("Irp")?;
+            let file_object = r.pointer("FileObject")?;
+            let file_key = r.pointer("FileKey")?;
+            r.pointer("ExtraInformation")?;
+            let tid = r.u32("IssuingThreadId")?;
+            r.u32("InfoClass")?;
+            Ok(FileEvent {
+                kind: if raw.id == EVENT_FILE_RENAME {
+                    FileRecordKind::Rename
+                } else {
+                    FileRecordKind::Delete
+                },
+                pid: raw.header_pid,
+                tid,
+                file_object,
+                file_key,
+                file_name: None,
+                byte_offset: None,
+                io_size: None,
+                timestamp,
+            })
+        }
+        EVENT_FILE_DELETE_PATH | EVENT_FILE_RENAME_PATH => {
+            r.pointer("Irp")?;
+            let file_object = r.pointer("FileObject")?;
+            let file_key = r.pointer("FileKey")?;
+            r.pointer("ExtraInformation")?;
+            let tid = r.u32("IssuingThreadId")?;
+            r.u32("InfoClass")?;
+            let file_name = optional(r.unicode("FilePath")?);
+            Ok(FileEvent {
+                kind: if raw.id == EVENT_FILE_RENAME_PATH {
+                    FileRecordKind::Rename
+                } else {
+                    FileRecordKind::Delete
+                },
+                pid: raw.header_pid,
+                tid,
+                file_object,
+                file_key,
+                file_name,
+                byte_offset: None,
+                io_size: None,
+                timestamp,
+            })
+        }
+        other => Err(DecodeError::UnknownEvent(other)),
+    }
+}
+
+fn nt_kernel_process(r: &mut Reader<'_>, raw: &RawEvent) -> Result<KernelEvent, DecodeError> {
+    if !matches!(raw.version, 3 | 4) {
+        return Err(DecodeError::UnknownVersion {
+            id: raw.id,
+            version: raw.version,
+        });
+    }
+    if !matches!(raw.id, OPCODE_NT_PROCESS_START | OPCODE_NT_PROCESS_END) {
+        return Err(DecodeError::UnknownEvent(raw.id));
+    }
+    r.pointer("UniqueProcessKey")?;
+    let pid = r.u32("ProcessId")?;
+    let parent_pid = r.u32("ParentId")?;
+    let session_id = r.u32("SessionId")?;
+    let exit_code = r.u32("ExitStatus")?;
+    r.pointer("DirectoryTableBase")?;
+    let flags = if raw.version >= 4 {
+        Some(r.u32("Flags")?)
+    } else {
+        None
+    };
+    let _user_sid = r.mof_sid("UserSID")?;
+    let image_name = r.ansi("ImageFileName")?;
+    let _command_line = r.unicode("CommandLine")?;
+    let ts = nt::filetime_to_utc(raw.timestamp);
+    if raw.id == OPCODE_NT_PROCESS_START {
+        Ok(KernelEvent::ProcessStart(ProcessStart {
+            pid,
+            sequence: None,
+            created: ts,
+            parent_pid,
+            parent_sequence: None,
+            session_id,
+            flags,
+            elevation: None,
+            elevated: None,
+            integrity: None,
+            image_name,
+            image_checksum: None,
+            time_date_stamp: None,
+            package_full_name: None,
+            package_app_id: None,
+            security_mitigations: None,
+            creator_pid: raw.header_pid,
+        }))
+    } else {
+        Ok(KernelEvent::ProcessStop(ProcessStop {
+            pid,
+            sequence: None,
+            // Classic NT kernel logger stop events do not carry `CreateTime`.
+            created: UtcTime(0),
+            exited: ts,
+            exit_code,
+            image_name,
+        }))
+    }
+}
+
+fn nt_kernel_image(r: &mut Reader<'_>, raw: &RawEvent) -> Result<KernelEvent, DecodeError> {
+    if raw.version != 2 {
+        return Err(DecodeError::UnknownVersion {
+            id: raw.id,
+            version: raw.version,
+        });
+    }
+    if !matches!(raw.id, OPCODE_NT_IMAGE_LOAD | OPCODE_NT_IMAGE_UNLOAD) {
+        return Err(DecodeError::UnknownEvent(raw.id));
+    }
+    let base = r.pointer("ImageBase")?;
+    let size = r.pointer("ImageSize")?;
+    let pid = r.u32("ProcessId")?;
+    let checksum = r.u32("ImageChecksum")?;
+    let time_date_stamp = r.u32("TimeDateStamp")?;
+    r.u32("Reserved0")?;
+    let default_base = r.pointer("DefaultBase")?;
+    for field in ["Reserved1", "Reserved2", "Reserved3", "Reserved4"] {
+        r.u32(field)?;
+    }
+    let image_name = r.unicode("FileName")?;
+    let ev = ImageEvent {
+        pid,
+        base,
+        size,
+        checksum,
+        time_date_stamp,
+        default_base,
+        image_name,
+        timestamp: nt::filetime_to_utc(raw.timestamp),
+    };
+    if raw.id == OPCODE_NT_IMAGE_LOAD {
+        Ok(KernelEvent::ImageLoad(ev))
+    } else {
+        Ok(KernelEvent::ImageUnload(ev))
+    }
+}
+
 /// Builds records in the provider's layouts, for tests, fuzz seeds and the
 /// simulator.
 pub mod encode {
-    use super::{EVENT_IMAGE_LOAD, EVENT_PROCESS_START, EVENT_PROCESS_STOP, KERNEL_PROCESS};
-    use super::{ImageEvent, ProcessStart, ProcessStop, RawEvent};
+    use super::{
+        EVENT_FILE_CLOSE, EVENT_FILE_CREATE, EVENT_FILE_DELETE_PATH, EVENT_FILE_NAME_CREATE,
+        EVENT_FILE_NAME_DELETE, EVENT_FILE_RENAME, EVENT_FILE_RENAME_PATH, EVENT_FILE_SET_DELETE,
+        EVENT_FILE_WRITE, EVENT_IMAGE_LOAD, EVENT_PROCESS_START, EVENT_PROCESS_STOP, KERNEL_FILE,
+        KERNEL_PROCESS, NT_KERNEL_IMAGE, NT_KERNEL_PROCESS, OPCODE_NT_IMAGE_LOAD,
+        OPCODE_NT_IMAGE_UNLOAD, OPCODE_NT_PROCESS_END, OPCODE_NT_PROCESS_START,
+    };
+    use super::{FileEvent, FileRecordKind, ImageEvent, ProcessStart, ProcessStop, RawEvent};
 
     /// `FILETIME` of a [`palisade_core::platform::UtcTime`].
     #[must_use]
@@ -664,6 +1038,176 @@ pub mod encode {
             provider: KERNEL_PROCESS,
             id: EVENT_IMAGE_LOAD,
             version: 0,
+            pointer_size,
+            header_pid: image.pid,
+            header_tid: 1,
+            timestamp: filetime(image.timestamp),
+            data: d,
+        }
+    }
+
+    fn push_ptr(d: &mut Vec<u8>, pointer_size: u8, v: u64) {
+        if pointer_size == 4 {
+            d.extend_from_slice(&u32::try_from(v).unwrap_or(0).to_le_bytes());
+        } else {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    /// Encodes a [`FileEvent`] in the [`KERNEL_FILE`] layout with `pointer_size`
+    /// (4 or 8).
+    #[must_use]
+    pub fn file_event(event: &FileEvent, pointer_size: u8) -> RawEvent {
+        let mut d = Vec::new();
+        let id = match event.kind {
+            FileRecordKind::NameCreate => {
+                push_ptr(&mut d, pointer_size, event.file_key);
+                unicode(&mut d, event.file_name.as_deref().unwrap_or(""));
+                EVENT_FILE_NAME_CREATE
+            }
+            FileRecordKind::NameDelete => {
+                push_ptr(&mut d, pointer_size, event.file_key);
+                unicode(&mut d, event.file_name.as_deref().unwrap_or(""));
+                EVENT_FILE_NAME_DELETE
+            }
+            FileRecordKind::Create => {
+                push_ptr(&mut d, pointer_size, 0); // Irp
+                push_ptr(&mut d, pointer_size, event.file_object);
+                d.extend_from_slice(&event.tid.to_le_bytes());
+                d.extend_from_slice(&0_u32.to_le_bytes()); // CreateOptions
+                d.extend_from_slice(&0_u32.to_le_bytes()); // CreateAttributes
+                d.extend_from_slice(&0_u32.to_le_bytes()); // ShareAccess
+                unicode(&mut d, event.file_name.as_deref().unwrap_or(""));
+                EVENT_FILE_CREATE
+            }
+            FileRecordKind::Close => {
+                push_ptr(&mut d, pointer_size, 0); // Irp
+                push_ptr(&mut d, pointer_size, event.file_object);
+                push_ptr(&mut d, pointer_size, event.file_key);
+                d.extend_from_slice(&event.tid.to_le_bytes());
+                EVENT_FILE_CLOSE
+            }
+            FileRecordKind::Write => {
+                d.extend_from_slice(&event.byte_offset.unwrap_or(0).to_le_bytes());
+                push_ptr(&mut d, pointer_size, 0); // Irp
+                push_ptr(&mut d, pointer_size, event.file_object);
+                push_ptr(&mut d, pointer_size, event.file_key);
+                d.extend_from_slice(&event.tid.to_le_bytes());
+                d.extend_from_slice(&event.io_size.unwrap_or(0).to_le_bytes());
+                d.extend_from_slice(&0_u32.to_le_bytes()); // IoFlags
+                EVENT_FILE_WRITE
+            }
+            FileRecordKind::Rename => {
+                push_ptr(&mut d, pointer_size, 0); // Irp
+                push_ptr(&mut d, pointer_size, event.file_object);
+                push_ptr(&mut d, pointer_size, event.file_key);
+                push_ptr(&mut d, pointer_size, 0); // ExtraInformation
+                d.extend_from_slice(&event.tid.to_le_bytes());
+                d.extend_from_slice(&0_u32.to_le_bytes()); // InfoClass
+                if let Some(name) = &event.file_name {
+                    unicode(&mut d, name);
+                    EVENT_FILE_RENAME_PATH
+                } else {
+                    EVENT_FILE_RENAME
+                }
+            }
+            FileRecordKind::Delete => {
+                push_ptr(&mut d, pointer_size, 0); // Irp
+                push_ptr(&mut d, pointer_size, event.file_object);
+                push_ptr(&mut d, pointer_size, event.file_key);
+                push_ptr(&mut d, pointer_size, 0); // ExtraInformation
+                d.extend_from_slice(&event.tid.to_le_bytes());
+                d.extend_from_slice(&0_u32.to_le_bytes()); // InfoClass
+                if let Some(name) = &event.file_name {
+                    unicode(&mut d, name);
+                    EVENT_FILE_DELETE_PATH
+                } else {
+                    EVENT_FILE_SET_DELETE
+                }
+            }
+        };
+        RawEvent {
+            provider: KERNEL_FILE,
+            id,
+            version: 0,
+            pointer_size,
+            header_pid: event.pid,
+            header_tid: event.tid,
+            timestamp: filetime(event.timestamp),
+            data: d,
+        }
+    }
+
+    /// Encodes a classic NT kernel logger process start or stop record (v3 or v4).
+    #[must_use]
+    pub fn nt_process(
+        start: &ProcessStart,
+        is_start: bool,
+        exit_code: u32,
+        version: u8,
+        pointer_size: u8,
+        user_sid_bytes: Option<&[u8]>,
+        command_line: &str,
+    ) -> RawEvent {
+        let mut d = Vec::new();
+        push_ptr(&mut d, pointer_size, 0x1000); // UniqueProcessKey
+        d.extend_from_slice(&start.pid.to_le_bytes());
+        d.extend_from_slice(&start.parent_pid.to_le_bytes());
+        d.extend_from_slice(&start.session_id.to_le_bytes());
+        d.extend_from_slice(&exit_code.to_le_bytes());
+        push_ptr(&mut d, pointer_size, 0x2000); // DirectoryTableBase
+        if version >= 4 {
+            d.extend_from_slice(&start.flags.unwrap_or(0).to_le_bytes());
+        }
+        match user_sid_bytes {
+            Some(sid) => {
+                // Non-zero TOKEN_USER header (`2 * pointer_size`) followed by binary SID.
+                push_ptr(&mut d, pointer_size, 1);
+                push_ptr(&mut d, pointer_size, 0);
+                d.extend_from_slice(sid);
+            }
+            None => d.extend_from_slice(&0_u32.to_le_bytes()),
+        }
+        d.extend_from_slice(start.image_name.as_bytes());
+        d.push(0);
+        unicode(&mut d, command_line);
+        RawEvent {
+            provider: NT_KERNEL_PROCESS,
+            id: if is_start {
+                OPCODE_NT_PROCESS_START
+            } else {
+                OPCODE_NT_PROCESS_END
+            },
+            version,
+            pointer_size,
+            header_pid: start.creator_pid,
+            header_tid: 1,
+            timestamp: filetime(start.created),
+            data: d,
+        }
+    }
+
+    /// Encodes a classic NT kernel logger image load or unload record (v2).
+    #[must_use]
+    pub fn nt_image(image: &ImageEvent, is_load: bool, pointer_size: u8) -> RawEvent {
+        let mut d = Vec::new();
+        push_ptr(&mut d, pointer_size, image.base);
+        push_ptr(&mut d, pointer_size, image.size);
+        d.extend_from_slice(&image.pid.to_le_bytes());
+        d.extend_from_slice(&image.checksum.to_le_bytes());
+        d.extend_from_slice(&image.time_date_stamp.to_le_bytes());
+        d.extend_from_slice(&0_u32.to_le_bytes()); // Reserved0
+        push_ptr(&mut d, pointer_size, image.default_base);
+        d.extend_from_slice(&[0_u8; 16]); // Reserved1..4
+        unicode(&mut d, &image.image_name);
+        RawEvent {
+            provider: NT_KERNEL_IMAGE,
+            id: if is_load {
+                OPCODE_NT_IMAGE_LOAD
+            } else {
+                OPCODE_NT_IMAGE_UNLOAD
+            },
+            version: 2,
             pointer_size,
             header_pid: image.pid,
             header_tid: 1,
@@ -1000,6 +1544,217 @@ mod tests {
             DecodeError::Malformed("a", "b"),
         ] {
             assert!(!e.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn kernel_file_records_round_trip_in_both_pointer_sizes() {
+        let ts = UtcTime(1_795_000_000_000_000);
+        let cases = [
+            FileEvent {
+                kind: FileRecordKind::NameCreate,
+                pid: 42,
+                tid: 7,
+                file_object: 0,
+                file_key: 0x1000,
+                file_name: Some("\\Device\\HarddiskVolume3\\Temp\\a.exe".into()),
+                byte_offset: None,
+                io_size: None,
+                timestamp: ts,
+            },
+            FileEvent {
+                kind: FileRecordKind::NameDelete,
+                pid: 42,
+                tid: 7,
+                file_object: 0,
+                file_key: 0x1000,
+                file_name: Some("\\Device\\HarddiskVolume3\\Temp\\a.exe".into()),
+                byte_offset: None,
+                io_size: None,
+                timestamp: ts,
+            },
+            FileEvent {
+                kind: FileRecordKind::Create,
+                pid: 42,
+                tid: 7,
+                file_object: 0x2000,
+                file_key: 0,
+                file_name: Some("\\Device\\HarddiskVolume3\\Temp\\drop.dll".into()),
+                byte_offset: None,
+                io_size: None,
+                timestamp: ts,
+            },
+            FileEvent {
+                kind: FileRecordKind::Write,
+                pid: 42,
+                tid: 8,
+                file_object: 0x2000,
+                file_key: 0x1000,
+                file_name: None,
+                byte_offset: Some(4096),
+                io_size: Some(512),
+                timestamp: ts,
+            },
+            FileEvent {
+                kind: FileRecordKind::Rename,
+                pid: 42,
+                tid: 9,
+                file_object: 0x2000,
+                file_key: 0x1000,
+                file_name: Some("\\Device\\HarddiskVolume3\\Temp\\renamed.dll".into()),
+                byte_offset: None,
+                io_size: None,
+                timestamp: ts,
+            },
+            FileEvent {
+                kind: FileRecordKind::Rename,
+                pid: 42,
+                tid: 9,
+                file_object: 0x2000,
+                file_key: 0x1000,
+                file_name: None,
+                byte_offset: None,
+                io_size: None,
+                timestamp: ts,
+            },
+            FileEvent {
+                kind: FileRecordKind::Delete,
+                pid: 42,
+                tid: 9,
+                file_object: 0x2000,
+                file_key: 0x1000,
+                file_name: Some("\\Device\\HarddiskVolume3\\Temp\\renamed.dll".into()),
+                byte_offset: None,
+                io_size: None,
+                timestamp: ts,
+            },
+            FileEvent {
+                kind: FileRecordKind::Delete,
+                pid: 42,
+                tid: 9,
+                file_object: 0x2000,
+                file_key: 0x1000,
+                file_name: None,
+                byte_offset: None,
+                io_size: None,
+                timestamp: ts,
+            },
+            FileEvent {
+                kind: FileRecordKind::Close,
+                pid: 42,
+                tid: 10,
+                file_object: 0x2000,
+                file_key: 0x1000,
+                file_name: None,
+                byte_offset: None,
+                io_size: None,
+                timestamp: ts,
+            },
+        ];
+        for ptr in [4, 8] {
+            for ev in &cases {
+                let raw = encode::file_event(ev, ptr);
+                assert_eq!(decode(&raw).unwrap(), KernelEvent::FileEvent(ev.clone()));
+                // Every truncation fails closed.
+                for n in 0..raw.data.len() {
+                    let mut cut = raw.clone();
+                    cut.data.truncate(n);
+                    assert!(decode(&cut).is_err(), "{:?} ptr={ptr} cut={n}", ev.kind);
+                }
+                // Trailing byte fails closed.
+                let mut extra = raw.clone();
+                extra.data.push(0);
+                assert_eq!(
+                    decode(&extra),
+                    Err(DecodeError::Malformed("record", "trailing bytes"))
+                );
+            }
+        }
+        // CreateNewFile (ID 30) decodes like Create.
+        let mut create_new = encode::file_event(&cases[2], 8);
+        create_new.id = EVENT_FILE_CREATE_NEW_FILE;
+        assert_eq!(
+            decode(&create_new).unwrap(),
+            KernelEvent::FileEvent(cases[2].clone())
+        );
+        // Unknown version and unknown ID fail closed.
+        let mut bad_ver = encode::file_event(&cases[2], 8);
+        bad_ver.version = 1;
+        assert!(matches!(
+            decode(&bad_ver),
+            Err(DecodeError::UnknownVersion { .. })
+        ));
+        let mut bad_id = encode::file_event(&cases[2], 8);
+        bad_id.id = 99;
+        assert_eq!(decode(&bad_id), Err(DecodeError::UnknownEvent(99)));
+    }
+
+    #[test]
+    fn nt_kernel_logger_classic_process_and_image_records_decode() {
+        let ts = UtcTime(1_795_000_000_000_000);
+        let mut s = start();
+        s.image_name = "cmd.exe".into();
+        s.created = ts;
+        let sid_bytes = "S-1-5-18".parse::<Sid>().unwrap().to_bytes();
+
+        for ptr in [4, 8] {
+            for version in [3, 4] {
+                for sid in [None, Some(sid_bytes.as_slice())] {
+                    let raw = encode::nt_process(&s, true, 0, version, ptr, sid, "cmd /c dir");
+                    let KernelEvent::ProcessStart(got) = decode(&raw).unwrap() else {
+                        panic!()
+                    };
+                    assert_eq!(got.pid, s.pid);
+                    assert_eq!(got.parent_pid, s.parent_pid);
+                    assert_eq!(got.session_id, s.session_id);
+                    assert_eq!(got.image_name, "cmd.exe");
+                    assert_eq!(got.created, ts);
+                    assert_eq!(got.creator_pid, s.creator_pid);
+                    if version == 4 {
+                        assert_eq!(got.flags, s.flags);
+                    } else {
+                        assert_eq!(got.flags, None);
+                    }
+                    // Truncation fails closed.
+                    for n in 0..raw.data.len() {
+                        let mut cut = raw.clone();
+                        cut.data.truncate(n);
+                        assert!(decode(&cut).is_err(), "ptr={ptr} v={version} cut={n}");
+                    }
+                }
+                let stop_raw = encode::nt_process(&s, false, 7, version, ptr, None, "");
+                let KernelEvent::ProcessStop(stop) = decode(&stop_raw).unwrap() else {
+                    panic!()
+                };
+                assert_eq!(stop.pid, s.pid);
+                assert_eq!(stop.exit_code, 7);
+                assert_eq!(stop.exited, ts);
+                assert_eq!(stop.image_name, "cmd.exe");
+            }
+
+            let img = ImageEvent {
+                pid: 4,
+                base: 0x1000,
+                size: 0x4000,
+                checksum: 0xaa,
+                time_date_stamp: 0xbb,
+                default_base: 0x1000,
+                image_name: "\\SystemRoot\\System32\\drivers\\d.sys".into(),
+                timestamp: ts,
+            };
+            let load_raw = encode::nt_image(&img, true, ptr);
+            assert_eq!(
+                decode(&load_raw).unwrap(),
+                KernelEvent::ImageLoad(img.clone())
+            );
+            let unload_raw = encode::nt_image(&img, false, ptr);
+            assert_eq!(decode(&unload_raw).unwrap(), KernelEvent::ImageUnload(img));
+            let mut bad_ver = load_raw.clone();
+            bad_ver.version = 1;
+            assert!(matches!(
+                decode(&bad_ver),
+                Err(DecodeError::UnknownVersion { .. })
+            ));
         }
     }
 }

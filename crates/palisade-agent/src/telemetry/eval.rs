@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use palisade_core::path::VolumeMap;
-use palisade_core::platform::{Clock, ProcessKey};
+use palisade_core::platform::{Clock, IntegrityLevel as CoreIntegrityLevel, ProcessKey, UtcTime};
 use palisade_fileid::authenticode::{RevocationSet, TrustConfig, ValidityPolicy};
 use palisade_fileid::fsctx::AdminSids;
 use palisade_fileid::hash::{AlgorithmSet, FileKey, HashOptions};
@@ -36,7 +36,10 @@ use palisade_fileid::identity::{
     FileIdentity, IdentityContext, MASQUERADE_THRESHOLD, MAX_IN_MEMORY, ProtectedList, Tier, Tiers,
     identify,
 };
-use palisade_policy::context::{EvaluationContext, SessionContext, SessionType, UserContext};
+use palisade_policy::context::{
+    EvaluationContext, IntegrityLevel as PolicyIntegrityLevel, ProcessContext, SessionContext,
+    SessionType, UserContext,
+};
 use palisade_policy::decision::{Decision, Outcome as PolicyOutcome, TraceId};
 use palisade_policy::demand::FactSet;
 use palisade_policy::engine::{self, Outcome as EngineOutcome};
@@ -48,7 +51,10 @@ use palisade_proto::events::{
     Sha256Hex, TerminalSessionKind, Timestamp, User,
 };
 
-use super::output::{ImageKind, ImageLoad, TelemetryEvent, TelemetrySink, start_with_ancestry};
+use super::output::{
+    FileActivity, FileOperation, ImageKind, ImageLoad, TelemetryEvent, TelemetrySink,
+    start_with_ancestry,
+};
 use crate::facts::{admin_sids_from_policy, from_identity};
 use crate::learning::{LearningRecorder, Observation, Observed, PolicyView};
 use crate::mode::{ModeController, TrustedTime};
@@ -61,6 +67,9 @@ pub const DEFAULT_IDENTITY_CACHE_CAPACITY: usize = 16_384;
 
 /// Maximum active processes tracked for `ImageMismatch` and `capture_modules`.
 pub const MAX_TRACKED_PROCESSES: usize = 65_536;
+
+/// Maximum recent file-writer provenance entries retained for `#60` and `#70`.
+pub const MAX_TRACKED_FILE_WRITERS: usize = 65_536;
 
 /// Maximum lazy fact-demand escalation rounds per evaluation (matches
 /// `FactSet::ROUNDS.len() + 1`).
@@ -327,6 +336,27 @@ fn missing_tiers(have: Tiers, want: Tiers) -> Tiers {
     out
 }
 
+fn policy_integrity(level: CoreIntegrityLevel) -> PolicyIntegrityLevel {
+    match level {
+        CoreIntegrityLevel::Untrusted => PolicyIntegrityLevel::Untrusted,
+        CoreIntegrityLevel::Low => PolicyIntegrityLevel::Low,
+        CoreIntegrityLevel::Medium => PolicyIntegrityLevel::Medium,
+        CoreIntegrityLevel::MediumPlus => PolicyIntegrityLevel::MediumPlus,
+        CoreIntegrityLevel::High => PolicyIntegrityLevel::High,
+        CoreIntegrityLevel::System => PolicyIntegrityLevel::System,
+        CoreIntegrityLevel::Protected => PolicyIntegrityLevel::Protected,
+    }
+}
+
+fn is_builtin_service_sid(sid: &str) -> bool {
+    sid.eq_ignore_ascii_case("S-1-5-18")
+        || sid.eq_ignore_ascii_case("S-1-5-19")
+        || sid.eq_ignore_ascii_case("S-1-5-20")
+        || sid
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("S-1-5-80-"))
+}
+
 /// Preserve the OS token's deny-only flags for scope checks. Cloud facts
 /// retain the directory sync timestamp and are never refreshed by a logon.
 pub(crate) fn user_context(
@@ -379,6 +409,11 @@ pub(crate) fn user_context(
         user: UserContext {
             sid: facts.user_sid.clone(),
             groups,
+            is_admin: facts.is_admin(),
+            is_elevated: facts.elevated,
+            is_service_account: facts.user_sid.as_deref().map(is_builtin_service_sid),
+            is_system: facts.is_system(),
+            integrity_level: facts.integrity.map(policy_integrity),
             ..UserContext::default()
         },
         scope: ScopeFacts {
@@ -432,6 +467,53 @@ pub struct EvalOutput {
     pub learning: Option<Observed>,
 }
 
+/// Writing-process provenance recorded from `Kernel-File` events (#59, #60
+/// `writer`, #70 `written_by_window_process`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileWriter {
+    /// Writing process identity (`pid` + `created` timestamp).
+    pub writer: ProcessKey,
+    /// Normalised image path of the writing process, when known.
+    pub writer_image: Option<String>,
+    /// When the file was created, written, or renamed.
+    pub written_at: UtcTime,
+    /// Whether the writing process was observed/learned in the active
+    /// learning window (#70 `written_by_window_process`).
+    pub written_by_window_process: bool,
+}
+
+#[derive(Debug, Default)]
+struct WriterTracker {
+    entries: BTreeMap<String, FileWriter>,
+    order: VecDeque<String>,
+}
+
+impl WriterTracker {
+    fn record(&mut self, path: &str, writer: FileWriter) {
+        let key = path.to_ascii_lowercase();
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = writer;
+            return;
+        }
+        while self.entries.len() >= MAX_TRACKED_FILE_WRITERS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, writer);
+    }
+
+    fn remove(&mut self, path: &str) {
+        self.entries.remove(&path.to_ascii_lowercase());
+    }
+
+    fn get(&self, path: &str) -> Option<FileWriter> {
+        self.entries.get(&path.to_ascii_lowercase()).cloned()
+    }
+}
+
 /// Counters maintained by [`ExecutionEvaluator`].
 #[derive(Debug, Default)]
 pub struct EvalCounters {
@@ -445,6 +527,8 @@ pub struct EvalCounters {
     pub image_mismatches: AtomicU64,
     /// `ParentSpoof` signals forwarded.
     pub parent_spoofs: AtomicU64,
+    /// `Kernel-File` file activity events processed for writer provenance.
+    pub file_events: AtomicU64,
 }
 
 struct EngineClockAdapter<'a> {
@@ -476,6 +560,7 @@ pub struct ExecutionEvaluator {
     variables: PathVariables,
     cache: Mutex<IdentityCache>,
     processes: Mutex<BTreeMap<ProcessKey, TrackedProcess>>,
+    file_writers: Mutex<WriterTracker>,
     trace_seq: AtomicU64,
     counters: EvalCounters,
 }
@@ -509,6 +594,7 @@ impl ExecutionEvaluator {
             variables,
             cache: Mutex::new(IdentityCache::new(DEFAULT_IDENTITY_CACHE_CAPACITY)),
             processes: Mutex::new(BTreeMap::new()),
+            file_writers: Mutex::new(WriterTracker::default()),
             trace_seq: AtomicU64::new(1),
             counters: EvalCounters::default(),
         }
@@ -550,6 +636,16 @@ impl ExecutionEvaluator {
         (g.hits(), g.misses(), g.len())
     }
 
+    /// The most recently observed writer process for `path` from `Kernel-File`,
+    /// for `#60` inventory provenance and `#70` learning attribution.
+    #[must_use]
+    pub fn last_writer(&self, path: &str) -> Option<FileWriter> {
+        self.file_writers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+    }
+
     /// Evaluates one [`TelemetryEvent`] end-to-end and returns the resulting
     /// canonical events, policy decision, and learning status.
     pub fn evaluate_event(&self, event: &TelemetryEvent) -> EvalOutput {
@@ -558,6 +654,10 @@ impl ExecutionEvaluator {
                 self.handle_process_start(process, ancestry)
             }
             TelemetryEvent::ImageLoad(load) => self.handle_image_load(load),
+            TelemetryEvent::FileActivity(activity) => {
+                self.handle_file_activity(activity);
+                EvalOutput::default()
+            }
             TelemetryEvent::ProcessStop { process } => {
                 self.processes
                     .lock()
@@ -626,6 +726,12 @@ impl ExecutionEvaluator {
 
         let user = super::output::process_user(process, process.session.clone());
         let mut context = user_context(&process.token, &active, state, trusted_secs);
+        if process.is_service == Some(true) {
+            context.user.is_service_account = Some(true);
+        }
+        if let Some(cmd) = process.command_line.text() {
+            context.process = ProcessContext::with_command_line(cmd);
+        }
         context.session = session_context(user.as_ref());
 
         let (identity, bridged, decision) =
@@ -695,6 +801,12 @@ impl ExecutionEvaluator {
                 at,
             )
         {
+            if let Some(ref mut file) = ev.file
+                && file.package_name.is_none()
+                && let Some(ref pfn) = process.package_full_name
+            {
+                file.package_name = Name::new(pfn.clone()).ok();
+            }
             ev.process = Some(start_with_ancestry(process, ancestry));
             ev.user = user.clone();
             out.events.push(ev);
@@ -732,6 +844,65 @@ impl ExecutionEvaluator {
         }
 
         out
+    }
+
+    fn handle_file_activity(&self, activity: &FileActivity) {
+        self.counters.file_events.fetch_add(1, Ordering::Relaxed);
+        let path = activity
+            .path_normalised
+            .as_deref()
+            .unwrap_or(&activity.path);
+        if activity.operation == FileOperation::Delete {
+            self.file_writers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(path);
+            return;
+        }
+        let active = self.policy_cache.current();
+        let trusted_secs = self.trusted_now_secs();
+        let state = self.device_state(&active, trusted_secs);
+        let snap = active.policy();
+        let view = PolicyView {
+            snapshot: &snap,
+            state: &state,
+            revision: active.policy_version(),
+            trusted_now: trusted_secs,
+        };
+        let mut learning_open = false;
+        if let Some(learning) = &self.learning {
+            learning.path_written(&view, path, &self.variables);
+            learning_open = learning.open(&view);
+        }
+        if let Some(writer_key) = activity.writer {
+            let written_by_learned = self
+                .processes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&writer_key)
+                .is_some_and(|p| p.learned_revision == Some(view.revision));
+            let mut writers = self
+                .file_writers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if activity.operation == FileOperation::Rename
+                && let Some(prev) = activity
+                    .previous_path_normalised
+                    .as_deref()
+                    .or(activity.previous_path.as_deref())
+            {
+                writers.remove(prev);
+            }
+            writers.record(
+                path,
+                FileWriter {
+                    writer: writer_key,
+                    writer_image: activity.writer_image.clone(),
+                    written_at: activity.time,
+                    written_by_window_process: written_by_learned || learning_open,
+                },
+            );
+        }
     }
 
     fn handle_image_load(&self, load: &ImageLoad) -> EvalOutput {

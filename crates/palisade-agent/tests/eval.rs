@@ -903,3 +903,765 @@ fn check_scoped_window(duration: u32) {
     assert_eq!(learning.location.as_str(), "denied_user_profile");
     assert_eq!(learning.ancestry.as_slice()[0].as_str(), SETUP);
 }
+
+/// Acceptance test (#59): standard-user (`Medium`), elevated (`High`),
+/// `System` PPL service, and packaged AppContainer (`Low`) processes populate
+/// complete `ProcInfo` fields, carry them into canonical events, and match
+/// distinct integrity-level / privilege policy rules.
+#[test]
+fn integrity_level_attribution_and_procinfo_fields_drive_policy_evaluation() {
+    use palisade_agent::telemetry::kernel::{ProcessStart as KernelProcessStart, encode};
+    use palisade_agent::telemetry::monitor::{
+        Enricher, Enrichment, MonitorSettings, ProcessMonitor,
+    };
+    use palisade_agent::telemetry::output::Counters;
+    use palisade_agent::telemetry::tree::{DEFAULT_CAPACITY, DEFAULT_RETENTION, ProcessTree};
+    use palisade_core::platform::{
+        Elevation, GroupMembership, IntegrityLevel, ProcessProtection, ProtectionSigner,
+        ProtectionType,
+    };
+    use palisade_policy::test_util::all;
+    use palisade_proto::events::IntegrityLevel as EventIntegrityLevel;
+    use palisade_proto::events::TokenElevationType as EventElevationType;
+
+    let tool_path = r"C:\Tools\worker.exe";
+    let doc = PolicyBuilder::new()
+        .rule_set(
+            RuleSetBuilder::allowlist(1)
+                // Rule 10: allow System service accounts running the tool.
+                .rule(RuleBuilder::allow(
+                    10,
+                    all(vec![
+                        criterion(PolicyField::PathFull, Operator::Equals, &[tool_path]),
+                        criterion(PolicyField::UserIntegrityLevel, Operator::Eq, &["system"]),
+                        criterion(PolicyField::UserIsSystem, Operator::IsTrue, &[]),
+                        criterion(PolicyField::UserIsServiceAccount, Operator::IsTrue, &[]),
+                    ]),
+                ))
+                // Rule 11: allow elevated High-integrity admins running the tool.
+                .rule(RuleBuilder::allow(
+                    11,
+                    all(vec![
+                        criterion(PolicyField::PathFull, Operator::Equals, &[tool_path]),
+                        criterion(PolicyField::UserIntegrityLevel, Operator::Eq, &["high"]),
+                        criterion(PolicyField::UserIsElevated, Operator::IsTrue, &[]),
+                    ]),
+                )),
+        )
+        .rule_set(
+            RuleSetBuilder::blocklist(2)
+                // Rule 20: deny unelevated standard-user Medium processes.
+                .rule(RuleBuilder::deny(
+                    20,
+                    all(vec![
+                        criterion(PolicyField::PathFull, Operator::Equals, &[tool_path]),
+                        criterion(PolicyField::UserIntegrityLevel, Operator::Eq, &["medium"]),
+                        criterion(PolicyField::UserIsElevated, Operator::IsFalse, &[]),
+                    ]),
+                )),
+        )
+        .build();
+
+    let dir = TempDir::new("integrity-attribution");
+    let cache = activate_policy(dir.path(), doc, 9);
+
+    let mut ident = SyntheticFileIdentifier::new();
+    ident.add(tool_path, PeBuilder::default().build(), None);
+
+    let clock = Arc::new(TestClock {
+        utc: Y2030_MICROS,
+        mono: AtomicU64::new(1_000_000),
+    });
+    let mut volumes = VolumeMap::new();
+    volumes.insert("\\Device\\HarddiskVolume3", 'c');
+
+    let eval = Arc::new(ExecutionEvaluator::new(
+        cache,
+        Arc::new(ident),
+        clock,
+        volumes.clone(),
+        PathVariables::new(),
+    ));
+    let (intake, outlet) = channel(64, 64);
+    let sink = EvaluatingSink::new(eval, intake);
+
+    struct FixtureEnricher;
+    impl Enricher for FixtureEnricher {
+        fn enrich(&self, key: ProcessKey) -> Enrichment {
+            match key.pid {
+                // Standard user: Medium integrity, split token Limited, not elevated.
+                1001 => Enrichment {
+                    command_line: Some("worker.exe --user".into()),
+                    cwd: Some(r"C:\Users\alice".into()),
+                    token: Some(TokenFacts {
+                        user_sid: Some("S-1-5-21-1-2-3-1001".into()),
+                        logon_id: Some(0x1001),
+                        integrity: Some(IntegrityLevel::Medium),
+                        elevation: Some(Elevation::Limited),
+                        elevated: Some(false),
+                        app_container: Some(false),
+                        groups: Some(vec![GroupMembership {
+                            sid: "S-1-5-32-545".into(),
+                            deny_only: false,
+                        }]),
+                        ..TokenFacts::default()
+                    }),
+                    ..Enrichment::default()
+                },
+                // Elevated admin: High integrity, Full token, Administrators group.
+                1002 => Enrichment {
+                    command_line: Some("worker.exe --admin".into()),
+                    cwd: Some(r"C:\Windows\System32".into()),
+                    token: Some(TokenFacts {
+                        user_sid: Some("S-1-5-21-1-2-3-500".into()),
+                        logon_id: Some(0x1002),
+                        integrity: Some(IntegrityLevel::High),
+                        elevation: Some(Elevation::Full),
+                        elevated: Some(true),
+                        app_container: Some(false),
+                        groups: Some(vec![GroupMembership {
+                            sid: "S-1-5-32-544".into(),
+                            deny_only: false,
+                        }]),
+                        ..TokenFacts::default()
+                    }),
+                    ..Enrichment::default()
+                },
+                // System PPL service: LocalSystem, System integrity, SCM service + PPL.
+                1003 => Enrichment {
+                    command_line: Some("worker.exe --service".into()),
+                    cwd: Some(r"C:\Windows\System32".into()),
+                    token: Some(TokenFacts {
+                        user_sid: Some("S-1-5-18".into()),
+                        logon_id: Some(0x3e7),
+                        integrity: Some(IntegrityLevel::System),
+                        elevation: Some(Elevation::Default),
+                        elevated: Some(true),
+                        app_container: Some(false),
+                        groups: Some(vec![GroupMembership {
+                            sid: "S-1-5-32-544".into(),
+                            deny_only: false,
+                        }]),
+                        ..TokenFacts::default()
+                    }),
+                    is_service: Some(true),
+                    service_name: Some("PalisadeSvc".into()),
+                    protection: Some(ProcessProtection {
+                        kind: ProtectionType::Light,
+                        signer: ProtectionSigner::Antimalware,
+                    }),
+                    ..Enrichment::default()
+                },
+                // Packaged AppContainer process: Low integrity, package full name.
+                1004 => Enrichment {
+                    command_line: Some("worker.exe --uwp".into()),
+                    cwd: Some(r"C:\Program Files\WindowsApps\Acme.App_1.0.0.0_x64__abc".into()),
+                    token: Some(TokenFacts {
+                        user_sid: Some("S-1-5-21-1-2-3-1001".into()),
+                        logon_id: Some(0x1001),
+                        integrity: Some(IntegrityLevel::Low),
+                        elevation: Some(Elevation::Limited),
+                        elevated: Some(false),
+                        app_container: Some(true),
+                        groups: Some(vec![]),
+                        ..TokenFacts::default()
+                    }),
+                    is_packaged: Some(true),
+                    package_full_name: Some("Acme.App_1.0.0.0_x64__abc".into()),
+                    ..Enrichment::default()
+                },
+                _ => Enrichment::default(),
+            }
+        }
+    }
+
+    let mut monitor = ProcessMonitor::new(
+        ProcessTree::new(DEFAULT_CAPACITY, DEFAULT_RETENTION),
+        MonitorSettings::default(),
+        volumes,
+        sink,
+        Arc::new(Counters::default()),
+    );
+
+    let make_start = |pid: u32,
+                      seq: u64,
+                      integrity: IntegrityLevel,
+                      elevation: Elevation,
+                      elevated: bool,
+                      pkg: Option<&str>| {
+        KernelProcessStart {
+            pid,
+            sequence: Some(seq),
+            created: UtcTime(Y2030_MICROS + i64::from(pid)),
+            parent_pid: 4,
+            parent_sequence: Some(0),
+            session_id: u32::from(pid != 1003),
+            flags: Some(0),
+            elevation: Some(elevation),
+            elevated: Some(elevated),
+            integrity: Some(integrity),
+            image_name: "\\Device\\HarddiskVolume3\\Tools\\worker.exe".into(),
+            image_checksum: Some(1),
+            time_date_stamp: Some(2),
+            package_full_name: pkg.map(str::to_owned),
+            package_app_id: None,
+            security_mitigations: Some(0),
+            creator_pid: 4,
+        }
+    };
+
+    monitor.handle(
+        &encode::process_start(
+            &make_start(
+                1001,
+                1,
+                IntegrityLevel::Medium,
+                Elevation::Limited,
+                false,
+                None,
+            ),
+            4,
+            0,
+        ),
+        &FixtureEnricher,
+    );
+    monitor.handle(
+        &encode::process_start(
+            &make_start(1002, 2, IntegrityLevel::High, Elevation::Full, true, None),
+            4,
+            0,
+        ),
+        &FixtureEnricher,
+    );
+    monitor.handle(
+        &encode::process_start(
+            &make_start(
+                1003,
+                3,
+                IntegrityLevel::System,
+                Elevation::Default,
+                true,
+                None,
+            ),
+            4,
+            0,
+        ),
+        &FixtureEnricher,
+    );
+    monitor.handle(
+        &encode::process_start(
+            &make_start(
+                1004,
+                4,
+                IntegrityLevel::Low,
+                Elevation::Limited,
+                false,
+                Some("Acme.App_1.0.0.0_x64__abc"),
+            ),
+            4,
+            0,
+        ),
+        &FixtureEnricher,
+    );
+
+    // Verify all enriched ProcInfo fields on the live ProcessTree.
+    let now = UtcTime(Y2030_MICROS + 2000);
+    let p_std = monitor.tree().alive_at(1001, now).unwrap();
+    assert_eq!(p_std.cwd.as_deref(), Some(r"C:\Users\alice"));
+    assert_eq!(p_std.logon_id, Some(0x1001));
+    assert_ne!(p_std.is_service, Some(true));
+    assert_ne!(p_std.is_protected, Some(true));
+    assert_ne!(p_std.is_packaged, Some(true));
+    assert_eq!(p_std.app_container, Some(false));
+
+    let p_svc = monitor.tree().alive_at(1003, now).unwrap();
+    assert_eq!(p_svc.is_service, Some(true));
+    assert_eq!(p_svc.service_name.as_deref(), Some("PalisadeSvc"));
+    assert_eq!(p_svc.is_protected, Some(true));
+    assert_eq!(
+        p_svc.protection,
+        Some(ProcessProtection {
+            kind: ProtectionType::Light,
+            signer: ProtectionSigner::Antimalware,
+        })
+    );
+    assert_eq!(p_svc.logon_id, Some(0x3e7));
+
+    let p_pkg = monitor.tree().alive_at(1004, now).unwrap();
+    assert_eq!(p_pkg.is_packaged, Some(true));
+    assert_eq!(p_pkg.app_container, Some(true));
+    assert_eq!(
+        p_pkg.package_full_name.as_deref(),
+        Some("Acme.App_1.0.0.0_x64__abc")
+    );
+
+    // Collect emitted canonical events.
+    let mut created_by_pid = BTreeMap::new();
+    let mut decision_by_pid = BTreeMap::new();
+    while let Some(ev) = outlet.recv(Duration::from_millis(5)) {
+        assert_eq!(ev.validate(), Ok(()));
+        let pid = ev.process.as_ref().and_then(|p| p.pid).unwrap();
+        match ev.event_type {
+            EventType::ProcessCreated => {
+                created_by_pid.insert(pid, ev);
+            }
+            EventType::ExecDecision => {
+                decision_by_pid.insert(pid, ev);
+            }
+            _ => {}
+        }
+    }
+
+    // Standard user (1001): Medium, Limited, logon_id=0x1001, not admin -> audited denial (rule 20).
+    let ev_std = &created_by_pid[&1001];
+    assert_eq!(
+        ev_std.process.as_ref().unwrap().integrity_level,
+        Some(EventIntegrityLevel::Medium)
+    );
+    assert_eq!(
+        ev_std.process.as_ref().unwrap().token_elevation_type,
+        Some(EventElevationType::Limited)
+    );
+    assert_eq!(ev_std.user.as_ref().unwrap().logon_id, Some(0x1001));
+    assert_eq!(ev_std.user.as_ref().unwrap().elevated, Some(false));
+    assert_eq!(ev_std.user.as_ref().unwrap().is_admin, Some(false));
+    let dec_std = &decision_by_pid[&1001];
+    assert_eq!(dec_std.outcome, EventOutcome::Audited);
+    assert_eq!(dec_std.action.as_str(), "would_block");
+    assert!(dec_std.policy.as_ref().unwrap().rule_id.is_some());
+
+    // Elevated admin (1002): High, Full, logon_id=0x1002, is_admin=true -> Allowed (rule 11).
+    let ev_adm = &created_by_pid[&1002];
+    assert_eq!(
+        ev_adm.process.as_ref().unwrap().integrity_level,
+        Some(EventIntegrityLevel::High)
+    );
+    assert_eq!(
+        ev_adm.process.as_ref().unwrap().token_elevation_type,
+        Some(EventElevationType::Full)
+    );
+    assert_eq!(ev_adm.user.as_ref().unwrap().logon_id, Some(0x1002));
+    assert_eq!(ev_adm.user.as_ref().unwrap().elevated, Some(true));
+    assert_eq!(ev_adm.user.as_ref().unwrap().is_admin, Some(true));
+    assert_eq!(decision_by_pid[&1002].outcome, EventOutcome::Allowed);
+
+    // System PPL service (1003): System, Default, logon_id=0x3e7 -> Allowed (rule 10).
+    let ev_sys = &created_by_pid[&1003];
+    assert_eq!(
+        ev_sys.process.as_ref().unwrap().integrity_level,
+        Some(EventIntegrityLevel::System)
+    );
+    assert_eq!(ev_sys.user.as_ref().unwrap().logon_id, Some(0x3e7));
+    assert_eq!(ev_sys.user.as_ref().unwrap().is_admin, Some(true));
+    assert_eq!(decision_by_pid[&1003].outcome, EventOutcome::Allowed);
+
+    // Packaged AppContainer (1004): Low integrity, File.package_name carried.
+    let ev_pkg = &created_by_pid[&1004];
+    assert_eq!(
+        ev_pkg.process.as_ref().unwrap().integrity_level,
+        Some(EventIntegrityLevel::Low)
+    );
+    assert_eq!(
+        ev_pkg
+            .file
+            .as_ref()
+            .and_then(|f| f.package_name.as_ref())
+            .map(palisade_proto::events::Name::as_str),
+        Some("Acme.App_1.0.0.0_x64__abc")
+    );
+}
+
+/// Acceptance test (#59): a renamed interpreter copied into `%TEMP%` whose PE
+/// version resource claims `OriginalFilename = "powershell.exe"` is detected
+/// as a masquerade and audited by policy evaluation.
+#[test]
+fn renamed_interpreter_in_temp_triggers_masquerade_and_audit_decision() {
+    use common::VersionSpec;
+    use palisade_agent::telemetry::kernel::{ProcessStart as KernelProcessStart, encode};
+    use palisade_agent::telemetry::monitor::{MonitorSettings, NoEnrichment, ProcessMonitor};
+    use palisade_agent::telemetry::output::Counters;
+    use palisade_agent::telemetry::tree::{DEFAULT_CAPACITY, DEFAULT_RETENTION, ProcessTree};
+    use palisade_core::platform::{Elevation, IntegrityLevel};
+    use palisade_policy::facts::PathVariable;
+
+    let pe_bytes = common::with_version(&VersionSpec {
+        fixed: Some(common::fixed_info((5, 1, 19041, 1), (5, 1, 19041, 1))),
+        tables: vec![(
+            "040904b0",
+            vec![
+                common::string("OriginalFilename", "powershell.exe"),
+                common::string("InternalName", "powershell"),
+                common::string("CompanyName", "Example OS Vendor"),
+            ],
+        )],
+        translations: vec![(0x0409, 0x04b0)],
+    })
+    .build();
+
+    let temp_dir = r"C:\Users\alice\AppData\Local\Temp";
+    let spoofed_path = r"C:\Users\alice\AppData\Local\Temp\svchost_helper.exe";
+
+    // Compute the PE's real SHA-256 so an allowlist rule would match it if
+    // not overridden by the blocklist rule on `OriginalFilename`.
+    let pe_sha256 = identify_bytes(
+        &pe_bytes,
+        Some("svchost_helper.exe"),
+        Tiers::only(palisade_fileid::identity::Tier::Hash),
+        &IdentityContext::untrusted(Y2030_SECS),
+    )
+    .hashes
+    .computed()
+    .unwrap()
+    .sha256
+    .clone()
+    .unwrap();
+
+    // Audit-mode policy: block any executable in `%TEMP%` claiming
+    // `OriginalFilename == "powershell.exe"` that is not signed by the OS
+    // vendor. The allowlist rule forces blocklist evaluation; combining
+    // metadata and signer checks escalates through Hash + Classify + Trust +
+    // Deep.
+    use palisade_policy::test_util::{all, not};
+    let doc = PolicyBuilder::new()
+        .mode(Mode::Audit)
+        .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(
+            41,
+            criterion(PolicyField::HashSha256, Operator::Equals, &[&pe_sha256]),
+        )))
+        .rule_set(RuleSetBuilder::blocklist(2).rule(RuleBuilder::deny(
+            42,
+            all(vec![
+                criterion(
+                    PolicyField::PathFull,
+                    Operator::Wildcard,
+                    &[r"%TEMP%\*.exe"],
+                ),
+                criterion(
+                    PolicyField::MetaOriginalFilename,
+                    Operator::Equals,
+                    &["powershell.exe"],
+                ),
+                not(criterion(
+                    PolicyField::SignerPublisher,
+                    Operator::Equals,
+                    &["Example OS Vendor"],
+                )),
+            ]),
+        )))
+        .build();
+
+    let dir = TempDir::new("temp-masquerade");
+    let cache = activate_policy(dir.path(), doc, 12);
+
+    let mut ident = SyntheticFileIdentifier::new();
+    ident.add(spoofed_path, pe_bytes, None);
+
+    let mut volumes = VolumeMap::new();
+    volumes.insert("\\Device\\HarddiskVolume3", 'c');
+
+    let eval = Arc::new(ExecutionEvaluator::new(
+        cache,
+        Arc::new(ident),
+        Arc::new(TestClock {
+            utc: Y2030_MICROS,
+            mono: AtomicU64::new(1_000_000),
+        }),
+        volumes.clone(),
+        PathVariables::new()
+            .with(PathVariable::Temp, &[temp_dir])
+            .with(PathVariable::UserProfile, &[r"C:\Users\alice"]),
+    ));
+    let (intake, outlet) = channel(32, 32);
+    let sink = EvaluatingSink::new(eval, intake);
+
+    let mut monitor = ProcessMonitor::new(
+        ProcessTree::new(DEFAULT_CAPACITY, DEFAULT_RETENTION),
+        MonitorSettings::default(),
+        volumes,
+        sink,
+        Arc::new(Counters::default()),
+    );
+
+    let start = KernelProcessStart {
+        pid: 4444,
+        sequence: Some(50),
+        created: UtcTime(Y2030_MICROS),
+        parent_pid: 4,
+        parent_sequence: Some(0),
+        session_id: 1,
+        flags: Some(0),
+        elevation: Some(Elevation::Limited),
+        elevated: Some(false),
+        integrity: Some(IntegrityLevel::Medium),
+        image_name:
+            "\\Device\\HarddiskVolume3\\Users\\alice\\AppData\\Local\\Temp\\svchost_helper.exe"
+                .into(),
+        image_checksum: Some(1),
+        time_date_stamp: Some(2),
+        package_full_name: None,
+        package_app_id: None,
+        security_mitigations: Some(0),
+        creator_pid: 4,
+    };
+    monitor.handle(&encode::process_start(&start, 4, 0), &NoEnrichment);
+
+    let mut saw_created = false;
+    let mut saw_decision = false;
+    let mut saw_masquerade = false;
+    while let Some(ev) = outlet.recv(Duration::from_millis(5)) {
+        assert_eq!(ev.validate(), Ok(()));
+        match ev.event_type {
+            EventType::ProcessCreated => {
+                saw_created = true;
+                assert!(ev.description.as_str().contains("protected_name_claimed"));
+                assert!(ev.description.as_str().contains("would block"));
+                assert_eq!(ev.mode, Some(EventMode::Audit));
+                assert_eq!(ev.policy.as_ref().unwrap().version, Some(12));
+                assert!(
+                    ev.file
+                        .as_ref()
+                        .and_then(|f| f.hashes.sha256.as_ref())
+                        .is_some()
+                );
+            }
+            EventType::ExecDecision => {
+                saw_decision = true;
+                assert_eq!(ev.outcome, EventOutcome::Audited);
+                assert_eq!(ev.action.as_str(), "would_block");
+                assert_eq!(ev.mode, Some(EventMode::Audit));
+                assert!(
+                    ev.policy.as_ref().and_then(|p| p.rule_id).is_some(),
+                    "expected matched rule_id in ExecDecision, got ev={ev:?}"
+                );
+            }
+            EventType::AgentTamper if ev.action.as_str() == "masquerade" => {
+                saw_masquerade = true;
+                assert!(ev.description.as_str().contains("protected_name_claimed"));
+                assert_eq!(
+                    ev.file
+                        .as_ref()
+                        .and_then(|f| f.path_normalised.as_ref())
+                        .map(|p| p.as_str()),
+                    Some(spoofed_path)
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_created && saw_decision && saw_masquerade);
+}
+
+/// Regression test (#59, #60, #70): `Kernel-File` create/write/rename/delete
+/// events flow from `ProcessMonitor` into `EvaluatingSink`, triggering
+/// `LearningTrigger::PathWrite`, tracking writer provenance with
+/// `written_by_window_process`, following renames, and clearing on delete.
+#[test]
+fn kernel_file_activity_feeds_writer_provenance_and_learning_path_write_trigger() {
+    use palisade_agent::mode::{LogModeSink, ModeController};
+    use palisade_agent::telemetry::kernel::{
+        FileEvent, FileRecordKind, ProcessStart as KernelProcessStart, encode,
+    };
+    use palisade_agent::telemetry::monitor::{MonitorSettings, NoEnrichment, ProcessMonitor};
+    use palisade_agent::telemetry::output::Counters;
+    use palisade_agent::telemetry::tree::{DEFAULT_CAPACITY, DEFAULT_RETENTION, ProcessTree};
+    use palisade_core::platform::{Elevation, IntegrityLevel};
+    use palisade_policy::model::{LearningTrigger, ModeTimeBox, Timestamp as Seconds};
+
+    const INSTALLER: &str = r"C:\Program Files\Acme\installer.exe";
+    const TEMP_DROP: &str = r"C:\Program Files\Acme\payload.tmp";
+    const FINAL_EXE: &str = r"C:\Program Files\Acme\payload.exe";
+
+    let mut doc = PolicyBuilder::new().mode(Mode::Enforce).build();
+    doc.policy.mode_options.time_box = Some(ModeTimeBox {
+        mode: Mode::Learning,
+        from: Seconds(Y2030_SECS),
+        until: Seconds(Y2030_SECS + 900),
+        reason: "path write learning test".into(),
+        ticket: None,
+    });
+    doc.policy.mode_options.learning = Some(LearningScope {
+        paths: vec![r"C:\Program Files\Acme\*".into()],
+        triggers: vec![LearningTrigger::PathWrite(
+            r"C:\Program Files\Acme\*".into(),
+        )],
+        post_trigger_secs: Some(300),
+        ..LearningScope::default()
+    });
+
+    let dir = TempDir::new("kernel-file-writer");
+    let cache = activate_policy(dir.path(), doc, 15);
+    let clock = Arc::new(TestClock {
+        utc: Y2030_MICROS,
+        mono: AtomicU64::new(0),
+    });
+    let mode = Arc::new(ModeController::new(clock.clone(), Arc::new(LogModeSink)));
+    mode.anchor(Timestamp::from_unix_micros(Y2030_MICROS).unwrap());
+    mode.tick(&cache);
+
+    let mut ident = SyntheticFileIdentifier::new();
+    ident.add(INSTALLER, PeBuilder::default().build(), None);
+
+    let mut volumes = VolumeMap::new();
+    volumes.insert("\\Device\\HarddiskVolume3", 'c');
+
+    let (intake, _outlet) = channel(64, 64);
+    let learning = Arc::new(LearningRecorder::new(
+        Arc::new(intake.clone()),
+        Limits::default(),
+    ));
+    let eval = Arc::new(
+        ExecutionEvaluator::new(
+            cache,
+            Arc::new(ident),
+            clock,
+            volumes.clone(),
+            PathVariables::new(),
+        )
+        .with_mode(mode)
+        .with_learning(learning),
+    );
+    let sink = EvaluatingSink::new(eval.clone(), intake);
+    let mut monitor = ProcessMonitor::new(
+        ProcessTree::new(DEFAULT_CAPACITY, DEFAULT_RETENTION),
+        MonitorSettings::default(),
+        volumes,
+        sink,
+        Arc::new(Counters::default()),
+    );
+
+    // 1. Trigger PathWrite first so the learning window opens (#70).
+    let trigger_create = FileEvent {
+        kind: FileRecordKind::Create,
+        pid: 4,
+        tid: 1,
+        file_object: 0xaa01,
+        file_key: 0xbb01,
+        file_name: Some("\\Device\\HarddiskVolume3\\Program Files\\Acme\\marker.txt".into()),
+        byte_offset: None,
+        io_size: None,
+        timestamp: UtcTime(Y2030_MICROS + 1),
+    };
+    monitor.handle(&encode::file_event(&trigger_create, 8), &NoEnrichment);
+
+    // 2. Now the installer starts inside the active learning window and is learned.
+    let installer_start = KernelProcessStart {
+        pid: 6100,
+        sequence: Some(1),
+        created: UtcTime(Y2030_MICROS + 10),
+        parent_pid: 4,
+        parent_sequence: Some(0),
+        session_id: 1,
+        flags: Some(0),
+        elevation: Some(Elevation::Full),
+        elevated: Some(true),
+        integrity: Some(IntegrityLevel::High),
+        image_name: "\\Device\\HarddiskVolume3\\Program Files\\Acme\\installer.exe".into(),
+        image_checksum: Some(1),
+        time_date_stamp: Some(2),
+        package_full_name: None,
+        package_app_id: None,
+        security_mitigations: Some(0),
+        creator_pid: 4,
+    };
+    monitor.handle(
+        &encode::process_start(&installer_start, 4, 0),
+        &NoEnrichment,
+    );
+
+    // 3. Installer creates, writes, and renames payload.tmp -> payload.exe.
+    monitor.handle(
+        &encode::file_event(
+            &FileEvent {
+                kind: FileRecordKind::Create,
+                pid: 6100,
+                tid: 2,
+                file_object: 0xaa02,
+                file_key: 0xbb02,
+                file_name: Some(
+                    "\\Device\\HarddiskVolume3\\Program Files\\Acme\\payload.tmp".into(),
+                ),
+                byte_offset: None,
+                io_size: None,
+                timestamp: UtcTime(Y2030_MICROS + 20),
+            },
+            8,
+        ),
+        &NoEnrichment,
+    );
+    monitor.handle(
+        &encode::file_event(
+            &FileEvent {
+                kind: FileRecordKind::Write,
+                pid: 6100,
+                tid: 2,
+                file_object: 0xaa02,
+                file_key: 0xbb02,
+                file_name: None,
+                byte_offset: Some(0),
+                io_size: Some(8192),
+                timestamp: UtcTime(Y2030_MICROS + 30),
+            },
+            8,
+        ),
+        &NoEnrichment,
+    );
+    let temp_writer = eval.last_writer(TEMP_DROP).unwrap();
+    assert_eq!(
+        temp_writer.writer,
+        ProcessKey {
+            pid: 6100,
+            created: UtcTime(Y2030_MICROS + 10),
+        }
+    );
+    assert_eq!(temp_writer.writer_image.as_deref(), Some(INSTALLER));
+    assert_eq!(temp_writer.written_at, UtcTime(Y2030_MICROS + 30));
+    assert!(temp_writer.written_by_window_process);
+
+    // Rename moves writer provenance from TEMP_DROP to FINAL_EXE.
+    monitor.handle(
+        &encode::file_event(
+            &FileEvent {
+                kind: FileRecordKind::Rename,
+                pid: 6100,
+                tid: 2,
+                file_object: 0xaa02,
+                file_key: 0xbb02,
+                file_name: Some(
+                    "\\Device\\HarddiskVolume3\\Program Files\\Acme\\payload.exe".into(),
+                ),
+                byte_offset: None,
+                io_size: None,
+                timestamp: UtcTime(Y2030_MICROS + 40),
+            },
+            8,
+        ),
+        &NoEnrichment,
+    );
+    assert!(eval.last_writer(TEMP_DROP).is_none());
+    let final_writer = eval.last_writer(FINAL_EXE).unwrap();
+    assert_eq!(final_writer.writer.pid, 6100);
+    assert!(final_writer.written_by_window_process);
+
+    // Delete clears provenance for FINAL_EXE.
+    monitor.handle(
+        &encode::file_event(
+            &FileEvent {
+                kind: FileRecordKind::Delete,
+                pid: 6100,
+                tid: 2,
+                file_object: 0xaa02,
+                file_key: 0xbb02,
+                file_name: Some(
+                    "\\Device\\HarddiskVolume3\\Program Files\\Acme\\payload.exe".into(),
+                ),
+                byte_offset: None,
+                io_size: None,
+                timestamp: UtcTime(Y2030_MICROS + 50),
+            },
+            8,
+        ),
+        &NoEnrichment,
+    );
+    assert!(eval.last_writer(FINAL_EXE).is_none());
+    assert_eq!(eval.counters().file_events.load(Ordering::Relaxed), 5);
+}

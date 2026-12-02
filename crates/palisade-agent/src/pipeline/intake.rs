@@ -200,7 +200,8 @@ impl TelemetrySink for Intake {
             }
             TelemetryEvent::ProcessStop { .. }
             | TelemetryEvent::ImageLoad(_)
-            | TelemetryEvent::ParentSpoof { .. } => {
+            | TelemetryEvent::ParentSpoof { .. }
+            | TelemetryEvent::FileActivity(_) => {
                 self.shared.unmapped.fetch_add(1, Ordering::Relaxed);
                 true
             }

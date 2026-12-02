@@ -27,7 +27,8 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use palisade_core::platform::{
-    Elevation, GroupMembership, IntegrityLevel, MAX_ANCESTRY, ProcessKey, SessionKind, UtcTime,
+    Elevation, GroupMembership, IntegrityLevel, MAX_ANCESTRY, ProcessKey, ProcessProtection,
+    SessionKind, UtcTime,
 };
 
 /// The default for [`ProcessTree::new`]'s capacity.
@@ -72,6 +73,8 @@ pub struct TokenFacts {
     pub groups: Option<Vec<GroupMembership>>,
     /// Cached cloud memberships and their original directory sync time.
     pub directory: Option<palisade_core::platform::DirectoryGroups>,
+    /// Logon session locally unique identifier (LUID), where available.
+    pub logon_id: Option<u64>,
     /// Session ID verified against the process creation time when reading the token.
     pub session_id: Option<u32>,
     /// The session kind.
@@ -82,6 +85,37 @@ pub struct TokenFacts {
     pub elevation: Option<Elevation>,
     /// Whether the token is elevated.
     pub elevated: Option<bool>,
+    /// Whether the token belongs to an AppContainer sandbox, where known.
+    pub app_container: Option<bool>,
+}
+
+impl TokenFacts {
+    /// Whether the token holds the built-in Administrators group (`S-1-5-32-544`),
+    /// enabled or UAC-filtered, or runs as `LOCAL_SYSTEM` (`S-1-5-18`).
+    /// Returns `None` when neither groups nor user SID is known.
+    #[must_use]
+    pub fn is_admin(&self) -> Option<bool> {
+        if self
+            .user_sid
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("S-1-5-18"))
+        {
+            return Some(true);
+        }
+        self.groups.as_ref().map(|groups| {
+            groups
+                .iter()
+                .any(|g| g.sid.eq_ignore_ascii_case("S-1-5-32-544"))
+        })
+    }
+
+    /// Whether the token's user SID is `LOCAL_SYSTEM` (`S-1-5-18`).
+    #[must_use]
+    pub fn is_system(&self) -> Option<bool> {
+        self.user_sid
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("S-1-5-18"))
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -96,11 +130,13 @@ impl TokenFacts {
             directory: identity.directory_groups(&t.user_sid).ok().flatten(),
             user_sid: Some(t.user_sid),
             groups: Some(t.groups),
+            logon_id: t.logon_id,
             session_id: Some(t.session_id),
             session_kind: Some(t.session_kind),
             integrity: Some(t.integrity),
             elevation: Some(t.elevation),
             elevated: Some(t.elevated),
+            app_container: t.app_container,
         })
     }
 }
@@ -129,14 +165,30 @@ pub struct ProcInfo {
     pub image_path_normalised: Option<String>,
     /// The command line.
     pub command_line: CommandLine,
+    /// The current working directory, where available.
+    pub cwd: Option<String>,
+    /// The Windows logon session LUID, where available.
+    pub logon_id: Option<u64>,
     /// The session ID.
     pub session_id: Option<u32>,
     /// Terminal connection observed at process start.
     pub session: Option<palisade_proto::events::TerminalSession>,
     /// Token facts.
     pub token: TokenFacts,
+    /// Whether the process hosts a Windows service (from the SCM PID map).
+    pub is_service: Option<bool>,
+    /// Service name(s) hosted by this process (from the SCM PID map).
+    pub service_name: Option<String>,
+    /// Whether the process belongs to an application package.
+    pub is_packaged: Option<bool>,
     /// The package full name, for packaged processes.
     pub package_full_name: Option<String>,
+    /// Whether the process runs inside an AppContainer sandbox.
+    pub app_container: Option<bool>,
+    /// Whether the process runs as a Protected Process (PP / PPL).
+    pub is_protected: Option<bool>,
+    /// The decoded process protection level and signer (`PS_PROTECTION`).
+    pub protection: Option<ProcessProtection>,
     /// The image header checksum, from the start event.
     pub image_checksum: Option<u32>,
     /// The image header time stamp, from the start event.
@@ -165,10 +217,18 @@ impl ProcInfo {
             image_path,
             image_path_normalised: None,
             command_line: CommandLine::Unavailable,
+            cwd: None,
+            logon_id: None,
             session_id: None,
             session: None,
             token: TokenFacts::default(),
+            is_service: None,
+            service_name: None,
+            is_packaged: None,
             package_full_name: None,
+            app_container: None,
+            is_protected: None,
+            protection: None,
             image_checksum: None,
             time_date_stamp: None,
             end_time: None,
@@ -347,6 +407,21 @@ impl ProcessTree {
         self.procs.get(&key)
     }
 
+    /// Records the exit of the currently running process with ID `pid` when a
+    /// classic NT kernel logger stop event does not carry `CreateTime`. Only
+    /// matches a still-running incarnation created at or before `at`.
+    pub fn exit_running_by_pid(&mut self, pid: u32, at: UtcTime, code: u32) -> Option<&ProcInfo> {
+        let key = self
+            .by_pid
+            .get(&pid)?
+            .iter()
+            .filter_map(|k| self.procs.get(k))
+            .filter(|p| p.end_time.is_none() && p.key.created <= at)
+            .max_by_key(|p| p.key.created)
+            .map(|p| p.key)?;
+        self.exit(key, at, code)
+    }
+
     /// The ancestors of `key`, parent first, up to [`MAX_ANCESTRY`]. The
     /// walk stops at the first ancestor not in the tree, and at a loop.
     #[must_use]
@@ -425,6 +500,8 @@ fn merge(existing: &mut ProcInfo, new: ProcInfo) {
     if matches!(existing.command_line, CommandLine::Unavailable) {
         existing.command_line = new.command_line;
     }
+    existing.cwd = existing.cwd.take().or(new.cwd);
+    existing.logon_id = existing.logon_id.or(new.logon_id);
     if new.observed_start || existing.session_id.is_none() {
         existing.session_id = new.session_id;
         existing.session = new.session;
@@ -432,12 +509,21 @@ fn merge(existing: &mut ProcInfo, new: ProcInfo) {
     let t = &mut existing.token;
     t.user_sid = t.user_sid.take().or(new.token.user_sid);
     t.groups = t.groups.take().or(new.token.groups);
+    t.directory = t.directory.take().or(new.token.directory);
+    t.logon_id = t.logon_id.or(new.token.logon_id);
     t.session_id = t.session_id.or(new.token.session_id);
     t.session_kind = t.session_kind.or(new.token.session_kind);
     t.integrity = t.integrity.or(new.token.integrity);
     t.elevation = t.elevation.or(new.token.elevation);
     t.elevated = t.elevated.or(new.token.elevated);
+    t.app_container = t.app_container.or(new.token.app_container);
+    existing.is_service = existing.is_service.or(new.is_service);
+    existing.service_name = existing.service_name.take().or(new.service_name);
+    existing.is_packaged = existing.is_packaged.or(new.is_packaged);
     existing.package_full_name = existing.package_full_name.take().or(new.package_full_name);
+    existing.app_container = existing.app_container.or(new.app_container);
+    existing.is_protected = existing.is_protected.or(new.is_protected);
+    existing.protection = existing.protection.or(new.protection);
     existing.image_checksum = existing.image_checksum.or(new.image_checksum);
     existing.time_date_stamp = existing.time_date_stamp.or(new.time_date_stamp);
 }
@@ -610,10 +696,17 @@ mod tests {
 
     #[test]
     fn a_duplicate_merges_without_losing_facts() {
+        use palisade_core::platform::{ProcessProtection, ProtectionSigner, ProtectionType};
+
         let mut t = tree();
         let mut snap = proc(1, 1, 0);
         snap.command_line = CommandLine::Unavailable;
+        snap.cwd = Some(r"C:\Windows\System32".into());
+        snap.logon_id = Some(0x3e7);
+        snap.is_service = Some(true);
+        snap.service_name = Some("PalisadeSvc".into());
         snap.token.user_sid = Some("S-1-5-18".into());
+        snap.token.logon_id = Some(0x3e7);
         t.insert(snap);
         let mut seen = proc(1, 1, 0);
         seen.observed_start = true;
@@ -622,11 +715,33 @@ mod tests {
             text: "a".into(),
             truncated: false,
         };
+        seen.is_packaged = Some(false);
+        seen.app_container = Some(false);
+        seen.is_protected = Some(true);
+        seen.protection = Some(ProcessProtection {
+            kind: ProtectionType::Light,
+            signer: ProtectionSigner::Antimalware,
+        });
         seen.token.integrity = Some(IntegrityLevel::System);
+        seen.token.app_container = Some(false);
         assert_eq!(t.insert(seen), Inserted::Merged);
         let p = t.get(key(1, 1)).unwrap();
         assert!(p.observed_start);
         assert_eq!(p.command_line.text(), Some("a"));
+        assert_eq!(p.cwd.as_deref(), Some(r"C:\Windows\System32"));
+        assert_eq!(p.logon_id, Some(0x3e7));
+        assert_eq!(p.is_service, Some(true));
+        assert_eq!(p.service_name.as_deref(), Some("PalisadeSvc"));
+        assert_eq!(p.is_packaged, Some(false));
+        assert_eq!(p.app_container, Some(false));
+        assert_eq!(p.is_protected, Some(true));
+        assert_eq!(
+            p.protection,
+            Some(ProcessProtection {
+                kind: ProtectionType::Light,
+                signer: ProtectionSigner::Antimalware,
+            })
+        );
         assert_eq!(p.token.user_sid.as_deref(), Some("S-1-5-18"));
         assert_eq!(p.token.integrity, Some(IntegrityLevel::System));
         assert_eq!(t.find_parent(1, Some(3), UtcTime(2)), Some(key(1, 1)));

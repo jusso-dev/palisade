@@ -101,6 +101,7 @@ windows-sys = { workspace = true, features = [
     # process monitor's drive-to-device map (#59).
     "Win32_Storage_FileSystem",
     # The process monitor's ETW session (#59).
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_Etw",
     "Win32_System_EventLog",
     "Win32_System_SystemInformation",
@@ -110,6 +111,8 @@ windows-sys = { workspace = true, features = [
     # memory for the resource governor (#65).
     "Win32_System_ProcessStatus",
     "Win32_System_RemoteDesktop",
+    # SCM PID-to-service map for `ProcInfo::is_service` (#59).
+    "Win32_System_Services",
     # Resolve the optional process machine query at runtime on older systems.
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",

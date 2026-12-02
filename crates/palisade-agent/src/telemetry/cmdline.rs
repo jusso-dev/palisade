@@ -48,6 +48,13 @@ impl CmdlinePolicy {
         Ok(Self { capture, redactor })
     }
 
+    /// Returns this policy with command-line capture enabled or disabled.
+    #[must_use]
+    pub const fn with_capture(mut self, capture: bool) -> Self {
+        self.capture = capture;
+        self
+    }
+
     /// The command line to record for `raw`.
     #[must_use]
     pub fn apply(&self, raw: Option<&str>) -> CommandLine {

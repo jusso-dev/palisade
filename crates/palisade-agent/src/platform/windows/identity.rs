@@ -10,7 +10,8 @@ use palisade_fileid::fsctx::Sid;
 use windows_sys::Win32::Foundation::{ERROR_NO_SUCH_ALIAS, ERROR_NONE_MAPPED};
 use windows_sys::Win32::NetworkManagement::NetManagement::NERR_GroupNotFound as NERR_GROUP_NOT_FOUND;
 use windows_sys::Win32::Security::{
-    TokenElevation, TokenElevationType, TokenGroups, TokenIntegrityLevel, TokenSessionId, TokenUser,
+    TokenElevation, TokenElevationType, TokenGroups, TokenIntegrityLevel, TokenIsAppContainer,
+    TokenSessionId, TokenStatistics, TokenUser,
 };
 
 use super::os_error;
@@ -111,16 +112,23 @@ fn token_info(token: &Token) -> Result<TokenInfo> {
     let session_id = dword(TokenSessionId, "token session")?;
     let elevation_type = dword(TokenElevationType, "token elevation type")?;
     let elevated = dword(TokenElevation, "token elevation")?;
+    let logon_id = token
+        .information(TokenStatistics)
+        .ok()
+        .and_then(|raw| nt::token_logon_id(Record::new(&raw.bytes, raw.base)).ok());
+    let app_container = token.dword(TokenIsAppContainer).ok().map(|v| v != 0);
 
     Ok(TokenInfo {
         user_sid: nt::token_user(Record::new(&user.bytes, user.base))?,
         groups: nt::token_groups(Record::new(&groups.bytes, groups.base))?,
+        logon_id,
         session_id,
         // A failed protocol query is "unknown", never the console.
         session_kind: nt::session_kind(session_id, ffi::session_protocol(session_id).ok()),
         integrity: nt::token_integrity(Record::new(&integrity.bytes, integrity.base))?,
         elevation: nt::elevation_type(elevation_type)?,
         elevated: elevated != 0,
+        app_container,
     })
 }
 

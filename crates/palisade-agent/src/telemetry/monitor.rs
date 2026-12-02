@@ -23,18 +23,25 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use palisade_core::path::{PathKind, VolumeMap, normalize_with};
-use palisade_core::platform::{ProcessKey, ProcessRecord, SessionKind, UtcTime};
+use palisade_core::platform::{ProcessKey, ProcessProtection, ProcessRecord, SessionKind, UtcTime};
 use palisade_proto::events::TerminalSession;
 
 use super::cmdline::CmdlinePolicy;
-use super::kernel::{self, ImageEvent, KernelEvent, ProcessStart, ProcessStop, RawEvent};
+use super::kernel::{
+    self, FileEvent, FileRecordKind, ImageEvent, KernelEvent, ProcessStart, ProcessStop, RawEvent,
+};
 use super::output::{
-    Counters, ImageKind, ImageLoad, PostStartAction, TelemetryEvent, TelemetrySink,
+    Counters, FileActivity, FileOperation, ImageKind, ImageLoad, PostStartAction, TelemetryEvent,
+    TelemetrySink,
 };
 use super::tree::{CommandLine, ProcInfo, ProcessTree, TokenFacts};
+
+/// Maximum kernel `FileObject` / `FileKey` -> path mappings held in memory.
+const MAX_FILE_MAPPINGS: usize = 65_536;
 
 /// Which library loads are emitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,6 +66,9 @@ pub struct MonitorSettings {
     pub dll_events: DllEvents,
     /// Whether process stops are emitted.
     pub process_stop_events: bool,
+    /// Whether the `Kernel-File` provider is enabled to emit create, write,
+    /// rename, and delete events with writer-process attribution (#59, #60, #70).
+    pub file_writes: bool,
 }
 
 impl Default for MonitorSettings {
@@ -67,6 +77,24 @@ impl Default for MonitorSettings {
             cmdline: CmdlinePolicy::default(),
             dll_events: DllEvents::default(),
             process_stop_events: true,
+            file_writes: true,
+        }
+    }
+}
+
+impl MonitorSettings {
+    /// Derives monitor settings from signed policy settings (#59).
+    #[must_use]
+    pub fn from_policy(policy: &palisade_policy::model::PolicySettings) -> Self {
+        Self {
+            cmdline: CmdlinePolicy::default().with_capture(policy.capture_command_line),
+            dll_events: match policy.dll_control {
+                palisade_policy::model::ControlLevel::Off => DllEvents::None,
+                palisade_policy::model::ControlLevel::Audit
+                | palisade_policy::model::ControlLevel::Enforce => DllEvents::UntrustedOnly,
+            },
+            process_stop_events: true,
+            file_writes: policy.kernel_file_enabled(),
         }
     }
 }
@@ -78,8 +106,20 @@ pub struct Enrichment {
     pub machine: Option<palisade_core::platform::ProcessMachine>,
     /// The raw command line, if it could be read.
     pub command_line: Option<String>,
+    /// The current working directory, if it could be read.
+    pub cwd: Option<String>,
     /// The token, if it could be read.
     pub token: Option<TokenFacts>,
+    /// Whether the process hosts a Windows service (from the SCM PID map).
+    pub is_service: Option<bool>,
+    /// Service name(s) hosted by this process (from the SCM PID map).
+    pub service_name: Option<String>,
+    /// Whether the process is packaged (`GetPackageFullName`).
+    pub is_packaged: Option<bool>,
+    /// Package full name, when packaged.
+    pub package_full_name: Option<String>,
+    /// Process protection level (`PS_PROTECTION` / PPL).
+    pub protection: Option<ProcessProtection>,
 }
 
 /// Reads what a start record does not carry.
@@ -112,6 +152,47 @@ pub struct SnapshotProcess {
     pub record: ProcessRecord,
     /// Its token, if it could be read.
     pub token: Option<TokenFacts>,
+    /// Whether the process hosts a Windows service (from the SCM PID map).
+    pub is_service: Option<bool>,
+    /// Service name(s) hosted by this process (from the SCM PID map).
+    pub service_name: Option<String>,
+}
+
+/// Bounded map from kernel pointer (`FileObject` or `FileKey`) to NT path.
+#[derive(Debug, Default)]
+struct BoundedPathMap {
+    entries: HashMap<u64, String>,
+    order: VecDeque<u64>,
+}
+
+impl BoundedPathMap {
+    fn insert(&mut self, key: u64, path: String) {
+        if key == 0 || path.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = path;
+            return;
+        }
+        while self.entries.len() >= MAX_FILE_MAPPINGS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, path);
+    }
+
+    fn get(&self, key: u64) -> Option<&str> {
+        (key != 0)
+            .then(|| self.entries.get(&key).map(String::as_str))
+            .flatten()
+    }
+
+    fn remove(&mut self, key: u64) -> Option<String> {
+        (key != 0).then(|| self.entries.remove(&key)).flatten()
+    }
 }
 
 /// The process monitor.
@@ -122,6 +203,8 @@ pub struct ProcessMonitor<S: TelemetrySink> {
     sink: S,
     counters: Arc<Counters>,
     post_start: Option<Arc<dyn PostStartAction>>,
+    file_objects: BoundedPathMap,
+    file_keys: BoundedPathMap,
 }
 
 impl<S: TelemetrySink> std::fmt::Debug for ProcessMonitor<S> {
@@ -148,6 +231,17 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             sink,
             counters,
             post_start: None,
+            file_objects: BoundedPathMap::default(),
+            file_keys: BoundedPathMap::default(),
+        }
+    }
+
+    /// Updates whether `Kernel-File` file-write events are emitted (#59).
+    pub fn set_file_writes(&mut self, enabled: bool) {
+        self.settings.file_writes = enabled;
+        if !enabled {
+            self.file_objects = BoundedPathMap::default();
+            self.file_keys = BoundedPathMap::default();
         }
     }
 
@@ -190,8 +284,25 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             info.parent = self.tree.find_parent(parent_pid, None, r.key.created);
             info.image_path_normalised = self.normalise(&r.image_path);
             info.command_line = self.settings.cmdline.apply(r.command_line.as_deref());
+            info.cwd = r.cwd;
+            info.is_service = if p.service_name.is_some() {
+                Some(true)
+            } else {
+                p.is_service
+            };
+            info.service_name = p.service_name;
+            info.is_packaged = if r.package_full_name.is_some() {
+                Some(true)
+            } else {
+                r.is_packaged
+            };
+            info.package_full_name = r.package_full_name;
+            info.protection = r.protection;
+            info.is_protected = r.protection.map(|pr| pr.is_protected());
             if let Some(token) = p.token {
+                info.logon_id = token.logon_id;
                 info.session_id = token.session_id;
+                info.app_container = token.app_container;
                 info.token = token;
             }
             self.tree.insert(info);
@@ -201,6 +312,9 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
     /// Handles one raw record. A record that does not decode is counted
     /// and skipped.
     pub fn handle(&mut self, raw: &RawEvent, enricher: &dyn Enricher) {
+        if raw.provider == kernel::KERNEL_FILE && !self.settings.file_writes {
+            return;
+        }
         match kernel::decode(raw) {
             Ok(event) => self.handle_decoded(event, enricher),
             Err(e) => {
@@ -217,6 +331,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             KernelEvent::ProcessStop(stop) => self.on_stop(&stop),
             KernelEvent::ImageLoad(image) => self.on_image(image, enricher),
             KernelEvent::ImageUnload(_) => {}
+            KernelEvent::FileEvent(file) => self.on_file(file),
         }
     }
 
@@ -250,6 +365,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             .settings
             .cmdline
             .apply(enrichment.command_line.as_deref());
+        info.cwd = enrichment.cwd;
         info.session_id = Some(s.session_id);
         let mut token = enrichment.token.unwrap_or_default();
         // The start record's own token fields are taken when the token
@@ -261,8 +377,24 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             .session_kind
             .filter(|_| token.session_id == Some(s.session_id));
         info.session = enricher.session(s.session_id, kind);
+        info.logon_id = token.logon_id;
+        info.app_container = token.app_container;
         info.token = token;
-        info.package_full_name = s.package_full_name;
+        info.is_service = if enrichment.service_name.is_some() {
+            Some(true)
+        } else {
+            enrichment.is_service
+        };
+        info.service_name = enrichment.service_name;
+        let package_full_name = s.package_full_name.or(enrichment.package_full_name);
+        info.is_packaged = if package_full_name.is_some() {
+            Some(true)
+        } else {
+            enrichment.is_packaged
+        };
+        info.package_full_name = package_full_name;
+        info.protection = enrichment.protection;
+        info.is_protected = enrichment.protection.map(|pr| pr.is_protected());
         info.image_checksum = s.image_checksum;
         info.time_date_stamp = s.time_date_stamp;
         info.observed_start = true;
@@ -298,13 +430,122 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             pid: s.pid,
             created: s.created,
         };
-        let Some(info) = self.tree.exit(key, s.exited, s.exit_code) else {
+        let info = if let Some(info) = self.tree.exit(key, s.exited, s.exit_code) {
+            info
+        } else if s.created == UtcTime(0)
+            && let Some(info) = self.tree.exit_running_by_pid(s.pid, s.exited, s.exit_code)
+        {
+            info
+        } else {
             return;
         };
         if self.settings.process_stop_events {
             let process = Box::new(info.clone());
             self.emit(TelemetryEvent::ProcessStop { process });
         }
+    }
+
+    fn resolve_file_path(&self, file_object: u64, file_key: u64) -> Option<String> {
+        self.file_objects
+            .get(file_object)
+            .or_else(|| self.file_keys.get(file_key))
+            .map(str::to_owned)
+    }
+
+    fn on_file(&mut self, f: FileEvent) {
+        if !self.settings.file_writes {
+            return;
+        }
+        let (operation, path, previous_path, io_size) = match f.kind {
+            FileRecordKind::NameCreate => {
+                if let Some(name) = f.file_name {
+                    self.file_keys.insert(f.file_key, name);
+                }
+                return;
+            }
+            FileRecordKind::NameDelete => {
+                self.file_keys.remove(f.file_key);
+                return;
+            }
+            FileRecordKind::Close => {
+                self.file_objects.remove(f.file_object);
+                return;
+            }
+            FileRecordKind::Create => {
+                let path = match f.file_name {
+                    Some(name) => {
+                        self.file_objects.insert(f.file_object, name.clone());
+                        if f.file_key != 0 {
+                            self.file_keys.insert(f.file_key, name.clone());
+                        }
+                        name
+                    }
+                    None => match self.resolve_file_path(f.file_object, f.file_key) {
+                        Some(p) => p,
+                        None => return,
+                    },
+                };
+                (FileOperation::Create, path, None, None)
+            }
+            FileRecordKind::Write => {
+                let Some(path) = f
+                    .file_name
+                    .or_else(|| self.resolve_file_path(f.file_object, f.file_key))
+                else {
+                    return;
+                };
+                (FileOperation::Write, path, None, f.io_size)
+            }
+            FileRecordKind::Rename => {
+                let prev = self.resolve_file_path(f.file_object, f.file_key);
+                let (path, previous_path) = match f.file_name {
+                    Some(new_name) => {
+                        self.file_objects.insert(f.file_object, new_name.clone());
+                        if f.file_key != 0 {
+                            self.file_keys.insert(f.file_key, new_name.clone());
+                        }
+                        let old = prev.filter(|p| !p.eq_ignore_ascii_case(&new_name));
+                        (new_name, old)
+                    }
+                    None => match prev {
+                        Some(p) => (p, None),
+                        None => return,
+                    },
+                };
+                (FileOperation::Rename, path, previous_path, None)
+            }
+            FileRecordKind::Delete => {
+                let mapped = self
+                    .file_objects
+                    .remove(f.file_object)
+                    .or_else(|| self.file_keys.remove(f.file_key));
+                let Some(path) = f.file_name.or(mapped) else {
+                    return;
+                };
+                (FileOperation::Delete, path, None, None)
+            }
+        };
+        let writer_proc = self.tree.alive_at(f.pid, f.timestamp);
+        let writer = writer_proc.map(|p| p.key);
+        let writer_image = writer_proc.map(|p| {
+            p.image_path_normalised
+                .clone()
+                .unwrap_or_else(|| p.image_path.clone())
+        });
+        let path_normalised = self.normalise(&path);
+        let previous_path_normalised = previous_path.as_deref().and_then(|p| self.normalise(p));
+        self.emit(TelemetryEvent::FileActivity(FileActivity {
+            operation,
+            writer,
+            writer_pid: f.pid,
+            writer_image,
+            path,
+            path_normalised,
+            previous_path,
+            previous_path_normalised,
+            io_size,
+            time: f.timestamp,
+        }));
     }
 
     fn on_image(&mut self, image: ImageEvent, enricher: &dyn Enricher) {
@@ -455,11 +696,17 @@ mod tests {
                 parent_pid: parent,
                 image_path: format!("C:\\s{pid}.exe"),
                 command_line: Some(format!("s{pid}.exe password=x")),
+                cwd: None,
+                is_packaged: None,
+                package_full_name: None,
+                protection: None,
             },
             token: Some(TokenFacts {
                 user_sid: Some("S-1-5-18".into()),
                 ..TokenFacts::default()
             }),
+            is_service: None,
+            service_name: None,
         }
     }
 
@@ -487,9 +734,8 @@ mod tests {
             "s20.exe [redacted]"
         );
         let e = Fixed(Enrichment {
-            machine: None,
             command_line: Some("cmd /c echo hi".into()),
-            token: None,
+            ..Enrichment::default()
         });
         let raw = encode::process_start(&start(30, 3, 20, 20), 4, 0);
         m.handle(&raw, &e);
@@ -773,12 +1019,11 @@ mod tests {
         let sink = Collect::default();
         let mut m = monitor(&sink, MonitorSettings::default());
         let e = Fixed(Enrichment {
-            machine: None,
-            command_line: None,
             token: Some(TokenFacts {
                 integrity: Some(IntegrityLevel::High),
                 ..TokenFacts::default()
             }),
+            ..Enrichment::default()
         });
         m.handle_decoded(KernelEvent::ProcessStart(start(1, 1, 0, 0)), &e);
         let p = m.tree().get(key(1, 1)).unwrap();

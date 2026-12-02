@@ -34,7 +34,9 @@ pub(crate) fn process_user(
     let user = events::User {
         sid: p.token.user_sid.as_deref().and_then(|sid| sid.parse().ok()),
         session_id: p.session_id,
+        logon_id: p.logon_id.or(p.token.logon_id),
         session: connection,
+        is_admin: p.token.is_admin(),
         elevated: p.token.elevated,
         ..events::User::default()
     };
@@ -78,6 +80,46 @@ pub struct ImageLoad {
     pub time: UtcTime,
 }
 
+/// The kind of file-system activity observed via `Kernel-File` (#59, #60, #70).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileOperation {
+    /// A file was created or opened for creation.
+    Create,
+    /// Data was written to a file.
+    Write,
+    /// A file was renamed or moved.
+    Rename,
+    /// A file was marked or unlinked for deletion.
+    Delete,
+}
+
+/// A file create, write, rename, or delete observed through `Kernel-File` with
+/// writing-process attribution (#59, #60 `writer`, #70 `written_by_window_process`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileActivity {
+    /// What happened to the file.
+    pub operation: FileOperation,
+    /// The writing process identity (PID + creation timestamp), when the
+    /// process tree could prove which incarnation acted.
+    pub writer: Option<ProcessKey>,
+    /// The raw process ID from the ETW record header.
+    pub writer_pid: u32,
+    /// The image path of the writing process (normalised when known).
+    pub writer_image: Option<String>,
+    /// The file path as reported by the kernel (usually an NT device path).
+    pub path: String,
+    /// The file path with its device resolved to a drive, where possible.
+    pub path_normalised: Option<String>,
+    /// For renames, the previous path before the rename when known.
+    pub previous_path: Option<String>,
+    /// For renames, the previous path normalised when known.
+    pub previous_path_normalised: Option<String>,
+    /// For writes, the I/O byte count when reported.
+    pub io_size: Option<u32>,
+    /// When the activity was logged.
+    pub time: UtcTime,
+}
+
 /// An event from the process monitor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TelemetryEvent {
@@ -105,6 +147,9 @@ pub enum TelemetryEvent {
         /// The process that created it.
         creator: ProcessKey,
     },
+    /// A file create, write, rename, or delete from `Kernel-File` with
+    /// writer-process attribution (#59, #60, #70).
+    FileActivity(FileActivity),
 }
 
 /// Counters shared by the monitor and its health report.

@@ -17,6 +17,10 @@ fn record(pid: u32, created: i64, parent: Option<u32>, image: &str) -> ProcessRe
         machine: None,
         image_path: image.to_string(),
         command_line: None,
+        cwd: None,
+        is_packaged: None,
+        package_full_name: None,
+        protection: None,
     }
 }
 
@@ -390,11 +394,13 @@ fn token(user: &str) -> TokenInfo {
             sid: "S-1-5-32-544".into(),
             deny_only: true,
         }],
+        logon_id: Some(0x3e700),
         session_id: 2,
         session_kind: SessionKind::RemoteDesktop,
         integrity: IntegrityLevel::Medium,
         elevation: Elevation::Limited,
         elevated: false,
+        app_container: Some(false),
     }
 }
 
