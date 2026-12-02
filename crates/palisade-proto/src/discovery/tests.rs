@@ -60,3 +60,16 @@ fn helpers_check_their_input() {
         assert!(!e.to_string().is_empty());
     }
 }
+
+#[test]
+fn read_bounded_enforces_size_cap_fail_closed() {
+    let limits = Limits {
+        max_bytes: 5,
+        ..Limits::DEFAULT
+    };
+    assert_eq!(read_bounded(&b"12345"[..], &limits), Ok(b"12345".to_vec()));
+    assert_eq!(
+        read_bounded(&b"123456"[..], &limits),
+        Err(ImportError::TooLarge(6))
+    );
+}

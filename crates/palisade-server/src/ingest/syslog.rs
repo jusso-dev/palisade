@@ -10,13 +10,18 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use palisade_proto::discovery::{
+    DiscoveryItem, FORWARDED_SOURCE_LABEL_KEY, FORWARDED_SOURCE_LABEL_VALUE,
+    forwarded::item_from_syslog_message,
+};
 use palisade_proto::events::{
-    BoundedVec, Host, HostId, Labels, Sha256Hex, TenantId, Timestamp, Uuid7,
+    BoundedVec, Host, HostId, LabelKey, Labels, Name, Sha256Hex, TenantId, Timestamp, Uuid7,
 };
 use palisade_proto::mapping::Envelope;
 use palisade_proto::pki::Clock;
@@ -85,6 +90,8 @@ pub struct SyslogStatsSnapshot {
     pub received: u64,
     /// Events newly stored in [`EventStore`].
     pub stored: u64,
+    /// Forwarded file-discovery items extracted with `source = Forwarded` (#73).
+    pub forwarded_discovery: u64,
     /// Duplicate events reported by [`EventStore`].
     pub duplicates: u64,
     /// Frames dropped by the CIDR source allowlist.
@@ -108,6 +115,7 @@ pub struct SyslogStatsSnapshot {
 pub struct SyslogStats {
     received: AtomicU64,
     stored: AtomicU64,
+    forwarded_discovery: AtomicU64,
     duplicates: AtomicU64,
     dropped_allowlist: AtomicU64,
     dropped_rate_limit: AtomicU64,
@@ -125,6 +133,7 @@ impl SyslogStats {
         SyslogStatsSnapshot {
             received: self.received.load(Ordering::Relaxed),
             stored: self.stored.load(Ordering::Relaxed),
+            forwarded_discovery: self.forwarded_discovery.load(Ordering::Relaxed),
             duplicates: self.duplicates.load(Ordering::Relaxed),
             dropped_allowlist: self.dropped_allowlist.load(Ordering::Relaxed),
             dropped_rate_limit: self.dropped_rate_limit.load(Ordering::Relaxed),
@@ -142,6 +151,8 @@ impl SyslogStats {
 pub enum IngestOutcome {
     /// Normalised and newly persisted.
     Stored,
+    /// Extracted as a forwarded file-discovery item (`source = Forwarded`, #73).
+    ForwardedDiscovery,
     /// Normalised but already present in the store.
     Duplicate,
     /// Rejected because the peer IP is not in the allowlist.
@@ -163,6 +174,10 @@ struct ChainHead {
     head: Option<(u64, [u8; 32])>,
 }
 
+/// Callback invoked for each forwarded file-discovery item extracted from an
+/// inbound syslog/CEF/LEEF frame (#73).
+pub type ForwardedDiscoverySink = Arc<dyn Fn(DiscoveryItem) + Send + Sync>;
+
 /// Shared inbound syslog pipeline used by UDP, TCP, and TLS listeners (#207).
 pub struct SyslogIngestor {
     config: SyslogListenerConfig,
@@ -171,6 +186,7 @@ pub struct SyslogIngestor {
     limiter: Mutex<SourceRateLimiter>,
     chain: Mutex<ChainHead>,
     conn_limit: Arc<Semaphore>,
+    discovery_sink: Option<ForwardedDiscoverySink>,
     stats: SyslogStats,
 }
 
@@ -182,6 +198,17 @@ impl std::fmt::Debug for SyslogIngestor {
             .field("stats", &self.stats.snapshot())
             .finish_non_exhaustive()
     }
+}
+
+fn forwarded_labels() -> Labels {
+    let mut map = BTreeMap::new();
+    if let (Ok(k), Ok(v)) = (
+        FORWARDED_SOURCE_LABEL_KEY.parse::<LabelKey>(),
+        Name::new(FORWARDED_SOURCE_LABEL_VALUE),
+    ) {
+        map.insert(k, v);
+    }
+    Labels::new(map).unwrap_or_default()
 }
 
 impl SyslogIngestor {
@@ -204,8 +231,17 @@ impl SyslogIngestor {
             limiter: Mutex::new(limiter),
             chain: Mutex::new(ChainHead { head }),
             conn_limit: Arc::new(Semaphore::new(max_conns)),
+            discovery_sink: None,
             stats: SyslogStats::default(),
         }
+    }
+
+    /// Attaches a sink that receives every forwarded file-discovery item
+    /// (`source = Forwarded`) parsed from inbound syslog/CEF/LEEF frames (#73).
+    #[must_use]
+    pub fn with_discovery_sink(mut self, sink: ForwardedDiscoverySink) -> Self {
+        self.discovery_sink = Some(sink);
+        self
     }
 
     /// Returns a snapshot of the ingestor's counters.
@@ -247,6 +283,18 @@ impl SyslogIngestor {
             self.stats.dropped_parse.fetch_add(1, Ordering::Relaxed);
             return IngestOutcome::DroppedParse;
         };
+        let forwarded_item = match item_from_syslog_message(&parsed, now, None) {
+            Ok(Some(item)) => {
+                self.stats
+                    .forwarded_discovery
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(sink) = &self.discovery_sink {
+                    sink(item);
+                }
+                true
+            }
+            Ok(None) | Err(_) => false,
+        };
         let Some(event_id) = new_uuid7(now) else {
             self.stats
                 .dropped_store_error
@@ -260,6 +308,7 @@ impl SyslogIngestor {
         // collision (`Stored::Duplicate`), re-seed from `latest_chain_head` and
         // retry once before reporting `Duplicate`.
         let mut chain = lock_unpoison(&self.chain);
+        let labels = forwarded_labels();
         for attempt in 0..2u8 {
             let (seq, prev_hash) = match chain.head {
                 None => (0, None),
@@ -293,9 +342,12 @@ impl SyslogIngestor {
                 clock_synced: true,
                 ts_agent_monotonic: None,
                 clock_skew_ms: None,
-                labels: Labels::default(),
+                labels: labels.clone(),
             };
             let Ok(event) = normalize_network_event(&parsed, &envelope, now) else {
+                if forwarded_item {
+                    return IngestOutcome::ForwardedDiscovery;
+                }
                 self.stats.dropped_normalize.fetch_add(1, Ordering::Relaxed);
                 return IngestOutcome::DroppedNormalize;
             };
@@ -954,5 +1006,61 @@ mod tests {
             stored[1].prev_hash,
             Some(Sha256Hex::from_bytes(expected_prev))
         );
+    }
+
+    #[test]
+    fn syslog_events_are_tagged_forwarded_and_extract_forwarded_discovery_items() {
+        use palisade_proto::discovery::{DiscoverySource, is_forwarded_event};
+
+        let events = Arc::new(MemoryEvents::default());
+        let captured = Arc::new(Mutex::new(Vec::<DiscoveryItem>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let cfg =
+            SyslogListenerConfig::new(TenantId(uuid(1)), HostId(uuid(2)), loopback_allowlist());
+        let ingestor = SyslogIngestor::new(
+            cfg,
+            Arc::clone(&events) as Arc<dyn EventStore>,
+            Arc::new(FixedClock(ts())),
+        )
+        .with_discovery_sink(Arc::new(move |item| {
+            captured_clone.lock().unwrap().push(item);
+        }));
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // Standard network syslog event gets tagged `discovery.source=forwarded`.
+        assert_eq!(
+            ingestor.ingest_frame(peer, SAMPLE_CEF.as_bytes()),
+            IngestOutcome::Stored
+        );
+        let stored = events.events();
+        assert_eq!(stored.len(), 1);
+        assert!(is_forwarded_event(&stored[0]));
+        assert_eq!(
+            stored[0]
+                .labels
+                .as_map()
+                .iter()
+                .find(|(k, _)| k.as_str() == FORWARDED_SOURCE_LABEL_KEY)
+                .map(|(_, v)| v.as_str()),
+            Some(FORWARDED_SOURCE_LABEL_VALUE)
+        );
+
+        // File-decision CEF frame emits a `DiscoverySource::Forwarded` item.
+        let file_sha = "ab".repeat(32);
+        let file_cef = format!(
+            "<134>1 2026-11-30T12:00:02Z win-host-9 collector - - - \
+             CEF:0|Collector|Sensor|1.0|3076|AppAudit|5|\
+             filePath=C:\\\\Apps\\\\tool.exe fileHashSha256={file_sha} act=audit"
+        );
+        assert_eq!(
+            ingestor.ingest_frame(peer, file_cef.as_bytes()),
+            IngestOutcome::ForwardedDiscovery
+        );
+        assert_eq!(ingestor.stats().forwarded_discovery, 1);
+        let items = captured.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].source, DiscoverySource::Forwarded);
+        assert_eq!(items[0].device_name.as_deref(), Some("win-host-9"));
+        assert_eq!(items[0].sha256.unwrap().to_string(), file_sha);
     }
 }

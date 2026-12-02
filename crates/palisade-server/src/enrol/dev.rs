@@ -66,6 +66,8 @@ pub struct DevServer {
     pub review: Arc<crate::recommend::review::store::MemoryReview>,
     /// Discovery uploads shared with group triage.
     pub imports: Arc<dyn crate::discovery::store::ImportStore>,
+    /// Configurable size and item limits applied to discovery and offline-scan imports (#73).
+    pub discovery_limits: palisade_proto::discovery::Limits,
     /// Shared application inbox store (#79).
     pub inbox: Arc<dyn crate::inbox::store::InboxStore>,
     /// Shared readiness report history, including observed group coverage.
@@ -368,6 +370,7 @@ impl DevServer {
             review,
             inbox,
             imports: Arc::new(crate::discovery::store::MemoryImports::default()),
+            discovery_limits: palisade_proto::discovery::Limits::DEFAULT,
             reports: Arc::new(crate::lookback::store::MemoryReports::default()),
             hits,
             updates,
@@ -447,7 +450,7 @@ impl DevServer {
             repo: Arc::clone(&self.repo),
             clock: Arc::clone(&self.clock),
             mappings: Arc::new(mappings),
-            limits: palisade_proto::discovery::Limits::DEFAULT,
+            limits: self.discovery_limits,
         };
         let Ok(group) = DEV_GROUP.parse() else {
             return discovery.routes();
@@ -583,7 +586,7 @@ impl DevServer {
             device_inventories: Some(Arc::clone(&self.inventory)
                 as Arc<dyn crate::enrol::inventory::DeviceInventoryStore>),
             clock: Arc::clone(&self.clock),
-            limits: palisade_proto::discovery::Limits::DEFAULT,
+            limits: self.discovery_limits,
         })
     }
 

@@ -518,6 +518,12 @@ impl Evidence {
     /// is never trusted as a publisher: only the repository's identity can
     /// say a signer vouches for the file.
     pub fn add_event(&mut self, e: &Event) {
+        if palisade_proto::discovery::is_forwarded_event(e) {
+            // Forwarded collector events never impersonate live agent evidence;
+            // they enter recommendation and triage pipelines via
+            // `crate::discovery::merge` with `DiscoverySource::Forwarded`.
+            return;
+        }
         if let Some(os) = &e.host.os {
             let mut words = os.as_str().split_ascii_whitespace();
             let server = words.any(|word| word.eq_ignore_ascii_case("windows"))

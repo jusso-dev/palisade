@@ -6,8 +6,11 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 use clap::{Parser, Subcommand};
 
 mod diagnostics;
+mod discover;
 mod fileid;
 mod inbox;
+#[cfg(windows)]
+mod os_ids;
 mod output;
 mod scan;
 mod update;
@@ -28,6 +31,11 @@ enum Command {
     Fileid {
         #[command(subcommand)]
         command: fileid::Command,
+    },
+    /// Import offline discovery artefacts such as exported EVTX logs.
+    Discover {
+        #[command(subcommand)]
+        command: discover::Command,
     },
     /// Scan local files or directories for air-gapped discovery. Use --out scan.palscan
     /// to sign and compress the inventory.
@@ -174,6 +182,7 @@ fn main() -> ExitCode {
         Command::Agent {
             command: AgentCommand::Subsystems { json },
         } => diagnostics::run(palisade_proto::local::Request::Subsystems, json),
+        Command::Discover { command } => discover::run(command),
         Command::Inbox(args) => args.run(),
         Command::Scan(args) => scan::run(args),
         Command::Update { command } => update::run(command),

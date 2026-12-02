@@ -207,14 +207,15 @@ The `pal` command-line tool for Palisade.
 Usage: pal <COMMAND>
 
 Commands:
-  fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
-  scan     Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
-  explain  Explain the active policy decision for a file and record its redacted trace
-  agent    Read diagnostics from the installed endpoint agent
-  policy   Manage the installed agent's local policy
-  inbox    List, inspect and triage applications on the admin listener
-  update   Sign and verify the signed update manifest of a release
-  help     Print this message or the help of the given subcommand(s)
+  fileid    Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  discover  Import offline discovery artefacts such as exported EVTX logs
+  scan      Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
+  explain   Explain the active policy decision for a file and record its redacted trace
+  agent     Read diagnostics from the installed endpoint agent
+  policy    Manage the installed agent's local policy
+  inbox     List, inspect and triage applications on the admin listener
+  update    Sign and verify the signed update manifest of a release
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
@@ -292,6 +293,44 @@ Options:
   -h, --help             Print help
 ```
 
+## `pal discover`
+
+```text
+Import offline discovery artefacts such as exported EVTX logs
+
+Usage: pal discover <COMMAND>
+
+Commands:
+  import-evtx  Parse one or more exported `.evtx` files with the pure-Rust EVTX reader and shared event decoders, emitting a structured discovery bundle or uploading them to `palisade-server`
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+## `pal discover import-evtx`
+
+```text
+Parse one or more exported `.evtx` files with the pure-Rust EVTX reader and shared event decoders, emitting a structured discovery bundle or uploading them to `palisade-server`
+
+Usage: pal discover import-evtx [OPTIONS] <EVTX_FILE>...
+
+Arguments:
+  <EVTX_FILE>...  One or more `.evtx` files to import
+
+Options:
+      --out <PATH>             Write the structured discovery bundle JSON to this path instead of stdout
+      --device <NAME>          Fallback device name for records that do not carry a computer name
+      --max-bytes <BYTES>      Maximum size in bytes accepted for a single input file (default: 2 GiB) [default: 2147483648]
+      --max-items <COUNT>      Maximum number of discovery items accepted per input file [default: 1000000]
+      --server <HTTPS_ORIGIN>  Upload each validated `.evtx` file to this `palisade-server` HTTPS origin instead of writing a local discovery bundle
+      --group <UUID>           Target device group UUID on the server (`/api/v1/groups/{group}/discovery/imports`). Requires `--server` and `--token-file`
+      --token-file <PATH>      Private file containing the operator bearer token for `--server`
+      --ca <PEM>               PEM CA certificate for a private HTTPS server listener
+      --uploader <NAME>        Optional uploader label sent on `X-Palisade-Uploader` when using the development discovery route (without `--group`)
+  -h, --help                   Print help
+```
+
 ## `pal explain`
 
 ```text
@@ -337,4 +376,101 @@ Arguments:
 Options:
       --config <CONFIG>  Agent install-time configuration
   -h, --help             Print help
+```
+
+## `pal scan`
+
+```text
+Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
+
+Usage: pal scan [OPTIONS] [PATH]...
+
+Arguments:
+  [PATH]...
+          Files or directories to scan recursively (symbolic links are skipped)
+
+Options:
+      --paths <PATH>
+          Additional files or directories to scan (repeatable)
+
+      --omit <PATTERN>
+          Exclude matching paths, directory names, or globs (`*`, `?`, `**`). Repeatable
+
+      --kinds <KINDS>
+          Comma-separated file kinds to include (defaults to all files)
+
+          Possible values:
+          - all:        Include every file kind (the default)
+          - executable: Any file with executable content (`PE`, scripts, installers, packages, JAR, ELF, Mach-O)
+          - exe:        Executable binaries (`PE` exe/scr/efi, legacy executables, ELF, Mach-O)
+          - dll:        Dynamic-link libraries (`PE` dll/cpl/ocx/resource-only)
+          - driver:     Kernel-mode drivers (`PE` driver)
+          - script:     Scripts, registry imports, shell links, HTA and CHM files
+          - installer:  Installer packages (`MSI`, `MSP`, `MST`, `MSM`, `CAB`)
+          - package:    App packages and bundles (`MSIX`, `APPX`, bundles)
+          - jar:        Java archives (`JAR`)
+          - other:      Non-executable content (text, generic archives, unknown)
+
+      --catroot <DIR>
+          Directory of `.cat` catalog files used to resolve catalog-signed binaries
+
+      --tiers <TIERS>
+          Identity tiers to compute: `all`, a maximum tier (`t0`..`t5`, expanding to `t0..=tN`), or an explicit tier spec such as `t0..t3` or `t0,t2`. `t2` (hashing) is always included
+          
+          [default: all]
+
+      --include-ads
+          Enumerate and identify non-benign NTFS alternate data streams when supported
+
+      --max-file-size <BYTES>
+          Skip files larger than this many bytes (marks the scan partial if any file is skipped)
+
+      --threads <N>
+          Number of worker threads for file identification (1..=64)
+
+      --low-priority
+          Reduce host impact (defaults to 1 thread and yields between files)
+
+      --root <MOUNT>
+          Mounted offline image root directory; remaps recorded paths to `<DRIVE>:\...`
+
+      --drive-letter <LETTER>
+          Drive letter used when remapping `--root` paths (default: `C`)
+          
+          [default: C]
+
+      --device <DEVICE>
+          Device name recorded in the scan file (defaults to `COMPUTERNAME` / `HOSTNAME`)
+
+      --os <OS>
+          Operating system description recorded in `device.os`
+
+      --os-build <OS_BUILD>
+          Operating system build recorded in `device.os_build`
+
+      --role <ROLE>
+          Device role tag recorded in `device.roles` (repeatable)
+
+      --writable-paths
+          Enumerate user-writable directories under scanned roots into `writable_paths`
+
+      --no-software
+          Skip collecting installed-software inventory records on supported hosts
+
+      --software-file <JSON>
+          Attach pre-exported installed-software inventory JSON records (`programs`)
+
+      --out <OUT>
+          Write a signed, compressed archive for .palscan paths, or JSON for other paths
+
+      --max-entries <MAX_ENTRIES>
+          Stop after scanning this many files (clamped to server import limits)
+          
+          [default: 1000000]
+
+      --no-identity
+          Omit embedded `fileid.v1` identity records and emit only `path` and `sha256`
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```

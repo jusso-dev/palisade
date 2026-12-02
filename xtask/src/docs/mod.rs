@@ -123,9 +123,12 @@ pub const CLIS: &[(&str, &str, &[&[&str]])] = &[
             &["agent", "status"],
             &["agent", "subsystems"],
             &["agent", "explain"],
+            &["discover"],
+            &["discover", "import-evtx"],
             &["explain"],
             &["policy"],
             &["policy", "import"],
+            &["scan"],
         ],
     ),
 ];

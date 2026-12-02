@@ -1442,6 +1442,7 @@ dependencies = [
  "sha1",
  "sha2",
  "tokio",
+ "windows-registry",
  "windows-service",
  "yaml-rust2",
  "zeroize",
