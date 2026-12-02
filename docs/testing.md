@@ -1002,6 +1002,157 @@ On 2 December 2026, an 18-core Apple M5 Max running macOS 27.2.1 and Rust
 at p50 for the in-memory lookup. Both passed with the budgets enforced.
 Windows-specific filesystem and OS trust fields require a Windows run.
 
+### Initial inventory on the reference workstation (#60)
+
+The acceptance targets are a full initial inventory of a Windows workstation with about
+400,000 files on C:, under 60 minutes at low priority with interactive responsiveness
+intact, and under 15 minutes at high priority. The archived foreground trial below
+observed 603 listed records at both sample boundaries. The OS corpus compared 552 selected
+paths per architecture (547 x64 and 549 ARM64 distinct SHA-256 values). Neither run
+timed a complete workstation inventory. [OS corpus measurements](../testdata/os-corpus/README.md)
+
+#### Native Windows trial
+
+Use an existing disposable workstation image with a single fixed NTFS volume and an active
+USN journal. Record Windows build, CPU and logical processor count, RAM, storage model,
+free space, power source, device class, effective policy, agent version and binary SHA-256.
+Use the same pre-install image for every fresh trial. Preserve the same OS and applications.
+Keep reports outside the measured volume where possible. Run native 64-bit Python 3.11+ as administrator.
+
+1. Enumerate the image in a separate preparation run. Record regular paths, distinct
+   filesystem IDs, directories, logical bytes, extension histogram, skipped reparse points
+   and access errors. Resolve or quantify inaccessible trees before claiming full coverage.
+   On Windows, NTFS hard links can yield multiple paths per file ID. The MFT checkpoint's
+   `files_seen` also includes directory records. Its value cannot supply the regular-file count.
+
+   ```powershell
+   python.exe -I scripts/inventory-scale.py census C:\ | Out-File -Encoding utf8 census.json
+   fsutil fsinfo ntfsinfo C:
+   fsutil usn queryjournal C:
+   ```
+
+2. Restore the image and record the OS file-cache condition (for example, first boot
+   after restore, no content pre-read). A fresh agent database and a cold OS cache are
+   independent conditions. Select stable, existing executable samples from the OS and
+   installed applications. Set `$serial` to the full 16 hex digits of the **NTFS Volume
+   Serial Number** without `0x`. Use the service's actual data directory for `$db`.
+
+   ```powershell
+   $db = Join-Path $env:ProgramData 'Palisade/data/inventory/inventory.sqlite3'
+   $samples = @('--sample', "$env:SystemRoot\System32\where.exe", '--sample', "$env:SystemRoot\System32\cmd.exe")
+   $common = @('-I', 'scripts/inventory-scale.py', 'service', '--db', $db, '--volume', $serial) + $samples
+   python.exe @common --await-install --cache 'first boot after restore' | Tee-Object -Variable trial
+   $trial | Out-File -Encoding utf8 initial.jsonl
+   ```
+
+   As soon as the collector emits `start`, install the offline MSI in a second elevated
+   terminal. The clock includes installer and operator delay, so the measured duration
+   is an upper bound. With an already provisioned, stopped service and a fresh data
+   directory, omit `--await-install` to time the SCM start directly. The collector polls
+   once per second. Completion requires an observed initial checkpoint on the selected
+   volume, its replacement by a valid journal cursor, and independently matching SHA-256
+   for each sample in a present, existing-at-install row. The elapsed value ends at cursor
+   observation, before the row summary and sample verification. Retain the JSONL and the
+   service log, including any scan errors. Report inventory file IDs, existing-at-install
+   rows, rows with a flat hash, distinct hashes, content kinds and states (0 present, 1 deleted, 2 unreadable,
+   3 deferred) alongside the independent census.
+
+3. For the low-priority trial use the installed workstation defaults and record periods
+   of desktop activity, idle time and governor pauses. Collect Performance Monitor
+   `Process(palisade-agent)\% Processor Time`, `Working Set`, `IO Read Bytes/sec` and
+   `ID Process` every five seconds from service start through completion. Normalize CPU
+   by logical processors and report sampled mean/peak CPU, p99 working set, interval
+   and PID. Process I/O includes other subsystems and cached reads. Report the effective
+   background content-read allowance separately (workstation default 20,000,000 B/s,
+   CPU average 1%, burst 25%). Use the interactive document-launch trial below on the
+   same restored image for the paired p50/p95 check. Keep input pauses in scan wall time.
+
+4. For the reboot trial, restore once more. Repeat step 2 with
+   `--mark-after N`, saving its JSONL as `interrupted.jsonl`. Choose N near half the
+   independent file-ID plus directory count and record the actual saved position. The
+   collector records the committed position and exits when it sees the threshold. Reboot
+   promptly while the scan is still active. Run the observer again while the automatically
+   restarted service is scanning.
+
+   ```powershell
+   python.exe @common --resume-from interrupted.jsonl --cache 'after reboot' | Out-File -Encoding utf8 resumed.jsonl
+   ```
+
+   Recreate the shell variables from step 2 after reboot. The observer checks that
+   the boot timestamp changed, the checkpoint still uses the same initial journal ID and high USN,
+   the saved file reference and record count never regress, and a later checkpoint
+   advances both before completion. Compare the final sample digests, counts, state and
+   kind distributions with the uninterrupted run. Account for actual OS churn. Missing
+   the checkpoint after reboot leaves recovery unverified. Keep both timed legs and
+   reboot downtime separate from fresh-scan timing.
+
+At `73b55b806` the installed host attaches the live resource governor. The fallback
+`PacedThrottle` reads `ScanPriority` only when that governor is absent. The installed
+configuration exposes no effective high-priority selector. The 15-minute trial remains
+blocked until the installed path can apply and report high priority. Once available,
+repeat the fresh, uninterrupted service trial on the same image and cache condition,
+with the applied priority and budgets recorded.
+
+#### Portable measurement
+
+Use existing disjoint roots. The portable CLI walks ordinary files, classifies content
+and emits one row per selected path. Keep full runs out of CI. Put the JSON output
+outside the roots. For example, in Bash set `roots[0]` to the absolute path of
+`crates/palisade-fileid/tests/fixtures` and append the other absolute roots:
+
+```sh
+python3 -I scripts/inventory-scale.py census "${roots[@]}" > census.json
+time pal scan "${roots[@]}" --kinds executable --tiers t3 --no-software --low-priority --out scan.json
+python3 -I scripts/inventory-scale.py scan-report scan.json --sample "${roots[0]}/installer/product-sha256.msi"
+```
+
+The verifier rejects partial output, duplicate paths and missing requested samples. It reopens every returned file
+and checks its flat SHA-256. It reports content kinds and distinct digests separately
+and fingerprints the sorted path/digest/kind triples for repeated runs at the same paths.
+The timer wraps the CLI process only. The CLI's low-priority
+setting uses one worker and yields between files. Its parallel worker count measures
+portable throughput only. Native MFT enumeration, the service governor, trust store,
+interactive desktop and reboot recovery require separate evidence.
+
+On 3 December 2026, the macOS 27.2.1 arm64 run used an 18-core M5 Max, 128 GiB RAM
+and the release CLI built from `73b55b806` with Rust 1.100.0 (LTO off, 16 codegen units).
+Its binary SHA-256 was `d0a93a2e3f6e4c6915be93e3fbf9c69a0c9758e65fbc7884fc53bff178300422`.
+The six read-only roots were the committed fileid fixtures, Homebrew .NET 11.0.100,
+the local crates.io source cache, Rust 1.99.0 HTML documentation, Xcode's Developer/Platforms
+directory and the Command Line Tools MacOSX27.2.sdk. The source cache and installed
+SDKs can change. Repeat comparisons require the same root contents.
+
+The independent census matched when repeated after both scans. It found
+**402,017 regular paths, 402,017 filesystem IDs**,
+70,654 directories, 17,854 links skipped, 10,557,890,415 logical file bytes and zero
+traversal errors. Source and documentation dominated the input (103,396 `.rs`, 78,155
+`.h`, 62,360 `.html`). The executable-content scan returned **25,653 paths and
+17,039 distinct SHA-256 values**. The classified mix was 20,575 scripts, 4,205 PE,
+773 Mach-O, 53 ZIPs retained on parse errors, 25 COM, 10 MSIX, 5 ELF, 4 MSI, 2 MSIX
+bundles and 1 CHM. An independent walk of the .NET tree found 4,188 regular DLLs with
+both MZ and PE headers. Every one appeared as PE. The fileid fixture tree contributed
+116 paths with 116 distinct digests.
+
+Both runs completed. Rehashing every returned path after timing found the same
+path/digest/kind fingerprint in both outputs,
+`a1d885d996093c2d1c1610fb4f0eaf0519ea9f9191efb1ac706455de8e6e5d79`.
+
+| Portable CLI run | OS cache condition | Wall time | User + system CPU | Peak RSS |
+| --- | --- | ---: | ---: | ---: |
+| One worker, `--low-priority` | Uncontrolled first pass. Directory metadata and small fixtures previously accessed. Independent metadata census overlapped. | 883.52 s | 84.34 s | 1,757 MiB |
+| Eight workers, `--threads 8` | Same roots immediately after first pass, OS cache retained | 375.15 s | 81.31 s | 1,946 MiB |
+
+Timing includes enumeration, classification, identification and writing the JSON.
+Worker count, yielding and cache state all changed between runs. Peak RSS includes
+the CLI's in-memory output document. The installed service uses SQLite.
+
+The local engine checks ran separately. The eight-file SQLite reopen matched an
+uninterrupted inventory and both server check-in bodies after an offline change and
+deletion. The 4,000,000-byte pacing test interrupted the first 1 MB read allowance,
+reopened SQLite and completed the replay in 1.074 s, with four 250 ms waits and a
+largest read of 65,536 bytes. Both use real file bytes and a scripted volume. These
+measurements leave the native workstation timing, resource samples and reboot open.
+
 ### Foreground process launches during an inventory scan
 
 The automated `one_inventory_page_paces_hash_reads_between_files` test lists 16
