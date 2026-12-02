@@ -237,6 +237,7 @@ fn mode_events_become_canonical_policy_mode_changed_events() {
             until: Some(1_700_003_600),
             learning_ended: matches!(cause, ModeCause::TimeBoxEnded),
             policy_version: 9,
+            policy_hash: None,
             at: Some(1_700_000_123),
         };
         let e = mode_event(&me, ts).unwrap();
@@ -269,6 +270,7 @@ fn mode_events_become_canonical_policy_mode_changed_events() {
         until: None,
         learning_ended: false,
         policy_version: 4,
+        policy_hash: None,
         at: Some(1_700_000_500),
     }));
     let first = outlet.recv(Duration::ZERO).unwrap();
@@ -285,6 +287,7 @@ fn mode_events_become_canonical_policy_mode_changed_events() {
         until: None,
         learning_ended: false,
         policy_version: 1,
+        policy_hash: None,
         at: None,
     }));
     let second = outlet.recv(Duration::ZERO).unwrap();

@@ -70,9 +70,16 @@ pub(in crate::enrol) async fn end_learning(
     // readiness gate applies to a new promotion (mode::machine), not restoration.
     let compiled = compile_learning_end(&base, now.unix_micros(), &BundleLimits::DEFAULT)
         .map_err(|e| conflict(&e.to_string()))?;
-    let (mut tx, review_items) =
-        crate::learning::close_review::save(tx, caller.tenant, group, &base, req.base_hash, now)
-            .await?;
+    let (mut tx, review_items) = crate::learning::close_review::save(
+        tx,
+        caller.tenant,
+        group,
+        &base,
+        req.base_hash,
+        now,
+        None,
+    )
+    .await?;
     // Closing the time box preserves every rule and the signed governance digest.
     let (version, bundle_hash) =
         write_signed(&mut tx, &svc.authority, tenant, group, &compiled, None, now).await?;

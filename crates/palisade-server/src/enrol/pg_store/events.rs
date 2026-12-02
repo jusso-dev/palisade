@@ -2,9 +2,11 @@
 //! serializes neighboring chain checks, renewal and group changes with ingestion.
 use std::collections::HashSet;
 
-use super::{DbError, DeviceRecord, PgEnrolStore, scope, uuid};
+use super::{DbError, DeviceRecord, PgEnrolStore, learning_expiry::Reconnect, scope, uuid, uuid7};
+use crate::enrol::Authority;
 use crate::enrol::events::{Batch, Stored};
 use palisade_proto::comms::ingest::EventAck;
+use palisade_proto::events::Timestamp;
 use sha2::{Digest, Sha256};
 
 impl PgEnrolStore {
@@ -12,12 +14,14 @@ impl PgEnrolStore {
         &self,
         device: &DeviceRecord,
         batch: &Batch,
+        authority: &Authority,
+        now: Timestamp,
     ) -> Result<Option<EventAck>, DbError> {
-        let mut tx = self.db.tenant_tx(&scope(device.tenant)).await?;
+        let mut tx = self.db.read_committed_tx(&scope(device.tenant)).await?;
         let tenant = uuid(device.tenant.0);
         let host = uuid(device.device.0);
         let group = Self::lock_device_group(&mut tx, device).await?;
-        let Some((group, _)) = group else {
+        let Some((group, membership_since)) = group else {
             return Ok(None);
         };
         let mut sequences = Vec::new();
@@ -71,12 +75,27 @@ impl PgEnrolStore {
         .bind(&inserted)
         .fetch_all(tx.conn())
         .await?;
+        let new: HashSet<_> = inserted.into_iter().collect();
+        let reconnect = Reconnect {
+            authority,
+            device,
+            group: uuid7(group, "device.group_id")?,
+            membership_since: membership_since
+                .unwrap_or(i64::MIN)
+                .max(device.enrolled_at.unix_micros()),
+            now,
+        };
+        let tx = reconnect
+            .review(
+                tx,
+                batch.events().filter(|e| new.contains(&e.seq.to_string())),
+            )
+            .await?;
         tx.commit().await?;
         for seq in broken {
             tracing::warn!(event="events.chain_break", %tenant, device=%host, %seq,
                 "event prev_hash does not match predecessor canonical digest");
         }
-        let new: HashSet<_> = inserted.into_iter().collect();
         Ok(Some(batch.acknowledge(device.device, |event| {
             Ok(if new.contains(&event.seq.to_string()) {
                 Stored::New

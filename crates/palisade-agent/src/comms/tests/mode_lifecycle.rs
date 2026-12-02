@@ -281,6 +281,7 @@ async fn signed_learning_window_expires_offline_and_reports_on_reconnect() {
     );
     assert_eq!(change.ticket.as_ref().unwrap().as_str(), "CHG-69");
     assert_eq!(expired.policy.as_ref().unwrap().version, Some(7));
+    assert_eq!(expired.policy.as_ref().unwrap().hash, Some(hash));
     let report = mode.report().unwrap();
     assert_eq!(report.mode, Mode::Enforce);
     assert_eq!(report.status, ProtectionStatus::ProtectedPartial);

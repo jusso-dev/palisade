@@ -1327,8 +1327,10 @@ bundle hash to the receipt. A fresh Audit-to-Enforce promotion uses the readines
 
 When `mode_options.learning.auto_promote` is `on_window_end`, operator closure
 queues eligible learned items for review and returns their IDs in `review_items`.
-The default is `never`. Device-local expiry restores the base mode and still
-requires separate processing to queue candidates.
+The default is `never`. At normal expiry, each device restores its base mode
+locally. On reconnect, authenticated event ingest pairs that device's signed
+bundle digest and expiry transition with its dated learning items. Proposals
+enter the same review queue as each member's evidence arrives.
 [Candidate attribution and the production test](../../docs/testing.md#learned-candidates-at-group-window-end)
 
 `GET /api/v1/groups/{group}/policy/mode-history` on the PostgreSQL-backed admin

@@ -165,6 +165,7 @@ macro_rules! device_rows { () => { "SELECT tenant_id, id, group_id, key_sha256, 
 mod events;
 mod hits;
 mod identities;
+mod learning_expiry;
 mod lifecycle;
 
 impl DeviceRow {

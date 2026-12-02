@@ -1994,12 +1994,29 @@ revision returns 409 and allows a fresh attempt. The test races reviewer hold
 and dismissal writes against closure, then checks the retry. Concurrent
 identical closures return the same receipt and audit history.
 
-For offline expiry, authenticated event ingest receives individual device
-transitions on reconnect. Both group time-box expiry and initial-learning
-expiry use the wire cause `time_box_ended`. Processing late observations
-would require a durable reference to the original signed window and its
-deadline, even after a newer publication. One device's `learning_ended`
-flag cannot establish that every member has uploaded its candidates.
+For offline expiry the stock mode controller stamps the active bundle digest
+and version on `policy.mode_changed`. Starting with migration 0038, replacing
+a group policy archives its signed envelope. The reconnecting device needs a
+journaled expiry transition, and the original signer must still verify. Ingest checks
+the original target, digest, version, deadline, restored mode, reason and ticket.
+Both the transition and its observations must belong to the same continuous
+membership. Observations start at the latest of enrolment, reassignment, window
+start, bundle generation and publication, and end strictly before the deadline.
+The server rechecks original denies and replays against the current signed head.
+
+`learning_expiry_pairs_each_member_and_accepts_late_batches_once` exercises
+two enrolled mTLS clients, a replacement deny, a failed audit write and retries.
+A device's proof unlocks its earlier journal rows and later uploads. Only
+members with their own proofs contribute window candidates. The batch,
+expiry proof and resulting review changes commit together.
+
+Version-only transitions, missing historical envelopes and policies combining
+initial learning with a group window stay journal-only. Both expiry causes
+share a wire value, and observations do not identify which of two overlapping
+windows admitted a file. Conditional windows likewise need dated trigger evidence.
+Operator-closed windows use their existing receipt. The opt-in foreground-agent
+closure test also leaves a signed group window installed through its real deadline
+and checks the resulting authenticated expiry proof.
 
 #### Production decision replay
 

@@ -168,6 +168,20 @@ fn a_two_hour_learning_window_reverts_offline_at_the_right_time() {
 }
 
 #[test]
+fn equally_numbered_replacement_is_a_policy_change_at_the_deadline() {
+    let (_, sink, c) = controller();
+    let p = policy(Some((Mode::Learning, T0, T0 + 7200)));
+    let original = Sha256Hex::from_bytes([1; 32]);
+    let replacement = Sha256Hex::from_bytes([2; 32]);
+    c.apply_at(&p, 7, Some(original), Some(T0));
+    c.apply_at(&p, 7, Some(replacement), Some(T0 + 7200));
+    let events = sink.take();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].cause, ModeCause::PolicyChanged);
+    assert_eq!(events[1].policy_hash, Some(replacement));
+}
+
+#[test]
 fn a_box_without_trusted_time_never_relaxes_the_device() {
     let (state, sink, c) = controller();
     let p = policy(Some((Mode::Audit, T0, T0 + 7_200)));
@@ -287,6 +301,7 @@ fn every_cause_has_a_name_and_the_log_sink_accepts_events() {
         until: None,
         learning_ended: false,
         policy_version: 0,
+        policy_hash: None,
         at: None,
     }));
 }

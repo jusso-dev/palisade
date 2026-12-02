@@ -444,6 +444,7 @@ pub fn mode_event(event: &ModeEvent, ts: Timestamp) -> Option<Event> {
     )?;
     e.policy = Some(PolicyRef {
         version: Some(event.policy_version),
+        hash: event.policy_hash,
         ..PolicyRef::default()
     });
     e.mode_change = Some(ModeChange {

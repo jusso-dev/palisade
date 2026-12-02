@@ -1,4 +1,4 @@
-//! Review intake at operator closure of a signed group Learning time box.
+//! Review intake at operator closure or proven device expiry of a signed Learning time box.
 use std::collections::BTreeSet;
 
 use palisade_policy::{
@@ -29,6 +29,19 @@ use crate::{
     },
 };
 
+/// Late batches replay the original filters against observations from members
+/// with a proven expiry, and check the destination's current policy as well.
+pub(crate) struct Expiry {
+    /// Destination policy when the signed head has changed.
+    pub successor: Option<PolicyBundle>,
+    pub published_at: i64,
+    pub device: palisade_proto::events::HostId,
+    /// A new proof unlocks all prior observations from this device. Otherwise
+    /// require an eligible observation actually inserted by this batch.
+    pub new_proof: bool,
+    pub sequences: BTreeSet<u64>,
+}
+
 /// Select observations by their authenticated journal owner and exact observed base.
 /// Both timestamps must lie within the current membership and the signed window.
 async fn candidates(
@@ -38,6 +51,7 @@ async fn candidates(
     base: &PolicyBundle,
     hash: Sha256Hex,
     now: Timestamp,
+    expiry: Option<&Expiry>,
 ) -> Result<Vec<Event>, Problem> {
     let policy = &base.body.document().policy;
     let window = policy
@@ -49,7 +63,11 @@ async fn candidates(
         .from
         .0
         .saturating_mul(1_000_000)
-        .max(base.header.generated_at);
+        .max(base.header.generated_at)
+        .max(expiry.map_or(i64::MIN, |e| e.published_at));
+    let end = now
+        .unix_micros()
+        .min(window.until.0.saturating_mul(1_000_000).saturating_sub(1));
     let mut rows = sqlx::query_as::<_, (Uuid, i64, i64, String)>(
         "SELECT d.id, e.event_micros,
                 greatest((extract(epoch from d.enrolled_at)*1000000)::bigint, d.counter_group_since, $3),
@@ -63,14 +81,21 @@ async fn candidates(
            AND e.envelope::jsonb#>>'{learning,status}'='learned'
            AND e.envelope::jsonb#>>'{policy,hash}'=$5
            AND e.envelope::jsonb#>>'{learning,window_revision}'=$6
+           AND (NOT $7 OR EXISTS (
+               SELECT FROM palisade.device_learning_expiry proof
+               WHERE (proof.tenant_id,proof.group_id,proof.device_id)=(e.tenant_id,e.group_id,e.device_id)
+                 AND proof.bundle_hash=$8 AND proof.membership_since=greatest(
+                    (extract(epoch from d.enrolled_at)*1000000)::bigint, d.counter_group_since)))
          ORDER BY e.device_id,e.seq",
     )
     .bind(uuid(tenant.0))
     .bind(uuid(group))
     .bind(start)
-    .bind(now.unix_micros())
+    .bind(end)
     .bind(hash.to_string())
     .bind(base.header.policy_version.to_string())
+    .bind(expiry.is_some())
+    .bind(hash.as_bytes().as_slice())
     .fetch(tx.conn());
     let mut events = Vec::new();
     let mut bytes = 0usize;
@@ -91,7 +116,8 @@ async fn candidates(
                 .as_ref()
                 .is_some_and(|l| (since..=observed).contains(&l.first_seen.unix_micros()))
             && event.policy.as_ref().is_some_and(|p| {
-                p.version.is_none_or(|v| v == base.header.policy_version)
+                (p.version == Some(base.header.policy_version)
+                    || (expiry.is_none() && p.version.is_none()))
                     && p.id.is_none_or(|id| id == policy.id)
             })
         {
@@ -113,6 +139,7 @@ fn select_files(
     observed: &Evidence,
     scope: &palisade_policy::model::LearningScope,
     evaluator: &Evaluator<'_>,
+    destination: Option<&Evaluator<'_>>,
 ) -> Result<(BTreeSet<Sha256Hex>, BTreeSet<Sha256Hex>), Problem> {
     let compiled =
         CompiledScope::compile(scope).map_err(|_| conflict("invalid signed Learning scope"))?;
@@ -153,7 +180,9 @@ fn select_files(
             written_by_window_process: learning.written_by_window_process,
             catalogue_match: false,
         };
-        if super::is_explicitly_denied(evaluator, &candidate, e) {
+        if super::is_explicitly_denied(evaluator, &candidate, e)
+            || destination.is_some_and(|p| super::is_explicitly_denied(p, &candidate, e))
+        {
             excluded.insert(hash);
         } else if let Assessment::Learn { how, .. } =
             super::assess(&compiled, &candidate, &Default::default())
@@ -181,6 +210,7 @@ pub(crate) async fn save(
     base: &PolicyBundle,
     hash: Sha256Hex,
     now: Timestamp,
+    expiry: Option<Expiry>,
 ) -> Result<(TenantTx, Vec<Uuid7>), Problem> {
     let Some(scope) = base
         .body
@@ -193,23 +223,21 @@ pub(crate) async fn save(
     else {
         return Ok((tx, vec![]));
     };
-    let candidates = candidates(&mut tx, tenant, group, base, hash, now).await?;
-    if candidates.is_empty() {
+    let candidates = candidates(&mut tx, tenant, group, base, hash, now, expiry.as_ref()).await?;
+    if candidates.is_empty()
+        || expiry.as_ref().is_some_and(|trigger| {
+            !candidates.iter().any(|e| {
+                e.host.id == trigger.device
+                    && (trigger.new_proof || trigger.sequences.contains(&e.seq))
+            })
+        })
+    {
         return Ok((tx, vec![]));
     }
     // Retirement may already hold the evidence fence and need a foreign-key
     // lock on our group. Release the group on conflict instead of deadlocking.
-    let fenced: bool = sqlx::query_scalar(
-        "SELECT pg_try_advisory_xact_lock(hashtextextended($1::uuid::text, 7501))",
-    )
-    .bind(uuid(tenant.0))
-    .fetch_one(tx.conn())
-    .await
-    .map_err(unavailable)?;
-    if !fenced {
-        return Err(conflict(
-            "review evidence is being updated; retry Learning closure",
-        ));
+    if expiry.is_none() {
+        fence(&mut tx, tenant).await?;
     }
     let mut window = DecisionWindow::in_transaction(
         tx,
@@ -283,6 +311,7 @@ pub(crate) async fn save(
     let existing = PgReview::read_items_in(&mut window.tx, None, &[], None, None)
         .await
         .map_err(unavailable)?;
+    let current = expiry.and_then(|e| e.successor);
     let base = base.clone();
     let scope = scope.clone();
     let intake = tokio::task::spawn_blocking(move || {
@@ -291,7 +320,28 @@ pub(crate) async fn save(
             .map_err(|_| conflict("invalid signed group policy"))?;
         let library = BundleSets::new(&base);
         let evaluator = Evaluator::with_library(&policy, &library).map_err(unavailable)?;
-        let (selected, restricted) = select_files(&candidates, &evidence, &scope, &evaluator)?;
+        let current_policy = current
+            .as_ref()
+            .map(PolicyBundle::validate)
+            .transpose()
+            .map_err(|_| conflict("invalid destination policy"))?;
+        let current_library = current.as_ref().map(BundleSets::new);
+        let current_evaluator = current_policy
+            .as_ref()
+            .zip(current_library.as_ref())
+            .map(|(p, lib)| Evaluator::with_library(p, lib))
+            .transpose()
+            .map_err(unavailable)?;
+        let (selected, restricted) = select_files(
+            &candidates,
+            &evidence,
+            &scope,
+            &evaluator,
+            current_evaluator.as_ref(),
+        )?;
+        let evaluator = current_evaluator.as_ref().unwrap_or(&evaluator);
+        let policy = current_policy.as_ref().unwrap_or(&policy);
+        let library = current_library.as_ref().unwrap_or(&library);
         if selected.is_empty() {
             return Ok(review::Intake::default());
         }
@@ -330,7 +380,7 @@ pub(crate) async fn save(
         let mut report = recommend::recommend(
             &evidence,
             &apps,
-            Some(&evaluator),
+            Some(evaluator),
             &profile.config,
             now,
             &mut || ids.next(),
@@ -340,8 +390,8 @@ pub(crate) async fn save(
         for rec in &report.recommendations {
             let own = rec.evidence.files.iter().copied().collect();
             let mut simulation = guard::simulate_with_library(
-                &policy,
-                &library,
+                policy,
+                library,
                 None,
                 &rec.chosen.rules,
                 &own,
@@ -358,7 +408,7 @@ pub(crate) async fn save(
             let mut findings = guard::check(
                 rec,
                 &guard::Context {
-                    current: Some(&evaluator),
+                    current: Some(evaluator),
                     evidence: &evidence,
                     destination: &destination,
                     simulation: Some(&simulation),
@@ -412,4 +462,20 @@ pub(crate) async fn save(
             _ => unavailable(e),
         })?;
     Ok((window.tx, saved.into_iter().map(|i| i.id).collect()))
+}
+
+pub(crate) async fn fence(tx: &mut TenantTx, tenant: TenantId) -> Result<(), Problem> {
+    let fenced: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended($1::uuid::text, 7501))",
+    )
+    .bind(uuid(tenant.0))
+    .fetch_one(tx.conn())
+    .await
+    .map_err(unavailable)?;
+    if !fenced {
+        return Err(conflict(
+            "review evidence is being updated; retry Learning closure",
+        ));
+    }
+    Ok(())
 }

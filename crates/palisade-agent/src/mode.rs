@@ -46,7 +46,7 @@ use palisade_policy::mode::time_box::BoxState;
 use palisade_policy::mode::{Connectivity, DeviceState, ProtectionStatus};
 use palisade_policy::model::{ImplicitBaselineOnEnforce, Mode, Policy};
 use palisade_proto::comms::{ClassDefaults, ClassMode, ModeReport};
-use palisade_proto::events::Timestamp;
+use palisade_proto::events::{Sha256Hex, Timestamp};
 use tokio::sync::broadcast;
 
 use crate::control::{HostEvent, PowerChange};
@@ -147,6 +147,8 @@ pub struct ModeEvent {
     pub learning_ended: bool,
     /// The policy version in force.
     pub policy_version: u64,
+    /// Digest of the active signed bundle, when present.
+    pub policy_hash: Option<Sha256Hex>,
     /// Trusted time when it changed, if the agent had it.
     pub at: Option<i64>,
 }
@@ -223,6 +225,7 @@ struct Applied {
     initial: InitialLearningState,
     boxed: BoxState,
     version: u64,
+    hash: Option<Sha256Hex>,
 }
 
 impl Applied {
@@ -520,6 +523,7 @@ impl ModeController {
             initial,
             boxed,
             version: active.policy_version(),
+            hash: active.bundle_sha256(),
         };
         let mut report = sample.report(policy, &state);
         if class_modes && let Some(bundle_hash) = active.bundle_sha256() {
@@ -557,16 +561,23 @@ impl ModeController {
     /// time `now`, and emits an event if the base mode changed. Returns
     /// the health to report.
     pub fn apply(&self, policy: &Policy, version: u64, now: MonotonicTime) -> Health {
-        self.apply_at(policy, version, self.trusted.now_secs(now))
+        self.apply_at(policy, version, None, self.trusted.now_secs(now))
     }
 
-    fn apply_at(&self, policy: &Policy, version: u64, trusted: Option<i64>) -> Health {
+    fn apply_at(
+        &self,
+        policy: &Policy,
+        version: u64,
+        hash: Option<Sha256Hex>,
+        trusted: Option<i64>,
+    ) -> Health {
         let (mode, initial, boxed) = self.base_mode(policy, trusted);
         let next = Applied {
             mode,
             initial,
             boxed,
             version,
+            hash,
         };
         let mut st = self.lock();
         let previous = st.applied.replace(next);
@@ -627,7 +638,7 @@ impl ModeController {
         let cause = match previous {
             None => Some(ModeCause::Started),
             Some(p) if p.mode == mode => None,
-            Some(p) if p.version != version => Some(ModeCause::PolicyChanged),
+            Some(p) if p.version != version || p.hash != hash => Some(ModeCause::PolicyChanged),
             Some(p)
                 if matches!(
                     p.initial,
@@ -657,6 +668,7 @@ impl ModeController {
                 until,
                 learning_ended: old == Mode::Learning && mode != Mode::Learning,
                 policy_version: version,
+                policy_hash: hash,
                 at: trusted,
             });
         }
@@ -692,7 +704,12 @@ impl ModeController {
         let policy = &snapshot.policy().document().policy;
         let micros = self.trusted.now_micros(self.clock.monotonic());
         let secs = micros.map(|us| us.div_euclid(1_000_000));
-        let health = self.apply_at(policy, active.policy_version(), secs);
+        let health = self.apply_at(
+            policy,
+            active.policy_version(),
+            active.bundle_sha256(),
+            secs,
+        );
         let enrolled_at = self.enrolled_at_secs();
         let baseline_done = self.is_baseline_complete();
         let next = micros.and_then(|us| {

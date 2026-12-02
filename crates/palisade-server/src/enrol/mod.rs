@@ -2065,7 +2065,10 @@ async fn ingest_events(
     let id = device.device;
     let ack = match &svc.store {
         DeviceStore::Postgres(pg) => match events::Batch::read(tenant, id, &body) {
-            Ok(batch) => match pg.ingest_events(&device, &batch).await {
+            Ok(batch) => match pg
+                .ingest_events(&device, &batch, &svc.authority, svc.clock.now())
+                .await
+            {
                 Ok(Some(ack)) => Ok(ack),
                 Ok(None) => return Refusal::Rejected.into_response(),
                 Err(e) => return store_failure(e).into_response(),

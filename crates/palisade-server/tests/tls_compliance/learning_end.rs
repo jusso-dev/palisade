@@ -100,7 +100,7 @@ impl Journal {
                 "hashes":{"sha256":format!("{file:02x}").repeat(32)},"device_type":"fixed","user_writable_location":false},
             "learning":{"status":"learned","learn_as":"path_publisher_or_hash","location":"protected",
                 "count":1,"first_seen":seen,"window_revision":base.version},
-            "policy":{"hash":base.bundle_hash}
+            "policy":{"hash":base.bundle_hash,"version":base.version}
         })
     }
 
@@ -148,7 +148,7 @@ impl Journal {
         self.upload(decision).await;
     }
 
-    async fn upload(&mut self, mut event: Value) {
+    async fn upload(&mut self, mut event: Value) -> Value {
         if let Some(hash) = &self.prev {
             event["prev_hash"] = json!(hash);
         }
@@ -157,13 +157,14 @@ impl Journal {
         let ack = send(
             self.mtls.clone(),
             self.port,
-            &crate::events::upload(&[event]),
+            &crate::events::upload(std::slice::from_ref(&event)),
         )
         .await
         .unwrap();
         assert_eq!(ack.status, 200, "{}", ack.body);
         assert_eq!(ack.json()["stored"], 1, "{}", ack.body);
         self.seq += 1;
+        event
     }
 }
 
@@ -323,40 +324,14 @@ async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
         } else {
             "on_window_end"
         };
-        let set = pg_fixture::id(100).to_string();
-        let doc: PolicyDocument = serde_json::from_value(json!({"schema_version":"1.0.0",
-            "policy":{"id":group,"revision":30,"name":"Pilot","mode":"enforce","metadata":{"tags":["pilot"]},
-                "rule_sets":[set], "mode_options":{"time_box":window,"learning":{"auto_promote":schedule,"generation_style":"hashes_only"},
-                    "mode_by_type":{"script.powershell":"audit"}}},
-            "rule_sets":[{"id":set, "kind":"blocklist", "mandatory":true,"name":"Blocked files",
-                "rules":[{"id":pg_fixture::id(101).to_string(),"name":"Denied digest","object_types":["executable"],
-                    "match":{"criterion":{"field":"hash.sha256","operator":"equals","values":["07".repeat(32)]}},
-                    "action":{"type":"deny"}},{"id":pg_fixture::id(102).to_string(),"name":"Denied user","object_types":["executable"],
-                    "match":{"all":[{"criterion":{"field":"hash.sha256","operator":"equals","values":["0d".repeat(32)]}},
-                                    {"criterion":{"field":"user.sid","operator":"equals","values":["S-1-5-18"]}}]},
-                    "action":{"type":"deny"}}]}]})).unwrap();
-        let sources = SourceRevisions {
-            policies: vec![(doc.policy.id, doc.policy.revision)],
-            ..Default::default()
-        };
-        let bundle = PolicyBundle::new(
-            Header::new(
-                Target {
-                    tenant: tenant.0,
-                    scope: TargetScope::Group(target),
-                },
-                version,
-                now.unix_micros(),
-            ),
-            Body::new(doc, vec![], sources).unwrap(),
-        )
-        .to_bytes()
-        .unwrap();
-        Published {
+        signed_fixture(
+            &stack,
+            tenant,
+            target,
             version,
-            bundle_hash: content_hash(&bundle),
-            envelope: stack.authority.sign_policy(&bundle).unwrap().into(),
-        }
+            now,
+            window_document(group, window, schedule),
+        )
     };
     let writer_token = Some(writer.token.expose().as_str());
     let body_for = |published: &Published| json!({"base_hash":published.bundle_hash,"reason":"Pilot observation complete","ticket":"CHG-69"});
@@ -438,6 +413,11 @@ async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
         evidence.commit().await.unwrap();
     }
     let mut owner = f.owner_conn().await;
+    sqlx::query("SELECT set_config('palisade.tenant_ids', ARRAY[$1::uuid]::text, false)")
+        .bind(uid(tenant.0))
+        .execute(&mut owner)
+        .await
+        .unwrap();
     sqlx::query(
         "ALTER TABLE palisade.group_learning_end ADD CONSTRAINT fail_receipt CHECK (false)",
     )
@@ -596,7 +576,6 @@ async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
         assert_eq!(change["new"], "enforce");
         assert_eq!(change["learning_ended"], true);
     }
-    drop(host);
     let newer = make_base(group, 6, &window);
     pg.publish(tenant, group, &newer, now).await.unwrap();
     assert_eq!(post(writer_token, &body).await.json(), receipt);
@@ -706,7 +685,94 @@ async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
             }
         }
     }
+    if let Some(host) = &mut host {
+        // Leave the last signed window installed through its real deadline.
+        // The stock foreground agent must produce the same proof as the wire fixtures.
+        let end = clock.now().unix_micros().div_euclid(1_000_000) + 60;
+        let window = json!({"mode":"learning","from":at(end-1800),"until":at(end),"reason":"Pilot inventory"});
+        let expiring = make_base(group, 8, &window);
+        pg.publish(tenant, group, &expiring, clock.now())
+            .await
+            .unwrap();
+        let health = reported(&keys, admin, observer.token.expose(), host, 8).await;
+        assert_eq!(health["mode"], "learning");
+        tokio::time::timeout(Duration::from_secs(150), async {
+            loop {
+                let proof: Option<i64> = sqlx::query_scalar(
+                    "SELECT e.event_micros FROM palisade.device_learning_expiry p
+                     JOIN palisade.agent_event e USING (tenant_id,device_id,seq)
+                     WHERE p.tenant_id=$1 AND p.group_id=$2 AND p.bundle_hash=$3",
+                )
+                .bind(uid(tenant.0))
+                .bind(uid(group))
+                .bind(expiring.bundle_hash.as_bytes().as_slice())
+                .fetch_optional(&mut owner)
+                .await
+                .unwrap();
+                if let Some(observed) = proof {
+                    assert!(observed >= end * 1_000_000);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("stock agent expiry did not reach review intake");
+        assert_eq!(pg.published(tenant, group).await.unwrap(), Some(expiring));
+    }
+    drop(host);
     running.shutdown().await;
     db.close().await;
     std::fs::remove_dir_all(keys.dir).unwrap();
 }
+
+fn window_document(group: Uuid7, window: &Value, schedule: &str) -> Value {
+    let set = pg_fixture::id(100).to_string();
+    json!({"schema_version":"1.0.0",
+            "policy":{"id":group,"revision":30,"name":"Pilot","mode":"enforce","metadata":{"tags":["pilot"]},
+                "rule_sets":[set], "mode_options":{"time_box":window,"learning":{"auto_promote":schedule,"generation_style":"hashes_only"},
+                    "mode_by_type":{"script.powershell":"audit"}}},
+            "rule_sets":[{"id":set, "kind":"blocklist", "mandatory":true,"name":"Blocked files",
+                "rules":[{"id":pg_fixture::id(101).to_string(),"name":"Denied digest","object_types":["executable"],
+                    "match":{"criterion":{"field":"hash.sha256","operator":"equals","values":["07".repeat(32)]}},
+                    "action":{"type":"deny"}},{"id":pg_fixture::id(102).to_string(),"name":"Denied user","object_types":["executable"],
+                    "match":{"all":[{"criterion":{"field":"hash.sha256","operator":"equals","values":["0d".repeat(32)]}},
+                                    {"criterion":{"field":"user.sid","operator":"equals","values":["S-1-5-18"]}}]},
+                    "action":{"type":"deny"}}]}]})
+}
+
+fn signed_fixture(
+    stack: &ProductionEnrol,
+    tenant: TenantId,
+    target: Uuid7,
+    version: u64,
+    now: Timestamp,
+    doc: Value,
+) -> Published {
+    let doc: PolicyDocument = serde_json::from_value(doc).unwrap();
+    let sources = SourceRevisions {
+        policies: vec![(doc.policy.id, doc.policy.revision)],
+        ..Default::default()
+    };
+    let bundle = PolicyBundle::new(
+        Header::new(
+            Target {
+                tenant: tenant.0,
+                scope: TargetScope::Group(target),
+            },
+            version,
+            now.unix_micros(),
+        ),
+        Body::new(doc, vec![], sources).unwrap(),
+    )
+    .to_bytes()
+    .unwrap();
+    Published {
+        version,
+        bundle_hash: content_hash(&bundle),
+        envelope: stack.authority.sign_policy(&bundle).unwrap().into(),
+    }
+}
+
+#[path = "learning_expiry.rs"]
+mod learning_expiry;
