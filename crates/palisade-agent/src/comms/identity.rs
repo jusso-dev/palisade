@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::policy_cache::Protector;
+use crate::tamper::memory::LockedSecret;
 
 /// The protection purpose of the identity file.
 pub const IDENTITY_PURPOSE: &[u8] = b"palisade-device-identity-v1";
@@ -190,8 +191,8 @@ impl IdentityStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let plain = Zeroizing::new(self.protector.unprotect(&sealed, IDENTITY_PURPOSE)?);
-        let stored: Stored = serde_json::from_slice(&plain)
+        let plain = LockedSecret::new(self.protector.unprotect(&sealed, IDENTITY_PURPOSE)?);
+        let stored: Stored = serde_json::from_slice(plain.expose())
             .map_err(|_| invalid("the identity file is malformed"))?;
         if stored.version != 1 {
             return Err(invalid("the identity file has an unknown version"));

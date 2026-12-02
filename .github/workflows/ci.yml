@@ -430,6 +430,34 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo xtask check-banned-terms
 
+  # Secret scanning and test-fixture hygiene (#227): rejects real-looking
+  # private keys outside tests/fixtures/, requires TEST-ONLY markers on key
+  # fixtures, and runs pinned, checksum-verified gitleaks.
+  secrets:
+    needs: fuzz-locks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo xtask check-secrets
+      - name: Install gitleaks (checksum-verified release)
+        run: |
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$archive"
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
+      - run: '"$RUNNER_TEMP/gitleaks" dir --no-banner --config .gitleaks.toml .'
+
   deps:
     needs: fuzz-locks
     runs-on: ubuntu-latest
@@ -755,7 +783,7 @@ jobs:
     # A draft's skipped aggregate must never publish the full merge check.
     name: ${{ github.event.pull_request.draft && 'Full CI deferred' || 'ci-ok' }}
     if: always() && (github.event_name == 'push' || !github.event.pull_request.draft)
-    needs: [fmt, clippy, test, postgres, e2e, coverage, coverage-gate, snapshots, fixtures, fuzz-locks, fuzz, bench, msrv, docs, docs-book, spelling, banned-terms, deps, supply-chain, feature-powerset, runner-guard, doc-checks, workflow-lint, package, sign-test, installed-package, server-image]
+    needs: [fmt, clippy, test, postgres, e2e, coverage, coverage-gate, snapshots, fixtures, fuzz-locks, fuzz, bench, msrv, docs, docs-book, spelling, banned-terms, secrets, deps, supply-chain, feature-powerset, runner-guard, doc-checks, workflow-lint, package, sign-test, installed-package, server-image]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

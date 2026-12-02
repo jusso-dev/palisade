@@ -76,6 +76,32 @@ fn write_admin_token_fuzz_seeds() {
     write("short-secret", "pal_dev_12345678_short");
 }
 
+/// Writes seed inputs for `authorization_header_parse`.
+///
+/// ```text
+/// PALISADE_FUZZ_SEED_DIR="$PWD/fuzz/corpus/authorization_header_parse" \
+///     cargo test -p palisade-proto --test secrets -- --ignored write_authorization_header_fuzz_seeds
+/// ```
+#[test]
+#[ignore = "writes files; run on demand to seed the fuzz corpus"]
+fn write_authorization_header_fuzz_seeds() {
+    let dir = std::env::var_os("PALISADE_FUZZ_SEED_DIR").expect("set PALISADE_FUZZ_SEED_DIR");
+    let dir = Path::new(&dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let write = |name: &str, text: &str| {
+        std::fs::write(dir.join(format!("seed-{name}")), text.as_bytes()).unwrap();
+    };
+
+    let generated = GeneratedToken::generate("prod").unwrap();
+    let raw = generated.expose_secret();
+    write("valid-bearer", &format!("Bearer {raw}"));
+    write("mixed-case-bearer", &format!("  bEaReR   {raw}  "));
+    write("basic-scheme", &format!("Basic {raw}"));
+    write("crlf-injection", &format!("Bearer {raw}\r\nX-Injected: 1"));
+    write("tab-separator", &format!("Bearer\t{raw}"));
+    write("trailing-arg", &format!("Bearer {raw} extra"));
+}
+
 #[test]
 fn sealed_key_file_signer_and_token_public_api_round_trip() {
     let mut signer = FileSigner::new();

@@ -571,7 +571,7 @@ async fn authenticated_device_health_is_bounded_scrubbed_and_scoped() {
     wire["detail"] = serde_json::json!({
         "state": "degraded", "protection": "audit_only",
         "degraded_reasons": ["retry after Bearer SensitiveHeader",
-                             "pal_dev_12345678_SensitiveBareTokenValue"],
+                             "pal_dev_12345678_SensitiveBareTokenValue"], // gitleaks:allow
         "subsystems": [{"name":"comms","status":"warn","message":"password=SensitivePassword","restarts":3}],
         "native_policies": {"checked_at":now(),"source":"active_policy_list",
             "policies":[{"id":"a244370e-44c9-4c06-b551-f6016e563076","name":"C:\\Users\\SensitiveName\\policy"}]}

@@ -30,9 +30,9 @@ pub const LOG_PATTERNS: &[&str] = &[
     r"(?:bearer|basic)\s+[A-Za-z0-9+/=._~-]+",
     // User information in a proxy or endpoint URL echoed by a component.
     r#"https?://[^\s/"'?#@]+@"#,
-    // Registration codes, enrolment tokens and other named secrets.
+    // Registration codes, break-glass stop/daily codes, enrolment tokens and other named secrets.
     credential_pattern!(
-        r"(?:regcode|reg[_-]?code|registration[_ -]?code|(?:enrol|enroll|enrolment|enrollment)[_ -]?token|authorization|private[_ -]?key)\s*[=:]\s*"
+        r"(?:regcode|reg[_-]?code|registration[_ -]?code|(?:stop|daily|unlock)[_ -]?code|(?:enrol|enroll|enrolment|enrollment)[_ -]?token|authorization|cookie|private[_ -]?key)\s*[=:]\s*"
     ),
     // A size-bounded diagnostic or a rotated log may end before the footer.
     r"-----BEGIN[^-\r\n]*PRIVATE KEY-----(?s:.*?)(?:-----END[^-\r\n]*PRIVATE KEY-----|\z)",
@@ -43,7 +43,7 @@ pub const LOG_PATTERNS: &[&str] = &[
     // line when it is cut off.
     concat!(
         r#"\\?["'][A-Za-z0-9_.-]*"#,
-        r"(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|regcode|reg[_-]?code|registration[_-]?code|authorization|credentials?)",
+        r"(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|regcode|reg[_-]?code|registration[_-]?code|(?:stop|daily|unlock)[_-]?code|authorization|cookie|credentials?)",
         r#"[A-Za-z0-9_.-]*\\?["']\s*[=:]\s*"#,
         r#"(?:\\?"(?:[^"\\\n]|\\[^\n])*"?|'[^'\n]*'?|[^\s,;}\]]+)"#,
     ),

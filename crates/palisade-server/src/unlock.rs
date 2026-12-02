@@ -35,7 +35,7 @@ use axum::{Json, Router};
 use palisade_proto::events::{HostId, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::daily_code::{DailyCode, DeviceSecret, UtcDay};
 use palisade_proto::pki::secret_code::{
-    DEFAULT_ITERATIONS, REDACTED_CODE, SecretCodeError, SecretCodeHash, validate_secret,
+    Argon2Params, REDACTED_CODE, SecretCodeError, SecretCodeHash, VerifyOutcome, validate_secret,
 };
 use palisade_proto::pki::unlock::{
     Claims, ClaimsError, DEFAULT_LIFETIME, MAX_LIFETIME, MAX_REASON, MAX_TICKET, Operation,
@@ -86,8 +86,9 @@ pub struct UnlockPolicy {
     /// administrator before the token is signed and released. `None` disables
     /// dual approval.
     pub dual_approval_ops: Option<Operations>,
-    /// PBKDF2 iterations used when hashing per-group stop codes.
-    pub stop_code_iterations: u32,
+    /// Argon2id parameters used when hashing per-group stop codes (#227).
+    /// Defaults to `m=64 MiB, t=3, p=1`.
+    pub stop_code_argon2: Argon2Params,
 }
 
 impl Default for UnlockPolicy {
@@ -97,7 +98,7 @@ impl Default for UnlockPolicy {
             max_lifetime_secs: MAX_LIFETIME.as_secs(),
             require_ticket: false,
             dual_approval_ops: None,
-            stop_code_iterations: DEFAULT_ITERATIONS,
+            stop_code_argon2: Argon2Params::DEFAULT,
         }
     }
 }
@@ -461,6 +462,16 @@ pub trait UnlockStore: Send + Sync + fmt::Debug {
     /// Looks up a group stop code record for `(tenant, group_id)`.
     fn get_group_stop_code(&self, tenant: TenantId, group_id: Uuid7)
     -> Option<GroupStopCodeRecord>;
+    /// Atomically replaces the stored hash for `(tenant, group_id)` if its
+    /// version still equals `expected_version` (transparent Argon2id re-hash
+    /// on verification, #227). Returns `true` if updated.
+    fn upgrade_group_stop_code_hash(
+        &self,
+        tenant: TenantId,
+        group_id: Uuid7,
+        expected_version: u64,
+        upgraded: SecretCodeHash,
+    ) -> bool;
     /// Stores or replaces an escrowed device daily-code secret.
     fn put_device_secret(&self, tenant: TenantId, device: HostId, sealed: EncryptedField);
     /// Looks up an escrowed device daily-code secret.
@@ -612,6 +623,24 @@ impl UnlockStore for MemoryUnlockStore {
             .group_stop_codes
             .get(&(tenant, group_id))
             .cloned()
+    }
+
+    fn upgrade_group_stop_code_hash(
+        &self,
+        tenant: TenantId,
+        group_id: Uuid7,
+        expected_version: u64,
+        upgraded: SecretCodeHash,
+    ) -> bool {
+        let mut guard = self.lock();
+        let Some(rec) = guard.group_stop_codes.get_mut(&(tenant, group_id)) else {
+            return false;
+        };
+        if rec.version != expected_version {
+            return false;
+        }
+        rec.hash = upgraded;
+        true
     }
 
     fn put_device_secret(&self, tenant: TenantId, device: HostId, sealed: EncryptedField) {
@@ -1096,9 +1125,8 @@ impl UnlockService {
         let now = self.clock.now();
         validate_secret(plaintext)
             .map_err(|e: SecretCodeError| UnlockError::InvalidRequest(e.to_string()))?;
-        let hash =
-            SecretCodeHash::hash_with_iterations(plaintext, self.policy.stop_code_iterations)
-                .map_err(|e| UnlockError::Crypto(e.to_string()))?;
+        let hash = SecretCodeHash::hash_argon2id(plaintext, self.policy.stop_code_argon2)
+            .map_err(|e| UnlockError::Crypto(e.to_string()))?;
         let row_id = group_id.to_string();
         let escrowed = if escrow_for_reveal {
             let ctx = RowContext {
@@ -1136,6 +1164,43 @@ impl UnlockService {
             ticket: None,
         });
         Ok(record)
+    }
+
+    /// Verifies `candidate` against the stored group stop code in constant
+    /// time and transparently upgrades legacy PBKDF2 or outdated Argon2id
+    /// hashes to [`UnlockPolicy::stop_code_argon2`] when valid (#227).
+    ///
+    /// # Errors
+    ///
+    /// [`UnlockError::NotFound`] if the group has no stop code configured, or
+    /// [`UnlockError::Crypto`] if re-hashing fails.
+    pub fn verify_group_stop_code(
+        &self,
+        tenant: TenantId,
+        group_id: Uuid7,
+        candidate: &str,
+    ) -> Result<bool, UnlockError> {
+        let rec = self
+            .store
+            .get_group_stop_code(tenant, group_id)
+            .ok_or(UnlockError::NotFound("group stop code"))?;
+        match rec
+            .hash
+            .verify_and_upgrade(candidate, self.policy.stop_code_argon2)
+            .map_err(|e| UnlockError::Crypto(e.to_string()))?
+        {
+            VerifyOutcome::Invalid => Ok(false),
+            VerifyOutcome::Valid => Ok(true),
+            VerifyOutcome::ValidRehashed(upgraded) => {
+                let _ = self.store.upgrade_group_stop_code_hash(
+                    tenant,
+                    group_id,
+                    rec.version,
+                    upgraded,
+                );
+                Ok(true)
+            }
+        }
     }
 
     /// Returns non-secret metadata for a group's stop code with `code` set to
@@ -1859,7 +1924,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
-    use palisade_proto::pki::secret_code::MIN_ITERATIONS;
+    use palisade_proto::pki::secret_code::{HashAlgorithm, MIN_ITERATIONS};
     use palisade_proto::pki::{
         FixedClock, KeyPurpose, KeyStatus, SignatureAlgorithm, SkewTolerance, SoftwareSigner,
         TrustSet, TrustedKey, Validity,
@@ -1868,6 +1933,12 @@ mod tests {
     use tower::ServiceExt as _;
 
     use crate::token::{CreateTokenRequest, MemoryTokenStore};
+
+    const TEST_ARGON2: Argon2Params = Argon2Params {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+    };
 
     fn uuid(n: u8) -> Uuid7 {
         let mut b = [n; 16];
@@ -1981,7 +2052,7 @@ mod tests {
     #[test]
     fn issue_verify_revoke_and_confirm_lifecycle() {
         let h = harness(UnlockPolicy {
-            stop_code_iterations: MIN_ITERATIONS,
+            stop_code_argon2: TEST_ARGON2,
             ..UnlockPolicy::default()
         });
         let admin = uuid(10);
@@ -2042,7 +2113,7 @@ mod tests {
         let h = harness(UnlockPolicy {
             require_ticket: true,
             dual_approval_ops: Operations::new(&[Operation::Uninstall]),
-            stop_code_iterations: MIN_ITERATIONS,
+            stop_code_argon2: TEST_ARGON2,
             ..UnlockPolicy::default()
         });
         let admin_a = uuid(10);
@@ -2109,7 +2180,7 @@ mod tests {
     #[test]
     fn group_stop_code_and_daily_code_escrow_and_audit() {
         let h = harness(UnlockPolicy {
-            stop_code_iterations: MIN_ITERATIONS,
+            stop_code_argon2: TEST_ARGON2,
             ..UnlockPolicy::default()
         });
         let group = uuid(20);
@@ -2120,7 +2191,48 @@ mod tests {
             .set_group_stop_code(h.tenant, group, admin, "ProdGroup#99!", true)
             .unwrap();
         assert_eq!(rec.version, 1);
+        assert_eq!(rec.hash.algorithm(), HashAlgorithm::Argon2id(TEST_ARGON2));
         assert!(rec.hash.verify("ProdGroup#99!"));
+        assert!(
+            h.service
+                .verify_group_stop_code(h.tenant, group, "ProdGroup#99!")
+                .unwrap()
+        );
+        assert!(
+            !h.service
+                .verify_group_stop_code(h.tenant, group, "WrongGroup#99!")
+                .unwrap()
+        );
+
+        // Transparent upgrade on verify: a stored legacy PBKDF2 hash is
+        // accepted and transparently re-hashed to Argon2id in storage.
+        let legacy_group = uuid(21);
+        let legacy_hash =
+            SecretCodeHash::hash_with_iterations("LegacyCode#42", MIN_ITERATIONS).unwrap();
+        h.service.store.rotate_group_stop_code(GroupStopCodeRecord {
+            tenant: h.tenant,
+            group_id: legacy_group,
+            hash: legacy_hash,
+            escrowed: None,
+            version: 0,
+            rotated_at: now(),
+            rotated_by: admin,
+        });
+        assert!(
+            h.service
+                .verify_group_stop_code(h.tenant, legacy_group, "LegacyCode#42")
+                .unwrap()
+        );
+        let upgraded = h
+            .service
+            .store
+            .get_group_stop_code(h.tenant, legacy_group)
+            .unwrap();
+        assert_eq!(
+            upgraded.hash.algorithm(),
+            HashAlgorithm::Argon2id(TEST_ARGON2)
+        );
+        assert!(upgraded.hash.verify("LegacyCode#42"));
 
         let summary = h.service.group_stop_code_summary(h.tenant, group).unwrap();
         assert_eq!(summary.code, REDACTED_CODE);
@@ -2182,7 +2294,7 @@ mod tests {
     async fn http_routes_enforce_scopes_redaction_and_four_eyes() {
         let h = harness(UnlockPolicy {
             dual_approval_ops: Operations::new(&[Operation::Uninstall]),
-            stop_code_iterations: MIN_ITERATIONS,
+            stop_code_argon2: TEST_ARGON2,
             ..UnlockPolicy::default()
         });
         let admin_a = uuid(10).to_string();
@@ -2416,7 +2528,7 @@ mod tests {
     #[test]
     fn late_redemption_preserves_revocation_and_reusable_tokens_stay_revocable() {
         let h = harness(UnlockPolicy {
-            stop_code_iterations: MIN_ITERATIONS,
+            stop_code_argon2: TEST_ARGON2,
             ..UnlockPolicy::default()
         });
         let admin = uuid(10);

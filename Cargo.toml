@@ -45,6 +45,9 @@ aho-corasick = { version = "1.1.5", default-features = false, features = ["std",
 # binary only.
 allocation-counter = { version = "0.8.1", default-features = false }
 arc-swap = { version = "1.9.5", default-features = false }
+# Argon2id password and stop-code hashing (#227), behind `palisade-proto`'s
+# `crypto` module. Pure Rust, no `password-hash` or parallel features.
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 axum = { version = "0.8.9", default-features = false }
 # Binary fields (DER, envelopes, signatures) in the agent-server JSON
 # messages (#223, #62). Already in the tree through `sqlx` and `boon`.

@@ -648,6 +648,7 @@ pub fn prepare(args: &Args) -> Result<LoadedConfig, ExitCode> {
                 open_log_file(loaded.config.log_files),
             );
             install_panic_hook();
+            crate::tamper::memory::harden_process_crash_dumps();
             Ok(loaded)
         }
         Err(e) => {

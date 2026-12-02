@@ -73,6 +73,11 @@ const ACTIONLINT: Tool = Tool {
     version: Some("1.7.12"),
     install: "see https://github.com/rhysd/actionlint/releases (CI uses 1.7.12)",
 };
+const GITLEAKS: Tool = Tool {
+    check: &["gitleaks", "version"],
+    version: Some("8.30.1"),
+    install: "see https://github.com/gitleaks/gitleaks/releases (CI uses 8.30.1)",
+};
 /// `docs build` checks for each of its tools itself (`crate::docs::TOOLS`)
 /// and names every one that is missing; this only gates the step.
 const MDBOOK: Tool = Tool {
@@ -201,6 +206,14 @@ pub const STEPS: &[Step] = &[
         ..step("spelling", "typos")
     },
     step("banned-terms", "cargo xtask check-banned-terms"),
+    step("secrets", "cargo xtask check-secrets"),
+    Step {
+        tool: Some(GITLEAKS),
+        ..step(
+            "secrets",
+            "gitleaks dir --no-banner --config .gitleaks.toml .",
+        )
+    },
     step("deps", "cargo xtask check-deps"),
     step("deps", "cargo xtask check-manifests"),
     step("deps", "cargo xtask check-unsafe"),
@@ -624,8 +637,10 @@ mod tests {
             .map(|(job, command)| {
                 // The MSRV job reads its toolchain from an env variable.
                 let command = command.replace("cargo \"+$MSRV\" check", "cargo +$MSRV check");
-                // actionlint runs from where the job downloaded it.
-                let command = command.replace("\"$RUNNER_TEMP/actionlint\"", "actionlint");
+                // actionlint and gitleaks run from where the job downloaded them.
+                let command = command
+                    .replace("\"$RUNNER_TEMP/actionlint\"", "actionlint")
+                    .replace("\"$RUNNER_TEMP/gitleaks\"", "gitleaks");
                 // CI splits the fuzz targets across a matrix of shards
                 // (`SHARD` is `${{ matrix.shard }}/N`); locally one run
                 // covers every shard.
@@ -710,6 +725,7 @@ mod tests {
         assert_eq!(FUZZ.check[1], nightly);
         assert!(FUZZ.install.ends_with(crate::fuzz::CARGO_FUZZ));
         assert!(source.contains("ACTIONLINT_VERSION: \"1.7.12\""));
+        assert!(source.contains("GITLEAKS_VERSION: \"8.30.1\""));
         assert!(source.contains("typos@1.52.2") && TYPOS.install.ends_with("typos-cli@1.52.2"));
         // The docs tools: `docs build` checks for them, and ci.yml installs
         // the same versions.
@@ -733,8 +749,8 @@ mod tests {
     #[test]
     fn every_pinned_tool_version_matches_its_install_hint() {
         for tool in [
-            NEXTEST, DENY, AUDIT, VET, HACK, LLVM_COV, INSTA, FUZZ, ACTIONLINT, MDBOOK, TYPOS,
-            ZIZMOR, PODMAN, DOTNET,
+            NEXTEST, DENY, AUDIT, VET, HACK, LLVM_COV, INSTA, FUZZ, ACTIONLINT, GITLEAKS, MDBOOK,
+            TYPOS, ZIZMOR, PODMAN, DOTNET,
         ] {
             match tool.version {
                 Some(v) => assert!(tool.install.contains(v), "{:?}", tool.check),

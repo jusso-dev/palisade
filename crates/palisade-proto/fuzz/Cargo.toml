@@ -106,6 +106,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "authorization_header_parse"
+path = "fuzz_targets/authorization_header_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "syslog_parse"
 path = "fuzz_targets/syslog_parse.rs"
 test = false

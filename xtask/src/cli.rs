@@ -80,6 +80,9 @@ pub enum Command {
     /// Enforce workspace inheritance of package fields, lints and dependency versions, and that
     /// every crate README documents its features
     CheckManifests,
+    /// Reject real-looking private keys outside tests/fixtures/ and require TEST-ONLY markers on
+    /// test key fixtures (#227)
+    CheckSecrets,
     /// Enforce the duplicate-version budget, deny.toml ignore expiry and reasons, the cargo-vet
     /// criteria and exemption notes, and no audit.toml
     CheckSupplyChain,

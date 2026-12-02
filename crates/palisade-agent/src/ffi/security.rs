@@ -6,9 +6,9 @@
 
 #![allow(unsafe_code)]
 
-use std::io;
+use std::{fmt, io};
 
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{E_ACCESSDENIED, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
     SE_FILE_OBJECT, SE_OBJECT_TYPE, SE_REGISTRY_KEY, SE_SERVICE, SetNamedSecurityInfoW,
@@ -19,6 +19,9 @@ use windows_sys::Win32::Security::{
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
+use windows_sys::Win32::System::ErrorReporting::WerAddExcludedApplication;
+use windows_sys::Win32::System::Memory::{VirtualLock, VirtualUnlock};
+use zeroize::Zeroize as _;
 
 /// The kind of object a name refers to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +233,129 @@ pub(crate) fn apply(name: &str, kind: ObjectType, sddl: &str) -> io::Result<()> 
     win32(status)
 }
 
+/// Heap-allocated secret bytes pinned in physical RAM with `VirtualLock`
+/// (#227) and wiped with `zeroize` before `VirtualUnlock` on drop.
+///
+/// The backing allocation is a `Box<[u8]>` so moving `LockedBytes` never
+/// relocates the locked pages. If `VirtualLock` fails (for example when the
+/// process working-set quota is exhausted), the buffer is still held and
+/// wiped on drop, and [`Self::is_locked`] reports `false`.
+pub(crate) struct LockedBytes {
+    buf: Box<[u8]>,
+    locked: bool,
+}
+
+impl LockedBytes {
+    /// Allocates a page-locked buffer, copies `source` into it, and wipes
+    /// `source` immediately.
+    pub(crate) fn new(mut source: Vec<u8>) -> Self {
+        let len = source.len();
+        let mut buf = vec![0u8; len].into_boxed_slice();
+        let locked = if len > 0 {
+            // SAFETY: `buf` is a live, valid heap allocation of `len` bytes
+            // whose address stays fixed for the lifetime of `Self`; if
+            // `VirtualLock` succeeds, `Drop` unlocks the exact same range.
+            unsafe { VirtualLock(buf.as_ptr().cast(), len) != 0 }
+        } else {
+            false
+        };
+        buf.copy_from_slice(&source);
+        source.zeroize();
+        Self { buf, locked }
+    }
+
+    /// Allocates a page-locked buffer and copies `source` into it.
+    pub(crate) fn from_slice(source: &[u8]) -> Self {
+        let len = source.len();
+        let mut buf = vec![0u8; len].into_boxed_slice();
+        let locked = if len > 0 {
+            // SAFETY: `buf` is a live, valid heap allocation of `len` bytes
+            // whose address stays fixed for the lifetime of `Self`; if
+            // `VirtualLock` succeeds, `Drop` unlocks the exact same range.
+            unsafe { VirtualLock(buf.as_ptr().cast(), len) != 0 }
+        } else {
+            false
+        };
+        buf.copy_from_slice(source);
+        Self { buf, locked }
+    }
+
+    /// Exposes the locked bytes. Keep borrows short and never log them.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// Whether `VirtualLock` succeeded for this buffer.
+    pub(crate) const fn is_locked(&self) -> bool {
+        self.locked
+    }
+}
+
+impl Drop for LockedBytes {
+    fn drop(&mut self) {
+        // Wipe secret bytes while the pages are still locked in physical RAM.
+        self.buf.zeroize();
+        if self.locked && !self.buf.is_empty() {
+            // SAFETY: `self.buf` is the exact live allocation previously
+            // locked with `VirtualLock` and has not moved or been resized.
+            let _ = unsafe { VirtualUnlock(self.buf.as_ptr().cast(), self.buf.len()) };
+        }
+    }
+}
+
+impl fmt::Debug for LockedBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Excludes `exe_name` (for example `"palisade-agent.exe"`) from Windows Error
+/// Reporting (WER) crash dump collection via `WerAddExcludedApplication` (#227).
+pub(crate) fn exclude_exe_from_wer(exe_name: &str, all_users: bool) -> io::Result<()> {
+    if exe_name.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "executable name must not be empty",
+        ));
+    }
+    let name = wide(exe_name)?;
+    // SAFETY: `name` is a NUL-terminated UTF-16 string alive for the call;
+    // `WerAddExcludedApplication` copies it synchronously and keeps no pointer.
+    let hr = unsafe { WerAddExcludedApplication(name.as_ptr(), i32::from(all_users)) };
+    if hr >= 0 {
+        return Ok(());
+    }
+    if hr == E_ACCESSDENIED {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("WerAddExcludedApplication access denied (HRESULT {hr:#010x})"),
+        ));
+    }
+    Err(io::Error::other(format!(
+        "WerAddExcludedApplication failed (HRESULT {hr:#010x})"
+    )))
+}
+
+/// Excludes the current executable from WER crash dumps (#227).
+///
+/// Attempts machine-wide exclusion (`bAllUsers = TRUE`, used under LocalSystem
+/// or elevation) first and falls back to current-user exclusion when
+/// unprivileged.
+pub(crate) fn exclude_current_process_from_wer() -> io::Result<()> {
+    let exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "palisade-agent.exe".to_owned());
+    match exclude_exe_from_wer(&exe_name, true) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            exclude_exe_from_wer(&exe_name, false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +394,25 @@ mod tests {
         assert!(apply(name, ObjectType::File, "not sddl").is_err());
         assert!(apply(name, ObjectType::File, "O:SY").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_bytes_pins_redacts_and_wipes() {
+        let secret = LockedBytes::new(b"canary-locked-page-secret-012345".to_vec());
+        assert_eq!(secret.as_slice(), b"canary-locked-page-secret-012345");
+        assert!(secret.is_locked());
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+        let empty = LockedBytes::new(Vec::new());
+        assert!(!empty.is_locked());
+        assert!(empty.as_slice().is_empty());
+    }
+
+    #[test]
+    fn wer_exclusion_rejects_empty_and_accepts_current_user() {
+        assert_eq!(
+            exclude_exe_from_wer("", false).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(exclude_current_process_from_wer().is_ok());
     }
 }
