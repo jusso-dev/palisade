@@ -39,7 +39,7 @@
 //!   due (the hook a job runner calls).
 
 mod live_drift;
-pub use live_drift::LiveDrift;
+pub use super::live::LiveDrift;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -41,6 +41,7 @@
 
 pub mod assignment;
 pub mod drift;
+mod live;
 mod pdf;
 pub mod routes;
 pub(crate) mod scheduled;

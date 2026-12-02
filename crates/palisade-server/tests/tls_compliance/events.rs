@@ -41,7 +41,13 @@ fn token(stack: &ProductionEnrol, tenant: TenantId, scope: String) -> String {
         .clone()
 }
 
-fn decision(tenant: TenantId, host: HostId, seq: u64, ts: i64, prev: Option<String>) -> Value {
+pub(super) fn decision(
+    tenant: TenantId,
+    host: HostId,
+    seq: u64,
+    ts: i64,
+    prev: Option<String>,
+) -> Value {
     let mut v = json!({
         "schema_version":"1.4.0","event_id":id(u128::from(seq)+100),
         "event_type":"exec.decision","category":"execution","action":"execute","mode":"audit",
@@ -56,7 +62,7 @@ fn decision(tenant: TenantId, host: HostId, seq: u64, ts: i64, prev: Option<Stri
     v
 }
 
-fn upload(events: &[Value]) -> Vec<u8> {
+pub(super) fn upload(events: &[Value]) -> Vec<u8> {
     http_req(
         "POST",
         "/v1/events",

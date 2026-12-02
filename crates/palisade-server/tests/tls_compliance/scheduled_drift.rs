@@ -1,4 +1,7 @@
 //! Two production workers share a database, a logical clock and a group schedule.
+#[path = "incremental_drift.rs"]
+mod incremental;
+
 use super::*;
 use palisade_proto::comms::inventory::BatchKind;
 use palisade_server::{

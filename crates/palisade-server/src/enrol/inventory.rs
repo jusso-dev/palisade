@@ -183,6 +183,8 @@ struct MemoryState {
     recent: VecDeque<CommittedPaths>,
 }
 
+// Migration 0027 bounds the per-device array to the same number of SHA-256 keys.
+const MAX_PG_DELTA_PATHS: usize = 128;
 const MAX_JOURNAL_BATCHES: usize = 64;
 const MAX_JOURNAL_KEY_BYTES: usize = 64 * 1024;
 
@@ -659,6 +661,41 @@ struct FileRow {
     observed_at_micros: i64,
 }
 
+impl FileRow {
+    fn entry(self) -> Result<DeviceInventoryEntry, DbError> {
+        let sha: [u8; 32] = self
+            .sha256
+            .try_into()
+            .map_err(|_| DbError("stored inventory sha256 is not 32 bytes".to_owned()))?;
+        let auth = self
+            .authenticode_sha256
+            .map(|b| {
+                let arr: [u8; 32] = b.try_into().map_err(|_| {
+                    DbError("stored inventory authenticode_sha256 is not 32 bytes".to_owned())
+                })?;
+                Ok::<_, DbError>(Sha256Hex::from_bytes(arr))
+            })
+            .transpose()?;
+        let size = self
+            .size_bytes
+            .map(|s| to_u64(s, "size_bytes"))
+            .transpose()?;
+        let observed_at = Timestamp::from_unix_micros(self.observed_at_micros)
+            .ok_or_else(|| DbError("stored observed_at is out of range".to_owned()))?;
+        let path_key = device_path_key(&self.path);
+        Ok(DeviceInventoryEntry {
+            path: self.path,
+            path_key,
+            sha256: Sha256Hex::from_bytes(sha),
+            authenticode_sha256: auth,
+            size,
+            fixed_volume: self.fixed_volume,
+            user_writable: self.user_writable,
+            observed_at,
+        })
+    }
+}
+
 /// Applies `batch` entries in `O(batch_len)` and returns the updated live file
 /// count (rejecting before commit if it would exceed [`MAX_DEVICE_FILES`]).
 async fn apply_entries_pg(
@@ -1008,10 +1045,23 @@ impl DeviceInventoryStore for PgDeviceInventory {
                         let new_count =
                             apply_entries_pg(tx.conn(), t, d, batch_gen, active_count, batch)
                                 .await?;
+                        // One bounded set of physical hashes. Read their final state from
+                        // PostgreSQL, so duplicate paths and conflicting retries stay idempotent.
+                        let hashes = (batch.entries.len() <= MAX_PG_DELTA_PATHS).then(|| {
+                            batch
+                                .entries
+                                .iter()
+                                .map(|e| {
+                                    let key = device_path_key(e.path.as_str());
+                                    palisade_proto::comms::inventory::path_key_hash(&key).to_vec()
+                                })
+                                .collect::<Vec<_>>()
+                        });
                         sqlx::query(
                             "UPDATE palisade.device_inventory_state
                              SET active_seq = $3,
                                  active_count = $4,
+                                 drift_generation = active_generation, drift_seq = $3, drift_path_hashes = $6,
                                  updated_at = 'epoch'::timestamptz + $5 * interval '1 microsecond'
                              WHERE tenant_id = $1 AND device_id = $2",
                         )
@@ -1020,6 +1070,7 @@ impl DeviceInventoryStore for PgDeviceInventory {
                         .bind(batch_seq)
                         .bind(new_count)
                         .bind(now.unix_micros())
+                        .bind(hashes)
                         .execute(tx.conn())
                         .await?;
                         InventoryReply {
@@ -1049,6 +1100,87 @@ impl DeviceInventoryStore for PgDeviceInventory {
             Ok(snapshot)
         })
     }
+}
+
+/// Validate a warm cursor and read only the paths in the last committed delta,
+/// on the same repeatable-read snapshot as the assignment and its evidence.
+pub(crate) async fn changes_in(
+    tx: &mut crate::db::TenantTx,
+    tenant: TenantId,
+    device: HostId,
+    generation: u64,
+    seq: u64,
+) -> Result<Option<InventoryUpdate>, DbError> {
+    #[derive(sqlx::FromRow)]
+    struct Cursor {
+        active_seq: i64,
+        active_count: i64,
+        hashes: Option<Vec<Vec<u8>>>,
+    }
+    let t = uuid(tenant.0);
+    let d = uuid(device.0);
+    let generation = to_i64(generation, "generation")?;
+    let state: Option<Cursor> = sqlx::query_as(
+        "SELECT active_seq, active_count,
+                CASE WHEN (drift_generation,drift_seq) = (active_generation,active_seq)
+                     THEN drift_path_hashes END AS hashes
+         FROM palisade.device_inventory_state
+         WHERE tenant_id=$1 AND device_id=$2 AND active_generation=$3 AND complete",
+    )
+    .bind(t)
+    .bind(d)
+    .bind(generation)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(state) = state else {
+        return Ok(None);
+    };
+    let active_seq = to_u64(state.active_seq, "active_seq")?;
+    let mut update = InventoryUpdate {
+        seq: active_seq,
+        present: Vec::new(),
+        removed: Vec::new(),
+        live_count: usize::try_from(state.active_count)
+            .map_err(|_| DbError("invalid inventory count".into()))?,
+    };
+    if seq == active_seq {
+        return Ok(Some(update));
+    }
+    let Some(hashes) = state
+        .hashes
+        .filter(|_| seq.checked_add(1) == Some(active_seq))
+    else {
+        return Ok(None);
+    };
+    // Removed live paths have tombstones. An absent row is a no-op removal
+    // (or invalid Present) of a path that never existed in this generation.
+    #[derive(sqlx::FromRow)]
+    struct Touched {
+        removed: bool,
+        #[sqlx(flatten)]
+        file: FileRow,
+    }
+    let rows: Vec<Touched> = sqlx::query_as(
+        "SELECT removed_at IS NOT NULL AS removed, path, sha256, authenticode_sha256,
+                size_bytes, fixed_volume, user_writable,
+                FLOOR(EXTRACT(EPOCH FROM observed_at) * 1000000)::bigint AS observed_at_micros
+         FROM palisade.device_inventory_file
+         WHERE tenant_id=$1 AND device_id=$2 AND generation=$3 AND path_hash=ANY($4)",
+    )
+    .bind(t)
+    .bind(d)
+    .bind(generation)
+    .bind(hashes)
+    .fetch_all(tx.conn())
+    .await?;
+    for row in rows {
+        if row.removed {
+            update.removed.push(row.file.path);
+        } else {
+            update.present.push(row.file.entry()?);
+        }
+    }
+    Ok(Some(update))
 }
 
 /// Reads the active generation on the caller's repeatable-read snapshot.
@@ -1087,36 +1219,10 @@ pub(crate) async fn snapshot_in(
     .fetch_all(tx.conn())
     .await?;
 
-    let mut files = Vec::with_capacity(rows.len());
-    for r in rows {
-        let sha: [u8; 32] = r
-            .sha256
-            .try_into()
-            .map_err(|_| DbError("stored inventory sha256 is not 32 bytes".to_owned()))?;
-        let auth = r
-            .authenticode_sha256
-            .map(|b| {
-                let arr: [u8; 32] = b.try_into().map_err(|_| {
-                    DbError("stored inventory authenticode_sha256 is not 32 bytes".to_owned())
-                })?;
-                Ok::<_, DbError>(Sha256Hex::from_bytes(arr))
-            })
-            .transpose()?;
-        let size = r.size_bytes.map(|s| to_u64(s, "size_bytes")).transpose()?;
-        let observed_at = Timestamp::from_unix_micros(r.observed_at_micros)
-            .ok_or_else(|| DbError("stored observed_at is out of range".to_owned()))?;
-        let path_key = device_path_key(&r.path);
-        files.push(DeviceInventoryEntry {
-            path: r.path,
-            path_key,
-            sha256: Sha256Hex::from_bytes(sha),
-            authenticode_sha256: auth,
-            size,
-            fixed_volume: r.fixed_volume,
-            user_writable: r.user_writable,
-            observed_at,
-        });
-    }
+    let mut files = rows
+        .into_iter()
+        .map(FileRow::entry)
+        .collect::<Result<Vec<_>, _>>()?;
     files.sort_by(|a, b| a.path_key.cmp(&b.path_key));
     Ok(Some(DeviceInventorySnapshot {
         generation: to_u64(state.active_generation, "active_generation")?,
