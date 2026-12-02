@@ -1315,6 +1315,86 @@ impl Validator {
                 86400,
             );
         }
+        if let Some(u) = &s.update {
+            range(
+                self,
+                "update/window",
+                u.window.len() as u64,
+                0,
+                ranges::UPDATE_WINDOWS_MAX as u64,
+            );
+            for (i, w) in u.window.iter().enumerate() {
+                if !w.valid() {
+                    self.push(
+                        ErrorCode::SettingOutOfRange,
+                        &format!("{base}/update/window/{i}"),
+                        "expected 1..=7 unique weekdays, start_hour in 0..=23, and end_hour in 1..=24",
+                    );
+                }
+            }
+            match &u.target {
+                crate::model::UpdateTarget::Pinned { pinned_version } => {
+                    if !crate::model::UpdateSettings::valid_release_version(pinned_version) {
+                        self.push(
+                            ErrorCode::SettingOutOfRange,
+                            &format!("{base}/update/target/pinned_version"),
+                            "expected a major.minor.patch release version",
+                        );
+                    }
+                }
+                crate::model::UpdateTarget::Latest {
+                    adoption_delay_days,
+                } => {
+                    range(
+                        self,
+                        "update/target/adoption_delay_days",
+                        (*adoption_delay_days).into(),
+                        0,
+                        ranges::UPDATE_ADOPTION_DELAY_MAX.into(),
+                    );
+                }
+                crate::model::UpdateTarget::NMinus {
+                    releases_behind,
+                    adoption_delay_days,
+                } => {
+                    range(
+                        self,
+                        "update/target/releases_behind",
+                        (*releases_behind).into(),
+                        1,
+                        ranges::UPDATE_RELEASES_BEHIND_MAX.into(),
+                    );
+                    range(
+                        self,
+                        "update/target/adoption_delay_days",
+                        (*adoption_delay_days).into(),
+                        0,
+                        ranges::UPDATE_ADOPTION_DELAY_MAX.into(),
+                    );
+                }
+            }
+            range(
+                self,
+                "update/max_concurrent_pct",
+                u.max_concurrent_pct.into(),
+                1,
+                100,
+            );
+            range(
+                self,
+                "update/commit_timeout_secs",
+                u.commit_timeout_secs.into(),
+                ranges::UPDATE_COMMIT_TIMEOUT_MIN.into(),
+                ranges::UPDATE_COMMIT_TIMEOUT_MAX.into(),
+            );
+            range(
+                self,
+                "update/min_battery_pct",
+                u.min_battery_pct.into(),
+                0,
+                100,
+            );
+        }
         range(
             self,
             "poll_interval_secs",

@@ -33,5 +33,6 @@ Appears at: `/policy/settings`.
 | `script_control` | [`ControlLevel`](types.md#controllevel) | no | `"enforce"` |  | 1.0.0 | Control level for scripts of a kind not listed in `script_control_by_kind`. |
 | `script_control_by_kind` | map of [`ControlLevel`](types.md#controllevel) | no |  | keys: one of `powershell`, `batch`, `cmd`, `vbscript`, `jscript`, `wsf`, `wsc`, `python`, `java`, `reg`, `other` | 1.0.0 | Control level per script kind, overriding `script_control`. |
 | `time_zone_basis` | [`TimeZoneBasis`](types.md#timezonebasis) | no | `"device_local"` |  | 1.0.0 | Which clock schedules use, unless a schedule sets its own (#38). |
+| `update` | [`UpdateSettings`](update-settings.md) | no |  |  | 1.0.0 | Optional agent self-update settings delivered in the signed policy (#66). |
 
 Unknown fields are rejected.

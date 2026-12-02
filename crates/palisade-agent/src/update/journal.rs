@@ -1,0 +1,152 @@
+//! Durable update transaction journal for power-loss recovery (#66).
+//!
+//! Every phase transition of an agent self-update is persisted atomically to
+//! `<data_dir>/update/transaction.json` before executing the side effect. If
+//! power is lost or the host reboots mid-update, the recovery state machine
+//! inspects the persisted phase and ensures the device converges to either the
+//! previous version (`N`) or the new version (`N+1`), never leaving the host
+//! without a running agent.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
+use palisade_proto::update::AgentVersion;
+use serde::{Deserialize, Serialize};
+
+use super::snapshot::write_atomic;
+
+/// Durable phase of an in-progress update transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum TransactionPhase {
+    /// Package is being staged/verified; running agent (`N`) has not been touched.
+    Staging,
+    /// Pre-update store snapshot taken and previous MSI verified; service still running.
+    Snapshotted,
+    /// Tamper unlock issued and agent service is being stopped.
+    StoppingService,
+    /// `msiexec` is actively installing the target MSI.
+    Installing,
+    /// New version installed and service started; waiting for health-verified commit.
+    VerifyingCommit {
+        /// Timestamp when the new service was started.
+        installed_at: Timestamp,
+        /// Commit timeout in seconds from policy.
+        commit_timeout_secs: u32,
+    },
+    /// Commit failed or timed out; rolling back to cached previous MSI + store snapshot.
+    RollingBack {
+        /// Why rollback was initiated.
+        reason: String,
+    },
+    /// New version passed all commit checks.
+    Committed,
+    /// Rollback completed and previous version is running.
+    RolledBack {
+        /// Why rollback was initiated.
+        reason: String,
+    },
+    /// Update failed before commit or rollback could complete.
+    Failed {
+        /// Failure detail.
+        reason: String,
+    },
+}
+
+/// Complete durable record of one self-update transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateTransaction {
+    /// Version installed before the update started (`N`).
+    pub from_version: AgentVersion,
+    /// Target version being installed (`N+1`).
+    pub to_version: AgentVersion,
+    /// Rollout identifier, if from a staged rollout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<Uuid7>,
+    /// Path to the verified staged MSI for `to_version`.
+    pub staged_msi: PathBuf,
+    /// Verified SHA-256 of the staged MSI.
+    pub package_sha256: Sha256Hex,
+    /// When the transaction started.
+    pub started_at: Timestamp,
+    /// Current durable phase.
+    pub phase: TransactionPhase,
+}
+
+impl UpdateTransaction {
+    /// Whether this transaction has reached a terminal state.
+    #[must_use]
+    pub const fn is_terminal(&self) -> bool {
+        matches!(
+            self.phase,
+            TransactionPhase::Committed
+                | TransactionPhase::RolledBack { .. }
+                | TransactionPhase::Failed { .. }
+        )
+    }
+}
+
+/// Persistent journal at `<data_dir>/update/transaction.json`.
+#[derive(Clone, Debug)]
+pub struct TransactionJournal {
+    path: PathBuf,
+}
+
+impl TransactionJournal {
+    /// Opens the journal path inside `data_dir`.
+    #[must_use]
+    pub fn in_dir(data_dir: &Path) -> Self {
+        Self {
+            path: data_dir.join("update").join("transaction.json"),
+        }
+    }
+
+    /// Path to the backing file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Loads the current transaction, or `Ok(None)` if no transaction is active.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the journal file is unreadable or corrupt.
+    pub fn load(&self) -> io::Result<Option<UpdateTransaction>> {
+        match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Atomically persists `tx` to disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if serialisation or atomic write fails.
+    pub fn save(&self, tx: &UpdateTransaction) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(tx)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic(&self.path, &bytes)
+    }
+
+    /// Removes the transaction file once it is no longer needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if removal fails for any reason other than NotFound.
+    pub fn clear(&self) -> io::Result<()> {
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}

@@ -163,6 +163,9 @@ pub struct CheckInContext {
     /// Unlock-token revocation nonces applied locally and awaiting confirmation
     /// to the server on the next check-in (#222).
     pub pending_revocation_acks: Vec<[u8; 16]>,
+    /// Agent self-update coordinator (#66): processes check-in `UpdateOffer`s,
+    /// applies signed `update.*` policy settings, and reports `UpdateReport`s.
+    pub update: Option<crate::update::UpdateManager>,
 }
 
 /// Whether the primary connection is cellular, which is the only metered
@@ -200,6 +203,25 @@ impl CheckInContext {
                 .policy
                 .settings
                 .comms
+                .clone()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn update_settings(&self) -> Option<palisade_policy::model::UpdateSettings> {
+        let current = self.cache.as_ref()?.current();
+        if matches!(
+            current.load(),
+            Load::Active { signed: true, .. } | Load::Previous(_)
+        ) {
+            current
+                .policy()
+                .policy()
+                .document()
+                .policy
+                .settings
+                .update
                 .clone()
         } else {
             None
@@ -312,11 +334,14 @@ impl CheckInContext {
                     .map(|r| crate::admin::redact_health_detail(r, &d))
             }),
             confirmed_unlock_revocations,
-            // Leave `arch` unset until check-in consumes `update_offer` and sends
-            // `update_report`, so the server does not reserve rollout capacity for
-            // agents that cannot yet act on offers (#66).
-            arch: None,
-            update_report: None,
+            arch: self
+                .update
+                .as_ref()
+                .and_then(crate::update::UpdateManager::arch),
+            update_report: self
+                .update
+                .as_ref()
+                .and_then(crate::update::UpdateManager::pending_report),
         })
     }
 
@@ -351,6 +376,10 @@ impl CheckInContext {
             .pending_revocation_acks
             .len()
             .min(MAX_UNLOCK_REVOCATIONS);
+        let sent_update_report = self
+            .update
+            .as_ref()
+            .and_then(crate::update::UpdateManager::pending_report);
         let Some(body) = self
             .report(now, minimal, paused)
             .and_then(|r| serde_json::to_vec(&r).ok())
@@ -451,6 +480,21 @@ impl CheckInContext {
         let trust_updated = self.sync_trust(&reply, now).await;
         let policy_updated = self.sync_policy(&reply, now).await;
         let (settings, paused) = self.configure_uploads();
+        let update_settings = self.update_settings();
+        if let Some(mut update) = self.update.take() {
+            update.on_checkin_succeeded(reply.server_time, sent_update_report.as_ref());
+            if self.cache.is_some() {
+                update.apply_policy(update_settings.as_ref());
+            }
+            if !paused && let Some(offer) = &reply.update_offer {
+                let transport = crate::update::ClientUpdateTransport(self.client.clone());
+                let pointer = self.trust.load().update_root();
+                update
+                    .handle_offer(offer, &transport, pointer, reply.server_time)
+                    .await;
+            }
+            self.update = Some(update);
+        }
         if !paused {
             let identity_due = due(
                 self.last_identity_sync,

@@ -61,6 +61,9 @@ Schema: [`schemas/policy/v1.json`](https://github.com/jusso-dev/palisade/blob/ma
 - [`SessionFilter`](session-filter.md): Session criteria (#38).
 - [`SignerOptions`](signer-options.md): The options of a signer criterion (#31).
 - [`UnknownPolicy`](unknown-policy.md): The unknown-application policy (#39). Every field is optional in a document; the defaults block every unknown object.
+- [`UpdateSettings`](update-settings.md): Signed per-group settings for agent self-update (`update.*`, #66).
+- [`UpdateTarget`](update-target.md): Which release the device targets (`update.target`, #66).
+- [`UpdateWindow`](update-window.md): A local-time maintenance window for updates (`update.window`, #66).
 - [`Window`](window.md): One weekly window.
 
 Enumerations and string formats: [Value types](types.md).

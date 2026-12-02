@@ -1,0 +1,1299 @@
+//! Standalone updater helper engine (`palisade-updater`), watchdog, rollback,
+//! and power-loss recovery (#66).
+//!
+//! All Windows-specific SCM, MSI, and file-ACL calls sit behind portable traits
+//! ([`ServiceOps`], [`MsiRunner`], [`CommitProbe`], [`Waiter`]) so every state
+//! transition, watchdog timeout, snapshot/restore, rollback, and power-loss
+//! recovery path is deterministically unit-tested on Linux and macOS as well as
+//! Windows.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use palisade_core::platform::Clock;
+use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
+use palisade_proto::update::{AgentVersion, PackageDigests, Sha512Hex, UpdateReport, UpdateState};
+use serde::{Deserialize, Serialize};
+
+use super::Health;
+use super::authenticode::{PackageVerifier, PublisherPin};
+use super::history::{
+    LocalUpdateRecord, UpdateEvent, UpdateHistoryStore, UpdateSource, UpdateTimings, clip_reason,
+};
+use super::hooks::{HookChain, HookContext, HookOutcome};
+use super::journal::{TransactionJournal, TransactionPhase, UpdateTransaction};
+use super::snapshot::{RollbackCache, file_digests, write_atomic};
+
+/// Default timeout for `msiexec` execution under the helper watchdog (5 minutes).
+pub const DEFAULT_MSI_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default timeout for stopping or starting a Windows service (30 seconds).
+pub const DEFAULT_SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default polling interval while waiting for health-verified commit (5 seconds).
+pub const DEFAULT_COMMIT_POLL: Duration = Duration::from_secs(5);
+/// Primary Windows service name managed by the updater.
+pub const AGENT_SERVICE: &str = "PalisadeAgent";
+/// Mutual watchdog service name stopped/restarted around updates.
+pub const WATCHDOG_SERVICE: &str = "PalisadeWatchdog";
+
+/// How `msiexec` should install a package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MsiInstallMode {
+    /// Standard major upgrade: `msiexec /i <msi> /qn /norestart`.
+    MajorUpgrade,
+    /// In-place reinstall / minor upgrade / rollback:
+    /// `msiexec /i <msi> /qn REINSTALL=ALL REINSTALLMODE=vomus /norestart`.
+    Reinstall,
+}
+
+impl MsiInstallMode {
+    /// Builds the `msiexec` argument list for `msi_path` (never including
+    /// secret tokens directly on logged command lines unless explicitly needed).
+    #[must_use]
+    pub fn msiexec_args(&self, msi_path: &Path) -> Vec<String> {
+        let mut args = vec![
+            "/i".to_owned(),
+            msi_path.display().to_string(),
+            "/qn".to_owned(),
+            "/norestart".to_owned(),
+        ];
+        if matches!(self, Self::Reinstall) {
+            args.push("REINSTALL=ALL".to_owned());
+            args.push("REINSTALLMODE=vomus".to_owned());
+        }
+        args
+    }
+}
+
+/// Exit outcome of an `msiexec` invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsiExitCode {
+    /// Exit code 0: completed cleanly.
+    Success,
+    /// Exit code 3010 (`ERROR_SUCCESS_REBOOT_REQUIRED`): installed, reboot needed.
+    RebootRequired,
+    /// Non-zero failure code.
+    Failed(i32),
+    /// Killed by the helper watchdog after exceeding `msi_timeout`.
+    TimedOut,
+}
+
+impl MsiExitCode {
+    /// Interprets a raw Windows Installer exit code.
+    #[must_use]
+    pub const fn from_raw(code: i32) -> Self {
+        match code {
+            0 => Self::Success,
+            3010 => Self::RebootRequired,
+            other => Self::Failed(other),
+        }
+    }
+
+    /// Whether the installer completed successfully (with or without pending reboot).
+    #[must_use]
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Success | Self::RebootRequired)
+    }
+}
+
+impl fmt::Display for MsiExitCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Success => f.write_str("msiexec succeeded (0)"),
+            Self::RebootRequired => f.write_str("msiexec succeeded, reboot required (3010)"),
+            Self::Failed(code) => write!(f, "msiexec failed with exit code {code}"),
+            Self::TimedOut => f.write_str("msiexec timed out under watchdog"),
+        }
+    }
+}
+
+/// Platform service-control operations required by `palisade-updater`.
+pub trait ServiceOps {
+    /// Redeems an authorised tamper-protection unlock token so the service
+    /// permits `STOP` during the update window.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic message if unlock fails.
+    fn unlock_for_update(&mut self, token: &str) -> Result<(), String>;
+
+    /// Stops `service_name` and waits up to `timeout` for it to reach `Stopped`.
+    /// Missing services (`NotInstalled`) are treated as already stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic message if stopping fails or times out.
+    fn stop_service(&mut self, service_name: &str, timeout: Duration) -> Result<(), String>;
+
+    /// Starts `service_name` and waits up to `timeout` for it to reach `Running`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic message if starting fails or times out.
+    fn start_service(&mut self, service_name: &str, timeout: Duration) -> Result<(), String>;
+
+    /// Returns whether `service_name` is currently in the `Running` state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic message if the service manager cannot be queried.
+    fn is_running(&self, service_name: &str) -> Result<bool, String>;
+
+    /// Returns the currently installed agent version on disk, if determinable.
+    fn installed_version(&self) -> Option<AgentVersion>;
+}
+
+/// Platform MSI execution under a watchdog timeout.
+pub trait MsiRunner {
+    /// Runs `msiexec` for `msi_path` with `mode` and aborts if it does not exit
+    /// within `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic message if spawning `msiexec` fails.
+    fn run_msi(
+        &mut self,
+        msi_path: &Path,
+        mode: MsiInstallMode,
+        timeout: Duration,
+    ) -> Result<MsiExitCode, String>;
+}
+
+/// Probes whether the newly started agent has met all commit criteria
+/// (`Running` + server check-in + self-tests passed).
+pub trait CommitProbe {
+    /// Reads current post-update health for `expected_version` after `installed_at`.
+    fn probe(&mut self, expected_version: AgentVersion, installed_at: Timestamp) -> Health;
+}
+
+/// Abstraction over sleeping between commit-poll iterations so unit tests
+/// advance a fake clock instantaneously with zero wall-clock sleeps.
+pub trait Waiter {
+    /// Waits for `duration`.
+    fn sleep(&mut self, duration: Duration);
+}
+
+/// Real wall-clock waiter used by the `palisade-updater` binary.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ThreadWaiter;
+
+impl Waiter for ThreadWaiter {
+    fn sleep(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Serialisable plan handed from the agent to `palisade-updater --apply`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperPlan {
+    /// Protected agent data directory.
+    pub data_dir: PathBuf,
+    /// Running version before update (`N`).
+    pub from_version: AgentVersion,
+    /// Target version being installed (`N+1`).
+    pub to_version: AgentVersion,
+    /// Rollout identifier, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<Uuid7>,
+    /// Verified staged MSI file path.
+    pub staged_msi: PathBuf,
+    /// Expected package size in bytes.
+    pub expected_size: u64,
+    /// Expected SHA-256 digest of the staged MSI.
+    pub expected_sha256: Sha256Hex,
+    /// Expected SHA-512 digest of the staged MSI.
+    pub expected_sha512: Sha512Hex,
+    /// Expected Authenticode publisher Common Name pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_cn: Option<String>,
+    /// Expected Authenticode signer SPKI SHA-256 pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_spki_sha256: Option<String>,
+    /// Commit timeout in seconds (default 600).
+    pub commit_timeout_secs: u32,
+    /// Watchdog timeout for `msiexec` in seconds (default 300).
+    pub msi_timeout_secs: u32,
+    /// MSI installation mode (`major_upgrade` or `reinstall`).
+    pub install_mode: MsiInstallMode,
+    /// Optional path to a SYSTEM-only file holding the authorised tamper-protection
+    /// unlock token (wiped immediately after reading; never passed on argv).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlock_token_file: Option<PathBuf>,
+    /// Time spent downloading the package before handing off to the helper, in ms.
+    #[serde(default)]
+    pub download_ms: u64,
+}
+
+impl HelperPlan {
+    /// Expected package digests from this plan.
+    #[must_use]
+    pub const fn expected_digests(&self) -> PackageDigests {
+        PackageDigests {
+            size: self.expected_size,
+            sha256: self.expected_sha256,
+            sha512: self.expected_sha512,
+        }
+    }
+
+    /// Authenticode publisher pin built from this plan.
+    #[must_use]
+    pub fn publisher_pin(&self) -> PublisherPin {
+        PublisherPin {
+            publisher_cn: self.publisher_cn.clone(),
+            signer_spki_sha256: self.signer_spki_sha256.clone(),
+            require_sha2: true,
+        }
+    }
+
+    /// Saves the plan atomically to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if encoding or writing fails.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic(path, &bytes)
+    }
+
+    /// Loads a plan from `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reading or parsing fails.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let bytes = fs::read(path)?;
+        serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+/// Final result of running an update or power-loss recovery through [`UpdaterRunner`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperOutcome {
+    /// Final reported state (`Succeeded`, `RolledBack`, or `Failed`).
+    pub state: UpdateState,
+    /// Version actively running after the helper finishes (`N+1` on commit, `N` on rollback).
+    pub active_version: AgentVersion,
+    /// Whether the MSI reported that a host reboot is required.
+    pub reboot_required: bool,
+    /// Phase timings in milliseconds.
+    pub timings: UpdateTimings,
+    /// Optional failure or rollback detail.
+    pub reason: Option<String>,
+    /// Typed event emitted for this terminal outcome.
+    pub event: UpdateEvent,
+}
+
+/// Copies `source_exe` (the installed `palisade-updater` binary) into an
+/// isolated staging subdirectory under `<data_dir>/update/runner/` so the MSI
+/// can replace the installed binaries cleanly without file-in-use conflicts.
+///
+/// On Windows, the parent `<data_dir>` carries a SYSTEM-and-Administrators-only
+/// protected DACL; on Unix, permissions are restricted to `0700` / `0700`.
+///
+/// # Errors
+///
+/// Returns an I/O error if creating the directory or copying the executable fails.
+pub fn stage_helper_binary(
+    data_dir: &Path,
+    source_exe: &Path,
+    run_id: &str,
+) -> io::Result<PathBuf> {
+    if run_id.is_empty()
+        || !run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid helper run identifier",
+        ));
+    }
+    let dir = data_dir.join("update").join("runner").join(run_id);
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let file_name = source_exe
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("palisade-updater"));
+    let dest = dir.join(file_name);
+    fs::copy(source_exe, &dest)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dest)
+}
+
+/// Executes the full self-update lifecycle and power-loss recovery.
+pub struct UpdaterRunner<S, M, P, V, C, W> {
+    services: S,
+    msi: M,
+    probe: P,
+    verifier: V,
+    clock: C,
+    waiter: W,
+    hooks: HookChain,
+    service_timeout: Duration,
+    commit_poll: Duration,
+}
+
+impl<S, M, P, V, C, W> UpdaterRunner<S, M, P, V, C, W>
+where
+    S: ServiceOps,
+    M: MsiRunner,
+    P: CommitProbe,
+    V: PackageVerifier,
+    C: Clock,
+    W: Waiter,
+{
+    /// Creates a new updater runner from its platform backends and clock.
+    #[must_use]
+    pub fn new(services: S, msi: M, probe: P, verifier: V, clock: C, waiter: W) -> Self {
+        Self {
+            services,
+            msi,
+            probe,
+            verifier,
+            clock,
+            waiter,
+            hooks: HookChain::new(),
+            service_timeout: DEFAULT_SERVICE_TIMEOUT,
+            commit_poll: DEFAULT_COMMIT_POLL,
+        }
+    }
+
+    /// Attaches a pre/post update hook chain.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: HookChain) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    /// Overrides the polling interval used while waiting for health-verified commit.
+    #[must_use]
+    pub const fn with_commit_poll(mut self, poll: Duration) -> Self {
+        self.commit_poll = poll;
+        self
+    }
+
+    /// Overrides the service stop/start timeout.
+    #[must_use]
+    pub const fn with_service_timeout(mut self, timeout: Duration) -> Self {
+        self.service_timeout = timeout;
+        self
+    }
+
+    /// Accesses the underlying service controller (useful for assertions in tests).
+    #[must_use]
+    pub const fn services(&self) -> &S {
+        &self.services
+    }
+
+    /// Accesses the underlying MSI runner (useful for assertions in tests).
+    #[must_use]
+    pub const fn msi(&self) -> &M {
+        &self.msi
+    }
+
+    fn now_ts(&self) -> Timestamp {
+        let micros = self.clock.now_utc().0;
+        Timestamp::from_unix_micros(micros).unwrap_or(if micros < 0 {
+            Timestamp::MIN
+        } else {
+            Timestamp::MAX
+        })
+    }
+
+    fn elapsed_ms(&self, start_mono: u64) -> u64 {
+        self.clock.monotonic().0.saturating_sub(start_mono) / 1_000
+    }
+
+    /// Executes `plan` end-to-end: re-verify package + Authenticode pin, run
+    /// pre-update hooks, take store snapshot, unlock & stop service, run MSI
+    /// under watchdog, start new service, wait for health-verified commit, and
+    /// automatically roll back on failure or commit timeout.
+    pub fn apply(&mut self, plan: &HelperPlan) -> HelperOutcome {
+        let started_at = self.now_ts();
+        let total_start = self.clock.monotonic().0;
+        let cache = RollbackCache::new(&plan.data_dir);
+        let journal = TransactionJournal::in_dir(&plan.data_dir);
+        let history = UpdateHistoryStore::in_dir(&plan.data_dir);
+
+        // 1. Re-verify staged package digests (T-update-04) and Authenticode publisher pin (T-update-01/09).
+        match file_digests(&plan.staged_msi) {
+            Ok(actual) if actual == plan.expected_digests() => {}
+            Ok(_) => {
+                let _ = fs::remove_file(&plan.staged_msi);
+                return self.finish_failed(
+                    plan,
+                    &history,
+                    &journal,
+                    started_at,
+                    UpdateTimings {
+                        total_ms: self.elapsed_ms(total_start),
+                        download_ms: plan.download_ms,
+                        ..UpdateTimings::default()
+                    },
+                    "staged package digest changed after verification".to_owned(),
+                );
+            }
+            Err(e) => {
+                return self.finish_failed(
+                    plan,
+                    &history,
+                    &journal,
+                    started_at,
+                    UpdateTimings {
+                        total_ms: self.elapsed_ms(total_start),
+                        download_ms: plan.download_ms,
+                        ..UpdateTimings::default()
+                    },
+                    format!("cannot read staged package: {e}"),
+                );
+            }
+        }
+        let pin = plan.publisher_pin();
+        if let Err(sig_err) = self.verifier.verify_package(&plan.staged_msi, &pin) {
+            let _ = fs::remove_file(&plan.staged_msi);
+            return self.finish_failed(
+                plan,
+                &history,
+                &journal,
+                started_at,
+                UpdateTimings {
+                    total_ms: self.elapsed_ms(total_start),
+                    download_ms: plan.download_ms,
+                    ..UpdateTimings::default()
+                },
+                sig_err.to_string(),
+            );
+        }
+
+        // 2. Run pre_update hooks before mutating service or store.
+        let hook_ctx = HookContext {
+            from_version: plan.from_version,
+            to_version: plan.to_version,
+            data_dir: plan.data_dir.clone(),
+            package_path: plan.staged_msi.clone(),
+            is_downgrade: plan.to_version < plan.from_version,
+            now: started_at,
+        };
+        if let Err(hook_err) = self.hooks.run_pre_update(&hook_ctx) {
+            return self.finish_failed(
+                plan,
+                &history,
+                &journal,
+                started_at,
+                UpdateTimings {
+                    total_ms: self.elapsed_ms(total_start),
+                    download_ms: plan.download_ms,
+                    ..UpdateTimings::default()
+                },
+                hook_err.to_string(),
+            );
+        }
+
+        // 3. Persist journal `Staging` -> take pre-update store snapshot -> `Snapshotted`.
+        let mut tx = UpdateTransaction {
+            from_version: plan.from_version,
+            to_version: plan.to_version,
+            rollout: plan.rollout,
+            staged_msi: plan.staged_msi.clone(),
+            package_sha256: plan.expected_sha256,
+            started_at,
+            phase: TransactionPhase::Staging,
+        };
+        if let Err(e) = journal.save(&tx) {
+            let _ = self.hooks.run_post_update(&hook_ctx, HookOutcome::Failed);
+            return self.finish_failed(
+                plan,
+                &history,
+                &journal,
+                started_at,
+                UpdateTimings {
+                    total_ms: self.elapsed_ms(total_start),
+                    download_ms: plan.download_ms,
+                    ..UpdateTimings::default()
+                },
+                format!("cannot write update journal: {e}"),
+            );
+        }
+        if let Err(e) = cache.take_snapshot(plan.from_version, self.now_ts()) {
+            let _ = self.hooks.run_post_update(&hook_ctx, HookOutcome::Failed);
+            return self.finish_failed(
+                plan,
+                &history,
+                &journal,
+                started_at,
+                UpdateTimings {
+                    total_ms: self.elapsed_ms(total_start),
+                    download_ms: plan.download_ms,
+                    ..UpdateTimings::default()
+                },
+                format!("cannot snapshot pre-update store: {e}"),
+            );
+        }
+        tx.phase = TransactionPhase::Snapshotted;
+        let _ = journal.save(&tx);
+
+        // 4. Unlock tamper protection (if token supplied) and stop services.
+        let install_start = self.clock.monotonic().0;
+        tx.phase = TransactionPhase::StoppingService;
+        let _ = journal.save(&tx);
+
+        if let Some(token_path) = &plan.unlock_token_file {
+            let token_result = read_and_wipe_token(token_path);
+            match token_result {
+                Ok(token) if !token.is_empty() => {
+                    if let Err(e) = self.services.unlock_for_update(&token) {
+                        let _ = self.hooks.run_post_update(&hook_ctx, HookOutcome::Failed);
+                        return self.finish_failed(
+                            plan,
+                            &history,
+                            &journal,
+                            started_at,
+                            UpdateTimings {
+                                total_ms: self.elapsed_ms(total_start),
+                                download_ms: plan.download_ms,
+                                install_ms: self.elapsed_ms(install_start),
+                                commit_ms: 0,
+                            },
+                            format!("tamper unlock failed: {e}"),
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = self.hooks.run_post_update(&hook_ctx, HookOutcome::Failed);
+                    return self.finish_failed(
+                        plan,
+                        &history,
+                        &journal,
+                        started_at,
+                        UpdateTimings {
+                            total_ms: self.elapsed_ms(total_start),
+                            download_ms: plan.download_ms,
+                            install_ms: self.elapsed_ms(install_start),
+                            commit_ms: 0,
+                        },
+                        format!("cannot read tamper unlock token: {e}"),
+                    );
+                }
+            }
+        }
+
+        // Stop watchdog first so it does not restart the agent while we update it.
+        let _ = self
+            .services
+            .stop_service(WATCHDOG_SERVICE, self.service_timeout);
+        if let Err(e) = self
+            .services
+            .stop_service(AGENT_SERVICE, self.service_timeout)
+        {
+            let _ = self
+                .services
+                .start_service(AGENT_SERVICE, self.service_timeout);
+            let _ = self
+                .services
+                .start_service(WATCHDOG_SERVICE, self.service_timeout);
+            let _ = self.hooks.run_post_update(&hook_ctx, HookOutcome::Failed);
+            return self.finish_failed(
+                plan,
+                &history,
+                &journal,
+                started_at,
+                UpdateTimings {
+                    total_ms: self.elapsed_ms(total_start),
+                    download_ms: plan.download_ms,
+                    install_ms: self.elapsed_ms(install_start),
+                    commit_ms: 0,
+                },
+                format!("cannot stop {AGENT_SERVICE}: {e}"),
+            );
+        }
+
+        // 5. Run msiexec under watchdog timeout.
+        tx.phase = TransactionPhase::Installing;
+        let _ = journal.save(&tx);
+        let msi_timeout = Duration::from_secs(u64::from(plan.msi_timeout_secs.max(1)));
+        let msi_result = self
+            .msi
+            .run_msi(&plan.staged_msi, plan.install_mode, msi_timeout);
+        let install_ms = self.elapsed_ms(install_start);
+
+        let reboot_required = match msi_result {
+            Ok(MsiExitCode::Success) => false,
+            Ok(MsiExitCode::RebootRequired) => true,
+            Ok(code) => {
+                return self.rollback_and_finish(
+                    &mut tx,
+                    &cache,
+                    &journal,
+                    &history,
+                    &hook_ctx,
+                    total_start,
+                    plan.download_ms,
+                    install_ms,
+                    code.to_string(),
+                );
+            }
+            Err(e) => {
+                return self.rollback_and_finish(
+                    &mut tx,
+                    &cache,
+                    &journal,
+                    &history,
+                    &hook_ctx,
+                    total_start,
+                    plan.download_ms,
+                    install_ms,
+                    format!("msiexec launch failed: {e}"),
+                );
+            }
+        };
+
+        // 6. Start the new service and enter health-verified commit window.
+        if let Err(e) = self
+            .services
+            .start_service(AGENT_SERVICE, self.service_timeout)
+        {
+            return self.rollback_and_finish(
+                &mut tx,
+                &cache,
+                &journal,
+                &history,
+                &hook_ctx,
+                total_start,
+                plan.download_ms,
+                install_ms,
+                format!("new {AGENT_SERVICE} failed to start: {e}"),
+            );
+        }
+        let _ = self
+            .services
+            .start_service(WATCHDOG_SERVICE, self.service_timeout);
+
+        let installed_at = self.now_ts();
+        let commit_start = self.clock.monotonic().0;
+        let commit_timeout = Duration::from_secs(u64::from(plan.commit_timeout_secs));
+        tx.phase = TransactionPhase::VerifyingCommit {
+            installed_at,
+            commit_timeout_secs: plan.commit_timeout_secs,
+        };
+        let _ = journal.save(&tx);
+
+        // 7. Wait for Running + server check-in + self-tests within commit_timeout.
+        match self.await_commit(plan.to_version, installed_at, commit_start, commit_timeout) {
+            Ok(()) => {
+                let commit_ms = self.elapsed_ms(commit_start);
+                let total_ms = self.elapsed_ms(total_start);
+                let timings = UpdateTimings {
+                    total_ms,
+                    download_ms: plan.download_ms,
+                    install_ms,
+                    commit_ms,
+                };
+                // Cache the newly committed MSI as the single previous MSI for the next update,
+                // and clear the now-unneeded pre-update store snapshot.
+                let _ = cache.cache_previous_msi(plan.to_version, &plan.staged_msi, self.now_ts());
+                let _ = cache.clear_snapshot();
+                let _ = fs::remove_file(&plan.staged_msi);
+
+                tx.phase = TransactionPhase::Committed;
+                let _ = journal.save(&tx);
+                let _ = journal.clear();
+
+                let finished_at = self.now_ts();
+                let summary = format!("committed: {}", timings.summary());
+                let _ = history.record(
+                    LocalUpdateRecord {
+                        from_version: plan.from_version,
+                        to_version: plan.to_version,
+                        state: UpdateState::Succeeded,
+                        source: UpdateSource::SelfUpdate,
+                        started_at,
+                        finished_at,
+                        timings,
+                        rollout: plan.rollout,
+                        package_sha256: Some(plan.expected_sha256),
+                        reason: Some(summary.clone()),
+                    },
+                    Some(UpdateReport {
+                        version: plan.to_version,
+                        state: UpdateState::Succeeded,
+                        reason: clip_reason(&summary),
+                    }),
+                );
+                let _ = self
+                    .hooks
+                    .run_post_update(&hook_ctx, HookOutcome::Committed);
+                HelperOutcome {
+                    state: UpdateState::Succeeded,
+                    active_version: plan.to_version,
+                    reboot_required,
+                    timings,
+                    reason: None,
+                    event: UpdateEvent::UpdateSucceeded {
+                        from_version: plan.from_version,
+                        to_version: plan.to_version,
+                        timings,
+                        package_sha256: Some(plan.expected_sha256),
+                        at: finished_at,
+                    },
+                }
+            }
+            Err(missing) => self.rollback_and_finish(
+                &mut tx,
+                &cache,
+                &journal,
+                &history,
+                &hook_ctx,
+                total_start,
+                plan.download_ms,
+                install_ms,
+                format!("commit timed out: {missing}"),
+            ),
+        }
+    }
+
+    /// Recovers from an interrupted update (such as power loss or unexpected
+    /// reboot at any transaction phase), converging the host to either a
+    /// healthy `N+1` or a restored `N` — never leaving the host without a
+    /// running agent.
+    ///
+    /// Returns `Ok(None)` if no incomplete update transaction exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the transaction journal cannot be read.
+    pub fn recover_interrupted(
+        &mut self,
+        data_dir: &Path,
+        msi_timeout: Duration,
+    ) -> io::Result<Option<HelperOutcome>> {
+        let journal = TransactionJournal::in_dir(data_dir);
+        let Some(mut tx) = journal.load()? else {
+            return Ok(None);
+        };
+        if tx.is_terminal() {
+            let _ = journal.clear();
+            return Ok(None);
+        }
+
+        let total_start = self.clock.monotonic().0;
+        let cache = RollbackCache::new(data_dir);
+        let history = UpdateHistoryStore::in_dir(data_dir);
+        let hook_ctx = HookContext {
+            from_version: tx.from_version,
+            to_version: tx.to_version,
+            data_dir: data_dir.to_path_buf(),
+            package_path: tx.staged_msi.clone(),
+            is_downgrade: tx.to_version < tx.from_version,
+            now: self.now_ts(),
+        };
+
+        let outcome = match tx.phase.clone() {
+            TransactionPhase::Staging | TransactionPhase::Snapshotted => {
+                // Old version N was never stopped or overwritten: clean up staging/snapshot
+                // and make sure N is running.
+                let _ = fs::remove_file(&tx.staged_msi);
+                let _ = cache.clear_snapshot();
+                if !self.services.is_running(AGENT_SERVICE).unwrap_or(false) {
+                    let _ = self
+                        .services
+                        .start_service(AGENT_SERVICE, self.service_timeout);
+                }
+                let _ = self
+                    .services
+                    .start_service(WATCHDOG_SERVICE, self.service_timeout);
+                let finished_at = self.now_ts();
+                let timings = UpdateTimings {
+                    total_ms: self.elapsed_ms(total_start),
+                    ..UpdateTimings::default()
+                };
+                let reason =
+                    "recovered after power loss before install; stayed on previous version"
+                        .to_owned();
+                tx.phase = TransactionPhase::Failed {
+                    reason: reason.clone(),
+                };
+                let _ = journal.save(&tx);
+                let _ = journal.clear();
+                let _ = history.record(
+                    LocalUpdateRecord {
+                        from_version: tx.from_version,
+                        to_version: tx.to_version,
+                        state: UpdateState::Failed,
+                        source: UpdateSource::SelfUpdate,
+                        started_at: tx.started_at,
+                        finished_at,
+                        timings,
+                        rollout: tx.rollout,
+                        package_sha256: Some(tx.package_sha256),
+                        reason: Some(reason.clone()),
+                    },
+                    Some(UpdateReport {
+                        version: tx.to_version,
+                        state: UpdateState::Failed,
+                        reason: clip_reason(&reason),
+                    }),
+                );
+                let _ = self.hooks.run_post_update(&hook_ctx, HookOutcome::Failed);
+                HelperOutcome {
+                    state: UpdateState::Failed,
+                    active_version: tx.from_version,
+                    reboot_required: false,
+                    timings,
+                    reason: Some(reason.clone()),
+                    event: UpdateEvent::UpdateFailed {
+                        from_version: tx.from_version,
+                        to_version: tx.to_version,
+                        timings,
+                        reason,
+                        at: finished_at,
+                    },
+                }
+            }
+            TransactionPhase::StoppingService
+            | TransactionPhase::Installing
+            | TransactionPhase::VerifyingCommit { .. } => {
+                let commit_timeout_secs = match &tx.phase {
+                    TransactionPhase::VerifyingCommit {
+                        commit_timeout_secs,
+                        ..
+                    } => *commit_timeout_secs,
+                    _ => 600,
+                };
+                // Determine whether N+1 is actually installed and healthy; otherwise roll back to N.
+                let installed = self.services.installed_version();
+                if installed == Some(tx.to_version) {
+                    if !self.services.is_running(AGENT_SERVICE).unwrap_or(false) {
+                        let _ = self
+                            .services
+                            .start_service(AGENT_SERVICE, self.service_timeout);
+                    }
+                    let _ = self
+                        .services
+                        .start_service(WATCHDOG_SERVICE, self.service_timeout);
+                    let probe_start = self.clock.monotonic().0;
+                    let installed_at = self.now_ts();
+                    let timeout = Duration::from_secs(u64::from(commit_timeout_secs));
+                    if self
+                        .await_commit(tx.to_version, installed_at, probe_start, timeout)
+                        .is_ok()
+                    {
+                        let timings = UpdateTimings {
+                            total_ms: self.elapsed_ms(total_start),
+                            commit_ms: self.elapsed_ms(probe_start),
+                            ..UpdateTimings::default()
+                        };
+                        if tx.staged_msi.is_file() {
+                            let _ = cache.cache_previous_msi(
+                                tx.to_version,
+                                &tx.staged_msi,
+                                self.now_ts(),
+                            );
+                            let _ = fs::remove_file(&tx.staged_msi);
+                        }
+                        let _ = cache.clear_snapshot();
+                        tx.phase = TransactionPhase::Committed;
+                        let _ = journal.save(&tx);
+                        let _ = journal.clear();
+                        let finished_at = self.now_ts();
+                        let summary =
+                            format!("committed after power-loss recovery: {}", timings.summary());
+                        let _ = history.record(
+                            LocalUpdateRecord {
+                                from_version: tx.from_version,
+                                to_version: tx.to_version,
+                                state: UpdateState::Succeeded,
+                                source: UpdateSource::SelfUpdate,
+                                started_at: tx.started_at,
+                                finished_at,
+                                timings,
+                                rollout: tx.rollout,
+                                package_sha256: Some(tx.package_sha256),
+                                reason: Some(summary.clone()),
+                            },
+                            Some(UpdateReport {
+                                version: tx.to_version,
+                                state: UpdateState::Succeeded,
+                                reason: clip_reason(&summary),
+                            }),
+                        );
+                        let _ = self
+                            .hooks
+                            .run_post_update(&hook_ctx, HookOutcome::Committed);
+                        return Ok(Some(HelperOutcome {
+                            state: UpdateState::Succeeded,
+                            active_version: tx.to_version,
+                            reboot_required: false,
+                            timings,
+                            reason: None,
+                            event: UpdateEvent::UpdateSucceeded {
+                                from_version: tx.from_version,
+                                to_version: tx.to_version,
+                                timings,
+                                package_sha256: Some(tx.package_sha256),
+                                at: finished_at,
+                            },
+                        }));
+                    }
+                }
+                // Either N+1 was not cleanly installed or failed health checks: roll back to N.
+                self.rollback_with_timeout(
+                    &mut tx,
+                    &cache,
+                    &journal,
+                    &history,
+                    &hook_ctx,
+                    total_start,
+                    0,
+                    0,
+                    "recovered after power loss during update".to_owned(),
+                    msi_timeout,
+                )
+            }
+            TransactionPhase::RollingBack { reason } => self.rollback_with_timeout(
+                &mut tx,
+                &cache,
+                &journal,
+                &history,
+                &hook_ctx,
+                total_start,
+                0,
+                0,
+                reason,
+                msi_timeout,
+            ),
+            TransactionPhase::Committed
+            | TransactionPhase::RolledBack { .. }
+            | TransactionPhase::Failed { .. } => {
+                let _ = journal.clear();
+                return Ok(None);
+            }
+        };
+
+        Ok(Some(outcome))
+    }
+
+    fn await_commit(
+        &mut self,
+        expected_version: AgentVersion,
+        installed_at: Timestamp,
+        commit_start: u64,
+        commit_timeout: Duration,
+    ) -> Result<(), String> {
+        let timeout_micros = u64::try_from(commit_timeout.as_micros()).unwrap_or(u64::MAX);
+        loop {
+            let health = self.probe.probe(expected_version, installed_at);
+            if health.running && health.checked_in && health.self_tests {
+                return Ok(());
+            }
+            let elapsed_micros = self.clock.monotonic().0.saturating_sub(commit_start);
+            if elapsed_micros >= timeout_micros {
+                let missing = [
+                    (!health.running).then_some("not running"),
+                    (!health.checked_in).then_some("no check-in"),
+                    (!health.self_tests).then_some("self-tests failed"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(", ");
+                return Err(missing);
+            }
+            let remaining_micros = timeout_micros.saturating_sub(elapsed_micros);
+            let step = Duration::from_micros(remaining_micros).min(self.commit_poll);
+            self.waiter.sleep(step);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_and_finish(
+        &mut self,
+        tx: &mut UpdateTransaction,
+        cache: &RollbackCache,
+        journal: &TransactionJournal,
+        history: &UpdateHistoryStore,
+        hook_ctx: &HookContext,
+        total_start: u64,
+        download_ms: u64,
+        install_ms: u64,
+        reason: String,
+    ) -> HelperOutcome {
+        self.rollback_with_timeout(
+            tx,
+            cache,
+            journal,
+            history,
+            hook_ctx,
+            total_start,
+            download_ms,
+            install_ms,
+            reason,
+            DEFAULT_MSI_TIMEOUT,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_with_timeout(
+        &mut self,
+        tx: &mut UpdateTransaction,
+        cache: &RollbackCache,
+        journal: &TransactionJournal,
+        history: &UpdateHistoryStore,
+        hook_ctx: &HookContext,
+        total_start: u64,
+        download_ms: u64,
+        install_ms: u64,
+        reason: String,
+        msi_timeout: Duration,
+    ) -> HelperOutcome {
+        let rollback_start = self.clock.monotonic().0;
+        tx.phase = TransactionPhase::RollingBack {
+            reason: reason.clone(),
+        };
+        let _ = journal.save(tx);
+
+        // Stop services before reinstalling cached previous MSI and restoring snapshot.
+        let _ = self
+            .services
+            .stop_service(WATCHDOG_SERVICE, self.service_timeout);
+        let _ = self
+            .services
+            .stop_service(AGENT_SERVICE, self.service_timeout);
+
+        let mut rollback_errors = Vec::new();
+        // Reinstall cached previous MSI if installed version is not already `from_version`,
+        // or always reinstall if cached previous MSI exists to guarantee clean binaries.
+        match cache.previous_msi() {
+            Ok(Some(prev)) => {
+                match self
+                    .msi
+                    .run_msi(&prev.path, MsiInstallMode::Reinstall, msi_timeout)
+                {
+                    Ok(code) if code.is_success() => {}
+                    Ok(code) => rollback_errors.push(format!("previous MSI {code}")),
+                    Err(e) => rollback_errors.push(format!("previous MSI failed: {e}")),
+                }
+            }
+            Ok(None) => {
+                // If previous binaries are still intact (e.g. msiexec rolled back its own
+                // transaction), restoring the store snapshot + restarting N is still viable.
+                if self.services.installed_version() != Some(tx.from_version) {
+                    rollback_errors.push("no cached previous MSI available".to_owned());
+                }
+            }
+            Err(e) => rollback_errors.push(format!("cached previous MSI invalid: {e}")),
+        }
+
+        if let Err(e) = cache.restore_snapshot() {
+            rollback_errors.push(format!("store snapshot restore failed: {e}"));
+        }
+
+        if let Err(e) = self
+            .services
+            .start_service(AGENT_SERVICE, self.service_timeout)
+        {
+            rollback_errors.push(format!("restart {AGENT_SERVICE} failed: {e}"));
+        }
+        let _ = self
+            .services
+            .start_service(WATCHDOG_SERVICE, self.service_timeout);
+        let _ = fs::remove_file(&tx.staged_msi);
+
+        let commit_ms = self.elapsed_ms(rollback_start);
+        let total_ms = self.elapsed_ms(total_start);
+        let timings = UpdateTimings {
+            total_ms,
+            download_ms,
+            install_ms,
+            commit_ms,
+        };
+        let finished_at = self.now_ts();
+
+        if rollback_errors.is_empty() {
+            let full_reason = format!("{reason}; rolled back cleanly ({})", timings.summary());
+            tx.phase = TransactionPhase::RolledBack {
+                reason: full_reason.clone(),
+            };
+            let _ = journal.save(tx);
+            let _ = journal.clear();
+            let _ = history.record(
+                LocalUpdateRecord {
+                    from_version: tx.from_version,
+                    to_version: tx.to_version,
+                    state: UpdateState::RolledBack,
+                    source: UpdateSource::SelfUpdate,
+                    started_at: tx.started_at,
+                    finished_at,
+                    timings,
+                    rollout: tx.rollout,
+                    package_sha256: Some(tx.package_sha256),
+                    reason: Some(full_reason.clone()),
+                },
+                Some(UpdateReport {
+                    version: tx.to_version,
+                    state: UpdateState::RolledBack,
+                    reason: clip_reason(&full_reason),
+                }),
+            );
+            let _ = self
+                .hooks
+                .run_post_update(hook_ctx, HookOutcome::RolledBack);
+            HelperOutcome {
+                state: UpdateState::RolledBack,
+                active_version: tx.from_version,
+                reboot_required: false,
+                timings,
+                reason: Some(full_reason.clone()),
+                event: UpdateEvent::UpdateRolledBack {
+                    from_version: tx.from_version,
+                    to_version: tx.to_version,
+                    timings,
+                    reason: full_reason,
+                    at: finished_at,
+                },
+            }
+        } else {
+            let full_reason = format!(
+                "{reason}; rollback errors: {} ({})",
+                rollback_errors.join("; "),
+                timings.summary()
+            );
+            tx.phase = TransactionPhase::Failed {
+                reason: full_reason.clone(),
+            };
+            let _ = journal.save(tx);
+            let _ = journal.clear();
+            let _ = history.record(
+                LocalUpdateRecord {
+                    from_version: tx.from_version,
+                    to_version: tx.to_version,
+                    state: UpdateState::Failed,
+                    source: UpdateSource::SelfUpdate,
+                    started_at: tx.started_at,
+                    finished_at,
+                    timings,
+                    rollout: tx.rollout,
+                    package_sha256: Some(tx.package_sha256),
+                    reason: Some(full_reason.clone()),
+                },
+                Some(UpdateReport {
+                    version: tx.to_version,
+                    state: UpdateState::Failed,
+                    reason: clip_reason(&full_reason),
+                }),
+            );
+            let _ = self.hooks.run_post_update(hook_ctx, HookOutcome::Failed);
+            HelperOutcome {
+                state: UpdateState::Failed,
+                active_version: self.services.installed_version().unwrap_or(tx.from_version),
+                reboot_required: false,
+                timings,
+                reason: Some(full_reason.clone()),
+                event: UpdateEvent::UpdateFailed {
+                    from_version: tx.from_version,
+                    to_version: tx.to_version,
+                    timings,
+                    reason: full_reason,
+                    at: finished_at,
+                },
+            }
+        }
+    }
+
+    fn finish_failed(
+        &self,
+        plan: &HelperPlan,
+        history: &UpdateHistoryStore,
+        journal: &TransactionJournal,
+        started_at: Timestamp,
+        timings: UpdateTimings,
+        reason: String,
+    ) -> HelperOutcome {
+        let _ = journal.clear();
+        let finished_at = self.now_ts();
+        let full_reason = format!("{reason} ({})", timings.summary());
+        let _ = history.record(
+            LocalUpdateRecord {
+                from_version: plan.from_version,
+                to_version: plan.to_version,
+                state: UpdateState::Failed,
+                source: UpdateSource::SelfUpdate,
+                started_at,
+                finished_at,
+                timings,
+                rollout: plan.rollout,
+                package_sha256: Some(plan.expected_sha256),
+                reason: Some(full_reason.clone()),
+            },
+            Some(UpdateReport {
+                version: plan.to_version,
+                state: UpdateState::Failed,
+                reason: clip_reason(&full_reason),
+            }),
+        );
+        HelperOutcome {
+            state: UpdateState::Failed,
+            active_version: plan.from_version,
+            reboot_required: false,
+            timings,
+            reason: Some(full_reason.clone()),
+            event: UpdateEvent::UpdateFailed {
+                from_version: plan.from_version,
+                to_version: plan.to_version,
+                timings,
+                reason: full_reason,
+                at: finished_at,
+            },
+        }
+    }
+}
+
+fn read_and_wipe_token(path: &Path) -> io::Result<String> {
+    let raw = fs::read_to_string(path)?;
+    // Overwrite and remove the token file immediately after reading.
+    let zeros = vec![b'0'; raw.len()];
+    let _ = fs::write(path, zeros);
+    let _ = fs::remove_file(path);
+    Ok(raw.trim().to_owned())
+}
+
+/// File written on every authenticated check-in so `palisade-updater` can
+/// verify that the newly installed agent checked in after `installed_at`.
+pub const CHECKIN_MARKER_FILE: &str = "last-checkin.json";
+
+#[derive(Serialize, Deserialize)]
+struct CheckInMarker {
+    version: AgentVersion,
+    at: Timestamp,
+}
+
+/// Records an authenticated check-in marker in `<data_dir>/update/last-checkin.json`.
+pub fn record_checkin_marker(data_dir: &Path, version: AgentVersion, at: Timestamp) {
+    let path = data_dir.join("update").join(CHECKIN_MARKER_FILE);
+    if let Ok(bytes) = serde_json::to_vec(&CheckInMarker { version, at }) {
+        let _ = write_atomic(&path, &bytes);
+    }
+}
+
+/// Returns whether `version` has recorded an authenticated check-in at or after `since`.
+#[must_use]
+pub fn has_checked_in_since(data_dir: &Path, version: AgentVersion, since: Timestamp) -> bool {
+    fs::read(data_dir.join("update").join(CHECKIN_MARKER_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<CheckInMarker>(&b).ok())
+        .is_some_and(|m| m.version == version && m.at >= since)
+}

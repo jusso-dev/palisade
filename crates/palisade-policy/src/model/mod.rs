@@ -50,6 +50,7 @@ pub use precedence::{AllowTiebreak, PrecedenceOptions, PriorityDirection, TierTi
 pub use settings::{
     AdvancedValue, CaseSensitivityFamily, CommsEndpoint, CommsSettings, ControlLevel, EndpointMode,
     FileUploadSettings, GroupResolutionOffline, MeteredPolicy, PolicySettings, TimeZoneBasis,
+    UpdateMode, UpdateRestartPolicy, UpdateSettings, UpdateTarget, UpdateWindow,
 };
 pub use tree::{
     Cadence, CostClass, Criterion, Field, FieldClass, MAX_KEY_BITS, MAX_SIGNATURE_INDEX, Match,

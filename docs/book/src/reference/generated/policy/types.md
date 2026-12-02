@@ -710,6 +710,26 @@ How a deny rule treats a result it cannot decide (#32, #35).
 | `no_match` | The rule does not apply. The default. |
 | `match` | The rule applies, so the deny blocks. |
 
+## UpdateMode
+
+How the agent applies software updates (`update.mode`, #66).
+
+| Value | Meaning |
+|---|---|
+| `off` | Never self-update. |
+| `manual` | Only install when an administrator explicitly requests an update for this device. |
+| `auto` | Follow staged rollouts automatically. |
+
+## UpdateRestartPolicy
+
+How an update that requires a reboot handles restarts (`update.restart_policy`, #66).
+
+| Value | Meaning |
+|---|---|
+| `never` | Never trigger a reboot automatically. |
+| `prompt_user` | Prompt the signed-in user to reboot. |
+| `force_in_window` | Force a reboot inside the configured maintenance window. |
+
 ## Upload
 
 When an event is sent to the server.

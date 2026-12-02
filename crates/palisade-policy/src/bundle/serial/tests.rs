@@ -32,13 +32,14 @@ const NOT_IN_BUNDLES: &[&str] = &[
     "risk_rating",
     "compensating_controls",
     "exception",
-    // `RuleSource`, only reachable as `Metadata.source`.
+    // `RuleSource`, only reachable as `Metadata.source` (`manual` is also an
+    // `UpdateMode` variant so it has a bundle key, while `Metadata` itself is
+    // still refused by `Error::ServerOnly`, just like `source` and `tags`).
     "api",
     "approval_request",
     "catalogue",
     "import",
     "learned",
-    "manual",
     "recommendation",
 ];
 

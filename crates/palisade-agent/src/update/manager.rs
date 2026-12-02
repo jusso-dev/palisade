@@ -1,0 +1,821 @@
+//! Agent-side update coordinator wired into the check-in loop (#66).
+//!
+//! [`UpdateManager`] connects check-in [`UpdateOffer`] replies and signed
+//! policy `update.*` settings to the portable update state machine, resumable
+//! package downloader, MSI Authenticode + publisher pin verifier, updater
+//! helper launcher, local 20-entry update history ring, and [`UpdateReport`]
+//! delivery back to the management server.
+
+#![forbid(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use palisade_core::platform::Clock;
+use palisade_policy::model::UpdateSettings;
+use palisade_proto::events::{HostId, Timestamp};
+use palisade_proto::pki::UpdateRootPointer;
+use palisade_proto::update::{
+    AgentVersion, Arch, MAX_MANIFEST_BYTES, MAX_ROOT_BYTES, PACKAGE_CHUNK, PATH_UPDATE_MANIFEST,
+    PATH_UPDATE_PACKAGE, PATH_UPDATE_ROOT, SignedManifest, UpdateManifest, UpdateOffer,
+    UpdateReport, UpdateState,
+};
+
+use super::authenticode::{FileidMsiVerifier, PackageVerifier, PublisherPin};
+use super::helper::{
+    DEFAULT_MSI_TIMEOUT, HelperPlan, MsiInstallMode, record_checkin_marker, stage_helper_binary,
+};
+use super::history::{
+    ExternalUpdateEvent, LocalUpdateRecord, UpdateEvent, UpdateHistoryStore, UpdateSource,
+    UpdateTimings, clip_reason,
+};
+use super::snapshot::RollbackCache;
+use super::{
+    Blocked, DeviceState, Downloaded, Downloader, FileStaging, Installer, PlanInput, Unsupported,
+    UpdatePolicy, download, install_verified, plan,
+};
+use crate::comms::transport::Client;
+
+/// Network transport for fetching update root, signed manifest, and package chunks.
+#[allow(async_fn_in_trait)]
+pub trait UpdateTransport {
+    /// Fetches `/v1/update/root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic message on transport or HTTP error.
+    async fn fetch_root(&self) -> Result<Vec<u8>, String>;
+
+    /// Fetches `/v1/update/manifest?version=<v>&arch=<a>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic message on transport or HTTP error.
+    async fn fetch_manifest(&self, version: AgentVersion, arch: Arch) -> Result<Vec<u8>, String>;
+
+    /// Fetches `/v1/update/package?version=<v>&arch=<a>&offset=<offset>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic message on transport or HTTP error.
+    async fn fetch_package_chunk(
+        &self,
+        version: AgentVersion,
+        arch: Arch,
+        offset: u64,
+        max: usize,
+    ) -> Result<Vec<u8>, String>;
+}
+
+/// [`UpdateTransport`] backed by the agent's mTLS check-in [`Client`].
+#[derive(Clone, Debug)]
+pub struct ClientUpdateTransport(pub Client);
+
+fn arch_query(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X86_64 => "x86_64",
+        Arch::Aarch64 => "aarch64",
+    }
+}
+
+impl UpdateTransport for ClientUpdateTransport {
+    async fn fetch_root(&self) -> Result<Vec<u8>, String> {
+        let resp = self
+            .0
+            .request("GET", PATH_UPDATE_ROOT, None, MAX_ROOT_BYTES)
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status != 200 {
+            return Err(format!(
+                "GET {PATH_UPDATE_ROOT} returned HTTP {}",
+                resp.status
+            ));
+        }
+        Ok(resp.body)
+    }
+
+    async fn fetch_manifest(&self, version: AgentVersion, arch: Arch) -> Result<Vec<u8>, String> {
+        let path = format!(
+            "{PATH_UPDATE_MANIFEST}?version={version}&arch={}",
+            arch_query(arch)
+        );
+        let resp = self
+            .0
+            .request("GET", &path, None, MAX_MANIFEST_BYTES)
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status != 200 {
+            return Err(format!("GET {path} returned HTTP {}", resp.status));
+        }
+        Ok(resp.body)
+    }
+
+    async fn fetch_package_chunk(
+        &self,
+        version: AgentVersion,
+        arch: Arch,
+        offset: u64,
+        max: usize,
+    ) -> Result<Vec<u8>, String> {
+        let path = format!(
+            "{PATH_UPDATE_PACKAGE}?version={version}&arch={}&offset={offset}",
+            arch_query(arch)
+        );
+        let limit = max.min(PACKAGE_CHUNK);
+        let resp = self
+            .0
+            .request("GET", &path, None, limit)
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status != 200 {
+            return Err(format!("GET {path} returned HTTP {}", resp.status));
+        }
+        Ok(resp.body)
+    }
+}
+
+/// Probes current device conditions for update pre-flight checks.
+pub trait DeviceStateProbe: Send + Sync {
+    /// Returns the device's current local day/hour, free disk, battery, reboot
+    /// and do-not-disturb state at `now`.
+    fn probe(&self, data_dir: &Path, now: Timestamp) -> DeviceState;
+}
+
+/// Portable default [`DeviceStateProbe`] deriving UTC day/hour from `now`
+/// (with no wall-clock calls) and assuming mains power when battery telemetry
+/// is unavailable.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultDeviceProbe;
+
+impl DeviceStateProbe for DefaultDeviceProbe {
+    fn probe(&self, _data_dir: &Path, now: Timestamp) -> DeviceState {
+        let secs = now.unix_micros().div_euclid(1_000_000);
+        let days_since_epoch = secs.div_euclid(86_400);
+        // 1970-01-01 was Thursday (day index 3 where Monday = 0).
+        let day = u8::try_from((days_since_epoch + 3).rem_euclid(7)).unwrap_or(0);
+        let hour = u8::try_from(secs.rem_euclid(86_400).div_euclid(3_600)).unwrap_or(0);
+        DeviceState {
+            day,
+            hour,
+            free_disk: 1 << 30,
+            battery_pct: None,
+            on_mains: true,
+            reboot_pending: false,
+            do_not_disturb: false,
+        }
+    }
+}
+
+/// Launches the standalone `palisade-updater` helper from a temporary
+/// SYSTEM-only directory to apply the verified staged MSI.
+#[derive(Clone, Debug)]
+pub struct HelperLauncherInstaller {
+    data_dir: PathBuf,
+    helper_exe: PathBuf,
+    from_version: AgentVersion,
+    staged_msi: Option<PathBuf>,
+    publisher_pin: PublisherPin,
+    commit_timeout_secs: u32,
+    rollout: Option<palisade_proto::events::Uuid7>,
+    unlock_token_file: Option<PathBuf>,
+    download_ms: u64,
+}
+
+impl HelperLauncherInstaller {
+    /// Creates a launcher pointing at `helper_exe` (typically next to
+    /// `palisade-agent.exe` in `Program Files\Palisade\palisade-updater.exe`).
+    #[must_use]
+    pub fn new(
+        data_dir: impl Into<PathBuf>,
+        helper_exe: impl Into<PathBuf>,
+        from_version: AgentVersion,
+        publisher_pin: PublisherPin,
+        commit_timeout_secs: u32,
+    ) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            helper_exe: helper_exe.into(),
+            from_version,
+            staged_msi: None,
+            publisher_pin,
+            commit_timeout_secs,
+            rollout: None,
+            unlock_token_file: None,
+            download_ms: 0,
+        }
+    }
+
+    /// Overrides the staged MSI path (defaults to `<data_dir>/update/staging/palisade-<version>.msi`).
+    #[must_use]
+    pub fn with_staged_msi(mut self, path: impl Into<PathBuf>) -> Self {
+        self.staged_msi = Some(path.into());
+        self
+    }
+
+    /// Sets the active rollout ID and download duration for the helper plan.
+    #[must_use]
+    pub const fn with_context(
+        mut self,
+        rollout: Option<palisade_proto::events::Uuid7>,
+        download_ms: u64,
+    ) -> Self {
+        self.rollout = rollout;
+        self.download_ms = download_ms;
+        self
+    }
+
+    /// Attaches a SYSTEM-only file containing an authorised tamper-protection
+    /// unlock token for the helper to redeem before stopping the service.
+    #[must_use]
+    pub fn with_unlock_token_file(mut self, path: PathBuf) -> Self {
+        self.unlock_token_file = Some(path);
+        self
+    }
+}
+
+impl Installer for HelperLauncherInstaller {
+    fn install(&mut self, manifest: &UpdateManifest) -> Result<(), String> {
+        if !self.helper_exe.is_file() {
+            return Err(format!(
+                "updater helper binary not found at {}",
+                self.helper_exe.display()
+            ));
+        }
+        let staged_msi = self.staged_msi.clone().unwrap_or_else(|| {
+            RollbackCache::new(&self.data_dir)
+                .staging_dir()
+                .join(format!("palisade-{}.msi", manifest.version))
+        });
+        let run_id = format!(
+            "v{}-{}",
+            manifest.version.to_string().replace('.', "_"),
+            std::process::id()
+        );
+        let staged_helper = stage_helper_binary(&self.data_dir, &self.helper_exe, &run_id)
+            .map_err(|e| format!("cannot stage updater helper: {e}"))?;
+        let plan_path = staged_helper.with_file_name("plan.json");
+        let plan = HelperPlan {
+            data_dir: self.data_dir.clone(),
+            from_version: self.from_version,
+            to_version: manifest.version,
+            rollout: self.rollout,
+            staged_msi,
+            expected_size: manifest.size,
+            expected_sha256: manifest.sha256,
+            expected_sha512: manifest.sha512,
+            publisher_cn: self.publisher_pin.publisher_cn.clone(),
+            signer_spki_sha256: self.publisher_pin.signer_spki_sha256.clone(),
+            commit_timeout_secs: self.commit_timeout_secs,
+            msi_timeout_secs: u32::try_from(DEFAULT_MSI_TIMEOUT.as_secs()).unwrap_or(300),
+            install_mode: MsiInstallMode::MajorUpgrade,
+            unlock_token_file: self.unlock_token_file.clone(),
+            download_ms: self.download_ms,
+        };
+        plan.save(&plan_path)
+            .map_err(|e| format!("cannot write helper plan: {e}"))?;
+
+        Command::new(&staged_helper)
+            .arg("--apply")
+            .arg(&plan_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("cannot spawn updater helper: {e}"))?;
+        Ok(())
+    }
+
+    fn roll_back(&mut self) -> Result<(), String> {
+        if !self.helper_exe.is_file() {
+            return Err(format!(
+                "updater helper binary not found at {}",
+                self.helper_exe.display()
+            ));
+        }
+        Command::new(&self.helper_exe)
+            .arg("--recover")
+            .arg(&self.data_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("cannot spawn updater recovery: {e}"))?;
+        Ok(())
+    }
+}
+
+struct ChunkDownloader<'a, T> {
+    transport: &'a T,
+    version: AgentVersion,
+    arch: Arch,
+}
+
+impl<T: UpdateTransport> Downloader for ChunkDownloader<'_, T> {
+    async fn fetch(&self, offset: u64, max: usize) -> Result<Vec<u8>, String> {
+        self.transport
+            .fetch_package_chunk(self.version, self.arch, offset, max)
+            .await
+    }
+}
+
+/// Callback receiving structured [`UpdateEvent`]s.
+pub type UpdateEventSink = Arc<dyn Fn(UpdateEvent) + Send + Sync>;
+
+/// Coordinates check-in update offers, signed policy settings, downloads,
+/// Authenticode verification, helper handoff, local history, and reports.
+pub struct UpdateManager {
+    data_dir: PathBuf,
+    device: HostId,
+    running: AgentVersion,
+    arch: Option<Arch>,
+    policy: UpdatePolicy,
+    publisher_pin: PublisherPin,
+    history: UpdateHistoryStore,
+    clock: Arc<dyn Clock + Send + Sync>,
+    verifier: Box<dyn PackageVerifier>,
+    installer: Box<dyn Installer + Send + Sync>,
+    device_probe: Box<dyn DeviceStateProbe>,
+    cached_root: Option<(UpdateRootPointer, Vec<u8>)>,
+    pending_report: Option<UpdateReport>,
+    last_reported: Option<UpdateReport>,
+    admin_requested: bool,
+    downgrade_authorised: bool,
+    event_sink: Option<UpdateEventSink>,
+}
+
+impl std::fmt::Debug for UpdateManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateManager")
+            .field("data_dir", &self.data_dir)
+            .field("device", &self.device)
+            .field("running", &self.running)
+            .field("arch", &self.arch)
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl UpdateManager {
+    /// Creates an [`UpdateManager`] backed by `data_dir` with fail-closed
+    /// defaults (`Mode::Manual`, pinned `"Palisade Project"` publisher,
+    /// [`FileidMsiVerifier`], and [`Unsupported`] installer unless overridden).
+    #[must_use]
+    pub fn new(
+        data_dir: impl Into<PathBuf>,
+        device: HostId,
+        running: AgentVersion,
+        clock: Arc<dyn Clock + Send + Sync>,
+    ) -> Self {
+        let data_dir = data_dir.into();
+        let history = UpdateHistoryStore::in_dir(&data_dir);
+        let pending_report = history.load().ok().and_then(|s| s.pending_report);
+        Self {
+            data_dir,
+            device,
+            running,
+            arch: Arch::current(),
+            policy: UpdatePolicy::default(),
+            publisher_pin: PublisherPin::by_cn("Palisade Project"),
+            history,
+            clock,
+            verifier: Box::new(FileidMsiVerifier),
+            installer: Box::new(Unsupported),
+            device_probe: Box::new(DefaultDeviceProbe),
+            cached_root: None,
+            pending_report,
+            last_reported: None,
+            admin_requested: false,
+            downgrade_authorised: false,
+            event_sink: None,
+        }
+    }
+
+    /// Overrides the target architecture (primarily for cross-platform tests).
+    #[must_use]
+    pub const fn with_arch(mut self, arch: Option<Arch>) -> Self {
+        self.arch = arch;
+        self
+    }
+
+    /// Sets the Authenticode publisher pin verified before installing any MSI.
+    #[must_use]
+    pub fn with_publisher_pin(mut self, pin: PublisherPin) -> Self {
+        self.publisher_pin = pin;
+        self
+    }
+
+    /// Sets the package Authenticode verifier.
+    #[must_use]
+    pub fn with_verifier(mut self, verifier: Box<dyn PackageVerifier>) -> Self {
+        self.verifier = verifier;
+        self
+    }
+
+    /// Sets the installer backend.
+    #[must_use]
+    pub fn with_installer(mut self, installer: Box<dyn Installer + Send + Sync>) -> Self {
+        self.installer = installer;
+        self
+    }
+
+    /// Sets the device pre-flight probe.
+    #[must_use]
+    pub fn with_device_probe(mut self, probe: Box<dyn DeviceStateProbe>) -> Self {
+        self.device_probe = probe;
+        self
+    }
+
+    /// Attaches a sink notified on every [`UpdateEvent`].
+    #[must_use]
+    pub fn with_event_sink(mut self, sink: UpdateEventSink) -> Self {
+        self.event_sink = Some(sink);
+        self
+    }
+
+    /// Architecture advertised in check-in requests.
+    #[must_use]
+    pub const fn arch(&self) -> Option<Arch> {
+        self.arch
+    }
+
+    /// Active update policy derived from signed policy delivery.
+    #[must_use]
+    pub const fn policy(&self) -> &UpdatePolicy {
+        &self.policy
+    }
+
+    /// Accesses the local 20-entry update history store.
+    #[must_use]
+    pub const fn history(&self) -> &UpdateHistoryStore {
+        &self.history
+    }
+
+    /// Marks an explicit administrator update request (needed for `Mode::Manual`).
+    pub const fn set_admin_requested(&mut self, requested: bool) {
+        self.admin_requested = requested;
+    }
+
+    /// Records whether a verified #222 downgrade unlock token authorises downgrading.
+    pub const fn set_downgrade_authorised(&mut self, authorised: bool) {
+        self.downgrade_authorised = authorised;
+    }
+
+    /// Applies signed `update.*` settings from the active policy bundle.
+    /// Absent settings revert to fail-closed [`UpdatePolicy::default`].
+    pub fn apply_policy(&mut self, settings: Option<&UpdateSettings>) {
+        self.policy = settings.map_or_else(UpdatePolicy::default, UpdatePolicy::from_settings);
+    }
+
+    /// Enforces `update.block_external_updates` for an externally initiated
+    /// update, emitting [`UpdateEvent::ExternalUpdateBlocked`] when refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::ExternalUpdateBlocked`] when policy blocks external
+    /// updates and no authorised unlock/update token was presented.
+    pub fn check_external_update_gate(
+        &self,
+        has_authorised_token: bool,
+        now: Timestamp,
+    ) -> Result<(), super::ExternalUpdateBlocked> {
+        match super::check_external_update_allowed(&self.policy, has_authorised_token) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.emit(UpdateEvent::ExternalUpdateBlocked {
+                    running_version: self.running,
+                    at: now,
+                });
+                Err(err)
+            }
+        }
+    }
+
+    /// Runs startup external-update detection, recording any unexplained
+    /// version change into the local 20-entry history ring and emitting
+    /// [`UpdateEvent::ExternalUpdateDetected`].
+    pub fn check_external_update_at_startup(
+        &mut self,
+        now: Timestamp,
+    ) -> Option<ExternalUpdateEvent> {
+        match self.history.detect_external_update(self.running, now) {
+            Ok(Some(event)) => {
+                if let Ok(state) = self.history.load() {
+                    self.pending_report = state.pending_report;
+                }
+                self.emit(UpdateEvent::ExternalUpdateDetected(event.clone()));
+                Some(event)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not check local update history at startup");
+                None
+            }
+        }
+    }
+
+    /// Called after an authenticated check-in succeeds (`200 OK`): writes the
+    /// commit-verification check-in marker and clears the delivered report.
+    pub fn on_checkin_succeeded(
+        &mut self,
+        server_time: Timestamp,
+        sent_report: Option<&UpdateReport>,
+    ) {
+        record_checkin_marker(&self.data_dir, self.running, server_time);
+        if let Some(sent) = sent_report
+            && self.pending_report.as_ref() == Some(sent)
+        {
+            self.pending_report = None;
+            let _ = self.history.set_pending_report(None);
+        }
+    }
+
+    /// Returns the next [`UpdateReport`] to attach to a check-in request,
+    /// reloading any terminal report persisted by `palisade-updater`.
+    #[must_use]
+    pub fn pending_report(&self) -> Option<UpdateReport> {
+        if self.pending_report.is_some() {
+            return self.pending_report.clone();
+        }
+        self.history.load().ok().and_then(|s| s.pending_report)
+    }
+
+    /// Handles an [`UpdateOffer`] delivered in a [`CheckInResponse`].
+    ///
+    /// Executes trust-root & manifest verification, policy/target/window
+    /// pre-flight, resumable chunked download, digest + Authenticode publisher
+    /// pin verification, and installer handoff. Returns the queued
+    /// [`UpdateReport`] (if state changed) to be sent on the next check-in.
+    pub async fn handle_offer(
+        &mut self,
+        offer: &UpdateOffer,
+        transport: &impl UpdateTransport,
+        pointer: Option<UpdateRootPointer>,
+        now: Timestamp,
+    ) -> Option<UpdateReport> {
+        let arch = self.arch?;
+        let started_mono = self.clock.monotonic().0;
+        let Some(pointer) = pointer else {
+            return self.queue_report(
+                offer.version,
+                UpdateState::Blocked,
+                Some("the trust set names no update root".to_owned()),
+            );
+        };
+
+        // 1. Fetch update root (cached per pointer).
+        let root_bytes = match &self.cached_root {
+            Some((cached_ptr, bytes)) if *cached_ptr == pointer => bytes.clone(),
+            _ => match transport.fetch_root().await {
+                Ok(bytes) => {
+                    self.cached_root = Some((pointer, bytes.clone()));
+                    bytes
+                }
+                Err(e) => {
+                    return self.queue_report(
+                        offer.version,
+                        UpdateState::Blocked,
+                        Some(format!("cannot fetch update root: {e}")),
+                    );
+                }
+            },
+        };
+
+        // 2. Fetch and decode signed manifest.
+        let manifest_bytes = match transport.fetch_manifest(offer.version, arch).await {
+            Ok(b) => b,
+            Err(e) => {
+                return self.queue_report(
+                    offer.version,
+                    UpdateState::Blocked,
+                    Some(format!("cannot fetch update manifest: {e}")),
+                );
+            }
+        };
+        let signed_manifest = match SignedManifest::decode(&manifest_bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                let reason = e.to_string();
+                self.record_terminal_failure(offer, now, started_mono, 0, &reason);
+                return self.queue_report(offer.version, UpdateState::Failed, Some(reason));
+            }
+        };
+
+        // 3. Plan against policy, trust root, anti-rollback, and pre-flight.
+        let previous = self.history.load().ok().and_then(|s| s.last_accepted());
+        let device_state = self.device_probe.probe(&self.data_dir, now);
+        let plan_input = PlanInput {
+            offer,
+            requested: self.admin_requested,
+            device: self.device,
+            running: self.running,
+            arch: Some(arch),
+            pointer: Some(pointer),
+            root: &root_bytes,
+            manifest: &signed_manifest,
+            previous,
+            downgrade_authorised: self.downgrade_authorised,
+            now,
+        };
+        let manifest = match plan(&self.policy, &device_state, &plan_input) {
+            Ok(None) => return None,
+            Ok(Some(m)) => m,
+            Err(Blocked::Refused(e)) => {
+                let reason = e.to_string();
+                self.record_terminal_failure(offer, now, started_mono, 0, &reason);
+                return self.queue_report(offer.version, UpdateState::Failed, Some(reason));
+            }
+            Err(blocked) => {
+                return self.queue_report(
+                    offer.version,
+                    UpdateState::Blocked,
+                    Some(blocked.to_string()),
+                );
+            }
+        };
+
+        // Persist accepted manifest marker for rollback/equivocation protection.
+        let accepted = signed_manifest.accepted(&manifest);
+        let _ = self.history.set_accepted(accepted);
+
+        // 4. Resumable chunked download + full SHA-256 & SHA-512 verification.
+        let cache = RollbackCache::new(&self.data_dir);
+        let staged_path = cache
+            .staging_dir()
+            .join(format!("palisade-{}.msi", manifest.version));
+        let mut staging = FileStaging::new(staged_path);
+        let dl_start = self.clock.monotonic().0;
+        let dl_client = ChunkDownloader {
+            transport,
+            version: manifest.version,
+            arch,
+        };
+        match download(&manifest, &mut staging, &dl_client).await {
+            Downloaded::Verified => {}
+            Downloaded::Interrupted(why) => {
+                return self.queue_report(
+                    manifest.version,
+                    UpdateState::Downloading,
+                    Some(format!("download interrupted: {why}")),
+                );
+            }
+            Downloaded::Corrupt => {
+                let reason = "downloaded package failed digest verification".to_owned();
+                let dl_ms = self.elapsed_ms(dl_start);
+                self.record_terminal_failure(offer, now, started_mono, dl_ms, &reason);
+                return self.queue_report(manifest.version, UpdateState::Failed, Some(reason));
+            }
+        }
+        let download_ms = self.elapsed_ms(dl_start);
+
+        // 5. Re-hash + MSI Authenticode & publisher pin verification + install handoff.
+        let install_start = self.clock.monotonic().0;
+        let result = install_verified(
+            &manifest,
+            &mut staging,
+            self.verifier.as_ref(),
+            &self.publisher_pin,
+            self.installer.as_mut(),
+        );
+        let install_ms = self.elapsed_ms(install_start);
+        match result {
+            Ok(_verified) => {
+                let timings = UpdateTimings {
+                    total_ms: self.elapsed_ms(started_mono),
+                    download_ms,
+                    install_ms,
+                    commit_ms: 0,
+                };
+                let summary = format!("installer started ({})", timings.summary());
+                let _ = self.history.record(
+                    LocalUpdateRecord {
+                        from_version: self.running,
+                        to_version: manifest.version,
+                        state: UpdateState::Installing,
+                        source: UpdateSource::SelfUpdate,
+                        started_at: now,
+                        finished_at: self.now_ts(),
+                        timings,
+                        rollout: Some(offer.rollout),
+                        package_sha256: Some(manifest.sha256),
+                        reason: Some(summary.clone()),
+                    },
+                    None,
+                );
+                self.admin_requested = false;
+                self.queue_report(manifest.version, UpdateState::Installing, Some(summary))
+            }
+            Err((state, reason)) => {
+                let timings = UpdateTimings {
+                    total_ms: self.elapsed_ms(started_mono),
+                    download_ms,
+                    install_ms,
+                    commit_ms: 0,
+                };
+                let full_reason = format!("{reason} ({})", timings.summary());
+                let finished_at = self.now_ts();
+                let _ = self.history.record(
+                    LocalUpdateRecord {
+                        from_version: self.running,
+                        to_version: manifest.version,
+                        state,
+                        source: UpdateSource::SelfUpdate,
+                        started_at: now,
+                        finished_at,
+                        timings,
+                        rollout: Some(offer.rollout),
+                        package_sha256: Some(manifest.sha256),
+                        reason: Some(full_reason.clone()),
+                    },
+                    None,
+                );
+                self.emit(UpdateEvent::UpdateFailed {
+                    from_version: self.running,
+                    to_version: manifest.version,
+                    timings,
+                    reason: full_reason.clone(),
+                    at: finished_at,
+                });
+                self.queue_report(manifest.version, state, Some(full_reason))
+            }
+        }
+    }
+
+    fn record_terminal_failure(
+        &self,
+        offer: &UpdateOffer,
+        started_at: Timestamp,
+        started_mono: u64,
+        download_ms: u64,
+        reason: &str,
+    ) {
+        let timings = UpdateTimings {
+            total_ms: self.elapsed_ms(started_mono),
+            download_ms,
+            install_ms: 0,
+            commit_ms: 0,
+        };
+        let finished_at = self.now_ts();
+        let _ = self.history.record(
+            LocalUpdateRecord {
+                from_version: self.running,
+                to_version: offer.version,
+                state: UpdateState::Failed,
+                source: UpdateSource::SelfUpdate,
+                started_at,
+                finished_at,
+                timings,
+                rollout: Some(offer.rollout),
+                package_sha256: None,
+                reason: Some(reason.to_owned()),
+            },
+            None,
+        );
+        self.emit(UpdateEvent::UpdateFailed {
+            from_version: self.running,
+            to_version: offer.version,
+            timings,
+            reason: reason.to_owned(),
+            at: finished_at,
+        });
+    }
+
+    fn queue_report(
+        &mut self,
+        version: AgentVersion,
+        state: UpdateState,
+        reason: Option<String>,
+    ) -> Option<UpdateReport> {
+        let report = UpdateReport {
+            version,
+            state,
+            reason: reason.as_deref().and_then(clip_reason),
+        };
+        if self.last_reported.as_ref() == Some(&report) {
+            return None;
+        }
+        self.last_reported = Some(report.clone());
+        self.pending_report = Some(report.clone());
+        let _ = self.history.set_pending_report(Some(report.clone()));
+        Some(report)
+    }
+
+    fn emit(&self, event: UpdateEvent) {
+        if let Some(sink) = &self.event_sink {
+            sink(event);
+        }
+    }
+
+    fn elapsed_ms(&self, start_mono: u64) -> u64 {
+        self.clock.monotonic().0.saturating_sub(start_mono) / 1_000
+    }
+
+    fn now_ts(&self) -> Timestamp {
+        let micros = self.clock.now_utc().0;
+        Timestamp::from_unix_micros(micros).unwrap_or(if micros < 0 {
+            Timestamp::MIN
+        } else {
+            Timestamp::MAX
+        })
+    }
+}
