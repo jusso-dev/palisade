@@ -80,6 +80,92 @@ async fn foreground_agent_adopts_group_learning_end_before_deadline() {
     exercise(&f, Some(&binary)).await;
 }
 
+/// An enrolled device still running its previous group's bundle uploads a
+/// version-only learning item after reassignment into the closing group.
+async fn upload_from_previous_group(
+    keys: &CeremonyFixture,
+    [admin, agent]: [u16; 2],
+    db: &Database,
+    source_group: Uuid7,
+    source: &Published,
+) {
+    let (tenant, group) = (keys.tenant, keys.group);
+    let uid = |id: Uuid7| Uuid::from_bytes(*id.as_bytes());
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO palisade.computer_group (tenant_id,id,name) VALUES ($1,$2,'Source')")
+        .bind(uid(tenant.0))
+        .bind(uid(source_group))
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    PgEnrolStore::new(db.clone())
+        .publish(tenant, source_group, source, SystemClock.now())
+        .await
+        .unwrap();
+    let (device, mtls) =
+        enroll_test_device(keys, admin, &keys.operator_token, source_group, 42).await;
+    let fetched = crate::common::grpc_client(&mtls, agent)
+        .await
+        .get_policy(palisade_proto::comms::grpc::PolicyRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fetched.envelope.as_slice(), source.envelope.as_ref());
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE palisade.device SET group_id=$3 WHERE tenant_id=$1 AND id=$2")
+        .bind(uid(tenant.0))
+        .bind(uid(device.0))
+        .bind(uid(group))
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Observe under the cached source policy after reassignment, then
+    // upload before fetching the destination policy. Even the observation
+    // time falls inside the destination membership and signed window.
+    let seen = SystemClock.now();
+    let candidate = json!({
+        "schema_version":"1.5.0","event_id":source_group,"event_type":"learning.item",
+        "category":"policy","action":"learn","outcome":"info","mode":"learning","severity":2,
+        "description":"A file was learned during a learning window.","ts":seen,"clock_synced":true,
+        "tenant_id":tenant,"host":{"id":device},"seq":0,
+        "file":{"object_type":"executable","path_normalised":r"C:\Program Files\Example\app.exe",
+            "hashes":{"sha256":"ab".repeat(32)},"device_type":"fixed","user_writable_location":false},
+        "learning":{"status":"learned","learn_as":"path_publisher_or_hash","location":"protected",
+            "count":1,"first_seen":seen,"window_revision":source.version}
+    });
+    let ack = send(mtls, agent, &crate::events::upload(&[candidate]))
+        .await
+        .unwrap();
+    assert_eq!(ack.status, 200);
+    assert_eq!(ack.json()["stored"], 1, "{}", ack.body);
+    let mut tx = db
+        .tenant_tx(&TenantScope::one(uid(tenant.0)))
+        .await
+        .unwrap();
+    let (stored_group, envelope): (Uuid, Value) = sqlx::query_as(
+        "SELECT group_id, envelope::jsonb FROM palisade.agent_event
+         WHERE tenant_id=$1 AND device_id=$2 AND seq=0",
+    )
+    .bind(uid(tenant.0))
+    .bind(uid(device.0))
+    .fetch_one(tx.conn())
+    .await
+    .unwrap();
+    assert_eq!(stored_group, uid(group));
+    assert_eq!(envelope["learning"]["window_revision"], source.version);
+    assert!(envelope.get("policy").is_none());
+    tx.commit().await.unwrap();
+}
+
 async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
     f.migrate().await;
     let [admin, agent] = free_ports();
@@ -144,7 +230,8 @@ async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
     let make_base = |target, version, window: &Value| {
         let doc: PolicyDocument = serde_json::from_value(json!({"schema_version":"1.0.0",
             "policy":{"id":group,"revision":30,"name":"Pilot","mode":"enforce","metadata":{"tags":["pilot"]},
-                "mode_options":{"time_box":window,"mode_by_type":{"script.powershell":"audit"}}}})).unwrap();
+                "mode_options":{"time_box":window,"learning":{"auto_promote":"on_window_end"},
+                    "mode_by_type":{"script.powershell":"audit"}}}})).unwrap();
         let sources = SourceRevisions {
             policies: vec![(doc.policy.id, doc.policy.revision)],
             ..Default::default()
@@ -264,6 +351,9 @@ async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
         assert_eq!(mode_event(&db, tenant, group, 4).await["new"], "learning");
         Some(host)
     } else {
+        let source = make_base(other, base.version, &window);
+        assert_ne!(source.bundle_hash, base.bundle_hash);
+        upload_from_previous_group(&keys, [admin, agent], &db, other, &source).await;
         None
     };
 
@@ -298,6 +388,17 @@ async fn exercise(f: &pg_fixture::Fixture, binary: Option<&std::ffi::OsStr>) {
         .await
         .unwrap();
     assert_eq!(rows, vec![receipt.clone()]);
+    if binary.is_none() {
+        // The only candidate came from a different signed window.
+        let (items, drafts): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM palisade.recommendation_item),
+                    (SELECT count(*) FROM palisade.recommendation_change)",
+        )
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
+        assert_eq!((items, drafts), (0, 0));
+    }
     let mutable: bool = sqlx::query_scalar(
         "SELECT has_table_privilege('palisade.group_learning_end','UPDATE,DELETE,TRUNCATE')",
     )

@@ -1961,6 +1961,48 @@ the receipt’s signed hash before the original deadline. The test also reads th
 host’s `policy.mode_changed` event from authenticated ingest and checks the
 successor version, `policy_changed` cause and `learning_ended` flag.
 
+#### Learned candidates at group window end
+
+On the production admin listener, `end_learning` verifies the current signed
+group bundle, restores its base mode and commits the publication and receipt
+in one transaction. Only unit tests call
+`recommend::promote::auto_promote_learned` with the window-end trigger.
+The development learning report reads its own capture record.
+
+The `scoped_learning_end` TLS/PostgreSQL test signs two overlapping group
+windows with the same bundle version and different hashes. A device fetches
+its source group's policy over mTLS, moves group, and uploads a fixture in the
+stock agent's `learning.item` format before fetching the destination policy.
+PostgreSQL records the destination group at ingest. The observation time falls
+inside that group's membership and window. The recorded `window_revision`
+also matches the destination because the execution evaluator supplies
+`Active::policy_version()` (4 in this test), while the signed document revision
+is 30. The envelope carries no policy digest. Closing the destination window
+with `on_window_end` yields one receipt across concurrent retries and zero
+review items or drafts.
+
+The missing input is the **observed bundle hash on each learned item**.
+The live execution, image-load and file-write callers can pass
+`Active::bundle_sha256()` from the same snapshot into `learning::PolicyView`.
+`item_event` can then record it in the existing `Event.policy.hash` field.
+A later check-in reports the device's current bundle and cannot attribute an
+earlier observation. Version-only records remain ambiguous.
+
+For operator closure, `enrol::publication::learning_end::end_learning` holds
+the verified base and owns the retry receipt. With attributed candidates,
+that caller could select learned observations from current group members in
+the same tenant, recorded under that group and signed bundle during the open
+window. The existing review intake can preserve manual holds and dismissals
+after the destination guardrails run. Saving items and audit in the closure
+transaction would let an exact retry return the original result.
+
+For offline expiry, authenticated event ingest receives individual device
+transitions on reconnect. Both group time-box expiry and initial-learning
+expiry use the wire cause `time_box_ended`. Processing late observations
+would require a durable reference to the original signed window and its
+deadline, even after a newer publication. One device's `learning_ended`
+flag cannot establish that every member has uploaded its candidates.
+
 #### Production decision replay
 
 Run `cargo test --locked -p palisade-server --test tls_compliance production_event_window`

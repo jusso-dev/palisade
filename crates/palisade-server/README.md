@@ -1281,6 +1281,11 @@ Retrying the same request with the same credential returns the original receipt.
 Confirm adoption at the next authenticated check-in by comparing the reported
 bundle hash to the receipt. A fresh Audit-to-Enforce promotion uses the readiness gate.
 
+Production group windows currently do not submit learned items for review
+when `mode_options.learning.auto_promote` is `on_window_end`. This applies
+to both operator closure and device-local expiry. The default is `never`.
+[Candidate attribution and the production test](../../docs/testing.md#learned-candidates-at-group-window-end)
+
 `GET /api/v1/groups/{group}/policy/mode-history` on the PostgreSQL-backed admin
 listener lists committed Enforce promotions and early Learning closures. Grant
 `policy:group_read:{group}` for one group or `policy:tenant_read` for the caller’s tenant.
