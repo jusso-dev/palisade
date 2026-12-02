@@ -1323,7 +1323,8 @@ receipt. Unreceived markers have no latency sample.
 CPU time and peak resident memory cover the test process from startup through
 verification, including the producer, pipeline, TLS peer and drain. CPU percent
 uses one logical CPU as 100%. Build costs are excluded. A passing test checks
-producer rate, readable spool state and receipt accounting. Delivery capacity
+producer rate, readable spool state, unique workload receipts and agreement
+between missing IDs, the agent counter and emitted loss reports. Delivery capacity
 and loss must be read from the measured counts. Graceful recovery after this
 run does not measure a crash under sustained overload.
 
@@ -1359,3 +1360,57 @@ This run sustained 10,000 intake accepts/s. The bounded spool and default
 bulk replay budget (2,000/s) did not sustain lossless delivery of that stream.
 The maximum marker latency exceeded five seconds by 19.721 ms. This measures
 offer-to-receipt latency for synthetic security events on this host.
+
+#### Reconciling eviction with a transport reply
+
+The spool deletes whole segments to enforce its byte and age limits. Before
+the fix, a segment deleted while a batch was in flight could contribute the
+same sequence to both `agent.dropped` and the peer's committed receipts.
+The original run retained no per-sequence eviction trace.
+
+The worker now defers loss reporting for evicted records in its single active
+batch until it receives the reply. The byte cap and victim order still apply
+during the request. A handled prefix settles those evictions, with terminal
+rejections counted by delivery. Evicted records beyond the handled prefix
+retain their original class, reason and sequence. Records still on disk remain
+available for retry.
+
+`PipelineStats.lost` and `agent.dropped` count local losses across all classes.
+If the transport loses the reply and the only local copy has been evicted,
+the agent counts that discard once. The peer may have committed it. Exact
+end-to-end loss in that case requires peer receipts. Deferred eviction
+metadata lives in memory until the reply or graceful stop. A process kill can
+interrupt this accounting before a loss report reaches the spool.
+
+The deterministic `eviction_during_committed_upload_reports_only_missing_sequences`
+test uses a 12,000-byte spool and a SQLite receipt ledger. It loses a response
+after committing two records, retries their sequence numbers, then commits
+three of four records before applying the retry's ACK. Bulk pressure evicts
+the batch while the ACK is outstanding. The test drains the spool, verifies
+priority delivery and compares both reported losses and the local counter
+with 45 offered events minus unique committed receipts.
+
+The post-fix run on 2 December 2026 used the same host, 128 MiB cap, workload
+and default 2,000/s bulk replay budget. Other local build and test activity
+overlapped this run. Intake throughput and latency are host observations.
+
+| Measure | Post-fix result |
+| --- | ---: |
+| Offered / accepted / refused in 600 s | 6,000,000 / 5,606,054 / 393,946 |
+| Min–max offers per one-second bucket | 9,930–10,070 |
+| Unique peer receipts at cutoff / after drain | 893,219 / 1,111,873 |
+| Last published spool snapshot at cutoff | 217,244 pending / 126,654,559 bytes |
+| Online drain plus graceful stop | 108.672 s |
+| Duplicate workload receipts / reopened pending / spool errors | 0 / 0 / 0 |
+| Accepted workload IDs missing after drain | 4,494,181 |
+| Reported informational events discarded as `spool_full` | 4,494,181 |
+| All offers missing / agent counter / total in loss reports | 4,888,127 / 4,888,127 / 4,888,127 |
+| Priority markers offered / accepted / received | 600 / 600 / 600 |
+| Priority offer-to-peer p50 / p95 / p99 / maximum | 61.797 / 3,125.587 / 4,080.231 / 5,022.132 ms |
+| Whole-fixture user / system CPU / wall time | 195.938 / 57.729 / 708.762 s |
+| Mean CPU / peak RSS | 35.79% of one CPU / 379,191,296 bytes |
+
+The 393,946 intake refusals plus 4,494,181 informational spool evictions
+account for every missing offered ID. The reporting discrepancy in this run
+was zero. The capped spool still discarded bulk traffic as designed under
+overload. The maximum priority latency exceeded five seconds by 22.132 ms.

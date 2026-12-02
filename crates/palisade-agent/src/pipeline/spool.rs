@@ -17,8 +17,9 @@
 //!   (diagnostics, then summaries, allowed, information, audit). Blocked
 //!   and security events are given up only when the spool is physically
 //!   full of them. A record that cannot be placed is refused. Every
-//!   deletion and refusal is returned as a [`Dropped`], for the pipeline's
-//!   `agent.dropped` event (ADR 0018: a loss is never silent).
+//!   local discard without a handled acknowledgement becomes a [`Dropped`]
+//!   for the pipeline's `agent.dropped` event. If eviction overlaps the
+//!   active upload, its reply settles the overlapping sequence numbers.
 //! - **Age**: unprotected segments whose newest record is older than
 //!   [`SpoolLimits::max_age`] are deleted by [`Spool::expire`], and
 //!   reported the same way.
@@ -259,6 +260,15 @@ pub trait Spool: Send {
         max_bytes: usize,
     ) -> Result<Vec<StoredRecord>, SpoolError>;
 
+    /// Track the oldest pending prefix handed to the sole transport worker.
+    /// Evictions still free their disk bytes immediately. Only their loss
+    /// accounting waits for the reply.
+    fn begin_upload(&mut self, class: Class, through: u64);
+
+    /// Stop tracking the snapshot. Return evicted records outside the handled
+    /// prefix, including every deferred eviction when the reply was lost.
+    fn finish_upload(&mut self, handled: Option<u64>) -> Vec<Dropped>;
+
     /// Marks every record of `class` up to `seq` delivered.
     ///
     /// # Errors
@@ -375,6 +385,14 @@ const fn index(class: Class) -> usize {
     class.code() as usize
 }
 
+/// A single transport snapshot. Metadata grows only for its evicted records,
+/// and never beyond the number of records in that batch.
+struct UploadWindow {
+    class: Class,
+    through: u64,
+    evicted: Vec<(u64, DropReason)>,
+}
+
 /// The segmented spool over a [`Storage`].
 pub struct SegmentSpool<S> {
     storage: S,
@@ -385,6 +403,7 @@ pub struct SegmentSpool<S> {
     /// that failed closes it, so its damaged tail is never appended to.
     open: [bool; 7],
     state: State,
+    upload: Option<UploadWindow>,
     /// The state last written.
     saved: Option<State>,
     /// Segments with unsynced records.
@@ -449,6 +468,7 @@ impl<S: Storage> SegmentSpool<S> {
             segments: Default::default(),
             open: [true; 7],
             state,
+            upload: None,
             saved: (status == StateStatus::Intact).then_some(state),
             dirty: BTreeSet::new(),
             unsynced: 0,
@@ -640,22 +660,26 @@ impl<S: Storage> SegmentSpool<S> {
         let Some(seg) = self.remove_segment(class, true)? else {
             return Ok(None);
         };
-        let lost: Vec<u64> = seg
-            .seqs
-            .iter()
-            .copied()
-            .filter(|&s| ack.is_none_or(|a| s > a))
-            .collect();
-        Ok(match (lost.first(), lost.last()) {
-            (Some(&from), Some(&to)) => Some(Dropped {
+        let pending = &seg.seqs[seg.seqs.len() - seg.above(ack)..];
+        let lost = if let Some(upload) = self.upload.as_mut().filter(|u| u.class == class) {
+            let end = pending.partition_point(|&seq| seq <= upload.through);
+            upload
+                .evicted
+                .extend(pending[..end].iter().map(|&seq| (seq, reason)));
+            &pending[end..]
+        } else {
+            pending
+        };
+        Ok(lost
+            .first()
+            .zip(lost.last())
+            .map(|(&from_seq, &to_seq)| Dropped {
                 class,
                 reason,
                 count: u64::try_from(lost.len()).unwrap_or(u64::MAX),
-                from_seq: from,
-                to_seq: to,
-            }),
-            _ => None,
-        })
+                from_seq,
+                to_seq,
+            }))
     }
 
     /// Gives up segments until `need` more bytes fit, for a record of
@@ -814,6 +838,33 @@ impl<S: Storage> Spool for SegmentSpool<S> {
             }
         }
         Ok(out)
+    }
+
+    fn begin_upload(&mut self, class: Class, through: u64) {
+        debug_assert!(self.upload.is_none());
+        self.upload = Some(UploadWindow {
+            class,
+            through,
+            evicted: Vec::new(),
+        });
+    }
+
+    fn finish_upload(&mut self, handled: Option<u64>) -> Vec<Dropped> {
+        let Some(upload) = self.upload.take() else {
+            return Vec::new();
+        };
+        upload
+            .evicted
+            .into_iter()
+            .filter(|(seq, _)| handled.is_none_or(|through| *seq > through))
+            .map(|(seq, reason)| Dropped {
+                class: upload.class,
+                reason,
+                count: 1,
+                from_seq: seq,
+                to_seq: seq,
+            })
+            .collect()
     }
 
     fn ack(&mut self, class: Class, seq: u64) -> Result<(), SpoolError> {

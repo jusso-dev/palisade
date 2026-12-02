@@ -192,7 +192,9 @@ pub struct PipelineStats {
     pub submitted: BTreeMap<Class, u64>,
     /// Events spooled.
     pub spooled: u64,
-    /// Events lost, in every class and for every reason, since start.
+    /// Local losses across all classes since start. For spool eviction this
+    /// counts discarded records without confirmation that they were handled.
+    /// A lost transport reply can leave their remote disposition unknown.
     pub lost: u64,
     /// Events not reported because allowed mode is `off`.
     pub suppressed: u64,
@@ -933,7 +935,7 @@ impl Pipeline {
         }
     }
 
-    fn spool_dropped(&mut self, d: &Dropped) {
+    pub(super) fn spool_dropped(&mut self, d: &Dropped) {
         self.losses.add(
             d.class,
             loss_reason(d.reason),
@@ -1043,7 +1045,7 @@ impl Pipeline {
                 losses: BoundedVec::new(losses).unwrap_or_default(),
                 ..AgentInfo::default()
             };
-            let text = format!("The agent lost {total} events; see agent.losses.");
+            let text = format!("The agent discarded {total} events; see agent.losses.");
             if let Some(e) = self.agent_event(EventType::AgentDropped, now, &text, agent) {
                 let e = self.envelope(e, monotonic);
                 self.keep(e, now);

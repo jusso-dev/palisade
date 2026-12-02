@@ -25,10 +25,44 @@ pub(super) struct Receipts {
     unique: usize,
     duplicates: usize,
     priority: Vec<Option<Instant>>,
+    reports: LossReports,
+}
+
+// Security records arrive oldest first, including replay of an ACK-lost
+// prefix. Count each report once across peer receipts and reopened records.
+#[derive(Default)]
+struct LossReports {
+    last_seq: Option<u64>,
+    info_spool_full: u64,
+    total: u64,
+}
+
+impl LossReports {
+    fn record(&mut self, event: &Event) {
+        if event.event_type != EventType::AgentDropped
+            || self.last_seq.is_some_and(|s| event.seq <= s)
+        {
+            return;
+        }
+        let agent = event.agent.as_ref().unwrap();
+        self.total += agent.dropped_count.unwrap();
+        self.info_spool_full += agent
+            .losses
+            .as_slice()
+            .iter()
+            .filter(|l| {
+                l.class == palisade_proto::events::LossClass::Info
+                    && l.reason == palisade_proto::events::LossReason::SpoolFull
+            })
+            .map(|l| l.count.get())
+            .sum::<u64>();
+        self.last_seq = Some(event.seq);
+    }
 }
 
 impl Receipts {
     pub(super) fn record(&mut self, event: &Event) {
+        self.reports.record(event);
         if let Some(id) = workload_id(event) {
             if std::mem::replace(&mut self.seen[id], true) {
                 self.duplicates += 1;
@@ -134,6 +168,7 @@ async fn sustained_event_load() {
         unique: 0,
         duplicates: 0,
         priority: vec![None; SECONDS],
+        reports: LossReports::default(),
     });
     let config = CommsConfig {
         data_dir: root.join("device"),
@@ -196,6 +231,7 @@ async fn sustained_event_load() {
         .load_receipts
         .take()
         .unwrap();
+    let mut reports = peer.reports;
     let mut accounted = peer.seen;
     let mut disk_only = 0;
     let mut overlap = 0;
@@ -209,6 +245,7 @@ async fn sustained_event_load() {
             for row in rows {
                 after = Some(row.seq);
                 let e = Event::from_json(std::str::from_utf8(&row.payload).unwrap()).unwrap();
+                reports.record(&e);
                 if let Some(id) = workload_id(&e) {
                     if std::mem::replace(&mut accounted[id], true) {
                         overlap += 1
@@ -268,6 +305,18 @@ async fn sustained_event_load() {
         percentile(95),
         percentile(99),
         latency.last()
+    );
+    eprintln!(
+        "reported_info_spool_full={} reported_all={} loss_counter_minus_offered_lost={}",
+        reports.info_spool_full,
+        reports.total,
+        i128::from(stats.lost) - (refused + accepted_missing) as i128
+    );
+    assert_eq!(reports.total, stats.lost, "loss report reconciliation");
+    assert_eq!(
+        stats.lost,
+        (refused + accepted_missing) as u64,
+        "workload reconciliation"
     );
     assert_eq!(offered, TARGET, "producer missed its rate target");
     assert!(!latency.is_empty(), "no priority marker reached the peer");

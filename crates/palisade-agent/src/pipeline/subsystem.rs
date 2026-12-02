@@ -482,6 +482,10 @@ impl Spool for NullSpool {
     ) -> Result<Vec<super::segment::StoredRecord>, super::spool::SpoolError> {
         Ok(Vec::new())
     }
+    fn begin_upload(&mut self, _class: super::segment::Class, _through: u64) {}
+    fn finish_upload(&mut self, _handled: Option<u64>) -> Vec<super::spool::Dropped> {
+        Vec::new()
+    }
     fn ack(
         &mut self,
         _class: super::segment::Class,
@@ -625,9 +629,15 @@ impl<C: Clock> Worker<C> {
         self.sync_owner();
         self.pipeline.flush(now_ts(&self.clock), mono);
         self.publish(None);
-        if let Some(pending) = self.pending {
-            // STOP cancels the request. Leave any unprocessed ACK for replay.
-            let _ = pending.reply.recv();
+        if let Some(pending) = self.pending.take() {
+            // STOP cancels the request. Settle any concurrent evictions before
+            // the final loss report, including when the transport disappeared.
+            let mut out = Pumped::default();
+            self.complete_upload(pending.reply.recv().ok(), mono, &mut out);
+            if !out.dropped.is_empty() {
+                self.pipeline.flush(now_ts(&self.clock), mono);
+            }
+            self.publish(None);
         }
     }
 
@@ -878,6 +888,31 @@ impl<C: Clock> Worker<C> {
         }
     }
 
+    fn complete_upload(
+        &mut self,
+        reply: Option<(Batch, Result<Ack, UploadError>)>,
+        mono: u64,
+        out: &mut Pumped,
+    ) -> bool {
+        let progress = if let Some((batch, reply)) = reply {
+            self.delivery
+                .finish_batch(self.pipeline.spool_mut(), &batch, reply, mono, out)
+        } else {
+            out.offline = true;
+            out.dropped = self.pipeline.spool_mut().finish_upload(None);
+            false
+        };
+        for d in &out.dropped {
+            self.pipeline.spool_dropped(d);
+        }
+        let rejected = out.rejected.values().copied().sum::<u64>();
+        if rejected > 0 {
+            let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+            s.rejected = s.rejected.saturating_add(rejected);
+        }
+        progress
+    }
+
     fn upload(
         &mut self,
         mono: u64,
@@ -888,28 +923,14 @@ impl<C: Clock> Worker<C> {
         if let Some(pending) = &mut self.pending {
             pending.bulk_through = bulk_through;
             let reply = match pending.reply.try_recv() {
-                Ok(reply) => reply,
+                Ok(reply) => Some(reply),
                 Err(mpsc::TryRecvError::Empty) => return None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.pending = None;
-                    out.offline = true;
-                    self.publish(Some(true));
-                    return Some(out);
-                }
+                Err(mpsc::TryRecvError::Disconnected) => None,
             };
             self.pending = None;
-            let (batch, reply) = reply;
-            if !self
-                .delivery
-                .finish_batch(self.pipeline.spool_mut(), &batch, reply, mono, &mut out)
-            {
+            if !self.complete_upload(reply, mono, &mut out) {
                 self.publish(Some(out.offline));
                 return Some(out);
-            }
-            let rejected = out.rejected.values().copied().sum::<u64>();
-            if rejected > 0 {
-                let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
-                s.rejected = s.rejected.saturating_add(rejected);
             }
         }
         let cancel = cancel.unwrap_or(&self.stop);
@@ -975,7 +996,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
         }
         if s.pipeline.lost > 0 {
             reasons.push(format!(
-                "{} events lost (reported in agent.dropped)",
+                "{} events discarded by the agent (reported in agent.dropped)",
                 s.pipeline.lost
             ));
         }

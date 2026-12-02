@@ -150,6 +150,129 @@ fn spool_losses_are_reported_as_agent_dropped() {
     );
 }
 
+// The peer commits before returning the ACK. A partial retry crosses a
+// whole-segment eviction, including records outside the committed prefix.
+#[test]
+fn eviction_during_committed_upload_reports_only_missing_sequences() {
+    use crate::pipeline::upload::{Ack, Delivery, DeliverySettings, Pumped, UploadError};
+
+    let peer = rusqlite::Connection::open_in_memory().unwrap();
+    peer.execute("CREATE TABLE receipts(seq INTEGER PRIMARY KEY)", [])
+        .unwrap();
+    let commit = |records: &[StoredRecord]| {
+        let tx = peer.unchecked_transaction().unwrap();
+        for record in records {
+            tx.execute(
+                "INSERT OR IGNORE INTO receipts VALUES (?1)",
+                [i64::try_from(record.seq).unwrap()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    };
+    let storage = MemoryStorage::default();
+    let limits = SpoolLimits {
+        segment_bytes: 4096,
+        max_bytes: 12_000,
+        soft_percent: 75,
+        ..SpoolLimits::default()
+    };
+    let mut p = pipeline_with(&storage, PipelineSettings::default(), limits);
+    let mut delivery = Delivery::new(DeliverySettings {
+        batch_events: 4,
+        ..Default::default()
+    });
+    let mut out = Pumped::default();
+    for i in 0..5 {
+        p.submit(event(EventType::ProcessCreated, Outcome::Info, i), 1);
+    }
+    let first = delivery
+        .next_batch(p.spool_mut(), 1, Some(u64::MAX), &mut out)
+        .unwrap();
+    assert_eq!(first.events.len(), 4);
+    commit(&first.events[..2]);
+    assert!(!delivery.finish_batch(
+        p.spool_mut(),
+        &first,
+        Err(UploadError::Transport("lost ACK".into())),
+        1,
+        &mut out
+    ));
+    let retry = delivery
+        .next_batch(p.spool_mut(), 2, Some(u64::MAX), &mut out)
+        .unwrap();
+    assert_eq!(first, retry);
+    commit(&retry.events[..3]);
+
+    // Hold the reply while the writer evicts the entire snapshot, ticks,
+    // and emits its loss report. The security marker must survive pressure.
+    for i in 5..45 {
+        let ty = if i == 15 {
+            EventType::AgentTamper
+        } else {
+            EventType::ProcessCreated
+        };
+        p.submit(event(ty, Outcome::Info, i), 2);
+        assert!(p.spool_stats().bytes <= limits.max_bytes);
+        assert!(u64::try_from(storage.stored_bytes()).unwrap() <= limits.max_bytes);
+    }
+    assert!(
+        spooled(&mut p)
+            .iter()
+            .all(|e| e.seq > retry.last_seq().unwrap())
+    );
+    p.tick(at(46), 3);
+    assert!(delivery.finish_batch(
+        p.spool_mut(),
+        &retry,
+        Ok(Ack::UpTo(retry.events[2].seq)),
+        3,
+        &mut out
+    ));
+    assert_eq!(out.dropped.len(), 1);
+    assert_eq!(out.dropped[0].from_seq, retry.events[3].seq);
+    for d in &out.dropped {
+        p.spool_dropped(d);
+    }
+    p.tick(at(47), 4);
+    let mut reported = 0;
+    let mut marker_received = false;
+    while let Some(batch) = delivery.next_batch(p.spool_mut(), 5, Some(u64::MAX), &mut out) {
+        for row in &batch.events {
+            let e = Event::from_json(std::str::from_utf8(&row.payload).unwrap()).unwrap();
+            if e.event_type == EventType::AgentDropped {
+                let info = e.agent.unwrap();
+                reported += info.dropped_count.unwrap();
+                assert!(
+                    info.losses
+                        .as_slice()
+                        .iter()
+                        .all(|loss| loss.class == LossClass::Info
+                            && loss.reason == LossReason::SpoolFull
+                            && loss.from_seq.unwrap() > retry.events[2].seq)
+                );
+            } else {
+                marker_received |= e.event_type == EventType::AgentTamper;
+                commit(std::slice::from_ref(row));
+            }
+        }
+        assert!(delivery.finish_batch(
+            p.spool_mut(),
+            &batch,
+            Ok(Ack::UpTo(batch.last_seq().unwrap())),
+            5,
+            &mut out
+        ));
+    }
+    assert!(marker_received, "priority marker delivered");
+    let unique: u32 = peer
+        .query_row("SELECT COUNT(*) FROM receipts", [], |r| r.get(0))
+        .unwrap();
+    assert!(unique < 45);
+    assert_eq!(p.stats().lost, 45 - u64::from(unique));
+    assert_eq!(reported, 45 - u64::from(unique));
+}
+
 #[test]
 fn queue_losses_and_write_failures_are_reported() {
     let storage = MemoryStorage::default();

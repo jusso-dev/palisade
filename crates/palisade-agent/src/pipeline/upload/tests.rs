@@ -174,6 +174,57 @@ fn a_batch_exposed_to_the_server_survives_an_unacknowledged_crash() {
 }
 
 #[test]
+fn expired_snapshot_is_resolved_once_for_each_reply() {
+    use crate::pipeline::spool::DropReason;
+
+    for (reply, lost) in [
+        (Err(UploadError::Transport("lost reply".into())), vec![0, 1]),
+        (Ok(Ack::Nothing), vec![0, 1]),
+        (
+            Ok(Ack::Throttle {
+                retry_after: Duration::from_secs(1),
+            }),
+            vec![0, 1],
+        ),
+        (
+            Ok(Ack::WithRejections {
+                seq: 0,
+                rejected: 1,
+            }),
+            vec![1],
+        ),
+        (Ok(Ack::UpTo(1)), vec![]),
+    ] {
+        let mut spool = spool_with(&[(Class::Info, 3)]);
+        let mut delivery = Delivery::new(DeliverySettings {
+            batch_events: 2,
+            ..Default::default()
+        });
+        let mut out = Pumped::default();
+        let batch = delivery
+            .next_batch(&mut spool, 0, Some(2), &mut out)
+            .unwrap();
+        let expired = spool.expire(i64::MAX).unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(
+            (expired[0].count, expired[0].from_seq, expired[0].to_seq),
+            (1, 2, 2)
+        );
+        delivery.finish_batch(&mut spool, &batch, reply, SEC, &mut out);
+        assert!(
+            out.dropped
+                .iter()
+                .all(|d| d.class == Class::Info && d.reason == DropReason::Expired)
+        );
+        assert_eq!(
+            out.dropped.iter().map(|d| d.from_seq).collect::<Vec<_>>(),
+            lost
+        );
+        assert!(spool.finish_upload(None).is_empty());
+    }
+}
+
+#[test]
 fn a_server_throttle_holds_delivery() {
     let mut spool = spool_with(&[(Class::Info, 2)]);
     let uploader = RecordingUploader::default();

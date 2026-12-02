@@ -23,7 +23,7 @@ use std::fmt;
 use std::time::Duration;
 
 use super::segment::{Class, StoredRecord};
-use super::spool::Spool;
+use super::spool::{Dropped, Spool};
 
 /// One upload: events of one class, in sequence order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +173,8 @@ pub struct Pumped {
     pub acked: BTreeMap<Class, u64>,
     /// Handled records rejected locally or by the server, per class.
     pub rejected: BTreeMap<Class, u64>,
+    /// Concurrent evictions still unacknowledged after the transport replied.
+    pub dropped: Vec<Dropped>,
     /// Batches attempted.
     pub batches: u64,
     /// The pump stopped because the server or the transport is not
@@ -298,6 +300,7 @@ impl Delivery {
                 out.spool_error = Some(e.to_string());
                 return None;
             }
+            spool.begin_upload(class, events.last()?.seq);
             out.batches += 1;
             return Some(Batch { class, events });
         }
@@ -314,6 +317,11 @@ impl Delivery {
         now: u64,
         out: &mut Pumped,
     ) -> bool {
+        let handled = match reply {
+            Ok(Ack::UpTo(seq) | Ack::WithRejections { seq, .. }) => Some(seq),
+            _ => None,
+        };
+        out.dropped.extend(spool.finish_upload(handled));
         match reply {
             Ok(answer @ (Ack::UpTo(seq) | Ack::WithRejections { seq, .. })) => {
                 let acked = batch.events.partition_point(|r| r.seq <= seq);
