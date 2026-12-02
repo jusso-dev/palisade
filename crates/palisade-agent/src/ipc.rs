@@ -405,9 +405,11 @@ pub(crate) fn handle_admin_action(
                 _ => return Err(Outcome::InvalidRequest),
             };
             let sub = (!subsystem.is_empty()).then(|| subsystem.clone());
-            let applied = crate::host::set_temporary_log_level(parsed, sub.clone(), *duration_secs);
+            if !crate::host::set_temporary_log_level(parsed, sub.clone(), *duration_secs) {
+                return Err(Outcome::Unavailable);
+            }
             Ok(serde_json::json!({
-                "status": if applied { "applied" } else { "scheduled" },
+                "status": "applied",
                 "level": level,
                 "subsystem": sub,
                 "duration_secs": duration_secs,
@@ -463,6 +465,8 @@ pub(crate) fn handle_admin_action(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    mod loglevel;
 
     use std::sync::{Arc, Mutex};
 
@@ -656,22 +660,21 @@ mod tests {
         }
 
         // Mutating command with valid break-glass code succeeds AND is audited.
-        let ok_loglevel = dispatch(
-            &Request::LogLevel {
-                level: "debug".into(),
-                subsystem: "comms".into(),
-                duration_secs: 600,
+        let ok_flush = dispatch(
+            &Request::CacheFlush {
+                hash: true,
+                catalog: false,
                 auth_code: "VALID-BREAK-GLASS".into(),
             },
             admin,
             hooks(report, log.clone()),
         );
-        assert_eq!(ok_loglevel.outcome, Outcome::Ok as i32);
-        assert!(ok_loglevel.payload_json.contains("\"debug\""));
+        assert_eq!(ok_flush.outcome, Outcome::Ok as i32);
+        assert!(ok_flush.payload_json.contains("\"flushed\""));
         {
             let records = log.lock().unwrap();
             assert_eq!(records.len(), 2);
-            assert_eq!(records[1].verb, "loglevel");
+            assert_eq!(records[1].verb, "cache_flush");
             assert_eq!(records[1].outcome, Outcome::Ok);
         }
     }

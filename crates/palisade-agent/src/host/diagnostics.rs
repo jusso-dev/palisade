@@ -92,7 +92,8 @@ impl LogFilter {
         let mut now_opt = Some(now);
         let mut get_now =
             || *cached_now.get_or_insert_with(|| now_opt.take().map_or_else(Instant::now, |f| f()));
-        if let Some(ov) = self.local_override.load().as_ref() {
+        let observed = self.local_override.load();
+        if let Some(ov) = observed.as_ref() {
             if get_now() < ov.expires_at {
                 let scope_ok = match &ov.subsystem {
                     None => true,
@@ -105,8 +106,8 @@ impl LogFilter {
                     return true;
                 }
             } else {
-                // Auto-revert once expired.
-                self.local_override.store(None);
+                // Another IPC request may already have replaced this override.
+                self.local_override.compare_and_swap(&observed, None);
             }
         }
         self.source
@@ -200,6 +201,20 @@ impl DebugSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiring_an_override_preserves_a_concurrent_replacement() {
+        let filter = LogFilter::new(LevelFilter::INFO);
+        let start = Instant::now();
+        let duration = Duration::from_secs(1);
+        let deadline = filter.set_temporary_override(LevelFilter::DEBUG, None, duration, start);
+        // The reader has loaded the old override when it asks for the time.
+        filter.enabled_at(&Level::DEBUG, "palisade_agent::comms", || {
+            filter.set_temporary_override(LevelFilter::TRACE, None, duration, deadline);
+            deadline
+        });
+        assert!(filter.enabled_at(&Level::TRACE, "palisade_agent::comms", || deadline));
+    }
 
     #[test]
     fn temporary_debug_override_reverts_automatically_at_expiry() {

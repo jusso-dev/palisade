@@ -1088,9 +1088,11 @@ fn live_log_filter_expires_the_signed_subsystem_and_restores_the_latest_baseline
         filter.set_base(LevelFilter::WARN);
         assert!(inventory()); // File reload changes the baseline during the window.
         assert!(!tracing::enabled!(target: "palisade_agent::comms", Level::INFO));
-        assert!(source.enabled(&Level::DEBUG, scope, || time + Duration::from_secs(59)));
+        // No further check-in: the installed filter still enforces the deadline.
+        assert!(filter.enabled_at(&Level::DEBUG, scope, || time + Duration::from_secs(59)));
         let deadline = time + Duration::from_secs(60);
-        assert!(!source.enabled(&Level::DEBUG, scope, || deadline));
+        assert!(!filter.enabled_at(&Level::DEBUG, scope, || deadline));
+        assert!(filter.enabled_at(&Level::WARN, scope, || deadline));
         source.server_time(ts(T0), deadline); // A backwards server adjustment cannot renew it.
         assert!(!inventory());
         assert!(tracing::enabled!(target: "palisade_agent::inventory", Level::WARN));
