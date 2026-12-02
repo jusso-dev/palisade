@@ -21,6 +21,8 @@ mod events;
 mod inventory;
 #[path = "common/postgres.rs"]
 mod pg_fixture;
+#[path = "tls_compliance/scheduled_drift.rs"]
+mod scheduled_drift;
 
 use std::net::SocketAddr;
 use std::path::Path;

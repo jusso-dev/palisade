@@ -1013,81 +1013,87 @@ impl DeviceInventoryStore for PgDeviceInventory {
         device: HostId,
     ) -> BoxFuture<'_, Result<Option<DeviceInventorySnapshot>, DbError>> {
         Box::pin(async move {
-            let t = uuid(tenant.0);
-            let d = uuid(device.0);
-            let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            let state: Option<StateRow> = sqlx::query_as(
-                "SELECT active_generation, active_seq, active_count,
-                        staging_generation, staging_seq, staging_count, complete
-                 FROM palisade.device_inventory_state
-                 WHERE tenant_id = $1 AND device_id = $2
-                 FOR SHARE",
-            )
-            .bind(t)
-            .bind(d)
-            .fetch_optional(tx.conn())
-            .await?;
-            let Some(state) = state.filter(|s| s.complete) else {
-                tx.commit().await?;
-                return Ok(None);
-            };
-            let rows: Vec<FileRow> = sqlx::query_as(
-                "SELECT path, sha256, authenticode_sha256, size_bytes,
-                        fixed_volume, user_writable,
-                        FLOOR(EXTRACT(EPOCH FROM observed_at) * 1000000)::bigint AS observed_at_micros
-                 FROM palisade.device_inventory_file
-                 WHERE tenant_id = $1 AND device_id = $2
-                   AND generation = $3 AND removed_at IS NULL
-                 ORDER BY path ASC",
-            )
-            .bind(t)
-            .bind(d)
-            .bind(state.active_generation)
-            .fetch_all(tx.conn())
-            .await?;
+            let mut tx = self.db.tenant_snapshot(&scope(tenant)).await?;
+            let snapshot = snapshot_in(&mut tx, tenant, device).await?;
             tx.commit().await?;
-
-            let mut files = Vec::with_capacity(rows.len());
-            for r in rows {
-                let sha: [u8; 32] = r
-                    .sha256
-                    .try_into()
-                    .map_err(|_| DbError("stored inventory sha256 is not 32 bytes".to_owned()))?;
-                let auth = r
-                    .authenticode_sha256
-                    .map(|b| {
-                        let arr: [u8; 32] = b.try_into().map_err(|_| {
-                            DbError(
-                                "stored inventory authenticode_sha256 is not 32 bytes".to_owned(),
-                            )
-                        })?;
-                        Ok::<_, DbError>(Sha256Hex::from_bytes(arr))
-                    })
-                    .transpose()?;
-                let size = r.size_bytes.map(|s| to_u64(s, "size_bytes")).transpose()?;
-                let observed_at = Timestamp::from_unix_micros(r.observed_at_micros)
-                    .ok_or_else(|| DbError("stored observed_at is out of range".to_owned()))?;
-                let path_key = device_path_key(&r.path);
-                files.push(DeviceInventoryEntry {
-                    path: r.path,
-                    path_key,
-                    sha256: Sha256Hex::from_bytes(sha),
-                    authenticode_sha256: auth,
-                    size,
-                    fixed_volume: r.fixed_volume,
-                    user_writable: r.user_writable,
-                    observed_at,
-                });
-            }
-            files.sort_by(|a, b| a.path_key.cmp(&b.path_key));
-            Ok(Some(DeviceInventorySnapshot {
-                generation: to_u64(state.active_generation, "active_generation")?,
-                acked_seq: to_u64(state.active_seq, "active_seq")?,
-                complete: true,
-                files,
-            }))
+            Ok(snapshot)
         })
     }
+}
+
+/// Reads the active generation on the caller's repeatable-read snapshot.
+pub(crate) async fn snapshot_in(
+    tx: &mut crate::db::TenantTx,
+    tenant: TenantId,
+    device: HostId,
+) -> Result<Option<DeviceInventorySnapshot>, DbError> {
+    let t = uuid(tenant.0);
+    let d = uuid(device.0);
+    let state: Option<StateRow> = sqlx::query_as(
+        "SELECT active_generation, active_seq, active_count,
+            staging_generation, staging_seq, staging_count, complete
+     FROM palisade.device_inventory_state
+     WHERE tenant_id = $1 AND device_id = $2",
+    )
+    .bind(t)
+    .bind(d)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(state) = state.filter(|s| s.complete) else {
+        return Ok(None);
+    };
+    let rows: Vec<FileRow> = sqlx::query_as(
+        "SELECT path, sha256, authenticode_sha256, size_bytes,
+            fixed_volume, user_writable,
+            FLOOR(EXTRACT(EPOCH FROM observed_at) * 1000000)::bigint AS observed_at_micros
+     FROM palisade.device_inventory_file
+     WHERE tenant_id = $1 AND device_id = $2
+       AND generation = $3 AND removed_at IS NULL
+     ORDER BY path ASC",
+    )
+    .bind(t)
+    .bind(d)
+    .bind(state.active_generation)
+    .fetch_all(tx.conn())
+    .await?;
+
+    let mut files = Vec::with_capacity(rows.len());
+    for r in rows {
+        let sha: [u8; 32] = r
+            .sha256
+            .try_into()
+            .map_err(|_| DbError("stored inventory sha256 is not 32 bytes".to_owned()))?;
+        let auth = r
+            .authenticode_sha256
+            .map(|b| {
+                let arr: [u8; 32] = b.try_into().map_err(|_| {
+                    DbError("stored inventory authenticode_sha256 is not 32 bytes".to_owned())
+                })?;
+                Ok::<_, DbError>(Sha256Hex::from_bytes(arr))
+            })
+            .transpose()?;
+        let size = r.size_bytes.map(|s| to_u64(s, "size_bytes")).transpose()?;
+        let observed_at = Timestamp::from_unix_micros(r.observed_at_micros)
+            .ok_or_else(|| DbError("stored observed_at is out of range".to_owned()))?;
+        let path_key = device_path_key(&r.path);
+        files.push(DeviceInventoryEntry {
+            path: r.path,
+            path_key,
+            sha256: Sha256Hex::from_bytes(sha),
+            authenticode_sha256: auth,
+            size,
+            fixed_volume: r.fixed_volume,
+            user_writable: r.user_writable,
+            observed_at,
+        });
+    }
+    files.sort_by(|a, b| a.path_key.cmp(&b.path_key));
+    Ok(Some(DeviceInventorySnapshot {
+        generation: to_u64(state.active_generation, "active_generation")?,
+        acked_seq: to_u64(state.active_seq, "active_seq")?,
+        complete: true,
+        files,
+    }))
 }
 
 /// Seed only the authenticated device's inventory. Responses contain no file

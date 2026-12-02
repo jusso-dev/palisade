@@ -1024,7 +1024,28 @@ version under the same name leaves the assignment pinned. Grant `baseline:group_
 or `baseline:group_write:UUID` for one group and `baseline:tenant_read` or
 `baseline:tenant_write` for all groups within the token's tenant.
 
-With the same read scope, `GET /api/v1/groups/{group}/baseline/drift/{device}` compares
+Production `serve` mounts the assignment resource when PostgreSQL and enrolment are configured.
+To poll a tenant's scheduled reports, include its UUID in `[enrol].drift_scheduler_tenants`
+on each worker node. The default is an empty list. Each worker checks its configured tenants
+at startup and every minute using the runtime database role.
+
+To schedule a group comparison, PUT a reference-only assignment with the desired cadence and
+optional per-device or total thresholds. This example runs daily and records an alert for any drift.
+
+```json
+{"baseline_id":"019a0000-0000-7000-8000-000000000001","target_arch":"x64","schedule":{"every_hours":24},"thresholds":{"total":{"drift":0}}}
+```
+
+GET the assignment to read its `scheduled_report` definition. GET
+`/api/v1/groups/{group}/baseline/scheduled/latest` with the same read scope for the latest run
+(404 until the first commit). The run covers the group's unrevoked devices, using their last
+committed inventory generation. Devices still awaiting a complete upload have partial results.
+Threshold crossings appear in the run and server log. Repeating the PUT preserves the report
+and its cadence. Changing its baseline, cadence or thresholds starts a fresh report. Omit
+`schedule` and `thresholds` on PUT, or DELETE the assignment, to stop scheduling. The database
+retains prior report definitions, runs and audit records.
+
+On the development server, `GET /api/v1/groups/{group}/baseline/drift/{device}` uses the same read scope to compare
 one active group member with the group's current `reference_only` capture. The response
 includes the group ID, the pinned baseline summary and the device's drift findings.
 The development server uses its live enrolment, inventory, file observations and events.

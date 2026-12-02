@@ -248,6 +248,7 @@ pub struct Server {
     addrs: AddrSource,
     tuning: Tuning,
     database: bool,
+    drift_worker: Option<crate::baseline::scheduled::Worker>,
 }
 
 impl Server {
@@ -260,6 +261,7 @@ impl Server {
             addrs: Arc::new(net::host_addrs),
             tuning: Tuning::default(),
             database: false,
+            drift_worker: None,
         }
     }
 
@@ -281,6 +283,11 @@ impl Server {
             None => router,
         };
         self.routes.insert(kind, merged);
+        self
+    }
+
+    pub(crate) fn with_drift_worker(mut self, worker: crate::baseline::scheduled::Worker) -> Self {
+        self.drift_worker = Some(worker);
         self
     }
 
@@ -308,6 +315,19 @@ impl Server {
         let (phase_tx, phase_rx) = watch::channel(Phase::Running);
         let (drain_tx, drain_rx) = mpsc::channel::<()>(1);
         let mut supervisors = JoinSet::new();
+        if let Some(worker) = self.drift_worker
+            && let Some(enrol) = &self.config.enrol
+            && !enrol.drift_scheduler_tenants.is_empty()
+        {
+            let tenants = enrol.drift_scheduler_tenants.clone();
+            let mut shutdown = phase_rx.clone();
+            supervisors.spawn(async move {
+                tokio::select! {
+                    () = worker.run(&tenants) => {},
+                    _ = shutdown.changed() => {},
+                }
+            });
+        }
         for settings in self.config.listeners.clone() {
             let Some(tls) = self.prepared.tls.get(&settings.kind).cloned() else {
                 // `prepare` builds one configuration per listener.

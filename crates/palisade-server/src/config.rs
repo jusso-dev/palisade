@@ -97,6 +97,7 @@ struct RawEnrol {
     unlock_key_file: Option<PathBuf>,
     escrow_kek_file: Option<PathBuf>,
     operator_tokens_file: Option<PathBuf>,
+    drift_scheduler_tenants: Vec<String>,
     cert_days: Option<u16>,
     checkin_interval_s: Option<u32>,
     allow_reenrol_on_expiry: Option<bool>,
@@ -448,6 +449,8 @@ pub struct EnrolConfig {
     pub escrow_kek_file: Option<PathBuf>,
     /// Optional JSON file of pre-hashed operator API tokens (secret file).
     pub operator_tokens_file: Option<PathBuf>,
+    /// Tenant scopes this node polls for assigned drift schedules.
+    pub drift_scheduler_tenants: Vec<palisade_proto::events::TenantId>,
     /// Enrolment lifecycle and check-in settings.
     pub settings: crate::enrol::EnrolSettings,
 }
@@ -660,7 +663,7 @@ fn apply_env(
         ["TLS", "MIN_VERSION"] => raw.tls.min_version = text(),
         ["TLS", "PROFILE"] => raw.tls.profile = text(),
         ["ENROL", key] => {
-            const KEYS: [&str; 17] = [
+            const KEYS: [&str; 18] = [
                 "ROOT_CERT_FILE",
                 "ISSUING_CERT_FILE",
                 "ISSUING_KEY_FILE",
@@ -670,6 +673,7 @@ fn apply_env(
                 "UNLOCK_KEY_FILE",
                 "ESCROW_KEK_FILE",
                 "OPERATOR_TOKENS_FILE",
+                "DRIFT_SCHEDULER_TENANTS",
                 "CERT_DAYS",
                 "CHECKIN_INTERVAL_S",
                 "ALLOW_REENROL_ON_EXPIRY",
@@ -694,6 +698,14 @@ fn apply_env(
                 "UNLOCK_KEY_FILE" => enrol.unlock_key_file = path(),
                 "ESCROW_KEK_FILE" => enrol.escrow_kek_file = path(),
                 "OPERATOR_TOKENS_FILE" => enrol.operator_tokens_file = path(),
+                "DRIFT_SCHEDULER_TENANTS" => {
+                    enrol.drift_scheduler_tenants = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
                 "CERT_DAYS" => set_env_int(&mut enrol.cert_days, name, value, errors),
                 "CHECKIN_INTERVAL_S" => {
                     set_env_int(&mut enrol.checkin_interval_s, name, value, errors);
@@ -1402,6 +1414,16 @@ fn validate_enrol(
         ));
     }
 
+    let mut tenants = std::collections::BTreeSet::new();
+    for raw_id in raw.drift_scheduler_tenants {
+        match raw_id.parse() {
+            Ok(id) => {
+                tenants.insert(palisade_proto::events::TenantId(id));
+            }
+            Err(_) => errors.push("enrol.drift_scheduler_tenants: expected a tenant UUIDv7".into()),
+        }
+    }
+
     if errors.len() != start {
         return None;
     }
@@ -1415,6 +1437,7 @@ fn validate_enrol(
         unlock_key_file,
         escrow_kek_file,
         operator_tokens_file,
+        drift_scheduler_tenants: tenants.into_iter().collect(),
         settings: crate::enrol::EnrolSettings {
             cert_days,
             checkin_interval_s,
@@ -1722,6 +1745,7 @@ impl EnrolConfig {
             "issuing_key_file": secret(&self.issuing_key_file),
             "trust_set_file": self.trust_set_file.display().to_string(),
             "pepper_file": secret(&self.pepper_file),
+            "drift_scheduler_tenants": self.drift_scheduler_tenants,
             "cert_days": self.settings.cert_days,
             "checkin_interval_s": self.settings.checkin_interval_s,
             "allow_reenrol_on_expiry": self.settings.allow_reenrol_on_expiry,

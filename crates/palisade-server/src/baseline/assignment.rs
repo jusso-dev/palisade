@@ -21,13 +21,13 @@ use serde_json::{Value, json};
 use sqlx::types::Uuid;
 
 use super::{
-    drift::Options,
+    drift::{Definition, Options, ReferenceSpec, Schedule, Target, Thresholds},
     routes::{
         DevBaselines, check_capture_arch, compile_for_review, detailed_problem, new_id,
         parse_target_arch,
     },
     signed::BaselineUsageMode,
-    store::{BaselineStore, PgBaselines},
+    store::{BaselineStore, PgBaselines, uuid},
 };
 use crate::{
     db::{Database, DbError, TenantScope},
@@ -52,6 +52,10 @@ pub fn admin_routes(
         .route(
             "/api/v1/groups/{group}/baseline",
             get(read).put(assign).delete(remove),
+        )
+        .route(
+            "/api/v1/groups/{group}/baseline/scheduled/latest",
+            get(latest),
         )
         .with_state(Api { db, tokens, clock })
 }
@@ -248,10 +252,6 @@ impl Api {
     }
 }
 
-fn uuid(id: Uuid7) -> Uuid {
-    Uuid::from_bytes(*id.as_bytes())
-}
-
 fn db_error(e: impl Into<DbError>) -> Problem {
     let e = e.into();
     tracing::error!(error = %e, "group baseline database operation failed");
@@ -270,9 +270,10 @@ async fn read(
         .tenant_tx(&TenantScope::one(tenant))
         .await
         .map_err(db_error)?;
-    let row: Option<(Uuid, String, String, String)> = sqlx::query_as(
-        "SELECT baseline_id, mode::text, target_arch, assigned_by FROM palisade.group_baseline
-         WHERE tenant_id=$1 AND group_id=$2",
+    let row: Option<(Uuid, String, String, String, Option<Value>)> = sqlx::query_as(
+        "SELECT a.baseline_id, a.mode::text, a.target_arch, a.assigned_by, r.definition FROM palisade.group_baseline a
+         LEFT JOIN palisade.drift_report r ON (r.tenant_id,r.id)=(a.tenant_id,a.report_id)
+         WHERE a.tenant_id=$1 AND a.group_id=$2",
     )
     .bind(tenant)
     .bind(uuid(group))
@@ -280,10 +281,13 @@ async fn read(
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
-    let (id, mode, arch, by) = row.ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))?;
-    Ok(Json(
-        json!({"group_id": group, "baseline_id": id.to_string(), "mode": mode, "target_arch": arch, "assigned_by": by}),
-    ))
+    let (id, mode, arch, by, report) =
+        row.ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))?;
+    let mut assignment = json!({"group_id": group, "baseline_id": id.to_string(), "mode": mode, "target_arch": arch, "assigned_by": by});
+    if let Some(report) = report {
+        assignment["scheduled_report"] = report;
+    }
+    Ok(Json(assignment))
 }
 
 #[derive(Deserialize)]
@@ -293,6 +297,9 @@ struct Assignment {
     target_arch: String,
     #[serde(default)]
     mode: BaselineUsageMode,
+    schedule: Option<Schedule>,
+    #[serde(default)]
+    thresholds: Thresholds,
 }
 
 async fn assign(
@@ -349,18 +356,33 @@ async fn assign(
             return Err(problem);
         }
     };
+    if request.schedule.is_some() && mode != "reference_only" {
+        return Err(detailed_problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Scheduled drift requires a reference-only assignment.",
+        ));
+    }
+    if request.schedule.is_none() && request.thresholds != Thresholds::default() {
+        return Err(detailed_problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Thresholds require a schedule.",
+        ));
+    }
     let mut tx = api
         .db
         .tenant_tx(&TenantScope::one(tenant))
         .await
         .map_err(db_error)?;
     // A capture is immutable. Only install the validated version if the target group still exists.
-    let result = sqlx::query(
+    let previous: Option<Option<Uuid>> = sqlx::query_scalar(
         "INSERT INTO palisade.group_baseline (tenant_id, group_id, baseline_id, mode, target_arch, assigned_by)
          SELECT tenant_id, id, $3, $4::palisade.group_baseline_mode, $5, $6 FROM palisade.computer_group
          WHERE tenant_id = $1 AND id = $2
          ON CONFLICT (tenant_id, group_id) DO UPDATE SET baseline_id = EXCLUDED.baseline_id,
-           mode = EXCLUDED.mode, target_arch = EXCLUDED.target_arch, assigned_by = EXCLUDED.assigned_by",
+           mode = EXCLUDED.mode, target_arch = EXCLUDED.target_arch, assigned_by = EXCLUDED.assigned_by,
+           report_id = CASE WHEN $7 THEN group_baseline.report_id END,
+           last_run_micros = CASE WHEN $7 THEN group_baseline.last_run_micros END
+         RETURNING report_id",
     )
     .bind(tenant)
     .bind(uuid(group))
@@ -368,15 +390,93 @@ async fn assign(
     .bind(mode)
     .bind(&arch)
     .bind(&caller.created_by)
+    .bind(request.schedule.is_some())
+    .fetch_optional(tx.conn())
+    .await
+    .map_err(db_error)?;
+    let previous = previous.ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))?;
+    if let Some(schedule) = request.schedule {
+        let now = api.clock.now();
+        let def = Definition {
+            id: new_id(now)
+                .ok_or_else(|| Problem::for_status(StatusCode::INTERNAL_SERVER_ERROR))?,
+            name: format!("Scheduled drift for {group}"),
+            target: Target::Group { group },
+            reference: ReferenceSpec::Baseline {
+                id: request.baseline_id,
+            },
+            options: Options::default(),
+            schedule: Some(schedule),
+            thresholds: request.thresholds,
+            created_at: now,
+            created_by: caller.created_by.clone(),
+        };
+        def.check()
+            .map_err(|e| detailed_problem(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        install_schedule(&mut tx, tenant, group, previous, &def).await?;
+    }
+    sqlx::query("INSERT INTO palisade.group_baseline_audit (tenant_id,group_id,baseline_id,report_id,mode,target_arch,action,actor,token_id)
+                 SELECT tenant_id,group_id,baseline_id,report_id,mode,target_arch,'assign',$3,$4 FROM palisade.group_baseline
+                 WHERE tenant_id=$1 AND group_id=$2")
+        .bind(tenant)
+        .bind(uuid(group))
+        .bind(&caller.created_by)
+        .bind(&caller.id)
+        .execute(tx.conn())
+        .await.map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
+    tracing::info!(%tenant, %group, baseline = %request.baseline_id, mode, token_id = %caller.id, "group baseline assigned");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Preserve the run cursor on an identical PUT. Changed pins or thresholds
+/// start a distinct report so prior runs keep their original definition.
+async fn install_schedule(
+    tx: &mut crate::db::TenantTx,
+    tenant: Uuid,
+    group: Uuid7,
+    previous: Option<Uuid>,
+    def: &Definition,
+) -> Result<(), Problem> {
+    let old: Option<sqlx::types::Json<Definition>> = sqlx::query_scalar(
+        "SELECT definition FROM palisade.drift_report
+         WHERE tenant_id=$1 AND id=$2 AND assignment_managed",
+    )
+    .bind(tenant)
+    .bind(previous)
+    .fetch_optional(tx.conn())
+    .await
+    .map_err(db_error)?;
+    if old.is_some_and(|old| {
+        old.reference == def.reference
+            && old.target == def.target
+            && old.schedule == def.schedule
+            && old.thresholds == def.thresholds
+    }) {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO palisade.drift_report(id,tenant_id,name,definition,assignment_managed)
+         VALUES ($1,$2,$3,$4,true)",
+    )
+    .bind(uuid(def.id))
+    .bind(tenant)
+    .bind(&def.name)
+    .bind(sqlx::types::Json(def))
     .execute(tx.conn())
     .await
     .map_err(db_error)?;
-    tx.commit().await.map_err(db_error)?;
-    if result.rows_affected() == 0 {
-        return Err(Problem::for_status(StatusCode::NOT_FOUND));
-    }
-    tracing::info!(%tenant, %group, baseline = %request.baseline_id, mode, token_id = %caller.id, "group baseline assigned");
-    Ok(StatusCode::NO_CONTENT)
+    sqlx::query(
+        "UPDATE palisade.group_baseline SET report_id=$3,last_run_micros=NULL
+         WHERE tenant_id=$1 AND group_id=$2",
+    )
+    .bind(tenant)
+    .bind(uuid(group))
+    .bind(uuid(def.id))
+    .execute(tx.conn())
+    .await
+    .map_err(db_error)?;
+    Ok(())
 }
 
 async fn remove(
@@ -392,9 +492,14 @@ async fn remove(
         .await
         .map_err(db_error)?;
     let result =
-        sqlx::query("DELETE FROM palisade.group_baseline WHERE tenant_id=$1 AND group_id=$2")
+        sqlx::query("WITH removed AS (DELETE FROM palisade.group_baseline WHERE tenant_id=$1 AND group_id=$2
+                    RETURNING tenant_id,group_id,baseline_id,report_id,mode,target_arch)
+                    INSERT INTO palisade.group_baseline_audit (tenant_id,group_id,baseline_id,report_id,mode,target_arch,action,actor,token_id)
+                    SELECT tenant_id,group_id,baseline_id,report_id,mode,target_arch,'remove',$3,$4 FROM removed")
             .bind(tenant)
             .bind(uuid(group))
+            .bind(&caller.created_by)
+            .bind(&caller.id)
             .execute(tx.conn())
             .await
             .map_err(db_error)?;
@@ -404,4 +509,31 @@ async fn remove(
     }
     tracing::info!(%tenant, %group, token_id = %caller.id, "group baseline removed");
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn latest(
+    State(api): State<Api>,
+    Path(group): Path<Uuid7>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    let caller = api.caller(&headers, group, "read")?;
+    let tenant = uuid(caller.tenant.0);
+    let mut tx = api
+        .db
+        .tenant_tx(&TenantScope::one(tenant))
+        .await
+        .map_err(db_error)?;
+    let run = sqlx::query_scalar(
+        "SELECT r.run FROM palisade.group_baseline a JOIN palisade.drift_run r
+        ON (a.tenant_id,a.report_id)=(r.tenant_id,r.report_id)
+        WHERE a.tenant_id=$1 AND a.group_id=$2 ORDER BY r.ran_at DESC,r.id DESC LIMIT 1",
+    )
+    .bind(tenant)
+    .bind(uuid(group))
+    .fetch_optional(tx.conn())
+    .await
+    .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
+    run.map(Json)
+        .ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))
 }

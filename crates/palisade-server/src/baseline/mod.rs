@@ -43,6 +43,7 @@ pub mod assignment;
 pub mod drift;
 mod pdf;
 pub mod routes;
+pub(crate) mod scheduled;
 pub mod signed;
 pub mod simulation;
 pub mod source;

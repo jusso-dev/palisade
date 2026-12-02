@@ -12,7 +12,7 @@ use palisade_server::{
 use serde_json::{Value, json};
 use sqlx::types::Uuid;
 
-async fn upload(tls: &Arc<ClientConfig>, agent: u16, batch: &Value) -> InventoryReply {
+pub(super) async fn upload(tls: &Arc<ClientConfig>, agent: u16, batch: &Value) -> InventoryReply {
     let body = serde_json::to_vec(batch).unwrap();
     let req = http_req("POST", PATH_INVENTORY, None, Some(&body));
     let reply = send(tls.clone(), agent, &req).await.unwrap();
