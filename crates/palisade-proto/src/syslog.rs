@@ -30,6 +30,12 @@ pub const MAX_SD_ELEMENTS: usize = 16;
 pub const MAX_KV_PAIRS: usize = 128;
 /// Maximum number of distinct source IPs tracked by [`SourceRateLimiter`].
 pub const MAX_RATE_SOURCES: usize = 4096;
+/// Maximum number of per-source parser profiles in a [`SourceParserRegistry`].
+pub const MAX_PARSER_PROFILES: usize = 64;
+/// Maximum byte length of one per-source regex parser pattern.
+pub const MAX_REGEX_PATTERN_BYTES: usize = 1024;
+/// Maximum compiled automaton memory budget per regex parser profile (256 KiB).
+const MAX_REGEX_ENGINE_BYTES: usize = 256 * 1024;
 
 /// Why an inbound syslog message or network normalisation was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -897,6 +903,51 @@ pub fn normalize_network_event(
     envelope: &Envelope,
     received_at: Timestamp,
 ) -> Result<Event, SyslogError> {
+    normalize_network_event_with_profiles(
+        msg,
+        None,
+        &SourceParserRegistry::default(),
+        envelope,
+        received_at,
+    )
+}
+
+/// Normalises a parsed inbound syslog message into a validated canonical
+/// [`Event`] (`network.host.decision`, `SourceKind::ThirdParty`), trying any
+/// matching per-source parser profile in `profiles` before falling back to
+/// built-in CEF, LEEF, and `key=value` extraction (#207).
+///
+/// # Errors
+///
+/// [`SyslogError::InsufficientNetworkFields`] if the message carries no
+/// parseable network endpoint, or [`SyslogError::SchemaValidation`] if the
+/// resulting event fails canonical validation.
+pub fn normalize_network_event_with_profiles(
+    msg: &SyslogMessage,
+    peer_ip: Option<IpAddr>,
+    profiles: &SourceParserRegistry,
+    envelope: &Envelope,
+    received_at: Timestamp,
+) -> Result<Event, SyslogError> {
+    if let Some((profile_name, extracted)) = profiles.extract(peer_ip, msg) {
+        let rule_name = extracted
+            .get("rule")
+            .or_else(|| extracted.get("policy"))
+            .map(String::as_str)
+            .or(Some(profile_name));
+        let desc = format!("Inbound syslog event ({profile_name})");
+        return normalize_network_fields(
+            msg,
+            "syslog",
+            rule_name,
+            desc,
+            &extracted,
+            None,
+            envelope,
+            received_at,
+        );
+    }
+
     let (format_tag, rule_name, description_raw, fields, payload_sev) = match &msg.payload {
         SyslogPayload::Cef(c) => (
             "cef",
@@ -932,6 +983,29 @@ pub fn normalize_network_event(
         SyslogPayload::Text(_) => return Err(SyslogError::InsufficientNetworkFields),
     };
 
+    normalize_network_fields(
+        msg,
+        format_tag,
+        rule_name,
+        description_raw,
+        fields,
+        payload_sev,
+        envelope,
+        received_at,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_network_fields(
+    msg: &SyslogMessage,
+    format_tag: &str,
+    rule_name: Option<&str>,
+    description_raw: String,
+    fields: &BTreeMap<String, String>,
+    payload_sev: Option<Severity>,
+    envelope: &Envelope,
+    received_at: Timestamp,
+) -> Result<Event, SyslogError> {
     let src_ip = lookup_first(fields, &["src", "srcip", "src_ip", "source_ip", "saddr"])
         .and_then(|s| IpAddress::from_str(s).ok());
     let dst_ip = lookup_first(
@@ -1316,6 +1390,370 @@ impl CidrAllowlist {
     pub fn is_allowed(&self, ip: IpAddr) -> bool {
         self.prefixes.iter().any(|p| p.contains(ip))
     }
+
+    /// Whether the allowlist has no CIDR entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.prefixes.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configurable per-source parser profiles (regex named captures & key=value)
+// ---------------------------------------------------------------------------
+
+/// Why a per-source syslog parser profile could not be compiled (#207).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceParserError {
+    /// More than [`MAX_PARSER_PROFILES`] profiles were provided.
+    TooManyProfiles,
+    /// A profile's name was empty.
+    EmptyName,
+    /// A regex pattern exceeded [`MAX_REGEX_PATTERN_BYTES`].
+    PatternTooLong,
+    /// A regex pattern failed syntax or size-bounded compilation.
+    InvalidPattern(String),
+    /// A key-value profile used invalid or identical delimiter/separator characters.
+    InvalidSeparator,
+}
+
+impl fmt::Display for SourceParserError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyProfiles => {
+                write!(f, "at most {MAX_PARSER_PROFILES} parser profiles allowed")
+            }
+            Self::EmptyName => f.write_str("parser profile name must not be empty"),
+            Self::PatternTooLong => write!(
+                f,
+                "parser regex pattern exceeds {MAX_REGEX_PATTERN_BYTES} bytes"
+            ),
+            Self::InvalidPattern(msg) => write!(f, "invalid parser regex pattern: {msg}"),
+            Self::InvalidSeparator => f.write_str("invalid key-value delimiter or separator"),
+        }
+    }
+}
+
+impl std::error::Error for SourceParserError {}
+
+/// How a per-source syslog parser extracts network fields from `raw_message` (#207).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceParserKind {
+    /// Linear-time regular expression with named capture groups (for example
+    /// `(?<src>[0-9.]+)`). Optional `field_map` renames capture group names to
+    /// canonical keys (`src`, `dst`, `spt`, `dpt`, `proto`, `act`, `direction`,
+    /// `dhost`, `rule`).
+    Regex {
+        /// Regular expression pattern (bounded to [`MAX_REGEX_PATTERN_BYTES`]).
+        pattern: String,
+        /// Optional capture-group name to canonical field key remapping.
+        field_map: BTreeMap<String, String>,
+    },
+    /// Delimited `key<sep>value` extraction with configurable pair delimiter,
+    /// key/value separator, and optional field-name remapping.
+    KeyValue {
+        /// Character separating pairs (for example `' '`, `','`, `';'`, `'|'`, `'\t'`).
+        delimiter: char,
+        /// Character separating key from value (for example `'='` or `':'`).
+        kv_separator: char,
+        /// Optional source key to canonical field key remapping.
+        field_map: BTreeMap<String, String>,
+    },
+}
+
+/// Configuration for one per-source inbound syslog parser profile (#207).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceParserProfile {
+    /// Stable profile name (used as fallback `source.rule_name`).
+    pub name: String,
+    /// Optional peer IP CIDR selector. When empty, matches any allowed peer.
+    pub source_cidrs: CidrAllowlist,
+    /// Optional case-insensitive exact match on syslog `app_name`.
+    pub app_name: Option<String>,
+    /// Optional case-insensitive exact match on syslog `hostname`.
+    pub hostname: Option<String>,
+    /// Extraction method (regex named captures or custom key=value).
+    pub kind: SourceParserKind,
+}
+
+#[derive(Clone)]
+enum CompiledParser {
+    Regex {
+        regex: regex_automata::meta::Regex,
+        capture_names: Vec<(usize, String)>,
+        field_map: BTreeMap<String, String>,
+    },
+    KeyValue {
+        delimiter: char,
+        kv_separator: char,
+        field_map: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Clone)]
+struct CompiledProfile {
+    name: String,
+    source_cidrs: CidrAllowlist,
+    app_name: Option<String>,
+    hostname: Option<String>,
+    parser: CompiledParser,
+}
+
+impl CompiledProfile {
+    fn matches(&self, peer_ip: Option<IpAddr>, msg: &SyslogMessage) -> bool {
+        if !self.source_cidrs.is_empty()
+            && !peer_ip.is_some_and(|ip| self.source_cidrs.is_allowed(ip))
+        {
+            return false;
+        }
+        if let Some(expected_app) = &self.app_name
+            && !msg
+                .app_name
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(expected_app))
+        {
+            return false;
+        }
+        if let Some(expected_host) = &self.hostname
+            && !msg
+                .hostname
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(expected_host))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn extract(&self, raw_message: &str) -> Option<BTreeMap<String, String>> {
+        match &self.parser {
+            CompiledParser::Regex {
+                regex,
+                capture_names,
+                field_map,
+            } => {
+                let mut caps = regex.create_captures();
+                regex.captures(raw_message, &mut caps);
+                if !caps.is_match() {
+                    return None;
+                }
+                let mut out = BTreeMap::new();
+                for (group_idx, name) in capture_names {
+                    if out.len() >= MAX_KV_PAIRS {
+                        break;
+                    }
+                    if let Some(span) = caps.get_group(*group_idx)
+                        && let Some(val) = raw_message.get(span.start..span.end)
+                    {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            let target =
+                                field_map.get(name).cloned().unwrap_or_else(|| name.clone());
+                            out.insert(target, trimmed.to_owned());
+                        }
+                    }
+                }
+                (!out.is_empty()).then_some(out)
+            }
+            CompiledParser::KeyValue {
+                delimiter,
+                kv_separator,
+                field_map,
+            } => {
+                let raw_pairs = parse_delimited_kv_pairs(raw_message, *delimiter, *kv_separator);
+                if raw_pairs.is_empty() {
+                    return None;
+                }
+                let mut out = BTreeMap::new();
+                for (k, v) in raw_pairs {
+                    if out.len() >= MAX_KV_PAIRS {
+                        break;
+                    }
+                    let target = field_map.get(&k).cloned().unwrap_or(k);
+                    out.insert(target, v);
+                }
+                (!out.is_empty()).then_some(out)
+            }
+        }
+    }
+}
+
+/// Compiled registry of per-source inbound syslog parser profiles (#207).
+#[derive(Clone, Default)]
+pub struct SourceParserRegistry {
+    profiles: Vec<CompiledProfile>,
+}
+
+impl fmt::Debug for SourceParserRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.profiles.iter().map(|p| p.name.as_str()).collect();
+        f.debug_struct("SourceParserRegistry")
+            .field("profiles", &names)
+            .finish()
+    }
+}
+
+impl SourceParserRegistry {
+    /// Compiles a bounded ordered list of per-source parser profiles.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceParserError`] if the profile count, pattern length, syntax, or
+    /// memory budget is exceeded.
+    pub fn compile(profiles: &[SourceParserProfile]) -> Result<Self, SourceParserError> {
+        if profiles.len() > MAX_PARSER_PROFILES {
+            return Err(SourceParserError::TooManyProfiles);
+        }
+        let mut compiled = Vec::with_capacity(profiles.len());
+        for profile in profiles {
+            if profile.name.trim().is_empty() {
+                return Err(SourceParserError::EmptyName);
+            }
+            let parser = match &profile.kind {
+                SourceParserKind::Regex { pattern, field_map } => {
+                    if pattern.is_empty() {
+                        return Err(SourceParserError::InvalidPattern(
+                            "pattern must not be empty".to_owned(),
+                        ));
+                    }
+                    if pattern.len() > MAX_REGEX_PATTERN_BYTES {
+                        return Err(SourceParserError::PatternTooLong);
+                    }
+                    let regex = regex_automata::meta::Regex::builder()
+                        .configure(
+                            regex_automata::meta::Config::new()
+                                .nfa_size_limit(Some(MAX_REGEX_ENGINE_BYTES))
+                                .hybrid_cache_capacity(MAX_REGEX_ENGINE_BYTES)
+                                .dfa_size_limit(Some(MAX_REGEX_ENGINE_BYTES)),
+                        )
+                        .build(pattern)
+                        .map_err(|e| SourceParserError::InvalidPattern(e.to_string()))?;
+                    let capture_names: Vec<(usize, String)> = regex
+                        .group_info()
+                        .pattern_names(regex_automata::PatternID::ZERO)
+                        .enumerate()
+                        .filter_map(|(idx, name)| name.map(|n| (idx, n.to_owned())))
+                        .collect();
+                    if capture_names.is_empty() {
+                        return Err(SourceParserError::InvalidPattern(
+                            "pattern must define at least one named capture group".to_owned(),
+                        ));
+                    }
+                    CompiledParser::Regex {
+                        regex,
+                        capture_names,
+                        field_map: field_map.clone(),
+                    }
+                }
+                SourceParserKind::KeyValue {
+                    delimiter,
+                    kv_separator,
+                    field_map,
+                } => {
+                    if *delimiter == *kv_separator
+                        || *delimiter == '"'
+                        || *kv_separator == '"'
+                        || delimiter.is_control() && *delimiter != '\t'
+                        || kv_separator.is_control()
+                    {
+                        return Err(SourceParserError::InvalidSeparator);
+                    }
+                    CompiledParser::KeyValue {
+                        delimiter: *delimiter,
+                        kv_separator: *kv_separator,
+                        field_map: field_map.clone(),
+                    }
+                }
+            };
+            compiled.push(CompiledProfile {
+                name: profile.name.clone(),
+                source_cidrs: profile.source_cidrs.clone(),
+                app_name: profile.app_name.clone(),
+                hostname: profile.hostname.clone(),
+                parser,
+            });
+        }
+        Ok(Self { profiles: compiled })
+    }
+
+    /// Number of compiled profiles in this registry.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.profiles.len()
+    }
+
+    /// Whether no profiles are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.profiles.is_empty()
+    }
+
+    /// Applies the first matching profile to `msg` and returns `(profile_name, fields)`.
+    #[must_use]
+    pub fn extract(
+        &self,
+        peer_ip: Option<IpAddr>,
+        msg: &SyslogMessage,
+    ) -> Option<(&str, BTreeMap<String, String>)> {
+        for profile in &self.profiles {
+            if !profile.matches(peer_ip, msg) {
+                continue;
+            }
+            if let Some(fields) = profile.extract(&msg.raw_message) {
+                return Some((profile.name.as_str(), fields));
+            }
+        }
+        None
+    }
+}
+
+/// Parses delimited `key<sep>value` pairs respecting double-quoted values.
+#[must_use]
+pub fn parse_delimited_kv_pairs(
+    input: &str,
+    delimiter: char,
+    kv_separator: char,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut token = String::new();
+    let mut in_quotes = false;
+    let mut push_token = |raw_tok: &str| {
+        if out.len() >= MAX_KV_PAIRS {
+            return;
+        }
+        let trimmed = raw_tok.trim();
+        let Some((k, v)) = trimmed.split_once(kv_separator) else {
+            return;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        let unquoted = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(val);
+        if !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            out.insert(key.to_owned(), unquoted.to_owned());
+        }
+    };
+    for ch in input.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            token.push(ch);
+        } else if !in_quotes && ch == delimiter {
+            push_token(&token);
+            token.clear();
+        } else {
+            token.push(ch);
+        }
+    }
+    if !token.is_empty() {
+        push_token(&token);
+    }
+    out
 }
 
 /// Fixed-point token scale: `1_000_000` micro-tokens equal 1 whole token, so
@@ -1694,5 +2132,177 @@ mod tests {
         assert!(!cap_rl.allow(first, 500_000));
         // Once `first` refills fully at t=1s, `extra` can evict an idle full bucket.
         assert!(cap_rl.allow(extra, 1_000_000));
+    }
+
+    #[test]
+    fn per_source_regex_and_custom_kv_profiles_extract_and_normalize() {
+        let regex_profile = SourceParserProfile {
+            name: "edge-appliance-regex".to_owned(),
+            source_cidrs: CidrAllowlist::from_strs(["10.50.0.0/16"]).unwrap(),
+            app_name: Some("edgefw".to_owned()),
+            hostname: None,
+            kind: SourceParserKind::Regex {
+                pattern: r"FLOW\s+(?P<verdict>DENY|ALLOW)\s+(?P<proto>TCP|UDP)\s+(?P<client>[0-9.]+):(?P<cport>\d+)\s+->\s+(?P<target>[0-9.]+):(?P<tport>\d+)".to_owned(),
+                field_map: BTreeMap::from([
+                    ("verdict".to_owned(), "act".to_owned()),
+                    ("client".to_owned(), "src".to_owned()),
+                    ("cport".to_owned(), "spt".to_owned()),
+                    ("target".to_owned(), "dst".to_owned()),
+                    ("tport".to_owned(), "dpt".to_owned()),
+                ]),
+            },
+        };
+        let kv_profile = SourceParserProfile {
+            name: "semicolon-kv".to_owned(),
+            source_cidrs: CidrAllowlist::default(),
+            app_name: Some("proxy".to_owned()),
+            hostname: Some("proxy-01".to_owned()),
+            kind: SourceParserKind::KeyValue {
+                delimiter: ';',
+                kv_separator: ':',
+                field_map: BTreeMap::from([
+                    ("client_ip".to_owned(), "src".to_owned()),
+                    ("dest_ip".to_owned(), "dst".to_owned()),
+                    ("dest_port".to_owned(), "dpt".to_owned()),
+                    ("result".to_owned(), "act".to_owned()),
+                ]),
+            },
+        };
+        let registry = SourceParserRegistry::compile(&[regex_profile, kv_profile]).unwrap();
+        assert_eq!(registry.len(), 2);
+        assert!(!registry.is_empty());
+
+        let regex_line = b"<134>1 2026-11-30T11:55:00Z fw-01 edgefw - - - FLOW DENY TCP 10.50.1.8:51000 -> 198.51.100.9:443";
+        let msg = parse_syslog(regex_line, ts()).unwrap();
+        assert!(matches!(msg.payload, SyslogPayload::Text(_)));
+        // Peer outside CIDR does not match regex profile -> InsufficientNetworkFields.
+        assert_eq!(
+            normalize_network_event_with_profiles(
+                &msg,
+                Some("192.0.2.1".parse().unwrap()),
+                &registry,
+                &test_envelope(),
+                ts()
+            )
+            .unwrap_err(),
+            SyslogError::InsufficientNetworkFields
+        );
+        // Matching peer extracts via regex profile and validates canonically.
+        let ev = normalize_network_event_with_profiles(
+            &msg,
+            Some("10.50.2.1".parse().unwrap()),
+            &registry,
+            &test_envelope(),
+            ts(),
+        )
+        .unwrap();
+        assert_eq!(ev.outcome, Outcome::Blocked);
+        assert_eq!(
+            ev.source
+                .as_ref()
+                .and_then(|s| s.rule_name.as_ref().map(Name::as_str)),
+            Some("edge-appliance-regex")
+        );
+        let net = ev.network.as_ref().unwrap();
+        assert_eq!(net.protocol, Some(6));
+        assert_eq!(net.local_port, Some(51000));
+        assert_eq!(net.remote_port, Some(443));
+
+        // Custom semicolon/colon key-value profile with hostname + app_name match.
+        let kv_line = b"<134>1 2026-11-30T11:56:00Z proxy-01 proxy - - - client_ip:10.0.0.5;dest_ip:203.0.113.4;dest_port:8443;proto:tcp;result:\"allow\"";
+        let kv_msg = parse_syslog(kv_line, ts()).unwrap();
+        let kv_ev = normalize_network_event_with_profiles(
+            &kv_msg,
+            Some("10.0.0.1".parse().unwrap()),
+            &registry,
+            &test_envelope(),
+            ts(),
+        )
+        .unwrap();
+        assert_eq!(kv_ev.outcome, Outcome::Allowed);
+        assert_eq!(kv_ev.network.as_ref().unwrap().remote_port, Some(8443));
+    }
+
+    #[test]
+    fn source_parser_registry_rejects_invalid_or_unbounded_profiles() {
+        // Empty name.
+        assert_eq!(
+            SourceParserRegistry::compile(&[SourceParserProfile {
+                name: " ".to_owned(),
+                source_cidrs: CidrAllowlist::default(),
+                app_name: None,
+                hostname: None,
+                kind: SourceParserKind::KeyValue {
+                    delimiter: ';',
+                    kv_separator: '=',
+                    field_map: BTreeMap::new(),
+                },
+            }])
+            .unwrap_err(),
+            SourceParserError::EmptyName
+        );
+        // Identical delimiter & separator.
+        assert_eq!(
+            SourceParserRegistry::compile(&[SourceParserProfile {
+                name: "bad-kv".to_owned(),
+                source_cidrs: CidrAllowlist::default(),
+                app_name: None,
+                hostname: None,
+                kind: SourceParserKind::KeyValue {
+                    delimiter: '=',
+                    kv_separator: '=',
+                    field_map: BTreeMap::new(),
+                },
+            }])
+            .unwrap_err(),
+            SourceParserError::InvalidSeparator
+        );
+        // Oversized regex pattern.
+        assert_eq!(
+            SourceParserRegistry::compile(&[SourceParserProfile {
+                name: "long-re".to_owned(),
+                source_cidrs: CidrAllowlist::default(),
+                app_name: None,
+                hostname: None,
+                kind: SourceParserKind::Regex {
+                    pattern: "a".repeat(MAX_REGEX_PATTERN_BYTES + 1),
+                    field_map: BTreeMap::new(),
+                },
+            }])
+            .unwrap_err(),
+            SourceParserError::PatternTooLong
+        );
+        // Regex without named captures is rejected.
+        assert!(matches!(
+            SourceParserRegistry::compile(&[SourceParserProfile {
+                name: "no-groups".to_owned(),
+                source_cidrs: CidrAllowlist::default(),
+                app_name: None,
+                hostname: None,
+                kind: SourceParserKind::Regex {
+                    pattern: r"FLOW (\d+)".to_owned(),
+                    field_map: BTreeMap::new(),
+                },
+            }]),
+            Err(SourceParserError::InvalidPattern(_))
+        ));
+        // Too many profiles.
+        let many: Vec<_> = (0..=MAX_PARSER_PROFILES)
+            .map(|i| SourceParserProfile {
+                name: format!("p-{i}"),
+                source_cidrs: CidrAllowlist::default(),
+                app_name: None,
+                hostname: None,
+                kind: SourceParserKind::KeyValue {
+                    delimiter: ';',
+                    kv_separator: '=',
+                    field_map: BTreeMap::new(),
+                },
+            })
+            .collect();
+        assert_eq!(
+            SourceParserRegistry::compile(&many).unwrap_err(),
+            SourceParserError::TooManyProfiles
+        );
     }
 }

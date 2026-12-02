@@ -14,15 +14,16 @@
 #   4688        process creation, with the command line where the
 #               "include command line" audit setting is on (ISM-1889)
 #   4624, 4625  logon and failed logon
+#   4689        process exited
+#   4648        logon attempted using explicit credentials
+#   4672        special privileges assigned to new logon (ISM-1509)
+#   4720, 4722–4726, 4738  user account management (ISM-1650)
+#   4727, 4730, 4731, 4734, 4735, 4737  security group lifecycle (ISM-1650)
 #   4728, 4729  member added to / removed from a global security group
 #   4732, 4733  member added to / removed from a local security group
 #   4756, 4757  member added to / removed from a universal security group
 #   4719        system audit policy changed
 #   1102        the Security log was cleared
-#
-# Not mapped here: 4648, 4672, 4689 and the account-management events 4720
-# to 4738, which belong to the collector work in #207 together with the
-# System log events (104 log cleared, 7045, 7040).
 #
 # Notes:
 # - In 4688 the subject is the account that created the process; the target
@@ -34,7 +35,7 @@
 # - 4719 reports per-user include and exclude changes (codes 8452 to 8459)
 #   as well; they have no canonical value, so a record carrying one keeps
 #   the category and subcategory and reports `AuditPolicyChanges` dropped.
-schema_version: 1.1.0
+schema_version: 1.9.0
 source: os_security
 absent_values: ["-", "S-1-0-0"]
 value_maps:
@@ -280,3 +281,228 @@ entries:
       SubjectUserName: /user/name
       SubjectDomainName: /user/domain
       SubjectLogonId: /user/logon_id
+  - source_event_id: 4648
+    canonical_type: identity.logon
+    action: explicit_logon
+    outcome: info
+    severity: 4
+    description: "A logon was attempted using explicit credentials."
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetUserName: /identity/member/name
+      TargetDomainName: /identity/member/domain
+      TargetServerName: /identity/workstation
+      ProcessId: /process/pid
+      ProcessName: /process/image_path
+      IpAddress: /network/remote_ip
+      IpPort: /network/remote_port
+  - source_event_id: 4672
+    canonical_type: identity.privilege.assigned
+    action: assign_privileges
+    outcome: info
+    description: "Special privileges were assigned to a new logon."
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      PrivilegeList: /identity/privileges
+  - source_event_id: 4689
+    canonical_type: process.exited
+    action: exit_process
+    outcome: info
+    description: "A process exited."
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      ProcessId: /process/pid
+      ProcessName: /process/image_path
+      Status: /native/diagnostics/exit_status
+  # Account management: 4720, 4722–4726, 4738.
+  - source_event_id: 4720
+    canonical_type: identity.account.changed
+    action: create_account
+    outcome: info
+    description: "A user account was created."
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetSid: /identity/member/sid
+      TargetUserName: /identity/member/name
+      TargetDomainName: /identity/member/domain
+  - source_event_id: 4722
+    canonical_type: identity.account.changed
+    action: enable_account
+    outcome: info
+    description: "A user account was enabled."
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetSid: /identity/member/sid
+      TargetUserName: /identity/member/name
+      TargetDomainName: /identity/member/domain
+  - source_event_id: 4723
+    canonical_type: identity.account.changed
+    action: change_password
+    outcome: info
+    description: "An attempt was made to change an account password."
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetSid: /identity/member/sid
+      TargetUserName: /identity/member/name
+      TargetDomainName: /identity/member/domain
+  - source_event_id: 4724
+    canonical_type: identity.account.changed
+    action: reset_password
+    outcome: info
+    description: "An attempt was made to reset an account password."
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetSid: /identity/member/sid
+      TargetUserName: /identity/member/name
+      TargetDomainName: /identity/member/domain
+  - source_event_id: 4725
+    canonical_type: identity.account.changed
+    action: disable_account
+    outcome: info
+    description: "A user account was disabled."
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetSid: /identity/member/sid
+      TargetUserName: /identity/member/name
+      TargetDomainName: /identity/member/domain
+  - source_event_id: 4726
+    canonical_type: identity.account.changed
+    action: delete_account
+    outcome: info
+    description: "A user account was deleted."
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetSid: /identity/member/sid
+      TargetUserName: /identity/member/name
+      TargetDomainName: /identity/member/domain
+  - source_event_id: 4738
+    canonical_type: identity.account.changed
+    action: change_account
+    outcome: info
+    description: "A user account was changed."
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetSid: /identity/member/sid
+      TargetUserName: /identity/member/name
+      TargetDomainName: /identity/member/domain
+  # Security group lifecycle: 4727, 4730, 4737 (global); 4731, 4734, 4735 (local).
+  - source_event_id: 4727
+    canonical_type: identity.group.changed
+    action: create_group
+    outcome: info
+    description: "A global security group was created."
+    set:
+      /identity/group_scope: global
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetSid: /identity/group/sid
+      TargetUserName: /identity/group/name
+      TargetDomainName: /identity/group/domain
+  - source_event_id: 4730
+    canonical_type: identity.group.changed
+    action: delete_group
+    outcome: info
+    description: "A global security group was deleted."
+    set:
+      /identity/group_scope: global
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetSid: /identity/group/sid
+      TargetUserName: /identity/group/name
+      TargetDomainName: /identity/group/domain
+  - source_event_id: 4737
+    canonical_type: identity.group.changed
+    action: change_group
+    outcome: info
+    description: "A global security group was changed."
+    set:
+      /identity/group_scope: global
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetSid: /identity/group/sid
+      TargetUserName: /identity/group/name
+      TargetDomainName: /identity/group/domain
+  - source_event_id: 4731
+    canonical_type: identity.local_group.changed
+    action: create_group
+    outcome: info
+    description: "A local security group was created."
+    set:
+      /identity/group_scope: local
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetSid: /identity/group/sid
+      TargetUserName: /identity/group/name
+      TargetDomainName: /identity/group/domain
+  - source_event_id: 4734
+    canonical_type: identity.local_group.changed
+    action: delete_group
+    outcome: info
+    description: "A local security group was deleted."
+    set:
+      /identity/group_scope: local
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetSid: /identity/group/sid
+      TargetUserName: /identity/group/name
+      TargetDomainName: /identity/group/domain
+  - source_event_id: 4735
+    canonical_type: identity.local_group.changed
+    action: change_group
+    outcome: info
+    description: "A local security group was changed."
+    set:
+      /identity/group_scope: local
+    field_map:
+      SubjectUserSid: /user/sid
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      SubjectLogonId: /user/logon_id
+      TargetSid: /identity/group/sid
+      TargetUserName: /identity/group/name
+      TargetDomainName: /identity/group/domain

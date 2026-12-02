@@ -23,9 +23,11 @@
 #          OS application control policy were enforced. The template has no
 #          script path of its own: the position is part of `Message`.
 #
-# Not mapped here: 4103 (module logging), 40961, 40962 and 53504 (console
-# and remoting start-up), which belong to the collector work in #207.
-schema_version: 1.1.0
+#   4103   module pipeline execution logging (ISM-1623).
+#   40961  PowerShell console host startup.
+#   40962  PowerShell console host ready for user input.
+#   53504  PowerShell IPC listening thread startup.
+schema_version: 1.9.0
 source: os_powershell
 entries:
   - source_event_id: 4104
@@ -69,5 +71,46 @@ entries:
       Title: /restriction/title
       Message: /restriction/message
       FullyQualifiedId: /restriction/error_id
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 4103
+    canonical_type: script.host.activity
+    action: module_logging
+    outcome: info
+    description: "PowerShell logged module pipeline execution details."
+    set:
+      /script/kind: powershell
+      /script/inline: "true"
+    field_map:
+      ContextInfo: /native/diagnostics/context_info
+      Payload: /script/text
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 40961
+    canonical_type: script.host.activity
+    action: console_start
+    outcome: info
+    description: "A PowerShell console host started."
+    field_map:
+      ContextInfo: /native/diagnostics/context_info
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 40962
+    canonical_type: script.host.activity
+    action: console_ready
+    outcome: info
+    description: "A PowerShell console host became ready for user input."
+    field_map:
+      ContextInfo: /native/diagnostics/context_info
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 53504
+    canonical_type: script.host.activity
+    action: ipc_listen
+    outcome: info
+    description: "PowerShell started an IPC listening thread."
+    field_map:
+      param1: /native/diagnostics/context_info
+      param2: /native/rule_name
       System.UserID: /user/sid
       System.ProcessID: /process/pid

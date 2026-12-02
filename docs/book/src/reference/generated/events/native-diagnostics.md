@@ -10,16 +10,23 @@ Appears at: `/native/diagnostics`.
 
 | Field | Type | Required | Default | Constraints | Since | Description |
 |---|---|---|---|---|---|---|
+| `cleared_channel` | string | no |  | 1 to 256 characters | 1.9.0 | Event log channel cleared by System 104. Since 1.9. |
 | `com_approved` | boolean | no |  |  | 1.8.0 | Whether the OS marked the COM class approved. |
+| `context_info` | string | no |  | 1 to 32767 characters | 1.9.0 | Script host or module execution context details (PowerShell 4103, 40961, 40962, 53504). Since 1.9. |
 | `elapsed_time` | integer | no |  | at least 0; format `uint64` | 1.8.0 | Validation duration in provider counter units. |
 | `exemption` | integer | no |  | 0 to 255; format `uint8` | 1.8.0 | Native driver certification exemption code. |
+| `exit_status` | integer | no |  | at least 0; format `uint32` | 1.9.0 | Process exit status code (Security 4689). Since 1.9. |
 | `from_mode` | integer | no |  | 0 to 255; format `uint8` | 1.8.0 | OS mode before the requested transition. |
 | `hvci_audit_failures` | integer | no |  | at least 0; format `uint32` | 1.8.0 | Hypervisor-protected code integrity audit failure bits. |
 | `passes_reputation` | boolean | no |  |  | 1.8.0 | Whether this evaluation saw a reputation claim. |
 | `percentage_time` | integer | no |  | at least 0; format `uint32` | 1.8.0 | Percentage of validation time spent in policy checking. |
 | `policy_elapsed_time` | integer | no |  | at least 0; format `uint64` | 1.8.0 | Policy validation duration in provider counter units. |
+| `previous_start_type` | string | no |  | 1 to 256 characters | 1.9.0 | Previous OS service start type before a change (System 7040). Since 1.9. |
 | `reputation_enabled` | boolean | no |  |  | 1.8.0 | Whether policy enables reputation claims. |
+| `service_name` | string | no |  | 1 to 256 characters | 1.9.0 | OS service name (System 7045, 7040). Since 1.9. |
+| `service_type` | string | no |  | 1 to 256 characters | 1.9.0 | OS service type (System 7045). Since 1.9. |
 | `settings` | integer | no |  | at least 0; format `uint32` | 1.8.0 | Driver certification enforcement settings reported for this boot. |
+| `start_type` | string | no |  | 1 to 256 characters | 1.9.0 | OS service start type (System 7045, 7040). Since 1.9. |
 | `to_mode` | integer | no |  | 0 to 255; format `uint8` | 1.8.0 | OS mode requested in the transition. |
 
 Unknown fields are rejected.

@@ -121,6 +121,10 @@ pub const BUILTIN: &[(&str, &str)] = &[
         "os_powershell.yaml",
         include_str!("../../mappings/os_powershell.yaml"),
     ),
+    (
+        "os_system.yaml",
+        include_str!("../../mappings/os_system.yaml"),
+    ),
 ];
 
 /// Most entries in one mapping file.

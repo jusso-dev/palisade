@@ -456,3 +456,45 @@ types:
     summarisable: false
     since: 1.9.0
     description: The device event hash chain was initialised or reset (for example after reinstall), signed by the device key.
+  - type: agent.ingest.lagging
+    category: agent
+    severity: 6
+    required: [agent]
+    summarisable: false
+    since: 1.9.0
+    description: Event-log ingestion fell behind due to queue depth or bookmark lag.
+  - type: process.exited
+    category: execution
+    severity: 1
+    required: [process]
+    summarisable: false
+    since: 1.9.0
+    description: The OS reported that a process exited.
+  - type: identity.privilege.assigned
+    category: identity
+    severity: 4
+    required: [user]
+    summarisable: false
+    since: 1.9.0
+    description: Special privileges were assigned to a new logon (ISM-1509).
+  - type: identity.account.changed
+    category: identity
+    severity: 5
+    required: [identity]
+    summarisable: false
+    since: 1.9.0
+    description: A user account was created, modified, enabled, disabled, deleted or had its password changed (ISM-1650).
+  - type: detection.service.changed
+    category: detection
+    severity: 5
+    required: []
+    summarisable: false
+    since: 1.9.0
+    description: An OS service was installed or had its startup configuration changed.
+  - type: script.host.activity
+    category: script
+    severity: 2
+    required: []
+    summarisable: false
+    since: 1.9.0
+    description: A script interpreter logged module execution or host lifecycle activity (ISM-1623).

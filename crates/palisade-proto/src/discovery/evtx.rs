@@ -84,6 +84,7 @@ const fn kind_of(s: Source) -> SourceKind {
         Source::RuleCollection => SourceKind::OsLegacyRuleCollection,
         Source::PowerShell => SourceKind::OsPowershell,
         Source::Security => SourceKind::OsSecurity,
+        Source::System => SourceKind::OsSystem,
     }
 }
 
@@ -275,7 +276,7 @@ pub fn import(data: &[u8], mappings: &MappingSet, limits: Limits) -> Result<Outc
         let groups = match source {
             Source::CodeIntegrity => s.correlate(&mut ci, record, r.record_id, now),
             Source::RuleCollection => s.correlate(&mut scripts, record, r.record_id, now),
-            Source::PowerShell | Source::Security => vec![Group {
+            Source::PowerShell | Source::Security | Source::System => vec![Group {
                 record,
                 signatures: Vec::new(),
                 incomplete: false,

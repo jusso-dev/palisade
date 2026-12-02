@@ -397,6 +397,7 @@ fn every_builtin_file_loads() {
         SourceKind::OsLegacyRuleCollection,
         SourceKind::OsSecurity,
         SourceKind::OsPowershell,
+        SourceKind::OsSystem,
     ] {
         assert!(!set.event_ids(source).is_empty(), "{}", source.as_str());
     }

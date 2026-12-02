@@ -1,0 +1,18 @@
+{
+  "source": "os_system",
+  "record": {
+    "event_id": 7045,
+    "time_created": "2026-11-24T03:15:22.1234567Z",
+    "record_id": 3002,
+    "channel": "System",
+    "fields": {
+      "ServiceName": "ExampleHelperSvc",
+      "ImagePath": "C:\\Program Files\\Example\\helper.exe",
+      "ServiceType": "user mode service",
+      "StartType": "auto start",
+      "AccountName": "LocalSystem",
+      "System.UserID": "S-1-5-18",
+      "System.ProcessID": "712"
+    }
+  }
+}

@@ -93,6 +93,8 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_Security",
+    # `AuditQuerySystemPolicy` / `AuditFree` for audit-configuration checks (#207).
+    "Win32_Security_Authentication_Identity",
     # Reading and repairing the security of the agent's folders, settings
     # key and services, by name (#220).
     "Win32_Security_Authorization",

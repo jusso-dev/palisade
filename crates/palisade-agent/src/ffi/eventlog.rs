@@ -9,13 +9,21 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS};
+use windows_sys::Win32::Foundation::{
+    ERROR_EVT_CHANNEL_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS,
+};
+use windows_sys::Win32::Security::Authentication::Identity::{
+    AUDIT_POLICY_INFORMATION, AuditFree, AuditQuerySystemPolicy,
+};
 use windows_sys::Win32::System::EventLog::{
-    EVT_HANDLE, EvtClose, EvtCreateBookmark, EvtNextChannelPath, EvtOpenChannelEnum, EvtRender,
-    EvtRenderBookmark, EvtRenderEventXml, EvtSubscribe, EvtSubscribeActionDeliver as DELIVER,
+    EVT_CHANNEL_CONFIG_PROPERTY_ID, EVT_HANDLE, EVT_VARIANT, EVT_VARIANT_0,
+    EvtChannelConfigEnabled, EvtChannelLoggingConfigMaxSize, EvtClose, EvtCreateBookmark,
+    EvtGetChannelConfigProperty, EvtNextChannelPath, EvtOpenChannelConfig, EvtOpenChannelEnum,
+    EvtRender, EvtRenderBookmark, EvtRenderEventXml, EvtSaveChannelConfig,
+    EvtSetChannelConfigProperty, EvtSubscribe, EvtSubscribeActionDeliver as DELIVER,
     EvtSubscribeActionError as ERROR, EvtSubscribeStartAfterBookmark,
     EvtSubscribeStartAtOldestRecord, EvtSubscribeStrict, EvtSubscribeToFutureEvents,
-    EvtUpdateBookmark,
+    EvtUpdateBookmark, EvtVarTypeBoolean, EvtVarTypeUInt64,
 };
 
 struct Handle(EVT_HANDLE);
@@ -102,6 +110,154 @@ pub(crate) fn channels() -> io::Result<Vec<String>> {
             _ => return Err(e),
         }
     }
+}
+
+fn open_channel_config(channel: &str) -> io::Result<Option<Handle>> {
+    let channel = wide(channel)?;
+    // SAFETY: null session selects the local Event Log; channel is NUL-terminated UTF-16.
+    let raw = unsafe { EvtOpenChannelConfig(0, channel.as_ptr(), 0) };
+    if raw == 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_EVT_CHANNEL_NOT_FOUND) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
+    Ok(Some(Handle(raw)))
+}
+
+fn get_channel_scalar(
+    cfg: &Handle,
+    property: EVT_CHANNEL_CONFIG_PROPERTY_ID,
+) -> io::Result<EVT_VARIANT> {
+    let mut variant = EVT_VARIANT::default();
+    let mut used = 0u32;
+    let buf_size = u32::try_from(std::mem::size_of::<EVT_VARIANT>()).map_err(io::Error::other)?;
+    // SAFETY: cfg.0 is a live channel config handle; variant is writable for buf_size bytes.
+    let ok = unsafe {
+        EvtGetChannelConfigProperty(
+            cfg.0,
+            property,
+            0,
+            buf_size,
+            &raw mut variant,
+            &raw mut used,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(variant)
+}
+
+/// Reads the current enablement and maximum size of an Event Log channel (#58).
+/// Returns `Ok(None)` when the channel does not exist.
+pub(crate) fn read_channel_config(
+    channel: &str,
+) -> io::Result<Option<crate::eventlog::channel_mgmt::ChannelConfig>> {
+    let Some(cfg) = open_channel_config(channel)? else {
+        return Ok(None);
+    };
+    let enabled_var = get_channel_scalar(&cfg, EvtChannelConfigEnabled)?;
+    let enabled = if enabled_var.Type == EvtVarTypeBoolean.cast_unsigned() {
+        // SAFETY: Type == EvtVarTypeBoolean guarantees BooleanVal is the active union member.
+        unsafe { enabled_var.Anonymous.BooleanVal != 0 }
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected EVT_VARIANT type for EvtChannelConfigEnabled",
+        ));
+    };
+    let size_var = get_channel_scalar(&cfg, EvtChannelLoggingConfigMaxSize)?;
+    let max_size_bytes = if size_var.Type == EvtVarTypeUInt64.cast_unsigned() {
+        // SAFETY: Type == EvtVarTypeUInt64 guarantees UInt64Val is the active union member.
+        unsafe { size_var.Anonymous.UInt64Val }
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected EVT_VARIANT type for EvtChannelLoggingConfigMaxSize",
+        ));
+    };
+    Ok(Some(crate::eventlog::channel_mgmt::ChannelConfig {
+        enabled,
+        max_size_bytes,
+    }))
+}
+
+/// Enables or disables an Event Log channel and persists the change (#58).
+pub(crate) fn set_channel_enabled(channel: &str, enabled: bool) -> io::Result<()> {
+    let cfg = open_channel_config(channel)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "event log channel not found"))?;
+    let variant = EVT_VARIANT {
+        Anonymous: EVT_VARIANT_0 {
+            BooleanVal: i32::from(enabled),
+        },
+        Count: 0,
+        Type: EvtVarTypeBoolean.cast_unsigned(),
+    };
+    // SAFETY: cfg.0 is a live channel config handle; variant is initialized for EvtVarTypeBoolean.
+    if unsafe { EvtSetChannelConfigProperty(cfg.0, EvtChannelConfigEnabled, 0, &raw const variant) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: cfg.0 is a live channel config handle; flags must be 0.
+    if unsafe { EvtSaveChannelConfig(cfg.0, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Sets the maximum log size (in bytes) of an Event Log channel and persists it (#58).
+pub(crate) fn set_channel_max_size(channel: &str, max_size_bytes: u64) -> io::Result<()> {
+    let cfg = open_channel_config(channel)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "event log channel not found"))?;
+    let variant = EVT_VARIANT {
+        Anonymous: EVT_VARIANT_0 {
+            UInt64Val: max_size_bytes,
+        },
+        Count: 0,
+        Type: EvtVarTypeUInt64.cast_unsigned(),
+    };
+    // SAFETY: cfg.0 is a live channel config handle; variant is initialized for EvtVarTypeUInt64.
+    if unsafe {
+        EvtSetChannelConfigProperty(cfg.0, EvtChannelLoggingConfigMaxSize, 0, &raw const variant)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: cfg.0 is a live channel config handle; flags must be 0.
+    if unsafe { EvtSaveChannelConfig(cfg.0, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+struct AuditPolicyBuf(*mut AUDIT_POLICY_INFORMATION);
+impl Drop for AuditPolicyBuf {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: self.0 was allocated by AuditQuerySystemPolicy and is freed once.
+            unsafe { AuditFree(self.0.cast()) };
+        }
+    }
+}
+
+/// Queries the system audit policy flags (`POLICY_AUDIT_EVENT_*`) for one
+/// audit subcategory GUID via `AuditQuerySystemPolicy` (#207).
+pub(crate) fn query_audit_subcategory(subcategory: &windows_sys::core::GUID) -> io::Result<u32> {
+    let mut ptr: *mut AUDIT_POLICY_INFORMATION = ptr::null_mut();
+    // SAFETY: subcategory points to 1 valid GUID; ptr receives a buffer owned by AuditFree.
+    let ok = unsafe { AuditQuerySystemPolicy(subcategory, 1, &raw mut ptr) };
+    if !ok {
+        return Err(io::Error::last_os_error());
+    }
+    let guard = AuditPolicyBuf(ptr);
+    if guard.0.is_null() {
+        return Err(io::Error::other("AuditQuerySystemPolicy returned null"));
+    }
+    // SAFETY: AuditQuerySystemPolicy succeeded for count=1 and guard.0 is non-null.
+    Ok(unsafe { (*guard.0).AuditingInformation })
 }
 
 fn render(handle: EVT_HANDLE, flag: u32, max_bytes: u32) -> io::Result<String> {

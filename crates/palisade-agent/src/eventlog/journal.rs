@@ -267,6 +267,20 @@ impl Journal {
             .map_err(err)
     }
 
+    /// Total number of pending records across `raw` and `outbox`, used for
+    /// `agent.ingest.lagging` backpressure monitoring (#207).
+    pub(crate) fn pending_depth(&self) -> io::Result<u64> {
+        let total: i64 = self
+            .db
+            .query_row(
+                "SELECT (SELECT count(*) FROM raw) + (SELECT count(*) FROM outbox)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        Ok(u64::try_from(total).unwrap_or(0))
+    }
+
     /// Both the source cursor and the record (or its explicit terminal loss) are in one FULL transaction.
     pub(crate) fn capture(&mut self, frame: &Observation<'_>) -> io::Result<()> {
         let tx = self

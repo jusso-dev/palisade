@@ -1556,6 +1556,7 @@ dependencies = [
  "proptest",
  "prost",
  "rcgen",
+ "regex-automata",
  "ring",
  "rustls",
  "ruzstd",

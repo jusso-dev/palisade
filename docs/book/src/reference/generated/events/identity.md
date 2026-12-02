@@ -16,6 +16,7 @@ Appears at: `/identity`.
 | `group_scope` | [`GroupScope`](types.md#groupscope) | no |  |  | 1.1.0 | The group's scope. |
 | `logon_process` | string | no |  | 1 to 256 characters | 1.1.0 | The logon process. |
 | `member` | [`Account`](account.md) | no |  |  | 1.1.0 | The account added to or removed from the group. |
+| `privileges` | string | no |  | 1 to 32767 characters | 1.9.0 | Privileges assigned to a new logon (Security 4672; ISM-1509). Since 1.9. |
 | `status_code` | integer | no |  | at least 0; format `uint32` | 1.1.0 | For a failed logon: the OS status code (an NTSTATUS value). |
 | `sub_status_code` | integer | no |  | at least 0; format `uint32` | 1.1.0 | For a failed logon: the more specific OS status code. |
 | `workstation` | string | no |  | 1 to 256 characters | 1.1.0 | The name of the workstation the logon came from. |

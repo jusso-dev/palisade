@@ -447,6 +447,8 @@ fn agent() -> BoxedStrategy<AgentInfo> {
             tamper_attempts: ta,
             losses: BoundedVec::new(losses).unwrap(),
             chain_reset: None,
+            ingest_lag_records: None,
+            ingest_queue_depth: None,
         })
         .boxed()
 }
@@ -1062,6 +1064,7 @@ fn identity() -> BoxedStrategy<Identity> {
             group,
             group_scope: scope,
             member,
+            privileges: None,
         })
         .boxed()
 }

@@ -16,6 +16,7 @@ use palisade_proto::comms::health::{HealthDetail, ProtectionStatus};
 use tokio::sync::Notify;
 
 use super::{Snapshot, detail, policy_facts, write_snapshot};
+use crate::eventlog::audit_check::{AuditConfigChecker, AuditConfigReport};
 use crate::policy_cache::PolicyCache;
 use crate::subsystem::{BoxFuture, Criticality, Subsystem, SubsystemContext, SubsystemError};
 
@@ -26,6 +27,8 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 pub struct HealthSubsystem {
     #[cfg(windows)]
     native: Option<Arc<crate::eventlog::reconcile::windows::Probe>>,
+    audit_checker: Option<AuditConfigChecker>,
+    last_audit_config: Mutex<Option<AuditConfigReport>>,
     cache: Option<Arc<PolicyCache>>,
     clock: Arc<dyn Clock + Send + Sync>,
     dir: Option<PathBuf>,
@@ -81,12 +84,33 @@ impl HealthSubsystem {
         Self {
             #[cfg(windows)]
             native: None,
+            audit_checker: None,
+            last_audit_config: Mutex::new(None),
             cache,
             clock,
             dir,
             nudge,
             last: Mutex::new(None),
         }
+    }
+
+    /// Attaches an audit-configuration checker (#207). When present, each
+    /// health check evaluates OS audit settings, PowerShell GPOs, and channel
+    /// sizes, stores the full [`AuditConfigReport`] for diagnostics, and
+    /// surfaces a summary row in [`HealthDetail::subsystems`].
+    #[must_use]
+    pub fn with_audit_check(mut self, checker: AuditConfigChecker) -> Self {
+        self.audit_checker = Some(checker);
+        self
+    }
+
+    /// Returns the most recent audit-configuration report, if any.
+    #[must_use]
+    pub fn last_audit_config(&self) -> Option<AuditConfigReport> {
+        self.last_audit_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     #[cfg(windows)]
@@ -110,7 +134,22 @@ impl HealthSubsystem {
     pub fn check(&self, report: &crate::supervisor::HealthReport) -> HealthDetail {
         let now = crate::policy_cache::clamp_now(self.clock.as_ref());
         let facts = self.cache.as_ref().map(|c| policy_facts(c, now));
-        let next = detail(report, facts.as_ref());
+        let mut next = detail(report, facts.as_ref());
+        if let Some(checker) = &self.audit_checker {
+            let audit_report = checker();
+            let row = audit_report.to_subsystem_health();
+            *self
+                .last_audit_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(audit_report);
+            if let Some(row) = row {
+                let mut rows: Vec<_> = next.subsystems.iter().cloned().collect();
+                if rows.len() < palisade_proto::comms::health::MAX_HEALTH_ITEMS {
+                    rows.push(row);
+                }
+                next.subsystems = palisade_proto::events::BoundedVec::new(rows).unwrap_or_default();
+            }
+        }
         #[cfg(windows)]
         let next = HealthDetail {
             native_policies: self.native.as_ref().and_then(|p| p.current()),

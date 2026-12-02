@@ -972,6 +972,13 @@ pub struct Identity {
         deserialize_with = "present"
     )]
     pub member: Option<Account>,
+    /// Privileges assigned to a new logon (Security 4672; ISM-1509). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub privileges: Option<LongText>,
 }
 
 // ---------------------------------------------------------------------------
