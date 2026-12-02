@@ -1536,6 +1536,10 @@ async fn check_in(
     response
         .headers_mut()
         .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("zstd"));
+    response.headers_mut().insert(
+        comms::ingest::summary_chain::HEADER,
+        HeaderValue::from_static(comms::ingest::summary_chain::VERSION),
+    );
     response
 }
 

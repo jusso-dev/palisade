@@ -15,7 +15,8 @@ struct BodyBytes {
     rows: usize,
     canonical: usize,
     clear: usize,
-    negotiated: usize,
+    legacy: usize,
+    chain_v1: usize,
 }
 
 fn measure(batches: &[Batch], expected_bytes: usize) -> BTreeMap<Class, BodyBytes> {
@@ -29,17 +30,43 @@ fn measure(batches: &[Batch], expected_bytes: usize) -> BTreeMap<Class, BodyByte
                 clear
             );
         }
+        let legacy = encoded.as_ref().map_or(clear.len(), Vec::len);
+        let payloads: Vec<_> = batch
+            .events
+            .iter()
+            .map(|record| record.payload.as_slice())
+            .collect();
+        let compact = (batch.class == Class::Summary)
+            .then(|| ingest::summary_chain::encode(&payloads))
+            .flatten();
+        let negotiated = compact.map_or(legacy, |compact| {
+            let wire = compression::encode(&compact, ingest::MAX_EVENTS_BODY);
+            let size = wire.as_ref().map_or(compact.len(), Vec::len);
+            let received = wire.map_or(compact, |bytes| {
+                compression::decode(&bytes, ingest::MAX_EVENTS_BODY).unwrap()
+            });
+            assert_eq!(ingest::summary_chain::expand(&received).unwrap(), clear);
+            size
+        });
         let meter = by_class.entry(batch.class).or_default();
         meter.requests += 1;
         meter.rows += batch.events.len();
         meter.canonical += batch.bytes();
         meter.clear += clear.len();
-        meter.negotiated += encoded.as_ref().map_or(clear.len(), Vec::len);
+        meter.legacy += legacy;
+        meter.chain_v1 += negotiated;
     }
     assert_eq!(
         by_class.values().map(|m| m.canonical).sum::<usize>(),
         expected_bytes
     );
+    for (class, meter) in &by_class {
+        if *class == Class::Summary {
+            assert!(meter.chain_v1 < meter.legacy, "{meter:?}");
+        } else {
+            assert_eq!(meter.chain_v1, meter.legacy);
+        }
+    }
     by_class
 }
 

@@ -310,6 +310,125 @@ async fn a_device_enrols_checks_in_and_is_refused_once_revoked() {
     env.running.shutdown().await;
 }
 
+async fn grpc_client(
+    mtls: &ClientConfig,
+    agent: u16,
+) -> palisade_proto::comms::grpc::agent_service_client::AgentServiceClient<tonic::transport::Channel>
+{
+    let mut config = mtls.clone();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let config = Arc::new(config);
+    let endpoint =
+        tonic::transport::Endpoint::from_shared(format!("https://localhost:{agent}")).unwrap();
+    let conn = endpoint
+        .connect_with_connector(tower::service_fn(move |_| {
+            let config = config.clone();
+            async move {
+                let stream = connect(config, ([127, 0, 0, 1], agent).into(), "localhost").await?;
+                assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+            }
+        }))
+        .await
+        .unwrap();
+    palisade_proto::comms::grpc::agent_service_client::AgentServiceClient::new(conn)
+}
+
+#[tokio::test]
+async fn negotiated_summary_replay_keeps_the_same_receipts_and_journal_across_transports() {
+    use palisade_proto::comms::{
+        compression, grpc,
+        ingest::{self, summary_chain},
+    };
+    use palisade_proto::events::{Aggregate, AggregateKind, Event, Outcome};
+    use palisade_proto::secrets::sha256_hex;
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 63).await;
+    let http = send(
+        mtls.clone(),
+        env.agent,
+        &post("/v1/checkin", &check_in_body()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        http.header(summary_chain::HEADER).as_deref(),
+        Some(summary_chain::VERSION)
+    );
+    let mut rpc = grpc_client(&mtls, env.agent).await;
+    let report: grpc::CheckInReport = serde_json::from_slice(&check_in_body()).unwrap();
+    let checkin = rpc.check_in(report).await.unwrap();
+    assert_eq!(
+        checkin.metadata().get(summary_chain::HEADER).unwrap(),
+        summary_chain::VERSION
+    );
+
+    let mut rows = Vec::new();
+    let mut prev = None;
+    for seq in 0..8 {
+        let mut event = Event::from_json(&audited(device, seq, 0, &"dc".repeat(32))).unwrap();
+        event.outcome = Outcome::Allowed;
+        event.prev_hash = prev;
+        event.aggregate = Some(Aggregate {
+            kind: AggregateKind::Summary,
+            count: 7_u64.try_into().unwrap(),
+            first_seen: event.ts,
+            last_seen: event.ts,
+            window_secs: Some(3600),
+            partial: seq < 4,
+            cmdline_samples: Default::default(),
+        });
+        assert_eq!(event.validate(), Ok(()));
+        let row = event.to_canonical_json().unwrap();
+        prev = Some(sha256_hex(row.as_bytes()));
+        rows.push(row);
+    }
+    let payloads: Vec<_> = rows.iter().map(String::as_bytes).collect();
+    let compact = summary_chain::encode(&payloads).unwrap();
+    let wire = compression::encode(&compact, ingest::MAX_EVENTS_BODY).unwrap();
+    let first = send(
+        mtls.clone(),
+        env.agent,
+        &post_with_headers(ingest::PATH_EVENTS, &wire, "Content-Encoding: zstd\r\n"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.status, 200);
+    assert_eq!(first.json()["stored"], 8);
+    assert_eq!(first.json()["acked_seq"], 7);
+
+    // Lost receipt: a differently framed suffix reaches the other transport.
+    let suffix = summary_chain::encode(&payloads[3..]).unwrap();
+    let reply = rpc
+        .upload_events(grpc::UploadBatch {
+            body: Some(grpc::upload_batch::Body::CanonicalJson(suffix)),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (reply.stored, reply.duplicates, reply.acked_seq),
+        (0, 5, Some(7))
+    );
+    let legacy = send(
+        mtls,
+        env.agent,
+        &post(ingest::PATH_EVENTS, &ingest::write_batch(payloads)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(legacy.json()["duplicates"], 8);
+    let stored: Vec<_> = env
+        .dev
+        .events
+        .events()
+        .iter()
+        .map(|e| e.to_canonical_json().unwrap())
+        .collect();
+    assert_eq!(stored, rows);
+    env.running.shutdown().await;
+}
+
 #[tokio::test]
 async fn bad_codes_stale_requests_and_floods_are_refused() {
     let env = start().await;
@@ -398,29 +517,10 @@ async fn a_certificate_from_the_ca_that_is_not_a_device_record_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed_policy() {
-    use palisade_proto::comms::grpc::{
-        Subscribe, agent_service_client::AgentServiceClient, nudge::Kind,
-    };
+    use palisade_proto::comms::grpc::{Subscribe, nudge::Kind};
     let env = start().await;
     let (mtls, device) = enrolled(&env, 80).await;
-    let mut config = (*mtls).clone();
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    let config = Arc::new(config);
-    let agent = env.agent;
-    let endpoint =
-        tonic::transport::Endpoint::from_shared(format!("https://localhost:{agent}")).unwrap();
-    let conn = endpoint
-        .connect_with_connector(tower::service_fn(move |_| {
-            let config = config.clone();
-            async move {
-                let stream = connect(config, ([127, 0, 0, 1], agent).into(), "localhost").await?;
-                assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
-                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
-            }
-        }))
-        .await
-        .unwrap();
-    let mut rpc = AgentServiceClient::new(conn);
+    let mut rpc = grpc_client(&mtls, env.agent).await;
     let mut nudges = rpc
         .stream_push(Subscribe {
             policy_version: None,

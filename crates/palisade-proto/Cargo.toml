@@ -28,7 +28,7 @@ rcgen = { workspace = true, optional = true }
 ruzstd = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 # Certificate times for `rcgen`, only with the `issuance` feature.
 time = { workspace = true, optional = true }
 # Wipes the device key's PKCS#8 document (#223) when it is dropped.

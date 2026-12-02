@@ -427,6 +427,7 @@ async fn unary(
         body: Vec::new(),
         retry_after: None,
         accepts_zstd: false,
+        summary_chain: false,
         push: false,
     };
     let answer = match method {
@@ -463,6 +464,10 @@ async fn unary(
                     .metadata()
                     .get("palisade-push")
                     .is_some_and(|v| v == "grpc");
+                response.summary_chain = reply
+                    .metadata()
+                    .get(comms::ingest::summary_chain::HEADER)
+                    .is_some_and(|v| v == comms::ingest::summary_chain::VERSION);
                 response.accepts_zstd = reply
                     .metadata()
                     .get("palisade-upload")

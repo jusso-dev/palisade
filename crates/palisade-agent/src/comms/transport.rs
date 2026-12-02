@@ -244,6 +244,8 @@ pub struct Response {
     pub retry_after: Option<u32>,
     /// The authenticated server accepts zstd uploads.
     pub accepts_zstd: bool,
+    /// The authenticated server accepts chain-v1 event batches.
+    pub summary_chain: bool,
     /// The authenticated server offers a gRPC nudge stream.
     pub push: bool,
     /// The body.
@@ -373,6 +375,7 @@ pub struct Client {
     #[cfg(windows)]
     system_proxy: Arc<super::system_proxy::Resolver>,
     uploads_zstd: Arc<AtomicBool>,
+    pub(super) summary_chain: Arc<AtomicBool>,
     push: Arc<AtomicBool>,
     selection: Arc<super::rpc::Selection>,
     grpc_retry_s: Arc<AtomicU32>,
@@ -406,6 +409,7 @@ impl Client {
             no_proxy: Vec::new(),
             #[cfg(windows)]
             system_proxy: Arc::default(),
+            summary_chain: Arc::default(),
             uploads_zstd: Arc::new(AtomicBool::new(false)),
             push: Arc::default(),
             selection: Arc::default(),
@@ -583,6 +587,8 @@ impl Client {
             if path == comms::PATH_CHECKIN && reply.status == 200 {
                 self.uploads_zstd
                     .store(reply.accepts_zstd, Ordering::Release);
+                self.summary_chain
+                    .store(reply.summary_chain, Ordering::Release);
                 self.push.store(reply.push, Ordering::Release);
             }
             return Ok(reply);
@@ -619,6 +625,8 @@ impl Client {
         if method == "POST" && path == comms::PATH_CHECKIN && response.status == 200 {
             self.uploads_zstd
                 .store(response.accepts_zstd, Ordering::Release);
+            self.summary_chain
+                .store(response.summary_chain, Ordering::Release);
             self.push.store(response.push, Ordering::Release);
         }
         #[cfg(feature = "test-util")]
@@ -1000,6 +1008,7 @@ async fn read_response<S: AsyncRead + AsyncWrite + Unpin>(
         status: head.status,
         retry_after: head.retry_after,
         accepts_zstd: head.accepts_zstd,
+        summary_chain: head.summary_chain,
         push: head.push,
         body,
     })

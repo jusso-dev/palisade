@@ -1175,6 +1175,39 @@ checkpoint rows are published or how they are represented. Any such design
 must still recover exact counts after a crash and retry issued sequences
 byte-for-byte.
 
+#### Negotiated Summary batches
+
+The merged pipeline design publishes partials every five minutes. Each partial
+therefore keeps its issued sequence in the existing durable spool. After an
+authenticated check-in advertises `Palisade-Summary-Format: chain-v1`, agents
+can encode Summary batches with a field-presence mask and the raw JSON values.
+A chain link can be inferred only when it matches the preceding record's
+digest in that batch. The receiver reconstructs the canonical body and verifies
+its SHA-256 before ingesting any row. Legacy peers receive the ordinary batch.
+[Pipeline design (#423)](https://github.com/jusso-dev/palisade/pull/423)
+
+The same 50,000-launch fixture encoded every batch twice with the production
+body encoders at identical batch boundaries. Both columns include the 26
+full first sightings, 1,604 partials and 144 final summaries. The online
+run sent 308 requests and backlog replay sent three. The totals exclude
+headers, TLS and responses.
+
+| Upload body bytes | Complete | Legacy Summary | Negotiated Summary | Negotiated / Complete |
+| --- | ---: | ---: | ---: | ---: |
+| Online, 30-second cadence | 5,596,886 | 387,151 | 345,401 | 6.171% |
+| Backlog, default replay budget | 3,928,239 | 180,173 | 91,595 | 2.332% |
+
+Four process exits exercised a synced five-minute checkpoint, issuance before
+acknowledgement, a persisted prefix acknowledgement and retirement. Reopening
+recovered the expected pending sequences and their original canonical bytes.
+A loopback mTLS server stored eight summaries over HTTPS. A gRPC retry of
+the last five returned five duplicates, and a legacy retry of all eight returned
+eight duplicates. The journal retained the eight original events.
+
+The synthetic day still exceeds the 1% limit in #197 on both delivery paths.
+Canonical Summary volume remains 2,018,127 bytes against 45,305,680 in Complete.
+A captured workstation day remains outstanding.
+
 ### Process kill and outstanding evidence
 
 The parent kills a disposable agent worker after a fixed number of successful

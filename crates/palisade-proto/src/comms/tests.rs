@@ -487,6 +487,54 @@ fn an_event_batch_envelope_is_strict_and_bounded() {
 }
 
 #[test]
+fn compact_batches_preserve_literal_gaps_and_refuse_damaged_or_oversized_expansions() {
+    use super::ingest::summary_chain::{encode, expand};
+    use crate::secrets::sha256_hex;
+    let first = event_json(0);
+    let literal_gap = event_json(11);
+    let linked = event_json(12).replace(
+        &"ab".repeat(32),
+        &sha256_hex(literal_gap.as_bytes()).to_string(),
+    );
+    let rows = [first.as_bytes(), literal_gap.as_bytes(), linked.as_bytes()];
+    let encoded = encode(&rows).unwrap();
+    let restored = expand(&encoded).unwrap();
+    assert_eq!(restored, ingest::write_batch(rows));
+    assert_eq!(
+        ingest::read_batch(&encoded)
+            .unwrap()
+            .iter()
+            .map(ingest::Item::seq)
+            .collect::<Vec<_>>(),
+        [Some(0), Some(11), Some(12)]
+    );
+    let encoded = String::from_utf8(encoded).unwrap();
+    assert_eq!(encoded.matches(&"ab".repeat(32)).count(), 1);
+    assert!(expand(encoded.replace("Started.", "Altered.").as_bytes()).is_err());
+    assert!(encode(&[first.as_bytes(), br#"{"future":{}}"#]).is_none());
+    assert!(encode(&[first.as_bytes(), br#"{"seq":2, "prev_hash":null}"#]).is_none());
+    for mask_values in [
+        "[262144,[null]]",
+        "[3,[0]]",
+        "[1,[0,1]]",
+        "[18446744073709551615,[]]",
+    ] {
+        let malformed = format!(r#"{{"chain_v1":[{mask_values}],"sha256":""}}"#);
+        assert_eq!(expand(malformed.as_bytes()), Err(WireError::Malformed));
+    }
+    // The shorter field-name-free batch fits on the wire. Expanding its
+    // repeated ts_agent_monotonic field names takes the ordinary batch over the route cap.
+    let width = ingest::MAX_EVENTS_BODY / 1000 - 14;
+    let item = format!(r#"[1024,["{}"]]"#, "x".repeat(width));
+    let body = format!(
+        r#"{{"chain_v1":[{}],"sha256":""}}"#,
+        vec![item; 1000].join(",")
+    );
+    assert!(body.len() <= ingest::MAX_EVENTS_BODY);
+    assert_eq!(expand(body.as_bytes()), Err(WireError::TooLarge));
+}
+
+#[test]
 fn an_event_ack_round_trips_and_refuses_unknown_fields() {
     let ack = ingest::EventAck {
         acked_seq: Some(9),

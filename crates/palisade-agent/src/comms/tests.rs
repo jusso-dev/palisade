@@ -207,6 +207,8 @@ struct State {
     enrolments: u32,
     /// Device facts from the most recent enrolment request.
     last_enrol_facts: Option<palisade_proto::comms::DeviceFacts>,
+    /// Advertise the negotiated Summary format on authenticated check-in.
+    summary_chain: bool,
     /// Event batch bodies received.
     batches: Vec<Vec<u8>>,
     load_receipts: Option<event_load::Receipts>,
@@ -372,8 +374,16 @@ async fn serve(listener: TcpListener, config: Arc<ArcSwap<ServerConfig>>, server
             let (status, ctype, out, retry_after) = server.reply(&line, body, cert.as_deref());
             let retry_after =
                 retry_after.map_or(String::new(), |s| format!("Retry-After: {s}\r\n"));
+            let summary_header = if status == 200
+                && line.starts_with("POST /v1/checkin ")
+                && server.state.lock().unwrap().summary_chain
+            {
+                "Palisade-Summary-Format: chain-v1\r\n"
+            } else {
+                ""
+            };
             let reply = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{retry_after}Connection: close\r\n\r\n",
+                "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{retry_after}{summary_header}Connection: close\r\n\r\n",
                 out.len()
             );
             let _ = tls.write_all(reply.as_bytes()).await;
@@ -1788,6 +1798,75 @@ async fn events_are_uploaded_over_mtls_and_resent_until_acknowledged() {
         Err(UploadError::Refused(403))
     ));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_summary_negotiation_and_downgrade_replay_the_original_spool_bytes() {
+    use crate::pipeline::{
+        core::{Identity, Pipeline},
+        segment::Class,
+        spool::{SegmentSpool, SpoolLimits},
+        storage::MemoryStorage,
+        testing,
+        upload::{Ack, Batch, Uploader},
+    };
+    use palisade_proto::comms::ingest;
+    use palisade_proto::events::Outcome;
+    let env = start("ABCDEFGHJKMN").await;
+    let dir = data_dir("summary-format");
+    let config = CommsConfig {
+        data_dir: dir.clone(),
+        enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        ..CommsConfig::default()
+    };
+    let mut ctx = boot(&config, &Machine(Arc::new(MemoryProtector::new().unwrap()))).await;
+    let owner = ctx.client.event_owner.unwrap();
+    let mut identity = Identity::unenrolled();
+    identity.tenant = owner.tenant;
+    identity.host.id = owner.device;
+    let (spool, rec) =
+        SegmentSpool::open(MemoryStorage::default(), SpoolLimits::default()).unwrap();
+    let mut pipe = Pipeline::new(identity, Default::default(), Box::new(spool), &rec, [1; 4]);
+    for path in ["a.exe", "b.exe", "c.exe"] {
+        pipe.submit(testing::exec(Outcome::Allowed, 0, path), 0);
+    }
+    pipe.tick(testing::at(300), 300_000_000);
+    let batch = Batch {
+        class: Class::Summary,
+        events: pipe
+            .spool_mut()
+            .pending(Class::Summary, None, 10, usize::MAX)
+            .unwrap(),
+    };
+    assert_eq!(batch.events.len(), 3);
+    let clear = ingest::write_batch(batch.events.iter().map(|r| r.payload.as_slice()));
+    let live = events::LiveEventUploader::new();
+    live.attach(ctx.client.clone(), tokio::runtime::Handle::current());
+    let upload = || {
+        let (live, batch) = (live.clone(), batch.clone());
+        tokio::task::spawn_blocking(move || assert_eq!(live.upload(&batch).unwrap(), Ack::UpTo(2)))
+    };
+    upload().await.unwrap();
+    env.server.state.lock().unwrap().summary_chain = true;
+    ctx.round(now()).await;
+    upload().await.unwrap();
+    // Fail over after negotiation to a peer that only accepts canonical batches.
+    env.server
+        .state
+        .lock()
+        .unwrap()
+        .event_replies
+        .push_back((400, String::new()));
+    upload().await.unwrap();
+    upload().await.unwrap();
+    let received = env.server.state.lock().unwrap().batches.clone();
+    assert_eq!(received.len(), 5);
+    assert_eq!(received[0], clear);
+    assert_eq!(ingest::summary_chain::expand(&received[1]).unwrap(), clear);
+    assert_eq!(received[2], received[1]);
+    assert_eq!(received[3], clear);
+    assert_eq!(received[4], clear);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn audit_event() -> palisade_proto::events::Event {

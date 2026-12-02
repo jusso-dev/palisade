@@ -43,7 +43,7 @@ pub mod spool;
 pub mod storage;
 pub mod subsystem;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 pub mod throttle;
 pub mod upload;
 

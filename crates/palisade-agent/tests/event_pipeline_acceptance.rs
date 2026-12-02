@@ -15,6 +15,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "event_pipeline_acceptance/summary_restart.rs"]
+mod summary_restart;
 #[path = "event_pipeline_acceptance/volume.rs"]
 mod volume;
 
@@ -355,7 +357,7 @@ fn summary_mode_50k_per_day_achieves_95_percent_reduction_with_partials_and_firs
     );
 
     eprintln!(
-        "50k weekday Summary/Complete records={}/{} canonical_bytes={summary_bytes}/{complete_bytes}",
+        "50k weekday Summary/Complete records={}/{} partials={partial_count} finals={final_summary_count} canonical_bytes={summary_bytes}/{complete_bytes}",
         summary_events.len(),
         complete_events.len()
     );

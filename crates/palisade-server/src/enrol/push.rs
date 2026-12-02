@@ -51,6 +51,10 @@ impl AgentService for Service {
         response
             .metadata_mut()
             .insert("palisade-upload", MetadataValue::from_static("zstd"));
+        response.metadata_mut().insert(
+            comms::ingest::summary_chain::HEADER,
+            MetadataValue::from_static(comms::ingest::summary_chain::VERSION),
+        );
         Ok(response)
     }
 
