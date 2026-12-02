@@ -417,7 +417,7 @@ impl IdentityStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::policy_cache::MemoryProtector;
     use std::str::FromStr;
@@ -447,6 +447,18 @@ mod tests {
             pending_key: None,
             daily_code_secret: None,
         }
+    }
+
+    /// Disposable enrolled identity with an in-memory protector and no host binding.
+    pub(crate) fn enrolled_store(dir: &Path) -> IdentityStore {
+        let store = IdentityStore {
+            path: dir.join(IDENTITY_FILE),
+            protector: Box::new(MemoryProtector::new().unwrap()),
+            binding: None,
+        };
+        let (key, pkcs8) = LeafKey::generate().unwrap();
+        store.save(&identity(Arc::new(key)), &pkcs8).unwrap();
+        store
     }
 
     #[test]

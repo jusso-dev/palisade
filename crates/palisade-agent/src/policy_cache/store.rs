@@ -773,13 +773,13 @@ pub(crate) fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<
 
 /// Renames `from` over `to`, and returns once the rename is on disk.
 #[cfg(windows)]
-fn replace_durably(from: &Path, to: &Path, _dir: &Path) -> io::Result<()> {
+pub(crate) fn replace_durably(from: &Path, to: &Path, _dir: &Path) -> io::Result<()> {
     crate::ffi::replace_file_durably(from, to)
 }
 
 /// Renames `from` over `to`, and returns once the rename is on disk.
 #[cfg(not(windows))]
-fn replace_durably(from: &Path, to: &Path, dir: &Path) -> io::Result<()> {
+pub(crate) fn replace_durably(from: &Path, to: &Path, dir: &Path) -> io::Result<()> {
     fs::rename(from, to)?;
     File::open(dir)?.sync_all()
 }

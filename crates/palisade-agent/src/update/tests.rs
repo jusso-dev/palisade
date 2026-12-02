@@ -993,7 +993,11 @@ fn seed_store(data_dir: &std::path::Path) {
     std::fs::create_dir_all(data_dir.join("record")).unwrap();
     std::fs::write(data_dir.join("policy/active.bundle"), b"policy-v1-bytes").unwrap();
     std::fs::write(data_dir.join("record/floor.bin"), b"floor-v1").unwrap();
-    std::fs::write(data_dir.join("identity.sealed"), b"sealed-identity-v1").unwrap();
+    std::fs::write(
+        data_dir.join(crate::comms::identity::IDENTITY_FILE),
+        b"sealed-identity-v1",
+    )
+    .unwrap();
     std::fs::write(data_dir.join("tamper.state"), b"tamper-v1").unwrap();
 }
 
@@ -2186,3 +2190,5 @@ fn candidate_gate_requires_fresh_named_evidence_from_the_installed_version() {
         assert!(!accepts(bad), "{field}");
     }
 }
+
+mod store_rollback;

@@ -18,13 +18,30 @@ use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
 use palisade_proto::update::{AgentVersion, UpdateManifest};
 use serde::{Deserialize, Serialize};
 
-use super::snapshot::write_atomic;
+use crate::policy_cache::store::write_atomic;
+
+/// An interrupted store publication must finish before opening the store.
+/// Once published, N can start while the helper finishes the journal.
+#[cfg(any(windows, test))]
+#[derive(PartialEq, Eq, Debug)]
+pub(crate) enum StoreBoot {
+    Start,
+    RecoverFirst,
+    FinishRestart,
+}
+
+#[cfg(windows)]
+pub(crate) fn store_at_boot() -> io::Result<(PathBuf, StoreBoot)> {
+    let dir = crate::comms::data_dir(|k| std::env::var(k).ok()).map_err(io::Error::other)?;
+    let boot = TransactionJournal::in_dir(&dir).store_boot()?;
+    Ok((dir, boot))
+}
 
 /// Durable phase of an in-progress update transaction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum TransactionPhase {
-    /// Package is being staged/verified; running agent (`N`) has not been touched.
+    /// Package is being staged/verified; installation has not begun. Service N may be stopped for capture.
     Staging,
     /// Pre-update store snapshot taken and previous MSI verified; service still running.
     Snapshotted,
@@ -42,6 +59,16 @@ pub enum TransactionPhase {
     /// Commit failed or timed out; rolling back to cached previous MSI + store snapshot.
     RollingBack {
         /// Why rollback was initiated.
+        reason: String,
+    },
+    /// Previous binaries installed. Stop writers and (re)apply the immutable snapshot.
+    RestoringStore {
+        /// Original reason for rollback.
+        reason: String,
+    },
+    /// Store publication finished. Recovery need only restart the previous agent.
+    StoreRestored {
+        /// Original reason for rollback.
         reason: String,
     },
     /// New version passed all commit checks.
@@ -142,6 +169,23 @@ impl TransactionJournal {
         }
     }
 
+    /// Excludes another helper across journal decisions and all store mutations.
+    pub(super) fn lock(&self) -> io::Result<fs::File> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing journal parent"))?;
+        fs::create_dir_all(dir)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("transaction.lock"))?;
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(file)
+    }
+
     /// Path to the backing file.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -163,6 +207,38 @@ impl TransactionJournal {
         }
     }
 
+    /// A booting service must defer opening the store until its publication completes.
+    /// Inspect only the phase tag so an older service can start during installs
+    /// with additional journal fields or candidate verification phases.
+    #[cfg(any(windows, test))]
+    pub(crate) fn store_boot(&self) -> io::Result<StoreBoot> {
+        #[derive(Deserialize)]
+        struct Header {
+            phase: Phase,
+        }
+        #[derive(Deserialize)]
+        struct Phase {
+            phase: String,
+        }
+        match fs::File::open(&self.path) {
+            Ok(file) => {
+                let header: Header = serde_json::from_reader(file).map_err(io::Error::other)?;
+                match header.phase.phase.as_str() {
+                    "restoring_store" => Ok(StoreBoot::RecoverFirst),
+                    "store_restored" => match self.lock() {
+                        // The helper normally holds this lease until N starts.
+                        Ok(_) => Ok(StoreBoot::FinishRestart),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(StoreBoot::Start),
+                        Err(e) => Err(e),
+                    },
+                    _ => Ok(StoreBoot::Start),
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(StoreBoot::Start),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Atomically persists `tx` to disk.
     ///
     /// # Errors
@@ -171,7 +247,12 @@ impl TransactionJournal {
     pub fn save(&self, tx: &UpdateTransaction) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(tx)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_atomic(&self.path, &bytes)
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing journal directory"))?;
+        fs::create_dir_all(dir)?;
+        write_atomic(dir, &self.path, &bytes)
     }
 
     /// Removes the transaction file once it is no longer needed.

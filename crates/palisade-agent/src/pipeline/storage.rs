@@ -81,11 +81,15 @@ pub trait Storage: Send {
 #[derive(Debug)]
 pub struct FileStorage {
     dir: PathBuf,
+    // The cold-snapshot helper and spool writer use the same exclusive lease.
+    _owner: File,
     /// The segment last appended to, kept open.
     open: Option<(SegmentId, File)>,
 }
 
 impl FileStorage {
+    pub(crate) const LOCK: &'static str = "spool.lock";
+
     /// The name of the state file.
     pub const STATE: &'static str = "spool.state";
 
@@ -97,7 +101,18 @@ impl FileStorage {
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir, open: None })
+        let owner = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(Self::LOCK))?;
+        owner.try_lock().map_err(io::Error::from)?;
+        Ok(Self {
+            dir,
+            open: None,
+            _owner: owner,
+        })
     }
 
     /// The directory.
@@ -210,9 +225,7 @@ impl Storage for FileStorage {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, self.dir.join(Self::STATE))?;
-        sync_dir(&self.dir);
-        Ok(())
+        crate::policy_cache::store::replace_durably(&temp, &self.dir.join(Self::STATE), &self.dir)
     }
 }
 

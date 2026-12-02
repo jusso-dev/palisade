@@ -896,6 +896,18 @@ pub fn run_console(args: &Args) -> ExitCode {
         Ok(loaded) => loaded,
         Err(code) => return code,
     };
+    #[cfg(windows)]
+    match crate::update::journal::store_at_boot() {
+        Ok((_, crate::update::journal::StoreBoot::RecoverFirst)) => {
+            tracing::error!("store rollback in progress; recover before starting the console");
+            return ExitCode::FAILURE;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "cannot check store rollback phase");
+            return ExitCode::FAILURE;
+        }
+    }
     let supervisor = match agent_supervisor(&loaded) {
         Ok(supervisor) => supervisor,
         Err(e) => {

@@ -117,6 +117,25 @@ fn set_exit(code: ExitCode) {
 /// The exit code is stored first, and nothing else runs after `Stopped` is
 /// reported, because the process may exit at any point after that.
 fn service_main() {
+    // An SCM boot during multi-file rollback must not initialise tamper state,
+    // enrol or start producers against a partially published generation.
+    use crate::update::journal::{StoreBoot, store_at_boot};
+    match store_at_boot() {
+        Ok((_, StoreBoot::Start)) => {}
+        Ok((dir, StoreBoot::FinishRestart)) => {
+            if let Err(e) = launch_recovery(&dir) {
+                eprintln!("palisade-agent: cannot finish rollback journal: {e}");
+            }
+        }
+        Ok((dir, StoreBoot::RecoverFirst)) => {
+            yield_to_store_recovery(Ok(dir));
+            return;
+        }
+        Err(e) => {
+            yield_to_store_recovery(Err(e));
+            return;
+        }
+    }
     // Tamper protection is on once the device is enrolled (#220, #222).
     let (guard, guard_handle, tamper) = match crate::tamper::windows::service_guard() {
         Some((guard, handle, tamper)) => (guard, handle, tamper),
@@ -194,6 +213,51 @@ fn service_main() {
         AcceptedControls::default(),
         Duration::ZERO,
         exit,
+    );
+}
+
+fn launch_recovery(dir: &std::path::Path) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?.with_file_name("palisade-updater.exe");
+    std::process::Command::new(exe)
+        .arg("--recover")
+        .arg(dir)
+        .spawn()?;
+    Ok(())
+}
+
+// Report StopPending before spawning the helper so it can wait for SCM quiescence.
+fn yield_to_store_recovery(recovery: std::io::Result<std::path::PathBuf>) {
+    let Ok(handle) =
+        service_control_handler::register(SERVICE_NAME, |_| ServiceControlHandlerResult::NoError)
+    else {
+        set_exit(ExitCode::FAILURE);
+        return;
+    };
+    let reporter = Reporter(handle);
+    reporter.report(
+        ServiceState::StopPending,
+        AcceptedControls::default(),
+        WAIT_HINT_MARGIN,
+        0,
+    );
+    let result = recovery.and_then(|dir| launch_recovery(&dir));
+    let code = match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("palisade-agent: cannot resume store rollback: {e}");
+            EXIT_START_FAILED
+        }
+    };
+    set_exit(if code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    });
+    reporter.report(
+        ServiceState::Stopped,
+        AcceptedControls::default(),
+        Duration::ZERO,
+        code,
     );
 }
 

@@ -87,14 +87,23 @@ impl ServiceOps for WinServiceOps {
             }
             Err(e) => return Err(format!("open {service_name} for stop: {e}")),
         };
-        match svc.stop() {
-            Ok(_) => {}
-            Err(windows_service::Error::Winapi(e))
-                if e.raw_os_error() == Some(ERROR_SERVICE_NOT_ACTIVE) =>
-            {
-                return Ok(());
+        // A booting service can already be yielding to --recover. The SCM
+        // rejects another STOP while it is stop-pending; wait for Stopped.
+        if svc
+            .query_status()
+            .map_err(|e| format!("query {service_name}: {e}"))?
+            .current_state
+            != ServiceState::StopPending
+        {
+            match svc.stop() {
+                Ok(_) => {}
+                Err(windows_service::Error::Winapi(e))
+                    if e.raw_os_error() == Some(ERROR_SERVICE_NOT_ACTIVE) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(format!("stop {service_name}: {e}")),
             }
-            Err(e) => return Err(format!("stop {service_name}: {e}")),
         }
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {

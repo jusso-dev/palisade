@@ -2,41 +2,32 @@
 //!
 //! Before installing a new agent version, [`RollbackCache`] takes a verified
 //! SHA-256 manifest snapshot of the agent's local data store (policy cache,
-//! anti-rollback records, sealed identity, break-glass tamper state, and update
-//! state) and ensures at most one previous MSI package is cached for rollback.
+//! anti-rollback records, sealed identity, inventory, and spool recovery files)
+//! and keeps one previous MSI package for rollback.
 //!
 //! If the new version fails health-verified commit or is interrupted mid-update,
 //! [`RollbackCache::restore_snapshot`] verifies every backed-up file against its
-//! recorded SHA-256 before writing it back atomically, and
+//! recorded SHA-256 before publishing the rollback files. The live spool
+//! retains its acknowledgement cursors and newer events.
 //! [`RollbackCache::previous_msi`] returns the verified cached previous MSI.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+mod store;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use palisade_proto::events::{Sha256Hex, Timestamp};
 use palisade_proto::update::{AgentVersion, Arch, PackageDigests, Sha512Hex, UpdateManifest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-/// Top-level subdirectories and files inside `data_dir` captured by a pre-update
-/// store snapshot. The `update/` working directory itself is never snapshotted
-/// to avoid recursive copies or clobbering the active rollback journal.
-const SNAPSHOT_TARGETS: &[&str] = &[
-    "policy",
-    "record",
-    "identity.sealed",
-    "identity.pending",
-    "tamper.state",
-];
-
 /// Metadata for a single file inside a [`StoreSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotFile {
-    /// Relative path inside `data_dir` using forward slashes.
+    /// Archive-relative path using forward slashes. The `installed-spool/` scope
+    /// holds recovery copies from the pipeline outside the configured data directory.
     pub relative_path: String,
     /// Byte length of the file.
     pub size: u64,
@@ -47,6 +38,9 @@ pub struct SnapshotFile {
 /// Verified pre-update snapshot of the agent's protected store.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreSnapshot {
+    /// Capture scope. Missing in snapshots from the original helper.
+    #[serde(default)]
+    pub format: u8,
     /// Agent version whose store was captured.
     pub from_version: AgentVersion,
     /// Timestamp when the snapshot was written.
@@ -134,150 +128,6 @@ impl RollbackCache {
 
     fn previous_meta_path(&self) -> PathBuf {
         self.previous_dir().join("previous.json")
-    }
-
-    fn snapshot_manifest_path(&self) -> PathBuf {
-        self.snapshot_dir().join("snapshot.json")
-    }
-
-    /// Copies all present store files under `data_dir` into a fresh verified
-    /// pre-update snapshot, replacing any prior snapshot atomically.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if any target file cannot be read or written.
-    pub fn take_snapshot(
-        &self,
-        from_version: AgentVersion,
-        now: Timestamp,
-    ) -> io::Result<StoreSnapshot> {
-        let update_dir = self.update_dir();
-        fs::create_dir_all(&update_dir)?;
-        let tmp_dir = update_dir.join("snapshot.tmp");
-        if tmp_dir.exists() {
-            fs::remove_dir_all(&tmp_dir)?;
-        }
-        let files_root = tmp_dir.join("files");
-        fs::create_dir_all(&files_root)?;
-
-        let mut collected = BTreeMap::<String, SnapshotFile>::new();
-        for &target in SNAPSHOT_TARGETS {
-            let src = self.data_dir.join(target);
-            if !src.exists() {
-                continue;
-            }
-            copy_into_snapshot(&self.data_dir, &src, &files_root, &mut collected)?;
-        }
-
-        let snapshot = StoreSnapshot {
-            from_version,
-            created_at: now,
-            files: collected.into_values().collect(),
-        };
-        let manifest_bytes = serde_json::to_vec_pretty(&snapshot)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_atomic(&tmp_dir.join("snapshot.json"), &manifest_bytes)?;
-
-        let final_dir = self.snapshot_dir();
-        let old_dir = update_dir.join("snapshot.old");
-        if old_dir.exists() {
-            fs::remove_dir_all(&old_dir)?;
-        }
-        if final_dir.exists() {
-            fs::rename(&final_dir, &old_dir)?;
-        }
-        if let Err(err) = fs::rename(&tmp_dir, &final_dir) {
-            // Attempt to restore previous snapshot if final swap failed.
-            if old_dir.exists() {
-                let _ = fs::rename(&old_dir, &final_dir);
-            }
-            return Err(err);
-        }
-        if old_dir.exists() {
-            let _ = fs::remove_dir_all(&old_dir);
-        }
-        Ok(snapshot)
-    }
-
-    /// Reads the stored snapshot manifest without modifying `data_dir`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if the manifest is missing or malformed.
-    pub fn load_snapshot(&self) -> io::Result<Option<StoreSnapshot>> {
-        let path = self.snapshot_manifest_path();
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Verifies every file in the pre-update snapshot against its recorded
-    /// SHA-256 digest and restores all snapshotted files back into `data_dir`.
-    ///
-    /// Files created inside snapshotted directories after the snapshot was
-    /// taken are removed so the store returns cleanly to its pre-update state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if no snapshot exists, any file digest mismatches, a
-    /// path attempts traversal outside `data_dir`, or file restoration fails.
-    pub fn restore_snapshot(&self) -> io::Result<StoreSnapshot> {
-        let snapshot = self.load_snapshot()?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "no pre-update store snapshot found",
-            )
-        })?;
-        let files_root = self.snapshot_dir().join("files");
-
-        // Verify every backed-up file before mutating anything in `data_dir`.
-        let mut verified_blobs = Vec::with_capacity(snapshot.files.len());
-        for entry in &snapshot.files {
-            let rel = validate_relative_path(&entry.relative_path)?;
-            let src = files_root.join(&rel);
-            let bytes = fs::read(&src)?;
-            let actual_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            let actual_hash = sha256_hex(&bytes);
-            if actual_size != entry.size || actual_hash != entry.sha256 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "snapshot file `{}` failed integrity verification",
-                        entry.relative_path
-                    ),
-                ));
-            }
-            verified_blobs.push((rel, bytes));
-        }
-
-        // Remove any extra files written into snapshotted targets after the snapshot.
-        let keep: BTreeMap<PathBuf, ()> = verified_blobs
-            .iter()
-            .map(|(rel, _)| (self.data_dir.join(rel), ()))
-            .collect();
-        for &target in SNAPSHOT_TARGETS {
-            let dest = self.data_dir.join(target);
-            if dest.is_dir() {
-                prune_unlisted(&dest, &keep)?;
-            } else if dest.is_file() && !keep.contains_key(&dest) {
-                fs::remove_file(&dest)?;
-            }
-        }
-
-        // Restore each verified file atomically.
-        for (rel, bytes) in verified_blobs {
-            let dest = self.data_dir.join(&rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            write_atomic(&dest, &bytes)?;
-        }
-
-        Ok(snapshot)
     }
 
     /// Removes the stored pre-update snapshot (called after a healthy commit).
@@ -409,114 +259,6 @@ impl RollbackCache {
             path: msi_path,
         }))
     }
-}
-
-fn copy_into_snapshot(
-    data_dir: &Path,
-    src: &Path,
-    files_root: &Path,
-    out: &mut BTreeMap<String, SnapshotFile>,
-) -> io::Result<()> {
-    let meta = fs::symlink_metadata(src)?;
-    if meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("refusing to snapshot symlink: {}", src.display()),
-        ));
-    }
-    if meta.is_dir() {
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            copy_into_snapshot(data_dir, &entry.path(), files_root, out)?;
-        }
-        return Ok(());
-    }
-    if !meta.is_file() {
-        return Ok(());
-    }
-    let rel = src
-        .strip_prefix(data_dir)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let rel_str = path_to_forward_slash(rel)?;
-    let bytes = fs::read(src)?;
-    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let sha256 = sha256_hex(&bytes);
-    let dst = files_root.join(rel);
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&dst, &bytes)?;
-    out.insert(
-        rel_str.clone(),
-        SnapshotFile {
-            relative_path: rel_str,
-            size,
-            sha256,
-        },
-    );
-    Ok(())
-}
-
-fn prune_unlisted(dir: &Path, keep: &BTreeMap<PathBuf, ()>) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.is_dir() {
-            prune_unlisted(&path, keep)?;
-        } else if !keep.contains_key(&path) {
-            fs::remove_file(&path)?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_relative_path(raw: &str) -> io::Result<PathBuf> {
-    let mut out = PathBuf::new();
-    for comp in Path::new(raw).components() {
-        match comp {
-            Component::Normal(part) => out.push(part),
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsafe snapshot relative path `{raw}`"),
-                ));
-            }
-        }
-    }
-    if out.as_os_str().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "empty snapshot relative path",
-        ));
-    }
-    Ok(out)
-}
-
-fn path_to_forward_slash(rel: &Path) -> io::Result<String> {
-    let mut parts = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(s) => {
-                let text = s.to_str().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 snapshot path")
-                })?;
-                parts.push(text);
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "non-normal path component in snapshot",
-                ));
-            }
-        }
-    }
-    Ok(parts.join("/"))
-}
-
-fn sha256_hex(bytes: &[u8]) -> Sha256Hex {
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
-    Sha256Hex::from_bytes(digest)
 }
 
 /// Computes length, SHA-256, and SHA-512 of a file by streaming it in chunks.

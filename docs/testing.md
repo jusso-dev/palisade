@@ -494,9 +494,39 @@ Other installed-path dependencies traced at that base include the following.
   A major upgrade also recreates the service registry key used for the harness
   connection settings. The external scenario reconnects it explicitly.
 - Reinstalling older N still needs the downgrade authorization required by WiX.
-- The snapshot target list names `identity.sealed`. The enrolled service stores
-  `identity.bin`. The snapshot also omits inventory and spool data. A successful
-  restart alone cannot establish complete store restoration.
+
+The portable store rollback fixture exercises the helper with a disposable sealed
+`identity.bin`, a committed SQLite WAL, and encrypted file-backed spools in both
+the install root and a custom data directory. It interrupts file publication and
+resumes through the recovery journal. After reopening, it checks the original
+device key, inventory entry and journal cursor, the spool chain head, and the
+exact pending event sequences and payloads.
+
+```sh
+cargo test --locked -p palisade-agent --lib update::tests::store_rollback
+```
+
+Cold capture stops the watchdog and agent and takes the inventory and spool
+ownership locks. Both `inventory/inventory.sqlite3` and the flat
+`inventory.sqlite3` layout are supported. The helper checkpoints a private
+copy of each database with its WAL or rollback journal and keeps the
+`.latest` and `.previous` inventory backups. SQLite rebuilds shared memory.
+The snapshot has an 8 GiB payload limit and a 16,384-file limit. Capture
+failure aborts installation.
+
+The pipeline's live segments, acknowledgement cursors and protected keyring
+carry forward. Replaying pre-update segments could redeliver acknowledged
+events or lose candidate events. The verified spool copies remain available
+for investigation. Legacy `queue/` directories, image ownership markers and
+the separate event-log journal remain under their existing owners. An older
+snapshot manifest restores only the targets its helper captured.
+
+During rollback the helper stops both services again after the MSI returns.
+A failed restoration keeps the journal, snapshot and displaced files for
+`palisade-updater --recover <data-dir>`. Native qualification still requires
+a Windows guest reset during publication, SCM stop and boot ordering under
+tamper protection, LocalSystem DPAPI or TPM-backed identity reuse, and an
+authenticated check-in with the same enrolled device after recovery.
 
 A one-device rollout uses zero soak and 100% eligibility in each ring. The
 ten-VM canary with a real soak, ETW session startup failure, and guest resets

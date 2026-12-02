@@ -64,12 +64,46 @@ fn main() -> ExitCode {
 }
 
 #[cfg(windows)]
-fn run_apply(plan_path: &std::path::Path) -> ExitCode {
-    use palisade_agent::platform::SystemClock;
-    use palisade_agent::update::{
+use palisade_agent::{
+    platform::SystemClock,
+    update::{
         EnforcementContinuityHook, FileidMsiVerifier, HelperPlan, HookChain, ThreadWaiter,
         UpdaterRunner, WinCommitProbe, WinMsiRunner, WinServiceOps,
-    };
+    },
+};
+
+#[cfg(windows)]
+type WindowsRunner = UpdaterRunner<
+    WinServiceOps,
+    WinMsiRunner,
+    WinCommitProbe,
+    FileidMsiVerifier,
+    SystemClock,
+    ThreadWaiter,
+>;
+
+#[cfg(windows)]
+fn runner(data_dir: &std::path::Path) -> Result<WindowsRunner, ExitCode> {
+    let spool = palisade_agent::pipeline::subsystem::spool_dir().map_err(|e| {
+        eprintln!("palisade-updater: cannot locate installed spool: {e}");
+        ExitCode::FAILURE
+    })?;
+    let mut hooks = HookChain::new();
+    hooks.push(Box::new(EnforcementContinuityHook));
+    Ok(UpdaterRunner::new(
+        WinServiceOps,
+        WinMsiRunner,
+        WinCommitProbe::new(data_dir),
+        FileidMsiVerifier,
+        SystemClock,
+        ThreadWaiter,
+    )
+    .with_hooks(hooks)
+    .with_installed_spool(spool))
+}
+
+#[cfg(windows)]
+fn run_apply(plan_path: &std::path::Path) -> ExitCode {
     use palisade_proto::update::UpdateState;
 
     let plan = match HelperPlan::load(plan_path) {
@@ -79,17 +113,10 @@ fn run_apply(plan_path: &std::path::Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut hooks = HookChain::new();
-    hooks.push(Box::new(EnforcementContinuityHook));
-    let mut runner = UpdaterRunner::new(
-        WinServiceOps,
-        WinMsiRunner,
-        WinCommitProbe::new(&plan.data_dir),
-        FileidMsiVerifier,
-        SystemClock,
-        ThreadWaiter,
-    )
-    .with_hooks(hooks);
+    let mut runner = match runner(&plan.data_dir) {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
     let outcome = runner.apply(&plan);
     match outcome.state {
         UpdateState::Succeeded => ExitCode::SUCCESS,
@@ -110,24 +137,11 @@ fn run_apply(_: &std::path::Path) -> ExitCode {
 
 #[cfg(windows)]
 fn run_recover(data_dir: &std::path::Path) -> ExitCode {
-    use palisade_agent::platform::SystemClock;
-    use palisade_agent::update::{
-        DEFAULT_MSI_TIMEOUT, EnforcementContinuityHook, FileidMsiVerifier, HookChain, ThreadWaiter,
-        UpdaterRunner, WinCommitProbe, WinMsiRunner, WinServiceOps,
+    let mut runner = match runner(data_dir) {
+        Ok(r) => r,
+        Err(code) => return code,
     };
-
-    let mut hooks = HookChain::new();
-    hooks.push(Box::new(EnforcementContinuityHook));
-    let mut runner = UpdaterRunner::new(
-        WinServiceOps,
-        WinMsiRunner,
-        WinCommitProbe::new(data_dir),
-        FileidMsiVerifier,
-        SystemClock,
-        ThreadWaiter,
-    )
-    .with_hooks(hooks);
-    match runner.recover_interrupted(data_dir, DEFAULT_MSI_TIMEOUT) {
+    match runner.recover_interrupted(data_dir, palisade_agent::update::DEFAULT_MSI_TIMEOUT) {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("palisade-updater: recovery failed: {e}");

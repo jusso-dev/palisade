@@ -378,6 +378,35 @@ impl State {
     }
 }
 
+/// Verifies a persisted head and delivery cursors can carry forward across
+/// binary rollback, without opening (and repairing) the live spool.
+pub(crate) fn check_rollback_state(
+    before: Option<&[u8]>,
+    current: Option<&[u8]>,
+) -> io::Result<()> {
+    let decode = |raw: &[u8]| {
+        State::decode(raw).ok_or_else(|| io::Error::other("invalid persisted spool state"))
+    };
+    let old = before.map(decode).transpose()?.unwrap_or_default();
+    let live = current.map(decode).transpose()?.unwrap_or_default();
+    if before.is_some() && current.is_none()
+        || old
+            .acks
+            .iter()
+            .zip(live.acks)
+            .any(|(old, live)| live < *old)
+        || old.head.is_some_and(|(seq, chain)| {
+            live.head
+                .is_none_or(|(n, hash)| n < seq || (seq == n && hash != chain))
+        })
+    {
+        return Err(io::Error::other(
+            "live spool lost its head or acknowledgements",
+        ));
+    }
+    Ok(())
+}
+
 /// The length of a segment's magic.
 const MAGIC_LEN: u64 = MAGIC.len() as u64;
 
