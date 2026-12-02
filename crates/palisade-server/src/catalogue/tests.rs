@@ -559,7 +559,7 @@ fn recommendations_carry_the_rating_and_risky_ones_are_held() {
     assert!(
         guard::check(rec, &ctx(a), &settings)
             .iter()
-            .all(|g| g.id != GuardId::CatalogueRisk)
+            .all(|g| !matches!(g.id, GuardId::CatalogueRisk | GuardId::KnownMalicious))
     );
     // A remote-access app: held.
     let (r, m, ev2) = rec_and_assessment("remote_access", json!({}));

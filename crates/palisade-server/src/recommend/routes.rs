@@ -1759,6 +1759,7 @@ mod tests {
 
     mod ancestor_trust;
     mod every_recommendation;
+    mod guardrail_floors;
     mod hosted;
     mod paired_pilot;
 

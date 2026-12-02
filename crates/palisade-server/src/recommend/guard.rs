@@ -1102,8 +1102,14 @@ pub(super) fn check_evidence(
         out.push(settings.result(GuardId::KernelPath, "a path rule for a driver".to_owned()));
     }
 
-    // G006.
-    if let Some(f) = files.iter().find(|f| f.masquerade >= MASQUERADE_THRESHOLD) {
+    // G006 also covers repository files matched by a broader proposal.
+    if let Some(f) = e
+        .files
+        .iter()
+        .chain(also_allows)
+        .filter_map(|s| ctx.evidence.files.get(s))
+        .find(|f| f.masquerade >= MASQUERADE_THRESHOLD)
+    {
         out.push(settings.result(
             GuardId::ReputationRisk,
             format!(

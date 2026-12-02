@@ -1310,9 +1310,51 @@ cargo test --locked -p palisade-server --test postgres recommendation_review_is_
 The HTTP test places a file dismissal past the first 1,000 review items.
 Both bulk preview and commit refuse the overlapping live proposal until a
 reviewer restores the dismissal. The Postgres test races two automatic changes
-for the last daily slot and verifies the durable count. Guardrail tests exercise
-all three severity settings for each implemented guardrail through the setter
-and serialized configuration.
+for the last daily slot and verifies the durable count.
+
+#### Guardrail qualification
+
+The server library suite exercises the following inputs. The floor is the
+lowest severity a group can save. `floors_cannot_be_lowered_through_settings`
+checks all three settings through the setter, JSON reader and stored config
+validator. The authenticated group-profile PUT test pins the expected floor for
+each ID, saves the floors together, checks every lower value returns HTTP 422
+with that guardrail's error, and reads the saved profile back from the store.
+The profile route runs on the development admin listener with an in-memory store
+in this test.
+
+| Code | Floor | Input that raises the finding | Input that clears it |
+| --- | --- | --- | --- |
+| G001 | Block | Known writable path, scanner-flagged directory or unproven sighting ACL | Separate Program Files directory with proven sightings |
+| G002 | Hold | Drive root, shallow wildcard, untrusted share or unproven fixed volume | Deep directory wildcard or explicitly trusted share |
+| G003 | Block | Shell or interpreter as parent or grandparent | Dedicated updater with an exact image name |
+| G004 | Block | Filename, unsigned version text or package family alone | Publisher and product together |
+| G005 | Hold | Bare publisher | Publisher with product, or a broad-trust exception |
+| G005b | Block | Restricted bare publisher, including one also on the broad-trust list | Same broad-trust publisher before restriction |
+| G006 | Hold | Masquerade score of 50 on an additional file matched by a publisher proposal | Same proposal at 49, or exact hash excluding the flagged file |
+| G007 | Block | Proposed hash denied by the current policy | Current deny names a different hash |
+| G008 | Warn | Other product or more additional matches than the limit | Same product with additional matches exactly at the limit |
+| G009 | Block | MD5 or SHA-1 alone | SHA-256 |
+| G010 | Hold | Trusted publisher named on the revoked/expired list | Same publisher and product before listing |
+| G011 | Block | Path rule applies to drivers, including an unrestricted object class | Same path limited to executables |
+| G012 | Warn | Global destination with evidence on 2 of 100 devices | Same evidence on 2 of 10 |
+| G013 | Warn | Observation period below minimum | Captured evidence or sufficient devices and days |
+| G014 | Warn | Sighting under a build output directory | Normal Suite install directory |
+| G015 | Block | Replay newly allows an outside file or newly blocks an execution | Exact hash replay stays within the proposal |
+| G016 | Hold | Missing, empty or partly unreplayable event window | Completed, nonempty clean replay |
+| G017 | Hold | Priority-review catalogue category or high risk rating | Low-risk productivity assessment |
+| G018 | Block | Known-malicious application or covered catalogue hash | Benign productivity assessment |
+| G019 | Hold | File supported only by imported discovery records | File with agent evidence |
+| G020 | Hold | Imported scan or partial agent baseline | Complete agent template capture |
+| G900 (custom) | Warn | Matching product condition or catalogue category | Category predicate with no matching assessment |
+
+Recommendation runs and inbox intake call `guard::check`. Authored rule review
+calls `check_rule` for rule text and `check_evidence` during replay. Baseline
+proposals call the shared checker and append G020 for unverified captures.
+See the [rule and recommendation fixtures](../crates/palisade-server/src/recommend/guard/tests.rs),
+[G017–G018 catalogue fixtures](../crates/palisade-server/src/catalogue/tests.rs),
+[G020 baseline route fixtures](../crates/palisade-server/src/baseline/tests.rs)
+and [HTTP floor matrix](../crates/palisade-server/src/recommend/routes/tests/guardrail_floors.rs).
 
 The G003 route test uses inert process metadata for both ancestor depths.
 It changes the destination or its blocked list after intake, then verifies
@@ -1402,10 +1444,10 @@ the pilot must also contain more eligible items than the configured budget.
 
 | Issue #75 requirement | Current implementation and remaining work |
 | --- | --- |
-| Guardrails at every rule origin | Recommendation runs, inbox proposals and baseline imports use the server checker. Policy analysis and learning have their own safety checks. Authored edits in the review library use the G003 checker. Production authoring and general import intake, learning promotion and CLI lint remain open. |
+| Guardrails at every rule origin | Recommendation runs, inbox proposals, baseline proposals and scoped authored edits use the server checker. Policy analysis and learning also have their own safety checks. General policy import and consistent qualification across all learning and CLI lint paths remain open. |
 | G001–G004 | G001 checks known writable paths, supplied scanner directories and sighting ACLs. The MachineKeys directory depends on scanner input. G002 checks wildcard depth, roots, share trust and volume type. G004 checks weak name identities. G003 checks proposed parent and grandparent image names against the group’s configured launcher list and checks recorded ancestor paths at intake. Its severity floor is Block. The proposed trusted-launcher exception registry remains open. |
 | G005–G010 | G005/G005b support tenant broad-trust and restricted publisher lists. The restricted list defaults to empty. G006 checks masquerade scores. Advisory reputation and the unsigned, single-device unknown-reputation warning remain open. G007 checks policy denies and replay overrides. G008 checks repository over-match. G009 rejects weak hashes. G010 uses a configured publisher list and needs revoked-leaf and timestamp-aware expiry evidence. |
-| G011–G014 and custom predicates | Driver path, excessive scope, low evidence and developer artifact checks have fixtures. G013 also accepts administrative assertions. Organisation-defined predicates remain open. |
+| G011–G014 and custom predicates | Driver path, excessive scope, low evidence and developer artifact checks have fixtures. G013 also accepts administrative assertions. G900 evaluates tenant condition trees and catalogue categories. |
 | Queue and review | The development API lists by status and returns history. Inbox supports scoped views, bulk actions with combined replay, identity and allowlist selection. The recommendation queue still needs authenticated administration, group/trust/risk/application/category filters and console views. |
 | Review actions and history | Approval, reasoned hold/reject/dismiss, three dismissal scopes, restore and two distinct approvers for a hold have core support. Editing clears approvals. Generated rules have names and review dates. Review-time name/date editing, configured second-approval guard IDs, and policy-editor integration of review history remain open. |
 | Auto-apply | Group profiles default to disabled. The scheduled run checks destinations, identity, review holds, risk, replay and rate limits before creating a draft. Tests call `run_scheduled_if_due` directly. A production scheduler invoking this entry point and digest delivery remain open. |

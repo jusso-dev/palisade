@@ -111,6 +111,7 @@ fn g004_names_and_version_text_alone_are_blocked() {
         ("path.file_name", "tool.exe"),
         ("meta.original_filename", "tool.exe"),
         ("meta.product_name", "Suite"),
+        ("meta.company_name", "Vendor"),
     ] {
         assert!(
             of(&rule(crit(f, "equals", &[v]))).contains(&GuardId::NameOnly),
@@ -122,6 +123,13 @@ fn g004_names_and_version_text_alone_are_blocked() {
         crit("meta.product_name", "equals", &["Suite"]),
     ]}));
     assert!(!of(&signed).contains(&GuardId::NameOnly));
+    let family = crit("package.family_name", "equals", &["Suite_vendor"]);
+    let signed_family = json!({"all": [family, crit("signer.publisher", "equals", &["Vendor"])]});
+    for (tree, name_only) in [(family, true), (signed_family, false)] {
+        let mut package = rule(tree);
+        package.object_types = vec![ObjectType::PackagedApp];
+        assert_eq!(of(&package).contains(&GuardId::NameOnly), name_only);
+    }
 }
 
 #[test]
@@ -454,6 +462,44 @@ fn g006_masquerades_are_held() {
 }
 
 #[test]
+fn g006_checks_the_files_each_proposal_would_allow() {
+    let mut ev = signed_ev(&[1, 2], 3);
+    let mut other = ev.files[&sha(1)].clone();
+    other.sha256 = Some(sha(2));
+    other.masquerade = 50;
+    ev.files.insert(sha(2), other);
+    let rec = rec_of(&ev);
+    assert_eq!(rec.evidence.files, [sha(1)]);
+    let proposal = |identity| {
+        std::iter::once(&rec.chosen)
+            .chain(&rec.alternatives)
+            .find(|p| p.identity == identity)
+            .unwrap()
+    };
+    let hash = proposal(Identity::Hash);
+    let publisher = proposal(Identity::PublisherProduct);
+    assert!(hash.also_allows.is_empty());
+    assert_eq!(publisher.also_allows, [sha(2)]);
+    let dest = Destination::default();
+    let sim = replayed();
+    let findings = |ev: &Evidence, p| {
+        check_proposal(
+            &rec,
+            p,
+            &ctx(ev, &dest, Some(&sim), None),
+            &Settings::default(),
+        )
+    };
+    assert!(findings(&ev, hash).is_empty());
+    let risk = findings(&ev, publisher);
+    assert_eq!(ids_of(&risk), [GuardId::ReputationRisk]);
+    assert_eq!(risk[0].severity, Severity::Hold);
+    assert!(risk[0].message.contains(&sha(2).to_string()));
+    ev.files.get_mut(&sha(2)).unwrap().masquerade = 49;
+    assert!(findings(&ev, publisher).is_empty());
+}
+
+#[test]
 fn g014_build_output_warns() {
     let mut ev = signed_ev(&[1, 2], 3);
     ev.add_sighting(
@@ -502,6 +548,14 @@ fn g008_over_match_and_foreign_products_are_held() {
     };
     let r = check(&rec, &ctx(&ev, &dest, Some(&sim), None), &s);
     assert!(r.iter().any(|x| x.message.contains("limit 0")), "{r:#?}");
+    let limit_one = Settings {
+        over_match_limit: 1,
+        ..s
+    };
+    let same_product = ev2.files.get_mut(&sha(9)).unwrap();
+    same_product.product_name = Some("Suite".into());
+    same_product.signer_product = Some("Suite".into());
+    assert!(check(&rec, &ctx(&ev2, &dest, Some(&sim), None), &limit_one).is_empty());
 }
 
 #[test]
@@ -934,6 +988,12 @@ fn custom_tenant_guardrails_evaluate_e02_conditions_and_categories() {
             && r.custom_id.as_deref() == Some("no-remote-access")
             && r.severity == Severity::Block),
         "{res:#?}"
+    );
+    c.catalogue = None;
+    assert!(
+        !check(&rec, &c, &cat_settings)
+            .iter()
+            .any(|r| r.id == GuardId::Custom)
     );
 
     // Malformed custom guardrail (neither condition nor categories) fails check().
