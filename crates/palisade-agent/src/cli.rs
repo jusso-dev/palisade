@@ -5,15 +5,21 @@
 use palisade_proto::events::Sid;
 use std::{ffi::OsString, fmt, path::PathBuf};
 
-use crate::{bootstrap::EnrollToken, tamper::unlock_cli::TokenText};
+use crate::{
+    bootstrap::{EnrollToken, ProxyCredentials},
+    tamper::unlock_cli::TokenText,
+};
 
 /// Usage text printed by `--help` and after a usage error.
 pub const USAGE: &str = "\
 Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --simulate [--scenario <path>]
        palisade-agent --stash-enroll-token=<token>
+       palisade-agent --stash-proxy-auth=<user>:<pass>
+       palisade-agent --import-config <path>
        palisade-agent --seal-image
-       palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
+       palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token> | --unlock-downgrade=<token>
+       palisade-agent --deregister-uninstall | --purge-data
        palisade-agent --status [--json] | --show-config [--config <path>]
        palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
@@ -34,16 +40,32 @@ Modes:
                      Run by the installer, as SYSTEM: protect the
                      enrolment token for this machine and store it for
                      the agent's first enrolment. Windows only.
+  --stash-proxy-auth=<user>:<pass>
+                     Run by the installer, as SYSTEM: protect proxy
+                     credentials for this machine with DPAPI and store
+                     them for agent comms. Windows only.
+  --import-config <path>
+                     Run by the installer, as SYSTEM: verify a signed
+                     bootstrap agent.toml (CONFIGFILE), persist settings
+                     and stashed secrets, and stage any bundled offline
+                     policy into the local cache. Windows only.
   --seal-image       Windows, as an administrator with the service
                      stopped: remove this device's identity before the
                      image is generalised and captured, so every clone
                      gets its own on first boot.
-  --unlock-stop=<token>, --unlock-uninstall=<token>
+  --unlock-stop=<token>, --unlock-uninstall=<token>, --unlock-downgrade=<token>
                      Windows, as an administrator: redeem a break-glass
-                     unlock token (#222) so the service may be stopped
-                     (or the product removed). The installer runs these
-                     with its UNLOCK_TOKEN property. Without enrolment,
-                     tamper protection is off and no token is needed.
+                     unlock token (#222, #57) so the service may be
+                     stopped, removed, or downgraded. Downgrades always
+                     require a verified signed downgrade token.
+  --deregister-uninstall
+                     Run by the installer, as SYSTEM, after an authorised
+                     uninstall unlock: send a best-effort authenticated
+                     deregistration notice to the server. Never blocks
+                     offline uninstalls. Windows only.
+  --purge-data       Run by the installer, as SYSTEM, on uninstall when
+                     KEEPDATA=1 is not set: remove %ProgramData%\\Palisade
+                     contents without traversing symlinks. Windows only.
   --status           Print the agent's health from its last check (every
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
@@ -85,12 +107,22 @@ pub enum Mode {
     Version,
     /// Store an enrolment token for the agent (Windows; the installer).
     StashToken,
+    /// Store proxy credentials protected with DPAPI (Windows; the installer).
+    StashProxyAuth,
+    /// Verify and import a signed bootstrap `CONFIGFILE` (Windows; the installer).
+    ImportConfig,
     /// Seal a golden image (Windows).
     SealImage,
     /// Redeem an unlock token to stop the service (Windows).
     UnlockStop,
     /// Redeem an unlock token to uninstall (Windows).
     UnlockUninstall,
+    /// Redeem a signed unlock token to authorise a downgrade (Windows).
+    UnlockDowngrade,
+    /// Send a best-effort deregistration notice on authorised uninstall (Windows).
+    DeregisterUninstall,
+    /// Purge `%ProgramData%\Palisade` on uninstall when `KEEPDATA` is not `1` (Windows).
+    PurgeData,
     /// Print the health snapshot (#67).
     Status,
     /// Print the effective configuration, redacted (#67).
@@ -116,11 +148,14 @@ pub struct Args {
     pub scenario: Option<PathBuf>,
     /// The token of [`Mode::StashToken`]. Its `Debug` never prints it.
     pub enroll_token: Option<EnrollToken>,
-    /// The token of [`Mode::UnlockStop`] and [`Mode::UnlockUninstall`].
-    /// Its `Debug` never prints it.
+    /// The credentials of [`Mode::StashProxyAuth`]. Its `Debug` never prints them.
+    pub proxy_auth: Option<ProxyCredentials>,
+    /// The token of [`Mode::UnlockStop`], [`Mode::UnlockUninstall`], and
+    /// [`Mode::UnlockDowngrade`]. Its `Debug` never prints it.
     pub unlock_token: Option<TokenText>,
     /// The directory of [`Mode::SupportBundle`], file of [`Mode::Explain`],
-    /// or signed bundle file of [`Mode::PolicyImport`].
+    /// signed config of [`Mode::ImportConfig`], or signed bundle file of
+    /// [`Mode::PolicyImport`].
     pub bundle: Option<PathBuf>,
     /// User identity for a hypothetical file explanation.
     pub user: Option<Sid>,
@@ -145,6 +180,8 @@ pub enum CliError {
     WrongMode(&'static str),
     /// The enrolment token is not a valid token. The text is not kept.
     BadToken,
+    /// Proxy credentials are malformed. The text is not kept.
+    BadProxyAuth,
     /// The unlock token holds characters no token has. The text is not
     /// kept.
     BadUnlockToken,
@@ -167,6 +204,9 @@ impl fmt::Display for CliError {
             Self::WrongMode(opt) => write!(f, "{opt} does not apply to this mode"),
             Self::BadToken => f.write_str(
                 "--stash-enroll-token needs a token of ASCII letters, digits and -._~+/=:",
+            ),
+            Self::BadProxyAuth => f.write_str(
+                "--stash-proxy-auth needs <username>:<password> with no control characters",
             ),
             Self::BadUnlockToken => {
                 f.write_str("an unlock token has only letters, digits, hyphens and spaces")
@@ -198,6 +238,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         if first.starts_with(STASH_FLAG) {
             return stash(&mut args);
         }
+        if first.starts_with(STASH_PROXY_FLAG) {
+            return stash_proxy(&mut args);
+        }
         if let Some((flag, mode)) = unlock_flag(&first) {
             return unlock(&mut args, flag, mode);
         }
@@ -208,6 +251,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             Some("--service") => set_mode(&mut mode, Mode::Service)?,
             Some("--simulate") => set_mode(&mut mode, Mode::Simulate)?,
             Some("--seal-image") => set_mode(&mut mode, Mode::SealImage)?,
+            Some("--deregister-uninstall") => set_mode(&mut mode, Mode::DeregisterUninstall)?,
+            Some("--purge-data") => set_mode(&mut mode, Mode::PurgeData)?,
+            Some("--import-config") => {
+                set_mode(&mut mode, Mode::ImportConfig)?;
+                set_path(&mut bundle, "--import-config", args.next())?;
+            }
             Some("--status") => set_mode(&mut mode, Mode::Status)?,
             Some("--show-config") => set_mode(&mut mode, Mode::ShowConfig)?,
             Some("--explain") => {
@@ -252,6 +301,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             _ if arg.to_string_lossy().starts_with(STASH_FLAG) => {
                 return Err(CliError::WrongMode(STASH_FLAG));
             }
+            _ if arg.to_string_lossy().starts_with(STASH_PROXY_FLAG) => {
+                return Err(CliError::WrongMode(STASH_PROXY_FLAG));
+            }
             _ => {
                 let text = arg.to_string_lossy();
                 return Err(match unlock_flag(&text) {
@@ -271,8 +323,17 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     if json && !matches!(mode, Mode::Explain | Mode::ExplainPid(_) | Mode::Status) {
         return Err(CliError::WrongMode("--json"));
     }
-    // The simulator and the seal read no agent configuration.
-    if config.is_some() && matches!(mode, Mode::Simulate | Mode::SealImage) {
+    // Modes that do not read an explicit agent configuration path.
+    if config.is_some()
+        && matches!(
+            mode,
+            Mode::Simulate
+                | Mode::SealImage
+                | Mode::ImportConfig
+                | Mode::DeregisterUninstall
+                | Mode::PurgeData
+        )
+    {
         return Err(CliError::WrongMode("--config"));
     }
     Ok(Args {
@@ -280,6 +341,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         config,
         scenario,
         enroll_token: None,
+        proxy_auth: None,
         unlock_token: None,
         bundle,
         user,
@@ -289,21 +351,23 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
 
 const UNLOCK_STOP_FLAG: &str = "--unlock-stop";
 const UNLOCK_UNINSTALL_FLAG: &str = "--unlock-uninstall";
+const UNLOCK_DOWNGRADE_FLAG: &str = "--unlock-downgrade";
 
 /// The unlock flag `arg` starts with, and its mode.
 fn unlock_flag(arg: &str) -> Option<(&'static str, Mode)> {
     [
         (UNLOCK_STOP_FLAG, Mode::UnlockStop),
         (UNLOCK_UNINSTALL_FLAG, Mode::UnlockUninstall),
+        (UNLOCK_DOWNGRADE_FLAG, Mode::UnlockDowngrade),
     ]
     .into_iter()
     .find(|(flag, _)| arg.starts_with(flag))
 }
 
-/// `--unlock-stop=<token>` or `--unlock-uninstall=<token>`, alone on the
-/// line. The token may be empty: the installer passes its property whether
-/// or not it was set, and an empty token is refused later only if the
-/// device is protected.
+/// `--unlock-stop=<token>`, `--unlock-uninstall=<token>`, or
+/// `--unlock-downgrade=<token>`, alone on the line. The token may be empty:
+/// the installer passes its property whether or not it was set, and an empty
+/// token is refused later if the device is protected (or always for downgrade).
 fn unlock(
     args: &mut impl Iterator<Item = OsString>,
     flag: &'static str,
@@ -326,6 +390,7 @@ fn unlock(
 }
 
 const STASH_FLAG: &str = "--stash-enroll-token";
+const STASH_PROXY_FLAG: &str = "--stash-proxy-auth";
 
 /// `--stash-enroll-token=<token>`, alone on the line.
 fn stash(args: &mut impl Iterator<Item = OsString>) -> Result<Args, CliError> {
@@ -342,6 +407,25 @@ fn stash(args: &mut impl Iterator<Item = OsString>) -> Result<Args, CliError> {
     Ok(Args {
         enroll_token: Some(token),
         ..only(Mode::StashToken)
+    })
+}
+
+/// `--stash-proxy-auth=<user>:<pass>`, alone on the line. Never repeats input
+/// in any error.
+fn stash_proxy(args: &mut impl Iterator<Item = OsString>) -> Result<Args, CliError> {
+    let first = args.next().ok_or(CliError::NoMode)?;
+    if args.next().is_some() {
+        return Err(CliError::WrongMode(STASH_PROXY_FLAG));
+    }
+    let text = first.into_string().map_err(|_| CliError::BadProxyAuth)?;
+    let raw = text
+        .strip_prefix(STASH_PROXY_FLAG)
+        .and_then(|rest| rest.strip_prefix('='))
+        .ok_or(CliError::MissingValue(STASH_PROXY_FLAG))?;
+    let creds = ProxyCredentials::parse(raw).map_err(|_| CliError::BadProxyAuth)?;
+    Ok(Args {
+        proxy_auth: Some(creds),
+        ..only(Mode::StashProxyAuth)
     })
 }
 
@@ -364,6 +448,7 @@ fn only(mode: Mode) -> Args {
         config: None,
         scenario: None,
         enroll_token: None,
+        proxy_auth: None,
         unlock_token: None,
         bundle: None,
         user: None,
@@ -396,6 +481,7 @@ mod tests {
                 config: Some(PathBuf::from("C:\\x\\agent.toml")),
                 scenario: None,
                 enroll_token: None,
+                proxy_auth: None,
                 unlock_token: None,
                 bundle: None,
                 user: None,
@@ -684,5 +770,61 @@ mod tests {
             Err(CliError::Duplicate("--scenario"))
         );
         assert!(USAGE.contains("--simulate") && USAGE.contains("--scenario"));
+    }
+
+    #[test]
+    fn stash_proxy_auth_downgrade_and_installer_modes() {
+        let args = parse_strs(&["--stash-proxy-auth=svc:super-secret"]).unwrap();
+        assert_eq!(args.mode, Mode::StashProxyAuth);
+        assert_eq!(args.proxy_auth.as_ref().unwrap().username(), "svc");
+        assert_eq!(args.proxy_auth.as_ref().unwrap().password(), "super-secret");
+        assert!(!format!("{args:?}").contains("super-secret"));
+        assert!(!format!("{args:?}").contains("svc"));
+
+        for bad in [
+            "--stash-proxy-auth=nocolon",
+            "--stash-proxy-auth=:emptyuser",
+            "--stash-proxy-auth=emptypass:",
+        ] {
+            let err = parse_strs(&[bad]).unwrap_err();
+            assert_eq!(err, CliError::BadProxyAuth);
+            assert!(!err.to_string().contains("emptyuser"));
+            assert!(!err.to_string().contains("emptypass"));
+        }
+        assert_eq!(
+            parse_strs(&["--stash-proxy-auth=a:b", "--console"]),
+            Err(CliError::WrongMode(STASH_PROXY_FLAG))
+        );
+
+        let dg = parse_strs(&["--unlock-downgrade=ABCDE-12345"]).unwrap();
+        assert_eq!(dg.mode, Mode::UnlockDowngrade);
+        assert_eq!(dg.unlock_token.as_ref().unwrap().expose(), "ABCDE-12345");
+        assert!(!format!("{dg:?}").contains("ABCDE"));
+
+        let ic = parse_strs(&["--import-config", r"C:\deploy\agent.toml"]).unwrap();
+        assert_eq!(ic.mode, Mode::ImportConfig);
+        assert_eq!(ic.bundle, Some(PathBuf::from(r"C:\deploy\agent.toml")));
+        assert_eq!(
+            parse_strs(&["--import-config"]),
+            Err(CliError::MissingValue("--import-config"))
+        );
+
+        assert_eq!(
+            parse_strs(&["--deregister-uninstall"]).unwrap(),
+            only(Mode::DeregisterUninstall)
+        );
+        assert_eq!(
+            parse_strs(&["--purge-data"]).unwrap(),
+            only(Mode::PurgeData)
+        );
+        for flag in [
+            "--stash-proxy-auth",
+            "--unlock-downgrade",
+            "--import-config",
+            "--deregister-uninstall",
+            "--purge-data",
+        ] {
+            assert!(USAGE.contains(flag), "USAGE missing {flag}");
+        }
     }
 }

@@ -140,8 +140,11 @@ Options:
 Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --simulate [--scenario <path>]
        palisade-agent --stash-enroll-token=<token>
+       palisade-agent --stash-proxy-auth=<user>:<pass>
+       palisade-agent --import-config <path>
        palisade-agent --seal-image
-       palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
+       palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token> | --unlock-downgrade=<token>
+       palisade-agent --deregister-uninstall | --purge-data
        palisade-agent --status [--json] | --show-config [--config <path>]
        palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
@@ -162,16 +165,32 @@ Modes:
                      Run by the installer, as SYSTEM: protect the
                      enrolment token for this machine and store it for
                      the agent's first enrolment. Windows only.
+  --stash-proxy-auth=<user>:<pass>
+                     Run by the installer, as SYSTEM: protect proxy
+                     credentials for this machine with DPAPI and store
+                     them for agent comms. Windows only.
+  --import-config <path>
+                     Run by the installer, as SYSTEM: verify a signed
+                     bootstrap agent.toml (CONFIGFILE), persist settings
+                     and stashed secrets, and stage any bundled offline
+                     policy into the local cache. Windows only.
   --seal-image       Windows, as an administrator with the service
                      stopped: remove this device's identity before the
                      image is generalised and captured, so every clone
                      gets its own on first boot.
-  --unlock-stop=<token>, --unlock-uninstall=<token>
+  --unlock-stop=<token>, --unlock-uninstall=<token>, --unlock-downgrade=<token>
                      Windows, as an administrator: redeem a break-glass
-                     unlock token (#222) so the service may be stopped
-                     (or the product removed). The installer runs these
-                     with its UNLOCK_TOKEN property. Without enrolment,
-                     tamper protection is off and no token is needed.
+                     unlock token (#222, #57) so the service may be
+                     stopped, removed, or downgraded. Downgrades always
+                     require a verified signed downgrade token.
+  --deregister-uninstall
+                     Run by the installer, as SYSTEM, after an authorised
+                     uninstall unlock: send a best-effort authenticated
+                     deregistration notice to the server. Never blocks
+                     offline uninstalls. Windows only.
+  --purge-data       Run by the installer, as SYSTEM, on uninstall when
+                     KEEPDATA=1 is not set: remove %ProgramData%\Palisade
+                     contents without traversing symlinks. Windows only.
   --status           Print the agent's health from its last check (every
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).

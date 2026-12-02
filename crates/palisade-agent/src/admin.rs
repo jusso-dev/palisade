@@ -672,60 +672,118 @@ pub fn open_configured_policy_cache(
     now: palisade_proto::events::Timestamp,
     config: &crate::config::AgentConfig,
 ) -> Result<crate::policy_cache::PolicyCache, String> {
+    use crate::policy_cache::Protector;
+    #[cfg(windows)]
+    let make_protector =
+        || -> std::io::Result<Box<dyn Protector>> { Ok(crate::policy_cache::protect::platform()) };
+    #[cfg(not(windows))]
+    let make_protector = || -> std::io::Result<Box<dyn Protector>> {
+        crate::policy_cache::MemoryProtector::new().map(|p| Box::new(p) as Box<dyn Protector>)
+    };
+    open_configured_policy_cache_with_protector(data_dir, now, config, &make_protector)
+}
+
+/// Opens the configured local policy cache using `make_protector` for sealing
+/// and unsealing stored identity, offline trust, and cache records.
+///
+/// # Errors
+///
+/// Returns identity, trust, or local policy storage errors.
+pub fn open_configured_policy_cache_with_protector(
+    data_dir: Option<&Path>,
+    now: palisade_proto::events::Timestamp,
+    config: &crate::config::AgentConfig,
+    make_protector: &dyn Fn() -> std::io::Result<Box<dyn crate::policy_cache::Protector>>,
+) -> Result<crate::policy_cache::PolicyCache, String> {
     use crate::policy_cache::{BoundedSink, PolicyCache};
     let events = std::sync::Arc::new(BoundedSink::default());
     let cache = PolicyCache::unenrolled(Default::default(), events);
     if let Some(dir) = data_dir
-        && let Some(setup) = stored_policy(dir, now, config, cache.events().clone())?
+        && let Some(setup) =
+            stored_policy_with_protector(dir, now, config, cache.events().clone(), make_protector)?
     {
         cache.attach(setup, now);
     }
     Ok(cache)
 }
 
-/// Reads the enrolled policy setup without relying on a running network
-/// subsystem. The caller shares its event sink with the attached cache.
+/// Reads the enrolled or air-gapped offline policy setup without relying on a
+/// running network subsystem. The caller shares its event sink with the
+/// attached cache.
 pub(crate) fn stored_policy(
     dir: &Path,
     now: palisade_proto::events::Timestamp,
     config: &crate::config::AgentConfig,
     events: std::sync::Arc<dyn crate::policy_cache::PolicyEventSink>,
 ) -> Result<Option<crate::policy_cache::CacheSetup>, String> {
+    use crate::policy_cache::Protector;
+    #[cfg(windows)]
+    let make_protector =
+        || -> std::io::Result<Box<dyn Protector>> { Ok(crate::policy_cache::protect::platform()) };
+    #[cfg(not(windows))]
+    let make_protector = || -> std::io::Result<Box<dyn Protector>> {
+        crate::policy_cache::MemoryProtector::new().map(|p| Box::new(p) as Box<dyn Protector>)
+    };
+    stored_policy_with_protector(dir, now, config, events, &make_protector)
+}
+
+pub(crate) fn stored_policy_with_protector(
+    dir: &Path,
+    now: palisade_proto::events::Timestamp,
+    config: &crate::config::AgentConfig,
+    events: std::sync::Arc<dyn crate::policy_cache::PolicyEventSink>,
+    make_protector: &dyn Fn() -> std::io::Result<Box<dyn crate::policy_cache::Protector>>,
+) -> Result<Option<crate::policy_cache::CacheSetup>, String> {
+    use crate::bootstrap::offline::OfflineTrustStore;
     use crate::comms::identity::IdentityStore;
     use crate::policy_cache::{
-        AgentFacts, CacheSetup, PolicyStore, ProtectedRecordStore, Protector, SignedEnvelopes,
+        AgentFacts, CacheSetup, PolicyStore, ProtectedRecordStore, SignedEnvelopes,
     };
     use arc_swap::ArcSwap;
     use palisade_policy::engine::EngineConfig;
     use palisade_proto::policy_bundle::{Scope, Target};
     use std::sync::Arc;
 
-    #[cfg(windows)]
-    let make_protector =
-        || -> Result<Box<dyn Protector>, String> { Ok(crate::policy_cache::protect::platform()) };
-    #[cfg(not(windows))]
-    let make_protector = || -> Result<Box<dyn Protector>, String> {
-        crate::policy_cache::MemoryProtector::new()
-            .map(|p| Box::new(p) as Box<dyn Protector>)
-            .map_err(|e| format!("cannot initialise protector: {e}"))
-    };
+    let prot = || make_protector().map_err(|e| format!("cannot initialise protector: {e}"));
 
-    let id_store = IdentityStore::new(dir, make_protector()?);
-    let identity = match id_store.load() {
-        Ok(Some(id)) => id,
-        Ok(None) => return Ok(None),
+    let id_store = IdentityStore::new(dir, prot()?);
+    let (target, trust_set) = match id_store.load() {
+        Ok(Some(identity)) => {
+            let (_, trust_set) = crate::comms::anchor_of(&identity, now)
+                .map_err(|e| format!("cannot verify stored trust set: {e}"))?;
+            (
+                Target {
+                    tenant: identity.tenant,
+                    scope: Scope::Group(identity.group),
+                },
+                trust_set,
+            )
+        }
+        Ok(None) => {
+            // Fall back to an air-gapped offline trust anchor (#57).
+            let offline_store = OfflineTrustStore::new(dir, prot()?);
+            match offline_store.load(now) {
+                Ok(Some((offline, trust_set))) => (
+                    Target {
+                        tenant: offline.tenant,
+                        scope: Scope::Group(offline.group),
+                    },
+                    trust_set,
+                ),
+                Ok(None) => return Ok(None),
+                Err(e) => return Err(format!("cannot load offline trust anchor: {e}")),
+            }
+        }
         Err(e) => return Err(format!("cannot load enrolled device identity: {e}")),
     };
-    let (_, trust_set) = crate::comms::anchor_of(&identity, now)
-        .map_err(|e| format!("cannot verify stored trust set: {e}"))?;
     let trust = Arc::new(ArcSwap::from_pointee(trust_set));
-    let record_protector = make_protector()?;
+    let record_protector = prot()?;
     let key = crate::tamper::keys::record_key(dir, record_protector.as_ref())
         .map_err(|e| format!("cannot load policy record key: {e}"))?;
     let store = PolicyStore::for_enrolment(
         &dir.join("policy"),
         config.tamper.config_read_level == 2,
-        make_protector()?,
+        prot()?,
     )
     .map_err(|e| format!("cannot open policy store: {e}"))?;
     let records = Box::new(
@@ -733,10 +791,7 @@ pub(crate) fn stored_policy(
             .map_err(|e| format!("cannot open policy records: {e}"))?,
     );
     Ok(Some(CacheSetup {
-        target: Target {
-            tenant: identity.tenant,
-            scope: Scope::Group(identity.group),
-        },
+        target,
         store,
         records,
         key,

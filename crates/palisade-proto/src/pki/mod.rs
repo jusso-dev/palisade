@@ -94,6 +94,9 @@ pub enum Domain {
     Catalogue,
     /// Offline scan archive. Only the fresh key generated for that scan may sign it.
     OfflineScan,
+    /// A pre-generated install-time `agent.toml` bootstrap bundle (#57).
+    /// Signed by `policy-signing` keys.
+    BootstrapConfig,
 }
 
 impl Domain {
@@ -107,6 +110,7 @@ impl Domain {
         Self::Update,
         Self::Catalogue,
         Self::OfflineScan,
+        Self::BootstrapConfig,
     ];
 
     /// The domain-separation prefix, including its terminating NUL byte.
@@ -121,6 +125,7 @@ impl Domain {
             Self::Update => b"palisade-update-v1\0",
             Self::Catalogue => b"palisade-catalogue-v1\0",
             Self::OfflineScan => b"palisade-offline-scan-v1\0",
+            Self::BootstrapConfig => b"palisade-bootstrap-config-v1\0",
         }
     }
 
@@ -136,6 +141,7 @@ impl Domain {
             Self::Update => "palisade-update-v1",
             Self::Catalogue => "palisade-catalogue-v1",
             Self::OfflineScan => "palisade-offline-scan-v1",
+            Self::BootstrapConfig => "palisade-bootstrap-config-v1",
         }
     }
 
@@ -147,7 +153,10 @@ impl Domain {
         matches!(
             (self, purpose),
             (Self::TrustSet, KeyPurpose::RootCa | KeyPurpose::TrustSet)
-                | (Self::Policy, KeyPurpose::PolicySigning)
+                | (
+                    Self::Policy | Self::BootstrapConfig,
+                    KeyPurpose::PolicySigning
+                )
                 | (Self::Unlock, KeyPurpose::UnlockToken)
                 | (Self::Update, KeyPurpose::UpdateSigning)
                 | (Self::Catalogue, KeyPurpose::ContentSigning)

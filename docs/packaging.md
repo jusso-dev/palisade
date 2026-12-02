@@ -132,11 +132,14 @@ service without the right a restart action needs and fails with access denied), 
 installed agent, to store the enrolment token ([Enrolment token](#enrolment-token)). They run
 deferred, as SYSTEM.
 
-- **Per machine only.** Files go to `%ProgramFiles%\Palisade\`.
+- **Per machine only.** Files go to `%ProgramFiles%\Palisade\` unless `ALLOWCUSTOMDIR=1` and
+  `INSTALLDIR` are passed (in which case the installer applies the same hardened SYSTEM and
+  Administrators ACL to the custom directory).
 - **Upgrades.** One upgrade code per architecture (`xtask/src/dist/msi.rs`) and a new product
   code every build. Installing a newer package replaces the older one in place, inside the same
   transaction, so a failed upgrade rolls back to the old version; installing an older one is
-  refused with a message. Packages of the same version replace each other, so
+  refused with a message unless `ALLOWDOWNGRADE=1` is accompanied by a verified signed downgrade
+  `UNLOCK_TOKEN`. Packages of the same version replace each other, so
   snapshot builds of `main` can be installed in turn. The service is stopped before files change
   and started again afterwards.
 - **Service.** `PalisadeAgent` ("Palisade Agent"), started automatically, without a delayed
@@ -155,7 +158,8 @@ deferred, as SYSTEM.
   the folders before the install (CI tests that case).
   Hardening is extended in #18. The agent's own files there are not the package's, so upgrades,
   repairs and removal leave them alone.
-- **Settings.** The properties below, except the two hidden ones, are written to
+- **Settings.** The properties below, except the five hidden ones (`ENROLL_TOKEN`, `PROXYUSER`,
+  `PROXYPASS`, `UNLOCK_TOKEN`, `ALLOW_UNINSTALL`), are written to
   `HKLM\SOFTWARE\Palisade\Agent`, readable by SYSTEM and Administrators only, for the agent's
   enrolment bootstrap (#57). An upgrade or repair keeps their earlier values unless they are given
   again. The earlier values are read in the elevated part of the install only: the user-interface
@@ -169,7 +173,11 @@ deferred, as SYSTEM.
 - **CLI.** `pal.exe` is installed next to the agent. `ADD_TO_PATH=1` adds the folder to the
   system `PATH`.
 - **Logging.** Windows Installer records every install, upgrade and removal in the Windows
-  Application log (source `MsiInstaller`). `msiexec /l*v <file>` writes a full log.
+  Application log (source `MsiInstaller`), and the package enables automatic verbose logging via
+  `MsiLogging=voicewarmup` (without the extra-debug `x` flag so hidden properties stay masked)
+  when `/l*v` is omitted. Deployment scripts and enterprise rollouts should pass
+  `/l*v "%WINDIR%\Temp\PalisadeAgentInstall.log"` for a predictable per-machine log path (see
+  [deployment.md](deployment.md)).
 - **Licence dialog.** An interactive first install shows the educational-project notice and the
   licence; a silent install (`/qn`) shows nothing. The dialogs are written out in
   `packaging/wix/UI.wxs` instead of using a WiX UI extension, whose print button needs a native
@@ -177,33 +185,52 @@ deferred, as SYSTEM.
 
 ### Properties
 
-All are optional. `SERVER_URL` must start with `https://`, and `MODE` must be one of the values
-below; otherwise the install, or a repair or reinstall that passes them, is refused before
-anything changes. Removal never checks them, so a damaged stored value cannot block it.
+All are optional. `SERVER_URL` must start with `https://`, `MODE` / `INITIALMODE` /
+`TELEMETRYLEVEL` / `LOGLEVEL` must match their accepted values, and `INSTALLDIR` is refused unless
+`ALLOWCUSTOMDIR=1` is also given; otherwise the install, or a repair or reinstall that passes them,
+is refused before anything changes. Removal never checks them, so a damaged stored value cannot
+block it.
 
 | Property | Meaning |
 |---|---|
 | `SERVER_URL` | HTTPS base URL of the management server |
-| `ENROLL_TOKEN` | Enrolment token. Hidden: never written to installer logs or the registry; stored protected for the agent ([Enrolment token](#enrolment-token)) |
+| `ENROLL_TOKEN` | Enrolment token. Hidden: never written to installer logs or the registry; stored DPAPI-protected for the agent ([Enrolment token](#enrolment-token)) |
 | `GROUP_KEY` | Policy group to join at enrolment |
-| `PROXY` | Proxy for agent traffic |
+| `PROXY` | Proxy for agent traffic (`none`, `system`, `pac:<url>`, or `http://host:port`) |
+| `PROXYUSER` | Proxy username. Hidden: never written to installer logs or the registry; stored DPAPI-protected with `PROXYPASS` in `proxy.auth.dpapi` |
+| `PROXYPASS` | Proxy password. Hidden: never written to installer logs or the registry; stored DPAPI-protected in `proxy.auth.dpapi` |
 | `MODE` | Initial mode: `audit` (default), `monitor`, `learning`, `enforce` or `disabled` |
+| `INITIALMODE` | Initial enrolment mode behaviour: `audit` (default) or `inherit` |
 | `NO_TRAY` | `1`: do not start the notifier at sign-in |
 | `SKIP_ENROLL` | `1`: offline install, no server |
-| `UNLOCK_TOKEN` | Break-glass unlock token from the server, needed to upgrade, repair or remove an enrolled agent ([Stop and uninstall protection](#stop-and-uninstall-protection)). Hidden like the enrolment token |
+| `GOLDENIMAGE` | `1`: prepare a golden-image template without enrolling (`--seal-image` runs at install time; clones enrol with distinct identities on first boot) |
+| `KEEPDATA` | `1`: preserve `%ProgramData%\Palisade` on uninstall for diagnostics; otherwise authorised removal purges `%ProgramData%\Palisade` contents |
+| `ALLOWDOWNGRADE` | `1`: permit installing an older version over a newer one, gated by a verified signed downgrade `UNLOCK_TOKEN` (unsigned downgrades are always refused) |
+| `CONFIGFILE` | Path to a signature-verified bootstrap `agent.toml` envelope (`Domain::BootstrapConfig`); secrets are stripped into DPAPI files and any bundled offline policy is activated before service startup |
+| `POLICY_BUNDLE` | Path to a signed offline policy bundle activated into the local policy cache before service startup (for air-gapped immediate enforcement) |
+| `TAGS` | Comma-separated `key=value` device tags |
+| `RELAYS` | Ordered comma-separated list of `https://` relay URLs |
+| `TELEMETRYLEVEL` | Telemetry upload level beyond policy requirements: `full`, `standard` (default) or `minimal` |
+| `LOGLEVEL` | Initial log level: `error`, `warn`, `info`, `debug` or `trace` |
+| `ALLOWCUSTOMDIR` | `1`: allow overriding the install directory with `INSTALLDIR` (hardened SYSTEM/Administrators ACL is enforced on the custom directory) |
+| `INSTALLDIR` | Custom installation directory; refused unless `ALLOWCUSTOMDIR=1` |
+| `UNLOCK_TOKEN` | Break-glass unlock token from the server, needed to upgrade, downgrade, repair or remove an enrolled agent ([Stop and uninstall protection](#stop-and-uninstall-protection)). Hidden like the enrolment token |
 | `ALLOW_UNINSTALL` | Another name for `UNLOCK_TOKEN`. Hidden |
 | `ADD_TO_PATH` | `1`: add the install folder (and `pal.exe`) to the system `PATH` |
 
 ```bat
-msiexec /i Palisade-0.1.0-arm64.msi /qn SERVER_URL=https://palisade.example ENROLL_TOKEN=... GROUP_KEY=lab
-msiexec /i Palisade-0.1.0-x64.msi /qn SKIP_ENROLL=1 MODE=audit
-msiexec /x Palisade-0.1.0-x64.msi /qn
+msiexec /i Palisade-0.1.0-arm64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" SERVER_URL=https://palisade.example ENROLL_TOKEN=... GROUP_KEY=lab
+msiexec /i Palisade-0.1.0-x64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" SKIP_ENROLL=1 CONFIGFILE=C:\deploy\agent.signed.toml POLICY_BUNDLE=C:\deploy\baseline.bundle
+msiexec /x Palisade-0.1.0-x64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" UNLOCK_TOKEN=... KEEPDATA=1
 ```
 
-`ENROLL_TOKEN`, `UNLOCK_TOKEN` and `ALLOW_UNINSTALL` are hidden properties (`MsiHiddenProperties`), so the
-installer does not log their values. One exception is outside the package's control: when the
-machine's installer logging policy is set to its most verbose debug level, Windows Installer writes
-command-line properties to the log regardless.
+`ENROLL_TOKEN`, `PROXYUSER`, `PROXYPASS`, `UNLOCK_TOKEN` and `ALLOW_UNINSTALL` are hidden
+properties (`MsiHiddenProperties`), so the installer does not log their values. One exception is
+outside the package's control: when the machine's installer logging policy is set to its most
+verbose debug level (`x`), Windows Installer writes command-line properties to the log regardless.
+
+For Group Policy transforms (MST), MDM line-of-business deployment, detection scripts, and
+post-install verification scripts, see [deployment.md](deployment.md).
 
 ### Stop and uninstall protection
 
@@ -273,10 +300,11 @@ Set-Content -NoNewline -Encoding ascii "$env:ProgramData\Palisade\enroll.token" 
 Restart-Service PalisadeAgent
 ```
 
-An upgrade or repair keeps a stored token not used yet. Removal leaves it in the SYSTEM-only data
-folder with the agent's other state; removing data on uninstall belongs to #222. CI checks that a
-random token is in none of the verbose logs, is stored, opens with the machine's data protection to
-the same value, and has the folder's ACL.
+An upgrade or repair keeps a stored token not used yet. During an authorised removal, the installer
+runs `palisade-agent --deregister-uninstall` (best-effort authenticated deregistration notice to the
+server when online, never blocking offline removal) and purges `%ProgramData%\Palisade` contents
+unless `KEEPDATA=1` is passed. CI checks that a random token is in none of the verbose logs, is
+stored, opens with the machine's data protection to the same value, and has the folder's ACL.
 
 ## Platforms
 
@@ -443,5 +471,6 @@ hosted image and installing it exceeds job limits, and no other runner type is e
 - Testing on clean x64 and ARM64 virtual machines, including the notifier in a real user
   session: the VM harness (#26).
 - Image signing, uninstall protection and further ACL hardening: #18.
-- Enrolment itself: #223. The remaining installer properties of #57 (`CONFIGFILE`, tags, relays,
-  golden-image mode and the others), and the group-specific bundles: #57.
+- Enterprise deployment guide, Group Policy transforms (MST), MDM line-of-business packages,
+  detection snippets, and verification scripts: [deployment.md](deployment.md).
+- Server-generated group installer ZIP/EXE bootstrapper downloads: #10 / #57 follow-up.

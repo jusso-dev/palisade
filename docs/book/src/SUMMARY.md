@@ -17,6 +17,8 @@
     - [Known-application catalogue](../../examples/catalogue/README.md)
 - [Getting started](getting-started/README.md)
     - [Lab install](getting-started/lab-install.md)
+    - [Enterprise deployment](../../deployment.md)
+        - [Deployment examples](../../examples/deploy/README.md)
     - [Your first policy](getting-started/first-policy.md)
 
 # Reference

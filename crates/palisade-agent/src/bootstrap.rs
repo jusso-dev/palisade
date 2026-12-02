@@ -51,7 +51,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::{fmt, fs, io, path::Path};
+pub mod config_file;
+pub mod offline;
+
+use std::{collections::BTreeMap, fmt, fs, io, path::Path};
 
 use palisade_core::{
     Mode,
@@ -61,9 +64,13 @@ use palisade_fileid::fsctx::{
     acl::{AdminSids, Ancestor, EvaluationOptions, ObjectKind, SecurityDescriptor, assess_path},
     sid::well_known,
 };
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::policy_cache::protect::Protector;
+use crate::{
+    config::{LogLevel, TelemetryLevel},
+    policy_cache::protect::Protector,
+};
 
 /// The installer's settings key under `HKEY_LOCAL_MACHINE`.
 pub const SETTINGS_KEY: &str = r"SOFTWARE\Palisade\Agent";
@@ -73,6 +80,16 @@ pub const HANDOFF_FILE: &str = "enroll.token";
 pub const PROTECTED_FILE: &str = "enroll.token.dpapi";
 /// The DPAPI purpose (entropy) the token is protected for.
 pub const TOKEN_PURPOSE: &[u8] = b"palisade-enroll-token-v1";
+/// The protected proxy-credentials file's name, in the agent's data folder (#57).
+pub const PROXY_AUTH_FILE: &str = "proxy.auth.dpapi";
+/// The DPAPI purpose (entropy) proxy credentials are protected for (#57).
+pub const PROXY_AUTH_PURPOSE: &[u8] = b"palisade-proxy-auth-v1";
+/// Maximum combined length of proxy username + password, in bytes.
+pub const MAX_PROXY_AUTH_BYTES: usize = 4096;
+/// Maximum number of `TAGS` entries accepted from install settings.
+pub const MAX_TAGS: usize = 64;
+/// Maximum number of `RELAYS` URLs accepted from install settings.
+pub const MAX_RELAYS: usize = 16;
 /// The longest token accepted, in bytes. Registration codes are at most 24
 /// characters (#223); this leaves room for other token formats.
 pub const MAX_TOKEN_BYTES: usize = 4096;
@@ -252,6 +269,217 @@ pub fn consume_token(data_dir: &Path) -> io::Result<()> {
     remove(&data_dir.join(PROTECTED_FILE))
 }
 
+/// Proxy credentials (`PROXYUSER` / `PROXYPASS`, #57). Never printed, logged,
+/// or written to the registry; wiped from memory when dropped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProxyCredentials {
+    username: Zeroizing<String>,
+    password: Zeroizing<String>,
+}
+
+/// Why proxy credentials were rejected. Never contains the credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyAuthError {
+    /// Missing or malformed `user:pass` format, control characters, empty
+    /// username/password, or exceeds [`MAX_PROXY_AUTH_BYTES`].
+    Malformed,
+}
+
+impl fmt::Display for ProxyAuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("proxy credentials must have a non-empty username (without ':') and password")
+    }
+}
+
+impl std::error::Error for ProxyAuthError {}
+
+impl ProxyCredentials {
+    /// Parses `<username>:<password>` (split at the first `:`, per RFC 7617
+    /// which forbids `:` in Basic auth usernames).
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyAuthError::Malformed`]; never repeats the input.
+    pub fn parse(combined: &str) -> Result<Self, ProxyAuthError> {
+        let (user, pass) = combined.split_once(':').ok_or(ProxyAuthError::Malformed)?;
+        Self::from_parts(user, pass)
+    }
+
+    /// Validates and wraps `username` and `password`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyAuthError::Malformed`]; never repeats the input.
+    pub fn from_parts(username: &str, password: &str) -> Result<Self, ProxyAuthError> {
+        if username.is_empty()
+            || password.is_empty()
+            || username.contains(':')
+            || username.len().saturating_add(password.len()) > MAX_PROXY_AUTH_BYTES
+            || username.chars().any(char::is_control)
+            || password.chars().any(char::is_control)
+        {
+            return Err(ProxyAuthError::Malformed);
+        }
+        Ok(Self {
+            username: Zeroizing::new(username.to_owned()),
+            password: Zeroizing::new(password.to_owned()),
+        })
+    }
+
+    /// The proxy username.
+    #[must_use]
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// The proxy password.
+    #[must_use]
+    pub fn password(&self) -> &str {
+        &self.password
+    }
+
+    /// Formats the HTTP `Proxy-Authorization` Basic header value
+    /// (`Basic <base64(user:pass)>`).
+    #[must_use]
+    pub fn basic_header(&self) -> Zeroizing<String> {
+        let mut raw = Zeroizing::new(String::with_capacity(
+            self.username.len() + 1 + self.password.len(),
+        ));
+        raw.push_str(&self.username);
+        raw.push(':');
+        raw.push_str(&self.password);
+        let encoded = encode_base64(raw.as_bytes());
+        Zeroizing::new(format!("Basic {encoded}"))
+    }
+}
+
+impl fmt::Debug for ProxyCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyCredentials")
+            .field("username", &format!("<{} bytes>", self.username.len()))
+            .field("password", &format!("<{} bytes>", self.password.len()))
+            .finish()
+    }
+}
+
+/// Standard RFC 4648 base64 encoding with `=` padding (avoids adding a new
+/// crate dependency to `palisade-agent`).
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk.first().copied().unwrap_or(0));
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        let idx = |shift: u32| usize::try_from((n >> shift) & 0x3f).unwrap_or(0);
+        out.push(char::from(TABLE[idx(18)]));
+        out.push(char::from(TABLE[idx(12)]));
+        if chunk.len() > 1 {
+            out.push(char::from(TABLE[idx(6)]));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE[idx(0)]));
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Protects proxy credentials with machine-scope DPAPI and stores them in
+/// `data_dir` (`proxy.auth.dpapi`), after verifying that only SYSTEM,
+/// Administrators and `TrustedInstaller` can write `data_dir`.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::PermissionDenied`] if `data_dir` is writable by others, or
+/// the I/O error if protecting or writing fails. Never contains the secret.
+pub fn stash_proxy_credentials<F: FileSystem>(
+    fs: &F,
+    protector: &dyn Protector,
+    data_dir: &Path,
+    creds: &ProxyCredentials,
+) -> io::Result<()> {
+    if !protected(fs, None, data_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the data folder can be written by someone other than SYSTEM and administrators",
+        ));
+    }
+    let mut plain = Zeroizing::new(String::with_capacity(
+        creds.username().len() + 1 + creds.password().len(),
+    ));
+    plain.push_str(creds.username());
+    plain.push(':');
+    plain.push_str(creds.password());
+    let blob = protector.protect(plain.as_bytes(), PROXY_AUTH_PURPOSE)?;
+    write_new(&data_dir.join(PROXY_AUTH_FILE), &blob)
+}
+
+/// Loads the machine-protected proxy credentials from `data_dir`, if present.
+///
+/// # Errors
+///
+/// I/O, unprotection, or format error if the file exists and is unreadable or
+/// tampered.
+pub fn load_proxy_credentials(
+    protector: &dyn Protector,
+    data_dir: &Path,
+) -> io::Result<Option<ProxyCredentials>> {
+    let Some(blob) = read_limited(&data_dir.join(PROXY_AUTH_FILE), MAX_PROTECTED_BYTES)? else {
+        return Ok(None);
+    };
+    let plain = Zeroizing::new(protector.unprotect(&blob, PROXY_AUTH_PURPOSE)?);
+    let text = std::str::from_utf8(&plain).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored proxy credentials are not text",
+        )
+    })?;
+    ProxyCredentials::parse(text).map(Some).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored proxy credentials are malformed",
+        )
+    })
+}
+
+/// Deletes stored proxy credentials if present.
+///
+/// # Errors
+///
+/// Any I/O error other than [`io::ErrorKind::NotFound`].
+pub fn consume_proxy_credentials(data_dir: &Path) -> io::Result<()> {
+    remove(&data_dir.join(PROXY_AUTH_FILE))
+}
+
+/// How the agent picks its initial enforcement mode on first enrolment
+/// (`INITIALMODE`, #57).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialMode {
+    /// Start in `audit` mode until policy transitions it (default).
+    #[default]
+    Audit,
+    /// Inherit the target group's configured mode immediately on first policy.
+    Inherit,
+}
+
+impl InitialMode {
+    /// Parses `"audit"` or `"inherit"`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "audit" => Self::Audit,
+            "inherit" => Self::Inherit,
+            _ => return None,
+        })
+    }
+}
+
 /// The install-time settings, as the package stored them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InstallSettings {
@@ -265,13 +493,28 @@ pub struct InstallSettings {
     pub mode: Option<Mode>,
     /// `SKIP_ENROLL=1`: an offline install, which never enrols.
     pub skip_enroll: bool,
+    /// `GOLDENIMAGE=1`: installed in golden-image template mode (#57, #68).
+    pub golden_image: bool,
+    /// `TAGS`: comma-separated `key=value` device tags (#57).
+    pub tags: BTreeMap<String, String>,
+    /// `RELAYS`: ordered list of `https://` relay URLs (#57).
+    pub relays: Vec<String>,
+    /// `TELEMETRYLEVEL`: `full`, `standard`, or `minimal` (#57).
+    pub telemetry_level: Option<TelemetryLevel>,
+    /// `INITIALMODE`: `audit` or `inherit` (#57).
+    pub initial_mode: Option<InitialMode>,
+    /// `LOGLEVEL`: `error`, `warn`, `info`, `debug`, or `trace` (#57).
+    pub log_level: Option<LogLevel>,
+    /// `INSTALLDIR`: custom installation directory when `ALLOWCUSTOMDIR=1` (#57).
+    pub install_dir: Option<String>,
+    /// `ALLOWCUSTOMDIR=1`: administrator opted into a custom install directory.
+    pub allow_custom_dir: bool,
 }
 
 impl InstallSettings {
     /// Reads the settings key through `registry`. A value that is missing,
-    /// of the wrong type, or (for `SERVER_URL` and `MODE`) not a valid
-    /// value is `None`, and reported in the returned messages, which never
-    /// contain a value.
+    /// of the wrong type, or invalid is ignored, and reported in the returned
+    /// messages, which never contain secret values.
     ///
     /// # Errors
     ///
@@ -296,6 +539,15 @@ impl InstallSettings {
         let proxy = text("Proxy")?;
         let mode = text("Mode")?;
         let skip_enroll = text("SkipEnroll")?;
+        let golden_image = text("GoldenImage")?;
+        let tags_raw = text("Tags")?;
+        let relays_raw = text("Relays")?;
+        let telemetry_raw = text("TelemetryLevel")?;
+        let initial_mode_raw = text("InitialMode")?;
+        let log_level_raw = text("LogLevel")?;
+        let install_dir = text("InstallDir")?;
+        let allow_custom_dir = text("AllowCustomDir")?;
+
         let server_url = server_url.filter(|url| {
             let ok = is_https(url);
             if !ok {
@@ -310,6 +562,38 @@ impl InstallSettings {
             }
             parsed
         });
+        let tags = tags_raw
+            .as_deref()
+            .map(|raw| parse_tags(raw, &mut problems))
+            .unwrap_or_default();
+        let relays = relays_raw
+            .as_deref()
+            .map(|raw| parse_relays(raw, &mut problems))
+            .unwrap_or_default();
+        let telemetry_level = telemetry_raw.and_then(|v| {
+            let parsed = TelemetryLevel::from_name(&v);
+            if parsed.is_none() {
+                problems
+                    .push("TelemetryLevel is not full, standard or minimal; ignored".to_owned());
+            }
+            parsed
+        });
+        let initial_mode = initial_mode_raw.and_then(|v| {
+            let parsed = InitialMode::from_name(&v);
+            if parsed.is_none() {
+                problems.push("InitialMode is not audit or inherit; ignored".to_owned());
+            }
+            parsed
+        });
+        let log_level = log_level_raw.and_then(|v| {
+            let parsed = LogLevel::from_name(&v);
+            if parsed.is_none() {
+                problems.push("LogLevel is not a log level name; ignored".to_owned());
+            }
+            parsed
+        });
+        let allow_custom_dir = allow_custom_dir.as_deref() == Some("1");
+        let install_dir = if allow_custom_dir { install_dir } else { None };
         Ok((
             Self {
                 server_url,
@@ -317,10 +601,69 @@ impl InstallSettings {
                 proxy,
                 mode,
                 skip_enroll: skip_enroll.as_deref() == Some("1"),
+                golden_image: golden_image.as_deref() == Some("1"),
+                tags,
+                relays,
+                telemetry_level,
+                initial_mode,
+                log_level,
+                install_dir,
+                allow_custom_dir,
             },
             problems,
         ))
     }
+}
+
+/// Parses comma-separated `key=value` device tags, recording a message for any
+/// malformed entry or entries beyond [`MAX_TAGS`].
+pub fn parse_tags(raw: &str, problems: &mut Vec<String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if out.len() >= MAX_TAGS {
+            problems.push(format!(
+                "Tags exceeds maximum of {MAX_TAGS} entries; truncated"
+            ));
+            break;
+        }
+        let Some((k, v)) = entry.split_once('=') else {
+            problems.push("Tags contains an entry without key=value; ignored".to_owned());
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if k.is_empty()
+            || v.is_empty()
+            || k.len() > 64
+            || v.len() > 128
+            || k.chars().any(char::is_control)
+            || v.chars().any(char::is_control)
+        {
+            problems.push("Tags contains an invalid key=value entry; ignored".to_owned());
+            continue;
+        }
+        out.insert(k.to_owned(), v.to_owned());
+    }
+    out
+}
+
+/// Parses comma-separated `https://` relay URLs, recording a message for any
+/// non-HTTPS entry or entries beyond [`MAX_RELAYS`].
+pub fn parse_relays(raw: &str, problems: &mut Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if out.len() >= MAX_RELAYS {
+            problems.push(format!(
+                "Relays exceeds maximum of {MAX_RELAYS} entries; truncated"
+            ));
+            break;
+        }
+        if !is_https(entry) || entry.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            problems.push("Relays contains a non-https:// URL; ignored".to_owned());
+            continue;
+        }
+        out.push(entry.to_owned());
+    }
+    out
 }
 
 /// What enrolment (#223) starts from.
@@ -366,6 +709,17 @@ impl Bootstrap {
             NextStep::NeedsToken
         }
     }
+
+    /// What enrolment should do taking golden-image / clone state into account
+    /// (#57, #68). A sealed golden-image template never enrols; clones booted
+    /// with a new machine GUID proceed to normal enrolment.
+    #[must_use]
+    pub fn next_step_with_image(&self, identity_state: &crate::image::IdentityState) -> NextStep {
+        if !identity_state.may_enrol() {
+            return NextStep::SealedTemplate;
+        }
+        self.next_step()
+    }
 }
 
 /// What enrolment should do with a [`Bootstrap`].
@@ -373,6 +727,8 @@ impl Bootstrap {
 pub enum NextStep {
     /// `SKIP_ENROLL=1`: run unmanaged.
     Offline,
+    /// `GOLDENIMAGE=1` / sealed template on its capture machine: do not enrol.
+    SealedTemplate,
     /// No server is configured: wait for one (a reinstall or repair with
     /// `SERVER_URL`).
     NeedsServer,
@@ -381,6 +737,67 @@ pub enum NextStep {
     NeedsToken,
     /// Enrol with the stored token.
     Enrol,
+}
+
+/// Result of purging `%ProgramData%\Palisade` on uninstall when `KEEPDATA` is
+/// not set (#57).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PurgeReport {
+    /// Number of files removed.
+    pub files_removed: usize,
+    /// Number of directories removed.
+    pub dirs_removed: usize,
+    /// Symlinks/reparse points refused and skipped rather than traversed.
+    pub symlinks_skipped: usize,
+}
+
+/// Safely purges the contents of `data_root` (typically
+/// `%ProgramData%\Palisade`) during an authorised uninstall when `KEEPDATA` is
+/// not `1`. Never follows symlinks or directory junctions so a planted link
+/// cannot redirect deletion outside `data_root`.
+///
+/// # Errors
+///
+/// Any I/O error other than a missing `data_root` (which succeeds with an
+/// empty report).
+pub fn purge_data_dir(data_root: &Path) -> io::Result<PurgeReport> {
+    let mut report = PurgeReport::default();
+    let meta = match fs::symlink_metadata(data_root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(report),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "data folder is not a real directory",
+        ));
+    }
+    purge_children(data_root, &mut report)?;
+    Ok(report)
+}
+
+fn purge_children(dir: &Path, report: &mut PurgeReport) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            // Remove the symlink entry itself without recursing into its target.
+            report.symlinks_skipped += 1;
+            let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir(&path));
+            continue;
+        }
+        if ft.is_dir() {
+            purge_children(&path, report)?;
+            fs::remove_dir(&path)?;
+            report.dirs_removed += 1;
+        } else {
+            fs::remove_file(&path)?;
+            report.files_removed += 1;
+        }
+    }
+    Ok(())
 }
 
 fn is_https(url: &str) -> bool {
@@ -515,6 +932,64 @@ pub fn run_stash(token: &EnrollToken) -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("palisade-agent: cannot store the enrolment token: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// `palisade-agent --stash-proxy-auth=<user>:<pass>`, run by the installer as
+/// SYSTEM: protects the proxy credentials with machine-scope DPAPI and stores
+/// them in the agent's data folder. Prints nothing that contains credentials.
+#[cfg(windows)]
+pub fn run_stash_proxy(creds: &ProxyCredentials) -> std::process::ExitCode {
+    let dir = match crate::config::default_path() {
+        Ok(Some(path)) => path.parent().map(Path::to_path_buf),
+        _ => None,
+    };
+    let Some(dir) = dir else {
+        eprintln!("palisade-agent: cannot find the data folder (ProgramData)");
+        return std::process::ExitCode::FAILURE;
+    };
+    let protector = crate::policy_cache::protect::Dpapi;
+    match stash_proxy_credentials(
+        &crate::platform::windows::WindowsFileSystem,
+        &protector,
+        &dir,
+        creds,
+    ) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("palisade-agent: cannot store the proxy credentials: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// `palisade-agent --purge-data`, run by the installer as SYSTEM during an
+/// authorised uninstall when `KEEPDATA=1` is not set (#57): removes the
+/// contents of `%ProgramData%\Palisade` without traversing symlinks.
+#[cfg(windows)]
+pub fn run_purge_data() -> std::process::ExitCode {
+    let dir = match crate::config::default_path() {
+        Ok(Some(path)) => path.parent().map(Path::to_path_buf),
+        _ => None,
+    };
+    let Some(dir) = dir else {
+        eprintln!("palisade-agent: cannot find the data folder (ProgramData)");
+        return std::process::ExitCode::FAILURE;
+    };
+    match purge_data_dir(&dir) {
+        Ok(report) => {
+            println!(
+                "palisade-agent: purged {} files and {} folders from {}",
+                report.files_removed,
+                report.dirs_removed,
+                dir.display()
+            );
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("palisade-agent: cannot purge the data folder: {e}");
             std::process::ExitCode::FAILURE
         }
     }

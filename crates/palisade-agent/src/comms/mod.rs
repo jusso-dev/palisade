@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod checkin;
+pub mod deregister;
 pub mod enrol;
 pub mod events;
 pub mod identity;

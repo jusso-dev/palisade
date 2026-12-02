@@ -102,6 +102,7 @@ struct PolicySettingsToml {
     allow_local_overrides: bool,
     #[serde(default)]
     advanced: BTreeMap<String, AdvancedValue>,
+    telemetry_level: Option<crate::config::TelemetryLevel>,
     fail_mode: Option<crate::config::FailMode>,
     safe_mode_behaviour: Option<crate::config::SafeModeBehaviour>,
     eventlog: Option<crate::config::EventLogLayer>,
@@ -121,6 +122,8 @@ impl PolicySettings {
         })?;
         Ok(Self {
             layer: ConfigLayer {
+                offline: None,
+                telemetry_level: parsed.telemetry_level,
                 eventlog: parsed.eventlog,
                 policy: None,
                 tamper: None,
@@ -284,9 +287,13 @@ pub fn resolve(
         }
         Some(source) => match ConfigLayer::from_toml(&source.text) {
             Err(e) => OverrideStatus::Invalid(e.to_string()),
-            Ok(layer) if layer.policy.is_some() || layer.tamper.is_some() => {
+            Ok(layer)
+                if layer.policy.is_some()
+                    || layer.tamper.is_some()
+                    || layer.offline.is_some() =>
+            {
                 OverrideStatus::Invalid(
-                    "policy cache protection must be set in the install configuration".into(),
+                    "policy cache protection and offline mode must be set in the install configuration".into(),
                 )
             }
             Ok(layer) => {
@@ -335,6 +342,8 @@ fn file_sources(base: &LoadedConfig) -> Vec<&'static str> {
             keys.push(key);
         }
     };
+    check(c.offline != d.offline, "offline");
+    check(c.telemetry_level != d.telemetry_level, "telemetry_level");
     check(
         c.policy.enforcement_strategy != d.policy.enforcement_strategy,
         "policy.enforcement_strategy",
@@ -382,6 +391,8 @@ impl Effective {
             .worker_threads
             .map_or_else(|| "\"auto\"".to_owned(), |n| n.to_string());
         let rows: Vec<(&'static str, String)> = vec![
+            ("offline", c.offline.to_string()),
+            ("telemetry_level", format!("{:?}", c.telemetry_level)),
             (
                 "policy.enforcement_strategy",
                 format!("{:?}", c.policy.enforcement_strategy),

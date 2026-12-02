@@ -110,6 +110,8 @@ pub const PATH_ENROL: &str = "/v1/enrol";
 pub const PATH_RENEW: &str = "/v1/renew";
 /// The check-in endpoint (POST, mTLS).
 pub const PATH_CHECKIN: &str = "/v1/checkin";
+/// The uninstall deregistration endpoint (POST, mTLS) (#57).
+pub const PATH_DEREGISTER: &str = "/v1/deregister";
 
 /// Optional image provenance on an authenticated check-in. Legacy servers
 /// ignore the header and receive the same strict v1 JSON body.
@@ -164,6 +166,8 @@ pub const ENROL_MAX_AGE: i64 = 5 * 60;
 pub const MAX_ENROL_BODY: usize = 16 * 1024;
 /// The largest check-in request or response body, in bytes.
 pub const MAX_CHECKIN_BODY: usize = 64 * 1024;
+/// The largest deregister request or response body, in bytes.
+pub const MAX_DEREGISTER_BODY: usize = 4 * 1024;
 /// The largest enrolment response body the agent reads, in bytes: a short
 /// chain plus a full trust set.
 pub const MAX_ENROL_RESPONSE: usize = 256 * 1024;
@@ -654,6 +658,26 @@ impl CheckInResponse {
         self.next_checkin_s
             .clamp(MIN_CHECKIN_INTERVAL_S, MAX_CHECKIN_INTERVAL_S)
     }
+}
+
+/// Authenticated notice sent by an agent during an authorised uninstall (#57).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeregisterRequest {
+    /// Why the device is deregistering (for example `"uninstall"`).
+    pub reason: Name,
+    /// Agent version reporting the deregistration.
+    pub agent_version: Text<64>,
+}
+
+/// Server acknowledgement of a device deregistration (#57).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeregisterResponse {
+    /// The deregistered device ID.
+    pub device_id: HostId,
+    /// Whether the device was already revoked.
+    pub already_revoked: bool,
 }
 
 /// Why the server refused a request, in the problem document's `code`

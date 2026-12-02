@@ -52,7 +52,7 @@ pub const DEFAULT_BLOCKING_THREADS: usize = 8;
 /// and the OS-native policy, which the kernel enforces without the agent,
 /// remains the baseline (ADR 0002, ADR 0012). Enforcement components (#113)
 /// consume this setting; the service host only carries it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailMode {
     /// Allow when the engine is unavailable.
@@ -63,7 +63,7 @@ pub enum FailMode {
 }
 
 /// How the agent behaves when Windows is booted in safe mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SafeModeBehaviour {
     /// Enforce the cached policy.
@@ -76,7 +76,7 @@ pub enum SafeModeBehaviour {
 }
 
 /// Maximum level of log records that are emitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogLevel {
     /// Errors only.
@@ -90,6 +90,48 @@ pub enum LogLevel {
     Debug,
     /// Everything.
     Trace,
+}
+
+impl LogLevel {
+    /// Parses a lowercase log level name (matching MSI `LOGLEVEL` and `agent.toml`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "error" => Self::Error,
+            "warn" => Self::Warn,
+            "info" => Self::Info,
+            "debug" => Self::Debug,
+            "trace" => Self::Trace,
+            _ => return None,
+        })
+    }
+}
+
+/// How much telemetry the agent uploads beyond what policy specifies (#57).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryLevel {
+    /// Full telemetry, including detailed diagnostic context.
+    Full,
+    /// Standard operational telemetry (default).
+    #[default]
+    Standard,
+    /// Minimal telemetry: only essential health and enforcement events.
+    Minimal,
+}
+
+impl TelemetryLevel {
+    /// Parses a lowercase telemetry level name (matching MSI `TELEMETRYLEVEL`
+    /// and `agent.toml`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "full" => Self::Full,
+            "standard" => Self::Standard,
+            "minimal" => Self::Minimal,
+            _ => return None,
+        })
+    }
 }
 
 /// Async runtime sizing.
@@ -218,6 +260,12 @@ impl Default for EventLogConfig {
 /// The effective agent configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentConfig {
+    /// Air-gapped / offline installation (`offline = true`, #57). When set,
+    /// the agent runs unmanaged against its local signed policy cache without
+    /// contacting a management server.
+    pub offline: bool,
+    /// Telemetry upload verbosity beyond policy requirements (`TELEMETRYLEVEL`).
+    pub telemetry_level: TelemetryLevel,
     /// Native event-channel capture on this host.
     pub eventlog: EventLogConfig,
     /// Policy cache settings.
@@ -239,9 +287,13 @@ pub struct AgentConfig {
 /// One configuration layer: the install-time file, the policy-delivered
 /// agent settings or the local overrides (see [`crate::settings`]). Every
 /// field is optional and, when set, overrides the layers below.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigLayer {
+    /// Air-gapped / offline mode (`offline = true`, install-time only).
+    pub offline: Option<bool>,
+    /// `telemetry_level`.
+    pub telemetry_level: Option<TelemetryLevel>,
     /// First-start backfill for native event-channel capture.
     pub eventlog: Option<EventLogLayer>,
     /// `[policy]`.
@@ -259,7 +311,7 @@ pub struct ConfigLayer {
 }
 
 /// Optional settings from the `[eventlog]` table.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventLogLayer {
     /// Days of retained events to read before subscribing to future events.
@@ -267,7 +319,7 @@ pub struct EventLogLayer {
 }
 
 /// The install-time `[policy]` table.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyLayer {
     /// The pre-execution enforcement strategy installed on this device.
@@ -281,7 +333,7 @@ pub struct PolicyLayer {
 }
 
 /// The `[tamper]` table.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TamperLayer {
     /// Protection level for cached policy.
@@ -289,7 +341,7 @@ pub struct TamperLayer {
 }
 
 /// The `[runtime]` table of a [`ConfigLayer`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeLayer {
     /// `runtime.worker_threads`.
@@ -299,7 +351,7 @@ pub struct RuntimeLayer {
 }
 
 /// The `[log]` table of a [`ConfigLayer`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogLayer {
     /// `log.level`.
@@ -321,6 +373,14 @@ impl ConfigLayer {
     /// Overlays the fields this layer sets onto `config`, calling `set` with
     /// the dotted key of each one.
     pub fn apply(&self, config: &mut AgentConfig, mut set: impl FnMut(&'static str)) {
+        if let Some(offline) = self.offline {
+            config.offline = offline;
+            set("offline");
+        }
+        if let Some(level) = self.telemetry_level {
+            config.telemetry_level = level;
+            set("telemetry_level");
+        }
         if let Some(days) = self.eventlog.as_ref().and_then(|s| s.backfill_days) {
             config.eventlog.backfill_days = days;
             set("eventlog.backfill_days");

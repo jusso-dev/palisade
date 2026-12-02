@@ -982,3 +982,67 @@ fn server_revoked_nonces_end_active_session_and_block_offline_redemption() {
     // Presenting the unused revoked token offline is now rejected as replay/revoked.
     assert!(rig.unlock(&unused_tok, Operation::Stop).is_err());
 }
+
+#[test]
+fn downgrade_requires_verified_signed_token_even_when_unenrolled() {
+    let rig = Rig::new("downgrade-gate");
+    let now = Timestamp::from_unix_micros(NOW).unwrap();
+    let empty = TokenText::new("").unwrap();
+
+    // Unenrolled device: Stop/Uninstall are NotProtected, but Downgrade is ALWAYS refused.
+    assert_eq!(
+        unlock(&rig.store(), Ok(None), &empty, Operation::Uninstall, now).unwrap(),
+        Outcome::NotProtected
+    );
+    assert!(matches!(
+        unlock(&rig.store(), Ok(None), &empty, Operation::Downgrade, now),
+        Err(UnlockError::DowngradeRequiresSignedToken)
+    ));
+
+    // Enrolled device: missing token or wrong-op token is refused; signed Downgrade token works once.
+    assert!(matches!(
+        unlock(
+            &rig.store(),
+            Ok(Some(rig.pki.device.clone())),
+            &empty,
+            Operation::Downgrade,
+            now
+        ),
+        Err(UnlockError::DowngradeRequiresSignedToken)
+    ));
+    let stop_only = rig.pki.token(&[Operation::Stop], 70, HOUR);
+    assert!(matches!(
+        rig.unlock(&stop_only, Operation::Downgrade),
+        Err(UnlockError::Refused(RedeemError::NotAllowed(
+            Operation::Downgrade
+        )))
+    ));
+    let downgrade_tok = rig.pki.token(&[Operation::Downgrade], 71, HOUR);
+    assert_eq!(
+        rig.unlock(&downgrade_tok, Operation::Downgrade).unwrap(),
+        Outcome::Unlocked
+    );
+    // Single-use replay is rejected.
+    assert!(matches!(
+        rig.unlock(&downgrade_tok, Operation::Downgrade),
+        Err(UnlockError::Refused(RedeemError::Replay))
+    ));
+}
+
+#[test]
+fn has_authorized_session_checks_operation_and_expiry() {
+    use super::unlock_cli::has_authorized_session;
+    let rig = Rig::new("auth-session");
+    let now = Timestamp::from_unix_micros(NOW).unwrap();
+
+    assert!(!has_authorized_session(&rig.store(), Operation::Uninstall, now).unwrap());
+    let stop_tok = rig.pki.token(&[Operation::Stop], 80, HOUR);
+    rig.unlock(&stop_tok, Operation::Stop).unwrap();
+    assert!(!has_authorized_session(&rig.store(), Operation::Uninstall, now).unwrap());
+
+    let uninstall_tok = rig.pki.token(&[Operation::Uninstall], 81, HOUR);
+    rig.unlock(&uninstall_tok, Operation::Uninstall).unwrap();
+    assert!(has_authorized_session(&rig.store(), Operation::Uninstall, now).unwrap());
+    let after_expiry = Timestamp::from_unix_micros(NOW + 2 * HOUR).unwrap();
+    assert!(!has_authorized_session(&rig.store(), Operation::Uninstall, after_expiry).unwrap());
+}
