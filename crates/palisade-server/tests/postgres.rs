@@ -4448,6 +4448,12 @@ async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
     db.close().await;
 }
 
+#[path = "postgres/baseline_http.rs"]
+mod baseline_http;
+
+#[path = "postgres/clone_drift.rs"]
+mod clone_drift;
+
 #[path = "postgres/trust_source.rs"]
 mod trust_source;
 

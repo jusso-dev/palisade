@@ -1,12 +1,9 @@
 //! Replay native per-digest observations through durable assignment, scoped draft,
 //! and local signed publication. Test fixtures alone supply enrolled capture input.
 
+use super::baseline_http::call;
 use super::*;
-use axum::{
-    Router,
-    body::{Body, to_bytes},
-    http::{Method, Request, StatusCode},
-};
+use axum::http::{Method, StatusCode};
 use palisade_policy::{
     bundle::{BundleLimits, BundleSets, PolicyBundle},
     trace::simulate::{SimOutcome, Simulator, read_snapshots},
@@ -27,7 +24,6 @@ use palisade_server::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tower::ServiceExt as _;
 
 const SIGNERS: &str = include_str!("../../../../testdata/os-corpus/trust-source-signers.json");
 
@@ -80,33 +76,6 @@ fn sample(corpus: &str, arch: &str, version: u32) -> (Baseline, Value) {
     (
         baseline,
         json!({"facts_schema_version":"1.0.0", "snapshots": snapshots}),
-    )
-}
-
-async fn call(
-    app: &Router,
-    method: Method,
-    path: &str,
-    token: Option<&str>,
-    body: &Value,
-) -> (StatusCode, Value) {
-    let mut req = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("content-type", "application/json");
-    if let Some(token) = token {
-        req = req.header("authorization", format!("Bearer {token}"));
-    }
-    let res = app
-        .clone()
-        .oneshot(req.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap();
-    let status = res.status();
-    let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
 }
 

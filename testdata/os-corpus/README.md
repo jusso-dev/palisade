@@ -107,3 +107,40 @@ control keeps a covered publisher and product and changes the hash to match a ma
 deny. That control is outside both sample counts. Run the PostgreSQL integration test
 `trust_source::windows_corpus_assigned_draft_and_signed_publication` with the database fixture
 described in the server test guide.
+
+## Ten-device drift replay (#77)
+
+The PostgreSQL integration tests in `clone_drift` reuse the stock-OS samples
+above. Each run enrols one simulated template and ten simulated group members
+with distinct device certificates. The test submits complete snapshots through
+the inventory HTTP handler, captures the template, and assigns that capture
+to the clone group as `ReferenceOnly`. The template belongs to another group.
+
+The package fixture writes three PowerShell files to temporary directories for
+devices 3 and 8. The inventory deltas come from enumerating and hashing those
+files. A separately pinned manifest checks every reported path and SHA-256,
+including two launcher paths with identical contents. Both the group report
+and the ten assigned-device drift responses must match. Each modified device
+must exceed the per-device threshold of two and appear once in the report's
+alerts.
+
+| Template sample | Files | Devices with drift before install | Devices with drift after install | Added paths across group | Clean devices | Alerts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| x64 | 331 | 0 | 2 | 6 | 8 | 2 |
+| ARM64 | 340 | 0 | 2 | 6 | 8 | 2 |
+
+Both runs recorded zero changed, missing, moved, or execution-mismatch
+findings. One local serial run on PostgreSQL 17.12 took 36.859 ms before
+install and 38.768 ms after install for the x64 group report. The ARM64
+report took 39.766 ms and 43.495 ms respectively. These measurements cover
+one HTTP report run including persistence.
+
+The native observations supply file names and content hashes. The test
+assigns synthetic directories because the corpus omits full paths. Inventory
+clients run in process and supply the certificate at the HTTP listener
+boundary. Guest VMs booted and guest installations observed both total zero.
+The template-VM and ten-guest acceptance run remains open.
+
+With the disposable PostgreSQL fixture configured as described in the
+[server integration tests](../../crates/palisade-server/tests/postgres.rs), run
+`cargo test --locked -p palisade-server --test postgres clone_drift:: -- --nocapture --test-threads=1`.
