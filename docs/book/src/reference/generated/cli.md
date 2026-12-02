@@ -17,6 +17,7 @@ Commands:
   capture-folder   Build an offline application report from a folder in a signed pal scan
   capture-install  Attribute files in signed packaging scans to an observed installer instance
   version          Print the version
+  baseline         Transfer signed baseline JSON using the configured runtime database login
   catalogue        Compile or validate an offline catalogue source with the server's importer
   inventory-top    Show the most prevalent files in completed inventories using the configured runtime database login
   migrate          Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
