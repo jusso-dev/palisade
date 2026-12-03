@@ -11,6 +11,7 @@ use palisade_policy::decision::TraceId;
 use palisade_policy::evaluate::{Evaluator, Subject as EvalSubject};
 use palisade_policy::facts::PathVariables;
 use palisade_policy::model::{ActionKind, RuleId};
+use palisade_proto::discovery::{DiscoveryItem, DiscoverySource};
 use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +53,15 @@ pub enum FileDecision {
 }
 
 impl FileDecision {
+    pub(crate) fn from_decision(d: &palisade_policy::decision::Decision) -> Self {
+        match d.matched_rule() {
+            None => Self::Unhandled,
+            Some(r) if d.action().permits() => Self::Allowed { rule: r.rule_id },
+            Some(r) if d.action() == ActionKind::Deny => Self::Denied { rule: r.rule_id },
+            Some(r) => Self::Other { rule: r.rule_id },
+        }
+    }
+
     /// The deciding rule, if a rule decides.
     #[must_use]
     pub const fn rule(self) -> Option<RuleId> {
@@ -78,12 +88,7 @@ fn evaluate(e: &Evaluator<'_>, f: &FileFacts, path: Option<&str>) -> FileDecisio
         },
         TraceId([0; 16]),
     );
-    match d.matched_rule() {
-        None => FileDecision::Unhandled,
-        Some(r) if d.action().permits() => FileDecision::Allowed { rule: r.rule_id },
-        Some(r) if d.action() == ActionKind::Deny => FileDecision::Denied { rule: r.rule_id },
-        Some(r) => FileDecision::Other { rule: r.rule_id },
-    }
+    FileDecision::from_decision(&d)
 }
 
 /// How `current` decides the file. Without a policy every file is
@@ -110,28 +115,60 @@ pub(crate) fn decide_sightings<S: std::borrow::Borrow<crate::apps::Sighting>>(
     let Some(e) = current else {
         return FileDecision::Unhandled;
     };
-    let plain = evaluate(e, f, None);
-    if plain != FileDecision::Unhandled {
-        return plain;
-    }
-    let mut out: Option<FileDecision> = None;
-    for location in sightings {
-        let s = location.borrow();
-        let safe = s.user_writable == Some(false) && s.fixed_volume == Some(true);
-        let Some(path) = s.path.as_deref().filter(|_| safe) else {
-            return FileDecision::Unhandled;
-        };
-        let d = evaluate(e, f, Some(path));
-        let same_kind = |a: FileDecision, b: FileDecision| {
-            std::mem::discriminant(&a) == std::mem::discriminant(&b)
-        };
-        match out {
-            _ if d == FileDecision::Unhandled => return FileDecision::Unhandled,
-            Some(prev) if !same_kind(prev, d) => return FileDecision::Unhandled,
-            _ => out = Some(out.unwrap_or(d)),
+    let mut decision = SightingDecision::new(e, f);
+    if !decision.complete {
+        for location in sightings {
+            let s = location.borrow();
+            decision.observe(e, f, s.path.as_deref(), s.fixed_volume, s.user_writable);
+            if decision.complete {
+                break;
+            }
         }
     }
-    out.unwrap_or(FileDecision::Unhandled)
+    decision.result()
+}
+
+/// Incremental form of the path-coverage check for streamed inventory reads.
+pub(crate) struct SightingDecision {
+    matched: Option<FileDecision>,
+    pub(crate) complete: bool,
+}
+
+impl SightingDecision {
+    pub(crate) fn new(e: &Evaluator<'_>, f: &FileFacts) -> Self {
+        let plain = evaluate(e, f, None);
+        Self {
+            matched: (plain != FileDecision::Unhandled).then_some(plain),
+            complete: plain != FileDecision::Unhandled,
+        }
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        e: &Evaluator<'_>,
+        f: &FileFacts,
+        path: Option<&str>,
+        fixed: Option<bool>,
+        writable: Option<bool>,
+    ) {
+        let next = path
+            .filter(|_| fixed == Some(true) && writable == Some(false))
+            .map_or(FileDecision::Unhandled, |path| evaluate(e, f, Some(path)));
+        if next == FileDecision::Unhandled
+            || self.matched.is_some_and(|previous| {
+                std::mem::discriminant(&previous) != std::mem::discriminant(&next)
+            })
+        {
+            self.matched = None;
+            self.complete = true;
+        } else {
+            self.matched.get_or_insert(next);
+        }
+    }
+
+    pub(crate) fn result(&self) -> FileDecision {
+        self.matched.unwrap_or(FileDecision::Unhandled)
+    }
 }
 
 /// The devices and time an inbox build looks at.
@@ -218,6 +255,9 @@ pub struct SignalView {
     pub masquerade: bool,
     /// A file is spreading without approval.
     pub propagating: bool,
+    /// Tenant inventory flags for the undecided files. Old records have unknown flags.
+    #[serde(flatten)]
+    pub rarity: crate::analytics::rarity::FileRarity,
     /// Largest observed member masquerade score, from 0 to 100.
     #[serde(default)]
     pub masquerade_max: u8,
@@ -334,6 +374,7 @@ struct Tally {
     devices: BTreeSet<HostId>,
     users: BTreeSet<String>,
     decision_event: bool,
+    imported: BTreeMap<DiscoverySource, u8>,
     executions: u64,
     would_block: u64,
     first: Option<Timestamp>,
@@ -355,6 +396,16 @@ impl Tally {
 /// and product, and then to the file itself.
 #[must_use]
 pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timestamp) -> Scan {
+    scan_with_imports(evidence, scope, inputs, now, &[])
+}
+
+pub(super) fn scan_with_imports(
+    evidence: &Evidence,
+    scope: &Scope,
+    inputs: &Inputs<'_>,
+    now: Timestamp,
+    imports: &[DiscoveryItem],
+) -> Scan {
     // Per file, in scope.
     let mut tallies: BTreeMap<Sha256Hex, Tally> = BTreeMap::new();
     let mut device_execs: BTreeMap<HostId, Vec<Sha256Hex>> = BTreeMap::new();
@@ -404,24 +455,44 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             }
         }
     }
-    // Only executable files, with a record.
+    // Uploaded device names and reported outcomes do not count as enrolled hosts or agent runs.
+    let mut imported_facts = BTreeMap::new();
+    for item in imports {
+        let Some(hash) = item.key() else { continue };
+        let tally = tallies.entry(hash).or_default();
+        tally
+            .imported
+            .insert(item.source, crate::discovery::confidence(item.source));
+        tally.seen(item.time);
+        if tally.devices.is_empty() || !evidence.files.contains_key(&hash) {
+            imported_facts
+                .entry(hash)
+                .or_insert_with(|| crate::discovery::facts(item));
+        }
+    }
+    // Untyped discoveries still need triage, even when they cannot supply a rule.
     let files: BTreeMap<Sha256Hex, &FileFacts> = tallies
-        .keys()
-        .filter_map(|s| evidence.files.get(s).map(|f| (*s, f)))
-        .filter(|(_, f)| !f.empty && draft::object_type(f).is_some())
+        .iter()
+        .filter_map(|(hash, tally)| {
+            let facts = imported_facts
+                .get(hash)
+                .or_else(|| evidence.files.get(hash))?;
+            (!tally.imported.is_empty() || (!facts.empty && draft::object_type(facts).is_some()))
+                .then_some((*hash, facts))
+        })
         .collect();
     let decisions: BTreeMap<Sha256Hex, FileDecision> = files
         .iter()
         .map(|(s, f)| {
-            let sightings: Vec<_> = evidence
+            // Imported locations carry no verified path safety facts.
+            let allow_paths = tallies.get(s).is_none_or(|t| t.imported.is_empty());
+            let sightings = evidence
                 .sightings
                 .get(s)
                 .into_iter()
                 .flatten()
-                .filter(|entry| scope.has(entry.device))
-                .cloned()
-                .collect();
-            (*s, decide(inputs.current, f, &sightings))
+                .filter(|entry| allow_paths && scope.has(entry.device));
+            (*s, decide_sightings(inputs.current, f, sightings))
         })
         .collect();
     let propagating: BTreeSet<Sha256Hex> = inputs.propagating.iter().map(|p| p.sha256).collect();
@@ -434,7 +505,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             .members
             .iter()
             .map(|m| m.sha256)
-            .filter(|s| files.contains_key(s))
+            .filter(|s| files.contains_key(s) && !imported_facts.contains_key(s))
             .collect();
         if members.is_empty() {
             continue;
@@ -507,6 +578,10 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
         };
         let mut signals = Signals::default();
         let mut view = SignalView {
+            rarity: crate::analytics::rarity::FileRarity::any(
+                &undecided,
+                &evidence.tenant_file_rarity,
+            ),
             publisher_product: true,
             ..SignalView::default()
         };
@@ -514,6 +589,10 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             let Some(ft) = tallies.get(s) else { continue };
             t.devices.extend(ft.devices.iter().copied());
             t.users.extend(ft.users.iter().cloned());
+            if !ft.imported.is_empty() {
+                dimensions.sources.insert(EvidenceSource::ImportedDiscovery);
+                dimensions.imported.insert(*s, ft.imported.clone());
+            }
             if ft.decision_event {
                 dimensions.sources.insert(EvidenceSource::DecisionEvent);
             }
@@ -525,6 +604,9 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             if let Some(publisher) = f.and_then(|f| f.publisher.as_ref()) {
                 dimensions.publishers.insert(publisher.clone());
             }
+            dimensions
+                .signatures
+                .insert(f.map(|f| f.signature).unwrap_or_default());
             view.unsigned |= f.is_some_and(|f| f.publisher.is_none());
             view.publisher_product &=
                 f.is_some_and(|f| f.publisher.is_some() && f.product().is_some());
@@ -584,6 +666,7 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
         signals.known_malicious = view.malicious_file;
         view.server_device = t.devices.iter().any(|d| evidence.is_server(*d));
         signals.server_device = view.server_device;
+        signals.rarity = view.rarity;
         signals.devices = usize64(t.devices.len());
         signals.executions = t.executions;
         signals.would_block = t.would_block;
@@ -606,6 +689,8 @@ pub fn scan(evidence: &Evidence, scope: &Scope, inputs: &Inputs<'_>, now: Timest
             Kind::Propagating
         } else if t.would_block > 0 {
             Kind::WouldBlock
+        } else if !dimensions.imported.is_empty() && t.devices.is_empty() {
+            Kind::ImportedDiscovery
         } else {
             Kind::Unmanaged
         };

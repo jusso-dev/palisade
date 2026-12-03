@@ -12,6 +12,7 @@ fn a_signed_program_gives_publisher_product_version_and_kind() {
     let f = FileFacts::from_content(&r.content());
     assert_eq!(f.sha256, Some(sha(1)));
     assert_eq!(f.kind, Some(FileKind::Exe));
+    assert_eq!(f.signature, SignaturePresence::Signed);
     assert_eq!(f.publisher.as_deref(), Some("Example Vendor"));
     assert_eq!(f.signer_product.as_deref(), Some("Example Suite"));
     assert_eq!(f.signer_tbs.as_deref(), Some("ab".repeat(32).as_str()));
@@ -30,10 +31,76 @@ fn an_untrusted_signer_is_no_publisher() {
         .product("Example Org", "Example Suite", "1.0")
         .untrusted("Example Vendor");
     let f = FileFacts::from_content(&r.content());
+    assert_eq!(f.signature, SignaturePresence::Signed);
     assert_eq!(f.publisher, None);
     assert_eq!(f.signer_tbs, None);
     // The product still comes from the version resource.
     assert_eq!(f.product(), Some("Example Suite"));
+}
+
+#[test]
+fn signing_presence_requires_observed_evidence() {
+    use SignaturePresence::{Signed, Unknown, Unsigned};
+    let mut m = Rec::pe(sha(1), "exe").map().clone();
+    assert_eq!(FileFacts::from_map(&m).signature, Unsigned);
+    m.remove("signing_state");
+    assert_eq!(FileFacts::from_map(&m).signature, Unknown);
+    for status in [
+        "unavailable",
+        "not_requested",
+        "not_applicable",
+        "not_yet_supported",
+    ] {
+        m.insert(
+            "signing_state".into(),
+            json!({"status": status, "value": {"state": "unsigned"}}),
+        );
+        assert_eq!(FileFacts::from_map(&m).signature, Unknown);
+    }
+    for (value, expected) in [
+        (json!(null), Unknown),
+        (json!({"state": "future_state"}), Unknown),
+        (json!({"state": "unverified"}), Unknown),
+        (json!({"state": "invalid"}), Unknown),
+        (json!({"state": "invalid", "embedded":"invalid"}), Signed),
+        (
+            json!({"state": "invalid", "embedded":"unsigned", "catalog":"not_listed"}),
+            Unsigned,
+        ),
+        (
+            json!({"state": "unverified", "embedded":"not_checked", "catalog":"listed_untrusted"}),
+            Signed,
+        ),
+    ] {
+        m.insert(
+            "signing_state".into(),
+            json!({"status": "computed", "value": value}),
+        );
+        assert_eq!(FileFacts::from_map(&m).signature, expected, "{value}");
+    }
+}
+
+#[test]
+fn signer_issue_requires_an_explicit_computed_verdict() {
+    let mut m = Rec::pe(sha(1), "exe").map().clone();
+    for state in [
+        json!({"status":"computed","value":{"verification_error":"expired", "expired_now":true}}),
+        json!({"status":"unavailable","value":{"signer_issue":"revoked_chain"}}),
+        json!({"status":"computed","value":{"state":"unsigned","signer_issue":"revoked_chain"}}),
+        json!({"status":"computed","value":{"state":"untrusted","signer_issue":"future_value"}}),
+        json!({"status":"computed","value":{"state":"untrusted","signer_issue":{"revoked_chain":null}}}),
+    ] {
+        m.insert("signing_state".to_owned(), state);
+        assert_eq!(FileFacts::from_map(&m).signer_issue, None);
+    }
+    let legacy = serde_json::to_value(FileFacts::default()).unwrap();
+    assert!(legacy.get("signer_issue").is_none());
+    assert_eq!(
+        serde_json::from_value::<FileFacts>(legacy)
+            .unwrap()
+            .signer_issue,
+        None
+    );
 }
 
 #[test]

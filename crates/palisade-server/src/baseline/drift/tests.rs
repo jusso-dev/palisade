@@ -29,6 +29,7 @@ fn inv(n: u32, files: Vec<InventoryFile>) -> Inventory {
         device: device(n),
         name: Some(format!("D{n}")),
         group: Some(uuid(0xbb)),
+        arch: None,
         files,
         partial: false,
     }
@@ -827,6 +828,7 @@ fn an_agent_baseline_proposes_signer_rules_and_a_hash_remainder() {
         catalogue: None,
         malicious_files: None,
         provenance: None,
+        reference_baseline: None,
     };
     let g = source::guardrails(signer, &ctx, &Settings::default());
     assert!(
@@ -855,6 +857,7 @@ fn a_partial_or_imported_baseline_is_never_auto_approvable() {
         catalogue: None,
         malicious_files: None,
         provenance: None,
+        reference_baseline: None,
     };
     for p in &props {
         assert!(!p.auto_approvable);
@@ -1093,4 +1096,285 @@ fn member_hashes_are_listed_once_in_order() {
         want
     );
     assert_eq!(app.members.len(), 50);
+}
+
+#[test]
+fn unverified_baseline_guardrail_g020_applies_tenant_settings() {
+    let mut b = baseline(
+        0x10,
+        1,
+        &[signed(file(1, r"C:\Windows\a.exe", FileKind::Exe), "V")],
+    );
+    b.partial = true;
+    let mut next = || uuid(0x2100);
+    let (props, ev) = source::propose(&b, None, at(0), &mut next);
+    assert!(!props.is_empty());
+    let destination = Destination::default();
+    let ctx = guard::Context {
+        evidence: &ev,
+        current: None,
+        destination: &destination,
+        simulation: None,
+        catalogue: None,
+        malicious_files: None,
+        provenance: None,
+        reference_baseline: None,
+    };
+
+    // Default severity is Hold under dedicated G020 (`UnverifiedBaseline`).
+    let default_g = source::guardrails(&props[0], &ctx, &Settings::default());
+    let g20 = default_g
+        .iter()
+        .find(|r| r.id == guard::GuardId::UnverifiedBaseline)
+        .expect("partial baseline must emit G020");
+    assert_eq!(g20.id.code(), "G020");
+    assert_eq!(g20.severity, guard::Severity::Hold);
+
+    // Tenant can raise G020 to Block, and cannot lower it below Hold.
+    let mut settings = Settings::default();
+    assert!(
+        settings
+            .set_severity(guard::GuardId::UnverifiedBaseline, guard::Severity::Warn)
+            .is_err()
+    );
+    settings
+        .set_severity(guard::GuardId::UnverifiedBaseline, guard::Severity::Block)
+        .unwrap();
+    let strict_g = source::guardrails(&props[0], &ctx, &settings);
+    let strict_g20 = strict_g
+        .iter()
+        .find(|r| r.id == guard::GuardId::UnverifiedBaseline)
+        .unwrap();
+    assert_eq!(strict_g20.severity, guard::Severity::Block);
+}
+
+#[test]
+fn exec_mismatch_detects_unapproved_executions_and_blocked_approvals() {
+    let reference = entries(&base());
+    let mut files = base();
+    // Baseline file 1 ran normally -> no mismatch.
+    files[0].executed = true;
+    // Baseline file 2 was blocked despite being in baseline -> ApprovedButBlocked.
+    files[1].blocked = true;
+    // Added unsigned exe ran -> ExecutedNotApproved (Critical in protected path).
+    let mut rogue = file(99, r"C:\Windows\System32\rogue.exe", FileKind::Exe);
+    rogue.executed = true;
+    files.push(rogue);
+    // Added unsigned exe that did NOT run -> no exec_mismatch.
+    files.push(file(98, r"C:\Tools\dormant.exe", FileKind::Exe));
+
+    let d = run(&reference, &inv(1, files.clone()), &Options::default());
+    assert_eq!(d.exec_mismatch.len(), 2, "{:#?}", d.exec_mismatch);
+    assert_eq!(
+        d.exec_mismatch[0].kind,
+        ExecMismatchKind::ExecutedNotApproved
+    );
+    assert_eq!(d.exec_mismatch[0].entry.sha256, sha(99));
+    assert_eq!(d.exec_mismatch[0].severity, Severity::Critical);
+    assert!(d.exec_mismatch[0].executed);
+    assert!(!d.exec_mismatch[0].approved);
+
+    assert_eq!(
+        d.exec_mismatch[1].kind,
+        ExecMismatchKind::ApprovedButBlocked
+    );
+    assert_eq!(d.exec_mismatch[1].entry.sha256, sha(2));
+    assert_eq!(d.exec_mismatch[1].severity, Severity::Medium);
+    assert!(d.exec_mismatch[1].approved);
+
+    // Policy-backed comparison: a policy that only allows sha(99) flips both verdicts.
+    let allow_rule = palisade_policy::model::Rule {
+        id: palisade_policy::model::RuleId(uuid(0x3001)),
+        display_id: None,
+        name: "Allow rogue".to_owned(),
+        description: None,
+        enabled: true,
+        activates_at: None,
+        expires_at: None,
+        on_expire: palisade_policy::model::OnExpire::default(),
+        object_types: vec![palisade_policy::model::ObjectType::Executable],
+        match_: crate::recommend::draft::equals_chunks(
+            palisade_policy::model::Field::HashSha256,
+            &[sha(99).to_string()],
+        )
+        .pop()
+        .unwrap(),
+        catch_all: false,
+        attribute: false,
+        action: palisade_policy::model::Action::Allow {},
+        effects: palisade_policy::model::Effects::default(),
+        order: None,
+        priority: None,
+        enforcement_override: palisade_policy::model::EnforcementOverride::default(),
+        scope: None,
+        metadata: palisade_policy::model::RuleMetadata::default(),
+    };
+    let validated = crate::recommend::draft::validate(&[allow_rule]).unwrap();
+    let evaluator = palisade_policy::evaluate::Evaluator::new(&validated).unwrap();
+    let f = Filter::default();
+    let dp = compare_with_policy(
+        Reference {
+            entries: &reference,
+            filter: &f,
+        },
+        &inv(1, files),
+        Some(&evaluator),
+        &Options::default(),
+    );
+    // Now sha(99) IS policy-approved (no mismatch), while sha(1) ran without policy approval!
+    assert_eq!(dp.exec_mismatch.len(), 1, "{:#?}", dp.exec_mismatch);
+    assert_eq!(
+        dp.exec_mismatch[0].kind,
+        ExecMismatchKind::ExecutedNotApproved
+    );
+    assert_eq!(dp.exec_mismatch[0].entry.sha256, sha(1));
+}
+
+#[test]
+fn incremental_drift_cache_matches_full_recomputation_across_all_modes() {
+    let reference = entries(&base());
+    let filter = Filter::default();
+    let ref_view = Reference {
+        entries: &reference,
+        filter: &filter,
+    };
+
+    let configs = [
+        Options {
+            match_by: MatchBy::ContentAndLocation,
+            ..Options::default()
+        },
+        Options {
+            match_by: MatchBy::Location,
+            ..Options::default()
+        },
+        Options {
+            match_by: MatchBy::Content,
+            ..Options::default()
+        },
+        Options {
+            match_by: MatchBy::ContentAndLocation,
+            filters: Filters {
+                include_removals: false,
+                ..Filters::default()
+            },
+            ..Options::default()
+        },
+    ];
+
+    for options in configs {
+        let mut cache = DriftCache::new(&reference, filter.clone(), options.clone());
+        let initial = inv(1, base());
+        cache.seed_device(&initial);
+        assert_eq!(
+            cache.device_drift(device(1)).unwrap(),
+            compare(ref_view, &initial, &options),
+            "initial seed mismatch for {options:?}"
+        );
+
+        let steps: Vec<Vec<DriftDelta>> = vec![
+            // Step 1: Add an unsigned tool and an excluded user-profile file.
+            vec![
+                DriftDelta::present(file(50, r"C:\Tools\new.exe", FileKind::Exe)),
+                DriftDelta::present(file(51, r"C:\Users\bob\ignored.exe", FileKind::Exe)),
+            ],
+            // Step 2: Overwrite a baseline file (Changed) and move another baseline file.
+            vec![
+                DriftDelta::present(file(60, r"C:\Windows\b.exe", FileKind::Exe)),
+                DriftDelta::Removed {
+                    path: r"C:\Program Files\App\c.exe".to_owned(),
+                },
+                DriftDelta::present(file(3, r"C:\Program Files\Moved\c.exe", FileKind::Exe)),
+            ],
+            // Step 3: Duplicate copy under SysWOW64 colliding with System32 baseline path.
+            vec![DriftDelta::present(signed(
+                file(1, r"C:\Windows\SysWOW64\a.dll", FileKind::Dll),
+                "OS",
+            ))],
+            // Step 4: Remove the System32 copy while SysWOW64 copy remains.
+            vec![DriftDelta::Removed {
+                path: r"C:\Windows\System32\a.dll".to_owned(),
+            }],
+            // Step 5: Remove the remaining SysWOW64 copy -> a.dll becomes Missing.
+            vec![DriftDelta::Removed {
+                path: r"C:\Windows\SysWOW64\a.dll".to_owned(),
+            }],
+            // Step 6: Execution and block events trigger exec_mismatch updates.
+            vec![
+                DriftDelta::Execution {
+                    sha256: sha(50),
+                    executed: true,
+                    blocked: false,
+                },
+                DriftDelta::Execution {
+                    sha256: sha(60),
+                    executed: true,
+                    blocked: false,
+                },
+            ],
+            // Step 7: Transition to partial -> Missing cleared; then back to complete.
+            vec![DriftDelta::SetPartial(true)],
+            vec![DriftDelta::SetPartial(false)],
+            // Step 8: Restore original baseline file b.exe and remove new.exe.
+            vec![
+                DriftDelta::present(signed(file(2, r"C:\Windows\b.exe", FileKind::Exe), "OS")),
+                DriftDelta::Removed {
+                    path: r"C:\Tools\new.exe".to_owned(),
+                },
+                DriftDelta::Execution {
+                    sha256: sha(2),
+                    executed: false,
+                    blocked: true,
+                },
+            ],
+        ];
+
+        for (step_idx, deltas) in steps.iter().enumerate() {
+            let summary = cache.apply_deltas(device(1), deltas).unwrap();
+            let cached = cache.device_drift(device(1)).unwrap();
+            let full_inv = cache.device_inventory(device(1)).unwrap();
+            let expected = compare(ref_view, &full_inv, &options);
+            assert_eq!(
+                cached, expected,
+                "delta step {step_idx} mismatch for {options:?}"
+            );
+            assert_eq!(summary.added, expected.added);
+            assert_eq!(summary.changed, expected.changed);
+            assert_eq!(summary.missing, expected.missing);
+            assert_eq!(summary.moved, expected.moved);
+            assert_eq!(summary.exec_mismatches, expected.exec_mismatch.len() as u64);
+            assert_eq!(summary.metrics, expected.metrics);
+            assert_eq!(summary.missing_unknown, expected.missing_unknown);
+        }
+    }
+}
+
+#[test]
+fn arch_checked_drift_and_implicit_baseline_capture() {
+    let mut b = baseline(0x10, 1, &base());
+    b.arch = Some("x86_64".to_owned());
+
+    let mut matching = inv(1, base());
+    matching.arch = Some("amd64".to_owned());
+    assert!(compare_checked(&b, &matching, &Options::default()).is_ok());
+
+    let mut mismatched = inv(2, base());
+    mismatched.arch = Some("arm64".to_owned());
+    let err = compare_checked(&b, &mismatched, &Options::default()).unwrap_err();
+    assert_eq!(err.baseline_arch, "x64");
+    assert_eq!(err.target_arch, "arm64");
+
+    // Implicit device-local initial-scan baseline (#69).
+    let implicit = crate::baseline::capture_implicit(
+        uuid(0x4000),
+        &matching,
+        at(10),
+        "agent",
+        &Filter::default(),
+    )
+    .unwrap();
+    assert_eq!(implicit.source, BaselineSource::DeviceSnapshot);
+    assert_eq!(implicit.arch.as_deref(), Some("amd64"));
+    assert!(implicit.tags.contains(&"implicit".to_owned()));
+    assert_eq!(implicit.entries.len(), base().len());
 }

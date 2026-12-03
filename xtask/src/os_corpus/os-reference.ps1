@@ -86,6 +86,42 @@ public static class CorpusCertificate {
 }
 '@
 
+# FileVersionInfo uses zero for both a missing fixed block and a literal
+# 0.0.0.0. Ask version.dll for the root when both quads are ambiguous.
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class CorpusVersion {
+    [DllImport("version.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    static extern uint GetFileVersionInfoSizeW(string path, out uint ignored);
+    [DllImport("version.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    static extern bool GetFileVersionInfoW(string path, uint ignored, uint length, IntPtr data);
+    [DllImport("version.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    static extern bool VerQueryValueW(IntPtr data, string key, out IntPtr value, out uint length);
+
+    public static bool HasFixedInfo(string path) {
+        uint ignored;
+        uint size = GetFileVersionInfoSizeW(path, out ignored);
+        if (size == 0) {
+            int error = Marshal.GetLastWin32Error();
+            // ERROR_RESOURCE_{DATA,TYPE,NAME,LANG}_NOT_FOUND.
+            if (error == 0 || (error >= 1812 && error <= 1815)) return false;
+            throw new Win32Exception(error);
+        }
+        IntPtr data = Marshal.AllocHGlobal(checked((int)size));
+        try {
+            if (!GetFileVersionInfoW(path, 0, size, data))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            IntPtr block;
+            uint length;
+            return VerQueryValueW(data, @"\", out block, out length) && length >= 52
+                && block != IntPtr.Zero && Marshal.ReadInt32(block) == unchecked((int)0xFEEF04BD);
+        } finally { Marshal.FreeHGlobal(data); }
+    }
+}
+'@
+
 function SignTool {
     $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
     $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
@@ -146,6 +182,7 @@ $indexBySha256 = @{}
 for ($i = 0; $i -lt $paths.Count; $i++) {
     try {
         if (IsPe $paths[$i]) {
+            $isPe[$i] = $true
             $ext = [System.IO.Path]::GetExtension($paths[$i])
             $copy = Join-Path $ciDir ("palisade-corpus-{0:d5}{1}" -f $i, $ext)
             Copy-Item -LiteralPath $paths[$i] -Destination $copy
@@ -157,7 +194,6 @@ for ($i = 0; $i -lt $paths.Count; $i++) {
             } else {
                 $indexBySha256[$digest] = $i
             }
-            $isPe[$i] = $true
         }
     } catch { Write-Warning ("cannot copy {0}: {1}" -f $paths[$i], $_.Exception.Message) }
 }
@@ -188,16 +224,17 @@ if (Get-Command New-CIPolicy -ErrorAction SilentlyContinue) {
     $ciError = 'the code integrity policy cmdlets are not installed'
 }
 
-# Discard only this scan's copies. The XML keeps the native rule set.
-Remove-Item -LiteralPath $ciDir -Recurse -Force
-
 $lines = New-Object System.Collections.Generic.List[string]
 for ($i = 0; $i -lt $paths.Count; $i++) {
     $p = $paths[$i]
     $o = [ordered]@{ path = $p }
     try {
         $o.sha256 = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
+        $o.is_pe = $isPe.ContainsKey($i)
         $o.sha1 = (Get-FileHash -LiteralPath $p -Algorithm SHA1).Hash.ToLowerInvariant()
+        foreach ($alg in 'MD5', 'SHA384', 'SHA512') {
+            $o[$alg.ToLowerInvariant()] = (Get-FileHash -LiteralPath $p -Algorithm $alg).Hash.ToLowerInvariant()
+        }
         $sig = Get-AuthenticodeSignature -LiteralPath $p
         $o.sig_status = [string]$sig.Status
         $o.sig_type = [string]$sig.SignatureType
@@ -210,6 +247,8 @@ for ($i = 0; $i -lt $paths.Count; $i++) {
         $v = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($p)
         $o.file_ver = '{0}.{1}.{2}.{3}' -f $v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart, $v.FilePrivatePart
         $o.prod_ver = '{0}.{1}.{2}.{3}' -f $v.ProductMajorPart, $v.ProductMinorPart, $v.ProductBuildPart, $v.ProductPrivatePart
+        $o.has_fixed_version = $o.file_ver -ne '0.0.0.0' -or $o.prod_ver -ne '0.0.0.0' -or
+            ($isPe.ContainsKey($i) -and [CorpusVersion]::HasFixedInfo($p))
         $o.original = $v.OriginalFilename
         $o.company = $v.CompanyName
         $o.product = $v.ProductName
@@ -218,6 +257,15 @@ for ($i = 0; $i -lt $paths.Count; $i++) {
         $dir = Split-Path -Parent $p
         $leaf = Split-Path -Leaf $p
         $o.has_mui = (Test-Path -LiteralPath (Join-Path $dir "$culture\$leaf.mui")) -or (Test-Path -LiteralPath (Join-Path $dir "en-US\$leaf.mui"))
+        if ($o.has_mui -and $o.is_pe) {
+            # The policy scan already staged these exact bytes in a directory
+            # without satellites. Ask FileVersionInfo on that copy too.
+            $index = $indexBySha256[$o.sha256]
+            $original = $paths[$index]
+            $copy = Join-Path $ciDir ("palisade-corpus-{0:d5}{1}" -f $index, [System.IO.Path]::GetExtension($original))
+            $base = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($copy)
+            $o.base_version = [ordered]@{ original = $base.OriginalFilename; company = $base.CompanyName; product = $base.ProductName; description = $base.FileDescription; internal = $base.InternalName }
+        }
         $o.signtool = $null
         if ($signtool) {
             & $signtool verify /pa /a /all /q $p *> $null
@@ -238,6 +286,8 @@ for ($i = 0; $i -lt $paths.Count; $i++) {
     }
     $lines.Add(($o | ConvertTo-Json -Compress -Depth 4))
 }
+# Discard only this scan's copies. The XML keeps the native rule set.
+Remove-Item -LiteralPath $ciDir -Recurse -Force
 $meta = [ordered]@{
     meta = $true
     os_version = [System.Environment]::OSVersion.Version.ToString()

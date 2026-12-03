@@ -35,6 +35,7 @@ const PAGE: usize = 1_000;
 #[derive(Clone)]
 pub struct InventoryFiles {
     store: Arc<Mutex<dyn InventoryStore>>,
+    policy_cache: Option<Arc<crate::policy_cache::PolicyCache>>,
     /// Where the next discovery page starts.
     cursor: Arc<Mutex<Option<EntryKey>>>,
     /// Set once every volume's initial baseline scan has finished (#480).
@@ -62,15 +63,24 @@ impl InventoryFiles {
         Self::from_store(store, ready)
     }
 
-    pub(super) fn from_store(
+    pub(crate) fn from_store(
         store: Arc<Mutex<dyn InventoryStore>>,
         ready: Arc<AtomicBool>,
     ) -> Self {
         Self {
             store,
+            policy_cache: None,
             cursor: Arc::new(Mutex::new(None)),
             ready,
         }
+    }
+
+    pub(crate) fn with_policy_cache(
+        mut self,
+        cache: Option<Arc<crate::policy_cache::PolicyCache>>,
+    ) -> Self {
+        self.policy_cache = cache;
+        self
     }
 
     /// The first entry for `sha256`, or the one at `hint` if there is one;
@@ -107,6 +117,46 @@ impl InventoryFiles {
         }
     }
 
+    /// Enumerates executable files discovered during the initial baseline scan
+    /// (#60) that remain present and unchanged, as candidates for
+    /// `implicit_baseline_on_enforce: existing_at_install` (#69).
+    #[must_use]
+    pub fn existing_at_install_candidates(
+        &self,
+    ) -> Vec<palisade_policy::mode::implicit_baseline::BaselineCandidate> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let Ok(page) = store.entries_after(after.as_ref(), PAGE) else {
+                return out;
+            };
+            let Some(last) = page.last().map(|e| e.key) else {
+                return out;
+            };
+            for e in page {
+                if e.state != EntryState::Present || !e.existing_at_install {
+                    continue;
+                }
+                let unchanged = e.last_modified.is_none() && !e.stale;
+                if let Some(id) = e.current_identity()
+                    && id.executable_content == Some(true)
+                    && let Some(sha256) = &id.sha256
+                {
+                    out.push(
+                        palisade_policy::mode::implicit_baseline::BaselineCandidate {
+                            sha256: sha256.clone(),
+                            path: e.path.clone(),
+                            existing_at_install: true,
+                            unchanged,
+                        },
+                    );
+                }
+            }
+            after = Some(last);
+        }
+    }
+
     #[cfg(test)]
     fn entries(&self, f: impl Fn(&InvEntry) -> bool, max: usize) -> Vec<InvEntry> {
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
@@ -130,16 +180,27 @@ impl InventoryFiles {
 }
 
 /// The content hash of an entry, if it is present, current and can run
-/// code.
+/// code (including via an executable alternate data stream).
 fn executable_sha(e: &InvEntry) -> Option<Sha256Hex> {
+    if e.aged_out || e.suppressed_from_upload {
+        return None;
+    }
     let id = e.current_identity()?;
-    if id.executable_content != Some(true) {
+    if !id.has_executable_content() {
         return None;
     }
     id.sha256.as_deref()?.parse().ok()
 }
 
 impl FileAccess for InventoryFiles {
+    fn identity_policy(&self) -> std::sync::Weak<crate::policy_cache::Active> {
+        self.policy_cache
+            .as_ref()
+            .map_or_else(std::sync::Weak::new, |cache| {
+                Arc::downgrade(&cache.current())
+            })
+    }
+
     #[cfg(windows)]
     fn notify_upload(&self) -> bool {
         crate::ffi::notify_file_upload()
@@ -175,9 +236,18 @@ impl FileAccess for InventoryFiles {
         // Every record here is computed fresh, so `recompute` changes
         // nothing.
         let located = self.locate(sha256, None)?;
-        // The trust anchors and catalogs come with the policy cache (#61);
-        // until then nothing is trusted, which only fails closed.
-        let ctx = IdentityContext::untrusted(SystemClock.now_utc().unix_secs());
+        let active = self.policy_cache.as_ref().map(|cache| cache.current());
+        let mut ctx = IdentityContext::untrusted(SystemClock.now_utc().unix_secs());
+        if let Some(policy) = active.as_deref()
+            && let Some(trust) = &policy.file_signing
+        {
+            ctx.code_trust = &trust.trust;
+            ctx.tsa_trust = &trust.tsa_trust;
+            ctx.revocation = &trust.revocation;
+            ctx.clock_floor = policy
+                .header()
+                .map(|h| h.generated_at.div_euclid(1_000_000));
+        }
         let tiers = Tiers::only(Tier::Classify)
             .union(Tiers::only(Tier::Hash))
             .union(Tiers::only(Tier::Trust))
@@ -242,7 +312,12 @@ impl crate::comms::inventory::InventorySource for InventoryFiles {
                 break;
             };
             for e in page {
-                if e.state == EntryState::Deleted {
+                if e.state == EntryState::Deleted || e.aged_out {
+                    continue;
+                }
+                if e.suppressed_from_upload {
+                    listing.suppressed_os_vendor_count =
+                        listing.suppressed_os_vendor_count.saturating_add(1);
                     continue;
                 }
                 if let Some(id) = e.current_identity()

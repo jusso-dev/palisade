@@ -43,7 +43,10 @@ pub mod links;
 pub mod package_manager;
 pub mod packages;
 pub mod paths;
-pub mod security;
+#[cfg(feature = "pipe-client")]
+pub mod pipe;
+pub mod process;
+pub use crate::file_security as security;
 mod sys;
 pub mod trust;
 pub mod volume;

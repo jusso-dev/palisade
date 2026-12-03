@@ -13,6 +13,8 @@ use super::*;
 use crate::apps::fixture::{Rec, at, device, sha, uuid};
 use crate::enrol::repo::{FileRepository, MemoryRepository};
 use crate::enrol::store::{DeviceRecord, EnrolStore, MemoryStore};
+use crate::recommend::guard::{GuardId, Severity};
+use crate::recommend::profile::GroupProfile;
 use palisade_proto::comms::KeyProtection;
 
 fn tenant() -> TenantId {
@@ -33,6 +35,7 @@ fn inv(files: Vec<InventoryFile>) -> Inventory {
         device: device(1),
         name: Some("REF".into()),
         group: Some(uuid(0xbb)),
+        arch: None,
         files,
         partial: false,
     }
@@ -746,6 +749,14 @@ fn enrol(store: &MemoryStore, n: u32, t: TenantId) {
         enrolled_at: at(0),
         last_seen: None,
         revoked: false,
+        quarantined: false,
+        duplicate_suspected: false,
+        smbios_uuid: None,
+        macs: Vec::new(),
+        last_ip: None,
+        cert_expires_at: None,
+        stale_at: None,
+        replaced_by: None,
     });
 }
 
@@ -778,9 +789,12 @@ fn dev() -> Dev {
         routes: routes::DevBaselines {
             tenant: tenant(),
             store: Arc::new(MemoryBaselines::default()),
+            review: Arc::new(crate::recommend::review::store::MemoryReview::default()),
+            default_group: uuid(0xbb),
             devices: Arc::clone(&devices),
             events: Arc::new(crate::enrol::MemoryEvents::default()),
             repo: Arc::clone(&repo),
+            drift_cache: Arc::default(),
             device_inventories: None,
             clock: Arc::new(Fixed),
             limits: Limits::DEFAULT,
@@ -831,6 +845,92 @@ fn preview_trust(id: &str, arch: &str) -> Request<Body> {
     request
 }
 
+async fn assert_baseline_guardrail(
+    app: &axum::Router,
+    id: &str,
+    query: &str,
+    source: BaselineSource,
+    severity: Option<&str>,
+) {
+    let (status, result, _) = call(
+        app,
+        get(&format!("/dev/v1/baselines/{id}/recommendations{query}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let proposals = result["recommendations"].as_array().unwrap();
+    assert!(!proposals.is_empty());
+    for row in proposals {
+        let p = &row["proposal"];
+        assert_eq!(p["baseline"], id);
+        assert_eq!(p["source"], source.as_str());
+        assert_eq!(p["confidence"], source.confidence());
+        assert_eq!(p["auto_approvable"], severity.is_none());
+        let findings: Vec<_> = row["guardrails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|g| g["id"] == "unverified_baseline")
+            .map(|g| g["severity"].as_str().unwrap())
+            .collect();
+        assert_eq!(findings.as_slice(), severity.as_slice());
+    }
+}
+
+async fn save_baseline_severity(routes: &routes::DevBaselines, group: Uuid7, severity: Severity) {
+    let mut profile = GroupProfile::default();
+    profile
+        .guardrails
+        .set_severity(GuardId::UnverifiedBaseline, severity)
+        .unwrap();
+    routes
+        .review
+        .save_group_profile(routes.tenant, group, profile)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn imported_baseline_uses_the_destination_profile_in_its_own_tenant() {
+    let first = dev().routes;
+    let second = routes::DevBaselines {
+        tenant: TenantId(uuid(0xcc)),
+        ..first.clone()
+    };
+    let group = uuid(0xdd);
+    // Use the same destination ID in both tenants and share the profile store.
+    // A complete offline scan still requires G020.
+    let scan = serde_json::json!({
+        "schema": "palisade.offline-scan.v1", "scanned_at": "2026-11-24T03:15:22Z",
+        "device": {"name": "LAB"}, "entries": [{"path": "tool.exe", "sha256": sha(1)}]
+    });
+    for (routes, severity) in [(&first, Severity::Block), (&second, Severity::Hold)] {
+        save_baseline_severity(routes, group, severity).await;
+    }
+    for (routes, expected) in [(first, "block"), (second, "hold")] {
+        let app = routes.routes();
+        let (status, body, _) = call(
+            &app,
+            post("/dev/v1/baselines/import?name=Lab", scan.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["baseline"]["partial"], false);
+        let id = body["baseline"]["id"].as_str().unwrap();
+        assert_baseline_guardrail(
+            &app,
+            id,
+            &format!("?target_group={group}"),
+            BaselineSource::OfflineScan,
+            Some(expected),
+        )
+        .await;
+        assert_baseline_guardrail(&app, id, "", BaselineSource::OfflineScan, Some("hold")).await;
+        let bad = format!("/dev/v1/baselines/{id}/recommendations?target_group=invalid");
+        assert_eq!(call(&app, get(&bad)).await.0, StatusCode::BAD_REQUEST);
+    }
+}
+
 /// The acceptance scenario of #77: capture a baseline from a template
 /// device, assign it to a group of clones, install an extra application
 /// on two of them, and the drift report lists exactly that application's
@@ -838,6 +938,7 @@ fn preview_trust(id: &str, arch: &str) -> Request<Body> {
 #[tokio::test]
 async fn dev_routes_capture_drift_and_alert() {
     let d = dev();
+    save_baseline_severity(&d.routes, d.routes.default_group, Severity::Block).await;
     let app = d.routes.clone().routes();
     let image = [
         (1, r"C:\Windows\System32\kernel.dll", "dll"),
@@ -874,6 +975,7 @@ async fn dev_routes_capture_drift_and_alert() {
     assert_eq!(v["baseline"]["partial"], true);
     assert_eq!(v["reports"].as_array().unwrap().len(), 2);
     let id = v["baseline"]["id"].as_str().unwrap().to_owned();
+    assert_baseline_guardrail(&app, &id, "", BaselineSource::TemplateImage, Some("block")).await;
 
     let (status, refused, _) = call(&app, preview_trust(&id, "x64")).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
@@ -978,6 +1080,23 @@ async fn dev_routes_capture_drift_and_alert() {
     .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(text.lines().count(), 5);
+    let pdf = || async {
+        let res = app
+            .clone()
+            .oneshot(get(&format!(
+                "/dev/v1/drift/reports/{report}/latest?view=pdf"
+            )))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["content-type"], "application/pdf");
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 24)
+            .await
+            .unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        bytes
+    };
+    assert_eq!(pdf().await, pdf().await);
     let (s, v, _) = call(&app, get(&format!("/dev/v1/drift/reports/{report}/latest"))).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["report"], report.as_str());
@@ -1031,6 +1150,61 @@ async fn dev_routes_capture_drift_and_alert() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _, _) = call(&app, get(&format!("/dev/v1/drift/reports/{report}/latest"))).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pinned_scan_import_previews_only_reviewable_hash_proposals() {
+    use palisade_proto::discovery::scan::archive;
+
+    let app = dev().routes.routes();
+    let scan = scan_json();
+    let signed = archive::pack(scan.as_bytes(), &Limits::DEFAULT).unwrap();
+    let pin = signed.key_sha256;
+    let endpoint = format!("/dev/v1/baselines/import?name=offline&scan_key_sha256={pin}");
+    assert_eq!(
+        call(&app, post(&endpoint, scan)).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let unpinned = format!(
+        "/dev/v1/baselines/import?name=offline&scan_key_sha256={}",
+        sha(9)
+    );
+    assert_eq!(
+        call(&app, post(&unpinned, signed.bytes.clone())).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (status, body, _) = call(&app, post(&endpoint, signed.bytes)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let baseline = &body["baseline"];
+    assert_eq!(baseline["source"], "offline_scan");
+    assert_eq!(baseline["confidence"], 60);
+    assert_eq!(baseline["version"], 1);
+    let id = baseline["id"].as_str().unwrap();
+    let (status, result, _) = call(
+        &app,
+        get(&format!(
+            "/dev/v1/baselines/{id}/recommendations?simulate=true"
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["inventory_preview"],
+        serde_json::json!({"would_allow": 2, "would_block": 0, "unsupported": 0})
+    );
+    let recs = result["recommendations"].as_array().unwrap();
+    assert!(!recs.is_empty());
+    for rec in recs {
+        assert_eq!(rec["proposal"]["chosen"]["identity"], "hash");
+        assert_eq!(rec["proposal"]["auto_approvable"], false);
+        assert!(
+            rec["guardrails"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["severity"] == "hold")
+        );
+    }
 }
 
 #[tokio::test]
@@ -1548,12 +1722,6 @@ async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
         ])
         .unwrap(),
     };
-    let r = inv_store
-        .apply_batch(tenant(), device(2), &clone_delta, at(12))
-        .await
-        .unwrap();
-    assert!(r.complete);
-
     let app = d.routes.clone().routes();
     // Capture template baseline: must be complete (partial = false) and carry fixed_volume.
     let (s, cap, _) = call(
@@ -1572,11 +1740,19 @@ async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
     assert_eq!(s, StatusCode::CREATED, "{cap}");
     assert_eq!(cap["baseline"]["partial"], false);
     let baseline_id = cap["baseline"]["id"].as_str().unwrap().to_owned();
+    assert_baseline_guardrail(&app, &baseline_id, "", BaselineSource::TemplateImage, None).await;
 
     let (status, preview, _) = call(&app, preview_trust(&baseline_id, "AMD64")).await;
     assert_eq!(status, StatusCode::OK, "{preview}");
     assert_eq!(preview["target_arch"], "x64");
     assert_eq!(preview["baseline"]["id"], baseline_id);
+    assert_eq!(
+        preview["isolated_rule_simulation"],
+        serde_json::json!({
+            "evaluated":2, "outcomes":{"allowed":2}, "would_block":0,
+            "signer_rule_allows":1, "hash_rule_allows":1
+        })
+    );
     let compiled = &preview["compilation"];
     assert_eq!(compiled["signer_rule_count"], 1);
     assert_eq!(compiled["hash_remainder_count"], 1);
@@ -1631,17 +1807,34 @@ async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
             .all(|e| e.user_writable == Some(false))
     );
 
+    let path = format!(
+        "/dev/v1/baselines/{baseline_id}/drift?device={}",
+        device(2).0
+    );
+    let (status, clean, _) = call(&app, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(clean["devices"][0]["metrics"]["drift"], 0);
+    let full_reads = || {
+        inv_store
+            .snapshot_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let cold_reads = full_reads();
+    let r = inv_store
+        .apply_batch(tenant(), device(2), &clone_delta, at(12))
+        .await
+        .unwrap();
+    assert!(r.complete);
+
     // Drift of device 2 against template baseline reports both Added (extra.exe) and Missing (b.exe)
     // with missing_unknown == false.
-    let (s, drift_resp, _) = call(
-        &app,
-        get(&format!(
-            "/dev/v1/baselines/{baseline_id}/drift?device={}",
-            device(2).0
-        )),
-    )
-    .await;
+    let (s, drift_resp, _) = call(&app, get(&path)).await;
     assert_eq!(s, StatusCode::OK, "{drift_resp}");
+    assert_eq!(
+        full_reads(),
+        cold_reads,
+        "warm report read the whole inventory"
+    );
     let dev_drift = &drift_resp["devices"][0];
     assert_eq!(dev_drift["missing_unknown"], false, "{dev_drift}");
     let changes: Vec<&str> = dev_drift["findings"]
@@ -1652,4 +1845,60 @@ async fn full_device_inventory_enables_complete_baseline_and_missing_drift() {
         .collect();
     assert!(changes.contains(&"added"), "{dev_drift}");
     assert!(changes.contains(&"missing"), "{dev_drift}");
+
+    // Same inventory sequence, new execution evidence. Rebuild to include it.
+    let event = crate::apps::fixture::event(
+        "exec.decision",
+        2,
+        serde_json::json!({
+            "tenant_id": tenant(), "file": {"hashes": {"sha256": sha(3)}}
+        }),
+    );
+    crate::enrol::EventStore::store(&*d.routes.events, tenant(), device(2), &event).unwrap();
+    let (status, after, _) = call(&app, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(full_reads(), cold_reads + 1);
+    let drift = &after["devices"][0];
+    assert!(
+        drift["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["executed"] == true)
+    );
+    assert!(!drift["exec_mismatch"].as_array().unwrap().is_empty());
+
+    // A late identity on the same hash can change severity and display facts.
+    let refreshed = IdentityUpload {
+        sha256: sha(3),
+        trigger: Trigger::Inventory,
+        content: Rec::pe(sha(3), "exe")
+            .signed("New signer", "Suite")
+            .content(),
+        observation: None,
+        refresh: false,
+    };
+    d.repo.put_identity(
+        tenant(),
+        device(2),
+        &refreshed,
+        LibVersion::new("0.2.0").unwrap(),
+        at(15),
+    );
+    let (status, after, _) = call(&app, get(&path)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(full_reads(), cold_reads + 2);
+    let mut facts = crate::apps::Evidence::default();
+    facts.add_event(&event);
+    let snapshot = inv_store.snapshot(tenant(), device(2)).unwrap();
+    let inventory = full_device_inventory(
+        device(2),
+        Some("HOST-2".into()),
+        Some(uuid(0xbb)),
+        &snapshot,
+        &facts,
+        &|hash| d.repo.identity(tenant(), hash).map(|i| i.content),
+    );
+    let expected = drift::compare_checked(&stored, &inventory, &drift::Options::default()).unwrap();
+    assert_eq!(after["devices"][0], serde_json::json!(expected));
 }

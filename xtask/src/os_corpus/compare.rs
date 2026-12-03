@@ -92,6 +92,9 @@ pub const SHA256_PS: Field = gated("sha256 (Get-FileHash)");
 pub const SHA256_OSQ: Field = gated("sha256 (osquery hash)");
 pub const SHA1_PS: Field = gated("sha1 (Get-FileHash)");
 pub const SHA1_OSQ: Field = gated("sha1 (osquery hash)");
+pub const MD5_PS: Field = gated("md5 (Get-FileHash)");
+pub const SHA384_PS: Field = gated("sha384 (Get-FileHash)");
+pub const SHA512_PS: Field = gated("sha512 (Get-FileHash)");
 pub const MD5_OSQ: Field = gated("md5 (osquery hash)");
 pub const AUTH_SHA256: Field = gated("authenticode_sha256 (code integrity policy cmdlets)");
 pub const AUTH_SHA1: Field = gated("authenticode_sha1 (code integrity policy cmdlets)");
@@ -232,10 +235,17 @@ fn text(v: Option<&Value>, ptr: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// A version quad, `None` when absent or all zero (the OS reports `0.0.0.0`
-/// for a file without fixed version info).
-fn quad(v: Option<&Value>, ptr: &str) -> Option<String> {
-    text(v, ptr).filter(|q| q != "0.0.0.0")
+/// FileVersionInfo also emits a zero quad when no fixed block exists. Older
+/// observations lack the explicit presence bit, so a zero can match missing
+/// or literal zero on those records. A nonzero value still has to match.
+fn os_quad(os: Option<&Value>, key: &str, fileid: Option<&str>) -> Option<String> {
+    let value = text(os, key)?;
+    let fixed = os?.get("has_fixed_version").and_then(Value::as_bool);
+    if fixed == Some(false) || (fixed.is_none() && fileid.is_none() && value == "0.0.0.0") {
+        None
+    } else {
+        Some(value)
+    }
 }
 
 /// The general rule for two optional values.
@@ -440,9 +450,10 @@ pub fn sig_kind_vs_ps(embedded: Option<&str>, catalog: Option<&str>, os: Option<
 
 /// Check an actual signed Store framework archive against the OS package APIs.
 pub fn package_matches(fid: Option<&Value>, os: Option<&Value>) -> bool {
-    text(fid, "/package/value/pfn")
-        .zip(text(os, "/pfn"))
-        .is_some_and(|(a, b)| a == b)
+    text(fid, "/signing_state/value/state").as_deref() == Some("trusted")
+        && text(fid, "/package/value/pfn")
+            .zip(text(os, "/pfn"))
+            .is_some_and(|(a, b)| a == b)
         && fid
             .and_then(|f| f.pointer("/package/value/signature_valid"))
             .and_then(Value::as_bool)
@@ -455,7 +466,11 @@ pub fn package_matches(fid: Option<&Value>, os: Option<&Value>) -> bool {
 
 /// The installed CLI must identify the OS editor, even when a missing answer
 /// would only be informational for other files in the corpus (#55, #331).
-pub fn notepad(fid: Option<&Value>, os: Option<&Value>) -> Result<(), &'static str> {
+pub fn notepad(
+    fid: Option<&Value>,
+    os: Option<&Value>,
+    anchored: bool,
+) -> Result<(), &'static str> {
     for alg in ["sha1", "sha256"] {
         let actual = text(fid, &format!("/hashes/value/authenticode/value/{alg}"));
         let expected = text(os, &format!("/ci/auth_{alg}"));
@@ -466,10 +481,24 @@ pub fn notepad(fid: Option<&Value>, os: Option<&Value>) -> Result<(), &'static s
             return Err("missing or different Authenticode hash");
         }
     }
-    if text(os, "/sig_status").as_deref() != Some("Valid")
-        || text(fid, "/signing_state/value/state").as_deref() != Some("trusted")
-    {
-        return Err("the OS and fileid must both verify the editor");
+    let original =
+        text(fid, "/pe/value/version/original_file_name").ok_or("missing editor original name")?;
+    let os_name = text(os, "/original").ok_or("no OS editor original name")?;
+    if !original.eq_ignore_ascii_case(&os_original(&os_name, Some(&original))) {
+        return Err("different editor original name");
+    }
+    for (property, source) in [
+        ("file_version_quad", "/file_ver"),
+        ("product_version_quad", "/prod_ver"),
+    ] {
+        let actual = text(fid, &format!("/pe/value/version/{property}"));
+        if !actual.zip(text(os, source)).is_some_and(|(a, b)| a == b) {
+            return Err("missing or different editor version");
+        }
+    }
+    let state = text(fid, "/signing_state/value/state").ok_or("missing editor signing state")?;
+    if text(os, "/sig_status").as_deref() != Some("Valid") || (state == "trusted") != anchored {
+        return Err("unexpected editor trust for the configured anchor set");
     }
     let thumb = text(os, "/signer_thumb").ok_or("no OS signer thumbprint")?;
     let (list, leaf, status, verified) = match text(os, "/sig_type").as_deref() {
@@ -477,7 +506,7 @@ pub fn notepad(fid: Option<&Value>, os: Option<&Value>) -> Result<(), &'static s
             "/catalog_matches/value",
             "/signer/sha1_thumbprint",
             "/trusted",
-            json!(true),
+            json!(anchored),
         ),
         Some("Authenticode") => (
             "/signatures/value",
@@ -524,6 +553,20 @@ pub fn file(t: &mut Tally, path: &str, fid: &Value, ps: Option<&Value>, osq: Opt
             text(ps, "/sha256").map(|s| s.to_ascii_lowercase()),
             same,
         );
+        for (name, field) in [
+            ("md5", MD5_PS),
+            ("sha384", SHA384_PS),
+            ("sha512", SHA512_PS),
+        ] {
+            if ps.is_some_and(|r| r.get(name).is_some()) {
+                cmp(
+                    field,
+                    text(f, &format!("/hashes/value/{name}")),
+                    text(ps, &format!("/{name}")).map(|s| s.to_ascii_lowercase()),
+                    same,
+                );
+            }
+        }
         cmp(
             SHA1_PS,
             text(f, "/hashes/value/sha1"),
@@ -568,23 +611,36 @@ pub fn file(t: &mut Tally, path: &str, fid: &Value, ps: Option<&Value>, osq: Opt
 
     // The version resource.
     let v = "/pe/value/version";
-    let has_mui = ps.and_then(|p| p.get("has_mui")).and_then(Value::as_bool) == Some(true);
+    let base_version = ps
+        .and_then(|p| p.get("base_version"))
+        .filter(|v| v.is_object());
     if ps.is_some() {
-        cmp(
-            FILE_VERSION_PS,
-            text(f, &format!("{v}/file_version_quad")),
-            quad(ps, "/file_ver"),
-            same,
-        );
-        cmp(
-            PRODUCT_VERSION_PS,
-            text(f, &format!("{v}/product_version_quad")),
-            quad(ps, "/prod_ver"),
-            same,
-        );
+        for (field, property, reference) in [
+            (FILE_VERSION_PS, "file_version_quad", "/file_ver"),
+            (PRODUCT_VERSION_PS, "product_version_quad", "/prod_ver"),
+        ] {
+            let actual = text(f, &format!("{v}/{property}"));
+            let expected = os_quad(ps, reference, actual.as_deref());
+            let kind = if actual.is_some() && ps.is_some_and(|r| r["has_fixed_version"] == false) {
+                Kind::Mismatch
+            } else {
+                values(actual.as_deref(), expected.as_deref(), same)
+            };
+            t.add(field, kind, path, || {
+                format!("fileid {actual:?}, OS {expected:?}")
+            });
+        }
         let fid_orig = text(f, &format!("{v}/original_file_name"));
         let os_orig = text(ps, "/original").map(|o| os_original(&o, fid_orig.as_deref()));
-        strings(t, path, ORIGINAL_PS, fid_orig, os_orig, has_mui, true);
+        strings(
+            t,
+            path,
+            ORIGINAL_PS,
+            fid_orig,
+            os_orig,
+            base_version.and_then(|b| b.get("original")),
+            true,
+        );
         for (field, fk, ok) in [
             (COMPANY_PS, "company_name", "company"),
             (PRODUCT_PS, "product_name", "product"),
@@ -597,7 +653,7 @@ pub fn file(t: &mut Tally, path: &str, fid: &Value, ps: Option<&Value>, osq: Opt
                 field,
                 text(f, &format!("{v}/{fk}")),
                 text(ps, &format!("/{ok}")),
-                has_mui,
+                base_version.and_then(|b| b.get(ok)),
                 false,
             );
         }
@@ -607,19 +663,29 @@ pub fn file(t: &mut Tally, path: &str, fid: &Value, ps: Option<&Value>, osq: Opt
             let kind = versions_osq(a.as_deref(), b.as_deref());
             t.add(field, kind, path, || format!("fileid {a:?}, OS {b:?}"));
         };
-        cmp(
-            FILE_VERSION_OSQ,
-            text(f, &format!("{v}/file_version_quad")),
-            quad(osq, "/file_version"),
-        );
-        cmp(
-            PRODUCT_VERSION_OSQ,
-            text(f, &format!("{v}/product_version_quad")),
-            quad(osq, "/product_version"),
-        );
+        for (field, property, reference) in [
+            (FILE_VERSION_OSQ, "file_version_quad", "/file_version"),
+            (
+                PRODUCT_VERSION_OSQ,
+                "product_version_quad",
+                "/product_version",
+            ),
+        ] {
+            let actual = text(f, &format!("{v}/{property}"));
+            let expected = os_quad(osq, reference, actual.as_deref());
+            cmp(field, actual, expected);
+        }
         let fid_orig = text(f, &format!("{v}/original_file_name"));
         let os_orig = text(osq, "/original_filename").map(|o| os_original(&o, fid_orig.as_deref()));
-        strings(t, path, ORIGINAL_OSQ, fid_orig, os_orig, has_mui, true);
+        strings(
+            t,
+            path,
+            ORIGINAL_OSQ,
+            fid_orig,
+            os_orig,
+            base_version.and_then(|b| b.get("original")),
+            true,
+        );
     }
 
     // Signatures.
@@ -757,21 +823,35 @@ pub fn file(t: &mut Tally, path: &str, fid: &Value, ps: Option<&Value>, osq: Opt
     }
 }
 
-/// A version-resource string. A difference on a file with a language
-/// satellite is the OS reading the satellite's strings.
+/// Credit a satellite difference only if the same native API agrees with
+/// fileid on a byte-identical copy isolated from language satellites.
 fn strings(
     t: &mut Tally,
     path: &str,
     field: Field,
     fid: Option<String>,
     os: Option<String>,
-    has_mui: bool,
+    base: Option<&Value>,
     file_name: bool,
 ) {
     let eq = if file_name { same_ci } else { same };
     let mut kind = values(fid.as_deref(), os.as_deref(), eq);
-    if has_mui && matches!(kind, Kind::Mismatch | Kind::FileidUnknown | Kind::OsAbsent) {
-        kind = Kind::MuiResource;
+    if !matches!(kind, Kind::Agree | Kind::BothAbsent)
+        && let Some(base) = base
+    {
+        let base = text(Some(base), "").map(|s| {
+            if file_name {
+                os_original(&s, fid.as_deref())
+            } else {
+                s
+            }
+        });
+        let compared = values(fid.as_deref(), base.as_deref(), eq);
+        kind = match compared {
+            Kind::Agree | Kind::BothAbsent => Kind::MuiResource,
+            Kind::OsAbsent => Kind::Mismatch,
+            other => other,
+        };
     }
     t.add(field, kind, path, || format!("fileid {fid:?}, OS {os:?}"));
 }
@@ -989,6 +1069,7 @@ mod tests {
         os["file_ver"] = json!("10.0.1.3");
         os["company"] = json!("Other");
         os["has_mui"] = json!(true);
+        os["base_version"] = json!({"company": "Corp"});
         file(&mut t, "c:\\x.exe", &fid, Some(&os), None);
         assert_eq!(kind(&t, SHA256_PS), [Kind::Mismatch]);
         assert_eq!(kind(&t, FILE_VERSION_PS), [Kind::Mismatch]);
@@ -998,11 +1079,31 @@ mod tests {
         let mut t = Tally::default();
         os["sha256"] = json!("aa");
         os["file_ver"] = json!("0.0.0.0");
-        os["has_mui"] = json!(false);
+        os["base_version"] = Value::Null;
         file(&mut t, "c:\\x.exe", &fid, Some(&os), None);
         assert_eq!(kind(&t, COMPANY_PS), [Kind::Mismatch]);
-        assert_eq!(kind(&t, FILE_VERSION_PS), [Kind::OsAbsent]);
-        assert_eq!(t.failures(), 1);
+        assert_eq!(kind(&t, FILE_VERSION_PS), [Kind::Mismatch]);
+        assert_eq!(t.failures(), 2);
+    }
+
+    #[test]
+    fn native_fixed_block_distinguishes_missing_and_zero_versions() {
+        let mut fid = record("trusted", "valid", "not_listed");
+        let mut os = ps("Valid", "Authenticode");
+        os["file_ver"] = json!("0.0.0.0");
+        for (available, actual, expected) in [
+            (true, Value::Null, Kind::FileidUnknown),
+            (true, json!("0.0.0.0"), Kind::Agree),
+            (true, json!("9.0.0.0"), Kind::Mismatch),
+            (false, Value::Null, Kind::BothAbsent),
+            (false, json!("0.0.0.0"), Kind::Mismatch),
+        ] {
+            os["has_fixed_version"] = json!(available);
+            fid["pe"]["value"]["version"]["file_version_quad"] = actual;
+            let mut tally = Tally::default();
+            file(&mut tally, "example.dll", &fid, Some(&os), None);
+            assert_eq!(kind(&tally, FILE_VERSION_PS), [expected]);
+        }
     }
 
     #[test]
@@ -1016,7 +1117,12 @@ mod tests {
         assert!(same_guid("{ABC-1}", "abc-1"));
         assert_eq!(serial("00A1"), "a1");
         assert_eq!(serial("00"), "00");
-        assert_eq!(quad(Some(&json!({"v": "0.0.0.0"})), "/v"), None);
+        let zero = json!({"v": "0.0.0.0"});
+        assert_eq!(os_quad(Some(&zero), "/v", None), None);
+        assert_eq!(
+            os_quad(Some(&zero), "/v", Some("1.0.0.0")),
+            Some("0.0.0.0".into())
+        );
         assert_eq!(text(Some(&json!({"v": 12})), "/v").as_deref(), Some("12"));
         assert_eq!(text(Some(&json!({"v": "  "})), "/v"), None);
         assert_eq!(values(None, None, same), Kind::BothAbsent);
@@ -1110,9 +1216,12 @@ mod tests {
 
     #[test]
     fn store_package_requires_family_and_verified_signature() {
-        let fid = json!({"package":{"value":{"pfn":"Example_id","signature_valid":true}}});
+        let mut fid = json!({"package":{"value":{"pfn":"Example_id","signature_valid":true}},"signing_state":{"value":{"state":"trusted"}}});
         let mut os = json!({"pfn":"Example_id","package_verified":true});
         assert!(package_matches(Some(&fid), Some(&os)));
+        fid["signing_state"]["value"]["state"] = json!("untrusted");
+        assert!(!package_matches(Some(&fid), Some(&os)));
+        fid["signing_state"]["value"]["state"] = json!("trusted");
         os["package_verified"] = json!(false);
         assert!(!package_matches(Some(&fid), Some(&os)));
         assert!(!package_matches(Some(&fid), None));
@@ -1123,14 +1232,21 @@ mod tests {
         let mut fid = record("trusted", "valid", "listed_trusted");
         let os = ps("Valid", "Catalog");
         // The embedded signer matches, but cannot stand in for a catalog.
-        assert!(notepad(Some(&fid), Some(&os)).is_err());
+        assert!(notepad(Some(&fid), Some(&os), true).is_err());
         fid["catalog_matches"]["value"] =
             json!([{"trusted": true, "signer": {"sha1_thumbprint": "T1"}}]);
-        assert_eq!(notepad(Some(&fid), Some(&os)), Ok(()));
-        assert!(notepad(Some(&fid), None).is_err());
+        assert_eq!(notepad(Some(&fid), Some(&os), true), Ok(()));
+        assert!(notepad(Some(&fid), None, true).is_err());
+        assert!(notepad(Some(&fid), Some(&os), false).is_err());
+        fid["signing_state"]["value"]["state"] = json!("untrusted");
+        fid["catalog_matches"]["value"][0]["trusted"] = json!(false);
+        assert_eq!(notepad(Some(&fid), Some(&os), false), Ok(()));
+        assert!(notepad(Some(&fid), Some(&os), true).is_err());
+        fid["pe"]["value"]["version"]["file_version_quad"] = json!("0.0.0.0");
+        assert!(notepad(Some(&fid), Some(&os), false).is_err());
         let mut missing = os;
         missing["ci"]["auth_sha1"] = Value::Null;
-        assert!(notepad(Some(&fid), Some(&missing)).is_err());
+        assert!(notepad(Some(&fid), Some(&missing), true).is_err());
     }
 
     #[test]

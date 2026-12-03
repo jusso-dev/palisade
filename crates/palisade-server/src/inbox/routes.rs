@@ -1,10 +1,8 @@
 //! The development server's inbox routes (#79).
 //!
-//! Like the other `/dev/v1` routes they have **no authentication**: the
-//! development server binds to loopback only, and the real admin API, with
-//! RBAC, is #229. They read the development tenant's ingested events and
-//! stored identities, group them into applications, and check them against
-//! the policy published for the development group.
+//! The authenticated `/api/v1/inbox` routes act on the configured tenant
+//! and group. The loopback `/dev/v1/inbox` routes support development.
+//! Ticket requests require the authenticated admin route.
 //!
 //! - `POST /dev/v1/inbox/refresh` scans and merges the result into the
 //!   inbox. Optional JSON body: `until` (a timestamp; default now),
@@ -25,6 +23,8 @@
 //!   it; it never adds a rule. **Deny** stores validated deny-rule drafts
 //!   on the item.
 
+mod ticket;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -38,6 +38,7 @@ use palisade_policy::bundle::BundleSets;
 use palisade_policy::evaluate::Evaluator;
 use palisade_policy::model::RuleSetId;
 use palisade_policy::validate::ValidatedPolicy;
+use palisade_proto::discovery::DiscoveryItem;
 use palisade_proto::events::{Event, HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::Clock;
 use serde::Deserialize;
@@ -75,6 +76,8 @@ pub struct DevInbox {
     pub review: Arc<dyn ReviewStore>,
     /// Accepted tenant catalogue and local overrides.
     pub catalogues: Arc<crate::catalogue::store::Store>,
+    /// Tenant and group scoped discovery evidence.
+    pub imports: Arc<dyn crate::discovery::store::ImportStore>,
     /// The inbox.
     pub inbox: Arc<dyn InboxStore>,
     /// Readiness reports with live coverage observations.
@@ -118,6 +121,7 @@ impl DevInbox {
             )
         };
         let tenant = Router::new()
+            .route("/api/v1/readiness/{id}/export.csv", get(export_readiness))
             .route("/api/v1/inbox/tenant-coverage", get(tenant_coverage))
             .route("/api/v1/inbox/tenant-trend", get(tenant_trend))
             .route_layer(axum::middleware::from_fn_with_state(
@@ -147,7 +151,7 @@ type InboxAuth = (
     &'static str,
 );
 
-async fn authenticate(
+pub(crate) async fn authenticate(
     State((tenant, clock, tokens, read_scope)): State<InboxAuth>,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -181,20 +185,20 @@ fn now_of(s: &DevInbox) -> Timestamp {
 /// A source of fresh IDs, and a flag it raises if one could not be made
 /// (the random source failed). Handlers check the flag before saving, so
 /// a fallback ID is never kept.
-struct Ids {
+pub(crate) struct Ids {
     secs: i64,
-    failed: bool,
+    pub(crate) failed: bool,
 }
 
 impl Ids {
-    fn new(now: Timestamp) -> Self {
+    pub(crate) fn new(now: Timestamp) -> Self {
         Self {
             secs: now.unix_micros().div_euclid(1_000_000),
             failed: false,
         }
     }
 
-    fn next(&mut self) -> Uuid7 {
+    pub(crate) fn next(&mut self) -> Uuid7 {
         new_id(self.secs).unwrap_or_else(|| {
             self.failed = true;
             FALLBACK_ID
@@ -227,6 +231,7 @@ fn internal(what: &str, e: &dyn std::fmt::Display) -> Response {
 /// What one request reads: the tenant's evidence, applications, the
 /// published policy and the events.
 struct World {
+    imports: Vec<DiscoveryItem>,
     catalogue_revision: i64,
     entries: Vec<crate::catalogue::Entry>,
     matching: crate::catalogue::Matching,
@@ -264,7 +269,8 @@ async fn world(s: &DevInbox, now: Timestamp, persist_groups: bool) -> Result<Wor
         grouped_evidence(s, &events, now, persist_groups).await?;
     let devices = group_devices(&s.store, s.tenant, s.group);
     events.retain(|e| devices.contains(&e.host.id));
-    scope_evidence(&mut evidence, &mut applications, &devices);
+    let imports = group_imports(s, s.group).await?;
+    scope_evidence(&mut evidence, &mut applications, &devices, &imports);
     let policy = published(&s.store, s.tenant, s.group)
         .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e)))?;
     let snapshot = s
@@ -280,6 +286,7 @@ async fn world(s: &DevInbox, now: Timestamp, persist_groups: bool) -> Result<Wor
         snapshot.state.business_weight_percent,
     );
     Ok(World {
+        imports,
         catalogue_revision: snapshot.revision,
         entries,
         matching,
@@ -291,10 +298,44 @@ async fn world(s: &DevInbox, now: Timestamp, persist_groups: bool) -> Result<Wor
     })
 }
 
-pub(super) fn scope_evidence(
+async fn group_imports(s: &DevInbox, group: Uuid7) -> Result<Vec<DiscoveryItem>, Fail> {
+    let items = s
+        .imports
+        .group_items(s.tenant, group)
+        .await
+        .map_err(|e| Box::new(internal("discovery imports could not be read", &e)))?;
+    ordered_imports(items).map_err(|e| Box::new(internal("invalid stored observation", &e)))
+}
+
+pub(crate) fn ordered_imports(
+    items: Vec<DiscoveryItem>,
+) -> Result<Vec<DiscoveryItem>, serde_json::Error> {
+    // Upload retries remain separate audit records. Count each distinct observation once.
+    let mut unique = BTreeMap::new();
+    for item in items {
+        let key = serde_json::to_vec(&item)?;
+        unique.entry(key).or_insert(item);
+    }
+    let mut items: Vec<_> = unique.into_values().collect();
+    // Prefer a full identity and typed path when a hash has several imported records.
+    items.sort_by_cached_key(|i| {
+        (
+            i.sha256.is_none(),
+            i.identity.is_none(),
+            i.path.as_deref().is_none_or(|p| {
+                crate::discovery::kind_from_path(p).0 == crate::apps::FileKind::Other
+            }),
+            std::cmp::Reverse(crate::discovery::confidence(i.source)),
+        )
+    });
+    Ok(items)
+}
+
+pub(crate) fn scope_evidence(
     evidence: &mut Evidence,
     applications: &mut Vec<Application>,
     devices: &BTreeSet<HostId>,
+    imports: &[DiscoveryItem],
 ) {
     evidence.executions.retain(|e| devices.contains(&e.device));
     for sightings in evidence.sightings.values_mut() {
@@ -302,7 +343,7 @@ pub(super) fn scope_evidence(
     }
     // Bind membership used for app assessments and proposed rules to the group.
     // Keep tenant file facts available to guardrails that detect broader rule matches.
-    let observed: BTreeSet<_> = evidence
+    let mut observed: BTreeSet<_> = evidence
         .sightings
         .iter()
         .filter(|(_, list)| !list.is_empty())
@@ -313,6 +354,14 @@ pub(super) fn scope_evidence(
         app.members.retain(|m| observed.contains(&m.sha256));
     }
     applications.retain(|a| !a.members.is_empty());
+    // Only locally corroborated files keep agent identity for a group discovery.
+    for item in imports {
+        if let Some(hash) = item.key()
+            && (observed.insert(hash) || !evidence.files.contains_key(&hash))
+        {
+            evidence.files.insert(hash, crate::discovery::facts(item));
+        }
+    }
 }
 
 async fn grouped_evidence(
@@ -324,8 +373,17 @@ async fn grouped_evidence(
     let mut evidence = Evidence::default();
     for e in events {
         evidence.add_event(e);
-        super::context::add_learning_sighting(&mut evidence, e);
+        evidence.add_learning_sighting(e);
     }
+    group_evidence(s, evidence, now, persist_groups).await
+}
+
+async fn group_evidence(
+    s: &DevInbox,
+    mut evidence: Evidence,
+    now: Timestamp,
+    persist_groups: bool,
+) -> Result<(Evidence, Vec<Application>), Fail> {
     let devices = s
         .store
         .devices()
@@ -383,7 +441,7 @@ fn scan_world(w: &World, group: Uuid7, weights: &Weights, now: Timestamp) -> Res
         lookback: report.as_ref(),
         weights,
     };
-    let mut scan = super::scan::scan(
+    let mut scan = super::scan::scan_with_imports(
         &w.evidence,
         &Scope {
             group: Some(group),
@@ -391,6 +449,7 @@ fn scan_world(w: &World, group: Uuid7, weights: &Weights, now: Timestamp) -> Res
         },
         &inputs,
         now,
+        &w.imports,
     );
     super::context::link_events(&mut scan, &w.events);
     Ok(scan)
@@ -473,7 +532,7 @@ async fn project_refresh(
         Ok(i) => i,
         Err(e) => return Err(Box::new(store_error(&e))),
     };
-    let reviews = match s.review.items(s.tenant, &[]).await {
+    let reviews = match s.review.all_items(s.tenant).await {
         Ok(r) => r,
         Err(e) => return Err(Box::new(internal("the review items could not be read", &e))),
     };
@@ -497,13 +556,13 @@ async fn project_refresh(
 /// Project current triage in memory so producing a report does not change the inbox.
 pub(crate) async fn readiness_snapshot(
     s: &DevInbox,
-    events: &[Event],
+    evidence: Evidence,
     policy: &ValidatedPolicy,
     library: &BundleSets,
     devices: &BTreeSet<HostId>,
     now: Timestamp,
 ) -> Result<(Coverage, BTreeMap<HostId, u64>), Fail> {
-    let (evidence, applications) = grouped_evidence(s, events, now, false).await?;
+    let (evidence, applications) = group_evidence(s, evidence, now, false).await?;
     let scope = Scope {
         group: Some(s.group),
         devices: Some(devices.clone()),
@@ -514,45 +573,57 @@ pub(crate) async fn readiness_snapshot(
         &scope,
         Some((policy, library)),
         now,
-    )?;
+        &group_imports(s, s.group).await?,
+        None,
+    )
+    .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
     let (existing, changes) = project_refresh(s, &scan, &Escalation::default(), now).await?;
-    let items: BTreeMap<_, _> = existing
-        .into_iter()
-        .chain(changes.items)
-        .map(|item| (item.id, item))
-        .collect();
-    let mut counts = crate::lookback::unresolved_triage_by_device(
-        &items.into_values().collect::<Vec<_>>(),
-        &evidence,
-    );
-    counts.retain(|device, _| devices.contains(device));
+    let counts = projected_counts(&existing, &changes, &evidence, devices);
     Ok((scan.coverage, counts))
 }
 
+pub(crate) fn projected_counts(
+    existing: &[Item],
+    changes: &super::Refresh,
+    evidence: &Evidence,
+    devices: &BTreeSet<HostId>,
+) -> BTreeMap<HostId, u64> {
+    let items: BTreeMap<_, _> = existing
+        .iter()
+        .chain(&changes.items)
+        .map(|item| (item.id, item))
+        .collect();
+    let mut counts = crate::lookback::unresolved_items(items.into_values(), evidence);
+    counts.retain(|device, _| devices.contains(device));
+    counts
+}
+
 /// Scan one group's evidence using its own published bundle and library.
-fn coverage_scan(
+pub(crate) fn coverage_scan(
     evidence: &Evidence,
     applications: &[Application],
     scope: &Scope,
     policy: Option<(&ValidatedPolicy, &BundleSets)>,
     now: Timestamp,
-) -> Result<Scan, Fail> {
+    imports: &[DiscoveryItem],
+    catalogue: Option<&crate::catalogue::Matching>,
+) -> Result<Scan, palisade_policy::evaluate::BuildError> {
     let evaluator = policy
         .map(|(p, lib)| Evaluator::with_library(p, lib))
-        .transpose()
-        .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
-    Ok(super::scan::scan(
+        .transpose()?;
+    Ok(super::scan::scan_with_imports(
         evidence,
         scope,
         &Inputs {
             applications,
             current: evaluator.as_ref(),
-            catalogue: None,
+            catalogue,
             propagating: &[],
             lookback: None,
             weights: &Weights::default(),
         },
         now,
+        imports,
     ))
 }
 
@@ -572,6 +643,10 @@ fn enrolled_groups(s: &DevInbox) -> BTreeMap<Uuid7, BTreeSet<HostId>> {
     groups
 }
 
+async fn export_readiness(State(s): State<DevInbox>, Path(id): Path<String>) -> Response {
+    crate::lookback::routes::export_csv(s.reports.as_ref(), s.tenant, &id).await
+}
+
 async fn tenant_coverage(State(s): State<DevInbox>) -> Response {
     match tenant_snapshot(&s, now_of(&s)).await {
         Ok(coverage) => axum::Json(coverage).into_response(),
@@ -589,7 +664,17 @@ async fn tenant_snapshot(s: &DevInbox, now: Timestamp) -> Result<Coverage, Fail>
     // Group the tenant once so shared applications have the same identity in every group.
     let (evidence, applications) = grouped_evidence(s, &events, now, false).await?;
     let mut tenant = super::tenant::TenantCoverage::default();
-    for (group, devices) in enrolled_groups(s) {
+    let mut groups = enrolled_groups(s);
+    for group in s
+        .imports
+        .groups(s.tenant)
+        .await
+        .map_err(|e| Box::new(internal("discovery groups could not be read", &e)))?
+    {
+        groups.entry(group).or_default();
+    }
+    for (group, devices) in groups {
+        let imports = group_imports(s, group).await?;
         let policy = published(&s.store, s.tenant, group)
             .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e)))?;
         let scope = Scope {
@@ -602,7 +687,10 @@ async fn tenant_snapshot(s: &DevInbox, now: Timestamp) -> Result<Coverage, Fail>
             &scope,
             policy.as_ref().map(|(policy, library)| (policy, library)),
             now,
-        )?;
+            &imports,
+            None,
+        )
+        .map_err(|e| Box::new(problem(StatusCode::CONFLICT, e.to_string())))?;
         tenant.include(scan);
     }
     Ok(tenant.finish())
@@ -792,6 +880,7 @@ async fn one(State(s): State<DevInbox>, Path(id): Path<String>) -> Response {
 enum ApprovalIdentity {
     Hash,
     PublisherProduct,
+    InstallerProduct,
 }
 
 impl ApprovalIdentity {
@@ -799,6 +888,7 @@ impl ApprovalIdentity {
         match self {
             Self::Hash => recommend::Identity::Hash,
             Self::PublisherProduct => recommend::Identity::PublisherProduct,
+            Self::InstallerProduct => recommend::Identity::InstallerProduct,
         }
     }
 }
@@ -822,6 +912,7 @@ enum ActionBody {
         entry: String,
         revision: i64,
     },
+    OpenTicket {},
     RequestFile {
         #[serde(default)]
         sha256: Option<Sha256Hex>,
@@ -880,6 +971,12 @@ async fn review_for(
         recommend::change::allowlist_position(policy.document(), target)
             .map_err(|e| Box::new(problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())))?;
     }
+    // Keep imported virtual sightings inside recommendation review. Retrieval and
+    // device metrics use the enrolled group's evidence in World.
+    let mut evidence = std::borrow::Cow::Borrowed(&w.evidence);
+    let provenance = (!w.imports.is_empty())
+        .then(|| crate::discovery::merge(evidence.to_mut(), s.tenant, &w.imports));
+    let evidence = evidence.as_ref();
     let evaluator = w.evaluator()?;
     // An administrator asked for these files: the evidence thresholds do
     // not apply, and the low-evidence guardrail (G013) holds them instead.
@@ -887,7 +984,7 @@ async fn review_for(
         selected: Some(
             files
                 .iter()
-                .filter(|f| !w.evidence.devices_of(f).is_empty())
+                .filter(|f| !evidence.devices_of(f).is_empty())
                 .copied()
                 .collect(),
         ),
@@ -903,7 +1000,7 @@ async fn review_for(
     let mut ids = Ids::new(now);
     let mut new = || ids.next();
     let mut report = recommend::recommend(
-        &w.evidence,
+        evidence,
         &w.applications,
         evaluator.as_ref(),
         &config,
@@ -949,7 +1046,7 @@ async fn review_for(
                     "every proposed file must match the selected catalogue entry",
                 ));
             }
-            recommend::select_template(rec, entry, *template, &w.evidence, &config, now, &mut new)
+            recommend::select_template(rec, entry, *template, evidence, &config, now, &mut new)
                 .map_err(|message| fail(&message))?;
         }
     }
@@ -961,7 +1058,13 @@ async fn review_for(
         global: false,
         devices: w.devices.len(),
     };
-    let settings = guard::Settings::default();
+    let settings = s
+        .review
+        .group_profile(s.tenant, s.group)
+        .await
+        .map_err(|e| Box::new(internal("the review profile could not be read", &e)))?
+        .unwrap_or_default()
+        .guardrails;
     let mut checked = Vec::new();
     for rec in &recs {
         let simulation = w.policy.as_ref().and_then(|(p, library)| {
@@ -972,19 +1075,23 @@ async fn review_for(
                 allowlist,
                 &rec.chosen.rules,
                 &own,
-                &w.events,
+                guard::Replay {
+                    events: &w.events,
+                    evidence: Some(&w.evidence),
+                },
                 &mut new,
             )
             .ok()
         });
         let ctx = guard::Context {
-            evidence: &w.evidence,
+            evidence,
             current: evaluator.as_ref(),
             destination: &destination,
             simulation: simulation.as_ref(),
             catalogue: w.matching.for_subject(&rec.subject),
             malicious_files: Some(&w.matching.malicious_files),
-            provenance: None,
+            provenance: provenance.as_ref(),
+            reference_baseline: None,
         };
         checked.push(review::Checked {
             recommendation: rec,
@@ -995,11 +1102,11 @@ async fn review_for(
     }
     let existing = s
         .review
-        .items(s.tenant, &[])
+        .all_items(s.tenant)
         .await
         .map_err(|e| Box::new(internal("the review items could not be read", &e)))?;
     let run = new();
-    let intake = review::intake(&existing, &checked, run, now, &mut new);
+    let intake = review::intake_with_settings(&existing, &checked, run, now, &settings, &mut new);
     if !intake.destination_conflicts.is_empty() {
         return Err(Box::new(problem(
             StatusCode::CONFLICT,
@@ -1030,7 +1137,7 @@ async fn review_for(
             .await
             .map_err(|e| Box::new(internal("the review items could not be saved", &e)))?;
         s.review
-            .items(s.tenant, &[])
+            .all_items(s.tenant)
             .await
             .map_err(|e| Box::new(internal("the review items could not be read", &e)))?
     };
@@ -1038,13 +1145,18 @@ async fn review_for(
         .into_iter()
         .filter(|r| {
             r.destination == destination
+                && !intake.hidden.contains(&r.key)
                 && checked.iter().any(|current| {
                     let candidate = current.recommendation;
-                    // An older approved review can predate the current catalogue guardrails.
+                    // A prior decision must have reviewed the current provenance.
+                    let imported_hold =
+                        |g: &guard::GuardrailResult| g.id == guard::GuardId::ImportedOnlyEvidence;
                     !current
                         .guardrails
                         .iter()
                         .any(|g| g.id == guard::GuardId::KnownMalicious)
+                        && (!current.guardrails.iter().any(imported_hold)
+                            || r.guardrails.iter().any(imported_hold))
                         && candidate.key == r.key
                         && candidate.chosen.identity == r.identity
                         && candidate.evidence.files == r.files
@@ -1062,6 +1174,9 @@ async fn actions(
         Ok(b) => b,
         Err(e) => return problem(StatusCode::BAD_REQUEST, format!("bad body: {e}")),
     };
+    if matches!(b.action, ActionBody::OpenTicket {}) && caller.is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if let Some(Extension(caller)) = caller {
         if !b.actor.is_empty() && b.actor != caller.created_by {
             return problem(
@@ -1203,6 +1318,10 @@ async fn actions(
                         &mut ids,
                     )
                 }),
+            ActionBody::OpenTicket {} => {
+                results.push(ticket::request(&s, item, &b.actor, reason, now, b.preview).await);
+                continue;
+            }
             ActionBody::Triage(t) => super::act(&mut item, t.clone(), &b.actor, reason, now),
         };
         let id = item.id;

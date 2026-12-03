@@ -289,6 +289,10 @@ pub enum ErrorCode {
     /// A performance exclusion (`exclusions.*`) narrows background scanning or
     /// telemetry and therefore weakens visibility (#65, #446, #10). A warning.
     ExclusionWeakensVisibility,
+    /// `logon_grace.enabled` is set to `true`: enforcement is relaxed to
+    /// audit-only for logon scripts and shell startup processes during the
+    /// bounded grace window (#68). A warning.
+    LogonGraceEnabled,
 }
 
 impl ErrorCode {
@@ -379,6 +383,7 @@ impl ErrorCode {
             Self::InvalidAttributeRule => "invalid_attribute_rule",
             Self::InvalidExclusion => "invalid_exclusion",
             Self::ExclusionWeakensVisibility => "exclusion_weakens_visibility",
+            Self::LogonGraceEnabled => "logon_grace_enabled",
         }
     }
 
@@ -397,7 +402,8 @@ impl ErrorCode {
             | Self::UnindexedRules
             | Self::CatchAllMissing
             | Self::UserControlledContext
-            | Self::ExclusionWeakensVisibility => Severity::Warning,
+            | Self::ExclusionWeakensVisibility
+            | Self::LogonGraceEnabled => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -1222,6 +1228,38 @@ impl Validator {
                 );
             }
         };
+        if let Some(t) = &s.tamper {
+            range(
+                self,
+                "tamper/config_read_level",
+                t.config_read_level.into(),
+                0,
+                2,
+            );
+            range(
+                self,
+                "tamper/integrity_check_interval_s",
+                t.integrity_check_interval_s.into(),
+                60,
+                86_400,
+            );
+            range(
+                self,
+                "tamper/clock_skew_threshold_s",
+                t.clock_skew_threshold_s.into(),
+                60,
+                3_600,
+            );
+        }
+        if let Some(material) = &s.file_signing
+            && let Err(error) = material.decode()
+        {
+            self.push(
+                ErrorCode::InvalidValue,
+                "/policy/settings/file_signing",
+                error,
+            );
+        }
         if let Some(upload) = &s.file_upload {
             let max = crate::model::perf::limits::MAX_EXCLUSIONS;
             range(
@@ -1235,6 +1273,173 @@ impl Validator {
                 if !crate::model::FileUploadSettings::valid_pattern(path) {
                     self.push(ErrorCode::InvalidExclusion, &format!("{base}/file_upload/exclude_paths/{i}"),
                         "expected an absolute local path prefix, optionally with a wildcard drive or folder suffix");
+                }
+            }
+        }
+        if let Some(bg) = &s.break_glass {
+            range(
+                self,
+                "break_glass/daily_code_tolerance_days",
+                bg.daily_code_tolerance_days.into(),
+                0,
+                1,
+            );
+            range(
+                self,
+                "break_glass/cli_lockout_threshold",
+                bg.cli_lockout_threshold.into(),
+                1,
+                100,
+            );
+            range(
+                self,
+                "break_glass/cli_lockout_window_secs",
+                bg.cli_lockout_window_secs.into(),
+                60,
+                86_400,
+            );
+            range(
+                self,
+                "break_glass/cli_lockout_duration_secs",
+                bg.cli_lockout_duration_secs.into(),
+                60,
+                86_400,
+            );
+            if let Some(hash) = &bg.stopcode_hash
+                && !crate::model::BreakGlassSettings::valid_secret_hash(hash)
+            {
+                self.push(
+                    ErrorCode::InvalidValue,
+                    &format!("{base}/break_glass/stopcode_hash"),
+                    "stopcode_hash must be a salted Argon2id PHC or PBKDF2 hash, never plaintext",
+                );
+            }
+            if let Some(hash) = &bg.cli_password_hash
+                && !crate::model::BreakGlassSettings::valid_secret_hash(hash)
+            {
+                self.push(
+                    ErrorCode::InvalidValue,
+                    &format!("{base}/break_glass/cli_password_hash"),
+                    "cli_password_hash must be a salted Argon2id PHC or PBKDF2 hash, never plaintext",
+                );
+            }
+        }
+        if let Some(ev) = &s.events {
+            if let Some(secs) = ev.summary_window_secs {
+                range(self, "events/summary_window_secs", secs.into(), 300, 86_400);
+            }
+            if let Some(secs) = ev.block_dedup_window_secs {
+                range(
+                    self,
+                    "events/block_dedup_window_secs",
+                    secs.into(),
+                    0,
+                    86_400,
+                );
+            }
+            range(
+                self,
+                "events/disabled_types",
+                ev.disabled_types.len() as u64,
+                0,
+                64,
+            );
+            for (i, ty) in ev.disabled_types.iter().enumerate() {
+                if ty.is_empty()
+                    || ty.len() > 64
+                    || ty.chars().any(char::is_control)
+                    || !ty.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_'
+                    })
+                {
+                    self.push(
+                        ErrorCode::SettingOutOfRange,
+                        &format!("{base}/events/disabled_types/{i}"),
+                        "disabled event type must be a lowercase dotted identifier",
+                    );
+                }
+            }
+            range(
+                self,
+                "events/excluded_extensions",
+                ev.excluded_extensions.len() as u64,
+                0,
+                128,
+            );
+            for (i, ext) in ev.excluded_extensions.iter().enumerate() {
+                let trimmed = ext.trim();
+                if trimmed.is_empty() || trimmed.len() > 32 || trimmed.chars().any(char::is_control)
+                {
+                    self.push(
+                        ErrorCode::SettingOutOfRange,
+                        &format!("{base}/events/excluded_extensions/{i}"),
+                        "excluded extension must be 1 to 32 non-control characters",
+                    );
+                }
+            }
+            range(
+                self,
+                "events/exclude_filters",
+                ev.exclude_filters.len() as u64,
+                0,
+                32,
+            );
+            for (i, expr) in ev.exclude_filters.iter().enumerate() {
+                if !expr.valid() {
+                    self.push(
+                        ErrorCode::SettingOutOfRange,
+                        &format!("{base}/events/exclude_filters/{i}"),
+                        "event exclusion filter exceeds depth/predicate bounds or uses an unsupported field",
+                    );
+                }
+            }
+            range(
+                self,
+                "events/ignore_filters_rules",
+                ev.ignore_filters_rules.len() as u64,
+                0,
+                256,
+            );
+            range(
+                self,
+                "events/redact_cmdline_patterns",
+                ev.redact_cmdline_patterns.len() as u64,
+                0,
+                32,
+            );
+            if !ev.redact_cmdline_patterns.is_empty() {
+                for (i, pat) in ev.redact_cmdline_patterns.iter().enumerate() {
+                    if pat.is_empty() || pat.len() > 512 || pat.chars().any(char::is_control) {
+                        self.push(
+                            ErrorCode::SettingOutOfRange,
+                            &format!("{base}/events/redact_cmdline_patterns/{i}"),
+                            "redaction pattern must be 1 to 512 non-control characters",
+                        );
+                    }
+                }
+                if let Err(err) = crate::trace::privacy::Redactor::new(&ev.redact_cmdline_patterns)
+                {
+                    self.push(
+                        ErrorCode::InvalidRegex,
+                        &format!("{base}/events/redact_cmdline_patterns/{}", err.index),
+                        err.to_string(),
+                    );
+                }
+            }
+            range(
+                self,
+                "events/drop_fields",
+                ev.drop_fields.len() as u64,
+                0,
+                16,
+            );
+            for (i, f) in ev.drop_fields.iter().enumerate() {
+                if f.is_empty() || f.len() > 64 || f.chars().any(char::is_control) {
+                    self.push(
+                        ErrorCode::SettingOutOfRange,
+                        &format!("{base}/events/drop_fields/{i}"),
+                        "drop field name must be 1 to 64 non-control characters",
+                    );
                 }
             }
         }
@@ -1313,6 +1518,125 @@ impl Validator {
                 c.identity_upload_interval_s.into(),
                 1,
                 86400,
+            );
+            if !c.policy_apply_window.valid() {
+                self.push(
+                    ErrorCode::SettingOutOfRange,
+                    &format!("{base}/comms/policy_apply_window"),
+                    "daily apply window requires distinct HH:MM start and end times and jitter_s <= 86400".to_owned(),
+                );
+            }
+        }
+        if let Some(vdi) = &s.vdi {
+            range(
+                self,
+                "vdi/stale_after_hours",
+                vdi.stale_after_hours.into(),
+                ranges::VDI_STALE_HOURS_MIN.into(),
+                ranges::VDI_STALE_HOURS_MAX.into(),
+            );
+            range(
+                self,
+                "vdi/logoff_flush_timeout_secs",
+                vdi.logoff_flush_timeout_secs.into(),
+                ranges::VDI_LOGOFF_FLUSH_MIN_SECS.into(),
+                ranges::VDI_LOGOFF_FLUSH_MAX_SECS.into(),
+            );
+        }
+        if let Some(grace) = &s.logon_grace {
+            range(
+                self,
+                "logon_grace/max_duration_secs",
+                grace.max_duration_secs.into(),
+                ranges::LOGON_GRACE_SECS_MIN.into(),
+                ranges::LOGON_GRACE_SECS_MAX.into(),
+            );
+            if grace.enabled {
+                self.push(
+                    ErrorCode::LogonGraceEnabled,
+                    &format!("{base}/logon_grace/enabled"),
+                    "`logon_grace` relaxes enforcement to audit-only during interactive session logon; mandatory denies still enforce, but disabling it once logon scripts are allowlisted is recommended",
+                );
+            }
+        }
+        if let Some(u) = &s.update {
+            range(
+                self,
+                "update/window",
+                u.window.len() as u64,
+                0,
+                ranges::UPDATE_WINDOWS_MAX as u64,
+            );
+            for (i, w) in u.window.iter().enumerate() {
+                if !w.valid() {
+                    self.push(
+                        ErrorCode::SettingOutOfRange,
+                        &format!("{base}/update/window/{i}"),
+                        "expected 1..=7 unique weekdays, start_hour in 0..=23, and end_hour in 1..=24",
+                    );
+                }
+            }
+            match &u.target {
+                crate::model::UpdateTarget::Pinned { pinned_version } => {
+                    if !crate::model::UpdateSettings::valid_release_version(pinned_version) {
+                        self.push(
+                            ErrorCode::SettingOutOfRange,
+                            &format!("{base}/update/target/pinned_version"),
+                            "expected a major.minor.patch release version",
+                        );
+                    }
+                }
+                crate::model::UpdateTarget::Latest {
+                    adoption_delay_days,
+                } => {
+                    range(
+                        self,
+                        "update/target/adoption_delay_days",
+                        (*adoption_delay_days).into(),
+                        0,
+                        ranges::UPDATE_ADOPTION_DELAY_MAX.into(),
+                    );
+                }
+                crate::model::UpdateTarget::NMinus {
+                    releases_behind,
+                    adoption_delay_days,
+                } => {
+                    range(
+                        self,
+                        "update/target/releases_behind",
+                        (*releases_behind).into(),
+                        1,
+                        ranges::UPDATE_RELEASES_BEHIND_MAX.into(),
+                    );
+                    range(
+                        self,
+                        "update/target/adoption_delay_days",
+                        (*adoption_delay_days).into(),
+                        0,
+                        ranges::UPDATE_ADOPTION_DELAY_MAX.into(),
+                    );
+                }
+            }
+            range(
+                self,
+                "update/max_concurrent_pct",
+                u.max_concurrent_pct.into(),
+                1,
+                100,
+            );
+            range(
+                self,
+                "update/commit_timeout_secs",
+                u.commit_timeout_secs.into(),
+                ranges::UPDATE_COMMIT_TIMEOUT_MIN.into(),
+                ranges::UPDATE_COMMIT_TIMEOUT_MAX.into(),
+            );
+            range(
+                self,
+                "update/min_battery_pct",
+                u.min_battery_pct.into(),
+                0,
+                100,
             );
         }
         range(
@@ -1436,11 +1760,27 @@ impl Validator {
                 );
             } else if !s.allow_unknown_advanced
                 && !crate::model::diagnostics::KEYS.contains(&key.as_str())
+                && !matches!(
+                    key.as_str(),
+                    crate::model::settings::KERNEL_FILE_KEY
+                        | crate::model::settings::FILE_WRITES_KEY
+                )
             {
                 self.push(
                     ErrorCode::UnknownAdvancedKey,
                     &path,
                     format!("`{key}` is not a known advanced setting"),
+                );
+            }
+            if matches!(
+                key.as_str(),
+                crate::model::settings::KERNEL_FILE_KEY | crate::model::settings::FILE_WRITES_KEY
+            ) && !matches!(value, crate::model::AdvancedValue::Bool(_))
+            {
+                self.push(
+                    ErrorCode::InvalidValue,
+                    &path,
+                    format!("`{key}` must be a boolean"),
                 );
             }
             if let crate::model::AdvancedValue::Text(text) = value

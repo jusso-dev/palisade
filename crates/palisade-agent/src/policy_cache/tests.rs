@@ -48,6 +48,7 @@ use arc_swap::ArcSwap;
 
 mod crash;
 mod explain_pid;
+mod inventory_priority;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -264,21 +265,31 @@ fn version(cache: &PolicyCache) -> u64 {
 #[test]
 fn explain_for_user_matches_the_server_simulator_for_the_installed_version() {
     use palisade_policy::{
-        model::{Field, Operator},
+        bundle::{BundleSets, InlineLibrary, SetContent},
+        hashset::Digests,
+        library::{LibraryId, LibraryRef, Pin},
+        model::{Criterion, Field, Match, Operator},
         test_util::{all, criterion},
         trace::{
-            TraceLevel, TraceOptions,
+            Catalog, TraceLevel, TraceOptions, Verbosity, explain, render_text,
             simulate::{FactsSnapshot, Simulator},
         },
     };
     let dir = TempDir::new("explain-user");
     let file = dir.path().join("cmd.exe");
-    let bytes = b"synthetic file used only for identity evaluation";
-    fs::write(&file, bytes).unwrap();
-    let sha = palisade_proto::comms::repo::content_sha256(bytes).to_string();
+    let original: &[u8] = b"synthetic file used only for identity evaluation";
+    let sha = palisade_proto::comms::repo::content_sha256(original).to_string();
     let allowed = "S-1-5-21-1-2-3-1001";
     let denied = "S-1-5-21-1-2-3-1002";
-    let file_match = criterion(Field::HashSha256, Operator::Equals, &[&sha]);
+    let approval_list = LibraryId(uuid(8));
+    let file_match = Match::Criterion(Criterion::in_hash_set(
+        Field::HashSha256,
+        LibraryRef {
+            id: approval_list,
+            pin: Pin::Version(3),
+        },
+        false,
+    ));
     let block_user = RuleBuilder::deny(
         1,
         all(vec![
@@ -290,39 +301,72 @@ fn explain_for_user_matches_the_server_simulator_for_the_installed_version() {
         .rule_set(RuleSetBuilder::allowlist(1).rule(RuleBuilder::allow(2, file_match)))
         .rule_set(RuleSetBuilder::mandatory_blocklist(2).rule(block_user))
         .build();
-    let bundle = bundle_for(TargetScope::Device(uuid(2)), 7, doc);
+    let header = Header::new(
+        palisade_policy::bundle::Target {
+            tenant: uuid(1),
+            scope: TargetScope::Device(uuid(2)),
+        },
+        7,
+        T0,
+    );
+    let library = InlineLibrary {
+        id: approval_list,
+        resolved_version: 3,
+        content: SetContent::HashSet {
+            field: Field::HashSha256,
+            digests: Digests::from_hex(std::slice::from_ref(&sha)).unwrap(),
+        },
+    };
+    let bundle = PolicyBundle::new(
+        header,
+        Body::new(doc, vec![library], SourceRevisions::default()).unwrap(),
+    );
+    let bytes = bundle.to_bytes().unwrap();
+    let bundle_hash = palisade_proto::comms::repo::content_sha256(&bytes).to_string();
     let (cache, _) = started(dir.path());
-    cache
-        .activate(&sign(&bundle.to_bytes().unwrap()), ts(T0))
-        .unwrap();
+    cache.activate(&sign(&bytes), ts(T0)).unwrap();
     let active = cache.current();
-    let installed = active.policy();
-    let simulator = Simulator::new(installed.policy()).unwrap();
+    let server_policy = bundle.body.document().clone().validate().unwrap();
+    let sets = BundleSets::new(&bundle);
+    let simulator = Simulator::with_library(&server_policy, &sets).unwrap();
     let mut options = TraceOptions::at(TraceLevel::Full);
-    options.bundle_hash = active.bundle_sha256().map(|h| h.to_string());
-    for (user, outcome) in [
-        (Some(allowed), "allowed"),
-        (Some(denied), "blocked"),
-        (None, "allowed"),
+    options.bundle_hash = Some(bundle_hash.clone());
+    for (user, contents, outcome) in [
+        (Some(allowed), original, "allowed"),
+        (Some(denied), original, "blocked"),
+        (None, original, "allowed"),
+        (None, b"different file at the same path", "blocked"),
     ] {
-        let result = match user {
-            Some(sid) => {
-                crate::admin::explain_for_user(&file, &active, &sid.parse().unwrap(), ts(T0), true)
+        fs::write(&file, contents).unwrap();
+        let sha = palisade_proto::comms::repo::content_sha256(contents).to_string();
+        let local = |json| {
+            match user {
+                Some(sid) => crate::admin::explain_for_user(
+                    &file,
+                    &active,
+                    &sid.parse().unwrap(),
+                    ts(T0),
+                    json,
+                ),
+                None => crate::admin::explain_file(&file, &active, None, ts(T0), json),
             }
-            None => crate::admin::explain_file(&file, &active, None, ts(T0), true),
-        }
-        .unwrap();
-        let actual: serde_json::Value = serde_json::from_str(&result).unwrap();
+            .unwrap()
+        };
+        let actual: serde_json::Value = serde_json::from_str(&local(true)).unwrap();
         assert_eq!(actual["policy_version"], 7);
         assert_eq!(actual["sha256"], sha);
-        let snapshot: FactsSnapshot = serde_json::from_value(serde_json::json!({
+        assert_eq!(actual["policy_hash"], bundle_hash);
+        let mut snapshot: FactsSnapshot = serde_json::from_value(serde_json::json!({
             "event_id": "synthetic-cmd", "object_type": "executable",
             "facts": {"values":{"hash.sha256":sha}},
             "context": {"user_sid":user}
         }))
         .unwrap();
-        let mut expected =
-            serde_json::to_value(simulator.trace(&snapshot, &options).unwrap()).unwrap();
+        snapshot.facts.path = observed_path(&file);
+        let replay = simulator.trace(&snapshot, &options).unwrap();
+        let server_text = render_text(&explain(&replay, Verbosity::Detailed), &Catalog::english());
+        assert!(local(false).ends_with(&server_text));
+        let mut expected = serde_json::to_value(replay).unwrap();
         let trace = &actual["trace"];
         assert_eq!(trace["decision"]["outcome"], outcome);
         // A simulator replay derives its trace ID from the recorded event.
@@ -332,6 +376,32 @@ fn explain_for_user_matches_the_server_simulator_for_the_installed_version() {
         expected["decision"]["trace_id"] = trace["decision"]["trace_id"].clone();
         assert_eq!(trace, &expected);
     }
+}
+
+/// Replay the location evidence available for the actual temporary file.
+fn observed_path(file: &Path) -> Option<palisade_policy::trace::simulate::SnapshotPath> {
+    use palisade_fileid::identity::{IdentityContext, Tier, identify};
+    use palisade_policy::trace::simulate::{SnapshotPath, SnapshotVolume};
+    use palisade_policy::unknown::VolumeKind;
+
+    let tiers = [Tier::Stat, Tier::Context].into_iter().collect();
+    let identity = identify(file, tiers, &IdentityContext::untrusted(T0 / 1_000_000)).unwrap();
+    let path = crate::facts::from_identity(&identity, &VolumeMap::new())
+        .facts
+        .path?;
+    Some(SnapshotPath {
+        path: path.path.as_str().to_owned(),
+        alias: path.alias.map(|p| p.as_str().to_owned()),
+        short_name_unresolved: path.short_name_unresolved,
+        fold_unknown: path.fold_unknown,
+        user_writable: path.user_writable,
+        volume: path.volume.map(|v| match v {
+            VolumeKind::Fixed => SnapshotVolume::Fixed,
+            VolumeKind::Removable => SnapshotVolume::Removable,
+            VolumeKind::Optical => SnapshotVolume::Optical,
+            VolumeKind::Network => SnapshotVolume::Network,
+        }),
+    })
 }
 
 /// A monotonic clock that never advances, so the engine's evaluation
@@ -475,6 +545,60 @@ fn enrolled_cache_migrates_both_generations_and_authenticates_the_detached_signa
     // A later level change must not reopen newly injected plaintext.
     std::fs::write(dir.join("previous"), &first).unwrap();
     assert_eq!(make_cache(false).load_startup(ts(T0)).load, Load::Emergency);
+}
+
+#[test]
+fn offline_import_preserves_signed_reviewed_ancestor_rules_for_this_target() {
+    use palisade_policy::model::{Criterion, Field, Match, Metadata, Operator};
+
+    let dir = TempDir::new("reviewed-ancestor");
+    let (cache, _) = started(dir.path());
+    let mut policy = doc(0);
+    let rule = &mut policy.rule_sets[0].rules[0];
+    rule.match_ = Match::All(vec![
+        rule.match_.clone(),
+        Match::Criterion(Criterion::new(
+            Field::ParentFileName,
+            Operator::Equals,
+            ["suite-updater.exe"],
+        )),
+    ]);
+    rule.metadata = Metadata {
+        approved_by: Some("reviewer".into()),
+        ..Default::default()
+    }
+    .into();
+    let reviewed_id = rule.id;
+    let reviewed_match = rule.match_.clone();
+    let path = dir.path().join("reviewed.bundle");
+    let bytes = bundle_for(TargetScope::Device(uuid(2)), 1, policy.clone())
+        .to_bytes()
+        .unwrap();
+    fs::write(&path, sign(&bytes)).unwrap();
+    crate::admin::policy_import(&path, &cache, ts(T0)).unwrap();
+
+    let wrong_target = bundle_for(TargetScope::Device(uuid(3)), 2, policy.clone())
+        .to_bytes()
+        .unwrap();
+    let untrusted = bundle_for(TargetScope::Device(uuid(2)), 2, policy)
+        .to_bytes()
+        .unwrap();
+    for rejected in [sign(&wrong_target), sign_with(&untrusted, keys().unlisted)] {
+        fs::write(&path, rejected).unwrap();
+        assert!(crate::admin::policy_import(&path, &cache, ts(T0)).is_err());
+        assert_eq!(cache.current().policy_version(), 1);
+    }
+    assert!(
+        cache
+            .current()
+            .policy()
+            .policy()
+            .document()
+            .rule_sets
+            .iter()
+            .flat_map(|set| &set.rules)
+            .any(|rule| rule.id == reviewed_id && rule.match_ == reviewed_match)
+    );
 }
 
 #[test]
@@ -966,11 +1090,69 @@ fn rejected_bundles_leave_the_policy_and_the_files_alone() {
     assert_eq!(record_of(dir.path()).record(), record_before);
     assert!(s.read(CacheFile::Pending).unwrap().is_none());
 
+    assert!(c.current().learning_activation.is_some());
+    let restarted = cache(dir.path());
+    restarted.load_startup(ts(T0));
+    assert!(restarted.current().learning_activation.is_none());
+    assert_eq!(
+        restarted.activate(&signed(2), ts(T0)).unwrap(),
+        Activated::AlreadyCurrent
+    );
+    assert!(restarted.current().learning_activation.is_none());
+
     // The running bundle again is a no-op.
     assert_eq!(
         c.activate(&signed(2), ts(T0)).unwrap(),
         Activated::AlreadyCurrent
     );
+}
+
+#[test]
+fn local_admin_codes_require_current_signed_policy_for_the_enrollment() {
+    use crate::ipc::mutation::local_policy;
+    let dir = TempDir::new("ipc-approval-policy");
+    let mode = EffectiveMode::resolve(
+        SignatureMode::Audit,
+        ModeGate {
+            dev_build: true,
+            group_opt_in: false,
+        },
+    );
+    let cache = cache_with(dir.path(), files(dir.path()), mode);
+    cache.load_startup(ts(T0));
+    let enabled = |tenant, device, at| {
+        local_policy(
+            &cache.current(),
+            TenantId(uuid(tenant)),
+            HostId(uuid(device)),
+            uuid(3),
+            ts(at),
+        )
+        .daily_code_enabled
+    };
+    assert!(!enabled(1, 2, T0));
+
+    let mut doc = doc(0);
+    doc.policy
+        .settings
+        .break_glass
+        .get_or_insert_with(Default::default)
+        .daily_code_enabled = true;
+    let mut bundle = bundle_for(TargetScope::Device(uuid(2)), 1, doc);
+    bundle.header.expires_at = Some(T0 + DAY);
+    let bytes = bundle.to_bytes().unwrap();
+    cache
+        .activate(&sign_with(&bytes, keys().unlisted), ts(T0))
+        .unwrap();
+    assert!(!enabled(1, 2, T0));
+    bundle.header.policy_version = 2;
+    cache
+        .activate(&sign(&bundle.to_bytes().unwrap()), ts(T0))
+        .unwrap();
+    assert!(enabled(1, 2, T0));
+    assert!(!enabled(1, 4, T0));
+    assert!(!enabled(4, 2, T0));
+    assert!(!enabled(1, 2, T0 + DAY));
 }
 
 #[test]
@@ -1019,9 +1201,11 @@ fn live_log_filter_expires_the_signed_subsystem_and_restores_the_latest_baseline
         filter.set_base(LevelFilter::WARN);
         assert!(inventory()); // File reload changes the baseline during the window.
         assert!(!tracing::enabled!(target: "palisade_agent::comms", Level::INFO));
-        assert!(source.enabled(&Level::DEBUG, scope, || time + Duration::from_secs(59)));
+        // No further check-in: the installed filter still enforces the deadline.
+        assert!(filter.enabled_at(&Level::DEBUG, scope, || time + Duration::from_secs(59)));
         let deadline = time + Duration::from_secs(60);
-        assert!(!source.enabled(&Level::DEBUG, scope, || deadline));
+        assert!(!filter.enabled_at(&Level::DEBUG, scope, || deadline));
+        assert!(filter.enabled_at(&Level::WARN, scope, || deadline));
         source.server_time(ts(T0), deadline); // A backwards server adjustment cannot renew it.
         assert!(!inventory());
         assert!(tracing::enabled!(target: "palisade_agent::inventory", Level::WARN));
@@ -1080,6 +1264,71 @@ fn live_log_filter_expires_the_signed_subsystem_and_restores_the_latest_baseline
     let (fallback, report) = started(dir.path());
     assert!(matches!(report.load, Load::Previous(_)));
     assert!(fallback.current().diagnostic_window().is_none());
+}
+
+#[test]
+fn file_signing_inputs_require_the_current_verified_target() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use palisade_policy::model::file_signing::FileSigningSettings;
+
+    let dir = TempDir::new("file-signing-gate");
+    let mode = EffectiveMode::resolve(
+        SignatureMode::Warn,
+        ModeGate {
+            dev_build: true,
+            group_opt_in: false,
+        },
+    );
+    let cache = cache_with(dir.path(), files(dir.path()), mode);
+    cache.load_startup(ts(T0));
+    let mut document = doc(0);
+    document.policy.settings.file_signing = Some(FileSigningSettings {
+        code_roots: vec![STANDARD.encode(include_bytes!(
+            "../../../palisade-fileid/tests/fixtures/timestamp/root.der"
+        ))],
+        ..Default::default()
+    });
+    let bytes = |device, version, doc| {
+        bundle_for(TargetScope::Device(uuid(device)), version, doc)
+            .to_bytes()
+            .unwrap()
+    };
+    let unsigned = sign_with(&bytes(2, 1, document.clone()), keys().unlisted);
+    cache.activate(&unsigned, ts(T0)).unwrap();
+    assert!(cache.current().file_signing.is_none());
+    cache
+        .activate(&sign(&bytes(2, 2, document.clone())), ts(T0))
+        .unwrap();
+    let active = cache.current();
+    assert_eq!(
+        active.file_signing.as_ref().unwrap().trust.anchors().len(),
+        1
+    );
+    assert!(
+        cache
+            .activate(&sign(&bytes(3, 3, document.clone())), ts(T0))
+            .is_err()
+    );
+    document
+        .policy
+        .settings
+        .file_signing
+        .as_mut()
+        .unwrap()
+        .crls
+        .push(STANDARD.encode(b"bad CRL"));
+    assert!(
+        cache
+            .activate(&sign(&bytes(2, 3, document)), ts(T0))
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(&active, &cache.current()));
+    cache.activate(&signed(3), ts(T0)).unwrap();
+    assert!(cache.current().file_signing.is_none());
+    fs::remove_file(store(dir.path()).path(CacheFile::Active)).unwrap();
+    let (fallback, report) = started(dir.path());
+    assert!(matches!(report.load, Load::Previous(_)));
+    assert!(fallback.current().file_signing.is_none());
 }
 
 #[test]

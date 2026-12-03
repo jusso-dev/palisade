@@ -436,3 +436,61 @@ fn xml(s: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use crate::model::PolicyDocument;
+
+    #[test]
+    fn failed_rule_attribution_and_disabled_decisions_are_reported_per_case() {
+        let policy = PolicyDocument::from_json(include_str!(
+            "../../tests/fixtures/valid/workstation-baseline.json"
+        ))
+        .unwrap()
+        .validate()
+        .unwrap();
+        let suite = read_tests(
+            r#"
+policy_tests_version: "1.0.0"
+tests:
+  - name: "approved <tool> & 'shortcut'"
+    given:
+      object_type: executable
+      facts:
+        values:
+          hash.sha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+    expect: {outcome: allowed, no_rule: true}
+  - name: disabled agent
+    given:
+      object_type: executable
+      device_state: {mode: disabled}
+    expect: {mode: enforce, would_have_been: blocked, rule: R-000002}
+"#,
+        )
+        .unwrap();
+        let report = run(&policy, "operators \"qa\"", &suite).unwrap();
+        assert_eq!(report.failed(), 2);
+        assert_eq!(
+            report.results[0].failures,
+            ["rule: expected none, got R-000002 (01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e71)"]
+        );
+        assert_eq!(
+            report.results[1].failures,
+            [
+                "would_have_been: expected blocked, got none",
+                "mode: expected enforce, got disabled",
+                "rule: expected R-000002, got none",
+            ]
+        );
+        assert!(
+            report
+                .results
+                .iter()
+                .all(|r| r.explanation.as_ref().is_some_and(|s| !s.is_empty()))
+        );
+        let junit = report.junit();
+        assert!(junit.contains("classname=\"operators &quot;qa&quot;\""));
+        assert!(junit.contains("name=\"approved &lt;tool&gt; &amp; &apos;shortcut&apos;\""));
+    }
+}

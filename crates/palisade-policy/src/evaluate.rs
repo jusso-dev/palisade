@@ -798,6 +798,48 @@ impl<'p> Evaluator<'p> {
             .with_scope_notes(selection.notes)
     }
 
+    /// Whether the supplied facts determine which explicit deciding rules apply.
+    /// Inventory reports lack execution context. An unknown match (even for a
+    /// deny configured to fail closed) is insufficient to attribute a rule.
+    /// Annotations and trust grants cannot change the deciding rule.
+    #[must_use]
+    pub fn explicit_matches_known(&self, subject: &Subject<'_>) -> bool {
+        self.rules.iter().all(|r| {
+            if !self.live(r)
+                || (!r.rule.object_types.is_empty()
+                    && !r.rule.object_types.contains(&subject.object_type))
+                || matches!(
+                    r.role,
+                    Role::Annotation | Role::Trust | Role::Attribute { deny: false }
+                )
+            {
+                return true;
+            }
+            let scope = r.scope_eval(subject);
+            if scope.result == Tri::NoMatch && scope.notes.is_empty() {
+                return true;
+            }
+            let ctx = EvalContext {
+                action: r.rule.action.kind(),
+                variables: subject.variables,
+                context: subject.context,
+            };
+            match r
+                .tree
+                .eval(subject.facts, &ctx, Unparseable::Unknown, false)
+            {
+                Tri::NoMatch => true,
+                Tri::Unknown => false,
+                Tri::Match => {
+                    scope.result == Tri::Match
+                        && scope.notes.is_empty()
+                        && (r.instance_limit().is_none()
+                            || subject.context.scope.instances_in_session.is_some())
+                }
+            }
+        })
+    }
+
     /// Decides one object on a device in `state`, applying the effective
     /// mode ([`crate::mode`]). Returns `None` when the device is disabled:
     /// the engine is not consulted, and nothing is decided or reported.

@@ -76,6 +76,7 @@ fn ntfs_reports_an_owned_pe_creation_write_rename_and_deletion() {
             volume: Arc::clone(&v),
             serial,
             fixed_volume: true,
+            location_class: LocationClass::OsVolume,
         },
         id: key.file_id,
     };

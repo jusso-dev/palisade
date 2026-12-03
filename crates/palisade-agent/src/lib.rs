@@ -1,5 +1,5 @@
 #![doc = include_str!("../README.md")]
-// ADR 0011: `unsafe` code only in `ffi` (Windows only), which is on
+// ADR 0011: `unsafe` code only in platform FFI wrappers, which are on
 // `unsafe-allowlist.txt`. The root cannot `forbid` it, since `forbid`
 // cannot be relaxed, so it keeps the workspace's `deny`, and every other
 // module forbids it at its own root.
@@ -21,10 +21,14 @@ pub mod health;
 pub mod host;
 pub mod image;
 pub mod inventory;
+#[cfg(any(windows, test))]
+mod ipc;
 pub mod learning;
 pub mod lifecycle;
 pub mod logfile;
 pub mod mode;
+#[path = "ffi/passphrase.rs"]
+mod passphrase;
 pub mod perf;
 pub mod pipeline;
 pub mod platform;
@@ -32,6 +36,7 @@ pub mod policy_cache;
 pub mod profile;
 #[cfg(windows)]
 pub mod service;
+pub mod session;
 pub mod settings;
 #[cfg(feature = "test-util")]
 pub mod simulate;

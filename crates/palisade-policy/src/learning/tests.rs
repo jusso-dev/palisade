@@ -235,6 +235,8 @@ fn candidate<'a>(
         variables,
         user_sid: Some(USER),
         ancestors,
+        written_by_window_process: false,
+        catalogue_match: false,
     }
 }
 
@@ -587,4 +589,178 @@ fn empty_patterns_are_refused() {
         .map(|e| e.path)
         .collect();
     assert_eq!(paths, ["/paths/0", "/triggers/0", "/triggers/1"]);
+}
+
+#[test]
+fn written_file_never_matches_process_filter_by_its_own_path() {
+    let v = vars();
+    let s = scope(json!({"processes": [{"path": "**\\setup.exe"}]}));
+    let written = fact("C:\\Program Files\\Vendor\\setup.exe", FIXED, Some(false));
+    let unrelated_writer = vec!["C:\\Windows\\notepad.exe".to_owned()];
+    let mut c = candidate(&written, &v, Some(&unrelated_writer));
+    c.written_by_window_process = true;
+    assert_eq!(s.assess(&c), Assessment::OutOfScope);
+
+    let installer_descendant = vec![
+        "C:\\Windows\\Temp\\custom_action.exe".to_owned(),
+        "C:\\Install\\setup.exe".to_owned(),
+    ];
+    c.ancestors = Some(&installer_descendant);
+    assert_eq!(
+        s.assess(&c),
+        Assessment::Learn {
+            how: LearnAs::PathPublisherOrHash,
+            location: Location::Protected,
+            exception: None,
+        }
+    );
+}
+
+#[test]
+fn denied_location_exceptions_require_explicit_opt_in_and_never_allow_path() {
+    let v = vars();
+    let s = scope(json!({"extra_denied": ["C:\\Program Files\\Quarantine\\*"]}));
+    let mut download = fact("C:\\Users\\u\\Downloads\\tool.exe", FIXED, Some(true));
+    let mut signer = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
+    signer.publisher = Some("Acme Corp".to_owned());
+    signer.details.leaf_tbs_hash = Some("b".repeat(64));
+    download.signers = Some(vec![signer]);
+
+    // Default (no exceptions): still NotLearned(DeniedLocation).
+    assert_eq!(
+        s.assess(&candidate(&download, &v, None)),
+        Assessment::NotLearned {
+            reason: NotLearnedReason::DeniedLocation,
+            location: Location::Denied(Denied::UserProfile),
+        }
+    );
+
+    // Trusted publisher opt-in: learned strictly as HashOrPublisher with flag.
+    let by_pub = DeniedLocationExceptions::default().with_trusted_publisher("acme corp");
+    assert_eq!(
+        s.assess_with_exceptions(&candidate(&download, &v, None), &by_pub),
+        Assessment::Learn {
+            how: LearnAs::HashOrPublisher,
+            location: Location::Denied(Denied::UserProfile),
+            exception: Some(DeniedLocationException::TrustedPublisher),
+        }
+    );
+
+    // Trusted TBS opt-in works too.
+    let by_tbs = DeniedLocationExceptions::default().with_trusted_signer_tbs("B".repeat(64));
+    assert_eq!(
+        s.assess_with_exceptions(&candidate(&download, &v, None), &by_tbs),
+        Assessment::Learn {
+            how: LearnAs::HashOrPublisher,
+            location: Location::Denied(Denied::UserProfile),
+            exception: Some(DeniedLocationException::TrustedPublisher),
+        }
+    );
+
+    // Revoked signer never qualifies for trusted publisher exception.
+    let mut revoked = download.clone();
+    revoked.signers.as_mut().unwrap()[0].status = SignerStatus::Revoked;
+    assert_eq!(
+        s.assess_with_exceptions(&candidate(&revoked, &v, None), &by_pub),
+        Assessment::NotLearned {
+            reason: NotLearnedReason::DeniedLocation,
+            location: Location::Denied(Denied::UserProfile),
+        }
+    );
+
+    // Curated catalogue opt-in: strictly HashOrPublisher with CatalogueEntry flag.
+    let by_cat = DeniedLocationExceptions::default().with_catalogue_entries(true);
+    let mut cat_candidate = candidate(&download, &v, None);
+    cat_candidate.catalogue_match = true;
+    assert_eq!(
+        s.assess_with_exceptions(&cat_candidate, &by_cat),
+        Assessment::Learn {
+            how: LearnAs::HashOrPublisher,
+            location: Location::Denied(Denied::UserProfile),
+            exception: Some(DeniedLocationException::CatalogueEntry),
+        }
+    );
+
+    // Missing identity is still NoIdentity even with a catalogue match.
+    let mut no_id = ObjectFacts::new();
+    no_id.path = download.path.clone();
+    let mut no_id_cand = candidate(&no_id, &v, None);
+    no_id_cand.catalogue_match = true;
+    assert_eq!(
+        s.assess_with_exceptions(&no_id_cand, &by_cat),
+        Assessment::NotLearned {
+            reason: NotLearnedReason::NoIdentity,
+            location: Location::Denied(Denied::UserProfile),
+        }
+    );
+
+    // Alternate data streams and admin `extra_denied` are NEVER exempted.
+    let mut stream = fact("C:\\Tools\\a.exe:ads", FIXED, Some(false));
+    stream.signers = download.signers.clone();
+    let mut stream_cand = candidate(&stream, &v, None);
+    stream_cand.catalogue_match = true;
+    assert_eq!(
+        s.assess_with_exceptions(&stream_cand, &by_cat),
+        Assessment::NotLearned {
+            reason: NotLearnedReason::DeniedLocation,
+            location: Location::Denied(Denied::Stream),
+        }
+    );
+
+    let mut extra = fact("C:\\Program Files\\Quarantine\\a.exe", FIXED, Some(false));
+    extra.signers = download.signers.clone();
+    let mut extra_cand = candidate(&extra, &v, None);
+    extra_cand.catalogue_match = true;
+    assert_eq!(
+        s.assess_with_exceptions(&extra_cand, &by_pub),
+        Assessment::NotLearned {
+            reason: NotLearnedReason::DeniedLocation,
+            location: Location::Denied(Denied::Policy),
+        }
+    );
+}
+
+#[test]
+fn denied_location_exception_requires_a_complete_signer_digest() {
+    let mut signer = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
+    let mut facts = ObjectFacts::new();
+    for malformed in [
+        String::new(),
+        "b".repeat(63),
+        "b".repeat(65),
+        "z".repeat(64),
+    ] {
+        assert!(
+            DeniedLocationExceptions::default()
+                .with_trusted_signer_tbs(&malformed)
+                .is_empty()
+        );
+        // A caller can also supply the public exception set directly.
+        let exceptions = DeniedLocationExceptions {
+            trusted_signer_tbs: BTreeSet::from([malformed.clone()]),
+            ..DeniedLocationExceptions::default()
+        };
+        signer.details.leaf_tbs_hash = Some(malformed);
+        facts.signers = Some(vec![signer.clone()]);
+        assert_eq!(exceptions.matches(&facts, false), None);
+    }
+}
+
+#[test]
+fn learning_process_filter_requires_a_verified_root_or_an_enabled_ancestor() {
+    let v = vars();
+    let root = r"C:\Install\setup.exe";
+    let child = r"C:\Tools\helper.exe";
+    let ancestors = [root.to_owned()];
+    assert!(!CompiledScope::default().matches_process_tree(root, None, &v));
+    for descendants in [false, true] {
+        let scope =
+            scope(json!({"processes": [{"path": "**\\setup.exe", "descendants": descendants}]}));
+        assert!(scope.matches_process_tree(root, None, &v));
+        assert!(!scope.matches_process_tree(child, None, &v));
+        assert_eq!(
+            scope.matches_process_tree(child, Some(&ancestors), &v),
+            descendants
+        );
+    }
 }

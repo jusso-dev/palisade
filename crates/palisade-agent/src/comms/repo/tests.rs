@@ -572,6 +572,26 @@ fn excluded_paths_are_refused_even_when_commanded_and_logged() {
 
 #[test]
 fn an_excluded_request_with_an_allowed_duplicate_is_audited_without_opening_it() {
+    // Other tests install and reload process-wide tracing filters. Capture this
+    // audit at its actual callsite in a process with only this subscriber.
+    const CHILD: &str = "PALISADE_TEST_REPO_REFUSAL_AUDIT";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "comms::repo::tests::an_excluded_request_with_an_allowed_duplicate_is_audited_without_opening_it",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let body = b"MZ synthetic fixture";
     let sha = repo::content_sha256(body);
     let mut files = Files::with(r"C:\Tools\copy.exe", body);
@@ -1552,5 +1572,39 @@ fn given_up_identity_reports_unavailable_and_retries_if_offline() {
     assert_eq!(
         *server.unavailable.borrow(),
         vec![IdentityUnavailable { sha256: sa }]
+    );
+}
+
+#[test]
+fn collect_diagnostics_without_collector_refuses_upload() {
+    use palisade_proto::comms::repo::DiagnosticsRequest;
+    let req_id = Uuid7::from_str("019a0000-0000-7000-8000-000000000099").unwrap();
+    let cmd = Command::CollectDiagnostics(DiagnosticsRequest {
+        id: req_id,
+        include_etl: false,
+        etl_duration_s: 60,
+        include_policy: false,
+        redact_pii: true,
+        support_public_key: None,
+        max_size: 4 * 1024 * 1024,
+        reason: Text::new("support ticket #42").unwrap(),
+        requested_by: Text::new("ops@example.com").unwrap(),
+    });
+
+    // Without a collector configured, the agent refuses cleanly.
+    let server_unwired = FakeServer::default();
+    let mut unwired = RepoSync::new(
+        Outbox::new(lib()),
+        FileUploadPolicy::default(),
+        Files::default(),
+    );
+    block_on(unwired.handle(std::slice::from_ref(&cmd), &server_unwired, Instant::now()));
+    assert_eq!(server_unwired.chunks.get(), 0);
+    assert_eq!(
+        server_unwired.refused.borrow().as_slice(),
+        &[FileRefused {
+            request_id: req_id,
+            reason: RefusalReason::NotAllowed,
+        }]
     );
 }

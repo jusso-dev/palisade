@@ -1,9 +1,10 @@
 //! Production subscriptions. A failed callback latches its channel before any
 //! later callback can persist a cursor. The worker reopens it from disk.
 use super::{
-    capture_channels,
+    capture_channels_for,
+    channel_mgmt::{ChannelManager, WindowsChannelConfigBackend},
     correlate::{DEFAULT_RATE, RateLimiter},
-    ingest::Ingest,
+    ingest::{Ingest, LagMonitor, LagSample},
     journal::{Journal, Observation},
 };
 use crate::ffi::eventlog::{self, Record, Subscription};
@@ -76,6 +77,7 @@ struct Collection {
     next_scan: Instant,
     status: Option<String>,
     ingest: Ingest,
+    lag: LagMonitor,
 }
 impl Collection {
     fn new(
@@ -83,6 +85,25 @@ impl Collection {
         config: crate::config::EventLogConfig,
         uploader: Arc<dyn Uploader>,
     ) -> io::Result<Self> {
+        let state_path = path.with_file_name("channel-state.json");
+        match ChannelManager::load(&state_path) {
+            Ok(mut mgr) => match mgr.apply(&WindowsChannelConfigBackend, &config) {
+                Ok(report) => {
+                    for warning in &report.warnings {
+                        tracing::warn!(warning = %warning, "event-log channel configuration warning");
+                    }
+                    if let Err(e) = mgr.save(&state_path) {
+                        tracing::warn!(error = %e, "could not persist pre-Palisade channel state");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not apply CI event-log channel settings");
+                }
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "could not load pre-Palisade channel state");
+            }
+        }
         Ok(Self {
             config,
             db: open(path)?,
@@ -96,6 +117,7 @@ impl Collection {
             next_scan: Instant::now(),
             status: None,
             ingest: Ingest::new().map_err(io::Error::other)?,
+            lag: LagMonitor::default(),
         })
     }
     fn subscribe(&self, channel: &str) -> io::Result<Active> {
@@ -156,7 +178,7 @@ impl Collection {
     }
 
     fn refresh_installed(&mut self, installed: &[String]) -> io::Result<Option<String>> {
-        let (channels, mut issues) = capture_channels(installed);
+        let (channels, mut issues) = capture_channels_for(installed, &self.config);
         // A previously live channel which vanishes has an observation gap.
         // Record that interruption exactly once before retiring the handle.
         let retired = self
@@ -262,6 +284,7 @@ impl Runtime {
         pipeline: &mut Pipeline,
         utc: i64,
         mono: u64,
+        stopping: impl Fn() -> bool,
     ) -> io::Result<Option<String>> {
         if Instant::now() < self.next {
             return Ok(self.status.clone());
@@ -278,13 +301,39 @@ impl Runtime {
             .as_mut()
             .ok_or_else(|| io::Error::other("native collection not initialized"))?;
         self.status = c.refresh().unwrap_or_else(|e| Some(e.to_string()));
-        if let Err(e) =
-            c.db.pump(pipeline, &mut c.ingest, &mut self.intake, utc, mono)
-        {
+        if let Err(e) = c.db.pump(
+            pipeline,
+            &mut c.ingest,
+            &mut self.intake,
+            utc,
+            mono,
+            &stopping,
+        ) {
             if c.db.has_prepared()? {
                 return Err(e);
             }
             self.status = Some(format!("native event projection: {e}"));
+        }
+        if stopping() {
+            return Ok(self.status.clone());
+        }
+        if let Ok(depth) = c.db.pending_depth()
+            && let Some(now_utc) = palisade_proto::events::Timestamp::from_unix_micros(utc)
+        {
+            let sample = LagSample {
+                channel: None,
+                source: None,
+                queue_depth: depth,
+                bookmark_lag_records: 0,
+                now_monotonic_micros: mono,
+                now_utc,
+            };
+            if let Some(lag_event) = c.lag.build_if_lagging(&sample, &mut self.intake)
+                && let Ok(Ok(record)) = pipeline.prepare_native(lag_event, mono)
+                && pipeline.commit_native(record).unwrap_or(false)
+            {
+                c.lag.record_emitted(mono);
+            }
         }
         self.next = Instant::now() + Duration::from_millis(100);
         Ok(self.status.clone())
@@ -308,7 +357,10 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let mut collection = Collection::new(
             &root.join("journal.db"),
-            crate::config::EventLogConfig { backfill_days: 0 },
+            crate::config::EventLogConfig {
+                backfill_days: 0,
+                ..Default::default()
+            },
             Arc::new(LiveEventUploader::new()),
         )
         .unwrap();

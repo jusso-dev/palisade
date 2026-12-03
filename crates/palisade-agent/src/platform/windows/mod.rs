@@ -26,4 +26,18 @@ pub(crate) use process::DiagnosticProcesses;
 pub use process::WindowsProcesses;
 pub use registry::{WindowsRegistry, domain, hostname, os_version};
 
+/// Windows per-user known-folder resolver backed by [`WindowsRegistry`] and
+/// [`crate::platform::StdEnvironment`] (#70).
+pub type WindowsUserFolderResolver =
+    crate::platform::RegistryUserFolderResolver<WindowsRegistry, crate::platform::StdEnvironment>;
+
+/// Builds the default [`WindowsUserFolderResolver`].
+#[must_use]
+pub fn user_folder_resolver() -> WindowsUserFolderResolver {
+    crate::platform::RegistryUserFolderResolver::new(
+        WindowsRegistry,
+        crate::platform::StdEnvironment::capture(),
+    )
+}
+
 use super::io_error as os_error;

@@ -34,7 +34,9 @@ pub(crate) fn process_user(
     let user = events::User {
         sid: p.token.user_sid.as_deref().and_then(|sid| sid.parse().ok()),
         session_id: p.session_id,
+        logon_id: p.logon_id.or(p.token.logon_id),
         session: connection,
+        is_admin: p.token.is_admin(),
         elevated: p.token.elevated,
         ..events::User::default()
     };
@@ -78,6 +80,46 @@ pub struct ImageLoad {
     pub time: UtcTime,
 }
 
+/// The kind of file-system activity observed via `Kernel-File` (#59, #60, #70).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileOperation {
+    /// A file was created or opened for creation.
+    Create,
+    /// Data was written to a file.
+    Write,
+    /// A file was renamed or moved.
+    Rename,
+    /// A file was marked or unlinked for deletion.
+    Delete,
+}
+
+/// A file create, write, rename, or delete observed through `Kernel-File` with
+/// writing-process attribution (#59, #60 `writer`, #70 `written_by_window_process`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileActivity {
+    /// What happened to the file.
+    pub operation: FileOperation,
+    /// The writing process identity (PID + creation timestamp), when the
+    /// process tree could prove which incarnation acted.
+    pub writer: Option<ProcessKey>,
+    /// The verified writer PID, or the ETW header PID when the writer is unknown.
+    pub writer_pid: u32,
+    /// The image path of the writing process (normalised when known).
+    pub writer_image: Option<String>,
+    /// The file path as reported by the kernel (usually an NT device path).
+    pub path: String,
+    /// The file path with its device resolved to a drive, where possible.
+    pub path_normalised: Option<String>,
+    /// For renames, the previous path before the rename when known.
+    pub previous_path: Option<String>,
+    /// For renames, the previous path normalised when known.
+    pub previous_path_normalised: Option<String>,
+    /// For writes, the I/O byte count when reported.
+    pub io_size: Option<u32>,
+    /// When the activity was logged.
+    pub time: UtcTime,
+}
+
 /// An event from the process monitor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TelemetryEvent {
@@ -90,6 +132,8 @@ pub enum TelemetryEvent {
     },
     /// A process stopped.
     ProcessStop {
+        /// The stop record supplied the creation time, identifying the exact instance.
+        keyed: bool,
         /// The process.
         process: Box<ProcInfo>,
     },
@@ -105,6 +149,9 @@ pub enum TelemetryEvent {
         /// The process that created it.
         creator: ProcessKey,
     },
+    /// A file create, write, rename, or delete from `Kernel-File` with
+    /// writer-process attribution (#59, #60, #70).
+    FileActivity(FileActivity),
 }
 
 /// Counters shared by the monitor and its health report.
@@ -112,12 +159,18 @@ pub enum TelemetryEvent {
 pub struct Counters {
     /// Events the sink could not accept.
     pub dropped: AtomicU64,
-    /// Raw records the consumer could not queue for decoding.
+    /// Raw records refused by the queue or discarded from it at shutdown.
     pub queue_dropped: AtomicU64,
     /// Raw records that did not decode.
     pub decode_errors: AtomicU64,
     /// Events the OS reports as lost from the session.
     pub os_lost: AtomicU64,
+    /// Selected records offered to the raw queue.
+    pub received: AtomicU64,
+    /// Selected records successfully decoded and handled, including filtered outputs.
+    pub decoded: AtomicU64,
+    /// Provider, event ID and version of the latest rejected record. No payload data.
+    pub last_rejected: std::sync::Mutex<Option<(u128, u16, u8)>>,
     /// Events emitted.
     pub emitted: AtomicU64,
 }
@@ -139,6 +192,10 @@ pub trait TelemetrySink: Send + Sync {
     /// Offers an event. Returns `false` if it was not accepted; the caller
     /// counts the drop.
     fn offer(&self, event: TelemetryEvent) -> bool;
+
+    /// Notifies the sink of a Windows session lifecycle transition (used by
+    /// `logon_grace` on multi-session hosts, #68).
+    fn on_session_change(&self, _change: crate::control::SessionChange, _session_id: u32) {}
 }
 
 /// A bounded channel, for tests.
@@ -183,6 +240,10 @@ impl TelemetrySink for DiscardSink {
 impl<T: TelemetrySink + ?Sized> TelemetrySink for Arc<T> {
     fn offer(&self, event: TelemetryEvent) -> bool {
         (**self).offer(event)
+    }
+
+    fn on_session_change(&self, change: crate::control::SessionChange, session_id: u32) {
+        (**self).on_session_change(change, session_id);
     }
 }
 
@@ -252,6 +313,7 @@ fn process_arch(p: &ProcInfo) -> Option<events::ProcessArch> {
 pub fn start_fields(p: &ProcInfo, parent: Option<ProcessKey>) -> Process {
     let own = parent_fields(p);
     Process {
+        creator_key: p.creator.and_then(|key| Name::new(key_text(key)).ok()),
         pid: own.pid,
         process_arch: process_arch(p),
         emulated: p.machine.map(|m| m.emulated),
@@ -365,7 +427,10 @@ mod tests {
             arch: Architecture::X64,
             emulated: true,
         });
+        c.creator = Some(key(1));
         let start = start_fields(&c, c.parent);
+        assert_eq!(start.creator_key.as_ref().unwrap().as_str(), "1-1");
+        assert_eq!(start.parent.as_ref().unwrap().pid, Some(2));
         assert_eq!(start.process_arch, Some(events::ProcessArch::X64));
         assert_eq!(start.emulated, Some(true));
         t.insert(c);

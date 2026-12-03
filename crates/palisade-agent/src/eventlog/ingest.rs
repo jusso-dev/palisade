@@ -25,7 +25,10 @@
 use std::collections::VecDeque;
 
 use palisade_core::platform::UtcTime;
-use palisade_proto::events::{Event, EventType, Process, Sha256Hex, SourceKind};
+use palisade_proto::events::{
+    AgentInfo, Category, Description, Event, EventType, HealthStatus, Name, Outcome, Process,
+    Sha256Hex, Source as EventSource, SourceKind, Timestamp, Token,
+};
 use palisade_proto::mapping::{Envelope, MapError, MappingSet};
 
 use super::Source;
@@ -285,7 +288,7 @@ impl Ingest {
                     script_sha256: blk.content_sha256,
                 })
                 .collect(),
-            Source::Security => vec![PendingEmit {
+            Source::Security | Source::System => vec![PendingEmit {
                 kind,
                 group: Group {
                     record: decoded.record,
@@ -469,7 +472,203 @@ const fn source_kind(source: Source) -> SourceKind {
         Source::RuleCollection => SourceKind::OsLegacyRuleCollection,
         Source::PowerShell => SourceKind::OsPowershell,
         Source::Security => SourceKind::OsSecurity,
+        Source::System => SourceKind::OsSystem,
     }
+}
+
+/// Thresholds controlling `agent.ingest.lagging` backpressure alerts (#207).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LagThresholds {
+    /// Emit `agent.ingest.lagging` when pending raw + outbox depth reaches this count.
+    pub max_queue_depth: u64,
+    /// Emit `agent.ingest.lagging` when bookmark lag reaches this many records.
+    pub max_bookmark_lag: u64,
+    /// Minimum monotonic interval between consecutive `agent.ingest.lagging`
+    /// emissions (microseconds), preventing alert floods under sustained load.
+    pub cooldown_micros: u64,
+}
+
+impl Default for LagThresholds {
+    fn default() -> Self {
+        Self {
+            max_queue_depth: 2_048,
+            max_bookmark_lag: 5_000,
+            cooldown_micros: 60_000_000,
+        }
+    }
+}
+
+/// Point-in-time observation of event-log ingest backpressure (#207).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LagSample<'a> {
+    /// Lagging channel name, if a specific channel is identified.
+    pub channel: Option<&'a str>,
+    /// Source kind associated with the lagging channel, if any.
+    pub source: Option<Source>,
+    /// Pending queue depth (raw + outbox records awaiting projection/delivery).
+    pub queue_depth: u64,
+    /// Estimated bookmark lag in records behind the channel head.
+    pub bookmark_lag_records: u64,
+    /// Current monotonic timestamp in microseconds.
+    pub now_monotonic_micros: u64,
+    /// Current UTC timestamp (from the agent clock).
+    pub now_utc: Timestamp,
+}
+
+/// Tracks event-log ingest backpressure and emits rate-limited
+/// `agent.ingest.lagging` events when bookmark lag or queue depth crosses
+/// configured thresholds (#207).
+#[derive(Clone, Debug)]
+pub struct LagMonitor {
+    thresholds: LagThresholds,
+    last_emitted_monotonic: Option<u64>,
+    emitted: u64,
+}
+
+impl Default for LagMonitor {
+    fn default() -> Self {
+        Self::new(LagThresholds::default())
+    }
+}
+
+impl LagMonitor {
+    /// Creates a lag monitor with the given thresholds.
+    #[must_use]
+    pub const fn new(thresholds: LagThresholds) -> Self {
+        Self {
+            thresholds,
+            last_emitted_monotonic: None,
+            emitted: 0,
+        }
+    }
+
+    /// Number of `agent.ingest.lagging` events accepted by the sink.
+    #[must_use]
+    pub const fn emitted(&self) -> u64 {
+        self.emitted
+    }
+
+    /// Evaluates `sample` against thresholds and cooldown. When lagging and not
+    /// in cooldown, constructs a canonical `agent.ingest.lagging` [`Event`] and
+    /// offers it to `sink`. Returns `true` if an event was emitted and accepted.
+    pub fn check(
+        &mut self,
+        sample: &LagSample<'_>,
+        envelopes: &mut dyn EnvelopeSource,
+        sink: &mut dyn EventSink,
+    ) -> bool {
+        let Some(event) = self.build_if_lagging(sample, envelopes) else {
+            return false;
+        };
+        if sink.offer(event) {
+            self.last_emitted_monotonic = Some(sample.now_monotonic_micros);
+            self.emitted = self.emitted.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evaluates `sample` against thresholds and cooldown, returning the
+    /// canonical `agent.ingest.lagging` [`Event`] without mutating emission
+    /// state until [`Self::record_emitted`] is called (or via [`Self::check`]).
+    #[must_use]
+    pub fn build_if_lagging(
+        &self,
+        sample: &LagSample<'_>,
+        envelopes: &mut dyn EnvelopeSource,
+    ) -> Option<Event> {
+        let queue_exceeded = self.thresholds.max_queue_depth > 0
+            && sample.queue_depth >= self.thresholds.max_queue_depth;
+        let lag_exceeded = self.thresholds.max_bookmark_lag > 0
+            && sample.bookmark_lag_records >= self.thresholds.max_bookmark_lag;
+        if !queue_exceeded && !lag_exceeded {
+            return None;
+        }
+        if let Some(prev) = self.last_emitted_monotonic
+            && sample.now_monotonic_micros.saturating_sub(prev) < self.thresholds.cooldown_micros
+        {
+            return None;
+        }
+        let envelope = envelopes.next();
+        build_lagging_event(sample, envelope)
+    }
+
+    /// Marks an `agent.ingest.lagging` event emitted at `now_monotonic_micros`.
+    pub const fn record_emitted(&mut self, now_monotonic_micros: u64) {
+        self.last_emitted_monotonic = Some(now_monotonic_micros);
+        self.emitted = self.emitted.saturating_add(1);
+    }
+}
+
+fn build_lagging_event(sample: &LagSample<'_>, envelope: Envelope) -> Option<Event> {
+    let channel_note = sample.channel.unwrap_or("eventlog");
+    let desc_text = format!(
+        "event-log ingest lagging on {channel_note} (queue_depth={}, bookmark_lag_records={})",
+        sample.queue_depth, sample.bookmark_lag_records
+    );
+    let description = Description::new(desc_text.chars().take(1024).collect::<String>()).ok()?;
+    let action = "lagging".parse::<Token>().ok()?;
+    let source = sample.source.map(|src| EventSource {
+        kind: source_kind(src),
+        event_id: None,
+        record_id: None,
+        channel: sample
+            .channel
+            .and_then(|c| Name::new(c.chars().take(256).collect::<String>()).ok()),
+        activity_id: None,
+        format: None,
+        rule_name: None,
+    });
+    Some(Event {
+        schema_version: palisade_proto::events::CURRENT,
+        event_id: envelope.event_id,
+        event_type: EventType::AgentIngestLagging,
+        category: Category::Agent,
+        action,
+        outcome: Outcome::Info,
+        severity: EventType::AgentIngestLagging.default_severity(),
+        mode: None,
+        description,
+        ts: sample.now_utc,
+        ts_agent_monotonic: envelope.ts_agent_monotonic,
+        clock_synced: envelope.clock_synced,
+        clock_skew_ms: envelope.clock_skew_ms,
+        time_source: None,
+        local_ts: None,
+        tenant_id: envelope.tenant_id,
+        host: envelope.host,
+        user: None,
+        policy: None,
+        seq: envelope.seq,
+        prev_hash: envelope.prev_hash,
+        labels: envelope.labels,
+        source,
+        process: None,
+        file: None,
+        script: None,
+        native: None,
+        agent: Some(AgentInfo {
+            health: Some(HealthStatus::Degraded),
+            ingest_lag_records: Some(sample.bookmark_lag_records),
+            ingest_queue_depth: Some(sample.queue_depth),
+            ..Default::default()
+        }),
+        network: None,
+        device: None,
+        registry: None,
+        elevation: None,
+        approval: None,
+        admin: None,
+        identity: None,
+        audit_policy: None,
+        restriction: None,
+        probe: None,
+        fim: None,
+        aggregate: None,
+        learning: None,
+        mode_change: None,
+    })
 }
 
 /// Adds what the process tree knows about the event's process, keeping
@@ -1135,5 +1334,103 @@ mod tests {
         });
         assert!(sink.0.is_empty());
         assert_eq!(ingest.stats().suppressed_duplicates, 1);
+    }
+
+    #[test]
+    fn lag_monitor_emits_validated_backpressure_event_with_cooldown() {
+        let mut monitor = LagMonitor::new(LagThresholds {
+            max_queue_depth: 100,
+            max_bookmark_lag: 500,
+            cooldown_micros: 10_000_000,
+        });
+        let mut env = Envelopes(0);
+        let mut sink = Sink::default();
+        let ts = Timestamp::parse_utc("2026-11-24T03:15:22Z").unwrap();
+
+        // Below both thresholds -> no event.
+        assert!(!monitor.check(
+            &LagSample {
+                channel: Some("Security"),
+                source: Some(Source::Security),
+                queue_depth: 99,
+                bookmark_lag_records: 499,
+                now_monotonic_micros: 1_000_000,
+                now_utc: ts,
+            },
+            &mut env,
+            &mut sink,
+        ));
+        assert!(sink.0.is_empty());
+
+        // Crosses queue depth threshold -> emits canonical agent.ingest.lagging.
+        assert!(monitor.check(
+            &LagSample {
+                channel: Some("Security"),
+                source: Some(Source::Security),
+                queue_depth: 120,
+                bookmark_lag_records: 25,
+                now_monotonic_micros: 2_000_000,
+                now_utc: ts,
+            },
+            &mut env,
+            &mut sink,
+        ));
+        assert_eq!(sink.0.len(), 1);
+        assert_eq!(monitor.emitted(), 1);
+        let ev = &sink.0[0];
+        assert_eq!(ev.event_type, EventType::AgentIngestLagging);
+        assert_eq!(ev.category, Category::Agent);
+        assert_eq!(ev.outcome, Outcome::Info);
+        assert!(
+            ev.validate().is_ok(),
+            "validation failed: {:?}",
+            ev.validate()
+        );
+        let agent = ev.agent.as_ref().unwrap();
+        assert_eq!(agent.health, Some(HealthStatus::Degraded));
+        assert_eq!(agent.ingest_queue_depth, Some(120));
+        assert_eq!(agent.ingest_lag_records, Some(25));
+        assert_eq!(
+            ev.source
+                .as_ref()
+                .and_then(|s| s.channel.as_ref())
+                .map(Name::as_str),
+            Some("Security")
+        );
+
+        // Within cooldown -> suppressed even if bookmark lag spikes.
+        assert!(!monitor.check(
+            &LagSample {
+                channel: Some("Security"),
+                source: Some(Source::Security),
+                queue_depth: 50,
+                bookmark_lag_records: 6_000,
+                now_monotonic_micros: 11_999_999,
+                now_utc: ts,
+            },
+            &mut env,
+            &mut sink,
+        ));
+        assert_eq!(sink.0.len(), 1);
+
+        // After cooldown expires -> bookmark lag emits second alert.
+        assert!(monitor.check(
+            &LagSample {
+                channel: Some("System"),
+                source: Some(Source::System),
+                queue_depth: 50,
+                bookmark_lag_records: 6_000,
+                now_monotonic_micros: 12_000_000,
+                now_utc: ts,
+            },
+            &mut env,
+            &mut sink,
+        ));
+        assert_eq!(sink.0.len(), 2);
+        assert_eq!(monitor.emitted(), 2);
+        assert_eq!(
+            sink.0[1].agent.as_ref().unwrap().ingest_lag_records,
+            Some(6_000)
+        );
     }
 }

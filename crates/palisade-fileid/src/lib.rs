@@ -4,8 +4,12 @@
 #![warn(clippy::indexing_slicing)]
 #![cfg_attr(test, allow(clippy::indexing_slicing))]
 
+pub mod archive;
 pub mod authenticode;
 pub mod catalog;
+#[cfg(all(windows, feature = "file-security"))]
+#[path = "win/security.rs"]
+pub mod file_security;
 pub mod filetype;
 pub mod fsctx;
 pub mod hash;

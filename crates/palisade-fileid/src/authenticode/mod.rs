@@ -188,7 +188,7 @@ pub use trust::{
 };
 pub use validity::{
     CertificateOptions, ChainRevocation, ErrorIgnoreFlags, ExpiryPolicy, IgnoreFlag, RelaxedCheck,
-    SignatureValidity, TimeValidity, ValidityContext, ValidityPolicy, ValidityReport,
+    SignatureValidity, SignerIssue, TimeValidity, ValidityContext, ValidityPolicy, ValidityReport,
     ValidityWarning, evaluate_validity, status_error,
 };
 pub use verify::{

@@ -17,6 +17,7 @@ Appears at: `/policy/perf`.
 | `by_device_class` | map of [`PerfBudgets`](perf-budgets.md) | no |  | keys: one of `workstation`, `server`, `multi_session` | 1.0.0 | Per-device-class overrides, applied on top of the policy-wide fields above. |
 | `cpu_avg_pct` | [`CpuPercent`](types.md#cpupercent) | no |  |  | 1.0.0 | Steady-state average CPU target over 5 minutes, in percent (`0.01` to `100`). |
 | `cpu_burst_pct` | [`CpuPercent`](types.md#cpupercent) | no |  |  | 1.0.0 | Maximum CPU share background work may use while running, in percent (`0.01` to `100`, at least `cpu_avg_pct`). |
+| `cpu_hard_cap_pct` | [`CpuPercent`](types.md#cpupercent) | no |  |  | 1.0.0 | Optional OS-enforced hard CPU ceiling for the agent process tree (Windows Job Object `JOB_OBJECT_CPU_RATE_CONTROL`), in percent (`0.01` to `100`, at least `cpu_avg_pct`). Acts as a coarse backstop alongside cooperative pacing; unset disables the hard ceiling. |
 | `disk_space_min_free_mb` | integer | no |  | 0 to 1048576; format `uint32` | 1.0.0 | Minimum free space on the agent's data volume before background work pauses, in MB (`0` to `1048576`). |
 | `io_read_mbps_background` | integer | no |  | 1 to 10000; format `uint32` | 1.0.0 | Maximum background read rate for inventory and consistency scans, in MB/s (`1` to `10000`). |
 | `memory_hard_mb` | integer | no |  | at least 17; format `uint32` | 1.0.0 | Resident memory threshold above which background work pauses and an alert is raised, in MB (above `memory_soft_mb`). |

@@ -13,6 +13,7 @@ Appears at: `/policy/mode_options/learning`.
 
 | Field | Type | Required | Default | Constraints | Since | Description |
 |---|---|---|---|---|---|---|
+| `auto_promote` | [`AutoPromote`](types.md#autopromote) | no |  |  | 1.0.0 | When learned items are automatically promoted to allow rules through the recommendation guardrails (#69, #75). Default `never`. |
 | `capture_modules` | boolean | no |  |  | 1.0.0 | Also learn the libraries a learned process loads, so an allowed program does not have its own libraries blocked. Unset means `true`. |
 | `extra_denied` | array of string | no |  | at most 64 items | 1.0.0 | More locations that are never learned, as `path.full` wildcard patterns: an object there goes to the not-learned queue. They can only add to the built-in list of denied locations. |
 | `generation_style` | [`GenerationStyle`](types.md#generationstyle) | no | `"recommended_rules"` |  | 1.0.0 | What the recommendations made from the window look like (#74). |

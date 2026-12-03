@@ -84,7 +84,9 @@ fn read_record(process: &Process, key: ProcessKey, command_line: bool) -> Result
     let basic = process
         .basic_information()
         .map_err(|e| os_error(&e, "process basic information"))?;
-    let parent_pid = nt::parent_pid(Record::new(&basic.bytes, basic.base))?;
+    let basic_rec = Record::new(&basic.bytes, basic.base);
+    let parent_pid = nt::parent_pid(basic_rec)?;
+    let peb = nt::peb_base_address(basic_rec).ok().flatten();
     let image_path = process
         .image_path()
         .map_err(|e| os_error(&e, "process image path"))?;
@@ -101,14 +103,34 @@ fn read_record(process: &Process, key: ProcessKey, command_line: bool) -> Result
     } else {
         None
     };
+    let machine = process
+        .machines()
+        .and_then(|(guest, native)| nt::process_machine(guest, native));
+    let cwd = peb
+        .filter(|_| machine.is_none_or(|m| !m.emulated))
+        .and_then(|addr| {
+            let created = process.creation_time().ok()?;
+            Process::current_directory(key.pid, created, addr)
+        });
+    let (is_packaged, package_full_name) = match process.package_full_name() {
+        Ok(Some(name)) => (Some(true), Some(name)),
+        Ok(None) => (Some(false), None),
+        Err(_) => (None, None),
+    };
+    let protection = process
+        .protection()
+        .ok()
+        .and_then(|byte| nt::process_protection(byte).ok());
     Ok(ProcessRecord {
         key,
-        machine: process
-            .machines()
-            .and_then(|(guest, native)| nt::process_machine(guest, native)),
+        machine,
         parent_pid,
         image_path,
         command_line,
+        cwd,
+        is_packaged,
+        package_full_name,
+        protection,
     })
 }
 

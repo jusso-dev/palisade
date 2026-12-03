@@ -1,0 +1,42 @@
+{
+  "os_product_name": "Microsoft® Windows® Operating System",
+  "subject_cn": "Microsoft Windows",
+  "leaves": [
+    {
+      "thumbprint": "d8fb0cc66a08061b42d46d03546f0d42cbc49b7c",
+      "tbs": "d6b2b77c854b37c02fd86ded02cf1fcc9702ba7ae8f94e8d98c1626237ccbb79",
+      "source": "https://msdl.microsoft.com/download/symbols/ntoskrnl.exe/D98DB6A6144f000/ntoskrnl.exe",
+      "source_sha256": "93db70780a95192d13d04b4c3cb49c22a138063adba5c83d4855be02b645fdd0"
+    },
+    {
+      "thumbprint": "3b77db29ac72aa6b5880ecb2ed5ec1ec6601d847",
+      "tbs": "2876efe22da66d0c68fdac2d0cb9529a345d05988377e745dae81e66cb02e3fa",
+      "source": "https://msdl.microsoft.com/download/symbols/ntoskrnl.exe/89F1801D1450000/ntoskrnl.exe",
+      "source_sha256": "500c37f284e4deec92800bf8db3535f463b8a674fac233b761fc544a76cfe75d"
+    },
+    {
+      "thumbprint": "667bba1e1f478221aa65de4f75187a751b03a453",
+      "tbs": "07c33dff24bce3146808bf206d15e43f775dc2605a1eb2df2f3e0becc33905fa",
+      "source": "https://msdl.microsoft.com/download/symbols/ntoskrnl.exe/BB8DB3E81450000/ntoskrnl.exe",
+      "source_sha256": "1dd53f287e2b1ed6b85044cef0d3f55607240319e9c9842bc4b24ae353e55510"
+    },
+    {
+      "thumbprint": "bac13df18b37e808208a39d3a54cce975fac8c1d",
+      "tbs": "9fa37f324d0c37f98018d94c026bcded743db1a2456ed4628a2a316c08a00a97",
+      "source": "https://msdl.microsoft.com/download/symbols/ntoskrnl.exe/51A135D91450000/ntoskrnl.exe",
+      "source_sha256": "5886b3c7a4e8b3eb674af14d13a9e23decf11834af898349ef9121ef9f108a15"
+    },
+    {
+      "thumbprint": "dc91e564d5bc1e3a8e02d6a8508682abea8a2443",
+      "tbs": "10f0231b3d94204d5cf503d000a12f6751f8906c6381da72501b08f5bb3209fa",
+      "source": "https://msdl.microsoft.com/download/symbols/ntoskrnl.exe/A9B4D1FB124a000/ntoskrnl.exe",
+      "source_sha256": "9e65b9c346ffd66460b823808aa959bc9df8c2ed2da1474ffbe30ab30795bfc2"
+    },
+    {
+      "thumbprint": "ad714d3c4b2b794a95441375c954130e9109ef4c",
+      "tbs": "1a188c50bab69f2e6dca9c3ac21c27731a1dbb6360a20c5320037a767189d6ba",
+      "source": "https://msdl.microsoft.com/download/symbols/ntoskrnl.exe/CF576790124a000/ntoskrnl.exe",
+      "source_sha256": "c3a90d17f09907543b5f1ece9daef17a14d1a2b70af56375ad6f7dab493e4286"
+    }
+  ]
+}

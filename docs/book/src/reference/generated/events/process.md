@@ -11,6 +11,7 @@ Appears at: `/process`.
 | Field | Type | Required | Default | Constraints | Since | Description |
 |---|---|---|---|---|---|---|
 | `cmdline` | string | no |  | 1 to 32767 characters | 1.0.0 | The command line. Collected only when permitted, and redacted by default (#228). |
+| `creator_key` | string | no |  | 1 to 256 characters | 1.9.0 | Process key of the observed creator, when its instance could be resolved. |
 | `emulated` | boolean | no |  |  | 1.7.0 | Whether the OS reported this process running under emulation. |
 | `grandparent` | [`ProcessSummary`](process-summary.md) | no |  |  | 1.0.0 | A summary of the grandparent process. |
 | `hashes` | [`Hashes`](hashes.md) | no |  |  | 1.0.0 | The image's digests. |

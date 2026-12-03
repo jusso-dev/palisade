@@ -24,11 +24,18 @@
 #![forbid(unsafe_code)]
 
 pub mod checkin;
+mod clone_policy;
+pub mod deregister;
 pub mod enrol;
 pub mod events;
 pub mod identity;
+#[cfg(any(windows, test))]
+mod integrated_proxy;
 pub mod inventory;
+pub mod key_provider;
+pub mod network;
 mod push;
+pub mod relay;
 pub mod repo;
 mod rpc;
 pub mod subsystem;
@@ -38,7 +45,7 @@ pub mod tls;
 pub mod transport;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -46,7 +53,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use palisade_proto::comms::DeviceFacts;
 use palisade_proto::events::{Name, Text, Timestamp};
-use palisade_proto::pki::{PublicKey, SkewTolerance, TrustAnchor, TrustSet};
+use palisade_proto::pki::{PublicKey, SignedTrustSet, SkewTolerance, TrustAnchor, TrustSet};
 
 use crate::policy_cache::{PolicyCache, Protector, SharedTrust};
 
@@ -55,12 +62,11 @@ use enrol::{EnrolConfig, EnrolError};
 use identity::{Identity, IdentityStore};
 use transport::{Client, Endpoint, Proxy};
 
-/// The install-time inputs (#223), read from the environment until the
-/// installer writes them into the agent configuration (#57):
+/// Explicit bootstrap inputs (#223) for callers such as the simulator:
 /// `PALISADE_SERVER`, `PALISADE_REGCODE`, `PALISADE_CA_PIN`, and optionally
 /// `PALISADE_PROXY`, `NO_PROXY` and `PALISADE_DATA_DIR`.
 ///
-/// Returns `Ok(None)` when `PALISADE_SERVER` is not set: comms is off.
+/// Returns `Ok(None)` when `PALISADE_SERVER` is absent.
 /// Without `PALISADE_DATA_DIR` the identity goes to
 /// `%ProgramData%\Palisade\data` on Windows, and to a fresh directory under
 /// the system temp directory elsewhere, where nothing outlives the process
@@ -73,48 +79,135 @@ use transport::{Client, Endpoint, Proxy};
 pub fn config_from_env(
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<CommsConfig>, String> {
-    let Some(server) = var("PALISADE_SERVER") else {
+    resolve_config(
+        &var,
+        false,
+        &|_| Ok(None),
+        &crate::config::AgentConfig::default(),
+    )
+}
+
+/// Resume only an existing identity when bootstrap is absent. An explicit
+/// offline install bypasses service and registry transport settings entirely.
+pub(crate) fn host_config(
+    config: &crate::config::AgentConfig,
+    var: &impl Fn(&str) -> Option<String>,
+    installed: &impl Fn(&str) -> Result<Option<String>, String>,
+) -> Result<Option<CommsConfig>, String> {
+    if config.offline {
         return Ok(None);
+    }
+    let resume = cfg!(windows)
+        || var("PALISADE_DATA_DIR").is_some()
+        || installed("PALISADE_DATA_DIR")?.is_some();
+    resolve_config(var, resume, installed, config)
+}
+
+fn resolve_config(
+    var: &impl Fn(&str) -> Option<String>,
+    resume_enrolled: bool,
+    installed: &impl Fn(&str) -> Result<Option<String>, String>,
+    config: &crate::config::AgentConfig,
+) -> Result<Option<CommsConfig>, String> {
+    let setting = |name: &str| {
+        let live = if name == "NO_PROXY" {
+            var(name).or_else(|| var("no_proxy"))
+        } else {
+            var(name)
+        };
+        live.map_or_else(|| installed(name), |value| Ok(Some(value)))
     };
-    let server = Endpoint::parse(&server)?;
-    let pin = var("PALISADE_CA_PIN")
-        .ok_or_else(|| "PALISADE_CA_PIN is required with PALISADE_SERVER".to_owned())?;
-    let ca_pin = enrol::parse_pin(&pin)?;
-    let proxy = var("PALISADE_PROXY")
+    let bootstrap = match var("PALISADE_SERVER") {
+        Some(server) => {
+            let endpoint = Endpoint::parse(&server).map_err(|e| format!("PALISADE_SERVER: {e}"))?;
+            let pin = var("PALISADE_CA_PIN")
+                .ok_or_else(|| "PALISADE_CA_PIN is required with PALISADE_SERVER".to_owned())?;
+            Some((endpoint, enrol::parse_pin(&pin)?))
+        }
+        None if resume_enrolled => None,
+        None => return Ok(None),
+    };
+    let data_dir = resolve_data_dir(setting("PALISADE_DATA_DIR")?, var)?;
+    if bootstrap.is_none()
+        && !data_dir
+            .join(identity::IDENTITY_FILE)
+            .try_exists()
+            .map_err(|e| format!("cannot inspect the device identity: {e}"))?
+    {
+        return Ok(None);
+    }
+    let proxy = setting("PALISADE_PROXY")?
         .map(|p| Proxy::parse(&p))
         .transpose()?;
-    let no_proxy: Vec<String> = var("NO_PROXY")
-        .or_else(|| var("no_proxy"))
+    let no_proxy: Vec<String> = setting("NO_PROXY")?
         .map(|v| v.split(',').map(str::to_owned).collect())
         .unwrap_or_default();
-    let data_dir = data_dir(&var)?;
-    let enrol = var("PALISADE_REGCODE").map(|code| EnrolConfig {
-        server: server.clone(),
-        code,
-        ca_pin,
-        no_proxy: no_proxy.clone(),
-        proxy: proxy
-            .clone()
-            .filter(|_| !transport::bypasses(&no_proxy, &server.host)),
+    let crypto_profile = setting("PALISADE_CRYPTO_PROFILE")?
+        .map(|v| v.parse::<tls::CryptoProfile>())
+        .transpose()?
+        .unwrap_or(config.crypto.profile);
+    let trust_mode = setting("PALISADE_TRANSPORT_TRUST")?
+        .map(|v| v.parse::<tls::TrustMode>())
+        .transpose()?
+        .unwrap_or(config.transport.trust);
+    let require_hardware_key = match setting("PALISADE_REQUIRE_HARDWARE_KEY")?.as_deref() {
+        None | Some("false" | "0") => false,
+        Some("true" | "1") => true,
+        Some(_) => {
+            return Err("PALISADE_REQUIRE_HARDWARE_KEY: expected `true` or `false`".to_owned());
+        }
+    };
+    let enrol = bootstrap.and_then(|(server, ca_pin)| {
+        let code = var("PALISADE_REGCODE")?;
+        Some(EnrolConfig {
+            proxy: proxy
+                .clone()
+                .filter(|_| !transport::bypasses(&no_proxy, &server.host)),
+            server,
+            code,
+            ca_pin,
+            no_proxy: no_proxy.clone(),
+            crypto_profile,
+            trust_mode,
+            require_hardware_key,
+        })
     });
     Ok(Some(CommsConfig {
         data_dir,
         enrol,
         proxy,
         no_proxy,
+        crypto_profile,
+        trust_mode,
+        require_hardware_key,
     }))
 }
 
 /// Where the device identity (and the break-glass state, #222) lives:
-/// `PALISADE_DATA_DIR`, else `%ProgramData%\Palisade\data` on Windows, else
-/// a fresh directory under the system temp directory.
+/// The explicit process setting wins. Windows then checks the live service's
+/// store path and the migrated install setting before using ProgramData.
+/// Other platforms default to a process-specific temporary directory.
 ///
 /// # Errors
 ///
-/// A `ProgramData` that is not an absolute path.
+/// An unreadable or empty store location, or a relative path on Windows.
 pub fn data_dir(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
-    Ok(match var("PALISADE_DATA_DIR") {
-        Some(d) => PathBuf::from(d),
+    let dir = match var("PALISADE_DATA_DIR") {
+        Some(dir) => Some(dir),
+        None => installed_transport("PALISADE_DATA_DIR")?,
+    };
+    resolve_data_dir(dir, &var)
+}
+
+fn resolve_data_dir(
+    custom: Option<String>,
+    var: &impl Fn(&str) -> Option<String>,
+) -> Result<PathBuf, String> {
+    Ok(match custom {
+        Some(d) if !d.is_empty() && (!cfg!(windows) || std::path::Path::new(&d).is_absolute()) => {
+            PathBuf::from(d)
+        }
+        Some(_) => return Err("PALISADE_DATA_DIR must be an absolute path".into()),
         None if cfg!(windows) => {
             crate::config::install_path(var("ProgramData").as_deref().map(std::ffi::OsStr::new))
                 .map_err(|e| e.to_string())?
@@ -126,8 +219,63 @@ pub fn data_dir(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String>
     })
 }
 
+// SCM passes the agent its own Environment. Watchdog, recovery and installer
+// commands run separately, so they must look up the same store location.
+#[cfg(windows)]
+pub(crate) fn installed_transport(name: &str) -> Result<Option<String>, String> {
+    read_installed_transport(&crate::platform::windows::WindowsRegistry, name)
+}
+
+#[cfg(any(windows, test))]
+fn read_installed_transport(
+    registry: &dyn palisade_core::platform::Registry,
+    name: &str,
+) -> Result<Option<String>, String> {
+    use palisade_core::platform::{Hive, RegistryValue};
+
+    if name == "PALISADE_DATA_DIR" {
+        let block = registry
+            .value(
+                Hive::LocalMachine,
+                r"SYSTEM\CurrentControlSet\Services\PalisadeAgent",
+                "Environment",
+            )
+            .map_err(|e| e.to_string())?;
+        match block {
+            Some(RegistryValue::MultiString(entries)) => {
+                let mut dirs = entries
+                    .iter()
+                    .filter_map(|entry| entry.split_once('='))
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+                if let Some((_, dir)) = dirs.next() {
+                    if dirs.next().is_some() {
+                        return Err("duplicate PALISADE_DATA_DIR in service Environment".into());
+                    }
+                    return Ok(Some(dir.to_owned()));
+                }
+            }
+            None => {}
+            _ => return Err("invalid service Environment type".into()),
+        }
+    }
+    match registry
+        .value(Hive::LocalMachine, crate::bootstrap::SETTINGS_KEY, name)
+        .map_err(|e| e.to_string())?
+    {
+        Some(RegistryValue::String(value)) => Ok((!value.is_empty()).then_some(value)),
+        None => Ok(None),
+        _ => Err(format!("invalid installed {name} type")),
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn installed_transport(_: &str) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
 /// What the comms subsystem is configured with.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CommsConfig {
     /// Where the identity file lives.
     pub data_dir: PathBuf,
@@ -137,6 +285,12 @@ pub struct CommsConfig {
     pub proxy: Option<Proxy>,
     /// Hosts that bypass the proxy.
     pub no_proxy: Vec<String>,
+    /// TLS cipher suite & key exchange profile (`default` | `asd-strict`, #223).
+    pub crypto_profile: tls::CryptoProfile,
+    /// Server certificate trust mode (`pinned` | `pinned+os`, #223).
+    pub trust_mode: tls::TrustMode,
+    /// Refuse to fall back to software keys when hardware TPM 2.0 protection is unavailable (#223).
+    pub require_hardware_key: bool,
 }
 
 /// Why [`load_or_enrol`] or [`context`] could not produce a check-in context.
@@ -168,9 +322,27 @@ impl std::fmt::Display for StartError {
 impl std::error::Error for StartError {}
 
 /// The facts the agent reports at enrolment. Development builds report
-/// what they can; the platform layer fills in the rest (#60).
+/// what they can; the platform layer fills in the rest (#60, #68).
 #[must_use]
 pub fn device_facts(hostname: &str) -> Option<DeviceFacts> {
+    device_facts_with_roles(hostname, &[])
+}
+
+/// The facts the agent reports at enrolment, including detected Windows Server
+/// roles (#68).
+#[must_use]
+pub fn device_facts_with_roles(
+    hostname: &str,
+    roles: &[palisade_proto::comms::ServerRole],
+) -> Option<DeviceFacts> {
+    let server_roles = palisade_proto::events::BoundedVec::new(
+        roles
+            .iter()
+            .copied()
+            .take(palisade_proto::comms::MAX_SERVER_ROLES)
+            .collect(),
+    )
+    .ok()?;
     Some(DeviceFacts {
         hostname: Text::new(hostname).ok()?,
         fqdn: None,
@@ -182,6 +354,7 @@ pub fn device_facts(hostname: &str) -> Option<DeviceFacts> {
         macs: palisade_proto::events::BoundedVec::default(),
         domain: None,
         agent_version: Text::new(env!("CARGO_PKG_VERSION")).ok()?,
+        server_roles,
     })
 }
 
@@ -198,7 +371,14 @@ pub async fn load_or_enrol(
     now: Timestamp,
 ) -> Result<(Identity, IdentityStore), StartError> {
     let store = IdentityStore::new(&config.data_dir, protector);
-    load_or_enrol_with_store(config, store, facts, now).await
+    let provider = key_provider::PlatformKeyProvider {
+        require_hardware: config.require_hardware_key
+            || config
+                .enrol
+                .as_ref()
+                .is_some_and(|enrol| enrol.require_hardware_key),
+    };
+    load_or_enrol_with_store(config, store, facts, now, &provider).await
 }
 
 async fn load_or_enrol_with_store(
@@ -206,23 +386,63 @@ async fn load_or_enrol_with_store(
     store: IdentityStore,
     facts: DeviceFacts,
     now: Timestamp,
+    provider: &dyn key_provider::DeviceKeyProvider,
 ) -> Result<(Identity, IdentityStore), StartError> {
+    let origin = store.image_origin();
+    // Service startup and standalone --enrol can race on a clone's first boot.
+    // Serialise the claim before either process can consume its registration code.
+    let _claim = if matches!(
+        &origin,
+        Ok(Some(palisade_proto::comms::ImageOrigin::Template(_)))
+    ) {
+        let dir = config.data_dir.clone();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                std::fs::create_dir_all(&dir)?;
+                crate::policy_cache::store::exclusive(&dir, "clone-enrol.lock")
+            })
+            .await
+            .map_err(|e| StartError::Identity(std::io::Error::other(e)))?
+            .map_err(StartError::Identity)?,
+        )
+    } else {
+        None
+    };
     if let Some(identity) = store.prepare_enrol().map_err(StartError::Identity)? {
         store.finish_enrol().map_err(StartError::Identity)?;
         return Ok((identity, store));
     }
     let enrol = config.enrol.as_ref().ok_or(StartError::NotEnrolled)?;
-    let (identity, pkcs8) = enrol::enrol(enrol, facts, now)
-        .await
-        .map_err(StartError::Enrol)?;
+    let origin = origin.map_err(StartError::Identity)?;
+    let (mut identity, material, head) =
+        enrol::enrol_with_policy_head(enrol, facts, now, provider, origin)
+            .await
+            .map_err(StartError::Enrol)?;
+    let template = match origin {
+        Some(palisade_proto::comms::ImageOrigin::Template(id)) => Some(id),
+        _ => None,
+    };
+    if template.is_some() {
+        identity.clone_policy = Some(identity::ClonePolicy { head });
+        clone_policy::reserve(&config.data_dir, identity.device, store.protector.as_ref())
+            .map_err(StartError::Identity)?;
+    }
     store
-        .save(&identity, &pkcs8)
+        .save_material(&identity, &material)
         .map_err(StartError::Identity)?;
+    // Persist issuance before the optional fetch. A crash leaves the same
+    // credential and an emergency cache that can recover at normal check-in.
+    if let Some(template) = template
+        && let Err(error) = clone_policy::seed(config, &identity, template, &store, now).await
+    {
+        tracing::warn!(%error, "policy seed unavailable; preserving the issued clone identity");
+    }
     store.finish_enrol().map_err(StartError::Identity)?;
     tracing::info!(
         event = "enrol.succeeded",
         device = %identity.device.0,
         tenant = %identity.tenant.0,
+        key_protection = ?identity.key_protection,
         "the device enrolled"
     );
     Ok((identity, store))
@@ -240,19 +460,32 @@ pub fn anchor_of(
 ) -> Result<(TrustAnchor, TrustSet), StartError> {
     let root = PublicKey::from_spki_der(&identity.root_key)
         .map_err(|e| StartError::BadIdentity(e.to_string()))?;
-    let mut anchor = TrustAnchor::new(root, SkewTolerance::DEFAULT)
-        .map_err(|e| StartError::BadIdentity(e.to_string()))?;
-    // The stored set was accepted at enrolment or a later check-in; it is
-    // checked again here, at trusted time, rather than taken on trust.
+    // The machine-sealed predecessor was verified before it was superseded.
+    // It authenticates a successor signed by a delegated key, even after the
+    // signer expires. New network updates always use current trusted time.
+    let (anchor, verified_at) = match &identity.previous_trust {
+        Some(previous) => {
+            let envelope = SignedTrustSet::decode(previous.envelope.as_bytes())
+                .map_err(|e| StartError::BadIdentity(e.to_string()))?;
+            let set = TrustSet::decode(envelope.payload())
+                .map_err(|e| StartError::BadIdentity(e.to_string()))?;
+            (
+                TrustAnchor::with_current(root, set, SkewTolerance::DEFAULT),
+                now.min(previous.replaced_at),
+            )
+        }
+        None => (TrustAnchor::new(root, SkewTolerance::DEFAULT), now),
+    };
+    let mut anchor = anchor.map_err(|e| StartError::BadIdentity(e.to_string()))?;
     let set = anchor
-        .accept(&identity.trust_set, now)
+        .accept(&identity.trust_set, verified_at)
         .map_err(|e| StartError::BadIdentity(format!("the stored trust set: {e}")))?
         .clone();
     Ok((anchor, set))
 }
 
 /// The check-in context for `identity`: an mTLS client pinned to the trust
-/// set's server pins (and the root), the trust anchor, and the cache.
+/// set's server pins, the trust anchor, and the cache.
 ///
 /// # Errors
 ///
@@ -276,6 +509,27 @@ pub fn context(
     )
 }
 
+fn enrolled_client(
+    identity: &Identity,
+    config: &CommsConfig,
+    trust: SharedTrust,
+) -> Result<(Client, tls::SharedClientIdentity), StartError> {
+    let endpoint = Endpoint::parse(&identity.checkin_url).map_err(StartError::BadIdentity)?;
+    let shared_cert =
+        tls::SharedClientIdentity::new_device(identity.chain.clone(), identity.key.clone());
+    let tls_opts = tls::TlsOptions {
+        crypto_profile: config.crypto_profile,
+        trust_mode: config.trust_mode,
+        os_roots: None,
+    };
+    let tls = tls::enrolled_config_with_options(trust, shared_cert.clone(), &tls_opts)
+        .map_err(StartError::BadIdentity)?;
+    Ok((
+        Client::new(endpoint, tls, config.proxy.clone()).with_bypass(config.no_proxy.clone()),
+        shared_cert,
+    ))
+}
+
 fn context_with_environment(
     identity: &Identity,
     store: IdentityStore,
@@ -286,7 +540,6 @@ fn context_with_environment(
     environment: Box<dyn palisade_core::platform::Environment + Send + Sync>,
 ) -> Result<CheckInContext, StartError> {
     let (anchor, set) = anchor_of(identity, now)?;
-    let endpoint = Endpoint::parse(&identity.checkin_url).map_err(StartError::BadIdentity)?;
     let trust = match trust {
         Some(t) => {
             t.store(Arc::new(set));
@@ -294,31 +547,30 @@ fn context_with_environment(
         }
         None => Arc::new(ArcSwap::from_pointee(set)),
     };
-    let shared_cert = tls::SharedClientIdentity::new(identity.chain.clone(), identity.key.clone());
-    let tls = tls::enrolled_config(trust.clone(), shared_cert.clone())
-        .map_err(StartError::BadIdentity)?;
+    let (client, shared_cert) = enrolled_client(identity, config, trust.clone())?;
     let store = Arc::new(store);
     let renew_store = Arc::clone(&store);
+    let mut previous_trust = identity.trust_set.clone();
     let origin = store.image_origin().unwrap_or_else(|e| {
         tracing::warn!(error=%e,"cannot read clone provenance");
         None
     });
-    let client = Client::new(endpoint, tls, config.proxy.clone())
-        .with_bypass(config.no_proxy.clone())
-        .with_image_origin(origin)
-        .with_event_owner(crate::pipeline::core::EventOwner {
-            tenant: identity.tenant,
-            device: identity.device,
-        });
+    let client =
+        client
+            .with_image_origin(origin)
+            .with_event_owner(crate::pipeline::core::EventOwner {
+                tenant: identity.tenant,
+                device: identity.device,
+            });
     Ok(CheckInContext {
         client,
         anchor,
         trust,
         cache,
-        on_trust: Box::new(move |envelope| {
-            if let Err(e) = store.update_trust_set(envelope) {
-                tracing::warn!(error = %e, "the new trust set could not be stored");
-            }
+        on_trust: Box::new(move |envelope, now| {
+            store.update_trust_set(&previous_trust, envelope, now)?;
+            previous_trust = envelope.to_vec();
+            Ok(())
         }),
         environment,
         clock_skew: false,
@@ -333,24 +585,44 @@ fn context_with_environment(
             )
         }),
         inventory: None,
+        pending_inventory_pull: None,
         inventory_worker: None,
         last_identity_sync: None,
         last_inventory_sync: None,
+        last_hits_sync: None,
         metered: checkin::cellular,
         health: None,
         device_id: Some(identity.device),
+        tenant_id: Some(identity.tenant),
+        network_monitor: Some(Arc::new(network::PlatformNetworkMonitor::new(Arc::new(
+            crate::platform::StdEnvironment::for_check_in(),
+        )))),
+        command_replay: palisade_proto::comms::commands::CommandReplayCache::new(),
+        on_command: None,
+        deferred_policy: None,
+        pending_emergency_refresh: false,
+        pending_rapid_duration_s: None,
+        pending_force_checkin: false,
         current_leaf_der: identity.chain.first().cloned(),
         client_cert: Some(shared_cert),
+        pending_key: identity.pending_key.clone(),
+        renewal_store: renew_store.clone(),
         on_renewed: Some(Box::new(move |chain, pkcs8| {
             renew_store.update_certificate(chain, pkcs8)
         })),
         guard: None,
         on_server_time: None,
         pending_revocation_acks: Vec::new(),
+        pending_cli_lockout_reset_ack: None,
+        pending_release_nonce_ack: None,
+        last_health_sent: None,
+        class_modes: false,
+        force_full_health: false,
+        role_detector: Arc::new(crate::profile::PlatformServerRoleDetector),
+        update: None,
     })
 }
 
-#[cfg(any(windows, test))]
 async fn interface_nudges(
     mut changes: tokio::sync::watch::Receiver<()>,
     nudge: Arc<tokio::sync::Notify>,
@@ -380,19 +652,28 @@ pub async fn run(
 ) -> Round {
     ctx.inventory_worker = Some(tokio::task::JoinSet::new());
     let nudge = nudge.unwrap_or_default();
-    #[cfg(windows)]
     let mut interface_watch = tokio::task::JoinSet::new();
-    #[cfg(windows)]
-    match crate::ffi::network::Subscription::open() {
-        Ok((registration, changes)) => {
-            let nudge = nudge.clone();
-            let client = ctx.client.clone();
-            interface_watch.spawn(async move {
-                let _registration = registration;
-                interface_nudges(changes, nudge, || client.network_changed()).await;
-            });
+    if let Some(monitor) = ctx.network_monitor.clone() {
+        match monitor.subscribe() {
+            Ok(subscription) => {
+                let nudge = nudge.clone();
+                let client = ctx.client.clone();
+                interface_watch.spawn(async move {
+                    let network::NetworkSubscription { changes, .. } = subscription;
+                    interface_nudges(changes, nudge, || {
+                        let location = monitor.location();
+                        tracing::info!(
+                            event = "comms.network_changed",
+                            network_location = location.as_str(),
+                            "network interface changed; re-evaluating endpoints and checking in"
+                        );
+                        client.network_changed();
+                    })
+                    .await;
+                });
+            }
+            Err(error) => tracing::warn!(%error, "interface-change notifications unavailable"),
         }
-        Err(error) => tracing::warn!(%error, "interface-change notifications unavailable"),
     }
     tokio::pin!(stop);
     let mut interval = checkin::DEFAULT_INTERVAL;
@@ -421,8 +702,17 @@ pub async fn run(
                 stream_trust = wanted;
             }
         }
+        if let Some(duration_s) = ctx.pending_rapid_duration_s.take() {
+            rapid_until = Some(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(u64::from(duration_s)),
+            );
+        }
         if rapid.swap(false, std::sync::atomic::Ordering::AcqRel) {
             rapid_until = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(300));
+        }
+        if ctx.pending_force_checkin {
+            ctx.pending_force_checkin = false;
+            nudge.notify_one();
         }
 
         let wait = match &round {

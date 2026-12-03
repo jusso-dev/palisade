@@ -10,18 +10,26 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use palisade_fileid::authenticode::CertSummary;
+use palisade_proto::discovery::{
+    DiscoveryItem, FORWARDED_SOURCE_LABEL_KEY, FORWARDED_SOURCE_LABEL_VALUE,
+    forwarded::item_from_syslog_message,
+};
 use palisade_proto::events::{
-    BoundedVec, Host, HostId, Labels, Sha256Hex, TenantId, Timestamp, Uuid7,
+    BoundedVec, Host, HostId, LabelKey, Labels, Name, Sha256Hex, TenantId, Timestamp, Uuid7,
 };
 use palisade_proto::mapping::Envelope;
 use palisade_proto::pki::Clock;
 use palisade_proto::syslog::{
-    CidrAllowlist, MAX_SYSLOG_BYTES, SourceRateLimiter, normalize_network_event, parse_syslog,
+    CidrAllowlist, MAX_SYSLOG_BYTES, SourceParserRegistry, SourceRateLimiter,
+    normalize_network_event_with_profiles, parse_syslog,
 };
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
@@ -56,6 +64,12 @@ pub struct SyslogListenerConfig {
     pub max_connections: usize,
     /// Idle read timeout per TCP/TLS client connection.
     pub idle_timeout: Duration,
+    /// Configurable per-source regex and key=value parser profiles (#207).
+    pub parser_profiles: SourceParserRegistry,
+    /// Optional case-insensitive allowlist of mTLS client certificate Common
+    /// Names. When non-empty, TLS connections must present a verified client
+    /// certificate whose CN matches one of these values.
+    pub allowed_client_cns: Vec<String>,
 }
 
 impl SyslogListenerConfig {
@@ -70,12 +84,43 @@ impl SyslogListenerConfig {
             max_message_bytes: MAX_SYSLOG_BYTES,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            parser_profiles: SourceParserRegistry::default(),
+            allowed_client_cns: Vec::new(),
         }
     }
 
     fn effective_max_bytes(&self) -> usize {
         self.max_message_bytes.clamp(1, MAX_SYSLOG_BYTES)
     }
+}
+
+/// TLS and optional mTLS settings for an RFC 5425 syslog TLS listener (#207).
+#[derive(Clone, Debug)]
+pub struct SyslogTlsConfig {
+    /// Server certificate, key, minimum TLS version, and cryptographic profile.
+    pub tls: crate::config::TlsSettings,
+    /// Optional CA bundle PEM file for verifying client certificates (mTLS).
+    /// When `Some`, every connecting TLS syslog sender must present a client
+    /// certificate chaining to this CA bundle.
+    pub client_ca_file: Option<PathBuf>,
+}
+
+/// Builds a [`TlsAcceptor`] for RFC 5425 inbound syslog, enforcing mTLS client
+/// certificate verification when [`SyslogTlsConfig::client_ca_file`] is set (#207).
+///
+/// # Errors
+///
+/// Returns an error description if the server identity, CA bundle, or TLS
+/// configuration cannot be loaded.
+pub fn build_syslog_tls_acceptor(config: &SyslogTlsConfig) -> Result<TlsAcceptor, String> {
+    let identity = crate::tls::Identity::load(&config.tls)?;
+    let server_cfg = crate::tls::server_config(
+        &config.tls,
+        &identity,
+        config.client_ca_file.as_deref(),
+        &[],
+    )?;
+    Ok(TlsAcceptor::from(server_cfg))
 }
 
 /// Snapshot of [`SyslogIngestor`] counters.
@@ -85,6 +130,8 @@ pub struct SyslogStatsSnapshot {
     pub received: u64,
     /// Events newly stored in [`EventStore`].
     pub stored: u64,
+    /// Forwarded file-discovery items extracted with `source = Forwarded` (#73).
+    pub forwarded_discovery: u64,
     /// Duplicate events reported by [`EventStore`].
     pub duplicates: u64,
     /// Frames dropped by the CIDR source allowlist.
@@ -99,6 +146,8 @@ pub struct SyslogStatsSnapshot {
     pub dropped_normalize: u64,
     /// Events dropped because [`EventStore::store`] returned an error.
     pub dropped_store_error: u64,
+    /// TLS connections rejected due to handshake failure or mTLS client certificate checks.
+    pub dropped_tls_auth: u64,
     /// Currently open TCP/TLS client connections.
     pub active_connections: usize,
 }
@@ -108,6 +157,7 @@ pub struct SyslogStatsSnapshot {
 pub struct SyslogStats {
     received: AtomicU64,
     stored: AtomicU64,
+    forwarded_discovery: AtomicU64,
     duplicates: AtomicU64,
     dropped_allowlist: AtomicU64,
     dropped_rate_limit: AtomicU64,
@@ -115,6 +165,7 @@ pub struct SyslogStats {
     dropped_parse: AtomicU64,
     dropped_normalize: AtomicU64,
     dropped_store_error: AtomicU64,
+    dropped_tls_auth: AtomicU64,
     active_connections: AtomicUsize,
 }
 
@@ -125,6 +176,7 @@ impl SyslogStats {
         SyslogStatsSnapshot {
             received: self.received.load(Ordering::Relaxed),
             stored: self.stored.load(Ordering::Relaxed),
+            forwarded_discovery: self.forwarded_discovery.load(Ordering::Relaxed),
             duplicates: self.duplicates.load(Ordering::Relaxed),
             dropped_allowlist: self.dropped_allowlist.load(Ordering::Relaxed),
             dropped_rate_limit: self.dropped_rate_limit.load(Ordering::Relaxed),
@@ -132,6 +184,7 @@ impl SyslogStats {
             dropped_parse: self.dropped_parse.load(Ordering::Relaxed),
             dropped_normalize: self.dropped_normalize.load(Ordering::Relaxed),
             dropped_store_error: self.dropped_store_error.load(Ordering::Relaxed),
+            dropped_tls_auth: self.dropped_tls_auth.load(Ordering::Relaxed),
             active_connections: self.active_connections.load(Ordering::Relaxed),
         }
     }
@@ -142,6 +195,8 @@ impl SyslogStats {
 pub enum IngestOutcome {
     /// Normalised and newly persisted.
     Stored,
+    /// Extracted as a forwarded file-discovery item (`source = Forwarded`, #73).
+    ForwardedDiscovery,
     /// Normalised but already present in the store.
     Duplicate,
     /// Rejected because the peer IP is not in the allowlist.
@@ -163,6 +218,10 @@ struct ChainHead {
     head: Option<(u64, [u8; 32])>,
 }
 
+/// Callback invoked for each forwarded file-discovery item extracted from an
+/// inbound syslog/CEF/LEEF frame (#73).
+pub type ForwardedDiscoverySink = Arc<dyn Fn(DiscoveryItem) + Send + Sync>;
+
 /// Shared inbound syslog pipeline used by UDP, TCP, and TLS listeners (#207).
 pub struct SyslogIngestor {
     config: SyslogListenerConfig,
@@ -171,6 +230,7 @@ pub struct SyslogIngestor {
     limiter: Mutex<SourceRateLimiter>,
     chain: Mutex<ChainHead>,
     conn_limit: Arc<Semaphore>,
+    discovery_sink: Option<ForwardedDiscoverySink>,
     stats: SyslogStats,
 }
 
@@ -182,6 +242,17 @@ impl std::fmt::Debug for SyslogIngestor {
             .field("stats", &self.stats.snapshot())
             .finish_non_exhaustive()
     }
+}
+
+fn forwarded_labels() -> Labels {
+    let mut map = BTreeMap::new();
+    if let (Ok(k), Ok(v)) = (
+        FORWARDED_SOURCE_LABEL_KEY.parse::<LabelKey>(),
+        Name::new(FORWARDED_SOURCE_LABEL_VALUE),
+    ) {
+        map.insert(k, v);
+    }
+    Labels::new(map).unwrap_or_default()
 }
 
 impl SyslogIngestor {
@@ -204,8 +275,17 @@ impl SyslogIngestor {
             limiter: Mutex::new(limiter),
             chain: Mutex::new(ChainHead { head }),
             conn_limit: Arc::new(Semaphore::new(max_conns)),
+            discovery_sink: None,
             stats: SyslogStats::default(),
         }
+    }
+
+    /// Attaches a sink that receives every forwarded file-discovery item
+    /// (`source = Forwarded`) parsed from inbound syslog/CEF/LEEF frames (#73).
+    #[must_use]
+    pub fn with_discovery_sink(mut self, sink: ForwardedDiscoverySink) -> Self {
+        self.discovery_sink = Some(sink);
+        self
     }
 
     /// Returns a snapshot of the ingestor's counters.
@@ -247,6 +327,18 @@ impl SyslogIngestor {
             self.stats.dropped_parse.fetch_add(1, Ordering::Relaxed);
             return IngestOutcome::DroppedParse;
         };
+        let forwarded_item = match item_from_syslog_message(&parsed, now, None) {
+            Ok(Some(item)) => {
+                self.stats
+                    .forwarded_discovery
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(sink) = &self.discovery_sink {
+                    sink(item);
+                }
+                true
+            }
+            Ok(None) | Err(_) => false,
+        };
         let Some(event_id) = new_uuid7(now) else {
             self.stats
                 .dropped_store_error
@@ -260,6 +352,7 @@ impl SyslogIngestor {
         // collision (`Stored::Duplicate`), re-seed from `latest_chain_head` and
         // retry once before reporting `Duplicate`.
         let mut chain = lock_unpoison(&self.chain);
+        let labels = forwarded_labels();
         for attempt in 0..2u8 {
             let (seq, prev_hash) = match chain.head {
                 None => (0, None),
@@ -293,9 +386,18 @@ impl SyslogIngestor {
                 clock_synced: true,
                 ts_agent_monotonic: None,
                 clock_skew_ms: None,
-                labels: Labels::default(),
+                labels: labels.clone(),
             };
-            let Ok(event) = normalize_network_event(&parsed, &envelope, now) else {
+            let Ok(event) = normalize_network_event_with_profiles(
+                &parsed,
+                Some(peer_ip),
+                &self.config.parser_profiles,
+                &envelope,
+                now,
+            ) else {
+                if forwarded_item {
+                    return IngestOutcome::ForwardedDiscovery;
+                }
                 self.stats.dropped_normalize.fetch_add(1, Ordering::Relaxed);
                 return IngestOutcome::DroppedNormalize;
             };
@@ -609,9 +711,26 @@ pub fn spawn_tls_listener(
                             acc.accept(stream),
                         )
                         .await;
-                        if let Ok(Ok(tls_stream)) = handshake {
-                            serve_stream(BufReader::new(tls_stream), peer.ip(), &ing, conn_shutdown)
-                                .await;
+                        match handshake {
+                            Ok(Ok(tls_stream)) => {
+                                if !client_cert_allowed(
+                                    tls_stream.get_ref().1.peer_certificates(),
+                                    &ing.config.allowed_client_cns,
+                                ) {
+                                    ing.stats.dropped_tls_auth.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    serve_stream(
+                                        BufReader::new(tls_stream),
+                                        peer.ip(),
+                                        &ing,
+                                        conn_shutdown,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                ing.stats.dropped_tls_auth.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         ing.stats.active_connections.fetch_sub(1, Ordering::Relaxed);
                     });
@@ -654,6 +773,27 @@ async fn serve_stream<R: AsyncBufRead + Unpin>(
             Ok(Err(FrameError::Eof | FrameError::Io)) | Err(_) => break,
         }
     }
+}
+
+fn client_cert_allowed(
+    certs: Option<&[rustls::pki_types::CertificateDer<'_>]>,
+    allowed_cns: &[String],
+) -> bool {
+    if allowed_cns.is_empty() {
+        return true;
+    }
+    let Some(leaf) = certs.and_then(|chain| chain.first()) else {
+        return false;
+    };
+    let Ok(summary) = CertSummary::from_der(leaf.as_ref()) else {
+        return false;
+    };
+    let Some(cn) = summary.subject.common_name() else {
+        return false;
+    };
+    allowed_cns
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(cn))
 }
 
 fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -954,5 +1094,286 @@ mod tests {
             stored[1].prev_hash,
             Some(Sha256Hex::from_bytes(expected_prev))
         );
+    }
+
+    #[test]
+    fn syslog_events_are_tagged_forwarded_and_extract_forwarded_discovery_items() {
+        use palisade_proto::discovery::{DiscoverySource, is_forwarded_event};
+
+        let events = Arc::new(MemoryEvents::default());
+        let captured = Arc::new(Mutex::new(Vec::<DiscoveryItem>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let cfg =
+            SyslogListenerConfig::new(TenantId(uuid(1)), HostId(uuid(2)), loopback_allowlist());
+        let ingestor = SyslogIngestor::new(
+            cfg,
+            Arc::clone(&events) as Arc<dyn EventStore>,
+            Arc::new(FixedClock(ts())),
+        )
+        .with_discovery_sink(Arc::new(move |item| {
+            captured_clone.lock().unwrap().push(item);
+        }));
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // Standard network syslog event gets tagged `discovery.source=forwarded`.
+        assert_eq!(
+            ingestor.ingest_frame(peer, SAMPLE_CEF.as_bytes()),
+            IngestOutcome::Stored
+        );
+        let stored = events.events();
+        assert_eq!(stored.len(), 1);
+        assert!(is_forwarded_event(&stored[0]));
+        assert_eq!(
+            stored[0]
+                .labels
+                .as_map()
+                .iter()
+                .find(|(k, _)| k.as_str() == FORWARDED_SOURCE_LABEL_KEY)
+                .map(|(_, v)| v.as_str()),
+            Some(FORWARDED_SOURCE_LABEL_VALUE)
+        );
+
+        // File-decision CEF frame emits a `DiscoverySource::Forwarded` item.
+        let file_sha = "ab".repeat(32);
+        let file_cef = format!(
+            "<134>1 2026-11-30T12:00:02Z win-host-9 collector - - - \
+             CEF:0|Collector|Sensor|1.0|3076|AppAudit|5|\
+             filePath=C:\\\\Apps\\\\tool.exe fileHashSha256={file_sha} act=audit"
+        );
+        assert_eq!(
+            ingestor.ingest_frame(peer, file_cef.as_bytes()),
+            IngestOutcome::ForwardedDiscovery
+        );
+        assert_eq!(ingestor.stats().forwarded_discovery, 1);
+        let items = captured.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].source, DiscoverySource::Forwarded);
+        assert_eq!(items[0].device_name.as_deref(), Some("win-host-9"));
+        assert_eq!(items[0].sha256.unwrap().to_string(), file_sha);
+    }
+
+    #[test]
+    fn ingestor_applies_per_source_regex_and_kv_parser_profiles() {
+        use std::collections::BTreeMap;
+
+        use palisade_proto::syslog::{SourceParserKind, SourceParserProfile};
+
+        let events = Arc::new(MemoryEvents::default());
+        let mut cfg =
+            SyslogListenerConfig::new(TenantId(uuid(1)), HostId(uuid(2)), loopback_allowlist());
+        cfg.parser_profiles = SourceParserRegistry::compile(&[SourceParserProfile {
+            name: "edge-regex".to_owned(),
+            source_cidrs: loopback_allowlist(),
+            app_name: Some("edgefw".to_owned()),
+            hostname: None,
+            kind: SourceParserKind::Regex {
+                pattern: r"FLOW (?P<act>DENY|ALLOW) (?P<proto>TCP|UDP) (?P<src>[0-9.]+):(?P<spt>\d+) -> (?P<dst>[0-9.]+):(?P<dpt>\d+)".to_owned(),
+                field_map: BTreeMap::new(),
+            },
+        }])
+        .unwrap();
+        let ingestor = SyslogIngestor::new(
+            cfg,
+            Arc::clone(&events) as Arc<dyn EventStore>,
+            Arc::new(FixedClock(ts())),
+        );
+
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let line = b"<134>1 2026-11-30T12:00:00Z fw-01 edgefw - - - FLOW DENY TCP 10.1.2.3:50000 -> 198.51.100.7:443";
+        assert_eq!(ingestor.ingest_frame(peer, line), IngestOutcome::Stored);
+        let stored = events.events();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].network.as_ref().unwrap().remote_port, Some(443));
+    }
+
+    #[tokio::test]
+    async fn tls_listener_mtls_verifies_client_certificates_and_cn_allowlist() {
+        use std::sync::Arc as StdArc;
+
+        use palisade_proto::events::DnsName;
+        use palisade_proto::pki::leaf_key::LeafKey;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+        use rustls::{ClientConfig, RootCertStore};
+        use tokio_rustls::TlsConnector;
+
+        use crate::config::{CryptoProfile, TlsSettings, TlsVersion};
+        use crate::enrol::dev::DevServer;
+        use crate::tls::provider;
+
+        let dir = std::env::temp_dir().join(format!("palisade-syslog-mtls-{}", uuid(88)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dev = DevServer::create(
+            &dir,
+            &[DnsName::normalise("localhost").unwrap()],
+            crate::enrol::EnrolSettings::default(),
+        )
+        .unwrap();
+
+        let tls_cfg = SyslogTlsConfig {
+            tls: TlsSettings {
+                cert_file: dev.cert_file.clone(),
+                key_file: dev.key_file.clone(),
+                min_version: TlsVersion::Tls13,
+                profile: CryptoProfile::Default,
+            },
+            client_ca_file: Some(dev.agent_ca_file.clone()),
+        };
+        let acceptor = build_syslog_tls_acceptor(&tls_cfg).unwrap();
+
+        // Issue a valid client cert signed by the trusted agent CA.
+        let now = dev.clock.now();
+        let client_device = HostId(uuid(44));
+        let (client_key, client_pkcs8) = LeafKey::generate().unwrap();
+        let client_cert = dev
+            .authority
+            .issue_device(
+                client_key.public_key(),
+                client_device,
+                TenantId(uuid(1)),
+                now,
+                30,
+            )
+            .unwrap();
+        let expected_cn = CertSummary::from_der(client_cert.der())
+            .unwrap()
+            .subject
+            .common_name()
+            .unwrap()
+            .to_owned();
+
+        let load_roots = || {
+            let root_pem = std::fs::read(&dev.root_file).unwrap();
+            let mut roots = RootCertStore::empty();
+            for cert in rustls::pki_types::pem::PemObject::pem_slice_iter(&root_pem) {
+                let c: CertificateDer<'static> = cert.unwrap();
+                roots.add(c).unwrap();
+            }
+            roots
+        };
+
+        let events = Arc::new(MemoryEvents::default());
+        let mut cfg =
+            SyslogListenerConfig::new(TenantId(uuid(1)), HostId(uuid(2)), loopback_allowlist());
+        cfg.allowed_client_cns = vec![expected_cn];
+        let ingestor = Arc::new(SyslogIngestor::new(
+            cfg,
+            Arc::clone(&events) as Arc<dyn EventStore>,
+            Arc::new(FixedClock(ts())),
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_tls_listener(listener, acceptor, Arc::clone(&ingestor), rx);
+
+        // 1. Client with NO client cert is rejected by mTLS handshake.
+        let no_auth_cfg =
+            ClientConfig::builder_with_provider(StdArc::new(provider(CryptoProfile::Default)))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(load_roots())
+                .with_no_client_auth();
+        let no_auth_connector = TlsConnector::from(StdArc::new(no_auth_cfg));
+        let tcp_no_auth = TcpStream::connect(addr).await.unwrap();
+        if let Ok(mut s) = no_auth_connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp_no_auth)
+            .await
+        {
+            let _ = s.write_all(format!("{SAMPLE_CEF}\n").as_bytes()).await;
+            let _ = s.shutdown().await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ingestor.stats().dropped_tls_auth < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(events.events().len(), 0);
+
+        // 2. Client with valid CA-signed cert whose CN is NOT in allowed_client_cns is rejected.
+        let (other_key, other_pkcs8) = LeafKey::generate().unwrap();
+        let other_cert = dev
+            .authority
+            .issue_device(
+                other_key.public_key(),
+                HostId(uuid(99)),
+                TenantId(uuid(1)),
+                now,
+                30,
+            )
+            .unwrap();
+        let other_chain = vec![
+            CertificateDer::from(other_cert.der().to_vec()),
+            CertificateDer::from(dev.authority.issuing_der().to_vec()),
+        ];
+        let other_client_cfg =
+            ClientConfig::builder_with_provider(StdArc::new(provider(CryptoProfile::Default)))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(load_roots())
+                .with_client_auth_cert(
+                    other_chain,
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(other_pkcs8.expose().to_vec())),
+                )
+                .unwrap();
+        let other_connector = TlsConnector::from(StdArc::new(other_client_cfg));
+        let tcp_other = TcpStream::connect(addr).await.unwrap();
+        if let Ok(mut s) = other_connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp_other)
+            .await
+        {
+            let _ = s.write_all(format!("{SAMPLE_CEF}\n").as_bytes()).await;
+            let _ = s.shutdown().await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ingestor.stats().dropped_tls_auth < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(events.events().len(), 0);
+
+        // 3. Client with valid CA-signed cert matching allowed_client_cns succeeds!
+        let valid_chain = vec![
+            CertificateDer::from(client_cert.der().to_vec()),
+            CertificateDer::from(dev.authority.issuing_der().to_vec()),
+        ];
+        let valid_client_cfg =
+            ClientConfig::builder_with_provider(StdArc::new(provider(CryptoProfile::Default)))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(load_roots())
+                .with_client_auth_cert(
+                    valid_chain,
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_pkcs8.expose().to_vec())),
+                )
+                .unwrap();
+        let valid_connector = TlsConnector::from(StdArc::new(valid_client_cfg));
+        let tcp_ok = TcpStream::connect(addr).await.unwrap();
+        let mut tls_ok = valid_connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp_ok)
+            .await
+            .unwrap();
+        let framed = format!("{} {}", SAMPLE_CEF.len(), SAMPLE_CEF);
+        tls_ok.write_all(framed.as_bytes()).await.unwrap();
+        tls_ok.flush().await.unwrap();
+        tls_ok.shutdown().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ingestor.stats().stored < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let _ = tx.send(true);
+        handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(events.events().len(), 1);
+        assert_eq!(ingestor.stats().dropped_tls_auth, 2);
     }
 }

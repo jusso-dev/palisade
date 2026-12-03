@@ -10,10 +10,9 @@
 //!
 //! Each [`Proposal`] says how far its baseline is trusted. One from an
 //! imported offline scan, or from a partial inventory, is never
-//! auto-approvable, and [`guardrails`] adds a `hold` result to it whatever
-//! the tenant's settings, so auto-apply (#75) never picks it and a person
-//! must approve it. Nothing here publishes: proposals go through
-//! [`crate::recommend::review::intake`] like any other.
+//! auto-approvable. [`guardrails`] emits G020 at the destination profile's
+//! severity. Its `hold` floor requires manual review and a `block` prevents
+//! approval.
 
 use std::collections::BTreeSet;
 
@@ -172,10 +171,47 @@ pub fn propose(
     (out, ev)
 }
 
-/// The guardrail results of a proposal ([`guard::check`]), plus a `G019`
-/// (`imported_only_evidence`, floor `hold`) result for one that is not
-/// auto-approvable. Because `G019` has floor `Hold`, an imported or partial
-/// baseline never auto-approves anything regardless of tenant settings.
+/// The chosen proposals evaluated in an isolated enforce-mode allowlist against
+/// the baseline's distinct file identities. This previews inventory coverage.
+#[derive(Default, Serialize)]
+pub(super) struct InventoryPreview {
+    would_allow: usize,
+    would_block: usize,
+    unsupported: usize,
+}
+
+pub(super) fn preview_inventory(
+    proposals: &[Proposal],
+    evidence: &Evidence,
+) -> Result<InventoryPreview, String> {
+    use crate::recommend::draft;
+    use palisade_policy::evaluate::Evaluator;
+
+    let rules = proposals
+        .iter()
+        .flat_map(|p| p.recommendation.chosen.rules.iter().cloned())
+        .collect::<Vec<_>>();
+    let policy = draft::validate(&rules).map_err(|e| e.join(", "))?;
+    let evaluator = Evaluator::new(&policy).map_err(|e| e.to_string())?;
+    let mut preview = InventoryPreview::default();
+    for file in evidence.files.values() {
+        if draft::object_type(file).is_none() {
+            preview.unsupported += 1;
+        } else if draft::allows(&evaluator, file, None) {
+            preview.would_allow += 1;
+        } else {
+            preview.would_block += 1;
+        }
+    }
+    Ok(preview)
+}
+
+/// The guardrail results of a proposal ([`guard::check`]), plus a dedicated
+/// `G020` (`unverified_baseline`, floor `hold`) result for one that is not
+/// auto-approvable (imported offline scan or partial inventory). Because
+/// `G020` has floor `Hold`, an imported or partial baseline never auto-approves
+/// anything regardless of tenant settings, while allowing tenants to raise its
+/// severity to `Block` via [`Settings`].
 #[must_use]
 pub fn guardrails(
     p: &Proposal,
@@ -183,9 +219,9 @@ pub fn guardrails(
     settings: &Settings,
 ) -> Vec<GuardrailResult> {
     let mut out = guard::check(&p.recommendation, ctx, settings);
-    if !p.auto_approvable && !out.iter().any(|r| r.id == GuardId::ImportedOnlyEvidence) {
+    if !p.auto_approvable && !out.iter().any(|r| r.id == GuardId::UnverifiedBaseline) {
         out.push(settings.result(
-            GuardId::ImportedOnlyEvidence,
+            GuardId::UnverifiedBaseline,
             format!(
                 "from baseline {} v{} ({}, confidence {}): never approved automatically",
                 p.baseline,

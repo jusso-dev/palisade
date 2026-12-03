@@ -736,14 +736,21 @@ async fn assert_idle_client_is_closed(alpn: &[&[u8]], prefix: &[u8]) {
     let mut idle = connect(client, addr(ports.admin), "localhost")
         .await
         .unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(idle.get_ref().1.alpn_protocol(), alpn.first().copied());
     if !prefix.is_empty() {
         idle.write_all(prefix).await.unwrap();
         idle.flush().await.unwrap();
     }
-    let started = std::time::Instant::now();
     let mut buf = Vec::new();
     let closed = tokio::time::timeout(Duration::from_secs(5), idle.read_to_end(&mut buf)).await;
     assert!(closed.is_ok(), "idle connection was never closed");
+    if alpn == [b"h2"] {
+        assert!(
+            matches!(closed, Ok(Ok(_))),
+            "idle HTTP/2 client did not receive TLS close_notify: {closed:?}"
+        );
+    }
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_millis(400),

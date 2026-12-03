@@ -25,21 +25,24 @@
 //! recommendation's own scope unless it names one of the recommendation's
 //! own files by hash.
 //!
-//! Not checked here yet: parent and grandparent trust (`G003`; the policy
-//! model has no parent criteria), advisory reputation (`G006` reads only
-//! the masquerade score until E16), and organisation-defined guardrails in
-//! the condition language.
+//! `G003` blocks shells, script interpreters and generic launchers as parent
+//! or grandparent trust criteria, custom tenant guardrails evaluate
+//! organisation-defined E02 match trees and catalogue categories, and
+//! [`Settings::require_dual_approval_for`] configures two-person review per
+//! guardrail ID. External advisory reputation providers arrive with E16
+//! (`G006` checks the masquerade score today).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_core::path::{PathKind, normalize};
+use palisade_fileid::authenticode::SignerIssue;
 use palisade_fileid::identity::MASQUERADE_THRESHOLD;
 use palisade_policy::analysis::identity::{Guaranteed, weakest_identity};
 use palisade_policy::decision::{Outcome, ReasonCode, TraceId};
 use palisade_policy::evaluate::{self, Evaluator};
 use palisade_policy::facts::PathVariables;
-use palisade_policy::model::{Field, Match, ObjectType, Operator, PolicyDocument, Rule};
-use palisade_policy::trace::simulate::{Candidate, FactsSnapshot, Simulator};
+use palisade_policy::model::{Criterion, Field, Match, ObjectType, Operator, PolicyDocument, Rule};
+use palisade_policy::trace::simulate::{Candidate, EventResult, FactsSnapshot, Simulator};
 use palisade_policy::validate::ValidatedPolicy;
 use palisade_proto::events::{Event, Sha256Hex, Uuid7};
 use serde::{Deserialize, Serialize};
@@ -69,6 +72,9 @@ pub enum GuardId {
     /// `G002`: a path rule with a wildcard or prefix near the root, a drive
     /// or share root, or a path seen off a fixed disk.
     BroadPath,
+    /// `G003`: parent or grandparent trust naming a shell, script interpreter,
+    /// browser or generic launcher.
+    ShellOrInterpreterParent,
     /// `G004`: a rule whose only identity is a name or version-resource
     /// text.
     NameOnly,
@@ -111,13 +117,20 @@ pub enum GuardId {
     /// `G019`: at least one file of the recommendation has imported or
     /// offline evidence only, with no agent evidence (#475).
     ImportedOnlyEvidence,
+    /// `G900`: an organisation-defined custom guardrail expressed in the E02
+    /// condition language or by catalogue category (#75).
+    Custom,
+    /// `G020`: proposal came from an imported or partial baseline capture
+    /// (#77, #481).
+    UnverifiedBaseline,
 }
 
 impl GuardId {
     /// Every guardrail.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 22] = [
         Self::UserWritablePath,
         Self::BroadPath,
+        Self::ShellOrInterpreterParent,
         Self::NameOnly,
         Self::BarePublisher,
         Self::RestrictedPublisher,
@@ -135,6 +148,8 @@ impl GuardId {
         Self::CatalogueRisk,
         Self::KnownMalicious,
         Self::ImportedOnlyEvidence,
+        Self::Custom,
+        Self::UnverifiedBaseline,
     ];
 
     /// The issue's short code, such as `G001`.
@@ -143,6 +158,7 @@ impl GuardId {
         match self {
             Self::UserWritablePath => "G001",
             Self::BroadPath => "G002",
+            Self::ShellOrInterpreterParent => "G003",
             Self::NameOnly => "G004",
             Self::BarePublisher => "G005",
             Self::RestrictedPublisher => "G005b",
@@ -160,6 +176,8 @@ impl GuardId {
             Self::CatalogueRisk => "G017",
             Self::KnownMalicious => "G018",
             Self::ImportedOnlyEvidence => "G019",
+            Self::Custom => "G900",
+            Self::UnverifiedBaseline => "G020",
         }
     }
 
@@ -169,6 +187,7 @@ impl GuardId {
         match self {
             Self::UserWritablePath
             | Self::BroadPath
+            | Self::ShellOrInterpreterParent
             | Self::NameOnly
             | Self::RestrictedPublisher
             | Self::BlocklistConflict
@@ -183,7 +202,9 @@ impl GuardId {
             | Self::LowEvidence
             | Self::SimulationUnavailable
             | Self::CatalogueRisk
-            | Self::ImportedOnlyEvidence => Severity::Hold,
+            | Self::ImportedOnlyEvidence
+            | Self::UnverifiedBaseline
+            | Self::Custom => Severity::Hold,
             Self::ExcessiveScope | Self::DeveloperArtifacts => Severity::Warn,
         }
     }
@@ -191,13 +212,13 @@ impl GuardId {
     /// The lowest severity a tenant may set. The guardrails that keep a
     /// rule within its evidence, keep blocklists authoritative or keep weak
     /// identities out cannot be lowered at all; the review guardrails
-    /// cannot be lowered below `Hold`, except over-match and low evidence,
-    /// which a tenant with good reason may make warnings.
+    /// cannot be lowered below `Hold`, except over-match, low evidence and
+    /// custom guardrails, which a tenant with good reason may make warnings.
     #[must_use]
     pub const fn floor(self) -> Severity {
         match self {
             Self::BroadPath => Severity::Hold,
-            Self::OverMatch | Self::LowEvidence => Severity::Warn,
+            Self::OverMatch | Self::LowEvidence | Self::Custom => Severity::Warn,
             other => other.default_severity(),
         }
     }
@@ -212,6 +233,9 @@ impl GuardId {
             Self::BroadPath => {
                 "a wildcard near the root or a share root allows far more than the evidence"
             }
+            Self::ShellOrInterpreterParent => {
+                "shells, script interpreters and generic launchers can run arbitrary payloads"
+            }
             Self::NameOnly => {
                 "a file name or version-resource text is set by whoever builds the file (ISM-0955)"
             }
@@ -225,7 +249,9 @@ impl GuardId {
             }
             Self::OverMatch => "the rule would allow files nobody asked for",
             Self::WeakHash => "SHA-1 and MD5 collisions can be made (ISM-0955)",
-            Self::RevokedOrExpiredSigner => "the signer's certificate is no longer trustworthy",
+            Self::RevokedOrExpiredSigner => {
+                "a covered signer or a listed publisher requires review"
+            }
             Self::KernelPath => "drivers are allowed by signer and hash only (ISM-1746)",
             Self::ExcessiveScope => "evidence from a few devices applied to the whole fleet",
             Self::LowEvidence => "seen on too few devices or days to be sure",
@@ -243,6 +269,10 @@ impl GuardId {
             Self::ImportedOnlyEvidence => {
                 "imported or offline evidence alone cannot authorise a rule automatically"
             }
+            Self::Custom => "matched an organisation-defined guardrail",
+            Self::UnverifiedBaseline => {
+                "proposals from an imported or partial baseline require manual review"
+            }
         }
     }
 }
@@ -256,6 +286,9 @@ pub struct GuardrailResult {
     pub severity: Severity,
     /// For reading.
     pub message: String,
+    /// For [`GuardId::Custom`], the tenant-defined guardrail identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_id: Option<String>,
 }
 
 /// The most severe result, if any.
@@ -274,6 +307,15 @@ pub enum SettingsError {
         /// Its floor.
         floor: Severity,
     },
+    /// The blocked parent/interpreter list (`G003`) cannot be emptied.
+    EmptyBlockedParents,
+    /// A custom tenant guardrail is malformed or failed E02 compilation.
+    InvalidCustomGuardrail {
+        /// Custom guardrail identifier.
+        id: String,
+        /// What is wrong with it.
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for SettingsError {
@@ -284,11 +326,119 @@ impl std::fmt::Display for SettingsError {
                 "guardrail {} ({id:?}) cannot be set below {floor:?}",
                 id.code()
             ),
+            Self::EmptyBlockedParents => {
+                f.write_str("guardrail G003 blocked_parents list cannot be empty")
+            }
+            Self::InvalidCustomGuardrail { id, detail } => {
+                write!(f, "custom guardrail `{id}` is invalid: {detail}")
+            }
         }
     }
 }
 
 impl std::error::Error for SettingsError {}
+
+/// Default shells, script interpreters and generic launchers that `G003`
+/// refuses as parent or grandparent trust criteria (lower case).
+pub const DEFAULT_BLOCKED_PARENTS: &[&str] = &[
+    "explorer.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "iexplore.exe",
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "outlook.exe",
+    "wsmprovhost.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+    "rundll32.exe",
+    "regsvr32.exe",
+    "python.exe",
+    "python3.exe",
+    "pythonw.exe",
+    "node.exe",
+    "ruby.exe",
+    "perl.exe",
+    "bash.exe",
+    "sh.exe",
+    "wsl.exe",
+    "java.exe",
+    "javaw.exe",
+    "msiexec.exe",
+    "wmic.exe",
+    "schtasks.exe",
+    "svchost.exe",
+    "winrm.exe",
+    "ssh.exe",
+    "mstsc.exe",
+    "hh.exe",
+    "forfiles.exe",
+    "certutil.exe",
+    "bitsadmin.exe",
+];
+
+/// Whether `path_or_name` names (or wildcard-matches) a blocked shell,
+/// script interpreter or generic launcher (`G003`).
+#[must_use]
+pub fn is_blocked_parent(path_or_name: &str, blocked: &BTreeSet<String>) -> bool {
+    let trimmed = path_or_name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let last = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let name = palisade_policy::ops::fold(last, false);
+    if matches!(name.as_str(), "*" | "*.*" | "*.EXE" | "**") {
+        return true;
+    }
+    let stripped = name.trim_matches(['*', '?']);
+    if stripped.is_empty() {
+        return true;
+    }
+    let candidate_stem = stripped.strip_suffix(".EXE").unwrap_or(stripped);
+    let wildcard = if name.contains(['*', '?']) {
+        let Ok(pattern) = palisade_policy::scope::text::Wildcard::new(&name, false) else {
+            return true;
+        };
+        Some(pattern)
+    } else {
+        None
+    };
+    blocked.iter().any(|entry| {
+        let entry_name = palisade_policy::ops::fold(entry.trim(), false);
+        let entry_stem = entry_name.strip_suffix(".EXE").unwrap_or(&entry_name);
+        stripped == entry_name
+            || candidate_stem == entry_stem
+            || wildcard
+                .as_ref()
+                .is_some_and(|w| w.matches(entry_stem) || w.matches(&format!("{entry_stem}.exe")))
+    })
+}
+
+/// An organisation-defined custom guardrail expressed using the policy E02
+/// condition language and/or catalogue categories (#75).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomGuardrail {
+    /// Stable tenant-chosen identifier, e.g. `no-remote-access`.
+    pub id: String,
+    /// Optional human-readable description shown in review findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Severity when the guardrail triggers.
+    pub severity: Severity,
+    /// Optional E02 condition tree evaluated against covered files and context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Match>,
+    /// Optional catalogue categories that trigger this guardrail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<crate::catalogue::Category>,
+}
 
 /// Folders users can write on a standard Windows install, below the
 /// system root or a profile. Lower case, without the drive. `G001` refuses
@@ -326,6 +476,7 @@ const BUILD_FOLDERS: &[&str] = &["bin", "obj", "target", "node_modules", "build"
 pub struct Settings {
     /// Severities changed from the default. Set through
     /// [`Settings::set_severity`] or checked with [`Settings::check`].
+    #[serde(deserialize_with = "read_severities")]
     pub severities: BTreeMap<GuardId, Severity>,
     /// Publishers a bare publisher rule may name without a hold (`G005`).
     pub broad_trust_publishers: BTreeSet<String>,
@@ -334,7 +485,7 @@ pub struct Settings {
     /// living-off-the-land binaries. Empty until the tenant or a catalogue
     /// (#78) fills it.
     pub restricted_publishers: BTreeSet<String>,
-    /// Revoked or expired signers, by publisher name (`G010`).
+    /// Tenant-configured publisher names requiring review (`G010`).
     pub revoked_publishers: BTreeSet<String>,
     /// Folders the writable-path scanner (#54) found writable on some
     /// device in scope (`G001`).
@@ -353,6 +504,118 @@ pub struct Settings {
     pub excessive_scope_percent: u8,
     /// A catalogue combined rating at or over this is held (`G017`).
     pub catalogue_risk_threshold: u8,
+    /// Shells, script interpreters and generic launchers refused as parent or
+    /// grandparent trust criteria (`G003`). Ships with [`DEFAULT_BLOCKED_PARENTS`]
+    /// and cannot be emptied.
+    #[serde(
+        default = "default_blocked_parents",
+        deserialize_with = "read_blocked_parents"
+    )]
+    pub blocked_parents: BTreeSet<String>,
+    /// Guardrail IDs whose findings require two distinct approvers in review (#75).
+    /// Defaults to every guardrail whose default severity is [`Severity::Hold`].
+    #[serde(default = "default_dual_approval")]
+    pub require_dual_approval_for: BTreeSet<GuardId>,
+    /// Organisation-defined guardrails expressed in the policy E02 condition
+    /// language or by catalogue category (#75).
+    #[serde(default, deserialize_with = "read_custom_guardrails")]
+    pub custom_guardrails: Vec<CustomGuardrail>,
+}
+
+fn default_blocked_parents() -> BTreeSet<String> {
+    DEFAULT_BLOCKED_PARENTS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+fn default_dual_approval() -> BTreeSet<GuardId> {
+    GuardId::ALL
+        .into_iter()
+        .filter(|id| id.default_severity() == Severity::Hold)
+        .collect()
+}
+
+fn read_blocked_parents<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeSet<String>, D::Error> {
+    let values = BTreeSet::<String>::deserialize(input)?;
+    check_blocked_parents(&values).map_err(serde::de::Error::custom)?;
+    Ok(values)
+}
+
+fn read_custom_guardrails<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Vec<CustomGuardrail>, D::Error> {
+    let values = Vec::<CustomGuardrail>::deserialize(input)?;
+    check_custom_guardrails(&values).map_err(serde::de::Error::custom)?;
+    Ok(values)
+}
+
+fn check_blocked_parents(values: &BTreeSet<String>) -> Result<(), SettingsError> {
+    if values.iter().all(|v| v.trim().is_empty()) {
+        return Err(SettingsError::EmptyBlockedParents);
+    }
+    Ok(())
+}
+
+fn check_custom_guardrails(values: &[CustomGuardrail]) -> Result<(), SettingsError> {
+    let mut seen = BTreeSet::new();
+    for cg in values {
+        let id = cg.id.trim();
+        if id.is_empty() || id.chars().any(char::is_control) {
+            return Err(SettingsError::InvalidCustomGuardrail {
+                id: cg.id.clone(),
+                detail: "id must be non-empty without control characters".to_owned(),
+            });
+        }
+        if !seen.insert(id.to_owned()) {
+            return Err(SettingsError::InvalidCustomGuardrail {
+                id: cg.id.clone(),
+                detail: "duplicate custom guardrail id".to_owned(),
+            });
+        }
+        if cg.condition.is_none() && cg.categories.is_empty() {
+            return Err(SettingsError::InvalidCustomGuardrail {
+                id: cg.id.clone(),
+                detail: "must specify a condition tree, categories, or both".to_owned(),
+            });
+        }
+        if let Some(tree) = &cg.condition
+            && let Err(errs) = palisade_policy::condition::CompiledMatch::compile(tree)
+        {
+            let detail = errs
+                .into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(SettingsError::InvalidCustomGuardrail {
+                id: cg.id.clone(),
+                detail,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn read_severities<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<GuardId, Severity>, D::Error> {
+    let values = BTreeMap::deserialize(input)?;
+    check_floors(&values).map_err(serde::de::Error::custom)?;
+    Ok(values)
+}
+
+fn check_floors(values: &BTreeMap<GuardId, Severity>) -> Result<(), SettingsError> {
+    for (&id, &severity) in values {
+        if severity < id.floor() {
+            return Err(SettingsError::BelowFloor {
+                id,
+                floor: id.floor(),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl Default for Settings {
@@ -369,6 +632,9 @@ impl Default for Settings {
             min_days_observed: 2,
             excessive_scope_percent: 10,
             catalogue_risk_threshold: 8,
+            blocked_parents: default_blocked_parents(),
+            require_dual_approval_for: default_dual_approval(),
+            custom_guardrails: Vec::new(),
         }
     }
 }
@@ -402,21 +668,21 @@ impl Settings {
         Ok(())
     }
 
+    /// Whether a finding from `id` requires two distinct approvers in review.
+    #[must_use]
+    pub fn requires_dual_approval(&self, id: GuardId) -> bool {
+        self.require_dual_approval_for.contains(&id)
+    }
+
     /// Checks settings read from storage or an API call.
     ///
     /// # Errors
     ///
     /// The first [`SettingsError`].
     pub fn check(&self) -> Result<(), SettingsError> {
-        for (id, s) in &self.severities {
-            if *s < id.floor() {
-                return Err(SettingsError::BelowFloor {
-                    id: *id,
-                    floor: id.floor(),
-                });
-            }
-        }
-        Ok(())
+        check_floors(&self.severities)?;
+        check_blocked_parents(&self.blocked_parents)?;
+        check_custom_guardrails(&self.custom_guardrails)
     }
 
     pub(crate) fn result(&self, id: GuardId, message: String) -> GuardrailResult {
@@ -424,6 +690,16 @@ impl Settings {
             id,
             severity: self.severity(id),
             message,
+            custom_id: None,
+        }
+    }
+
+    pub(crate) fn custom_result(&self, cg: &CustomGuardrail, message: String) -> GuardrailResult {
+        GuardrailResult {
+            id: GuardId::Custom,
+            severity: cg.severity.max(GuardId::Custom.floor()),
+            message,
+            custom_id: Some(cg.id.clone()),
         }
     }
 }
@@ -485,6 +761,88 @@ fn under(path: &str, dir: &str) -> bool {
     path == dir || path.starts_with(&format!(r"{dir}\"))
 }
 
+/// Ancestor tests that contribute positive trust, including negated exclusions.
+pub(super) fn ancestor_trust(tree: &Match) -> impl Iterator<Item = &Criterion> {
+    positive_trust(tree).filter(|c| c.field.is_parent_context() || c.field.is_grandparent_context())
+}
+
+pub(super) fn positive_trust(tree: &Match) -> impl Iterator<Item = &Criterion> {
+    let mut pending = vec![(tree, false)];
+    std::iter::from_fn(move || {
+        while let Some((node, negated)) = pending.pop() {
+            match node {
+                Match::Criterion(c) if c.operator.is_positive() != negated => {
+                    return Some(c);
+                }
+                Match::Not(child) => pending.push((child, !negated)),
+                Match::All(nodes) | Match::Any(nodes) => {
+                    pending.extend(nodes.iter().map(|child| (child, negated)));
+                }
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+/// Rule-local G003 findings, also checked when approving a stored proposal.
+pub(super) fn check_ancestor_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
+    let mut out = Vec::new();
+    if !rule.action.kind().needs_identity() {
+        return out;
+    }
+    for c in ancestor_trust(&rule.match_) {
+        if matches!(
+            c.field,
+            Field::ParentPath
+                | Field::ParentFileName
+                | Field::GrandparentPath
+                | Field::GrandparentFileName
+        ) {
+            for v in &c.values {
+                let who = if c.field.is_grandparent_context() {
+                    "grandparent"
+                } else {
+                    "parent"
+                };
+                let path = matches!(c.field, Field::ParentPath | Field::GrandparentPath);
+                let image = v.rsplit(['\\', '/']).next().unwrap_or(v);
+                // Ancestor paths are E02 text fields. A wildcard in the last
+                // component can consume directory separators as well as a filename.
+                let bounded = match c.operator.positive() {
+                    Operator::Equals => true,
+                    Operator::Wildcard => !path || !image.contains(['*', '?']),
+                    _ => false,
+                };
+                if !bounded {
+                    out.push(settings.result(
+                        GuardId::ShellOrInterpreterParent,
+                        format!("{who} trust `{v}` does not bound the executable name for the blocked-parent check"),
+                    ));
+                } else if is_blocked_parent(v, &settings.blocked_parents) {
+                    out.push(settings.result(
+                        GuardId::ShellOrInterpreterParent,
+                        format!("{who} trust `{v}` names a shell, interpreter or generic launcher"),
+                    ));
+                }
+            }
+        } else if matches!(
+            c.field,
+            Field::ParentHashSha256 | Field::GrandparentHashSha256
+        ) && (c.operator.positive() != Operator::Equals
+            || c.values
+                .iter()
+                .any(|v| v.to_ascii_lowercase().parse::<Sha256Hex>().is_err()))
+        {
+            out.push(settings.result(
+                GuardId::ShellOrInterpreterParent,
+                "parent or grandparent hash trust requires an exact SHA-256".to_owned(),
+            ));
+        }
+    }
+    out
+}
+
 /// Checks one rule on its own: the guardrails that need nothing but the
 /// rule and the tenant's settings. Runs for every rule origin.
 #[must_use]
@@ -527,7 +885,7 @@ pub fn check_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
         }
     }
     if weakest == Guaranteed::Publisher {
-        let has_product = requires_product(tree);
+        let has_product = requires_product(tree, rule.object_types == [ObjectType::Installer]);
         let publishers: Vec<&String> = cs
             .iter()
             .filter(|c| c.field == Field::SignerPublisher)
@@ -559,6 +917,7 @@ pub fn check_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
             }
         }
     }
+    out.extend(check_ancestor_rule(rule, settings));
     let revoked = cs
         .iter()
         .filter(|c| c.field == Field::SignerPublisher)
@@ -572,22 +931,26 @@ pub fn check_rule(rule: &Rule, settings: &Settings) -> Vec<GuardrailResult> {
     if revoked {
         out.push(settings.result(
             GuardId::RevokedOrExpiredSigner,
-            "the rule trusts a revoked or expired signer".to_owned(),
+            "the rule names a publisher on the configured revoked/expired list".to_owned(),
         ));
     }
     dedup(out)
 }
 
-/// Every alternative must constrain the publisher to a named product or verified family.
-fn requires_product(tree: &Match) -> bool {
+/// Every alternative must constrain the publisher to a product or package family.
+/// An exact MSI ProductCode scopes installer-only rules.
+fn requires_product(tree: &Match, installer_only: bool) -> bool {
     match tree {
         Match::Criterion(c) => {
-            matches!(c.field, Field::MetaProductName | Field::PackageFamilyName)
+            (matches!(c.field, Field::MetaProductName | Field::PackageFamilyName)
+                || (installer_only && c.field == Field::MsiProductCode))
                 && c.operator == Operator::Equals
                 && !c.values.is_empty()
         }
-        Match::All(children) => children.iter().any(requires_product),
-        Match::Any(children) => !children.is_empty() && children.iter().all(requires_product),
+        Match::All(children) => children.iter().any(|m| requires_product(m, installer_only)),
+        Match::Any(children) => {
+            !children.is_empty() && children.iter().all(|m| requires_product(m, installer_only))
+        }
         Match::Not(_) | Match::Ref(_) => false,
     }
 }
@@ -607,7 +970,7 @@ fn path_value(
         return;
     };
     let exact_file = field == Field::PathFull && operator == Operator::Equals;
-    if !exact_file && depth <= 2 {
+    if depth == 0 || (!exact_file && depth <= 2) {
         out.push(settings.result(
             GuardId::BroadPath,
             format!("the path {value} matches near the root"),
@@ -638,8 +1001,8 @@ fn path_value(
     }
 }
 
-fn dedup(mut v: Vec<GuardrailResult>) -> Vec<GuardrailResult> {
-    v.sort_by(|a, b| (a.id, &a.message).cmp(&(b.id, &b.message)));
+pub(super) fn dedup(mut v: Vec<GuardrailResult>) -> Vec<GuardrailResult> {
+    v.sort_by(|a, b| (a.id, &a.custom_id, &a.message).cmp(&(b.id, &b.custom_id, &b.message)));
     v.dedup();
     v
 }
@@ -664,6 +1027,12 @@ pub struct Context<'a> {
     /// imported or offline discovery sources contributed to the evidence
     /// (#73, #475).
     pub provenance: Option<&'a BTreeMap<Sha256Hex, crate::discovery::Provenance>>,
+    /// Known-good file hashes from an agent-collected `ReferenceOnly` baseline
+    /// assigned to the destination group (#481). When every file in a
+    /// recommendation is present here, `G013` (`low_evidence`) friction is
+    /// lowered from the default `Hold` to `Warn` (unless the tenant explicitly
+    /// configured a severity for `G013`).
+    pub reference_baseline: Option<&'a BTreeSet<Sha256Hex>>,
 }
 
 /// Checks the chosen rules of a recommendation.
@@ -681,46 +1050,80 @@ pub fn check_proposal(
     ctx: &Context<'_>,
     settings: &Settings,
 ) -> Vec<GuardrailResult> {
-    let mut out: Vec<GuardrailResult> = proposal
-        .rules
-        .iter()
-        .flat_map(|r| check_rule(r, settings))
-        .collect();
-    let files: Vec<&crate::apps::FileFacts> = rec
-        .evidence
+    check_evidence(
+        &rec.evidence,
+        Some(&rec.subject),
+        &proposal.rules,
+        &proposal.also_allows,
+        proposal.identity == super::Identity::Path,
+        ctx,
+        settings,
+    )
+}
+
+/// Authored replay requires each rule to meet these execution thresholds,
+/// independently of how prevalent its files are in inventory.
+pub(super) fn observation_gap(e: &super::EvidenceSummary, settings: &Settings) -> Option<i64> {
+    let days = match (e.first_seen, e.last_seen) {
+        (Some(a), Some(b)) => (b.unix_micros() - a.unix_micros()).div_euclid(86_400_000_000),
+        _ => 0,
+    };
+    (!e.asserted && (e.devices < settings.min_devices || days < settings.min_days_observed))
+        .then_some(days)
+}
+
+pub(super) fn check_evidence(
+    e: &super::EvidenceSummary,
+    subject: Option<&super::Subject>,
+    rules: &[Rule],
+    also_allows: &[Sha256Hex],
+    path_identity: bool,
+    ctx: &Context<'_>,
+    settings: &Settings,
+) -> Vec<GuardrailResult> {
+    let mut out: Vec<GuardrailResult> =
+        rules.iter().flat_map(|r| check_rule(r, settings)).collect();
+    let files: Vec<&crate::apps::FileFacts> = e
         .files
         .iter()
         .filter_map(|s| ctx.evidence.files.get(s))
         .collect();
 
     // G001 and G002 from the sightings of a path rule's own files.
-    if proposal.identity == super::Identity::Path {
-        for s in &rec.evidence.files {
-            for x in ctx.evidence.sightings.get(s).into_iter().flatten() {
-                if x.user_writable != Some(false) {
-                    out.push(settings.result(
-                        GuardId::UserWritablePath,
-                        format!("{s} was seen where users can write, or the ACL is not proven"),
-                    ));
-                }
-                if x.fixed_volume != Some(true) {
-                    out.push(settings.result(
-                        GuardId::BroadPath,
-                        format!("{s} was seen off a known fixed disk"),
-                    ));
-                }
+    if path_identity {
+        for s in &e.files {
+            let sightings = ctx
+                .evidence
+                .sightings
+                .get(s)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if sightings.is_empty() || sightings.iter().any(|x| x.user_writable != Some(false)) {
+                out.push(settings.result(
+                    GuardId::UserWritablePath,
+                    format!("{s} was seen where users can write, or the ACL is not proven"),
+                ));
+            }
+            if sightings.is_empty() || sightings.iter().any(|x| x.fixed_volume != Some(true)) {
+                out.push(settings.result(
+                    GuardId::BroadPath,
+                    format!("{s} has no proven fixed-disk location"),
+                ));
             }
         }
     }
-    if files
-        .iter()
-        .any(|f| f.kind == Some(FileKind::Driver) && proposal.identity == super::Identity::Path)
-    {
+    if files.iter().any(|f| f.kind == Some(FileKind::Driver)) && path_identity {
         out.push(settings.result(GuardId::KernelPath, "a path rule for a driver".to_owned()));
     }
 
-    // G006.
-    if let Some(f) = files.iter().find(|f| f.masquerade >= MASQUERADE_THRESHOLD) {
+    // G006 also covers repository files matched by a broader proposal.
+    if let Some(f) = e
+        .files
+        .iter()
+        .chain(also_allows)
+        .filter_map(|s| ctx.evidence.files.get(s))
+        .find(|f| f.masquerade >= MASQUERADE_THRESHOLD)
+    {
         out.push(settings.result(
             GuardId::ReputationRisk,
             format!(
@@ -733,7 +1136,7 @@ pub fn check_proposal(
 
     // G007: nothing the rules allow may be denied by the policy in force.
     if let Some(current) = ctx.current {
-        let covered = rec.evidence.files.iter().chain(&proposal.also_allows);
+        let covered = e.files.iter().chain(also_allows);
         for s in covered {
             let Some(f) = ctx.evidence.files.get(s) else {
                 continue;
@@ -748,19 +1151,18 @@ pub fn check_proposal(
     }
 
     // G008.
-    if proposal.also_allows.len() > settings.over_match_limit {
+    if also_allows.len() > settings.over_match_limit {
         out.push(settings.result(
             GuardId::OverMatch,
             format!(
                 "would allow {} other repository files (limit {})",
-                proposal.also_allows.len(),
+                also_allows.len(),
                 settings.over_match_limit
             ),
         ));
     }
     let products: BTreeSet<&str> = files.iter().filter_map(|f| f.product()).collect();
-    let foreign = proposal
-        .also_allows
+    let foreign = also_allows
         .iter()
         .filter_map(|s| ctx.evidence.files.get(s))
         .any(|f| f.product().is_none_or(|p| !products.contains(p)));
@@ -771,8 +1173,28 @@ pub fn check_proposal(
         ));
     }
 
+    // G010 also applies to a hash fallback for a file whose signer failed.
+    if rules.iter().any(|r| r.action.kind().needs_identity()) {
+        for hash in e.files.iter().chain(also_allows) {
+            let Some(issue) = ctx.evidence.files.get(hash).and_then(|f| f.signer_issue) else {
+                continue;
+            };
+            let reason = match issue {
+                SignerIssue::RevokedChain => {
+                    "a signing certificate chain with an effective revocation"
+                }
+                SignerIssue::ExpiredLeaf => {
+                    "an expired signing leaf without a verified timestamp in its validity period"
+                }
+            };
+            out.push(settings.result(
+                GuardId::RevokedOrExpiredSigner,
+                format!("the file identity for {hash} reports {reason}"),
+            ));
+        }
+    }
+
     // G012.
-    let e = &rec.evidence;
     if ctx.destination.global && ctx.destination.devices > 0 {
         let pct = e.devices.saturating_mul(100) / ctx.destination.devices;
         if pct < usize::from(settings.excessive_scope_percent) {
@@ -788,23 +1210,52 @@ pub fn check_proposal(
 
     // G013, unless a capture or an administrator placed the files.
     if !e.asserted {
-        let days = match (e.first_seen, e.last_seen) {
-            (Some(a), Some(b)) => (b.unix_micros() - a.unix_micros()).div_euclid(86_400_000_000),
-            _ => 0,
-        };
-        if e.devices < settings.min_devices || days < settings.min_days_observed {
-            out.push(settings.result(
-                GuardId::LowEvidence,
-                format!(
-                    "seen on {} device(s) over {days} day(s); {} devices and {} days are needed",
-                    e.devices, settings.min_devices, settings.min_days_observed
-                ),
+        let mut reasons = Vec::new();
+        if let Some(days) = observation_gap(e, settings) {
+            reasons.push(format!(
+                "seen on {} device(s) over {days} day(s); {} devices and {} days are needed",
+                e.devices, settings.min_devices, settings.min_days_observed
             ));
+        }
+        if e.files
+            .iter()
+            .any(|h| ctx.evidence.tenant_file_rarity.contains_key(h))
+        {
+            let rarity = crate::analytics::rarity::FileRarity::any(
+                &e.files,
+                &ctx.evidence.tenant_file_rarity,
+            );
+            let reason = match (rarity.rare, rarity.singleton) {
+                (_, Some(true)) => Some("a file is a singleton in tenant inventory"),
+                (Some(true), _) => Some("a file is rare in tenant inventory (at most two devices)"),
+                (None, _) => Some("tenant inventory is incomplete for file rarity"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                reasons.push(reason.to_owned());
+            }
+        }
+        if !reasons.is_empty() {
+            let mut finding = settings.result(GuardId::LowEvidence, reasons.join("; "));
+            if ctx.reference_baseline.is_some_and(|known| {
+                !e.files.is_empty() && e.files.iter().all(|s| known.contains(s))
+            }) {
+                finding.severity = settings
+                    .severities
+                    .get(&GuardId::LowEvidence)
+                    .copied()
+                    .unwrap_or(Severity::Warn)
+                    .max(GuardId::LowEvidence.floor());
+                finding
+                    .message
+                    .push_str("; matched the group's reference baseline");
+            }
+            out.push(finding);
         }
     }
 
     // G014.
-    let build = rec.evidence.files.iter().any(|s| {
+    let build = e.files.iter().any(|s| {
         ctx.evidence
             .sightings
             .get(s)
@@ -858,13 +1309,10 @@ pub fn check_proposal(
         }
     }
 
-    if ctx.malicious_files.is_some_and(|files| {
-        rec.evidence
-            .files
-            .iter()
-            .chain(&proposal.also_allows)
-            .any(|h| files.contains(h))
-    }) && !out.iter().any(|r| r.id == GuardId::KnownMalicious)
+    if ctx
+        .malicious_files
+        .is_some_and(|files| e.files.iter().chain(also_allows).any(|h| files.contains(h)))
+        && !out.iter().any(|r| r.id == GuardId::KnownMalicious)
     {
         out.push(settings.result(
             GuardId::KnownMalicious,
@@ -874,9 +1322,9 @@ pub fn check_proposal(
 
     // G019: imported-only evidence is held so auto-apply never picks it.
     if let Some(provenance) = ctx.provenance {
-        let covered: Vec<Sha256Hex> = match &rec.subject {
-            super::Subject::File { sha256 } if rec.evidence.files.is_empty() => vec![*sha256],
-            _ => rec.evidence.files.clone(),
+        let covered: Vec<Sha256Hex> = match subject {
+            Some(super::Subject::File { sha256 }) if e.files.is_empty() => vec![*sha256],
+            _ => e.files.clone(),
         };
         let imported_only = covered.is_empty()
             || covered.iter().any(|s| {
@@ -892,17 +1340,127 @@ pub fn check_proposal(
         }
     }
 
+    // G003 evidence check: if a rule relies on parent/grandparent criteria,
+    // verify observed ancestors are not blocked shells or interpreters even
+    // when the rule pins the ancestor by SHA-256 hash.
+    let uses_ancestor = rules
+        .iter()
+        .any(|r| ancestor_trust(&r.match_).next().is_some());
+    if uses_ancestor {
+        for s in &e.files {
+            for obs in ctx.evidence.ancestors.get(s).into_iter().flatten() {
+                if let Some(p) = obs.parent_path.as_deref()
+                    && is_blocked_parent(p, &settings.blocked_parents)
+                {
+                    out.push(settings.result(
+                        GuardId::ShellOrInterpreterParent,
+                        format!(
+                            "observed parent `{p}` is a shell, interpreter or generic launcher"
+                        ),
+                    ));
+                }
+                if let Some(gp) = obs.grandparent_path.as_deref()
+                    && is_blocked_parent(gp, &settings.blocked_parents)
+                {
+                    out.push(settings.result(
+                        GuardId::ShellOrInterpreterParent,
+                        format!(
+                            "observed grandparent `{gp}` is a shell, interpreter or generic launcher"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Custom tenant guardrails (E02 condition trees and/or catalogue categories).
+    for cg in &settings.custom_guardrails {
+        let mut matched = false;
+        if let Some(cat) = ctx.catalogue.map(|a| a.category)
+            && cg.categories.contains(&cat)
+        {
+            matched = true;
+        }
+        if !matched
+            && let Some(tree) = &cg.condition
+            && let Ok(compiled) = palisade_policy::condition::CompiledMatch::compile(tree)
+        {
+            let variables = PathVariables::default();
+            for s in e.files.iter().chain(also_allows) {
+                let Some(f) = ctx.evidence.files.get(s) else {
+                    continue;
+                };
+                let sighting_paths: Vec<Option<&str>> = ctx
+                    .evidence
+                    .sightings
+                    .get(s)
+                    .map(|v| v.iter().map(|x| x.path.as_deref()).collect())
+                    .filter(|v: &Vec<Option<&str>>| !v.is_empty())
+                    .unwrap_or_else(|| vec![None]);
+                let ancestors: Vec<Option<&crate::apps::evidence::AncestorObservation>> = ctx
+                    .evidence
+                    .ancestors
+                    .get(s)
+                    .map(|v| v.iter().map(Some).collect())
+                    .filter(
+                        |v: &Vec<Option<&crate::apps::evidence::AncestorObservation>>| {
+                            !v.is_empty()
+                        },
+                    )
+                    .unwrap_or_else(|| vec![None]);
+                'eval_loop: for path in &sighting_paths {
+                    let obj = draft::object_facts(f, *path);
+                    for ancestor in &ancestors {
+                        let eval_ctx = draft::ancestor_context(*ancestor);
+                        let ec = palisade_policy::ops::EvalContext {
+                            action: palisade_policy::model::ActionKind::Deny,
+                            variables: &variables,
+                            context: &eval_ctx,
+                        };
+                        if compiled.eval(&obj, &ec).matches() {
+                            matched = true;
+                            break 'eval_loop;
+                        }
+                    }
+                }
+                if matched {
+                    break;
+                }
+            }
+        }
+        if matched {
+            let detail = cg
+                .description
+                .clone()
+                .unwrap_or_else(|| format!("matched custom guardrail `{}`", cg.id));
+            out.push(settings.custom_result(cg, detail));
+        }
+    }
+
     // G015 and G016.
     match ctx.simulation {
         None => out.push(settings.result(
             GuardId::SimulationUnavailable,
             "the change was not replayed against recorded events".to_owned(),
         )),
+        Some(Simulation {
+            error: Some(message),
+            ..
+        }) => out.push(settings.result(
+            GuardId::SimulationUnavailable,
+            format!("the proposed change could not be replayed: {message}"),
+        )),
         Some(s) if s.events == 0 => out.push(settings.result(
             GuardId::SimulationUnavailable,
             "no recorded events could be replayed".to_owned(),
         )),
         Some(s) => {
+            if s.unreplayable > 0 {
+                out.push(settings.result(
+                    GuardId::SimulationUnavailable,
+                    format!("{} event(s) could not be replayed", s.unreplayable),
+                ));
+            }
             if s.overrides_deny > 0 {
                 out.push(settings.result(
                     GuardId::BlocklistConflict,
@@ -956,6 +1514,10 @@ pub const MAX_OUTSIDE: usize = 100;
 /// What replaying recorded events says about a change.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Simulation {
+    /// A replay failure before any counts could be measured. Absent for a completed replay,
+    /// including a completed replay over an empty event window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// Events replayed.
     pub events: u64,
     /// Events the change newly allows, as enforce mode decides them.
@@ -994,9 +1556,18 @@ pub fn simulate(
         None,
         rules,
         own,
-        events,
+        Replay {
+            events,
+            evidence: None,
+        },
         new_id,
     )
+}
+
+/// A scoped event stream and, when available, identities keyed by content hash.
+pub(crate) struct Replay<'a> {
+    pub events: &'a [Event],
+    pub evidence: Option<&'a Evidence>,
 }
 
 /// Replay proposals using the same scope library as the published policy.
@@ -1006,20 +1577,57 @@ pub(crate) fn simulate_with_library(
     allowlist: Option<palisade_policy::model::RuleSetId>,
     rules: &[palisade_policy::model::Rule],
     own: &BTreeSet<Sha256Hex>,
-    events: &[Event],
+    replay: Replay<'_>,
     new_id: &mut dyn FnMut() -> Uuid7,
 ) -> Result<Simulation, String> {
+    simulate_changes(current, library, allowlist, rules, own, replay, new_id)
+        .map(|(summary, _)| summary)
+}
+
+/// Resolve hash-bound repository facts identically for coverage and decision replay.
+pub(super) fn replay_snapshot(e: &Event, evidence: Option<&Evidence>) -> Option<FactsSnapshot> {
+    let mut snapshot = crate::lookback::replay::snapshot(e)?;
+    // The event envelope has no MSI properties. The exact file hash can
+    // supply its ProductCode. Keep the signer's verdict at event time.
+    if snapshot.object_type == ObjectType::Installer
+        && let Some(hash) = e.file.as_ref().and_then(|f| f.hashes.sha256)
+        && let Some(file) = evidence.and_then(|ev| ev.files.get(&hash))
+        && file.kind == Some(FileKind::Installer)
+        && let Some(code) = &file.product_code
+    {
+        snapshot
+            .facts
+            .values
+            .insert(Field::MsiProductCode, code.clone());
+    }
+    Some(snapshot)
+}
+
+/// Also return the actual decisions from placement in the current policy so
+/// authored coverage cannot be credited to a shadowed or out-of-scope rule.
+pub(super) fn simulate_changes(
+    current: &ValidatedPolicy,
+    library: &dyn palisade_policy::scope::ScopeLibrary,
+    allowlist: Option<palisade_policy::model::RuleSetId>,
+    rules: &[Rule],
+    own: &BTreeSet<Sha256Hex>,
+    replay: Replay<'_>,
+    new_id: &mut dyn FnMut() -> Uuid7,
+) -> Result<(Simulation, Vec<EventResult>), String> {
     let mut snapshots: Vec<FactsSnapshot> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut unreplayable = 0u64;
-    for e in events {
+    for e in replay.events {
         if !seen.insert(e.event_id) {
             continue;
         }
-        match crate::lookback::replay::snapshot(e) {
-            Some(s) if s.inputs().is_ok() => snapshots.push(s),
-            Some(_) => unreplayable += 1,
-            None => {}
+        let Some(snapshot) = replay_snapshot(e, replay.evidence) else {
+            continue;
+        };
+        if snapshot.inputs().is_ok() {
+            snapshots.push(snapshot);
+        } else {
+            unreplayable += 1;
         }
     }
     let candidate: PolicyDocument =
@@ -1082,23 +1690,31 @@ pub(crate) fn simulate_with_library(
     if report.changes_omitted > 0 {
         outside.insert(format!("({} changes not listed)", report.changes_omitted));
     }
-    Ok(Simulation {
-        events: report.summary.events,
-        newly_allowed,
-        newly_blocked,
-        overrides_deny,
-        outside: outside.into_iter().take(MAX_OUTSIDE).collect(),
-        unreplayable,
-    })
+    Ok((
+        Simulation {
+            error: None,
+            events: report.summary.events,
+            newly_allowed,
+            newly_blocked,
+            overrides_deny,
+            outside: outside.into_iter().take(MAX_OUTSIDE).collect(),
+            unreplayable,
+        },
+        report.changes,
+    ))
 }
 
 /// The identities auto-apply may ever use (#75): the strongest ones, an
-/// exact hash or a publisher with product and a version floor.
+/// exact hash, publisher+product+version floor, verified catalog signer, or
+/// signed package family.
 #[must_use]
 pub fn auto_eligible_identity(identity: super::Identity) -> bool {
     matches!(
         identity,
-        super::Identity::Hash | super::Identity::PublisherProductVersion
+        super::Identity::Hash
+            | super::Identity::PublisherProductVersion
+            | super::Identity::CatalogSigner
+            | super::Identity::PackageFamily
     )
 }
 

@@ -10,6 +10,9 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+cryptoki = { workspace = true, optional = true }
+# Argon2id password and stop-code hashing (#227), behind the `crypto` module.
+argon2 = { workspace = true }
 # Binary fields in the agent-server JSON messages (#223, #62).
 base64 = { workspace = true }
 palisade-core = { workspace = true, features = ["std", "schema"] }
@@ -19,12 +22,14 @@ palisade-fileid = { workspace = true }
 palisade-policy = { workspace = true }
 # Signatures and SHA-256 for the PKI module, behind its `crypto` module (ADR 0008).
 ring = { workspace = true }
+# Linear-time regex engine for configurable inbound syslog source parser profiles (#207).
+regex-automata = { workspace = true }
 # X.509 encoding for the internal CA, only with the `issuance` feature.
 rcgen = { workspace = true, optional = true }
 ruzstd = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 # Certificate times for `rcgen`, only with the `issuance` feature.
 time = { workspace = true, optional = true }
 # Wipes the device key's PKCS#8 document (#223) when it is dropped.
@@ -35,11 +40,16 @@ tonic = { workspace = true, optional = true }
 tonic-prost = { workspace = true, optional = true }
 
 [features]
-grpc = ["dep:prost", "dep:tonic", "dep:tonic-prost"]
+local-ipc = ["dep:prost"]
+grpc = ["local-ipc", "dep:tonic", "dep:tonic-prost"]
 # Certificate and CRL issuance for the internal CA (#224): the server and the
 # offline ceremony tool enable it. The agent does not, so it never links the
 # issuance code.
 issuance = ["dep:rcgen", "dep:time"]
+# Feature-gated cloud KMS Signer adapter (#224).
+kms = []
+# Feature-gated PKCS#11 / HSM Signer adapter (#224).
+pkcs11 = ["dep:cryptoki"]
 
 [dev-dependencies]
 boon = { workspace = true }

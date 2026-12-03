@@ -37,6 +37,7 @@ palisade-core = { path = "crates/palisade-core", default-features = false }
 palisade-fileid = { path = "crates/palisade-fileid" }
 palisade-policy = { path = "crates/palisade-policy" }
 palisade-proto = { path = "crates/palisade-proto" }
+palisade-vmtest = { path = "crates/palisade-vmtest" }
 #
 # Third-party crates. Justify every new entry in the PR description.
 aho-corasick = { version = "1.1.5", default-features = false, features = ["std", "perf-literal"] }
@@ -45,6 +46,9 @@ aho-corasick = { version = "1.1.5", default-features = false, features = ["std",
 # binary only.
 allocation-counter = { version = "0.8.1", default-features = false }
 arc-swap = { version = "1.9.5", default-features = false }
+# Argon2id password and stop-code hashing (#227), behind `palisade-proto`'s
+# `crypto` module. Pure Rust, no `password-hash` or parallel features.
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 axum = { version = "0.8.9", default-features = false }
 # Binary fields (DER, envelopes, signatures) in the agent-server JSON
 # messages (#223, #62). Already in the tree through `sqlx` and `boon`.
@@ -55,6 +59,8 @@ clap = { version = "4.6.9", default-features = false, features = ["std", "derive
 # moving to a newer release is a separate change. The default plotting and
 # parallel features are left out.
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+# Runtime module loading for the optional PKCS#11 signer (#224), using prebuilt bindings.
+cryptoki = { version = "0.12.1", default-features = false }
 form_urlencoded = { version = "1.2.3", default-features = false, features = ["alloc"] }
 # Benchmarks only (dev-dependency of palisade-policy): the percentile
 # harness of the performance budget (#42). The default serialisation and
@@ -63,6 +69,7 @@ hdrhistogram = { version = "7.6.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 http-body = { version = "1.1.0", default-features = false }
 http-body-util = { version = "0.1.5", default-features = false }
+hyper = { version = "1.13.0", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false, features = ["http1", "http2", "server-auto", "service", "tokio"] }
 if-addrs = { version = "0.15.0", default-features = false }
 # Snapshot tests (dev-dependency only). Without default features, so no
@@ -76,6 +83,8 @@ md-5 = { version = "0.11.0", default-features = false }
 # Raw DEFLATE for app package members (#53). `forbid(unsafe_code)`, no
 # default features but `with-alloc` (a heap-allocated inflate state).
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+# Portable PDF bytes for baseline drift exports.
+pdf-writer = { version = "0.15.0", default-features = false }
 proc-macro2 = { version = "1.0.107", default-features = false }
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 quick-xml = { version = "0.42.0", default-features = false }
@@ -94,6 +103,8 @@ ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 # signatures for the generated test CA (#25). Not used by any shipped code.
 rsa = { version = "0.10.0", default-features = false, features = ["std", "pkcs1v15"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# OS root store for `transport.trust = "pinned+os"` (#223). Already in the tree through `sqlx`.
+rustls-native-certs = { version = "0.8.5", default-features = false }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 # RFC 8878 upload frames. Pure Rust, with bounded decoder windows and content checksums.
 ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
@@ -124,6 +135,7 @@ tower = { version = "0.5.3", default-features = false }
 tower-http = { version = "0.6.11", default-features = false }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
+# Read glyphs from the fixed report font; no platform font lookup.
 unicode-normalization = { version = "0.1.26", default-features = false, features = ["std"] }
 # The package manager's WinRT interface, for listing every user's installed
 # packages (#333), behind `palisade-fileid`'s `os-trust` feature only.

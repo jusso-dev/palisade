@@ -1,0 +1,22 @@
+{
+  "source": "os_security",
+  "record": {
+    "event_id": 4648,
+    "time_created": "2026-11-24T03:15:22.1234567Z",
+    "record_id": 2001,
+    "channel": "Security",
+    "fields": {
+      "SubjectUserSid": "S-1-5-21-1111111111-2222222222-3333333333-1001",
+      "SubjectUserName": "alice",
+      "SubjectDomainName": "EXAMPLE",
+      "SubjectLogonId": "0x5a3f1",
+      "TargetUserName": "svc_deploy",
+      "TargetDomainName": "EXAMPLE",
+      "TargetServerName": "app-01.example.test",
+      "ProcessId": "0x1b80",
+      "ProcessName": "C:\\Windows\\System32\\runas.exe",
+      "IpAddress": "10.20.30.40",
+      "IpPort": "52100"
+    }
+  }
+}

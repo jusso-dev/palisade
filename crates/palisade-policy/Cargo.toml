@@ -16,6 +16,8 @@ publish.workspace = true
 test-util = []
 
 [dependencies]
+# Bounded base64 decoding for policy-provisioned file-signing inputs.
+base64 = { workspace = true }
 # Keyed digests of withheld facts in decision traces (#41).
 hmac = { workspace = true }
 jiff = { workspace = true }

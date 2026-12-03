@@ -184,6 +184,12 @@ impl MemoryTokenStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Inserts a pre-hashed token record (for example, bootstrap operator
+    /// tokens loaded from a restricted file at startup).
+    pub fn insert_record(&self, record: AdminTokenRecord) {
+        self.lock().insert(record.summary.id.clone(), record);
+    }
+
     /// Looks up the full stored record by ID (tests only).
     #[cfg(test)]
     fn record(&self, id: &str) -> Option<AdminTokenRecord> {

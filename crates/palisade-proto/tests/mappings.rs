@@ -234,6 +234,7 @@ fn golden_fixtures_map_to_expected_events() {
             SourceKind::OsLegacyRuleCollection,
             SourceKind::OsSecurity,
             SourceKind::OsPowershell,
+            SourceKind::OsSystem,
         ],
     );
 }

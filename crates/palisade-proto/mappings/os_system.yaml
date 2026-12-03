@@ -1,0 +1,52 @@
+# OS System log -> canonical events (#207).
+#
+# Field names are those of the Service Control Manager and Event Log providers'
+# event templates. The decoder (#58, #207) flattens EventData and UserData into
+# fields and adds System.UserID and System.ProcessID when present.
+#
+# Mapped:
+#   104   event log channel cleared
+#   7045  new service installed in the system
+#   7040  service start type changed
+schema_version: 1.9.0
+source: os_system
+absent_values: ["-"]
+entries:
+  - source_event_id: 104
+    canonical_type: detection.log_cleared
+    action: clear_log
+    outcome: info
+    description: "An OS event log channel was cleared."
+    field_map:
+      SubjectUserName: /user/name
+      SubjectDomainName: /user/domain
+      Channel: /native/diagnostics/cleared_channel
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 7045
+    canonical_type: detection.service.changed
+    action: install_service
+    outcome: info
+    severity: 6
+    description: "A new OS service was installed."
+    field_map:
+      ServiceName: /native/diagnostics/service_name
+      ImagePath: /file/path
+      ServiceType: /native/diagnostics/service_type
+      StartType: /native/diagnostics/start_type
+      AccountName: /user/name
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid
+  - source_event_id: 7040
+    canonical_type: detection.service.changed
+    action: change_start_type
+    outcome: info
+    severity: 5
+    description: "The startup type of an OS service was changed."
+    field_map:
+      param1: /native/diagnostics/service_name
+      param2: /native/diagnostics/previous_start_type
+      param3: /native/diagnostics/start_type
+      param4: /native/rule_name
+      System.UserID: /user/sid
+      System.ProcessID: /process/pid

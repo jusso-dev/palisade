@@ -10,13 +10,15 @@
 //! - `GET /dev/v1/analytics/propagation`: unapproved/blocked files spreading
 //!   in the published policy group, with tenant-first sightings on servers, beyond thresholds (`?min_new_devices=N&min_new_percent=P&window_hours=H`).
 //! - `POST /dev/v1/analytics/meter`: software metering over `[from, until)` in
-//!   JSON or formula-safe CSV (`?format=csv`), with optional tenant-salted user
+//!   JSON, dimension CSV (`?format=csv`) or summary CSV (`?format=summary_csv`), with optional tenant-salted user
 //!   pseudonymisation and a group filter (`pseudonymise_users: true`).
 //! - `POST /dev/v1/analytics/hits`: stores an agent rule [`HitReport`] for
 //!   hygiene aggregation.
 //! - `POST /dev/v1/analytics/hygiene`: flags unused, stale, over-broad,
 //!   redundant, expired temporary permits and risky-coverage rules against the published (or supplied)
 //!   policy without modifying it.
+//! - `POST /dev/v1/analytics/hygiene/retire`: checks selected rules against fresh
+//!   usage and returns one validated draft and its lifecycle change set.
 
 #![forbid(unsafe_code)]
 
@@ -31,19 +33,21 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use palisade_policy::evaluate::Evaluator;
 use palisade_policy::lifecycle::counters::HitReport;
-use palisade_policy::model::PolicyDocument;
-use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
+use palisade_policy::model::{PolicyDocument, PolicyId, RuleId};
+use palisade_proto::events::{EventType, HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::Clock;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    DeviceHits, HygieneParams, MeterReport, MeterTarget, PropagationParams, hygiene, meter,
-    propagation, usage,
+    DeviceHits, HygieneParams, MeterReport, MeterTarget, PropagationParams, group_usage, hygiene,
+    meter, propagation,
 };
 use crate::apps::{ApplicationStore as _, Evidence, MemoryApplications};
-use crate::enrol::{EnrolStore as _, MemoryEvents, MemoryRepository, MemoryStore};
+use crate::enrol::{
+    EnrolStore as _, FileRepository as _, MemoryEvents, MemoryRepository, MemoryStore,
+};
 use crate::lookback::routes::{group_devices, published};
 use crate::problem::Problem;
 
@@ -52,14 +56,16 @@ pub const MAX_TENANT_HIT_REPORTS: usize = 50_000;
 /// Default metering lookback window when `from` is omitted (30 days, in seconds).
 const DEFAULT_METER_WINDOW_SECS: i64 = 30 * 86_400;
 
+type HitReports = BTreeMap<TenantId, VecDeque<(Uuid7, Arc<DeviceHits>)>>;
+
 /// Bounded in-memory store for agent rule hit reports (#76).
 #[derive(Debug, Default)]
 pub struct MemoryHitStore {
-    inner: Mutex<BTreeMap<TenantId, VecDeque<(Uuid7, DeviceHits)>>>,
+    inner: Mutex<HitReports>,
 }
 
 impl MemoryHitStore {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<TenantId, VecDeque<(Uuid7, DeviceHits)>>> {
+    fn lock(&self) -> MutexGuard<'_, HitReports> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -77,7 +83,7 @@ impl MemoryHitStore {
         if queue.len() >= MAX_TENANT_HIT_REPORTS {
             queue.pop_front();
         }
-        queue.push_back((group, hits));
+        queue.push_back((group, Arc::new(hits)));
     }
 
     /// Reports for one tenant, group and policy across revisions.
@@ -88,11 +94,25 @@ impl MemoryHitStore {
         group: Uuid7,
         policy: palisade_policy::model::PolicyId,
     ) -> Vec<DeviceHits> {
+        self.group_reports(tenant, group, Some(policy))
+            .into_iter()
+            .map(|h| (*h).clone())
+            .collect()
+    }
+
+    fn group_reports(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        policy: Option<PolicyId>,
+    ) -> Vec<Arc<DeviceHits>> {
         self.lock()
             .get(&tenant)
             .map(|q| {
                 q.iter()
-                    .filter(|(g, h)| *g == group && h.report.policy_id == policy)
+                    .filter(|(g, h)| {
+                        *g == group && policy.is_none_or(|id| h.report.policy_id == id)
+                    })
                     .map(|(_, h)| h.clone())
                     .collect()
             })
@@ -174,17 +194,28 @@ impl DevAnalytics {
             .route("/dev/v1/analytics/meter", post(post_meter))
             .route("/dev/v1/analytics/hits", post(post_hits))
             .route("/dev/v1/analytics/hygiene", post(post_hygiene))
+            .route("/dev/v1/analytics/hygiene/retire", post(retire))
             .with_state(self)
     }
 
     fn evidence(&self, devices: Option<&BTreeSet<HostId>>) -> Evidence {
         let mut ev = Evidence::default();
+        let now = self.clock.now();
         for event in self.events.events() {
             if event.tenant_id == self.tenant
                 && event.mode != Some(palisade_proto::events::EventMode::Simulate)
                 && devices.is_none_or(|ids| ids.contains(&event.host.id))
             {
+                // A future-dated exit cannot prove that an ongoing process has ended.
+                if matches!(
+                    event.event_type,
+                    EventType::ProcessCreated | EventType::ProcessExited
+                ) && event.ts > now
+                {
+                    continue;
+                }
                 ev.add_event(&event);
+                ev.add_learning_sighting(&event);
             }
         }
         let enrolled = self
@@ -441,19 +472,48 @@ struct MeterRequest {
     pseudonymise_users: bool,
 }
 
+pub(crate) enum MeterFormat {
+    Json,
+    Csv,
+    SummaryCsv,
+}
+
+impl MeterFormat {
+    pub(crate) fn parse(query: Option<&str>) -> Result<Self, &'static str> {
+        let params = parse_query(query)?;
+        match params.get("format").map(String::as_str) {
+            None | Some("json") => Ok(Self::Json),
+            Some("csv") => Ok(Self::Csv),
+            Some("summary_csv") => Ok(Self::SummaryCsv),
+            _ => Err("format must be `json`, `csv` or `summary_csv`"),
+        }
+    }
+
+    pub(crate) fn response(self, report: MeterReport) -> Response {
+        let csv = match self {
+            Self::Json => return axum::Json(report).into_response(),
+            Self::Csv => report.to_csv(),
+            Self::SummaryCsv => report.summary_csv(),
+        };
+        (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/csv; charset=utf-8"),
+            )],
+            csv,
+        )
+            .into_response()
+    }
+}
+
 async fn post_meter(
     State(s): State<DevAnalytics>,
     RawQuery(query): RawQuery,
     axum::Json(req): axum::Json<MeterRequest>,
 ) -> Response {
-    let params_map = match parse_query(query.as_deref()) {
-        Ok(m) => m,
+    let format = match MeterFormat::parse(query.as_deref()) {
+        Ok(format) => format,
         Err(msg) => return problem(StatusCode::BAD_REQUEST, msg),
-    };
-    let as_csv = match params_map.get("format").map(String::as_str) {
-        None | Some("json") => false,
-        Some("csv") => true,
-        Some(_) => return problem(StatusCode::BAD_REQUEST, "format must be `json` or `csv`"),
     };
 
     let now = s.clock.now();
@@ -474,7 +534,22 @@ async fn post_meter(
     let devices = req
         .group
         .map(|group| group_devices(&s.store, s.tenant, group));
-    let ev = s.evidence(devices.as_ref());
+    let mut ev = s.evidence(devices.as_ref());
+    let process_images: BTreeSet<_> = ev
+        .lifetimes
+        .intervals()
+        .filter(|(start, end)| from.max(start.at) < until.min(*end))
+        .filter_map(|(start, _)| start.image)
+        .collect();
+    if matches!(req.target, MeterTarget::Product { .. }) {
+        for sha in &process_images {
+            if !ev.files.contains_key(sha)
+                && let Some(identity) = s.repo.identity(s.tenant, sha)
+            {
+                ev.add_identity(*sha, &identity.content);
+            }
+        }
+    }
     let groups: BTreeMap<_, _> = s
         .store
         .devices()
@@ -495,7 +570,9 @@ async fn post_meter(
     if req.group.is_some() {
         for app in &mut apps {
             app.members.retain(|m| {
-                ev.files.contains_key(&m.sha256) || ev.sightings.contains_key(&m.sha256)
+                ev.files.contains_key(&m.sha256)
+                    || ev.sightings.contains_key(&m.sha256)
+                    || process_images.contains(&m.sha256)
             });
         }
     }
@@ -517,16 +594,7 @@ async fn post_meter(
     })
     .await;
     match result {
-        Ok(report) if as_csv => (
-            StatusCode::OK,
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/csv; charset=utf-8"),
-            )],
-            report.to_csv(),
-        )
-            .into_response(),
-        Ok(report) => (StatusCode::OK, axum::Json(report)).into_response(),
+        Ok(report) => format.response(report),
         Err(_) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "metering calculation failed",
@@ -589,16 +657,11 @@ async fn post_hygiene(
         }
         params.unused_days = days;
     }
-    let doc = match req.policy {
-        Some(d) => d,
-        None => match published(&s.store, s.tenant, s.group) {
-            Ok(Some((vp, _))) => vp.document().clone(),
-            Ok(None) => {
-                return problem(
-                    StatusCode::NOT_FOUND,
-                    "no policy is published for the group; pass `policy` in request body",
-                );
-            }
+    let published = if let Some(source) = s.store.published_source(s.tenant, s.group) {
+        Some((*source).clone())
+    } else {
+        match published(&s.store, s.tenant, s.group) {
+            Ok(p) => p.map(|(v, _)| v.into_document()),
             Err(err) => {
                 tracing::error!(error = %err, "failed loading published policy for hygiene");
                 return problem(
@@ -606,12 +669,21 @@ async fn post_hygiene(
                     "Could not load published policy.",
                 );
             }
-        },
+        }
+    };
+    // A supplied draft may contain rules that were never monitored, even
+    // when its caller kept the published revision number.
+    let observed_policy = req.policy.is_none() || req.policy == published;
+    let Some(doc) = req.policy.or(published) else {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "no policy is published for the group; pass `policy` in request body",
+        );
     };
     let now = s.clock.now();
     let devices = group_devices(&s.store, s.tenant, s.group);
     let ev = s.evidence(Some(&devices));
-    let reports = s.hits.reports(s.tenant, s.group, doc.policy.id);
+    let reports = s.hits.group_reports(s.tenant, s.group, None);
     let mut risky = req.risky;
     let Ok(snapshot) = s.catalogues.read(s.tenant).await else {
         return problem(
@@ -631,12 +703,13 @@ async fn post_hygiene(
     };
     let out = tokio::task::spawn_blocking(move || {
         let matching = crate::catalogue::match_with_weight(&catalogue, &apps, &ev, business_weight);
-        for assessment in matching.assessed {
-            for risk in assessment.version_risks {
-                risky.extend(risk.files);
-            }
-        }
-        let u = usage(&reports, now);
+        risky.extend(matching.vulnerable_files());
+        let observed = if observed_policy {
+            devices
+        } else {
+            BTreeSet::new()
+        };
+        let u = group_usage(&doc, reports.iter().map(AsRef::as_ref), &observed, now);
         hygiene(&doc, &u, &risky, &ev, &params, now)
     })
     .await;
@@ -649,8 +722,90 @@ async fn post_hygiene(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetireRequest {
+    policy_id: PolicyId,
+    base_revision: u64,
+    rules: BTreeSet<RuleId>,
+    actor: String,
+    reason: String,
+    #[serde(default)]
+    unused_days: Option<i64>,
+}
+
+/// Produces a reviewed draft for the existing publish path, bound to the
+/// named base policy. All selections must still qualify at draft time.
+async fn retire(
+    State(s): State<DevAnalytics>,
+    axum::Json(req): axum::Json<RetireRequest>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || retirement_draft(&s, req)).await {
+        Ok(response) => response,
+        Err(_) => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Retirement calculation failed.",
+        ),
+    }
+}
+
+fn retirement_draft(s: &DevAnalytics, req: RetireRequest) -> Response {
+    let days = req
+        .unused_days
+        .unwrap_or(HygieneParams::default().unused_days);
+    if req.rules.is_empty() || !(1..=3650).contains(&days) {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "Select at least one rule and use an unused_days value from 1 to 3650.",
+        );
+    }
+    let Some(source) = s.store.published_source(s.tenant, s.group) else {
+        return problem(
+            StatusCode::CONFLICT,
+            "Retirement needs the published authoring document to preserve its governance metadata.",
+        );
+    };
+    let doc = (*source).clone();
+    if doc.policy.id != req.policy_id || doc.policy.revision != req.base_revision {
+        return problem(
+            StatusCode::CONFLICT,
+            "Published policy has changed. Review hygiene again.",
+        );
+    }
+    let now = s.clock.now();
+    let reports = s.hits.group_reports(s.tenant, s.group, None);
+    let devices = group_devices(&s.store, s.tenant, s.group);
+    let usage = group_usage(&doc, reports.iter().map(AsRef::as_ref), &devices, now);
+    match super::retirement::draft(doc, &req.rules, &usage, days, now, &req.actor, &req.reason) {
+        Ok((draft, audit)) => {
+            let revision = draft.policy.revision;
+            let change = json!(audit);
+            tracing::info!(
+                event = "dev.policy.retirement_drafted",
+                tenant = %s.tenant.0,
+                group = %s.group,
+                policy_id = %req.policy_id,
+                base_revision = req.base_revision,
+                revision,
+                unused_days = days,
+                change = %change,
+                "Reviewed bulk rule retirement"
+            );
+            axum::Json(json!({
+                "base_revision": req.base_revision,
+                "document": draft,
+                "change": change
+            }))
+            .into_response()
+        }
+        Err(problem) => problem.into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    mod concurrency;
+
     use axum::body::Body;
     use axum::http::Request;
     use palisade_proto::events::Event;
@@ -686,6 +841,14 @@ mod tests {
             enrolled_at: ts(),
             last_seen: Some(ts()),
             revoked: false,
+            quarantined: false,
+            duplicate_suspected: false,
+            smbios_uuid: None,
+            macs: Vec::new(),
+            last_ip: None,
+            cert_expires_at: None,
+            stale_at: None,
+            replaced_by: None,
         });
     }
 
@@ -716,6 +879,171 @@ mod tests {
             serde_json::from_slice(&bytes)
                 .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes))),
         )
+    }
+
+    #[tokio::test]
+    async fn observed_ninety_day_selection_retires_in_one_publishable_change() {
+        use crate::enrol::dev::{DEV_GROUP, DEV_TENANT, DevServer};
+        use palisade_policy::model::Timestamp as CounterTime;
+        let dir = std::env::temp_dir().join(format!("palisade-hygiene-{}", std::process::id()));
+        let dev = DevServer::create_with_clock(
+            &dir,
+            &["localhost".parse().unwrap()],
+            Default::default(),
+            Arc::new(FixedClock(ts())),
+        )
+        .unwrap();
+        let tenant = TenantId(DEV_TENANT.parse().unwrap());
+        let group = DEV_GROUP.parse().unwrap();
+        let doc = super::super::tests::hygiene_doc();
+        dev.publish_input(&serde_json::to_vec(&doc).unwrap())
+            .unwrap();
+        let router = dev.analytics_routes();
+        let validated = doc.clone().validate().unwrap();
+        let evaluator = Evaluator::new(&validated).unwrap();
+        let (old, never, recent, later) = {
+            let r = &doc.rule_sets[0].rules;
+            (r[0].id, r[1].id, r[2].id, r[3].id)
+        };
+        let base = ts().unix_micros() / 1_000_000;
+        let cutoff = CounterTime(base - 90 * 86_400);
+        let first = evaluator.counters();
+        let second = evaluator.counters();
+        for (host, counters) in [(1, &first), (2, &second)] {
+            enrol(&dev.store, tenant, group, HostId(uuid(host)));
+            assert_eq!(counters.report(cutoff).observed_since, Some(cutoff));
+        }
+        first.hit(first.ordinal(old).unwrap(), b"a", cutoff);
+        second.hit(
+            second.ordinal(recent).unwrap(),
+            b"b",
+            CounterTime(cutoff.0 + 1),
+        );
+        let report = |host, r| json!({"device": HostId(uuid(host)), "report": r});
+        let hits = "/dev/v1/analytics/hits";
+        let hygiene = "/dev/v1/analytics/hygiene";
+        let retire = "/dev/v1/analytics/hygiene/retire";
+        let selection = json!({"policy_id":doc.policy.id, "base_revision":1, "rules":[old,never],
+            "actor":"Reviewer", "reason":"Quarterly review"});
+        assert_eq!(
+            json_request(
+                &router,
+                "POST",
+                hits,
+                report(1, first.report(CounterTime(base)))
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            json_request(&router, "POST", hygiene, json!({})).await.1["unused"],
+            0
+        );
+        assert_eq!(
+            json_request(&router, "POST", retire, selection.clone())
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+
+        // Each device must cover the whole window.
+        let refreshed = second.report(CounterTime(base - 1));
+        assert_eq!(
+            json_request(&router, "POST", hits, report(2, refreshed))
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            json_request(&router, "POST", hygiene, json!({})).await.1["unused"],
+            0,
+            "the common observation window is one second short"
+        );
+        second.hit(second.ordinal(later).unwrap(), b"c", CounterTime(base));
+        assert_eq!(
+            json_request(
+                &router,
+                "POST",
+                hits,
+                report(2, second.report(CounterTime(base)))
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        let (status, result) = json_request(&router, "POST", hygiene, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["unused"], 2, "{result}");
+        let rows = result["rules"].as_array().unwrap();
+        for (id, expected) in [
+            (old, "unused"),
+            (never, "unused"),
+            (recent, "matched"),
+            (later, "matched"),
+        ] {
+            assert_eq!(
+                rows.iter().find(|r| r["rule_id"] == json!(id)).unwrap()["activity"],
+                expected
+            );
+        }
+        let mut mixed = selection.clone();
+        mixed["rules"] = json!([never, later]);
+        assert_eq!(
+            json_request(&router, "POST", retire, mixed).await.0,
+            StatusCode::CONFLICT
+        );
+        let (status, draft) = json_request(&router, "POST", retire, selection.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{draft}");
+        let change = &draft["change"];
+        assert_eq!(change["actor"], "Reviewer");
+        assert_eq!(change["reason"], "Quarterly review");
+        assert_eq!(change["at"], json!(CounterTime(base)));
+        let changes = change["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(changes.iter().all(|c| c["enabled"] == json!([true, false])));
+        assert_eq!(draft["base_revision"], 1);
+        assert_eq!(draft["document"]["policy"]["revision"], 2);
+        let before = &doc.rule_sets[0].rules;
+        let after: PolicyDocument = serde_json::from_value(draft["document"].clone()).unwrap();
+        assert_eq!(&after.rule_sets[0].rules[2..], &before[2..]);
+        for r in &after.rule_sets[0].rules[..2] {
+            assert_eq!(r.metadata.last_reviewed_by.as_deref(), Some("Reviewer"));
+            assert_eq!(r.metadata.last_reviewed_at, Some(CounterTime(base)));
+            assert_eq!(r.metadata.updated_by.as_deref(), Some("Reviewer"));
+            assert_eq!(r.metadata.updated_at, Some(CounterTime(base)));
+            assert_eq!(
+                r.metadata.comment.as_deref(),
+                Some("retired: Quarterly review")
+            );
+        }
+        assert_eq!(
+            published(&dev.store, tenant, group)
+                .unwrap()
+                .unwrap()
+                .0
+                .document()
+                .policy
+                .revision,
+            1
+        );
+        dev.publish_input(&serde_json::to_vec(&draft["document"]).unwrap())
+            .unwrap();
+        let (published, _) = published(&dev.store, tenant, group).unwrap().unwrap();
+        for r in &published.document().rule_sets[0].rules[..4] {
+            assert_eq!(r.enabled, r.id == recent || r.id == later);
+        }
+        assert_eq!(
+            json_request(&router, "POST", retire, selection).await.0,
+            StatusCode::CONFLICT
+        );
+        // Publishing a raw envelope replaces the authoring source atomically.
+        let envelope = dev.store.published(tenant, group).unwrap();
+        dev.store.publish(tenant, group, envelope);
+        assert!(dev.store.published_source(tenant, group).is_none());
+        drop(router);
+        drop(dev);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -932,6 +1260,11 @@ mod tests {
         )
         .await;
         assert_eq!(all["executions"], 13);
+        assert_eq!(
+            all.get("peak_concurrent_users"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(all["concurrency_coverage"], "unknown");
         assert_eq!(
             all["by_group"],
             json!({home.to_string():4, away.to_string():9})

@@ -19,6 +19,16 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use x509::{Ca, Usage};
 
+/// A benign test hash explicitly labelled as a mandatory catalogue deny.
+pub fn fixture_indicator(hash: &str) -> palisade_server::catalogue::Catalogue {
+    palisade_server::catalogue::Catalogue::from_json(&serde_json::json!({
+        "format":"palisade.catalogue.v1","version":"1.0.0","date":"2026-11-29",
+        "entries":[{"id":"org.example.indicator","name":"Benign indicator fixture","vendor":"Example",
+        "category":"known_malicious","identification":{"deny_hashes":[hash]},
+        "recommended_rules":["deny_hash"],"unassessed":true,"references":["https://example.org/fixture"]}]
+    }).to_string()).unwrap()
+}
+
 pub struct Pki {
     pub dir: PathBuf,
     pub ca_pem: String,
@@ -46,12 +56,12 @@ pub fn temp_dir(tag: &str) -> PathBuf {
 }
 
 pub fn write_secret(path: &Path, contents: &str) {
-    std::fs::write(path, contents).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    use std::io::Write as _;
+    let _ = std::fs::remove_file(path);
+    palisade_server::secret::create_secret_file(path)
+        .unwrap()
+        .write_all(contents.as_bytes())
+        .unwrap();
 }
 
 /// A CA, a server certificate for `server_sans`, an agent CA with one
@@ -190,6 +200,30 @@ pub fn parse_response(buf: &[u8]) -> HttpResponse {
         head: head.to_owned(),
         body: body.to_owned(),
     }
+}
+
+pub async fn grpc_client(
+    mtls: &ClientConfig,
+    agent: u16,
+) -> palisade_proto::comms::grpc::agent_service_client::AgentServiceClient<tonic::transport::Channel>
+{
+    let mut config = mtls.clone();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let config = Arc::new(config);
+    let endpoint =
+        tonic::transport::Endpoint::from_shared(format!("https://localhost:{agent}")).unwrap();
+    let conn = endpoint
+        .connect_with_connector(tower::service_fn(move |_| {
+            let config = config.clone();
+            async move {
+                let stream = connect(config, ([127, 0, 0, 1], agent).into(), "localhost").await?;
+                assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+            }
+        }))
+        .await
+        .unwrap();
+    palisade_proto::comms::grpc::agent_service_client::AgentServiceClient::new(conn)
 }
 
 pub fn get_request(path: &str) -> Vec<u8> {

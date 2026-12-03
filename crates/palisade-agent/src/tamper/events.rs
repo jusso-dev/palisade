@@ -96,6 +96,124 @@ pub enum TamperEventKind {
         /// The operations it authorised.
         ops: u16,
     },
+    /// A server-revoked unlock token was presented (`unlock.revoked_rejected`,
+    /// #222 A).
+    RevokedTokenRejected,
+    /// A protected operation was authorised (`unlock.operation_authorized`,
+    /// #222).
+    OperationAuthorized {
+        /// Operation bit from `palisade_proto::pki::unlock::Operation::bit`.
+        op: u16,
+    },
+    /// A protected operation was denied (`unlock.operation_denied`, #222).
+    OperationDenied {
+        /// Operation bit from `palisade_proto::pki::unlock::Operation::bit`.
+        op: u16,
+    },
+    /// A local CLI authentication attempt failed (`cli.auth.failed`, #222 D).
+    CliAuthFailed {
+        /// Operation bit that was attempted.
+        op: u16,
+    },
+    /// Local CLI lockout was cleared remotely on check-in
+    /// (`unlock.cli_lockout_cleared`, #222 D).
+    CliLockoutCleared,
+    /// A server-signed device release command was verified and stored
+    /// (`uninstall.device_released`, #222).
+    DeviceReleased,
+    /// Binary SHA-256 or Authenticode self-integrity verification failed
+    /// (`tamper.binary.integrity_failed`, #220).
+    BinaryIntegrityFailed {
+        /// Why the check failed.
+        reason: IntegrityFailureReason,
+    },
+    /// A modified or deleted protected file was restored from the protected
+    /// backup copy (`tamper.file.restored`, #220).
+    FileRestored {
+        /// What kind of protected file was restored.
+        kind: RestoreKind,
+    },
+    /// A stopped or unresponsive Palisade service was revived by its peer
+    /// (`tamper.service.revived`, #220).
+    ServiceRevived {
+        /// Which service was revived.
+        service: RevivedService,
+        /// Why it had to be revived.
+        reason: RevivalReason,
+    },
+    /// The system booted in Windows Safe Mode (`tamper.boot.safe_mode`, #220).
+    BootSafeMode {
+        /// The observed safe-boot kind.
+        mode: crate::boot::BootMode,
+    },
+    /// The active tamper protection level changed (`tamper.level.changed`, #220).
+    LevelChanged {
+        /// Previous tamper level.
+        from: palisade_policy::model::TamperLevel,
+        /// New tamper level.
+        to: palisade_policy::model::TamperLevel,
+        /// Whether a service/OS reboot is required for all protections to take effect.
+        reboot_required: bool,
+    },
+    /// The Windows Security or Palisade event log was cleared (event 1102 or 104,
+    /// #220).
+    EventLogCleared {
+        /// The Windows Event ID observed (`1102` or `104`).
+        event_id: u32,
+    },
+    /// A local or remote debugger was detected attached to the agent process (#220).
+    DebuggerDetected {
+        /// `true` when `CheckRemoteDebuggerPresent` reported a remote debugger.
+        remote: bool,
+    },
+    /// Wall clock diverged from trusted monotonic time beyond the configured
+    /// threshold (`tamper.clock.skew`, #220).
+    ClockSkew {
+        /// Signed difference (system wall clock minus trusted time) in seconds.
+        skew_secs: i64,
+    },
+}
+
+/// Why binary self-integrity verification failed (#220).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntegrityFailureReason {
+    /// Expected binary is missing from the install directory.
+    Missing,
+    /// Computed SHA-256 does not match the pinned manifest digest.
+    HashMismatch,
+    /// Authenticode signature or pinned publisher verification failed.
+    SignatureInvalid,
+    /// Binary could not be opened or read.
+    Unreadable,
+}
+
+/// Which class of protected file was restored from backup (#220).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreKind {
+    /// An installed Palisade executable or DLL.
+    Binary,
+    /// The cached policy bundle or anti-rollback record.
+    PolicyCache,
+    /// An agent configuration file.
+    Config,
+}
+
+/// Which service was revived by mutual monitoring (#56, #220).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevivedService {
+    /// `PalisadeAgent`.
+    Agent,
+    /// `PalisadeWatchdog`.
+    Watchdog,
+}
+
+/// Why a service had to be revived (#56, #220).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevivalReason {
+    /// Stopped without an authorised break-glass session.
+    StoppedUnauthorized,
+    /// Running but unresponsive to health checks / IPC pings.
+    Unresponsive,
 }
 
 /// The kind of protected object a [`TamperEventKind::Detected`] is about.
@@ -103,10 +221,20 @@ pub enum TamperEventKind {
 pub enum Object {
     /// A file or folder.
     File,
-    /// A registry key.
+    /// A registry key (including IFEO / SilentProcessExit).
     Registry,
     /// A service's configuration or security.
     Service,
+    /// Process hardening or anti-debug check.
+    Process,
+    /// Event log channel security or clearing.
+    EventLog,
+    /// Local IPC pipe security or caller verification.
+    Ipc,
+    /// Installed binary integrity.
+    Binary,
+    /// SafeBoot registration key.
+    SafeMode,
 }
 
 impl TamperEventKind {
@@ -123,16 +251,44 @@ impl TamperEventKind {
             Self::DailyCodeUsed { .. } => "unlock.daily_code_used",
             Self::GroupStopCodeUsed { .. } => "unlock.group_stop_code_used",
             Self::CliPasswordUsed { .. } => "unlock.cli_password_used",
+            Self::RevokedTokenRejected => "unlock.revoked_rejected",
+            Self::OperationAuthorized { .. } => "unlock.operation_authorized",
+            Self::OperationDenied { .. } => "unlock.operation_denied",
+            Self::CliAuthFailed { .. } => "cli.auth.failed",
+            Self::CliLockoutCleared => "unlock.cli_lockout_cleared",
+            Self::DeviceReleased => "uninstall.device_released",
+            Self::BinaryIntegrityFailed { .. } => "tamper.binary.integrity_failed",
+            Self::FileRestored { .. } => "tamper.file.restored",
+            Self::ServiceRevived { .. } => "tamper.service.revived",
+            Self::BootSafeMode { .. } => "tamper.boot.safe_mode",
+            Self::LevelChanged { .. } => "tamper.level.changed",
+            Self::EventLogCleared { .. } => "tamper.eventlog.cleared",
+            Self::DebuggerDetected { .. } => "tamper.process.debugger_detected",
+            Self::ClockSkew { .. } => "tamper.clock.skew",
         }
     }
 
     /// The event the service reports for a notice the command-line unlock
     /// left.
     pub(crate) fn from_notice(notice: Notice) -> Self {
+        let op_bit = palisade_proto::pki::unlock::Operation::from_index(notice.detail)
+            .map_or(0, palisade_proto::pki::unlock::Operation::bit);
         match notice.kind {
             NoticeKind::UninstallBlocked => Self::UninstallBlocked,
             NoticeKind::Replay => Self::ReplayRejected,
             NoticeKind::Rejected => Self::UnlockRejected(rejection_from_code(notice.detail)),
+            NoticeKind::Revoked => Self::RevokedTokenRejected,
+            NoticeKind::OperationDenied => Self::OperationDenied { op: op_bit },
+            NoticeKind::CliLockedOut => Self::CliLockedOut {
+                failures: u32::from(notice.detail),
+                duration_secs: super::lockout::DEFAULT_LOCKOUT_DURATION.as_secs(),
+            },
+            NoticeKind::CliAuthFailed => Self::CliAuthFailed { op: op_bit },
+            NoticeKind::GroupStopCodeUsed => Self::GroupStopCodeUsed { ops: op_bit },
+            NoticeKind::DailyCodeUsed => Self::DailyCodeUsed { ops: op_bit },
+            NoticeKind::CliPasswordUsed => Self::CliPasswordUsed { ops: op_bit },
+            NoticeKind::DeviceReleased => Self::DeviceReleased,
+            NoticeKind::OperationAuthorized => Self::OperationAuthorized { op: op_bit },
         }
     }
 }

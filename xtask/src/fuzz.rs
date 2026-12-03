@@ -169,9 +169,17 @@ const ADMIN_TOKEN_SEEDS: Seed = Seed {
     test: "secrets",
     name: "write_admin_token_fuzz_seeds",
 };
+const AUTHORIZATION_HEADER_SEEDS: Seed = Seed {
+    test: "secrets",
+    name: "write_authorization_header_fuzz_seeds",
+};
 const SYSLOG_SEEDS: Seed = Seed {
     test: "syslog",
     name: "write_syslog_fuzz_seeds",
+};
+const LOCAL_IPC_SEEDS: Seed = Seed {
+    test: "local_ipc",
+    name: "write_local_ipc_fuzz_seeds",
 };
 const POLICY_JSON_SEEDS: Seed = Seed {
     test: "fuzz_seeds",
@@ -386,9 +394,19 @@ pub const PROJECTS: &[Project] = &[
                 seeds: &[ADMIN_TOKEN_SEEDS],
             },
             Target {
+                name: "authorization_header_parse",
+                dict: None,
+                seeds: &[AUTHORIZATION_HEADER_SEEDS],
+            },
+            Target {
                 name: "syslog_parse",
                 dict: None,
                 seeds: &[SYSLOG_SEEDS],
+            },
+            Target {
+                name: "local_ipc_decode",
+                dict: None,
+                seeds: &[LOCAL_IPC_SEEDS],
             },
         ],
     },
@@ -447,9 +465,8 @@ pub struct Args {
     pub shard: Option<Shard>,
 }
 
-/// `--shard I/N`: the targets whose position in [`PROJECTS`] order, counted
-/// across all projects from 0, is `I` modulo `N`. The `N` shards together
-/// run every target exactly once.
+/// `--shard I/N` selects one balanced, contiguous slice in project order.
+/// Adjacent targets can reuse a fuzz workspace build on the same runner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shard {
     pub index: u32,
@@ -479,26 +496,22 @@ impl Shard {
     }
 }
 
-impl Args {
-    /// Whether the target at `position` in [`PROJECTS`] order, named
-    /// `name`, is selected.
-    fn selects(&self, position: usize, name: &str) -> bool {
-        let in_shard = self
-            .shard
-            .is_none_or(|s| u32::try_from(position).is_ok_and(|p| p % s.count == s.index));
-        in_shard && self.target.as_deref().is_none_or(|t| t == name)
-    }
-}
-
 /// Every project with at least one selected target, with those targets, in
 /// [`PROJECTS`] order.
 pub fn selected(args: &Args) -> Vec<(&'static Project, Vec<&'static Target>)> {
+    let total = PROJECTS.iter().map(|p| p.targets.len()).sum::<usize>();
+    let range = args.shard.map_or(0..total, |shard| {
+        let index = shard.index as usize;
+        let count = shard.count as usize;
+        (index * total).div_ceil(count)..((index + 1) * total).div_ceil(count)
+    });
     let mut position = 0;
     let mut out = Vec::new();
     for project in PROJECTS {
         let mut targets = Vec::new();
         for target in project.targets {
-            if args.selects(position, target.name) {
+            if range.contains(&position) && args.target.as_deref().is_none_or(|t| t == target.name)
+            {
                 targets.push(target);
             }
             position += 1;
@@ -1084,10 +1097,7 @@ mod tests {
         assert_eq!(matrix, all, "fuzz.yml must run every target in PROJECTS");
     }
 
-    /// The most targets one shard of the PR `fuzz` job may run. Each
-    /// target takes about 60 to 90 s with its seeding, and a shard may also
-    /// build up to every fuzz project (about 7 minutes together on a hosted
-    /// runner), so 5 keeps a shard near 10 minutes, a third of its limit.
+    /// Cap per-shard fuzz time, leaving room for compilation and corpus seeding.
     const MAX_TARGETS_PER_SHARD: usize = 5;
 
     /// The shard count of the `fuzz` job in `ci.yml`: the length of its
@@ -1145,19 +1155,13 @@ mod tests {
                     .flat_map(|(_, targets)| targets)
                     .map(|t| t.name)
                     .collect();
-                // Round-robin: no shard has more than one target above
-                // another.
                 assert!(
                     shard.len() <= all.len().div_ceil(usize::try_from(count).unwrap()),
                     "{index}/{count}: {shard:?}"
                 );
                 seen.extend(shard);
             }
-            let mut sorted = seen.clone();
-            sorted.sort_unstable();
-            let mut expected = all.clone();
-            expected.sort_unstable();
-            assert_eq!(sorted, expected, "shards of {count}");
+            assert_eq!(seen, all, "shards of {count} must preserve project order");
         }
         // Only projects with a selected target are built.
         for (project, targets) in selected(&Args {

@@ -48,6 +48,9 @@ pub struct DevServer {
     pub events_file: PathBuf,
     /// The file repository (#64), to look at identities and files.
     pub repo: Arc<MemoryRepository>,
+    /// Shared store for baseline captures and drift reports.
+    pub baselines: Arc<dyn crate::baseline::store::BaselineStore>,
+    drift_cache: Arc<crate::baseline::routes::LiveDrift>,
     /// Full per-device file inventories (#480), for complete baseline drift.
     pub inventory: Arc<MemoryDeviceInventory>,
     /// Break-glass unlock service (#222), wired into enrolment & check-in.
@@ -56,20 +59,30 @@ pub struct DevServer {
     pub unlock_tokens: Arc<crate::token::MemoryTokenStore>,
     /// Shared grouped applications store (#74, #76, #79).
     pub applications: Arc<crate::apps::MemoryApplications>,
+    /// Shared capture files and application edit audit trails (#72).
+    pub app_aux: Arc<crate::apps::routes::MemoryAppState>,
+    /// Shared capture-station registry and live install-capture sessions (#72).
+    pub capture_sessions: Arc<crate::apps::session::MemoryCaptureSessions>,
     /// Shared catalogue staging, acceptance and overlay (#78).
     pub catalogues: Arc<crate::catalogue::store::Store>,
     /// Pinned public keys for the application catalogue.
     pub catalogue_keys: Vec<palisade_proto::pki::PublicKey>,
     /// Shared recommendation review store (#74, #75, #79).
     pub review: Arc<crate::recommend::review::store::MemoryReview>,
+    /// Discovery uploads shared with group triage.
+    pub imports: Arc<dyn crate::discovery::store::ImportStore>,
+    /// Configurable size and item limits applied to discovery and offline-scan imports (#73).
+    pub discovery_limits: palisade_proto::discovery::Limits,
     /// Shared application inbox store (#79).
-    pub inbox: Arc<crate::inbox::store::MemoryInbox>,
+    pub inbox: Arc<dyn crate::inbox::store::InboxStore>,
     /// Shared readiness report history, including observed group coverage.
-    pub reports: Arc<crate::lookback::store::MemoryReports>,
+    pub reports: Arc<dyn crate::lookback::store::ReportStore>,
     /// Shared rule hit-report store for analytics hygiene (#76).
     pub hits: Arc<crate::analytics::routes::MemoryHitStore>,
     /// Shared signed agent update release & rollout store (#66).
     pub updates: Arc<crate::update::MemoryUpdateStore>,
+    /// Shared scoped learning window & report store (#70).
+    pub learning: Arc<crate::learning::store::MemoryLearningStore>,
     /// The authority, to sign policy bundles.
     pub authority: Arc<Authority>,
     /// The clock the service runs on.
@@ -123,26 +136,16 @@ fn write(path: &Path, contents: &str, secret: bool) -> Result<(), AuthorityError
     Ok(())
 }
 
-/// Creates `path` empty for a private key, readable by its owner only
-/// before a byte is written. A file already there (a restart reuses the
+/// Creates `path` with private-key permissions before a byte is written. A file already there (a restart reuses the
 /// directory) is removed first rather than truncated: its mode, or a
-/// symbolic link put in its place, would otherwise carry over. On Windows
-/// the file takes the directory's inherited ACL; the dev server is a
-/// development tool, run in a directory of the developer's own.
+/// symbolic link put in its place, would otherwise carry over.
 fn create_secret(path: &Path) -> std::io::Result<std::fs::File> {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options.open(path)
+    crate::secret::create_secret_file(path)
 }
 
 impl DevServer {
@@ -172,10 +175,35 @@ impl DevServer {
         settings: EnrolSettings,
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<Self, AuthorityError> {
+        Self::create_with_update_source(dir, server_names, settings, clock, None)
+    }
+
+    /// Builds a development server with an optional operator-pinned release source.
+    /// Valid releases are reverified on every start. A rejected candidate is
+    /// excluded from offers and downloads while other releases remain available.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`], or if the configured source or its pinned root is invalid.
+    pub fn create_with_update_source(
+        dir: &Path,
+        server_names: &[DnsName],
+        settings: EnrolSettings,
+        clock: Arc<dyn Clock + Send + Sync>,
+        source: Option<&Path>,
+    ) -> Result<Self, AuthorityError> {
         let now: Timestamp = clock.now();
-        let dev = Authority::generate(now, server_names)?;
         std::fs::create_dir_all(dir)
             .map_err(|e| AuthorityError(format!("cannot create {}: {e}", dir.display())))?;
+        let updates = Arc::new(
+            crate::update::MemoryUpdateStore::open(&dir.join("rollouts.sqlite3"))
+                .map_err(|e| AuthorityError(e.to_string()))?,
+        );
+        let pointer = source
+            .map(|path| crate::update::source::load(&updates, path, now))
+            .transpose()
+            .map_err(AuthorityError)?;
+        let dev = Authority::generate_with_update_root(now, server_names, pointer)?;
         let cert_file = dir.join("server.crt");
         let key_file = dir.join("server.key");
         let agent_ca_file = dir.join("agent-ca.crt");
@@ -230,6 +258,7 @@ impl DevServer {
                 revoked: false,
                 allowed_sources: Vec::new(),
                 require_hardware_key: false,
+                permit_replace: false,
             },
         );
         let ca_pin = format!("sha256/{}", dev.authority.root_key().spki_sha256());
@@ -267,6 +296,20 @@ impl DevServer {
         let unlock_tokens = Arc::new(crate::token::MemoryTokenStore::default());
         for (feature, description, scopes) in [
             (
+                "recovery",
+                "Development signed-update qualification",
+                &[crate::unlock::PERM_UNLOCK_ISSUE][..],
+            ),
+            (
+                "baseline",
+                "Development group baseline administrator",
+                &[
+                    "baseline:tenant_read",
+                    "baseline:tenant_write",
+                    "policy:read",
+                ][..],
+            ),
+            (
                 "health",
                 "Development device health reader",
                 &[super::health::TENANT_READ][..],
@@ -287,6 +330,19 @@ impl DevServer {
                 &["inbox:read", "inbox:write", "inbox:tenant_read"][..],
             ),
         ] {
+            let expires_at = if feature == "recovery" {
+                if source.is_none()
+                    || std::env::var("PALISADE_TEST_INSTALLED_RECOVERY").as_deref() != Ok("1")
+                {
+                    continue;
+                }
+                Some(
+                    Timestamp::from_unix_micros(now.unix_micros() + 3_600_000_000)
+                        .unwrap_or(Timestamp::MAX),
+                )
+            } else {
+                None
+            };
             let issued = crate::token::TokenStore::issue(
                 &*unlock_tokens,
                 crate::token::CreateTokenRequest {
@@ -295,7 +351,7 @@ impl DevServer {
                     scopes: scopes.iter().copied().map(String::from).collect(),
                     description: description.into(),
                     created_by: DEV_ADMIN.into(),
-                    expires_at: None,
+                    expires_at,
                 },
                 clock.now(),
             )
@@ -316,14 +372,19 @@ impl DevServer {
             ),
         );
         service.set_events(events.clone());
-        let inventory = Arc::new(MemoryDeviceInventory::with_propagation(events.clone()));
+        let inventory = Arc::new(MemoryDeviceInventory::with_propagation(
+            events.clone(),
+            std::env::var("PALISADE_TEST_INVENTORY_DIR").ok(),
+        ));
         service.set_inventory(inventory.clone());
         service.set_unlock(Arc::clone(&unlock));
         let applications = Arc::new(crate::apps::MemoryApplications::default());
+        let app_aux = Arc::new(crate::apps::routes::MemoryAppState::default());
+        let capture_sessions = Arc::new(crate::apps::session::MemoryCaptureSessions::default());
         let review = Arc::new(crate::recommend::review::store::MemoryReview::default());
         let inbox = Arc::new(crate::inbox::store::MemoryInbox::default());
         let hits = Arc::new(crate::analytics::routes::MemoryHitStore::default());
-        let updates = Arc::new(crate::update::MemoryUpdateStore::default());
+        service.set_hits(Arc::clone(&hits));
         service.set_updates(Arc::clone(&updates));
         Ok(Self {
             service,
@@ -332,16 +393,23 @@ impl DevServer {
             events_file,
             repo,
             inventory,
+            drift_cache: Arc::default(),
+            baselines: Arc::new(crate::baseline::store::MemoryBaselines::default()),
             unlock,
             unlock_tokens,
             catalogues: Arc::default(),
             catalogue_keys: Vec::new(),
             applications,
+            app_aux,
+            capture_sessions,
             review,
             inbox,
+            imports: Arc::new(crate::discovery::store::MemoryImports::default()),
+            discovery_limits: palisade_proto::discovery::Limits::DEFAULT,
             reports: Arc::new(crate::lookback::store::MemoryReports::default()),
             hits,
             updates,
+            learning: Arc::new(crate::learning::store::MemoryLearningStore::new()),
             authority,
             clock,
             code,
@@ -411,22 +479,25 @@ impl DevServer {
         else {
             return axum::Router::new();
         };
-        crate::discovery::routes::DevDiscovery {
+        let discovery = crate::discovery::routes::DevDiscovery {
             tenant,
-            imports: Arc::new(crate::discovery::store::MemoryImports::default()),
+            imports: self.imports.clone(),
             events: Arc::clone(&self.events),
             repo: Arc::clone(&self.repo),
             clock: Arc::clone(&self.clock),
             mappings: Arc::new(mappings),
-            limits: palisade_proto::discovery::Limits::DEFAULT,
-        }
-        .routes()
+            limits: self.discovery_limits,
+        };
+        let Ok(group) = DEV_GROUP.parse() else {
+            return discovery.routes();
+        };
+        discovery
+            .clone()
+            .routes()
+            .merge(discovery.admin_routes(group, self.unlock_tokens.clone()))
     }
 
-    /// The development inbox routes (#79), over the development tenant,
-    /// group, devices, events and stored identities, with applications,
-    /// review items and the inbox in memory ([`crate::inbox::routes`]).
-    /// Like [`Self::dev_routes`], they have no authentication.
+    /// Loopback development routes and authenticated admin routes for the configured inbox (#79).
     pub fn inbox_routes(&self) -> axum::Router {
         let (Some(tenant), Ok(group)) = (dev_tenant(), DEV_GROUP.parse::<Uuid7>()) else {
             return axum::Router::new();
@@ -450,30 +521,59 @@ impl DevServer {
             review: Arc::clone(&self.review)
                 as Arc<dyn crate::recommend::review::store::ReviewStore>,
             catalogues: Arc::clone(&self.catalogues),
-            inbox: Arc::clone(&self.inbox) as Arc<dyn crate::inbox::store::InboxStore>,
+            imports: self.imports.clone(),
+            inbox: Arc::clone(&self.inbox),
             reports: self.reports.clone(),
             clock: Arc::clone(&self.clock),
         }
     }
 
-    /// The development recommendation run and review routes (#74, #75),
+    /// Application CRUD, merge/split/move/rename, missing dependencies,
+    /// capture import/rescan and live `capture_station` session routes (#72).
+    pub fn apps_routes(&self) -> axum::Router {
+        let Some(tenant) = dev_tenant() else {
+            return axum::Router::new();
+        };
+        let apps = crate::apps::routes::DevApps {
+            tenant,
+            applications: Arc::clone(&self.applications),
+            aux: Arc::clone(&self.app_aux),
+            sessions: Arc::clone(&self.capture_sessions),
+            devices: Arc::clone(&self.store),
+            inventory: Arc::clone(&self.inventory),
+            repo: Arc::clone(&self.repo),
+            catalogues: Arc::clone(&self.catalogues),
+            events: Arc::clone(&self.events),
+            clock: Arc::clone(&self.clock),
+        };
+        apps.clone().routes().merge(
+            apps.admin_routes(Arc::clone(&self.unlock_tokens) as Arc<dyn crate::token::TokenStore>),
+        )
+    }
+
+    /// The development and authenticated admin recommendation routes (#74, #75),
     /// sharing [`Self::applications`], [`Self::review`], and [`Self::events`].
-    /// Like [`Self::dev_routes`], they have no authentication.
     pub fn recommendation_routes(&self) -> axum::Router {
         let Some(tenant) = dev_tenant() else {
             return axum::Router::new();
         };
-        crate::recommend::routes::DevRecommendations {
+        let recs = crate::recommend::routes::DevRecommendations {
             tenant,
+            default_group: DEV_GROUP.parse().ok(),
+            devices: Arc::clone(&self.store),
+            inventory: Arc::clone(&self.inventory),
             repo: Arc::clone(&self.repo),
             catalogues: Arc::clone(&self.catalogues),
             store: Arc::clone(&self.review)
                 as Arc<dyn crate::recommend::review::store::ReviewStore>,
             applications: Arc::clone(&self.applications),
             events: Arc::clone(&self.events),
+            explain_provider: None,
             clock: Arc::clone(&self.clock),
-        }
-        .routes()
+        };
+        recs.clone().routes().merge(
+            recs.admin_routes(Arc::clone(&self.unlock_tokens) as Arc<dyn crate::token::TokenStore>),
+        )
     }
 
     /// The development staged update rollout and history routes (#66), backed
@@ -515,24 +615,44 @@ impl DevServer {
 
     /// The development baseline and drift routes (#77), over the
     /// development tenant's devices, events and repository, with
-    /// baselines and reports in memory ([`crate::baseline::routes`]). Like
+    /// baselines and reports in the configured store ([`crate::baseline::routes`]). Like
     /// [`Self::dev_routes`], they have no authentication.
     pub fn baseline_routes(&self) -> axum::Router {
-        let Some(tenant) = dev_tenant() else {
-            return axum::Router::new();
-        };
-        crate::baseline::routes::DevBaselines {
-            tenant,
-            store: Arc::new(crate::baseline::store::MemoryBaselines::default()),
+        self.baseline_state()
+            .map_or_else(axum::Router::new, |s| s.routes())
+    }
+
+    /// Uses the same durable captures for development and authenticated group drift.
+    pub fn persistent_baseline_routes(&mut self, db: crate::db::Database) -> axum::Router {
+        use crate::baseline::{assignment, store::PgBaselines};
+        self.baselines = Arc::new(PgBaselines::new(db.clone()));
+        let routes =
+            assignment::admin_routes(db.clone(), self.unlock_tokens.clone(), self.clock.clone());
+        match self.baseline_state() {
+            Some(live) => routes.merge(assignment::assigned_preview_routes(
+                db,
+                self.unlock_tokens.clone(),
+                live,
+            )),
+            None => routes,
+        }
+    }
+
+    fn baseline_state(&self) -> Option<crate::baseline::routes::DevBaselines> {
+        Some(crate::baseline::routes::DevBaselines {
+            tenant: dev_tenant()?,
+            store: self.baselines.clone(),
+            review: self.review.clone(),
+            default_group: DEV_GROUP.parse().ok()?,
             devices: Arc::clone(&self.store),
             events: Arc::clone(&self.events),
             repo: Arc::clone(&self.repo),
+            drift_cache: Arc::clone(&self.drift_cache),
             device_inventories: Some(Arc::clone(&self.inventory)
                 as Arc<dyn crate::enrol::inventory::DeviceInventoryStore>),
             clock: Arc::clone(&self.clock),
-            limits: palisade_proto::discovery::Limits::DEFAULT,
-        }
-        .routes()
+            limits: self.discovery_limits,
+        })
     }
 
     /// Authenticated tenant catalogue routes, sharing the matching state with the inbox.
@@ -554,6 +674,24 @@ impl DevServer {
     pub fn unlock_routes(&self) -> axum::Router {
         crate::unlock::UnlockRoutes {
             service: Arc::clone(&self.unlock),
+            tokens: Arc::clone(&self.unlock_tokens) as Arc<dyn crate::token::TokenStore>,
+            clock: Arc::clone(&self.clock),
+        }
+        .routes_with_updates(Some(Arc::clone(&self.updates)))
+    }
+
+    /// Authenticated scoped learning window & report API routes (#70):
+    /// `/api/v1/learning/windows`, `/api/v1/learning/windows/{id}`,
+    /// `/api/v1/learning/windows/{id}/end`, and
+    /// `/api/v1/learning/windows/{id}/report`.
+    pub fn learning_routes(&self) -> axum::Router {
+        crate::learning::routes::LearningRoutes {
+            store: Arc::clone(&self.learning) as Arc<dyn crate::learning::store::LearningStore>,
+            devices: Arc::clone(&self.store),
+            events: Arc::clone(&self.events),
+            repo: Arc::clone(&self.repo),
+            applications: Arc::clone(&self.applications),
+            catalogues: Arc::clone(&self.catalogues),
             tokens: Arc::clone(&self.unlock_tokens) as Arc<dyn crate::token::TokenStore>,
             clock: Arc::clone(&self.clock),
         }
@@ -622,10 +760,9 @@ pub fn issue_unlock(
     use palisade_proto::pki::unlock::{Claims, UnlockToken};
     use palisade_proto::pki::{KeyPurpose, SignatureAlgorithm, SoftwareSigner};
     let path = dir.join(UNLOCK_KEY_FILE);
-    let text = zeroize::Zeroizing::new(
-        std::fs::read_to_string(&path)
-            .map_err(|e| AuthorityError(format!("cannot read {}: {e}", path.display())))?,
-    );
+    let bytes = crate::secret::read_secret_file(&path, 4096).map_err(AuthorityError)?;
+    let text = std::str::from_utf8(bytes.expose())
+        .map_err(|_| AuthorityError(format!("{} is not PEM", path.display())))?;
     let b64: zeroize::Zeroizing<String> = zeroize::Zeroizing::new(
         text.lines()
             .filter(|l| !l.starts_with("-----"))
@@ -700,7 +837,7 @@ fn publish_input_with(
         .iter()
         .position(|b| !b.is_ascii_whitespace())
         .map_or(&[][..], |i| &bytes[i..]);
-    let (bundle, version): (Vec<u8>, u64) = if trimmed.starts_with(b"{") {
+    let (bundle, version, authored) = if trimmed.starts_with(b"{") {
         let json = std::str::from_utf8(bytes)
             .map_err(|e| AuthorityError(format!("policy JSON is not UTF-8: {e}")))?;
         let doc = palisade_policy::model::PolicyDocument::from_json(json)
@@ -738,18 +875,18 @@ fn publish_input_with(
             &palisade_policy::bundle::BundleLimits::DEFAULT,
         )
         .map_err(|e| AuthorityError(format!("bundle compilation failed: {e}")))?;
-        (compiled.bytes, version)
+        (compiled.bytes, version, Some(validated.into_document()))
     } else {
         let header = palisade_policy::bundle::decode_header(
             bytes,
             &palisade_policy::bundle::BundleLimits::DEFAULT,
         )
         .map_err(|e| AuthorityError(format!("invalid policy bundle: {e}")))?;
-        (bytes.to_vec(), header.policy_version)
+        (bytes.to_vec(), header.policy_version, None)
     };
     let envelope = authority.sign_policy(&bundle)?;
     let bundle_hash = palisade_proto::policy_bundle::content_hash(&bundle);
-    store.publish(
+    store.publish_with_source(
         TenantId(tenant),
         group,
         Published {
@@ -757,6 +894,7 @@ fn publish_input_with(
             bundle_hash,
             envelope: Arc::from(envelope),
         },
+        authored,
     );
     tracing::info!(
         event = "dev.policy.published",
@@ -795,13 +933,17 @@ async fn dev_command(
     let Ok(command) = serde_json::from_slice::<palisade_proto::comms::repo::Command>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if state
+    let Some(tenant) = dev_tenant() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match state
         .service
-        .queue_command(palisade_proto::events::HostId(device), command)
+        .queue_command(tenant, palisade_proto::events::HostId(device), command)
+        .await
     {
-        StatusCode::ACCEPTED.into_response()
-    } else {
-        StatusCode::NOT_FOUND.into_response()
+        Ok(true) => StatusCode::ACCEPTED.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => super::store_failure(error).into_response(),
     }
 }
 
@@ -896,9 +1038,8 @@ mod tests {
         .unwrap();
         let device = HostId(Uuid7::from_str("019a0000-0000-7000-8000-000000000001").unwrap());
         let ops = Operations::new(&[Operation::Stop]).unwrap();
-        let text = issue_unlock(&dir, device, ops, now);
-        let _ = std::fs::remove_dir_all(&dir);
-        let token = UnlockToken::from_text(&text.unwrap()).unwrap();
+        let text = issue_unlock(&dir, device, ops, now).unwrap();
+        let token = UnlockToken::from_text(&text).unwrap();
         let mut anchor =
             TrustAnchor::new(dev.authority.root_key().clone(), SkewTolerance::DEFAULT).unwrap();
         let trust = anchor.accept(&dev.authority.trust_set(), now).unwrap();
@@ -914,6 +1055,8 @@ mod tests {
                 .verify(trust, other, tenant, now, SkewTolerance::DEFAULT)
                 .is_err()
         );
+        drop(dev);
+        std::fs::remove_dir_all(&dir).unwrap();
         assert!(issue_unlock(&dir, device, ops, now).is_err());
     }
 }

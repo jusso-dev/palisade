@@ -2,7 +2,7 @@
 
 <!-- @generated from `registry.yaml`. Do not edit by hand. Regenerate with `PALISADE_BLESS=1 cargo test -p palisade-proto --lib registry`. -->
 
-Registry schema version 1.8.0.
+Registry schema version 1.10.0.
 
 | Type | Category | Default severity | Required field sets | Summarisable | Since | Description |
 |---|---|---|---|---|---|---|
@@ -67,3 +67,10 @@ Registry schema version 1.8.0.
 | `learning.item` | `policy` | 2 | `file`, `learning` | no | 1.5.0 | A file seen during a learning window was learned, or put in the not-learned queue for a decision. |
 | `policy.mode_changed` | `policy` | 5 | `mode_change` | no | 1.6.0 | The device's enforcement mode changed. |
 | `policy.native_diagnostic` | `policy` | 2 | none | no | 1.8.0 | The OS reported a code integrity or rule-collection diagnostic. |
+| `agent.chain_reset` | `agent` | 7 | `agent` | no | 1.9.0 | The device event hash chain was initialised or reset (for example after reinstall), signed by the device key. |
+| `agent.ingest.lagging` | `agent` | 6 | `agent` | no | 1.9.0 | Event-log ingestion fell behind due to queue depth or bookmark lag. |
+| `process.exited` | `execution` | 1 | `process` | no | 1.9.0 | The OS reported that a process exited. |
+| `identity.privilege.assigned` | `identity` | 4 | `user` | no | 1.9.0 | Special privileges were assigned to a new logon (ISM-1509). |
+| `identity.account.changed` | `identity` | 5 | `identity` | no | 1.9.0 | A user account was created, modified, enabled, disabled, deleted or had its password changed (ISM-1650). |
+| `detection.service.changed` | `detection` | 5 | none | no | 1.9.0 | An OS service was installed or had its startup configuration changed. |
+| `script.host.activity` | `script` | 2 | none | no | 1.9.0 | A script interpreter logged module execution or host lifecycle activity (ISM-1623). |

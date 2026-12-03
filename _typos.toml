@@ -15,15 +15,25 @@ extend-exclude = [
     "crates/palisade-fileid/tests/fixtures/script/",
 ]
 
+# PDF stream compression filter.
+[default.extend-identifiers]
+FlateDecode = "FlateDecode"
+
 [default.extend-words]
 # Accepted spellings.
 unparseable = "unparseable"
 writeable = "writeable"
 mis = "mis"
 alls = "alls"
-# Identifiers and abbreviations: OS structure fields and flags.
+# Identifiers and abbreviations: OS structure fields, registry values, and CLI output.
 seh = "seh"
 struc = "struc"
+# Literal Windows PowerShell Transcription GPO registry value `EnableTranscripting`.
+Transcripting = "Transcripting"
+# Literal `w32tm /query /status` output: `secondary reference - syncd by (S)NTP`.
+syncd = "syncd"
+# PKCS#8 EC private key base64 prefix used in synthetic secret-scanner tests.
+MIGH = "MIGH"
 # Short variable names in test generators.
 ot = "ot"
 pn = "pn"

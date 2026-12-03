@@ -106,6 +106,53 @@ fn verify_index(file: &File, wide_path: &[u16], index: u32) -> (u32, u32) {
     (status.cast_unsigned(), secondary)
 }
 
+/// Identity measured from one opened executable with a valid embedded primary signature.
+pub struct SignedImage {
+    /// Common name of the verified signer.
+    pub publisher: String,
+    /// SHA-256 of the complete file.
+    pub sha256: [u8; 32],
+    /// Verified signer's public key fingerprint for comparison with a trusted image.
+    pub signer_spki: String,
+}
+
+/// Read from the start of a newly opened image. Bound both allocation and bytes read.
+pub fn signed_image(file: &File, require_sha2: bool) -> Option<SignedImage> {
+    use crate::authenticode::{AttributeKind, CertSummary, VerifyOptions, verify_pe};
+    use std::io::Read;
+    const MAX_IMAGE: u64 = 128 << 20;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_IMAGE {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_IMAGE {
+        return None;
+    }
+    let report = verify_pe(&bytes, &VerifyOptions::default()).ok()?;
+    let signature = report.primary_signature()?;
+    if require_sha2 && !(signature.digest_alg?.is_sha2() && signature.signer_digest_alg?.is_sha2())
+    {
+        return None;
+    }
+    let der = signature
+        .certs_in_blob
+        .get(signature.signer.as_ref()?.signer_cert)?;
+    let cert = CertSummary::from_der(der).ok()?;
+    let mut names = cert.subject.values(AttributeKind::CommonName);
+    let name = names.next()?;
+    if name.lossy || names.next().is_some() {
+        return None;
+    }
+    let publisher = name.value.clone();
+    Some(SignedImage {
+        publisher,
+        sha256: <sha2::Sha256 as sha2::Digest>::digest(&bytes).into(),
+        signer_spki: cert.spki_sha256.clone(),
+    })
+}
+
 /// Asks the OS about every embedded signature it reads in `file`, whose
 /// path is `path`: the primary signature (index 0), then each of the
 /// secondary signatures nested in it, up to
@@ -141,6 +188,140 @@ pub fn verify_file(file: &File, path: &Path) -> io::Result<OsTrustResult> {
         result.signatures.push(OsSignatureResult { index, code });
     }
     Ok(result)
+}
+
+/// Returns the first catalog listed by the system database for each of its
+/// SHA-256 and SHA-1 member hashes of this opened file. A catalog path is
+/// only a candidate. Callers must independently verify its contents and
+/// match the member digest before reporting a signer.
+///
+/// # Errors
+/// Returns an error if Windows cannot hash the file or read a catalog context.
+pub fn catalog_candidates(file: &mut File) -> io::Result<Vec<std::path::PathBuf>> {
+    use std::{ffi::OsString, io::Seek as _, os::windows::ffi::OsStringExt as _};
+    use windows_sys::Win32::Foundation::{
+        ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND, ERROR_SUCCESS, SetLastError,
+    };
+    use windows_sys::Win32::Security::Cryptography::Catalog::{
+        CATALOG_INFO, CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
+        CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
+        CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext,
+    };
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_SHA1_ALGORITHM, BCRYPT_SHA256_ALGORITHM,
+    };
+    struct Admin(isize);
+    impl Drop for Admin {
+        fn drop(&mut self) {
+            // SAFETY: this is the owned context from a successful acquire.
+            unsafe {
+                CryptCATAdminReleaseContext(self.0, 0);
+            }
+        }
+    }
+
+    let mut paths = Vec::new();
+    for algorithm in [BCRYPT_SHA256_ALGORITHM, BCRYPT_SHA1_ALGORITHM] {
+        file.rewind()?;
+        let mut raw = 0;
+        // SAFETY: the algorithm is a static wide string. Null optional
+        // pointers select the system catalog subsystem and its default policy.
+        if unsafe {
+            CryptCATAdminAcquireContext2(
+                &raw mut raw,
+                std::ptr::null(),
+                algorithm,
+                std::ptr::null(),
+                0,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let admin = Admin(raw);
+        let mut digest = [0_u8; 32];
+        let mut length = 32_u32;
+        // SAFETY: file and admin remain open; length is the actual capacity
+        // of the output buffer. Both selected algorithms fit.
+        if unsafe {
+            CryptCATAdminCalcHashFromFileHandle2(
+                admin.0,
+                file.as_raw_handle(),
+                &raw mut length,
+                digest.as_mut_ptr(),
+                0,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if !matches!(length, 20 | 32) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected catalog digest length",
+            ));
+        }
+        // SAFETY: resets only this thread's last error, so a null result
+        // with no extended error can be distinguished from a failed lookup.
+        unsafe {
+            SetLastError(ERROR_SUCCESS);
+        }
+        // SAFETY: digest holds the returned length; null previous context
+        // asks for the first registered catalog, independent of file names.
+        let cat = unsafe {
+            CryptCATAdminEnumCatalogFromHash(
+                admin.0,
+                digest.as_ptr(),
+                length,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if cat == 0 {
+            let error = io::Error::last_os_error();
+            match error.raw_os_error().map(i32::cast_unsigned) {
+                Some(ERROR_SUCCESS | ERROR_NO_MORE_ITEMS | ERROR_NOT_FOUND | 0x8009_2004) => {
+                    continue;
+                }
+                _ => return Err(error),
+            }
+        }
+        let mut info = CATALOG_INFO {
+            cbStruct: cb::<CATALOG_INFO>(),
+            ..Default::default()
+        };
+        // SAFETY: cat is this admin's live context and info is an initialized
+        // output structure. Preserve any OS error before releasing cat.
+        let result = unsafe { CryptCATCatalogInfoFromContext(cat, &raw mut info, 0) };
+        let error = (result == 0).then(io::Error::last_os_error);
+        // SAFETY: release exactly the context just returned for this admin.
+        unsafe {
+            CryptCATAdminReleaseCatalogContext(admin.0, cat, 0);
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        let end = info
+            .wszCatalogFile
+            .iter()
+            .position(|ch| *ch == 0)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "unterminated catalog path")
+            })?;
+        let path = std::path::PathBuf::from(OsString::from_wide(
+            info.wszCatalogFile.get(..end).unwrap_or_default(),
+        ));
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected an absolute system catalog path",
+            ));
+        }
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]

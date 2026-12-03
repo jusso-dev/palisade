@@ -39,7 +39,7 @@
 
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
-use jiff::tz::TimeZone;
+use jiff::tz::{TimeZone, TimeZoneDatabase};
 
 use crate::model::TimeZoneBasis;
 use crate::ops::Tri;
@@ -172,7 +172,7 @@ impl CompiledSchedule {
                 }
             },
         };
-        match name.map(TimeZone::get) {
+        match name.map(|name| TimeZoneDatabase::bundled().get(name)) {
             Some(Ok(tz)) => Ok((tz, notes)),
             Some(Err(_)) => {
                 notes.insert(ScopeNote::FactMalformed);

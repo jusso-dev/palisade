@@ -1182,6 +1182,7 @@ fn errors_and_debug_name_no_key_material() {
         IssueError::TimeOutOfRange,
         IssueError::Signer(SignerError::NotACertificateKey(KeyPurpose::Escrow)),
         IssueError::Encoding,
+        IssueError::InvalidCertificate("bad cert"),
     ] {
         assert!(!e.to_string().is_empty());
     }
@@ -1190,4 +1191,30 @@ fn errors_and_debug_name_no_key_material() {
             .to_string()
             .contains("escrow")
     );
+}
+
+#[test]
+fn ca_certificate_from_der_round_trips_and_rejects_leaves() {
+    let pki = Pki::new();
+    let root_reloaded = CaCertificate::from_der(pki.root.der(), KeyPurpose::RootCa).unwrap();
+    assert_eq!(root_reloaded, pki.root);
+
+    let issuing_reloaded =
+        CaCertificate::from_der(pki.issuing.der(), KeyPurpose::IssuingCa).unwrap();
+    assert_eq!(issuing_reloaded, pki.issuing);
+
+    // Non-CA leaf certificate and non-CA purpose are refused.
+    let leaf = pki.device();
+    assert!(matches!(
+        CaCertificate::from_der(leaf.der(), KeyPurpose::IssuingCa),
+        Err(IssueError::InvalidCertificate(_))
+    ));
+    assert!(matches!(
+        CaCertificate::from_der(pki.root.der(), KeyPurpose::PolicySigning),
+        Err(IssueError::InvalidCertificate(_))
+    ));
+    assert!(matches!(
+        CaCertificate::from_der(b"not a certificate", KeyPurpose::RootCa),
+        Err(IssueError::InvalidCertificate(_))
+    ));
 }

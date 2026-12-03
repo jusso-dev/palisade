@@ -50,7 +50,9 @@ pub enum Builtin {
 
 /// Who enforces Palisade's decisions on this device (ADR 0002's
 /// `enforcement_strategy`), which decides the emergency policy's mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Enforcement {
     /// `layered` or `driver_only`: the Palisade driver enforces, so the
     /// emergency policy runs in enforce mode. The default, because it is
@@ -118,45 +120,22 @@ impl AgentFacts {
     }
 }
 
+/// Measures an opened installed image and extracts its verified primary signer's SPKI pin.
+#[cfg(windows)]
+pub(crate) fn signed_image(file: &std::fs::File, require_sha2: bool) -> Option<(SelfPin, String)> {
+    let image = palisade_fileid::win::trust::signed_image(file, require_sha2)?;
+    Some((
+        SelfPin {
+            publisher: image.publisher,
+            sha256: palisade_proto::events::Sha256Hex::from_bytes(image.sha256).to_string(),
+        },
+        image.signer_spki,
+    ))
+}
+
 #[cfg(windows)]
 fn installed_pins(exe: &std::path::Path) -> Vec<SelfPin> {
-    use palisade_fileid::authenticode::{AttributeKind, CertSummary, VerifyOptions, verify_pe};
-    use std::io::Read;
-    // The running service image anchors the identity of its installed peers.
-    // Enrolment runs on a blocking thread. No file from the policy bundle or
-    // the current working directory can contribute a pin.
-    fn image(path: &std::path::Path) -> Option<(SelfPin, String)> {
-        const MAX_IMAGE: u64 = 128 << 20;
-        let file = std::fs::File::open(path).ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > MAX_IMAGE {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_IMAGE + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > MAX_IMAGE {
-            return None;
-        }
-        let report = verify_pe(&bytes, &VerifyOptions::default()).ok()?;
-        let signature = report.primary_signature()?;
-        let der = signature
-            .certs_in_blob
-            .get(signature.signer.as_ref()?.signer_cert)?;
-        let cert = CertSummary::from_der(der).ok()?;
-        let mut names = cert.subject.values(AttributeKind::CommonName);
-        let name = names.next()?;
-        if name.lossy || names.next().is_some() {
-            return None;
-        }
-        let publisher = name.value.clone();
-        Some((
-            SelfPin {
-                publisher,
-                sha256: palisade_proto::policy_bundle::content_hash(&bytes).to_string(),
-            },
-            cert.spki_sha256.clone(),
-        ))
-    }
+    let image = |path: &std::path::Path| signed_image(&std::fs::File::open(path).ok()?, false);
     let Some((own, key)) = image(exe) else {
         return Vec::new();
     };

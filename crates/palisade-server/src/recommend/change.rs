@@ -172,7 +172,13 @@ pub(crate) fn with_placement(
         }
     }
     if !unplaced.is_empty() {
-        let at = match draft.rule_sets.iter().position(is_recommended_set) {
+        // Reusing an inactive set would leave every new rule unreachable.
+        // Activating that set could also enable unrelated historical rules.
+        let at = match draft
+            .rule_sets
+            .iter()
+            .position(|set| is_recommended_set(set) && draft.policy.rule_sets.contains(&set.id))
+        {
             Some(i) => i,
             None => {
                 let id = RuleSetId(new_id());

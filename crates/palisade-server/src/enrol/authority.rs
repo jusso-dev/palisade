@@ -11,27 +11,54 @@
 //! owed.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use palisade_proto::events::{DnsName, HostId, TenantId, Timestamp};
-use palisade_proto::pki::issue::{CaCertificate, IssueError, LeafCertificate};
+use palisade_proto::events::{DnsName, HostId, TenantId, Timestamp, Uuid7};
+use palisade_proto::pki::issue::{
+    CaCertificate, IssueError, LeafCertificate, Revoked, revocation_list,
+};
 use palisade_proto::pki::leaf_key::{self, LeafKey, Pkcs8};
 use palisade_proto::pki::{
     KeyPurpose, KeyStatus, Kid, PublicKey, SignatureAlgorithm, SignedTrustSet, Signer,
-    SoftwareSigner, TrustSet, TrustedKey, Validity,
+    SkewTolerance, SoftwareSigner, TrustAnchor, TrustSet, TrustedKey, Validity,
 };
 
 const MICROS_PER_DAY: i64 = 86_400 * 1_000_000;
+const MAX_KEY_FILE: usize = 64 * 1024;
+const MAX_TRUST_SET_FILE: u64 = palisade_proto::pki::trust_set::MAX_ENVELOPE_LEN as u64;
+
+/// Ceremony CA artifacts loaded by a production server (#15, #223, #224).
+///
+/// The root private key is never loaded or needed online: the server holds
+/// only the public root certificate, the issuing CA certificate and private
+/// key, the signed trust set, and optional policy / unlock signing keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorityFiles {
+    /// PEM root CA certificate (public).
+    pub root_cert_file: PathBuf,
+    /// PEM issuing CA certificate (public).
+    pub issuing_cert_file: PathBuf,
+    /// PEM PKCS#8 P-384 issuing CA private key (secret file).
+    pub issuing_key_file: PathBuf,
+    /// Binary signed trust-set envelope signed by the offline root or trust key.
+    pub trust_set_file: PathBuf,
+    /// Optional PEM PKCS#8 P-384 policy-signing key (secret file).
+    pub policy_key_file: Option<PathBuf>,
+    /// Optional PEM PKCS#8 P-384 break-glass unlock-token key (secret file).
+    pub unlock_key_file: Option<PathBuf>,
+}
 
 /// The issuing CA and what goes with it.
 pub struct Authority {
     signer: SoftwareSigner,
-    policy_kid: Kid,
-    unlock_kid: Kid,
+    policy_kid: Option<Kid>,
+    unlock_kid: Option<Kid>,
     root: CaCertificate,
     issuing: CaCertificate,
     trust_set: Arc<[u8]>,
     trust_version: u64,
+    pub(super) update_root: Option<palisade_proto::pki::UpdateRootPointer>,
 }
 
 /// A development hierarchy: the authority plus the server's TLS identity.
@@ -91,6 +118,14 @@ impl Authority {
     ///
     /// [`AuthorityError`] if key generation or issuance fails.
     pub fn generate(now: Timestamp, server_names: &[DnsName]) -> Result<DevPki, AuthorityError> {
+        Self::generate_with_update_root(now, server_names, None)
+    }
+
+    pub(super) fn generate_with_update_root(
+        now: Timestamp,
+        server_names: &[DnsName],
+        update_root: Option<palisade_proto::pki::UpdateRootPointer>,
+    ) -> Result<DevPki, AuthorityError> {
         let p384 = SignatureAlgorithm::EcdsaP384Sha384;
         let mut signer = SoftwareSigner::new();
         let root_kid = signer
@@ -128,6 +163,9 @@ impl Authority {
         .map_err(|e| err("issuing certificate")(&e))?;
 
         let mut set = TrustSet::new(1, now, &[p384]).map_err(|e| err("trust set")(&e))?;
+        if let Some(pointer) = update_root {
+            set.set_update_root(pointer);
+        }
         set.add_trust_key(
             TrustedKey::new(
                 root.public_key().clone(),
@@ -175,12 +213,13 @@ impl Authority {
 
         let authority = Self {
             signer,
-            policy_kid,
-            unlock_kid,
+            policy_kid: Some(policy_kid),
+            unlock_kid: Some(unlock_kid),
             root,
             issuing,
             trust_set: Arc::from(trust_set),
             trust_version: 1,
+            update_root,
         };
         let (server_key, server_pkcs8) = LeafKey::generate().map_err(|e| err("server key")(&e))?;
         let server = LeafCertificate::server(
@@ -206,6 +245,85 @@ impl Authority {
         })
     }
 
+    /// Loads the production issuing CA, root CA certificate, signed trust set
+    /// and optional policy/unlock signing keys from ceremony files (#15, #223,
+    /// #224).
+    ///
+    /// The offline root private key is never loaded. The issuing private key
+    /// must match the public key in `issuing_cert_file`, and `trust_set_file`
+    /// must verify against `root_cert_file` at `now`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthorityError`] if any file cannot be read, fails permission checks,
+    /// has mismatched keys, or carries an invalid trust set.
+    pub fn load(files: &AuthorityFiles, now: Timestamp) -> Result<Self, AuthorityError> {
+        let p384 = SignatureAlgorithm::EcdsaP384Sha384;
+        let root_der = read_single_cert(&files.root_cert_file, "root CA certificate")?;
+        let root = CaCertificate::from_der(root_der, KeyPurpose::RootCa)
+            .map_err(|e| err("root CA certificate")(&e))?;
+
+        let issuing_der = read_single_cert(&files.issuing_cert_file, "issuing CA certificate")?;
+        let issuing = CaCertificate::from_der(issuing_der, KeyPurpose::IssuingCa)
+            .map_err(|e| err("issuing CA certificate")(&e))?;
+
+        let mut signer = SoftwareSigner::new();
+        let issuing_pkcs8 = read_pkcs8_pem(&files.issuing_key_file)?;
+        let issuing_kid = signer
+            .import_pkcs8(KeyPurpose::IssuingCa, p384, issuing_pkcs8.expose())
+            .map_err(|e| err("issuing CA key")(&e))?;
+        if issuing_kid != issuing.kid() {
+            return Err(AuthorityError(format!(
+                "{} does not match the public key in {}",
+                files.issuing_key_file.display(),
+                files.issuing_cert_file.display()
+            )));
+        }
+
+        let policy_kid = match &files.policy_key_file {
+            Some(path) => {
+                let key = read_pkcs8_pem(path)?;
+                Some(
+                    signer
+                        .import_pkcs8(KeyPurpose::PolicySigning, p384, key.expose())
+                        .map_err(|e| err("policy signing key")(&e))?,
+                )
+            }
+            None => None,
+        };
+
+        let unlock_kid = match &files.unlock_key_file {
+            Some(path) => {
+                let key = read_pkcs8_pem(path)?;
+                Some(
+                    signer
+                        .import_pkcs8(KeyPurpose::UnlockToken, p384, key.expose())
+                        .map_err(|e| err("unlock token key")(&e))?,
+                )
+            }
+            None => None,
+        };
+
+        let trust_bytes = read_bounded_file(&files.trust_set_file, MAX_TRUST_SET_FILE)?;
+        let mut anchor = TrustAnchor::new(root.public_key().clone(), SkewTolerance::DEFAULT)
+            .map_err(|e| err("root trust anchor")(&e))?;
+        let accepted = anchor
+            .accept(&trust_bytes, now)
+            .map_err(|e| err("signed trust set")(&e))?;
+        let trust_version = accepted.trust_version();
+
+        Ok(Self {
+            signer,
+            policy_kid,
+            unlock_kid,
+            root,
+            issuing,
+            trust_set: Arc::from(trust_bytes),
+            trust_version,
+            update_root: accepted.update_root(),
+        })
+    }
+
     /// Issues a device certificate for `key`, valid from `now` for
     /// `lifetime_days` (1 to 90).
     ///
@@ -225,20 +343,135 @@ impl Authority {
         LeafCertificate::device(&self.signer, &self.issuing, key, device, tenant, validity)
     }
 
+    /// Signs an X.509 certificate revocation list (CRL) with the issuing CA
+    /// key for relay synchronisation (#223, #224).
+    ///
+    /// # Errors
+    ///
+    /// [`IssueError`] if CRL encoding or signing fails.
+    pub fn issue_crl(
+        &self,
+        crl_number: u64,
+        this_update: Timestamp,
+        next_update: Timestamp,
+        revoked: &[Revoked],
+    ) -> Result<Vec<u8>, IssueError> {
+        revocation_list(
+            &self.signer,
+            &self.issuing,
+            crl_number,
+            this_update,
+            next_update,
+            revoked,
+        )
+    }
+
     /// Signs a canonical policy bundle with the policy key the trust set
     /// lists, as the envelope agents store (#325).
     ///
     /// # Errors
     ///
-    /// [`AuthorityError`] if the bundle is not canonical or signing fails.
+    /// [`AuthorityError`] if no policy signing key is loaded, the bundle is
+    /// not canonical, or signing fails.
     pub fn sign_policy(&self, bundle: &[u8]) -> Result<Vec<u8>, AuthorityError> {
-        palisade_proto::policy_bundle::envelope::Envelope::sign_bundle(
-            bundle,
-            &self.signer,
-            &[self.policy_kid],
+        let kid = self
+            .policy_kid
+            .ok_or_else(|| AuthorityError("no policy signing key is configured".to_owned()))?;
+        palisade_proto::policy_bundle::envelope::Envelope::sign_bundle(bundle, &self.signer, &[kid])
+            .map(|e| e.encode())
+            .map_err(|e| err("policy bundle")(&e))
+    }
+
+    /// Compiles and signs a lockdown policy bundle served exclusively to
+    /// quarantined devices (#223). Enforces strict block-unknown mode with no
+    /// permissive allow rules.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthorityError`] if no policy signing key is loaded or compilation
+    /// fails.
+    pub fn sign_quarantine_lockdown_policy(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        now: Timestamp,
+    ) -> Result<super::store::Published, AuthorityError> {
+        let doc_json = serde_json::json!({
+            "schema_version": "1.0.0",
+            "policy": {
+                "id": group.to_string(),
+                "name": "Quarantine Lockdown",
+                "revision": u64::from(u32::MAX),
+                "mode": "enforce",
+                "rule_sets": []
+            },
+            "rule_sets": []
+        })
+        .to_string();
+        let doc = palisade_policy::model::PolicyDocument::from_json(&doc_json)
+            .map_err(|e| AuthorityError(format!("quarantine lockdown policy JSON: {e}")))?;
+        let version = doc.policy.revision.max(1);
+        let policy_id = doc.policy.id;
+        let schema_version = doc.schema_version;
+        let validated = doc
+            .validate()
+            .map_err(|e| AuthorityError(format!("quarantine lockdown policy validation: {e:?}")))?;
+        let mut header = palisade_policy::bundle::Header::new(
+            palisade_policy::bundle::Target {
+                tenant: tenant.0,
+                scope: palisade_policy::bundle::TargetScope::Group(group),
+            },
+            version,
+            now.unix_micros(),
+        );
+        header.schema_version = schema_version;
+        let catalogue = palisade_policy::library::Catalogue::default();
+        let source = palisade_policy::bundle::Source {
+            policy: &validated,
+            catalogue: &catalogue,
+            from: palisade_policy::library::Visibility::Global,
+            sources: palisade_policy::bundle::SourceRevisions {
+                policies: vec![(policy_id, version)],
+                libraries: Vec::new(),
+            },
+            facts: palisade_policy::analysis::Facts::default(),
+            admin: None,
+        };
+        let compiled = palisade_policy::bundle::compile(
+            &source,
+            header,
+            &palisade_policy::bundle::BundleLimits::DEFAULT,
         )
-        .map(|e| e.encode())
-        .map_err(|e| err("policy bundle")(&e))
+        .map_err(|e| AuthorityError(format!("quarantine lockdown compile: {e}")))?;
+        let envelope = self.sign_policy(&compiled.bytes)?;
+        Ok(super::store::Published {
+            version,
+            bundle_hash: palisade_proto::policy_bundle::content_hash(&compiled.bytes),
+            envelope: Arc::from(envelope),
+        })
+    }
+
+    /// Whether a policy-signing key is loaded in this authority.
+    #[must_use]
+    pub const fn can_sign_policy(&self) -> bool {
+        self.policy_kid.is_some()
+    }
+
+    /// Signs a server command payload under `Domain::Command` with the
+    /// tenant's active signing key listed in the trust set (#62).
+    ///
+    /// # Errors
+    ///
+    /// [`AuthorityError`] if the payload fails validation or signing fails.
+    pub fn sign_command(
+        &self,
+        payload: &palisade_proto::comms::commands::CommandPayload,
+    ) -> Result<palisade_proto::comms::commands::CommandEnvelope, AuthorityError> {
+        let kid = self
+            .policy_kid
+            .ok_or_else(|| AuthorityError("authority has no policy signing key".to_owned()))?;
+        palisade_proto::comms::commands::CommandEnvelope::sign(payload, &self.signer, &[kid])
+            .map_err(|e| err("signed command")(&e))
     }
 
     /// The chain to send with a device certificate: the issuing CA.
@@ -279,9 +512,10 @@ impl Authority {
         self.trust_version
     }
 
-    /// The active `unlock-token` signing key ID listed in the trust set (#222).
+    /// The active `unlock-token` signing key ID listed in the trust set (#222),
+    /// if an unlock key was loaded.
     #[must_use]
-    pub const fn unlock_kid(&self) -> Kid {
+    pub const fn unlock_kid(&self) -> Option<Kid> {
         self.unlock_kid
     }
 
@@ -298,6 +532,57 @@ impl Authority {
     {
         palisade_proto::pki::unlock::UnlockToken::sign(claims, &self.signer)
     }
+}
+
+fn read_single_cert(path: &Path, label: &str) -> Result<Vec<u8>, AuthorityError> {
+    let certs =
+        crate::tls::read_certs(path).map_err(|e| AuthorityError(format!("{label}: {e}")))?;
+    if certs.len() != 1 {
+        return Err(AuthorityError(format!(
+            "{label} ({}) must contain exactly one PEM certificate, found {}",
+            path.display(),
+            certs.len()
+        )));
+    }
+    Ok(certs[0].as_ref().to_vec())
+}
+
+fn read_pkcs8_pem(path: &Path) -> Result<Pkcs8, AuthorityError> {
+    use base64::Engine as _;
+    let secret = crate::secret::read_secret_file(path, MAX_KEY_FILE).map_err(AuthorityError)?;
+    let text = std::str::from_utf8(secret.expose())
+        .map_err(|_| AuthorityError(format!("{}: private key is not UTF-8 PEM", path.display())))?;
+    let b64: zeroize::Zeroizing<String> = zeroize::Zeroizing::new(
+        text.lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with("-----"))
+            .collect::<String>(),
+    );
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|_| {
+            AuthorityError(format!(
+                "{}: invalid PKCS#8 PEM private key encoding",
+                path.display()
+            ))
+        })?;
+    Ok(Pkcs8::new(der))
+}
+
+fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, AuthorityError> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)
+        .map_err(|e| AuthorityError(format!("cannot read {}: {e}", path.display())))?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| AuthorityError(format!("cannot read {}: {e}", path.display())))?;
+    if bytes.len() as u64 > limit {
+        return Err(AuthorityError(format!(
+            "{} is larger than {limit} bytes",
+            path.display()
+        )));
+    }
+    Ok(bytes)
 }
 
 /// Exposes [`leaf_key::generate_pkcs8`] for callers that only import this

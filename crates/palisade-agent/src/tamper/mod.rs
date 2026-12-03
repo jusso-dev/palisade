@@ -40,10 +40,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod arp;
+pub mod checks;
 pub mod events;
 pub mod harden;
+pub mod integrity;
 pub mod keys;
 pub mod lockout;
+pub mod memory;
+pub mod process;
 pub mod redeem;
 pub mod state;
 mod subsystem;
@@ -63,7 +68,13 @@ use std::{
 };
 
 use palisade_core::platform::{Clock, MonotonicTime};
-use palisade_proto::pki::unlock::{Operation, Operations};
+use palisade_proto::{
+    events::{Timestamp, Uuid7},
+    pki::{
+        daily_code::DeviceSecret,
+        unlock::{Operation, Operations, ReleaseCommand},
+    },
+};
 use tokio::sync::watch;
 
 use crate::control::TamperGuard;
@@ -98,8 +109,8 @@ pub struct Guard {
     clock: Arc<dyn Clock + Send + Sync>,
     events: Arc<dyn TamperSink>,
     running: Mutex<Option<Running>>,
-    /// The nonces of every session this run has taken up, so a session is
-    /// taken up at most once, even if its end could not be written.
+    /// Nonces already claimed by this run. Replaying a service signal cannot
+    /// reopen one, even if its end could not be written.
     taken: Mutex<Vec<[u8; 16]>>,
     /// Monotonic time and floor at load, for advancing the floor by elapsed
     /// time only (never by boot uptime).
@@ -108,6 +119,11 @@ pub struct Guard {
     /// state may be one a previous run left open, which is never taken up.
     started: AtomicBool,
     stop: watch::Sender<bool>,
+    /// Active tamper protection level (default `Moderate`, updated by policy or
+    /// SYSTEM IPC).
+    level: Mutex<palisade_policy::model::TamperLevel>,
+    /// Active `tamper.config_read_level` (`0 | 1 | 2`, default `1`).
+    config_read_level: std::sync::atomic::AtomicU8,
     /// A server-signed lower bound on real time known at construction (the
     /// trust set's issue time), which the stored floor is raised to.
     initial_floor: i64,
@@ -141,7 +157,83 @@ impl Guard {
             base: Mutex::new(None),
             started: AtomicBool::new(false),
             stop: watch::channel(false).0,
+            level: Mutex::new(palisade_policy::model::TamperLevel::Moderate),
+            config_read_level: std::sync::atomic::AtomicU8::new(1),
             initial_floor,
+        }
+    }
+
+    /// The currently active tamper protection level.
+    #[must_use]
+    pub fn level(&self) -> palisade_policy::model::TamperLevel {
+        *self.level.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The currently active `tamper.config_read_level` (`0 | 1 | 2`).
+    #[must_use]
+    pub fn config_read_level(&self) -> u8 {
+        self.config_read_level.load(Ordering::Acquire)
+    }
+
+    /// Updates `tamper.config_read_level` (clamped to `0..=2`).
+    pub fn set_config_read_level(&self, level: u8) {
+        self.config_read_level
+            .store(level.min(2), Ordering::Release);
+    }
+
+    /// Updates the active tamper protection level (from policy or authorised
+    /// SYSTEM IPC), emitting `tamper.level.changed` when it changes (#220).
+    ///
+    /// Returns `(changed, reboot_required)`.
+    pub fn set_level(&self, next: palisade_policy::model::TamperLevel) -> (bool, bool) {
+        let mut guard = self.level.lock().unwrap_or_else(PoisonError::into_inner);
+        let from = *guard;
+        if from == next {
+            return (false, false);
+        }
+        *guard = next;
+        drop(guard);
+        let reboot_required =
+            process::MitigationPolicySet::requires_restart_on_transition(from, next);
+        tracing::warn!(
+            from = from.as_str(),
+            to = next.as_str(),
+            reboot_required,
+            "tamper protection level changed"
+        );
+        self.emit(TamperEventKind::LevelChanged {
+            from,
+            to: next,
+            reboot_required,
+        });
+        // Moving to `Off` allows stopping; moving back to any active level
+        // re-closes the stop gate unless a maintenance session is running.
+        if next == palisade_policy::model::TamperLevel::Off {
+            self.publish(true);
+        } else {
+            let unlocked = self.allows(Operation::Stop) || self.allows(Operation::Uninstall);
+            self.publish(unlocked);
+        }
+        (true, reboot_required)
+    }
+
+    /// Checks wall clock against the counted trusted-time floor and emits
+    /// `tamper.clock.skew` if `|wall - trusted|` exceeds `threshold_secs` (#220).
+    /// Returns `Some(skew_secs)` when skew exceeded the threshold.
+    pub fn check_clock_skew(&self, threshold_secs: u32) -> Option<i64> {
+        let trusted = self.counted_floor()?;
+        let wall = self.clock.now_utc().0;
+        let skew_secs = (wall.saturating_sub(trusted)) / 1_000_000;
+        if skew_secs.unsigned_abs() > u64::from(threshold_secs) {
+            tracing::warn!(
+                skew_secs,
+                threshold_secs,
+                "clock skew exceeded tamper threshold"
+            );
+            self.emit(TamperEventKind::ClockSkew { skew_secs });
+            Some(skew_secs)
+        } else {
+            None
         }
     }
 
@@ -168,6 +260,14 @@ impl Guard {
         })
     }
 
+    /// Current credential verification time, bounded by this service's trusted floor.
+    pub(crate) fn credential_time_micros(&self) -> i64 {
+        self.clock
+            .now_utc()
+            .0
+            .max(self.counted_floor().unwrap_or(i64::MIN))
+    }
+
     /// At service start: loads the state, records a session a previous run
     /// left open as ended, and reports the command-line notices.
     ///
@@ -188,11 +288,13 @@ impl Guard {
         }
         let mono = self.clock.monotonic();
         let initial = self.initial_floor;
-        let (ended, notices, floor) = self.store.update(|s| {
+        let (ended, notices, floor, released) = self.store.update(|s| {
             s.raise_floor(initial);
             let ended = s.session.take();
             let notices = std::mem::take(&mut s.notices);
-            Ok::<_, std::io::Error>((ended, notices, s.floor))
+            let now = self.clock.now_utc().0.max(s.floor);
+            let released = s.has_valid_unmanaged_release(now, false);
+            Ok::<_, std::io::Error>((ended, notices, s.floor, released))
         })?;
         *self.base.lock().unwrap_or_else(PoisonError::into_inner) = Some((mono, floor));
         if let Some(session) = ended {
@@ -205,7 +307,7 @@ impl Guard {
         for notice in notices {
             self.emit(TamperEventKind::from_notice(notice));
         }
-        self.publish(false);
+        self.publish(released);
         self.started.store(true, Ordering::Release);
         Ok(())
     }
@@ -224,35 +326,59 @@ impl Guard {
     /// [`Guard::start`] has not succeeded: a session found then may be one
     /// a previous run left open, which is never taken up (fail closed).
     pub fn claim(&self) -> std::io::Result<bool> {
+        self.claim_session(None)
+    }
+
+    fn claim_session(&self, fresh: Option<state::OpenSession>) -> std::io::Result<bool> {
         if !self.started() {
             return Err(std::io::Error::other(
                 "the break-glass state was not loaded at start; no session is taken up",
             ));
         }
+        // Serialize reading and publishing the session with revocation and interrupt.
+        // A revocation that clears durable state must also see any claim of that state.
+        let mut running = self.running();
         let now = self.clock.monotonic();
         let floor = self.counted_floor().unwrap_or(i64::MIN);
-        let (open, notices) = self
-            .store
-            .update(|s| Ok::<_, std::io::Error>((s.session, std::mem::take(&mut s.notices))))?;
+        let (open, notices, released, effective_now) = self.store.update(|s| {
+            let effective_now = self.clock.now_utc().0.max(floor).max(s.floor);
+            let released = s.has_valid_unmanaged_release(effective_now, false);
+            Ok::<_, std::io::Error>((
+                s.session,
+                std::mem::take(&mut s.notices),
+                released,
+                effective_now,
+            ))
+        })?;
         for notice in notices {
             self.emit(TamperEventKind::from_notice(notice));
         }
         let Some(session) = open else {
+            if released {
+                self.publish(true);
+                return Ok(true);
+            }
             return Ok(false);
         };
         {
             let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
             if taken.contains(&session.token.nonce) {
-                return Ok(false);
+                // A service signal alone cannot reopen a claimed nonce. A freshly
+                // reverified reusable diagnostics token may open it again.
+                if fresh != Some(session) {
+                    return Ok(false);
+                }
+            } else {
+                taken.push(session.token.nonce);
             }
-            taken.push(session.token.nonce);
         }
         let ops = match Operations::from_bits(session.ops) {
-            Some(ops) if session.token.expires > floor => ops,
+            Some(ops) if session.token.expires > effective_now => ops,
             _ => return Ok(false),
         };
-        let micros = u64::try_from(session.max_micros.max(0)).unwrap_or(0);
-        let previous = self.running().replace(Running {
+        let remaining = session.token.expires.saturating_sub(effective_now);
+        let micros = u64::try_from(session.max_micros.min(remaining)).unwrap_or(0);
+        let previous = running.replace(Running {
             token: session.token,
             ops,
             ends: MonotonicTime(now.0.saturating_add(micros)),
@@ -379,6 +505,11 @@ impl Guard {
                     Err(_) => break,
                 }
             }
+            if let Some(open) = s.session
+                && applied.contains(&open.token.nonce)
+            {
+                s.session = None;
+            }
             Ok::<_, std::io::Error>(applied)
         })?;
         let active_revoked = {
@@ -394,6 +525,199 @@ impl Guard {
         Ok(applied)
     }
 
+    /// Returns server-revoked nonces persisted locally awaiting confirmation
+    /// back to the server on check-in (#222).
+    ///
+    /// # Errors
+    ///
+    /// The I/O error reading the protected state.
+    pub fn pending_revocation_acks(&self) -> std::io::Result<Vec<[u8; 16]>> {
+        Ok(self.store.load()?.pending_revocation_acks)
+    }
+
+    /// Removes confirmed revocation nonces from durable pending-ack storage
+    /// after a check-in succeeds (#222).
+    ///
+    /// # Errors
+    ///
+    /// The I/O error updating the protected state.
+    pub fn ack_revocations(&self, nonces: &[[u8; 16]]) -> std::io::Result<()> {
+        if nonces.is_empty() {
+            return Ok(());
+        }
+        self.store.update(|s| {
+            s.ack_revocations(nonces);
+            Ok::<_, std::io::Error>(())
+        })
+    }
+
+    /// Clears persisted CLI lockout in response to an authenticated remote
+    /// administrator reset on check-in (#222 mechanism D). Idempotent for
+    /// repeated `reset_id` values.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error updating the protected state.
+    pub fn clear_cli_lockout(&self, reset_id: Uuid7) -> std::io::Result<bool> {
+        let applied = self
+            .store
+            .update(|s| Ok::<_, std::io::Error>(s.lockout.apply_remote_reset(reset_id)))?;
+        if applied {
+            self.emit(TamperEventKind::CliLockoutCleared);
+        }
+        Ok(applied)
+    }
+
+    /// Verifies and persists a server-signed device release command (#222
+    /// `uninstall.allow_without_token_when_unmanaged`). Returns the verified
+    /// release nonce on success so check-in can confirm it back to the server.
+    ///
+    /// # Errors
+    ///
+    /// [`redeem::RedeemError`] if signature, device/tenant, or time checks fail.
+    pub fn apply_release_command(
+        &self,
+        cmd: &ReleaseCommand,
+        device: &redeem::Device,
+        allow_without_token_when_unmanaged: bool,
+        now: Timestamp,
+    ) -> Result<[u8; 16], redeem::RedeemError> {
+        let result = self.store.update(|s| {
+            let outcome =
+                redeem::apply_release(s, cmd, device, allow_without_token_when_unmanaged, now);
+            let notices = std::mem::take(&mut s.notices);
+            Ok::<_, std::io::Error>((outcome, notices))
+        });
+        let (outcome, notices) = match result {
+            Ok(pair) => pair,
+            Err(_) => return Err(redeem::RedeemError::State(state::StateError::Malformed)),
+        };
+        for notice in notices {
+            self.emit(TamperEventKind::from_notice(notice));
+        }
+        if outcome.is_ok() && allow_without_token_when_unmanaged {
+            self.publish(true);
+        }
+        outcome.map(|c| c.nonce)
+    }
+
+    /// Verifies and redeems a break-glass credential (Mechanism A, B, C, or D)
+    /// for `op`, persists the updated state, activates the resulting session on
+    /// this guard, and emits audited tamper events for both grants and denials
+    /// (#222).
+    ///
+    /// # Errors
+    ///
+    /// [`redeem::RedeemError`] when the credential is refused, locked out,
+    /// disabled by policy, replayed, revoked, or does not cover `op`.
+    pub fn redeem_credential(
+        &self,
+        credential: redeem::BreakGlassCredential<'_>,
+        device: &redeem::Device,
+        daily_secret: Option<&DeviceSecret>,
+        policy: &redeem::BreakGlassPolicy,
+        op: Operation,
+    ) -> Result<state::OpenSession, redeem::RedeemError> {
+        let now_micros = self.credential_time_micros();
+        let update_res = self.store.update(|s| {
+            let now = Timestamp::from_unix_micros(now_micros.max(s.floor))
+                .ok_or_else(|| std::io::Error::other("invalid credential verification time"))?
+                .max(device.trust.issued_at());
+            let outcome =
+                redeem::redeem_with_mechanism(s, credential, device, daily_secret, policy, now, op);
+            let notices = std::mem::take(&mut s.notices);
+            Ok::<_, std::io::Error>((outcome, notices))
+        });
+        let (outcome, notices) = match update_res {
+            Ok(pair) => pair,
+            Err(_) => return Err(redeem::RedeemError::State(state::StateError::Malformed)),
+        };
+        for notice in notices {
+            self.emit(TamperEventKind::from_notice(notice));
+        }
+        match outcome {
+            Ok(session) => {
+                if self.started() {
+                    let _ = self.claim_session(Some(session));
+                }
+                self.emit(TamperEventKind::OperationAuthorized { op: op.bit() });
+                Ok(session)
+            }
+            Err(err) => {
+                match err {
+                    redeem::RedeemError::Revoked => {
+                        self.emit(TamperEventKind::RevokedTokenRejected);
+                    }
+                    redeem::RedeemError::Replay => {
+                        self.emit(TamperEventKind::ReplayRejected);
+                    }
+                    redeem::RedeemError::Rejected(r) => {
+                        self.emit(TamperEventKind::UnlockRejected(Some(r)));
+                    }
+                    redeem::RedeemError::NotAllowed(denied_op) => {
+                        self.emit(TamperEventKind::OperationDenied {
+                            op: denied_op.bit(),
+                        });
+                    }
+                    redeem::RedeemError::Malformed(_) => {
+                        self.emit(TamperEventKind::UnlockRejected(None));
+                    }
+                    redeem::RedeemError::LockedOut { remaining_secs } => {
+                        self.emit(TamperEventKind::CliLockedOut {
+                            failures: policy.lockout.max_failures,
+                            duration_secs: remaining_secs,
+                        });
+                    }
+                    redeem::RedeemError::MechanismDisabled => {
+                        self.emit(TamperEventKind::OperationDenied { op: op.bit() });
+                    }
+                    redeem::RedeemError::InvalidCredential
+                    | redeem::RedeemError::State(_)
+                    | redeem::RedeemError::RandomFailed => {}
+                }
+                if op == Operation::Uninstall {
+                    self.emit(TamperEventKind::UninstallBlocked);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Audited break-glass authorisation check covering all 8 protected
+    /// operations (#222): `stop`, `uninstall`, `disable_enforcement`,
+    /// `downgrade`, `change_tamper_level`, `maintenance`, `export_policy`, and
+    /// `diagnostics`.
+    ///
+    /// Emits [`TamperEventKind::OperationAuthorized`] on grant or
+    /// [`TamperEventKind::OperationDenied`] (and [`TamperEventKind::UninstallBlocked`]
+    /// for `Uninstall`) on denial.
+    ///
+    /// # Errors
+    ///
+    /// [`OperationDeniedError`] when no unexpired session (or valid unmanaged
+    /// release for `Uninstall`) authorises `op`.
+    pub fn authorize(&self, op: Operation) -> Result<(), OperationDeniedError> {
+        let _ = self.expire();
+        if self.allows(op) {
+            self.emit(TamperEventKind::OperationAuthorized { op: op.bit() });
+            return Ok(());
+        }
+        if op == Operation::Uninstall {
+            let now = self.clock.now_utc().0;
+            let floor = self.counted_floor().unwrap_or(i64::MIN);
+            let effective_now = now.max(floor);
+            if let Ok(state) = self.store.load()
+                && state.has_valid_unmanaged_release(effective_now, false)
+            {
+                self.emit(TamperEventKind::OperationAuthorized { op: op.bit() });
+                return Ok(());
+            }
+            self.emit(TamperEventKind::UninstallBlocked);
+        }
+        self.emit(TamperEventKind::OperationDenied { op: op.bit() });
+        Err(OperationDeniedError { op })
+    }
+
     /// Whether the running session allows `op`.
     pub fn allows(&self, op: Operation) -> bool {
         self.running()
@@ -404,6 +728,26 @@ impl Guard {
         self.stop.send_replace(allowed);
     }
 }
+
+/// Returned by [`Guard::authorize`] when a protected operation lacks an active
+/// break-glass authorisation (#222).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OperationDeniedError {
+    /// The protected operation that was denied.
+    pub op: Operation,
+}
+
+impl std::fmt::Display for OperationDeniedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "protected operation `{}` requires break-glass authorisation",
+            self.op
+        )
+    }
+}
+
+impl std::error::Error for OperationDeniedError {}
 
 /// A guard that never allows `STOP`: used when the break-glass state
 /// cannot be opened (fail closed).

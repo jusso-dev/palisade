@@ -27,6 +27,7 @@
 //! one, and an `expires_at` at most 30 days ahead. Only `enforce` to
 //! `audit` may instead be `permanent`, and only for an actor with the
 //! elevated permission ([`Governance::may_weaken_permanently`]).
+//! Directly disabling enforcement also requires [`Governance::may_disable_enforcement`].
 //!
 //! When a time box ends, the machine moves back to the mode it left (its
 //! rollback target, [`TimeBox::prior`]), with no server involved, so an
@@ -59,8 +60,9 @@
 //! recent events, and when its gate says a `readiness_ack` is required
 //! ([`ReadinessGate::ack_required`](crate::trace::readiness::ReadinessGate::ack_required)),
 //! sets [`Governance::readiness_ack_required`].
-//! The request must then carry [`Request::readiness_ack`], or it is rejected
-//! ([`TransitionError::ReadinessAckRequired`]). The gate never applies to a
+//! Without [`Request::readiness_ack`] the request fails with
+//! [`TransitionError::ReadinessAckRequired`]. An acknowledgement also needs
+//! a nonblank reason ([`TransitionError::ReasonRequired`]). The gate never applies to a
 //! change that only returns a device to `enforce` from a time box that left
 //! it, nor to the revert when a box ends: restoring enforcement is never
 //! held back.
@@ -123,6 +125,9 @@ pub struct Governance {
     /// The actor holds the elevated permission that allows a permanent
     /// move from `enforce` to `audit` (#131).
     pub may_weaken_permanently: bool,
+    /// The actor holds the elevated permission to move directly from
+    /// `enforce` to `disabled`. The reason and time box are still required.
+    pub may_disable_enforcement: bool,
     /// A requested move to `enforce` needs [`Request::readiness_ack`]: the
     /// readiness check found more would-block events than the tenant's
     /// threshold (#41). See the module documentation.
@@ -193,6 +198,8 @@ pub enum TransitionError {
     /// `permanent` is only allowed from `enforce` to `audit`, for an actor
     /// with the elevated permission, and never with `expires_at`.
     PermanentNotAllowed,
+    /// Directly disabling enforcement requires elevated permission.
+    DisablePermissionRequired,
     /// `expires_at` or `permanent` was given for a change that starts no
     /// time box: one that does not need one, or one made while a time box
     /// is already running. Time boxes on other changes are #69.
@@ -214,6 +221,9 @@ impl core::fmt::Display for TransitionError {
             Self::ExpiryInPast => f.write_str("the expiry is not in the future"),
             Self::ExpiryTooFar => f.write_str("the expiry is more than 30 days ahead"),
             Self::PermanentNotAllowed => f.write_str("this change cannot be permanent"),
+            Self::DisablePermissionRequired => {
+                f.write_str("disabling enforcement requires elevated permission")
+            }
             Self::TimeBoxNotAllowed => f.write_str("this change cannot set an expiry"),
             Self::ReadinessAckRequired => {
                 f.write_str("the move to enforce needs a readiness acknowledgement")
@@ -391,6 +401,9 @@ impl ModeMachine {
         if !is_legal(from, r.to) {
             return Err(TransitionError::Illegal { from, to: r.to });
         }
+        if from == Mode::Enforce && r.to == Mode::Disabled && !governance.may_disable_enforcement {
+            return Err(TransitionError::DisablePermissionRequired);
+        }
         // Returning to `enforce` from a box that left it restores
         // enforcement, and is never held back by the gate.
         let restores = self.time_box.is_some_and(|b| b.prior == Mode::Enforce);
@@ -410,14 +423,14 @@ impl ModeMachine {
             || self
                 .time_box
                 .is_some_and(|b| strictness(r.to) < strictness(b.prior));
-        if weakening {
-            if r.reason.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                return Err(TransitionError::ReasonRequired);
-            }
-            if governance.require_ticket && r.ticket.as_deref().is_none_or(|s| s.trim().is_empty())
-            {
-                return Err(TransitionError::TicketRequired);
-            }
+        if (weakening || gated) && r.reason.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Err(TransitionError::ReasonRequired);
+        }
+        if weakening
+            && governance.require_ticket
+            && r.ticket.as_deref().is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(TransitionError::TicketRequired);
         }
         let time_box = match (boxed, r.expires_at, r.permanent) {
             (false, _, _) => None,

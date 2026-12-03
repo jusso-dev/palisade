@@ -231,3 +231,184 @@ fn keygen_never_overwrites() {
     assert!(!o.status.success());
     assert!(text(&o).contains("not overwriting"));
 }
+
+#[test]
+fn tuf_init_refresh_verify_and_bundle_export_end_to_end() {
+    const SIGNED_MSI: &[u8] =
+        include_bytes!("../../palisade-fileid/tests/fixtures/installer/product-sha256.msi");
+    let spki = palisade_proto::update::publisher::extract_authenticode_spkis(SIGNED_MSI)
+        .unwrap()
+        .leaf_spki_sha256
+        .to_string();
+
+    let dir = tempdir("tuf-e2e");
+    let keys_dir = dir.join("keys");
+    let pkgs_dir = dir.join("pkgs");
+    let repo_dir = dir.join("repo");
+    let bundle_dir = dir.join("airgap-bundle");
+    std::fs::create_dir_all(&keys_dir).unwrap();
+    std::fs::create_dir_all(&pkgs_dir).unwrap();
+    std::fs::write(pkgs_dir.join("Palisade-0.2.0-x64.msi"), SIGNED_MSI).unwrap();
+    std::fs::write(pkgs_dir.join("Palisade-0.2.0-arm64.msi"), SIGNED_MSI).unwrap();
+
+    // Generate 3 offline root keys (2 P-384 + 1 Ed25519) + targets/snapshot/timestamp keys.
+    let gen_key = |name: &str, alg: &str| -> PathBuf {
+        let priv_path = keys_dir.join(format!("{name}.b64"));
+        let pub_path = keys_dir.join(format!("{name}.pem"));
+        let o = pal(
+            &[
+                "update",
+                "keygen",
+                "--private",
+                priv_path.to_str().unwrap(),
+                "--public",
+                pub_path.to_str().unwrap(),
+                "--algorithm",
+                alg,
+            ],
+            None,
+        );
+        assert!(o.status.success(), "{}", text(&o));
+        priv_path
+    };
+    let r1 = gen_key("root1", "p384");
+    let r2 = gen_key("root2", "p384");
+    let r3 = gen_key("root3", "ed25519");
+    let tk = gen_key("targets", "p384");
+    let sk = gen_key("snapshot", "p384");
+    let tsk = gen_key("timestamp", "ed25519");
+
+    // 1. Initialize TUF repository (2-of-3 offline root threshold + publisher SPKI pin).
+    let o = pal(
+        &[
+            "update",
+            "tuf-init",
+            "--out",
+            repo_dir.to_str().unwrap(),
+            "--packages-dir",
+            pkgs_dir.to_str().unwrap(),
+            "--version",
+            "0.2.0",
+            "--root-threshold",
+            "2",
+            "--publisher-spki",
+            &spki,
+            "--root-key",
+            r1.to_str().unwrap(),
+            "--root-key",
+            r2.to_str().unwrap(),
+            "--root-key",
+            r3.to_str().unwrap(),
+            "--targets-key",
+            tk.to_str().unwrap(),
+            "--snapshot-key",
+            sk.to_str().unwrap(),
+            "--timestamp-key",
+            tsk.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(o.status.success(), "{}", text(&o));
+
+    let trusted_root = repo_dir.join("metadata/1.root.json");
+
+    // 2. Verify repository with --require-all and --json.
+    let o = pal(
+        &[
+            "update",
+            "tuf-verify",
+            repo_dir.to_str().unwrap(),
+            "--trusted-root",
+            trusted_root.to_str().unwrap(),
+            "--require-all",
+            "--json",
+        ],
+        None,
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    let report: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(report["verified"], true);
+    assert_eq!(report["root_version"], 1);
+    assert_eq!(report["timestamp_version"], 1);
+    assert_eq!(report["targets"][0]["authenticode"], "verified (leaf)");
+
+    // 3. Refresh timestamp via PALISADE_TUF_TIMESTAMP_KEY env var -> timestamp v2!
+    let ts_secret = std::fs::read_to_string(&tsk).unwrap();
+    let o = Command::new(BIN)
+        .args([
+            "update",
+            "tuf-refresh",
+            repo_dir.to_str().unwrap(),
+            "--expires-days",
+            "7",
+        ])
+        .env("PALISADE_TUF_TIMESTAMP_KEY", ts_secret.trim())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(!text(&o).contains(ts_secret.trim()));
+
+    // 4. Export air-gapped mirror bundle filtering to windows-x64.
+    let o = pal(
+        &[
+            "update",
+            "bundle",
+            "export",
+            "--repo",
+            repo_dir.to_str().unwrap(),
+            "--trusted-root",
+            trusted_root.to_str().unwrap(),
+            "--out",
+            bundle_dir.to_str().unwrap(),
+            "--channel",
+            "stable",
+            "--platform",
+            "windows-x64",
+            "--require-all",
+            "--json",
+        ],
+        None,
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    let summary: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(summary["format"], "palisade-tuf-bundle-v1");
+    assert_eq!(summary["timestamp_version"], 2);
+    assert_eq!(summary["targets"].as_array().unwrap().len(), 1);
+    assert!(bundle_dir.join("bundle.json").is_file());
+    assert!(bundle_dir.join("targets/Palisade-0.2.0-x64.msi").is_file());
+    assert!(!bundle_dir.join("targets/Palisade-0.2.0-arm64.msi").exists());
+
+    // 5. Independently verify the exported air-gapped bundle against the pinned root.
+    let o = pal(
+        &[
+            "update",
+            "tuf-verify",
+            bundle_dir.to_str().unwrap(),
+            "--trusted-root",
+            trusted_root.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(o.status.success(), "{}", text(&o));
+
+    // 6. Tampering a target byte in the bundle causes tuf-verify to fail!
+    let mut bad = SIGNED_MSI.to_vec();
+    *bad.last_mut().unwrap() ^= 1;
+    std::fs::write(bundle_dir.join("targets/Palisade-0.2.0-x64.msi"), bad).unwrap();
+    let o = pal(
+        &[
+            "update",
+            "tuf-verify",
+            bundle_dir.to_str().unwrap(),
+            "--trusted-root",
+            trusted_root.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(!o.status.success());
+    assert!(
+        text(&o).contains("does not match TUF targets"),
+        "{}",
+        text(&o)
+    );
+}

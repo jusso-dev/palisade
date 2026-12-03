@@ -6,10 +6,14 @@
 //! and never print their contents. Its error messages name the path and the
 //! problem, never any part of the contents.
 
+#[cfg(any(windows, test))]
+mod windows_acl;
+
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
+use palisade_proto::pki::{KeyPurpose, Kid, SignatureAlgorithm, SoftwareSigner};
 use palisade_proto::secrets::constant_time_eq;
 use zeroize::Zeroize;
 
@@ -62,15 +66,43 @@ impl<T: Zeroize> fmt::Display for Secret<T> {
     }
 }
 
+/// Load an offline P-384 content signer from a private PKCS#8 file or stdin (`-`).
+pub(crate) fn content_signer(key: &Path) -> Result<(SoftwareSigner, Kid), String> {
+    let private = if key == Path::new("-") {
+        let mut secret = Secret::new(Vec::with_capacity(4097));
+        std::io::stdin()
+            .lock()
+            .take(4097)
+            .read_to_end(secret.expose_mut())
+            .map_err(|_| "could not read the content key from standard input")?;
+        if secret.expose().len() > 4096 {
+            return Err("content key exceeds 4096 bytes".into());
+        }
+        secret
+    } else {
+        read_secret_file(key, 4096)?
+    };
+    let mut signer = SoftwareSigner::new();
+    let kid = signer
+        .import_pkcs8(
+            KeyPurpose::ContentSigning,
+            SignatureAlgorithm::EcdsaP384Sha384,
+            private.expose(),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((signer, kid))
+}
+
 /// Reads a secret file of at most `max_len` bytes.
 ///
 /// The file must be a regular file. On Unix it must not grant any
 /// permission to the group or to others (mode `0600` or stricter), so a key
-/// that other local users can read is refused rather than used. Windows ACL
-/// checks are part of the secrets work in #227.
+/// that other local users can read is refused rather than used. On Windows,
+/// the owner and access grants must be limited to the process account,
+/// Local System, and the built-in Administrators group.
 pub fn read_secret_file(path: &Path, max_len: usize) -> Result<Secret<Vec<u8>>, String> {
     let shown = path.display();
-    let mut file = std::fs::File::open(path).map_err(|e| {
+    let mut file = palisade_fileid::hash::open_without_blocking(path).map_err(|e| {
         // Windows cannot open a directory as a file, so the regular-file
         // check below never runs there. Report it the same way on every OS.
         if path.is_dir() {
@@ -85,7 +117,13 @@ pub fn read_secret_file(path: &Path, max_len: usize) -> Result<Secret<Vec<u8>>, 
     if !meta.is_file() {
         return Err(format!("secret file {shown} is not a regular file"));
     }
+    #[cfg(unix)]
     check_permissions(path, &meta)?;
+    #[cfg(windows)]
+    windows_acl::check(&file)
+        .map_err(|e| format!("cannot verify ACL of secret file {shown}: {e}"))?;
+    #[cfg(not(any(unix, windows)))]
+    return Err(format!("cannot verify permissions of secret file {shown}"));
     if meta.len() > max_len as u64 {
         return Err(format!(
             "secret file {shown} is larger than {max_len} bytes"
@@ -130,9 +168,27 @@ fn check_permissions(path: &Path, meta: &std::fs::Metadata) -> Result<(), String
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn check_permissions(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), String> {
-    Ok(())
+/// Creates a new, private file for writing a secret. An existing file
+/// is never truncated. The caller must secure the containing directory.
+pub fn create_secret_file(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        windows_acl::create(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "cannot create a private file",
+    ))
 }
 
 /// Specification for loading one required server secret (#227).
@@ -222,7 +278,7 @@ pub enum SecretError {
     Provider {
         /// Secret logical name.
         name: String,
-        /// Safe backend error message.
+        /// Public failure detail, independent of the backend's error text.
         detail: String,
     },
 }
@@ -271,8 +327,8 @@ pub trait SecretProvider: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns a safe error description (never containing secret bytes) on
-    /// backend failure.
+    /// Returns an error on backend failure. The resolver discards its text
+    /// because upstream error responses can contain credentials.
     fn load(&self, name: &str) -> Result<Option<Secret<Vec<u8>>>, String>;
 }
 
@@ -343,10 +399,11 @@ pub fn resolve_secret(
                     file_env_var,
                 });
             }
-            Err(detail) => {
+            Err(mut detail) => {
+                detail.zeroize();
                 return Err(SecretError::Provider {
                     name: spec.name.to_owned(),
-                    detail,
+                    detail: "backend lookup failed".into(),
                 });
             }
         }
@@ -501,12 +558,12 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("secret");
-        std::fs::write(&path, contents).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        use std::io::Write as _;
+        let _ = std::fs::remove_file(&path);
+        create_secret_file(&path)
+            .unwrap()
+            .write_all(contents)
+            .unwrap();
         path
     }
 
@@ -605,6 +662,26 @@ mod tests {
     impl SecretProvider for MapProvider {
         fn load(&self, name: &str) -> Result<Option<Secret<Vec<u8>>>, String> {
             Ok(self.0.get(name).map(|v| Secret::new(v.clone())))
+        }
+    }
+
+    #[test]
+    fn provider_errors_cannot_expose_upstream_credentials() {
+        struct FailingProvider;
+        impl SecretProvider for FailingProvider {
+            fn load(&self, _: &str) -> Result<Option<Secret<Vec<u8>>>, String> {
+                Err("backend response containing canary-provider-value".into())
+            }
+        }
+        let spec = SecretSpec {
+            name: "DB_PASSWORD",
+            max_len: 64,
+            trim_trailing_newline: true,
+        };
+        let error = resolve_secret(&spec, |_| None, Some(&FailingProvider)).unwrap_err();
+        for shown in [error.to_string(), format!("{error:?}")] {
+            assert!(shown.contains(spec.name));
+            assert!(!shown.contains("canary-provider-value"));
         }
     }
 

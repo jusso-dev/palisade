@@ -27,15 +27,20 @@
 //! match, filters, a schedule and alert thresholds. [`evaluate`] runs one
 //! into a [`Run`]; [`due`] is the scheduling hook a job runner calls.
 
+pub mod cache;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use palisade_fileid::identity::MASQUERADE_THRESHOLD;
+use palisade_policy::evaluate::Evaluator;
 use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
+use super::signed::ArchMismatch;
 use super::{Baseline, Entry, Filter, Inventory, InventoryFile, in_protected_location, path_under};
-use crate::apps::{Application, FileKind};
+use crate::apps::{Application, FileFacts, FileKind};
+pub use cache::{DriftCache, DriftDelta};
 
 /// How a device's files are matched with the reference's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +275,36 @@ impl Metrics {
     }
 }
 
+/// Kind of execution-status mismatch comparing per-device approved vs executed
+/// state (#77, #481).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecMismatchKind {
+    /// A file executed on the device even though it is not approved by the
+    /// reference baseline or active policy (for example under audit mode).
+    ExecutedNotApproved,
+    /// A file approved by the reference baseline or active policy was blocked
+    /// when attempting to run on the device (for example due to stale policy).
+    ApprovedButBlocked,
+}
+
+/// One execution-status mismatch on a device (#77, #481).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecMismatch {
+    /// The kind of mismatch.
+    pub kind: ExecMismatchKind,
+    /// How severe the mismatch is.
+    pub severity: Severity,
+    /// The file on the device.
+    pub entry: Entry,
+    /// Whether the file ran or loaded on the device without prevention.
+    pub executed: bool,
+    /// Whether the file is approved by the reference baseline or policy.
+    pub approved: bool,
+    /// Human-readable explanation.
+    pub reason: String,
+}
+
 /// One device against the reference.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceDrift {
@@ -280,6 +315,9 @@ pub struct DeviceDrift {
     pub name: Option<String>,
     /// Every finding, most severe first.
     pub findings: Vec<Finding>,
+    /// Execution-status mismatches comparing per-device approved vs executed state.
+    #[serde(default)]
+    pub exec_mismatch: Vec<ExecMismatch>,
     /// Added files.
     pub added: u64,
     /// Changed files.
@@ -398,7 +436,146 @@ fn finding(
 /// Compares `inventory` with `reference`.
 #[must_use]
 pub fn compare(reference: Reference<'_>, inventory: &Inventory, o: &Options) -> DeviceDrift {
-    compare_in(reference, inventory, None, o)
+    compare_in(reference, inventory, None, None, o)
+}
+
+/// Compares `inventory` with `reference`, using `policy` (when provided) as
+/// the authoritative approval source for [`DeviceDrift::exec_mismatch`].
+#[must_use]
+pub fn compare_with_policy(
+    reference: Reference<'_>,
+    inventory: &Inventory,
+    policy: Option<&Evaluator<'_>>,
+    o: &Options,
+) -> DeviceDrift {
+    compare_in(reference, inventory, None, policy, o)
+}
+
+/// Validates architecture compatibility between `baseline` and `inventory`,
+/// then runs [`compare`] (#481).
+///
+/// # Errors
+///
+/// [`ArchMismatch`] when both `baseline.arch` and `inventory.arch` are present
+/// and differ after normalisation.
+pub fn compare_checked(
+    baseline: &Baseline,
+    inventory: &Inventory,
+    o: &Options,
+) -> Result<DeviceDrift, ArchMismatch> {
+    baseline.validate_arch(inventory.arch.as_deref())?;
+    Ok(compare(
+        Reference {
+            entries: &baseline.entries,
+            filter: &baseline.filter,
+        },
+        inventory,
+        o,
+    ))
+}
+
+fn entry_matches_filters(e: &Entry, filters: &Filters) -> bool {
+    let path = e.path.as_deref();
+    (filters.kinds.is_empty() || filters.kinds.contains(&e.kind))
+        && filters.signed.is_none_or(|s| s == e.signer.is_some())
+        && (filters.path_prefixes.is_empty()
+            || path.is_some_and(|p| filters.path_prefixes.iter().any(|x| path_under(p, x))))
+        && !path.is_some_and(|p| filters.exclude_paths.iter().any(|x| path_under(p, x)))
+}
+
+fn entry_policy_approved(policy: &Evaluator<'_>, e: &Entry) -> bool {
+    let product = e
+        .version_product
+        .as_deref()
+        .or(e.product.as_deref())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let facts = FileFacts {
+        sha256: Some(e.sha256),
+        kind: Some(e.kind),
+        script_kind: e.script_kind.clone(),
+        publisher: e.signer.clone(),
+        product_name: product,
+        file_version: e.version.clone(),
+        masquerade: e.masquerade,
+        ..FileFacts::default()
+    };
+    crate::recommend::draft::allows(policy, &facts, e.path.as_deref())
+}
+
+pub(crate) fn entry_exec_mismatches(
+    e: &Entry,
+    executed: bool,
+    blocked: bool,
+    approved: bool,
+    o: &Options,
+) -> Vec<ExecMismatch> {
+    if !entry_matches_filters(e, &o.filters) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if executed && !approved {
+        let unsigned = runs(e.kind) && e.signer.is_none();
+        let protected = e.path.as_deref().is_some_and(in_protected_location);
+        let masquerade = e.masquerade >= MASQUERADE_THRESHOLD;
+        let severity = if masquerade {
+            Severity::Critical
+        } else if !runs(e.kind) {
+            Severity::Info
+        } else if unsigned && (protected || e.kind == FileKind::Driver) {
+            Severity::Critical
+        } else if unsigned || e.kind == FileKind::Driver {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        out.push(ExecMismatch {
+            kind: ExecMismatchKind::ExecutedNotApproved,
+            severity,
+            entry: e.clone(),
+            executed: true,
+            approved: false,
+            reason: "file executed on device without approval".to_owned(),
+        });
+    }
+    if blocked && approved {
+        out.push(ExecMismatch {
+            kind: ExecMismatchKind::ApprovedButBlocked,
+            severity: Severity::Medium,
+            entry: e.clone(),
+            executed,
+            approved: true,
+            reason: "approved file was blocked on device".to_owned(),
+        });
+    }
+    out
+}
+
+pub(crate) fn sort_findings(out: &mut [Finding]) {
+    out.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| b.risk.cmp(&a.risk))
+            .then_with(|| {
+                let p = |f: &Finding| f.entry().and_then(|e| e.path.clone());
+                p(a).cmp(&p(b))
+            })
+            .then_with(|| a.change.cmp(&b.change))
+            .then_with(|| {
+                let s = |f: &Finding| f.entry().map(|e| e.sha256);
+                s(a).cmp(&s(b))
+            })
+    });
+}
+
+pub(crate) fn sort_exec_mismatches(out: &mut [ExecMismatch]) {
+    out.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| a.entry.path.cmp(&b.entry.path))
+            .then_with(|| a.entry.sha256.cmp(&b.entry.sha256))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
 }
 
 /// [`compare`], looking for missing files only among the reference's
@@ -408,21 +585,24 @@ fn compare_in(
     reference: Reference<'_>,
     inventory: &Inventory,
     scope: Option<&Filter>,
+    policy: Option<&Evaluator<'_>>,
     o: &Options,
 ) -> DeviceDrift {
     let content_only = o.match_by == MatchBy::Content;
     // The device's files, as entries, through the capture's filter.
     // One per path and hash (per hash when matching by content only);
-    // executed if any copy ran.
-    let mut by: BTreeMap<(Option<String>, Sha256Hex), (Entry, bool)> = BTreeMap::new();
+    // executed / blocked if any copy ran / was blocked.
+    let mut by: BTreeMap<(Option<String>, Sha256Hex), (Entry, bool, bool)> = BTreeMap::new();
     for f in &inventory.files {
         let e = Entry::from_file(f);
         if reference.filter.keeps(&e) {
             let path = e.path.clone().filter(|_| !content_only);
-            by.entry((path, e.sha256)).or_insert((e, false)).1 |= f.executed;
+            let slot = by.entry((path, e.sha256)).or_insert((e, false, false));
+            slot.1 |= f.executed;
+            slot.2 |= f.blocked;
         }
     }
-    let current: Vec<(Entry, bool)> = by.into_values().collect();
+    let current: Vec<(Entry, bool, bool)> = by.into_values().collect();
 
     // The first reference entry of each hash, for moved files.
     let ref_by_hash: BTreeMap<Sha256Hex, &Entry> =
@@ -437,9 +617,9 @@ fn compare_in(
             }
             m
         });
-    let cur_hashes: BTreeSet<Sha256Hex> = current.iter().map(|(e, _)| e.sha256).collect();
+    let cur_hashes: BTreeSet<Sha256Hex> = current.iter().map(|(e, _, _)| e.sha256).collect();
     let cur_paths: BTreeMap<&str, Vec<Sha256Hex>> =
-        current.iter().fold(BTreeMap::new(), |mut m, (e, _)| {
+        current.iter().fold(BTreeMap::new(), |mut m, (e, _, _)| {
             if let Some(p) = e.path.as_deref() {
                 m.entry(p).or_insert_with(Vec::new).push(e.sha256);
             }
@@ -449,7 +629,8 @@ fn compare_in(
     let by_content = o.match_by != MatchBy::Location;
 
     let mut out: Vec<Finding> = Vec::new();
-    for (e, executed) in &current {
+    let mut exec_mismatch: Vec<ExecMismatch> = Vec::new();
+    for (e, executed, blocked) in &current {
         let at_path = e
             .path
             .as_deref()
@@ -474,6 +655,11 @@ fn compare_in(
             None if ref_by_hash.contains_key(&e.sha256) => None,
             None => finding(Change::Added, Some(e.clone()), None, *executed, o),
         };
+        let approved = match policy {
+            Some(eval) => entry_policy_approved(eval, e),
+            None => f.is_none(),
+        };
+        exec_mismatch.extend(entry_exec_mismatches(e, *executed, *blocked, approved, o));
         out.extend(f);
     }
     let missing_unknown = inventory.partial;
@@ -502,16 +688,8 @@ fn compare_in(
         }
     }
     out.retain(|f| o.filters.keeps(f));
-    out.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then_with(|| b.risk.cmp(&a.risk))
-            .then_with(|| {
-                let p = |f: &Finding| f.entry().and_then(|e| e.path.clone());
-                p(a).cmp(&p(b))
-            })
-            .then_with(|| a.change.cmp(&b.change))
-    });
+    sort_findings(&mut out);
+    sort_exec_mismatches(&mut exec_mismatch);
     let count = |c: Change| out.iter().filter(|f| f.change == c).count() as u64;
     let mut metrics = Metrics::default();
     for f in out.iter().filter(|f| f.change != Change::Moved) {
@@ -527,6 +705,7 @@ fn compare_in(
         missing: count(Change::Missing),
         moved: count(Change::Moved),
         findings: out,
+        exec_mismatch,
         metrics,
         missing_unknown,
     }
@@ -540,6 +719,7 @@ pub fn as_inventory(b: &Baseline) -> Inventory {
         device: HostId(b.id),
         name: Some(format!("{} v{}", b.name, b.version)),
         group: None,
+        arch: b.arch.clone(),
         files: b
             .entries
             .iter()
@@ -560,6 +740,7 @@ pub fn as_inventory(b: &Baseline) -> Inventory {
                 fixed_volume: e.fixed_volume,
                 user_writable: e.user_writable,
                 executed: false,
+                blocked: false,
             })
             .collect(),
         partial: b.partial,
@@ -579,6 +760,7 @@ pub fn diff(a: &Baseline, b: &Baseline, o: &Options) -> DeviceDrift {
         },
         &as_inventory(b),
         Some(&b.filter),
+        None,
         o,
     )
 }
@@ -637,9 +819,13 @@ impl Target {
     /// Whether the target covers `inv`.
     #[must_use]
     pub fn covers(&self, inv: &Inventory) -> bool {
+        self.covers_member(inv.device, inv.group)
+    }
+
+    pub(super) fn covers_member(&self, device: HostId, member_group: Option<Uuid7>) -> bool {
         match self {
-            Self::Devices { devices } => devices.contains(&inv.device),
-            Self::Group { group } => inv.group == Some(*group),
+            Self::Devices { devices } => devices.contains(&device),
+            Self::Group { group } => member_group == Some(*group),
             Self::All => true,
         }
     }
@@ -877,11 +1063,44 @@ pub fn evaluate(
     id: Uuid7,
     at: Timestamp,
 ) -> Run {
-    let mut devices: Vec<DeviceDrift> = inventories
+    evaluate_with_policy(def, reference, reference_partial, inventories, None, id, at)
+}
+
+/// Runs `def` with `reference` and optional live `policy` evaluator (for
+/// [`DeviceDrift::exec_mismatch`]) over the inventories it targets.
+#[must_use]
+pub fn evaluate_with_policy(
+    def: &Definition,
+    reference: Reference<'_>,
+    reference_partial: bool,
+    inventories: &[Inventory],
+    policy: Option<&Evaluator<'_>>,
+    id: Uuid7,
+    at: Timestamp,
+) -> Run {
+    let devices = inventories
         .iter()
         .filter(|i| def.target.covers(i))
-        .map(|i| compare(reference, i, &def.options))
+        .map(|i| compare_with_policy(reference, i, policy, &def.options))
         .collect();
+    finish_run(
+        def,
+        reference.entries.len(),
+        reference_partial,
+        devices,
+        id,
+        at,
+    )
+}
+
+pub(super) fn finish_run(
+    def: &Definition,
+    reference_entries: usize,
+    reference_partial: bool,
+    mut devices: Vec<DeviceDrift>,
+    id: Uuid7,
+    at: Timestamp,
+) -> Run {
     devices.sort_by(|a, b| {
         b.metrics
             .risk_drift
@@ -921,12 +1140,44 @@ pub fn evaluate(
         id,
         report: def.id,
         at,
-        reference_entries: reference.entries.len() as u64,
+        reference_entries: reference_entries as u64,
         devices,
         totals,
         alerts,
         partial,
     }
+}
+
+/// Validates architecture compatibility between `baseline` and every targeted
+/// inventory before evaluating `def` (#481).
+///
+/// # Errors
+///
+/// [`ArchMismatch`] for the first targeted device whose recorded `arch`
+/// conflicts with `baseline.arch`.
+pub fn evaluate_checked(
+    def: &Definition,
+    baseline: &Baseline,
+    inventories: &[Inventory],
+    policy: Option<&Evaluator<'_>>,
+    id: Uuid7,
+    at: Timestamp,
+) -> Result<Run, ArchMismatch> {
+    for inv in inventories.iter().filter(|i| def.target.covers(i)) {
+        baseline.validate_arch(inv.arch.as_deref())?;
+    }
+    Ok(evaluate_with_policy(
+        def,
+        Reference {
+            entries: &baseline.entries,
+            filter: &baseline.filter,
+        },
+        baseline.partial,
+        inventories,
+        policy,
+        id,
+        at,
+    ))
 }
 
 /// The scheduled reports due at `now`, given each one's last run: a

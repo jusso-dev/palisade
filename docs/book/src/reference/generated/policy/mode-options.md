@@ -11,9 +11,12 @@ Appears at: `/policy/mode_options`.
 | Field | Type | Required | Default | Constraints | Since | Description |
 |---|---|---|---|---|---|---|
 | `disconnected_after_secs` | integer | no |  | 60 to 2592000; format `uint32` | 1.0.0 | How long after its last successful check-in a device counts as disconnected, in seconds: 60 to 2592000, and at least the check-in interval. Unset means three check-in intervals. |
+| `implicit_baseline_on_enforce` | [`ImplicitBaselineOnEnforce`](types.md#implicitbaselineonenforce) | no |  |  | 1.0.0 | Whether files present at install or seen during learning become visible, time-bounded device-local allows when transitioning to `enforce` (#69). Default `none`. |
+| `initial_learning_hours` | integer | no |  | 0 to 2160; format `uint32` | 1.0.0 | Hours a newly enrolled device stays in `learning` before entering the policy's base `mode` (#69): `0` (the default) disables initial learning; at most 2160 (90 days). |
 | `learning` | [`LearningScope`](learning-scope.md) | no |  |  | 1.0.0 | What learning mode learns from (#70): paths, process trees, users, object types and triggers. Unset means every learning candidate, with the built-in location rules (`crate::learning`). |
 | `mode_by_type` | object | no |  | keys: one of `executable`, `library`, `driver`, `script.powershell`, `script.batch`, `script.cmd`, `script.vbscript`, `script.jscript`, `script.wsf`, `script.wsc`, `script.python`, `script.java`, `script.reg`, `script.other`, `installer`, `compiled_html`, `html_application`, `control_panel_applet`, `packaged_app`, `command`, `com_object` | 1.0.0 | The mode per object type, replacing the base mode for that type: for example `script.powershell: audit` while everything else is enforced. `disabled` is not allowed here: only a whole device can be disabled. |
 | `mode_disconnected` | [`Mode`](types.md#mode) | no |  |  | 1.0.0 | The base mode while the device is disconnected: `mode` itself or a stricter mode, so losing the server never relaxes a device. It also raises a weaker `mode_by_type`. Unset means the same as `mode`. |
 | `time_box` | [`ModeTimeBox`](mode-time-box.md) | no |  |  | 1.0.0 | A weaker base mode for a limited time (#69): `learning` or `audit` from `from` until `until`, after which the device returns to `mode` by itself, offline too. Unset means none. |
+| `wait_for_baseline` | boolean | no |  |  | 1.0.0 | Whether leaving initial learning waits for the device's initial baseline inventory scan (#60) to finish. Default `true`. |
 
 Unknown fields are rejected.

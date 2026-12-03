@@ -22,6 +22,9 @@
 
 #![forbid(unsafe_code)]
 
+mod persistence;
+use persistence::RecoveryStore;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
@@ -31,18 +34,21 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use palisade_proto::events::{HostId, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::daily_code::{DailyCode, DeviceSecret, UtcDay};
+use palisade_proto::pki::qr::QrCode;
 use palisade_proto::pki::secret_code::{
-    DEFAULT_ITERATIONS, REDACTED_CODE, SecretCodeError, SecretCodeHash, validate_secret,
+    Argon2Params, REDACTED_CODE, SecretCodeError, SecretCodeHash, VerifyOutcome, validate_secret,
 };
+use palisade_proto::pki::unlock::recovery::{self, RecoveryRelease, RecoveryScope};
 use palisade_proto::pki::unlock::{
     Claims, ClaimsError, DEFAULT_LIFETIME, MAX_LIFETIME, MAX_REASON, MAX_TICKET, Operation,
-    Operations, UnlockToken, random_nonce,
+    Operations, ReleaseClaims, ReleaseCommand, UnlockToken, random_nonce,
 };
 use palisade_proto::pki::{Clock, Kid, Signer};
 use palisade_proto::secrets::envelope::{EncryptedField, EnvelopeError, KekProvider, RowContext};
+use palisade_proto::update::{AgentVersion, Arch};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -86,8 +92,9 @@ pub struct UnlockPolicy {
     /// administrator before the token is signed and released. `None` disables
     /// dual approval.
     pub dual_approval_ops: Option<Operations>,
-    /// PBKDF2 iterations used when hashing per-group stop codes.
-    pub stop_code_iterations: u32,
+    /// Argon2id parameters used when hashing per-group stop codes (#227).
+    /// Defaults to `m=64 MiB, t=3, p=1`.
+    pub stop_code_argon2: Argon2Params,
 }
 
 impl Default for UnlockPolicy {
@@ -97,7 +104,7 @@ impl Default for UnlockPolicy {
             max_lifetime_secs: MAX_LIFETIME.as_secs(),
             require_ticket: false,
             dual_approval_ops: None,
-            stop_code_iterations: DEFAULT_ITERATIONS,
+            stop_code_argon2: Argon2Params::DEFAULT,
         }
     }
 }
@@ -132,9 +139,18 @@ pub enum TokenStatus {
     Revoked,
 }
 
+fn delivery_context(tenant_id: TenantId, row_id: &str) -> RowContext<'_> {
+    RowContext {
+        tenant_id,
+        table: "unlock_token",
+        column: "recovery_grant",
+        row_id,
+    }
+}
+
 /// Stored metadata for one break-glass unlock token (never holds the signed
 /// token text).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnlockTokenRecord {
     /// Unique record identifier.
     pub id: Uuid7,
@@ -143,9 +159,17 @@ pub struct UnlockTokenRecord {
     /// Target device.
     pub device: HostId,
     /// Signing key ID used (or to be used on approval).
+    #[serde(with = "persistence::kid")]
     pub kid: Kid,
     /// Permitted operations.
+    #[serde(with = "persistence::operations")]
     pub ops: Operations,
+    /// Exact approved transaction and releases for a v2 recovery approval.
+    pub recovery: Option<RecoveryScope>,
+    // Only v2 approvals have a device-deliverable copy. Encrypted atomically
+    // with activation, and never included in metadata or audit responses.
+    #[serde(skip)]
+    delivery: Option<EncryptedField>,
     /// Random 128-bit replay nonce embedded in the token.
     pub nonce: [u8; 16],
     /// Issuing administrator ID.
@@ -177,6 +201,27 @@ pub struct UnlockTokenRecord {
 }
 
 impl UnlockTokenRecord {
+    fn device_audit(&self, action: UnlockAuditAction, now: Timestamp) -> UnlockAuditEntry {
+        let used = action == UnlockAuditAction::TokenUsed;
+        UnlockAuditEntry {
+            at: now.to_string(),
+            tenant: self.tenant.0.to_string(),
+            actor: self.device.0.to_string(),
+            action,
+            device: Some(self.device.0.to_string()),
+            group_id: None,
+            token_id: Some(self.id.to_string()),
+            recovery: self.recovery,
+            ops: if used {
+                ops_labels(self.ops)
+            } else {
+                Vec::new()
+            },
+            reason: used.then(|| self.reason.clone()),
+            ticket: if used { self.ticket.clone() } else { None },
+        }
+    }
+
     /// Effective status at `now` (treats an `Active` token — or a reusable
     /// `Used` token — whose `expires` has passed as [`TokenStatus::Expired`]).
     #[must_use]
@@ -322,10 +367,34 @@ pub enum UnlockAuditAction {
     DailySecretEnrolled,
     /// Per-device offline daily code derived and viewed.
     DailyCodeViewed,
+    /// Administrator requested a remote CLI lockout reset for a device (#222 D).
+    CliLockoutResetRequested,
+    /// Device check-in confirmed a remote CLI lockout reset (#222 D).
+    CliLockoutResetConfirmed,
+    /// Administrator issued a signed device-release command for unmanaged
+    /// uninstall (#222 `uninstall.allow_without_token_when_unmanaged`).
+    DeviceReleaseIssued,
+    /// Device check-in confirmed applying a signed release command (#222).
+    DeviceReleaseConfirmed,
+}
+
+/// Returned once when a signed device release command is issued (#222).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuedReleaseCommand {
+    /// Random 128-bit nonce embedded in the signed release command.
+    pub nonce: [u8; 16],
+    /// When the release command was issued.
+    pub issued_at: Timestamp,
+    /// When the release command expires.
+    pub expires: Timestamp,
+    /// Crockford-base32 text representation for offline delivery.
+    pub command_text: String,
+    /// Canonical binary bytes queued for check-in delivery.
+    pub command_bytes: Vec<u8>,
 }
 
 /// One immutable audit entry for break-glass unlock operations (#222).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnlockAuditEntry {
     /// When the action occurred (RFC 3339).
     pub at: String,
@@ -342,7 +411,10 @@ pub struct UnlockAuditEntry {
     /// Token record ID, if applicable.
     pub token_id: Option<String>,
     /// Operations involved, if applicable.
-    pub ops: Vec<&'static str>,
+    pub ops: Vec<String>,
+    /// Exact recovery scope for token lifecycle events, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryScope>,
     /// Reason provided by the actor, if any.
     pub reason: Option<String>,
     /// Ticket reference provided by the actor, if any.
@@ -389,6 +461,8 @@ pub enum UnlockError {
     NotRevealable,
     /// Signing, hashing, or envelope-encryption failure.
     Crypto(String),
+    /// Recovery storage is unavailable or its configuration is incomplete.
+    Storage,
 }
 
 impl fmt::Display for UnlockError {
@@ -402,6 +476,7 @@ impl fmt::Display for UnlockError {
                 f.write_str("dual approval requires a different administrator than the issuer")
             }
             Self::NotRevealable => f.write_str("group stop code escrow is not enabled for reveal"),
+            Self::Storage => f.write_str("recovery approval storage unavailable"),
             Self::Crypto(msg) => write!(f, "cryptographic failure: {msg}"),
         }
     }
@@ -461,6 +536,16 @@ pub trait UnlockStore: Send + Sync + fmt::Debug {
     /// Looks up a group stop code record for `(tenant, group_id)`.
     fn get_group_stop_code(&self, tenant: TenantId, group_id: Uuid7)
     -> Option<GroupStopCodeRecord>;
+    /// Atomically replaces the stored hash for `(tenant, group_id)` if its
+    /// version still equals `expected_version` (transparent Argon2id re-hash
+    /// on verification, #227). Returns `true` if updated.
+    fn upgrade_group_stop_code_hash(
+        &self,
+        tenant: TenantId,
+        group_id: Uuid7,
+        expected_version: u64,
+        upgraded: SecretCodeHash,
+    ) -> bool;
     /// Stores or replaces an escrowed device daily-code secret.
     fn put_device_secret(&self, tenant: TenantId, device: HostId, sealed: EncryptedField);
     /// Looks up an escrowed device daily-code secret.
@@ -469,6 +554,27 @@ pub trait UnlockStore: Send + Sync + fmt::Debug {
     fn append_audit(&self, entry: UnlockAuditEntry);
     /// Lists all audit entries for `tenant`, oldest first.
     fn list_audit(&self, tenant: TenantId) -> Vec<UnlockAuditEntry>;
+    /// Queues a remote CLI lockout reset ID for delivery on the device's next
+    /// check-in (#222 mechanism D).
+    fn set_pending_cli_lockout_reset(&self, tenant: TenantId, device: HostId, reset_id: Uuid7);
+    /// Returns the pending remote CLI lockout reset ID for `(tenant, device)`.
+    fn pending_cli_lockout_reset(&self, tenant: TenantId, device: HostId) -> Option<Uuid7>;
+    /// Clears the pending CLI lockout reset if it matches `reset_id`.
+    fn confirm_cli_lockout_reset(&self, tenant: TenantId, device: HostId, reset_id: Uuid7) -> bool;
+    /// Queues a signed device release command for delivery on the device's next
+    /// check-in (#222 `uninstall.allow_without_token_when_unmanaged`).
+    fn set_pending_release(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        nonce: [u8; 16],
+        encoded: Vec<u8>,
+    );
+    /// Returns the pending signed release command `(nonce, encoded_bytes)` for
+    /// `(tenant, device)`.
+    fn pending_release(&self, tenant: TenantId, device: HostId) -> Option<([u8; 16], Vec<u8>)>;
+    /// Clears the pending signed release command if its nonce matches `nonce`.
+    fn confirm_release(&self, tenant: TenantId, device: HostId, nonce: &[u8; 16]) -> bool;
 }
 
 #[derive(Default, Debug)]
@@ -476,6 +582,8 @@ struct MemoryUnlockState {
     tokens: BTreeMap<Uuid7, UnlockTokenRecord>,
     group_stop_codes: BTreeMap<(TenantId, Uuid7), GroupStopCodeRecord>,
     device_secrets: BTreeMap<(TenantId, HostId), EncryptedField>,
+    cli_lockout_resets: BTreeMap<(TenantId, HostId), Uuid7>,
+    pending_releases: BTreeMap<(TenantId, HostId), ([u8; 16], Vec<u8>)>,
     audit: Vec<UnlockAuditEntry>,
 }
 
@@ -584,6 +692,7 @@ impl UnlockStore for MemoryUnlockStore {
                     )
                 {
                     rec.status = TokenStatus::Used;
+                    rec.delivery = None;
                 }
                 return Some(rec.clone());
             }
@@ -614,6 +723,24 @@ impl UnlockStore for MemoryUnlockStore {
             .cloned()
     }
 
+    fn upgrade_group_stop_code_hash(
+        &self,
+        tenant: TenantId,
+        group_id: Uuid7,
+        expected_version: u64,
+        upgraded: SecretCodeHash,
+    ) -> bool {
+        let mut guard = self.lock();
+        let Some(rec) = guard.group_stop_codes.get_mut(&(tenant, group_id)) else {
+            return false;
+        };
+        if rec.version != expected_version {
+            return false;
+        }
+        rec.hash = upgraded;
+        true
+    }
+
     fn put_device_secret(&self, tenant: TenantId, device: HostId, sealed: EncryptedField) {
         self.lock().device_secrets.insert((tenant, device), sealed);
     }
@@ -635,12 +762,64 @@ impl UnlockStore for MemoryUnlockStore {
             .cloned()
             .collect()
     }
+
+    fn set_pending_cli_lockout_reset(&self, tenant: TenantId, device: HostId, reset_id: Uuid7) {
+        self.lock()
+            .cli_lockout_resets
+            .insert((tenant, device), reset_id);
+    }
+
+    fn pending_cli_lockout_reset(&self, tenant: TenantId, device: HostId) -> Option<Uuid7> {
+        self.lock()
+            .cli_lockout_resets
+            .get(&(tenant, device))
+            .copied()
+    }
+
+    fn confirm_cli_lockout_reset(&self, tenant: TenantId, device: HostId, reset_id: Uuid7) -> bool {
+        let mut guard = self.lock();
+        if guard.cli_lockout_resets.get(&(tenant, device)) == Some(&reset_id) {
+            guard.cli_lockout_resets.remove(&(tenant, device));
+            return true;
+        }
+        false
+    }
+
+    fn set_pending_release(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        nonce: [u8; 16],
+        encoded: Vec<u8>,
+    ) {
+        self.lock()
+            .pending_releases
+            .insert((tenant, device), (nonce, encoded));
+    }
+
+    fn pending_release(&self, tenant: TenantId, device: HostId) -> Option<([u8; 16], Vec<u8>)> {
+        self.lock().pending_releases.get(&(tenant, device)).cloned()
+    }
+
+    fn confirm_release(&self, tenant: TenantId, device: HostId, nonce: &[u8; 16]) -> bool {
+        let mut guard = self.lock();
+        if guard
+            .pending_releases
+            .get(&(tenant, device))
+            .is_some_and(|(stored, _)| stored == nonce)
+        {
+            guard.pending_releases.remove(&(tenant, device));
+            return true;
+        }
+        false
+    }
 }
 
 /// Core break-glass unlock service coordinating signing, four-eyes approval,
 /// revocation, escrowed group stop codes, escrowed daily-code secrets, and
 /// audit logging.
 pub struct UnlockService {
+    recovery_store: RecoveryStore,
     signer: Arc<dyn Signer + Send + Sync>,
     unlock_kid: Kid,
     kek: Arc<dyn KekProvider>,
@@ -669,6 +848,7 @@ impl UnlockService {
         policy: UnlockPolicy,
     ) -> Self {
         Self {
+            recovery_store: RecoveryStore::Memory,
             signer,
             unlock_kid,
             kek,
@@ -678,6 +858,18 @@ impl UnlockService {
         }
     }
 
+    pub(crate) fn with_production_recovery(
+        mut self,
+        db: Option<&crate::db::Database>,
+        stable_kek: bool,
+    ) -> Self {
+        self.recovery_store = RecoveryStore::Production {
+            db: db.cloned(),
+            stable_kek,
+        };
+        self
+    }
+
     /// Issues an unlock token (or creates a `PendingApproval` record when
     /// tenant policy requires four-eyes approval for any requested operation).
     ///
@@ -685,7 +877,15 @@ impl UnlockService {
     ///
     /// [`UnlockError`] on invalid claims, missing required ticket, or signing
     /// failure.
-    pub fn issue_token(&self, req: IssueTokenRequest) -> Result<IssueOutcome, UnlockError> {
+    pub async fn issue_token(&self, req: IssueTokenRequest) -> Result<IssueOutcome, UnlockError> {
+        self.issue(req, None).await
+    }
+
+    async fn issue(
+        &self,
+        req: IssueTokenRequest,
+        recovery: Option<RecoveryScope>,
+    ) -> Result<IssueOutcome, UnlockError> {
         let now = self.clock.now();
         validate_reason_and_ticket(
             &req.reason,
@@ -732,12 +932,22 @@ impl UnlockService {
             .validate()
             .map_err(|e: ClaimsError| UnlockError::InvalidRequest(e.to_string()))?;
 
+        if recovery.is_some_and(|scope| scope.source.version <= scope.destination.version) {
+            return Err(UnlockError::InvalidRequest(
+                "recovery destination must be older than source".into(),
+            ));
+        }
+        if recovery.is_some() {
+            self.recovery_store.require_issuance()?;
+        }
         let needs_approval = self.policy.requires_dual_approval(req.ops);
-        let record = UnlockTokenRecord {
+        let mut record = UnlockTokenRecord {
+            delivery: None,
             id,
             tenant: req.tenant,
             device: req.device,
             kid: self.unlock_kid,
+            recovery,
             ops: req.ops,
             nonce,
             issuer: req.issuer,
@@ -760,42 +970,121 @@ impl UnlockService {
         };
 
         if needs_approval {
-            self.store.insert_token(record.clone());
-            self.store.append_audit(UnlockAuditEntry {
-                at: now.to_string(),
-                tenant: req.tenant.0.to_string(),
-                actor: req.issuer.to_string(),
-                action: UnlockAuditAction::TokenApprovalRequested,
-                device: Some(req.device.0.to_string()),
-                group_id: None,
-                token_id: Some(id.to_string()),
-                ops: ops_labels(req.ops),
-                reason: Some(req.reason),
-                ticket: req.ticket,
-            });
+            self.save_token(
+                &record,
+                None,
+                UnlockAuditEntry {
+                    at: now.to_string(),
+                    tenant: req.tenant.0.to_string(),
+                    actor: req.issuer.to_string(),
+                    action: UnlockAuditAction::TokenApprovalRequested,
+                    device: Some(req.device.0.to_string()),
+                    group_id: None,
+                    token_id: Some(id.to_string()),
+                    recovery,
+                    ops: ops_labels(req.ops),
+                    reason: Some(req.reason),
+                    ticket: req.ticket,
+                },
+            )
+            .await?;
             return Ok(IssueOutcome::PendingApproval(record));
         }
 
-        let signed = UnlockToken::sign(claims, self.signer.as_ref())
-            .map_err(|e| UnlockError::Crypto(e.to_string()))?;
-        let text = Secret::new(signed.to_text());
-        self.store.insert_token(record.clone());
-        self.store.append_audit(UnlockAuditEntry {
-            at: now.to_string(),
-            tenant: req.tenant.0.to_string(),
-            actor: req.issuer.to_string(),
-            action: UnlockAuditAction::TokenIssued,
-            device: Some(req.device.0.to_string()),
-            group_id: None,
-            token_id: Some(id.to_string()),
-            ops: ops_labels(req.ops),
-            reason: Some(req.reason),
-            ticket: req.ticket,
-        });
+        let text = self.sign_token(claims, record.recovery.as_ref())?;
+        record.delivery = self.seal_delivery(&record, &text)?;
+        self.save_token(
+            &record,
+            None,
+            UnlockAuditEntry {
+                at: now.to_string(),
+                tenant: req.tenant.0.to_string(),
+                actor: req.issuer.to_string(),
+                action: UnlockAuditAction::TokenIssued,
+                device: Some(req.device.0.to_string()),
+                group_id: None,
+                token_id: Some(id.to_string()),
+                recovery,
+                ops: ops_labels(req.ops),
+                reason: Some(req.reason),
+                ticket: req.ticket,
+            },
+        )
+        .await?;
         Ok(IssueOutcome::Issued(IssuedUnlockToken {
             record,
             token: text,
         }))
+    }
+
+    fn sign_token(
+        &self,
+        claims: Claims,
+        recovery: Option<&RecoveryScope>,
+    ) -> Result<Secret<String>, UnlockError> {
+        match recovery {
+            Some(scope) => recovery::sign(&claims, scope, self.signer.as_ref()),
+            None => UnlockToken::sign(claims, self.signer.as_ref()).map(|t| t.to_text()),
+        }
+        .map(Secret::new)
+        .map_err(|e| UnlockError::Crypto(e.to_string()))
+    }
+
+    fn seal_delivery(
+        &self,
+        record: &UnlockTokenRecord,
+        token: &Secret<String>,
+    ) -> Result<Option<EncryptedField>, UnlockError> {
+        if record.recovery.is_none() {
+            return Ok(None);
+        }
+        let row = record.id.to_string();
+        EncryptedField::seal(
+            &delivery_context(record.tenant, &row),
+            token.expose().as_bytes(),
+            self.kek.as_ref(),
+        )
+        .map(Some)
+        .map_err(|e| UnlockError::Crypto(e.to_string()))
+    }
+
+    /// Retrieves the original signature without consuming, extending or reissuing it.
+    pub(crate) async fn recovery_grant(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        scope: &RecoveryScope,
+    ) -> Result<Option<Secret<Vec<u8>>>, UnlockError> {
+        let now = self.clock.now();
+        let records = if let Some(db) = self.recovery_store.database() {
+            persistence::for_delivery(db, tenant, device, scope).await?
+        } else {
+            self.store.list_tokens(tenant, Some(device))
+        };
+        let mut pending = false;
+        for record in records
+            .iter()
+            .filter(|r| r.recovery.as_ref() == Some(scope))
+        {
+            match record.effective_status(now) {
+                TokenStatus::PendingApproval => pending = true,
+                TokenStatus::Active if now >= record.not_before => {
+                    let row = record.id.to_string();
+                    let sealed = record.delivery.as_ref().ok_or_else(|| {
+                        UnlockError::Crypto("missing sealed recovery approval".into())
+                    })?;
+                    let mut plain = sealed
+                        .open(&delivery_context(tenant, &row), self.kek.as_ref())
+                        .map_err(|e| UnlockError::Crypto(e.to_string()))?;
+                    return Ok(Some(Secret::new(std::mem::take(&mut *plain))));
+                }
+                _ => {}
+            }
+        }
+        if pending {
+            return Err(UnlockError::InvalidState("recovery approval pending"));
+        }
+        Ok(None)
     }
 
     /// Second-admin approval for a `PendingApproval` token (four-eyes).
@@ -806,7 +1095,7 @@ impl UnlockService {
     ///
     /// [`UnlockError::NotFound`], [`UnlockError::InvalidState`],
     /// [`UnlockError::SelfApprovalForbidden`], or [`UnlockError::Crypto`].
-    pub fn approve_token(
+    pub async fn approve_token(
         &self,
         tenant: TenantId,
         token_id: Uuid7,
@@ -814,8 +1103,8 @@ impl UnlockService {
     ) -> Result<IssuedUnlockToken, UnlockError> {
         let now = self.clock.now();
         let mut record = self
-            .store
             .get_token(tenant, token_id)
+            .await?
             .ok_or(UnlockError::NotFound("unlock token"))?;
         if record.status != TokenStatus::PendingApproval {
             return Err(UnlockError::InvalidState(
@@ -823,18 +1112,23 @@ impl UnlockService {
             ));
         }
         if approver == record.issuer {
-            self.store.append_audit(UnlockAuditEntry {
-                at: now.to_string(),
-                tenant: tenant.0.to_string(),
-                actor: approver.to_string(),
-                action: UnlockAuditAction::TokenSelfApprovalDenied,
-                device: Some(record.device.0.to_string()),
-                group_id: None,
-                token_id: Some(record.id.to_string()),
-                ops: ops_labels(record.ops),
-                reason: Some(record.reason.clone()),
-                ticket: record.ticket.clone(),
-            });
+            self.audit_denial(
+                &record,
+                UnlockAuditEntry {
+                    at: now.to_string(),
+                    tenant: tenant.0.to_string(),
+                    actor: approver.to_string(),
+                    action: UnlockAuditAction::TokenSelfApprovalDenied,
+                    device: Some(record.device.0.to_string()),
+                    group_id: None,
+                    token_id: Some(record.id.to_string()),
+                    recovery: record.recovery,
+                    ops: ops_labels(record.ops),
+                    reason: Some(record.reason.clone()),
+                    ticket: record.ticket.clone(),
+                },
+            )
+            .await?;
             return Err(UnlockError::SelfApprovalForbidden);
         }
         // Re-anchor validity window from approval time while preserving the
@@ -863,36 +1157,36 @@ impl UnlockService {
             ticket: record.ticket.clone(),
             single_use: record.single_use,
         };
-        let signed = UnlockToken::sign(claims, self.signer.as_ref())
-            .map_err(|e| UnlockError::Crypto(e.to_string()))?;
-        let text = Secret::new(signed.to_text());
+        let text = self.sign_token(claims, record.recovery.as_ref())?;
 
+        if record.recovery.is_some() {
+            self.recovery_store.require_issuance()?;
+        }
+        let previous = record.clone();
+        record.delivery = self.seal_delivery(&record, &text)?;
         record.not_before = now;
         record.expires = new_expires;
         record.approver = Some(approver);
         record.approved_at = Some(now);
         record.status = TokenStatus::Active;
-        if !self
-            .store
-            .compare_and_update_token(TokenStatus::PendingApproval, record.clone())
-        {
-            return Err(UnlockError::InvalidState(
-                "unlock token is no longer pending approval",
-            ));
-        }
-
-        self.store.append_audit(UnlockAuditEntry {
-            at: now.to_string(),
-            tenant: tenant.0.to_string(),
-            actor: approver.to_string(),
-            action: UnlockAuditAction::TokenApproved,
-            device: Some(record.device.0.to_string()),
-            group_id: None,
-            token_id: Some(record.id.to_string()),
-            ops: ops_labels(record.ops),
-            reason: Some(record.reason.clone()),
-            ticket: record.ticket.clone(),
-        });
+        self.save_token(
+            &record,
+            Some(&previous),
+            UnlockAuditEntry {
+                at: now.to_string(),
+                tenant: tenant.0.to_string(),
+                actor: approver.to_string(),
+                action: UnlockAuditAction::TokenApproved,
+                device: Some(record.device.0.to_string()),
+                group_id: None,
+                token_id: Some(record.id.to_string()),
+                recovery: record.recovery,
+                ops: ops_labels(record.ops),
+                reason: Some(record.reason.clone()),
+                ticket: record.ticket.clone(),
+            },
+        )
+        .await?;
 
         Ok(IssuedUnlockToken {
             record,
@@ -907,7 +1201,7 @@ impl UnlockService {
     /// # Errors
     ///
     /// [`UnlockError::NotFound`] or [`UnlockError::InvalidState`].
-    pub fn revoke_token(
+    pub async fn revoke_token(
         &self,
         tenant: TenantId,
         token_id: Uuid7,
@@ -916,10 +1210,10 @@ impl UnlockService {
     ) -> Result<UnlockTokenRecord, UnlockError> {
         let now = self.clock.now();
         let mut record = self
-            .store
             .get_token(tenant, token_id)
+            .await?
             .ok_or(UnlockError::NotFound("unlock token"))?;
-        let expected_status = record.status;
+        let previous = record.clone();
         let next_status = match record.effective_status(now) {
             TokenStatus::PendingApproval => TokenStatus::Revoked,
             TokenStatus::Active => TokenStatus::RevokedPendingCheckin,
@@ -942,110 +1236,113 @@ impl UnlockService {
             }
         };
         record.status = next_status;
+        record.delivery = None;
         record.revoked_at = Some(now);
         record.revoked_by = Some(actor);
-        if !self
-            .store
-            .compare_and_update_token(expected_status, record.clone())
-        {
-            return Err(UnlockError::InvalidState(
-                "unlock token state changed concurrently",
-            ));
-        }
-
-        self.store.append_audit(UnlockAuditEntry {
-            at: now.to_string(),
-            tenant: tenant.0.to_string(),
-            actor: actor.to_string(),
-            action: UnlockAuditAction::TokenRevoked,
-            device: Some(record.device.0.to_string()),
-            group_id: None,
-            token_id: Some(record.id.to_string()),
-            ops: ops_labels(record.ops),
-            reason,
-            ticket: record.ticket.clone(),
-        });
+        self.save_token(
+            &record,
+            Some(&previous),
+            UnlockAuditEntry {
+                at: now.to_string(),
+                tenant: tenant.0.to_string(),
+                actor: actor.to_string(),
+                action: UnlockAuditAction::TokenRevoked,
+                device: Some(record.device.0.to_string()),
+                group_id: None,
+                token_id: Some(record.id.to_string()),
+                recovery: record.recovery,
+                ops: ops_labels(record.ops),
+                reason,
+                ticket: record.ticket.clone(),
+            },
+        )
+        .await?;
         Ok(record)
     }
 
     /// Returns the nonces of revoked tokens awaiting check-in delivery for
     /// `(tenant, device)`.
-    #[must_use]
-    pub fn pending_revocations(&self, tenant: TenantId, device: HostId) -> Vec<[u8; 16]> {
-        self.store.pending_revocations(tenant, device)
+    pub async fn pending_revocations(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+    ) -> Result<Vec<[u8; 16]>, UnlockError> {
+        let mut nonces = self.store.pending_revocations(tenant, device);
+        if let Some(db) = self.recovery_store.database() {
+            nonces.extend(persistence::pending(db, tenant, device).await?);
+        }
+        Ok(nonces)
     }
 
     /// Confirms that `device` received and applied revocations for `nonces`,
     /// moving them from `revoked_pending_checkin` to `revoked`.
-    pub fn confirm_revocations(
+    pub async fn confirm_revocations(
         &self,
         tenant: TenantId,
         device: HostId,
         nonces: &[[u8; 16]],
-    ) -> Vec<Uuid7> {
+    ) -> Result<Vec<Uuid7>, UnlockError> {
         let now = self.clock.now();
-        let confirmed = self.store.confirm_revocations(tenant, device, nonces);
+        let mut confirmed = self.store.confirm_revocations(tenant, device, nonces);
         for id in &confirmed {
-            self.store.append_audit(UnlockAuditEntry {
-                at: now.to_string(),
-                tenant: tenant.0.to_string(),
-                actor: device.0.to_string(),
-                action: UnlockAuditAction::TokenRevocationConfirmed,
-                device: Some(device.0.to_string()),
-                group_id: None,
-                token_id: Some(id.to_string()),
-                ops: Vec::new(),
-                reason: None,
-                ticket: None,
-            });
+            if let Some(rec) = self.store.get_token(tenant, *id) {
+                self.store.append_audit(
+                    rec.device_audit(UnlockAuditAction::TokenRevocationConfirmed, now),
+                );
+            }
         }
-        confirmed
+        if let Some(db) = self.recovery_store.database() {
+            confirmed.extend(persistence::confirm(db, tenant, device, nonces, now).await?);
+        }
+        Ok(confirmed)
     }
 
     /// Records that `device` redeemed the token with `nonce`.
-    pub fn record_token_used(
+    pub async fn record_token_used(
         &self,
         tenant: TenantId,
         device: HostId,
         nonce: &[u8; 16],
-    ) -> Option<UnlockTokenRecord> {
+    ) -> Result<Option<UnlockTokenRecord>, UnlockError> {
         let now = self.clock.now();
-        let rec = self.store.mark_used(tenant, device, nonce, now)?;
-        self.store.append_audit(UnlockAuditEntry {
-            at: now.to_string(),
-            tenant: tenant.0.to_string(),
-            actor: device.0.to_string(),
-            action: UnlockAuditAction::TokenUsed,
-            device: Some(device.0.to_string()),
-            group_id: None,
-            token_id: Some(rec.id.to_string()),
-            ops: ops_labels(rec.ops),
-            reason: Some(rec.reason.clone()),
-            ticket: rec.ticket.clone(),
-        });
-        Some(rec)
+        let Some(rec) = self.store.mark_used(tenant, device, nonce, now) else {
+            return match self.recovery_store.database() {
+                Some(db) => persistence::mark_used(db, tenant, device, nonce, now).await,
+                None => Ok(None),
+            };
+        };
+        self.store
+            .append_audit(rec.device_audit(UnlockAuditAction::TokenUsed, now));
+        Ok(Some(rec))
     }
 
     /// Lists tokens for `tenant` (optionally filtered by `device`), with
     /// effective status computed at the current clock time.
-    #[must_use]
-    pub fn list_tokens(&self, tenant: TenantId, device: Option<HostId>) -> Vec<UnlockTokenRecord> {
+    pub async fn list_tokens(
+        &self,
+        tenant: TenantId,
+        device: Option<HostId>,
+    ) -> Result<Vec<UnlockTokenRecord>, UnlockError> {
         let now = self.clock.now();
-        self.store
-            .list_tokens(tenant, device)
-            .into_iter()
-            .map(|mut rec| {
-                rec.status = rec.effective_status(now);
-                rec
-            })
-            .collect()
+        let mut records = self.store.list_tokens(tenant, device);
+        if let Some(db) = self.recovery_store.database() {
+            records.extend(persistence::list(db, tenant, device).await?);
+            records.sort_by_key(|r| r.id);
+        }
+        for record in &mut records {
+            record.status = record.effective_status(now);
+        }
+        Ok(records)
     }
 
     /// Builds the tenant's unlock usage and audit report.
-    #[must_use]
-    pub fn usage_report(&self, tenant: TenantId) -> UnlockUsageReport {
-        let tokens = self.list_tokens(tenant, None);
-        let audit_log = self.store.list_audit(tenant);
+    pub async fn usage_report(&self, tenant: TenantId) -> Result<UnlockUsageReport, UnlockError> {
+        let tokens = self.list_tokens(tenant, None).await?;
+        let mut audit_log = self.store.list_audit(tenant);
+        if let Some(db) = self.recovery_store.database() {
+            audit_log.extend(persistence::audit_entries(db, tenant).await?);
+            audit_log.sort_by_key(|e| e.at.parse::<Timestamp>().ok());
+        }
         let mut report = UnlockUsageReport {
             pending_approval: 0,
             active: 0,
@@ -1072,7 +1369,7 @@ impl UnlockService {
                 _ => {}
             }
         }
-        report
+        Ok(report)
     }
 
     /// Sets or rotates a per-group stop/uninstall code (#222 mechanism B).
@@ -1096,9 +1393,8 @@ impl UnlockService {
         let now = self.clock.now();
         validate_secret(plaintext)
             .map_err(|e: SecretCodeError| UnlockError::InvalidRequest(e.to_string()))?;
-        let hash =
-            SecretCodeHash::hash_with_iterations(plaintext, self.policy.stop_code_iterations)
-                .map_err(|e| UnlockError::Crypto(e.to_string()))?;
+        let hash = SecretCodeHash::hash_argon2id(plaintext, self.policy.stop_code_argon2)
+            .map_err(|e| UnlockError::Crypto(e.to_string()))?;
         let row_id = group_id.to_string();
         let escrowed = if escrow_for_reveal {
             let ctx = RowContext {
@@ -1131,11 +1427,49 @@ impl UnlockService {
             device: None,
             group_id: Some(group_id.to_string()),
             token_id: None,
+            recovery: None,
             ops: Vec::new(),
             reason: None,
             ticket: None,
         });
         Ok(record)
+    }
+
+    /// Verifies `candidate` against the stored group stop code in constant
+    /// time and transparently upgrades legacy PBKDF2 or outdated Argon2id
+    /// hashes to [`UnlockPolicy::stop_code_argon2`] when valid (#227).
+    ///
+    /// # Errors
+    ///
+    /// [`UnlockError::NotFound`] if the group has no stop code configured, or
+    /// [`UnlockError::Crypto`] if re-hashing fails.
+    pub fn verify_group_stop_code(
+        &self,
+        tenant: TenantId,
+        group_id: Uuid7,
+        candidate: &str,
+    ) -> Result<bool, UnlockError> {
+        let rec = self
+            .store
+            .get_group_stop_code(tenant, group_id)
+            .ok_or(UnlockError::NotFound("group stop code"))?;
+        match rec
+            .hash
+            .verify_and_upgrade(candidate, self.policy.stop_code_argon2)
+            .map_err(|e| UnlockError::Crypto(e.to_string()))?
+        {
+            VerifyOutcome::Invalid => Ok(false),
+            VerifyOutcome::Valid => Ok(true),
+            VerifyOutcome::ValidRehashed(upgraded) => {
+                let _ = self.store.upgrade_group_stop_code_hash(
+                    tenant,
+                    group_id,
+                    rec.version,
+                    upgraded,
+                );
+                Ok(true)
+            }
+        }
     }
 
     /// Returns non-secret metadata for a group's stop code with `code` set to
@@ -1203,6 +1537,7 @@ impl UnlockService {
             device: None,
             group_id: Some(group_id.to_string()),
             token_id: None,
+            recovery: None,
             ops: Vec::new(),
             reason: None,
             ticket: None,
@@ -1232,8 +1567,25 @@ impl UnlockService {
         device: HostId,
         actor: Uuid7,
     ) -> Result<DeviceSecret, UnlockError> {
-        let now = self.clock.now();
         let secret = DeviceSecret::generate().map_err(|e| UnlockError::Crypto(e.to_string()))?;
+        self.escrow_device_daily_secret(tenant, device, actor, secret.clone())?;
+        Ok(secret)
+    }
+
+    /// Escrows a device-generated 256-bit offline daily-code secret (#222
+    /// Mechanism C, #223) encrypted at rest under this service's KEK.
+    ///
+    /// # Errors
+    ///
+    /// [`UnlockError::Crypto`] if envelope encryption fails.
+    pub fn escrow_device_daily_secret(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        actor: Uuid7,
+        secret: DeviceSecret,
+    ) -> Result<(), UnlockError> {
+        let now = self.clock.now();
         let row_id = device.0.to_string();
         let ctx = RowContext {
             tenant_id: tenant,
@@ -1252,11 +1604,12 @@ impl UnlockService {
             device: Some(device.0.to_string()),
             group_id: None,
             token_id: None,
+            recovery: None,
             ops: Vec::new(),
             reason: None,
             ticket: None,
         });
-        Ok(secret)
+        Ok(())
     }
 
     /// Derives a device's offline daily code for `day` (or today UTC if `None`)
@@ -1315,11 +1668,191 @@ impl UnlockService {
             device: Some(device.0.to_string()),
             group_id: None,
             token_id: None,
+            recovery: None,
             ops: ops_labels(ops),
             reason: Some(reason),
             ticket,
         });
         Ok((day, Secret::new(code.to_text())))
+    }
+
+    /// Queues a remote CLI lockout reset for `(tenant, device)` to be delivered
+    /// on its next authenticated check-in (#222 mechanism D).
+    ///
+    /// # Errors
+    ///
+    /// [`UnlockError::InvalidRequest`] if `reason` is invalid, or
+    /// [`UnlockError::Crypto`] if UUID generation fails.
+    pub fn request_cli_lockout_reset(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        actor: Uuid7,
+        reason: String,
+    ) -> Result<Uuid7, UnlockError> {
+        let now = self.clock.now();
+        validate_reason_and_ticket(&reason, None, false)?;
+        let reset_id = new_uuid7(now)?;
+        self.store
+            .set_pending_cli_lockout_reset(tenant, device, reset_id);
+        self.store.append_audit(UnlockAuditEntry {
+            at: now.to_string(),
+            tenant: tenant.0.to_string(),
+            actor: actor.to_string(),
+            action: UnlockAuditAction::CliLockoutResetRequested,
+            device: Some(device.0.to_string()),
+            group_id: None,
+            token_id: Some(reset_id.to_string()),
+            recovery: None,
+            ops: Vec::new(),
+            reason: Some(reason),
+            ticket: None,
+        });
+        Ok(reset_id)
+    }
+
+    /// Returns the pending remote CLI lockout reset ID for `(tenant, device)`.
+    #[must_use]
+    pub fn pending_cli_lockout_reset(&self, tenant: TenantId, device: HostId) -> Option<Uuid7> {
+        self.store.pending_cli_lockout_reset(tenant, device)
+    }
+
+    /// Records check-in confirmation of a remote CLI lockout reset (#222 D).
+    pub fn confirm_cli_lockout_reset(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        reset_id: Uuid7,
+    ) -> bool {
+        let confirmed = self
+            .store
+            .confirm_cli_lockout_reset(tenant, device, reset_id);
+        if confirmed {
+            let now = self.clock.now();
+            self.store.append_audit(UnlockAuditEntry {
+                at: now.to_string(),
+                tenant: tenant.0.to_string(),
+                actor: device.0.to_string(),
+                action: UnlockAuditAction::CliLockoutResetConfirmed,
+                device: Some(device.0.to_string()),
+                group_id: None,
+                token_id: Some(reset_id.to_string()),
+                recovery: None,
+                ops: Vec::new(),
+                reason: None,
+                ticket: None,
+            });
+        }
+        confirmed
+    }
+
+    /// Issues and queues a signed [`ReleaseCommand`] for `(tenant, device)`
+    /// allowing clean uninstallation once explicitly released from management
+    /// when `uninstall.allow_without_token_when_unmanaged` is enabled (#222).
+    ///
+    /// # Errors
+    ///
+    /// [`UnlockError::InvalidRequest`] or [`UnlockError::Crypto`].
+    pub fn issue_release_command(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        actor: Uuid7,
+        reason: String,
+        lifetime_secs: Option<u64>,
+    ) -> Result<IssuedReleaseCommand, UnlockError> {
+        let now = self.clock.now();
+        validate_reason_and_ticket(&reason, None, false)?;
+        let lifetime = lifetime_secs.unwrap_or(self.policy.default_lifetime_secs);
+        let max_secs = self.policy.max_lifetime_secs.min(MAX_LIFETIME.as_secs());
+        if lifetime == 0 || lifetime > max_secs {
+            return Err(UnlockError::InvalidRequest(format!(
+                "lifetime_secs must be between 1 and {max_secs}"
+            )));
+        }
+        let lifetime_micros = i64::try_from(lifetime)
+            .ok()
+            .and_then(|s| s.checked_mul(1_000_000))
+            .ok_or_else(|| UnlockError::InvalidRequest("lifetime overflow".to_owned()))?;
+        let expires = Timestamp::from_unix_micros(
+            now.unix_micros()
+                .checked_add(lifetime_micros)
+                .ok_or_else(|| UnlockError::InvalidRequest("expiry out of range".to_owned()))?,
+        )
+        .ok_or_else(|| UnlockError::InvalidRequest("expiry out of range".to_owned()))?;
+        let nonce = random_nonce().map_err(|e| UnlockError::Crypto(e.to_string()))?;
+        let claims = ReleaseClaims {
+            kid: self.unlock_kid,
+            device,
+            tenant,
+            issued_at: now,
+            expires,
+            nonce,
+            issuer: actor,
+            reason: reason.clone(),
+        };
+        let cmd = ReleaseCommand::sign(claims, self.signer.as_ref())
+            .map_err(|e| UnlockError::Crypto(e.to_string()))?;
+        let encoded = cmd.encode();
+        let command_text = cmd.to_text();
+        self.store
+            .set_pending_release(tenant, device, nonce, encoded.clone());
+        self.store.append_audit(UnlockAuditEntry {
+            at: now.to_string(),
+            tenant: tenant.0.to_string(),
+            actor: actor.to_string(),
+            action: UnlockAuditAction::DeviceReleaseIssued,
+            device: Some(device.0.to_string()),
+            group_id: None,
+            token_id: None,
+            recovery: None,
+            ops: vec![Operation::Uninstall.label().to_owned()],
+            reason: Some(reason),
+            ticket: None,
+        });
+        Ok(IssuedReleaseCommand {
+            nonce,
+            issued_at: now,
+            expires,
+            command_text,
+            command_bytes: encoded,
+        })
+    }
+
+    /// Returns the pending signed release command bytes for `(tenant, device)`.
+    #[must_use]
+    pub fn pending_release_command(&self, tenant: TenantId, device: HostId) -> Option<Vec<u8>> {
+        self.store
+            .pending_release(tenant, device)
+            .map(|(_, bytes)| bytes)
+    }
+
+    /// Records check-in confirmation that `device` verified and persisted the
+    /// release command matching `nonce` (#222).
+    pub fn confirm_release_command(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        nonce: &[u8; 16],
+    ) -> bool {
+        let confirmed = self.store.confirm_release(tenant, device, nonce);
+        if confirmed {
+            let now = self.clock.now();
+            self.store.append_audit(UnlockAuditEntry {
+                at: now.to_string(),
+                tenant: tenant.0.to_string(),
+                actor: device.0.to_string(),
+                action: UnlockAuditAction::DeviceReleaseConfirmed,
+                device: Some(device.0.to_string()),
+                group_id: None,
+                token_id: None,
+                recovery: None,
+                ops: vec![Operation::Uninstall.label().to_owned()],
+                reason: None,
+                ticket: None,
+            });
+        }
+        confirmed
     }
 }
 
@@ -1345,8 +1878,8 @@ fn validate_reason_and_ticket(
     Ok(())
 }
 
-fn ops_labels(ops: Operations) -> Vec<&'static str> {
-    ops.iter().map(Operation::label).collect()
+fn ops_labels(ops: Operations) -> Vec<String> {
+    ops.iter().map(|op| op.label().to_owned()).collect()
 }
 
 /// Builds a fresh RFC 9562 UUIDv7 timestamped at `now` with OS random bits.
@@ -1389,7 +1922,22 @@ impl fmt::Debug for UnlockRoutes {
 impl UnlockRoutes {
     /// Builds the Axum [`Router`] for all break-glass unlock endpoints.
     pub fn routes(self) -> Router {
-        Router::new()
+        self.routes_with_updates(None)
+    }
+
+    /// Mounts recovery issuance when a verified update release store is attached.
+    pub fn routes_with_updates(
+        self,
+        updates: Option<Arc<crate::update::MemoryUpdateStore>>,
+    ) -> Router {
+        let mut router = Router::new();
+        if let Some(updates) = updates {
+            router = router.route(
+                "/api/v1/devices/{id}/recovery-approvals",
+                post(http_issue_recovery).layer(Extension(updates)),
+            );
+        }
+        router
             .route("/api/v1/devices/{id}/unlock-tokens", post(http_issue_token))
             .route(
                 "/api/v1/unlock-tokens/{id}/approve",
@@ -1406,6 +1954,11 @@ impl UnlockRoutes {
                 "/api/v1/devices/{id}/daily-code",
                 post(http_view_daily_code),
             )
+            .route(
+                "/api/v1/devices/{id}/cli-lockout-reset",
+                post(http_request_cli_lockout_reset),
+            )
+            .route("/api/v1/devices/{id}/release", post(http_issue_release))
             .with_state(self)
     }
 
@@ -1530,13 +2083,14 @@ fn unlock_err_response(err: UnlockError) -> Response {
         UnlockError::NotFound(_) => StatusCode::NOT_FOUND,
         UnlockError::InvalidState(_) | UnlockError::NotRevealable => StatusCode::CONFLICT,
         UnlockError::SelfApprovalForbidden => StatusCode::FORBIDDEN,
+        UnlockError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         UnlockError::Crypto(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     problem(status, err.to_string())
 }
 
 fn token_record_json(r: &UnlockTokenRecord) -> serde_json::Value {
-    json!({
+    let mut value = json!({
         "id": r.id.to_string(),
         "device_id": r.device.0.to_string(),
         "ops": ops_labels(r.ops),
@@ -1552,10 +2106,16 @@ fn token_record_json(r: &UnlockTokenRecord) -> serde_json::Value {
         "revoked_at": r.revoked_at.map(|t| t.to_string()),
         "used_at": r.used_at.map(|t| t.to_string()),
         "status": r.status,
-    })
+    });
+    if let Some(scope) = r.recovery {
+        value["recovery"] = json!(scope);
+    }
+    value
 }
 
+// Never silently discard a transaction or release binding on the v1 endpoint.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IssueTokenBody {
     ops: Vec<String>,
     reason: String,
@@ -1589,23 +2149,112 @@ async fn http_issue_token(
         Ok(ops) => ops,
         Err(resp) => return *resp,
     };
-    match state.service.issue_token(IssueTokenRequest {
+    issue_response(
+        state
+            .service
+            .issue_token(IssueTokenRequest {
+                tenant: tok.tenant,
+                device,
+                issuer: actor,
+                ops,
+                reason: body.reason,
+                ticket: body.ticket,
+                lifetime_secs: body.lifetime_secs,
+                single_use: body.single_use,
+            })
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryRequest {
+    transaction: Option<Uuid7>,
+    rollout: Option<Uuid7>,
+    arch: Arch,
+    source_version: AgentVersion,
+    destination_version: AgentVersion,
+    reason: String,
+    ticket: Option<String>,
+    lifetime_secs: Option<u64>,
+}
+
+async fn http_issue_recovery(
+    State(state): State<UnlockRoutes>,
+    Extension(updates): Extension<Arc<crate::update::MemoryUpdateStore>>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(body): Json<RecoveryRequest>,
+) -> Response {
+    let (tok, actor) = match state.authenticate(&headers, PERM_UNLOCK_ISSUE) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let device = match parse_uuid7(&device_id, "device id") {
+        Ok(id) => HostId(id),
+        Err(resp) => return *resp,
+    };
+    let release = |version| {
+        updates
+            .release(version, body.arch)
+            .map(|r| RecoveryRelease::from(&r.manifest))
+    };
+    let (Some(source), Some(destination)) = (
+        release(body.source_version),
+        release(body.destination_version),
+    ) else {
+        return unlock_err_response(UnlockError::NotFound("verified release"));
+    };
+    let transaction = match (body.transaction, body.rollout) {
+        (Some(transaction), None) => transaction,
+        (None, Some(id)) => match updates.rollout(tok.tenant, id) {
+            Ok(r) if r.arch == body.arch && r.target_version == body.source_version => {
+                recovery::rollout_transaction(id, device)
+            }
+            Ok(_) | Err(crate::update::UpdateStoreError::RolloutNotFound) => {
+                return unlock_err_response(UnlockError::NotFound("matching rollout"));
+            }
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
+        _ => {
+            return unlock_err_response(UnlockError::InvalidRequest(
+                "supply either transaction or rollout".into(),
+            ));
+        }
+    };
+    let scope = RecoveryScope {
+        transaction,
+        arch: body.arch,
+        source,
+        destination,
+    };
+    let req = IssueTokenRequest {
         tenant: tok.tenant,
         device,
         issuer: actor,
-        ops,
+        ops: Operations::DOWNGRADE,
         reason: body.reason,
         ticket: body.ticket,
         lifetime_secs: body.lifetime_secs,
-        single_use: body.single_use,
-    }) {
-        Ok(IssueOutcome::Issued(issued)) => no_store_json(
-            StatusCode::CREATED,
-            json!({
-                "token": issued.token.expose(),
-                "record": token_record_json(&issued.record),
-            }),
-        ),
+        single_use: true,
+    };
+    issue_response(state.service.issue(req, Some(scope)).await)
+}
+
+fn issue_response(outcome: Result<IssueOutcome, UnlockError>) -> Response {
+    match outcome {
+        Ok(IssueOutcome::Issued(issued)) => {
+            let qr = QrCode::encode_text(issued.token.expose()).ok();
+            no_store_json(
+                StatusCode::CREATED,
+                json!({
+                    "token": issued.token.expose(),
+                    "qr_ascii": qr.as_ref().map(QrCode::render_ascii),
+                    "qr_unicode": qr.as_ref().map(|q| q.render_unicode(false)),
+                    "record": token_record_json(&issued.record),
+                }),
+            )
+        }
         Ok(IssueOutcome::PendingApproval(record)) => (
             StatusCode::ACCEPTED,
             Json(json!({
@@ -1630,14 +2279,19 @@ async fn http_approve_token(
         Ok(id) => id,
         Err(resp) => return *resp,
     };
-    match state.service.approve_token(tok.tenant, id, actor) {
-        Ok(issued) => no_store_json(
-            StatusCode::OK,
-            json!({
-                "token": issued.token.expose(),
-                "record": token_record_json(&issued.record),
-            }),
-        ),
+    match state.service.approve_token(tok.tenant, id, actor).await {
+        Ok(issued) => {
+            let qr = QrCode::encode_text(issued.token.expose()).ok();
+            no_store_json(
+                StatusCode::OK,
+                json!({
+                    "token": issued.token.expose(),
+                    "qr_ascii": qr.as_ref().map(QrCode::render_ascii),
+                    "qr_unicode": qr.as_ref().map(|q| q.render_unicode(false)),
+                    "record": token_record_json(&issued.record),
+                }),
+            )
+        }
         Err(err) => unlock_err_response(err),
     }
 }
@@ -1655,7 +2309,11 @@ async fn http_revoke_token(
         Ok(id) => id,
         Err(resp) => return *resp,
     };
-    match state.service.revoke_token(tok.tenant, id, actor, None) {
+    match state
+        .service
+        .revoke_token(tok.tenant, id, actor, None)
+        .await
+    {
         Ok(record) => (
             StatusCode::OK,
             Json(json!({ "record": token_record_json(&record) })),
@@ -1681,12 +2339,11 @@ async fn http_list_tokens(
         },
         None => None,
     };
-    let items: Vec<_> = state
-        .service
-        .list_tokens(tok.tenant, device)
-        .iter()
-        .map(token_record_json)
-        .collect();
+    let records = match state.service.list_tokens(tok.tenant, device).await {
+        Ok(r) => r,
+        Err(e) => return unlock_err_response(e),
+    };
+    let items: Vec<_> = records.iter().map(token_record_json).collect();
     (StatusCode::OK, Json(json!({ "tokens": items }))).into_response()
 }
 
@@ -1695,7 +2352,10 @@ async fn http_usage_report(State(state): State<UnlockRoutes>, headers: HeaderMap
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-    let report = state.service.usage_report(tok.tenant);
+    let report = match state.service.usage_report(tok.tenant).await {
+        Ok(r) => r,
+        Err(e) => return unlock_err_response(e),
+    };
     (StatusCode::OK, Json(report)).into_response()
 }
 
@@ -1854,12 +2514,92 @@ async fn http_view_daily_code(
     }
 }
 
+#[derive(Deserialize)]
+struct CliLockoutResetBody {
+    reason: String,
+}
+
+async fn http_request_cli_lockout_reset(
+    State(state): State<UnlockRoutes>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(body): Json<CliLockoutResetBody>,
+) -> Response {
+    let (tok, actor) = match state.authenticate(&headers, PERM_UNLOCK_ISSUE) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let device = match parse_uuid7(&device_id, "device id") {
+        Ok(id) => HostId(id),
+        Err(resp) => return *resp,
+    };
+    match state
+        .service
+        .request_cli_lockout_reset(tok.tenant, device, actor, body.reason)
+    {
+        Ok(reset_id) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "device_id": device.0.to_string(),
+                "reset_id": reset_id.to_string(),
+                "status": "pending_checkin",
+            })),
+        )
+            .into_response(),
+        Err(err) => unlock_err_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReleaseDeviceBody {
+    reason: String,
+    #[serde(default)]
+    lifetime_secs: Option<u64>,
+}
+
+async fn http_issue_release(
+    State(state): State<UnlockRoutes>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+    Json(body): Json<ReleaseDeviceBody>,
+) -> Response {
+    let (tok, actor) = match state.authenticate(&headers, PERM_UNLOCK_ISSUE) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let device = match parse_uuid7(&device_id, "device id") {
+        Ok(id) => HostId(id),
+        Err(resp) => return *resp,
+    };
+    match state.service.issue_release_command(
+        tok.tenant,
+        device,
+        actor,
+        body.reason,
+        body.lifetime_secs,
+    ) {
+        Ok(issued) => no_store_json(
+            StatusCode::CREATED,
+            json!({
+                "device_id": device.0.to_string(),
+                "issued_at": issued.issued_at.to_string(),
+                "expires": issued.expires.to_string(),
+                "command": issued.command_text,
+                "status": "pending_checkin",
+            }),
+        ),
+        Err(err) => unlock_err_response(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    mod recovery_approvals;
+
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
-    use palisade_proto::pki::secret_code::MIN_ITERATIONS;
+    use palisade_proto::pki::secret_code::{HashAlgorithm, MIN_ITERATIONS};
     use palisade_proto::pki::{
         FixedClock, KeyPurpose, KeyStatus, SignatureAlgorithm, SkewTolerance, SoftwareSigner,
         TrustSet, TrustedKey, Validity,
@@ -1868,6 +2608,12 @@ mod tests {
     use tower::ServiceExt as _;
 
     use crate::token::{CreateTokenRequest, MemoryTokenStore};
+
+    const TEST_ARGON2: Argon2Params = Argon2Params {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+    };
 
     fn uuid(n: u8) -> Uuid7 {
         let mut b = [n; 16];
@@ -1890,6 +2636,13 @@ mod tests {
     }
 
     fn harness(policy: UnlockPolicy) -> Harness {
+        harness_with_updates(policy, None)
+    }
+
+    fn harness_with_updates(
+        policy: UnlockPolicy,
+        updates: Option<Arc<crate::update::MemoryUpdateStore>>,
+    ) -> Harness {
         let mut signer = SoftwareSigner::new();
         let p384 = SignatureAlgorithm::EcdsaP384Sha384;
         let root_kid = signer.generate(KeyPurpose::RootCa, p384).unwrap();
@@ -1938,7 +2691,7 @@ mod tests {
             tokens: tokens.clone(),
             clock,
         }
-        .routes();
+        .routes_with_updates(updates);
         Harness {
             service,
             trust,
@@ -1978,10 +2731,10 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    #[test]
-    fn issue_verify_revoke_and_confirm_lifecycle() {
+    #[tokio::test]
+    async fn issue_verify_revoke_and_confirm_lifecycle() {
         let h = harness(UnlockPolicy {
-            stop_code_iterations: MIN_ITERATIONS,
+            stop_code_argon2: TEST_ARGON2,
             ..UnlockPolicy::default()
         });
         let admin = uuid(10);
@@ -1997,6 +2750,7 @@ mod tests {
                 lifetime_secs: None,
                 single_use: true,
             })
+            .await
             .unwrap();
         let IssueOutcome::Issued(issued) = outcome else {
             panic!("expected immediate issuance");
@@ -2023,26 +2777,41 @@ mod tests {
                 admin,
                 Some("Resolved".to_owned()),
             )
+            .await
             .unwrap();
         assert_eq!(revoked.status, TokenStatus::RevokedPendingCheckin);
-        let pending = h.service.pending_revocations(h.tenant, h.device);
+        let pending = h
+            .service
+            .pending_revocations(h.tenant, h.device)
+            .await
+            .unwrap();
         assert_eq!(pending, vec![issued.record.nonce]);
 
-        let confirmed = h.service.confirm_revocations(h.tenant, h.device, &pending);
+        let confirmed = h
+            .service
+            .confirm_revocations(h.tenant, h.device, &pending)
+            .await
+            .unwrap();
         assert_eq!(confirmed, vec![issued.record.id]);
-        assert!(h.service.pending_revocations(h.tenant, h.device).is_empty());
+        assert!(
+            h.service
+                .pending_revocations(h.tenant, h.device)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
-        let report = h.service.usage_report(h.tenant);
+        let report = h.service.usage_report(h.tenant).await.unwrap();
         assert_eq!(report.revoked, 1);
         assert_eq!(report.audit_log.len(), 3);
     }
 
-    #[test]
-    fn four_eyes_dual_approval_blocks_self_approval_and_signs_on_second_admin() {
+    #[tokio::test]
+    async fn four_eyes_dual_approval_blocks_self_approval_and_signs_on_second_admin() {
         let h = harness(UnlockPolicy {
             require_ticket: true,
             dual_approval_ops: Operations::new(&[Operation::Uninstall]),
-            stop_code_iterations: MIN_ITERATIONS,
+            stop_code_argon2: TEST_ARGON2,
             ..UnlockPolicy::default()
         });
         let admin_a = uuid(10);
@@ -2061,6 +2830,7 @@ mod tests {
                     lifetime_secs: Some(3600),
                     single_use: true,
                 })
+                .await
                 .unwrap_err(),
             UnlockError::TicketRequired
         );
@@ -2077,6 +2847,7 @@ mod tests {
                 lifetime_secs: Some(3600),
                 single_use: true,
             })
+            .await
             .unwrap()
         else {
             panic!("expected pending approval");
@@ -2087,6 +2858,7 @@ mod tests {
         assert_eq!(
             h.service
                 .approve_token(h.tenant, pending.id, admin_a)
+                .await
                 .unwrap_err(),
             UnlockError::SelfApprovalForbidden
         );
@@ -2095,6 +2867,7 @@ mod tests {
         let approved = h
             .service
             .approve_token(h.tenant, pending.id, admin_b)
+            .await
             .unwrap();
         assert_eq!(approved.record.status, TokenStatus::Active);
         assert_eq!(approved.record.approver, Some(admin_b));
@@ -2106,10 +2879,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn group_stop_code_and_daily_code_escrow_and_audit() {
+    #[tokio::test]
+    async fn group_stop_code_and_daily_code_escrow_and_audit() {
         let h = harness(UnlockPolicy {
-            stop_code_iterations: MIN_ITERATIONS,
+            stop_code_argon2: TEST_ARGON2,
             ..UnlockPolicy::default()
         });
         let group = uuid(20);
@@ -2120,7 +2893,48 @@ mod tests {
             .set_group_stop_code(h.tenant, group, admin, "ProdGroup#99!", true)
             .unwrap();
         assert_eq!(rec.version, 1);
+        assert_eq!(rec.hash.algorithm(), HashAlgorithm::Argon2id(TEST_ARGON2));
         assert!(rec.hash.verify("ProdGroup#99!"));
+        assert!(
+            h.service
+                .verify_group_stop_code(h.tenant, group, "ProdGroup#99!")
+                .unwrap()
+        );
+        assert!(
+            !h.service
+                .verify_group_stop_code(h.tenant, group, "WrongGroup#99!")
+                .unwrap()
+        );
+
+        // Transparent upgrade on verify: a stored legacy PBKDF2 hash is
+        // accepted and transparently re-hashed to Argon2id in storage.
+        let legacy_group = uuid(21);
+        let legacy_hash =
+            SecretCodeHash::hash_with_iterations("LegacyCode#42", MIN_ITERATIONS).unwrap();
+        h.service.store.rotate_group_stop_code(GroupStopCodeRecord {
+            tenant: h.tenant,
+            group_id: legacy_group,
+            hash: legacy_hash,
+            escrowed: None,
+            version: 0,
+            rotated_at: now(),
+            rotated_by: admin,
+        });
+        assert!(
+            h.service
+                .verify_group_stop_code(h.tenant, legacy_group, "LegacyCode#42")
+                .unwrap()
+        );
+        let upgraded = h
+            .service
+            .store
+            .get_group_stop_code(h.tenant, legacy_group)
+            .unwrap();
+        assert_eq!(
+            upgraded.hash.algorithm(),
+            HashAlgorithm::Argon2id(TEST_ARGON2)
+        );
+        assert!(upgraded.hash.verify("LegacyCode#42"));
 
         let summary = h.service.group_stop_code_summary(h.tenant, group).unwrap();
         assert_eq!(summary.code, REDACTED_CODE);
@@ -2173,7 +2987,7 @@ mod tests {
             day
         );
 
-        let report = h.service.usage_report(h.tenant);
+        let report = h.service.usage_report(h.tenant).await.unwrap();
         assert_eq!(report.stop_code_views, 1);
         assert_eq!(report.daily_code_views, 1);
     }
@@ -2182,7 +2996,7 @@ mod tests {
     async fn http_routes_enforce_scopes_redaction_and_four_eyes() {
         let h = harness(UnlockPolicy {
             dual_approval_ops: Operations::new(&[Operation::Uninstall]),
-            stop_code_iterations: MIN_ITERATIONS,
+            stop_code_argon2: TEST_ARGON2,
             ..UnlockPolicy::default()
         });
         let admin_a = uuid(10).to_string();
@@ -2413,10 +3227,10 @@ mod tests {
         assert_eq!(usage["daily_code_views"], 1);
     }
 
-    #[test]
-    fn late_redemption_preserves_revocation_and_reusable_tokens_stay_revocable() {
+    #[tokio::test]
+    async fn late_redemption_preserves_revocation_and_reusable_tokens_stay_revocable() {
         let h = harness(UnlockPolicy {
-            stop_code_iterations: MIN_ITERATIONS,
+            stop_code_argon2: TEST_ARGON2,
             ..UnlockPolicy::default()
         });
         let admin = uuid(10);
@@ -2434,6 +3248,7 @@ mod tests {
                 lifetime_secs: Some(3600),
                 single_use: true,
             })
+            .await
             .unwrap()
         else {
             panic!("expected immediate issuance");
@@ -2441,16 +3256,21 @@ mod tests {
         let first = h
             .service
             .record_token_used(h.tenant, h.device, &single.record.nonce)
+            .await
+            .unwrap()
             .unwrap();
         assert_eq!(first.status, TokenStatus::Used);
         assert!(
             h.service
                 .record_token_used(h.tenant, h.device, &single.record.nonce)
+                .await
+                .unwrap()
                 .is_none()
         );
         assert_eq!(
             h.service
                 .revoke_token(h.tenant, single.record.id, admin, None)
+                .await
                 .unwrap_err(),
             UnlockError::InvalidState("unlock token was already redeemed")
         );
@@ -2469,21 +3289,28 @@ mod tests {
                 lifetime_secs: Some(3600),
                 single_use: true,
             })
+            .await
             .unwrap()
         else {
             panic!("expected immediate issuance");
         };
         h.service
             .revoke_token(h.tenant, rev_tok.record.id, admin, None)
+            .await
             .unwrap();
         let late = h
             .service
             .record_token_used(h.tenant, h.device, &rev_tok.record.nonce)
+            .await
+            .unwrap()
             .unwrap();
         assert_eq!(late.status, TokenStatus::RevokedPendingCheckin);
         assert!(late.used_at.is_some());
         assert_eq!(
-            h.service.pending_revocations(h.tenant, h.device),
+            h.service
+                .pending_revocations(h.tenant, h.device)
+                .await
+                .unwrap(),
             vec![rev_tok.record.nonce]
         );
 
@@ -2500,6 +3327,7 @@ mod tests {
                 lifetime_secs: Some(3600),
                 single_use: false,
             })
+            .await
             .unwrap()
         else {
             panic!("expected immediate issuance");
@@ -2507,13 +3335,136 @@ mod tests {
         let used = h
             .service
             .record_token_used(h.tenant, h.device, &reusable.record.nonce)
+            .await
+            .unwrap()
             .unwrap();
         assert_eq!(used.status, TokenStatus::Active);
         assert!(used.used_at.is_some());
         let revoked = h
             .service
             .revoke_token(h.tenant, reusable.record.id, admin, None)
+            .await
             .unwrap();
         assert_eq!(revoked.status, TokenStatus::RevokedPendingCheckin);
+    }
+
+    #[tokio::test]
+    async fn http_issue_includes_deterministic_qr_and_supports_lockout_reset_and_release() {
+        let h = harness(UnlockPolicy::default());
+        let bearer = h
+            .tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant: h.tenant,
+                    env: "test".to_owned(),
+                    scopes: vec![PERM_UNLOCK_ISSUE.to_owned()],
+                    description: "unlock-admin".to_owned(),
+                    created_by: uuid(10).to_string(),
+                    expires_at: None,
+                },
+                now(),
+            )
+            .unwrap()
+            .token;
+
+        // 1. Issue token -> response includes deterministic ASCII and Unicode QR codes.
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/devices/{}/unlock-tokens", h.device.0))
+            .header(header::AUTHORIZATION, format!("Bearer {}", bearer.expose()))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "ops": ["stop"],
+                    "reason": "maintenance window",
+                    "lifetime_secs": 3600,
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = h.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let token_text = v["token"].as_str().unwrap();
+        let qr_ascii = v["qr_ascii"].as_str().unwrap();
+        let qr_unicode = v["qr_unicode"].as_str().unwrap();
+        let expected_qr = QrCode::encode_text(token_text).unwrap();
+        assert_eq!(qr_ascii, expected_qr.render_ascii());
+        assert_eq!(qr_unicode, expected_qr.render_unicode(false));
+
+        // 2. Request remote CLI lockout reset -> queued and confirmed.
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/devices/{}/cli-lockout-reset", h.device.0))
+            .header(header::AUTHORIZATION, format!("Bearer {}", bearer.expose()))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({ "reason": "helpdesk verified user" })).unwrap(),
+            ))
+            .unwrap();
+        let resp = h.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let reset_id: Uuid7 = v["reset_id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(
+            h.service.pending_cli_lockout_reset(h.tenant, h.device),
+            Some(reset_id)
+        );
+        assert!(
+            h.service
+                .confirm_cli_lockout_reset(h.tenant, h.device, reset_id)
+        );
+        assert!(
+            h.service
+                .pending_cli_lockout_reset(h.tenant, h.device)
+                .is_none()
+        );
+
+        // 3. Issue signed release command -> verifies offline against TrustSet and confirms.
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/devices/{}/release", h.device.0))
+            .header(header::AUTHORIZATION, format!("Bearer {}", bearer.expose()))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "reason": "laptop retired",
+                    "lifetime_secs": 3600,
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = h.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let cmd_text = v["command"].as_str().unwrap();
+        let parsed = ReleaseCommand::from_text(cmd_text).unwrap();
+        let claims = parsed
+            .verify(&h.trust, h.device, h.tenant, now(), SkewTolerance::DEFAULT)
+            .unwrap();
+        assert_eq!(claims.reason, "laptop retired");
+        let queued = h
+            .service
+            .pending_release_command(h.tenant, h.device)
+            .unwrap();
+        assert_eq!(queued, parsed.encode());
+        assert!(
+            h.service
+                .confirm_release_command(h.tenant, h.device, &claims.nonce)
+        );
+        assert!(
+            h.service
+                .pending_release_command(h.tenant, h.device)
+                .is_none()
+        );
     }
 }

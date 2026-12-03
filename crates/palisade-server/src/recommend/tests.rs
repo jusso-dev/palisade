@@ -156,6 +156,7 @@ fn a_signed_product_gets_publisher_product_and_the_lowest_version() {
         [
             Identity::PublisherProductVersion,
             Identity::PublisherProduct,
+            Identity::PublisherInPath,
             Identity::Path
         ]
     );
@@ -507,3 +508,246 @@ fn object_types_follow_the_file_kind() {
     assert_eq!(draft::safe_path(r"relative\x.exe"), None);
     assert!(draft::safe_path(r"C:\Tools\x.exe").is_some());
 }
+
+#[test]
+fn new_trust_types_publisher_in_path_catalog_package_and_ancestors() {
+    // 1. PublisherInPath with WildcardPreference::AllowTrailingRecursive
+    let mut ev = signed();
+    let cfg = Config {
+        allowed: [Identity::PublisherInPath].into(),
+        wildcard_preference: WildcardPreference::AllowTrailingRecursive,
+        ..Config::default()
+    };
+    let rec = only(&run(&ev, &cfg)).clone();
+    assert_eq!(rec.chosen.identity, Identity::PublisherInPath);
+    assert!(
+        find_value(&rec.chosen.rules[0].match_, Field::PathFull)
+            .is_some_and(|v| v.ends_with(r"\**")),
+        "{:?}",
+        rec.chosen.rules[0].match_
+    );
+
+    // 2. CatalogSigner
+    ev.files.get_mut(&sha(1)).unwrap().catalog_signed = true;
+    ev.files.get_mut(&sha(2)).unwrap().catalog_signed = true;
+    ev.files.get_mut(&sha(3)).unwrap().catalog_signed = true;
+    let cat_cfg = Config {
+        allowed: [Identity::CatalogSigner].into(),
+        ..Config::default()
+    };
+    let rec = only(&run(&ev, &cat_cfg)).clone();
+    assert_eq!(rec.chosen.identity, Identity::CatalogSigner);
+    assert!(rec.explanation.contains("catalog signer"));
+
+    // 3. PackagePublisher emits explicit OS-native PFN+signer mixing warning
+    let mut pkg_ev = Ev::default()
+        .file(
+            &Rec::kind(sha(20), "msix")
+                .signed("PkgVendor", "App")
+                .pfn("PkgVendor.App_1234567890abc", false),
+            r"C:\Program Files\WindowsApps\PkgVendor.App\app.exe",
+            &[1, 2],
+        )
+        .runs(sha(20), 1, 3)
+        .runs(sha(20), 2, 3)
+        .build();
+    pkg_ev.files.get_mut(&sha(20)).unwrap().package_verified = true;
+    let pkg_cfg = Config {
+        allowed: [Identity::PackagePublisher, Identity::PackageFamily].into(),
+        ..Config::default()
+    };
+    let rec = only(&run(&pkg_ev, &pkg_cfg)).clone();
+    assert!(
+        rec.chosen
+            .risks
+            .iter()
+            .any(|r| r.code == "os_native_pfn_signer_mix"),
+        "{:?}",
+        rec.chosen.risks
+    );
+    let pp = rec
+        .alternatives
+        .iter()
+        .find(|a| a.identity == Identity::PackagePublisher)
+        .expect("PackagePublisher alternative");
+    assert!(
+        pp.risks
+            .iter()
+            .any(|r| r.code == "os_native_pfn_signer_mix")
+    );
+
+    // 4. ParentContext & GrandparentContext: non-shell passes, shell refused
+    let mut ancestor_ev = unsigned_tool(r"C:\Tools\worker.exe", false);
+    ancestor_ev.ancestors.insert(
+        sha(7),
+        vec![AncestorObservation {
+            parent_sha256: Some(sha(40)),
+            parent_path: Some(r"C:\Program Files\Acme\updater.exe".into()),
+            parent_publisher: Some("Acme Corp".into()),
+            grandparent_sha256: Some(sha(41)),
+            grandparent_path: Some(r"C:\Program Files\Acme\launcher.exe".into()),
+            grandparent_publisher: Some("Acme Corp".into()),
+        }],
+    );
+    let parent_cfg = Config {
+        allowed: [Identity::ParentContext, Identity::GrandparentContext].into(),
+        ..Config::default()
+    };
+    let rec = only(&run(&ancestor_ev, &parent_cfg)).clone();
+    assert_eq!(rec.chosen.identity, Identity::ParentContext);
+    assert!(
+        rec.alternatives
+            .iter()
+            .any(|a| a.identity == Identity::GrandparentContext)
+    );
+    assert!(guard::check_rule(&rec.chosen.rules[0], &guard::Settings::default()).is_empty());
+
+    // Shell parent is refused by engine AND blocked by G003
+    ancestor_ev.ancestors.insert(
+        sha(7),
+        vec![AncestorObservation {
+            parent_sha256: Some(sha(42)),
+            parent_path: Some(r"C:\Windows\System32\cmd.exe".into()),
+            parent_publisher: Some("OS".into()),
+            grandparent_sha256: None,
+            grandparent_path: Some(r"C:\Windows\explorer.exe".into()),
+            grandparent_publisher: None,
+        }],
+    );
+    let refused = run(&ancestor_ev, &parent_cfg);
+    assert!(refused.recommendations.is_empty());
+    assert_eq!(refused.skipped[0].reason, SkipReason::NoIdentity);
+}
+
+#[test]
+fn driver_hardware_certification_eku_is_checked_and_included() {
+    let mut ev = Ev::default()
+        .file(
+            &Rec::pe(sha(50), "driver")
+                .signed("HwVendor", "NetDrv")
+                .product("HwVendor", "NetDrv", "1.0.0.0"),
+            r"C:\Windows\System32\drivers\netdrv.sys",
+            &[1, 2],
+        )
+        .runs(sha(50), 1, 3)
+        .runs(sha(50), 2, 3)
+        .build();
+    // Without hardware-certification EKU: emits risk note and hash-only rule.
+    let without = only(&run(&ev, &Config::default())).clone();
+    assert_eq!(without.chosen.identity, Identity::Hash);
+    assert!(
+        without
+            .chosen
+            .risks
+            .iter()
+            .any(|r| r.code == "driver_missing_hardware_cert_eku")
+    );
+    // With hardware-certification EKU: includes SignerEku + SignerPublisher + HashSha256.
+    ev.files
+        .get_mut(&sha(50))
+        .unwrap()
+        .signer_ekus
+        .push(HARDWARE_CERTIFICATION.dotted.to_owned());
+    let with_eku = only(&run(&ev, &Config::default())).clone();
+    assert_eq!(with_eku.chosen.identity, Identity::Hash);
+    assert!(
+        !with_eku
+            .chosen
+            .risks
+            .iter()
+            .any(|r| r.code == "driver_missing_hardware_cert_eku")
+    );
+    assert_eq!(
+        find_value(&with_eku.chosen.rules[0].match_, Field::SignerEku).as_deref(),
+        Some(HARDWARE_CERTIFICATION.dotted)
+    );
+}
+
+#[test]
+fn profiles_version_floor_breadth_limit_set_cover_schedule_and_investigation() {
+    // VersionFloorPolicy::ObservedMinMinusMajor relaxes 2.0.5.0 -> 1.0.0.0
+    let ev = signed();
+    let minus_major = Config {
+        preference: Preference::UpdateTolerant,
+        version_floor_policy: VersionFloorPolicy::ObservedMinMinusMajor,
+        ..Config::default()
+    };
+    let rec = only(&run(&ev, &minus_major)).clone();
+    assert_eq!(rec.chosen.identity, Identity::PublisherProductVersion);
+    assert_eq!(
+        find_value(&rec.chosen.rules[0].match_, Field::MetaFileVersion).as_deref(),
+        Some("1.0.0.0")
+    );
+
+    // publisher_breadth_limit: empty by default refuses bare publisher; opt-in permits it.
+    let bare_ev = Ev::default()
+        .file(
+            &Rec::pe(sha(60), "exe").signed("TrustedBroadVendor", "Ignored"),
+            r"C:\Program Files\Broad\a.exe",
+            &[1, 2],
+        )
+        .runs(sha(60), 1, 3)
+        .runs(sha(60), 2, 3)
+        .build();
+    let opt_in = Config {
+        allowed: [Identity::PublisherProduct].into(),
+        publisher_breadth_limit: ["TrustedBroadVendor".to_owned()].into(),
+        ..Config::default()
+    };
+    let rec = only(&run(&bare_ev, &opt_in)).clone();
+    assert_eq!(rec.chosen.identity, Identity::PublisherProduct);
+    assert!(
+        rec.chosen
+            .risks
+            .iter()
+            .any(|r| r.code == "broad_publisher_trust")
+    );
+
+    // Greedy set cover picks minimum highest-scoring covering subset.
+    let universe: BTreeSet<Sha256Hex> = [sha(1), sha(2), sha(3)].into();
+    let cands = vec![
+        ("r_pair", [sha(1), sha(2)].into(), 800),
+        ("r_one", [sha(1)].into(), 900),
+        ("r_last", [sha(3)].into(), 850),
+    ];
+    assert_eq!(
+        greedy_set_cover(&universe, &cands),
+        vec!["r_pair", "r_last"]
+    );
+
+    // Single-item investigation returns trust comparison and related files.
+    let apps = group(&ev, &[], &mut ids()).applications;
+    let inv = recommend_for_item(
+        &ev,
+        &apps,
+        None,
+        InvestigationTarget::File { sha256: sha(1) },
+        &Config::default(),
+        at(0),
+        &mut ids(),
+    );
+    assert_eq!(inv.recommendations.len(), 1);
+    assert!(
+        inv.trust_comparison
+            .iter()
+            .any(|t| t.identity == Identity::Hash && t.available)
+    );
+    assert!(inv.related_files.contains(&sha(2)));
+
+    // Schedule due checks (daily & weekly).
+    let daily = Schedule {
+        cadence: ScheduleCadence::Daily,
+        hour_utc: 3,
+        weekday: None,
+    };
+    let at_2am = Timestamp::parse_utc("2026-11-30T02:00:00Z").unwrap();
+    let at_4am = Timestamp::parse_utc("2026-11-30T04:00:00Z").unwrap();
+    let next_day_4am = Timestamp::parse_utc("2026-12-01T04:00:00Z").unwrap();
+    assert!(!daily.is_due(None, at_2am));
+    assert!(daily.is_due(None, at_4am));
+    assert!(!daily.is_due(Some(at_4am), at_4am));
+    assert!(daily.is_due(Some(at_4am), next_day_4am));
+}
+
+#[path = "pilot.rs"]
+mod pilot;

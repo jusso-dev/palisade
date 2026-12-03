@@ -707,6 +707,20 @@ impl<'a, 'h> Builder<'a, 'h> {
                 mode_options.time_box = None;
             }
         }
+        // Initial learning (#69) also weakens a newly enrolled device to
+        // `learning`; a stricter mode floor disables it.
+        if mode_options.initial_learning_hours > 0
+            && mode
+                .floor
+                .is_some_and(|(f, _)| strictness(Mode::Learning) < strictness(f))
+        {
+            adjustments.push(ModeAdjustment {
+                path: "/policy/mode_options/initial_learning_hours".to_owned(),
+                from: serde_json::Value::from(mode_options.initial_learning_hours),
+                to: serde_json::Value::from(0u32),
+            });
+            mode_options.initial_learning_hours = 0;
+        }
         // Unset `mode_disconnected` means the effective mode itself, so a
         // merged one that is not at least as strict is dropped.
         if let Some(offline) = mode_options.mode_disconnected
@@ -1625,6 +1639,41 @@ impl<'a, 'h> Builder<'a, 'h> {
                 .into_iter()
                 .find_map(|(_, d)| d.policy.mode_options.learning.clone())
         });
+        // Group-level initial learning & implicit baseline settings (#69):
+        // nearest layer that configures them wins.
+        out.initial_learning_hours = self
+            .layers
+            .iter()
+            .rev()
+            .find_map(|layer| {
+                self.policies(layer).into_iter().find_map(|(_, d)| {
+                    (d.policy.mode_options.initial_learning_hours > 0)
+                        .then_some(d.policy.mode_options.initial_learning_hours)
+                })
+            })
+            .unwrap_or(0);
+        out.wait_for_baseline = self
+            .layers
+            .iter()
+            .rev()
+            .find_map(|layer| {
+                self.policies(layer)
+                    .into_iter()
+                    .find_map(|(_, d)| (!d.policy.mode_options.wait_for_baseline).then_some(false))
+            })
+            .unwrap_or(true);
+        out.implicit_baseline_on_enforce = self
+            .layers
+            .iter()
+            .rev()
+            .find_map(|layer| {
+                self.policies(layer).into_iter().find_map(|(_, d)| {
+                    (d.policy.mode_options.implicit_baseline_on_enforce
+                        != crate::model::ImplicitBaselineOnEnforce::None)
+                        .then_some(d.policy.mode_options.implicit_baseline_on_enforce)
+                })
+            })
+            .unwrap_or_default();
         (out, prov)
     }
 

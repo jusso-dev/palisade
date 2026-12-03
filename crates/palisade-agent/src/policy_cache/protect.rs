@@ -38,6 +38,15 @@ pub trait Protector: Send + Sync + fmt::Debug {
     fn unprotect(&self, data: &[u8], purpose: &[u8]) -> io::Result<Vec<u8>>;
 }
 
+impl Protector for std::sync::Arc<dyn Protector> {
+    fn protect(&self, data: &[u8], purpose: &[u8]) -> io::Result<Vec<u8>> {
+        self.as_ref().protect(data, purpose)
+    }
+    fn unprotect(&self, data: &[u8], purpose: &[u8]) -> io::Result<Vec<u8>> {
+        self.as_ref().unprotect(data, purpose)
+    }
+}
+
 /// Machine-scope DPAPI (`CRYPTPROTECT_LOCAL_MACHINE`). Any account on the
 /// machine that can read a protected blob can unprotect it, so the blobs
 /// are kept in SYSTEM-only storage (#220).
@@ -68,6 +77,12 @@ pub fn platform() -> Box<dyn Protector> {
 pub struct MemoryProtector(Mutex<KeyRing>);
 
 impl MemoryProtector {
+    /// Opens a disposable test keyring shared across a simulated machine's processes.
+    #[cfg(test)]
+    pub(crate) fn from_test_keyring(ring: KeyRing) -> Self {
+        Self(Mutex::new(ring))
+    }
+
     /// A protector with a fresh key.
     ///
     /// # Errors

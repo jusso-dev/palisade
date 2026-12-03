@@ -1,0 +1,10 @@
+{
+  "image": "mcr.microsoft.com/windows/server:10.0.20348.5870-amd64",
+  "manifest": "https://mcr.microsoft.com/v2/windows/server/manifests/sha256:201c8e80f34976c7e40e78355d1b8ddd93e4e14c693fa0e49796e59ca2e1378b",
+  "file": "Microsoft.ECApp.exe",
+  "embedded_signer": "Microsoft Windows Publisher",
+  "catalog_signer": "Microsoft Windows",
+  "catalog_package": "Microsoft-Windows-Server-Features-Package02",
+  "version_lookup": "https://learn.microsoft.com/en-us/windows/win32/api/winver/nf-winver-getfileversioninfow#remarks",
+  "signature_selection": "https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-authenticodesignature#description"
+}

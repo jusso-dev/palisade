@@ -118,16 +118,23 @@ const UNNAMED: &str = "<unnamed>";
 /// summary still counts every subsystem.
 #[must_use]
 pub fn detail(report: &HealthReport, policy: Option<&PolicyFacts>) -> HealthDetail {
-    let reasons: Vec<_> = match &report.state {
+    let mut reasons: Vec<_> = match &report.state {
         AgentState::Degraded(r) => r.iter().filter_map(|t| clip(t)).collect(),
         AgentState::FailSafe(r) => clip(r).into_iter().collect(),
         _ => Vec::new(),
     };
+    let mut etw_lost = false;
     let mut rows: Vec<SubsystemHealth> = report
         .subsystems
         .iter()
         .filter_map(|row| {
             let (status, message) = check_status(row);
+            if message
+                .as_deref()
+                .is_some_and(|m| m.contains(palisade_proto::comms::health::ETW_SESSION_LOST))
+            {
+                etw_lost = true;
+            }
             Some(SubsystemHealth {
                 // The supervisor refuses empty names; should one get here,
                 // its row still counts towards the summary.
@@ -142,12 +149,27 @@ pub fn detail(report: &HealthReport, policy: Option<&PolicyFacts>) -> HealthDeta
         let rest = rows.split_off(MAX_HEALTH_ITEMS - 1);
         rows.extend(omitted(&rest));
     }
+    let mut state = agent_status(&report.state);
+    if etw_lost {
+        if state == AgentStatus::Running {
+            state = AgentStatus::Degraded;
+        }
+        if !reasons
+            .iter()
+            .any(|r| r.as_str() == palisade_proto::comms::health::ETW_SESSION_LOST)
+            && let Some(tag) =
+                clip::<MAX_HEALTH_TEXT>(palisade_proto::comms::health::ETW_SESSION_LOST)
+        {
+            reasons.push(tag);
+        }
+    }
     HealthDetail {
         native_policies: None,
-        state: agent_status(&report.state),
+        state,
         protection: protection(&report.state, policy),
         degraded_reasons: bounded(reasons),
         subsystems: bounded(rows),
+        selftest: None,
     }
 }
 
@@ -203,22 +225,16 @@ pub fn policy_facts(
 /// Builds the health detail sent with each check-in.
 pub type HealthSource = std::sync::Arc<dyn Fn() -> Option<HealthDetail> + Send + Sync>;
 
+pub mod selftest;
 pub mod subsystem;
 
-/// Where the health snapshot lives: `PALISADE_DATA_DIR` if set, the same
-/// directory the device identity uses; otherwise `%ProgramData%\Palisade\data`
-/// on Windows, and nowhere elsewhere (development builds keep no state).
+/// Health and update commit evidence share the enrolled identity's store.
+/// Outside Windows a health store requires an explicit data directory.
 pub fn data_dir(var: impl Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
-    if let Some(dir) = var("PALISADE_DATA_DIR").filter(|d| !d.is_empty()) {
-        return Some(std::path::PathBuf::from(dir));
-    }
-    if !cfg!(windows) {
+    if !cfg!(windows) && var("PALISADE_DATA_DIR").is_none() {
         return None;
     }
-    crate::config::install_path(var("ProgramData").as_deref().map(std::ffi::OsStr::new))
-        .ok()?
-        .parent()
-        .map(|p| p.join("data"))
+    crate::comms::data_dir(var).ok()
 }
 
 /// The health snapshot file in the agent's data directory, rewritten on

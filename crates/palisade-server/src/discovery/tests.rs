@@ -52,6 +52,7 @@ fn upload(source: DiscoverySource) -> Upload<'static> {
         at: at(100),
         device_name: None,
         csv_profile: None,
+        scan_key_sha256: None,
     }
 }
 
@@ -427,10 +428,16 @@ fn a_recommendation_with_unknown_provenance_fails_closed() {
 
 #[test]
 fn a_scan_identity_never_brings_a_trusted_signer() {
-    let id = Rec::pe(sha(5), "exe")
+    let mut id = Rec::pe(sha(5), "exe")
         .signed("Vendor", "Suite")
         .map()
         .clone();
+    for section in ["package", "installer"] {
+        id.insert(
+            section.into(),
+            serde_json::json!({"status":"computed","value":{"signature_valid":true}}),
+        );
+    }
     let scan = serde_json::json!({
         "schema": "palisade.offline-scan.v1",
         "scanned_at": "2026-11-24T00:00:00Z",
@@ -450,6 +457,7 @@ fn a_scan_identity_never_brings_a_trusted_signer() {
     assert_eq!(f.kind, Some(FileKind::Exe));
     assert_eq!(f.publisher, None);
     assert_eq!(f.signer_product, None);
+    assert!(!f.package_verified && !f.installer_verified);
     // Observed only: a scan records no runs.
     assert!(ev.executions.is_empty());
 }
@@ -692,6 +700,32 @@ async fn dev_routes_upload_list_and_recommend() {
 }
 
 #[tokio::test]
+async fn discovery_upload_requires_the_pinned_scan_key() {
+    use palisade_proto::discovery::scan::archive;
+
+    let app = dev().routes();
+    let doc = br#"{"schema":"palisade.offline-scan.v1","scanned_at":"2026-11-30T00:00:00Z","device":{"name":"LAB"},"entries":[]}"#;
+    let archive = archive::pack(doc, &Limits::DEFAULT).unwrap();
+    let uri = format!(
+        "/dev/v1/discovery/imports?source=offline_scan&file_name=scan.palscan&scan_key_sha256={}",
+        archive.key_sha256
+    );
+    let post = |body| Request::post(&uri).body(Body::from(body)).unwrap();
+    let other = archive::pack(doc, &Limits::DEFAULT).unwrap();
+    assert_eq!(
+        call(&app, post(other.bytes)).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        call(&app, post(doc.to_vec())).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (status, body) = call(&app, post(archive.bytes)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["import"]["sha256"], archive.file_sha256.to_string());
+}
+
+#[tokio::test]
 async fn dev_routes_refuse_bad_uploads() {
     let app = dev().routes();
     let post = |q: &str, body: &str| {
@@ -745,9 +779,88 @@ async fn dev_routes_refuse_bad_uploads() {
     )
     .await;
     assert_eq!(res.0, StatusCode::CREATED, "{}", res.1);
-    // Over the limit.
+    // Over the limit (both unannounced streaming body and declared Content-Length).
     let mut small = dev();
     small.limits.max_bytes = 4;
-    let (s, _) = call(&small.routes(), post("source=csv&file_name=a", "Timestamp")).await;
+    let small_app = small.routes();
+    let (s, _) = call(&small_app, post("source=csv&file_name=a", "Timestamp")).await;
     assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    let declared_req = Request::post("/dev/v1/discovery/imports?source=csv&file_name=a")
+        .header(axum::http::header::CONTENT_LENGTH, "1024")
+        .body(Body::from("ab"))
+        .unwrap();
+    let (s, _) = call(&small_app, declared_req).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn forwarded_http_ingest_tags_source_forwarded_and_triggers_imported_only_guardrail() {
+    use crate::recommend::guard::{self, Context, Destination, GuardId, Settings, Severity};
+
+    let state = dev();
+    let app = state.clone().routes();
+    let hash = hex(11);
+    let payload = format!(
+        "<134>1 2026-11-30T12:00:00Z EDGE-A collector - - - \
+         CEF:0|Collector|Sensor|1.0|3076|AppBlock|7|filePath=C:\\\\Tools\\\\app.exe fileHashSha256={hash} act=block\n\
+         <134>1 2026-11-30T12:00:01Z EDGE-B collector - - - \
+         CEF:0|Collector|Sensor|1.0|3076|AppBlock|7|filePath=C:\\\\Tools\\\\app.exe fileHashSha256={hash} act=block\n\
+         <134>1 2026-11-30T12:00:02Z EDGE-A collector - - - \
+         CEF:0|Collector|Sensor|1.0|3076|AppBlock|7|filePath=C:\\\\Tools\\\\app.exe fileHashSha256={hash} act=block\n\
+         <134>1 2026-11-30T12:00:03Z EDGE-B collector - - - \
+         CEF:0|Collector|Sensor|1.0|3076|AppBlock|7|filePath=C:\\\\Tools\\\\app.exe fileHashSha256={hash} act=block\n\
+         <134>1 2026-11-30T12:00:04Z EDGE-A collector - - - \
+         CEF:0|Collector|Sensor|1.0|3076|AppBlock|7|filePath=C:\\\\Tools\\\\app.exe fileHashSha256={hash} act=block\n\
+         <134>1 2026-11-30T12:00:05Z EDGE-B collector - - - \
+         CEF:0|Collector|Sensor|1.0|3076|AppBlock|7|filePath=C:\\\\Tools\\\\app.exe fileHashSha256={hash} act=block\n"
+    );
+
+    let req = Request::post("/dev/v1/ingest/forwarded")
+        .header("x-palisade-uploader", "syslog-relay")
+        .body(Body::from(payload))
+        .unwrap();
+    let (status, body) = call(&app, req).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["import"]["source"], "forwarded");
+    assert_eq!(body["import"]["items"], 6);
+
+    let (status, recs) = call(
+        &app,
+        Request::get("/dev/v1/discovery/recommendations")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recs}");
+    let rec = &recs["recommendations"][0];
+    assert_eq!(rec["sources"], serde_json::json!(["forwarded"]));
+    assert_eq!(rec["imported_only"], true);
+    assert_eq!(rec["auto_approvable"], false);
+    assert_eq!(rec["confidence"], confidence(DiscoverySource::Forwarded));
+
+    // Verify guardrail G019 holds forwarded-only evidence.
+    let items = state.imports.items(tenant()).await.unwrap();
+    let mut ev = Evidence::default();
+    let prov = merge(&mut ev, tenant(), &items);
+    let report = recommend_all(&ev);
+    let results = guard::check(
+        &report.recommendations[0],
+        &Context {
+            evidence: &ev,
+            current: None,
+            destination: &Destination::default(),
+            simulation: None,
+            catalogue: None,
+            malicious_files: None,
+            provenance: Some(&prov),
+            reference_baseline: None,
+        },
+        &Settings::default(),
+    );
+    assert!(
+        results
+            .iter()
+            .any(|r| r.id == GuardId::ImportedOnlyEvidence && r.severity == Severity::Hold),
+        "{results:?}"
+    );
 }

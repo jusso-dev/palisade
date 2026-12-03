@@ -129,11 +129,25 @@ pub enum EventType {
     PolicyModeChanged,
     /// `policy.native_diagnostic`: The OS reported a code integrity or rule-collection diagnostic.
     PolicyNativeDiagnostic,
+    /// `agent.chain_reset`: The device event hash chain was initialised or reset (for example after reinstall), signed by the device key.
+    AgentChainReset,
+    /// `agent.ingest.lagging`: Event-log ingestion fell behind due to queue depth or bookmark lag.
+    AgentIngestLagging,
+    /// `process.exited`: The OS reported that a process exited.
+    ProcessExited,
+    /// `identity.privilege.assigned`: Special privileges were assigned to a new logon (ISM-1509).
+    IdentityPrivilegeAssigned,
+    /// `identity.account.changed`: A user account was created, modified, enabled, disabled, deleted or had its password changed (ISM-1650).
+    IdentityAccountChanged,
+    /// `detection.service.changed`: An OS service was installed or had its startup configuration changed.
+    DetectionServiceChanged,
+    /// `script.host.activity`: A script interpreter logged module execution or host lifecycle activity (ISM-1623).
+    ScriptHostActivity,
 }
 
 impl EventType {
     /// Every registered type, in registry order.
-    pub const ALL: [Self; 61] = [
+    pub const ALL: [Self; 68] = [
         Self::ExecDecision,
         Self::LibraryDecision,
         Self::DriverDecision,
@@ -195,6 +209,13 @@ impl EventType {
         Self::LearningItem,
         Self::PolicyModeChanged,
         Self::PolicyNativeDiagnostic,
+        Self::AgentChainReset,
+        Self::AgentIngestLagging,
+        Self::ProcessExited,
+        Self::IdentityPrivilegeAssigned,
+        Self::IdentityAccountChanged,
+        Self::DetectionServiceChanged,
+        Self::ScriptHostActivity,
     ];
 
     /// The dotted name.
@@ -262,6 +283,13 @@ impl EventType {
             Self::LearningItem => "learning.item",
             Self::PolicyModeChanged => "policy.mode_changed",
             Self::PolicyNativeDiagnostic => "policy.native_diagnostic",
+            Self::AgentChainReset => "agent.chain_reset",
+            Self::AgentIngestLagging => "agent.ingest.lagging",
+            Self::ProcessExited => "process.exited",
+            Self::IdentityPrivilegeAssigned => "identity.privilege.assigned",
+            Self::IdentityAccountChanged => "identity.account.changed",
+            Self::DetectionServiceChanged => "detection.service.changed",
+            Self::ScriptHostActivity => "script.host.activity",
         }
     }
 
@@ -330,6 +358,13 @@ impl EventType {
             Self::LearningItem => Category::Policy,
             Self::PolicyModeChanged => Category::Policy,
             Self::PolicyNativeDiagnostic => Category::Policy,
+            Self::AgentChainReset => Category::Agent,
+            Self::AgentIngestLagging => Category::Agent,
+            Self::ProcessExited => Category::Execution,
+            Self::IdentityPrivilegeAssigned => Category::Identity,
+            Self::IdentityAccountChanged => Category::Identity,
+            Self::DetectionServiceChanged => Category::Detection,
+            Self::ScriptHostActivity => Category::Script,
         }
     }
 
@@ -398,6 +433,13 @@ impl EventType {
             Self::LearningItem => Severity::clamped(2),
             Self::PolicyModeChanged => Severity::clamped(5),
             Self::PolicyNativeDiagnostic => Severity::clamped(2),
+            Self::AgentChainReset => Severity::clamped(7),
+            Self::AgentIngestLagging => Severity::clamped(6),
+            Self::ProcessExited => Severity::clamped(1),
+            Self::IdentityPrivilegeAssigned => Severity::clamped(4),
+            Self::IdentityAccountChanged => Severity::clamped(5),
+            Self::DetectionServiceChanged => Severity::clamped(5),
+            Self::ScriptHostActivity => Severity::clamped(2),
         }
     }
 
@@ -466,6 +508,13 @@ impl EventType {
             Self::LearningItem => &[FieldSet::File, FieldSet::Learning],
             Self::PolicyModeChanged => &[FieldSet::ModeChange],
             Self::PolicyNativeDiagnostic => &[],
+            Self::AgentChainReset => &[FieldSet::Agent],
+            Self::AgentIngestLagging => &[FieldSet::Agent],
+            Self::ProcessExited => &[FieldSet::Process],
+            Self::IdentityPrivilegeAssigned => &[FieldSet::User],
+            Self::IdentityAccountChanged => &[FieldSet::Identity],
+            Self::DetectionServiceChanged => &[],
+            Self::ScriptHostActivity => &[],
         }
     }
 
@@ -534,6 +583,13 @@ impl EventType {
             Self::LearningItem => false,
             Self::PolicyModeChanged => false,
             Self::PolicyNativeDiagnostic => false,
+            Self::AgentChainReset => false,
+            Self::AgentIngestLagging => false,
+            Self::ProcessExited => false,
+            Self::IdentityPrivilegeAssigned => false,
+            Self::IdentityAccountChanged => false,
+            Self::DetectionServiceChanged => false,
+            Self::ScriptHostActivity => false,
         }
     }
 
@@ -602,6 +658,13 @@ impl EventType {
             Self::LearningItem => SchemaVersion::new(1, 5, 0),
             Self::PolicyModeChanged => SchemaVersion::new(1, 6, 0),
             Self::PolicyNativeDiagnostic => SchemaVersion::new(1, 8, 0),
+            Self::AgentChainReset => SchemaVersion::new(1, 9, 0),
+            Self::AgentIngestLagging => SchemaVersion::new(1, 9, 0),
+            Self::ProcessExited => SchemaVersion::new(1, 9, 0),
+            Self::IdentityPrivilegeAssigned => SchemaVersion::new(1, 9, 0),
+            Self::IdentityAccountChanged => SchemaVersion::new(1, 9, 0),
+            Self::DetectionServiceChanged => SchemaVersion::new(1, 9, 0),
+            Self::ScriptHostActivity => SchemaVersion::new(1, 9, 0),
         }
     }
 
@@ -670,6 +733,13 @@ impl EventType {
             Self::LearningItem => "A file seen during a learning window was learned, or put in the not-learned queue for a decision.",
             Self::PolicyModeChanged => "The device's enforcement mode changed.",
             Self::PolicyNativeDiagnostic => "The OS reported a code integrity or rule-collection diagnostic.",
+            Self::AgentChainReset => "The device event hash chain was initialised or reset (for example after reinstall), signed by the device key.",
+            Self::AgentIngestLagging => "Event-log ingestion fell behind due to queue depth or bookmark lag.",
+            Self::ProcessExited => "The OS reported that a process exited.",
+            Self::IdentityPrivilegeAssigned => "Special privileges were assigned to a new logon (ISM-1509).",
+            Self::IdentityAccountChanged => "A user account was created, modified, enabled, disabled, deleted or had its password changed (ISM-1650).",
+            Self::DetectionServiceChanged => "An OS service was installed or had its startup configuration changed.",
+            Self::ScriptHostActivity => "A script interpreter logged module execution or host lifecycle activity (ISM-1623).",
         }
     }
 }

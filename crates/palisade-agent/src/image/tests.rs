@@ -241,3 +241,246 @@ fn interrupted_seal_blocks_identity_until_cleanup_finishes() {
         IdentityState::SealedTemplate
     );
 }
+
+fn template_signals() -> MachineSignals {
+    MachineSignals {
+        machine_guid: Some(TEMPLATE.to_owned()),
+        smbios_uuid: Some("10000000-0000-0000-0000-000000000001".to_owned()),
+        machine_sid: Some("S-1-5-21-1000-2000-3000".to_owned()),
+        ad_computer_guid: Some("20000000-0000-0000-0000-000000000001".to_owned()),
+    }
+}
+
+#[test]
+fn multi_signal_clone_detection_requires_at_least_two_signals() {
+    let dir = temp("multi-signal");
+    let baseline = StaticCloneSignalProvider::new(template_signals());
+    record_identity_signals(&baseline, &dir.0).unwrap();
+
+    // 0 changed signals -> Normal.
+    let same = assess_clone(&baseline, &dir.0).unwrap();
+    assert_eq!(same.state, IdentityState::Normal);
+    assert!(!same.is_clone);
+    assert!(same.triggered.is_empty());
+
+    // 1 changed signal alone (e.g. SMBIOS UUID changed after motherboard swap
+    // or AD object GUID changed after domain rejoin) -> NOT classified as clone.
+    let one_change = StaticCloneSignalProvider::new(MachineSignals {
+        smbios_uuid: Some("99999999-0000-0000-0000-000000000009".to_owned()),
+        ..template_signals()
+    });
+    let single = assess_clone(&one_change, &dir.0).unwrap();
+    assert_eq!(single.state, IdentityState::Normal);
+    assert!(!single.is_clone);
+    assert_eq!(single.triggered, vec![CloneSignal::SmbiosUuidChanged]);
+
+    // 2 changed signals without seal (SMBIOS UUID + AD computer GUID, even if
+    // the VDI platform preserved the machine SID) -> CopiedIdentity clone.
+    let two_changes = StaticCloneSignalProvider::new(MachineSignals {
+        smbios_uuid: Some("99999999-0000-0000-0000-000000000009".to_owned()),
+        ad_computer_guid: Some("88888888-0000-0000-0000-000000000008".to_owned()),
+        ..template_signals()
+    });
+    let copied = assess_clone(&two_changes, &dir.0).unwrap();
+    assert_eq!(copied.state, IdentityState::CopiedIdentity);
+    assert!(copied.is_clone);
+    assert_eq!(
+        copied.triggered,
+        vec![
+            CloneSignal::SmbiosUuidChanged,
+            CloneSignal::AdComputerGuidChanged,
+        ]
+    );
+    assert!(copied.triggered.len() >= MIN_CLONE_SIGNALS);
+
+    // 3 changed signals -> CopiedIdentity clone with all three reported.
+    let three_changes = StaticCloneSignalProvider::new(MachineSignals {
+        smbios_uuid: Some("99999999-0000-0000-0000-000000000009".to_owned()),
+        machine_sid: Some("S-1-5-21-9000-8000-7000".to_owned()),
+        ad_computer_guid: Some("88888888-0000-0000-0000-000000000008".to_owned()),
+        ..template_signals()
+    });
+    let all_changed = assess_clone(&three_changes, &dir.0).unwrap();
+    assert_eq!(all_changed.state, IdentityState::CopiedIdentity);
+    assert!(all_changed.is_clone);
+    assert_eq!(all_changed.triggered.len(), 3);
+}
+
+#[test]
+fn sealed_template_with_one_hardware_change_is_a_clone_and_reidentifies() {
+    let dir = temp("multi-signal-sealed");
+    let template = StaticCloneSignalProvider::new(template_signals());
+    write_sealed_signals(&template, &dir.0).unwrap();
+
+    // Template rebooted before capture: only SealFlagPresent (1 signal) -> SealedTemplate.
+    let rebooted = assess_clone(&template, &dir.0).unwrap();
+    assert_eq!(rebooted.state, IdentityState::SealedTemplate);
+    assert!(!rebooted.is_clone);
+    assert_eq!(rebooted.triggered, vec![CloneSignal::SealFlagPresent]);
+
+    // Clone with only SMBIOS UUID changed + SealFlagPresent (2 signals) -> FirstBootClone.
+    let clone = StaticCloneSignalProvider::new(MachineSignals {
+        smbios_uuid: Some("AAAAAAAA-0000-0000-0000-000000000001".to_owned()),
+        ..template_signals()
+    });
+    let first_boot = assess_clone(&clone, &dir.0).unwrap();
+    assert_eq!(first_boot.state, IdentityState::FirstBootClone);
+    assert!(first_boot.is_clone);
+    assert_eq!(
+        first_boot.triggered,
+        vec![CloneSignal::SmbiosUuidChanged, CloneSignal::SealFlagPresent]
+    );
+
+    // Finish re-identification: seal marker removed, new baseline recorded.
+    finish_reidentify_signals(&clone, &dir.0).unwrap();
+    assert!(!dir.0.join(SEAL_FILE).exists());
+    let settled = assess_clone(&clone, &dir.0).unwrap();
+    assert_eq!(settled.state, IdentityState::Normal);
+    assert!(!settled.is_clone);
+}
+
+#[test]
+fn multi_signal_fails_closed_when_signals_are_unreadable() {
+    let dir = temp("multi-signal-unreadable");
+    let template = StaticCloneSignalProvider::new(template_signals());
+    record_identity_signals(&template, &dir.0).unwrap();
+
+    let empty = StaticCloneSignalProvider::new(MachineSignals::default());
+    let assessed = assess_clone(&empty, &dir.0).unwrap();
+    assert!(matches!(assessed.state, IdentityState::Unknown(_)));
+    assert!(!assessed.is_clone);
+    assert!(!assessed.state.may_enrol());
+    assert!(!assessed.state.identity_usable());
+    assert!(write_sealed_signals(&empty, &dir.0).is_err());
+    assert!(record_identity_signals(&empty, &dir.0).is_err());
+}
+
+#[test]
+fn registry_clone_signal_provider_reads_all_signals_including_binary_sid() {
+    let mut reg = MockRegistry::new();
+    reg.set_value(
+        Hive::LocalMachine,
+        os_keys::CRYPTOGRAPHY,
+        "MachineGuid",
+        RegistryValue::String(TEMPLATE.to_owned()),
+    );
+    reg.set_value(
+        Hive::LocalMachine,
+        os_keys::HARDWARE_CONFIG,
+        "LastConfig",
+        RegistryValue::String("{ABCDEF01-2345-6789-ABCD-EF0123456789}".to_owned()),
+    );
+    // Construct a Windows PolAccountDomS-like binary blob: 16-byte header + raw
+    // S-1-5-21-100-200-300 SID (24 bytes).
+    let mut blob = vec![0x18u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    blob.extend_from_slice(&[1, 4, 0, 0, 0, 0, 0, 5]);
+    blob.extend_from_slice(&21u32.to_le_bytes());
+    blob.extend_from_slice(&100u32.to_le_bytes());
+    blob.extend_from_slice(&200u32.to_le_bytes());
+    blob.extend_from_slice(&300u32.to_le_bytes());
+    reg.set_value(
+        Hive::LocalMachine,
+        os_keys::ACCOUNT_DOMAIN_SID,
+        "",
+        RegistryValue::Binary(blob),
+    );
+    reg.set_value(
+        Hive::LocalMachine,
+        os_keys::NETLOGON_PARAMETERS,
+        "ComputerObjectGuid",
+        RegistryValue::String("{11112222-3333-4444-5555-666677778888}".to_owned()),
+    );
+
+    let provider = RegistryCloneSignalProvider::new(&reg);
+    let signals = provider.read_signals();
+    assert_eq!(signals.machine_guid.as_deref(), Some(TEMPLATE));
+    assert_eq!(
+        signals.smbios_uuid.as_deref(),
+        Some("abcdef01-2345-6789-abcd-ef0123456789")
+    );
+    assert_eq!(signals.machine_sid.as_deref(), Some("S-1-5-21-100-200-300"));
+    assert_eq!(
+        signals.ad_computer_guid.as_deref(),
+        Some("11112222-3333-4444-5555-666677778888")
+    );
+}
+
+#[test]
+fn vdi_profile_detects_policy_os_hints_identity_modes_and_clamps_timeout() {
+    use palisade_policy::model::{VdiIdentityMode, VdiSettings};
+    use std::time::Duration;
+
+    // Default host with no policy and no OS hints -> persistent.
+    let empty_reg = MockRegistry::new();
+    let provider = RegistryVdiHintProvider::new(&empty_reg, |_| None);
+    let profile = detect_vdi_profile(None, &provider);
+    assert!(!profile.non_persistent);
+    assert!(profile.hints.is_empty());
+    assert_eq!(profile.identity_mode, VdiIdentityMode::PerClone);
+    assert_eq!(profile.logoff_flush_timeout, DEFAULT_LOGOFF_FLUSH_TIMEOUT);
+    assert_eq!(profile.persistent_id, None);
+
+    // OS hints trigger non-persistent detection even without policy.
+    let mut reg = MockRegistry::new();
+    reg.set_value(
+        Hive::LocalMachine,
+        os_keys::VHD_BOOT,
+        "NativeVhdBoot",
+        RegistryValue::Dword(1),
+    );
+    reg.set_value(
+        Hive::LocalMachine,
+        os_keys::SVC_RDV_GUEST_AGENT,
+        "Start",
+        RegistryValue::Dword(2),
+    );
+    let provider = RegistryVdiHintProvider::new(&reg, |k| {
+        (k == VDI_PERSISTENT_ID_ENV).then(|| "pool-vm-042".to_owned())
+    });
+    let settings = VdiSettings {
+        non_persistent: true,
+        identity_mode: VdiIdentityMode::ReuseByPersistentId,
+        stale_after_hours: 12,
+        logoff_flush_timeout_secs: 99, // clamped to 10 s
+    };
+    let profile = detect_vdi_profile(Some(&settings), &provider);
+    assert!(profile.non_persistent);
+    assert_eq!(
+        profile.hints,
+        vec![
+            VdiHint::PolicyEnabled,
+            VdiHint::DifferencingVhdBoot,
+            VdiHint::VdiGuestAgentService,
+        ]
+    );
+    assert_eq!(profile.identity_mode, VdiIdentityMode::ReuseByPersistentId);
+    assert_eq!(profile.logoff_flush_timeout, Duration::from_secs(10));
+    assert_eq!(profile.persistent_id.as_deref(), Some("pool-vm-042"));
+
+    // Registry persistent ID overrides environment variable.
+    reg.set_value(
+        Hive::LocalMachine,
+        os_keys::AGENT_SETTINGS,
+        "VdiPersistentId",
+        RegistryValue::String("reg-persistent-7".to_owned()),
+    );
+    let provider_reg = RegistryVdiHintProvider::new(&reg, |k| {
+        (k == VDI_PERSISTENT_ID_ENV).then(|| "env-ignored".to_owned())
+    });
+    let profile_reg = detect_vdi_profile(Some(&settings), &provider_reg);
+    assert_eq!(
+        profile_reg.persistent_id.as_deref(),
+        Some("reg-persistent-7")
+    );
+
+    // ReuseByHostname omits persistent_id.
+    let by_host = VdiSettings {
+        identity_mode: VdiIdentityMode::ReuseByHostname,
+        logoff_flush_timeout_secs: 6,
+        ..settings
+    };
+    let profile_host = detect_vdi_profile(Some(&by_host), &provider_reg);
+    assert_eq!(profile_host.identity_mode, VdiIdentityMode::ReuseByHostname);
+    assert_eq!(profile_host.logoff_flush_timeout, Duration::from_secs(6));
+    assert_eq!(profile_host.persistent_id, None);
+}

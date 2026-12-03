@@ -21,6 +21,8 @@
 //!   part of the agent.
 //! - [`scan`]: an offline baseline, the `palisade.offline-scan.v1` file an
 //!   air-gapped scan produces.
+//! - [`forwarded`]: events forwarded over syslog/CEF/LEEF or HTTP from
+//!   external collectors, tagged [`DiscoverySource::Forwarded`].
 //!
 //! # What an item may claim
 //!
@@ -44,15 +46,38 @@
 
 pub mod csv;
 pub mod evtx;
+pub mod forwarded;
 pub mod osquery;
 pub mod scan;
 
 use std::fmt;
+use std::io::Read;
 
 use serde::{Deserialize, Serialize};
 
 use crate::comms::repo::IdentityContent;
-use crate::events::{Sha1Hex, Sha256Hex, Timestamp};
+use crate::events::{Event, Sha1Hex, Sha256Hex, SourceKind, Timestamp};
+
+/// Label key stamped onto canonical events arriving via forwarded ingest
+/// (inbound syslog or HTTP collector endpoints, #73).
+pub const FORWARDED_SOURCE_LABEL_KEY: &str = "discovery.source";
+/// Label value paired with [`FORWARDED_SOURCE_LABEL_KEY`] for forwarded events.
+pub const FORWARDED_SOURCE_LABEL_VALUE: &str = "forwarded";
+
+/// Returns `true` when `event` arrived via forwarded ingest rather than a
+/// live Palisade endpoint agent (either explicitly tagged
+/// `discovery.source=forwarded` or marked [`SourceKind::ThirdParty`]).
+#[must_use]
+pub fn is_forwarded_event(event: &Event) -> bool {
+    let tagged = event.labels.as_map().iter().any(|(k, v)| {
+        k.as_str() == FORWARDED_SOURCE_LABEL_KEY && v.as_str() == FORWARDED_SOURCE_LABEL_VALUE
+    });
+    let third_party = event
+        .source
+        .as_ref()
+        .is_some_and(|s| s.kind == SourceKind::ThirdParty);
+    tagged || third_party
+}
 
 /// Where an imported item came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -66,11 +91,19 @@ pub enum DiscoverySource {
     Osquery,
     /// An offline baseline scan.
     OfflineScan,
+    /// Events forwarded over syslog/CEF or HTTP from external collectors.
+    Forwarded,
 }
 
 impl DiscoverySource {
     /// Every source.
-    pub const ALL: [Self; 4] = [Self::Evtx, Self::Csv, Self::Osquery, Self::OfflineScan];
+    pub const ALL: [Self; 5] = [
+        Self::Evtx,
+        Self::Csv,
+        Self::Osquery,
+        Self::OfflineScan,
+        Self::Forwarded,
+    ];
 
     /// The text form, as stored.
     #[must_use]
@@ -80,6 +113,7 @@ impl DiscoverySource {
             Self::Csv => "csv",
             Self::Osquery => "osquery",
             Self::OfflineScan => "offline_scan",
+            Self::Forwarded => "forwarded",
         }
     }
 
@@ -359,6 +393,39 @@ fn check_size(data: &[u8], limits: &Limits) -> Result<(), ImportError> {
         return Err(ImportError::TooLarge(data.len()));
     }
     Ok(())
+}
+
+/// Reads an untrusted stream up to [`Limits::max_bytes`], failing closed
+/// with [`ImportError::TooLarge`] as soon as one extra byte is observed so
+/// callers never buffer unbounded uploads in memory.
+///
+/// # Errors
+///
+/// [`ImportError::TooLarge`] when the stream yields more than
+/// `limits.max_bytes` bytes, or [`ImportError::Format`] on an I/O read error.
+pub fn read_bounded<R: Read>(reader: R, limits: &Limits) -> Result<Vec<u8>, ImportError> {
+    let cap_u64 = u64::try_from(limits.max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut out = Vec::new();
+    let mut chunk = [0_u8; 16 * 1024];
+    let mut limited = reader.take(cap_u64);
+    loop {
+        let n = limited
+            .read(&mut chunk)
+            .map_err(|e| ImportError::Format(format!("read failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let next_len = out.len().saturating_add(n);
+        if next_len > limits.max_bytes {
+            return Err(ImportError::TooLarge(next_len));
+        }
+        if let Some(slice) = chunk.get(..n) {
+            out.extend_from_slice(slice);
+        }
+    }
+    Ok(out)
 }
 
 /// The longest path kept, in characters.

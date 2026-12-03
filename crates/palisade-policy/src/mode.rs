@@ -68,7 +68,10 @@
 //! every prior mode.
 
 pub mod events;
+pub mod implicit_baseline;
+pub mod initial_learning;
 pub mod machine;
+pub mod rollout;
 pub mod time_box;
 
 use crate::model::{

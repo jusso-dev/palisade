@@ -48,6 +48,33 @@ pub struct SignatureSettings {
     pub revocation: RevocationSet,
 }
 
+impl SignatureSettings {
+    /// Build both trust stores and the offline revocation set before activating a policy.
+    pub(crate) fn from_file_signing(
+        settings: &palisade_policy::model::file_signing::FileSigningSettings,
+    ) -> std::result::Result<Self, String> {
+        let material = settings.decode()?;
+        let mut result = Self::default();
+        for (purpose, roots, trust) in [
+            ("code_roots", material.code_roots, &mut result.trust),
+            ("tsa_roots", material.tsa_roots, &mut result.tsa_trust),
+        ] {
+            for (index, der) in roots.iter().enumerate() {
+                let label = format!("{purpose}[{index}]");
+                trust
+                    .add_anchor(&label, der)
+                    .map_err(|e| format!("{label}: {e}"))?;
+            }
+        }
+        for (index, der) in material.crls.iter().enumerate() {
+            let crl = palisade_fileid::authenticode::Crl::from_der(der)
+                .map_err(|e| format!("crls[{index}]: {e}"))?;
+            result.revocation.add_crl(crl).ok_or("too many CRLs")?;
+        }
+        Ok(result)
+    }
+}
+
 /// Signature lookup and chain validation through `palisade_fileid`.
 ///
 /// Fail closed (ADR 0018):

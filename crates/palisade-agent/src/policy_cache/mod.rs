@@ -51,14 +51,17 @@ pub mod verify;
 pub(crate) mod tests;
 
 use std::{
+    collections::VecDeque,
     fmt, io,
     sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 
 use arc_swap::ArcSwap;
 use palisade_policy::{
     bundle::{self, BundleLimits, Header},
     engine::{self, Engine, EngineConfig, Outcome, Request},
+    lifecycle::counters::{Counters, HitReport},
     scope::CompiledProfiles,
 };
 use palisade_proto::{
@@ -71,6 +74,8 @@ use palisade_proto::{
         stale::{self, StaleAfter, Staleness},
     },
 };
+
+use crate::platform::SignatureSettings;
 
 pub use builtin::{AgentFacts, Builtin, Enforcement, SelfPin};
 pub use events::{BoundedSink, Detail, PolicyEvent, PolicyEventSink, Tamper};
@@ -108,11 +113,82 @@ pub struct CacheSetup {
     pub engine: EngineConfig,
 }
 
+/// Storage ownership and signed bundle scope from an enrolled identity or offline anchor.
+#[derive(Clone, Copy)]
+pub(crate) struct PolicyOwner {
+    pub(crate) target: Target,
+    pub(crate) clone: Option<(
+        palisade_proto::events::HostId,
+        crate::comms::identity::ClonePolicy,
+    )>,
+}
+
+impl From<&crate::comms::identity::Identity> for PolicyOwner {
+    fn from(id: &crate::comms::identity::Identity) -> Self {
+        Self {
+            target: Target {
+                tenant: id.tenant,
+                scope: palisade_proto::policy_bundle::Scope::Group(id.group),
+            },
+            clone: id.clone_policy.map(|policy| (id.device, policy)),
+        }
+    }
+}
+
+impl CacheSetup {
+    pub(crate) fn installed(
+        data: &std::path::Path,
+        owner: PolicyOwner,
+        trust: SharedTrust,
+        config: crate::config::PolicyConfig,
+        encrypt: bool,
+        events: Arc<dyn PolicyEventSink>,
+        protector: &dyn Fn() -> std::io::Result<Box<dyn Protector>>,
+    ) -> std::io::Result<Self> {
+        let dir = owner.clone.map_or_else(
+            || data.to_owned(),
+            |(id, _)| crate::comms::identity::clone_cache_dir(data, id),
+        );
+        let record_protector = protector()?;
+        let key = if owner.clone.is_some() {
+            crate::tamper::keys::existing_record_key(&dir, record_protector.as_ref())?
+        } else {
+            crate::tamper::keys::record_key(&dir, record_protector.as_ref())?
+        };
+        let store = PolicyStore::for_enrolment(
+            &dir.join("policy"),
+            encrypt || owner.clone.is_some(),
+            protector()?,
+        )?
+        .with_clone_policy(owner.clone.map(|(_, policy)| policy));
+        let records = ProtectedRecordStore::for_device(
+            &dir.join("record"),
+            record_protector,
+            owner.clone.map(|(id, _)| id),
+        )?;
+        Ok(Self {
+            target: owner.target,
+            store,
+            records: Box::new(records),
+            key,
+            verifier: Box::new(SignedEnvelopes::new(trust)),
+            facts: AgentFacts::installed(config.enforcement_strategy),
+            mode: config.effective_mode(),
+            stale_after: config.stale_after(),
+            events,
+            engine: EngineConfig::default(),
+        })
+    }
+}
+
 /// The policy that decides, with what is known about it.
 #[derive(Debug)]
 pub struct Active {
+    pub(crate) learning_activation: Option<crate::learning::LearningActivation>,
+    pub(crate) file_signing: Option<Box<SignatureSettings>>,
     diagnostic_window: Option<palisade_policy::model::diagnostics::DiagnosticWindow>,
     engine: Engine,
+    counters: Counters,
     load: Load,
     header: Option<Header>,
     sections: Option<bundle::SectionHashes>,
@@ -140,14 +216,18 @@ impl Active {
             }), config)
             .expect("the built-in policies build")
         });
+        let counters = engine.snapshot().evaluator().counters();
         Self {
+            learning_activation: None,
             engine,
+            counters,
             load: match which {
                 Builtin::FirstInstall => Load::FirstInstall,
                 Builtin::Emergency => Load::Emergency,
             },
             header: None,
             diagnostic_window: None,
+            file_signing: None,
             sections: None,
             profiles: None,
             file: None,
@@ -160,9 +240,21 @@ impl Active {
         self.diagnostic_window
     }
 
+    fn hit_report(&self, now: Timestamp) -> Option<HitReport> {
+        let hash = self.bundle_sha256()?;
+        let mut report = self.counters.report(policy_timestamp(now));
+        report.bundle_hash = Some(hash.to_string());
+        Some(report)
+    }
+
     /// The engine.
     pub const fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// Lock-free per-rule hit counters for this active policy revision (#40, #63).
+    pub const fn counters(&self) -> &Counters {
+        &self.counters
     }
 
     /// What is running: which file, or which built-in policy.
@@ -203,6 +295,20 @@ impl Active {
     /// location tracker (#38). `None` for a built-in policy.
     pub const fn profiles(&self) -> Option<&CompiledProfiles> {
         self.profiles.as_ref()
+    }
+
+    /// The exact library versions shipped in this active policy. Diagnostics
+    /// rebuild them on demand from the same immutable bytes the engine loaded.
+    pub(crate) fn inlined_sets(&self) -> Result<bundle::BundleSets, String> {
+        if self.bundle().is_none() {
+            return Ok(bundle::BundleSets::default());
+        }
+        let bytes = self
+            .bundle_bytes()
+            .ok_or("active policy bundle bytes are unavailable")?;
+        let bundle = bundle::PolicyBundle::decode(bytes, &BundleLimits::DEFAULT)
+            .map_err(|e| format!("cannot read active policy library sets: {e}"))?;
+        Ok(bundle::BundleSets::new(&bundle))
     }
 
     /// The validated policy.
@@ -348,6 +454,9 @@ pub enum Reverified {
     Reloaded(StartupReport),
 }
 
+/// Maximum policy-change hit reports queued while offline.
+const MAX_PENDING_HIT_REPORTS: usize = 16;
+
 /// State changed only under the activation lock.
 #[derive(Debug)]
 struct Locked {
@@ -363,6 +472,9 @@ struct Locked {
     last_received: Option<Timestamp>,
     last_rejection: Option<Rejection>,
     advertised: Option<u64>,
+    /// Final per-rule hit reports captured when a previous policy revision was
+    /// swapped out and awaiting server upload (#40, #63).
+    pending_hits: VecDeque<HitReport>,
 }
 
 /// The policy cache. `Send + Sync`; share it in an `Arc`.
@@ -423,6 +535,7 @@ impl PolicyCache {
                 last_received: None,
                 last_rejection: None,
                 advertised: None,
+                pending_hits: VecDeque::new(),
             }),
             setup: cell,
             signature_notice: None,
@@ -531,6 +644,46 @@ impl PolicyCache {
     /// decision, so the decision and its stamp come from the same policy.
     pub fn current(&self) -> Arc<Active> {
         self.active.load_full()
+    }
+
+    /// Drains any pending rule-hit reports captured on policy changes (#40, #63).
+    pub fn take_pending_hit_reports(&self) -> Vec<HitReport> {
+        self.lock().pending_hits.drain(..).collect()
+    }
+
+    /// Re-queues rule-hit reports that could not yet be delivered to the
+    /// server, preserving order within `MAX_PENDING_HIT_REPORTS`.
+    pub fn requeue_hit_reports(&self, reports: Vec<HitReport>) {
+        let mut locked = self.lock();
+        for report in reports.into_iter().rev() {
+            if locked.pending_hits.len() >= MAX_PENDING_HIT_REPORTS {
+                locked.pending_hits.pop_back();
+            }
+            locked.pending_hits.push_front(report);
+        }
+    }
+
+    /// Takes a periodic [`HitReport`] from the currently active policy bundle
+    /// at `now`, advancing its `hits_since_report` watermark. Returns `None`
+    /// while running a built-in policy. Empty reports establish observation coverage.
+    pub fn report_current_hits(&self, now: Timestamp) -> Option<HitReport> {
+        self.current().hit_report(now)
+    }
+
+    /// Periodic rule-hit upload interval from active policy governance
+    /// (`counter_report_hours`, default 24 hours; #40, #63).
+    #[must_use]
+    pub fn counter_report_interval(&self) -> Duration {
+        let hours = self
+            .current()
+            .policy()
+            .policy()
+            .document()
+            .policy
+            .governance
+            .counter_report_hours
+            .max(1);
+        Duration::from_secs(u64::from(hours).saturating_mul(3600))
     }
 
     fn lock(&self) -> MutexGuard<'_, Locked> {
@@ -667,12 +820,8 @@ impl PolicyCache {
         {
             return false;
         }
-        let mut candidate = Candidate::from_bytes(
-            Arc::from(active),
-            &*setup.verifier,
-            now,
-            EffectiveMode::ENFORCE,
-        );
+        let mut candidate =
+            Candidate::from_bytes(Arc::from(active), setup, now, EffectiveMode::ENFORCE);
         matches!(select::pending(candidate.examination.examined, setup.target, known,
             state.loadable_active, EffectiveMode::ENFORCE),
             Ok(PendingOutcome::Activate(plan)) if plan.bundle.version > known.floor())
@@ -702,14 +851,14 @@ impl PolicyCache {
                 Some(Err(()))
             }
         };
-        let examine = |read| Candidate::examine(read, &*setup.verifier, now, setup.mode);
+        let examine = |read| Candidate::examine(read, setup, now, setup.mode);
         let mut active = examine(read(CacheFile::Active));
         let mut previous = examine(read(CacheFile::Previous));
 
         // Decode only what `select` chose. A bundle that does not decode,
         // validate or compile is refused as unsupported, and the choice is
         // made again; each round refuses one more file, so this ends.
-        let (selection, chosen) = loop {
+        let (mut selection, chosen) = loop {
             let selection = select::startup(&Startup {
                 target: setup.target,
                 record: &record,
@@ -731,6 +880,11 @@ impl PolicyCache {
             }
         };
 
+        if selection.load == Load::FirstInstall && setup.store.clone_policy.is_some() {
+            selection.load = Load::Emergency;
+            selection.findings.push(Finding::EmergencyLoaded);
+            selection.rapid_check_in = true;
+        }
         if selection.rewrite_record
             && let Err(e) = setup.records.write(&selection.record.seal(&setup.key))
         {
@@ -756,6 +910,7 @@ impl PolicyCache {
             last_received: next.header.map(|h| clamp_timestamp(h.generated_at)),
             last_rejection: None,
             advertised: locked.advertised,
+            pending_hits: std::mem::take(&mut locked.pending_hits),
         };
         self.active.store(Arc::new(next));
         self.notify_signature(setup, selection.load);
@@ -822,8 +977,7 @@ impl PolicyCache {
         file: &[u8],
         now: Timestamp,
     ) -> Result<Activated, ActivateError> {
-        let mut candidate =
-            Candidate::from_bytes(Arc::from(file), &*setup.verifier, now, setup.mode);
+        let mut candidate = Candidate::from_bytes(Arc::from(file), setup, now, setup.mode);
         // Step 1: every check, then the version against the floor and the
         // running `active`.
         let plan = match select::pending(
@@ -894,8 +1048,19 @@ impl PolicyCache {
             bundle: plan.bundle,
             signed: plan.signed,
         };
-        self.active
-            .store(Arc::new(compiled.into_active(load, candidate.clone_file())));
+        let mut active = compiled.into_active(load, candidate.clone_file());
+        // A restart, fallback or same-version repair cannot attest that an
+        // earlier trigger never fired. Only a signed advance starts a witness.
+        if plan.signed && plan.bundle.version > record.floor() {
+            active.learning_activation = Some(crate::learning::LearningActivation::new(now));
+        }
+        let prev = self.active.swap(Arc::new(active));
+        if let Some(final_report) = prev.hit_report(now) {
+            if locked.pending_hits.len() >= MAX_PENDING_HIT_REPORTS {
+                locked.pending_hits.pop_front();
+            }
+            locked.pending_hits.push_back(final_report);
+        }
         self.notify_signature(setup, load);
         if !plan.signed {
             self.emit(Detail::Finding(Finding::LoadedUnsigned));
@@ -958,6 +1123,11 @@ impl PolicyCache {
 
     /// The policy status at `now` (trusted time, #220).
     pub fn status(&self, now: Timestamp) -> PolicyStatus {
+        self.status_and_active(now).0
+    }
+
+    /// Diagnostics and evaluating engine for the same installed generation.
+    pub(crate) fn status_and_active(&self, now: Timestamp) -> (PolicyStatus, Arc<Active>) {
         let locked = self.lock();
         let current = self.current();
         let staleness = match (current.header, locked.last_received) {
@@ -969,7 +1139,7 @@ impl PolicyCache {
             )),
             _ => None,
         };
-        PolicyStatus {
+        let status = PolicyStatus {
             load: current.load,
             mode: current.policy().policy().document().policy.mode,
             staleness,
@@ -979,7 +1149,8 @@ impl PolicyCache {
             enforcement: locked
                 .storage_failure
                 .unwrap_or(self.agent_facts().enforcement),
-        }
+        };
+        (status, current)
     }
 
     /// Re-verifies the running bundle (#326): its bytes in memory against
@@ -1091,12 +1262,12 @@ struct Candidate {
 impl Candidate {
     fn examine(
         read: Option<Result<Arc<[u8]>, ()>>,
-        verifier: &dyn EnvelopeVerifier,
+        setup: &CacheSetup,
         now: Timestamp,
         mode: EffectiveMode,
     ) -> Option<Self> {
         Some(match read? {
-            Ok(file) => Self::from_bytes(file, verifier, now, mode),
+            Ok(file) => Self::from_bytes(file, setup, now, mode),
             Err(()) => Self {
                 file: None,
                 examination: Examination::UNREADABLE,
@@ -1106,11 +1277,23 @@ impl Candidate {
 
     fn from_bytes(
         file: Arc<[u8]>,
-        verifier: &dyn EnvelopeVerifier,
+        setup: &CacheSetup,
         now: Timestamp,
         mode: EffectiveMode,
     ) -> Self {
-        let examination = verifier.examine(&file, now, mode);
+        let mut examination = setup.verifier.examine(&file, now, mode);
+        if let Some(head) = setup.store.clone_policy.and_then(|policy| policy.head)
+            && let Examined::Parsed {
+                meta,
+                signature_valid,
+                ..
+            } = examination.examined
+            && (meta.version < head.version
+                || (meta.version == head.version
+                    && (meta.sha256 != head.bundle_hash || !signature_valid)))
+        {
+            examination = Examination::UNREADABLE;
+        }
         Self {
             file: Some(file),
             examination,
@@ -1149,7 +1332,20 @@ impl Candidate {
         .map_err(|e| {
             tracing::warn!(error = %e, "a verified policy bundle does not load");
         })?;
+        let file_signing = loaded
+            .policy()
+            .document()
+            .policy
+            .settings
+            .file_signing
+            .as_ref()
+            .map(SignatureSettings::from_file_signing)
+            .transpose()
+            .map_err(|error| {
+                tracing::warn!(%error, "invalid file-signing material");
+            })?;
         Ok(Compiled {
+            file_signing: file_signing.map(Box::new),
             header: *loaded.header(),
             sections: loaded.sections(),
             profiles: loaded.profiles().clone(),
@@ -1171,6 +1367,7 @@ impl Candidate {
 
 /// A bundle loaded and compiled, not yet running.
 struct Compiled {
+    file_signing: Option<Box<SignatureSettings>>,
     engine: Engine,
     header: Header,
     profiles: CompiledProfiles,
@@ -1180,9 +1377,11 @@ struct Compiled {
 impl Compiled {
     fn into_active(self, load: Load, file: Option<(Arc<[u8]>, std::ops::Range<usize>)>) -> Active {
         // Tolerated unsigned and previous bundles can still enforce policy.
-        // Only the current verified bundle may raise diagnostic verbosity.
+        // Only the current verified bundle supplies file trust or raises diagnostic verbosity.
+        let mut file_signing = None;
         let mut diagnostic_window = None;
         if matches!(load, Load::Active { signed: true, .. }) {
+            file_signing = self.file_signing;
             let snapshot = self.engine.snapshot();
             let settings = &snapshot.policy().document().policy.settings;
             diagnostic_window =
@@ -1193,9 +1392,13 @@ impl Compiled {
                 window.ends_at = window.ends_at.min(expiry);
             }
         }
+        let counters = self.engine.snapshot().evaluator().counters();
         Active {
+            learning_activation: None,
+            file_signing,
             diagnostic_window,
             engine: self.engine,
+            counters,
             load,
             header: Some(self.header),
             sections: Some(self.sections),
@@ -1203,6 +1406,10 @@ impl Compiled {
             file,
         }
     }
+}
+
+fn policy_timestamp(ts: Timestamp) -> palisade_policy::model::Timestamp {
+    palisade_policy::model::Timestamp(ts.unix_micros().div_euclid(1_000_000))
 }
 
 /// `clock`'s UTC time as a [`Timestamp`], clamped to the representable

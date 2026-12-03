@@ -23,6 +23,7 @@ fn facts() -> DeviceFacts {
         macs: BoundedVec::new(vec![Text::new("aa:bb:cc:dd:ee:ff").unwrap()]).unwrap(),
         domain: None,
         agent_version: Text::new("0.1.0").unwrap(),
+        server_roles: BoundedVec::default(),
     }
 }
 
@@ -34,6 +35,7 @@ fn payload(key: &LeafKey) -> EnrolPayload {
         nonce: Base64::new(vec![7; 32]).unwrap(),
         created_at: Timestamp::from_unix_micros(1_795_478_400_000_000).unwrap(),
         facts: facts(),
+        escrowed_secret: None,
     }
 }
 
@@ -137,9 +139,16 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: None,
         update_report: None,
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
+        server_roles: BoundedVec::default(),
     };
     let json = serde_json::to_string(&check_in).unwrap();
     assert!(!json.contains("\"mode\""), "{json}");
@@ -154,6 +163,7 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
             status: palisade_policy::mode::ProtectionStatus::Learning,
             until: Some(Timestamp::from_unix_micros(7_200_000_000).unwrap()),
             time_box_held: false,
+            class_defaults: None,
         }),
         ..check_in.clone()
     };
@@ -179,6 +189,11 @@ fn check_in_round_trips_and_the_interval_is_clamped() {
         commands: BoundedVec::default(),
         revoked_unlock_nonces: BoundedVec::default(),
         update_offer: None,
+        revocation_version: 0,
+        quarantined: false,
+        cli_lockout_reset_id: None,
+        release_command: None,
+        resync_health: false,
     };
     assert_eq!(reply.interval_s(), MIN_CHECKIN_INTERVAL_S);
     reply.next_checkin_s = u32::MAX;
@@ -473,6 +488,54 @@ fn an_event_batch_envelope_is_strict_and_bounded() {
 }
 
 #[test]
+fn compact_batches_preserve_literal_gaps_and_refuse_damaged_or_oversized_expansions() {
+    use super::ingest::summary_chain::{encode, expand};
+    use crate::secrets::sha256_hex;
+    let first = event_json(0);
+    let literal_gap = event_json(11);
+    let linked = event_json(12).replace(
+        &"ab".repeat(32),
+        &sha256_hex(literal_gap.as_bytes()).to_string(),
+    );
+    let rows = [first.as_bytes(), literal_gap.as_bytes(), linked.as_bytes()];
+    let encoded = encode(&rows).unwrap();
+    let restored = expand(&encoded).unwrap();
+    assert_eq!(restored, ingest::write_batch(rows));
+    assert_eq!(
+        ingest::read_batch(&encoded)
+            .unwrap()
+            .iter()
+            .map(ingest::Item::seq)
+            .collect::<Vec<_>>(),
+        [Some(0), Some(11), Some(12)]
+    );
+    let encoded = String::from_utf8(encoded).unwrap();
+    assert_eq!(encoded.matches(&"ab".repeat(32)).count(), 1);
+    assert!(expand(encoded.replace("Started.", "Altered.").as_bytes()).is_err());
+    assert!(encode(&[first.as_bytes(), br#"{"future":{}}"#]).is_none());
+    assert!(encode(&[first.as_bytes(), br#"{"seq":2, "prev_hash":null}"#]).is_none());
+    for mask_values in [
+        "[262144,[null]]",
+        "[3,[0]]",
+        "[1,[0,1]]",
+        "[18446744073709551615,[]]",
+    ] {
+        let malformed = format!(r#"{{"chain_v1":[{mask_values}],"sha256":""}}"#);
+        assert_eq!(expand(malformed.as_bytes()), Err(WireError::Malformed));
+    }
+    // The shorter field-name-free batch fits on the wire. Expanding its
+    // repeated ts_agent_monotonic field names takes the ordinary batch over the route cap.
+    let width = ingest::MAX_EVENTS_BODY / 1000 - 14;
+    let item = format!(r#"[1024,["{}"]]"#, "x".repeat(width));
+    let body = format!(
+        r#"{{"chain_v1":[{}],"sha256":""}}"#,
+        vec![item; 1000].join(",")
+    );
+    assert!(body.len() <= ingest::MAX_EVENTS_BODY);
+    assert_eq!(expand(body.as_bytes()), Err(WireError::TooLarge));
+}
+
+#[test]
 fn an_event_ack_round_trips_and_refuses_unknown_fields() {
     let ack = ingest::EventAck {
         acked_seq: Some(9),
@@ -524,6 +587,7 @@ fn a_health_detail_round_trips_summarises_and_is_optional() {
         protection: ProtectionStatus::Protected,
         degraded_reasons: BoundedVec::default(),
         subsystems: BoundedVec::new(vec![row(CheckStatus::Ok)]).unwrap(),
+        selftest: None,
     };
     assert_eq!(d.summary(), HealthSummary::Healthy);
     let json = serde_json::to_string(&d).unwrap();
@@ -602,6 +666,54 @@ fn native_policy_health_preserves_boundaries_across_check_in_encodings() {
     assert!(serde_json::from_value::<health::HealthDetail>(json).is_err());
 }
 
+#[cfg(feature = "grpc")]
+#[test]
+fn versioned_check_in_round_trips_full_health_and_delta_patch_presence() {
+    use prost::Message as _;
+    use serde_json::json;
+
+    let mut report: CheckIn = serde_json::from_value(json!({
+        "agent_version": "0.1.0", "uptime_s": 1, "trust_version": 1, "health": "healthy",
+        "smbios_uuid": "a244370e-44c9-4c06-b551-f6016e563076", "macs": ["aa:bb:cc:dd:ee:ff"]
+    }))
+    .unwrap();
+    let empty: health::HealthDetail = serde_json::from_value(json!({
+        "state": "running", "protection": "protected", "subsystems": []
+    }))
+    .unwrap();
+    let full: health::HealthDetail = serde_json::from_value(json!({
+        "state": "degraded", "protection": "unknown", "degraded_reasons": ["inventory"],
+        "subsystems": [{"name": "inventory", "status": "warn"}],
+        "native_policies": {"checked_at": "2026-11-24T03:15:22.000000Z",
+                            "source": "active_directory", "policies": []},
+        "selftest": {"ran_at": "2026-11-24T03:15:22.000000Z", "overall": "warn",
+                     "checks": [{"name": "inventory", "status": "warn", "duration_ms": 5}]}
+    }))
+    .unwrap();
+    let assert_report = |report: &CheckIn| {
+        let wire: grpc::CheckInReport =
+            serde_json::from_slice(&serde_json::to_vec(report).unwrap()).unwrap();
+        let decoded = grpc::CheckInReport::decode(wire.encode_to_vec().as_slice()).unwrap();
+        let received: CheckIn =
+            serde_json::from_slice(&serde_json::to_vec(&decoded).unwrap()).unwrap();
+        assert_eq!(&received, report);
+    };
+    report.detail = Some(full.clone());
+    report.health_version = Some(1);
+    assert_report(&report);
+    report.detail = None;
+    report.health_version = None;
+    // Unchanged, cleared and replaced optional fields must stay distinct on the wire.
+    for delta in [
+        full.diff(&full, 1),
+        full.diff(&empty, 2),
+        empty.diff(&full, 3),
+    ] {
+        report.health_delta = Some(delta);
+        assert_report(&report);
+    }
+}
+
 #[test]
 fn renew_request_signs_opens_and_separates_domains() {
     use crate::pki::leaf_key::LeafKey;
@@ -638,6 +750,11 @@ fn renew_request_signs_opens_and_separates_domains() {
         commands: BoundedVec::default(),
         revoked_unlock_nonces: BoundedVec::new(vec![nonce.clone()]).unwrap(),
         update_offer: None,
+        revocation_version: 0,
+        quarantined: false,
+        cli_lockout_reset_id: None,
+        release_command: None,
+        resync_health: false,
     };
     let raw = serde_json::to_string(&resp).unwrap();
     assert!(raw.contains("revoked_unlock_nonces"), "{raw}");
@@ -663,6 +780,8 @@ fn check_in_update_fields_round_trip_and_omit_when_none() {
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: Some(Arch::Aarch64),
         update_report: Some(UpdateReport {
@@ -670,10 +789,19 @@ fn check_in_update_fields_round_trip_and_omit_when_none() {
             state: UpdateState::Downloading,
             reason: None,
         }),
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
+        server_roles: BoundedVec::new(vec![ServerRole::Dns, ServerRole::DomainController]).unwrap(),
     };
     let raw = serde_json::to_string(&ci).unwrap();
     assert!(raw.contains("\"arch\":\"aarch64\""), "{raw}");
     assert!(raw.contains("\"update_report\""), "{raw}");
+    assert!(
+        raw.contains("\"server_roles\":[\"dns\",\"domain_controller\"]"),
+        "{raw}"
+    );
     assert_eq!(serde_json::from_str::<CheckIn>(&raw).unwrap(), ci);
 
     let resp = CheckInResponse {
@@ -689,8 +817,280 @@ fn check_in_update_fields_round_trip_and_omit_when_none() {
             rollout: "019a0000-0000-7000-8000-000000000099".parse().unwrap(),
             percent: 25,
         }),
+        revocation_version: 3,
+        quarantined: true,
+        cli_lockout_reset_id: None,
+        release_command: None,
+        resync_health: false,
     };
     let raw = serde_json::to_string(&resp).unwrap();
     assert!(raw.contains("\"update_offer\""), "{raw}");
+    assert!(raw.contains("\"revocation_version\":3"), "{raw}");
+    assert!(raw.contains("\"quarantined\":true"), "{raw}");
+    assert!(!raw.contains("resync_health"), "{raw}");
     assert_eq!(serde_json::from_str::<CheckInResponse>(&raw).unwrap(), resp);
+    #[cfg(feature = "grpc")]
+    {
+        use prost::Message as _;
+        let wire: grpc::CheckInReply = serde_json::from_str(&raw).unwrap();
+        let decoded = grpc::CheckInReply::decode(wire.encode_to_vec().as_slice()).unwrap();
+        let received: CheckInResponse =
+            serde_json::from_value(serde_json::to_value(decoded).unwrap()).unwrap();
+        assert_eq!(received, resp);
+    }
+}
+
+#[test]
+fn reenrol_request_requires_dual_proof_of_possession() {
+    let (old_key, _) = LeafKey::generate().unwrap();
+    let (new_key, _) = LeafKey::generate().unwrap();
+    let (other_key, _) = LeafKey::generate().unwrap();
+    let payload = ReenrolPayload {
+        device_id: HostId(Uuid7::from_str("019a0000-0000-7000-8000-000000000001").unwrap()),
+        expired_serial: Base64::new(vec![0x41, 0x42, 0x43, 0x44]).unwrap(),
+        previous_public_key: Base64::new(old_key.public_key().spki_der().to_vec()).unwrap(),
+        public_key: Base64::new(new_key.public_key().spki_der().to_vec()).unwrap(),
+        key_protection: KeyProtection::Hardware,
+        nonce: Base64::new(vec![9; 32]).unwrap(),
+        created_at: Timestamp::from_unix_micros(1_795_478_400_000_000).unwrap(),
+    };
+    let req = ReenrolRequest::sign(&payload, &new_key, &old_key).unwrap();
+    let (opened, new_pub, old_pub) = req.open().unwrap();
+    assert_eq!(opened, payload);
+    assert_eq!(&new_pub, new_key.public_key());
+    assert_eq!(&old_pub, old_key.public_key());
+
+    // Wrong previous key fails proof check.
+    let bad_prev = ReenrolRequest::sign(&payload, &new_key, &other_key).unwrap();
+    assert_eq!(bad_prev.open().unwrap_err(), WireError::BadProof);
+
+    // Wrong new key fails proof check.
+    let bad_new = ReenrolRequest::sign(&payload, &other_key, &old_key).unwrap();
+    assert_eq!(bad_new.open().unwrap_err(), WireError::BadProof);
+}
+
+#[test]
+fn health_delta_diffs_applies_and_detects_version_mismatch() {
+    use health::{
+        AgentStatus, CheckStatus, HealthDeltaError, HealthDetail, ProtectionStatus, SelftestCheck,
+        SelftestSummary, SubsystemHealth,
+    };
+    let row = |name: &str, status: CheckStatus, msg: Option<&str>, restarts: u32| SubsystemHealth {
+        name: Text::new(name).unwrap(),
+        status,
+        message: msg.map(|m| Text::new(m).unwrap()),
+        restarts,
+    };
+    let base = HealthDetail {
+        native_policies: None,
+        state: AgentStatus::Running,
+        protection: ProtectionStatus::Protected,
+        degraded_reasons: BoundedVec::default(),
+        subsystems: BoundedVec::new(vec![
+            row("config", CheckStatus::Ok, None, 0),
+            row("comms", CheckStatus::Ok, None, 0),
+        ])
+        .unwrap(),
+        selftest: None,
+    };
+    let empty_delta = base.diff(&base, 1);
+    assert!(empty_delta.is_empty());
+    assert_eq!(base.apply_delta(&empty_delta, 1).unwrap(), base);
+
+    let next = HealthDetail {
+        native_policies: None,
+        state: AgentStatus::Degraded,
+        protection: ProtectionStatus::Protected,
+        degraded_reasons: BoundedVec::new(vec![Text::new(health::ETW_SESSION_LOST).unwrap()])
+            .unwrap(),
+        subsystems: BoundedVec::new(vec![
+            row("config", CheckStatus::Ok, None, 0),
+            row(
+                "process-monitor",
+                CheckStatus::Warn,
+                Some("EtwSessionLost"),
+                1,
+            ),
+        ])
+        .unwrap(),
+        selftest: Some(SelftestSummary {
+            ran_at: Timestamp::from_unix_micros(1_800_000_000_000_000).unwrap(),
+            overall: CheckStatus::Warn,
+            checks: BoundedVec::new(vec![SelftestCheck {
+                name: Text::new("etw_liveness").unwrap(),
+                status: CheckStatus::Warn,
+                message: Some(Text::new("session restarted").unwrap()),
+                duration_ms: 12,
+            }])
+            .unwrap(),
+        }),
+    };
+    let delta = base.diff(&next, 1);
+    assert!(!delta.is_empty());
+    assert_eq!(delta.state, Some(AgentStatus::Degraded));
+    assert_eq!(delta.protection, None);
+    assert_eq!(delta.subsystems_changed.len(), 1);
+    assert_eq!(delta.subsystems_removed.len(), 1);
+    assert_eq!(delta.subsystems_removed.as_slice()[0].as_str(), "comms");
+    let json = serde_json::to_string(&delta).unwrap();
+    let decoded: health::HealthDelta = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, delta);
+    assert_eq!(base.apply_delta(&decoded, 1).unwrap(), next);
+    assert_eq!(
+        base.apply_delta(&decoded, 2),
+        Err(HealthDeltaError::VersionMismatch)
+    );
+}
+
+#[test]
+fn collect_diagnostics_command_round_trips_and_clamps_limits() {
+    use repo::{Command, DiagnosticsRequest, MAX_DIAG_BUNDLE_BYTES, MAX_DIAG_ETL_DURATION_S};
+    let id: Uuid7 = "019a0000-0000-7000-8000-000000000042".parse().unwrap();
+    let cmd = Command::CollectDiagnostics(DiagnosticsRequest {
+        id,
+        include_policy: false,
+        redact_pii: true,
+        include_etl: true,
+        etl_duration_s: 9999,
+        support_public_key: Some(Base64::new(vec![0x11; 32]).unwrap()),
+        max_size: u64::MAX,
+        reason: Text::new("incident-123").unwrap(),
+        requested_by: Text::new("secops@example").unwrap(),
+    });
+    let json = serde_json::to_string(&cmd).unwrap();
+    assert!(json.contains("\"collect_diagnostics\""), "{json}");
+    let decoded: Command = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, cmd);
+    assert_eq!(decoded.id(), id);
+    let Command::CollectDiagnostics(req) = decoded else {
+        panic!("expected CollectDiagnostics");
+    };
+    assert_eq!(req.size_limit(), MAX_DIAG_BUNDLE_BYTES);
+    assert_eq!(req.etl_duration_secs(), MAX_DIAG_ETL_DURATION_S);
+}
+
+#[cfg(feature = "local-ipc")]
+#[test]
+fn fileid_proto_messages_round_trip_deterministically_in_protobuf_and_json() {
+    use prost::Message as _;
+
+    let record = fileid_pb::FileIdentityRecord {
+        schema: "fileid.v1".to_owned(),
+        library_version: "0.1.0".to_owned(),
+        size: Some(65_536),
+        kind: Some("pe_executable".to_owned()),
+        hashes: Some(fileid_pb::FileHashes {
+            sha256: Some("a".repeat(64)),
+            sha384: Some("b".repeat(96)),
+            sha512: Some("c".repeat(128)),
+            authenticode_sha256: Some("d".repeat(64)),
+            authenticode_sha1: None,
+            page_sha256: Some("e".repeat(64)),
+            page_sha1: None,
+            msi_normalised_sha256: None,
+            script_normalised_sha256: None,
+        }),
+        signing_state: Some("trusted".to_owned()),
+        signatures: vec![fileid_pb::FileSignature {
+            source: "embedded".to_owned(),
+            status: "ok".to_owned(),
+            publisher: Some("Example Publisher".to_owned()),
+            issuer: Some("Example Root CA".to_owned()),
+            leaf_thumbprint: Some("f".repeat(64)),
+            root_thumbprint: Some("1".repeat(64)),
+            spki_sha256: Some("2".repeat(64)),
+            timestamped: true,
+        }],
+        pe: Some(fileid_pb::PeIdentity {
+            machine: Some("x86_64".to_owned()),
+            subsystem: Some("windows_gui".to_owned()),
+            is_dotnet: false,
+            original_filename: Some("app.exe".to_owned()),
+            internal_name: Some("app".to_owned()),
+            file_description: Some("Example Application".to_owned()),
+            product_name: Some("Example Suite".to_owned()),
+            company_name: Some("Example Org".to_owned()),
+            file_version: Some("1.2.3.4".to_owned()),
+            product_version: Some("1.2.3".to_owned()),
+        }),
+        path: Some(fileid_pb::FilePathInfo {
+            full_path: Some(r"C:\Program Files\Example\app.exe".to_owned()),
+            directory: Some(r"C:\Program Files\Example".to_owned()),
+            file_name: Some("app.exe".to_owned()),
+            extension: Some("exe".to_owned()),
+            user_writable: false,
+        }),
+        timestamps: Some(fileid_pb::FileTimestamps {
+            created_unix_s: Some(1_760_000_000),
+            modified_unix_s: Some(1_760_000_123),
+        }),
+        errors: vec![],
+    };
+
+    let bytes_a = record.encode_to_vec();
+    let bytes_b = record.encode_to_vec();
+    assert_eq!(bytes_a, bytes_b, "protobuf encoding must be deterministic");
+    let decoded = fileid_pb::FileIdentityRecord::decode(bytes_a.as_slice()).unwrap();
+    assert_eq!(decoded, record);
+
+    let json = serde_json::to_vec(&record).unwrap();
+    let from_json: fileid_pb::FileIdentityRecord = serde_json::from_slice(&json).unwrap();
+    assert_eq!(from_json, record);
+    assert_eq!(from_json.encode_to_vec(), bytes_a);
+}
+
+#[cfg(feature = "grpc")]
+#[test]
+fn agent_service_command_messages_round_trip_between_json_and_protobuf() {
+    use prost::Message as _;
+
+    let batch = commands::CommandBatch {
+        commands: BoundedVec::new(vec![commands::CommandEnvelope {
+            payload: Base64::new(b"{\"version\":1}".to_vec()).unwrap(),
+            signatures: BoundedVec::new(vec![commands::CommandSignature {
+                kid: Text::new("9415f6e9651246eca130fb05c0f9c108").unwrap(),
+                alg: Text::new("ecdsa-p384-sha384").unwrap(),
+                sig: Base64::new(vec![0x5a; 96]).unwrap(),
+            }])
+            .unwrap(),
+        }])
+        .unwrap(),
+    };
+    let json = serde_json::to_vec(&batch).unwrap();
+    let proto: grpc::CommandBatch = serde_json::from_slice(&json).unwrap();
+    let wire = proto.encode_to_vec();
+    assert_eq!(wire, proto.encode_to_vec());
+    let decoded_proto = grpc::CommandBatch::decode(wire.as_slice()).unwrap();
+    let round_tripped: commands::CommandBatch =
+        serde_json::from_slice(&serde_json::to_vec(&decoded_proto).unwrap()).unwrap();
+    assert_eq!(round_tripped, batch);
+
+    let ack_batch = commands::CommandAckBatch {
+        acks: BoundedVec::new(vec![commands::CommandAck {
+            command_id: Uuid7::from_str("019a0000-0000-7000-8000-000000000101").unwrap(),
+            status: commands::CommandAckStatus::Executed,
+            acknowledged_at: Timestamp::from_unix_micros(1_764_201_600_000_000).unwrap(),
+            detail: Some(Text::new("applied").unwrap()),
+        }])
+        .unwrap(),
+    };
+    let ack_json = serde_json::to_vec(&ack_batch).unwrap();
+    let ack_proto: grpc::CommandAckBatch = serde_json::from_slice(&ack_json).unwrap();
+    let ack_wire = ack_proto.encode_to_vec();
+    let ack_decoded = grpc::CommandAckBatch::decode(ack_wire.as_slice()).unwrap();
+    let ack_back: commands::CommandAckBatch =
+        serde_json::from_slice(&serde_json::to_vec(&ack_decoded).unwrap()).unwrap();
+    assert_eq!(ack_back, ack_batch);
+
+    let receipt = commands::CommandAckReceipt {
+        acknowledged: 1,
+        unknown: 0,
+    };
+    let receipt_proto: grpc::CommandAckReceipt =
+        serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let receipt_wire = receipt_proto.encode_to_vec();
+    let receipt_decoded = grpc::CommandAckReceipt::decode(receipt_wire.as_slice()).unwrap();
+    let receipt_back: commands::CommandAckReceipt =
+        serde_json::from_slice(&serde_json::to_vec(&receipt_decoded).unwrap()).unwrap();
+    assert_eq!(receipt_back, receipt);
 }

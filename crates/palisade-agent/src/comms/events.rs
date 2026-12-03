@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -291,7 +292,7 @@ impl EventUploader {
             return Ok(Ack::Nothing);
         }
         match self
-            .send(&payloads)
+            .send_class(&payloads, batch.class)
             .await
             .map_err(|e| PipelineUploadError::Transport(e.to_string()))?
         {
@@ -327,6 +328,26 @@ impl EventUploader {
         }
     }
 
+    async fn send_class(
+        &self,
+        events: &[&[u8]],
+        class: crate::pipeline::segment::Class,
+    ) -> Result<Delivered, UploadError> {
+        if class == crate::pipeline::segment::Class::Summary
+            && self.client.summary_chain.load(Ordering::Acquire)
+            && let Some(body) = ingest::summary_chain::encode(events)
+        {
+            match self.send_body(&body).await {
+                // A downgraded or alternate route may predate the negotiated format.
+                Err(UploadError::Refused(400 | 415)) => {
+                    self.client.summary_chain.store(false, Ordering::Release)
+                }
+                result => return result,
+            }
+        }
+        self.send(events).await
+    }
+
     /// Sends `events`, each already in canonical JSON, in ascending
     /// sequence order.
     ///
@@ -335,12 +356,16 @@ impl EventUploader {
     /// [`UploadError`].
     pub async fn send(&self, events: &[&[u8]]) -> Result<Delivered, UploadError> {
         let body = ingest::write_batch(events.iter().copied());
+        self.send_body(&body).await
+    }
+
+    async fn send_body(&self, body: &[u8]) -> Result<Delivered, UploadError> {
         let response = self
             .client
             .request(
                 "POST",
                 ingest::PATH_EVENTS,
-                Some(&body),
+                Some(body),
                 ingest::MAX_ACK_BODY,
             )
             .await

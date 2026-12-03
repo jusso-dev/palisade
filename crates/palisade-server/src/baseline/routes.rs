@@ -15,13 +15,15 @@
 //!   and stores the two preset reports for it (daily drift of the device's
 //!   group, and new executables). `201` with the summary.
 //! - `POST /dev/v1/baselines/import?name=...` with a
-//!   `palisade.offline-scan.v1` file as the body: imports it as a baseline
-//!   at offline-scan confidence.
+//!   signed .palscan archive or inventory JSON as the body. Optional
+//!   `scan_key_sha256` pins the scanner public key and requires an archive.
 //! - `GET /dev/v1/baselines` and `GET /dev/v1/baselines/{id}`.
 //! - `GET /dev/v1/baselines/{a}/diff/{b}`: what image `b` changes against
 //!   image `a`.
 //! - `GET /dev/v1/baselines/{id}/recommendations`: the baseline's rule
-//!   proposals, with their guardrail results. Proposals only.
+//!   proposals and guardrail results for the default group or the `target_group`
+//!   query parameter. Add `simulate=true` to preview the proposed
+//!   allowlist against the baseline's distinct file identities.
 //! - `POST /dev/v1/baselines/{id}/trust-source` with `{"target_arch":"x64"}`:
 //!   compile rules for review from a complete device capture of matching architecture.
 //! - `GET /dev/v1/baselines/{id}/drift?device=<id>`: one device against it
@@ -31,17 +33,20 @@
 //!   `DELETE /dev/v1/drift/reports/{id}`.
 //! - `POST /dev/v1/drift/reports/{id}/run`: runs a report now and stores
 //!   the run. `GET /dev/v1/drift/reports/{id}/runs` lists them;
-//!   `GET /dev/v1/drift/reports/{id}/latest?view=device|file|application|csv`
+//!   `GET /dev/v1/drift/reports/{id}/latest?view=device|file|application|csv|pdf`
 //!   shows the newest.
 //! - `POST /dev/v1/drift/scheduled`: runs every scheduled report that is
 //!   due (the hook a job runner calls).
+
+mod live_drift;
+pub use super::live::LiveDrift;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{Path, RawQuery, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -61,9 +66,10 @@ use crate::apps::{Evidence, grouping};
 use crate::enrol::MemoryEvents;
 use crate::enrol::inventory::DeviceInventoryStore;
 use crate::enrol::repo::{FileRepository, MemoryRepository};
-use crate::enrol::store::{EnrolStore, MemoryStore};
+use crate::enrol::store::{DeviceRecord, EnrolStore, MemoryStore};
 use crate::problem::Problem;
-use crate::recommend::guard::{self, Destination, Settings};
+use crate::recommend::guard::{self, Destination};
+use crate::recommend::review::store::ReviewStore;
 
 /// What the routes read and write.
 #[derive(Clone)]
@@ -72,6 +78,10 @@ pub struct DevBaselines {
     pub tenant: TenantId,
     /// Where baselines and reports go.
     pub store: Arc<dyn BaselineStore>,
+    /// Recommendation profiles shared with the review routes.
+    pub review: Arc<dyn ReviewStore>,
+    /// Destination for proposals when no target group is requested.
+    pub default_group: Uuid7,
     /// The enrolled devices.
     pub devices: Arc<MemoryStore>,
     /// The agents' events.
@@ -80,6 +90,8 @@ pub struct DevBaselines {
     pub repo: Arc<MemoryRepository>,
     /// Full per-device uploaded inventories (#480), when enabled.
     pub device_inventories: Option<Arc<dyn DeviceInventoryStore>>,
+    /// Incremental comparison state for immutable captures.
+    pub drift_cache: Arc<LiveDrift>,
     /// The clock.
     pub clock: Arc<dyn Clock + Send + Sync>,
     /// The offline-scan import limits.
@@ -100,7 +112,10 @@ impl DevBaselines {
         Router::new()
             .route("/dev/v1/baselines", get(list))
             .route("/dev/v1/baselines/capture", post(capture_device))
-            .route("/dev/v1/baselines/import", post(import_scan))
+            .route(
+                "/dev/v1/baselines/import",
+                post(import_scan).layer(DefaultBodyLimit::disable()),
+            )
             .route("/dev/v1/baselines/{id}", get(one))
             .route("/dev/v1/baselines/{a}/diff/{b}", get(diff))
             .route(
@@ -128,36 +143,47 @@ impl DevBaselines {
         ev
     }
 
+    pub(super) fn active_device(&self, device: HostId) -> Option<DeviceRecord> {
+        self.devices
+            .device(device)
+            .filter(|d| d.tenant == self.tenant && !d.revoked)
+    }
+
     async fn inventory(&self, device: HostId, evidence: &Evidence) -> Option<Inventory> {
-        let d = self.devices.device(device)?;
-        // A revoked device is never a source or a target: fail closed.
-        if d.tenant != self.tenant || d.revoked {
-            return None;
-        }
-        let repo = Arc::clone(&self.repo);
-        let tenant = self.tenant;
-        let identity = move |s: &Sha256Hex| repo.identity(tenant, s).map(|i| i.content);
+        Some(
+            self.inventory_for(self.active_device(device)?, evidence)
+                .await,
+        )
+    }
+
+    async fn inventory_for(&self, d: DeviceRecord, evidence: &Evidence) -> Inventory {
+        let device = d.device;
         if let Some(store) = self.device_inventories.as_ref()
             && let Ok(Some(snap)) = store.device_inventory(self.tenant, device).await
         {
-            return Some(full_device_inventory(
+            return full_device_inventory(
                 device,
                 Some(d.hostname),
                 Some(d.group),
                 &snap,
                 evidence,
-                &identity,
-            ));
+                &|sha| self.repo.identity(self.tenant, sha).map(|i| i.content),
+            );
         }
+        self.observed_inventory(d, evidence)
+    }
+
+    fn observed_inventory(&self, d: DeviceRecord, evidence: &Evidence) -> Inventory {
+        let device = d.device;
         let observed = self.repo.device_files(self.tenant, device);
-        Some(device_inventory(
+        device_inventory(
             device,
             Some(d.hostname),
             Some(d.group),
             &observed,
             evidence,
-            &identity,
-        ))
+            &|sha| self.repo.identity(self.tenant, sha).map(|i| i.content),
+        )
     }
 
     async fn inventories(&self) -> Vec<Inventory> {
@@ -173,9 +199,13 @@ impl DevBaselines {
 }
 
 fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
+    detailed_problem(status, detail).into_response()
+}
+
+pub(super) fn detailed_problem(status: StatusCode, detail: impl Into<String>) -> Problem {
     let mut p = Problem::for_status(status);
     p.detail = detail.into();
-    p.into_response()
+    p
 }
 
 fn internal(e: &crate::db::DbError) -> Response {
@@ -184,9 +214,13 @@ fn internal(e: &crate::db::DbError) -> Response {
 
 /// A refusal from a helper: a status and, unless bare, a problem detail.
 /// Small, so helper results stay cheap to return.
-struct Refusal(StatusCode, Option<String>);
+pub(super) struct Refusal(StatusCode, Option<String>);
 
 impl Refusal {
+    pub(super) fn into_problem(self) -> Problem {
+        detailed_problem(self.0, self.1.unwrap_or_default())
+    }
+
     fn new(status: StatusCode, detail: impl Into<String>) -> Self {
         Self(status, Some(detail.into()))
     }
@@ -209,7 +243,7 @@ impl IntoResponse for Refusal {
     }
 }
 
-fn query(raw: Option<&str>) -> BTreeMap<String, String> {
+pub(super) fn query(raw: Option<&str>) -> BTreeMap<String, String> {
     raw.unwrap_or("")
         .split('&')
         .filter(|p| !p.is_empty())
@@ -248,7 +282,7 @@ fn decode(s: &str) -> String {
 }
 
 /// A fresh UUIDv7: 48 bits of milliseconds, the version, and random bits.
-fn new_id(now: Timestamp) -> Option<Uuid7> {
+pub(super) fn new_id(now: Timestamp) -> Option<Uuid7> {
     let mut bytes = [0u8; 16];
     crate::tls::fill_random(&mut bytes).ok()?;
     let ms = u64::try_from(now.unix_micros().div_euclid(1000))
@@ -416,19 +450,34 @@ async fn import_scan(
     State(s): State<DevBaselines>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let q = query(raw.as_deref());
     let Some(name) = q.get("name") else {
         return problem(StatusCode::BAD_REQUEST, "`name` is required");
     };
     let limits = s.limits;
+    let scan_key_sha256 = match q
+        .get("scan_key_sha256")
+        .map(|pin| pin.parse::<Sha256Hex>())
+        .transpose()
+    {
+        Ok(pin) => pin,
+        Err(_) => return problem(StatusCode::BAD_REQUEST, "invalid scan_key_sha256"),
+    };
+    let body =
+        match crate::discovery::routes::read_body_bounded(&headers, body, limits.max_bytes).await {
+            Ok(b) => b,
+            Err(resp) => return *resp,
+        };
     let parsed = tokio::task::spawn_blocking(move || {
-        palisade_proto::discovery::scan::import(&body, limits).map(|scan| {
-            use sha2::Digest as _;
-            let digest: [u8; 32] = sha2::Sha256::digest(&body).into();
-            (scan, Sha256Hex::from_bytes(digest))
-        })
+        palisade_proto::discovery::scan::import_with_key(&body, limits, scan_key_sha256).map(
+            |scan| {
+                use sha2::Digest as _;
+                let digest: [u8; 32] = sha2::Sha256::digest(&body).into();
+                (scan, Sha256Hex::from_bytes(digest))
+            },
+        )
     })
     .await;
     let (scan, file_sha) = match parsed {
@@ -447,7 +496,7 @@ async fn import_scan(
         description: q.get("description").cloned(),
         os: scan.device.os.clone(),
         os_build: scan.device.os_build.clone(),
-        arch: q.get("arch").cloned(),
+        arch: q.get("arch").cloned().or_else(|| scan.device.arch.clone()),
         tags: Vec::new(),
     };
     let at = s.clock.now();
@@ -526,26 +575,66 @@ async fn trust_source(
     Path(id): Path<String>,
     axum::Json(target): axum::Json<TrustTarget>,
 ) -> Response {
-    let target_arch = signed::normalise_arch(&target.target_arch);
-    if target_arch.is_empty() || target_arch.len() > 32 || target_arch.chars().any(char::is_control)
-    {
-        return problem(StatusCode::BAD_REQUEST, "invalid target architecture");
-    }
+    let target_arch = match parse_target_arch(&target.target_arch) {
+        Ok(arch) => arch,
+        Err(e) => return e.into_response(),
+    };
     let baseline = match load(&s, &id).await {
         Ok(b) => b,
         Err(r) => return r.into_response(),
     };
-    let Some(arch) = baseline.arch.as_deref().filter(|a| !a.trim().is_empty()) else {
-        return problem(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "the capture has no recorded architecture",
-        );
-    };
-    if let Err(e) = signed::validate_arch_assignment(Some(arch), Some(&target_arch)) {
-        return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    if let Err(e) = check_capture_arch(baseline.arch.as_deref(), &target_arch) {
+        return e.into_response();
     }
-    let now = s.clock.now();
-    match tokio::task::spawn_blocking(move || {
+    match compile_for_review(baseline, s.clock.now(), move |b, compilation| {
+        let simulation = super::simulation::inventory(b, &compilation)
+            .map_err(|e| detailed_problem(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        Ok(axum::Json(json!({
+            "baseline": b.summary(), "target_arch": target_arch, "compilation": compilation,
+            "isolated_rule_simulation": simulation,
+        }))
+        .into_response())
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(r) => r.into_response(),
+    }
+}
+
+pub(super) fn parse_target_arch(target: &str) -> Result<String, Problem> {
+    let target = signed::normalise_arch(target);
+    if target.is_empty() || target.len() > 32 || target.chars().any(char::is_control) {
+        return Err(detailed_problem(
+            StatusCode::BAD_REQUEST,
+            "invalid target architecture",
+        ));
+    }
+    Ok(target)
+}
+
+pub(super) fn check_capture_arch(capture_arch: Option<&str>, target: &str) -> Result<(), Problem> {
+    let arch = capture_arch
+        .filter(|a| !a.trim().is_empty())
+        .ok_or_else(|| {
+            detailed_problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the capture has no recorded architecture",
+            )
+        })?;
+    signed::validate_arch_assignment(Some(arch), Some(target))
+        .map_err(|e| detailed_problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))
+}
+
+// Keep compilation and consumption of large rule sets off the HTTP executor.
+pub(super) async fn compile_for_review<T: Send + 'static>(
+    baseline: Baseline,
+    now: Timestamp,
+    review: impl FnOnce(&Baseline, signed::TrustSourceCompilation) -> Result<T, Problem>
+    + Send
+    + 'static,
+) -> Result<T, Problem> {
+    tokio::task::spawn_blocking(move || {
         let mut failed = false;
         let compiled = signed::compile_trust_source(&baseline, &mut || {
             new_id(now).unwrap_or_else(|| {
@@ -554,32 +643,57 @@ async fn trust_source(
             })
         });
         if failed {
-            return problem(StatusCode::INTERNAL_SERVER_ERROR, "no rule IDs");
+            return Err(detailed_problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "no rule IDs",
+            ));
         }
-        match compiled {
-            Ok(compilation) => axum::Json(json!({
-                "baseline": baseline.summary(),
-                "target_arch": target_arch,
-                "compilation": compilation,
-            }))
-            .into_response(),
-            Err(e) => problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
-        }
+        compiled
+            .map_err(|e| detailed_problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))
+            .and_then(|compilation| review(&baseline, compilation))
     })
     .await
-    {
-        Ok(response) => response,
-        Err(_) => problem(
+    .map_err(|_| {
+        detailed_problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "trust-source compilation failed",
-        ),
-    }
+        )
+    })?
 }
 
-async fn recommendations(State(s): State<DevBaselines>, Path(id): Path<String>) -> Response {
+async fn recommendations(
+    State(s): State<DevBaselines>,
+    Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let query = query(raw.as_deref());
+    let simulate = match query.get("simulate").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return problem(StatusCode::BAD_REQUEST, "`simulate` must be true or false"),
+    };
+    let group = match query.get("target_group").map(|id| id.parse()).transpose() {
+        Ok(group) => group.unwrap_or(s.default_group),
+        Err(_) => return problem(StatusCode::BAD_REQUEST, "`target_group` must be a UUIDv7"),
+    };
     let b = match load(&s, &id).await {
         Ok(b) => b,
         Err(r) => return r.into_response(),
+    };
+    let settings = match s.review.group_profile(s.tenant, group).await {
+        Ok(profile) => profile.map(|p| p.guardrails).unwrap_or_default(),
+        Err(e) => {
+            tracing::error!(error = %e, "recommendation profile lookup failed");
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The review store failed.",
+            );
+        }
+    };
+    let destination = Destination {
+        group: Some(group),
+        devices: crate::lookback::routes::group_devices(&s.devices, s.tenant, group).len(),
+        ..Destination::default()
     };
     let now = s.clock.now();
     let ran = tokio::task::spawn_blocking(move || {
@@ -591,8 +705,6 @@ async fn recommendations(State(s): State<DevBaselines>, Path(id): Path<String>) 
             })
         };
         let (proposals, ev) = source::propose(&b, None, now, &mut next);
-        let destination = Destination::default();
-        let settings = Settings::default();
         let out: Vec<serde_json::Value> = proposals
             .iter()
             .map(|p| {
@@ -604,6 +716,7 @@ async fn recommendations(State(s): State<DevBaselines>, Path(id): Path<String>) 
                     catalogue: None,
                     malicious_files: None,
                     provenance: None,
+                    reference_baseline: None,
                 };
                 json!({
                     "proposal": p,
@@ -611,12 +724,19 @@ async fn recommendations(State(s): State<DevBaselines>, Path(id): Path<String>) 
                 })
             })
             .collect();
-        (!failed).then_some(out)
+        if failed {
+            return Err("no rule IDs".to_owned());
+        }
+        let mut response = json!({ "recommendations": out });
+        if simulate {
+            response["inventory_preview"] = json!(source::preview_inventory(&proposals, &ev)?);
+        }
+        Ok(response)
     })
     .await;
     match ran {
-        Ok(Some(out)) => axum::Json(json!({ "recommendations": out })).into_response(),
-        Ok(None) => problem(StatusCode::INTERNAL_SERVER_ERROR, "no rule IDs"),
+        Ok(Ok(response)) => axum::Json(response).into_response(),
+        Ok(Err(reason)) => problem(StatusCode::INTERNAL_SERVER_ERROR, reason),
         Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "the run failed"),
     }
 }
@@ -631,27 +751,35 @@ async fn drift_now(
         Err(r) => return r.into_response(),
     };
     let q = query(raw.as_deref());
-    let inventories = match q.get("device") {
+    let members = match q.get("device") {
         Some(d) => {
-            let Ok(d) = d.parse::<Uuid7>() else {
+            let Ok(id) = d.parse::<Uuid7>() else {
                 return problem(StatusCode::BAD_REQUEST, "`device` is not a UUIDv7");
             };
-            match s.inventory(HostId(d), &s.evidence()).await {
-                Some(i) => vec![i],
-                None => return problem(StatusCode::NOT_FOUND, "no such device"),
-            }
+            let Some(member) = s.active_device(HostId(id)) else {
+                return problem(StatusCode::NOT_FOUND, "no such device");
+            };
+            vec![member]
         }
-        None => s.inventories().await,
+        None => s
+            .devices
+            .devices()
+            .into_iter()
+            .filter(|d| d.tenant == s.tenant && !d.revoked)
+            .collect(),
     };
-    let r = Reference {
-        entries: &b.entries,
-        filter: &b.filter,
-    };
-    let o = Options::default();
-    let devices: Vec<_> = inventories
-        .iter()
-        .map(|i| drift::compare(r, i, &o))
-        .collect();
+    let evidence = s.report_evidence(None);
+    let b = Arc::new(b);
+    let mut devices = Vec::with_capacity(members.len());
+    for member in members {
+        match s
+            .report_device(b.clone(), member, evidence.clone(), &Options::default())
+            .await
+        {
+            Ok(drift) => devices.push(drift),
+            Err(e) => return e.into_response(),
+        }
+    }
     axum::Json(json!({ "baseline": b.summary(), "devices": devices })).into_response()
 }
 
@@ -726,22 +854,55 @@ async fn remove_report(State(s): State<DevBaselines>, Path(id): Path<String>) ->
 
 /// Runs one report now and stores the run.
 async fn execute(s: &DevBaselines, d: &Definition) -> Result<drift::Run, Refusal> {
-    let inventories = s.inventories().await;
     let at = s.clock.now();
     let Some(id) = new_id(at) else {
         return Err(Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "no run ID"));
     };
-    let (entries, filter, partial) = match d.reference {
-        ReferenceSpec::Baseline { id } => match s.store.get(s.tenant, id).await {
-            Ok(Some(b)) => (b.entries, b.filter, b.partial),
-            Ok(None) => {
-                return Err(Refusal::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "the report's baseline no longer exists",
-                ));
+    let inventories = match d.reference {
+        ReferenceSpec::Baseline { .. } => Vec::new(),
+        _ => s.inventories().await,
+    };
+    let evaluate = |entries: Vec<super::Entry>, filter: Filter, partial| {
+        drift::evaluate(
+            d,
+            Reference {
+                entries: &entries,
+                filter: &filter,
+            },
+            partial,
+            &inventories,
+            id,
+            at,
+        )
+    };
+    let run = match d.reference {
+        ReferenceSpec::Baseline { id: capture } => {
+            let baseline = Arc::new(
+                s.store
+                    .get(s.tenant, capture)
+                    .await
+                    .map_err(|e| Refusal::db(&e))?
+                    .ok_or_else(|| {
+                        Refusal::new(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "the report's baseline no longer exists",
+                        )
+                    })?,
+            );
+            let evidence = s.report_evidence(None);
+            let mut devices = Vec::new();
+            for member in s.devices.devices().into_iter().filter(|member| {
+                member.tenant == s.tenant
+                    && !member.revoked
+                    && d.target.covers_member(member.device, Some(member.group))
+            }) {
+                devices.push(
+                    s.report_device(baseline.clone(), member, evidence.clone(), &d.options)
+                        .await?,
+                );
             }
-            Err(e) => return Err(Refusal::db(&e)),
-        },
+            drift::finish_run(d, baseline.entries.len(), baseline.partial, devices, id, at)
+        }
         ReferenceSpec::Device { device } => {
             let Some(inv) = inventories.iter().find(|i| i.device == device) else {
                 return Err(Refusal::new(
@@ -756,7 +917,7 @@ async fn execute(s: &DevBaselines, d: &Definition) -> Result<drift::Run, Refusal
                 .map(super::Entry::from_file)
                 .filter(|e| filter.keeps(e))
                 .collect();
-            (entries, filter, inv.partial)
+            evaluate(entries, filter, inv.partial)
         }
         ReferenceSpec::Consensus { percent } => {
             let targeted: Vec<Inventory> = inventories
@@ -769,20 +930,9 @@ async fn execute(s: &DevBaselines, d: &Definition) -> Result<drift::Run, Refusal
                 .into_iter()
                 .filter(|e| filter.keeps(e))
                 .collect();
-            (entries, filter, targeted.iter().any(|i| i.partial))
+            evaluate(entries, filter, targeted.iter().any(|i| i.partial))
         }
     };
-    let run = drift::evaluate(
-        d,
-        Reference {
-            entries: &entries,
-            filter: &filter,
-        },
-        partial,
-        &inventories,
-        id,
-        at,
-    );
     s.store
         .save_run(s.tenant, &run)
         .await
@@ -864,6 +1014,7 @@ async fn latest(
             }))
             .into_response()
         }
+        "pdf" => super::pdf::saved(run).await.into_response(),
         "csv" => (
             [(header::CONTENT_TYPE, "text/csv; charset=utf-8")],
             drift::csv(&run),
@@ -871,7 +1022,7 @@ async fn latest(
             .into_response(),
         _ => problem(
             StatusCode::BAD_REQUEST,
-            "`view` is device, file, application or csv",
+            "`view` is device, file, application, csv or pdf",
         ),
     }
 }

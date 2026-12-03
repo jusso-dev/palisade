@@ -22,6 +22,7 @@ use palisade_proto::policy_bundle::record::RecordKey;
 use zeroize::Zeroizing;
 
 use crate::policy_cache::{FileSlot, Protector, RecordSlot};
+use crate::tamper::memory::LockedSecret;
 
 /// The protection purpose of the record key.
 pub const RECORD_KEY_PURPOSE: &[u8] = b"palisade-record-key-v1";
@@ -39,6 +40,24 @@ pub fn record_key(dir: &Path, protector: &dyn Protector) -> io::Result<RecordKey
     load_or_make(&slot, protector, fill_random)
 }
 
+/// A clone already created its key before publishing its sealed identity.
+pub(crate) fn existing_record_key(dir: &Path, protector: &dyn Protector) -> io::Result<RecordKey> {
+    let slot = FileSlot::new(dir.join(RECORD_KEY_FILE))?;
+    let sealed = slot.read()?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "clone policy record key missing")
+    })?;
+    open_key(&sealed, protector)
+}
+
+fn open_key(sealed: &[u8], protector: &dyn Protector) -> io::Result<RecordKey> {
+    let plain = LockedSecret::new(protector.unprotect(sealed, RECORD_KEY_PURPOSE)?);
+    let key: &[u8; 32] = plain
+        .expose()
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the record key is malformed"))?;
+    Ok(RecordKey::from_bytes(key))
+}
+
 fn fill_random(out: &mut [u8]) -> io::Result<()> {
     crate::comms::tls::provider()
         .secure_random
@@ -52,16 +71,18 @@ fn load_or_make(
     random: impl Fn(&mut [u8]) -> io::Result<()>,
 ) -> io::Result<RecordKey> {
     if let Some(sealed) = slot.read()? {
-        let plain = Zeroizing::new(protector.unprotect(&sealed, RECORD_KEY_PURPOSE)?);
-        let key: &[u8; 32] = plain.as_slice().try_into().map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "the record key is malformed")
-        })?;
-        return Ok(RecordKey::from_bytes(key));
+        return open_key(&sealed, protector);
     }
-    let mut key = Zeroizing::new([0u8; 32]);
-    random(key.as_mut_slice())?;
-    slot.write(&protector.protect(key.as_slice(), RECORD_KEY_PURPOSE)?)?;
-    Ok(RecordKey::from_bytes(&key))
+    let mut raw = Zeroizing::new([0u8; 32]);
+    random(raw.as_mut_slice())?;
+    let locked = LockedSecret::from_slice(raw.as_slice());
+    drop(raw);
+    slot.write(&protector.protect(locked.expose(), RECORD_KEY_PURPOSE)?)?;
+    let key: &[u8; 32] = locked
+        .expose()
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the record key is malformed"))?;
+    Ok(RecordKey::from_bytes(key))
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@
 pub mod action;
 pub mod diagnostics;
 pub mod effects;
+pub mod file_signing;
 pub mod learning;
 pub mod lifecycle;
 pub mod mode;
@@ -36,11 +37,11 @@ pub use action::{
     TrustSourceDirective, UnknownAs,
 };
 pub use effects::{Effects, EventSeverity, LogLevel, Notify, ResolvedEffects, Upload};
-pub use learning::{GenerationStyle, LearningScope, LearningTrigger, ProcessScope};
+pub use learning::{AutoPromote, GenerationStyle, LearningScope, LearningTrigger, ProcessScope};
 pub use lifecycle::{
     Date, FindingSeverity, GovernanceSettings, OnExpire, RiskRating, RuleSource, Timestamp,
 };
-pub use mode::{ModeOptions, ModeTimeBox};
+pub use mode::{ImplicitBaselineOnEnforce, ModeOptions, ModeTimeBox};
 pub use palisade_core::{Mode, ObjectType, PolicyId, RuleId, RuleSetId, SchemaVersion, ScriptKind};
 pub use perf::{
     CpuPercent, OnBattery, PerfBudgets, PerfDeviceClass, PerfExclusion, PerfExclusions,
@@ -48,8 +49,12 @@ pub use perf::{
 };
 pub use precedence::{AllowTiebreak, PrecedenceOptions, PriorityDirection, TierTiebreak};
 pub use settings::{
-    AdvancedValue, CaseSensitivityFamily, CommsEndpoint, CommsSettings, ControlLevel, EndpointMode,
-    FileUploadSettings, GroupResolutionOffline, MeteredPolicy, PolicySettings, TimeZoneBasis,
+    AdvancedValue, AllowedEventsMode, BreakGlassSettings, CaseSensitivityFamily, CommsEndpoint,
+    CommsSettings, ControlLevel, EndpointMode, EventFieldPredicate, EventFilterExpr, EventFilterOp,
+    EventSettings, FileUploadSettings, GroupResolutionOffline, InventorySettings,
+    LogonGraceSettings, MeteredPolicy, PolicyApplyWindow, PolicySettings, ScanPriority,
+    TamperLevel, TamperSettings, TimeZoneBasis, UiSettings, UninstallSettings, UpdateMode,
+    UpdateRestartPolicy, UpdateSettings, UpdateTarget, UpdateWindow, VdiIdentityMode, VdiSettings,
 };
 pub use tree::{
     Cadence, CostClass, Criterion, Field, FieldClass, MAX_KEY_BITS, MAX_SIGNATURE_INDEX, Match,

@@ -30,6 +30,7 @@ use crate::script::{
 
 use super::masquerade;
 use super::protected::ProtectedList;
+use super::read_budget::{BudgetedFile, ContentReadBudget};
 use super::record::{
     AuthenticodeSummary, CatalogMatchSummary, CatalogState, CertBrief, ChainSummary,
     ContentTagsSummary, Derived, EffectiveName, ElevationSummary, EmbeddedState, ExportSummary,
@@ -145,8 +146,8 @@ const fn builtin_content_rules() -> Option<&'static ContentRules> {
     None
 }
 
-/// Why [`identify`] produced no record at all. Anything after the file is
-/// opened is recorded in [`FileIdentity::errors`] instead.
+/// Why identification produced no record. A completed record carries its
+/// per-tier failures in [`FileIdentity::errors`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum IdentifyError {
@@ -154,6 +155,8 @@ pub enum IdentifyError {
     Open(io::Error),
     /// The path is not a regular file.
     NotAFile,
+    /// The background scheduler refused a content read. No partial identity is returned.
+    ReadPaused,
 }
 
 impl std::fmt::Display for IdentifyError {
@@ -161,6 +164,7 @@ impl std::fmt::Display for IdentifyError {
         match self {
             Self::Open(e) => write!(f, "cannot open the file: {e}"),
             Self::NotAFile => f.write_str("not a regular file"),
+            Self::ReadPaused => f.write_str("background read paused"),
         }
     }
 }
@@ -211,7 +215,7 @@ fn identify_path(
         return Err(IdentifyError::NotAFile);
     }
     let mut file = crate::hash::open_without_blocking(path).map_err(IdentifyError::Open)?;
-    identify_handle(path, &mut file, tiers, ctx, parallel_hashes)
+    identify_open_with_hash_workers(path, &mut file, tiers, ctx, parallel_hashes)
 }
 
 /// Identifies the open regular file, using `path` as its observed name. All
@@ -226,15 +230,89 @@ pub fn identify_open(
     tiers: Tiers,
     ctx: &IdentityContext<'_>,
 ) -> Result<FileIdentity, IdentifyError> {
-    identify_handle(path, file, tiers, ctx, false)
+    identify_open_with_hash_workers(path, file, tiers, ctx, false)
 }
 
-fn identify_handle(
+/// Identifies the same opened file used for catalog discovery. Set
+/// `parallel_hashes` for foreground inspections to permit independent digest
+/// workers on large inputs. Bulk scans can keep one worker per file.
+///
+/// # Errors
+///
+/// Returns the same metadata, seek and file-type errors as [`identify_open`].
+pub fn identify_open_with_hash_workers(
     path: &Path,
     file: &mut std::fs::File,
     tiers: Tiers,
     ctx: &IdentityContext<'_>,
     parallel_hashes: bool,
+) -> Result<FileIdentity, IdentifyError> {
+    identify_open_using(path, file, tiers, ctx, |file, len, id| {
+        Ok(Content::read(
+            file,
+            len,
+            tiers,
+            ctx,
+            id,
+            parallel_hashes,
+            |_, bytes, len, options| Some(hash_image_reader(bytes, len, options)),
+        ))
+    })
+}
+
+/// Computes the usual serial identity from an open file, consulting the
+/// background scheduler for every content read. Hashes computed in memory do
+/// not incur another disk charge.
+///
+/// # Errors
+///
+/// Returns [`IdentifyError::ReadPaused`] when the budget interrupts a read.
+/// All other failures follow [`identify_open`].
+pub fn identify_open_with_read_budget(
+    path: &Path,
+    file: &mut std::fs::File,
+    tiers: Tiers,
+    ctx: &IdentityContext<'_>,
+    budget: &mut dyn ContentReadBudget,
+) -> Result<FileIdentity, IdentifyError> {
+    let id = identify_open_using(path, file, tiers, ctx, |file, len, id| {
+        let mut reader = BudgetedFile {
+            file,
+            budget,
+            paused: false,
+        };
+        let content = Content::read(
+            &mut reader,
+            len,
+            tiers,
+            ctx,
+            id,
+            false,
+            BudgetedFile::hash_snapshot,
+        );
+        if reader.paused {
+            Err(IdentifyError::ReadPaused)
+        } else {
+            Ok(content)
+        }
+    })?;
+    if budget.cancelled() {
+        Err(IdentifyError::ReadPaused)
+    } else {
+        Ok(id)
+    }
+}
+
+fn identify_open_using(
+    path: &Path,
+    file: &mut std::fs::File,
+    tiers: Tiers,
+    ctx: &IdentityContext<'_>,
+    read_content: impl FnOnce(
+        &mut std::fs::File,
+        u64,
+        &mut FileIdentity,
+    ) -> Result<Content, IdentifyError>,
 ) -> Result<FileIdentity, IdentifyError> {
     let meta = file.metadata().map_err(IdentifyError::Open)?;
     if !meta.is_file() {
@@ -254,7 +332,7 @@ fn identify_handle(
     id.fs.path = Field::Computed(path_info(&text, false, Some(file)));
     id.computed_tiers.insert(Tier::Stat);
 
-    let content = Content::read(file, len, tiers, ctx, &mut id, parallel_hashes);
+    let content = read_content(file, len, &mut id)?;
     let pe_report = compose(&mut id, content, tiers, ctx);
     if tiers.contains(Tier::Trust) {
         id.os_cross_check = os_cross_check(file, path, pe_report.as_ref());
@@ -283,7 +361,15 @@ pub fn identify_bytes(
     });
     id.computed_tiers.insert(Tier::Stat);
     let mut cursor = io::Cursor::new(bytes);
-    let content = Content::read(&mut cursor, len, tiers, ctx, &mut id, false);
+    let content = Content::read(
+        &mut cursor,
+        len,
+        tiers,
+        ctx,
+        &mut id,
+        false,
+        |_, bytes, len, options| Some(hash_image_reader(bytes, len, options)),
+    );
     let _ = compose(&mut id, content, tiers, ctx);
     if tiers.contains(Tier::Trust) {
         // The OS verifies files on disk, not uploads.
@@ -322,6 +408,12 @@ impl Content {
         ctx: &IdentityContext<'_>,
         id: &mut FileIdentity,
         parallel_hashes: bool,
+        hash_snapshot: impl FnOnce(
+            &mut R,
+            &[u8],
+            u64,
+            &ImageHashOptions,
+        ) -> Option<Result<ImageHashStatus, HashError>>,
     ) -> Self {
         let need_bytes = tiers.contains(Tier::Classify)
             || tiers.contains(Tier::Trust)
@@ -415,7 +507,12 @@ impl Content {
                     && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4),
             };
             let result = match &out.bytes {
-                Some(bytes) => hash_image_reader(bytes.as_slice(), len, &options),
+                Some(bytes) => {
+                    let Some(result) = hash_snapshot(r, bytes, len, &options) else {
+                        return out;
+                    };
+                    result
+                }
                 None => r
                     .seek(SeekFrom::Start(0))
                     .map_err(HashError::Io)
@@ -877,6 +974,7 @@ fn trust_tier(
     let mut matches = Vec::new();
     // Which matches a revoked catalog signer disqualifies.
     let mut usable = Vec::new();
+    let mut signer_issue = None;
     let catalog = match (ctx.catalogs, &found) {
         (Some(store), Some(found)) => {
             for m in &found.matches {
@@ -888,6 +986,11 @@ fn trust_tier(
                 // key sizes, timestamps) was judged and passed: a catalog
                 // whose validity was never judged does not vouch (#50).
                 let validity_ok = m.usable();
+                if !m.relies_on_sha1()
+                    && let Some(v) = &m.record.validity
+                {
+                    signer_issue = signer_issue.max(v.signer_issue);
+                }
                 usable.push(validity_ok && !m.relies_on_sha1() && !signer_revoked && !file_revoked);
                 matches.push(CatalogMatchSummary {
                     catalog_id: m.record.id.as_ref().map(Digest::to_string),
@@ -973,6 +1076,7 @@ fn trust_tier(
                 .signatures
                 .iter()
                 .find(|v| v.signature == sig.index);
+            signer_issue = signer_issue.max(v.and_then(|v| v.signer_issue));
             summaries.push(SignatureSummary {
                 index: sig.index,
                 kind: match sig.kind {
@@ -1121,6 +1225,7 @@ fn trust_tier(
     );
 
     id.signing_state = Field::Computed(SigningState {
+        signer_issue,
         state,
         embedded,
         embedded_invalid_reason,

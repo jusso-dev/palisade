@@ -19,8 +19,8 @@
 use std::str::FromStr as _;
 
 use palisade_core::platform::{
-    Elevation, ErrorKind, GroupMembership, IntegrityLevel, PlatformError, Result, SessionKind,
-    UtcTime,
+    Elevation, ErrorKind, GroupMembership, IntegrityLevel, PlatformError, ProcessProtection,
+    ProtectionSigner, ProtectionType, Result, SessionKind, UtcTime,
 };
 use palisade_fileid::fsctx::Sid;
 
@@ -204,6 +204,65 @@ pub(crate) fn elevation_type(value: u32) -> Result<Elevation> {
     }
 }
 
+/// The logon session's locally unique identifier (`AuthenticationId`), from a
+/// `TOKEN_STATISTICS` record.
+///
+/// Layout: `TokenId` (`LUID`, 8 bytes at offset 0) followed by
+/// `AuthenticationId` (`LUID`: `LowPart: u32` at offset 8, `HighPart: i32` at
+/// offset 12), identical on 32-bit and 64-bit Windows.
+pub(crate) fn token_logon_id(record: Record<'_>) -> Result<u64> {
+    const WHAT: &str = "TOKEN_STATISTICS";
+    let low = record
+        .u32_at(8)
+        .ok_or_else(|| malformed(WHAT, "truncated"))?;
+    let high = record
+        .u32_at(12)
+        .ok_or_else(|| malformed(WHAT, "truncated"))?;
+    Ok((u64::from(high) << 32) | u64::from(low))
+}
+
+/// Decodes a `PS_PROTECTION` byte from `ProcessProtectionInformation` (class 61).
+///
+/// Low 3 bits: `Type` (0 = None, 1 = ProtectedLight, 2 = Protected).
+/// High 4 bits: `Signer` (0..=8 defined by Windows).
+pub(crate) fn process_protection(byte: u8) -> Result<ProcessProtection> {
+    let kind = match byte & 0x07 {
+        0 => ProtectionType::None,
+        1 => ProtectionType::Light,
+        2 => ProtectionType::Full,
+        other => {
+            return Err(malformed(
+                "PS_PROTECTION",
+                &format!("unknown protection type {other}"),
+            ));
+        }
+    };
+    let signer = match byte >> 4 {
+        0 => ProtectionSigner::None,
+        1 => ProtectionSigner::Authenticode,
+        2 => ProtectionSigner::CodeGen,
+        3 => ProtectionSigner::Antimalware,
+        4 => ProtectionSigner::Lsa,
+        5 => ProtectionSigner::Windows,
+        6 => ProtectionSigner::WinTcb,
+        7 => ProtectionSigner::WinSystem,
+        8 => ProtectionSigner::App,
+        other => ProtectionSigner::Unknown(other),
+    };
+    Ok(ProcessProtection { kind, signer })
+}
+
+/// The PEB base address from `PROCESS_BASIC_INFORMATION` (`PebBaseAddress`,
+/// the second pointer-sized field). Returns `None` for kernel processes whose
+/// PEB address is 0.
+pub(crate) fn peb_base_address(record: Record<'_>) -> Result<Option<usize>> {
+    const WHAT: &str = "PROCESS_BASIC_INFORMATION";
+    let value = record
+        .ptr_at(record.ptr)
+        .ok_or_else(|| malformed(WHAT, "truncated"))?;
+    Ok((value != 0).then_some(value))
+}
+
 /// `WTS_PROTOCOL_TYPE_CONSOLE`.
 const PROTOCOL_CONSOLE: u16 = 0;
 /// `WTS_PROTOCOL_TYPE_RDP`.
@@ -273,7 +332,7 @@ pub(crate) fn client_address(bytes: &[u8]) -> Option<std::net::IpAddr> {
 // ---------------------------------------------------------------------------
 
 /// 100-ns intervals from 1601-01-01 (the `FILETIME` epoch) to 1970-01-01.
-const FILETIME_UNIX_EPOCH: i128 = 116_444_736_000_000_000;
+pub(crate) const FILETIME_UNIX_EPOCH: i128 = 116_444_736_000_000_000;
 
 /// A `FILETIME` as microseconds since the Unix epoch, rounded down.
 pub(crate) fn filetime_to_utc(filetime: u64) -> UtcTime {
@@ -750,6 +809,67 @@ mod tests {
                 ErrorKind::InvalidInput,
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn token_logon_id_decodes_authentication_luid() {
+        let mut b = Builder::new(8);
+        // TokenId (8 bytes), then AuthenticationId (LowPart = 0x3e7, HighPart = 2).
+        b.u32(0x1111_2222).u32(0x3333_4444).u32(0x03e7).u32(2);
+        assert_eq!(token_logon_id(b.record()).unwrap(), (2_u64 << 32) | 0x03e7);
+        // Truncated record fails closed.
+        let mut short = Builder::new(8);
+        short.u32(0).u32(0).u32(0x03e7);
+        assert!(token_logon_id(short.record()).is_err());
+    }
+
+    #[test]
+    fn process_protection_decodes_ppl_levels_and_rejects_unknown_type() {
+        assert_eq!(process_protection(0x00).unwrap(), ProcessProtection::NONE);
+        assert!(!process_protection(0x00).unwrap().is_protected());
+        // Antimalware PPL: type = 1 (Light), signer = 3 (Antimalware) -> 0x31
+        let am_ppl = process_protection(0x31).unwrap();
+        assert_eq!(
+            am_ppl,
+            ProcessProtection {
+                kind: ProtectionType::Light,
+                signer: ProtectionSigner::Antimalware,
+            }
+        );
+        assert!(am_ppl.is_protected());
+        // WinTcb Full PP: type = 2 (Full), signer = 6 (WinTcb) -> 0x62
+        let wintcb = process_protection(0x62).unwrap();
+        assert_eq!(
+            wintcb,
+            ProcessProtection {
+                kind: ProtectionType::Full,
+                signer: ProtectionSigner::WinTcb,
+            }
+        );
+        assert!(wintcb.is_protected());
+        // Future signer code is preserved cleanly.
+        assert_eq!(
+            process_protection(0x91).unwrap().signer,
+            ProtectionSigner::Unknown(9)
+        );
+        // Unknown type fails closed.
+        assert!(process_protection(0x03).is_err());
+        assert!(process_protection(0x57).is_err());
+    }
+
+    #[test]
+    fn peb_base_address_reads_second_pointer_field() {
+        for ptr in [4, 8] {
+            let mut b = Builder::new(ptr);
+            b.pointer(0).pointer(0x007f_0000);
+            assert_eq!(peb_base_address(b.record()).unwrap(), Some(0x007f_0000));
+            let mut kernel = Builder::new(ptr);
+            kernel.pointer(0).pointer(0);
+            assert_eq!(peb_base_address(kernel.record()).unwrap(), None);
+            let mut short = Builder::new(ptr);
+            short.pointer(0);
+            assert!(peb_base_address(short.record()).is_err());
         }
     }
 }

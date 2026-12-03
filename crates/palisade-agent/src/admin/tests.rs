@@ -27,6 +27,7 @@ fn snapshot(status: CheckStatus, protection: ProtectionStatus, age_s: i64) -> Sn
                 restarts: 1,
             }])
             .unwrap(),
+            selftest: None,
         },
     }
 }

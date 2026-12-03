@@ -82,6 +82,13 @@ jobs:
       - run: cargo nextest run --workspace --all-features --locked --profile ci
         env:
           PALISADE_REQUIRE_INVENTORY_JOURNAL: ${{ matrix.os == 'windows-latest' && 'true' || 'false' }}
+      - name: Install SoftHSM for PKCS#11 qualification
+        if: matrix.os == 'macos-latest'
+        run: brew install softhsm
+      - name: Qualify PKCS#11 signing with a disposable SoftHSM token
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: scripts/test-softhsm.sh
       - name: Observe an emulated x64 process on ARM64
         if: matrix.os == 'windows-11-arm'
         shell: pwsh
@@ -223,10 +230,8 @@ jobs:
   # Every cargo-fuzz target, seeded from the synthetic test fixtures, for 60 s
   # each. A finding fails the job and is written to the job summary with a
   # reproducer. fuzz.yml runs the same targets for longer every week.
-  # The targets are split across parallel shards (`--shard I/N` takes every
-  # N-th target), so adding one does not push a single job towards its time
-  # limit. The shard count is the length of the matrix and the N below; a
-  # test in xtask/src/fuzz.rs fails when a shard has too many targets.
+  # Each shard runs adjacent targets so they share fuzz workspace builds.
+  # Keep the matrix length and the denominator in SHARD in sync.
   fuzz:
     # A stale lockfile fails `fuzz-locks` in seconds; do not spend the fuzz
     # job's setup on it as well.
@@ -276,7 +281,8 @@ jobs:
       # rerun the library tests). A test in xtask/src/ci.rs keeps the list complete.
       - run: >-
           cargo test --workspace --all-features --locked
-          --bench criterion_eval --bench hash_and_parse --bench simulate --bench policy_eval
+          --bench criterion_eval --bench etw_decode --bench hash_and_parse
+          --bench policy_eval --bench simulate --bench spool_append --bench usn_process
 
   # The database tests (#127) against a real Postgres, as a service
   # container on the hosted runner. The image is the official one, pinned
@@ -314,7 +320,7 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.152
-      - run: cargo nextest run -p palisade-server --test postgres --locked --profile ci
+      - run: cargo nextest run -p palisade-server --test postgres --test tls_compliance --locked --profile ci
       - name: Test summary
         if: ${{ !cancelled() }}
         run: cargo xtask test-summary postgres target/nextest/ci/junit.xml
@@ -430,6 +436,34 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo xtask check-banned-terms
 
+  # Secret scanning and test-fixture hygiene (#227): rejects real-looking
+  # private keys outside tests/fixtures/, requires TEST-ONLY markers on key
+  # fixtures, and runs pinned, checksum-verified gitleaks.
+  secrets:
+    needs: fuzz-locks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo xtask check-secrets
+      - name: Install gitleaks (checksum-verified release)
+        run: |
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$archive"
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
+      - run: '"$RUNNER_TEMP/gitleaks" dir --no-banner --config .gitleaks.toml .'
+
   deps:
     needs: fuzz-locks
     runs-on: ubuntu-latest
@@ -537,6 +571,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo xtask check-workflows
       - run: bash .github/scripts/main-snapshot.test.sh
+      - run: python3 -I -B .github/scripts/test_offline_capture.py
+      - run: python3 -I -B .github/scripts/test_audit_enforce_parity.py
+      - run: python3 -I -B .github/scripts/test_installed_update.py
       # ADR format, numbering, supersession links and index (docs/adr/PROCESS.md).
       - run: cargo xtask adr lint
 
@@ -594,6 +631,7 @@ jobs:
         include:
           - os: windows-latest
             arch: x64
+            scan_image_file: .github/scripts/server-core-2022.image
           - os: windows-11-arm
             arch: arm64
     runs-on: ${{ matrix.os }}
@@ -640,7 +678,11 @@ jobs:
       # need a real VM are skipped with a reason. No artefact action is
       # allowed, so the reports go to the job log and summary rather than
       # an upload.
-      - run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted --corpus-command "cargo xtask gen-fileid-fixtures --require-osquery"
+      - env:
+          PALISADE_TEST_SCAN_IMAGE_FILE: ${{ matrix.scan_image_file }}
+          PALISADE_TEST_SCAN_CONTEXT: default
+          PALISADE_TEST_SCAN_EVIDENCE_DIR: target/vm-results/hosted/offline-scans
+        run: cargo xtask vm hosted --current target/dist/current --next target/dist/next --out target/vm-results/hosted --offline-scan-script .github/scripts/offline-scan-roundtrip.py --corpus-command "./target/debug/xtask.exe gen-fileid-fixtures --require-osquery"
       - name: Record per-file OS reference fixtures
         if: ${{ !cancelled() && hashFiles('target/vm-results/hosted/corpus/os-reference.jsonl') != '' }}
         shell: pwsh
@@ -652,6 +694,16 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: ./.github/scripts/hosted-catalogue-pilot.ps1
+      # A fresh service and ETW queue isolate fixture writes from the preceding corpus scan.
+      - name: Qualify scoped installer writes on the installed x64 agent
+        if: matrix.arch == 'x64' && github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'etw-pilot')
+        run: cargo xtask vm hosted --current target/dist/next --next target/dist/next --scenario installer-learning --out target/vm-results/installer-learning
+      - name: Measure controlled Windows recommendation workload
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'recommend-pilot')
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: ./.github/scripts/hosted-recommend-pilot.ps1
       - name: Observe 1,000 real process starts on the hosted endpoint
         if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'etw-pilot')
         run: cargo test -p palisade-agent --locked --lib telemetry::windows::tests::native_spawn_storm -- --exact --ignored --nocapture
@@ -689,6 +741,10 @@ jobs:
         shell: pwsh
         run: ./packaging/sign/sign.ps1 -Action trust
       - run: cargo xtask release verify target/dist/signed --allow-untimestamped
+      - name: Live operator diagnostics through the installed signed package
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'diagnostics-pilot')
+        shell: pwsh
+        run: ./packaging/wix/test-live-diagnostics.ps1 -Dist target/dist/signed
       - name: The pfx path, and rejecting unsigned executables
         shell: pwsh
         run: ./packaging/sign/ci-test.ps1 -UnsignedDir target/x86_64-pc-windows-msvc/release
@@ -703,23 +759,54 @@ jobs:
   # machine's TrustedPeople store, installs it, and checks every user's
   # listing, the stub flag and users, executable mapping and app execution
   # alias resolution, then removes the package and the certificate. The
-  # `test` job skips that test, so no other runner installs anything.
+  # `test` job skips that test, so only the appx entry installs this fixture.
+  # Opt-in installed update trials each need a separate clean guest.
   installed-package:
     needs: fuzz-locks
+    name: ${{ matrix.trial == 'appx' && 'installed-package' || format('Installed update ({0})', matrix.trial) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+              contains(github.event.pull_request.labels.*.name, 'installed-update-pilot') &&
+              '["appx","commit","rollback"]' || '["appx"]') }}
     runs-on: windows-latest
-    timeout-minutes: 60
+    # Each selected trial cold-builds N, N+1 and a dev server, then observes the rollout.
+    timeout-minutes: ${{ matrix.trial == 'appx' && !(github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'audit-enforce-pilot')) && 60 || 120 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.trial == 'appx'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p palisade-fileid --features os-trust --locked --test package_installed -- --nocapture
+        if: matrix.trial == 'appx'
         env:
           PALISADE_INSTALL_TEST_PACKAGE: "1"
       - run: cargo test -p palisade-fileid --features os-trust --locked --lib win::package_manager -- --nocapture
+        if: matrix.trial == 'appx'
+      # The APPX tests exercise Windows package APIs without provisioning the agent.
+      - name: Compare Audit predictions with observed Enforce launches (#71)
+        if: matrix.trial == 'appx' && github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'audit-enforce-pilot')
+        shell: pwsh
+        run: ./.github/scripts/hosted-audit-enforce-parity.ps1
+      - name: Build signed releases and exercise installed update
+        if: matrix.trial != 'appx'
+        shell: pwsh
+        env:
+          TRIAL: ${{ matrix.trial }}
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: ./packaging/wix/test-installed-update.ps1 -Trial $env:TRIAL -Disposable -Out "$env:RUNNER_TEMP/update-trial"
+      - name: Record installed update evidence
+        if: ${{ !cancelled() && matrix.trial != 'appx' }}
+        shell: pwsh
+        env:
+          TRIAL: ${{ matrix.trial }}
+        run: ./.github/scripts/installed-update-summary.ps1 -Trial $env:TRIAL -Out "$env:RUNNER_TEMP/update-trial"
 
   # The Linux server binary, and its OCI image built with the runner's
   # preinstalled podman. The image is only built, not pushed; signing and
@@ -745,7 +832,7 @@ jobs:
     # A draft's skipped aggregate must never publish the full merge check.
     name: ${{ github.event.pull_request.draft && 'Full CI deferred' || 'ci-ok' }}
     if: always() && (github.event_name == 'push' || !github.event.pull_request.draft)
-    needs: [fmt, clippy, test, postgres, e2e, coverage, coverage-gate, snapshots, fixtures, fuzz-locks, fuzz, bench, msrv, docs, docs-book, spelling, banned-terms, deps, supply-chain, feature-powerset, runner-guard, doc-checks, workflow-lint, package, sign-test, installed-package, server-image]
+    needs: [fmt, clippy, test, postgres, e2e, coverage, coverage-gate, snapshots, fixtures, fuzz-locks, fuzz, bench, msrv, docs, docs-book, spelling, banned-terms, secrets, deps, supply-chain, feature-powerset, runner-guard, doc-checks, workflow-lint, package, sign-test, installed-package, server-image]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

@@ -15,8 +15,9 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use palisade_proto::comms::KeyProtection;
+use palisade_proto::comms::{KeyProtection, RenewResponse};
 use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
+use serde::Serialize;
 
 /// A registration code as stored: only its peppered hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +40,80 @@ pub struct CodeRecord {
     /// Whether only hardware-protected keys may enrol with it
     /// (`enrol.require_hardware_key`).
     pub require_hardware_key: bool,
+    /// VDI non-persistent mode: allow enrolling with a hostname already active
+    /// in this group, retiring the prior record while keeping its history (#223).
+    pub permit_replace: bool,
+}
+
+/// Stored code metadata paired with its peppered SHA-256 hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeEntry {
+    /// Peppered SHA-256 hash identifying the code (never the plaintext code).
+    pub hash: Sha256Hex,
+    /// Code policy and usage metadata.
+    pub record: CodeRecord,
+}
+
+/// Lifecycle status of an enrolled device (#223).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceStatus {
+    /// Enrolled and receiving normal group policy.
+    Active,
+    /// Enrolled and permitted to connect, but receiving only lockdown policy.
+    Quarantined,
+    /// Inactive past the stale threshold and pending deletion.
+    Stale,
+    /// Revoked and immediately refused on all agent endpoints.
+    Revoked,
+}
+
+/// Why a device was flagged as a suspected clone / duplicate (#223).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicateReason {
+    /// The SMBIOS system UUID changed for an existing device certificate.
+    SmbiosMismatch,
+    /// Disjoint MAC address sets appeared for the same certificate within the
+    /// duplicate detection window.
+    MacMismatch,
+    /// The same certificate was used from multiple source IP addresses within
+    /// the duplicate detection window.
+    ConcurrentIp,
+}
+
+impl DuplicateReason {
+    /// Structured event label for audit logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SmbiosMismatch => "smbios_mismatch",
+            Self::MacMismatch => "mac_mismatch",
+            Self::ConcurrentIp => "concurrent_ip",
+        }
+    }
+}
+
+/// A revoked device certificate serial recorded for relay synchronisation (#223).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevokedCertEntry {
+    /// Owning tenant.
+    pub tenant: TenantId,
+    /// Device ID.
+    pub device: HostId,
+    /// Revoked certificate serial bytes.
+    pub serial: Vec<u8>,
+    /// Timestamp when the certificate was revoked.
+    pub revoked_at: Timestamp,
+}
+
+/// Outcome of a stale-device cleanup sweep (#223).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct StaleCleanupReport {
+    /// Devices newly marked stale in this sweep.
+    pub marked_stale: Vec<HostId>,
+    /// Devices deleted after exceeding the deletion threshold.
+    pub deleted: Vec<HostId>,
 }
 
 /// An IP network: an address and a prefix length.
@@ -161,6 +236,107 @@ pub struct DeviceRecord {
     /// Whether an administrator revoked it. A revoked device is refused at
     /// once, whatever its certificate's lifetime.
     pub revoked: bool,
+    /// Whether the device is quarantined (permitted to connect over mTLS, but
+    /// served only a lockdown policy, #223).
+    pub quarantined: bool,
+    /// Whether clone / duplicate activity was detected for this device (#223).
+    pub duplicate_suspected: bool,
+    /// Recorded SMBIOS system UUID for clone detection (#223).
+    pub smbios_uuid: Option<String>,
+    /// Recorded MAC addresses for clone detection (#223).
+    pub macs: Vec<String>,
+    /// Source IP address observed on the last authenticated check-in (#223).
+    pub last_ip: Option<IpAddr>,
+    /// Expiry timestamp (`not_after`) of the current leaf certificate (#223).
+    pub cert_expires_at: Option<Timestamp>,
+    /// Timestamp when the device was marked stale by the cleanup policy (#223).
+    pub stale_at: Option<Timestamp>,
+    /// Replacement device ID when retired by VDI `permit_replace` (#223).
+    pub replaced_by: Option<HostId>,
+}
+
+impl DeviceRecord {
+    pub(super) fn check_fingerprint(
+        &mut self,
+        now: Timestamp,
+        source_ip: IpAddr,
+        smbios_uuid: Option<&str>,
+        macs: &[String],
+        window_micros: i64,
+        auto_quarantine: bool,
+    ) -> Option<DuplicateReason> {
+        // Clear stale marker on successful check-in.
+        self.stale_at = None;
+        let in_window = self.last_seen.is_some_and(|prev| {
+            now.unix_micros().saturating_sub(prev.unix_micros()).abs() <= window_micros
+        });
+        let mut reason = None;
+        if let Some(incoming) = smbios_uuid {
+            if let Some(existing) = &self.smbios_uuid {
+                if !existing.eq_ignore_ascii_case(incoming) {
+                    reason = Some(DuplicateReason::SmbiosMismatch);
+                }
+            } else {
+                self.smbios_uuid = Some(incoming.to_owned());
+            }
+        }
+        if reason.is_none() && !macs.is_empty() {
+            if !self.macs.is_empty() && in_window {
+                let overlaps = macs
+                    .iter()
+                    .any(|m| self.macs.iter().any(|old| old.eq_ignore_ascii_case(m)));
+                if !overlaps {
+                    reason = Some(DuplicateReason::MacMismatch);
+                }
+            } else if self.macs.is_empty() {
+                self.macs = macs.to_vec();
+            }
+        }
+        if reason.is_none() && in_window && self.last_ip.is_some_and(|prev_ip| prev_ip != source_ip)
+        {
+            reason = Some(DuplicateReason::ConcurrentIp);
+        }
+        self.last_ip = Some(source_ip);
+        if reason.is_some() {
+            self.duplicate_suspected = true;
+            if auto_quarantine {
+                self.quarantined = true;
+            }
+        }
+        reason
+    }
+    /// Current lifecycle status derived from revocation, quarantine and stale
+    /// flags.
+    #[must_use]
+    pub const fn status(&self) -> DeviceStatus {
+        if self.revoked {
+            DeviceStatus::Revoked
+        } else if self.quarantined {
+            DeviceStatus::Quarantined
+        } else if self.stale_at.is_some() {
+            DeviceStatus::Stale
+        } else {
+            DeviceStatus::Active
+        }
+    }
+}
+
+/// Identity of the verified client leaf presented on this connection.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct PresentedCertificate {
+    /// Device named by the certificate common name.
+    pub device: HostId,
+    /// Certificate serial number.
+    pub serial: Vec<u8>,
+    /// SHA-256 of the public key.
+    pub key_sha256: Sha256Hex,
+}
+
+#[derive(Debug)]
+struct RenewalReceipt {
+    predecessor: PresentedCertificate,
+    expires: Timestamp,
+    response: Arc<RenewResponse>,
 }
 
 /// A published policy bundle envelope for a group.
@@ -205,16 +381,26 @@ pub trait EnrolStore: Send + Sync + std::fmt::Debug {
     /// key with hash `key_sha256`, if it is enrolled and not revoked.
     fn device_by_certificate(&self, serial: &[u8], key_sha256: &Sha256Hex) -> Option<DeviceRecord>;
 
-    /// Atomically rotates an unrevoked device's active certificate to
-    /// `new_serial` / `new_key_sha256`. Returns `false` if the device is
-    /// unknown or revoked.
+    /// Retrieves the previous issuance only for its predecessor, verified
+    /// replacement key, and active, unrevoked device within the recovery window.
+    fn recover_renewal(
+        &self,
+        predecessor: &PresentedCertificate,
+        replacement: &Sha256Hex,
+        protection: KeyProtection,
+        now: Timestamp,
+    ) -> Option<Arc<RenewResponse>>;
+
+    /// Compare-and-swap the authenticated predecessor and atomically record
+    /// the response for a retry. Refuse a revoked, rebound or rotated device.
     fn rotate_certificate(
         &self,
-        device: HostId,
+        expected: &DeviceRecord,
         new_key_sha256: Sha256Hex,
         new_serial: Vec<u8>,
         key_protection: KeyProtection,
-        now: Timestamp,
+        expires: Timestamp,
+        response: Arc<RenewResponse>,
     ) -> bool;
 
     /// Records a check-in.
@@ -257,6 +443,108 @@ pub trait EnrolStore: Send + Sync + std::fmt::Debug {
     fn active_device_count(&self, _tenant: TenantId) -> usize {
         1
     }
+
+    /// Registers a new hashed registration code (#223 admin API).
+    fn register_code(&self, _hash: Sha256Hex, _record: CodeRecord) {}
+
+    /// Lists registration codes belonging to `tenant` (metadata + hashes only).
+    fn list_codes(&self, _tenant: TenantId) -> Vec<CodeEntry> {
+        Vec::new()
+    }
+
+    /// Revokes a registration code within `tenant`. Returns `true` if found.
+    fn revoke_code_in_tenant(&self, _tenant: TenantId, _hash: &Sha256Hex) -> bool {
+        false
+    }
+
+    /// Lists all devices belonging to `tenant`.
+    fn list_devices(&self, _tenant: TenantId) -> Vec<DeviceRecord> {
+        Vec::new()
+    }
+
+    /// Revokes `device` at `now`, recording its serial in the relay revocation
+    /// list and advancing the monotonic revocation version (#223).
+    fn revoke_device_at(&self, device: HostId, _now: Timestamp) -> bool {
+        self.revoke_device(device)
+    }
+
+    /// Sets or clears quarantine status on `device` inside `tenant` (#223).
+    fn quarantine_device(&self, _tenant: TenantId, _device: HostId, _quarantined: bool) -> bool {
+        false
+    }
+
+    /// Evaluates clone/duplicate signals (`smbios_uuid` change, disjoint MACs,
+    /// or concurrent check-in from a different IP within `window_micros`) and
+    /// updates stored fingerprint state (#223). Optionally auto-quarantines.
+    #[allow(clippy::too_many_arguments)]
+    fn record_checkin_fingerprint(
+        &self,
+        _device: HostId,
+        _now: Timestamp,
+        _source_ip: IpAddr,
+        _smbios_uuid: Option<&str>,
+        _macs: &[String],
+        _window_micros: i64,
+        _auto_quarantine: bool,
+    ) -> Option<DuplicateReason> {
+        None
+    }
+
+    /// VDI `permit_replace`: retires any existing active device(s) in
+    /// `(tenant, group)` matching `hostname` (case-insensitive), recording
+    /// `replaced_by = Some(replacement)` and adding their serials to the
+    /// revocation list (#223). Returns the retired device IDs.
+    fn replace_vdi_hostname(
+        &self,
+        _tenant: TenantId,
+        _group: Uuid7,
+        _hostname: &str,
+        _replacement: HostId,
+        _now: Timestamp,
+    ) -> Vec<HostId> {
+        Vec::new()
+    }
+
+    /// Expired-certificate grace re-enrolment (`enrol.allow_reenrol_on_expiry`,
+    /// #223): atomically verifies the device is unrevoked, matches its
+    /// previous `(serial, key_sha256)`, and is within `grace_micros` of its
+    /// certificate expiry, then rotates to the new key and serial.
+    #[allow(clippy::too_many_arguments)]
+    fn reenrol_expired(
+        &self,
+        _device: HostId,
+        _expected_serial: &[u8],
+        _expected_key_sha256: &Sha256Hex,
+        _new_key_sha256: Sha256Hex,
+        _new_serial: Vec<u8>,
+        _key_protection: KeyProtection,
+        _new_expires_at: Timestamp,
+        _now: Timestamp,
+        _grace_micros: i64,
+    ) -> Option<DeviceRecord> {
+        None
+    }
+
+    /// Stale-device cleanup sweep (#223): marks devices inactive beyond
+    /// `stale_after_micros` as stale and deletes devices inactive beyond
+    /// `delete_after_micros`.
+    fn sweep_stale(
+        &self,
+        _tenant: Option<TenantId>,
+        _now: Timestamp,
+        _stale_after_micros: i64,
+        _delete_after_micros: i64,
+    ) -> StaleCleanupReport {
+        StaleCleanupReport::default()
+    }
+
+    /// Returns `(revocation_version, revoked_serials)` for relay sync (#223).
+    fn revocation_snapshot(&self, _tenant: Option<TenantId>) -> (u64, Vec<RevokedCertEntry>) {
+        (0, Vec::new())
+    }
+
+    /// Updates the stored leaf certificate expiry timestamp after a renewal (#223).
+    fn update_cert_expiry(&self, _device: HostId, _expires_at: Timestamp) {}
 }
 
 #[derive(Debug)]
@@ -270,8 +558,13 @@ struct State {
     codes: BTreeMap<Sha256Hex, CodeRecord>,
     nonces: BTreeMap<Vec<u8>, Timestamp>,
     devices: BTreeMap<HostId, DeviceRecord>,
+    renewals: BTreeMap<HostId, RenewalReceipt>,
     policies: BTreeMap<(TenantId, Uuid7), Published>,
     deltas: BTreeMap<(TenantId, Uuid7), PublishedDelta>,
+    // Authored JSON retains governance metadata stripped from agent bundles.
+    sources: BTreeMap<(TenantId, Uuid7), Arc<palisade_policy::model::PolicyDocument>>,
+    revocation_version: u64,
+    revoked_serials: Vec<RevokedCertEntry>,
 }
 
 /// The in-memory development store.
@@ -308,6 +601,24 @@ impl MemoryStore {
 
     /// Publishes a policy envelope for a group.
     pub fn publish(&self, tenant: TenantId, group: Uuid7, published: Published) {
+        self.publish_with_source(tenant, group, published, None);
+    }
+
+    pub(crate) fn published_source(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> Option<Arc<palisade_policy::model::PolicyDocument>> {
+        self.lock().sources.get(&(tenant, group)).cloned()
+    }
+
+    pub(crate) fn publish_with_source(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        published: Published,
+        source: Option<palisade_policy::model::PolicyDocument>,
+    ) {
         let key = (tenant, group);
         let previous = self.published(tenant, group);
         // Compile once at publication, outside the store lock. A concurrent
@@ -324,6 +635,14 @@ impl MemoryStore {
                 .is_some_and(|p| p.bundle_hash == delta.base)
         {
             state.deltas.insert(key, delta);
+        }
+        match source {
+            Some(source) => {
+                state.sources.insert(key, Arc::new(source));
+            }
+            None => {
+                state.sources.remove(&key);
+            }
         }
         state.policies.insert(key, published);
         drop(state);
@@ -452,6 +771,7 @@ impl EnrolStore for MemoryStore {
                     parent.tenant == device.tenant && parent.group == device.group
                 })
         });
+        state.renewals.remove(&device.device);
         state.devices.insert(device.device, device);
     }
 
@@ -467,24 +787,58 @@ impl EnrolStore for MemoryStore {
             .cloned()
     }
 
+    fn recover_renewal(
+        &self,
+        predecessor: &PresentedCertificate,
+        replacement: &Sha256Hex,
+        protection: KeyProtection,
+        now: Timestamp,
+    ) -> Option<Arc<RenewResponse>> {
+        let state = self.lock();
+        let device = state.devices.get(&predecessor.device)?;
+        let receipt = state.renewals.get(&predecessor.device)?;
+        (!device.revoked
+            && device.key_sha256 == *replacement
+            && device.key_protection == protection
+            && receipt.predecessor == *predecessor
+            && now < receipt.expires)
+            .then(|| receipt.response.clone())
+    }
+
     fn rotate_certificate(
         &self,
-        device: HostId,
+        expected: &DeviceRecord,
         new_key_sha256: Sha256Hex,
         new_serial: Vec<u8>,
         key_protection: KeyProtection,
-        _now: Timestamp,
+        expires: Timestamp,
+        response: Arc<RenewResponse>,
     ) -> bool {
         let mut state = self.lock();
-        let Some(d) = state.devices.get_mut(&device) else {
+        let Some(d) = state.devices.get_mut(&expected.device) else {
             return false;
         };
-        if d.revoked {
+        if d.revoked
+            || d.tenant != expected.tenant
+            || d.key_sha256 != expected.key_sha256
+            || d.serial != expected.serial
+        {
             return false;
         }
-        d.key_sha256 = new_key_sha256;
-        d.serial = new_serial;
+        let predecessor = PresentedCertificate {
+            device: d.device,
+            serial: std::mem::replace(&mut d.serial, new_serial),
+            key_sha256: std::mem::replace(&mut d.key_sha256, new_key_sha256),
+        };
         d.key_protection = key_protection;
+        state.renewals.insert(
+            expected.device,
+            RenewalReceipt {
+                predecessor,
+                expires,
+                response,
+            },
+        );
         true
     }
 
@@ -519,11 +873,30 @@ impl EnrolStore for MemoryStore {
     }
 
     fn revoke_device(&self, device: HostId) -> bool {
-        self.lock()
-            .devices
-            .get_mut(&device)
-            .map(|d| d.revoked = true)
-            .is_some()
+        self.revoke_device_at(device, Timestamp::MIN)
+    }
+
+    fn revoke_device_at(&self, device: HostId, now: Timestamp) -> bool {
+        let mut state = self.lock();
+        state.renewals.remove(&device);
+        let entry = match state.devices.get_mut(&device) {
+            Some(d) => {
+                let was_revoked = d.revoked;
+                d.revoked = true;
+                (!was_revoked).then(|| RevokedCertEntry {
+                    tenant: d.tenant,
+                    device: d.device,
+                    serial: d.serial.clone(),
+                    revoked_at: now,
+                })
+            }
+            None => return false,
+        };
+        if let Some(entry) = entry {
+            state.revocation_version = state.revocation_version.saturating_add(1);
+            state.revoked_serials.push(entry);
+        }
+        true
     }
 
     fn published(&self, tenant: TenantId, group: Uuid7) -> Option<Published> {
@@ -553,6 +926,201 @@ impl EnrolStore for MemoryStore {
             .filter(|d| d.tenant == tenant && !d.revoked)
             .count()
             .max(1)
+    }
+
+    fn register_code(&self, hash: Sha256Hex, record: CodeRecord) {
+        self.add_code(hash, record);
+    }
+
+    fn list_codes(&self, tenant: TenantId) -> Vec<CodeEntry> {
+        self.lock()
+            .codes
+            .iter()
+            .filter(|(_, record)| record.tenant == tenant)
+            .map(|(hash, record)| CodeEntry {
+                hash: *hash,
+                record: record.clone(),
+            })
+            .collect()
+    }
+
+    fn revoke_code_in_tenant(&self, tenant: TenantId, hash: &Sha256Hex) -> bool {
+        let mut state = self.lock();
+        match state.codes.get_mut(hash) {
+            Some(code) if code.tenant == tenant => {
+                code.revoked = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn list_devices(&self, tenant: TenantId) -> Vec<DeviceRecord> {
+        self.lock()
+            .devices
+            .values()
+            .filter(|d| d.tenant == tenant)
+            .cloned()
+            .collect()
+    }
+
+    fn quarantine_device(&self, tenant: TenantId, device: HostId, quarantined: bool) -> bool {
+        let mut state = self.lock();
+        match state.devices.get_mut(&device) {
+            Some(d) if d.tenant == tenant && !d.revoked => {
+                d.quarantined = quarantined;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn record_checkin_fingerprint(
+        &self,
+        device: HostId,
+        now: Timestamp,
+        source_ip: IpAddr,
+        smbios_uuid: Option<&str>,
+        macs: &[String],
+        window_micros: i64,
+        auto_quarantine: bool,
+    ) -> Option<DuplicateReason> {
+        let mut state = self.lock();
+        let d = state.devices.get_mut(&device)?;
+        if d.revoked {
+            return None;
+        }
+        d.check_fingerprint(
+            now,
+            source_ip,
+            smbios_uuid,
+            macs,
+            window_micros,
+            auto_quarantine,
+        )
+    }
+
+    fn replace_vdi_hostname(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+        hostname: &str,
+        replacement: HostId,
+        now: Timestamp,
+    ) -> Vec<HostId> {
+        let mut state = self.lock();
+        let mut retired = Vec::new();
+        let mut newly_revoked = Vec::new();
+        for d in state.devices.values_mut() {
+            if d.tenant == tenant
+                && d.group == group
+                && !d.revoked
+                && d.device != replacement
+                && d.hostname.eq_ignore_ascii_case(hostname)
+            {
+                d.revoked = true;
+                d.replaced_by = Some(replacement);
+                retired.push(d.device);
+                newly_revoked.push(RevokedCertEntry {
+                    tenant: d.tenant,
+                    device: d.device,
+                    serial: d.serial.clone(),
+                    revoked_at: now,
+                });
+            }
+        }
+        for id in &retired {
+            state.renewals.remove(id);
+        }
+        if !newly_revoked.is_empty() {
+            state.revocation_version = state.revocation_version.saturating_add(1);
+            state.revoked_serials.extend(newly_revoked);
+        }
+        retired
+    }
+
+    fn reenrol_expired(
+        &self,
+        device: HostId,
+        expected_serial: &[u8],
+        expected_key_sha256: &Sha256Hex,
+        new_key_sha256: Sha256Hex,
+        new_serial: Vec<u8>,
+        key_protection: KeyProtection,
+        new_expires_at: Timestamp,
+        now: Timestamp,
+        grace_micros: i64,
+    ) -> Option<DeviceRecord> {
+        let mut state = self.lock();
+        let d = state.devices.get_mut(&device)?;
+        if d.revoked || d.serial != expected_serial || d.key_sha256 != *expected_key_sha256 {
+            return None;
+        }
+        let expired_at = d.cert_expires_at?;
+        // Must actually be expired (or past not_after) and within the grace window.
+        let past_expiry = now.unix_micros().saturating_sub(expired_at.unix_micros());
+        if past_expiry < 0 || past_expiry > grace_micros {
+            return None;
+        }
+        d.key_sha256 = new_key_sha256;
+        d.serial = new_serial;
+        d.key_protection = key_protection;
+        d.cert_expires_at = Some(new_expires_at);
+        d.last_seen = Some(now);
+        d.stale_at = None;
+        let updated = d.clone();
+        state.renewals.remove(&device);
+        Some(updated)
+    }
+
+    fn sweep_stale(
+        &self,
+        tenant: Option<TenantId>,
+        now: Timestamp,
+        stale_after_micros: i64,
+        delete_after_micros: i64,
+    ) -> StaleCleanupReport {
+        let mut state = self.lock();
+        let mut report = StaleCleanupReport::default();
+        let mut to_delete = Vec::new();
+        for d in state.devices.values_mut() {
+            if tenant.is_some_and(|t| d.tenant != t) || d.revoked {
+                continue;
+            }
+            let last_activity = d.last_seen.unwrap_or(d.enrolled_at);
+            let idle = now
+                .unix_micros()
+                .saturating_sub(last_activity.unix_micros());
+            if idle >= delete_after_micros {
+                to_delete.push(d.device);
+            } else if idle >= stale_after_micros && d.stale_at.is_none() {
+                d.stale_at = Some(now);
+                report.marked_stale.push(d.device);
+            }
+        }
+        for id in to_delete {
+            state.devices.remove(&id);
+            state.renewals.remove(&id);
+            report.deleted.push(id);
+        }
+        report
+    }
+
+    fn revocation_snapshot(&self, tenant: Option<TenantId>) -> (u64, Vec<RevokedCertEntry>) {
+        let state = self.lock();
+        let entries = state
+            .revoked_serials
+            .iter()
+            .filter(|e| tenant.is_none_or(|t| e.tenant == t))
+            .cloned()
+            .collect();
+        (state.revocation_version, entries)
+    }
+
+    fn update_cert_expiry(&self, device: HostId, expires_at: Timestamp) {
+        if let Some(d) = self.lock().devices.get_mut(&device) {
+            d.cert_expires_at = Some(expires_at);
+        }
     }
 }
 
@@ -589,6 +1157,7 @@ mod tests {
             revoked: false,
             allowed_sources: Vec::new(),
             require_hardware_key: false,
+            permit_replace: false,
         }
     }
 
@@ -693,6 +1262,14 @@ mod tests {
             enrolled_at: ts(1),
             last_seen: None,
             revoked: false,
+            quarantined: false,
+            duplicate_suspected: false,
+            smbios_uuid: None,
+            macs: Vec::new(),
+            last_ip: None,
+            cert_expires_at: None,
+            stale_at: None,
+            replaced_by: None,
         });
         assert!(s.device_by_certificate(&[1, 2], &key).is_some());
         assert!(s.device_by_certificate(&[1, 3], &key).is_none());
@@ -720,6 +1297,78 @@ mod tests {
     }
 
     #[test]
+    fn renewal_receipt_is_bound_to_one_generation_and_a_fixed_deadline() {
+        let store = MemoryStore::default();
+        let device = DeviceRecord {
+            device: HostId(group()),
+            tenant: tenant(),
+            group: group(),
+            key_sha256: Sha256Hex::from_bytes([1; 32]),
+            serial: vec![1],
+            key_protection: KeyProtection::Software,
+            hostname: "ws".into(),
+            vdi_clone: false,
+            template_id: None,
+            enrolled_at: ts(0),
+            last_seen: None,
+            revoked: false,
+            quarantined: false,
+            duplicate_suspected: false,
+            smbios_uuid: None,
+            macs: Vec::new(),
+            last_ip: None,
+            cert_expires_at: None,
+            stale_at: None,
+            replaced_by: None,
+        };
+        store.add_device(device.clone());
+        let old = PresentedCertificate {
+            device: device.device,
+            key_sha256: device.key_sha256,
+            serial: device.serial.clone(),
+        };
+        let replacement = Sha256Hex::from_bytes([2; 32]);
+        let reply = Arc::new(RenewResponse {
+            chain: Default::default(),
+            trust_set: None,
+        });
+        let rotate = |expected: &DeviceRecord, serial, deadline| {
+            store.rotate_certificate(
+                expected,
+                replacement,
+                vec![serial],
+                KeyProtection::Software,
+                ts(deadline),
+                reply.clone(),
+            )
+        };
+        let recover =
+            |leaf, now| store.recover_renewal(leaf, &replacement, KeyProtection::Software, ts(now));
+        assert!(rotate(&device, 2, 30));
+        assert!(recover(&old, 29).is_some());
+        assert!(recover(&old, 30).is_none());
+        assert!(!rotate(&device, 3, 60));
+        assert!(recover(&old, 31).is_none());
+        let mut current = store.device(device.device).unwrap();
+        let mut foreign = current.clone();
+        foreign.tenant = TenantId(group());
+        assert_ne!(foreign.tenant, current.tenant);
+        assert!(!rotate(&foreign, 3, 60));
+        assert!(rotate(&current, 3, 60));
+        assert!(recover(&old, 29).is_none());
+        let newer_predecessor = PresentedCertificate {
+            device: current.device,
+            serial: current.serial.clone(),
+            key_sha256: current.key_sha256,
+        };
+        assert!(recover(&newer_predecessor, 31).is_some());
+        // Rebinding a host ID cannot carry a previous tenant's receipt forward.
+        current.tenant = foreign.tenant;
+        store.add_device(current);
+        assert!(recover(&newer_predecessor, 31).is_none());
+    }
+
+    #[test]
     fn clones_only_link_another_device_in_their_own_tenant_and_group() {
         use palisade_proto::comms::ImageOrigin;
         let store = MemoryStore::default();
@@ -737,6 +1386,14 @@ mod tests {
             enrolled_at: ts(1),
             last_seen: None,
             revoked: false,
+            quarantined: false,
+            duplicate_suspected: false,
+            smbios_uuid: None,
+            macs: Vec::new(),
+            last_ip: None,
+            cert_expires_at: None,
+            stale_at: None,
+            replaced_by: None,
         };
         store.add_device(template.clone());
         for (id, tenant, group) in [

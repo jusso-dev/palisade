@@ -1,0 +1,13 @@
+{
+  "schema": "palisade.recommend.hosted-cohort.v1",
+  "workload": "controlled benign launches on one disposable hosted Windows image",
+  "images": [
+    {"root":"system32","path":"hostname.exe","arguments":"","training":3,"held_out":1},
+    {"root":"system32","path":"where.exe","arguments":"/?","training":3,"held_out":1},
+    {"root":"program_files","path":"PowerShell\\7\\pwsh.exe","arguments":"--version","training":3,"held_out":1},
+    {"root":"program_files","path":"dotnet\\dotnet.exe","arguments":"--list-runtimes","training":3,"held_out":1},
+    {"root":"system32","path":"whoami.exe","arguments":"/?","training":0,"held_out":1},
+    {"root":"system32","path":"findstr.exe","arguments":"","training":0,"held_out":0},
+    {"root":"system32","path":"sort.exe","arguments":"","training":0,"held_out":0}
+  ]
+}

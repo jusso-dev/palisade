@@ -17,11 +17,17 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod audit_storm;
 pub mod cmdline;
 pub mod eval;
+#[cfg(any(windows, test))]
+mod health_window;
 pub mod kernel;
 pub mod monitor;
 pub mod output;
+pub mod recovery;
+pub mod session;
 pub mod tree;
 #[cfg(windows)]
 pub mod windows;
@@ -31,6 +37,11 @@ use std::sync::Arc;
 use output::Counters;
 
 use crate::subsystem::{Health, Subsystem};
+
+// Match diagnostic stages without writing user profile paths to the agent log.
+fn diagnostic_path_id(path: &str) -> palisade_proto::events::Sha256Hex {
+    palisade_proto::comms::repo::content_sha256(path.to_ascii_lowercase().as_bytes())
+}
 
 /// The subsystem's name.
 pub const NAME: &str = "process-monitor";
@@ -48,41 +59,39 @@ pub fn os_subsystems(intake: crate::pipeline::intake::Intake) -> Vec<Arc<dyn Sub
     os_subsystems_with_sink(Arc::new(intake))
 }
 
-pub(crate) fn evaluating_subsystems(
+#[cfg(windows)]
+pub(crate) fn evaluating_monitor(
     intake: crate::pipeline::intake::Intake,
     cache: Arc<crate::policy_cache::PolicyCache>,
     mode: Arc<crate::mode::ModeController>,
-) -> Vec<Arc<dyn Subsystem>> {
-    #[cfg(windows)]
-    {
-        use crate::platform::SystemClock;
-        use palisade_policy::facts::PathVariables;
+) -> windows::EtwProcessMonitor {
+    use crate::platform::SystemClock;
 
-        let clock: Arc<dyn palisade_core::platform::Clock + Send + Sync> = Arc::new(SystemClock);
-        let identifier = Arc::new(eval::FsFileIdentifier::new(Arc::clone(&clock)));
-        let learning = crate::learning::LearningRecorder::new(
-            Arc::new(intake.clone()),
-            crate::learning::Limits::default(),
-        );
-        let evaluator = eval::ExecutionEvaluator::new(
-            cache,
-            identifier,
-            clock,
-            windows::volume_map(),
-            PathVariables::new(),
-        )
-        .with_mode(mode)
-        .with_learning(Arc::new(learning));
-        os_subsystems_with_sink(Arc::new(eval::EvaluatingSink::new(
-            Arc::new(evaluator),
-            intake,
-        )))
-    }
-    #[cfg(not(windows))]
-    {
-        drop((intake, cache, mode));
-        Vec::new()
-    }
+    let clock: Arc<dyn palisade_core::platform::Clock + Send + Sync> = Arc::new(SystemClock);
+    let identifier = Arc::new(eval::FsFileIdentifier::new(Arc::clone(&clock)));
+    let learning = Arc::new(crate::learning::LearningRecorder::new(
+        Arc::new(intake.clone()),
+        crate::learning::Limits::default(),
+    ));
+    let settings = monitor::MonitorSettings::from_policy(
+        &cache.current().policy().policy().document().policy.settings,
+    );
+    let learning_source = Arc::clone(&learning);
+    mode.set_learned_source(Arc::new(move || learning_source.learned_candidates()));
+    let evaluator = eval::ExecutionEvaluator::new(
+        cache,
+        identifier,
+        clock,
+        windows::volume_map(),
+        windows::learning_path_variables(),
+    )
+    .with_mode(mode)
+    .with_learning(learning)
+    .with_user_folders(Arc::new(crate::platform::windows::user_folder_resolver()));
+    windows::EtwProcessMonitor::new(
+        Arc::new(eval::EvaluatingSink::new(Arc::new(evaluator), intake)),
+        settings,
+    )
 }
 
 /// Like [`os_subsystems`], wiring any [`output::TelemetrySink`] (such as
@@ -104,30 +113,33 @@ pub fn os_subsystems_with_sink(sink: Arc<dyn output::TelemetrySink>) -> Vec<Arc<
     }
 }
 
-/// The monitor's health from its counters: degraded while the OS reports
-/// lost events, records are dropped or not decoded, or `status` reports a
-/// problem. Losses are always visible, never silent.
+/// Summarizes cumulative losses for a diagnostic report. The live Windows
+/// monitor uses the same categories for losses observed during its sampling interval.
 #[must_use]
 pub fn health_of(counters: &Counters, status: Option<String>) -> Health {
-    let mut reasons = Vec::new();
-    if let Some(status) = status {
-        reasons.push(status);
-    }
+    loss_health(loss_totals(counters), status)
+}
+
+fn loss_totals(c: &Counters) -> [u64; 4] {
+    [
+        Counters::get(&c.os_lost),
+        Counters::get(&c.queue_dropped),
+        Counters::get(&c.decode_errors),
+        Counters::get(&c.dropped),
+    ]
+}
+
+fn loss_health(totals: [u64; 4], status: Option<String>) -> Health {
+    let mut reasons: Vec<_> = status.into_iter().collect();
     for (what, value) in [
-        ("events lost by the OS", Counters::get(&counters.os_lost)),
-        (
-            "records dropped from the queue",
-            Counters::get(&counters.queue_dropped),
-        ),
-        (
-            "records not decoded",
-            Counters::get(&counters.decode_errors),
-        ),
-        (
-            "events dropped by the sink",
-            Counters::get(&counters.dropped),
-        ),
-    ] {
+        "events lost by the OS",
+        "records dropped from the queue",
+        "records not decoded",
+        "events dropped by the sink",
+    ]
+    .into_iter()
+    .zip(totals)
+    {
         if value > 0 {
             reasons.push(format!("{value} {what}"));
         }

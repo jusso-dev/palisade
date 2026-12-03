@@ -22,6 +22,7 @@
 
 mod env;
 mod process;
+mod software;
 
 use alloc::{string::String, vec::Vec};
 
@@ -29,6 +30,7 @@ use core::{fmt, net::IpAddr};
 
 pub use env::{ExpandError, MAX_EXPANDED_CHARS, expand_env_vars};
 pub use process::{MAX_ANCESTRY, ancestry};
+pub use software::{SoftwareEntry, SoftwareInventoryReader, SoftwareSource};
 
 use crate::VerificationError;
 
@@ -150,6 +152,27 @@ pub trait Clock {
     fn now_utc(&self) -> UtcTime;
     /// The current monotonic time.
     fn monotonic(&self) -> MonotonicTime;
+}
+
+/// Status of the operating system's time-synchronisation service (for example
+/// Windows Time / `w32tm`, #197).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeSyncStatus {
+    /// Whether the OS time service reports being synchronised to an external
+    /// or domain time source (not `Local CMOS Clock` / `Free-running`).
+    pub synced: bool,
+    /// Estimated offset / drift from the time source in milliseconds, if
+    /// reported by the OS.
+    pub drift_ms: Option<i64>,
+    /// Human-readable time source name (for example `time.windows.com` or
+    /// `NT5DS`), if reported.
+    pub source: Option<String>,
+}
+
+/// Queries the operating system's time-synchronisation service (#197).
+pub trait TimeSync {
+    /// Returns the current OS time-service health status.
+    fn status(&self) -> Result<TimeSyncStatus>;
 }
 
 // ---------------------------------------------------------------------------
@@ -330,6 +353,8 @@ pub struct TokenInfo {
     pub user_sid: String,
     /// Every group in the token, including nested directory groups.
     pub groups: Vec<GroupMembership>,
+    /// The logon session's locally unique identifier (LUID), where available.
+    pub logon_id: Option<u64>,
     /// The logon session ID.
     pub session_id: u32,
     /// How the session was started.
@@ -340,6 +365,8 @@ pub struct TokenInfo {
     pub elevation: Elevation,
     /// Whether the token is elevated.
     pub elevated: bool,
+    /// Whether the token belongs to an AppContainer sandbox, where known.
+    pub app_container: Option<bool>,
 }
 
 /// Directory groups of a user that a token does not carry (cloud-directory
@@ -392,6 +419,88 @@ pub struct ProcessKey {
     pub created: UtcTime,
 }
 
+impl core::fmt::Display for ProcessKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}-{}", self.pid, self.created.0)
+    }
+}
+
+impl core::str::FromStr for ProcessKey {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> core::result::Result<Self, Self::Err> {
+        const INVALID: &str = "expected PID-creation_microseconds";
+        let (pid, micros) = s.split_once('-').ok_or(INVALID)?;
+        let key = Self {
+            pid: pid.parse().map_err(|_| INVALID)?,
+            created: UtcTime(micros.parse().map_err(|_| INVALID)?),
+        };
+        if key.pid == 0 || alloc::format!("{key}") != s {
+            return Err(INVALID);
+        }
+        Ok(key)
+    }
+}
+
+/// Process protection type (`PS_PROTECTED_TYPE`) (#59).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProtectionType {
+    /// Not protected.
+    None,
+    /// Protected Process Light (PPL).
+    Light,
+    /// Full Protected Process (PP).
+    Full,
+}
+
+/// Process protection signer level (`PS_PROTECTED_SIGNER`) (#59).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProtectionSigner {
+    /// No protection signer.
+    None,
+    /// Authenticode-signed protected process.
+    Authenticode,
+    /// Code generation.
+    CodeGen,
+    /// Antimalware protected process.
+    Antimalware,
+    /// Local Security Authority (LSA).
+    Lsa,
+    /// Operating system component.
+    Windows,
+    /// Trusted Computing Base (`WinTcb`).
+    WinTcb,
+    /// System process (`WinSystem`).
+    WinSystem,
+    /// Packaged application.
+    App,
+    /// A signer code from a newer OS build.
+    Unknown(u8),
+}
+
+/// Process protection level decoded from `PS_PROTECTION` (#59).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProcessProtection {
+    /// Whether the process is unprotected, PPL, or full PP.
+    pub kind: ProtectionType,
+    /// The protection signer level.
+    pub signer: ProtectionSigner,
+}
+
+impl ProcessProtection {
+    /// Unprotected process.
+    pub const NONE: Self = Self {
+        kind: ProtectionType::None,
+        signer: ProtectionSigner::None,
+    };
+
+    /// Whether the process runs with PPL or full PP protection.
+    #[must_use]
+    pub const fn is_protected(self) -> bool {
+        !matches!(self.kind, ProtectionType::None)
+    }
+}
+
 /// What the OS reports about a process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessRecord {
@@ -406,6 +515,14 @@ pub struct ProcessRecord {
     pub image_path: String,
     /// The command line, where it may be read.
     pub command_line: Option<String>,
+    /// The current working directory, where it may be read.
+    pub cwd: Option<String>,
+    /// Whether the process belongs to an application package, where known.
+    pub is_packaged: Option<bool>,
+    /// The package full name, for packaged processes.
+    pub package_full_name: Option<String>,
+    /// Process protection level (PPL / PP), where known.
+    pub protection: Option<ProcessProtection>,
 }
 
 /// Architecture the OS reports for a running process.
@@ -549,6 +666,54 @@ pub trait Registry {
     fn value(&self, hive: Hive, path: &str, name: &str) -> Result<Option<RegistryValue>>;
     /// The names of the subkeys of `path`.
     fn subkeys(&self, hive: Hive, path: &str) -> Result<Vec<String>>;
+}
+
+// ---------------------------------------------------------------------------
+// Per-user known folders
+// ---------------------------------------------------------------------------
+
+/// Per-user known folders resolved for one user SID (#70).
+///
+/// Every path is an expanded absolute Windows path, or `None` when the folder
+/// could not be established for that user. Absent values leave the
+/// corresponding path variable unset so learning location heuristics fail
+/// closed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserKnownFolders {
+    /// `%USERPROFILE%` (for example `C:\Users\alice`).
+    pub user_profile: Option<String>,
+    /// `%LOCALAPPDATA%` (for example `C:\Users\alice\AppData\Local`).
+    pub local_app_data: Option<String>,
+    /// `%APPDATA%` (roaming, for example `C:\Users\alice\AppData\Roaming`).
+    pub app_data: Option<String>,
+    /// `%TEMP%` and `%TMP%` folders for the user.
+    pub temp: Vec<String>,
+    /// The user's Downloads folder, if resolved (may be redirected outside
+    /// `%USERPROFILE%`).
+    pub downloads: Option<String>,
+    /// The user's Desktop folder, if resolved.
+    pub desktop: Option<String>,
+    /// The user's Documents (`Personal`) folder, if resolved.
+    pub documents: Option<String>,
+}
+
+/// Resolves per-user known folders for an acting user SID (#70).
+///
+/// The agent runs as `LOCAL SYSTEM`, so process environment variables belong
+/// to the service account rather than the interactive user whose process
+/// triggered learning or policy evaluation. Implementations resolve known
+/// folders strictly for `user_sid` and never fall back to another user's
+/// profile.
+pub trait UserFolderResolver: Send + Sync {
+    /// Resolves the known folders for `user_sid` (canonical Windows SID text,
+    /// such as `S-1-5-21-...-1001`). Returns `Ok(None)` when no profile is
+    /// found for that SID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `user_sid` is malformed, or
+    /// another [`PlatformError`] if the underlying OS query fails.
+    fn resolve(&self, user_sid: &str) -> Result<Option<UserKnownFolders>>;
 }
 
 // ---------------------------------------------------------------------------

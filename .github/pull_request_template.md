@@ -30,6 +30,7 @@ Closes #<!-- issue number, or use "Part of #N" and say what is left below -->
 - [ ] No new `unsafe` code, or the unsafe allowlist is updated and every block has a `// SAFETY:` comment.
 - [ ] New dependencies, if any, are justified in the summary above.
 - [ ] No secrets, tokens, keys or real malware samples.
+- [ ] New or changed secrets (#227): wrapped in a zeroising redacting type (`Secret<T>` / `LockedSecret`), loaded only from env / `*_FILE` / stdin / secret provider (never raw CLI flags), redacted in logs, API responses, error messages and support bundles, and covered by the rotation runbook (`docs/security/secret-rotation.md`), or not applicable.
 - [ ] No commercial product or vendor names ([naming guide](https://github.com/jusso-dev/palisade/blob/main/docs/NAMING.md)).
 - [ ] The title is a Conventional Commit that would read well in the changelog.
 - [ ] Every commit is signed off (`git commit -s`), or the pull request is opened by the repository owner, as described in [CONTRIBUTING.md](https://github.com/jusso-dev/palisade/blob/main/CONTRIBUTING.md#sign-off).

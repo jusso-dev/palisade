@@ -26,7 +26,7 @@ impl PidExplanation {
     /// # Errors
     /// Returns an error when effective local administrator access cannot be established.
     pub fn authorize(pid: u32) -> Result<Self, String> {
-        require_admin(crate::ffi::has_admin_access())?;
+        super::authorize_explanation()?;
         let identities = crate::platform::windows::WindowsIdentity::new();
         Ok(Self { pid, identities })
     }
@@ -65,9 +65,7 @@ impl PidExplanation {
 
 pub(crate) fn require_admin(effective_access: std::io::Result<bool>) -> Result<(), String> {
     if !effective_access.map_err(|_| "cannot verify the caller's effective access")? {
-        return Err(
-            "process explanations require an active local Administrators membership".into(),
-        );
+        return Err("policy explanations require an active local Administrators membership".into());
     }
     Ok(())
 }

@@ -1,5 +1,5 @@
 //! Local admin commands (#67): `palisade-agent --status`, `--show-config`
-//! and `--support-bundle <dir>`.
+//! and `--support-bundle <path>`.
 //!
 //! There is no IPC to the running agent yet (#56), so these read what the
 //! agent leaves on disk: the health snapshot the `health` subsystem
@@ -22,12 +22,11 @@
 //!   the free-text fields of the health snapshot ([`redact_snapshot`]);
 //! - the identity file, device key and enrolment token are never read.
 //!
-//! The bundle is a plain directory. Packaging it as an archive encrypted to
-//! the tenant's support key, and collecting on the server's command, are
-//! still #67's.
+//! CLI and server-commanded collections use the encrypted archive in [`bundle_collect`].
 
 #![forbid(unsafe_code)]
 
+pub mod bundle_collect;
 mod bundle_output;
 #[cfg(any(windows, test))]
 pub(crate) mod explain_process;
@@ -206,6 +205,61 @@ pub fn config_text(loaded: &LoadedConfig, var: impl Fn(&str) -> Option<String>) 
     out
 }
 
+/// Renders the effective configuration for `tier`, enforcing
+/// `tamper.config_read_level` (#220) and secret redaction.
+///
+/// # Errors
+///
+/// Returns [`crate::settings::ConfigReadDenied`] if `tier` is not permitted to
+/// read the configuration at the effective `tamper.config_read_level`.
+pub fn config_text_checked(
+    loaded: &LoadedConfig,
+    policy: Option<&crate::settings::PolicySettings>,
+    tier: palisade_proto::local::AccessTier,
+    maintenance_unlocked: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<String, crate::settings::ConfigReadDenied> {
+    let effective = crate::settings::resolve(loaded, policy, None);
+    let mut out = effective.render_checked(tier, maintenance_unlocked)?;
+    let comms = comms_settings(var);
+    if !comms.is_empty() {
+        out.push_str("\n# server communication\n");
+        out.push_str(&comms);
+    }
+    Ok(out)
+}
+
+/// Renders the effective configuration as redacted JSON (`pal agent config show --json`),
+/// respecting `tamper.config_read_level` (#220).
+///
+/// # Errors
+///
+/// Returns [`crate::settings::ConfigReadDenied`] if `tier` is not permitted to
+/// read the configuration.
+pub fn config_json_checked(
+    loaded: &LoadedConfig,
+    policy: Option<&crate::settings::PolicySettings>,
+    tier: palisade_proto::local::AccessTier,
+    maintenance_unlocked: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<String, crate::settings::ConfigReadDenied> {
+    let effective = crate::settings::resolve(loaded, policy, None);
+    let text = effective.render_checked(tier, maintenance_unlocked)?;
+    let comms = comms_settings(var);
+    let payload = serde_json::json!({
+        "tamper": {
+            "level": effective.config.tamper.level.as_str(),
+            "config_read_level": effective.config.tamper.config_read_level,
+        },
+        "fail_mode": format!("{:?}", effective.config.fail_mode),
+        "safe_mode_behaviour": format!("{:?}", effective.config.safe_mode_behaviour),
+        "log_level": format!("{:?}", effective.config.log_level),
+        "rendered": text,
+        "comms_redacted": comms,
+    });
+    Ok(payload.to_string())
+}
+
 /// The versions in a bundle.
 #[must_use]
 pub fn versions_text() -> String {
@@ -341,6 +395,15 @@ fn collect_bundle(
 /// [`policy_import`], matching the protected policy store.
 pub const MAX_IMPORT_BUNDLE_BYTES: u64 = crate::policy_cache::store::MAX_FILE_BYTES;
 
+/// Checks the effective Windows caller before accessing policy or filesystem diagnostics.
+///
+/// # Errors
+/// Returns an error if local administrator access is absent or cannot be checked.
+#[cfg(windows)]
+pub fn authorize_explanation() -> Result<(), String> {
+    explain_process::require_admin(crate::ffi::has_admin_access())
+}
+
 /// Explains what `active` policy decides for `file_path`, optionally appending
 /// matching recent traces from `traces` (#61, #67).
 ///
@@ -448,7 +511,9 @@ fn explain(
         infer_object_type(file_path)
     };
 
-    let tracer = Tracer::new(validated).map_err(|e| format!("cannot build policy tracer: {e}"))?;
+    let sets = active.inlined_sets()?;
+    let tracer = Tracer::with_library(validated, &sets)
+        .map_err(|e| format!("cannot build policy tracer: {e}"))?;
     let variables = PathVariables::default();
     let device_state = DeviceState::of(policy);
     let inputs = Subject {
@@ -661,81 +726,127 @@ pub fn open_configured_policy_cache(
     now: palisade_proto::events::Timestamp,
     config: &crate::config::AgentConfig,
 ) -> Result<crate::policy_cache::PolicyCache, String> {
+    use crate::policy_cache::Protector;
+    #[cfg(windows)]
+    let make_protector =
+        || -> std::io::Result<Box<dyn Protector>> { Ok(crate::policy_cache::protect::platform()) };
+    #[cfg(not(windows))]
+    let make_protector = || -> std::io::Result<Box<dyn Protector>> {
+        crate::policy_cache::MemoryProtector::new().map(|p| Box::new(p) as Box<dyn Protector>)
+    };
+    open_configured_policy_cache_with_protector(data_dir, now, config, &make_protector)
+}
+
+/// Opens the configured local policy cache using `make_protector` for sealing
+/// and unsealing stored identity, offline trust, and cache records.
+///
+/// # Errors
+///
+/// Returns identity, trust, or local policy storage errors.
+pub fn open_configured_policy_cache_with_protector(
+    data_dir: Option<&Path>,
+    now: palisade_proto::events::Timestamp,
+    config: &crate::config::AgentConfig,
+    make_protector: &dyn Fn() -> std::io::Result<Box<dyn crate::policy_cache::Protector>>,
+) -> Result<crate::policy_cache::PolicyCache, String> {
     use crate::policy_cache::{BoundedSink, PolicyCache};
     let events = std::sync::Arc::new(BoundedSink::default());
     let cache = PolicyCache::unenrolled(Default::default(), events);
     if let Some(dir) = data_dir
-        && let Some(setup) = stored_policy(dir, now, config, cache.events().clone())?
+        && let Some(setup) = stored_policy_with_protector(
+            dir,
+            now,
+            config,
+            cache.events().clone(),
+            make_protector,
+            None,
+        )?
     {
         cache.attach(setup, now);
     }
     Ok(cache)
 }
 
-/// Reads the enrolled policy setup without relying on a running network
-/// subsystem. The caller shares its event sink with the attached cache.
+/// Reads the enrolled or air-gapped offline policy setup without relying on a
+/// running network subsystem. The caller shares its event sink with the
+/// attached cache.
 pub(crate) fn stored_policy(
     dir: &Path,
     now: palisade_proto::events::Timestamp,
     config: &crate::config::AgentConfig,
     events: std::sync::Arc<dyn crate::policy_cache::PolicyEventSink>,
+    mode: Option<&crate::mode::ModeController>,
 ) -> Result<Option<crate::policy_cache::CacheSetup>, String> {
-    use crate::comms::identity::IdentityStore;
-    use crate::policy_cache::{
-        AgentFacts, CacheSetup, PolicyStore, ProtectedRecordStore, Protector, SignedEnvelopes,
+    use crate::policy_cache::Protector;
+    #[cfg(windows)]
+    let make_protector =
+        || -> std::io::Result<Box<dyn Protector>> { Ok(crate::policy_cache::protect::platform()) };
+    #[cfg(not(windows))]
+    let make_protector = || -> std::io::Result<Box<dyn Protector>> {
+        crate::policy_cache::MemoryProtector::new().map(|p| Box::new(p) as Box<dyn Protector>)
     };
+    stored_policy_with_protector(dir, now, config, events, &make_protector, mode)
+}
+
+pub(crate) fn stored_policy_with_protector(
+    dir: &Path,
+    now: palisade_proto::events::Timestamp,
+    config: &crate::config::AgentConfig,
+    events: std::sync::Arc<dyn crate::policy_cache::PolicyEventSink>,
+    make_protector: &dyn Fn() -> std::io::Result<Box<dyn crate::policy_cache::Protector>>,
+    mode: Option<&crate::mode::ModeController>,
+) -> Result<Option<crate::policy_cache::CacheSetup>, String> {
+    use crate::bootstrap::offline::OfflineTrustStore;
+    use crate::comms::identity::IdentityStore;
+    use crate::policy_cache::{CacheSetup, PolicyOwner};
     use arc_swap::ArcSwap;
-    use palisade_policy::engine::EngineConfig;
     use palisade_proto::policy_bundle::{Scope, Target};
     use std::sync::Arc;
 
-    #[cfg(windows)]
-    let make_protector =
-        || -> Result<Box<dyn Protector>, String> { Ok(crate::policy_cache::protect::platform()) };
-    #[cfg(not(windows))]
-    let make_protector = || -> Result<Box<dyn Protector>, String> {
-        crate::policy_cache::MemoryProtector::new()
-            .map(|p| Box::new(p) as Box<dyn Protector>)
-            .map_err(|e| format!("cannot initialise protector: {e}"))
-    };
+    let prot = || make_protector().map_err(|e| format!("cannot initialise protector: {e}"));
 
-    let id_store = IdentityStore::new(dir, make_protector()?);
-    let identity = match id_store.load() {
-        Ok(Some(id)) => id,
-        Ok(None) => return Ok(None),
+    let id_store = IdentityStore::new(dir, prot()?);
+    let (owner, trust_set) = match id_store.load() {
+        Ok(Some(identity)) => {
+            let (_, trust_set) = crate::comms::anchor_of(&identity, now)
+                .map_err(|e| format!("cannot verify stored trust set: {e}"))?;
+            if let Some(mode) = mode {
+                mode.set_enrolled_identity(&identity);
+            }
+            (PolicyOwner::from(&identity), trust_set)
+        }
+        Ok(None) => {
+            // Fall back to an air-gapped offline trust anchor (#57).
+            let offline_store = OfflineTrustStore::new(dir, prot()?);
+            match offline_store.load(now) {
+                Ok(Some((offline, trust_set))) => (
+                    PolicyOwner {
+                        target: Target {
+                            tenant: offline.tenant,
+                            scope: Scope::Group(offline.group),
+                        },
+                        clone: None,
+                    },
+                    trust_set,
+                ),
+                Ok(None) => return Ok(None),
+                Err(e) => return Err(format!("cannot load offline trust anchor: {e}")),
+            }
+        }
         Err(e) => return Err(format!("cannot load enrolled device identity: {e}")),
     };
-    let (_, trust_set) = crate::comms::anchor_of(&identity, now)
-        .map_err(|e| format!("cannot verify stored trust set: {e}"))?;
     let trust = Arc::new(ArcSwap::from_pointee(trust_set));
-    let record_protector = make_protector()?;
-    let key = crate::tamper::keys::record_key(dir, record_protector.as_ref())
-        .map_err(|e| format!("cannot load policy record key: {e}"))?;
-    let store = PolicyStore::for_enrolment(
-        &dir.join("policy"),
+    CacheSetup::installed(
+        dir,
+        owner,
+        trust,
+        config.policy,
         config.tamper.config_read_level == 2,
-        make_protector()?,
-    )
-    .map_err(|e| format!("cannot open policy store: {e}"))?;
-    let records = Box::new(
-        ProtectedRecordStore::for_enrolment(&dir.join("record"), record_protector)
-            .map_err(|e| format!("cannot open policy records: {e}"))?,
-    );
-    Ok(Some(CacheSetup {
-        target: Target {
-            tenant: identity.tenant,
-            scope: Scope::Group(identity.group),
-        },
-        store,
-        records,
-        key,
-        verifier: Box::new(SignedEnvelopes::new(trust)),
-        facts: AgentFacts::installed(config.policy.enforcement_strategy),
         events,
-        mode: config.policy.effective_mode(),
-        stale_after: config.policy.stale_after(),
-        engine: EngineConfig::default(),
-    }))
+        make_protector,
+    )
+    .map(Some)
+    .map_err(|e| format!("cannot open policy cache: {e}"))
 }
 
 fn infer_object_type(path: &Path) -> palisade_policy::model::ObjectType {

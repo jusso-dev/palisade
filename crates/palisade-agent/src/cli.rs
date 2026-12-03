@@ -5,19 +5,27 @@
 use palisade_proto::events::Sid;
 use std::{ffi::OsString, fmt, path::PathBuf};
 
-use crate::{bootstrap::EnrollToken, tamper::unlock_cli::TokenText};
+use crate::{
+    bootstrap::{EnrollToken, ProxyCredentials},
+    tamper::unlock_cli::TokenText,
+};
 
 /// Usage text printed by `--help` and after a usage error.
 pub const USAGE: &str = "\
 Usage: palisade-agent (--console | --service) [--config <path>]
+       palisade-agent --enrol --server <url> --code-file <path|-> [--ca-pin <pin>] [--trust <mode>] [--crypto-profile <profile>] [--data-dir <path>] [--config <path>] [--json]
        palisade-agent --simulate [--scenario <path>]
        palisade-agent --stash-enroll-token=<token>
+       palisade-agent --stash-proxy-auth=<user>:<pass>
+       palisade-agent --import-config <path>
        palisade-agent --seal-image
-       palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token>
-       palisade-agent --status [--json] | --show-config [--config <path>]
+       palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token> | --unlock-downgrade=<token>
+       palisade-agent --deregister-uninstall | --purge-data
+       palisade-agent --status [--json] | --show-config [--json] [--config <path>]
+       palisade-agent --selftest [--json] [--config <path>]
        palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
-       palisade-agent --support-bundle <dir> [--config <path>]
+       palisade-agent --support-bundle <path> [--encrypt-key <path> | --password-file <path>] [--etl] [--duration <secs>] [--include-policy] [--no-redact-pii] [--config <path>]
        palisade-agent --help | --version
 
 Modes:
@@ -34,35 +42,53 @@ Modes:
                      Run by the installer, as SYSTEM: protect the
                      enrolment token for this machine and store it for
                      the agent's first enrolment. Windows only.
+  --stash-proxy-auth=<user>:<pass>
+                     Run by the installer, as SYSTEM: protect proxy
+                     credentials for this machine with DPAPI and store
+                     them for agent comms. Windows only.
+  --import-config <path>
+                     Run by the installer, as SYSTEM: verify a signed
+                     bootstrap agent.toml (CONFIGFILE), persist settings
+                     and stashed secrets, and stage any bundled offline
+                     policy into the local cache. Windows only.
   --seal-image       Windows, as an administrator with the service
                      stopped: remove this device's identity before the
                      image is generalised and captured, so every clone
                      gets its own on first boot.
-  --unlock-stop=<token>, --unlock-uninstall=<token>
+  --unlock-stop=<token>, --unlock-uninstall=<token>, --unlock-downgrade=<token>
                      Windows, as an administrator: redeem a break-glass
-                     unlock token (#222) so the service may be stopped
-                     (or the product removed). The installer runs these
-                     with its UNLOCK_TOKEN property. Without enrolment,
-                     tamper protection is off and no token is needed.
+                     unlock token (#222, #57) so the service may be
+                     stopped, removed, or downgraded. Downgrades always
+                     require a verified signed downgrade token.
+  --deregister-uninstall
+                     Run by the installer, as SYSTEM, after an authorised
+                     uninstall unlock: send a best-effort authenticated
+                     deregistration notice to the server. Never blocks
+                     offline uninstalls. Windows only.
+  --purge-data       Run by the installer, as SYSTEM, on uninstall when
+                     KEEPDATA=1 is not set: remove %ProgramData%\\Palisade
+                     contents without traversing symlinks. Windows only.
   --status           Print the agent's health from its last check (every
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
+  --selftest         Run agent self-tests (ETW, Code Integrity, policy vectors,
+                     spool R/W, store integrity, server reachability, cert).
   --explain <file|pid>
                      Explain a file or a running Windows process. A bare
                      decimal selects a PID. Use a path for a numeric filename.
   --policy-import <bundle>
                      Verify and activate an offline signed policy bundle (#61).
-  --support-bundle <dir>
-                     Write a support bundle into the new directory <dir>:
-                     versions, redacted configuration, health, redacted
-                     traces and redacted logs. Never secrets, tokens or keys.
+  --support-bundle <path>
+                     Write an encrypted, redacted support bundle. Prompts for a
+                     passphrase (at least 12 characters) unless --encrypt-key
+                     or --password-file is supplied.
 
 Options:
   --config <path>    Configuration file. Without it, the agent reads
                      %ProgramData%\\Palisade\\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
-  --json             Format --status or --explain output as JSON.
+  --json             Format --status, --show-config or --explain output as JSON.
   --user <sid>       Evaluate --explain with this user SID. Token groups,
                      elevation and other session facts remain unknown.
   --scenario <path>  The scenario for --simulate. Without it, the built-in
@@ -77,6 +103,8 @@ pub enum Mode {
     Console,
     /// Run under the Windows service control manager.
     Service,
+    /// Enrol this device with a server using a code file or stdin (#223).
+    Enrol,
     /// Replay a scenario on the mock platform (feature `test-util`).
     Simulate,
     /// Print usage and exit.
@@ -85,16 +113,28 @@ pub enum Mode {
     Version,
     /// Store an enrolment token for the agent (Windows; the installer).
     StashToken,
+    /// Store proxy credentials protected with DPAPI (Windows; the installer).
+    StashProxyAuth,
+    /// Verify and import a signed bootstrap `CONFIGFILE` (Windows; the installer).
+    ImportConfig,
     /// Seal a golden image (Windows).
     SealImage,
     /// Redeem an unlock token to stop the service (Windows).
     UnlockStop,
     /// Redeem an unlock token to uninstall (Windows).
     UnlockUninstall,
+    /// Redeem a signed unlock token to authorise a downgrade (Windows).
+    UnlockDowngrade,
+    /// Send a best-effort deregistration notice on authorised uninstall (Windows).
+    DeregisterUninstall,
+    /// Purge `%ProgramData%\Palisade` on uninstall when `KEEPDATA` is not `1` (Windows).
+    PurgeData,
     /// Print the health snapshot (#67).
     Status,
     /// Print the effective configuration, redacted (#67).
     ShowConfig,
+    /// Run on-demand agent self-tests (#67).
+    Selftest,
     /// Explain what the policy decides for one file (#61, #67).
     Explain,
     /// Evaluate the image of a running Windows process.
@@ -103,6 +143,24 @@ pub enum Mode {
     PolicyImport,
     /// Write a support bundle (#67).
     SupportBundle,
+}
+
+/// Parameters for [`Mode::Enrol`]. Never carries a raw registration code on
+/// the command line (#223, #227).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnrolCliArgs {
+    /// Server HTTPS URL (`--server <URL>`).
+    pub server: Option<String>,
+    /// File containing the registration code, or `-` for standard input (`--code-file`).
+    pub code_file: Option<PathBuf>,
+    /// Optional CA pin (`sha256/<hex>`). Falls back to `PALISADE_CA_PIN`.
+    pub ca_pin: Option<String>,
+    /// Optional TLS crypto profile (`default` | `asd-strict`).
+    pub crypto_profile: Option<crate::comms::tls::CryptoProfile>,
+    /// Optional server trust mode (`pinned` | `pinned+os`).
+    pub trust_mode: Option<crate::comms::tls::TrustMode>,
+    /// Optional override for the agent identity data directory.
+    pub data_dir: Option<PathBuf>,
 }
 
 /// Parsed command line.
@@ -116,16 +174,33 @@ pub struct Args {
     pub scenario: Option<PathBuf>,
     /// The token of [`Mode::StashToken`]. Its `Debug` never prints it.
     pub enroll_token: Option<EnrollToken>,
-    /// The token of [`Mode::UnlockStop`] and [`Mode::UnlockUninstall`].
-    /// Its `Debug` never prints it.
+    /// The credentials of [`Mode::StashProxyAuth`]. Its `Debug` never prints them.
+    pub proxy_auth: Option<ProxyCredentials>,
+    /// The token of [`Mode::UnlockStop`], [`Mode::UnlockUninstall`], and
+    /// [`Mode::UnlockDowngrade`]. Its `Debug` never prints it.
     pub unlock_token: Option<TokenText>,
-    /// The directory of [`Mode::SupportBundle`], file of [`Mode::Explain`],
-    /// or signed bundle file of [`Mode::PolicyImport`].
+    /// The output file of [`Mode::SupportBundle`], input file of [`Mode::Explain`],
+    /// signed config of [`Mode::ImportConfig`], or signed bundle file of
+    /// [`Mode::PolicyImport`].
     pub bundle: Option<PathBuf>,
     /// User identity for a hypothetical file explanation.
     pub user: Option<Sid>,
-    /// Format status or explain output as JSON.
+    /// Format status, show-config, selftest, explain or enrol output as JSON.
     pub json: bool,
+    /// Options for [`Mode::Enrol`].
+    pub enrol: EnrolCliArgs,
+    /// Path to tenant X25519 support public key file (`--support-bundle`).
+    pub encrypt_key: Option<PathBuf>,
+    /// Path to passphrase file or `-` for stdin (`--support-bundle`, >= 12 chars).
+    pub password_file: Option<PathBuf>,
+    /// Capture an ETL trace when collecting a support bundle.
+    pub etl: bool,
+    /// ETL capture duration in seconds (default 60, max 600).
+    pub duration_secs: Option<u32>,
+    /// Include policy rule bodies in a support bundle.
+    pub include_policy: bool,
+    /// Disable PII pseudonymisation in a support bundle (secrets are still redacted).
+    pub no_redact_pii: bool,
 }
 
 /// A command line that could not be parsed.
@@ -145,6 +220,8 @@ pub enum CliError {
     WrongMode(&'static str),
     /// The enrolment token is not a valid token. The text is not kept.
     BadToken,
+    /// Proxy credentials are malformed. The text is not kept.
+    BadProxyAuth,
     /// The unlock token holds characters no token has. The text is not
     /// kept.
     BadUnlockToken,
@@ -152,6 +229,12 @@ pub enum CliError {
     BadUserSid,
     /// A decimal subject is outside the supported Windows PID range.
     BadPid,
+    /// An option value for `--enrol` was invalid (e.g. unknown profile or trust mode).
+    InvalidValue(&'static str),
+    /// `--duration` was not a valid positive integer in `1..=600`.
+    BadDuration,
+    /// Both `--encrypt-key` and `--password-file` were passed together.
+    ConflictingEncryption,
 }
 
 impl fmt::Display for CliError {
@@ -159,7 +242,13 @@ impl fmt::Display for CliError {
         match self {
             Self::BadUserSid => f.write_str("--user requires a valid Windows SID"),
             Self::BadPid => f.write_str("--explain requires a positive 32-bit process ID"),
-            Self::NoMode => f.write_str("choose a mode: --console, --service or --simulate"),
+            Self::BadDuration => f.write_str("--duration requires seconds in 1..=600"),
+            Self::ConflictingEncryption => {
+                f.write_str("choose only one of --encrypt-key or --password-file")
+            }
+            Self::NoMode => {
+                f.write_str("choose a mode: --console, --service, --enrol or --simulate")
+            }
             Self::ConflictingModes => f.write_str("choose one mode only"),
             Self::MissingValue(opt) => write!(f, "{opt} needs a value"),
             Self::Duplicate(opt) => write!(f, "{opt} given more than once"),
@@ -168,9 +257,13 @@ impl fmt::Display for CliError {
             Self::BadToken => f.write_str(
                 "--stash-enroll-token needs a token of ASCII letters, digits and -._~+/=:",
             ),
+            Self::BadProxyAuth => f.write_str(
+                "--stash-proxy-auth needs <username>:<password> with no control characters",
+            ),
             Self::BadUnlockToken => {
                 f.write_str("an unlock token has only letters, digits, hyphens and spaces")
             }
+            Self::InvalidValue(opt) => write!(f, "invalid value for {opt}"),
         }
     }
 }
@@ -192,11 +285,21 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     let mut bundle = None;
     let mut user = None;
     let mut json = false;
+    let mut enrol = EnrolCliArgs::default();
+    let mut encrypt_key = None;
+    let mut password_file = None;
+    let mut etl = false;
+    let mut duration_secs = None;
+    let mut include_policy = false;
+    let mut no_redact_pii = false;
     let mut args = args.into_iter().peekable();
     if let Some(first) = args.peek() {
         let first = first.to_string_lossy();
         if first.starts_with(STASH_FLAG) {
             return stash(&mut args);
+        }
+        if first.starts_with(STASH_PROXY_FLAG) {
+            return stash_proxy(&mut args);
         }
         if let Some((flag, mode)) = unlock_flag(&first) {
             return unlock(&mut args, flag, mode);
@@ -206,10 +309,18 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         match arg.to_str() {
             Some("--console") => set_mode(&mut mode, Mode::Console)?,
             Some("--service") => set_mode(&mut mode, Mode::Service)?,
+            Some("--enrol") => set_mode(&mut mode, Mode::Enrol)?,
             Some("--simulate") => set_mode(&mut mode, Mode::Simulate)?,
             Some("--seal-image") => set_mode(&mut mode, Mode::SealImage)?,
+            Some("--deregister-uninstall") => set_mode(&mut mode, Mode::DeregisterUninstall)?,
+            Some("--purge-data") => set_mode(&mut mode, Mode::PurgeData)?,
+            Some("--import-config") => {
+                set_mode(&mut mode, Mode::ImportConfig)?;
+                set_path(&mut bundle, "--import-config", args.next())?;
+            }
             Some("--status") => set_mode(&mut mode, Mode::Status)?,
             Some("--show-config") => set_mode(&mut mode, Mode::ShowConfig)?,
+            Some("--selftest") => set_mode(&mut mode, Mode::Selftest)?,
             Some("--explain") => {
                 let value = args.next().ok_or(CliError::MissingValue("--explain"))?;
                 if let Some(s) = value
@@ -230,6 +341,70 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             Some("--support-bundle") => {
                 set_mode(&mut mode, Mode::SupportBundle)?;
                 set_path(&mut bundle, "--support-bundle", args.next())?;
+            }
+            Some("--server") => set_string(&mut enrol.server, "--server", args.next())?,
+            Some("--code-file") => set_path(&mut enrol.code_file, "--code-file", args.next())?,
+            Some("--ca-pin") => set_string(&mut enrol.ca_pin, "--ca-pin", args.next())?,
+            Some("--data-dir") => set_path(&mut enrol.data_dir, "--data-dir", args.next())?,
+            Some("--crypto-profile") => {
+                if enrol.crypto_profile.is_some() {
+                    return Err(CliError::Duplicate("--crypto-profile"));
+                }
+                let raw = args
+                    .next()
+                    .ok_or(CliError::MissingValue("--crypto-profile"))?;
+                let parsed = raw
+                    .to_str()
+                    .ok_or(CliError::InvalidValue("--crypto-profile"))?
+                    .parse::<crate::comms::tls::CryptoProfile>()
+                    .map_err(|_| CliError::InvalidValue("--crypto-profile"))?;
+                enrol.crypto_profile = Some(parsed);
+            }
+            Some("--trust") => {
+                if enrol.trust_mode.is_some() {
+                    return Err(CliError::Duplicate("--trust"));
+                }
+                let raw = args.next().ok_or(CliError::MissingValue("--trust"))?;
+                let parsed = raw
+                    .to_str()
+                    .ok_or(CliError::InvalidValue("--trust"))?
+                    .parse::<crate::comms::tls::TrustMode>()
+                    .map_err(|_| CliError::InvalidValue("--trust"))?;
+                enrol.trust_mode = Some(parsed);
+            }
+            Some("--encrypt-key") => set_path(&mut encrypt_key, "--encrypt-key", args.next())?,
+            Some("--password-file") => {
+                set_path(&mut password_file, "--password-file", args.next())?;
+            }
+            Some("--etl") => {
+                if etl {
+                    return Err(CliError::Duplicate("--etl"));
+                }
+                etl = true;
+            }
+            Some("--duration") => {
+                if duration_secs.is_some() {
+                    return Err(CliError::Duplicate("--duration"));
+                }
+                let value = args.next().ok_or(CliError::MissingValue("--duration"))?;
+                let secs: u32 = value
+                    .to_str()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&v| (1..=600).contains(&v))
+                    .ok_or(CliError::BadDuration)?;
+                duration_secs = Some(secs);
+            }
+            Some("--include-policy") => {
+                if include_policy {
+                    return Err(CliError::Duplicate("--include-policy"));
+                }
+                include_policy = true;
+            }
+            Some("--no-redact-pii") => {
+                if no_redact_pii {
+                    return Err(CliError::Duplicate("--no-redact-pii"));
+                }
+                no_redact_pii = true;
             }
             Some("--json") => {
                 if json {
@@ -252,6 +427,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             _ if arg.to_string_lossy().starts_with(STASH_FLAG) => {
                 return Err(CliError::WrongMode(STASH_FLAG));
             }
+            _ if arg.to_string_lossy().starts_with(STASH_PROXY_FLAG) => {
+                return Err(CliError::WrongMode(STASH_PROXY_FLAG));
+            }
             _ => {
                 let text = arg.to_string_lossy();
                 return Err(match unlock_flag(&text) {
@@ -268,11 +446,70 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     if scenario.is_some() && mode != Mode::Simulate {
         return Err(CliError::WrongMode("--scenario"));
     }
-    if json && !matches!(mode, Mode::Explain | Mode::ExplainPid(_) | Mode::Status) {
+    if encrypt_key.is_some() && password_file.is_some() {
+        return Err(CliError::ConflictingEncryption);
+    }
+    if mode != Mode::SupportBundle {
+        if encrypt_key.is_some() {
+            return Err(CliError::WrongMode("--encrypt-key"));
+        }
+        if password_file.is_some() {
+            return Err(CliError::WrongMode("--password-file"));
+        }
+        if etl {
+            return Err(CliError::WrongMode("--etl"));
+        }
+        if duration_secs.is_some() {
+            return Err(CliError::WrongMode("--duration"));
+        }
+        if include_policy {
+            return Err(CliError::WrongMode("--include-policy"));
+        }
+        if no_redact_pii {
+            return Err(CliError::WrongMode("--no-redact-pii"));
+        }
+    }
+    if json
+        && !matches!(
+            mode,
+            Mode::Explain
+                | Mode::ExplainPid(_)
+                | Mode::Status
+                | Mode::Enrol
+                | Mode::ShowConfig
+                | Mode::Selftest
+        )
+    {
         return Err(CliError::WrongMode("--json"));
     }
-    // The simulator and the seal read no agent configuration.
-    if config.is_some() && matches!(mode, Mode::Simulate | Mode::SealImage) {
+    let has_enrol_opts = enrol.server.is_some()
+        || enrol.code_file.is_some()
+        || enrol.ca_pin.is_some()
+        || enrol.crypto_profile.is_some()
+        || enrol.trust_mode.is_some()
+        || enrol.data_dir.is_some();
+    if has_enrol_opts && mode != Mode::Enrol {
+        return Err(CliError::WrongMode("--server"));
+    }
+    if mode == Mode::Enrol {
+        if enrol.server.is_none() {
+            return Err(CliError::MissingValue("--server"));
+        }
+        if enrol.code_file.is_none() {
+            return Err(CliError::MissingValue("--code-file"));
+        }
+    }
+    // Modes that do not read an explicit agent configuration path.
+    if config.is_some()
+        && matches!(
+            mode,
+            Mode::Simulate
+                | Mode::SealImage
+                | Mode::ImportConfig
+                | Mode::DeregisterUninstall
+                | Mode::PurgeData
+        )
+    {
         return Err(CliError::WrongMode("--config"));
     }
     Ok(Args {
@@ -280,30 +517,40 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         config,
         scenario,
         enroll_token: None,
+        proxy_auth: None,
         unlock_token: None,
         bundle,
         user,
         json,
+        enrol,
+        encrypt_key,
+        password_file,
+        etl,
+        duration_secs,
+        include_policy,
+        no_redact_pii,
     })
 }
 
 const UNLOCK_STOP_FLAG: &str = "--unlock-stop";
 const UNLOCK_UNINSTALL_FLAG: &str = "--unlock-uninstall";
+const UNLOCK_DOWNGRADE_FLAG: &str = "--unlock-downgrade";
 
 /// The unlock flag `arg` starts with, and its mode.
 fn unlock_flag(arg: &str) -> Option<(&'static str, Mode)> {
     [
         (UNLOCK_STOP_FLAG, Mode::UnlockStop),
         (UNLOCK_UNINSTALL_FLAG, Mode::UnlockUninstall),
+        (UNLOCK_DOWNGRADE_FLAG, Mode::UnlockDowngrade),
     ]
     .into_iter()
     .find(|(flag, _)| arg.starts_with(flag))
 }
 
-/// `--unlock-stop=<token>` or `--unlock-uninstall=<token>`, alone on the
-/// line. The token may be empty: the installer passes its property whether
-/// or not it was set, and an empty token is refused later only if the
-/// device is protected.
+/// `--unlock-stop=<token>`, `--unlock-uninstall=<token>`, or
+/// `--unlock-downgrade=<token>`, alone on the line. The token may be empty:
+/// the installer passes its property whether or not it was set, and an empty
+/// token is refused later if the device is protected (or always for downgrade).
 fn unlock(
     args: &mut impl Iterator<Item = OsString>,
     flag: &'static str,
@@ -326,6 +573,7 @@ fn unlock(
 }
 
 const STASH_FLAG: &str = "--stash-enroll-token";
+const STASH_PROXY_FLAG: &str = "--stash-proxy-auth";
 
 /// `--stash-enroll-token=<token>`, alone on the line.
 fn stash(args: &mut impl Iterator<Item = OsString>) -> Result<Args, CliError> {
@@ -345,6 +593,25 @@ fn stash(args: &mut impl Iterator<Item = OsString>) -> Result<Args, CliError> {
     })
 }
 
+/// `--stash-proxy-auth=<user>:<pass>`, alone on the line. Never repeats input
+/// in any error.
+fn stash_proxy(args: &mut impl Iterator<Item = OsString>) -> Result<Args, CliError> {
+    let first = args.next().ok_or(CliError::NoMode)?;
+    if args.next().is_some() {
+        return Err(CliError::WrongMode(STASH_PROXY_FLAG));
+    }
+    let text = first.into_string().map_err(|_| CliError::BadProxyAuth)?;
+    let raw = text
+        .strip_prefix(STASH_PROXY_FLAG)
+        .and_then(|rest| rest.strip_prefix('='))
+        .ok_or(CliError::MissingValue(STASH_PROXY_FLAG))?;
+    let creds = ProxyCredentials::parse(raw).map_err(|_| CliError::BadProxyAuth)?;
+    Ok(Args {
+        proxy_auth: Some(creds),
+        ..only(Mode::StashProxyAuth)
+    })
+}
+
 fn set_path(
     slot: &mut Option<PathBuf>,
     option: &'static str,
@@ -358,16 +625,43 @@ fn set_path(
     Ok(())
 }
 
+fn set_string(
+    slot: &mut Option<String>,
+    option: &'static str,
+    value: Option<OsString>,
+) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(CliError::Duplicate(option));
+    }
+    let value = value.ok_or(CliError::MissingValue(option))?;
+    let text = value
+        .into_string()
+        .map_err(|_| CliError::InvalidValue(option))?;
+    if text.is_empty() {
+        return Err(CliError::InvalidValue(option));
+    }
+    *slot = Some(text);
+    Ok(())
+}
+
 fn only(mode: Mode) -> Args {
     Args {
         mode,
         config: None,
         scenario: None,
         enroll_token: None,
+        proxy_auth: None,
         unlock_token: None,
         bundle: None,
         user: None,
         json: false,
+        enrol: EnrolCliArgs::default(),
+        encrypt_key: None,
+        password_file: None,
+        etl: false,
+        duration_secs: None,
+        include_policy: false,
+        no_redact_pii: false,
     }
 }
 
@@ -392,14 +686,8 @@ mod tests {
         assert_eq!(
             parse_strs(&["--service", "--config", "C:\\x\\agent.toml"]).unwrap(),
             Args {
-                mode: Mode::Service,
                 config: Some(PathBuf::from("C:\\x\\agent.toml")),
-                scenario: None,
-                enroll_token: None,
-                unlock_token: None,
-                bundle: None,
-                user: None,
-                json: false,
+                ..only(Mode::Service)
             }
         );
         assert_eq!(
@@ -595,7 +883,14 @@ mod tests {
             Err(CliError::MissingValue("--explain"))
         );
         assert_eq!(
-            parse_strs(&["--show-config", "--json"]),
+            parse_strs(&["--show-config", "--json"]).unwrap(),
+            Args {
+                json: true,
+                ..only(Mode::ShowConfig)
+            }
+        );
+        assert_eq!(
+            parse_strs(&["--support-bundle", "out", "--json"]),
             Err(CliError::WrongMode("--json"))
         );
         assert_eq!(
@@ -684,5 +979,61 @@ mod tests {
             Err(CliError::Duplicate("--scenario"))
         );
         assert!(USAGE.contains("--simulate") && USAGE.contains("--scenario"));
+    }
+
+    #[test]
+    fn stash_proxy_auth_downgrade_and_installer_modes() {
+        let args = parse_strs(&["--stash-proxy-auth=svc:super-secret"]).unwrap();
+        assert_eq!(args.mode, Mode::StashProxyAuth);
+        assert_eq!(args.proxy_auth.as_ref().unwrap().username(), "svc");
+        assert_eq!(args.proxy_auth.as_ref().unwrap().password(), "super-secret");
+        assert!(!format!("{args:?}").contains("super-secret"));
+        assert!(!format!("{args:?}").contains("svc"));
+
+        for bad in [
+            "--stash-proxy-auth=nocolon",
+            "--stash-proxy-auth=:emptyuser",
+            "--stash-proxy-auth=emptypass:",
+        ] {
+            let err = parse_strs(&[bad]).unwrap_err();
+            assert_eq!(err, CliError::BadProxyAuth);
+            assert!(!err.to_string().contains("emptyuser"));
+            assert!(!err.to_string().contains("emptypass"));
+        }
+        assert_eq!(
+            parse_strs(&["--stash-proxy-auth=a:b", "--console"]),
+            Err(CliError::WrongMode(STASH_PROXY_FLAG))
+        );
+
+        let dg = parse_strs(&["--unlock-downgrade=ABCDE-12345"]).unwrap();
+        assert_eq!(dg.mode, Mode::UnlockDowngrade);
+        assert_eq!(dg.unlock_token.as_ref().unwrap().expose(), "ABCDE-12345");
+        assert!(!format!("{dg:?}").contains("ABCDE"));
+
+        let ic = parse_strs(&["--import-config", r"C:\deploy\agent.toml"]).unwrap();
+        assert_eq!(ic.mode, Mode::ImportConfig);
+        assert_eq!(ic.bundle, Some(PathBuf::from(r"C:\deploy\agent.toml")));
+        assert_eq!(
+            parse_strs(&["--import-config"]),
+            Err(CliError::MissingValue("--import-config"))
+        );
+
+        assert_eq!(
+            parse_strs(&["--deregister-uninstall"]).unwrap(),
+            only(Mode::DeregisterUninstall)
+        );
+        assert_eq!(
+            parse_strs(&["--purge-data"]).unwrap(),
+            only(Mode::PurgeData)
+        );
+        for flag in [
+            "--stash-proxy-auth",
+            "--unlock-downgrade",
+            "--import-config",
+            "--deregister-uninstall",
+            "--purge-data",
+        ] {
+            assert!(USAGE.contains(flag), "USAGE missing {flag}");
+        }
     }
 }

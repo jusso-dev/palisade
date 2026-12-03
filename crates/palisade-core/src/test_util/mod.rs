@@ -27,7 +27,9 @@ use crate::platform::{
     AccountName, Architecture, Clock, ConnectionType, DirectoryGroups, Environment, ErrorKind,
     EventSink, FileMetadata, FileSystem, Hive, IdentityProvider, InterfaceAddress, MonotonicTime,
     OpenFile, OsVersion, Platform, PlatformError, ProcessInfo, ProcessKey, ProcessRecord, Registry,
-    RegistryValue, Result, SignatureResult, SignatureVerifier, StreamInfo, TokenInfo, UtcTime,
+    RegistryValue, Result, SignatureResult, SignatureVerifier, SoftwareEntry,
+    SoftwareInventoryReader, StreamInfo, TimeSync, TimeSyncStatus, TokenInfo, UserFolderResolver,
+    UserKnownFolders, UtcTime,
 };
 
 /// The case-insensitive comparison key of a name.
@@ -78,6 +80,44 @@ impl Clock for MockClock {
 
     fn monotonic(&self) -> MonotonicTime {
         MonotonicTime(self.monotonic.get())
+    }
+}
+
+/// An in-memory mock of [`TimeSync`] for testing OS time-service health checks
+/// cross-platform (#197).
+#[derive(Debug)]
+pub struct MockTimeSync {
+    status: RefCell<Result<TimeSyncStatus>>,
+}
+
+impl Default for MockTimeSync {
+    fn default() -> Self {
+        Self::new(TimeSyncStatus {
+            synced: true,
+            drift_ms: Some(0),
+            source: Some("mock-ntp".to_string()),
+        })
+    }
+}
+
+impl MockTimeSync {
+    /// A mock returning `status`.
+    #[must_use]
+    pub const fn new(status: TimeSyncStatus) -> Self {
+        Self {
+            status: RefCell::new(Ok(status)),
+        }
+    }
+
+    /// Replaces the status returned by [`TimeSync::status`].
+    pub fn set_status(&self, status: Result<TimeSyncStatus>) {
+        *self.status.borrow_mut() = status;
+    }
+}
+
+impl TimeSync for MockTimeSync {
+    fn status(&self) -> Result<TimeSyncStatus> {
+        self.status.borrow().clone()
     }
 }
 
@@ -837,6 +877,118 @@ impl<E> EventSink<E> for RecordingSink<E> {
         }
         self.events.push(event);
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Software inventory
+// ---------------------------------------------------------------------------
+
+/// An in-memory [`SoftwareInventoryReader`] for portable tests.
+#[derive(Clone, Debug, Default)]
+pub struct MockSoftwareInventory {
+    entries: Vec<SoftwareEntry>,
+    error: Option<PlatformError>,
+}
+
+impl MockSoftwareInventory {
+    /// An empty software inventory.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends one installed software entry.
+    pub fn add(&mut self, entry: SoftwareEntry) -> &mut Self {
+        self.entries.push(entry);
+        self
+    }
+
+    /// Configures subsequent reads to fail with `error`.
+    pub fn set_error(&mut self, error: Option<PlatformError>) -> &mut Self {
+        self.error = error;
+        self
+    }
+
+    /// Replaces the stored entries.
+    pub fn set_entries(&mut self, entries: Vec<SoftwareEntry>) -> &mut Self {
+        self.entries = entries;
+        self
+    }
+}
+
+impl SoftwareInventoryReader for MockSoftwareInventory {
+    fn installed_software(&self) -> Result<Vec<SoftwareEntry>> {
+        if let Some(err) = &self.error {
+            return Err(err.clone());
+        }
+        Ok(self.entries.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-user known folders
+// ---------------------------------------------------------------------------
+
+/// In-memory [`UserFolderResolver`] keyed case-insensitively by user SID (#70).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MockUserFolders {
+    users: BTreeMap<String, UserKnownFolders>,
+}
+
+impl MockUserFolders {
+    /// An empty resolver (every SID returns `Ok(None)`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers `folders` for `sid`.
+    pub fn insert(&mut self, sid: &str, folders: UserKnownFolders) {
+        self.users.insert(fold(sid), folders);
+    }
+
+    /// Builder form of [`Self::insert`].
+    #[must_use]
+    pub fn with_user(mut self, sid: &str, folders: UserKnownFolders) -> Self {
+        self.insert(sid, folders);
+        self
+    }
+
+    /// Registers standard Windows known folders rooted under `profile_root`
+    /// (for example `C:\Users\alice`).
+    #[must_use]
+    pub fn with_standard_windows_user(mut self, sid: &str, profile_root: &str) -> Self {
+        let root = profile_root.trim_end_matches('\\');
+        self.insert(
+            sid,
+            UserKnownFolders {
+                user_profile: Some(root.to_string()),
+                local_app_data: Some(alloc::format!("{root}\\AppData\\Local")),
+                app_data: Some(alloc::format!("{root}\\AppData\\Roaming")),
+                temp: alloc::vec![alloc::format!("{root}\\AppData\\Local\\Temp")],
+                downloads: Some(alloc::format!("{root}\\Downloads")),
+                desktop: Some(alloc::format!("{root}\\Desktop")),
+                documents: Some(alloc::format!("{root}\\Documents")),
+            },
+        );
+        self
+    }
+}
+
+impl UserFolderResolver for MockUserFolders {
+    fn resolve(&self, user_sid: &str) -> Result<Option<UserKnownFolders>> {
+        if user_sid.is_empty()
+            || user_sid.contains('\0')
+            || user_sid.contains('\\')
+            || user_sid.contains('/')
+        {
+            return Err(PlatformError::new(
+                ErrorKind::InvalidInput,
+                "malformed user SID",
+            ));
+        }
+        Ok(self.users.get(&fold(user_sid)).cloned())
     }
 }
 

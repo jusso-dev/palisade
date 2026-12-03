@@ -12,6 +12,7 @@ and the reference pages for the exact fields.
 - [Unknown applications](unknown-applications.md): what happens when no rule decides.
 - [Exceptions and offline overrides](exceptions-and-overrides.md): workable default-deny.
 - [Decision trace](decision-trace.md): explaining every decision.
+- [Golden-image and reference baselines](reference-baselines.md): usage modes, drift and reproducible reference builds.
 
 The policy engine's own README, [`palisade-policy`](../../../../crates/palisade-policy/README.md),
 is the detailed reference for what is implemented today.

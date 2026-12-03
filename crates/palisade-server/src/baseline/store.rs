@@ -9,7 +9,7 @@
 //! role has no `UPDATE` on them); a new capture is a new version. Report
 //! definitions may be replaced and removed, and their runs go with them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use palisade_proto::events::{Sha256Hex, TenantId, Timestamp, Uuid7};
@@ -17,7 +17,7 @@ use sqlx::types::Uuid;
 
 use super::drift::{Definition, Run};
 use super::{Baseline, BaselineSource, BaselineSummary, Entry, Filter};
-use crate::db::{Database, DbError, TenantScope};
+use crate::db::{Database, DbError, TenantScope, TenantTx};
 use crate::discovery::store::BoxFuture;
 
 /// The most runs one list returns.
@@ -314,11 +314,11 @@ impl PgBaselines {
     }
 }
 
-fn uuid(id: Uuid7) -> Uuid {
+pub(super) fn uuid(id: Uuid7) -> Uuid {
     Uuid::from_bytes(*id.as_bytes())
 }
 
-fn uuid7(id: Uuid) -> Result<Uuid7, DbError> {
+pub(super) fn uuid7(id: Uuid) -> Result<Uuid7, DbError> {
     Uuid7::from_bytes(*id.as_bytes())
         .ok_or_else(|| DbError(format!("{id} in the database is not a UUIDv7")))
 }
@@ -327,7 +327,7 @@ fn scope(tenant: TenantId) -> TenantScope {
     TenantScope::one(uuid(tenant.0))
 }
 
-fn time(micros: i64) -> Result<Timestamp, DbError> {
+pub(super) fn time(micros: i64) -> Result<Timestamp, DbError> {
     Timestamp::from_unix_micros(micros)
         .ok_or_else(|| DbError(format!("timestamp {micros} is out of range")))
 }
@@ -410,12 +410,12 @@ async fn put_report(
     tenant: TenantId,
     d: &Definition,
 ) -> Result<(), DbError> {
-    sqlx::query(
+    let written = sqlx::query(
         "INSERT INTO palisade.drift_report (id, tenant_id, name, definition)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name,
             definition = EXCLUDED.definition
-         WHERE drift_report.tenant_id = EXCLUDED.tenant_id",
+         WHERE drift_report.tenant_id = EXCLUDED.tenant_id AND NOT drift_report.assignment_managed",
     )
     .bind(uuid(d.id))
     .bind(uuid(tenant.0))
@@ -423,6 +423,11 @@ async fn put_report(
     .bind(json(d)?)
     .execute(conn)
     .await?;
+    if written.rows_affected() == 0 {
+        return Err(DbError(
+            "assignment-managed report cannot be replaced here".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -517,54 +522,9 @@ impl BaselineStore for PgBaselines {
     fn get(&self, tenant: TenantId, id: Uuid7) -> BoxFuture<'_, Result<Option<Baseline>, DbError>> {
         Box::pin(async move {
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            let row: Option<Row> =
-                sqlx::query_as(sqlx::AssertSqlSafe(format!("{SELECT} WHERE id = $1")))
-                    .bind(uuid(id))
-                    .fetch_optional(tx.conn())
-                    .await?;
-            let Some(row) = row else {
-                tx.commit().await?;
-                return Ok(None);
-            };
-            let entries: Vec<serde_json::Value> = sqlx::query_scalar(
-                "SELECT entry FROM palisade.baseline_entry WHERE baseline_id = $1 ORDER BY ordinal",
-            )
-            .bind(uuid(id))
-            .fetch_all(tx.conn())
-            .await?;
+            let result = get_in(tx.conn(), id).await?;
             tx.commit().await?;
-            let (s, filter) = summary(row)?;
-            let entries: Vec<Entry> = entries
-                .into_iter()
-                .map(from_json)
-                .collect::<Result<_, _>>()?;
-            // Written once: the entries must be the ones the header counted
-            // and digested.
-            if entries.len() as u64 != s.entries || super::digest(&entries) != s.digest {
-                return Err(DbError(format!(
-                    "baseline {} does not match its recorded entry count and digest",
-                    s.id
-                )));
-            }
-            Ok(Some(Baseline {
-                id: s.id,
-                name: s.name,
-                version: s.version,
-                description: s.description,
-                source: s.source,
-                source_ref: s.source_ref,
-                os: s.os,
-                os_build: s.os_build,
-                arch: s.arch,
-                tags: s.tags,
-                created_at: s.created_at,
-                created_by: s.created_by,
-                digest: s.digest,
-                confidence: s.confidence,
-                partial: s.partial,
-                filter,
-                entries,
-            }))
+            Ok(result)
         })
     }
 
@@ -624,7 +584,7 @@ impl BaselineStore for PgBaselines {
         Box::pin(async move {
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
             let v: Option<serde_json::Value> =
-                sqlx::query_scalar("SELECT definition FROM palisade.drift_report WHERE id = $1")
+                sqlx::query_scalar("SELECT definition FROM palisade.drift_report WHERE id = $1 AND NOT assignment_managed")
                     .bind(uuid(id))
                     .fetch_optional(tx.conn())
                     .await?;
@@ -636,10 +596,11 @@ impl BaselineStore for PgBaselines {
     fn reports(&self, tenant: TenantId) -> BoxFuture<'_, Result<Vec<Definition>, DbError>> {
         Box::pin(async move {
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            let v: Vec<serde_json::Value> =
-                sqlx::query_scalar("SELECT definition FROM palisade.drift_report")
-                    .fetch_all(tx.conn())
-                    .await?;
+            let v: Vec<serde_json::Value> = sqlx::query_scalar(
+                "SELECT definition FROM palisade.drift_report WHERE NOT assignment_managed",
+            )
+            .fetch_all(tx.conn())
+            .await?;
             tx.commit().await?;
             let mut v: Vec<Definition> = v.into_iter().map(from_json).collect::<Result<_, _>>()?;
             v.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
@@ -650,11 +611,13 @@ impl BaselineStore for PgBaselines {
     fn remove_report(&self, tenant: TenantId, id: Uuid7) -> BoxFuture<'_, Result<bool, DbError>> {
         Box::pin(async move {
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            let n = sqlx::query("DELETE FROM palisade.drift_report WHERE id = $1")
-                .bind(uuid(id))
-                .execute(tx.conn())
-                .await?
-                .rows_affected();
+            let n = sqlx::query(
+                "DELETE FROM palisade.drift_report WHERE id = $1 AND NOT assignment_managed",
+            )
+            .bind(uuid(id))
+            .execute(tx.conn())
+            .await?
+            .rows_affected();
             tx.commit().await?;
             Ok(n > 0)
         })
@@ -667,18 +630,7 @@ impl BaselineStore for PgBaselines {
     ) -> BoxFuture<'a, Result<(), DbError>> {
         Box::pin(async move {
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            sqlx::query(
-                "INSERT INTO palisade.drift_run (id, tenant_id, report_id, ran_at, alerts, run)
-                 VALUES ($1, $2, $3, 'epoch'::timestamptz + $4 * interval '1 microsecond', $5, $6)",
-            )
-            .bind(uuid(run.id))
-            .bind(uuid(tenant.0))
-            .bind(uuid(run.report))
-            .bind(run.at.unix_micros())
-            .bind(i32::try_from(run.alerts.len()).unwrap_or(i32::MAX))
-            .bind(json(run)?)
-            .execute(tx.conn())
-            .await?;
+            save_run_in(tx.conn(), tenant, run, false).await?;
             tx.commit().await
         })
     }
@@ -693,8 +645,9 @@ impl BaselineStore for PgBaselines {
             let limit = i64::try_from(limit.min(MAX_RUNS)).unwrap_or(0);
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
             let v: Vec<serde_json::Value> = sqlx::query_scalar(
-                "SELECT run FROM palisade.drift_run WHERE report_id = $1
-                 ORDER BY ran_at DESC, id DESC LIMIT $2",
+                "SELECT r.run FROM palisade.drift_run r JOIN palisade.drift_report d
+                    ON (d.tenant_id,d.id)=(r.tenant_id,r.report_id)
+                 WHERE r.report_id=$1 AND NOT d.assignment_managed ORDER BY r.ran_at DESC,r.id DESC LIMIT $2",
             )
             .bind(uuid(report))
             .bind(limit)
@@ -713,7 +666,9 @@ impl BaselineStore for PgBaselines {
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
             let rows: Vec<(Uuid, i64)> = sqlx::query_as(
                 "SELECT report_id, (extract(epoch FROM max(ran_at)) * 1000000)::bigint
-                 FROM palisade.drift_run GROUP BY report_id",
+                 FROM palisade.drift_run r JOIN palisade.drift_report d
+                   ON (d.tenant_id,d.id)=(r.tenant_id,r.report_id)
+                 WHERE NOT d.assignment_managed GROUP BY report_id",
             )
             .fetch_all(tx.conn())
             .await?;
@@ -723,4 +678,110 @@ impl BaselineStore for PgBaselines {
                 .collect()
         })
     }
+}
+
+/// Read the group's pinned reference on the same snapshot as review evidence.
+/// The immutable capture must pass the normal entry-count and digest checks.
+pub(crate) async fn review_reference_in(
+    tx: &mut TenantTx,
+    tenant: TenantId,
+    group: Uuid7,
+) -> Result<Option<(Uuid7, BTreeSet<Sha256Hex>)>, DbError> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT a.baseline_id FROM palisade.group_baseline a
+         JOIN palisade.baseline b ON (b.tenant_id,b.id)=(a.tenant_id,a.baseline_id)
+         WHERE a.tenant_id=$1 AND a.group_id=$2 AND a.mode='reference_only'
+           AND NOT b.partial AND b.source IN ('device_snapshot','template_image')
+           AND NOT EXISTS (SELECT FROM palisade.device d WHERE d.tenant_id=a.tenant_id
+               AND d.group_id=a.group_id AND NOT d.revoked AND d.arch <> a.target_arch)",
+    )
+    .bind(uuid(tenant.0))
+    .bind(uuid(group))
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let id = uuid7(id)?;
+    let capture = get_in(tx.conn(), id)
+        .await?
+        .ok_or_else(|| DbError("assigned reference disappeared".into()))?;
+    Ok(capture.known_good_hashes().map(|hashes| (id, hashes)))
+}
+
+pub(super) async fn get_in(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid7,
+) -> Result<Option<Baseline>, DbError> {
+    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!("{SELECT} WHERE id = $1")))
+        .bind(uuid(id))
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let entries: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT entry FROM palisade.baseline_entry WHERE baseline_id = $1 ORDER BY ordinal",
+    )
+    .bind(uuid(id))
+    .fetch_all(&mut *conn)
+    .await?;
+    let (s, filter) = summary(row)?;
+    let entries: Vec<Entry> = entries
+        .into_iter()
+        .map(from_json)
+        .collect::<Result<_, _>>()?;
+    // Written once: the entries must be the ones the header counted
+    // and digested.
+    if entries.len() as u64 != s.entries || super::digest(&entries) != s.digest {
+        return Err(DbError(format!(
+            "baseline {} does not match its recorded entry count and digest",
+            s.id
+        )));
+    }
+    Ok(Some(Baseline {
+        id: s.id,
+        name: s.name,
+        version: s.version,
+        description: s.description,
+        source: s.source,
+        source_ref: s.source_ref,
+        os: s.os,
+        os_build: s.os_build,
+        arch: s.arch,
+        tags: s.tags,
+        created_at: s.created_at,
+        created_by: s.created_by,
+        digest: s.digest,
+        confidence: s.confidence,
+        partial: s.partial,
+        filter,
+        entries,
+    }))
+}
+
+pub(super) async fn save_run_in(
+    conn: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    run: &Run,
+    assignment_managed: bool,
+) -> Result<(), DbError> {
+    let written = sqlx::query(
+        "INSERT INTO palisade.drift_run (id, tenant_id, report_id, ran_at, alerts, run)
+         SELECT $1, tenant_id, id, 'epoch'::timestamptz + $4 * interval '1 microsecond', $5, $6
+         FROM palisade.drift_report WHERE tenant_id=$2 AND id=$3 AND assignment_managed=$7",
+    )
+    .bind(uuid(run.id))
+    .bind(uuid(tenant.0))
+    .bind(uuid(run.report))
+    .bind(run.at.unix_micros())
+    .bind(i32::try_from(run.alerts.len()).unwrap_or(i32::MAX))
+    .bind(json(run)?)
+    .bind(assignment_managed)
+    .execute(conn)
+    .await?;
+    if written.rows_affected() == 0 {
+        return Err(DbError("no matching drift report".into()));
+    }
+    Ok(())
 }

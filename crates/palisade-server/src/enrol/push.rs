@@ -6,7 +6,8 @@ use axum::{
     extract::{Extension, State},
 };
 use palisade_proto::comms::grpc::{
-    CheckInReply, CheckInReport, DeltaRequest, Nudge, PolicyRequest, SignedPolicy, Subscribe,
+    CheckInReply, CheckInReport, CommandAckBatch, CommandAckReceipt, CommandBatch, CommandRequest,
+    DeltaRequest, Nudge, PolicyRequest, SignedPolicy, Subscribe,
     agent_service_server::AgentService, nudge::Kind,
 };
 use palisade_proto::comms::{
@@ -18,7 +19,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, metadata::MetadataValue};
 
 use super::EnrolService;
-use crate::http::ClientCert;
+use crate::http::{ClientCert, Peer};
 
 #[derive(Clone)]
 pub(super) struct Service(pub Arc<EnrolService>);
@@ -31,16 +32,18 @@ impl AgentService for Service {
         &self,
         request: Request<CheckInReport>,
     ) -> Result<Response<CheckInReply>, Status> {
-        self.authenticate_probe(&request)?;
+        self.authenticate_probe(&request).await?;
         let cert = request
             .extensions()
             .get::<ClientCert>()
             .cloned()
             .map(Extension);
+        let peer = request.extensions().get::<Peer>().copied().map(Extension);
         let headers = request.metadata().clone().into_headers();
         let body = serde_json::to_vec(&request.into_inner())
             .map_err(|_| Status::invalid_argument("invalid check-in report"))?;
-        let reply = super::check_in(State(Arc::clone(&self.0)), cert, headers, body.into()).await;
+        let reply =
+            super::check_in(State(Arc::clone(&self.0)), cert, peer, headers, body.into()).await;
         let mut response = Self::receipt(reply, palisade_proto::comms::MAX_CHECKIN_BODY).await?;
         response
             .metadata_mut()
@@ -48,6 +51,14 @@ impl AgentService for Service {
         response
             .metadata_mut()
             .insert("palisade-upload", MetadataValue::from_static("zstd"));
+        response.metadata_mut().insert(
+            comms::CLASS_MODES_HEADER,
+            MetadataValue::from_static(comms::CLASS_MODES_VERSION),
+        );
+        response.metadata_mut().insert(
+            comms::ingest::summary_chain::HEADER,
+            MetadataValue::from_static(comms::ingest::summary_chain::VERSION),
+        );
         Ok(response)
     }
 
@@ -55,15 +66,16 @@ impl AgentService for Service {
         &self,
         request: Request<PolicyRequest>,
     ) -> Result<Response<SignedPolicy>, Status> {
-        self.authenticate_probe(&request)?;
+        self.authenticate_probe(&request).await?;
         self.published(request.extensions().get::<ClientCert>(), None)
+            .await
     }
 
     async fn get_policy_delta(
         &self,
         request: Request<DeltaRequest>,
     ) -> Result<Response<SignedPolicy>, Status> {
-        self.authenticate_probe(&request)?;
+        self.authenticate_probe(&request).await?;
         let bytes = request
             .get_ref()
             .base_sha256
@@ -74,13 +86,14 @@ impl AgentService for Service {
             request.extensions().get::<ClientCert>(),
             Some(palisade_proto::events::Sha256Hex::from_bytes(bytes)),
         )
+        .await
     }
 
     async fn upload_events(
         &self,
         request: Request<UploadBatch>,
     ) -> Result<Response<EventReceipt>, Status> {
-        let (cert, body) = self.batch(request, comms::ingest::MAX_EVENTS_BODY)?;
+        let (cert, body) = self.batch(request, comms::ingest::MAX_EVENTS_BODY).await?;
         let reply = super::ingest_events(State(Arc::clone(&self.0)), cert, body).await;
         Self::receipt(reply, comms::ingest::MAX_ACK_BODY).await
     }
@@ -89,9 +102,42 @@ impl AgentService for Service {
         &self,
         request: Request<UploadBatch>,
     ) -> Result<Response<InventoryReceipt>, Status> {
-        let (cert, body) = self.batch(request, comms::inventory::MAX_INVENTORY_BODY)?;
+        let (cert, body) = self
+            .batch(request, comms::inventory::MAX_INVENTORY_BODY)
+            .await?;
         let reply = super::inventory::ingest(State(Arc::clone(&self.0)), cert, body).await;
         Self::receipt(reply, comms::inventory::MAX_INVENTORY_REPLY).await
+    }
+
+    async fn get_commands(
+        &self,
+        request: Request<CommandRequest>,
+    ) -> Result<Response<CommandBatch>, Status> {
+        self.authenticate_probe(&request).await?;
+        let cert = request
+            .extensions()
+            .get::<ClientCert>()
+            .cloned()
+            .map(Extension);
+        let reply = super::commands::get_commands(State(Arc::clone(&self.0)), cert).await;
+        Self::receipt(reply, comms::commands::MAX_COMMANDS_BODY).await
+    }
+
+    async fn ack_commands(
+        &self,
+        request: Request<CommandAckBatch>,
+    ) -> Result<Response<CommandAckReceipt>, Status> {
+        self.authenticate_probe(&request).await?;
+        let cert = request
+            .extensions()
+            .get::<ClientCert>()
+            .cloned()
+            .map(Extension);
+        let body = serde_json::to_vec(&request.into_inner())
+            .map_err(|_| Status::invalid_argument("invalid command ack batch"))?;
+        let reply =
+            super::commands::ack_commands(State(Arc::clone(&self.0)), cert, body.into()).await;
+        Self::receipt(reply, comms::commands::MAX_COMMANDS_BODY).await
     }
 
     async fn stream_push(
@@ -102,11 +148,14 @@ impl AgentService for Service {
         let cert = request.extensions().get::<ClientCert>().cloned();
         let device = svc
             .device(cert.as_ref())
-            .map_err(|_| Status::unauthenticated("device certificate required"))?;
-        let mut publications = svc
-            .store
-            .publications()
-            .ok_or_else(|| Status::unavailable("store does not support subscriptions"))?;
+            .await
+            .map_err(|e| grpc_refusal(e, Status::unauthenticated("device certificate required")))?;
+        let mut publications = match svc.policy_store() {
+            super::DeviceStore::Postgres(_) => svc.policy_nudges.subscribe(),
+            super::DeviceStore::Local(store) => store
+                .publications()
+                .ok_or_else(|| Status::unavailable("store does not support subscriptions"))?,
+        };
         let mut commands = svc.command_nudges.subscribe();
         let requested = request.into_inner();
         if !matches!(requested.bundle_sha256.len(), 0 | 32) {
@@ -115,9 +164,12 @@ impl AgentService for Service {
         let (tx, rx) = mpsc::channel(1);
         // Subscribe before reading the current publication so a concurrent publish
         // is either visible here or already queued in the broadcast receiver.
-        if let Some(policy) = svc.store.published(device.tenant, device.group)
-            && (Some(policy.version) != requested.policy_version
-                || policy.bundle_hash.as_bytes().as_slice() != requested.bundle_sha256)
+        if let Some((version, hash)) = svc
+            .policy_head(device.tenant, device.group)
+            .await
+            .map_err(|_| Status::unavailable("policy store unavailable"))?
+            && (Some(version) != requested.policy_version
+                || hash.as_bytes().as_slice() != requested.bundle_sha256)
         {
             let _ = tx.try_send(Ok(Nudge {
                 kind: Kind::PolicyAvailable as i32,
@@ -142,6 +194,7 @@ impl AgentService for Service {
                 };
                 if !svc
                     .device(cert.as_ref())
+                    .await
                     .is_ok_and(|d| d.group == device.group && d.tenant == device.tenant)
                 {
                     return;
@@ -188,16 +241,17 @@ impl Service {
         Ok(Response::new(message))
     }
 
-    fn batch(
+    async fn batch(
         &self,
         request: Request<UploadBatch>,
         limit: usize,
     ) -> Result<(Option<Extension<ClientCert>>, Bytes), Status> {
-        self.authenticate_probe(&request)?;
+        self.authenticate_probe(&request).await?;
         let cert = request.extensions().get::<ClientCert>().cloned();
         self.0
             .device(cert.as_ref())
-            .map_err(|_| Status::unauthenticated("device certificate required"))?;
+            .await
+            .map_err(|e| grpc_refusal(e, Status::unauthenticated("device certificate required")))?;
         let clear = match request.into_inner().body {
             Some(upload_batch::Body::CanonicalJson(bytes)) if bytes.len() <= limit => bytes,
             Some(upload_batch::Body::ZstdJson(bytes)) => comms::compression::decode(&bytes, limit)
@@ -210,7 +264,7 @@ impl Service {
 
     // A structurally valid application status proves that this specific RPC
     // survives the proxy, without consuming queued work or touching check-in time.
-    fn authenticate_probe<T>(&self, request: &Request<T>) -> Result<(), Status> {
+    async fn authenticate_probe<T: Sync>(&self, request: &Request<T>) -> Result<(), Status> {
         if request
             .metadata()
             .get("palisade-probe")
@@ -218,28 +272,47 @@ impl Service {
         {
             self.0
                 .device(request.extensions().get::<ClientCert>())
-                .map_err(|_| Status::unauthenticated("device certificate required"))?;
+                .await
+                .map_err(|e| {
+                    grpc_refusal(e, Status::unauthenticated("device certificate required"))
+                })?;
             return Err(Status::invalid_argument("probe received"));
         }
         Ok(())
     }
 
-    fn published(
+    async fn published(
         &self,
         cert: Option<&ClientCert>,
         base: Option<palisade_proto::events::Sha256Hex>,
     ) -> Result<Response<SignedPolicy>, Status> {
-        let device = self
-            .0
-            .device(cert)
-            .map_err(|_| Status::permission_denied("device certificate refused"))?;
+        let device = self.0.device(cert).await.map_err(|e| {
+            grpc_refusal(e, Status::permission_denied("device certificate refused"))
+        })?;
+        if device.quarantined {
+            let published = self
+                .0
+                .quarantine_policy(device.tenant, device.group)
+                .ok_or_else(|| Status::not_found("quarantine lockdown policy unavailable"))?;
+            return Ok(Response::new(SignedPolicy {
+                envelope: published.envelope.to_vec(),
+            }));
+        }
         let envelope = self
             .0
-            .store
             .policy_bytes(device.tenant, device.group, base)
+            .await
+            .map_err(|_| Status::unavailable("policy store unavailable"))?
             .ok_or_else(|| Status::not_found("no policy published for this group"))?;
         Ok(Response::new(SignedPolicy {
             envelope: envelope.to_vec(),
         }))
+    }
+}
+
+fn grpc_refusal(refusal: super::Refusal, denied: Status) -> Status {
+    match refusal {
+        super::Refusal::Unavailable => Status::unavailable("enrolment store unavailable"),
+        _ => denied,
     }
 }

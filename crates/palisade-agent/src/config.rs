@@ -44,6 +44,10 @@ pub const MAX_LOG_FILE_MIB: u64 = 1024;
 /// Default size of the blocking pool used for file I/O and hashing. The
 /// CPU and I/O budgets that refine it are #65.
 pub const DEFAULT_BLOCKING_THREADS: usize = 8;
+/// Default minimum Code Integrity channel size in MiB (#58).
+pub const DEFAULT_CI_CHANNEL_MIN_SIZE_MB: u32 = 64;
+/// Upper bound for `eventlog.ci_channel_min_size_mb` (4 GiB).
+pub const MAX_CI_CHANNEL_MIN_SIZE_MB: u32 = 4096;
 
 /// What enforcement components do when the decision engine is unavailable.
 ///
@@ -52,7 +56,7 @@ pub const DEFAULT_BLOCKING_THREADS: usize = 8;
 /// and the OS-native policy, which the kernel enforces without the agent,
 /// remains the baseline (ADR 0002, ADR 0012). Enforcement components (#113)
 /// consume this setting; the service host only carries it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailMode {
     /// Allow when the engine is unavailable.
@@ -63,7 +67,7 @@ pub enum FailMode {
 }
 
 /// How the agent behaves when Windows is booted in safe mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SafeModeBehaviour {
     /// Enforce the cached policy.
@@ -76,7 +80,7 @@ pub enum SafeModeBehaviour {
 }
 
 /// Maximum level of log records that are emitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogLevel {
     /// Errors only.
@@ -90,6 +94,48 @@ pub enum LogLevel {
     Debug,
     /// Everything.
     Trace,
+}
+
+impl LogLevel {
+    /// Parses a lowercase log level name (matching MSI `LOGLEVEL` and `agent.toml`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "error" => Self::Error,
+            "warn" => Self::Warn,
+            "info" => Self::Info,
+            "debug" => Self::Debug,
+            "trace" => Self::Trace,
+            _ => return None,
+        })
+    }
+}
+
+/// How much telemetry the agent uploads beyond what policy specifies (#57).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryLevel {
+    /// Full telemetry, including detailed diagnostic context.
+    Full,
+    /// Standard operational telemetry (default).
+    #[default]
+    Standard,
+    /// Minimal telemetry: only essential health and enforcement events.
+    Minimal,
+}
+
+impl TelemetryLevel {
+    /// Parses a lowercase telemetry level name (matching MSI `TELEMETRYLEVEL`
+    /// and `agent.toml`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "full" => Self::Full,
+            "standard" => Self::Standard,
+            "minimal" => Self::Minimal,
+            _ => return None,
+        })
+    }
 }
 
 /// Async runtime sizing.
@@ -143,16 +189,21 @@ impl LogFiles {
     }
 }
 
-/// Install-time protection for cached policy.
+/// Tamper protection settings (install-time defaults overlaid by policy, #220).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TamperConfig {
-    /// Level 2 requires encryption. Levels 0 and 1 permit a signed plaintext cache.
+    /// Enforcement level (`off | minimal | moderate | strong`). Default `moderate`.
+    pub level: palisade_policy::model::TamperLevel,
+    /// Level 0 allows SYSTEM full + Administrators read; level 1 restricts to
+    /// SYSTEM full only; level 2 additionally requires machine-scope DPAPI
+    /// encryption of cached policy and state.
     pub config_read_level: u8,
 }
 
 impl Default for TamperConfig {
     fn default() -> Self {
         Self {
+            level: palisade_policy::model::TamperLevel::Moderate,
             config_read_level: 1,
         }
     }
@@ -202,28 +253,90 @@ impl PolicyConfig {
     }
 }
 
-/// Number of retained days to read the first time a native log is opened.
+/// Native OS event-log capture and channel management settings (#58, #207).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EventLogConfig {
+    /// Days of retained events to read the first time a native log is opened.
     /// Zero subscribes to future records only on first start.
     pub backfill_days: u16,
+    /// Whether the agent enables and subscribes to the Code Integrity Verbose
+    /// channel (`*-Windows-CodeIntegrity/Verbose`). Original state is recorded
+    /// so uninstall or policy disable restores it (#58).
+    pub ci_verbose: bool,
+    /// Minimum maximum-size (in MiB) enforced on Code Integrity channels to
+    /// prevent wrap-around loss; 0 disables automatic channel resizing (#58).
+    pub ci_channel_min_size_mb: u32,
 }
 impl Default for EventLogConfig {
     fn default() -> Self {
-        Self { backfill_days: 7 }
+        Self {
+            backfill_days: 7,
+            ci_verbose: false,
+            ci_channel_min_size_mb: DEFAULT_CI_CHANNEL_MIN_SIZE_MB,
+        }
     }
+}
+
+/// Cryptographic policy settings (`[crypto]`, #223).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CryptoConfig {
+    /// TLS cipher suite & key exchange profile (`default` or `asd-strict`).
+    pub profile: crate::comms::tls::CryptoProfile,
+}
+
+/// Transport verification settings (`[transport]`, #223).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TransportConfig {
+    /// Server certificate trust mode (`pinned` or `pinned+os`).
+    pub trust: crate::comms::tls::TrustMode,
+}
+
+/// Inventory scanning settings (#60, #68).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InventoryConfig {
+    /// Include Hyper-V Cluster Shared Volumes (CSV, classified as `OtherFixed`)
+    /// during inventory scans. Off by default so failover clusters are not
+    /// disturbed unless opted in.
+    pub scan_cluster_shared_volumes: bool,
+}
+
+/// Install-time public recipient for diagnostics from a single enrolled tenant.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupportBundleRecipient {
+    /// Tenant assigned at enrolment.
+    pub tenant: palisade_proto::events::TenantId,
+    /// Tenant X25519 support public key.
+    pub public_key: palisade_proto::support_bundle::SupportPublicKey,
 }
 
 /// The effective agent configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentConfig {
+    /// Install-time recipient for server-requested support bundles.
+    pub support_bundle: Option<SupportBundleRecipient>,
+    /// Air-gapped / offline installation (`offline = true`, #57). When set,
+    /// the agent runs unmanaged against its local signed policy cache without
+    /// contacting a management server.
+    pub offline: bool,
+    /// Telemetry upload verbosity beyond policy requirements (`TELEMETRYLEVEL`).
+    pub telemetry_level: TelemetryLevel,
     /// Native event-channel capture on this host.
     pub eventlog: EventLogConfig,
+    /// Inventory scanning settings (#60, #68).
+    pub inventory: InventoryConfig,
     /// Policy cache settings.
     pub policy: PolicyConfig,
     /// Cached policy read protection.
     pub tamper: TamperConfig,
+    /// Cryptographic profile (`default` | `asd-strict`, #223).
+    pub crypto: CryptoConfig,
+    /// Transport trust verification mode (`pinned` | `pinned+os`, #223).
+    pub transport: TransportConfig,
     /// See [`FailMode`].
     pub fail_mode: FailMode,
     /// See [`SafeModeBehaviour`].
@@ -234,20 +347,35 @@ pub struct AgentConfig {
     pub log_level: LogLevel,
     /// Log file rotation.
     pub log_files: LogFiles,
+    /// Whether this device is designated as a packaging/capture station (#72)
+    /// that may run live install-capture sessions.
+    pub capture_station: bool,
 }
 
 /// One configuration layer: the install-time file, the policy-delivered
 /// agent settings or the local overrides (see [`crate::settings`]). Every
 /// field is optional and, when set, overrides the layers below.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigLayer {
+    /// Install-time recipient for server-requested support bundles.
+    pub support_bundle: Option<SupportBundleRecipient>,
+    /// Air-gapped / offline mode (`offline = true`, install-time only).
+    pub offline: Option<bool>,
+    /// `telemetry_level`.
+    pub telemetry_level: Option<TelemetryLevel>,
     /// First-start backfill for native event-channel capture.
     pub eventlog: Option<EventLogLayer>,
+    /// `[inventory]`.
+    pub inventory: Option<InventoryLayer>,
     /// `[policy]`.
     pub policy: Option<PolicyLayer>,
     /// `[tamper]`.
     pub tamper: Option<TamperLayer>,
+    /// `[crypto]`.
+    pub crypto: Option<CryptoLayer>,
+    /// `[transport]`.
+    pub transport: Option<TransportLayer>,
     /// `fail_mode`.
     pub fail_mode: Option<FailMode>,
     /// `safe_mode_behaviour`.
@@ -256,18 +384,48 @@ pub struct ConfigLayer {
     pub runtime: Option<RuntimeLayer>,
     /// `[log]`.
     pub log: Option<LogLayer>,
+    /// `capture_station`.
+    pub capture_station: Option<bool>,
+}
+
+/// Optional settings from the `[crypto]` table (#223).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CryptoLayer {
+    /// `crypto.profile`.
+    pub profile: Option<crate::comms::tls::CryptoProfile>,
+}
+
+/// Optional settings from the `[transport]` table (#223).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportLayer {
+    /// `transport.trust`.
+    pub trust: Option<crate::comms::tls::TrustMode>,
 }
 
 /// Optional settings from the `[eventlog]` table.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventLogLayer {
     /// Days of retained events to read before subscribing to future events.
     pub backfill_days: Option<u16>,
+    /// Whether to enable the Code Integrity Verbose channel (#58).
+    pub ci_verbose: Option<bool>,
+    /// Minimum Code Integrity channel max size in MiB (#58).
+    pub ci_channel_min_size_mb: Option<u32>,
+}
+
+/// Optional settings from the `[inventory]` table (#68).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryLayer {
+    /// Include Hyper-V Cluster Shared Volumes (`OtherFixed`) in inventory scans.
+    pub scan_cluster_shared_volumes: Option<bool>,
 }
 
 /// The install-time `[policy]` table.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyLayer {
     /// The pre-execution enforcement strategy installed on this device.
@@ -281,15 +439,17 @@ pub struct PolicyLayer {
 }
 
 /// The `[tamper]` table.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TamperLayer {
-    /// Protection level for cached policy.
+    /// Tamper protection level (`off | minimal | moderate | strong`).
+    pub level: Option<palisade_policy::model::TamperLevel>,
+    /// Protection level for cached policy and configuration reads (`0 | 1 | 2`).
     pub config_read_level: Option<u8>,
 }
 
 /// The `[runtime]` table of a [`ConfigLayer`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeLayer {
     /// `runtime.worker_threads`.
@@ -299,7 +459,7 @@ pub struct RuntimeLayer {
 }
 
 /// The `[log]` table of a [`ConfigLayer`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogLayer {
     /// `log.level`.
@@ -321,9 +481,35 @@ impl ConfigLayer {
     /// Overlays the fields this layer sets onto `config`, calling `set` with
     /// the dotted key of each one.
     pub fn apply(&self, config: &mut AgentConfig, mut set: impl FnMut(&'static str)) {
-        if let Some(days) = self.eventlog.as_ref().and_then(|s| s.backfill_days) {
-            config.eventlog.backfill_days = days;
-            set("eventlog.backfill_days");
+        if let Some(offline) = self.offline {
+            config.offline = offline;
+            set("offline");
+        }
+        if let Some(level) = self.telemetry_level {
+            config.telemetry_level = level;
+            set("telemetry_level");
+        }
+        if let Some(eventlog) = &self.eventlog {
+            if let Some(days) = eventlog.backfill_days {
+                config.eventlog.backfill_days = days;
+                set("eventlog.backfill_days");
+            }
+            if let Some(verbose) = eventlog.ci_verbose {
+                config.eventlog.ci_verbose = verbose;
+                set("eventlog.ci_verbose");
+            }
+            if let Some(min_mb) = eventlog.ci_channel_min_size_mb {
+                config.eventlog.ci_channel_min_size_mb = min_mb;
+                set("eventlog.ci_channel_min_size_mb");
+            }
+        }
+        if let Some(scan_csv) = self
+            .inventory
+            .as_ref()
+            .and_then(|s| s.scan_cluster_shared_volumes)
+        {
+            config.inventory.scan_cluster_shared_volumes = scan_csv;
+            set("inventory.scan_cluster_shared_volumes");
         }
         if let Some(policy) = &self.policy {
             if let Some(strategy) = policy.enforcement_strategy {
@@ -343,9 +529,23 @@ impl ConfigLayer {
                 set("policy.reverify_interval_secs");
             }
         }
-        if let Some(level) = self.tamper.as_ref().and_then(|t| t.config_read_level) {
-            config.tamper.config_read_level = level;
-            set("tamper.config_read_level");
+        if let Some(tamper) = &self.tamper {
+            if let Some(level) = tamper.level {
+                config.tamper.level = level;
+                set("tamper.level");
+            }
+            if let Some(read_level) = tamper.config_read_level {
+                config.tamper.config_read_level = read_level;
+                set("tamper.config_read_level");
+            }
+        }
+        if let Some(profile) = self.crypto.as_ref().and_then(|c| c.profile) {
+            config.crypto.profile = profile;
+            set("crypto.profile");
+        }
+        if let Some(trust) = self.transport.as_ref().and_then(|t| t.trust) {
+            config.transport.trust = trust;
+            set("transport.trust");
         }
         if let Some(v) = self.fail_mode {
             config.fail_mode = v;
@@ -379,14 +579,22 @@ impl ConfigLayer {
                 set("log.file_size_mib");
             }
         }
+        if let Some(capture_station) = self.capture_station {
+            config.capture_station = capture_station;
+            set("capture_station");
+        }
     }
 }
 
 impl AgentConfig {
     /// Built-in defaults overlaid with the TOML document `source`.
     pub fn from_toml(source: &str) -> Result<Self, ConfigError> {
-        let layer = ConfigLayer::from_toml(source)?;
-        let mut config = Self::default();
+        let mut layer = ConfigLayer::from_toml(source)?;
+        // Only the install-time file sets the pin. Policy and overrides use apply().
+        let mut config = Self {
+            support_bundle: layer.support_bundle.take(),
+            ..Self::default()
+        };
         layer.apply(&mut config, |_| {});
         config.validate()?;
         Ok(config)
@@ -404,6 +612,15 @@ impl AgentConfig {
             return Err(ConfigError::new(ConfigErrorKind::Invalid {
                 field: "policy.reverify_interval_secs",
                 message: "must be positive".to_owned(),
+            }));
+        }
+        if self.eventlog.ci_channel_min_size_mb > MAX_CI_CHANNEL_MIN_SIZE_MB {
+            return Err(ConfigError::new(ConfigErrorKind::Invalid {
+                field: "eventlog.ci_channel_min_size_mb",
+                message: format!(
+                    "must be at most {MAX_CI_CHANNEL_MIN_SIZE_MB}, got {}",
+                    self.eventlog.ci_channel_min_size_mb
+                ),
             }));
         }
         if self.tamper.config_read_level > 2 {
@@ -441,7 +658,7 @@ fn check_range(field: &'static str, value: usize, max: usize) -> Result<(), Conf
 }
 
 /// A configuration and where it came from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadedConfig {
     /// The effective configuration.
     pub config: AgentConfig,
@@ -657,6 +874,13 @@ mod tests {
             config.runtime.max_blocking_threads,
             DEFAULT_BLOCKING_THREADS
         );
+        assert!(!config.capture_station);
+    }
+
+    #[test]
+    fn capture_station_flag_is_parsed() {
+        let cfg = AgentConfig::from_toml("capture_station = true\n").unwrap();
+        assert!(cfg.capture_station);
     }
 
     #[test]
@@ -688,6 +912,15 @@ mod tests {
             }
         );
         assert_eq!(config.log_files.max_bytes(), 1024 * 1024);
+        assert!(!config.inventory.scan_cluster_shared_volumes);
+    }
+
+    #[test]
+    fn inventory_cluster_shared_volumes_setting_parses() {
+        assert!(!AgentConfig::default().inventory.scan_cluster_shared_volumes);
+        let cfg =
+            AgentConfig::from_toml("[inventory]\nscan_cluster_shared_volumes = true\n").unwrap();
+        assert!(cfg.inventory.scan_cluster_shared_volumes);
     }
 
     #[test]

@@ -12,12 +12,17 @@ use std::time::Duration;
 
 use palisade_core::platform::Clock;
 use palisade_proto::comms::HealthSummary;
-use palisade_proto::comms::health::{HealthDetail, ProtectionStatus};
+use palisade_proto::comms::health::{HealthDetail, ProtectionStatus, SelftestSummary};
 use tokio::sync::Notify;
 
+use super::selftest::{DAILY_SELFTEST_INTERVAL, SelftestProbe, SelftestReport};
 use super::{Snapshot, detail, policy_facts, write_snapshot};
+use crate::eventlog::audit_check::{AuditConfigChecker, AuditConfigReport};
 use crate::policy_cache::PolicyCache;
-use crate::subsystem::{BoxFuture, Criticality, Subsystem, SubsystemContext, SubsystemError};
+use crate::subsystem::{
+    BoxFuture, Criticality, ReportSource, Subsystem, SubsystemContext, SubsystemError,
+};
+use crate::update::{TransactionJournal, journal::CommitWindow};
 
 /// How often health is checked (#67: every 60 s).
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -26,11 +31,16 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 pub struct HealthSubsystem {
     #[cfg(windows)]
     native: Option<Arc<crate::eventlog::reconcile::windows::Probe>>,
+    audit_checker: Option<AuditConfigChecker>,
+    last_audit_config: Mutex<Option<AuditConfigReport>>,
     cache: Option<Arc<PolicyCache>>,
     clock: Arc<dyn Clock + Send + Sync>,
     dir: Option<PathBuf>,
     nudge: Arc<Notify>,
     last: Mutex<Option<HealthDetail>>,
+    selftest_probe: Option<Arc<dyn SelftestProbe>>,
+    last_selftest: Mutex<Option<SelftestSummary>>,
+    update_journal: Option<TransactionJournal>,
 }
 
 impl std::fmt::Debug for HealthSubsystem {
@@ -81,12 +91,105 @@ impl HealthSubsystem {
         Self {
             #[cfg(windows)]
             native: None,
+            audit_checker: None,
+            last_audit_config: Mutex::new(None),
             cache,
             clock,
             dir,
             nudge,
             last: Mutex::new(None),
+            selftest_probe: None,
+            last_selftest: Mutex::new(None),
+            update_journal: None,
         }
+    }
+
+    /// Attaches an audit-configuration checker (#207). When present, each
+    /// health check evaluates OS audit settings, PowerShell GPOs, and channel
+    /// sizes, stores the full [`AuditConfigReport`] for diagnostics, and
+    /// surfaces a summary row in [`HealthDetail::subsystems`].
+    #[must_use]
+    pub fn with_audit_check(mut self, checker: AuditConfigChecker) -> Self {
+        self.audit_checker = Some(checker);
+        self
+    }
+
+    /// Returns the most recent audit-configuration report, if any.
+    #[must_use]
+    pub fn last_audit_config(&self) -> Option<AuditConfigReport> {
+        self.last_audit_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Attaches a [`SelftestProbe`] executed on the daily schedule
+    /// ([`DAILY_SELFTEST_INTERVAL`]) and on demand via [`Self::run_selftest`].
+    #[must_use]
+    pub fn with_selftest_probe(mut self, probe: Arc<dyn SelftestProbe>) -> Self {
+        self.selftest_probe = Some(probe);
+        self
+    }
+
+    pub(crate) fn watch_update_journal(mut self) -> Self {
+        self.update_journal = self.dir.as_deref().map(TransactionJournal::in_dir);
+        self
+    }
+
+    fn candidate_window(&self) -> Option<CommitWindow> {
+        let tx = self.update_journal.as_ref()?.load().ok()??;
+        let window = tx.commit_window()?;
+        let now = crate::policy_cache::clamp_now(self.clock.as_ref());
+        (tx.to_version.to_string() == env!("CARGO_PKG_VERSION") && !window.remaining(now).is_zero())
+            .then_some(window)
+    }
+
+    // During verification, regular health ticks write the same live checks as
+    // update ticks. Otherwise a regular tick can erase the helper's evidence.
+    pub(super) fn sample(
+        &self,
+        previous: Option<CommitWindow>,
+        report: &ReportSource,
+        regular: bool,
+    ) -> Option<CommitWindow> {
+        let (Some(window), Some(probe)) = (self.candidate_window(), &self.selftest_probe) else {
+            if regular && let Some(report) = report() {
+                self.check(&report);
+            }
+            return None;
+        };
+        if previous != Some(window) {
+            self.nudge.notify_one();
+        }
+        let tests = super::selftest::run_checks(probe.as_ref(), self.clock.as_ref(), true);
+        if self.candidate_window() == Some(window)
+            && let Some(report) = report()
+        {
+            self.check_with_selftest(&report, Some(tests.to_summary()));
+        }
+        Some(window)
+    }
+
+    /// Runs the configured self-test probe immediately and records its
+    /// summary into the health model. Returns `None` if no probe is configured.
+    pub fn run_selftest(&self) -> Option<SelftestReport> {
+        let probe = self.selftest_probe.as_ref()?;
+        let report = super::selftest::run(probe.as_ref(), self.clock.as_ref());
+        let summary = report.to_summary();
+        *self
+            .last_selftest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(summary);
+        Some(report)
+    }
+
+    /// The latest recorded self-test summary, if any.
+    #[must_use]
+    pub fn last_selftest(&self) -> Option<SelftestSummary> {
+        self.last_selftest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     #[cfg(windows)]
@@ -108,14 +211,38 @@ impl HealthSubsystem {
 
     /// One check: build, compare, log, nudge and write.
     pub fn check(&self, report: &crate::supervisor::HealthReport) -> HealthDetail {
+        self.check_with_selftest(report, self.last_selftest())
+    }
+
+    fn check_with_selftest(
+        &self,
+        report: &crate::supervisor::HealthReport,
+        selftest: Option<SelftestSummary>,
+    ) -> HealthDetail {
         let now = crate::policy_cache::clamp_now(self.clock.as_ref());
         let facts = self.cache.as_ref().map(|c| policy_facts(c, now));
-        let next = detail(report, facts.as_ref());
+        let mut next = detail(report, facts.as_ref());
+        if let Some(checker) = &self.audit_checker {
+            let audit_report = checker();
+            let row = audit_report.to_subsystem_health();
+            *self
+                .last_audit_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(audit_report);
+            if let Some(row) = row {
+                let mut rows: Vec<_> = next.subsystems.iter().cloned().collect();
+                if rows.len() < palisade_proto::comms::health::MAX_HEALTH_ITEMS {
+                    rows.push(row);
+                }
+                next.subsystems = palisade_proto::events::BoundedVec::new(rows).unwrap_or_default();
+            }
+        }
         #[cfg(windows)]
         let next = HealthDetail {
             native_policies: self.native.as_ref().and_then(|p| p.current()),
             ..next
         };
+        let next = HealthDetail { selftest, ..next };
         let previous = self
             .last
             .lock()
@@ -172,9 +299,23 @@ impl Subsystem for HealthSubsystem {
             ctx.set_ready();
             let mut ticks = tokio::time::interval(CHECK_INTERVAL);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut daily_selftest = tokio::time::interval(DAILY_SELFTEST_INTERVAL);
+            daily_selftest.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Defer the first automatic self-test until after the initial interval,
+            // or run on demand via `run_selftest()`.
+            daily_selftest.tick().await;
+            let mut update_ticks = tokio::time::interval(crate::update::DEFAULT_COMMIT_POLL);
+            update_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_window = None;
             loop {
-                tokio::select! {
+                let regular = tokio::select! {
                     _ = ctx.stopped() => return Ok(()),
+                    _ = update_ticks.tick(), if self.update_journal.is_some() && self.selftest_probe.is_some() => false,
+                    _ = daily_selftest.tick(), if self.selftest_probe.is_some() => {
+                        let this = Arc::clone(&self);
+                        let _ = tokio::task::spawn_blocking(move || this.run_selftest()).await;
+                        true
+                    }
                     _ = ticks.tick() => {
                         #[cfg(windows)]
                         if let Some(probe) = &self.native {
@@ -184,10 +325,16 @@ impl Subsystem for HealthSubsystem {
                                 () = probe.refresh(now) => {}
                             }
                         }
-                        if let Some(report) = ctx.health_report() {
-                            self.check(&report);
-                        }
+                        true
                     }
+                };
+                if let Some(report) = ctx.report_source() {
+                    let this = Arc::clone(&self);
+                    last_window = tokio::task::spawn_blocking(move || {
+                        this.sample(last_window, &report, regular)
+                    })
+                    .await
+                    .unwrap_or_default();
                 }
             }
         })

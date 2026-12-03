@@ -10,10 +10,8 @@
 //! The producers' sink traits are implemented on [`Intake`]:
 //!
 //! - the process monitor (#59): [`TelemetrySink`]. A process start becomes
-//!   a `process.created` event. Stops, image loads and parent-spoof
-//!   signals have no canonical event type yet (their identity and audit
-//!   evaluation is #59's remaining work), so they are counted as
-//!   `unmapped`, not as losses;
+//!   a `process.created` event. An instance-keyed stop becomes `process.exited`.
+//!   Unresolved stops, image loads and parent-spoof signals count as `unmapped`;
 //! - event-log ingest (#58): [`EventSink`] and [`EnvelopeSource`];
 //! - the policy cache (#61, #326): [`PolicyEventSink`].
 //!
@@ -51,6 +49,7 @@ pub const BULK_CAPACITY: usize = 50_000;
 struct Shared {
     priority: SyncSender<Event>,
     bulk: SyncSender<Event>,
+    accepting: tokio::sync::RwLock<bool>,
     refused: [AtomicU64; 7],
     unmapped: AtomicU64,
 }
@@ -84,6 +83,7 @@ pub fn channel(priority: usize, bulk: usize) -> (Intake, Outlet) {
     let shared = Arc::new(Shared {
         priority: ptx,
         bulk: btx,
+        accepting: tokio::sync::RwLock::new(true),
         refused: Default::default(),
         unmapped: AtomicU64::new(0),
     });
@@ -101,13 +101,21 @@ pub fn channel(priority: usize, bulk: usize) -> (Intake, Outlet) {
 }
 
 impl Intake {
+    /// Seal both queues before the final drain. Offers already inside
+    /// `try_send` finish first. Later offers return false without waiting.
+    pub(super) async fn close(&self) {
+        *self.shared.accepting.write().await = false;
+    }
+
     pub(crate) fn with_uploader(mut self, uploader: Arc<dyn Uploader>) -> Self {
         self.uploader = Some(uploader);
         self
     }
 
-    /// Offers a canonical event. Returns `false`, and counts it, if its
-    /// queue is full or the pipeline has stopped.
+    /// Offers a canonical event. Success transfers ownership to an in-memory
+    /// queue. The worker applies policy and appends eligible events later.
+    /// A full or disconnected queue counts the refusal and returns `false`.
+    /// Offers after shutdown closes intake also return `false`.
     pub fn offer(&self, mut event: Event) -> bool {
         if EventOwner::of(&event) == EventOwner::UNENROLLED
             && let Some(owner) = self.uploader.as_ref().and_then(|u| u.event_owner())
@@ -121,6 +129,12 @@ impl Intake {
         } else {
             &self.shared.bulk
         };
+        let Ok(accepting) = self.shared.accepting.try_read() else {
+            return false;
+        };
+        if !*accepting {
+            return false;
+        }
         match queue.try_send(event) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
@@ -198,9 +212,36 @@ impl TelemetrySink for Intake {
             TelemetryEvent::ProcessStart { process, ancestry } => {
                 Self::process_created(&process, &ancestry).is_some_and(|e| Self::offer(self, e))
             }
-            TelemetryEvent::ProcessStop { .. }
+            TelemetryEvent::ProcessStop {
+                keyed: true,
+                process,
+            } => {
+                let Some(at) = process
+                    .end_time
+                    .and_then(|t| Timestamp::from_unix_micros(t.0))
+                else {
+                    return false;
+                };
+                let Some(mut event) = new_event(
+                    EventType::ProcessExited,
+                    Outcome::Info,
+                    "exit_process",
+                    "A process exited.",
+                    at,
+                ) else {
+                    return false;
+                };
+                event.process = Some(palisade_proto::events::Process {
+                    pid: Some(process.key.pid),
+                    process_key: palisade_proto::events::Name::new(process.process_key()).ok(),
+                    ..Default::default()
+                });
+                Self::offer(self, event)
+            }
+            TelemetryEvent::ProcessStop { keyed: false, .. }
             | TelemetryEvent::ImageLoad(_)
-            | TelemetryEvent::ParentSpoof { .. } => {
+            | TelemetryEvent::ParentSpoof { .. }
+            | TelemetryEvent::FileActivity(_) => {
                 self.shared.unmapped.fetch_add(1, Ordering::Relaxed);
                 true
             }
@@ -389,6 +430,10 @@ pub fn mode_event(event: &ModeEvent, ts: Timestamp) -> Option<Event> {
             ModeChangeCause::TimeBoxHeld,
             "A time-boxed enforcement mode was held because trusted time was lost.",
         ),
+        ModeCause::InitialLearningEnded => (
+            ModeChangeCause::TimeBoxEnded,
+            "Initial learning ended and the device transitioned to the policy's base mode.",
+        ),
     };
     let mut e = new_event(
         EventType::PolicyModeChanged,
@@ -399,6 +444,7 @@ pub fn mode_event(event: &ModeEvent, ts: Timestamp) -> Option<Event> {
     )?;
     e.policy = Some(PolicyRef {
         version: Some(event.policy_version),
+        hash: event.policy_hash,
         ..PolicyRef::default()
     });
     e.mode_change = Some(ModeChange {

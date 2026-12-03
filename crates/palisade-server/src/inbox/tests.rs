@@ -423,7 +423,7 @@ fn a_groups_catalogue_assessment_uses_only_its_observed_application_members() {
     let mut applications = apps(&evidence);
     assert_eq!(applications.len(), 1);
     assert_eq!(applications[0].members.len(), 2);
-    super::routes::scope_evidence(&mut evidence, &mut applications, &[device(1)].into());
+    super::routes::scope_evidence(&mut evidence, &mut applications, &[device(1)].into(), &[]);
     let members: Vec<_> = applications[0].members.iter().map(|m| m.sha256).collect();
     assert_eq!(members, [sha(1)]);
     assert!(
@@ -431,6 +431,54 @@ fn a_groups_catalogue_assessment_uses_only_its_observed_application_members() {
         "wider rule coverage remains checkable"
     );
     assert!(evidence.devices_of(&sha(2)).is_empty());
+}
+
+#[test]
+fn discoveries_join_local_application_members_without_exposing_other_groups() {
+    use palisade_proto::discovery::{Action, DiscoveryItem, DiscoverySource};
+
+    let mut fleet = Ev::default();
+    for (n, host, name) in [(1, 1, "Local"), (2, 1, "Local"), (3, 2, "Private")] {
+        let file = Rec::pe(sha(n), "exe")
+            .signed(name, name)
+            .product(name, name, "1.0.0.0");
+        fleet = fleet.file(&file, &format!(r"{PF}\{name}\{n}.exe"), &[host]);
+    }
+    let evidence = fleet.build();
+    let applications = apps(&evidence);
+    let imports = [1, 2, 3].map(|n| {
+        let mut item = DiscoveryItem::new(DiscoverySource::Csv, Action::Observed);
+        item.sha256 = Some(sha(n));
+        item.path = Some(format!(r"C:\export\{n}.exe"));
+        item
+    });
+    let scan = super::scan::scan_with_imports(
+        &evidence,
+        &Scope {
+            group: Some(group_id()),
+            devices: Some([device(1)].into()),
+        },
+        &Inputs {
+            applications: &applications,
+            current: None,
+            catalogue: None,
+            propagating: &[],
+            lookback: None,
+            weights: &Weights::default(),
+        },
+        at(DAY_SECS),
+        &imports,
+    );
+    assert_eq!(scan.candidates.len(), 2);
+    let local = has(&scan, 1).unwrap();
+    assert!(matches!(local.subject, Subject::Application { .. }));
+    assert_eq!(local.files, [sha(1), sha(2)]);
+    assert_eq!(local.dimensions.imported.len(), 2);
+    let private = has(&scan, 3).unwrap();
+    assert_eq!(private.kind, Kind::ImportedDiscovery);
+    assert!(matches!(private.subject, Subject::File { .. }));
+    assert!(private.dimensions.publishers.is_empty());
+    assert!(private.dimensions.devices.is_empty());
 }
 
 #[test]
@@ -533,6 +581,10 @@ fn lookback_report(blocked: Sha256Hex) -> crate::lookback::Report {
                 first_seen: 0,
                 last_seen: 1,
                 rule_id: None,
+                simulated: true,
+                decision_trace_ref: None,
+                rule_ids: vec![],
+                mode_source: None,
             },
             LItem {
                 key: "path:c:\\x.exe".into(),
@@ -544,6 +596,10 @@ fn lookback_report(blocked: Sha256Hex) -> crate::lookback::Report {
                 first_seen: 0,
                 last_seen: 1,
                 rule_id: None,
+                simulated: false,
+                decision_trace_ref: None,
+                rule_ids: vec![],
+                mode_source: None,
             },
         ],
         by_publisher: vec![],
@@ -556,6 +612,7 @@ fn lookback_report(blocked: Sha256Hex) -> crate::lookback::Report {
         coverage: 0.0,
         inbox_coverage: None,
         candidate: None,
+        unsimulatable_rules: vec![],
     }
 }
 
@@ -1369,6 +1426,7 @@ async fn bulk_approval_through_review_drives_coverage_to_100_percent() {
                 catalogue: None,
                 malicious_files: None,
                 provenance: None,
+                reference_baseline: None,
             };
             let guardrails = crate::recommend::guard::check(rec, &context, &settings);
             assert!(guardrails.is_empty(), "{guardrails:?}");
@@ -1532,6 +1590,20 @@ fn views_keep_ranked_item_ids_and_use_only_observed_dimensions() {
     assert!(view["groups"].get(device(3).0.to_string()).is_none());
     let filter = views::Filters::parse(Some("location=user_profile&signed=false")).unwrap();
     assert_eq!(items.iter().filter(|i| filter.matches(i)).count(), 1);
+    // Historical rows predate signature observations. Neither value of the risk flag
+    // proves presence or absence, even if other dimensions were already recorded.
+    for unsigned_risk in [true, false] {
+        let mut legacy = serde_json::to_value(&items[0]).unwrap();
+        legacy["signals"]["unsigned"] = json!(unsigned_risk);
+        legacy["dimensions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("signatures");
+        let item: Item = serde_json::from_value(legacy).unwrap();
+        for query in ["signed=true", "signed=false"] {
+            assert!(!views::Filters::parse(Some(query)).unwrap().matches(&item));
+        }
+    }
     let old = serde_json::to_value(&items[0]).unwrap();
     let mut legacy = old.as_object().unwrap().clone();
     legacy.remove("dimensions");
@@ -1617,7 +1689,7 @@ fn learning_and_request_events_link_to_one_subject_without_inventing_executions(
         }),
     );
     let mut ev = Evidence::default();
-    context::add_learning_sighting(&mut ev, &learning);
+    ev.add_learning_sighting(&learning);
     let mut scan = run_scan(&ev, None, at(DAY_SECS));
     context::link_events(&mut scan, &[request, learning.clone()]);
     assert_eq!(scan.coverage.files_detected, 1);
@@ -1625,6 +1697,17 @@ fn learning_and_request_events_link_to_one_subject_without_inventing_executions(
     let item = &refreshed(&[], &scan, at(DAY_SECS)).items[0];
     assert_eq!(item.kind, Kind::NotLearned);
     assert_eq!(item.linked.related_request_ids, [uuid(999)].into());
+    let rejection = &item.linked.not_learned_evidence[&sha(1)][0];
+    assert_eq!(rejection.location.as_str(), "unknown");
+    assert_eq!(rejection.reason, None);
+    assert_eq!(rejection.window_revision, None);
+    let mut previous = serde_json::to_value(&item.linked).unwrap();
+    previous
+        .as_object_mut()
+        .unwrap()
+        .remove("not_learned_evidence");
+    let previous: LinkedEvidence = serde_json::from_value(previous).unwrap();
+    assert!(previous.not_learned_evidence.is_empty());
     assert_eq!(
         item.dimensions.sources,
         [
@@ -1649,6 +1732,7 @@ fn learning_and_request_events_link_to_one_subject_without_inventing_executions(
     let mut next = run_scan(&ev, None, at(2 * DAY_SECS));
     context::link_events(&mut next, &[newer, learning]);
     assert_eq!(next.candidates[0].kind, Kind::Unmanaged);
+    assert!(next.candidates[0].linked.not_learned_evidence.is_empty());
 }
 
 #[test]

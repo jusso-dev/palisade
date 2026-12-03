@@ -23,18 +23,25 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use palisade_core::path::{PathKind, VolumeMap, normalize_with};
-use palisade_core::platform::{ProcessKey, ProcessRecord, SessionKind, UtcTime};
+use palisade_core::platform::{ProcessKey, ProcessProtection, ProcessRecord, SessionKind, UtcTime};
 use palisade_proto::events::TerminalSession;
 
 use super::cmdline::CmdlinePolicy;
-use super::kernel::{self, ImageEvent, KernelEvent, ProcessStart, ProcessStop, RawEvent};
+use super::kernel::{
+    self, FileEvent, FileRecordKind, ImageEvent, KernelEvent, ProcessStart, ProcessStop, RawEvent,
+};
 use super::output::{
-    Counters, ImageKind, ImageLoad, PostStartAction, TelemetryEvent, TelemetrySink,
+    Counters, FileActivity, FileOperation, ImageKind, ImageLoad, PostStartAction, TelemetryEvent,
+    TelemetrySink,
 };
 use super::tree::{CommandLine, ProcInfo, ProcessTree, TokenFacts};
+
+/// Maximum kernel `FileObject` / `FileKey` -> path mappings held in memory.
+const MAX_FILE_MAPPINGS: usize = 65_536;
 
 /// Which library loads are emitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,6 +66,9 @@ pub struct MonitorSettings {
     pub dll_events: DllEvents,
     /// Whether process stops are emitted.
     pub process_stop_events: bool,
+    /// Whether the `Kernel-File` provider is enabled to emit create, write,
+    /// rename, and delete events with writer-process attribution (#59, #60, #70).
+    pub file_writes: bool,
 }
 
 impl Default for MonitorSettings {
@@ -67,6 +77,24 @@ impl Default for MonitorSettings {
             cmdline: CmdlinePolicy::default(),
             dll_events: DllEvents::default(),
             process_stop_events: true,
+            file_writes: true,
+        }
+    }
+}
+
+impl MonitorSettings {
+    /// Derives monitor settings from signed policy settings (#59).
+    #[must_use]
+    pub fn from_policy(policy: &palisade_policy::model::PolicySettings) -> Self {
+        Self {
+            cmdline: CmdlinePolicy::default().with_capture(policy.capture_command_line),
+            dll_events: match policy.dll_control {
+                palisade_policy::model::ControlLevel::Off => DllEvents::None,
+                palisade_policy::model::ControlLevel::Audit
+                | palisade_policy::model::ControlLevel::Enforce => DllEvents::UntrustedOnly,
+            },
+            process_stop_events: true,
+            file_writes: policy.kernel_file_enabled(),
         }
     }
 }
@@ -78,8 +106,20 @@ pub struct Enrichment {
     pub machine: Option<palisade_core::platform::ProcessMachine>,
     /// The raw command line, if it could be read.
     pub command_line: Option<String>,
+    /// The current working directory, if it could be read.
+    pub cwd: Option<String>,
     /// The token, if it could be read.
     pub token: Option<TokenFacts>,
+    /// Whether the process hosts a Windows service (from the SCM PID map).
+    pub is_service: Option<bool>,
+    /// Service name(s) hosted by this process (from the SCM PID map).
+    pub service_name: Option<String>,
+    /// Whether the process is packaged (`GetPackageFullName`).
+    pub is_packaged: Option<bool>,
+    /// Package full name, when packaged.
+    pub package_full_name: Option<String>,
+    /// Process protection level (`PS_PROTECTION` / PPL).
+    pub protection: Option<ProcessProtection>,
 }
 
 /// Reads what a start record does not carry.
@@ -87,6 +127,11 @@ pub trait Enricher {
     /// The command line and token of the running process `key`. A process
     /// that has already exited, or refuses the query, gives `None`s.
     fn enrich(&self, key: ProcessKey) -> Enrichment;
+
+    /// Verified owner of the payload's issuing thread at the ETW FILETIME.
+    fn issuing_process(&self, _tid: u32, _event_filetime: u64) -> Option<ProcessKey> {
+        None
+    }
 
     /// Terminal connection at observation time. A known kind must come from the
     /// same session as the requested ID.
@@ -112,6 +157,40 @@ pub struct SnapshotProcess {
     pub record: ProcessRecord,
     /// Its token, if it could be read.
     pub token: Option<TokenFacts>,
+    /// Whether the process hosts a Windows service (from the SCM PID map).
+    pub is_service: Option<bool>,
+    /// Service name(s) hosted by this process (from the SCM PID map).
+    pub service_name: Option<String>,
+}
+
+/// Bounded map from kernel pointer (`FileObject` or `FileKey`) to NT path.
+#[derive(Debug, Default)]
+struct BoundedPathMap {
+    entries: HashMap<u64, (UtcTime, Option<String>)>,
+    order: VecDeque<u64>,
+}
+
+impl BoundedPathMap {
+    fn update(&mut self, key: u64, at: UtcTime, path: Option<String>) {
+        if key == 0 {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            if existing.0 < at {
+                *existing = (at, path);
+            } else if existing.0 == at && existing.1 != path {
+                existing.1 = None;
+            }
+            return;
+        }
+        if self.entries.len() >= MAX_FILE_MAPPINGS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, (at, path));
+    }
 }
 
 /// The process monitor.
@@ -122,6 +201,9 @@ pub struct ProcessMonitor<S: TelemetrySink> {
     sink: S,
     counters: Arc<Counters>,
     post_start: Option<Arc<dyn PostStartAction>>,
+    file_objects: BoundedPathMap,
+    file_keys: BoundedPathMap,
+    reported_write_layout: bool,
 }
 
 impl<S: TelemetrySink> std::fmt::Debug for ProcessMonitor<S> {
@@ -148,6 +230,18 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             sink,
             counters,
             post_start: None,
+            file_objects: BoundedPathMap::default(),
+            file_keys: BoundedPathMap::default(),
+            reported_write_layout: false,
+        }
+    }
+
+    /// Updates whether `Kernel-File` file-write events are emitted (#59).
+    pub fn set_file_writes(&mut self, enabled: bool) {
+        self.settings.file_writes = enabled;
+        if !enabled {
+            self.file_objects = BoundedPathMap::default();
+            self.file_keys = BoundedPathMap::default();
         }
     }
 
@@ -190,24 +284,104 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             info.parent = self.tree.find_parent(parent_pid, None, r.key.created);
             info.image_path_normalised = self.normalise(&r.image_path);
             info.command_line = self.settings.cmdline.apply(r.command_line.as_deref());
+            info.cwd = r.cwd;
+            info.is_service = if p.service_name.is_some() {
+                Some(true)
+            } else {
+                p.is_service
+            };
+            info.service_name = p.service_name;
+            info.is_packaged = if r.package_full_name.is_some() {
+                Some(true)
+            } else {
+                r.is_packaged
+            };
+            info.package_full_name = r.package_full_name;
+            info.protection = r.protection;
+            info.is_protected = r.protection.map(|pr| pr.is_protected());
             if let Some(token) = p.token {
+                info.logon_id = token.logon_id;
                 info.session_id = token.session_id;
+                info.app_container = token.app_container;
                 info.token = token;
             }
             self.tree.insert(info);
         }
     }
 
+    /// Consumes the ETW queue until the producer closes after its final flush.
+    #[cfg(any(windows, test))]
+    pub(super) fn run_queue(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<RawEvent>,
+        enricher: &dyn Enricher,
+        ctx: &crate::subsystem::SubsystemContext,
+        tick: std::time::Duration,
+    ) {
+        use palisade_core::platform::Clock;
+        use std::sync::mpsc::RecvTimeoutError;
+
+        loop {
+            match rx.recv_timeout(tick) {
+                Ok(_) if ctx.stop_deadline().is_some() => {
+                    // ControlTrace stops the producer after its final flush. Count
+                    // everything left without starting another enrichment or file hash.
+                    let discarded = 1 + rx.iter().count() as u64;
+                    self.counters
+                        .queue_dropped
+                        .fetch_add(discarded, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(discarded, "process monitor stopped with queued ETW records");
+                    return;
+                }
+                Ok(raw) => self.handle(&raw, enricher),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            self.tick(crate::platform::SystemClock.now_utc());
+        }
+    }
+
     /// Handles one raw record. A record that does not decode is counted
     /// and skipped.
     pub fn handle(&mut self, raw: &RawEvent, enricher: &dyn Enricher) {
-        match kernel::decode(raw) {
+        if raw.provider == kernel::KERNEL_FILE && !self.settings.file_writes {
+            return;
+        }
+        let decoded = kernel::decode(raw);
+        if !self.reported_write_layout
+            && raw.provider == kernel::KERNEL_FILE
+            && raw.id == kernel::EVENT_FILE_WRITE
+        {
+            tracing::info!(
+                version = raw.version,
+                pointer_size = raw.pointer_size,
+                payload_bytes = raw.data.len(),
+                decoded = decoded.is_ok(),
+                "Kernel-File write layout"
+            );
+            self.reported_write_layout = true;
+        }
+        match decoded {
+            Ok(KernelEvent::FileEvent(file)) => {
+                // A worker thread can emit I/O for a different issuing thread.
+                let same_thread = file.tid != 0 && file.tid == raw.header_tid;
+                self.on_file(file, (!same_thread).then_some(raw.timestamp), enricher);
+            }
             Ok(event) => self.handle_decoded(event, enricher),
             Err(e) => {
+                *self
+                    .counters
+                    .last_rejected
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((raw.provider, raw.id, raw.version));
                 Counters::bump(&self.counters.decode_errors);
-                tracing::debug!(error = %e, "kernel process record skipped");
+                tracing::debug!(provider = %raw.provider, id = raw.id, version = raw.version,
+                    error = %e, "kernel record skipped");
+                return;
             }
         }
+        Counters::bump(&self.counters.decoded);
     }
 
     /// Handles one decoded record.
@@ -217,6 +391,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             KernelEvent::ProcessStop(stop) => self.on_stop(&stop),
             KernelEvent::ImageLoad(image) => self.on_image(image, enricher),
             KernelEvent::ImageUnload(_) => {}
+            KernelEvent::FileEvent(file) => self.on_file(file, None, enricher),
         }
     }
 
@@ -231,27 +406,35 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         // The creator: the process that logged the event, when it is not
         // the recorded parent. The idle and system processes create
         // processes with no user-mode creator.
-        let creator =
-            if s.creator_pid != s.parent_pid && s.creator_pid != s.pid && s.creator_pid > 4 {
-                self.tree.alive_at(s.creator_pid, s.created).map(|p| p.key)
-            } else {
-                None
-            };
+        let different_creator =
+            s.creator_pid != s.parent_pid && s.creator_pid != s.pid && s.creator_pid > 4;
+        let creator = if different_creator {
+            self.tree.alive_at(s.creator_pid, s.created).map(|p| p.key)
+        } else {
+            None
+        };
         let enrichment = enricher.enrich(key);
         let mut info = ProcInfo::new(key, s.parent_pid, s.image_name.clone());
         info.sequence = s.sequence;
         info.machine = enrichment.machine;
         info.parent = parent;
-        info.creator = creator;
+        info.creator = if s.creator_pid == s.parent_pid && s.creator_pid != s.pid {
+            parent
+        } else {
+            creator
+        };
+        info.unresolved_creator = different_creator && creator.is_none();
         info.image_path_normalised = self.normalise(&s.image_name);
         info.command_line = self
             .settings
             .cmdline
             .apply(enrichment.command_line.as_deref());
+        info.cwd = enrichment.cwd;
         info.session_id = Some(s.session_id);
         let mut token = enrichment.token.unwrap_or_default();
         // The start record's own token fields are taken when the token
         // could not be read: they describe the same token.
+        token.user_sid = token.user_sid.or(s.user_sid);
         token.integrity = token.integrity.or(s.integrity);
         token.elevation = token.elevation.or(s.elevation);
         token.elevated = token.elevated.or(s.elevated);
@@ -259,8 +442,24 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             .session_kind
             .filter(|_| token.session_id == Some(s.session_id));
         info.session = enricher.session(s.session_id, kind);
+        info.logon_id = token.logon_id;
+        info.app_container = token.app_container;
         info.token = token;
-        info.package_full_name = s.package_full_name;
+        info.is_service = if enrichment.service_name.is_some() {
+            Some(true)
+        } else {
+            enrichment.is_service
+        };
+        info.service_name = enrichment.service_name;
+        let package_full_name = s.package_full_name.or(enrichment.package_full_name);
+        info.is_packaged = if package_full_name.is_some() {
+            Some(true)
+        } else {
+            enrichment.is_packaged
+        };
+        info.package_full_name = package_full_name;
+        info.protection = enrichment.protection;
+        info.is_protected = enrichment.protection.map(|pr| pr.is_protected());
         info.image_checksum = s.image_checksum;
         info.time_date_stamp = s.time_date_stamp;
         info.observed_start = true;
@@ -296,13 +495,182 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             pid: s.pid,
             created: s.created,
         };
-        let Some(info) = self.tree.exit(key, s.exited, s.exit_code) else {
+        let info = if let Some(info) = self.tree.exit(key, s.exited, s.exit_code) {
+            info
+        } else if s.created == UtcTime(0)
+            && let Some(info) = self.tree.exit_running_by_pid(s.pid, s.exited, s.exit_code)
+        {
+            info
+        } else {
             return;
         };
         if self.settings.process_stop_events {
             let process = Box::new(info.clone());
-            self.emit(TelemetryEvent::ProcessStop { process });
+            self.emit(TelemetryEvent::ProcessStop {
+                keyed: s.created != UtcTime(0),
+                process,
+            });
         }
+    }
+
+    fn resolve_file_path(&self, file_object: u64, file_key: u64, at: UtcTime) -> Option<String> {
+        let object = self.file_objects.entries.get(&file_object);
+        let key = self.file_keys.entries.get(&file_key);
+        // A reused pointer or a delayed event cannot borrow a newer name.
+        // A disagreement between the two caches is also unresolved.
+        let mut path = None;
+        for (since, mapped) in [object, key].into_iter().flatten() {
+            let name = mapped.as_ref()?;
+            if at < *since || path.is_some_and(|other| other != name) {
+                return None;
+            }
+            path = Some(name);
+        }
+        path.cloned()
+    }
+
+    fn on_file(&mut self, f: FileEvent, worker_event_time: Option<u64>, enricher: &dyn Enricher) {
+        let same_thread = worker_event_time.is_none();
+        if !self.settings.file_writes {
+            return;
+        }
+        let (operation, path, previous_path, io_size) = match f.kind {
+            FileRecordKind::NameCreate => {
+                if let Some(name) = f.file_name {
+                    self.file_keys.update(f.file_key, f.timestamp, Some(name));
+                }
+                return;
+            }
+            FileRecordKind::NameDelete => {
+                self.file_keys.update(f.file_key, f.timestamp, None);
+                return;
+            }
+            FileRecordKind::Close => {
+                self.file_objects.update(f.file_object, f.timestamp, None);
+                return;
+            }
+            FileRecordKind::Create => {
+                let path = match f.file_name {
+                    Some(name) => {
+                        self.file_objects
+                            .update(f.file_object, f.timestamp, Some(name.clone()));
+                        if f.file_key != 0 {
+                            self.file_keys
+                                .update(f.file_key, f.timestamp, Some(name.clone()));
+                        }
+                        name
+                    }
+                    None => match self.resolve_file_path(f.file_object, f.file_key, f.timestamp) {
+                        Some(p) => p,
+                        None => return,
+                    },
+                };
+                (FileOperation::Create, path, None, None)
+            }
+            FileRecordKind::Write => {
+                let Some(path) = f
+                    .file_name
+                    .or_else(|| self.resolve_file_path(f.file_object, f.file_key, f.timestamp))
+                else {
+                    // Without a path only the header PID can correlate this sample.
+                    // Exclude system and agent writes (including the trace log itself).
+                    if f.pid > 4 && f.pid != std::process::id() {
+                        tracing::trace!(
+                            pid = f.pid,
+                            at_us = f.timestamp.0,
+                            same_thread,
+                            bytes = f.io_size,
+                            "Kernel-File unmapped write"
+                        );
+                    }
+                    return;
+                };
+                (FileOperation::Write, path, None, f.io_size)
+            }
+            FileRecordKind::Rename => {
+                let prev = self.resolve_file_path(f.file_object, f.file_key, f.timestamp);
+                let (path, previous_path) = match f.file_name {
+                    Some(new_name) => {
+                        self.file_objects.update(
+                            f.file_object,
+                            f.timestamp,
+                            Some(new_name.clone()),
+                        );
+                        if f.file_key != 0 {
+                            self.file_keys
+                                .update(f.file_key, f.timestamp, Some(new_name.clone()));
+                        }
+                        let old = prev.filter(|p| !p.eq_ignore_ascii_case(&new_name));
+                        (new_name, old)
+                    }
+                    None => match prev {
+                        Some(p) => (p, None),
+                        None => return,
+                    },
+                };
+                (FileOperation::Rename, path, previous_path, None)
+            }
+            FileRecordKind::Delete => {
+                let mapped = self.resolve_file_path(f.file_object, f.file_key, f.timestamp);
+                self.file_objects.update(f.file_object, f.timestamp, None);
+                self.file_keys.update(f.file_key, f.timestamp, None);
+                let Some(path) = f.file_name.or(mapped) else {
+                    return;
+                };
+                (FileOperation::Delete, path, None, None)
+            }
+        };
+        let writer_proc = match worker_event_time {
+            None => self.tree.alive_at(f.pid, f.timestamp),
+            Some(at)
+                if f.tid != 0
+                    && operation == FileOperation::Write
+                    && io_size.is_some_and(|size| size > 0) =>
+            {
+                enricher
+                    .issuing_process(f.tid, at)
+                    .and_then(|owner| self.tree.get(owner))
+                    .filter(|process| process.alive_at(f.timestamp))
+            }
+            Some(_) => None,
+        };
+        let writer = writer_proc.map(|p| p.key);
+        let writer_pid = writer.map_or(f.pid, |key| key.pid);
+        let writer_image = writer_proc.map(|p| {
+            p.image_path_normalised
+                .clone()
+                .unwrap_or_else(|| p.image_path.clone())
+        });
+        let path_normalised = self.normalise(&path);
+        // Trace executable opens and writes independently of assessment, including
+        // records whose issuing thread could not be bound to the header process.
+        if f.pid != std::process::id()
+            && path
+                .get(path.len().saturating_sub(4)..)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe"))
+            && matches!(operation, FileOperation::Create | FileOperation::Write)
+        {
+            tracing::trace!(
+                pid = writer_pid, header_pid = f.pid, issuing_tid = f.tid, at_us = f.timestamp.0, ?operation, same_thread,
+                created_us = writer.map(|key| key.created.0), bytes = io_size,
+                normalised = path_normalised.is_some(),
+                path_id = %super::diagnostic_path_id(path_normalised.as_deref().unwrap_or(&path)),
+                "Kernel-File executable activity"
+            );
+        }
+        let previous_path_normalised = previous_path.as_deref().and_then(|p| self.normalise(p));
+        self.emit(TelemetryEvent::FileActivity(FileActivity {
+            operation,
+            writer,
+            writer_pid,
+            writer_image,
+            path,
+            path_normalised,
+            previous_path,
+            previous_path_normalised,
+            io_size,
+            time: f.timestamp,
+        }));
     }
 
     fn on_image(&mut self, image: ImageEvent, enricher: &dyn Enricher) {
@@ -428,6 +796,7 @@ mod tests {
             parent_pid: parent,
             parent_sequence: None,
             session_id: 1,
+            user_sid: None,
             flags: None,
             elevation: Some(Elevation::Limited),
             elevated: Some(false),
@@ -442,6 +811,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn worker_write_requires_the_verified_issuing_process_incarnation() {
+        struct Issuer(ProcessKey, u64);
+        impl Enricher for Issuer {
+            fn enrich(&self, _key: ProcessKey) -> Enrichment {
+                Enrichment::default()
+            }
+            fn issuing_process(&self, tid: u32, at: u64) -> Option<ProcessKey> {
+                (tid == 420 && at == self.1).then_some(self.0)
+            }
+        }
+
+        let sink = Collect::default();
+        let mut monitor = monitor(&sink, MonitorSettings::default());
+        let owner = ProcessKey {
+            pid: 2156,
+            created: UtcTime(10),
+        };
+        monitor.snapshot(vec![
+            snap(owner.pid, owner.created.0, None),
+            snap(999, 12, None),
+        ]);
+        let open = FileEvent {
+            kind: FileRecordKind::Create,
+            pid: 999,
+            tid: 11,
+            file_object: 20,
+            file_key: 22,
+            file_name: Some(r"C:\trial\user.exe".into()),
+            byte_offset: None,
+            io_size: None,
+            timestamp: UtcTime(15),
+        };
+        monitor.handle(&encode::file_event(&open, 8), &NoEnrichment);
+        let mut raw = encode::file_event(
+            &FileEvent {
+                kind: FileRecordKind::Write,
+                pid: 4,
+                tid: 420,
+                file_name: None,
+                io_size: Some(133120),
+                timestamp: UtcTime(20),
+                ..open
+            },
+            8,
+        );
+        raw.header_tid = 90;
+        monitor.handle(&raw, &Issuer(owner, raw.timestamp));
+        monitor.handle(
+            &raw,
+            &Issuer(
+                ProcessKey {
+                    created: UtcTime(30),
+                    ..owner
+                },
+                raw.timestamp,
+            ),
+        );
+        monitor.handle(&raw, &NoEnrichment);
+
+        let events = sink.0.lock().unwrap();
+        let writes: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                TelemetryEvent::FileActivity(f) if f.operation == FileOperation::Write => {
+                    Some((f.writer_pid, f.writer))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, [(owner.pid, Some(owner)), (4, None), (4, None)]);
+    }
+
     fn snap(pid: u32, created: i64, parent: Option<u32>) -> SnapshotProcess {
         SnapshotProcess {
             record: ProcessRecord {
@@ -453,11 +895,17 @@ mod tests {
                 parent_pid: parent,
                 image_path: format!("C:\\s{pid}.exe"),
                 command_line: Some(format!("s{pid}.exe password=x")),
+                cwd: None,
+                is_packaged: None,
+                package_full_name: None,
+                protection: None,
             },
             token: Some(TokenFacts {
                 user_sid: Some("S-1-5-18".into()),
                 ..TokenFacts::default()
             }),
+            is_service: None,
+            service_name: None,
         }
     }
 
@@ -466,6 +914,30 @@ mod tests {
             pid,
             created: UtcTime(created),
         }
+    }
+
+    #[test]
+    fn stop_during_enrichment_skips_the_remaining_etw_queue() {
+        struct StopOnEnrich(crate::subsystem::TestControl);
+        impl Enricher for StopOnEnrich {
+            fn enrich(&self, _: ProcessKey) -> Enrichment {
+                self.0.stop();
+                Enrichment::default()
+            }
+        }
+
+        let (ctx, stop) = crate::subsystem::SubsystemContext::for_test();
+        let sink = Collect::default();
+        let mut monitor = monitor(&sink, MonitorSettings::default());
+        let (tx, rx) = std::sync::mpsc::sync_channel(3);
+        for pid in 10..13 {
+            tx.send(encode::process_start(&start(pid, 1, 0, 0), 4, 0))
+                .unwrap();
+        }
+        drop(tx);
+        monitor.run_queue(&rx, &StopOnEnrich(stop), &ctx, Duration::from_secs(5));
+        assert_eq!(sink.0.lock().unwrap().len(), 1);
+        assert_eq!(Counters::get(&monitor.counters.queue_dropped), 2);
     }
 
     #[test]
@@ -485,9 +957,8 @@ mod tests {
             "s20.exe [redacted]"
         );
         let e = Fixed(Enrichment {
-            machine: None,
             command_line: Some("cmd /c echo hi".into()),
-            token: None,
+            ..Enrichment::default()
         });
         let raw = encode::process_start(&start(30, 3, 20, 20), 4, 0);
         m.handle(&raw, &e);
@@ -502,7 +973,7 @@ mod tests {
             Some("C:\\p30.exe")
         );
         assert_eq!(process.token.integrity, Some(IntegrityLevel::Medium));
-        assert_eq!(process.creator, None);
+        assert_eq!(process.creator, Some(key(20, 2)));
         assert!(process.observed_start);
         assert_eq!(Counters::get(&m.counters.emitted), 1);
     }
@@ -566,6 +1037,8 @@ mod tests {
         m.handle_decoded(KernelEvent::ProcessStart(start(14, 3, 10, 999)), &e);
         assert_eq!(m.tree().get(key(13, 3)).unwrap().creator, None);
         assert_eq!(m.tree().get(key(14, 3)).unwrap().creator, None);
+        assert!(!m.tree().get(key(13, 3)).unwrap().unresolved_creator);
+        assert!(m.tree().get(key(14, 3)).unwrap().unresolved_creator);
     }
 
     #[test]
@@ -769,12 +1242,11 @@ mod tests {
         let sink = Collect::default();
         let mut m = monitor(&sink, MonitorSettings::default());
         let e = Fixed(Enrichment {
-            machine: None,
-            command_line: None,
             token: Some(TokenFacts {
                 integrity: Some(IntegrityLevel::High),
                 ..TokenFacts::default()
             }),
+            ..Enrichment::default()
         });
         m.handle_decoded(KernelEvent::ProcessStart(start(1, 1, 0, 0)), &e);
         let p = m.tree().get(key(1, 1)).unwrap();

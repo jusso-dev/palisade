@@ -1,0 +1,14 @@
+{
+  "source": "os_powershell",
+  "record": {
+    "event_id": 40962,
+    "time_created": "2026-11-24T03:15:22.1234567Z",
+    "record_id": 4003,
+    "channel": "X-Windows-PowerShell/Operational",
+    "fields": {
+      "ContextInfo": "PowerShell console is ready for user input",
+      "System.UserID": "S-1-5-21-1111111111-2222222222-3333333333-1001",
+      "System.ProcessID": "7044"
+    }
+  }
+}

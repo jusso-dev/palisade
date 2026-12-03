@@ -132,6 +132,62 @@ fn check_snapshot(name: &str, actual: &str) {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn plain_inspect_reports_the_system_editors_os_signer_without_trusting_it() {
+    let editor =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\notepad.exe");
+    // A test run started from PowerShell 7 (the CI default shell) passes its
+    // module path on, and Windows PowerShell then fails to load its own
+    // built-in security module, which provides `Get-AuthenticodeSignature`.
+    // Let it use its default path.
+    let native = Command::new("powershell.exe")
+        .env_remove("PSModulePath")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $env:PALISADE_TEST_EDITOR; [ordered]@{kind=$s.SignatureType.ToString(); status=$s.Status.ToString(); thumb=$s.SignerCertificate.Thumbprint} | ConvertTo-Json -Compress"])
+        .env("PALISADE_TEST_EDITOR", &editor)
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let expected: Value = serde_json::from_slice(&native.stdout).unwrap();
+    let actual = Command::new(BIN)
+        .args(["fileid", "inspect"])
+        .arg(editor)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        actual.status.success(),
+        "{} {}",
+        stdout(&actual),
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    let result: Value = serde_json::from_slice(&actual.stdout).unwrap();
+    assert_eq!(expected["status"], "Valid");
+    assert_ne!(result["signing_state"]["value"]["state"], "trusted");
+    let (matches, cert) = match expected["kind"].as_str() {
+        Some("Catalog") => ("catalog_matches", "/signer/sha1_thumbprint"),
+        Some("Authenticode") => ("signatures", "/chain/leaf/sha1_thumbprint"),
+        kind => panic!("unexpected OS signer source {kind:?}"),
+    };
+    let thumb = expected["thumb"].as_str().unwrap();
+    assert!(
+        result[matches]["value"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row.pointer(cert)
+                    .and_then(Value::as_str)
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(thumb))
+            })
+    );
+}
+
 #[test]
 fn inspect_json_snapshot() {
     let dir = tempdir("snapshot");

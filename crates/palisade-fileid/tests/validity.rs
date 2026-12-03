@@ -310,6 +310,10 @@ fn an_untrusted_timestamp_on_an_expired_signer_is_signing_time_untrusted() {
     let sig = &case.run("leaf-rfc3161.p7").signatures[0];
     assert_eq!(sig.trusted_timestamp, None);
     assert_eq!(sig.validity, Some(TimeValidity::Expired));
+    assert_eq!(
+        sig.signer_issue,
+        Some(palisade_fileid::authenticode::SignerIssue::ExpiredLeaf)
+    );
     assert_eq!(sig.error, VerificationError::SigningTimeUntrusted);
     assert_eq!(sig.error.code(), 9);
     // On a current signer an untrusted timestamp changes nothing.
@@ -579,6 +583,7 @@ fn revoked_file_hashes_are_code_19() {
     case.digests = vec![digest];
     let v = case.run("current-rfc3161.p7");
     assert!(v.file_revoked);
+    assert_eq!(v.signatures[0].signer_issue, None);
     assert_eq!(v.signatures[0].error, VerificationError::RevokedByHash);
     assert_eq!(v.signatures[0].error.code(), 19);
     assert_eq!(v.error, VerificationError::RevokedByHash);
@@ -1218,6 +1223,7 @@ fn an_expired_intermediate_is_judged_like_an_expired_leaf() {
     };
     let v = evaluate_validity(&report, &trust, &ctx);
     assert_eq!(v.signatures[0].validity, Some(TimeValidity::Expired));
+    assert_eq!(v.signatures[0].signer_issue, None);
     assert_eq!(v.signatures[0].error, VerificationError::Expired);
 }
 

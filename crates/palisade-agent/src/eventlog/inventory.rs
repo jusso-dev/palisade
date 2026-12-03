@@ -229,4 +229,127 @@ mod tests {
         assert_eq!(inv.refused(), 2);
         assert_eq!(inv.policies().count(), MAX_POLICIES);
     }
+
+    /// Maps a policy XML `<Option>` string to its bit index in `POLICY_OPTIONS`
+    /// (#58: 3099 options XML matching).
+    fn xml_option_bit(option_text: &str) -> u8 {
+        crate::eventlog::os_ids::POLICY_XML_OPTIONS
+            .iter()
+            .find(|(_, label)| *label == option_text.trim())
+            .map(|(bit, _)| *bit)
+            .unwrap_or_else(|| panic!("unexpected SiPolicy XML option: {option_text}"))
+    }
+
+    /// Computes the expected `PolicyOptions` bitmask from a `<SiPolicy>` XML document.
+    fn parse_policy_options_from_xml(policy_xml: &str) -> PolicyOptions {
+        use crate::eventlog::os_ids::POLICY_XML_NS;
+        let root = palisade_fileid::package::xml::parse(policy_xml.as_bytes()).unwrap();
+        assert_eq!(root.name, "SiPolicy");
+        let rules = root
+            .child(&[POLICY_XML_NS], "Rules")
+            .expect("<Rules> element");
+        let mut mask = 0u32;
+        for rule in rules.children.iter().filter(|c| c.name == "Rule") {
+            for opt in rule.children.iter().filter(|c| c.name == "Option") {
+                let bit = xml_option_bit(&opt.text);
+                mask |= 1u32 << bit;
+            }
+        }
+        PolicyOptions(mask)
+    }
+
+    fn build_policy_xml(options: &[&str]) -> String {
+        use crate::eventlog::os_ids::POLICY_XML_NS;
+        let rules: String = options
+            .iter()
+            .map(|o| format!("<Rule><Option>{o}</Option></Rule>"))
+            .collect();
+        format!(r#"<SiPolicy xmlns="{POLICY_XML_NS}"><Rules>{rules}</Rules></SiPolicy>"#)
+    }
+
+    #[test]
+    fn event_3099_options_match_sipolicy_xml_fixtures() {
+        use crate::eventlog::decode::decode;
+        use crate::eventlog::os_ids::{EVENT_NS, POLICY_XML_OPTIONS};
+        use palisade_core::codeintegrity::POLICY_OPTIONS;
+
+        assert_eq!(POLICY_XML_OPTIONS.len(), POLICY_OPTIONS.len());
+        for ((xml_bit, _), (core_bit, _)) in POLICY_XML_OPTIONS.iter().zip(POLICY_OPTIONS.iter()) {
+            assert_eq!(xml_bit, core_bit);
+        }
+
+        // 1. Audit-mode UMCI policy with Managed Installer & No-Reboot update.
+        let audit_xml = build_policy_xml(&[
+            "Enabled:UMCI",
+            "Enabled:Audit Mode",
+            "Enabled:Managed Installer",
+            "Enabled:Update Policy No Reboot",
+            "Enabled:Allow Supplemental Policies",
+        ]);
+        let audit_opts = parse_policy_options_from_xml(&audit_xml);
+        assert!(audit_opts.is_audit());
+        assert!(audit_opts.is_user_mode());
+        assert_eq!(audit_opts.unknown_bits(), 0);
+
+        // 2. Enforced UMCI policy with Dynamic Code Security & Store Apps.
+        let enforce_xml = build_policy_xml(&[
+            "Enabled:UMCI",
+            "Enabled:Boot Menu Protection",
+            "Enabled:Dynamic Code Security",
+            "Required:Enforce Store Applications",
+            "Enabled:Update Policy No Reboot",
+        ]);
+        let enforce_opts = parse_policy_options_from_xml(&enforce_xml);
+        assert!(!enforce_opts.is_audit());
+        assert!(enforce_opts.is_user_mode());
+        assert_eq!(enforce_opts.unknown_bits(), 0);
+
+        // 3. Full coverage of all 20 POLICY_OPTIONS bits via XML fixture.
+        let all_labels: Vec<&str> = POLICY_XML_OPTIONS.iter().map(|(_, s)| *s).collect();
+        let all_xml = build_policy_xml(&all_labels);
+        let all_opts = parse_policy_options_from_xml(&all_xml);
+        assert_eq!(all_opts.names().count(), POLICY_OPTIONS.len());
+        assert_eq!(all_opts.unknown_bits(), 0);
+
+        // Decode matching 3099 events (decimal & hex) and verify PolicyInventory matches XML.
+        let cases = [
+            (
+                "{11111111-1111-1111-1111-111111111111}",
+                "AuditPolicy",
+                format!("{}", audit_opts.0),
+                audit_opts,
+            ),
+            (
+                "{22222222-2222-2222-2222-222222222222}",
+                "EnforcePolicy",
+                format!("0x{:08x}", enforce_opts.0),
+                enforce_opts,
+            ),
+            (
+                "{33333333-3333-3333-3333-333333333333}",
+                "AllOptionsPolicy",
+                format!("0X{:X}", all_opts.0),
+                all_opts,
+            ),
+        ];
+
+        let mut inv = PolicyInventory::default();
+        for (guid, name, opts_str, expected_opts) in cases {
+            let ev_xml = format!(
+                r#"<Event xmlns="{EVENT_NS}"><System><EventID>3099</EventID><TimeCreated SystemTime="2026-11-24T03:15:22Z"/><Channel>X-Windows-CodeIntegrity/Operational</Channel></System><EventData><Data Name="PolicyGUID">{guid}</Data><Data Name="PolicyIdBuffer">{name}</Data><Data Name="PolicyNameBuffer">{name}</Data><Data Name="Options">{opts_str}</Data></EventData></Event>"#
+            );
+            let decoded = decode(ev_xml.as_bytes()).unwrap();
+            assert!(inv.observe(&decoded.record));
+            let active = inv
+                .policies()
+                .find(|p| p.name.as_deref() == Some(name))
+                .expect("policy observed");
+            assert_eq!(active.options, Some(expected_opts));
+            assert_eq!(active.is_audit(), Some(expected_opts.is_audit()));
+            assert_eq!(
+                active.option_names(),
+                expected_opts.names().collect::<Vec<_>>()
+            );
+        }
+    }
 }

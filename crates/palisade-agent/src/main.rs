@@ -35,12 +35,16 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         Mode::Simulate => simulate(&args),
+        Mode::Enrol => enrol_cmd(&args),
         Mode::Status => status(args.json),
         Mode::ShowConfig => show_config(&args),
+        Mode::Selftest => selftest_cmd(&args),
         Mode::Explain | Mode::ExplainPid(_) => explain_cmd(&args),
         Mode::PolicyImport => policy_import_cmd(&args),
         Mode::SupportBundle => support_bundle(&args),
         Mode::StashToken => stash(&args),
+        Mode::StashProxyAuth => stash_proxy(&args),
+        Mode::ImportConfig => import_config(&args),
         #[cfg(windows)]
         Mode::SealImage => palisade_agent::image::run_seal(),
         #[cfg(not(windows))]
@@ -50,12 +54,28 @@ fn main() -> ExitCode {
         }
         Mode::UnlockStop => unlock(&args, palisade_proto::pki::unlock::Operation::Stop),
         Mode::UnlockUninstall => unlock(&args, palisade_proto::pki::unlock::Operation::Uninstall),
+        Mode::UnlockDowngrade => unlock(&args, palisade_proto::pki::unlock::Operation::Downgrade),
+        #[cfg(windows)]
+        Mode::DeregisterUninstall => palisade_agent::comms::deregister::run_deregister_uninstall(),
+        #[cfg(not(windows))]
+        Mode::DeregisterUninstall => {
+            eprintln!("palisade-agent: --deregister-uninstall is only available on Windows");
+            ExitCode::FAILURE
+        }
+        #[cfg(windows)]
+        Mode::PurgeData => palisade_agent::bootstrap::run_purge_data(),
+        #[cfg(not(windows))]
+        Mode::PurgeData => {
+            eprintln!("palisade-agent: --purge-data is only available on Windows");
+            ExitCode::FAILURE
+        }
     }
 }
 
 /// `--unlock-stop` / `--unlock-uninstall`: redeem an unlock token (#222).
 #[cfg(windows)]
 fn unlock(args: &cli::Args, op: palisade_proto::pki::unlock::Operation) -> ExitCode {
+    palisade_agent::tamper::memory::harden_process_crash_dumps();
     match &args.unlock_token {
         Some(token) => palisade_agent::tamper::windows::run_unlock(op, token),
         None => ExitCode::from(2),
@@ -67,6 +87,217 @@ fn unlock(args: &cli::Args, op: palisade_proto::pki::unlock::Operation) -> ExitC
 fn unlock(_: &cli::Args, _: palisade_proto::pki::unlock::Operation) -> ExitCode {
     eprintln!("palisade-agent: --unlock-stop and --unlock-uninstall are only available on Windows");
     ExitCode::FAILURE
+}
+
+/// `--enrol`: enrols this device with the management server using a
+/// registration code read from a file or stdin (`-`), never a CLI flag (#223, #227).
+fn enrol_cmd(args: &cli::Args) -> ExitCode {
+    use palisade_agent::comms::{
+        CommsConfig,
+        enrol::{EnrolConfig, parse_pin},
+        transport::{Endpoint, Proxy, bypasses},
+    };
+    use palisade_proto::events::Timestamp;
+    use std::io::Read as _;
+    use zeroize::Zeroizing;
+
+    const MAX_CODE_BYTES: u64 = 1024;
+
+    let loaded = match admin_config(args) {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    let Some(server_raw) = &args.enrol.server else {
+        return ExitCode::from(2);
+    };
+    let Some(code_file) = &args.enrol.code_file else {
+        return ExitCode::from(2);
+    };
+    let server = match Endpoint::parse(server_raw) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("palisade-agent: invalid --server URL: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let pin_raw = match args
+        .enrol
+        .ca_pin
+        .clone()
+        .or_else(|| std::env::var("PALISADE_CA_PIN").ok())
+    {
+        Some(p) => p,
+        None => {
+            eprintln!("palisade-agent: --ca-pin or PALISADE_CA_PIN is required for enrolment");
+            return ExitCode::from(2);
+        }
+    };
+    let ca_pin = match parse_pin(&pin_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("palisade-agent: invalid CA pin: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let raw_code = if code_file.as_os_str() == "-" {
+        let mut buf = Zeroizing::new(Vec::new());
+        if let Err(e) = std::io::stdin()
+            .take(MAX_CODE_BYTES + 1)
+            .read_to_end(&mut buf)
+        {
+            eprintln!("palisade-agent: cannot read registration code from stdin: {e}");
+            return ExitCode::FAILURE;
+        }
+        buf
+    } else {
+        let file = match std::fs::File::open(code_file) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!(
+                    "palisade-agent: cannot open code file {}: {e}",
+                    code_file.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut buf = Zeroizing::new(Vec::new());
+        if let Err(e) = file.take(MAX_CODE_BYTES + 1).read_to_end(&mut buf) {
+            eprintln!(
+                "palisade-agent: cannot read code file {}: {e}",
+                code_file.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        buf
+    };
+    if raw_code.len() as u64 > MAX_CODE_BYTES {
+        eprintln!("palisade-agent: registration code input is too large");
+        return ExitCode::from(2);
+    }
+    let code_str = match std::str::from_utf8(&raw_code) {
+        Ok(s) => Zeroizing::new(s.trim().to_owned()),
+        Err(_) => {
+            eprintln!("palisade-agent: registration code must be valid UTF-8");
+            return ExitCode::from(2);
+        }
+    };
+    if code_str.is_empty() {
+        eprintln!("palisade-agent: registration code input is empty");
+        return ExitCode::from(2);
+    }
+
+    let data_dir = match args.enrol.data_dir.clone() {
+        Some(dir) => dir,
+        None => match palisade_agent::comms::data_dir(|k| std::env::var(k).ok()) {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("palisade-agent: cannot determine data directory: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let proxy = match std::env::var("PALISADE_PROXY")
+        .ok()
+        .map(|p| Proxy::parse(&p))
+        .transpose()
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("palisade-agent: invalid PALISADE_PROXY: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let no_proxy: Vec<String> = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .map(|v| v.split(',').map(str::to_owned).collect())
+        .unwrap_or_default();
+    let crypto_profile = args
+        .enrol
+        .crypto_profile
+        .unwrap_or(loaded.config.crypto.profile);
+    let trust_mode = args
+        .enrol
+        .trust_mode
+        .unwrap_or(loaded.config.transport.trust);
+    let comms_cfg = CommsConfig {
+        data_dir,
+        enrol: Some(EnrolConfig {
+            server: server.clone(),
+            code: (*code_str).clone(),
+            ca_pin,
+            no_proxy: no_proxy.clone(),
+            proxy: proxy.clone().filter(|_| !bypasses(&no_proxy, &server.host)),
+            crypto_profile,
+            trust_mode,
+            require_hardware_key: false,
+        }),
+        proxy,
+        no_proxy,
+        crypto_profile,
+        trust_mode,
+        require_hardware_key: false,
+    };
+    let hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "palisade-host".to_owned());
+    let Some(facts) = palisade_agent::comms::device_facts(&hostname) else {
+        eprintln!("palisade-agent: cannot build device facts for enrolment");
+        return ExitCode::FAILURE;
+    };
+    let now =
+        Timestamp::from_unix_micros(palisade_agent::admin::now_micros()).unwrap_or(Timestamp::MIN);
+    #[cfg(windows)]
+    let protector: Box<dyn palisade_agent::policy_cache::Protector> =
+        palisade_agent::policy_cache::protect::platform();
+    #[cfg(not(windows))]
+    let protector: Box<dyn palisade_agent::policy_cache::Protector> =
+        match palisade_agent::policy_cache::MemoryProtector::new() {
+            Ok(p) => Box::new(p),
+            Err(e) => {
+                eprintln!("palisade-agent: cannot initialise identity protector: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("palisade-agent: cannot start async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(palisade_agent::comms::load_or_enrol(
+        &comms_cfg, protector, facts, now,
+    )) {
+        Ok((identity, _)) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "device_id": identity.device,
+                        "tenant_id": identity.tenant,
+                        "group_id": identity.group,
+                        "checkin_url": identity.checkin_url,
+                        "key_protection": identity.key_protection,
+                        "daily_code_escrowed": identity.daily_code_secret.is_some(),
+                    })
+                );
+            } else {
+                println!("palisade-agent: enrolled device {}", identity.device.0);
+                println!("  tenant:         {}", identity.tenant.0);
+                println!("  group:          {}", identity.group);
+                println!("  check-in URL:   {}", identity.checkin_url);
+                println!("  key protection: {:?}", identity.key_protection);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("palisade-agent: enrolment failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `--status`: prints the health snapshot.
@@ -110,11 +341,36 @@ fn admin_config(args: &cli::Args) -> Result<palisade_agent::config::LoadedConfig
 fn show_config(args: &cli::Args) -> ExitCode {
     match admin_config(args) {
         Ok(loaded) => {
-            print!(
-                "{}",
-                palisade_agent::admin::config_text(&loaded, |k| std::env::var(k).ok())
-            );
-            ExitCode::SUCCESS
+            // Respect `tamper.config_read_level` when checking an explicit or
+            // local configuration without an active SYSTEM service context:
+            // explicit `--config` files on dev/admin hosts or SYSTEM callers
+            // are allowed; on Windows installed paths without SYSTEM, level >= 1
+            // requires the live service IPC or maintenance unlock.
+            let tier = if args.config.is_some() || !cfg!(windows) {
+                palisade_proto::local::AccessTier::System
+            } else {
+                palisade_proto::local::AccessTier::Admin
+            };
+            let result = if args.json {
+                palisade_agent::admin::config_json_checked(&loaded, None, tier, false, |k| {
+                    std::env::var(k).ok()
+                })
+                .map(|j| format!("{j}\n"))
+            } else {
+                palisade_agent::admin::config_text_checked(&loaded, None, tier, false, |k| {
+                    std::env::var(k).ok()
+                })
+            };
+            match result {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(denied) => {
+                    eprintln!("palisade-agent: {denied}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Err(code) => code,
     }
@@ -132,16 +388,18 @@ fn explain_cmd(args: &cli::Args) -> ExitCode {
         return ExitCode::FAILURE;
     }
     #[cfg(windows)]
-    let pid_request = if let Mode::ExplainPid(pid) = args.mode {
-        match admin::PidExplanation::authorize(pid) {
-            Ok(reader) => Some(reader),
+    let pid_request = {
+        let authorized = match args.mode {
+            Mode::ExplainPid(pid) => admin::PidExplanation::authorize(pid).map(Some),
+            _ => admin::authorize_explanation().map(|()| None),
+        };
+        match authorized {
+            Ok(request) => request,
             Err(error) => {
                 eprintln!("palisade-agent: {error}");
                 return ExitCode::FAILURE;
             }
         }
-    } else {
-        None
     };
     let config = match admin_config(args) {
         Ok(loaded) => loaded.config,
@@ -236,9 +494,47 @@ fn policy_import_cmd(args: &cli::Args) -> ExitCode {
     }
 }
 
-/// `--support-bundle <dir>`: writes a redacted support bundle.
+/// `--selftest`: runs the 7-check self-test suite (#67).
+fn selftest_cmd(args: &cli::Args) -> ExitCode {
+    use palisade_agent::{admin, health, health::selftest, platform::SystemClock};
+    use palisade_proto::events::Timestamp;
+    let config = match admin_config(args) {
+        Ok(loaded) => loaded.config,
+        Err(code) => return code,
+    };
+    let now = Timestamp::from_unix_micros(admin::now_micros()).unwrap_or(Timestamp::MIN);
+    let data_dir = health::data_dir(|k| std::env::var(k).ok());
+    let cache = admin::open_configured_policy_cache(data_dir.as_deref(), now, &config)
+        .ok()
+        .map(std::sync::Arc::new);
+    let probe = selftest::LocalSelftestProbe::offline(
+        cache,
+        data_dir,
+        std::env::var("PALISADE_SERVER").ok(),
+    );
+    let report = selftest::run(&probe, &SystemClock);
+    if args.json {
+        match report.render_json() {
+            Ok(json) => println!("{json}"),
+            Err(e) => {
+                eprintln!("palisade-agent: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print!("{}", report.render_text());
+    }
+    ExitCode::from(report.exit_code())
+}
+
+/// `--support-bundle <path>`: writes an encrypted support bundle (#67).
 fn support_bundle(args: &cli::Args) -> ExitCode {
-    use palisade_agent::admin::{BundleInputs, support_bundle};
+    use palisade_agent::admin::{
+        BundleInputs,
+        bundle_collect::{
+            EncryptedBundleOptions, LocalPlatformCollector, collect_encrypted_bundle,
+        },
+    };
     let loaded = match admin_config(args) {
         Ok(l) => l,
         Err(code) => return code,
@@ -246,20 +542,49 @@ fn support_bundle(args: &cli::Args) -> ExitCode {
     let Some(out) = &args.bundle else {
         return ExitCode::from(2);
     };
+    let data_dir = palisade_agent::health::data_dir(|k| std::env::var(k).ok());
     let inputs = BundleInputs {
         loaded: &loaded,
-        data_dir: palisade_agent::health::data_dir(|k| std::env::var(k).ok()),
+        data_dir: data_dir.clone(),
         log_dir: palisade_agent::config::log_dir().ok().flatten(),
         log_files: loaded.config.log_files.files,
     };
-    match support_bundle(out, &inputs, |k| std::env::var(k).ok()) {
-        Ok(bundle) => {
+    let encryption = match local_bundle_encryption(args) {
+        Ok(encryption) => encryption,
+        Err(e) => {
+            eprintln!("palisade-agent: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let options = EncryptedBundleOptions {
+        include_policy: args.include_policy,
+        redact_pii: !args.no_redact_pii,
+        include_etl: args.etl,
+        etl_duration_secs: args.duration_secs.unwrap_or(60),
+        encryption,
+        max_bytes: palisade_agent::admin::MAX_SUPPORT_BUNDLE_BYTES,
+    };
+    let collector = LocalPlatformCollector { data_dir };
+    match collect_encrypted_bundle(
+        &inputs,
+        &collector,
+        &options,
+        &palisade_agent::platform::SystemClock,
+        |k| std::env::var(k).ok(),
+    ) {
+        Ok(collected) => {
+            if let Err(e) = std::fs::write(out, &collected.bytes) {
+                eprintln!("palisade-agent: cannot write {}: {e}", out.display());
+                return ExitCode::FAILURE;
+            }
             println!(
-                "palisade-agent: wrote {} files to {}",
-                bundle.files.len(),
+                "palisade-agent: wrote encrypted bundle ({} bytes, {} files, sha256={}) to {}",
+                collected.bytes.len(),
+                collected.files.len(),
+                collected.sha256,
                 out.display()
             );
-            for s in &bundle.skipped {
+            for s in &collected.skipped {
                 println!("  skipped {s}");
             }
             ExitCode::SUCCESS
@@ -271,9 +596,59 @@ fn support_bundle(args: &cli::Args) -> ExitCode {
     }
 }
 
+fn local_bundle_encryption(
+    args: &cli::Args,
+) -> Result<palisade_agent::admin::bundle_collect::BundleEncryption, String> {
+    use palisade_agent::admin::bundle_collect::BundleEncryption;
+    use palisade_proto::support_bundle::{BundleError, MIN_PASSPHRASE_LEN, SupportPublicKey};
+
+    if let Some(path) = &args.encrypt_key {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        return SupportPublicKey::parse_text(&text)
+            .map(BundleEncryption::PublicKey)
+            .map_err(|e| e.to_string());
+    }
+    let pass = match &args.password_file {
+        Some(path) => read_secret_from_file_or_stdin(path)?,
+        None => palisade_agent::admin::bundle_collect::prompt_passphrase()
+            .map_err(|e| format!("cannot prompt for support bundle passphrase: {e}"))?,
+    };
+    if pass.chars().count() < MIN_PASSPHRASE_LEN {
+        return Err(BundleError::PassphraseTooShort.to_string());
+    }
+    Ok(BundleEncryption::Passphrase(pass))
+}
+
+fn read_secret_from_file_or_stdin(
+    path: &std::path::Path,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    use std::io::Read as _;
+    let mut raw = zeroize::Zeroizing::new(String::new());
+    if path == std::path::Path::new("-") {
+        std::io::stdin()
+            .take(4097)
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("cannot read passphrase from stdin: {e}"))?;
+    } else {
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        file.take(4097)
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    }
+    if raw.len() > 4096 {
+        return Err("passphrase input exceeds 4 KiB".to_owned());
+    }
+    let len = raw.trim_end_matches(['\r', '\n']).len();
+    raw.truncate(len);
+    Ok(raw)
+}
+
 /// `--stash-enroll-token=<token>`: the installer stores the token.
 #[cfg(windows)]
 fn stash(args: &cli::Args) -> ExitCode {
+    palisade_agent::tamper::memory::harden_process_crash_dumps();
     match &args.enroll_token {
         Some(token) => palisade_agent::bootstrap::run_stash(token),
         None => ExitCode::from(2),
@@ -284,6 +659,38 @@ fn stash(args: &cli::Args) -> ExitCode {
 #[cfg(not(windows))]
 fn stash(_: &cli::Args) -> ExitCode {
     eprintln!("palisade-agent: --stash-enroll-token is only available on Windows");
+    ExitCode::FAILURE
+}
+
+/// `--stash-proxy-auth=<user>:<pass>`: the installer stores proxy credentials.
+#[cfg(windows)]
+fn stash_proxy(args: &cli::Args) -> ExitCode {
+    match &args.proxy_auth {
+        Some(creds) => palisade_agent::bootstrap::run_stash_proxy(creds),
+        None => ExitCode::from(2),
+    }
+}
+
+/// `--stash-proxy-auth` off Windows.
+#[cfg(not(windows))]
+fn stash_proxy(_: &cli::Args) -> ExitCode {
+    eprintln!("palisade-agent: --stash-proxy-auth is only available on Windows");
+    ExitCode::FAILURE
+}
+
+/// `--import-config <path>`: the installer verifies and imports a signed `CONFIGFILE`.
+#[cfg(windows)]
+fn import_config(args: &cli::Args) -> ExitCode {
+    match &args.bundle {
+        Some(path) => palisade_agent::bootstrap::config_file::run_import_config(path),
+        None => ExitCode::from(2),
+    }
+}
+
+/// `--import-config` off Windows.
+#[cfg(not(windows))]
+fn import_config(_: &cli::Args) -> ExitCode {
+    eprintln!("palisade-agent: --import-config is only available on Windows");
     ExitCode::FAILURE
 }
 

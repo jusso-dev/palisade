@@ -30,6 +30,7 @@ mod os_corpus;
 mod release;
 mod report;
 mod sbom;
+mod secrets;
 mod supply_chain;
 mod testdata;
 mod threat_coverage;
@@ -42,6 +43,58 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
+
+/// Verify the server meter against canonical records from the agent spool.
+fn analytics_fleet() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("palisade-analytics-fleet-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let records = dir.join("summary.jsonl");
+    let result = [
+        (
+            "palisade-agent",
+            "pipeline::core::tests::spool_summary_meter_fixture",
+        ),
+        (
+            "palisade-server",
+            "analytics::tests::fleet_ground_truth_at_scale",
+        ),
+    ]
+    .into_iter()
+    .try_for_each(|(package, test)| {
+        let output = Command::new("cargo")
+            .current_dir(workspace_root())
+            .env("PALISADE_FLEET_RECORDS", &records)
+            .args([
+                "test",
+                "--locked",
+                "-p",
+                package,
+                "--lib",
+                test,
+                "--",
+                "--ignored",
+                "--exact",
+                "--color=never",
+                "--nocapture",
+            ])
+            .stderr(std::process::Stdio::inherit())
+            .output()?;
+        let report = String::from_utf8_lossy(&output.stdout);
+        print!("{report}");
+        // Cargo exits successfully when a renamed test matches nothing.
+        if output.status.success()
+            && report
+                .lines()
+                .any(|l| l.starts_with("test result: ok. 1 passed;"))
+        {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("{test} did not pass")))
+        }
+    });
+    let cleanup = std::fs::remove_dir_all(dir);
+    result.and(cleanup)
+}
 
 fn main() -> ExitCode {
     use clap::Parser as _;
@@ -62,26 +115,10 @@ fn main() -> ExitCode {
     match parsed.command {
         C::Adr(command) => run_adr(command),
         C::Audit => run_audit(),
-        C::AnalyticsFleet => match Command::new("cargo")
-            .current_dir(workspace_root())
-            .args([
-                "test",
-                "--locked",
-                "-p",
-                "palisade-server",
-                "--lib",
-                "analytics::tests::fleet_ground_truth_at_scale",
-                "--",
-                "--ignored",
-                "--exact",
-                "--nocapture",
-            ])
-            .status()
-        {
-            Ok(status) if status.success() => ExitCode::SUCCESS,
-            Ok(_) => ExitCode::FAILURE,
-            Err(e) => {
-                eprintln!("analytics-fleet: {e}");
+        C::AnalyticsFleet => match analytics_fleet() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("analytics-fleet: {err}");
                 ExitCode::FAILURE
             }
         },
@@ -126,6 +163,7 @@ fn main() -> ExitCode {
         C::CheckFuzzLocks => check("check-fuzz-locks", check_fuzz_locks),
         C::CheckTestdata => check("check-testdata", check_testdata),
         C::CheckManifests => check("check-manifests", check_manifests),
+        C::CheckSecrets => check("check-secrets", check_secrets),
         C::CheckSupplyChain => check("check-supply-chain", check_supply_chain),
         C::CheckUnsafe => check("check-unsafe", check_unsafe),
         C::Dist(args) => match args.command {
@@ -502,6 +540,7 @@ fn run_vm(command: cli::VmCommand) -> ExitCode {
             out,
             scenario,
             corpus_command,
+            offline_scan_script,
             server_exe,
             disposable,
         } => {
@@ -511,7 +550,8 @@ fn run_vm(command: cli::VmCommand) -> ExitCode {
                 out,
                 scenarios: scenario,
                 corpus_command,
-                server_exe,
+                offline_scan_script,
+                server_exe: server_exe.map(PathBuf::from),
                 disposable,
             };
             match vm::hosted::run_hosted(&workspace_root(), &opts) {
@@ -537,6 +577,116 @@ fn run_vm(command: cli::VmCommand) -> ExitCode {
                 Err(error) => {
                     println!("::error title=vm::{}", fuzz::escape_data(&error));
                     eprintln!("vm: error: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        cli::VmCommand::Image(img) => match img {
+            cli::VmImageCommand::Build {
+                os,
+                arch,
+                iso,
+                test_signing,
+                test_ca,
+                name,
+                store,
+                backend,
+            } => {
+                let args = vm::harness::ImageBuildArgs {
+                    os,
+                    arch,
+                    iso,
+                    test_signing,
+                    test_ca,
+                    name,
+                    store,
+                    backend,
+                };
+                match vm::harness::run_image_build(&args) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("vm image build: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            cli::VmImageCommand::List { store } => match vm::harness::run_image_list(&store) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("vm image list: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            cli::VmImageCommand::Delete { name, store } => {
+                match vm::harness::run_image_delete(&name, &store) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("vm image delete: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        },
+        cli::VmCommand::Test {
+            scenario,
+            os,
+            arch,
+            backend,
+            out,
+            store,
+            keep,
+            jobs,
+            msi,
+        } => {
+            let args = vm::harness::TestArgs {
+                scenarios: scenario,
+                os,
+                arch,
+                backend,
+                out,
+                store,
+                keep,
+                jobs,
+                msi,
+            };
+            match vm::harness::run_vm_test(&workspace_root(), &args) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => {
+                    eprintln!("vm test: one or more scenarios failed");
+                    ExitCode::FAILURE
+                }
+                Err(e) => {
+                    eprintln!("vm test: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        cli::VmCommand::Matrix {
+            profile,
+            os,
+            arch,
+            backend,
+            out,
+            store,
+            keep,
+        } => {
+            let args = vm::harness::MatrixArgs {
+                profile,
+                os,
+                arch,
+                backend,
+                out,
+                store,
+                keep,
+            };
+            match vm::harness::run_vm_matrix(&args) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => {
+                    eprintln!("vm matrix: matrix failed (unexpected allow, failure, or error)");
+                    ExitCode::FAILURE
+                }
+                Err(e) => {
+                    eprintln!("vm matrix: {e}");
                     ExitCode::FAILURE
                 }
             }
@@ -1111,6 +1261,12 @@ fn check_banned_terms(root: &Path) -> Result<Vec<String>, String> {
         .map_err(|errors| errors.join("\n"))?;
     let (files, mut violations) = unsafe_code::repository_files(root)?;
     violations.extend(banned_terms::check(root, &files, &list)?);
+    Ok(violations)
+}
+
+fn check_secrets(root: &Path) -> Result<Vec<String>, String> {
+    let (files, mut violations) = unsafe_code::repository_files(root)?;
+    violations.extend(secrets::check(root, &files)?);
     Ok(violations)
 }
 

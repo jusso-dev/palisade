@@ -33,14 +33,18 @@ pub mod aggregate;
 pub mod chain;
 pub mod core;
 pub mod crc32c;
+pub mod crypto;
+pub mod file_sink;
 pub mod filter;
 pub mod intake;
+mod mirror;
+pub mod seen_hashes;
 pub mod segment;
 pub mod spool;
 pub mod storage;
 pub mod subsystem;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 pub mod throttle;
 pub mod upload;
 

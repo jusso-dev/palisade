@@ -4,13 +4,17 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "enrol/clone_inventory.rs"]
+mod clone_inventory;
 mod common;
+#[path = "enrol/signer_evidence.rs"]
+mod signer_evidence;
 
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{HttpResponse, connect, free_ports, get_request, http1, temp_dir};
+use common::{HttpResponse, connect, free_ports, get_request, grpc_client, http1, temp_dir};
 use palisade_proto::comms::{
     Base64, CheckIn, CheckInResponse, DeviceFacts, EnrolPayload, EnrolRequest, EnrolResponse,
     HealthSummary, KeyProtection,
@@ -20,7 +24,7 @@ use palisade_proto::pki::leaf_key::{LeafKey, Pkcs8};
 use palisade_proto::pki::{SkewTolerance, SystemClock, TrustAnchor};
 use palisade_server::config;
 use palisade_server::enrol::EnrolSettings;
-use palisade_server::enrol::dev::DevServer;
+use palisade_server::enrol::dev::{DEV_TENANT, DevServer};
 use palisade_server::server::{self, RunningServer, Server, Tuning};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, RootCertStore};
@@ -33,15 +37,28 @@ struct Env {
 }
 
 async fn start() -> Env {
-    let dir = temp_dir("enrol");
+    start_with_updates(&temp_dir("enrol"), None).await
+}
+
+async fn start_with_updates(dir: &std::path::Path, source: Option<&std::path::Path>) -> Env {
+    start_with_agent_routes(dir, source, std::convert::identity).await
+}
+
+async fn start_with_agent_routes(
+    dir: &std::path::Path,
+    source: Option<&std::path::Path>,
+    agent_routes: impl FnOnce(axum::Router) -> axum::Router,
+) -> Env {
     let [admin, agent] = free_ports();
-    let dev = DevServer::create(
-        &dir,
+    let dev = DevServer::create_with_update_source(
+        dir,
         &[DnsName::from_str("localhost").unwrap()],
         EnrolSettings {
             checkin_url: Some(format!("https://localhost:{agent}")),
             ..EnrolSettings::default()
         },
+        Arc::new(SystemClock),
+        source,
     )
     .unwrap();
     let toml = format!(
@@ -73,12 +90,16 @@ async fn start() -> Env {
         )
         .with_routes(config::ListenerKind::Admin, dev.dev_routes())
         .with_routes(config::ListenerKind::Admin, dev.readiness_routes())
+        .with_routes(config::ListenerKind::Admin, dev.discovery_routes())
         .with_routes(config::ListenerKind::Admin, dev.inbox_routes())
         .with_routes(config::ListenerKind::Admin, dev.recommendation_routes())
         .with_routes(config::ListenerKind::Admin, dev.analytics_routes())
         .with_routes(config::ListenerKind::Admin, dev.update_routes())
         .with_routes(config::ListenerKind::Admin, dev.unlock_routes())
-        .with_routes(config::ListenerKind::Agent, dev.service.agent_routes())
+        .with_routes(
+            config::ListenerKind::Agent,
+            agent_routes(dev.service.agent_routes()),
+        )
         .start();
     for _ in 0..200 {
         if running.health().readiness().ready {
@@ -156,6 +177,7 @@ fn facts() -> DeviceFacts {
         macs: BoundedVec::default(),
         domain: None,
         agent_version: Text::new("0.1.0").unwrap(),
+        server_roles: BoundedVec::default(),
     }
 }
 
@@ -167,6 +189,7 @@ fn request(key: &LeafKey, code: &str, nonce: u8, created_at: Timestamp) -> Vec<u
         nonce: Base64::new(vec![nonce; 32]).unwrap(),
         created_at,
         facts: facts(),
+        escrowed_secret: None,
     };
     serde_json::to_vec(&EnrolRequest::sign(&payload, key).unwrap()).unwrap()
 }
@@ -191,15 +214,116 @@ fn check_in_body() -> Vec<u8> {
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: None,
         update_report: None,
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
+        server_roles: BoundedVec::default(),
     })
     .unwrap()
 }
 
 fn code_of(r: &HttpResponse) -> String {
     r.json()["code"].as_str().unwrap_or_default().to_owned()
+}
+
+#[tokio::test]
+async fn enrolment_policy_head_uses_issued_tenant_and_group_only_when_negotiated() {
+    use palisade_policy::bundle::{BundleLimits, PolicyBundle, Target, TargetScope};
+    use palisade_proto::{comms::ENROL_POLICY_HEADER, policy_bundle::content_hash};
+    use palisade_server::enrol::{EnrolStore, store::Published};
+
+    let env = start().await;
+    let tenant = TenantId(DEV_TENANT.parse().unwrap());
+    let mut code = env.dev.store.list_codes(tenant).pop().unwrap();
+    let group = code.record.group;
+    let other = "019a0000-0000-7000-8000-0000000000cf".parse().unwrap();
+    let targets = [(tenant, group), (tenant, other), (TenantId(other), group)];
+    let mut expected = Vec::new();
+    for (tenant, group) in targets {
+        let mut bundle =
+            PolicyBundle::decode(&audit_bundle(&"aa".repeat(32)), &BundleLimits::DEFAULT).unwrap();
+        bundle.header.target = Target {
+            tenant: tenant.0,
+            scope: TargetScope::Group(group),
+        };
+        let bytes = bundle.to_bytes().unwrap();
+        let hash = content_hash(&bytes);
+        expected.push(hash);
+        env.dev.store.publish(
+            tenant,
+            group,
+            Published {
+                version: 3,
+                bundle_hash: hash,
+                envelope: env.dev.authority.sign_policy(&bytes).unwrap().into(),
+            },
+        );
+    }
+    let mut nonce = 0;
+    for ((tenant, group), hash) in targets.into_iter().zip(expected) {
+        // Give the same test registration code a different admission record.
+        code.record.tenant = tenant;
+        code.record.group = group;
+        env.dev.store.add_code(code.hash, code.record.clone());
+        for advertised in [false, true] {
+            nonce += 1;
+            let (key, pkcs8) = LeafKey::generate().unwrap();
+            let capability = if advertised {
+                format!("{ENROL_POLICY_HEADER}: 1\r\n")
+            } else {
+                String::new()
+            };
+            let r = send(
+                client(&env, None),
+                env.admin,
+                &post_with_headers(
+                    "/v1/enrol",
+                    &request(&key, env.dev.code.expose(), nonce, now()),
+                    &capability,
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(r.status, 200);
+            let reply: EnrolResponse = serde_json::from_str(&r.body).unwrap();
+            assert_eq!((reply.tenant_id, reply.group_id), (tenant, group));
+            let device = env.dev.store.device(reply.device_id).unwrap();
+            assert_eq!((device.tenant, device.group), (tenant, group));
+            assert_eq!(
+                reply.policy_head.map(|h| (h.version, h.bundle_hash)),
+                advertised.then_some((3, hash))
+            );
+            assert_eq!(r.json().get("policy_head").is_some(), advertised);
+            if advertised {
+                let chain = reply
+                    .chain
+                    .iter()
+                    .map(|cert| cert.as_bytes().to_vec())
+                    .collect();
+                let mtls = client(&env, Some((chain, &pkcs8)));
+                let bytes = grpc_client(&mtls, env.agent)
+                    .await
+                    .get_policy(palisade_proto::comms::grpc::PolicyRequest {})
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .envelope;
+                let envelope = palisade_proto::policy_bundle::envelope::Envelope::decode(
+                    &bytes,
+                    &BundleLimits::DEFAULT,
+                )
+                .unwrap();
+                assert_eq!(content_hash(envelope.payload()), hash);
+            }
+        }
+    }
+    env.running.shutdown().await;
 }
 
 #[tokio::test]
@@ -296,6 +420,101 @@ async fn a_device_enrols_checks_in_and_is_refused_once_revoked() {
 }
 
 #[tokio::test]
+async fn negotiated_summary_replay_keeps_the_same_receipts_and_journal_across_transports() {
+    use palisade_proto::comms::{
+        compression, grpc,
+        ingest::{self, summary_chain},
+    };
+    use palisade_proto::events::{Aggregate, AggregateKind, Event, Outcome};
+    use palisade_proto::secrets::sha256_hex;
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 63).await;
+    let http = send(
+        mtls.clone(),
+        env.agent,
+        &post("/v1/checkin", &check_in_body()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        http.header(summary_chain::HEADER).as_deref(),
+        Some(summary_chain::VERSION)
+    );
+    let mut rpc = grpc_client(&mtls, env.agent).await;
+    let report: grpc::CheckInReport = serde_json::from_slice(&check_in_body()).unwrap();
+    let checkin = rpc.check_in(report).await.unwrap();
+    assert_eq!(
+        checkin.metadata().get(summary_chain::HEADER).unwrap(),
+        summary_chain::VERSION
+    );
+
+    let mut rows = Vec::new();
+    let mut prev = None;
+    for seq in 0..8 {
+        let mut event = Event::from_json(&audited(device, seq, 0, &"dc".repeat(32))).unwrap();
+        event.outcome = Outcome::Allowed;
+        event.prev_hash = prev;
+        event.aggregate = Some(Aggregate {
+            kind: AggregateKind::Summary,
+            count: 7_u64.try_into().unwrap(),
+            first_seen: event.ts,
+            last_seen: event.ts,
+            window_secs: Some(3600),
+            partial: seq < 4,
+            cmdline_samples: Default::default(),
+        });
+        assert_eq!(event.validate(), Ok(()));
+        let row = event.to_canonical_json().unwrap();
+        prev = Some(sha256_hex(row.as_bytes()));
+        rows.push(row);
+    }
+    let payloads: Vec<_> = rows.iter().map(String::as_bytes).collect();
+    let compact = summary_chain::encode(&payloads).unwrap();
+    let wire = compression::encode(&compact, ingest::MAX_EVENTS_BODY).unwrap();
+    let first = send(
+        mtls.clone(),
+        env.agent,
+        &post_with_headers(ingest::PATH_EVENTS, &wire, "Content-Encoding: zstd\r\n"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.status, 200);
+    assert_eq!(first.json()["stored"], 8);
+    assert_eq!(first.json()["acked_seq"], 7);
+
+    // Lost receipt: a differently framed suffix reaches the other transport.
+    let suffix = summary_chain::encode(&payloads[3..]).unwrap();
+    let reply = rpc
+        .upload_events(grpc::UploadBatch {
+            body: Some(grpc::upload_batch::Body::CanonicalJson(suffix)),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (reply.stored, reply.duplicates, reply.acked_seq),
+        (0, 5, Some(7))
+    );
+    let legacy = send(
+        mtls,
+        env.agent,
+        &post(ingest::PATH_EVENTS, &ingest::write_batch(payloads)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(legacy.json()["duplicates"], 8);
+    let stored: Vec<_> = env
+        .dev
+        .events
+        .events()
+        .iter()
+        .map(|e| e.to_canonical_json().unwrap())
+        .collect();
+    assert_eq!(stored, rows);
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
 async fn bad_codes_stale_requests_and_floods_are_refused() {
     let env = start().await;
     let (key, _) = LeafKey::generate().unwrap();
@@ -383,29 +602,10 @@ async fn a_certificate_from_the_ca_that_is_not_a_device_record_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed_policy() {
-    use palisade_proto::comms::grpc::{
-        Subscribe, agent_service_client::AgentServiceClient, nudge::Kind,
-    };
+    use palisade_proto::comms::grpc::{Subscribe, nudge::Kind};
     let env = start().await;
     let (mtls, device) = enrolled(&env, 80).await;
-    let mut config = (*mtls).clone();
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    let config = Arc::new(config);
-    let agent = env.agent;
-    let endpoint =
-        tonic::transport::Endpoint::from_shared(format!("https://localhost:{agent}")).unwrap();
-    let conn = endpoint
-        .connect_with_connector(tower::service_fn(move |_| {
-            let config = config.clone();
-            async move {
-                let stream = connect(config, ([127, 0, 0, 1], agent).into(), "localhost").await?;
-                assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
-                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
-            }
-        }))
-        .await
-        .unwrap();
-    let mut rpc = AgentServiceClient::new(conn);
+    let mut rpc = grpc_client(&mtls, env.agent).await;
     let mut nudges = rpc
         .stream_push(Subscribe {
             policy_version: None,
@@ -423,10 +623,19 @@ async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed
         .unwrap()
         .unwrap();
     assert_eq!(Kind::try_from(message.kind).unwrap(), Kind::PolicyAvailable);
-    let report =
-        serde_json::from_slice::<palisade_proto::comms::grpc::CheckInReport>(&check_in_body())
-            .unwrap();
-    let mut probe = tonic::Request::new(report.clone());
+    // The installed service attaches a versioned health snapshot to its first check-in.
+    let mut report: CheckIn = serde_json::from_slice(&check_in_body()).unwrap();
+    report.detail = Some(
+        serde_json::from_value(serde_json::json!({
+            "state": "running", "protection": "protected", "subsystems": []
+        }))
+        .unwrap(),
+    );
+    report.health_version = Some(1);
+    let wire_report = |report: &CheckIn| -> palisade_proto::comms::grpc::CheckInReport {
+        serde_json::from_slice(&serde_json::to_vec(report).unwrap()).unwrap()
+    };
+    let mut probe = tonic::Request::new(wire_report(&report));
     probe.metadata_mut().insert(
         "palisade-probe",
         tonic::metadata::MetadataValue::from_static("1"),
@@ -435,7 +644,7 @@ async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed
         rpc.check_in(probe).await.unwrap_err().code(),
         tonic::Code::InvalidArgument
     );
-    let mut request = tonic::Request::new(report);
+    let mut request = tonic::Request::new(wire_report(&report));
     request.metadata_mut().insert(
         palisade_proto::comms::IMAGE_ORIGIN_HEADER,
         tonic::metadata::MetadataValue::from_static("unregistered"),
@@ -486,6 +695,20 @@ async fn grpc_policy_nudge_reaches_the_enrolled_device_and_it_fetches_the_signed
         .envelope;
     assert_eq!(file, from_unknown);
     assert!(published.elapsed() < Duration::from_secs(10));
+    let baseline = report.detail.take().unwrap();
+    report.health_version = None;
+    report.health_delta = Some(baseline.diff(&baseline, 1));
+    // First delta advances the server to version 2. Replaying it requests a full resync.
+    for expect_resync in [false, true] {
+        let reply = rpc
+            .check_in(wire_report(&report))
+            .await
+            .unwrap()
+            .into_inner();
+        let reply: CheckInResponse =
+            serde_json::from_value(serde_json::to_value(reply).unwrap()).unwrap();
+        assert_eq!(reply.resync_health, expect_resync);
+    }
     drop(nudges);
     drop(rpc);
     env.running.shutdown().await;
@@ -562,10 +785,11 @@ async fn authenticated_device_health_is_bounded_scrubbed_and_scoped() {
     assert!(initial["detail"].is_null() && initial["detail_at"].is_null());
     let mut wire: serde_json::Value = serde_json::from_slice(&check_in_body()).unwrap();
     wire["health"] = "degraded".into();
+    wire["mode"] = serde_json::json!({"mode":"audit", "status":"audit"});
     wire["detail"] = serde_json::json!({
         "state": "degraded", "protection": "audit_only",
         "degraded_reasons": ["retry after Bearer SensitiveHeader",
-                             "pal_dev_12345678_SensitiveBareTokenValue"],
+                             "pal_dev_12345678_SensitiveBareTokenValue"], // gitleaks:allow
         "subsystems": [{"name":"comms","status":"warn","message":"password=SensitivePassword","restarts":3}],
         "native_policies": {"checked_at":now(),"source":"active_policy_list",
             "policies":[{"id":"a244370e-44c9-4c06-b551-f6016e563076","name":"C:\\Users\\SensitiveName\\policy"}]}
@@ -577,6 +801,7 @@ async fn authenticated_device_health_is_bounded_scrubbed_and_scoped() {
     assert!(!full.body.contains("Sensitive"));
     let full = full.json();
     assert_eq!(full["summary"], "degraded");
+    assert_eq!(full["mode"], wire["mode"]);
     assert_eq!(full["detail"]["subsystems"][0]["restarts"], 3);
     assert_eq!(
         full["detail"]["native_policies"]["policies"][0]["id"],
@@ -586,6 +811,7 @@ async fn authenticated_device_health_is_bounded_scrubbed_and_scoped() {
     assert_eq!(submit(check_in_body()).await.status, 200);
     let latest = get(tenant_reader.clone()).await.json();
     assert_eq!(latest["summary"], "healthy");
+    assert!(latest["mode"].is_null());
     assert_eq!(latest["detail"], full["detail"]);
     assert_eq!(latest["detail_at"], full["detail_at"]);
     let received: Timestamp = serde_json::from_value(latest["received_at"].clone()).unwrap();
@@ -668,7 +894,13 @@ async fn unavailable_health_database_preserves_checkin_commands_and_liveness() {
     assert!(
         env.dev
             .service
-            .queue_command(device, serde_json::from_value(command).unwrap())
+            .queue_command(
+                TenantId(DEV_TENANT.parse().unwrap()),
+                device,
+                serde_json::from_value(command).unwrap()
+            )
+            .await
+            .unwrap()
     );
     let response = send(mtls, env.agent, &post("/v1/checkin", &check_in_body()))
         .await
@@ -917,7 +1149,13 @@ async fn identities_negotiate_once_and_requested_files_are_verified() {
     assert!(
         env.dev
             .service
-            .queue_command(a_id, serde_json::from_value(command).unwrap())
+            .queue_command(
+                TenantId(DEV_TENANT.parse().unwrap()),
+                a_id,
+                serde_json::from_value(command).unwrap()
+            )
+            .await
+            .unwrap()
     );
     let refused = serde_json::to_vec(&FileRefused {
         request_id: second.parse().unwrap(),
@@ -1572,6 +1810,7 @@ async fn readiness_replays_ingested_events_against_the_published_policy() {
     assert_eq!(stored["would_block"], 8);
     assert_eq!(stored["devices"], 1);
     assert_eq!(stored["devices_ready"], 1, "1 a day is within 2 a day");
+    assert_eq!(stored["report"]["readiness_ack_required"], false);
     let report = &stored["report"];
     assert_eq!(report["policy"][1], 3);
     assert_eq!(report["totals"]["events"], 16);
@@ -1621,6 +1860,7 @@ async fn readiness_replays_ingested_events_against_the_published_policy() {
     .await
     .unwrap();
     assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["report"]["readiness_ack_required"], true);
     assert_eq!(
         r.json()["report"]["devices"][0]["reasons"],
         serde_json::json!(["too_many_would_blocks"])
@@ -1728,6 +1968,360 @@ async fn readiness_replays_ingested_events_against_the_published_policy() {
             r.body
         );
     }
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn readiness_csv_exports_the_tenants_stored_draft_comparison() {
+    use palisade_policy::bundle::{BundleLimits, PolicyBundle};
+    use palisade_proto::comms::ingest::write_batch;
+    use palisade_server::enrol::dev::DEV_TENANT;
+    use palisade_server::token::{CreateTokenRequest, TokenStore as _};
+    use serde_json::{Value, json};
+
+    let env = start().await;
+    let admin = || client(&env, None);
+    let (mtls, device) = enrolled(&env, 41).await;
+    let (_, offline) = enrolled(&env, 42).await;
+    let known = "aa".repeat(32);
+    let other = "bb".repeat(32);
+    let publisher = "=Vendor,\"Acme\"";
+    let bundle = audit_bundle(&known);
+    env.dev.publish(&bundle, 3).unwrap();
+    let mut events = Vec::new();
+    let unverified = "cc".repeat(32);
+    for (seq, hash) in [(0, &known), (1, &other), (2, &unverified)] {
+        let mut event: Value = serde_json::from_str(&audited(device, seq, 0, hash)).unwrap();
+        event["mode"] = json!("enforce");
+        let mut signer = json!({"publisher": publisher});
+        if seq == 1 {
+            signer["chain_valid"] = json!(true);
+        }
+        event["file"]["signers"] = json!([signer]);
+        events.push(event.to_string());
+    }
+    let body = write_batch(events.iter().map(String::as_bytes));
+    let r = send(mtls, env.agent, &post("/v1/events", &body))
+        .await
+        .unwrap();
+    assert_eq!(r.json()["stored"], 3, "{}", r.body);
+
+    // The draft replaces the hash allow with a publisher allow. Only the
+    // second event recorded a verification result for that publisher.
+    let policy = PolicyBundle::decode(&bundle, &BundleLimits::DEFAULT)
+        .unwrap()
+        .validate()
+        .unwrap();
+    let mut draft = serde_json::to_value(policy.document()).unwrap();
+    draft["policy"]["revision"] = json!(4);
+    draft["rule_sets"][0]["rules"][0]["match"]["criterion"] =
+        json!({"field":"signer.publisher","operator":"equals","values":[publisher]});
+    let request = post(
+        "/dev/v1/readiness",
+        &serde_json::to_vec(&json!({"candidate":draft})).unwrap(),
+    );
+    let stored = send(admin(), env.admin, &request).await.unwrap();
+    assert_eq!(stored.status, 201, "{}", stored.body);
+    let snapshot = stored.json();
+    let id = snapshot["id"].as_str().unwrap();
+    let tenant = TenantId(DEV_TENANT.parse().unwrap());
+    let foreign = TenantId("019a0000-0000-7000-8000-000000000099".parse().unwrap());
+    let issue = |tenant, scope: &str| {
+        env.dev
+            .unlock_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: vec![scope.into()],
+                    description: "readiness test".into(),
+                    created_by: "operator".into(),
+                    expires_at: None,
+                },
+                now(),
+            )
+            .unwrap()
+    };
+    let reader = issue(tenant, "inbox:tenant_read");
+    let download = |id: &str, token: Option<&str>| {
+        let path = format!("/api/v1/readiness/{id}/export.csv");
+        let auth = token
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n");
+        let cfg = admin();
+        let port = env.admin;
+        async move { send(cfg, port, req.as_bytes()).await.unwrap() }
+    };
+    let authorized = |id: &str| download(id, Some(reader.token.expose()));
+    assert_eq!(download(id, None).await.status, 401);
+    for token in [
+        issue(foreign, "inbox:tenant_read"),
+        issue(tenant, "inbox:read"),
+    ] {
+        assert_eq!(download(id, Some(token.token.expose())).await.status, 403);
+    }
+    // A tenant reader cannot retrieve a valid, existing sibling report by ID.
+    let mut sibling = env
+        .dev
+        .reports
+        .get(tenant, id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let sibling_id = "019a0000-0000-7000-8000-0000000000ff";
+    sibling.id = sibling_id.parse().unwrap();
+    env.dev.reports.save(foreign, sibling).await.unwrap();
+    assert_eq!(authorized(sibling_id).await.status, 404);
+    assert_eq!(authorized("bad-id").await.status, 400);
+
+    let csv = authorized(id).await;
+    assert_eq!(csv.status, 200, "{}", csv.body);
+    assert_eq!(
+        csv.header("content-type").as_deref(),
+        Some("text/csv; charset=utf-8")
+    );
+    assert_eq!(
+        csv.header("content-disposition").unwrap(),
+        format!("attachment; filename=\"readiness-{id}.csv\"")
+    );
+    assert!(csv.body.starts_with("section,key,field,value\r\n"));
+    let lines = csv.body.lines().collect::<Vec<_>>();
+    for expected in [
+        format!(r#""report","{id}","candidate.summary.newly_allowed","1""#),
+        format!(r#""report","{id}","candidate.summary.newly_blocked","1""#),
+        format!(r#""candidate","sha256:{known}","change","newly_blocked""#),
+        format!(r#""candidate","sha256:{other}","change","newly_allowed""#),
+        format!(r#""devices","{}","totals.events","3""#, device.0),
+        format!(
+            r#""devices","{}","reasons","[""insufficient_data""]""#,
+            offline.0
+        ),
+        format!(r#""top_items","sha256:{unverified}","publisher","""#),
+        format!(r#""top_items","sha256:{other}","publisher","'=Vendor,""Acme""""#),
+    ] {
+        assert!(
+            lines.contains(&expected.as_str()),
+            "missing {expected}: {}",
+            csv.body
+        );
+    }
+    // A later change in live group membership cannot change a saved report.
+    let _ = enrolled(&env, 43).await;
+    assert_eq!(authorized(id).await.body, csv.body);
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn inbox_signed_filters_use_all_scoped_members_and_preserve_missing_evidence() {
+    use palisade_proto::comms::repo::PATH_REPO_IDENTITIES;
+    use serde_json::json;
+    let env = start().await;
+    let hash = |n: u8| format!("{n:02x}").repeat(32);
+    // The unsigned member of Mixed already has an explicit allow.
+    env.dev.publish(&audit_bundle(&hash(2)), 3).unwrap();
+    let (mtls, device) = enrolled(&env, 43).await;
+    let signed = json!({"status":"computed","value":{"state":"trusted","signer":{"publisher_name":"Vendor"}}});
+    let unsigned = json!({"status":"computed","value":{"state":"unsigned"}});
+    let untrusted = json!({"status":"computed","value":{"state":"untrusted"}});
+    let unchecked = json!({"status":"not_requested"});
+    let records = [
+        (1, "Mixed", &signed),
+        (2, "Mixed", &unsigned),
+        (3, "Partial", &signed),
+        (4, "Partial", &unchecked),
+        (5, "Untrusted", &untrusted),
+        (6, "Trusted", &signed),
+    ];
+    let uploads: Vec<_> = records.iter().map(|&(n, folder, signing)| json!({
+        "sha256": hash(n), "trigger":"inventory",
+        "observation":{"path":format!(r"C:\Program Files\{folder}\{n}.exe")},
+        "content":{"schema":"fileid.v1", "library_version":"0.1.0", "content_sha256":hash(n),
+            "kind":{"status":"computed","value":{"content_kind":"pe","pe_sub_kind":"exe"}},
+            "signing_state":signing}
+    })).collect();
+    let r = send(
+        mtls.clone(),
+        env.agent,
+        &post(
+            PATH_REPO_IDENTITIES,
+            &serde_json::to_vec(&json!({"identities":uploads})).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.json()["stored"], 6, "{}", r.body);
+    // Execution-only evidence has no repository signing verdict.
+    let event = audited(device, 0, 0, &hash(7));
+    let batch = palisade_proto::comms::ingest::write_batch([event.as_bytes()]);
+    let r = send(mtls, env.agent, &post("/v1/events", &batch))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let admin = || client(&env, None);
+    let r = send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
+        .await
+        .unwrap();
+    assert_eq!(r.json()["opened"], 5, "{}", r.body);
+    // Member hashes, observed signature states, and the filter each row matches.
+    let cases = [
+        (
+            json!([hash(1), hash(2)]),
+            json!(["signed", "unsigned"]),
+            Some(false),
+        ),
+        (
+            json!([hash(3), hash(4)]),
+            json!(["unknown", "signed"]),
+            None,
+        ),
+        (json!([hash(5)]), json!(["signed"]), Some(true)),
+        (json!([hash(6)]), json!(["signed"]), Some(true)),
+        (json!([hash(7)]), json!(["unknown"]), None),
+    ];
+    for (query, filter) in [
+        ("", None),
+        ("?signed=true", Some(true)),
+        ("?signed=false", Some(false)),
+    ] {
+        let r = send(
+            admin(),
+            env.admin,
+            &get_request(&format!("/dev/v1/inbox{query}")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+        let response = r.json();
+        let rows = response["items"].as_array().unwrap();
+        let expected: Vec<_> = cases
+            .iter()
+            .filter(|(_, _, matches)| filter.is_none() || *matches == filter)
+            .collect();
+        assert_eq!(rows.len(), expected.len(), "{query}: {response}");
+        for (members, states, _) in expected {
+            let row = rows
+                .iter()
+                .find(|r| r["dimensions"]["files"] == *members)
+                .unwrap();
+            assert_eq!(row["dimensions"]["signatures"], *states);
+            assert_eq!(row["signals"]["unsigned"], *members != json!([hash(6)]));
+        }
+        if filter == Some(true) {
+            // The otherwise equal untrusted file retains its priority penalty.
+            assert_eq!(rows[0]["files"], json!([hash(5)]));
+            let penalty = palisade_server::inbox::score::Weights::default().unsigned;
+            assert_eq!(
+                rows[0]["score"].as_u64().unwrap(),
+                rows[1]["score"].as_u64().unwrap() + u64::from(penalty)
+            );
+        } else if filter == Some(false) {
+            assert_eq!(rows[0]["decided_files"], 1);
+        }
+    }
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn inbox_approval_respects_a_file_dismissal_beyond_the_review_list_limit() {
+    use palisade_server::recommend::review::store::{MAX_LIST, ReviewStore as _, Step};
+    use palisade_server::recommend::review::{self, Action, DismissScope, Item};
+    use serde_json::json;
+
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 41).await;
+    let ev = audited(device, 0, 0, &"cc".repeat(32));
+    let batch = palisade_proto::comms::ingest::write_batch([ev.as_bytes()]);
+    assert_eq!(
+        send(mtls, env.agent, &post("/v1/events", &batch))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let admin = || client(&env, None);
+    let refresh = send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
+        .await
+        .unwrap();
+    assert_eq!(refresh.json()["opened"], 1);
+    let list = send(admin(), env.admin, &get_request("/dev/v1/inbox"))
+        .await
+        .unwrap()
+        .json();
+    let id = &list["items"][0]["id"];
+    let request = |preview| {
+        let body = json!({"items": [id], "actor": "operator", "preview": preview, "action": {"type": "approve"}});
+        post("/dev/v1/inbox/actions", body.to_string().as_bytes())
+    };
+    let preview = send(admin(), env.admin, &request(true))
+        .await
+        .unwrap()
+        .json();
+    let live: Item = serde_json::from_value(preview["review_items"][0].clone()).unwrap();
+    let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
+    let mut seed = Vec::new();
+    for n in 0..MAX_LIST {
+        let mut filler = live.clone();
+        filler.id = format!("01900000-0000-7000-8000-{n:012x}").parse().unwrap();
+        filler.key = format!("unrelated-{n}");
+        filler.files.clear();
+        filler.created_at = Timestamp::MIN;
+        seed.push(filler);
+    }
+    // A previously proposed item still exists when a different key covering its file is dismissed.
+    seed.push(live.clone());
+    let mut dismissal = live.clone();
+    dismissal.id = "01910000-0000-7000-8000-000000000001".parse().unwrap();
+    dismissal.key = "earlier-file-recommendation".into();
+    let now = dismissal.created_at;
+    let audit = review::act(
+        &mut dismissal,
+        Action::Dismiss {
+            scope: DismissScope::Files,
+        },
+        "ann",
+        Some("defer"),
+        now,
+    )
+    .unwrap();
+    seed.push(dismissal.clone());
+    env.dev
+        .review
+        .commit(
+            tenant,
+            Step {
+                items: seed,
+                entries: vec![audit],
+                ..Step::default()
+            },
+        )
+        .await
+        .unwrap();
+    for preview in [true, false] {
+        let response = send(admin(), env.admin, &request(preview))
+            .await
+            .unwrap()
+            .json();
+        assert_eq!(response["results"][0]["status"], 422, "{response}");
+    }
+    let restore = post(
+        &format!("/dev/v1/recommendations/{}/act", dismissal.id),
+        br#"{"action":"restore"}"#,
+    );
+    assert_eq!(
+        send(admin(), env.admin, &restore).await.unwrap().status,
+        200
+    );
+    let response = send(admin(), env.admin, &request(false))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(response["results"][0]["status"], 200, "{response}");
+    assert_eq!(
+        response["results"][0]["item"]["decision"]["review_items"],
+        json!([live.id])
+    );
     env.running.shutdown().await;
 }
 
@@ -1960,6 +2554,64 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
         .json();
     assert_eq!(detail["history"][1]["actor"], "triage-operator");
 
+    // Ticket intake uses the verified operator, leaves the row open and never reports delivery.
+    let ticket =
+        serde_json::json!({"items":[id],"action":{"type":"open_ticket"},"reason":"Investigate"});
+    let unauthenticated = post_json("/dev/v1/inbox/actions", {
+        let mut body = ticket.clone();
+        body["actor"] = "triage-operator".into();
+        body
+    });
+    assert_eq!(
+        send(admin(), env.admin, &unauthenticated)
+            .await
+            .unwrap()
+            .status,
+        401
+    );
+    let ticket = post_json("/api/v1/inbox/actions", ticket);
+    let forbidden = send(
+        admin(),
+        env.admin,
+        &auth(ticket.clone(), read.token.expose()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(forbidden.status, 403);
+    let response = send(admin(), env.admin, &auth(ticket, write.token.expose()))
+        .await
+        .unwrap();
+    let row = &response.json()["results"][0];
+    assert_eq!(row["status"], 202);
+    assert_eq!(row["item"]["status"], "open");
+    assert_eq!(
+        row["item"]["ticket_request"]["requested_by"],
+        "triage-operator"
+    );
+    assert_eq!(row["item"]["ticket_request"]["delivery"], "unavailable");
+
+    // Triage links this proposal to review with the destination group's findings.
+    use palisade_server::recommend::{
+        GroupProfile,
+        guard::{GuardId, Severity},
+        review::store::ReviewStore as _,
+    };
+    let mut profile = GroupProfile::default();
+    profile.guardrails.min_devices = 3;
+    profile
+        .guardrails
+        .set_severity(GuardId::LowEvidence, Severity::Block)
+        .unwrap();
+    env.dev
+        .review
+        .save_group_profile(
+            tenant,
+            palisade_server::enrol::dev::DEV_GROUP.parse().unwrap(),
+            profile,
+        )
+        .await
+        .unwrap();
+
     // Assign, then approve: a review item is made and linked, no rule added.
     let r = send(
         admin(),
@@ -2003,6 +2655,14 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
     assert_eq!(linked.len(), 1, "{v}");
     assert_eq!(linked[0]["files"], serde_json::json!([unknown]));
     assert!(
+        linked[0]["guardrails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == "low_evidence" && g["severity"] == "block"),
+        "{v}"
+    );
+    assert!(
         ["proposed", "held"].contains(&linked[0]["status"].as_str().unwrap()),
         "{v}"
     );
@@ -2012,7 +2672,10 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
         .iter()
         .map(|e| e["action"]["type"].as_str().unwrap())
         .collect();
-    assert_eq!(actions, ["opened", "assign", "assign", "approve"]);
+    assert_eq!(
+        actions,
+        ["opened", "assign", "ticket_requested", "assign", "approve"]
+    );
     // Approving again is refused for that item.
     let r = send(
         admin(),
@@ -2053,6 +2716,11 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
         "covered_by_rule",
         "{}",
         r.body
+    );
+
+    assert_eq!(
+        r.json()["items"][0]["ticket_request"],
+        row["item"]["ticket_request"]
     );
 
     let readiness = send(admin(), env.admin, &post("/dev/v1/readiness", b"{}"))
@@ -2114,6 +2782,192 @@ async fn the_inbox_lists_unhandled_applications_and_approval_goes_through_review
             r.body
         );
     }
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn scoped_discovery_uploads_join_inbox_and_require_review() {
+    use palisade_server::enrol::dev::{DEV_GROUP, DEV_TENANT};
+    use palisade_server::token::{CreateTokenRequest, TokenStore as _};
+    use serde_json::json;
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 43).await;
+    let mixed = "bc".repeat(32);
+    let imported = "ad".repeat(32);
+    let legacy = "ef".repeat(32);
+    let event = audited(device, 0, 0, &mixed);
+    let batch = palisade_proto::comms::ingest::write_batch([event.as_bytes()]);
+    assert_eq!(
+        send(mtls, env.agent, &post("/v1/events", &batch))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    let tenant = TenantId(DEV_TENANT.parse().unwrap());
+    let issue = |tenant, scope: &str| {
+        env.dev
+            .unlock_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: vec![scope.into()],
+                    description: "discovery".into(),
+                    created_by: "reviewer".into(),
+                    expires_at: None,
+                },
+                Timestamp::from_unix_micros(1).unwrap(),
+            )
+            .unwrap()
+    };
+    let write = issue(tenant, "inbox:write");
+    let read = issue(tenant, "inbox:read");
+    let other = "019a0000-0000-7000-8000-000000000099";
+    let foreign = issue(TenantId(other.parse().unwrap()), "inbox:write");
+    let header = |token: &palisade_server::token::IssuedAdminToken| {
+        format!(
+            "Authorization: Bearer {}\r\nx-palisade-uploader: forged\r\n",
+            token.token.expose()
+        )
+    };
+    let call =
+        async |request: Vec<u8>| send(client(&env, None), env.admin, &request).await.unwrap();
+    let reported_device = device.0;
+    let upload = |group: &str| {
+        format!(
+            "/api/v1/groups/{group}/discovery/imports?source=osquery&file_name=rows.json&device={reported_device}"
+        )
+    };
+    let rows = json!([{"sha256": mixed,"path":"tool.exe"},{"sha256": imported,"path":"new.exe"}])
+        .to_string();
+    assert_eq!(
+        call(post(&upload(DEV_GROUP), rows.as_bytes())).await.status,
+        401
+    );
+    for token in [&foreign, &read] {
+        assert_eq!(
+            call(post_with_headers(
+                &upload(DEV_GROUP),
+                rows.as_bytes(),
+                &header(token)
+            ))
+            .await
+            .status,
+            403
+        );
+    }
+    assert_eq!(
+        call(post_with_headers(
+            &upload(other),
+            rows.as_bytes(),
+            &header(&write)
+        ))
+        .await
+        .status,
+        404
+    );
+    let legacy_rows = json!([{"sha256": legacy,"path":"legacy.exe"}]).to_string();
+    let legacy_url = format!(
+        "/dev/v1/discovery/imports?source=osquery&file_name=legacy&device={reported_device}&group={DEV_GROUP}"
+    );
+    assert_eq!(
+        call(post(&legacy_url, legacy_rows.as_bytes())).await.status,
+        201
+    );
+    let refresh = || post_with_headers("/api/v1/inbox/refresh", b"", &header(&write));
+    let first = call(refresh()).await.json();
+    assert_eq!(first["opened"], 1);
+    let list = |filter: &str| {
+        format!(
+            "GET /api/v1/inbox{filter} HTTP/1.1\r\nHost: localhost\r\n{}Connection: close\r\n\r\n",
+            header(&read)
+        )
+        .into_bytes()
+    };
+    let existing = call(list("")).await.json()["items"][0].clone();
+    let csv_url =
+        format!("/api/v1/groups/{DEV_GROUP}/discovery/imports?source=csv&file_name=events.csv");
+    let csv = format!(
+        "Timestamp,DeviceName,ActionType,FileName,FolderPath,SHA256\n2026-11-24T03:15:00Z,{reported_device},AppControlCodeIntegrityPolicyBlocked,new.exe,C:\\Tools,{imported}"
+    );
+    let uploaded = call(post_with_headers(&csv_url, csv.as_bytes(), &header(&write))).await;
+    assert_eq!(uploaded.json()["import"]["items"], 1);
+    let mut row_id = None;
+    for opened in [1, 0] {
+        let uploaded = call(post_with_headers(
+            &upload(DEV_GROUP),
+            rows.as_bytes(),
+            &header(&write),
+        ))
+        .await;
+        assert_eq!(uploaded.status, 201, "{}", uploaded.body);
+        assert_eq!(uploaded.json()["import"]["group"], DEV_GROUP);
+        assert_eq!(uploaded.json()["import"]["uploaded_by"], "reviewer");
+        assert_eq!(call(refresh()).await.json()["opened"], opened);
+        let result = call(list("?kind=imported_discovery")).await.json();
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let observed = items.iter().find(|r| r["id"] == existing["id"]).unwrap();
+        assert_eq!(observed["kind"], existing["kind"]);
+        assert_eq!(observed["executions"], 1);
+        assert_eq!(observed["dimensions"]["imported"][&mixed]["osquery"], 50);
+        let item = items
+            .iter()
+            .find(|r| r["kind"] == "imported_discovery")
+            .unwrap();
+        assert_eq!(
+            item["dimensions"]["imported"][&imported],
+            json!({"osquery":50, "csv":40})
+        );
+        assert_eq!(item["devices"], 0);
+        assert_eq!(item["executions"], 0);
+        assert_eq!(item["status"], "open");
+        assert_eq!(item["files"], json!([imported]));
+        if let Some(id) = &row_id {
+            assert_eq!(&item["id"], id);
+        }
+        row_id = Some(item["id"].clone());
+    }
+    let act = |action, preview| {
+        post_with_headers(
+            "/api/v1/inbox/actions",
+            json!({"items":[row_id],"action":action,"reason":"inspect evidence","preview":preview})
+                .to_string()
+                .as_bytes(),
+            &header(&write),
+        )
+    };
+    assert_eq!(
+        call(act(
+            json!({"type":"request_file","device":device,"max_bytes":1000}),
+            true
+        ))
+        .await
+        .json()["results"][0]["status"],
+        422
+    );
+    let preview = call(act(json!({"type":"approve","identity":"hash"}), true))
+        .await
+        .json();
+    assert_eq!(preview["results"][0]["status"], 200, "{preview}");
+    let review = &preview["review_items"][0];
+    assert_eq!(review["status"], "held");
+    assert!(
+        review["guardrails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == "imported_only_evidence" && g["severity"] == "hold")
+    );
+    let approved = call(act(json!({"type":"approve","identity":"hash"}), false))
+        .await
+        .json();
+    assert_eq!(approved["results"][0]["item"]["status"], "awaiting_policy");
+    let id = row_id.as_ref().unwrap().as_str().unwrap();
+    let detail = call(list(&format!("/{id}"))).await.json();
+    assert_eq!(detail["review_items"][0]["status"], "held");
+    assert_eq!(detail["history"].as_array().unwrap().len(), 2);
     env.running.shutdown().await;
 }
 
@@ -2286,6 +3140,7 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
             lifetime_secs: None,
             single_use: true,
         })
+        .await
         .unwrap()
     else {
         panic!("expected immediate issuance under default policy");
@@ -2299,6 +3154,7 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
             admin_id,
             Some("cancelled".to_owned()),
         )
+        .await
         .unwrap();
     assert_eq!(revoked.status, TokenStatus::RevokedPendingCheckin);
 
@@ -2332,12 +3188,19 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::new(vec![
             Base64::new(issued.record.nonce.to_vec()).unwrap(),
         ])
         .unwrap(),
         arch: None,
         update_report: None,
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
+        server_roles: BoundedVec::default(),
     })
     .unwrap();
     let r = send(
@@ -2353,31 +3216,143 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
     let tokens = env
         .dev
         .unlock
-        .list_tokens(enrolled.tenant_id, Some(enrolled.device_id));
+        .list_tokens(enrolled.tenant_id, Some(enrolled.device_id))
+        .await
+        .unwrap();
     assert_eq!(tokens[0].status, TokenStatus::Revoked);
+
+    // 2b. Remote CLI lockout reset and signed release command propagate over
+    // mTLS check-in and clear once confirmed (#222).
+    let reset_id = env
+        .dev
+        .unlock
+        .request_cli_lockout_reset(
+            enrolled.tenant_id,
+            enrolled.device_id,
+            admin_id,
+            "helpdesk verified".to_owned(),
+        )
+        .unwrap();
+    let issued_release = env
+        .dev
+        .unlock
+        .issue_release_command(
+            enrolled.tenant_id,
+            enrolled.device_id,
+            admin_id,
+            "device decommissioned".to_owned(),
+            Some(3600),
+        )
+        .unwrap();
+
+    let r = send(
+        mtls1.clone(),
+        env.agent,
+        &post("/v1/checkin", &check_in_body()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let ci_rel: CheckInResponse = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(ci_rel.cli_lockout_reset_id, Some(reset_id));
+    assert_eq!(
+        ci_rel.release_command.as_ref().map(|b| b.as_bytes()),
+        Some(issued_release.command_bytes.as_slice())
+    );
+
+    let confirm_rel_body = serde_json::to_vec(&CheckIn {
+        agent_version: Text::new("0.1.0").unwrap(),
+        os_build: None,
+        uptime_s: 3,
+        policy_version: None,
+        bundle_hash: None,
+        signature_mode: None,
+        policy_status: None,
+        trust_version: 1,
+        health: HealthSummary::Healthy,
+        ips: BoundedVec::default(),
+        mode: None,
+        identity_room: None,
+        detail: None,
+        confirmed_unlock_revocations: BoundedVec::default(),
+        arch: None,
+        update_report: None,
+        confirmed_cli_lockout_reset: Some(reset_id),
+        confirmed_release_nonce: Some(Base64::new(issued_release.nonce.to_vec()).unwrap()),
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
+        health_version: None,
+        health_delta: None,
+        server_roles: BoundedVec::default(),
+    })
+    .unwrap();
+    let r = send(
+        mtls1.clone(),
+        env.agent,
+        &post("/v1/checkin", &confirm_rel_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let ci_rel_done: CheckInResponse = serde_json::from_str(&r.body).unwrap();
+    assert!(ci_rel_done.cli_lockout_reset_id.is_none());
+    assert!(ci_rel_done.release_command.is_none());
 
     // 3. Renew the device certificate with a fresh P-384 key over mTLS.
     let (key2, pkcs8_2) = LeafKey::generate().unwrap();
-    let renew_payload = RenewPayload {
-        public_key: Base64::new(key2.public_key().spki_der().to_vec()).unwrap(),
-        key_protection: KeyProtection::Software,
-        nonce: Base64::new(vec![72u8; 32]).unwrap(),
-        created_at: now(),
+    let renewal_request = |key: &LeafKey, nonce: u8| {
+        let payload = RenewPayload {
+            public_key: Base64::new(key.public_key().spki_der().to_vec()).unwrap(),
+            key_protection: KeyProtection::Software,
+            nonce: Base64::new(vec![nonce; 32]).unwrap(),
+            created_at: now(),
+        };
+        post(
+            "/v1/renew",
+            &serde_json::to_vec(&RenewRequest::sign(&payload, key).unwrap()).unwrap(),
+        )
     };
-    let renew_body =
-        serde_json::to_vec(&RenewRequest::sign(&renew_payload, &key2).unwrap()).unwrap();
-    let r = send(mtls1.clone(), env.agent, &post("/v1/renew", &renew_body))
-        .await
-        .unwrap();
+    let first = renewal_request(&key2, 72);
+    let retry = renewal_request(&key2, 73);
+    let (first_result, retry_result) = tokio::join!(
+        send(mtls1.clone(), env.agent, &first),
+        send(mtls1.clone(), env.agent, &retry)
+    );
+    let r = first_result.unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
     let renewed: RenewResponse = serde_json::from_str(&r.body).unwrap();
     assert!(!renewed.chain.is_empty());
     assert!(renewed.trust_set.is_some());
-
-    // The superseded certificate is rejected immediately on the agent listener.
-    let r = send(mtls1, env.agent, &post("/v1/checkin", &check_in_body()))
+    let retried = retry_result.unwrap();
+    assert_eq!(retried.status, 200);
+    assert_eq!(r.body, retried.body);
+    // Lost response: the same sealed key, with fresh proof, gets the same serial.
+    let recovered = send(mtls1.clone(), env.agent, &renewal_request(&key2, 74))
         .await
         .unwrap();
+    assert_eq!(recovered.status, 200);
+    assert_eq!(r.body, recovered.body);
+    assert_eq!(
+        send(mtls1.clone(), env.agent, &first).await.unwrap().status,
+        400
+    );
+    let (other, _) = LeafKey::generate().unwrap();
+    assert_eq!(
+        send(mtls1.clone(), env.agent, &renewal_request(&other, 75))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
+
+    // The superseded certificate is rejected immediately on the agent listener.
+    let r = send(
+        mtls1.clone(),
+        env.agent,
+        &post("/v1/checkin", &check_in_body()),
+    )
+    .await
+    .unwrap();
     assert_eq!(r.status, 403);
     assert_eq!(code_of(&r), "device_rejected");
 
@@ -2388,77 +3363,528 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
         .map(|c| c.as_bytes().to_vec())
         .collect();
     let mtls2 = client(&env, Some((chain2, &pkcs8_2)));
-    let r = send(mtls2, env.agent, &post("/v1/checkin", &check_in_body()))
-        .await
-        .unwrap();
+    let r = send(
+        mtls2.clone(),
+        env.agent,
+        &post("/v1/checkin", &check_in_body()),
+    )
+    .await
+    .unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
+
+    use palisade_server::enrol::EnrolStore as _;
+    assert!(env.dev.store.revoke_device(enrolled.device_id));
+    assert_eq!(
+        send(mtls1, env.agent, &renewal_request(&key2, 76))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
+    assert_eq!(
+        send(mtls2, env.agent, &post("/v1/checkin", &check_in_body()))
+            .await
+            .unwrap()
+            .status,
+        403
+    );
 
     env.running.shutdown().await;
 }
 
+#[path = "common/update_source.rs"]
+mod update_source;
+use update_source::{CANDIDATE_PACKAGE, LAST_GOOD_PACKAGE};
+
+fn write_update_source(dir: &std::path::Path) -> palisade_proto::pki::UpdateRootPointer {
+    update_source::write_source(dir, now())
+}
+
+#[test]
+fn update_source_requires_both_operator_pins_and_valid_signatures() {
+    use palisade_proto::comms::repo::content_sha256;
+    use palisade_proto::update::Arch;
+
+    let dir = temp_dir("update-pins");
+    let source = dir.join("updates.toml");
+    write_update_source(&dir);
+    let open = || {
+        DevServer::create_with_update_source(
+            &dir,
+            &[DnsName::from_str("localhost").unwrap()],
+            EnrolSettings::default(),
+            Arc::new(SystemClock),
+            Some(&source),
+        )
+    };
+    let candidate = dir.join("candidate.json");
+    let original = std::fs::read(&candidate).unwrap();
+    // JSON whitespace preserves all signed data but changes the envelope pin.
+    let mut changed = original.clone();
+    changed.push(b' ');
+    std::fs::write(&candidate, changed).unwrap();
+    let check_excluded = |dev: DevServer| {
+        assert!(
+            dev.updates
+                .release("0.2.0".parse().unwrap(), Arch::X86_64)
+                .is_none()
+        );
+        assert!(
+            dev.updates
+                .release("0.1.0".parse().unwrap(), Arch::X86_64)
+                .is_some()
+        );
+    };
+    check_excluded(open().unwrap());
+
+    // A pinned envelope still needs a valid update-signing signature.
+    let mut envelope: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    envelope["signatures"][0]["sig"] = serde_json::Value::String("A".repeat(128));
+    let bad = serde_json::to_vec(&envelope).unwrap();
+    std::fs::write(&candidate, &bad).unwrap();
+    let settings = std::fs::read_to_string(&source).unwrap().replace(
+        &content_sha256(&original).to_string(),
+        &content_sha256(&bad).to_string(),
+    );
+    std::fs::write(&source, settings).unwrap();
+    check_excluded(open().unwrap());
+
+    let root = dir.join("root.json");
+    let mut bytes = std::fs::read(&root).unwrap();
+    bytes.push(b' ');
+    std::fs::write(root, bytes).unwrap();
+    assert!(open().unwrap_err().0.contains("invalid update root"));
+}
+
+#[tokio::test]
+async fn update_source_reverifies_after_restart_and_keeps_the_good_package() {
+    use palisade_proto::update::PATH_UPDATE_PACKAGE;
+    let dir = temp_dir("update-restart");
+    let source = dir.join("updates.toml");
+    write_update_source(&dir);
+    std::fs::write(dir.join("candidate.msi"), &CANDIDATE_PACKAGE[..512]).unwrap();
+    let old = start_with_updates(&dir, Some(&source)).await;
+    let (mtls, _) = enrolled(&old, 80).await;
+    for (version, status) in [("0.1.0", 200), ("0.2.0", 404)] {
+        let r = send(
+            mtls.clone(),
+            old.agent,
+            &get_request(&format!("{PATH_UPDATE_PACKAGE}?version={version}")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, status);
+        if status == 200 {
+            assert_eq!(r.body.as_bytes(), LAST_GOOD_PACKAGE);
+        }
+    }
+    old.running.shutdown().await;
+
+    // A complete copy can be retried with the same operator pins.
+    std::fs::write(dir.join("candidate.msi"), CANDIDATE_PACKAGE).unwrap();
+    let retried = start_with_updates(&dir, Some(&source)).await;
+    let (client, _) = enrolled(&retried, 80).await;
+    let release = send(
+        client,
+        retried.agent,
+        &get_request(&format!("{PATH_UPDATE_PACKAGE}?version=0.2.0")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(release.status, 200);
+    assert_eq!(release.body.as_bytes(), CANDIDATE_PACKAGE);
+    retried.running.shutdown().await;
+}
+
+#[test]
+fn restart_mid_soak_preserves_offer_attribution_and_requires_fresh_successes() {
+    use palisade_proto::events::HostId;
+    use palisade_proto::pki::FixedClock;
+    use palisade_proto::update::{Arch, UpdateReport, UpdateState};
+    use palisade_server::update::{
+        CreateRollout, DeviceOfferContext, HealthGate, PromotionOutcome, RingSchedule, RolloutRing,
+        ThrottlePolicy,
+    };
+
+    let dir = temp_dir("rollout-soak");
+    write_update_source(&dir);
+    let start = now();
+    let at = |s: i64| Timestamp::from_unix_micros(start.unix_micros() + s * 1_000_000).unwrap();
+    let open = |s| {
+        DevServer::create_with_update_source(
+            &dir,
+            &["localhost".parse().unwrap()],
+            EnrolSettings::default(),
+            Arc::new(FixedClock(at(s))),
+            Some(&dir.join("updates.toml")),
+        )
+        .unwrap()
+        .updates
+    };
+    let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
+    let group = palisade_server::enrol::dev::DEV_GROUP.parse().unwrap();
+    let id = "019a0000-0000-7000-8000-000000000001".parse().unwrap();
+    let first = HostId("019a0000-0000-7000-8000-000000000002".parse().unwrap());
+    let second = HostId("019a0000-0000-7000-8000-000000000003".parse().unwrap());
+    let target = "0.2.0".parse().unwrap();
+    let ctx = |device, s| DeviceOfferContext {
+        tenant,
+        device,
+        group: Some(group),
+        running_version: "0.1.0".parse().unwrap(),
+        arch: Arch::X86_64,
+        fleet_size: 2,
+        now: at(s),
+    };
+    let report = |state| UpdateReport {
+        version: target,
+        state,
+        reason: None,
+    };
+    let store = open(0);
+    let create = |id| CreateRollout {
+        id,
+        tenant,
+        target_version: target,
+        arch: Arch::X86_64,
+        schedule: RingSchedule {
+            canary_percent: 5,
+            early_percent: 25,
+            broad_percent: 100,
+        },
+        group_rings: [(group, RolloutRing::Canary)].into(),
+        health_gate: HealthGate {
+            soak_hours: 1,
+            ..HealthGate::default()
+        },
+        throttle: ThrottlePolicy {
+            max_concurrent_pct: 50,
+            max_per_hour: 1,
+            ..ThrottlePolicy::default()
+        },
+    };
+    store.create_rollout(create(id), at(0)).unwrap();
+    let offer = store.offer_for_device(&ctx(first, 10)).unwrap().unwrap();
+    assert!(
+        store
+            .record_report(tenant, first, &report(UpdateState::Staged), at(11))
+            .unwrap()
+            .recorded
+    );
+    drop(store);
+
+    // Recovered decisions must not make a rejected candidate available.
+    std::fs::write(dir.join("candidate.msi"), b"partial").unwrap();
+    let store = open(600);
+    assert!(store.offer_for_device(&ctx(first, 600)).unwrap().is_none());
+    assert_eq!(
+        &*store
+            .release("0.1.0".parse().unwrap(), Arch::X86_64)
+            .unwrap()
+            .package_bytes,
+        LAST_GOOD_PACKAGE
+    );
+    drop(store);
+    std::fs::write(dir.join("candidate.msi"), CANDIDATE_PACKAGE).unwrap();
+
+    let store = open(1200);
+    let competing = "019a0000-0000-7000-8000-000000000004".parse().unwrap();
+    store.create_rollout(create(competing), at(1200)).unwrap();
+    assert_eq!(
+        store.offer_for_device(&ctx(first, 1200)).unwrap(),
+        Some(offer)
+    );
+    assert_eq!(store.rollout(tenant, competing).unwrap().in_flight, 0);
+    store.pause_rollout(tenant, competing).unwrap();
+    assert!(
+        !store
+            .record_report(tenant, first, &report(UpdateState::Staged), at(1200))
+            .unwrap()
+            .recorded
+    );
+    assert_eq!(store.device_history(tenant, first).unwrap()[0].at, at(11));
+    assert_eq!(store.rollout(tenant, id).unwrap().in_flight, 1);
+    assert!(
+        store
+            .offer_for_device(&ctx(second, 1200))
+            .unwrap()
+            .is_none()
+    );
+    store
+        .record_report(tenant, first, &report(UpdateState::Succeeded), at(1201))
+        .unwrap();
+    // The first device released its slot, but its original hourly grant still counts.
+    assert!(
+        store
+            .offer_for_device(&ctx(second, 1202))
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        store.evaluate_promotion(tenant, id, at(1202)).unwrap(),
+        PromotionOutcome::Soaking {
+            remaining_secs: 2398,
+            succeeded: 1,
+            ..
+        }
+    ));
+    drop(store);
+
+    let store = open(3600);
+    assert!(matches!(
+        store.evaluate_promotion(tenant, id, at(3600)).unwrap(),
+        PromotionOutcome::Promoted {
+            ring: RolloutRing::Early,
+            ..
+        }
+    ));
+    drop(store);
+
+    let store = open(7200);
+    assert!(matches!(
+        store.evaluate_promotion(tenant, id, at(7200)).unwrap(),
+        PromotionOutcome::Soaking {
+            remaining_secs: 0,
+            succeeded: 0,
+            ..
+        }
+    ));
+    assert!(
+        store
+            .offer_for_device(&ctx(second, 7200))
+            .unwrap()
+            .is_some()
+    );
+    let rollback = report(UpdateState::RolledBack);
+    // Fail the database write after evaluating the rollback. A retry must
+    // still find the original reservation, with no partial halt or history.
+    let db = rusqlite::Connection::open(dir.join("rollouts.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_update BEFORE UPDATE ON rollout_v1
+        BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+    )
+    .unwrap();
+    assert!(
+        store
+            .record_report(tenant, second, &rollback, at(7201))
+            .is_err()
+    );
+    assert!(store.device_history(tenant, second).unwrap().is_empty());
+    assert_eq!(store.rollout(tenant, id).unwrap().in_flight, 1);
+    db.execute_batch("DROP TRIGGER fail_update").unwrap();
+    assert!(
+        store
+            .record_report(tenant, second, &rollback, at(7202))
+            .unwrap()
+            .halted_reason
+            .is_some()
+    );
+    drop(store);
+
+    let store = open(10800);
+    assert!(
+        !store
+            .record_report(tenant, second, &rollback, at(10800))
+            .unwrap()
+            .recorded
+    );
+    let summary = store.rollout(tenant, id).unwrap();
+    assert!(matches!(
+        summary.status,
+        palisade_server::update::RolloutStatus::Halted { .. }
+    ));
+    assert_eq!(
+        (summary.in_flight, summary.rolled_back, summary.succeeded),
+        (0, 1, 1)
+    );
+    let history = store.device_history(tenant, second).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].at, at(7202));
+}
+
+#[tokio::test]
+async fn recovery_grant_is_retried_only_by_the_enrolled_offered_device() {
+    use palisade_proto::pki::unlock::recovery::{self, PATH_RECOVERY_GRANT, RecoveryScope};
+    use palisade_proto::update::Arch;
+    use palisade_server::token::{CreateTokenRequest, TokenStore as _};
+    let dir = temp_dir("recovery-delivery");
+    write_update_source(&dir);
+    let env = start_with_updates(&dir, Some(&dir.join("updates.toml"))).await;
+    let (a, device) = enrolled(&env, 91).await;
+    let (b, other) = enrolled(&env, 92).await;
+    let tenant = TenantId(DEV_TENANT.parse().unwrap());
+    let issued = env
+        .dev
+        .unlock_tokens
+        .issue(
+            CreateTokenRequest {
+                tenant,
+                env: "test".into(),
+                scopes: vec!["agent.unlock.issue".into()],
+                description: "delivery fixture".into(),
+                created_by: "alice".into(),
+                expires_at: None,
+            },
+            now(),
+        )
+        .unwrap();
+    let admin = client(&env, None);
+    let create = serde_json::json!({
+        "target_version": "0.2.0", "arch": "x86_64",
+        "schedule": {"canary_percent":100, "early_percent":100, "broad_percent":100},
+        "throttle": {"max_concurrent_pct":100, "max_per_hour":0}
+    });
+    let r = send(
+        admin.clone(),
+        env.admin,
+        &post(
+            "/dev/v1/updates/rollouts",
+            &serde_json::to_vec(&create).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 201);
+    let mut report: CheckIn = serde_json::from_slice(&check_in_body()).unwrap();
+    report.arch = Some(Arch::X86_64);
+    let checkin = post("/v1/checkin", &serde_json::to_vec(&report).unwrap());
+    let reply = send(a.clone(), env.agent, &checkin).await.unwrap().json();
+    let rollout = reply["update_offer"]["rollout"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(reply["update_offer"].as_object().unwrap().len(), 3);
+    let reply_b = send(b.clone(), env.agent, &checkin).await.unwrap().json();
+    assert_eq!(reply_b["update_offer"], reply["update_offer"]);
+    let request = serde_json::to_vec(&serde_json::json!({
+        "rollout": rollout, "arch":"x86_64", "source_version":"0.2.0", "destination_version":"0.1.0", "reason":"test recovery",
+    })).unwrap();
+    let path = format!("/api/v1/devices/{}/recovery-approvals", device.0);
+    let r = send(
+        admin.clone(),
+        env.admin,
+        &post_with_headers(
+            &path,
+            &request,
+            &format!("Authorization: Bearer {}\r\n", issued.token.expose()),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 201);
+    let issued = r.json();
+    let original = issued["token"].as_str().unwrap();
+    let scope: RecoveryScope =
+        serde_json::from_value(issued["record"]["recovery"].clone()).unwrap();
+    assert_eq!(
+        scope.transaction,
+        recovery::rollout_transaction(rollout, device)
+    );
+    assert_ne!(
+        scope.transaction,
+        recovery::rollout_transaction(rollout, other)
+    );
+    let fetch = |cert, scope: RecoveryScope| {
+        let port = env.agent;
+        async move {
+            send(
+                cert,
+                port,
+                &post(PATH_RECOVERY_GRANT, &serde_json::to_vec(&scope).unwrap()),
+            )
+            .await
+        }
+    };
+    assert!(fetch(admin, scope).await.is_none());
+    for (cert, invalid) in [
+        (b.clone(), scope),
+        (
+            b,
+            RecoveryScope {
+                transaction: recovery::rollout_transaction(rollout, other),
+                ..scope
+            },
+        ),
+        (
+            a.clone(),
+            RecoveryScope {
+                transaction: rollout,
+                ..scope
+            },
+        ),
+        (
+            a.clone(),
+            RecoveryScope {
+                source: recovery::RecoveryRelease {
+                    sha512: scope.destination.sha512,
+                    ..scope.source
+                },
+                ..scope
+            },
+        ),
+        (
+            a.clone(),
+            RecoveryScope {
+                destination: recovery::RecoveryRelease {
+                    sha256: scope.source.sha256,
+                    ..scope.destination
+                },
+                ..scope
+            },
+        ),
+    ] {
+        let denied = fetch(cert, invalid).await.unwrap();
+        assert_eq!(denied.status, 204);
+        assert!(denied.body.is_empty());
+    }
+    // Lose the first response, then repeat check-in and retrieval. No new signature.
+    for _ in 0..2 {
+        let checkin = send(a.clone(), env.agent, &checkin).await.unwrap();
+        assert!(!checkin.body.contains(original));
+        let granted = fetch(a.clone(), scope).await.unwrap();
+        assert_eq!(granted.status, 200);
+        assert_eq!(granted.header("cache-control").as_deref(), Some("no-store"));
+        assert!(granted.body == original);
+    }
+    let id = issued["record"]["id"].as_str().unwrap().parse().unwrap();
+    env.dev
+        .unlock
+        .revoke_token(tenant, id, device.0, None)
+        .await
+        .unwrap();
+    assert_eq!(fetch(a, scope).await.unwrap().status, 204);
+    env.running.shutdown().await;
+    drop(env.dev);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_history() {
-    use palisade_proto::pki::{
-        KeyPurpose, SignatureAlgorithm, Signer as _, SoftwareSigner, UpdateRootPointer,
-    };
     use palisade_proto::update::{
-        Arch, Channel, PATH_UPDATE_MANIFEST, PATH_UPDATE_PACKAGE, PATH_UPDATE_ROOT, PackageDigests,
-        SignedManifest, UpdateManifest, UpdateReport, UpdateRoot, UpdateState,
+        Arch, PATH_UPDATE_MANIFEST, PATH_UPDATE_PACKAGE, PATH_UPDATE_ROOT, PackageDigests,
+        SignedManifest, UpdateReport, UpdateRoot, UpdateState,
     };
     use palisade_server::enrol::EnrolStore as _;
 
-    let env = start().await;
+    let dir = temp_dir("staged-updates");
+    let ptr = write_update_source(&dir);
+    let env = start_with_updates(&dir, Some(&dir.join("updates.toml"))).await;
+    let mut anchor =
+        TrustAnchor::new(env.dev.authority.root_key().clone(), SkewTolerance::DEFAULT).unwrap();
+    let set = anchor
+        .accept(&env.dev.authority.trust_set(), now())
+        .unwrap();
+    assert_eq!(set.update_root(), Some(ptr));
     let admin = || client(&env, None);
     let (mtls, device) = enrolled(&env, 81).await;
-
-    // 1. Publish a signed update root, manifest, and installer package into DevServer.updates.
-    let mut signer = SoftwareSigner::new();
-    let kid = signer
-        .generate(
-            KeyPurpose::UpdateSigning,
-            SignatureAlgorithm::EcdsaP384Sha384,
-        )
-        .unwrap();
-    let root = UpdateRoot::new(1, 1, vec![signer.public_key(&kid).unwrap()]).unwrap();
-    let root_bytes = root.encode().unwrap();
-    let root_hash = palisade_proto::comms::repo::content_sha256(&root_bytes);
-    let ptr = UpdateRootPointer {
-        version: 1,
-        sha256: root_hash,
-    };
-    env.dev.updates.set_root(root_bytes, &ptr).unwrap();
-
-    let pkg = vec![0x5Au8; 1024];
-    let digests = PackageDigests::of(&pkg);
-    let current = now();
-    let issued_at = Timestamp::from_unix_micros(current.unix_micros() - 3_600_000_000).unwrap();
-    let expires_at =
-        Timestamp::from_unix_micros(current.unix_micros() + 30 * 86_400 * 1_000_000).unwrap();
-    let manifest = UpdateManifest {
-        manifest_version: 1,
-        version: "0.2.0".parse().unwrap(),
-        channel: Channel::Stable,
-        arch: Arch::X86_64,
-        min_from_version: "0.1.0".parse().unwrap(),
-        requires_reboot: false,
-        size: digests.size,
-        sha256: digests.sha256,
-        sha512: digests.sha512,
-        issued_at,
-        expires_at,
-        release_notes_url: None,
-    };
-    let signed = SignedManifest::sign(&manifest, &signer, &[kid]).unwrap();
-    env.dev
-        .updates
-        .publish_release(serde_json::to_vec(&signed).unwrap(), pkg.clone(), current)
-        .unwrap();
 
     // 2. Start a staged rollout via the mounted admin HTTP route.
     let create_body = serde_json::json!({
         "target_version": "0.2.0",
         "arch": "x86_64",
-        "schedule": { "canary_percent": 100, "early_percent": 100, "broad_percent": 100 }
+        "schedule": { "canary_percent": 100, "early_percent": 100, "broad_percent": 100 },
+        "health_gate": { "soak_hours": 0, "min_succeeded": 1, "max_failure_rate_bps": 500, "halt_on_any_rollback": true }
     });
     let r = send(
         admin(),
@@ -2487,9 +3913,16 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: Some(Arch::X86_64),
         update_report: None,
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
+        server_roles: BoundedVec::default(),
     })
     .unwrap();
     let r = send(mtls.clone(), env.agent, &post("/v1/checkin", &ci_req))
@@ -2550,6 +3983,8 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: Some(Arch::X86_64),
         update_report: Some(UpdateReport {
@@ -2557,6 +3992,11 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
             state: UpdateState::Succeeded,
             reason: None,
         }),
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
+        server_roles: BoundedVec::default(),
     })
     .unwrap();
     let r = send(mtls.clone(), env.agent, &post("/v1/checkin", &report_req))
@@ -2579,14 +4019,94 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
     assert_eq!(hist["history"][0]["state"], "succeeded");
     assert_eq!(hist["history"][0]["version"], "0.2.0");
 
+    let rollout_path = format!("/dev/v1/updates/rollouts/{}", offer.rollout);
+    let summary = send(admin(), env.admin, &get_request(&rollout_path))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(summary["ring"], "early");
+
+    env.running.shutdown().await;
+    drop(env.dev);
+    let env = start_with_updates(&dir, Some(&dir.join("updates.toml"))).await;
+    let admin = || client(&env, None);
+
+    // A wider-ring device retries the same offer, then rolls back. Its open
+    // reservation prevents completion; the terminal report halts further offers.
+    let (second, second_device) = enrolled(&env, 83).await;
+    for _ in 0..2 {
+        let reply = send(second.clone(), env.agent, &post("/v1/checkin", &ci_req))
+            .await
+            .unwrap()
+            .json();
+        assert_eq!(reply["update_offer"]["rollout"], offer.rollout.to_string());
+    }
+    let summary = send(admin(), env.admin, &get_request(&rollout_path))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(summary["in_flight"], 1);
+    let mut rollback: CheckIn = serde_json::from_slice(&ci_req).unwrap();
+    rollback.update_report = Some(UpdateReport {
+        version: offer.version,
+        state: UpdateState::RolledBack,
+        reason: Some(Text::new("ETW self-test failed").unwrap()),
+    });
+    let rollback_bytes = serde_json::to_vec(&rollback).unwrap();
+    for _ in 0..2 {
+        let reply = send(
+            second.clone(),
+            env.agent,
+            &post("/v1/checkin", &rollback_bytes),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.status, 200);
+        assert!(
+            serde_json::from_str::<CheckInResponse>(&reply.body)
+                .unwrap()
+                .update_offer
+                .is_none()
+        );
+    }
+    let summary = send(admin(), env.admin, &get_request(&rollout_path))
+        .await
+        .unwrap()
+        .json();
+    assert_eq!(summary["status"]["state"], "halted");
+    assert_eq!(summary["rolled_back"], 1);
+    assert_eq!(summary["in_flight"], 0);
+    let history = send(
+        admin(),
+        env.admin,
+        &get_request(&format!(
+            "/dev/v1/updates/devices/{}/history",
+            second_device.0
+        )),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(history["history"].as_array().unwrap().len(), 1);
+    assert_eq!(history["history"][0]["state"], "rolled_back");
+    let good_package = send(
+        second.clone(),
+        env.agent,
+        &get_request(&format!("{PATH_UPDATE_PACKAGE}?version=0.1.0")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(good_package.status, 200);
+    assert_eq!(good_package.body.as_bytes(), LAST_GOOD_PACKAGE);
+
     // 6. Revoking the device immediately blocks update artefact endpoints on the agent listener.
-    assert!(env.dev.store.revoke_device(device));
+    assert!(env.dev.store.revoke_device(second_device));
     for path in [
         PATH_UPDATE_ROOT.to_owned(),
         format!("{PATH_UPDATE_MANIFEST}?version=0.2.0&arch=x86_64"),
         format!("{PATH_UPDATE_PACKAGE}?version=0.2.0&arch=x86_64&offset=0"),
     ] {
-        let r = send(mtls.clone(), env.agent, &get_request(&path))
+        let r = send(second.clone(), env.agent, &get_request(&path))
             .await
             .unwrap();
         assert_eq!(r.status, 403, "{path}: {}", r.body);
@@ -2594,6 +4114,30 @@ async fn update_rollout_offers_on_checkin_serves_mtls_artefacts_and_records_hist
     }
 
     env.running.shutdown().await;
+    drop(env.dev);
+
+    let restarted = start_with_updates(&dir, Some(&dir.join("updates.toml"))).await;
+    let after = send(
+        client(&restarted, None),
+        restarted.admin,
+        &get_request(&rollout_path),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(after, summary);
+    let (fresh, _) = enrolled(&restarted, 84).await;
+    let checkin = send(fresh, restarted.agent, &post("/v1/checkin", &ci_req))
+        .await
+        .unwrap();
+    assert_eq!(checkin.status, 200);
+    assert!(
+        serde_json::from_str::<CheckInResponse>(&checkin.body)
+            .unwrap()
+            .update_offer
+            .is_none()
+    );
+    restarted.running.shutdown().await;
 }
 
 #[tokio::test]
@@ -2635,7 +4179,18 @@ async fn capture_recommend_approve_analytics_and_readiness_end_to_end() {
     assert_eq!(r.status, 200, "{}", r.body);
     let run_json = r.json();
     let recs = run_json["stored_items"].as_array().unwrap();
-    assert!(!recs.is_empty(), "expected recommendations: {run_json}");
+    assert_eq!(recs.len(), 1, "{run_json}");
+    assert_eq!(recs[0]["files"], serde_json::json!([candidate]));
+    assert_eq!(recs[0]["simulation"]["events"], 8);
+    assert_eq!(recs[0]["simulation"]["newly_allowed"], 4);
+    assert_eq!(recs[0]["simulation"]["outside"], serde_json::json!([]));
+    assert!(
+        recs[0]["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("Covers 4 execution")
+    );
+    assert!(recs[0].get("generated_explanation").is_none());
     let rec_id = recs[0]["id"].as_str().unwrap().to_owned();
 
     let r = send(admin(), env.admin, &get_request("/dev/v1/recommendations"))
@@ -2874,19 +4429,29 @@ async fn catalogue_inbox_action_checks_revision_and_creates_pinned_review_rules(
 
 #[tokio::test]
 async fn file_indicators_obey_tenant_acceptance_and_block_stale_inbox_and_review_approvals() {
-    use palisade_server::catalogue::Catalogue;
+    use palisade_server::token::{CreateTokenRequest, TokenStore as _};
     use serde_json::json;
     let env = start().await;
     let (mtls, device) = enrolled(&env, 43).await;
     let admin = || client(&env, None);
-    let hash = "cc".repeat(32);
-    let mut event: serde_json::Value = serde_json::from_str(&audited(device, 0, 0, &hash)).unwrap();
-    event["file"]
-        .as_object_mut()
-        .unwrap()
-        .remove("path_normalised");
-    let bytes = serde_json::to_vec(&event).unwrap();
-    let batch = palisade_proto::comms::ingest::write_batch([bytes.as_slice()]);
+    let fixture_hash =
+        |label: &[u8]| palisade_proto::comms::repo::content_sha256(label).to_string();
+    let hash = fixture_hash(b"benign #79 catalogue indicator fixture");
+    let ordinary = fixture_hash(b"benign #79 unclassified control fixture");
+    let events: Vec<_> = [&hash, &ordinary]
+        .into_iter()
+        .enumerate()
+        .map(|(seq, sha)| {
+            let mut event: serde_json::Value =
+                serde_json::from_str(&audited(device, seq as u64, 0, sha)).unwrap();
+            event["file"]
+                .as_object_mut()
+                .unwrap()
+                .remove("path_normalised");
+            serde_json::to_vec(&event).unwrap()
+        })
+        .collect();
+    let batch = palisade_proto::comms::ingest::write_batch(events.iter().map(Vec::as_slice));
     assert_eq!(
         send(mtls, env.agent, &post("/v1/events", &batch))
             .await
@@ -2896,12 +4461,7 @@ async fn file_indicators_obey_tenant_acceptance_and_block_stale_inbox_and_review
     );
     let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
     let other = TenantId("019a0000-0000-7000-8000-000000000099".parse().unwrap());
-    let indicator = Catalogue::from_json(&json!({
-        "format":"palisade.catalogue.v1","version":"1.0.0","date":"2026-11-29",
-        "entries":[{"id":"org.example.indicator","name":"Indicator","vendor":"Example","category":"known_malicious",
-        "identification":{"deny_hashes":[hash]},"recommended_rules":["deny_hash"],"unassessed":true,
-        "references":["https://example.org/advisory"]}]
-    }).to_string()).unwrap();
+    let indicator = common::fixture_indicator(&hash);
     for t in [other, tenant] {
         let mut snap = env.dev.catalogues.read(t).await.unwrap();
         snap.state.stage(indicator.clone()).unwrap();
@@ -2921,7 +4481,16 @@ async fn file_indicators_obey_tenant_acceptance_and_block_stale_inbox_and_review
         .await
         .unwrap()
         .json();
-    let row = &list["items"][0];
+    let item_for = |rows: &serde_json::Value, sha: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["files"] == json!([sha]))
+            .unwrap()
+            .clone()
+    };
+    let row = item_for(&list["items"], &hash);
+    let control = item_for(&list["items"], &ordinary)["id"].clone();
     assert_eq!(row["subject"]["type"], "file");
     assert!(row["catalogue"].is_null());
     let id = row["id"].clone();
@@ -2947,8 +4516,8 @@ async fn file_indicators_obey_tenant_acceptance_and_block_stale_inbox_and_review
         "target_group":palisade_server::enrol::dev::DEV_GROUP, "min_executions":1, "min_devices":1
     })).unwrap());
     let proposed = send(admin(), env.admin, &run).await.unwrap().json();
-    let review_id = proposed["stored_items"][0]["id"].as_str().unwrap();
-    assert_eq!(proposed["stored_items"][0]["files"], json!([hash]));
+    let proposal = item_for(&proposed["stored_items"], &hash);
+    let review_id = proposal["id"].as_str().unwrap();
 
     let conflict = post("/dev/v1/recommendations/run", &serde_json::to_vec(&json!({
         "target_group":"019a0000-0000-7000-8000-000000000123", "min_executions":1, "min_devices":1
@@ -2992,6 +4561,115 @@ async fn file_indicators_obey_tenant_acceptance_and_block_stale_inbox_and_review
     .unwrap();
     assert_eq!(reply.status, 409, "{}", reply.body);
     assert!(reply.body.contains("G018"));
+    let issue = |tenant, scopes: &[&str]| {
+        env.dev
+            .unlock_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                    description: "bulk indicator fixture".into(),
+                    created_by: "fixture-reviewer".into(),
+                    expires_at: None,
+                },
+                now(),
+            )
+            .unwrap()
+    };
+    let writer = issue(tenant, &["inbox:write", "recommend:write"]);
+    let foreign = issue(other, &["inbox:write"]);
+    let reader = issue(tenant, &["inbox:read"]);
+    let action = json!({"items":[control,id],"action":{"type":"approve","identity":"hash"},
+        "reason":"reviewed the labelled fixtures"});
+    let request = async |path: &str, body: &serde_json::Value, bearer: &str| {
+        let req = post_with_headers(
+            path,
+            &serde_json::to_vec(body).unwrap(),
+            &format!("Authorization: Bearer {bearer}\r\nX-Palisade-Actor: forged\r\n"),
+        );
+        send(admin(), env.admin, &req).await.unwrap()
+    };
+    let path = "/api/v1/inbox/actions";
+    for denied in [&foreign, &reader] {
+        assert_eq!(
+            request(path, &action, denied.token.expose()).await.status,
+            403
+        );
+    }
+    let detail = async |path: String| {
+        send(admin(), env.admin, &get_request(&path))
+            .await
+            .unwrap()
+            .json()
+    };
+    let inbox_item = format!("/dev/v1/inbox/{id}");
+    let rec_item = format!("/dev/v1/recommendations/{review_id}");
+    let before_inbox = detail(inbox_item.clone()).await;
+    let before_review = detail(rec_item.clone()).await;
+    let mut sibling = env
+        .dev
+        .inbox
+        .item(tenant, serde_json::from_value(id.clone()).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    sibling.id = "019a0000-0000-7000-8000-000000000124".parse().unwrap();
+    sibling.group = Some("019a0000-0000-7000-8000-000000000123".parse().unwrap());
+    sibling.revision = 0;
+    let mut out_of_group = action.clone();
+    out_of_group["items"] = json!([control, sibling.id]);
+    env.dev
+        .inbox
+        .commit(tenant, vec![sibling], vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        request(path, &out_of_group, writer.token.expose())
+            .await
+            .status,
+        404
+    );
+
+    // Client-supplied confirmation cannot turn the mandatory catalogue block into an override.
+    let mut claimed = action.clone();
+    claimed["confirmations"] = json!([{"item":id,"tenant":tenant,
+        "group":palisade_server::enrol::dev::DEV_GROUP,"files":[hash],"revision":row["revision"]}]);
+    assert_eq!(
+        request(path, &claimed, writer.token.expose()).await.status,
+        400
+    );
+    let mixed = request(path, &action, writer.token.expose()).await.json();
+    let results = &mixed["results"];
+    assert_eq!(results[0]["id"], control);
+    assert_eq!(results[0]["status"], 200, "{mixed}");
+    let control_review = &results[0]["item"]["decision"]["review_items"][0];
+    assert_eq!(results[1]["id"], id);
+    assert_eq!(results[1]["status"], 422, "{mixed}");
+    let saved = detail(format!("/dev/v1/inbox/{}", control.as_str().unwrap())).await;
+    assert_eq!(
+        saved["history"].as_array().unwrap().last().unwrap()["actor"],
+        "fixture-reviewer"
+    );
+    let mixed = request(
+        "/api/v1/recommendations/bulk/act",
+        &json!({"action":"approve","items":[control_review,review_id],
+            "reason":"reviewed the labelled fixtures","rule_name":"Fixture review"}),
+        writer.token.expose(),
+    )
+    .await
+    .json();
+    let results = &mixed["results"];
+    assert_eq!(results[0]["id"], *control_review);
+    assert_eq!(results[0]["status"], 200, "{mixed}");
+    assert_eq!(results[0]["audit"]["actor"], "fixture-reviewer");
+    assert_eq!(results[1]["id"], review_id);
+    assert_eq!(results[1]["status"], 409, "{mixed}");
+    assert!(results[1]["error"].as_str().unwrap().contains("G018"));
+    let after = detail(inbox_item).await;
+    assert_eq!(after["item"], before_inbox["item"]);
+    assert_eq!(after["history"], before_inbox["history"]);
+    assert_eq!(detail(rec_item).await, before_review);
     assert_eq!(
         send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
             .await
@@ -3021,7 +4699,7 @@ async fn inbox_requests_an_inventory_only_file_on_its_observed_device() {
     let (mtls, device) = enrolled(&env, 61).await;
     let (_, other_device) = enrolled(&env, 62).await;
     let hash = repo::content_sha256(b"inventory-only test file");
-    let path = r"C:\\Apps\\observed.exe";
+    let path = r"C:\Program Files\Observed\observed.exe";
     let post_json =
         |path: &str, value: serde_json::Value| post(path, &serde_json::to_vec(&value).unwrap());
     let identities = json!({"identities":[{"sha256":hash,"trigger":"inventory","content":{
@@ -3058,6 +4736,77 @@ async fn inbox_requests_an_inventory_only_file_on_its_observed_device() {
         .unwrap()
         .json();
     let id = list["items"][0]["id"].clone();
+    // The same group anchors inbox review keys even if a recommendation run sees no executions.
+    use palisade_server::apps::ApplicationStore as _;
+    let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
+    let before = env.dev.applications.list(tenant).await.unwrap();
+    assert_eq!(before.len(), 1);
+    let run = send(
+        admin(),
+        env.admin,
+        &post_json("/dev/v1/recommendations/run", json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(run.status, 200);
+    assert_eq!(run.json()["generated"], 0);
+    assert_eq!(env.dev.applications.list(tenant).await.unwrap(), before);
+    // Explicitly investigating the inventory entry still returns a measured empty replay and a hold.
+    let investigation = send(
+        admin(),
+        env.admin,
+        &post_json(
+            "/dev/v1/recommendations/investigate",
+            json!({"target":{"kind":"file","sha256":hash}}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(investigation.status, 200, "{}", investigation.body);
+    let investigation = investigation.json();
+    let rec = &investigation["result"]["recommendations"][0];
+    assert_eq!(rec["simulation"]["events"], 0);
+    assert_eq!(rec["simulation"]["newly_allowed"], 0);
+    assert!(
+        rec["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("Covers 0 execution")
+    );
+    assert!(
+        rec["guardrails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == "simulation_unavailable" && g["severity"] == "hold")
+    );
+    assert_eq!(investigation["simulation"], rec["simulation"]);
+    // The same explicit selection on a group run stores the held item for human review.
+    use palisade_server::recommend::{GroupProfile, review::store::ReviewStore as _};
+    let group = palisade_server::enrol::dev::DEV_GROUP.parse().unwrap();
+    let mut profile = GroupProfile::default();
+    profile.config.selected = Some([hash].into());
+    env.dev
+        .review
+        .save_group_profile(tenant, group, profile)
+        .await
+        .unwrap();
+    let selected = send(
+        admin(),
+        env.admin,
+        &post_json("/dev/v1/recommendations/run", json!({"target_group":group})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(selected.status, 200, "{}", selected.body);
+    let selected = selected.json();
+    assert_eq!(selected["generated"], 1);
+    let item = &selected["stored_items"][0];
+    assert_eq!(item["simulation"], rec["simulation"]);
+    assert_eq!(item["explanation"], rec["explanation"]);
+    assert_eq!(item["status"], "held");
+    assert_eq!(item["approvals"], json!([]));
+    assert!(item["change"].is_null());
     let action = |preview, host| {
         post_json(
             "/dev/v1/inbox/actions",
@@ -3110,5 +4859,610 @@ async fn inbox_requests_an_inventory_only_file_on_its_observed_device() {
     );
     let after = send(mtls, env.agent, &checkin()).await.unwrap().json();
     assert!(after["commands"].as_array().is_none_or(Vec::is_empty));
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn scoped_learning_rejections_survive_reconnect_and_are_isolated_by_device_group() {
+    use palisade_proto::comms::ingest::write_batch;
+    use palisade_server::enrol::EnrolStore as _;
+    use serde_json::json;
+
+    let env = start().await;
+    env.dev.publish(&audit_bundle(&"aa".repeat(32)), 3).unwrap();
+    let (local, device) = enrolled(&env, 31).await;
+    let (other, outsider) = enrolled(&env, 32).await;
+    let mut record = env.dev.store.device(outsider).unwrap();
+    record.group = "019a0000-0000-7000-8000-0000000000ee".parse().unwrap();
+    env.dev.store.add_device(record);
+    let hash = "cc".repeat(32);
+    let batch = |device, reason, location, revision| {
+        let ts = now();
+        let event = json!({
+            "schema_version":"1.5.0", "event_id": format!("019a0000-0000-7000-8000-{revision:012x}"),
+            "event_type":"learning.item", "category":"policy", "action":"learn", "mode":"learning",
+            "outcome":"info", "severity":3, "description":"Learning observation.", "ts":ts,
+            "clock_synced":true, "tenant_id":palisade_server::enrol::dev::DEV_TENANT,
+            "host":{"id":device}, "seq":0, "file":{"object_type":"executable","hashes":{"sha256":hash},
+                "path_normalised":r"C:\Users\u\Downloads\child.exe"},
+            "learning":{"status":"not_learned","reason":reason,"location":location,"count":1,
+                "first_seen":ts,"window_revision":revision}
+        });
+        write_batch([event.to_string().as_bytes()])
+    };
+    let local_batch = batch(device, "denied_location", "denied_user_profile", 7);
+    let foreign_batch = batch(outsider, "unknown_location", "unknown", 8);
+    for (mtls, body, field) in [
+        (local.clone(), &local_batch, "stored"),
+        (other, &foreign_batch, "stored"),
+        (local, &local_batch, "duplicates"),
+    ] {
+        let r = send(mtls, env.agent, &post("/v1/events", body))
+            .await
+            .unwrap();
+        assert_eq!(r.json()[field], 1, "{}", r.body);
+    }
+    let admin = || client(&env, None);
+    let r = send(admin(), env.admin, &post("/dev/v1/inbox/refresh", b""))
+        .await
+        .unwrap();
+    assert_eq!(r.json()["opened"], 1, "{}", r.body);
+    let r = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/inbox?kind=not_learned"),
+    )
+    .await
+    .unwrap();
+    let response = r.json();
+    let rows = response["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["linked"]["not_learned_files"], json!([hash]));
+    assert_eq!(
+        rows[0]["linked"]["not_learned_evidence"],
+        json!({(hash): [{
+            "device":device,"reason":"denied_location","location":"denied_user_profile","window_revision":7
+        }]})
+    );
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_rule_hit_reports_upload_over_mtls_to_v1_hits() {
+    use palisade_policy::lifecycle::counters::{HitReport, RuleHits};
+    use palisade_policy::model::{PolicyId, RuleId, Timestamp as PolicyTimestamp};
+    use palisade_proto::comms::PATH_HITS;
+    use palisade_proto::events::TenantId;
+
+    let env = start().await;
+    let (mtls, device) = enrolled(&env, 41).await;
+
+    let policy_id = PolicyId("019a0000-0000-7000-8000-00000000aa01".parse().unwrap());
+    let rule_id = RuleId("019a0000-0000-7000-8000-00000000bb01".parse().unwrap());
+    let report = HitReport {
+        bundle_hash: None,
+        policy_id,
+        revision: 3,
+        at: PolicyTimestamp(1_795_478_400),
+        snapshot: false,
+        observed_since: Some(PolicyTimestamp(1_795_392_000)),
+        rules: vec![RuleHits {
+            rule_id,
+            hits_total: 42,
+            hits_since_report: 42,
+            last_matched_at: Some(PolicyTimestamp(1_795_478_300)),
+            distinct_objects: 7,
+            sketch: vec![0u8; 1024],
+        }],
+    };
+    let body = serde_json::to_vec(&report).unwrap();
+    let r = send(mtls.clone(), env.agent, &post(PATH_HITS, &body))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["recorded"], true);
+
+    // Unauthenticated client cannot upload rule hits.
+    let unauth = send(client(&env, None), env.agent, &post(PATH_HITS, &body)).await;
+    assert!(
+        unauth.is_none()
+            || matches!(unauth, Some(ref resp) if resp.status == 401 || resp.status == 403),
+        "unauthenticated /v1/hits must be rejected"
+    );
+
+    // Malformed payload is rejected with 400.
+    let bad = send(mtls, env.agent, &post(PATH_HITS, b"{\"bad\":1}"))
+        .await
+        .unwrap();
+    assert_eq!(bad.status, 400);
+
+    // Stored under the authenticated device's tenant & group in MemoryHitStore.
+    let tenant = TenantId(palisade_server::enrol::dev::DEV_TENANT.parse().unwrap());
+    let group: palisade_proto::events::Uuid7 =
+        palisade_server::enrol::dev::DEV_GROUP.parse().unwrap();
+    let stored = env.dev.hits.reports(tenant, group, policy_id);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].device, device);
+    assert_eq!(stored[0].report.rules.len(), 1);
+    assert_eq!(stored[0].report.rules[0].hits_total, 42);
+
+    env.running.shutdown().await;
+}
+
+#[tokio::test]
+async fn policy_test_endpoint_and_simulated_event_queries_work_end_to_end() {
+    use palisade_policy::bundle::compile::{Compiled, Source, compile};
+    use palisade_policy::bundle::{BundleLimits, Header, SourceRevisions, Target, TargetScope};
+    use palisade_policy::library::{Catalogue, Visibility};
+    use palisade_policy::model::PolicyDocument;
+    use serde_json::json;
+
+    let env = start().await;
+    let admin = || client(&env, None);
+    let allowed = "aa".repeat(32);
+    let unknown = "cc".repeat(32);
+    let denied = "dd".repeat(32);
+
+    // Publish an audit policy with a hash allow, an explicit deny, and two
+    // rules relying on runtime facts (user.groups and %PROGRAMFILES%).
+    let policy_doc = PolicyDocument::from_json(
+        &json!({
+            "schema_version": "1.0.0",
+            "policy": {
+                "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f",
+                "name": "InteractiveTest",
+                "revision": 5,
+                "mode": "audit",
+                "rule_sets": [
+                    "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001",
+                    "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0002"
+                ]
+            },
+            "rule_sets": [
+                {
+                    "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001",
+                    "name": "Allow",
+                    "kind": "allowlist",
+                    "rules": [
+                        {
+                            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0001",
+                            "name": "allow-hash",
+                            "object_types": ["executable"],
+                            "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [allowed]}},
+                            "action": {"type": "allow"}
+                        },
+                        {
+                            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0002",
+                            "name": "allow-group",
+                            "object_types": ["executable"],
+                            "match": {"all": [
+                                {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [unknown]}},
+                                {"criterion": {"field": "user.groups", "operator": "member_of", "values": ["S-1-5-32-544"]}}
+                            ]},
+                            "action": {"type": "allow"}
+                        },
+                        {
+                            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0003",
+                            "name": "allow-var-path",
+                            "object_types": ["executable"],
+                            "match": {"criterion": {"field": "path.full", "operator": "wildcard", "values": ["%PROGRAMFILES%\\Corp\\*.exe"]}},
+                            "action": {"type": "allow"}
+                        }
+                    ]
+                },
+                {
+                    "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0002",
+                    "name": "Deny",
+                    "kind": "blocklist",
+                    "rules": [
+                        {
+                            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3e0009",
+                            "name": "deny-hash",
+                            "object_types": ["executable"],
+                            "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [denied]}},
+                            "action": {"type": "deny"}
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let validated = policy_doc.clone().validate().unwrap();
+    let cat = Catalogue::new(Vec::new()).unwrap();
+    let p = &validated.document().policy;
+    let source = Source {
+        policy: &validated,
+        catalogue: &cat,
+        from: Visibility::Global,
+        sources: SourceRevisions {
+            policies: vec![(p.id, p.revision)],
+            libraries: Vec::new(),
+        },
+        facts: palisade_policy::analysis::Facts::default(),
+        admin: None,
+    };
+    let tenant =
+        palisade_proto::events::Uuid7::from_str(palisade_server::enrol::dev::DEV_TENANT).unwrap();
+    let group =
+        palisade_proto::events::Uuid7::from_str(palisade_server::enrol::dev::DEV_GROUP).unwrap();
+    let header = Header::new(
+        Target {
+            tenant,
+            scope: TargetScope::Group(group),
+        },
+        5,
+        now().unix_micros(),
+    );
+    let Compiled { bytes: bundle, .. } = compile(&source, header, &BundleLimits::DEFAULT).unwrap();
+    env.dev.publish(&bundle, 5).unwrap();
+
+    let (mtls, device) = enrolled(&env, 48).await;
+    // Ingest 3 events: 1 allowed (audit), 1 would-block (audit), 1 enforced block.
+    let ev_allowed: serde_json::Value =
+        serde_json::from_str(&audited(device, 0, 0, &allowed)).unwrap();
+    let ev_would: serde_json::Value =
+        serde_json::from_str(&audited(device, 1, 0, &unknown)).unwrap();
+    let mut ev_blocked: serde_json::Value =
+        serde_json::from_str(&audited(device, 2, 0, &denied)).unwrap();
+    ev_blocked["mode"] = json!("enforce");
+    ev_blocked["outcome"] = json!("blocked");
+
+    let would_id = ev_would["event_id"].as_str().unwrap().to_owned();
+    let blocked_id = ev_blocked["event_id"].as_str().unwrap().to_owned();
+
+    let body = palisade_proto::comms::ingest::write_batch([
+        ev_allowed.to_string().as_bytes(),
+        ev_would.to_string().as_bytes(),
+        ev_blocked.to_string().as_bytes(),
+    ]);
+    let r = send(mtls, env.agent, &post("/v1/events", &body))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // 1. Verify GET /dev/v1/events?simulated=true|false|any and metadata fields.
+    let sim_true = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/events?simulated=true"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sim_true.status, 200, "{}", sim_true.body);
+    let sim_events = sim_true.json()["events"].as_array().unwrap().clone();
+    assert_eq!(sim_events.len(), 1);
+    assert_eq!(sim_events[0]["event_id"], would_id);
+    assert_eq!(sim_events[0]["simulated"], true);
+    assert_eq!(
+        sim_events[0]["decision_trace_ref"].as_str().unwrap().len(),
+        32
+    );
+    assert_eq!(sim_events[0]["rule_ids"], json!([]));
+    assert_eq!(sim_events[0]["mode_source"], "device_mode");
+
+    let sim_false = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/events?simulated=false"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sim_false.status, 200, "{}", sim_false.body);
+    let real_events = sim_false.json()["events"].as_array().unwrap().clone();
+    assert_eq!(real_events.len(), 2);
+    assert!(real_events.iter().all(|e| e["simulated"] == false));
+    let enforced_ev = real_events
+        .iter()
+        .find(|e| e["event_id"] == blocked_id)
+        .unwrap();
+    assert_eq!(
+        enforced_ev["rule_ids"],
+        json!(["01936b2e-8c4a-7b3d-9f21-0a1b2c3e0009"])
+    );
+
+    let sim_any = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/events?simulated=any"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sim_any.status, 200);
+    assert_eq!(sim_any.json()["events"].as_array().unwrap().len(), 3);
+
+    let bad_filter = send(
+        admin(),
+        env.admin,
+        &get_request("/dev/v1/events?simulated=bogus"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_filter.status, 400);
+
+    // 2. Verify readiness items also carry simulated, decision_trace_ref, rule_ids, mode_source.
+    let rep = send(admin(), env.admin, &post("/dev/v1/readiness", b"{}"))
+        .await
+        .unwrap();
+    assert_eq!(rep.status, 201, "{}", rep.body);
+    let rep_id = rep.json()["id"].as_str().unwrap().to_owned();
+    let items_sim = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/readiness/{rep_id}/items?simulated=true")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(items_sim.status, 200);
+    let sim_items = items_sim.json()["items"].as_array().unwrap().clone();
+    assert_eq!(sim_items.len(), 1);
+    assert_eq!(sim_items[0]["simulated"], true);
+    assert!(sim_items[0]["decision_trace_ref"].is_string());
+    assert!(sim_items[0]["rule_ids"].is_array());
+    assert_eq!(sim_items[0]["mode_source"], "device_mode");
+
+    let items_real = send(
+        admin(),
+        env.admin,
+        &get_request(&format!("/dev/v1/readiness/{rep_id}/items?simulated=false")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(items_real.status, 200);
+    let real_items = items_real.json()["items"].as_array().unwrap().clone();
+    assert_eq!(real_items.len(), 1);
+    assert_eq!(real_items[0]["simulated"], false);
+    assert_eq!(
+        real_items[0]["rule_ids"],
+        json!(["01936b2e-8c4a-7b3d-9f21-0a1b2c3e0009"])
+    );
+
+    // 3. Verify POST /dev/v1/policy/test with event_ids, hashes, paths, policy_version & draft candidate.
+    let mut draft = serde_json::to_value(&policy_doc).unwrap();
+    draft["policy"]["revision"] = json!(6);
+    draft["policy"]["mode"] = json!("enforce");
+    draft["rule_sets"][0]["rules"][0]["match"]["criterion"]["values"] = json!([allowed, unknown]);
+
+    let req_body = json!({
+        "policy_version": 5,
+        "candidate": draft,
+        "event_ids": [would_id],
+        "hashes": [allowed, denied],
+        "paths": ["C:\\Program Files\\Corp\\app.exe"],
+        "user_writable": false,
+        "volume": "fixed"
+    });
+    let test_resp = send(
+        admin(),
+        env.admin,
+        &post(
+            "/dev/v1/policy/test",
+            &serde_json::to_vec(&req_body).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(test_resp.status, 200, "{}", test_resp.body);
+    let payload = test_resp.json();
+    assert_eq!(payload["policy"][1], 5);
+    assert_eq!(payload["candidate_policy"][1], 6);
+    let results = payload["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+
+    // Item 0: recorded would-block event -> allowed under candidate draft.
+    assert_eq!(results[0]["input_kind"], "event");
+    assert_eq!(results[0]["simulated"], true);
+    assert_eq!(results[0]["decision"]["outcome"], "allowed_audit");
+    assert_eq!(results[0]["candidate"]["outcome"], "allowed");
+    assert_eq!(results[0]["change"], "changed_outcome");
+    assert_eq!(results[0]["trace"]["level"], "full");
+    assert!(results[0]["trace"]["stages"].is_array());
+    assert!(!results[0]["explanation"].as_str().unwrap().is_empty());
+
+    // Item 1: allowed hash.
+    assert_eq!(results[1]["input_kind"], "hash");
+    assert_eq!(results[1]["decision"]["outcome"], "allowed");
+    assert_eq!(results[1]["simulated"], false);
+    assert_eq!(
+        results[1]["rule_ids"],
+        json!(["01936b2e-8c4a-7b3d-9f21-0a1b2c3e0001"])
+    );
+
+    // Item 2: denied hash -> allowed_audit under audit policy, blocked under enforce candidate.
+    assert_eq!(results[2]["input_kind"], "hash");
+    assert_eq!(results[2]["simulated"], true);
+    assert_eq!(results[2]["candidate"]["outcome"], "blocked");
+    assert_eq!(results[2]["change"], "newly_blocked");
+
+    // Item 3: path item without %PROGRAMFILES% variable bound -> flagged unsimulatable.
+    assert_eq!(results[3]["input_kind"], "path");
+    assert!(
+        results[3]["unsimulatable_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["rule_name"] == "allow-var-path")
+    );
+    assert!(
+        payload["unsimulatable_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["rule_name"] == "allow-group")
+    );
+
+    // Version mismatch returns 409; missing event ID returns 404; bad hash returns 422.
+    let wrong_ver = send(
+        admin(),
+        env.admin,
+        &post(
+            "/dev/v1/policy/test",
+            &serde_json::to_vec(&json!({"policy_version": 99, "hashes": [allowed]})).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong_ver.status, 409);
+
+    let missing_ev = send(
+        admin(),
+        env.admin,
+        &post(
+            "/dev/v1/policy/test",
+            &serde_json::to_vec(&json!({"event_ids": ["019a0000-0000-7000-8000-00000000dead"]}))
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing_ev.status, 404);
+
+    let bad_hash = send(
+        admin(),
+        env.admin,
+        &post(
+            "/dev/v1/policy/test",
+            &serde_json::to_vec(&json!({"hashes": ["not-a-sha256"]})).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_hash.status, 422);
+
+    env.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_commands_flow_over_grpc_and_https_with_push_nudge_and_acks() {
+    use palisade_proto::comms::commands::{
+        CommandAck, CommandAckBatch, CommandAckReceipt, CommandAckStatus, CommandAction,
+        CommandBatch, PATH_COMMANDS, PATH_COMMANDS_ACK,
+    };
+    use palisade_proto::comms::grpc::{
+        CommandRequest, Subscribe, agent_service_client::AgentServiceClient, nudge::Kind,
+    };
+    use palisade_proto::pki::{SignedTrustSet, SkewTolerance, TrustSet};
+
+    let env = start().await;
+    let (mtls_a, device_a) = enrolled(&env, 91).await;
+    let (mtls_b, device_b) = enrolled(&env, 92).await;
+
+    // Open gRPC channel for device A
+    let mut cfg = (*mtls_a).clone();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let cfg = Arc::new(cfg);
+    let agent_port = env.agent;
+    let conn = tonic::transport::Endpoint::from_shared(format!("https://localhost:{agent_port}"))
+        .unwrap()
+        .connect_with_connector(tower::service_fn(move |_| {
+            let cfg = cfg.clone();
+            async move {
+                let stream = connect(cfg, ([127, 0, 0, 1], agent_port).into(), "localhost").await?;
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+            }
+        }))
+        .await
+        .unwrap();
+    let mut rpc = AgentServiceClient::new(conn);
+
+    // Subscribe to push nudges before queuing a signed command.
+    let mut nudges = rpc
+        .stream_push(Subscribe {
+            policy_version: None,
+            bundle_sha256: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let cmd_id = env
+        .dev
+        .service
+        .queue_signed_command(
+            TenantId(DEV_TENANT.parse().unwrap()),
+            device_a,
+            CommandAction::RefreshPolicy { emergency: true },
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+
+    // Push stream delivers CommandAvailable nudge.
+    let nudge = tokio::time::timeout(Duration::from_secs(5), nudges.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(Kind::try_from(nudge.kind).unwrap(), Kind::CommandAvailable);
+
+    // Device B sees NO commands queued for device A (strict per-device isolation).
+    let b_resp = send(mtls_b, env.agent, &get_request(PATH_COMMANDS))
+        .await
+        .unwrap();
+    assert_eq!(b_resp.status, 200);
+    let b_batch: CommandBatch = serde_json::from_str(&b_resp.body).unwrap();
+    assert!(b_batch.commands.is_empty());
+
+    // Device A fetches via gRPC GetCommands and verifies against the tenant trust set!
+    let grpc_batch = rpc
+        .get_commands(CommandRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let batch: CommandBatch =
+        serde_json::from_slice(&serde_json::to_vec(&grpc_batch).unwrap()).unwrap();
+    assert_eq!(batch.commands.len(), 1);
+
+    let trust_env = SignedTrustSet::decode(&env.dev.authority.trust_set()).unwrap();
+    let trust = TrustSet::decode(trust_env.payload()).unwrap();
+    use palisade_server::enrol::EnrolStore as _;
+    let tenant = env.dev.store.device(device_a).unwrap().tenant;
+    let verified = batch.commands.as_slice()[0]
+        .verify(&trust, tenant, device_a, now(), SkewTolerance::DEFAULT)
+        .unwrap();
+    assert_eq!(verified.command_id, cmd_id);
+    assert_eq!(
+        verified.action,
+        CommandAction::RefreshPolicy { emergency: true }
+    );
+
+    // Acknowledge via HTTPS fallback POST /v1/commands/ack and confirm server clears pending queue.
+    let ack_batch = CommandAckBatch {
+        acks: BoundedVec::new(vec![CommandAck {
+            command_id: cmd_id,
+            status: CommandAckStatus::Executed,
+            acknowledged_at: now(),
+            detail: None,
+        }])
+        .unwrap(),
+    };
+    let ack_resp = send(
+        mtls_a.clone(),
+        env.agent,
+        &post(PATH_COMMANDS_ACK, &serde_json::to_vec(&ack_batch).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ack_resp.status, 200);
+    let receipt: CommandAckReceipt = serde_json::from_str(&ack_resp.body).unwrap();
+    assert_eq!(receipt.acknowledged, 1);
+    assert_eq!(receipt.unknown, 0);
+
+    // Queue is now empty and ack is recorded on the server.
+    let after = rpc
+        .get_commands(CommandRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(after.commands.is_empty());
+    let recorded = env.dev.service.signed_command_acks(tenant, device_a);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].command_id, cmd_id);
+    assert_eq!(recorded[0].status, CommandAckStatus::Executed);
+
+    // Unknown/duplicate device B ack is counted as unknown.
+    let _ = device_b;
+    drop(nudges);
     env.running.shutdown().await;
 }

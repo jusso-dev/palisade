@@ -358,12 +358,12 @@ fn versions_are_checked_before_fields() {
         Err(LoadError::UnsupportedSchemaVersion(_))
     ));
     assert!(matches!(
-        read("1.9.0"),
+        read("1.11.0"),
         Err(LoadError::NewerMinorVersion(_))
     ));
     for older_or_same in [
         "1.0.0", "1.0.1", "1.1.0", "1.1.7", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0",
-        "1.8.0",
+        "1.8.0", "1.9.0", "1.10.0",
     ] {
         assert!(
             matches!(read(older_or_same), Err(LoadError::Json(_))),
@@ -922,6 +922,10 @@ fn every_added_pointer_raises_the_minimum_version() {
                 value["process"] = serde_json::json!({"process_arch": "x64"});
                 "process_arch"
             }
+            ["process", "creator_key"] => {
+                value["process"] = serde_json::json!({"creator_key": "42-123"});
+                "creator_key"
+            }
             ["process", "emulated"] => {
                 value["process"] = serde_json::json!({"emulated": true});
                 "emulated"
@@ -958,6 +962,15 @@ fn every_added_pointer_raises_the_minimum_version() {
                 });
                 "aggregate"
             }
+            ["time_source"] => {
+                value["time_source"] = serde_json::json!("system");
+                "time_source"
+            }
+            ["local_ts"] => {
+                value["time_source"] = serde_json::json!("server_corrected");
+                value["local_ts"] = serde_json::json!("2026-11-24T03:15:22.123456Z");
+                "local_ts"
+            }
             [set] => {
                 value[*set] = serde_json::json!({});
                 *set
@@ -982,11 +995,69 @@ fn every_added_pointer_raises_the_minimum_version() {
                 value["native"] = serde_json::json!({"diagnostics": {"com_approved": false}});
                 "diagnostics"
             }
+            ["native", "diagnostics", field] => {
+                let sample = if *field == "exit_status" {
+                    serde_json::json!(0)
+                } else {
+                    serde_json::json!("x")
+                };
+                value["native"] = serde_json::json!({"diagnostics": { *field: sample }});
+                field
+            }
+            ["identity", "privileges"] => {
+                value["identity"] = serde_json::json!({"privileges": "SeDebugPrivilege"});
+                "privileges"
+            }
             ["agent", "losses"] => {
                 value["agent"] = serde_json::json!({
                     "losses": [{ "class": "allowed", "reason": "spool_full", "count": 1 }]
                 });
                 "losses"
+            }
+            ["agent", "chain_reset"] => {
+                value["agent"] = serde_json::json!({
+                    "chain_reset": {
+                        "reason": "reinstall",
+                        "key_spki_sha256": "00".repeat(32),
+                        "signature": "00".repeat(96)
+                    }
+                });
+                "chain_reset"
+            }
+            [
+                "agent",
+                field @ ("ingest_lag_records" | "ingest_queue_depth"),
+            ] => {
+                value["agent"] = serde_json::json!({ *field: 42 });
+                field
+            }
+            ["learning", "trigger"] => {
+                value["learning"] = serde_json::json!({
+                    "status": "learned", "location": "protected", "count": 1,
+                    "first_seen": "2026-11-24T03:15:22.123456Z",
+                    "trigger": {"at":"2026-11-24T03:15:22.123456Z", "index": 0}
+                });
+                "trigger"
+            }
+            ["learning", "written_by_window_process"] => {
+                value["learning"] = serde_json::json!({
+                    "status": "learned",
+                    "location": "protected",
+                    "count": 1,
+                    "first_seen": "2026-11-24T03:15:22.123456Z",
+                    "written_by_window_process": true
+                });
+                "written_by_window_process"
+            }
+            ["learning", "denied_location_exception"] => {
+                value["learning"] = serde_json::json!({
+                    "status": "learned",
+                    "location": "denied_user_profile",
+                    "count": 1,
+                    "first_seen": "2026-11-24T03:15:22.123456Z",
+                    "denied_location_exception": "catalogue_entry"
+                });
+                "denied_location_exception"
             }
             other => panic!("add a case for {other:?}"),
         };
@@ -1247,4 +1318,131 @@ fn mode_change_needs_a_1_6_label() {
         missing.validate().is_err(),
         "policy.mode_changed requires mode_change"
     );
+}
+
+#[test]
+fn server_corrected_time_and_chain_reset_validate_and_verify() {
+    use crate::pki::leaf_key::LeafKey;
+
+    let mut corrected = Event::from_json(
+        &with(serde_json::json!({
+            "schema_version": "1.9.0",
+            "time_source": "server_corrected",
+            "local_ts": "2026-11-24T03:20:22.123456Z",
+        }))
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(corrected.validate(), Ok(()));
+    assert_eq!(corrected.min_version(), V1_9);
+
+    // Missing local_ts fails validation.
+    corrected.local_ts = None;
+    assert!(corrected.validate().is_err());
+
+    // local_ts without server_corrected fails validation.
+    let mut stray = Event::from_json(
+        &with(serde_json::json!({
+            "schema_version": "1.9.0",
+            "time_source": "system",
+            "local_ts": "2026-11-24T03:20:22.123456Z",
+        }))
+        .to_string(),
+    )
+    .unwrap();
+    assert!(stray.validate().is_err());
+    stray.local_ts = None;
+    assert_eq!(stray.validate(), Ok(()));
+
+    // Signed ChainReset verifies with the issuing device key and rejects tampering.
+    let (key, _) = LeafKey::generate().unwrap();
+    let (other_key, _) = LeafKey::generate().unwrap();
+    let tenant = corrected.tenant_id;
+    let host = corrected.host.id;
+    let ts = corrected.ts;
+    let reason: Token = "reinstall".parse().unwrap();
+    let reset = ChainReset::sign(&key, tenant, host, 0, reason, Some(42), ts).unwrap();
+    assert!(reset.verify(key.public_key(), tenant, host, 0, ts));
+    assert!(!reset.verify(other_key.public_key(), tenant, host, 0, ts));
+    let mut tampered = reset.clone();
+    tampered.previous_seq = Some(43);
+    assert!(!tampered.verify(key.public_key(), tenant, host, 0, ts));
+
+    let reset_event = Event::from_json(
+        &with(serde_json::json!({
+            "schema_version": "1.9.0",
+            "event_type": "agent.chain_reset",
+            "category": "agent",
+            "action": "chain_reset",
+            "outcome": "info",
+            "severity": 7,
+            "agent": { "chain_reset": reset },
+        }))
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(reset_event.validate(), Ok(()));
+    assert_eq!(reset_event.min_version(), V1_9);
+}
+
+#[test]
+fn learning_v1_9_fields_require_1_9_label() {
+    let added: Vec<&str> = ADDED
+        .iter()
+        .filter(|(_, v)| *v == V1_9)
+        .map(|(p, _)| *p)
+        .collect();
+    assert!(added.contains(&"/learning/written_by_window_process"));
+    assert!(added.contains(&"/learning/denied_location_exception"));
+    let make = |version: &str, learning: serde_json::Value| {
+        Event::from_json(
+            &with(serde_json::json!({
+                "schema_version": version,
+                "event_type": "learning.item",
+                "category": "policy",
+                "action": "learn",
+                "outcome": "info",
+                "file": { "path": "C:\\Users\\u\\Downloads\\tool.exe" },
+                "learning": learning,
+            }))
+            .to_string(),
+        )
+    };
+    let good = serde_json::json!({
+        "status": "learned",
+        "learn_as": "hash_or_publisher",
+        "location": "denied_user_profile",
+        "ancestry": ["C:\\Windows\\System32\\msiexec.exe"],
+        "count": 1,
+        "first_seen": "2026-11-24T03:15:22.123456Z",
+        "window_revision": 7,
+        "written_by_window_process": true,
+        "denied_location_exception": "catalogue_entry",
+    });
+    let event = make("1.9.0", good.clone()).unwrap();
+    assert_eq!(event.validate(), Ok(()));
+    assert_eq!(event.min_version(), V1_9);
+    let mut old = event.clone();
+    old.schema_version = V1_8;
+    assert!(
+        old.validate().is_err(),
+        "a 1.8 label cannot carry 1.9 fields"
+    );
+    let again = Event::from_json(&event.to_canonical_json().unwrap()).unwrap();
+    assert_eq!(again, event);
+    let mut witnessed = good.clone();
+    witnessed["trigger"] = serde_json::json!({"at":good["first_seen"], "index":0});
+    assert!(
+        make("1.9.0", witnessed.clone())
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    let witnessed = make("1.10.0", witnessed).unwrap();
+    assert_eq!(witnessed.min_version(), V1_10);
+    assert_eq!(witnessed.validate(), Ok(()));
+    // `false` is rejected for flag fields; absent means false.
+    let mut bad_flag = good;
+    bad_flag["written_by_window_process"] = serde_json::json!(false);
+    assert!(make("1.9.0", bad_flag).is_err());
 }

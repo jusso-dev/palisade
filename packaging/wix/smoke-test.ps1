@@ -178,27 +178,36 @@ Check ((MsiProperty $NextMsi 'ProductCode') -ne (MsiProperty $CurrentMsi 'Produc
 Check ([version]$NewVersion -gt [version]$OldVersion) 'the upgrade package has the higher version'
 $hidden = (MsiProperty $CurrentMsi 'MsiHiddenProperties') -split ';'
 Check ($hidden -contains 'ENROLL_TOKEN') 'ENROLL_TOKEN is in MsiHiddenProperties'
+Check ($hidden -contains 'PROXYUSER') 'PROXYUSER is in MsiHiddenProperties'
+Check ($hidden -contains 'PROXYPASS') 'PROXYPASS is in MsiHiddenProperties'
 Check ($hidden -contains 'ALLOW_UNINSTALL') 'ALLOW_UNINSTALL is in MsiHiddenProperties'
 Check ($hidden -contains 'UNLOCK_TOKEN') 'UNLOCK_TOKEN is in MsiHiddenProperties'
-$files = MsiQuery $CurrentMsi 'SELECT `FileName` FROM `File`'
 # File names are stored as `short|long`.
+$rows = MsiQuery $CurrentMsi 'SELECT `FileName` FROM `File`'
+$files = @($rows | ForEach-Object { ($_ -split '\|', 2)[-1] })
 Check (@($files | Where-Object { $_ -match '\.pdb$' }).Count -eq 0) 'no PDB is packaged'
-# The watchdog (#56) is packaged, and its service registered, only once
-# the build ships its executable.
-$WatchdogShipped = @($files | Where-Object { $_ -match 'palisade-watchdog\.exe$' }).Count -eq 1
-Check ($files.Count -eq 3 + [int]$WatchdogShipped) "exactly the shipped executables are packaged ($($files -join ', '))"
+$expectedFiles = @('palisade-agent.exe', 'palisade-updater.exe', 'palisade-tray.exe', 'pal.exe')
+# Only the watchdog component is conditional in the package.
+$WatchdogShipped = $files -contains 'palisade-watchdog.exe'
+if ($WatchdogShipped) { $expectedFiles += 'palisade-watchdog.exe' }
+Check (@(Compare-Object $expectedFiles $files).Count -eq 0) "exactly the shipped executables are packaged ($($files -join ', '))"
 $ca = MsiQuery $CurrentMsi 'SELECT `Action` FROM `CustomAction`'
 # The service-control custom actions: recovery actions and the
 # failure-actions flag, for the agent and, when it is shipped, the watchdog.
 $serviceActions = @($ca | Where-Object { $_ -like 'Configure*Recovery*' })
-$unlockActions = @('UnlockForUninstall', 'UnlockForUpgrade')
-$types = @($ca | Where-Object { $serviceActions -notcontains $_ -and $_ -ne 'StashEnrollToken' -and $unlockActions -notcontains $_ } | ForEach-Object {
+$agentActions = @(
+  'SealGoldenImage', 'ImportBootstrapConfig', 'StageOfflinePolicy',
+  'StashEnrollToken', 'StashProxyAuth', 'KeepServiceTransport', 'UnlockCustomStore', 'AuthorizeRecoveryV2',
+  'UnlockForUninstall', 'DeregisterOnUninstall', 'PurgeDataOnUninstall',
+  'AuthorizeDowngrade', 'UnlockForUpgrade'
+)
+$types = @($ca | Where-Object { $serviceActions -notcontains $_ -and $agentActions -notcontains $_ } | ForEach-Object {
   (MsiQuery $CurrentMsi "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$_'")[0]
 })
-# Type 51 sets a property and type 19 shows an error and stops; every custom
-# action but the service-control ones, the token hand-over and the unlock
-# (#222) must be one of those.
-Check (@($types | Where-Object { ([int]$_ -band 0x3f) -notin 51, 19 }).Count -eq 0) "custom actions only set properties or stop with an error ($($ca -join ', '))"
+# Type 51 sets a property, type 35 sets a directory and type 19 shows an error
+# and stops; every custom action besides sc.exe and palisade-agent.exe hooks
+# must be one of those.
+Check (@($types | Where-Object { ([int]$_ -band 0x3f) -notin 51, 35, 19 }).Count -eq 0) "custom actions only set properties/directories or stop with an error ($($ca -join ', '))"
 $uiSearch = MsiQuery $CurrentMsi "SELECT ``Action`` FROM ``InstallUISequence`` WHERE ``Action`` = 'AppSearch'"
 Check ($uiSearch.Count -eq 0) 'the unelevated user-interface sequence does not read the protected settings key'
 # Every property-setting custom action (type 51) applies a kept setting or
@@ -242,27 +251,52 @@ Check ($stash.Count -eq 1 -and $stash[0] -eq '"[INSTALLFOLDER]palisade-agent.exe
 # 0x2000 hide target, 0x0800 no impersonation, 0x0400 deferred, 0x40
 # ignore exit code must be clear.
 Check ($stashType.Count -eq 1 -and ([int]$stashType[0] -band 0x2c40) -eq 0x2c00) "the token hand-over is deferred, as SYSTEM, checked, with a hidden target (type $stashType)"
-# The break-glass unlock (#222): the installed agent, with its target
+# The proxy credentials hand-over (#57): deferred, as SYSTEM, checked, hidden.
+$stashProxy = MsiQuery $CurrentMsi 'SELECT `Target` FROM `CustomAction` WHERE `Action` = ''StashProxyAuth'''
+$stashProxyType = MsiQuery $CurrentMsi 'SELECT `Type` FROM `CustomAction` WHERE `Action` = ''StashProxyAuth'''
+Check ($stashProxy.Count -eq 1 -and $stashProxy[0] -eq '"[INSTALLFOLDER]palisade-agent.exe" "--stash-proxy-auth=[PROXYUSER]:[PROXYPASS]"') "the proxy auth hand-over runs the installed agent ($stashProxy)"
+Check ($stashProxyType.Count -eq 1 -and ([int]$stashProxyType[0] -band 0x2c40) -eq 0x2c00) "the proxy auth hand-over is deferred, as SYSTEM, checked, with a hidden target (type $stashProxyType)"
+# The break-glass unlock (#222, #57): the installed agent, with its target
 # hidden. Removal's is deferred, as SYSTEM, and checks the exit code (a
-# refused token blocks it). The upgrade's is immediate, before
-# InstallInitialize (a deferred one before RemoveExistingProducts fails
-# the upgrade with error 2613), and ignores the exit code (an older agent
-# may not know the switch, and the service's stop gate is what blocks an
-# upgrade).
-foreach ($u in @(@{ Name = 'UnlockForUninstall'; Switch = '--unlock-uninstall'; Mask = 0x2c00 }, @{ Name = 'UnlockForUpgrade'; Switch = '--unlock-stop'; Mask = 0x2040 })) {
+# refused token blocks it). Downgrade's is immediate, before InstallInitialize,
+# and checks the exit code (an unsigned downgrade is always refused). The
+# upgrade's is immediate, before InstallInitialize (a deferred one before
+# RemoveExistingProducts fails the upgrade with error 2613), and ignores the
+# exit code (an older agent may not know the switch, and the service's stop
+# gate is what blocks an upgrade).
+foreach ($u in @(
+  @{ Name = 'UnlockForUninstall'; Switch = '--unlock-uninstall'; Mask = 0x2c00 },
+  @{ Name = 'AuthorizeDowngrade'; Switch = '--unlock-downgrade'; Mask = 0x2000 },
+  @{ Name = 'UnlockForUpgrade'; Switch = '--unlock-stop'; Mask = 0x2040 }
+)) {
   $target = MsiQuery $CurrentMsi "SELECT ``Target`` FROM ``CustomAction`` WHERE ``Action`` = '$($u.Name)'"
   $type = MsiQuery $CurrentMsi "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$($u.Name)'"
   Check ($target.Count -eq 1 -and $target[0] -eq "`"[INSTALLFOLDER]palisade-agent.exe`" $($u.Switch)=[UNLOCK_TOKEN]") "$($u.Name) runs the installed agent ($target)"
   Check ($type.Count -eq 1 -and ([int]$type[0] -band 0x2c40) -eq $u.Mask) "$($u.Name) has the expected scheduling and a hidden target (type $type)"
 }
 $binaries = MsiQuery $CurrentMsi 'SELECT `Name` FROM `Binary`'
-Check ($binaries.Count -eq 0) "no binary (custom action code) is embedded ($($binaries -join ', '))"
+Check ($binaries.Count -eq 1 -and $binaries[0] -eq 'KeepTransport') 'only the service settings migration script is embedded'
+foreach ($action in 'KeepServiceTransport', 'UnlockCustomStore', 'AuthorizeRecoveryV2') {
+  $type = MsiQuery $CurrentMsi "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$action'"
+  Check (($type[0] -band 0x047f) -eq 5) "$action is an immediate, checked JScript action"
+}
+
+$recoveryCondition = MsiQuery $CurrentMsi "SELECT ``Condition`` FROM ``InstallExecuteSequence`` WHERE ``Action`` = 'AuthorizeRecoveryV2'"
+Check ($recoveryCondition.Count -eq 1 -and $recoveryCondition[0] -eq 'PALISADE_RECOVERY') 'every recovery selector requires the checked installed verifier'
 
 # --- Refused before anything is installed ---------------------------------
 $r = Msiexec 'bad-mode' @('/i', "`"$CurrentMsi`"", 'MODE=strict')
 Check ($r.Code -eq 1603) 'an unknown MODE is refused'
 $r = Msiexec 'bad-url' @('/i', "`"$CurrentMsi`"", 'SERVER_URL=http://palisade.invalid')
 Check ($r.Code -eq 1603) 'a non-HTTPS SERVER_URL is refused'
+$r = Msiexec 'bad-custom-dir' @('/i', "`"$CurrentMsi`"", 'INSTALLDIR=C:\Temp\PalisadeCustom')
+Check ($r.Code -eq 1603) 'INSTALLDIR without ALLOWCUSTOMDIR=1 is refused'
+$r = Msiexec 'bad-telemetry' @('/i', "`"$CurrentMsi`"", 'TELEMETRYLEVEL=verbose')
+Check ($r.Code -eq 1603) 'an unknown TELEMETRYLEVEL is refused'
+$r = Msiexec 'bad-initial-mode' @('/i', "`"$CurrentMsi`"", 'INITIALMODE=enforce')
+Check ($r.Code -eq 1603) 'an unknown INITIALMODE is refused'
+$r = Msiexec 'bad-loglevel' @('/i', "`"$CurrentMsi`"", 'LOGLEVEL=loud')
+Check ($r.Code -eq 1603) 'an unknown LOGLEVEL is refused'
 Check ((Installed $UpgradeCode).Count -eq 0) 'nothing is installed after a refused install'
 
 # --- Install --------------------------------------------------------------
@@ -337,7 +371,7 @@ if ($WatchdogShipped) {
 }
 Check (((sc.exe qsidtype $Service) -join "`n") -match 'UNRESTRICTED') 'the service SID type is unrestricted'
 
-foreach ($name in 'palisade-agent.exe', 'palisade-tray.exe', 'pal.exe') {
+foreach ($name in $expectedFiles) {
   $file = Join-Path $InstallDir $name
   if ($name -eq 'palisade-tray.exe' -and $script:ServerCore) {
     Check (-not (Test-Path $file)) 'Server Core omits the notifier binary'
@@ -414,6 +448,23 @@ $state = Join-Path $DataDir 'policy\smoke-state.txt'
 Set-Content -Path $state -Value 'kept across upgrades'
 
 # --- Upgrade --------------------------------------------------------------
+$serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$Service"
+$customData = Join-Path $DataDir 'custom data'
+$transport = [ordered]@{
+  PALISADE_DATA_DIR = $customData
+  PALISADE_PROXY = 'http://proxy.invalid:3128'
+  NO_PROXY = 'localhost,.test'
+  PALISADE_CRYPTO_PROFILE = 'asd-strict'
+  PALISADE_TRANSPORT_TRUST = 'pinned'
+  PALISADE_REQUIRE_HARDWARE_KEY = 'true'
+}
+$block = @($transport.Keys | ForEach-Object { "$_=$($transport[$_])" })
+$block += @("PALISADE_REGCODE=$Canary", "PROXYPASS=$Canary", "UNRELATED=$Canary")
+New-ItemProperty -Path $serviceKey -Name Environment -PropertyType MultiString -Value @("PALISADE_PROXY=http://user:${Canary}@proxy.invalid:3128") -Force | Out-Null
+$r = Msiexec 'upgrade-invalid-transport' @('/i', "`"$NextMsi`"")
+Require ($r.Code -eq 1603) 'credential-bearing service proxy blocks replacement' $r
+NoCanary $r.Log 'invalid transport'
+Set-ItemProperty -Path $serviceKey -Name Environment -Value $block
 $r = Msiexec 'upgrade' @('/i', "`"$NextMsi`"")
 Require ($r.Code -eq 0) 'the upgrade succeeds' $r
 NoCanary $r.Log 'upgrade'
@@ -422,6 +473,11 @@ Check ($products.Count -eq 1) "one product is installed after the upgrade ($($pr
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $installedVersion = $installer.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $installer, @($products[0], 'VersionString'))
 Check ($installedVersion -eq $NewVersion) "the upgraded version is installed ($installedVersion)"
+foreach ($name in $transport.Keys) {
+  Check ((Setting $name) -ceq $transport[$name]) "the upgrade keeps service setting $name"
+}
+Check ($null -eq (RegValue $serviceKey 'Environment')) 'the replacement service receives no copied bootstrap block'
+Check ($null -eq (Setting 'PALISADE_REGCODE') -and $null -eq (Setting 'PROXYPASS') -and $null -eq (Setting 'UNRELATED')) 'only allowlisted transport settings migrate'
 Check ((Get-Content $state) -eq 'kept across upgrades') 'ProgramData state survives the upgrade'
 Check ((Test-Path $protected) -eq $tokenStored) 'an upgrade preserves whether a protected enrolment token exists'
 Check ((Setting 'ServerUrl') -eq 'https://palisade.invalid/') 'the upgrade keeps SERVER_URL'
@@ -435,6 +491,7 @@ Check ($r.Code -eq 1603) "a reinstall with a plain-HTTP SERVER_URL is refused ($
 Check ((Setting 'ServerUrl') -eq 'https://palisade.invalid/') 'the refused reinstall keeps SERVER_URL'
 $r = Msiexec 'reinstall-no-tray' @('/i', "`"$NextMsi`"", 'REINSTALL=ALL', 'REINSTALLMODE=amus', 'NO_TRAY=1')
 Require ($r.Code -eq 0) 'a reinstall with NO_TRAY=1 succeeds' $r
+Check ((Setting 'PALISADE_DATA_DIR') -ceq $customData -and (Setting 'NO_PROXY') -eq 'localhost,.test') 'repair retains migrated settings after the SCM block is gone'
 Check ($null -eq (RunValue)) 'a reinstall with NO_TRAY=1 removes the sign-in entry'
 $r = Msiexec 'reinstall-tray' @('/i', "`"$NextMsi`"", 'REINSTALL=ALL', 'REINSTALLMODE=amus', 'NO_TRAY=0')
 Require ($r.Code -eq 0) 'a reinstall with NO_TRAY=0 succeeds' $r
@@ -445,6 +502,11 @@ $r = Msiexec 'downgrade' @('/i', "`"$CurrentMsi`"")
 Check ($r.Code -eq 1603) "a downgrade is refused ($($r.Code))"
 Check ((Get-Content -Raw $r.Log) -match 'A newer version of Palisade is already installed') 'the downgrade log explains why'
 Check ((Installed $UpgradeCode).Count -eq 1 -and (Get-Service $Service).Status -eq 'Running') 'the refused downgrade changes nothing'
+$r = Msiexec 'downgrade-no-journal' @('/i', "`"$CurrentMsi`"", 'ALLOWDOWNGRADE=1', 'PALISADE_RECOVERY=019a0000-0000-7000-8000-000000000001')
+Check ($r.Code -eq 1603) "a recovery transaction without the locked journal is refused ($($r.Code))"
+$r = Msiexec 'downgrade-unsigned' @('/i', "`"$CurrentMsi`"", 'ALLOWDOWNGRADE=1')
+Check ($r.Code -eq 1603) "an unsigned ALLOWDOWNGRADE=1 downgrade is refused ($($r.Code))"
+Check ((Installed $UpgradeCode).Count -eq 1 -and (Get-Service $Service).Status -eq 'Running') 'the refused unsigned downgrade changes nothing'
 
 # --- Repair ---------------------------------------------------------------
 Remove-Item (Join-Path $InstallDir 'pal.exe')
@@ -486,8 +548,11 @@ Check ([bool]((MachinePath) -split ';' | Where-Object { $_.TrimEnd('\') -eq $Ins
 # upgrade must still succeed (a deferred unlock before the old version's
 # removal failed every such upgrade with error 2613), and the token must
 # stay out of the log like the enrolment token.
+New-Item -ItemType Directory -Force -Path $customData | Out-Null
+New-ItemProperty -Path $serviceKey -Name Environment -PropertyType MultiString -Value @("PALISADE_DATA_DIR=$customData") -Force | Out-Null
 $r = Msiexec 'upgrade-offline' @('/i', "`"$NextMsi`"", "UNLOCK_TOKEN=$Canary")
 Require ($r.Code -eq 0) 'upgrading the offline install with an unlock token succeeds' $r
+Check ((Setting 'PALISADE_DATA_DIR') -ceq $customData) 'offline upgrade redeems the grant against the custom store'
 Check ((Setting 'SkipEnroll') -eq '1' -and (Setting 'Mode') -eq 'enforce' -and $null -eq (RunValue)) 'the upgrade keeps SKIP_ENROLL, MODE and NO_TRAY'
 # A repair with the basic user interface. Windows Installer runs the
 # user-interface sequence only for reduced and full UI, which need a

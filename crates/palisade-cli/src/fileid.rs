@@ -22,6 +22,7 @@ use palisade_fileid::identity::{
 };
 use serde_json::{Value, json};
 
+use crate::local_file::read_bounded;
 use crate::output::{Format, escape, render};
 
 /// How deep `--recursive` goes.
@@ -624,7 +625,7 @@ fn inspect(
     let meta = fs::metadata(path)
         .map_err(|e| Failure::Runtime(format!("cannot read {}: {e}", path.display())))?;
     if !meta.is_dir() {
-        let id = identity::identify_with_parallel_hashes(path, tiers, &ctx)
+        let id = inspect_identity(path, tiers, &ctx, true)
             .map_err(|e| Failure::Runtime(format!("{}: {e}", path.display())))?;
         print(&render(&to_value(&id), format, walk_opts.include_ads));
         // A record with errors is printed in full, but the run did not
@@ -648,6 +649,74 @@ fn inspect(
     ))
 }
 
+/// The unconfigured Windows diagnostic discovers candidate catalogs for the
+/// opened file but grants no trust to their signers. An explicitly configured
+/// trust context continues to use exactly its caller-supplied inputs.
+fn inspect_identity(
+    path: &Path,
+    tiers: Tiers,
+    ctx: &IdentityContext<'_>,
+    parallel_hashes: bool,
+) -> Result<FileIdentity, identity::IdentifyError> {
+    #[cfg(windows)]
+    if tiers.contains(Tier::Trust) && ctx.catalogs.is_none() && ctx.code_trust.anchors().is_empty()
+    {
+        use palisade_fileid::win::{file::open_for_hashing, trust::catalog_candidates};
+        if !fs::metadata(path)
+            .map_err(identity::IdentifyError::Open)?
+            .is_file()
+        {
+            return Err(identity::IdentifyError::NotAFile);
+        }
+        let mut file = open_for_hashing(path).map_err(identity::IdentifyError::Open)?;
+        let metadata = file.metadata().map_err(identity::IdentifyError::Open)?;
+        if !metadata.is_file() {
+            return Err(identity::IdentifyError::NotAFile);
+        }
+        let result = if metadata.len() > ctx.hash_options.max_hash_size {
+            None
+        } else {
+            Some(catalog_candidates(&mut file).and_then(|paths| {
+                let mut builder = CatalogStoreBuilder::new(StoreLimits::default());
+                for path in paths {
+                    let report = builder.add_file(CatalogSource::System, &path);
+                    if report.valid == 0 || !report.errors.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "cannot verify the registered catalog's signed contents",
+                        ));
+                    }
+                }
+                Ok(builder.build())
+            }))
+        };
+        let context = IdentityContext {
+            catalogs: result.as_ref().and_then(|res| res.as_ref().ok()),
+            ..ctx.clone()
+        };
+        let mut record = identity::identify_open_with_hash_workers(
+            path,
+            &mut file,
+            tiers,
+            &context,
+            parallel_hashes,
+        )?;
+        if let Some(Err(error)) = result {
+            record.errors.push(identity::IdentityError {
+                tier: Tier::Trust,
+                code: "system_catalog_lookup",
+                message: error.to_string(),
+            });
+        }
+        return Ok(record);
+    }
+    if parallel_hashes {
+        identity::identify_with_parallel_hashes(path, tiers, ctx)
+    } else {
+        identify(path, tiers, ctx)
+    }
+}
+
 /// Identifies each file, printing one record per line, and failure records
 /// for the files that could not be read.
 fn inspect_many(
@@ -660,7 +729,7 @@ fn inspect_many(
     let mut failed = false;
     for file in files {
         match file {
-            Ok(file) => match identify(&file, tiers, ctx) {
+            Ok(file) => match inspect_identity(&file, tiers, ctx, false) {
                 Ok(id) => {
                     failed |= !id.errors.is_empty();
                     print(&render(&to_value(&id), format, true));
@@ -724,7 +793,7 @@ fn inspect_streams(
         name.push(":");
         name.push(&stream.name);
         let path = PathBuf::from(name);
-        match identify(&path, tiers, ctx) {
+        match inspect_identity(&path, tiers, ctx, false) {
             Ok(sid) => {
                 failed |= !sid.errors.is_empty();
                 print(&render(&to_value(&sid), format, true));
@@ -1028,38 +1097,6 @@ fn certs_of(path: &Path, which: Which) -> Result<Extraction, String> {
         Which::Root => CertSelection::Root,
     };
     extract_certificates(&bytes, selection).map_err(|e| e.to_string())
-}
-
-/// Reads a regular file of at most `limit` bytes through one handle. The
-/// handle is opened without blocking (a FIFO cannot hang the read) and must
-/// be a regular file; the length is checked on that handle and the read is
-/// bounded, so a file that grows, or a device that reports length 0,
-/// cannot exceed `limit`.
-fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path).map_err(|e| e.to_string())?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err("not a regular file".to_owned());
-    }
-    if meta.len() > limit {
-        return Err(format!("{} bytes is over the limit of {limit}", meta.len()));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != meta.len() {
-        return Err("the file changed while it was read".to_owned());
-    }
-    Ok(bytes)
 }
 
 // ---------------------------------------------------------------------------

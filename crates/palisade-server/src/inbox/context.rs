@@ -1,52 +1,8 @@
 //! Learning results and approval requests carry file hashes. Joins preserve one row per subject.
-use super::{EvidenceSource, Item, Kind, scan::Scan};
-use crate::apps::{Evidence, FileFacts, FileKind, Sighting};
+use super::{EvidenceSource, Item, Kind, NotLearnedEvidence, scan::Scan};
 use crate::recommend::review;
-use palisade_proto::events::{
-    DeviceType, Event, EventType, LearningStatus, ObjectType, Sha256Hex, Uuid7,
-};
+use palisade_proto::events::{Event, EventType, LearningStatus, Sha256Hex, Uuid7};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// A learning observation is a sighting. Counting it as a run would invent execution history.
-pub(super) fn add_learning_sighting(evidence: &mut Evidence, event: &Event) {
-    let (EventType::LearningItem, Some(learning), Some(file)) =
-        (event.event_type, &event.learning, &event.file)
-    else {
-        return;
-    };
-    let Some(hash) = file.hashes.sha256 else {
-        return;
-    };
-    evidence.add_sighting(
-        hash,
-        Sighting {
-            device: event.host.id,
-            path: file
-                .path_normalised
-                .as_ref()
-                .or(file.path.as_ref())
-                .map(|p| p.as_str().to_owned()),
-            fixed_volume: file.device_type.map(|v| v == DeviceType::Fixed),
-            user_writable: file.user_writable_location,
-            first_seen: Some(learning.first_seen),
-        },
-    );
-    let (kind, script_kind) = match file.object_type {
-        Some(ObjectType::Executable) => (FileKind::Exe, None),
-        Some(ObjectType::Library) => (FileKind::Dll, None),
-        Some(ObjectType::Driver) => (FileKind::Driver, None),
-        Some(ObjectType::Installer) => (FileKind::Installer, None),
-        Some(ObjectType::PackagedApp) => (FileKind::Package, None),
-        Some(ObjectType::Script(kind)) => (FileKind::Script, Some(kind.as_str().to_owned())),
-        _ => return,
-    };
-    evidence.files.entry(hash).or_insert_with(|| FileFacts {
-        sha256: Some(hash),
-        kind: Some(kind),
-        script_kind,
-        ..FileFacts::default()
-    });
-}
 
 pub(super) fn link_events(scan: &mut Scan, events: &[Event]) {
     let mut learning = BTreeMap::new();
@@ -61,9 +17,9 @@ pub(super) fn link_events(scan: &mut Scan, events: &[Event]) {
             let order = (event.ts, event.event_id);
             let latest = learning
                 .entry((hash, event.host.id))
-                .or_insert((order, result.status));
+                .or_insert((order, result));
             if order > latest.0 {
-                *latest = (order, result.status);
+                *latest = (order, result);
             }
         }
         if let Some(id) = event.approval.as_ref().and_then(|a| a.request_id) {
@@ -71,18 +27,31 @@ pub(super) fn link_events(scan: &mut Scan, events: &[Event]) {
         }
     }
     let learning_files: BTreeSet<_> = learning.keys().map(|(hash, _)| *hash).collect();
-    let not_learned: BTreeSet<_> = learning
-        .into_iter()
-        .filter(|(_, (_, status))| *status == LearningStatus::NotLearned)
-        .map(|((hash, _), _)| hash)
-        .collect();
+    let mut not_learned = BTreeMap::<_, Vec<_>>::new();
+    for ((hash, device), (_, result)) in learning {
+        if result.status == LearningStatus::NotLearned {
+            not_learned
+                .entry(hash)
+                .or_default()
+                .push(NotLearnedEvidence {
+                    device,
+                    window_revision: result.window_revision,
+                    location: result.location.clone(),
+                    reason: result.reason.clone(),
+                });
+        }
+    }
     for c in &mut scan.candidates {
-        c.linked.not_learned_files = c
+        c.linked.not_learned_evidence = c
             .files
             .iter()
-            .filter(|f| not_learned.contains(f))
-            .copied()
+            .filter_map(|hash| {
+                not_learned
+                    .get(hash)
+                    .map(|records| (*hash, records.clone()))
+            })
             .collect();
+        c.linked.not_learned_files = c.linked.not_learned_evidence.keys().copied().collect();
         for hash in &c.dimensions.files {
             if learning_files.contains(hash) {
                 c.dimensions.sources.insert(EvidenceSource::Learning);

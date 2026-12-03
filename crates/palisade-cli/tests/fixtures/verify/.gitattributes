@@ -1,0 +1,2 @@
+# The attested SHA-256 covers the exact bytes, including the final LF.
+*.cdx.json text eol=lf

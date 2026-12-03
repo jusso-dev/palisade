@@ -24,7 +24,7 @@
 //!
 //! # Imported baselines are weaker
 //!
-//! An offline scan is unsigned (#73), so a baseline imported from one
+//! An offline scan (#73) is outside the enrolled agent trust boundary. A baseline imported from one
 //! carries the offline-scan confidence (60, below the agent's 100), never
 //! records a trusted signer, and its proposals are never auto-approvable:
 //! [`source`] holds every one of them for review.
@@ -39,11 +39,17 @@
 //! baselines and drift results built from one. A full per-device
 //! inventory report from the agent is a follow-up.
 
+pub mod assignment;
 pub mod drift;
+mod live;
+mod pdf;
 pub mod routes;
+pub(crate) mod scheduled;
 pub mod signed;
+pub mod simulation;
 pub mod source;
 pub mod store;
+pub(crate) mod transfer;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -73,7 +79,7 @@ pub enum BaselineSource {
     /// (#68 `--seal-image`). The server cannot see the seal yet, so this is
     /// a label on a device snapshot, with the same confidence.
     TemplateImage,
-    /// An imported offline scan (#73). Unsigned: never trusted on its own.
+    /// An imported offline scan (#73), always subject to manual review.
     OfflineScan,
 }
 
@@ -172,6 +178,7 @@ impl InventoryFile {
             fixed_volume: None,
             user_writable: None,
             executed: false,
+            blocked: false,
         }
     }
 }
@@ -237,6 +244,8 @@ pub struct InventoryFile {
     pub user_writable: Option<bool>,
     /// It ran or loaded on the device.
     pub executed: bool,
+    /// Policy blocked or would-block an execution attempt of this file on the device.
+    pub blocked: bool,
 }
 
 /// What one device holds.
@@ -248,14 +257,16 @@ pub struct Inventory {
     pub name: Option<String>,
     /// Its group, when enrolled.
     pub group: Option<Uuid7>,
+    /// Its CPU architecture, when known (for example `x64` or `arm64`).
+    pub arch: Option<String>,
     /// Its files.
     pub files: Vec<InventoryFile>,
     /// The list is known to be incomplete (see the module docs).
     pub partial: bool,
 }
 
-/// The inventory an offline scan describes. Its identities are unsigned,
-/// so no file gets a trusted signer, and every file is unexecuted. A scan
+/// The inventory an offline scan describes. Its identities are reported evidence.
+/// Every file is unexecuted and any reported signer is untrusted. A scan
 /// that was cut short or had entries rejected is partial: the rejected
 /// files are on the device but not in the list.
 #[must_use]
@@ -280,6 +291,7 @@ pub fn scan_inventory(tenant: palisade_proto::events::TenantId, scan: &Scan) -> 
                 fixed_volume: None,
                 user_writable: None,
                 executed: false,
+                blocked: false,
                 facts,
             })
         })
@@ -288,8 +300,9 @@ pub fn scan_inventory(tenant: palisade_proto::events::TenantId, scan: &Scan) -> 
         device,
         name: Some(scan.device.name.clone()),
         group: None,
+        arch: scan.device.arch.clone(),
         files,
-        partial: scan.outcome.truncated || scan.outcome.rejected_total > 0,
+        partial: scan.partial || scan.outcome.truncated || scan.outcome.rejected_total > 0,
     }
 }
 
@@ -564,7 +577,7 @@ pub struct Baseline {
     pub created_at: Timestamp,
     /// Who made it.
     pub created_by: String,
-    /// The SHA-256 of its entries ([`digest`]). Not signed yet.
+    /// The SHA-256 of its entries ([`digest`]), authenticated on signed export.
     pub digest: Sha256Hex,
     /// How far it is trusted ([`BaselineSource::confidence`]).
     pub confidence: u8,
@@ -599,6 +612,28 @@ impl Baseline {
             partial: self.partial,
             entries: self.entries.len() as u64,
         }
+    }
+
+    /// Validates that this baseline's recorded architecture (if present) is
+    /// compatible with `target_arch` (if present) (#481).
+    ///
+    /// # Errors
+    ///
+    /// [`signed::ArchMismatch`] when both architectures are present and differ
+    /// after normalisation.
+    pub fn validate_arch(&self, target_arch: Option<&str>) -> Result<(), signed::ArchMismatch> {
+        signed::validate_arch_assignment(self.arch.as_deref(), target_arch)
+    }
+
+    /// Returns the known-good file SHA-256 set for `ReferenceOnly`
+    /// recommendation friction lowering (`G013`), or `None` if the baseline
+    /// was not collected by an enrolled agent (#481).
+    #[must_use]
+    pub fn known_good_hashes(&self) -> Option<BTreeSet<Sha256Hex>> {
+        if !self.source.agent_collected() {
+            return None;
+        }
+        Some(self.entries.iter().map(|e| e.sha256).collect())
     }
 }
 
@@ -745,7 +780,10 @@ pub fn capture(c: &Capture<'_>, inventory: &Inventory) -> Result<Baseline, Basel
         source_ref: c.source_ref.clone(),
         os: check_opt("the OS", c.meta.os.as_deref())?,
         os_build: check_opt("the OS build", c.meta.os_build.as_deref())?,
-        arch: check_opt("the architecture", c.meta.arch.as_deref())?,
+        arch: check_opt(
+            "the architecture",
+            c.meta.arch.as_deref().or(inventory.arch.as_deref()),
+        )?,
         tags,
         created_at: c.at,
         created_by,
@@ -755,6 +793,55 @@ pub fn capture(c: &Capture<'_>, inventory: &Inventory) -> Result<Baseline, Basel
         filter: c.filter.clone(),
         entries,
     })
+}
+
+/// Captures a device-local implicit baseline from a device's initial-scan
+/// inventory, matching [`signed::BaselineUsageMode::Implicit`] (#69, #481).
+///
+/// The baseline is tagged `"implicit"`, attributed to [`BaselineSource::DeviceSnapshot`],
+/// and records the device's architecture when present on `inventory`.
+///
+/// # Errors
+///
+/// [`BaselineError`] when the inventory is empty after filtering, exceeds
+/// [`MAX_ENTRIES`], or `by` is invalid text.
+pub fn capture_implicit(
+    id: Uuid7,
+    inventory: &Inventory,
+    at: Timestamp,
+    by: &str,
+    filter: &Filter,
+) -> Result<Baseline, BaselineError> {
+    let label = inventory
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || format!("implicit:{}", inventory.device.0),
+            |name| format!("implicit:{name}"),
+        );
+    let meta = Meta {
+        name: label.chars().take(MAX_TEXT_CHARS).collect(),
+        description: Some("Device-local initial-scan implicit baseline".to_owned()),
+        os: None,
+        os_build: None,
+        arch: inventory.arch.clone(),
+        tags: vec!["implicit".to_owned()],
+    };
+    capture(
+        &Capture {
+            id,
+            version: 1,
+            meta: &meta,
+            source: BaselineSource::DeviceSnapshot,
+            source_ref: inventory.device.0.to_string(),
+            at,
+            by,
+            filter,
+        },
+        inventory,
+    )
 }
 
 /// The size and Authenticode SHA-256 a stored identity records, which
@@ -846,6 +933,7 @@ pub fn device_inventory(
         add(x.sha256, None, None);
     }
     let ran: BTreeSet<Sha256Hex> = mine().filter(|x| !x.prevented).map(|x| x.sha256).collect();
+    let blocked: BTreeSet<Sha256Hex> = mine().filter(|x| x.blocked).map(|x| x.sha256).collect();
     // A path-less record only stands for a hash no location is known for.
     let located: BTreeSet<Sha256Hex> = files
         .keys()
@@ -855,11 +943,13 @@ pub fn device_inventory(
     files.retain(|(sha, p), _| p.is_some() || !located.contains(sha));
     for ((sha, _), f) in &mut files {
         f.executed = ran.contains(sha);
+        f.blocked = blocked.contains(sha);
     }
     Inventory {
         device,
         name,
         group,
+        arch: None,
         files: files.into_values().collect(),
         partial: true,
     }
@@ -880,6 +970,24 @@ pub fn full_device_inventory(
     evidence: &crate::apps::Evidence,
     identity: &dyn Fn(&Sha256Hex) -> Option<palisade_proto::comms::repo::IdentityContent>,
 ) -> Inventory {
+    Inventory {
+        device,
+        name,
+        group,
+        arch: None,
+        files: uploaded_files(device, &snapshot.files, evidence, identity),
+        partial: !snapshot.complete,
+    }
+}
+
+// Apply the same identity and execution evidence to a whole snapshot or just
+// the live rows touched since a cached report.
+fn uploaded_files(
+    device: HostId,
+    entries: &[crate::enrol::DeviceInventoryEntry],
+    evidence: &crate::apps::Evidence,
+    identity: &dyn Fn(&Sha256Hex) -> Option<palisade_proto::comms::repo::IdentityContent>,
+) -> Vec<InventoryFile> {
     let mut known: BTreeMap<Sha256Hex, InventoryFile> = BTreeMap::new();
     let ran: BTreeSet<Sha256Hex> = evidence
         .executions
@@ -887,8 +995,14 @@ pub fn full_device_inventory(
         .filter(|x| x.device == device && !x.prevented)
         .map(|x| x.sha256)
         .collect();
-    let mut files = Vec::with_capacity(snapshot.files.len());
-    for entry in &snapshot.files {
+    let blocked: BTreeSet<Sha256Hex> = evidence
+        .executions
+        .iter()
+        .filter(|x| x.device == device && x.blocked)
+        .map(|x| x.sha256)
+        .collect();
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
         let base = known.entry(entry.sha256).or_insert_with(|| {
             let mut f = InventoryFile::new(entry.sha256);
             if let Some(c) = identity(&entry.sha256) {
@@ -911,15 +1025,10 @@ pub fn full_device_inventory(
         f.fixed_volume = entry.fixed_volume;
         f.user_writable = entry.user_writable;
         f.executed = ran.contains(&entry.sha256);
+        f.blocked = blocked.contains(&entry.sha256);
         files.push(f);
     }
-    Inventory {
-        device,
-        name,
-        group,
-        files,
-        partial: !snapshot.complete,
-    }
+    files
 }
 
 #[cfg(test)]

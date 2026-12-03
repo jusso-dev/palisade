@@ -242,3 +242,61 @@ pub(crate) fn test_context(name: &'static str) -> (SubsystemContext, impl FnOnce
         stop_tx.send_replace(Some(Instant::now()));
     })
 }
+
+/// Test harness controller paired with [`SubsystemContext::for_test`].
+#[cfg(test)]
+pub(crate) struct TestControl {
+    ready_rx: watch::Receiver<bool>,
+    stop_tx: watch::Sender<Option<Instant>>,
+    events: broadcast::Sender<HostEvent>,
+}
+
+#[cfg(test)]
+impl TestControl {
+    /// Waits until the subsystem calls [`SubsystemContext::set_ready`].
+    pub(crate) async fn wait_ready(&self) {
+        let mut rx = self.ready_rx.clone();
+        let _ = rx.wait_for(|ready| *ready).await;
+    }
+
+    /// Signals the subsystem to stop immediately.
+    pub(crate) fn stop(&self) {
+        self.stop_tx.send_replace(Some(Instant::now()));
+    }
+
+    /// Returns a handle for publishing [`HostEvent`]s to the subsystem.
+    pub(crate) fn host_events(&self) -> TestHostEvents {
+        TestHostEvents(self.events.clone())
+    }
+}
+
+/// Publisher handle returned by [`TestControl::host_events`].
+#[cfg(test)]
+pub(crate) struct TestHostEvents(broadcast::Sender<HostEvent>);
+
+#[cfg(test)]
+impl TestHostEvents {
+    /// Publishes `event` to all subscribed receivers.
+    pub(crate) fn publish(&self, event: HostEvent) {
+        let _ = self.0.send(event);
+    }
+}
+
+#[cfg(test)]
+impl SubsystemContext {
+    /// Creates a test context with readiness, stop, and host-event controls.
+    pub(crate) fn for_test() -> (Self, TestControl) {
+        let (ready_tx, ready_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(None);
+        let (events, _) = broadcast::channel(32);
+        let ctx = Self::new("test", ready_tx, stop_rx, events.clone());
+        (
+            ctx,
+            TestControl {
+                ready_rx,
+                stop_tx,
+                events,
+            },
+        )
+    }
+}

@@ -38,6 +38,110 @@ certificate. It reports every problem at once, prints placement warnings (see
 [Overlay deployments](#overlay-deployments)), and prints the effective configuration as JSON
 with secret files shown by path only.
 
+## Offline application folder capture
+
+Scan the same absolute directory on the packaging device before and after a
+change. It may contain several applications. Each invocation prints its own
+scan-key SHA-256. Keep those fingerprints with the corresponding archives.
+
+```text
+pal scan "C:\Apps" --device PACKAGER --out before.palscan
+pal scan "C:\Apps" --device PACKAGER --out after.palscan
+palisade-server capture-folder after.palscan --key-sha256 <after-pin> --root "C:\Apps\Billing" --name Billing --before before.palscan --before-key-sha256 <before-pin>
+```
+
+The offline command writes JSON containing the application, its
+`palisade.capture.v1` definition, duplicate file paths and the rescan.
+Omit both `--before` options for a single capture. Add `--csv` to export
+the comparison, or `--flat` to include only immediate children. An
+absolute UNC share path works when the scanner can read the share.
+
+Membership covers identified programs, DLLs, drivers, scripts, Windows
+installers and app packages under the selected root. Background changes
+outside it are excluded. Every qualifying file inside it is in scope,
+regardless of which process wrote it. The command compares observations
+by relative path. Scan the entire selected folder in both runs because
+scan archives carry file entries and a partial flag, without a list
+of scan roots. A missing row means the later archive did not observe that
+path. Importing the resulting definition or changing policy is a separate
+administrative operation.
+
+To reproduce the EXE/DLL install and patch check with MinGW-w64 installed:
+
+```sh
+cargo build --locked -p palisade-cli -p palisade-server
+python3 .github/scripts/folder-capture-roundtrip.py --pal target/debug/pal --server target/debug/palisade-server
+```
+
+## Capture an installer process tree offline
+
+Finish a signed baseline scan of the packaging folder. Run the installer,
+record the UTC session end, then scan the same folder again. Keep the two
+scan key fingerprints. Export canonical Palisade events for that device and
+time window from a trusted event store, for example the development server's
+`events.jsonl`. Supply the enrolled host ID and the installer's
+`process.process_key` from its `process.created` record.
+
+```text
+palisade-server capture-install after.palscan --key-sha256 <after-pin> --before before.palscan --before-key-sha256 <before-pin> --root "C:\Apps\Billing" --name Billing --events events.jsonl --host-id <host-uuid> --root-process <pid>-<unix-microseconds> --until <utc-timestamp> --catalog-os-attr 2:10.0
+```
+
+The session includes the root creation time and ends immediately before
+`--until`. Both signed inventories must cover the whole selected root.
+The root event must name the scanned device. The event export supplies
+the tenant and enrolled host identity. The scan signatures authenticate
+the inventories only. Keep the trusted export with the archives for replay.
+
+The report lists the installer, descendants and supporting event IDs.
+Upgrade event readers before rolling out agents that emit schema 1.9.
+These agents carry the creator's process key from the kernel process tracker. An older start without that field cannot establish a descendant.
+A file enters the application when an individual event for a scoped process
+names the same path and SHA-256 as the final scan. File integrity events
+with a creator or modifier as actor establish writes. Process starts and
+allowed or audited execution, module, installer and script observations
+establish runtime use. Loaded OS files under the Windows directory are
+filtered. Changes without a matching writer appear in `unresolved`.
+This includes writes seen only through inventory deltas. The standard
+process monitor supplies starts and image observations. Writer coverage
+requires a source of attributed `integrity.fim.changed` events.
+
+The JSON includes the existing application and capture formats. Requesting
+`--catalog-os-attr` also returns an unsigned DER catalog definition in
+`unsigned_catalog.der_base64` with PE image hashes and flat hashes for
+the other captured files. `inventory_changes` covers the whole selected
+folder. To check a patch, repeat the command with the original evidence
+and add `--rescan patched.palscan --rescan-key-sha256 <patch-pin>`.
+`rescan.member_changes` compares previously attributed paths. Newly
+appearing paths remain candidates in `rescan.unattributed_new_paths`.
+
+### Reproduce the bounded installation fixture
+
+```sh
+cargo build --locked -p palisade-cli -p palisade-server
+python3 .github/scripts/install-capture-roundtrip.py --pal target/debug/pal --server target/debug/palisade-server
+```
+
+The POSIX fixture requires Python 3, `ps` and MinGW-w64. A local Python
+installer and its child copy a locally built unsigned Windows EXE, a DLL
+and two scripts. An unrelated process writes a fifth file in the same
+directory. The harness records actual process IDs, creation times and
+content hashes at copy completion, then wraps those receipts as canonical
+test events. It replays the same inputs in reverse order and checks
+byte-identical output.
+
+| Replay | Known application files | Captured | Unrelated files included |
+| --- | ---: | ---: | ---: |
+| All writer receipts | 4 | 4 | 0 |
+| One child write receipt withheld | 4 | 3 | 0 |
+
+The complete catalog contains the four expected digests. Withholding
+the receipt leaves `unseen.cmd` unresolved. The patch rescan finds one
+changed member, one missing member, two unchanged members and one new
+candidate. These measurements cover one instrumented installation.
+Native Windows packaging with independently observed writer telemetry,
+and the labelled 20-device, roughly 150-application grouping pilot with
+a 90% correct-grouping target, still need qualification.
+
 ## Configuration
 
 A TOML file; [`config/server.example.toml`](config/server.example.toml) documents every key.
@@ -95,8 +199,19 @@ access to the group or others (`chmod 600` or stricter); otherwise the server re
 The database password files (`database.password_file`, `database.migration.password_file`) follow
 the same rules, with a limit of 4 KiB; a trailing newline is not part of the password.
 Its contents are held in zeroising buffers while loading, and error messages name the path and
-the problem, never any content. Windows ACL checks, a redaction layer for log fields, and other
-secret kinds are part of [#227](https://github.com/jusso-dev/palisade/issues/227).
+the problem, never any content.
+
+On Windows, provision each secret on a local volume with persistent ACLs, such as NTFS (SMB/network shares are not supported).
+Use a directory where only the service account, SYSTEM and built-in Administrators can
+create, replace or delete files. Before writing secret bytes, set the file owner to one of
+those three identities and grant the account running the server Read access. Use ordinary
+allow/deny entries. Remove any access grants to other accounts or groups, including
+inherited grants to Users, Authenticated Users or Everyone. Disable inheritance if needed.
+For example, an Administrators-owned file can grant the service account Read and
+SYSTEM and Administrators Full Control. Use the same ACL when staging a replacement.
+Inspect the owner with PowerShell `(Get-Acl -LiteralPath $path).Owner` and grants with
+`icacls $path`. Run `check-config` as the service account to verify its access.
+Development PKI creates both private keys with a protected DACL from the start.
 
 ## TLS
 
@@ -433,6 +548,7 @@ are set and again when they are read.
 |---|---|---|---|
 | G001 | Path rule where users can write, or the ACL is not proven | block | block |
 | G002 | Wildcard or prefix near the root, a share no administrator vouched for, or off a fixed disk | block | hold |
+| G003 | Trust in a parent or grandparent process that matches a blocked launcher or whose identity is too broad to check | block | block |
 | G004 | Identity is only a name or version-resource text | block | block |
 | G005 | Publisher without product | hold | hold |
 | G005b | Publisher without product, for a restricted publisher | block | block |
@@ -446,15 +562,15 @@ are set and again when they are read.
 | G013 | Under 2 devices or 2 days of evidence, unless captured | hold | warn |
 | G014 | Files in build output folders | warn | warn |
 | G015 | Replayed events show the change allowing more than its own files, or blocking anything | block | block |
-| G016 | No recorded events could be replayed | hold | hold |
+| G016 | Replay missing, empty or incomplete | hold | hold |
 | G017 | Catalogue: priority-review category, end of life, below the supported version, or combined rating 8 or more | hold | hold |
 | G018 | Catalogue: a known malicious tool | block | block |
 | G019 | Evidence comes only from imported or offline sources (no agent evidence) | hold | hold |
 
 Unknown facts count against the rule: an unproven ACL is user-writable, an unknown volume is
-removable, and a change that was not replayed is held. G003 (shell or interpreter parents) waits
-for parent criteria in the policy model; G006 reads only the masquerade score until advisory
-reputation (E16) exists.
+removable, and a change that was not replayed is held. Approval rechecks G003 against the
+destination group's current settings. G006 uses the masquerade score until advisory reputation
+(E16) is available.
 
 `recommend::change` turns accepted rules into a **draft**: a copy of the published policy at the
 next revision with the rules in a tagged "Recommended rules" allowlist, validated, to go through
@@ -473,6 +589,33 @@ runs and dismissal followed by restoration. Editing an item clears its approvals
 returns an attributed history entry carrying the guardrail and replay summary at the time.
 `apply` puts approved items into one draft, with `approved_by`, `approved_at` and a justification
 on each rule; `revert` undoes a recorded change with a forward draft.
+
+On a PostgreSQL-backed production server, read a pending rule with
+`GET /api/v1/groups/{group}/recommendations/{item}/rules/{rule}`. To propose an edit,
+POST to the same URL with the returned item revision in `base_revision` and a replacement
+inline `match`. Use a token with `recommend:group_write:{group}` for that group or
+`recommend:write` for the tenant. Both grants allow reading. Read-only callers can use
+`recommend:group_read:{group}` or `recommend:read`. Global destinations require a tenant grant.
+
+The response includes the new revision and audit entry. An HTTP 409 can indicate a stale
+revision. Read the current rule before retrying. Editing clears earlier approvals and replay.
+
+To review the edit, use `GET` on the same rule URL with `/replay?revision=N` appended,
+where `N` is the revision returned by the edit. The replay checks the current signed group
+policy and the group's recorded evidence. Inspect `guardrails` and `missing_evidence`
+for a blocked result. A `manual_review` result leaves the stored approvals and audit history
+untouched. An HTTP 409 requires checking the revision and current group policy.
+
+Inspect the edited rule at `GET .../rules/{rule}/replay?revision=N`. A human reviewer
+with a destination write grant can POST the returned `revision` and `evaluation_hash`
+to `.../rules/{rule}/approve`, with an optional `reason`. Each reviewer must use their
+own token. The server checks the stored proposal against the current signed group
+policy, settings, membership and evidence before saving the actor and replay receipt.
+An author cannot approve the item. A manual hold or configured dual-review finding
+requires two distinct reviewers of the same evaluation. After the first approval, read
+the replay at the returned revision. Its `current_approvals` lists the signoffs that
+still count. HTTP 409 requires inspecting the current item before retrying. Approval
+records a review decision. Publication is a separate operation.
 
 Auto-apply is **off by default** (`Mode::Disabled`) and opt-in per group (`Mode::AutoApply`). It
 picks only items that:
@@ -586,15 +729,359 @@ Multiple paths for one hash on a device count once. Completed snapshots,
 including linked template copies, contribute inventory presence. Execution counts are available
 through the separate metering report.
 
-For the same ranking over HTTPS, start `dev-server` with `--inventory-db-config PATH`.
-Use a migrated development database containing the development tenant and completed
-inventories. The development admin listener serves `GET /api/v1/analytics/inventory/top`.
-The bearer token in the development directory's `inventory-admin.token` grants
-`inventory:tenant_read` for that tenant. Pass `?limit=1` for the first file or
+With `[enrol]` and `[database]` configured, production `serve` accepts snapshot
+batches and deltas at `POST /v1/inventory` on the agent listener. The enrolled
+certificate selects the device and tenant. The previous snapshot stays visible
+until the final batch commits, including across server restarts.
+
+The admin listener serves `GET /api/v1/analytics/inventory/top`. Give the
+bootstrap operator token the `inventory:tenant_read` scope for its tenant.
+Pass `?limit=1` for the first file or
 `?group=UUID&limit=20` for a group. A token carrying only `inventory:group_read:UUID`
 requires that exact group. The JSON array contains `sha256` and `devices_present`.
-Development agent check-ins continue to write inventory in memory. Production `serve`
-requires an operator token provider before it can mount this endpoint.
+For development, start `dev-server` with `--inventory-db-config PATH`. The
+development directory's `inventory-admin.token` grants tenant read access to
+completed inventories in that database. Development agent uploads use memory.
+
+Production inventory uploads also record `PropagatingFile` alerts. Read the newest
+alerts with `GET /api/v1/analytics/inventory/propagation/alerts`. This endpoint
+accepts the same inventory read scopes, group filter and limit as the ranking.
+Each alert includes its group, SHA-256, emission time, blocked flag and ordered
+device timeline. The default threshold is five devices or 2% of active group
+members (rounded up), whichever is lower, within 24 hours.
+
+Only directly reported copies in committed inventories count toward a crossing.
+The server evaluates the current signed group policy and typed file identity.
+If identity arrives later, the original cohort must still qualify. Template
+copies need direct confirmation from the clone. Migration preserves known
+non-clone copies with unknown first-seen times. Those copies become eligible
+for a new crossing after removal and reappearance. Legacy clone rows
+require fresh direct observations because their provenance was not recorded.
+
+### Production per-file prevalence
+
+The management HTTPS listener serves one SHA-256 at
+`GET /api/v1/analytics/files/{sha256}` for `analytics:tenant_read`.
+Use `GET /api/v1/groups/{group}/analytics/files/{sha256}` with either that
+tenant grant or `analytics:group_read:UUID`. A hash without evidence in the
+requested scope returns 404. Both routes read one PostgreSQL snapshot. The
+counts and dates describe evidence observed by the service.
+
+- `device_count_present` and `groups_present` use distinct unrevoked devices
+  with a copy in their completed inventory, including template copies. The
+  last 30 days of enrolment or check-in determine `active_devices`.
+  `prevalence_pct` is 100 times `device_count_present / active_devices`.
+  It can exceed 100 when stale devices retain copies. An empty denominator
+  returns null. `active_devices_present` counts copies within the active cohort.
+  Tenant-wide rarity uses the current copy count (at most two devices for `rare`, exactly one for `singleton`).
+- `approval_by_group` contains one entry per group in `groups_present`. It
+  evaluates the signed policy published for that tenant and group at `as_of`.
+  An explicit rule returns its ID in `rule` and its decision in `by`
+  (`allowed`, `denied`, or `other`). When every applicable deciding rule can
+  be evaluated and none matches, the
+  entry is `{"by":"unhandled"}`. Missing or unverifiable policy, insufficient
+  file or runtime facts, or copies with different deciding rules yield `null`.
+  A file with only historical evidence has an empty map.
+  The evaluator uses the repository's content-based file kind and metadata.
+  Where a rule needs copy-specific evidence, it uses the enrolled device ID
+  and hostname, inventory size and Authenticode hash, and resolved fixed-volume
+  paths with their reported writability. Path rules must agree under both
+  directory case modes. Ambiguous invocation types return unknown. Signer rules
+  can use a confirmed unsigned identity or a complete set of trusted embedded
+  signatures with no catalog matches. A preferred publisher alone cannot
+  establish the full signer list.
+  These decisions describe explicit policy coverage. Device enforcement mode,
+  execution outcomes and recommendation review status are separate.
+- `device_count_executed_{1d,7d,30d,all}`, `execution_count_{7d,30d}` and
+  `user_count` use successful execution and module-load decisions from
+  authenticated event uploads. User counts cover distinct reported SIDs.
+  Summary and Repeat counts fall at their last reported observation, in
+  `(as_of - window, as_of]`. A summary crossing a cutoff has no exact
+  individual launch times. Simulated, forwarded and future-dated observations
+  are excluded. A blocked decision supplies dated evidence only.
+- `first_seen_device`, `first_seen` and `last_seen` use dated decisions,
+  committed direct inventory and explicit repository observations. Historical
+  dates survive file removal. Staging, template seeding and a repository
+  insertion time supply no sighting date. Legacy mutable inventory can establish
+  a last sighting while its first remains unknown. An unknown first has a null
+  scalar and no entry in the per-device map.
+- Tenant history spans membership changes. The group route includes current,
+  unrevoked members' evidence attributable to their current membership period.
+  A decision window crossing a reassignment remains tenant-only. Group reports
+  return null for tenant-wide `first_seen_tenant`, `rare` and `singleton`.
+
+A newly inserted decision updates its device, distinct-user membership and UTC
+day in the journal transaction. A rolling cutoff inside a day's observations
+uses indexed journal rows for that hash and device. If raw retention removes
+evidence needed to split a day, that window returns null. Whole-day aggregates
+and sequence receipts survive pruning. Counts saturate at the wire limit of
+an unsigned 64-bit integer. The existing inventory top-N and development
+prevalence routes keep their response formats.
+
+### Production publisher, product and application prevalence
+
+On the management HTTPS listener, send a JSON target to
+`POST /api/v1/analytics/prevalence` or
+`POST /api/v1/groups/{group}/analytics/prevalence`. The grants, observation
+windows, inventory semantics and tenant-only fields match the per-file report.
+
+| Target | JSON fields |
+| --- | --- |
+| Publisher | `"by":"publisher"`, `"certificate":"leaf"` or `"pca"`, `"tbs_sha256":"<64 hex digits>"` |
+| Publisher and product | The publisher fields plus `"product":"<exact product name>"` |
+| Application | `"by":"application"`, `"id":"<application UUID>"` |
+| File | `"by":"file"`, `"sha256":"<64 hex digits>"` |
+
+The certificate key is the SHA-256 of the leaf or PCA to-be-signed certificate
+from a computed, trusted repository signing state. Matching uses the requested
+certificate role. Display names, unsigned records and incomplete certificate
+keys supply no publisher attribution. A wire record containing text PostgreSQL
+cannot represent in JSONB (such as an escaped NUL) retains its raw identity
+with unknown report dimensions. Product uses the signer's product name
+with a fallback to the computed PE product name. Current repository identities
+and current #72 application membership classify historical observations. In a
+group report, each included hash must have a current copy or attributable
+history in that group. An empty match returns 404.
+
+Each host and reported SID counts once across matched hashes. Execution totals
+sum occurrences, and a partial day with insufficient evidence makes the whole
+window null. `device_count_executed_30d` reports hosts that used the target in
+30 days. `active_devices_present` counts hosts in the active fleet with a
+current copy.
+
+`distinct_files` counts matched hashes and `distinct_versions` counts their
+known versions. Publisher reports use the computed PE file version. Application
+reports use the stored member version, falling back to computed product version
+and then file version. `versions` maps each known version to distinct hosts
+with a current copy. A host with two versions counts once in each.
+`files_without_version` counts matched files lacking a version.
+`devices_without_version` counts hosts currently carrying any such file.
+Repository insertion supplies no sighting time, and a device's past execution
+supplies no current copy.
+
+For the most prevalent targets, append `/top` to either prevalence route
+and POST one of these bodies with the same analytics grant.
+
+| Ranking | Example body |
+| --- | --- |
+| Publisher | `{"by":"publisher","certificate":"leaf","limit":20}` |
+| Publisher and product | `{"by":"publisher","certificate":"pca","group_by_product":true}` |
+| Application | `{"by":"application","limit":10}` |
+
+Each array entry contains a detail-report `target` and `device_count_present`.
+The default limit is 20, with 1–100 accepted. Results include attributed targets
+with at least one current copy in scope. Missing or untrusted certificate roles,
+unknown products and unassigned hashes contribute no vote to the corresponding
+ranking. Each device votes once per target across paths and hashes. Counts sort
+descending, then by certificate digest or application UUID and exact product
+name in ascending byte order. An empty scope returns `[]`.
+
+PostgreSQL updates the tenant and group counts in the same transaction as a
+completed inventory change, group move, revocation, identity refresh or
+application membership edit. Rank reads use these stored counts.
+
+#### Execution prevalence scale qualification
+
+Point `PALISADE_TEST_DATABASE_ADMIN_URL` at a disposable local PostgreSQL 16+
+cluster with database and role creation privileges. Run this command from the
+workspace root.
+
+```sh
+cargo test --locked -p palisade-server --test tls_compliance production_execution_prevalence_at_scale -- --ignored --nocapture
+```
+
+The fixture enrols 1,000 software-key devices across two groups of 500, plus
+one foreign-tenant control. For every device, it obtains a registration code
+with `POST /api/v1/enrol/codes`, submits a signed `POST /v1/enrol` and uses
+the issued client certificate for `POST /v1/events` over mTLS. The test clock
+advances one minute per ten enrolments. The fixture simulates the agents,
+launches and Summary construction. The fixture
+seeds tenants, groups and application memberships directly in PostgreSQL.
+Trusted signing metadata for 2,000 hashes enters through the authenticated
+repository route `POST /v1/repo/identities`. The fixture issues operator
+grants through the token store. Inventory uploads and check-ins are omitted.
+
+The independent ledger contains 303,004 launches over 100,000 distinct hashes,
+including 176,727 launches in the 7-day window and 252,491 in the 30-day
+window. Each fleet device sends its newer half-batch first, delivers older
+sequences late, then resends the complete chain. All 101,004 original Summary records receive
+stored acknowledgements and all 101,004 replays receive duplicate
+acknowledgements. The foreign device uploads another 97 launches for the
+shared file. After restarting both listeners and reconnecting to PostgreSQL,
+the fixture replays one device again. On Apple Silicon, the trial passed all
+comparisons in 109.95 seconds on PostgreSQL 16.16 and 103.11 seconds on
+PostgreSQL 17.12. Both timings exclude compilation.
+
+- Every daily counter across 101,000 file/device/UTC-day rows. All 100,999
+  file/device pairs also have matching first observation, last observation,
+  last execution and distinct user count.
+- Authenticated reports for all 100 applications in tenant and both group
+  scopes, 12 individual files, two leaf certificates, their common PCA and
+  both PCA/product combinations. The checks cover distinct executing devices
+  over 1/7/30 days and ever, distinct users, 7/30-day execution totals and
+  per-device first sightings. The shared file exercises all 1,000 fleet
+  devices and the foreign tenant with different expected totals.
+- UTC midnight and the exact rolling cutoffs, including adjacent
+  microseconds, same-day buckets split by a cutoff, and group-token denial
+  for sibling and tenant-wide reads.
+
+This fixture covers sequential loopback HTTP uploads and simultaneous
+launches within each Summary. Windows collection and spooling, launches
+spread through a single Summary across a cutoff, concurrent upload capacity
+and a 10,000-device execution fleet remain outside its measured scope.
+The smaller `production_file_metrics_follow_commits_and_observation_time`
+test covers a Summary spanning a cutoff, membership changes and raw retention.
+
+### Production software metering
+
+With PostgreSQL and enrolment configured, the management HTTPS listener accepts
+`POST /api/v1/groups/{group}/analytics/meter`. Grant the operator token
+`analytics:group_read:UUID` for that group or `analytics:tenant_read` for its tenant.
+Supply a target and an explicit half-open UTC window.
+
+```json
+{
+  "target": {"by": "hash", "sha256": "abababababababababababababababababababababababababababababababab"},
+  "from": "2026-11-24T00:00:00.000000Z",
+  "until": "2026-11-25T00:00:00.000000Z"
+}
+```
+
+Supported target objects include:
+
+- `{"by":"hash","sha256":"..."}` for one SHA-256 digest.
+- `{"by":"product","publisher":"Example Ltd","product":"Editor"}` for an exact trusted publisher and product from the tenant's stored file identity.
+- `{"by":"file_name","name":"editor.exe","directory":"C:\\Apps"}` counts decisions whose reported path matches the name and optional directory, case-insensitively. Identical files launched from other directories are counted separately when a directory filter is set. Completed process intervals match their own start path.
+- `{"by":"application","id":"..."}` for the tenant's stored application member hashes.
+
+Product and application lookups use the current database snapshot and only hashes
+in scoped decisions or completed process intervals overlapping the window.
+Missing attribution contributes no matching files. JSON is the default response.
+Use `?format=csv` for day, user, device and group counts or `?format=summary_csv`
+for one row with totals and concurrency coverage.
+
+The JSON report counts executions from enrolled `/v1/events` uploads by UTC day,
+device, group and tenant-salted user pseudonym. Only events recorded for the
+requested group on its current unrevoked devices contribute. An exact upload
+retry counts once. A Summary contributes its count on its last observed day.
+`boundary_occurrences` counts occurrences in aggregates overlapping a window
+edge, including aggregates whose last observation falls outside the window.
+The launch total includes the aggregate only if its last observation is inside.
+Paired process observations can establish a lower bound on peak concurrent users.
+Without an attributable overlapping pair, the peak is null and coverage is `unknown`.
+
+This read scans the group's retained journal because aggregate observation times
+and process endpoints can straddle the requested window. It returns HTTP 422
+if scoped envelopes and attribution records together exceed 64 MiB.
+
+### Production rule hygiene
+
+With PostgreSQL and enrolment configured, the admin listener serves
+`GET /api/v1/groups/{group}/analytics/hygiene`. Grant the operator token
+`analytics:group_read:UUID` for that group or `analytics:tenant_read` for its tenant.
+The report verifies the signed group publication and reads its enabled rules,
+current unrevoked membership and counter history in one database snapshot.
+It returns the publication hash, version, policy revision and per-rule evidence.
+
+Agents upload counters over mTLS at `POST /v1/hits`. The server records the group
+at ingestion and deduplicates retries. Moving or reactivating a device starts a
+new membership period. Counters spanning that boundary can establish a dated
+match within the new group. Their deltas and observation window cannot establish
+group totals or inactivity. Existing enrollments begin a known membership period
+when migration 0033 runs. A rule qualifies as unused after 90 days
+of continuous observations on every current group device at the published policy
+revision. Missing, legacy, stale or conflicting evidence leaves activity unknown
+unless a recent match establishes use.
+
+Each rule returns `review_due`, its effective UTC review date, or null when
+unknown. A date before the report day adds `stale`. Allow and trust rules can
+derive the date from authored creation time plus 365 days. Enforce promotion
+retains these dates with the exact publication hash after verifying the draft
+against the signed base and governance digest. Closing its Learning window
+preserves them. Legacy and envelope-only publications usually carry only the
+digest. The report lists `stale` in `unassessed_flags` whenever any reported
+rule lacks a date.
+
+For `risky_coverage`, the report checks version advisories in the tenant's
+accepted catalogue, including its enabled overrides. It reads live files from
+the active inventory generations of current group members, resolves their
+tenant-scoped identities, and checks each enabled permit rule against files
+whose observed product versions fall in an advisory's affected range. The
+response identifies this source as `catalogue_version_advisories`.
+
+A rule can have a confirmed hit while `unassessed_flags` still includes
+`risky_coverage`. This happens when other evidence is incomplete, for example
+when a member lacks inventory, a file lacks a unique catalogue match or a
+parseable version, or an unflagged rule needs missing execution facts. An
+absent or disabled advisory source also leaves the flag unassessed. A complete
+result covers the accepted version advisories only.
+
+#### Draft a bulk retirement
+
+On the admin listener, POST to `/api/v1/groups/{group}/analytics/hygiene/retire`
+with the `policy:group_draft:UUID` or `policy:tenant_draft` grant. Supply
+`change_id` (a new UUIDv7), the hygiene report's `policy_hash` as `base_hash`, the full authored
+policy under `source`, the selected rule IDs under `rules`, and a `reason`.
+For a policy with empty governance metadata, `source` can be omitted.
+The source must reproduce the signed single-policy group body, including its
+governance digest. An envelope alone cannot recover missing governance metadata.
+
+The server rechecks every selected rule under the same transaction that saves
+the draft. Each current member must report continuous coverage for the exact
+bundle hash over the 90-day window. An agent with zero hits sends an empty
+report. Older reports without a hash still contribute to hygiene and can
+establish use. They cannot authorize retirement. A new match, insufficient
+coverage, a protected rule or a changed publication prevents the whole edit.
+
+The receipt contains one validated next-revision document, the authenticated
+actor and token ID, the reason, each rule edit, the signed base and the usage
+evidence. Retrying with the same token, change ID and request returns the saved
+receipt. GET `/api/v1/groups/{group}/analytics/hygiene/retire/{change_id}` with
+`policy:group_read:UUID` or `policy:tenant_read` to review it later. Publication
+requires a separate manual decision.
+
+### Mode on the device list
+
+`GET /api/v1/devices` requires `devices:read` and lists the caller's tenant.
+Each device row includes two nullable fields.
+
+- **`last_reported_mode`** comes from the latest stored, authenticated check-in.
+  It includes the device's base `mode`, protection `status`, any reported time-box
+  details, and the server receipt time `received_at`. Read access requires
+  `health:tenant_read` or `health:group_read:UUID` for the current group. A device
+  awaiting its first report or whose latest check-in omitted mode shows null.
+  `stale` becomes true after three configured check-in intervals, when the
+  reported window expires, when a reported class-default change is due, when
+  a later device contact supersedes the receipt,
+  or when the device is marked stale. A receipt ahead of server time is also stale.
+- **`desired_policy_mode`** requires `policy:read`. It gives the verified signed
+  bundle's `base_mode`, explicit `mode_by_type` overrides, `policy_version` and
+  `bundle_hash`. The source is `group` for a group publication or `quarantine`
+  for a signed lockdown bundle already cached for delivery. It stays null until a
+  signed bundle matches the device's tenant, group and publication metadata.
+
+Both fields are null on revoked devices. A missing read grant leaves its field
+null. For example, `last_reported_mode.mode = learning` alongside
+`desired_policy_mode.base_mode = enforce` means the device last reported Learning.
+
+An agent with an installed bundle can also supply `last_reported_mode.class_defaults`.
+Its `policy_version` and `bundle_hash` identify the agent's running bundle.
+An optional `next_change_at` gives the next scheduled base-mode change. Each
+entry in `modes` gives an `object_type` (including the script kind) and the mode
+the evaluator resolves for that class, sampled at check-in before matching rules
+or applying object-specific facts. This includes the current base mode, per-type
+overrides, control-level caps and the device state used by the evaluator. For
+example, `dll_control: off` yields `library: monitor` if a library is evaluated.
+A mandatory deny, early-boot driver policy or logon grace can change an individual
+decision. Use event and native-control evidence to establish what happened to a launch.
+
+The first check-in uses the release format. An authenticated check-in response
+advertises `palisade-class-modes: 1` in HTTP headers or gRPC metadata for the
+next round. An absent field or absent class means unknown, including reports
+from older agents and built-in policies. A newer receipt supersedes older class
+evidence even when it contains aggregate mode alone. Migration 0029 stores
+class defaults alongside the aggregate, tied to the same receipt. Apply it
+before starting the updated server.
 
 ### Device health
 
@@ -605,7 +1092,10 @@ returns HTTP 404 for unknown devices, revoked devices, devices outside the
 granted group or tenant, and devices awaiting their first check-in.
 
 The JSON response contains the latest coarse `summary` and its server
-receipt time `received_at`. The `detail` and `detail_at` fields refer to
+receipt time `received_at`. The `mode` field contains the base mode, protection
+status, any time-box details and optional class defaults from that same check-in.
+`mode_stale` uses the device list's freshness calculation. A missing mode report
+leaves both `mode` and `mode_stale` null. The `detail` and `detail_at` fields refer to
 the latest check-in that included bounded diagnostics. Older agents can
 send just the summary. Both detail fields are null until the first detailed
 report arrives. The server scrubs diagnostic credentials before storage.
@@ -655,19 +1145,46 @@ by the caller:
   These live alerts use the development ingest path and process-local history.
 - **Software meters** by hash, publisher and product, application, or file name (optionally under
   a directory). Reports include executions by day, user, device and enrolled group, unique
-  users, peak daily users and CSV export. Allowed summaries and repeats carry their reported
-  counts. A batch belongs to its last observation, and `boundary_occurrences` identifies counts
-  in batches crossing the requested interval. Enforced blocks, module loads and simulated
-  decisions contribute zero runs.
+  users and peak daily users. The JSON field `peak_concurrent_users` counts distinct SIDs
+  whose observed process lifetimes overlap inside `[from, until)`. Each SID counts once
+  across processes and devices. The meter pairs synchronised `process.created` and
+  `process.exited` events by tenant, device and process instance (PID plus creation time).
+  A start supplies the user and target image or path. Native Kernel-Process stops carry
+  the instance key. PID-only OS audit or classic kernel stops cannot close an interval.
+  The numeric peak has `concurrency_coverage: observed_lower_bound` because collection
+  can miss processes. With no matching, completed intervals the peak is `null` and
+  coverage is `unknown`. This includes summary-only, start-only and inventory-only evidence.
+  Use `?format=summary_csv` for a row of totals with both peaks and coverage. An empty peak
+  cell means unknown. The existing `?format=csv` exports execution counts by dimension.
+  Allowed summaries and repeats carry their reported
+  counts. The agent groups allowed Summary-mode decisions by UTC day. Meters assign each
+  batch to its last observation and report counts crossing the requested interval in
+  `boundary_occurrences`. Enforced blocks, module loads and simulated
+  decisions contribute zero runs. Run `cargo xtask analytics-fleet` for the replayed
+  Summary-mode meter and the 1,000- and 10,000-device in-memory file counts.
 - **Rule hygiene**:
   - hits in the last 7, 30 and 90 days, devices hit and last hit, merged across hit reports
     (snapshots are skipped);
-  - flags: `unused` (no hit for 90 days; a rule with no report at all is unused), `stale` (past
-    `review_by`), `over_broad` and `redundant` (from the policy assistant), `exception_ageing`
-    (an enabled allow past expiry) and `risky_coverage` (covers a flagged file or an affected
-    catalogue version).
-  - Hygiene **only flags**: retiring, deleting or extending is a person's bulk action through the
-    policy lifecycle, recorded as one change.
+  - Each rule has an `activity` of `matched`, `unused` or `unknown`. The default
+    lookback is 90 days. To qualify as unused, the published revision needs
+    continuous counter coverage on every currently enrolled, unrevoked group
+    device. The window ends at the earliest of their latest reports. Each must
+    be within the policy's reporting interval. A match exactly at the cutoff
+    qualifies as old. Missing history, including legacy reports without
+    `observed_since`, cannot establish inactivity. A counter reset or restart
+    begins a new observation window.
+  - Other flags include `stale`, `over_broad`, `redundant`, `exception_ageing`
+    and `risky_coverage`.
+  - To review a retirement, POST `/dev/v1/analytics/hygiene/retire` with
+    `policy_id`, `base_revision`, selected rule IDs in `rules`, `actor` and
+    `reason`. Both hygiene routes accept `unused_days` from 1 through 3650.
+    The server checks every selection against current evidence and returns
+    `document` at the next revision plus one `change` with actor, time, reason
+    and before/after values. The server logs the receipt as one structured
+    `dev.policy.retirement_drafted` event per successful draft request. Submit
+    the reviewed document through the usual policy publication path to apply it.
+    Drafting uses the JSON authoring document retained by the development server.
+    An imported agent bundle omits governance metadata and cannot supply that source.
 
 ## Imported and offline discovery sources
 
@@ -717,6 +1234,12 @@ application no rule handles yet, and measures how much of the estate explicit ru
   Files roll up into one item per application (#72), falling back to the trusted publisher and
   product, then to the file. A path rule counts only when every place the file was seen is a
   fixed disk users cannot write. Without a policy, nothing is handled.
+- **Signing evidence.** `dimensions.signatures` lists the distinct observations across scoped
+  member files, including decided files. `signed=true` requires every member to be signed.
+  An embedded signature or signing catalog listing counts regardless of trust. `signed=false`
+  requires at least one confirmed unsigned member. Omit the filter to include rows with only
+  signed and unknown evidence, only unknown evidence, or legacy rows without observations.
+  The score's `unsigned` weight still applies when a member lacks a trusted publisher.
 - **Priority.** A documented integer formula (`inbox::score`) of devices, executions and
   would-blocks (from the evidence and a lookback report, #71), plus risk signals: unsigned,
   user-writable location, masquerade, a reported server OS, propagation (#76) and the catalogue's rating, review
@@ -762,6 +1285,35 @@ bearer token. Group reads require `inbox:read`, and refresh and actions require 
 Action history records the operator associated with the verified token. The development
 server writes a private `inbox-admin.token` in its state directory for the `pal inbox` CLI.
 
+On the PostgreSQL-backed production admin listener, send an empty
+`POST /api/v1/groups/{group}/inbox/refresh` with `inbox:group_write:{group}`
+or `inbox:tenant_write`. The response includes current group coverage and the
+number of items opened and resolved. The server checks the signed policy,
+active membership, completed device inventories and file identities in one
+database snapshot and commits item revisions and audit history together.
+Incomplete evidence returns 409. Group readiness uses the same projection
+when saving its immutable report. [Production coverage fixture](../../docs/testing.md#production-group-triage-coverage-79-71).
+
+Submit `{"items":["<item-id>"],"action":{"type":"open_ticket"},"reason":"Investigate installation"}`
+to `POST /api/v1/inbox/actions` with an `inbox:write` bearer. Add `"preview":true`
+to inspect the request before saving. Each accepted item returns status 202 and
+`item.ticket_request` with the original operator, time, reason and `delivery: "unavailable"`.
+The inbox item ID identifies the local request across retries. Ticket requests preserve
+the item’s triage status. E16 needs an ITSM connector before external ticket creation can be confirmed.
+With `dev-server --inbox-db-config PATH`, requests and audit history survive restarts.
+Use a migrated development database containing the configured development tenant and group.
+The default inbox is in memory.
+
+Upload discovery evidence for the configured group with
+`POST /api/v1/groups/{group}/discovery/imports?source=osquery&file_name=rows.json`.
+Use the same file formats and options as the development discovery endpoint. The route
+requires `inbox:write` and records the verified operator. Refresh the inbox, then use
+`GET /api/v1/inbox?kind=imported_discovery` to list both imported-only and mixed rows.
+Each row's `dimensions.imported` maps file hashes to formats and their confidence percentages.
+Reported device names do not establish group membership, count as enrolled hosts, or
+authorize file retrieval. Imported-only recommendations enter manual review. Legacy and
+development uploads have no group. Re-upload them through the scoped route to include them.
+
 ## Baselines and drift reports
 
 The `baseline` module ([#77](https://github.com/jusso-dev/palisade/issues/77)) keeps named,
@@ -788,7 +1340,9 @@ them.
   cover kind, executed only, removals, change type, signed state and paths. Two baselines can be
   diffed to see what an image update changes; files outside the newer capture's filter are never
   reported missing. Results can be viewed by device, by file or by
-  application (#72), or exported as CSV.
+  application (#72). For the latest stored run, request
+  `GET /dev/v1/drift/reports/{id}/latest?view=csv` or `?view=pdf`. PDF includes device
+  metrics, findings, execution mismatches and alerts. Empty runs still produce a report.
 - **Reports**: a saved definition has a target, a reference, filters, a schedule (every N hours)
   and per-device or total thresholds. Every capture stores two daily presets: drift against the
   baseline, and new executables (added and executed, of a kind that runs). `drift::due` is the scheduling hook for the
@@ -805,8 +1359,10 @@ them.
   the development server, POST `{"target_arch":"x64"}` as JSON to
   `/dev/v1/baselines/{id}/trust-source`. A complete capture of matching architecture returns
   validated publisher-and-product rules, SHA-256 rules for the remaining files, counts of both,
-  skipped entries and a warning above 10,000 distinct remainder hashes. The response is a preview.
-  An administrator still chooses which rules to put in a policy draft.
+  skipped entries and a warning above 10,000 distinct remainder hashes. The
+  `isolated_rule_simulation` replays the executable entries against these rules in enforce
+  mode. Counts include the deciding signer and hash rules. Non-executable entries have no
+  decision. Use the group preview below to include the group's policy and recorded context.
 - **Inventory completeness.** A committed full upload can support a trust-source preview and
   missing-file drift. With only repository observations or events, the server marks the capture
   partial and reports `missing_unknown: true`. Partial captures and offline imports remain
@@ -818,6 +1374,99 @@ security). Baselines and runs are never updated, and an entry cannot be added to
 reading one checks its entries against the recorded count and digest. The development server serves `/dev/v1/baselines`
 and `/dev/v1/drift` (unauthenticated, loopback only, like the other dev routes).
 
+The `palisade-server baseline` CLI exports a stored capture as signed JSON and verifies it on
+import into a named tenant. [Signed baseline transfer](../../docs/book/src/concepts/reference-baselines.md#signed-baseline-transfer)
+
+### Assign a capture to a group
+
+Start `dev-server` with `--baseline-db-config PATH` pointing to a migrated development
+database containing the development tenant and target computer group. Captures, imports,
+drift reports and assignments then share PostgreSQL. Authenticate assignment requests with
+the bearer from `DIR/baseline-admin.token`.
+
+Use `PUT /api/v1/groups/{group}/baseline` with the immutable capture ID and the group's
+operator-declared CPU architecture, for example:
+
+```json
+{"baseline_id":"019a0000-0000-7000-8000-000000000001","target_arch":"amd64"}
+```
+
+Omitting `mode` selects `reference_only`. To record a `trust_source` assignment, supply
+that mode explicitly with a recognized x64, arm64 or x86 target. The server runs the
+trust-source preview compiler before saving it.
+Both modes require the capture's recorded architecture to match the declared target.
+At assignment time, a conflicting CPU architecture from any non-revoked member's signed
+enrolment facts returns 422 and preserves the previous pin and schedule. Members without
+a recorded architecture contribute no constraint. Aliases such as `amd64` and `x86_64`
+match `x64`. Recapture historical baselines missing
+architecture before assigning them. Assignment records operator intent. Policy publication
+and recommendation review are separate operations.
+
+`GET` reads the current assignment and authenticated creator. `DELETE` clears it.
+Successful writes return 204. Reading an unassigned group returns 404. Capturing a newer
+version under the same name leaves the assignment pinned. Grant `baseline:group_read:UUID`
+or `baseline:group_write:UUID` for one group and `baseline:tenant_read` or
+`baseline:tenant_write` for all groups within the token's tenant.
+
+Production `serve` mounts the assignment resource when PostgreSQL and enrolment are configured.
+To poll a tenant's scheduled reports, include its UUID in `[enrol].drift_scheduler_tenants`
+on each worker node. The default is an empty list. Each worker checks its configured tenants
+at startup and every minute using the runtime database role.
+
+To schedule a group comparison, PUT a reference-only assignment with the desired cadence and
+optional per-device or total thresholds. This example runs daily and records an alert for any drift.
+
+```json
+{"baseline_id":"019a0000-0000-7000-8000-000000000001","target_arch":"x64","schedule":{"every_hours":24},"thresholds":{"total":{"drift":0}}}
+```
+
+GET the assignment to read its `scheduled_report` definition. GET
+`/api/v1/groups/{group}/baseline/scheduled/latest` with the same read scope for the latest run
+(404 until the first commit). The run covers the group's unrevoked devices, using their last
+committed inventory generation. Devices still awaiting a complete upload have partial results.
+Threshold crossings appear in the run and server log. Repeating the PUT preserves the report
+and its cadence. Changing its baseline, cadence or thresholds starts a fresh report. Omit
+`schedule` and `thresholds` on PUT, or DELETE the assignment, to stop scheduling. The database
+retains prior report definitions, runs and audit records.
+
+On the development server, `GET /api/v1/groups/{group}/baseline/drift/{device}` uses the same read scope to compare
+one active group member with the group's current `reference_only` capture. The response
+includes the group ID, the pinned baseline summary and the device's drift findings.
+The development server uses its live enrolment, inventory, file observations and events.
+A complete upload supports missing-file findings. A partial inventory sets
+`drift.missing_unknown` to true. A missing reference or a device outside the active
+membership of that tenant and group returns 404. Append `?view=pdf` to download the same
+authorized comparison as a PDF. Both PDF routes embed the report font, wrap long paths,
+and preserve searchable Unicode. Characters outside the font render as `<U+XXXX>`;
+control characters are escaped in both displayed and copied text.
+
+### Preview a TrustSource policy draft
+
+POST a versioned simulator facts file to `/api/v1/groups/{group}/baseline/trust-source` on
+the admin listener. The bearer needs baseline read access to this group and `policy:read`
+to see the authoring document. The service resolves the immutable TrustSource assignment and
+adds its validated rules to a draft of the group's published authoring document. A group
+without that source document gets HTTP 409.
+
+For example, a decision snapshot can contain only a digest and object type.
+
+```json
+{"facts_schema_version":"1.0.0","snapshots":[{"event_id":"file-1","object_type":"executable","facts":{"values":{"hash.sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}]}
+```
+
+Use independently recorded publisher, product, path, user and device facts where available.
+`draft_simulation.evaluated` counts submitted snapshots. `outcomes` counts the simulator's
+actual decisions, `would_block` counts enforce-mode block decisions, and
+`signer_rule_allows` and `hash_rule_allows` count allows attributed to the proposed rules.
+Other rules, including mandatory denies, participate in the simulation. These counts describe
+the supplied sample. Missing facts and device modes affect the results.
+
+Preview leaves the published policy and assignment untouched. Review the returned
+`baseline.id` and `draft.base_revision` against the current assignment and publication
+before submitting `draft.document` to the normal publisher. Re-run preview if either changed.
+The local acceptance test signs the reviewed draft with the development authority and replays
+the decoded bundle. [Windows observations and scope](../../testdata/os-corpus/README.md#trustsource-replay)
+
 ## Allowed dependencies
 
 `palisade-core`, `palisade-fileid`, `palisade-policy`, `palisade-proto`. The rules are enforced by
@@ -825,8 +1474,8 @@ and `/dev/v1/drift` (unauthenticated, loopback only, like the other dev routes).
 
 ## Platform support
 
-All platforms. Secret-file permission checks apply on Unix; SIGTERM handling is Unix-only, with
-the console events above on Windows.
+Secret-file permissions are checked on Unix and Windows. Unix handles SIGTERM. Windows uses
+the console events above.
 
 ## Feature flags
 
@@ -838,15 +1487,15 @@ Unstable and not published. Anything may change.
 
 ## Enrolment and check-in
 
-Devices enrol and check in through the routes in `src/enrol` ([#223](https://github.com/jusso-dev/palisade/issues/223), [#62](https://github.com/jusso-dev/palisade/issues/62)), with the messages in `palisade_proto::comms` in their JSON encoding (ADR 0015's fallback; gRPC is still to come).
+Devices enrol and check in through the routes in `src/enrol` ([#223](https://github.com/jusso-dev/palisade/issues/223), [#62](https://github.com/jusso-dev/palisade/issues/62)), with the messages in `palisade_proto::comms` in their JSON encoding (ADR 0015).
 
 - `POST /v1/enrol`, on the **admin** listener (no client certificate). The order of checks is: the per-source rate limit (10 a minute), the device key's proof of possession over the bytes received, the request's age (5 minutes) and nonce (replay), the per-code rate limit (100 an hour), and then the registration code. The code must be known by its peppered hash, not revoked, not expired, have uses left, come from an allowed source network, and use a hardware key if the code requires one. A device ID (UUIDv7) is assigned only after every check passes. The device certificate is then issued for the request's key: 30 days, `clientAuth` only, with the device and tenant URNs. Refusals are logged as `enrol.rejected.{code,source,ratelimit,hardware_key,replay}` and answered with a problem document whose `code` member the agent acts on. The registration code is never echoed or logged.
 - `POST /v1/checkin`, `GET /v1/policy` and `GET /v1/trust`, on the **agent** listener (mTLS). The handshake checks the chain to the issuing CA. Each request's certificate serial and key hash must also be the current certificate of an enrolled device that is not revoked, so a revocation takes effect at the next request with no CRL delay. The tenant and group come from the device record, never from the request (ADR 0016). Policy and trust sets are served as the signed envelopes the agent verifies itself.
-- `POST /v1/events`, on the **agent** listener under the same device check: a batch of canonical events (`palisade_proto::comms::ingest`), when an `EventStore` is configured (`EnrolService::set_events`; otherwise `not_found`). Each event is read and validated on its own (`Event::from_json`, then `Event::validate`) and must name the authenticated device and tenant. The reply acknowledges the longest prefix whose sequence numbers rise: each event in it is stored, a duplicate (de-duplicated by tenant, device and `seq`), or rejected as `invalid` or `wrong_device`. Rejections are acknowledged, so a bad event cannot block the queue, and logged as `events.rejected`. The production ingest (database, chain verification, throttling) is #126 and #202.
+- `POST /v1/events` and gRPC `UploadEvents` use the same agent certificate and schema checks. Each event must name the authenticated device and tenant. The acknowledgement covers the longest prefix with readable, strictly increasing sequence numbers. Each entry is stored, a duplicate, or rejected as `invalid` or `wrong_device`. A PostgreSQL deployment commits the prefix before replying and records each accepted envelope under the device's current group. Retries match by tenant, device and sequence. A mismatched link to a stored neighbor logs `events.chain_break` and preserves both envelopes. Local services can attach an `EventStore` with `EnrolService::set_events`.
 
 - The file repository ([#64](https://github.com/jusso-dev/palisade/issues/64), `src/enrol/repo.rs`), on the **agent** listener with the same per-request device check. `POST /v1/repo/have` answers which of up to 1,000 content hashes the tenant lacks, or holds only from an older `palisade-fileid` library. `POST /v1/repo/identities` stores up to 100 identities: each must name the hash it is stored under, the content-derived record is kept once per tenant and hash, and each device's path, owner and writability apart from it. The server asks a device for a file with an `upload_file` command in the check-in reply. `POST /v1/repo/file` takes 1 MiB chunks of a requested file only from the device asked, only at the next offset (so a dropped upload resumes where the reply says), and never past the request's size limit; when the last byte arrives the server hashes the file itself and keeps it only if the SHA-256 matches. `POST /v1/repo/file/refused` closes a request the device declined, with its reason. Requests, verified files, mismatches and refusals are logged as `repo.file.{requested,verified,hash_mismatch,refused}` with the request ID and who asked. State is behind the `FileRepository` trait; `MemoryRepository` is the development store.
 
-State is behind the `EnrolStore` trait. Today the only store is `MemoryStore`, which keeps everything in memory. The Postgres tables (`registration_code`, `device`, `device_certificate` with RLS) are still to come under [#127](https://github.com/jusso-dev/palisade/issues/127), as is loading a production issuing CA from the ceremony (#15, #224). So `serve` does not mount these routes yet.
+`serve` mounts enrolment when configured with the ceremony CA artifacts. With PostgreSQL configured it reads device membership and current credentials from tenant-scoped tables. Development uses `MemoryStore`.
 
 `dev-server` is the development path for the fake agent ([#334](https://github.com/jusso-dev/palisade/issues/334)). It generates a throwaway CA, writes the TLS files and a `server.toml` into `<DIR>`, and serves enrolment, check-in and event upload on loopback. It prints a registration code and the CA pin (`sha256/<hex>` of the root key) to give the agent. The root certificate is written to `<DIR>/root.crt`. Uploaded events are kept in memory and appended to `<DIR>/events.jsonl`, one canonical event per line. `cargo xtask e2e` runs it with the fake agent ([docs/dev/unix.md](../../docs/dev/unix.md#the-fake-agent-and-a-development-server)). Its admin listener also has unauthenticated, loopback-only development routes for the file repository: `POST /dev/v1/devices/{device}/commands` queues a command (for example `{"type":"upload_file","id":"<uuidv7>","sha256":"<hex>","reason":"triage","max_size":1048576,"requested_by":"me"}`), and `GET /dev/v1/repo/identities/{sha256}` and `GET /dev/v1/repo/files/{sha256}` return what arrived. The real admin API, with access control and audit, is #229.
 
@@ -854,7 +1503,116 @@ The development trust set also lists an `unlock-token` key, written to `<DIR>/un
 
 ## Lookback and enforcement readiness
 
-A report over the current group's published policy includes live inbox coverage and
+To end an active signed group Learning window early on a PostgreSQL-backed server,
+send `POST /api/v1/groups/{group}/policy/learning/end` with the current group bundle's
+`base_hash`, a nonblank `reason`, and an optional `ticket`. The operator needs
+`policy:group_publish:{group}` or `policy:tenant_publish`. The server restores the
+window's signed Audit or Enforce base and returns the new bundle hash and version.
+Retrying the same request with the same credential returns the original receipt.
+Confirm adoption at the next authenticated check-in by comparing the reported
+bundle hash to the receipt. A fresh Audit-to-Enforce promotion uses the readiness gate.
+
+When `mode_options.learning.auto_promote` is `on_window_end`, operator closure
+queues eligible learned items for review and returns their IDs in `review_items`.
+The default is `never`. At normal expiry, each device restores its base mode
+locally. On reconnect, authenticated event ingest pairs that device's signed
+bundle digest and expiry transition with its dated learning items. Proposals
+enter the same review queue as each member's evidence arrives.
+[Candidate attribution and the production test](../../docs/testing.md#learned-candidates-at-group-window-end)
+
+For `daily`, list the tenant UUID in `[enrol].learning_scheduler_tenants` on
+a PostgreSQL-backed server. Each listed tenant is checked at startup and once
+per minute. One worker per group queues reviewed proposals at most once per
+24 hours. The next pass includes delayed observations under retained signed
+policies. Publishing an allow still requires the normal review and publication
+steps. [Daily qualification and evidence limits](../../docs/testing.md#daily-learning-review)
+
+`GET /api/v1/groups/{group}/policy/mode-history` on the PostgreSQL-backed admin
+listener lists committed Enforce promotions and early Learning closures. Grant
+`policy:group_read:{group}` for one group or `policy:tenant_read` for the caller’s tenant.
+An existing group with no receipts returns an empty `transitions` array.
+An unknown group or a group outside the caller’s tenant returns HTTP 404 to an
+otherwise authorized reader.
+
+The response contains `group_id` and up to 100 `transitions`, newest signed version first.
+Each entry has a ledger `version`, an `action` of `enforce` or `learning_end`,
+and the original `receipt`. For older entries, request `?before_version=N` with
+the last returned version. The receipt carries `old_mode`, `new_mode`, `actor`,
+`published_at`, `reason` and `ticket` when recorded. A missing field means the
+historical receipt did not record it. An explicit JSON null remains null.
+
+Device-local expiry, initial learning, overrides and adoption are separate from
+group publication. Device check-ins and `policy.mode_changed` events describe
+observed device state. Readiness-setting edits have their own audit ledger.
+Direct bundle provisioning can leave gaps between versions in this history.
+
+The production admin HTTPS listener serves `GET /api/v1/groups/{group}/readiness/replay`.
+Grant `readiness:group_read:{group}` for one group or `readiness:tenant_read` for a tenant.
+Replay covers the 14 days before the exclusive `until` Unix second (default server time).
+With an explicit `until`, the result describes historical decisions. Historical inbox
+and triage evidence is unknown.
+
+Without `until`, the server also projects the current group inbox. One PostgreSQL
+snapshot supplies the signed policy, active members, their completed inventory generations,
+group-at-ingest events, application membership, group imports, inbox decisions and reviews.
+The inbox scanner evaluates the group's observed hashes using uploaded tenant file identities.
+It includes executions from its 30-day window. Current readiness uses the default replay
+thresholds and requires zero unresolved items per device. The projection leaves inbox items
+and review history untouched.
+
+`POST /api/v1/groups/{group}/readiness/reports` saves the current observation and returns
+the immutable report with HTTP 201. It takes an empty body and requires
+`readiness:group_write:{group}` or `readiness:tenant_write`. Complete observations carry the
+signed policy hash, membership hash and live coverage used by the publication gate.
+Incomplete observations supersede earlier reports and cannot authorize publication.
+
+When readiness is required for group Enforce promotion, append `?purpose=enforce` to the report POST.
+PostgreSQL supplies `enforce_period_days` (default 7, range 7–90) and
+`enforce_max_would_blocks_per_device_per_day` (default 2) from the selected
+`computer_group` row. Readiness uses each device’s average per observed day,
+requires at least seven observed days, allows at most two distinct new items
+per observed day and requires zero unresolved triage items. An ordinary report
+POST continues to use 14 days. Publication checks the saved window and thresholds
+against the current group settings and records those settings in its receipt.
+
+Every existing and newly created group starts with `require_readiness_for_enforce`
+set to true. A failed qualifying report still requires `readiness_ack: true` and a
+nonblank reason. To change the requirement for one group on the admin HTTPS
+listener, grant `policy:group_configure:{group}` or `policy:tenant_configure`.
+Publication and report-writing grants alone cannot change this setting.
+
+1. `GET /api/v1/groups/{group}/policy/readiness-gate` returns the flag and gate
+   revision (initially 0). Use the same settings grant for the read and write.
+2. `PUT` that URL with the observed revision and a reason, for example
+   `{"expected_revision":0,"require_readiness_for_enforce":false,"reason":"Approved pilot rollout","ticket":"CHG-69"}`.
+   The ticket is optional. A stale revision returns 409. Read the current
+   state before deciding whether to retry. A change records its old and new
+   values, revision, verified token creator and ID, database timestamp, reason
+   and ticket in the tenant-scoped `palisade.group_readiness_change` table.
+3. While disabled, a publisher can send the usual signed-base hash and mode-only
+   draft to `POST /api/v1/groups/{group}/policy/enforce`. Omit `report_id` and
+   `readiness_ack`. The receipt identifies the disabled gate revision and has
+   null report and threshold fields. The same credential and request retrieve
+   the original receipt, including after re-enabling the gate.
+4. To require evidence again, PUT `true` with the current revision and a reason.
+   Changes apply to future promotions of that group only. Child groups retain
+   their own settings. Published mode and stored reports survive either change.
+
+The switch governs publication on the PostgreSQL-backed operator route. General
+#71 reporting and promotion observations remain available while disabled. The
+settings endpoint changes only the boolean. Inspect historical changes in the
+database by tenant, group and revision. Older report-backed receipts keep their
+original shape and retry identity.
+
+A missing inventory generation or file identity leaves coverage and triage unknown.
+The response names the gap in `missing_evidence` and uses JSON null for unknown triage
+counts. An observed zero is numeric. Production stores authenticated file identities in
+PostgreSQL by tenant and SHA-256. A readiness report can use those identities immediately
+after a restart. Missing identities, hashless decisions, multi-execution aggregates and
+files the inbox cannot classify leave live coverage unknown. Live inventory and event collection has a 64 MiB input budget per request.
+Historical decision replay retains its separate streamed implementation.
+
+A development report over the current group's published policy includes live inbox coverage and
 per-device unresolved triage counts. It uses the same enrolled, unrevoked devices and
 published policy bundle as the group inbox. New and newly covered applications are
 reflected even before the next inbox refresh. A historical report or explicit simulation
@@ -883,5 +1641,14 @@ The development server serves it on its admin listener, without authentication l
 `/dev/v1` routes: `POST /dev/v1/readiness` runs an analysis over the ingested events and stores
 the report (optional JSON body: `policy`, `candidate`, `devices`, `until`, `params`),
 `GET /dev/v1/readiness` lists reports, `GET /dev/v1/readiness/{id}` returns one, and
-`GET /dev/v1/readiness/{id}/items?simulated=true|false|any` returns its top items. The
-authenticated API is #229.
+`GET /dev/v1/readiness/{id}/items?simulated=true|false|any` returns its top items.
+
+Download a saved report with `GET /api/v1/readiness/{id}/export.csv` on the
+development admin listener. Use the inbox admin bearer with `inbox:tenant_read`
+for the report's tenant. Each CSV row gives a section, its key (such as device ID
+or file identity), a field and its value. Report rows include the window, policy,
+thresholds, group totals and any draft comparison counts. Candidate rows identify
+each listed newly blocked or newly allowed item. Device rows include readiness
+and its reasons, including devices without observed events. List cells contain
+JSON arrays. Unknown publisher and rule values have empty cells. Downloading
+reads the saved snapshot, so later changes to policies or devices do not affect it.

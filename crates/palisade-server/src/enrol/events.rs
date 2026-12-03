@@ -1,12 +1,8 @@
 //! Event ingest (#334, #63): `POST /v1/events` on the agent listener.
 //!
-//! This is the development ingest: it checks each event against the schema
-//! and the authenticated device, de-duplicates by `(tenant, host, seq)`,
-//! and keeps the events in an [`EventStore`]. The development server keeps
-//! them in memory and appends each new one to a JSON-lines file, so a
-//! developer can watch the fake agent's events arrive. The production
-//! ingest, with the database, chain verification (#202) and the server's
-//! `Throttle` answer, is the server's event pipeline (#126).
+//! The authenticated HTTP and gRPC handlers share validation and prefix
+//! acknowledgements. Development stores events in memory or a JSONL file.
+//! PostgreSQL deployments commit the batch before replying.
 //!
 //! The wire contract is `palisade_proto::comms::ingest`: the handler walks
 //! the batch in order and acknowledges the longest prefix whose sequence
@@ -22,10 +18,184 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::analytics::alerts::{AlertSources, PropagationAlert, TenantAlerts};
 
-use palisade_proto::comms::ingest::{
-    EventAck, Item, MAX_BATCH_EVENTS, RejectReason, Rejected, read_batch,
+use palisade_proto::comms::ingest::{EventAck, Item, RejectReason, Rejected, read_batch};
+use palisade_proto::events::{
+    BoundedVec, Event, EventMode, EventType, HostId, Sha256Hex, TenantId, Uuid7,
 };
-use palisade_proto::events::{BoundedVec, Event, EventMode, HostId, TenantId, Uuid7};
+use palisade_proto::pki::PublicKey;
+use sha2::{Digest as _, Sha256};
+
+/// A hash-chain continuity or `ChainReset` verification finding (#63, #197).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChainAnomaly {
+    /// `event.prev_hash` did not match the canonical SHA-256 of `seq - 1`.
+    BrokenLink {
+        /// Sequence number of the event whose `prev_hash` failed.
+        seq: u64,
+        /// Canonical SHA-256 of the preceding event (`seq - 1`).
+        expected: Sha256Hex,
+        /// `prev_hash` carried on `seq`, if any.
+        actual: Option<Sha256Hex>,
+    },
+    /// One or more sequence numbers between stored events are missing.
+    SequenceGap {
+        /// First missing sequence number.
+        expected_seq: u64,
+        /// Next observed sequence number after the gap.
+        actual_seq: u64,
+        /// `true` when an `agent.dropped` event in the stream accounted for
+        /// every missing sequence number in `expected_seq..actual_seq`.
+        explained_by_drop: bool,
+    },
+    /// An `agent.chain_reset` event was missing its attestation or failed
+    /// signature verification against the device's public key.
+    InvalidChainResetSignature {
+        /// Sequence number of the invalid reset event.
+        seq: u64,
+    },
+    /// Sequence number 0 carried a non-empty `prev_hash`.
+    UnexpectedChainRestart {
+        /// Sequence number of the unexpected restart.
+        seq: u64,
+    },
+}
+
+/// Summary of verifying a device's event hash chain (#63, #197).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChainReport {
+    /// Total events checked in sequence order.
+    pub verified_events: usize,
+    /// Number of signed `agent.chain_reset` events whose signatures verified.
+    pub resets_verified: usize,
+    /// All continuity anomalies found.
+    pub anomalies: Vec<ChainAnomaly>,
+}
+
+impl ChainReport {
+    /// Returns `true` when no broken hash links, invalid reset signatures,
+    /// unexpected restarts, or unexplained sequence gaps were found.
+    #[must_use]
+    pub fn is_intact(&self) -> bool {
+        self.anomalies.iter().all(|a| {
+            matches!(
+                a,
+                ChainAnomaly::SequenceGap {
+                    explained_by_drop: true,
+                    ..
+                }
+            )
+        })
+    }
+}
+
+fn canonical_digest(event: &Event) -> Option<Sha256Hex> {
+    let canonical = event.to_canonical_json().ok()?;
+    let bytes: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+    Some(Sha256Hex::from_bytes(bytes))
+}
+
+fn range_covered(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
+    if start > end {
+        return true;
+    }
+    let mut cursor = start;
+    for &(from, to) in ranges {
+        if to < cursor {
+            continue;
+        }
+        if from > cursor {
+            return false;
+        }
+        if to >= end {
+            return true;
+        }
+        cursor = to.saturating_add(1);
+    }
+    false
+}
+
+/// Verifies `prev_hash` continuity, sequence gaps (cross-referenced against
+/// `agent.dropped` loss ranges), and signed `agent.chain_reset` attestations
+/// across a single device's events (#63, #197).
+#[must_use]
+pub fn verify_device_chain(events: &[Event], device_key: Option<&PublicKey>) -> ChainReport {
+    let mut ordered: Vec<&Event> = events.iter().collect();
+    ordered.sort_by_key(|e| e.seq);
+
+    let mut loss_ranges: Vec<(u64, u64)> = Vec::new();
+    for ev in &ordered {
+        if ev.event_type == EventType::AgentDropped
+            && let Some(agent) = &ev.agent
+        {
+            for loss in agent.losses.as_slice() {
+                if let (Some(from), Some(to)) = (loss.from_seq, loss.to_seq)
+                    && from <= to
+                {
+                    loss_ranges.push((from, to));
+                }
+            }
+        }
+    }
+    loss_ranges.sort_unstable();
+
+    let mut report = ChainReport::default();
+    let mut prev: Option<(u64, Sha256Hex)> = None;
+    for ev in ordered {
+        if ev.event_type == EventType::AgentChainReset {
+            match ev.agent.as_ref().and_then(|a| a.chain_reset.as_ref()) {
+                Some(reset) => {
+                    if let Some(key) = device_key {
+                        if reset.verify(key, ev.tenant_id, ev.host.id, ev.seq, ev.ts) {
+                            report.resets_verified = report.resets_verified.saturating_add(1);
+                        } else {
+                            report
+                                .anomalies
+                                .push(ChainAnomaly::InvalidChainResetSignature { seq: ev.seq });
+                        }
+                    }
+                }
+                None => {
+                    report
+                        .anomalies
+                        .push(ChainAnomaly::InvalidChainResetSignature { seq: ev.seq });
+                }
+            }
+        }
+
+        if ev.seq == 0 {
+            if ev.prev_hash.is_some() {
+                report
+                    .anomalies
+                    .push(ChainAnomaly::UnexpectedChainRestart { seq: 0 });
+            }
+        } else if let Some((prev_seq, prev_digest)) = prev {
+            if ev.seq == prev_seq.saturating_add(1) {
+                if ev.prev_hash != Some(prev_digest) {
+                    report.anomalies.push(ChainAnomaly::BrokenLink {
+                        seq: ev.seq,
+                        expected: prev_digest,
+                        actual: ev.prev_hash,
+                    });
+                }
+            } else if ev.seq > prev_seq.saturating_add(1) {
+                let expected_seq = prev_seq.saturating_add(1);
+                let gap_end = ev.seq.saturating_sub(1);
+                let explained_by_drop = range_covered(&loss_ranges, expected_seq, gap_end);
+                report.anomalies.push(ChainAnomaly::SequenceGap {
+                    expected_seq,
+                    actual_seq: ev.seq,
+                    explained_by_drop,
+                });
+            }
+        }
+
+        if let Some(digest) = canonical_digest(ev) {
+            prev = Some((ev.seq, digest));
+        }
+        report.verified_events = report.verified_events.saturating_add(1);
+    }
+    report
+}
 
 /// What storing one event did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +237,8 @@ pub struct MemoryEvents {
 #[derive(Debug)]
 pub(crate) struct JournalEntry {
     pub event: Event,
+    // Position in this append-only tenant journal, independent of device sequence.
+    insertion: usize,
     // Future-dated, simulated or unverified evidence must stay ineligible on cache rebuild.
     pub propagation_observation: bool,
 }
@@ -77,9 +249,20 @@ pub(crate) type TenantJournal = BTreeMap<(HostId, u64), JournalEntry>;
 struct Inner {
     events: BTreeMap<TenantId, TenantJournal>,
     propagation: BTreeMap<TenantId, TenantAlerts>,
+    /// Live hash-chain continuity anomalies observed during ingest, keyed by
+    /// `(tenant, device)` (#63, #197).
+    anomalies: BTreeMap<(TenantId, HostId), Vec<ChainAnomaly>>,
     /// Set when a failed append could not be rolled back: the file may end
     /// in a partial line, so nothing more is appended to it.
     broken: Option<String>,
+}
+
+/// Stable boundary of a tenant's append-only journal for a historical read.
+#[derive(Clone, Copy)]
+pub(crate) struct JournalCut {
+    tenant: TenantId,
+    count: usize,
+    last: Option<(HostId, u64)>,
 }
 
 impl MemoryEvents {
@@ -156,17 +339,96 @@ impl MemoryEvents {
             .collect()
     }
 
+    pub(crate) fn journal_cut(&self, tenant: TenantId) -> JournalCut {
+        let (count, last) = self.lock().events.get(&tenant).map_or((0, None), |rows| {
+            (rows.len(), rows.last_key_value().map(|(key, _)| *key))
+        });
+        JournalCut {
+            tenant,
+            count,
+            last,
+        }
+    }
+
+    /// Pages the immutable prefix in `cut`. Each page scans
+    /// at most `size` journal keys under the lock, including rows excluded by
+    /// the predicate. Ingest can continue between pages, even at lower keys.
+    pub(crate) fn pages<'a>(
+        &'a self,
+        cut: JournalCut,
+        size: std::num::NonZeroUsize,
+        keep: impl Fn(&Event) -> bool + 'a,
+    ) -> impl Iterator<Item = Vec<Event>> + 'a {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let JournalCut {
+            tenant,
+            count,
+            last,
+        } = cut;
+        let mut after = Unbounded;
+        std::iter::from_fn(move || {
+            let inner = self.lock();
+            let rows = inner.events.get(&tenant)?;
+            let mut scanned = false;
+            let mut page = Vec::new();
+            for (key, entry) in rows.range((after, Included(last?))).take(size.get()) {
+                scanned = true;
+                after = Excluded(*key);
+                if entry.insertion < count && entry.event.tenant_id == tenant && keep(&entry.event)
+                {
+                    page.push(entry.event.clone());
+                }
+            }
+            scanned.then_some(page)
+        })
+    }
+
     /// Every `policy.mode_changed` event stored for `device` of `tenant`, in
     /// sequence order (#447).
     #[must_use]
     pub fn mode_history(&self, tenant: TenantId, device: HostId) -> Vec<Event> {
+        self.device_events(tenant, device, |e| {
+            e.event_type == palisade_proto::events::EventType::PolicyModeChanged
+        })
+    }
+
+    /// Live hash-chain continuity anomalies detected during ingest for
+    /// `(tenant, device)` (#63, #197).
+    #[must_use]
+    pub fn chain_anomalies(&self, tenant: TenantId, device: HostId) -> Vec<ChainAnomaly> {
+        self.lock()
+            .anomalies
+            .get(&(tenant, device))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Runs full hash-chain continuity, drop-range, and signed `ChainReset`
+    /// verification across all stored events for `(tenant, device)` (#63, #197).
+    #[must_use]
+    pub fn verify_chain(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        device_key: Option<&PublicKey>,
+    ) -> ChainReport {
+        let events = self.device_events(tenant, device, |_| true);
+        verify_device_chain(&events, device_key)
+    }
+
+    pub(crate) fn device_events(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        keep: impl Fn(&Event) -> bool,
+    ) -> Vec<Event> {
         let inner = self.lock();
         let Some(rows) = inner.events.get(&tenant) else {
             return Vec::new();
         };
         rows.range((device, 0)..=(device, u64::MAX))
             .map(|(_, entry)| &entry.event)
-            .filter(|e| e.event_type == palisade_proto::events::EventType::PolicyModeChanged)
+            .filter(|e| keep(e))
             .cloned()
             .collect()
     }
@@ -199,9 +461,56 @@ impl EventStore for MemoryEvents {
         let Inner {
             events,
             propagation,
+            anomalies,
             ..
         } = &mut *inner;
         let rows = events.entry(tenant).or_default();
+        // Verify immediate `prev_hash` continuity against stored predecessor
+        // (and stored successor when priority-interleaved replay delivers a
+        // higher sequence before an earlier one). Always store the event to
+        // preserve tamper evidence, flagging any break cleanly (#63, #197).
+        if let Some(prev_seq) = event.seq.checked_sub(1)
+            && let Some(prev_entry) = rows.get(&(device, prev_seq))
+            && let Some(expected) = canonical_digest(&prev_entry.event)
+            && event.prev_hash != Some(expected)
+        {
+            tracing::warn!(
+                event = "events.chain_break",
+                tenant = %tenant.0,
+                device = %device.0,
+                seq = event.seq,
+                "event prev_hash does not match predecessor canonical digest"
+            );
+            anomalies
+                .entry((tenant, device))
+                .or_default()
+                .push(ChainAnomaly::BrokenLink {
+                    seq: event.seq,
+                    expected,
+                    actual: event.prev_hash,
+                });
+        }
+        if let Some(next_seq) = event.seq.checked_add(1)
+            && let Some(next_entry) = rows.get(&(device, next_seq))
+            && let Some(expected) = canonical_digest(event)
+            && next_entry.event.prev_hash != Some(expected)
+        {
+            tracing::warn!(
+                event = "events.chain_break",
+                tenant = %tenant.0,
+                device = %device.0,
+                seq = next_seq,
+                "successor prev_hash does not match stored event canonical digest"
+            );
+            anomalies
+                .entry((tenant, device))
+                .or_default()
+                .push(ChainAnomaly::BrokenLink {
+                    seq: next_seq,
+                    expected,
+                    actual: next_entry.event.prev_hash,
+                });
+        }
         let propagation_observation = if let Some(source) = &self.propagation
             && tenant == event.tenant_id
             && device == event.host.id
@@ -219,6 +528,7 @@ impl EventStore for MemoryEvents {
             key,
             JournalEntry {
                 event: event.clone(),
+                insertion: rows.len(),
                 propagation_observation,
             },
         );
@@ -301,61 +611,91 @@ pub fn ingest(
     device: HostId,
     body: &[u8],
 ) -> Result<EventAck, BatchRefusal> {
-    let items = read_batch(body).map_err(|e| match e {
-        palisade_proto::comms::WireError::TooLarge => BatchRefusal::TooLarge,
-        _ => BatchRefusal::Malformed,
-    })?;
-    let mut ack = EventAck {
-        acked_seq: None,
-        stored: 0,
-        duplicates: 0,
-        rejected: BoundedVec::default(),
-    };
-    let mut rejected = Vec::new();
-    for item in &items {
-        let Some(seq) = item.seq() else { break };
-        if ack.acked_seq.is_some_and(|last| seq <= last) {
-            break;
-        }
-        match item {
-            Item::Event(event) if event.tenant_id != tenant || event.host.id != device => {
-                tracing::warn!(event = "events.rejected", device = %device.0, seq, reason = "wrong_device", "an event that names another device was refused");
-                rejected.push(Rejected {
+    let batch = Batch::read(tenant, device, body)?;
+    Ok(batch.acknowledge(device, |event| store.store(tenant, device, event)))
+}
+
+/// The longest valid sequence prefix. Rejections remain in their original positions.
+pub(super) struct Batch(Vec<Result<Box<Event>, Rejected>>);
+
+impl Batch {
+    pub(super) fn read(
+        tenant: TenantId,
+        device: HostId,
+        body: &[u8],
+    ) -> Result<Self, BatchRefusal> {
+        let items = read_batch(body).map_err(|e| match e {
+            palisade_proto::comms::WireError::TooLarge => BatchRefusal::TooLarge,
+            _ => BatchRefusal::Malformed,
+        })?;
+        let mut prefix = Vec::with_capacity(items.len());
+        let mut previous = None;
+        for item in items {
+            let Some(seq) = item.seq() else { break };
+            if previous.is_some_and(|last| seq <= last) {
+                break;
+            }
+            previous = Some(seq);
+            prefix.push(match item {
+                Item::Event(event) if event.tenant_id == tenant && event.host.id == device => {
+                    Ok(event)
+                }
+                Item::Event(_) => Err(Rejected {
                     seq,
                     reason: RejectReason::WrongDevice,
-                });
-            }
-            Item::Event(event) => match store.store(tenant, device, event) {
-                Ok(Stored::New) => {
-                    ack.stored = ack.stored.saturating_add(1);
-                    tracing::info!(
-                        event = "events.ingested",
-                        device = %device.0,
-                        seq,
-                        event_type = %event.event_type,
-                        outcome = ?event.outcome,
-                        "event"
-                    );
-                }
-                Ok(Stored::Duplicate) => ack.duplicates = ack.duplicates.saturating_add(1),
-                Err(e) => {
-                    tracing::error!(error = %e, device = %device.0, seq, "an event could not be stored");
-                    break;
-                }
-            },
-            Item::Invalid { .. } | Item::Unreadable => {
-                tracing::warn!(event = "events.rejected", device = %device.0, seq, reason = "invalid", "an event that is not valid was refused");
-                rejected.push(Rejected {
+                }),
+                Item::Invalid { .. } | Item::Unreadable => Err(Rejected {
                     seq,
                     reason: RejectReason::Invalid,
-                });
+                }),
+            });
+        }
+        Ok(Self(prefix))
+    }
+
+    pub(super) fn events(&self) -> impl Iterator<Item = &Event> {
+        self.0.iter().filter_map(|item| item.as_deref().ok())
+    }
+
+    /// One storage result per accepted event, in input order. A failed write ends the prefix.
+    pub(super) fn acknowledge(
+        &self,
+        device: HostId,
+        mut store: impl FnMut(&Event) -> Result<Stored, String>,
+    ) -> EventAck {
+        let mut ack = EventAck {
+            acked_seq: None,
+            stored: 0,
+            duplicates: 0,
+            rejected: BoundedVec::default(),
+        };
+        let mut rejected = Vec::new();
+        for item in &self.0 {
+            match item {
+                Ok(event) => {
+                    match store(event) {
+                        Ok(Stored::New) => {
+                            ack.stored += 1;
+                            tracing::info!(event = "events.ingested", device = %event.host.id.0, seq = event.seq, event_type = %event.event_type, outcome = ?event.outcome, "event");
+                        }
+                        Ok(Stored::Duplicate) => ack.duplicates += 1,
+                        Err(e) => {
+                            tracing::error!(error = %e, device = %event.host.id.0, seq = event.seq, "an event could not be stored");
+                            break;
+                        }
+                    }
+                    ack.acked_seq = Some(event.seq);
+                }
+                Err(r) => {
+                    tracing::warn!(event = "events.rejected", device = %device.0, seq = r.seq, reason = ?r.reason, "event refused");
+                    rejected.push(*r);
+                    ack.acked_seq = Some(r.seq);
+                }
             }
         }
-        ack.acked_seq = Some(seq);
+        ack.rejected = BoundedVec::new(rejected).unwrap_or_default();
+        ack
     }
-    rejected.truncate(MAX_BATCH_EVENTS);
-    ack.rejected = BoundedVec::new(rejected).unwrap_or_default();
-    Ok(ack)
 }
 
 #[cfg(test)]
@@ -570,5 +910,153 @@ mod tests {
             palisade_policy::model::Mode::Enforce
         );
         assert_eq!(store.mode_history(tenant, other).len(), 1);
+    }
+
+    fn chained_event(
+        seq: u64,
+        prev_hash: Option<Sha256Hex>,
+        event_type: &str,
+        extra: &str,
+    ) -> Event {
+        let prev = prev_hash.map_or_else(String::new, |h| format!(",\"prev_hash\":\"{h}\""));
+        let json = format!(
+            "{{\"schema_version\":\"1.9.0\",\"event_id\":\"{ME}\",\"event_type\":\"{event_type}\",\
+             \"category\":\"agent\",\"action\":\"report\",\"outcome\":\"info\",\"severity\":2,\
+             \"description\":\"Event {seq}.\",\"ts\":\"2026-11-24T03:15:22.123456Z\",\
+             \"clock_synced\":true,\"tenant_id\":\"{TENANT}\",\"host\":{{\"id\":\"{ME}\"}},\
+             \"seq\":{seq}{prev}{extra}}}"
+        );
+        Event::from_json(&json).unwrap()
+    }
+
+    #[test]
+    fn intact_hash_chain_and_signed_chain_reset_verify_cleanly() {
+        use palisade_proto::events::{ChainReset, Timestamp, Token};
+        use palisade_proto::pki::leaf_key::LeafKey;
+
+        let store = MemoryEvents::default();
+        let (tenant, device) = ids();
+        let (key, _) = LeafKey::generate().unwrap();
+        let ts = Timestamp::from_str("2026-11-24T03:15:22.123456Z").unwrap();
+        let reason: Token = "reinstall".parse().unwrap();
+        let reset = ChainReset::sign(&key, tenant, device, 0, reason, Some(99), ts).unwrap();
+        let reset_json = serde_json::to_string(&reset).unwrap();
+
+        let e0 = chained_event(
+            0,
+            None,
+            "agent.chain_reset",
+            &format!(",\"agent\":{{\"chain_reset\":{reset_json}}}"),
+        );
+        let d0 = canonical_digest(&e0).unwrap();
+        let e1 = chained_event(1, Some(d0), "agent.started", "");
+        let d1 = canonical_digest(&e1).unwrap();
+        let e2 = chained_event(2, Some(d1), "agent.started", "");
+
+        let body = batch(&[
+            e0.to_canonical_json().unwrap(),
+            e1.to_canonical_json().unwrap(),
+            e2.to_canonical_json().unwrap(),
+        ]);
+        let ack = ingest(&store, tenant, device, &body).unwrap();
+        assert_eq!(ack.stored, 3);
+        assert!(store.chain_anomalies(tenant, device).is_empty());
+
+        let report = store.verify_chain(tenant, device, Some(key.public_key()));
+        assert!(report.is_intact(), "{report:?}");
+        assert_eq!(report.verified_events, 3);
+        assert_eq!(report.resets_verified, 1);
+
+        // Wrong device public key flags InvalidChainResetSignature.
+        let (other_key, _) = LeafKey::generate().unwrap();
+        let bad = store.verify_chain(tenant, device, Some(other_key.public_key()));
+        assert!(!bad.is_intact());
+        assert_eq!(
+            bad.anomalies,
+            vec![ChainAnomaly::InvalidChainResetSignature { seq: 0 }]
+        );
+    }
+
+    #[test]
+    fn broken_prev_hash_is_flagged_on_ingest_and_verify() {
+        let store = MemoryEvents::default();
+        let (tenant, device) = ids();
+        let e0 = chained_event(0, None, "agent.started", "");
+        let d0 = canonical_digest(&e0).unwrap();
+        let wrong_hash = Sha256Hex::from_bytes([0xee; 32]);
+        let e1 = chained_event(1, Some(wrong_hash), "agent.started", "");
+
+        let body = batch(&[
+            e0.to_canonical_json().unwrap(),
+            e1.to_canonical_json().unwrap(),
+        ]);
+        let ack = ingest(&store, tenant, device, &body).unwrap();
+        assert_eq!(ack.stored, 2);
+
+        let live = store.chain_anomalies(tenant, device);
+        assert_eq!(
+            live,
+            vec![ChainAnomaly::BrokenLink {
+                seq: 1,
+                expected: d0,
+                actual: Some(wrong_hash),
+            }]
+        );
+        let report = store.verify_chain(tenant, device, None);
+        assert!(!report.is_intact());
+        assert_eq!(report.anomalies, live);
+    }
+
+    #[test]
+    fn sequence_gaps_distinguish_explained_drops_from_unexplained_breaks() {
+        let store = MemoryEvents::default();
+        let (tenant, device) = ids();
+        let e0 = chained_event(0, None, "agent.started", "");
+        let fake_prev = Sha256Hex::from_bytes([0x11; 32]);
+        // Missing seq 1..=3, explained by agent.dropped at seq 4.
+        let e4 = chained_event(
+            4,
+            Some(fake_prev),
+            "agent.dropped",
+            ",\"agent\":{\"dropped_count\":3,\"losses\":[{\"class\":\"allowed\",\"reason\":\"spool_full\",\"count\":3,\"from_seq\":1,\"to_seq\":3}]}",
+        );
+        let d4 = canonical_digest(&e4).unwrap();
+        let e5 = chained_event(5, Some(d4), "agent.started", "");
+
+        let body = batch(&[
+            e0.to_canonical_json().unwrap(),
+            e4.to_canonical_json().unwrap(),
+            e5.to_canonical_json().unwrap(),
+        ]);
+        ingest(&store, tenant, device, &body).unwrap();
+
+        let explained = store.verify_chain(tenant, device, None);
+        assert!(explained.is_intact(), "{explained:?}");
+        assert_eq!(
+            explained.anomalies,
+            vec![ChainAnomaly::SequenceGap {
+                expected_seq: 1,
+                actual_seq: 4,
+                explained_by_drop: true,
+            }]
+        );
+
+        // Now add an unexplained gap (missing seq 6..=7, jumping to seq 8).
+        let e8 = chained_event(8, Some(fake_prev), "agent.started", "");
+        ingest(
+            &store,
+            tenant,
+            device,
+            &batch(&[e8.to_canonical_json().unwrap()]),
+        )
+        .unwrap();
+
+        let report = store.verify_chain(tenant, device, None);
+        assert!(!report.is_intact());
+        assert!(report.anomalies.contains(&ChainAnomaly::SequenceGap {
+            expected_seq: 6,
+            actual_seq: 8,
+            explained_by_drop: false,
+        }));
     }
 }

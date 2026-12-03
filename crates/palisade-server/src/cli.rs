@@ -42,8 +42,20 @@ enum Command {
     /// Validate the configuration, the TLS files and the certificate names,
     /// then print the effective configuration (secrets redacted).
     CheckConfig,
+    /// Build an offline application report from a folder in a signed pal scan.
+    CaptureFolder(crate::apps::folder::FolderArgs),
+    /// Attribute files in signed packaging scans to an observed installer instance.
+    CaptureInstall(crate::apps::install::InstallArgs),
     /// Print the version.
     Version,
+    /// Transfer signed baseline JSON using the configured runtime database login.
+    Baseline {
+        /// Tenant whose baseline store to access.
+        #[arg(long)]
+        tenant: palisade_proto::events::Uuid7,
+        #[command(subcommand)]
+        action: crate::baseline::transfer::Action,
+    },
     /// Compile or validate an offline catalogue source with the server's importer.
     Catalogue {
         #[command(subcommand)]
@@ -72,28 +84,7 @@ enum Command {
     /// listener) on loopback with an in-memory store. Prints the
     /// registration code and the CA pin for the agent, and appends uploaded
     /// events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334).
-    DevServer {
-        /// Where to write the TLS files and the server configuration.
-        dir: PathBuf,
-        /// The admin listener port (enrolment).
-        #[arg(long, default_value_t = 8443)]
-        admin_port: u16,
-        /// The agent listener port (check-in).
-        #[arg(long, default_value_t = 8444)]
-        agent_port: u16,
-        /// Optional policy document (JSON) or canonical CBOR bundle to sign
-        /// and publish for the development group at startup (#451).
-        #[arg(long, value_name = "PATH")]
-        policy: Option<PathBuf>,
-        /// Read inventory rankings from this already migrated development database.
-        #[arg(long, value_name = "PATH")]
-        inventory_db_config: Option<PathBuf>,
-        /// Persist authenticated device health in this migrated development database.
-        #[arg(long, value_name = "PATH")]
-        health_db_config: Option<PathBuf>,
-        #[command(flatten)]
-        catalogue: DevCatalogue,
-    },
+    DevServer(DevServerArgs),
     /// Development only: print a single-use break-glass unlock token (#222)
     /// for DEVICE, valid for an hour, signed with the unlock key a
     /// `dev-server` wrote to DIR. Its trust set lists that key.
@@ -106,7 +97,52 @@ enum Command {
         /// What the token allows: `stop`, `uninstall`, ... (comma-separated).
         #[arg(long, value_delimiter = ',', required = true)]
         op: Vec<String>,
+        /// Also render a deterministic Unicode QR code for offline scanning.
+        #[arg(long)]
+        qr: bool,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct DevServerArgs {
+    /// Where to write the TLS files and the server configuration.
+    dir: PathBuf,
+    /// The admin listener port (enrolment).
+    #[arg(long, default_value_t = 8443)]
+    admin_port: u16,
+    /// The agent listener port (check-in).
+    #[arg(long, default_value_t = 8444)]
+    agent_port: u16,
+    /// Optional policy document (JSON) or canonical CBOR bundle to sign
+    /// and publish for the development group at startup (#451).
+    #[arg(long, value_name = "PATH")]
+    policy: Option<PathBuf>,
+    #[command(flatten)]
+    databases: DevDatabases,
+    #[command(flatten)]
+    catalogue: DevCatalogue,
+    /// Operator-owned TOML file pinning the dev update root and staged releases.
+    #[arg(long, value_name = "PATH")]
+    update_source: Option<PathBuf>,
+    /// Maximum upload size in bytes accepted by discovery and offline-scan import routes (default 2 GiB).
+    #[arg(long, value_name = "BYTES")]
+    discovery_max_bytes: Option<usize>,
+}
+
+#[derive(Debug, clap::Args)]
+struct DevDatabases {
+    /// Persist inbox items, ticket requests and audit history in this migrated development database.
+    #[arg(long, value_name = "PATH")]
+    inbox_db_config: Option<PathBuf>,
+    /// Read inventory rankings from this already migrated development database.
+    #[arg(long, value_name = "PATH")]
+    inventory_db_config: Option<PathBuf>,
+    /// Persist authenticated device health in this migrated development database.
+    #[arg(long, value_name = "PATH")]
+    health_db_config: Option<PathBuf>,
+    /// Persist captures and enable authenticated group baseline assignments and drift using this migrated development database.
+    #[arg(long, value_name = "PATH")]
+    baseline_db_config: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -174,6 +210,20 @@ enum MigrateAction {
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::CaptureFolder(args) => match args.run(std::io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("capture-folder: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::CaptureInstall(args) => match args.run(std::io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("capture-install: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Version => {
             println!("palisade-server {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -225,6 +275,20 @@ pub fn run() -> ExitCode {
         Command::Migrate { action } => database_command(cli.config.as_deref(), async |settings| {
             migrate_async(settings, action).await
         }),
+        Command::Baseline { tenant, action } => {
+            database_command(cli.config.as_deref(), async |settings| {
+                let mut settings = settings.clone();
+                settings.auto_migrate = false;
+                let db = db::start(&settings).await?;
+                let store = crate::baseline::store::PgBaselines::new(db.clone());
+                let result = action
+                    .run(&store, palisade_proto::events::TenantId(tenant))
+                    .await;
+                db.close().await;
+                println!("{}", result?);
+                Ok(ExitCode::SUCCESS)
+            })
+        }
         Command::InventoryTop {
             tenant,
             group,
@@ -246,24 +310,13 @@ pub fn run() -> ExitCode {
             );
             Ok(ExitCode::SUCCESS)
         }),
-        Command::DevServer {
+        Command::DevServer(args) => dev_server(&args),
+        Command::DevUnlock {
             dir,
-            admin_port,
-            agent_port,
-            policy,
-            inventory_db_config,
-            health_db_config,
-            catalogue,
-        } => dev_server(
-            &dir,
-            admin_port,
-            agent_port,
-            policy.as_deref(),
-            inventory_db_config.as_deref(),
-            health_db_config.as_deref(),
-            &catalogue,
-        ),
-        Command::DevUnlock { dir, device, op } => dev_unlock(&dir, &device, &op),
+            device,
+            op,
+            qr,
+        } => dev_unlock(&dir, &device, &op, qr),
     }
 }
 
@@ -282,9 +335,10 @@ fn catalogue_source(source: &Path, build: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn dev_unlock(dir: &Path, device: &str, ops: &[String]) -> ExitCode {
+fn dev_unlock(dir: &Path, device: &str, ops: &[String], qr: bool) -> ExitCode {
     use palisade_proto::events::{HostId, Uuid7};
     use palisade_proto::pki::Clock as _;
+    use palisade_proto::pki::qr::QrCode;
     use palisade_proto::pki::unlock::{Operation, Operations};
     let Ok(device) = device.parse::<Uuid7>() else {
         eprintln!("error: --device must be a device ID (a UUIDv7)");
@@ -292,8 +346,8 @@ fn dev_unlock(dir: &Path, device: &str, ops: &[String]) -> ExitCode {
     };
     let mut parsed = Vec::new();
     for name in ops {
-        match Operation::ALL.iter().find(|o| o.label() == name.trim()) {
-            Some(op) => parsed.push(*op),
+        match Operation::from_label(name.trim()) {
+            Some(op) => parsed.push(op),
             None => {
                 eprintln!("error: no operation `{name}`");
                 return ExitCode::from(EXIT_CONFIG);
@@ -308,6 +362,18 @@ fn dev_unlock(dir: &Path, device: &str, ops: &[String]) -> ExitCode {
     match crate::enrol::dev::issue_unlock(dir, HostId(device), ops, now) {
         Ok(token) => {
             println!("{token}");
+            if qr {
+                match QrCode::encode_text(&token) {
+                    Ok(code) => {
+                        println!();
+                        print!("{}", code.render_unicode(false));
+                    }
+                    Err(e) => {
+                        eprintln!("error: cannot render QR code: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -357,20 +423,27 @@ fn check_config(path: Option<&Path>) -> ExitCode {
 }
 
 /// [`server::prepare`] plus the database checks that need no connection
-/// ([`db::preflight`]), with every problem reported at once. `check-config`
-/// and `serve` both run it before binding.
+/// ([`db::preflight`]) and enrolment ceremony file checks, with every problem
+/// reported at once. `check-config` and `serve` both run it before binding.
 fn prepare_all(config: &Config, host: &[net::HostAddr]) -> Result<server::Prepared, Vec<String>> {
+    use palisade_proto::pki::Clock as _;
     let prepared = server::prepare(config, host);
-    let db_errors = config
+    let mut extra_errors = config
         .database
         .as_ref()
         .map(db::preflight)
         .unwrap_or_default();
-    match (prepared, db_errors.is_empty()) {
+    if let Some(enrol) = &config.enrol {
+        extra_errors.extend(crate::enrol::production::preflight(
+            enrol,
+            palisade_proto::pki::SystemClock.now(),
+        ));
+    }
+    match (prepared, extra_errors.is_empty()) {
         (Ok(p), true) => Ok(p),
-        (Ok(_), false) => Err(db_errors),
+        (Ok(_), false) => Err(extra_errors),
         (Err(mut e), _) => {
-            e.extend(db_errors);
+            e.extend(extra_errors);
             Err(e)
         }
     }
@@ -414,15 +487,17 @@ fn serve(path: Option<&Path>) -> ExitCode {
     runtime.block_on(serve_async(config))
 }
 
-fn dev_server(
-    dir: &Path,
-    admin_port: u16,
-    agent_port: u16,
-    policy: Option<&Path>,
-    inventory_db_config: Option<&Path>,
-    health_db_config: Option<&Path>,
-    catalogue: &DevCatalogue,
-) -> ExitCode {
+fn dev_server(args: &DevServerArgs) -> ExitCode {
+    let DevServerArgs {
+        dir,
+        admin_port,
+        agent_port,
+        policy,
+        databases,
+        catalogue,
+        update_source,
+        discovery_max_bytes,
+    } = args;
     use crate::enrol::{EnrolSettings, dev::DevServer};
     use palisade_proto::events::DnsName;
     if let Err(e) = telemetry::init_json(LevelFilter::INFO) {
@@ -443,13 +518,15 @@ fn dev_server(
     let Ok(localhost) = "localhost".parse::<DnsName>() else {
         return ExitCode::FAILURE;
     };
-    let mut dev = match DevServer::create(
+    let mut dev = match DevServer::create_with_update_source(
         dir,
         &[localhost],
         EnrolSettings {
             checkin_url: Some(format!("https://localhost:{agent_port}")),
             ..EnrolSettings::default()
         },
+        std::sync::Arc::new(palisade_proto::pki::SystemClock),
+        update_source.as_deref(),
     ) {
         Ok(d) => d,
         Err(e) => {
@@ -457,6 +534,13 @@ fn dev_server(
             return ExitCode::FAILURE;
         }
     };
+    if let Some(max_bytes) = *discovery_max_bytes {
+        if max_bytes == 0 {
+            eprintln!("error: --discovery-max-bytes must be at least 1");
+            return ExitCode::from(EXIT_CONFIG);
+        }
+        dev.discovery_limits.max_bytes = max_bytes;
+    }
     if let Some(policy_path) = policy {
         let bytes = match std::fs::read(policy_path) {
             Ok(b) => b,
@@ -525,7 +609,7 @@ fn dev_server(
         }
     }
     runtime.block_on(async move {
-        if let Some(path) = health_db_config {
+        if let Some(path) = databases.health_db_config.as_deref() {
             match dev_database(path).await {
                 Ok(database) => {
                     if !dev
@@ -542,7 +626,26 @@ fn dev_server(
                 }
             }
         }
-        let inventory_routes = match inventory_db_config {
+        if let Some(path) = databases.inbox_db_config.as_deref() {
+            match dev_database(path).await {
+                Ok(db) => dev.inbox = std::sync::Arc::new(crate::inbox::store::PgInbox::new(db)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let assignment_routes = match databases.baseline_db_config.as_deref() {
+            Some(path) => match dev_database(path).await {
+                Ok(db) => dev.persistent_baseline_routes(db),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => axum::Router::new(),
+        };
+        let inventory_routes = match databases.inventory_db_config.as_deref() {
             Some(path) => match dev_database(path).await {
                 Ok(db) => crate::analytics::inventory::admin_routes(
                     db,
@@ -596,6 +699,10 @@ fn dev_server(
             .with_routes(ListenerKind::Admin, dev.service.admin_routes())
             .with_routes(
                 ListenerKind::Admin,
+                dev.service.operator_routes(dev.unlock_tokens.clone()),
+            )
+            .with_routes(
+                ListenerKind::Admin,
                 crate::enrol::health::admin_routes(dev.service.clone(), dev.unlock_tokens.clone()),
             )
             .with_routes(ListenerKind::Admin, dev.dev_routes())
@@ -603,12 +710,15 @@ fn dev_server(
             .with_routes(ListenerKind::Admin, dev.discovery_routes())
             .with_routes(ListenerKind::Admin, dev.catalogue_routes())
             .with_routes(ListenerKind::Admin, dev.inbox_routes())
+            .with_routes(ListenerKind::Admin, dev.apps_routes())
             .with_routes(ListenerKind::Admin, dev.recommendation_routes())
             .with_routes(ListenerKind::Admin, dev.baseline_routes())
+            .with_routes(ListenerKind::Admin, assignment_routes)
             .with_routes(ListenerKind::Admin, dev.analytics_routes())
             .with_routes(ListenerKind::Admin, inventory_routes)
             .with_routes(ListenerKind::Admin, dev.update_routes())
             .with_routes(ListenerKind::Admin, dev.unlock_routes())
+            .with_routes(ListenerKind::Admin, dev.learning_routes())
             .with_routes(ListenerKind::Agent, dev.service.agent_routes())
             .start();
         signals.next().await;
@@ -703,9 +813,32 @@ async fn serve_async(config: Config) -> ExitCode {
         },
     };
     let clock_settings = config.clock.clone();
+    let enrol_stack = match &config.enrol {
+        Some(enrol_cfg) => match crate::enrol::production::ProductionEnrol::load(
+            enrol_cfg,
+            std::sync::Arc::new(palisade_proto::pki::SystemClock),
+            database.as_ref(),
+        ) {
+            Ok(stack) => {
+                tracing::info!("production enrolment, check-in and operator routes mounted");
+                Some(stack)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "enrolment service start-up failed; not starting");
+                if let Some(db) = &database {
+                    db.close().await;
+                }
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let mut server = Server::new(config, prepared);
     if database.is_some() {
         server = server.with_database();
+    }
+    if let Some(stack) = &enrol_stack {
+        server = stack.mount(server);
     }
     let running = server.start();
     let watcher = database

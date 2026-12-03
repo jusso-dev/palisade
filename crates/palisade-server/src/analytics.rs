@@ -15,7 +15,7 @@
 //!   timeline.
 //! - [`meter`]: executions over time for a file, a publisher and product,
 //!   an application or a file name, by day, user and device, with unique
-//!   users and peak daily users, and a CSV export.
+//!   users, peak daily users, observed peak concurrent users and a CSV export.
 //! - [`hygiene`]: per rule, hits in 7, 30 and 90 days, devices hit and
 //!   last hit, merged across hit reports; and the rules that are unused
 //!   (no hits for N days), stale (past `review_by`), over-broad (the
@@ -32,8 +32,8 @@
 //!
 //! # Fail closed
 //!
-//! A rule with no hit report is unused, not "unknown": a rule nobody can
-//! show is used is the one to review. A file whose allow coverage cannot
+//! Classifying a rule as unused requires a full observation window on every
+//! current group device. A file whose allow coverage cannot
 //! be decided (no policy given) counts as unapproved for propagation.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +42,7 @@ use std::fmt::Write as _;
 use palisade_policy::analysis::{self, FindingCode};
 use palisade_policy::evaluate::Evaluator;
 use palisade_policy::lifecycle::counters::HitReport;
-use palisade_policy::model::{Date, PolicyDocument, RuleId, RuleSetId};
+use palisade_policy::model::{Date, PolicyDocument, Rule, RuleId, RuleSetId};
 use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
@@ -91,7 +91,7 @@ impl Rarity {
     #[must_use]
     pub const fn of(devices: usize) -> Self {
         match devices {
-            0 | 1 => Self::Singleton,
+            1 => Self::Singleton,
             n if n <= RARE_DEVICES => Self::Rare,
             _ => Self::Common,
         }
@@ -678,6 +678,17 @@ pub enum MeterTarget {
     },
 }
 
+/// How much the observed process intervals establish about concurrent use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConcurrencyCoverage {
+    /// No attributable, completed interval overlapped the window.
+    #[default]
+    Unknown,
+    /// Peak over the completed intervals. Other processes may also have run.
+    ObservedLowerBound,
+}
+
 /// A software meter's report over a window.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeterReport {
@@ -693,6 +704,12 @@ pub struct MeterReport {
     pub unique_users: usize,
     /// The most users observed on one day. Batch counts belong to their last observed day.
     pub peak_daily_users: usize,
+    /// Maximum distinct SIDs with overlapping observed process lifetimes.
+    #[serde(default)]
+    pub peak_concurrent_users: Option<usize>,
+    /// Whether paired process evidence supplied a lower bound.
+    #[serde(default)]
+    pub concurrency_coverage: ConcurrencyCoverage,
     /// Executions per day, by the day's first second (Unix seconds).
     pub by_day: BTreeMap<i64, u64>,
     /// Executions per user.
@@ -714,10 +731,7 @@ fn meter_files(
         MeterTarget::Product { publisher, product } => evidence
             .files
             .iter()
-            .filter(|(_, f)| {
-                f.publisher.as_deref() == Some(publisher.as_str())
-                    && f.product() == Some(product.as_str())
-            })
+            .filter(|(_, f)| f.matches_product(publisher, product))
             .map(|(s, _)| *s)
             .collect(),
         MeterTarget::Application { id } => applications
@@ -726,31 +740,83 @@ fn meter_files(
             .flat_map(|a| a.members.iter().map(|m| m.sha256))
             .collect(),
         MeterTarget::FileName { name, directory } => {
-            let name = name.to_lowercase();
-            let dir = directory
-                .as_deref()
-                .map(|d| d.trim_end_matches(['\\', '/']).to_lowercase());
+            let matches = file_name_matcher(name, directory.as_deref());
             evidence
                 .sightings
                 .iter()
-                .filter(|(_, list)| {
-                    list.iter().any(|s| {
-                        let Some(p) = s.path.as_deref() else {
-                            return false;
-                        };
-                        let p = p.to_lowercase();
-                        let file = p.rsplit(['\\', '/']).next().unwrap_or_default();
-                        file == name
-                            && dir.as_ref().is_none_or(|d| {
-                                s.folder()
-                                    .is_some_and(|f| f == *d || f.starts_with(&format!("{d}\\")))
-                            })
-                    })
-                })
+                .filter(|(_, list)| list.iter().any(|s| s.path.as_deref().is_some_and(&matches)))
                 .map(|(s, _)| *s)
                 .collect()
         }
     }
+}
+
+pub(crate) fn file_name_matcher(name: &str, directory: Option<&str>) -> impl Fn(&str) -> bool {
+    let name = name.to_lowercase();
+    let directory = directory.map(|dir| dir.trim_end_matches(['\\', '/']).to_lowercase());
+    move |path| {
+        let path = path.to_lowercase();
+        let (folder, file) = path
+            .rsplit_once(['\\', '/'])
+            .map_or((None, path.as_str()), |(dir, file)| (Some(dir), file));
+        file == name
+            && directory.as_ref().is_none_or(|dir| {
+                folder.is_some_and(|f| {
+                    f == dir
+                        || f.strip_prefix(dir)
+                            .is_some_and(|suffix| suffix.starts_with('\\'))
+                })
+            })
+    }
+}
+
+fn observed_peak(
+    target: &MeterTarget,
+    files: &mut BTreeSet<Sha256Hex>,
+    evidence: &Evidence,
+    from: Timestamp,
+    until: Timestamp,
+) -> Option<usize> {
+    let path_filter = match target {
+        MeterTarget::FileName { name, directory } => {
+            Some(file_name_matcher(name, directory.as_deref()))
+        }
+        _ => None,
+    };
+    let mut endpoints = Vec::new();
+    for (start, end) in evidence.lifetimes.intervals() {
+        let (left, right) = (from.max(start.at), until.min(end));
+        if left >= right {
+            continue;
+        }
+        let matches = match &path_filter {
+            Some(matches_path) => start.path.as_deref().is_some_and(matches_path),
+            None => start.image.is_some_and(|hash| files.contains(&hash)),
+        };
+        if matches {
+            if path_filter.is_some() {
+                files.extend(start.image);
+            }
+            endpoints.push((left, true, &start.user));
+            endpoints.push((right, false, &start.user));
+        }
+    }
+    // Exits sort before starts at the same instant for half-open intervals.
+    endpoints.sort_unstable();
+    let mut active = BTreeMap::new();
+    let mut peak = None;
+    for (_, entering, sid) in endpoints {
+        if entering {
+            *active.entry(sid).or_insert(0usize) += 1;
+            peak = peak.max(Some(active.len()));
+        } else if let std::collections::btree_map::Entry::Occupied(mut entry) = active.entry(sid) {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+    peak
 }
 
 /// Meters `target` over `[from, until)`.
@@ -762,11 +828,24 @@ pub fn meter(
     from: Timestamp,
     until: Timestamp,
 ) -> MeterReport {
-    let files = meter_files(target, evidence, applications);
-    let mut r = MeterReport {
-        files: files.iter().copied().collect(),
-        ..MeterReport::default()
-    };
+    meter_for_files(
+        target,
+        meter_files(target, evidence, applications),
+        evidence,
+        from,
+        until,
+    )
+}
+
+/// Count an already scoped set of meter files using the same observation rules.
+pub(crate) fn meter_for_files(
+    target: &MeterTarget,
+    mut files: BTreeSet<Sha256Hex>,
+    evidence: &Evidence,
+    from: Timestamp,
+    until: Timestamp,
+) -> MeterReport {
+    let mut r = MeterReport::default();
     let mut users = BTreeSet::new();
     let mut daily: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
     for x in evidence
@@ -797,15 +876,21 @@ pub fn meter(
             daily.entry(day).or_default().insert(u.clone());
         }
     }
+    r.peak_concurrent_users = observed_peak(target, &mut files, evidence, from, until);
+    r.files = files.into_iter().collect();
+    if r.peak_concurrent_users.is_some() {
+        r.concurrency_coverage = ConcurrencyCoverage::ObservedLowerBound;
+    }
     r.unique_users = users.len();
     r.peak_daily_users = daily.values().map(BTreeSet::len).max().unwrap_or(0);
     r
 }
 
-fn csv_field(s: &str) -> String {
+pub(crate) fn csv_field(s: &str) -> String {
     // Quote every field, double inner quotes, and keep spreadsheet formula
     // characters from being interpreted.
-    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    let s = if s.starts_with(['\t', '\r', '\n']) || s.trim_start().starts_with(['=', '+', '-', '@'])
+    {
         format!("'{s}")
     } else {
         s.to_owned()
@@ -814,6 +899,23 @@ fn csv_field(s: &str) -> String {
 }
 
 impl MeterReport {
+    /// Single-row software meter totals, including the coverage of the observed peak.
+    #[must_use]
+    pub fn summary_csv(&self) -> String {
+        let peak = self
+            .peak_concurrent_users
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let coverage = match self.concurrency_coverage {
+            ConcurrencyCoverage::Unknown => "unknown",
+            ConcurrencyCoverage::ObservedLowerBound => "observed_lower_bound",
+        };
+        format!(
+            "executions,unique_users,peak_daily_users,peak_concurrent_users,concurrency_coverage\n{},{},{},{peak},{coverage}\n",
+            self.executions, self.unique_users, self.peak_daily_users
+        )
+    }
+
     /// The report as CSV: one row per day, user and device.
     #[must_use]
     pub fn to_csv(&self) -> String {
@@ -847,6 +949,21 @@ pub struct RuleUsage {
     pub hits_90d: u64,
     /// Devices that reported a hit.
     pub devices_hit: usize,
+    /// The common observation window on all current group devices.
+    #[serde(default)]
+    pub coverage: Option<ObservationWindow>,
+    /// Latest report of positive counters without a usable match time.
+    #[serde(default)]
+    pub undated_hit_report: Option<Timestamp>,
+}
+
+/// Intersection of device counter lifetimes for this policy revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationWindow {
+    /// Latest start among the devices.
+    pub since: Timestamp,
+    /// Earliest latest report among the devices.
+    pub through: Timestamp,
 }
 
 /// One device's hit report, as received.
@@ -864,20 +981,33 @@ fn proto_time(t: palisade_policy::model::Timestamp) -> Option<Timestamp> {
 
 /// Merges hit reports into per-rule usage at `now`. Each report's
 /// `hits_since_report` is counted at the report's time; snapshots
-/// (restored counters, not new hits) are skipped.
+/// (restored counters, not new hits) are skipped. Use [`group_usage`] to
+/// establish observation coverage for a hygiene review.
 #[must_use]
 pub fn usage(reports: &[DeviceHits], now: Timestamp) -> BTreeMap<RuleId, RuleUsage> {
-    let mut out: BTreeMap<RuleId, RuleUsage> = BTreeMap::new();
-    let mut devices: BTreeMap<RuleId, BTreeSet<HostId>> = BTreeMap::new();
-    for r in reports.iter().filter(|r| !r.report.snapshot) {
-        let Some(at) = proto_time(r.report.at) else {
-            continue;
+    let mut usage = UsageTotals::default();
+    for r in reports {
+        usage.record(r.device, &r.report, now);
+    }
+    usage.finish()
+}
+
+#[derive(Default)]
+struct UsageTotals {
+    rules: BTreeMap<RuleId, RuleUsage>,
+    devices: BTreeMap<RuleId, BTreeSet<HostId>>,
+}
+
+impl UsageTotals {
+    fn record(&mut self, device: HostId, report: &HitReport, now: Timestamp) {
+        let Some(at) = proto_time(report.at) else {
+            return;
         };
-        if at > now {
-            continue;
+        if report.snapshot || at > now {
+            return;
         }
-        for h in &r.report.rules {
-            let u = out.entry(h.rule_id).or_default();
+        for h in &report.rules {
+            let u = self.rules.entry(h.rule_id).or_default();
             if within(at, now, 7) {
                 u.hits_7d = u.hits_7d.saturating_add(h.hits_since_report);
             }
@@ -887,20 +1017,160 @@ pub fn usage(reports: &[DeviceHits], now: Timestamp) -> BTreeMap<RuleId, RuleUsa
             if within(at, now, 90) {
                 u.hits_90d = u.hits_90d.saturating_add(h.hits_since_report);
             }
-            if let Some(t) = h.last_matched_at.and_then(proto_time) {
+            if let Some(t) = h.last_matched_at.and_then(proto_time).filter(|t| *t <= at) {
                 u.last_hit = Some(u.last_hit.map_or(t, |l| l.max(t)));
+            } else if h.hits_total > 0 || h.hits_since_report > 0 {
+                u.undated_hit_report = Some(u.undated_hit_report.map_or(at, |l| l.max(at)));
             }
             if h.hits_total > 0 {
-                devices.entry(h.rule_id).or_default().insert(r.device);
+                self.devices.entry(h.rule_id).or_default().insert(device);
             }
         }
     }
-    for (id, d) in devices {
-        if let Some(u) = out.get_mut(&id) {
-            u.devices_hit = d.len();
+
+    fn finish(mut self) -> BTreeMap<RuleId, RuleUsage> {
+        for (id, devices) in self.devices {
+            if let Some(rule) = self.rules.get_mut(&id) {
+                rule.devices_hit = devices.len();
+            }
+        }
+        self.rules
+    }
+}
+
+/// Accumulates one group's history incrementally. Keep only the identity and
+/// coverage of each member's latest report so PostgreSQL can stream large reports.
+pub(crate) struct GroupUsage<'a, K> {
+    doc: &'a PolicyDocument,
+    members: &'a BTreeSet<HostId>,
+    now: Timestamp,
+    usage: UsageTotals,
+    latest: BTreeMap<HostId, LatestReport<K>>,
+    coverage_floor: Option<Timestamp>,
+}
+
+struct LatestReport<K> {
+    at: palisade_policy::model::Timestamp,
+    identity: K,
+    coverage: Option<ObservationWindow>,
+}
+
+impl<'a, K: Eq> GroupUsage<'a, K> {
+    pub(crate) fn new(
+        doc: &'a PolicyDocument,
+        members: &'a BTreeSet<HostId>,
+        now: Timestamp,
+    ) -> Self {
+        Self {
+            doc,
+            members,
+            now,
+            usage: UsageTotals::default(),
+            latest: BTreeMap::new(),
+            coverage_floor: None,
         }
     }
-    out
+
+    pub(crate) fn require_observation_after(&mut self, at: palisade_policy::model::Timestamp) {
+        if let Some(at) = proto_time(at) {
+            self.coverage_floor = Some(self.coverage_floor.map_or(at, |t| t.max(at)));
+        }
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        device: HostId,
+        report: &HitReport,
+        identity: K,
+        current_membership: bool,
+    ) {
+        if report.policy_id == self.doc.policy.id {
+            self.usage.record(device, report, self.now);
+        }
+        if !current_membership || !self.members.contains(&device) {
+            return;
+        }
+        if let Some(previous) = self.latest.get_mut(&device) {
+            if previous.at == report.at && previous.identity != identity {
+                previous.coverage = None;
+            }
+            if previous.at >= report.at {
+                return;
+            }
+        }
+        let cadence = i64::from(self.doc.policy.governance.counter_report_hours) * 3_600_000_000;
+        let coverage = report
+            .observed_since
+            .and_then(proto_time)
+            .zip(proto_time(report.at))
+            .filter(|(start, end)| {
+                !report.snapshot
+                    && report.policy_id == self.doc.policy.id
+                    && report.revision == self.doc.policy.revision
+                    && start <= end
+                    && *end <= self.now
+                    && self.now.unix_micros() - end.unix_micros() <= cadence
+            })
+            .map(|(since, through)| ObservationWindow { since, through });
+        self.latest.insert(
+            device,
+            LatestReport {
+                at: report.at,
+                identity,
+                coverage,
+            },
+        );
+    }
+
+    pub(crate) fn finish(self) -> BTreeMap<RuleId, RuleUsage> {
+        let mut usage = self.usage.finish();
+        let mut since = None;
+        let mut through = self.now;
+        for device in self.members {
+            let Some(w) = self.latest.get(device).and_then(|r| r.coverage) else {
+                return usage;
+            };
+            since = Some(since.map_or(w.since, |t: Timestamp| t.max(w.since)));
+            through = through.min(w.through);
+        }
+        if let Some(since) = since.filter(|t| *t <= through) {
+            let since = self.coverage_floor.map_or(since, |floor| floor.max(since));
+            if since > through {
+                return usage;
+            }
+            let window = ObservationWindow { since, through };
+            for set in &self.doc.rule_sets {
+                if self.doc.policy.rule_sets.contains(&set.id) {
+                    for rule in &set.rules {
+                        if rule.enabled
+                            && !matches!(rule.action, palisade_policy::model::Action::Defer {})
+                        {
+                            usage.entry(rule.id).or_default().coverage = Some(window);
+                        }
+                    }
+                }
+            }
+        }
+        usage
+    }
+}
+
+/// Usage of one policy across revisions, and coverage from the most recent
+/// live report on every enrolled device. A newer restart snapshot or different
+/// policy/revision, ambiguous clock, stale device or legacy report breaks coverage.
+/// Supply all reports from this tenant and group, across policies and revisions.
+#[must_use]
+pub fn group_usage<'a>(
+    doc: &PolicyDocument,
+    reports: impl Iterator<Item = &'a DeviceHits>,
+    devices: &BTreeSet<HostId>,
+    now: Timestamp,
+) -> BTreeMap<RuleId, RuleUsage> {
+    let mut usage = GroupUsage::new(doc, devices, now);
+    for r in reports {
+        usage.record(r.device, &r.report, &r.report, true);
+    }
+    usage.finish()
 }
 
 /// A hygiene flag.
@@ -947,10 +1217,48 @@ pub struct RuleHygiene {
     pub name: String,
     /// Its usage.
     pub usage: RuleUsage,
+    /// Whether there is sufficient evidence to classify the rule's use.
+    #[serde(default)]
+    pub activity: RuleActivity,
+    /// Effective UTC review date. Unknown when no authoritative date is available.
+    #[serde(default)]
+    pub review_due: Option<Date>,
     /// Its flags; empty for a healthy rule.
     pub flags: Vec<Flag>,
     /// Why, one note per flag.
     pub notes: Vec<String>,
+}
+
+/// Activity during the requested lookback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleActivity {
+    /// At least one confirmed match during the lookback.
+    Matched,
+    /// Sufficient coverage with no match during the requested lookback ending at `through`.
+    Unused,
+    /// Missing, short, stale or ambiguous history.
+    #[default]
+    Unknown,
+}
+
+impl RuleUsage {
+    fn activity(&self, days: i64, now: Timestamp) -> RuleActivity {
+        if self.last_hit.is_some_and(|t| within(t, now, days)) {
+            return RuleActivity::Matched;
+        }
+        if let Some(w) = self.coverage
+            && age_days(w.since, w.through) >= days
+            && self
+                .last_hit
+                .into_iter()
+                .chain(self.undated_hit_report)
+                .all(|t| age_days(t, w.through) >= days)
+        {
+            return RuleActivity::Unused;
+        }
+        RuleActivity::Unknown
+    }
 }
 
 /// The hygiene report: every enabled rule of the policy, flagged rules
@@ -977,6 +1285,18 @@ pub fn hygiene(
     params: &HygieneParams,
     now: Timestamp,
 ) -> HygieneReport {
+    hygiene_with_review_dates(doc, usage, risky, evidence, params, now, analysis::due).0
+}
+
+pub(crate) fn hygiene_with_review_dates(
+    doc: &PolicyDocument,
+    usage: &BTreeMap<RuleId, RuleUsage>,
+    risky: &BTreeSet<Sha256Hex>,
+    evidence: &Evidence,
+    params: &HygieneParams,
+    now: Timestamp,
+    due: impl Fn(&Rule) -> Option<Date>,
+) -> (HygieneReport, bool) {
     let secs = now.unix_micros().div_euclid(1_000_000);
     let findings = analysis::analyse(
         doc,
@@ -1001,6 +1321,7 @@ pub fn hygiene(
                 .push((flag, f.message.clone()));
         }
     }
+    let mut risk_assessed = true;
     // Risky coverage: evaluate each rule alone against each risky file.
     for set in &doc.rule_sets {
         for rule in set
@@ -1008,11 +1329,16 @@ pub fn hygiene(
             .iter()
             .filter(|r| r.enabled && r.action.kind().permits())
         {
+            if risky.is_empty() {
+                break;
+            }
             let Ok(validated) = crate::recommend::draft::validate(std::slice::from_ref(rule))
             else {
+                risk_assessed = false;
                 continue;
             };
             let Ok(e) = Evaluator::new(&validated) else {
+                risk_assessed = false;
                 continue;
             };
             let hits: Vec<&Sha256Hex> = risky
@@ -1029,6 +1355,8 @@ pub fn hygiene(
                     Flag::RiskyCoverage,
                     format!("allows {} risky file(s), such as {first}", hits.len()),
                 ));
+            } else if risk_assessed {
+                risk_assessed = excludes_risky_files(rule, risky, evidence);
             }
         }
     }
@@ -1037,15 +1365,13 @@ pub fn hygiene(
         for rule in set.rules.iter().filter(|r| r.enabled) {
             let u = usage.get(&rule.id).cloned().unwrap_or_default();
             let mut notes: Vec<(Flag, String)> = flagged.remove(&rule.id).unwrap_or_default();
-            let unused = u
-                .last_hit
-                .is_none_or(|t| age_days(t, now) >= params.unused_days);
-            if unused {
+            let activity = u.activity(params.unused_days, now);
+            if activity == RuleActivity::Unused {
                 notes.push((
                     Flag::Unused,
                     match u.last_hit {
                         Some(t) => format!("last hit {} days ago", age_days(t, now)),
-                        None => "no hit reported".to_owned(),
+                        None => format!("no hit during {} observed days", params.unused_days),
                     },
                 ));
             }
@@ -1057,7 +1383,8 @@ pub fn hygiene(
                     "enabled allow past its expiry".to_owned(),
                 ));
             }
-            if analysis::due(rule).is_some_and(|d| d < today) {
+            let review_due = due(rule);
+            if review_due.is_some_and(|d| d < today) {
                 notes.push((Flag::Stale, "past its review date".to_owned()));
             }
             notes.sort();
@@ -1067,6 +1394,8 @@ pub fn hygiene(
                 rule_id: rule.id,
                 name: rule.name.clone(),
                 usage: u,
+                activity,
+                review_due,
                 flags: notes.iter().map(|n| n.0).collect(),
                 notes: notes.into_iter().map(|n| n.1).collect(),
             });
@@ -1079,18 +1408,52 @@ pub fn hygiene(
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.rule_id.cmp(&b.rule_id))
     });
-    HygieneReport {
-        unused: rules
-            .iter()
-            .filter(|r| r.flags.contains(&Flag::Unused))
-            .count(),
-        rules,
-    }
+    (
+        HygieneReport {
+            unused: rules
+                .iter()
+                .filter(|r| r.flags.contains(&Flag::Unused))
+                .count(),
+            rules,
+        },
+        risk_assessed,
+    )
+}
+
+/// A missing path, signer or execution context cannot establish a negative.
+fn excludes_risky_files(rule: &Rule, risky: &BTreeSet<Sha256Hex>, evidence: &Evidence) -> bool {
+    use crate::recommend::draft;
+    use palisade_policy::{
+        condition::CompiledMatch,
+        ops::{EvalContext, Tri},
+    };
+
+    let Ok(tree) = CompiledMatch::compile(&rule.match_) else {
+        return false;
+    };
+    let context = EvalContext {
+        action: rule.action.kind(),
+        variables: &Default::default(),
+        context: &Default::default(),
+    };
+    risky.iter().all(|hash| {
+        let Some(file) = evidence.files.get(hash) else {
+            return false;
+        };
+        let Some(kind) = draft::object_type(file) else {
+            return false;
+        };
+        (!rule.object_types.is_empty() && !rule.object_types.contains(&kind))
+            || tree.eval(&draft::object_facts(file, None), &context).result == Tri::NoMatch
+    })
 }
 
 pub mod alerts;
 pub mod inventory;
 pub(crate) mod inventory_alerts;
+pub(crate) mod pg_propagation;
+pub mod rarity;
+pub(crate) mod retirement;
 pub mod routes;
 
 #[cfg(test)]

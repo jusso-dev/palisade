@@ -1,6 +1,12 @@
 
 # cargo-vet audits file
 
+[[audits.pin-project-lite]]
+who = "Codex"
+criteria = "safe-to-deploy"
+delta = "0.2.18 -> 0.2.19"
+notes = "Reviewed the published macro and manifest changes. The generated destructor checks its receiver type and rejects incompatible projection and drop configurations. The crate has no build script or runtime dependencies. The dependency change is test-only."
+
 [[audits.sha2]]
 who = "Palisade maintainers"
 criteria = "safe-to-deploy"

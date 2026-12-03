@@ -1,5 +1,6 @@
-//! Agent self-update (#66): the decisions, portable and tested, with the
-//! platform steps behind traits.
+//! Agent self-update (#66): the decisions, updater helper, rollback cache,
+//! pre/post update hooks, local update history, external update detection,
+//! and Authenticode publisher pinning.
 //!
 //! One update runs through these steps. Every step that fails stops the
 //! update and leaves the running agent alone (ADR 0018):
@@ -15,31 +16,51 @@
 //!    ([`palisade_proto::update`]). With no pointer (no signed releases yet,
 //!    #226) nothing is ever installed.
 //! 3. **Decision.** [`decide`]: the version offered, this architecture,
-//!    never a downgrade unless a verified #222 downgrade token authorises
-//!    it, and the manifest's upgrade path.
+//!    never a downgrade unless policy allows downgrades AND a verified #222
+//!    downgrade token authorises it, and the manifest's upgrade path.
 //! 4. **Policy and pre-flight** ([`UpdatePolicy`], [`preflight`]): the mode
 //!    (`off` never installs, `manual` only on an admin's update command),
+//!    the target policy (`pinned`, `latest`, `n_minus` + `adoption_delay_days`),
 //!    the maintenance window, free disk of three times the package, battery
 //!    above the floor unless on mains, no pending reboot, not inside
 //!    do-not-disturb.
 //! 5. **Download** ([`Downloader`]): resumable from what the staging file
 //!    already holds, never past the manifest's size, then checked in full
 //!    (length, SHA-256 and SHA-512); a mismatch deletes the staged file.
-//! 6. **Install** ([`Installer`]): the platform hands the verified package
-//!    to the updater helper, which runs the MSI under the watchdog. The
-//!    staged package is re-hashed just before (T-update-04).
-//! 7. **Commit** ([`commit`]): the new agent must report healthy (running,
-//!    checked in, self-tests passed) within the commit window, or the
-//!    installer rolls back to the cached previous package.
-//!
-//! The Windows installer (the helper, `msiexec`, the tamper unlock) is not
-//! here yet: [`Unsupported`] refuses every install, so the agent decides,
-//! downloads and verifies but never installs until the helper exists.
+//! 6. **Authenticode & Install** ([`PackageVerifier`], [`Installer`]): the
+//!    staged package is re-hashed just before install (T-update-04), its
+//!    MSI Authenticode signature and pinned publisher are verified
+//!    ([`authenticode`]), pre-update hooks run ([`hooks`]), a pre-update
+//!    store snapshot is taken ([`snapshot`]), and `palisade-updater` runs
+//!    `msiexec` under a watchdog ([`helper`]).
+//! 7. **Commit & Rollback** ([`commit`], [`UpdaterRunner`]): the new agent
+//!    must report healthy (running, checked in, self-tests passed) within
+//!    `commit_timeout`, or the updater rolls back by reinstalling the cached
+//!    previous MSI and restoring the pre-update store snapshot.
 
 #![forbid(unsafe_code)]
 
+pub mod authenticode;
+pub mod helper;
+pub mod history;
+pub mod hooks;
+pub mod journal;
+pub mod manager;
+pub mod recovery;
+pub mod snapshot;
+pub mod tuf;
+#[cfg(windows)]
+pub mod windows;
+
+#[cfg(test)]
+mod tests;
+
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use palisade_policy::model::{UpdateMode, UpdateRestartPolicy, UpdateSettings, UpdateTarget};
 use palisade_proto::events::{HostId, Timestamp};
 use palisade_proto::pki::{SkewTolerance, UpdateRootPointer};
 use palisade_proto::update::{
@@ -47,8 +68,40 @@ use palisade_proto::update::{
     UpdateManifest, UpdateOffer, UpdateRoot, UpdateState, decide, in_rollout,
 };
 
-#[cfg(test)]
-mod tests;
+pub use authenticode::{
+    FileidMsiVerifier, PackageSignatureError, PackageVerifier, PublisherPin, VerifiedPackage,
+};
+pub use helper::{
+    AGENT_SERVICE, CHECKIN_MARKER_FILE, CommitProbe, DEFAULT_COMMIT_POLL, DEFAULT_MSI_TIMEOUT,
+    DEFAULT_SERVICE_TIMEOUT, HelperOutcome, HelperPlan, MsiExitCode, MsiInstallMode, MsiRunner,
+    ServiceOps, ThreadWaiter, UpdaterRunner, WATCHDOG_SERVICE, Waiter, has_checked_in_since,
+    record_checkin_marker, stage_helper_binary,
+};
+pub use history::{
+    ExternalUpdateBlocked, ExternalUpdateEvent, LocalUpdateRecord, MAX_LOCAL_HISTORY,
+    PersistedUpdateState, UpdateEvent, UpdateHistoryStore, UpdateSource, UpdateTimings,
+    check_external_update_allowed, clip_reason,
+};
+pub use hooks::{
+    CONTINUITY_MARKER_FILE, EnforcementContinuityHook, HookChain, HookContext, HookError,
+    HookOutcome, UpdateHook,
+};
+pub use journal::{TransactionJournal, TransactionPhase, UpdateTransaction};
+pub use manager::{
+    ClientUpdateTransport, DefaultDeviceProbe, DeviceStateProbe, HelperLauncherInstaller,
+    UpdateManager, UpdateTransport,
+};
+pub use snapshot::{CachedPackage, RollbackCache, SnapshotFile, StoreSnapshot, file_digests};
+pub use tuf::{
+    NullSignalSink, PlannedTufUpdate, RecordingSignalSink, TufBlocked, TufDownloadOutcome,
+    TufPlanInput, TufStaging, UpdateSignal, UpdateSignalSink, download_and_verify_tuf, install_tuf,
+    plan_tuf,
+};
+#[cfg(windows)]
+pub use windows::{WinCommitProbe, WinMsiRunner, WinServiceOps};
+
+/// Microseconds per day for `adoption_delay_days` enforcement.
+const DAY_MICROS: i64 = 86_400 * 1_000_000;
 
 /// `update.mode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +112,62 @@ pub enum Mode {
     Manual,
     /// Follow the rollout.
     Auto,
+}
+
+/// `update.target`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Stay on one exact release version.
+    Pinned(AgentVersion),
+    /// Track the latest release after `adoption_delay_days`.
+    Latest {
+        /// Days to wait after `manifest.issued_at` before adopting.
+        adoption_delay_days: u16,
+    },
+    /// Stay `releases_behind` releases behind latest after `adoption_delay_days`.
+    NMinus {
+        /// Number of releases behind latest.
+        releases_behind: u8,
+        /// Days to wait after `manifest.issued_at` before adopting.
+        adoption_delay_days: u16,
+    },
+}
+
+impl Default for Target {
+    fn default() -> Self {
+        Self::Latest {
+            adoption_delay_days: 0,
+        }
+    }
+}
+
+impl Target {
+    /// Adoption delay in days for this target policy.
+    #[must_use]
+    pub const fn adoption_delay_days(self) -> u16 {
+        match self {
+            Self::Pinned(_) => 0,
+            Self::Latest {
+                adoption_delay_days,
+            }
+            | Self::NMinus {
+                adoption_delay_days,
+                ..
+            } => adoption_delay_days,
+        }
+    }
+}
+
+/// `update.restart_policy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RestartPolicy {
+    /// Never reboot automatically.
+    #[default]
+    Never,
+    /// Prompt the signed-in user to reboot.
+    PromptUser,
+    /// Force a reboot inside the maintenance window.
+    ForceInWindow,
 }
 
 /// A local-time window: days of the week and an hour range.
@@ -95,8 +204,20 @@ impl Window {
 pub struct UpdatePolicy {
     /// The mode.
     pub mode: Mode,
+    /// Which version to target (`Pinned`, `Latest`, or `NMinus`).
+    pub target: Target,
     /// Allowed windows. Empty means any time.
     pub windows: Vec<Window>,
+    /// Maximum percentage of devices updating concurrently.
+    pub max_concurrent_pct: u8,
+    /// Maximum devices updated per hour (`0` means unlimited).
+    pub max_per_hour: u32,
+    /// Whether policy allows server-authorised downgrades (still requires a #222 token).
+    pub allow_downgrade: bool,
+    /// Reboot behaviour when an update requires a restart.
+    pub restart_policy: RestartPolicy,
+    /// Require an authorised unlock/update token for externally initiated updates.
+    pub block_external_updates: bool,
     /// The battery floor, percent. Default 30.
     pub min_battery_pct: u8,
     /// How long the new version has to prove itself. Default 10 minutes.
@@ -109,9 +230,85 @@ impl Default for UpdatePolicy {
     fn default() -> Self {
         Self {
             mode: Mode::Manual,
+            target: Target::default(),
             windows: Vec::new(),
+            max_concurrent_pct: 10,
+            max_per_hour: 100,
+            allow_downgrade: false,
+            restart_policy: RestartPolicy::Never,
+            block_external_updates: true,
             min_battery_pct: 30,
             commit_timeout: Duration::from_secs(600),
+        }
+    }
+}
+
+impl UpdatePolicy {
+    fn allows_window(&self, device: &DeviceState) -> bool {
+        self.windows.is_empty()
+            || device.local_time.is_some_and(|(day, hour)| {
+                self.windows.iter().any(|window| window.contains(day, hour))
+            })
+    }
+
+    /// Converts signed policy `update.*` settings into runtime [`UpdatePolicy`].
+    #[must_use]
+    pub fn from_settings(settings: &UpdateSettings) -> Self {
+        let mode = match settings.mode {
+            UpdateMode::Off => Mode::Off,
+            UpdateMode::Manual => Mode::Manual,
+            UpdateMode::Auto => Mode::Auto,
+        };
+        let target = match &settings.target {
+            UpdateTarget::Pinned { pinned_version } => match pinned_version.parse() {
+                Ok(v) => Target::Pinned(v),
+                Err(_) => Target::default(),
+            },
+            UpdateTarget::Latest {
+                adoption_delay_days,
+            } => Target::Latest {
+                adoption_delay_days: *adoption_delay_days,
+            },
+            UpdateTarget::NMinus {
+                releases_behind,
+                adoption_delay_days,
+            } => Target::NMinus {
+                releases_behind: *releases_behind,
+                adoption_delay_days: *adoption_delay_days,
+            },
+        };
+        let windows = settings
+            .window
+            .iter()
+            .filter(|w| w.valid())
+            .map(|w| {
+                let mut days = 0u8;
+                for d in &w.days {
+                    days |= 1u8 << (*d as u8);
+                }
+                Window {
+                    days,
+                    start_hour: w.start_hour,
+                    end_hour: w.end_hour,
+                }
+            })
+            .collect();
+        let restart_policy = match settings.restart_policy {
+            UpdateRestartPolicy::Never => RestartPolicy::Never,
+            UpdateRestartPolicy::PromptUser => RestartPolicy::PromptUser,
+            UpdateRestartPolicy::ForceInWindow => RestartPolicy::ForceInWindow,
+        };
+        Self {
+            mode,
+            target,
+            windows,
+            max_concurrent_pct: settings.max_concurrent_pct,
+            max_per_hour: settings.max_per_hour,
+            allow_downgrade: settings.allow_downgrade,
+            restart_policy,
+            block_external_updates: settings.block_external_updates,
+            min_battery_pct: settings.min_battery_pct,
+            commit_timeout: Duration::from_secs(u64::from(settings.commit_timeout_secs)),
         }
     }
 }
@@ -119,10 +316,8 @@ impl Default for UpdatePolicy {
 /// What the device looks like right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceState {
-    /// Local day, 0 = Monday.
-    pub day: u8,
-    /// Local hour.
-    pub hour: u8,
+    /// Device-local (weekday, hour), Monday = 0. Unknown when projection fails.
+    pub local_time: Option<(u8, u8)>,
     /// Free bytes on the staging volume.
     pub free_disk: u64,
     /// Battery percent, `None` without a battery.
@@ -144,6 +339,15 @@ pub enum Blocked {
     NotRequested,
     /// The device is outside the rollout percentage.
     NotInRollout,
+    /// Policy pins a different target version than the one offered.
+    NotTargetVersion {
+        /// Version pinned by policy.
+        pinned: AgentVersion,
+        /// Version offered by the server.
+        offered: AgentVersion,
+    },
+    /// Release has not aged past `adoption_delay_days` yet.
+    AdoptionDelay,
     /// Outside every window.
     OutsideWindow,
     /// Less than three times the package free.
@@ -156,6 +360,8 @@ pub enum Blocked {
     DoNotDisturb,
     /// The metadata or the decision refused it.
     Refused(UpdateError),
+    /// Authenticode signature or publisher pin check failed.
+    Signature(PackageSignatureError),
 }
 
 impl std::fmt::Display for Blocked {
@@ -164,12 +370,17 @@ impl std::fmt::Display for Blocked {
             Self::Off => f.write_str("updates are off"),
             Self::NotRequested => f.write_str("manual updates need an administrator's request"),
             Self::NotInRollout => f.write_str("not in this rollout yet"),
+            Self::NotTargetVersion { pinned, offered } => {
+                write!(f, "policy pins version {pinned}; offered {offered}")
+            }
+            Self::AdoptionDelay => f.write_str("waiting for adoption_delay_days to elapse"),
             Self::OutsideWindow => f.write_str("outside the maintenance window"),
             Self::Disk => f.write_str("not enough free disk"),
             Self::Battery => f.write_str("battery too low"),
             Self::RebootPending => f.write_str("an earlier update waits for a reboot"),
             Self::DoNotDisturb => f.write_str("do-not-disturb is on"),
             Self::Refused(e) => e.fmt(f),
+            Self::Signature(e) => e.fmt(f),
         }
     }
 }
@@ -180,12 +391,7 @@ impl std::fmt::Display for Blocked {
 ///
 /// The first [`Blocked`] reason.
 pub fn preflight(policy: &UpdatePolicy, device: &DeviceState, size: u64) -> Result<(), Blocked> {
-    if !policy.windows.is_empty()
-        && !policy
-            .windows
-            .iter()
-            .any(|w| w.contains(device.day, device.hour))
-    {
+    if !policy.allows_window(device) {
         return Err(Blocked::OutsideWindow);
     }
     if device.free_disk < size.saturating_mul(3) {
@@ -259,17 +465,36 @@ pub fn plan(
             }
         }
     }
+    if let Target::Pinned(pinned) = policy.target
+        && input.offer.version != pinned
+    {
+        return Err(Blocked::NotTargetVersion {
+            pinned,
+            offered: input.offer.version,
+        });
+    }
     let root = UpdateRoot::open(input.root, input.pointer).map_err(Blocked::Refused)?;
     let manifest = input
         .manifest
         .verify(&root, input.now, SkewTolerance::DEFAULT, input.previous)
         .map_err(Blocked::Refused)?;
+    let delay_days = policy.target.adoption_delay_days();
+    if !input.requested && delay_days > 0 {
+        let ready_at = manifest
+            .issued_at
+            .unix_micros()
+            .saturating_add(i64::from(delay_days).saturating_mul(DAY_MICROS));
+        if input.now.unix_micros() < ready_at {
+            return Err(Blocked::AdoptionDelay);
+        }
+    }
+    let downgrade_allowed = input.downgrade_authorised && policy.allow_downgrade;
     match decide(
         &manifest,
         input.offer.version,
         input.running,
         input.arch,
-        input.downgrade_authorised,
+        downgrade_allowed,
     ) {
         Decision::Current => Ok(None),
         Decision::Refuse(e) => Err(Blocked::Refused(e)),
@@ -313,6 +538,53 @@ pub trait Staging {
     fn digests(&self) -> std::io::Result<PackageDigests>;
     /// Deletes what is staged.
     fn clear(&mut self);
+}
+
+/// Disk-backed [`Staging`] storing the downloaded package inside the protected
+/// staging directory (`<data_dir>/update/staging/`).
+#[derive(Clone, Debug)]
+pub struct FileStaging {
+    path: PathBuf,
+}
+
+impl FileStaging {
+    /// Creates a disk-backed staging target at `path`.
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Path to the staged package file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Staging for FileStaging {
+    fn len(&self) -> u64 {
+        fs::metadata(&self.path).map_or(0, |m| m.len())
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        file.write_all(bytes)?;
+        file.flush()
+    }
+
+    fn digests(&self) -> std::io::Result<PackageDigests> {
+        file_digests(&self.path)
+    }
+
+    fn clear(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// How a download ended.
@@ -369,6 +641,18 @@ pub async fn download(
 
 /// The platform's install step.
 pub trait Installer {
+    /// Supplies the verified rollback release, rollout, policy deadline and
+    /// download duration to the detached installer.
+    fn set_offer_context(
+        &mut self,
+        _offer: &UpdateOffer,
+        _rollback_manifest: &UpdateManifest,
+        _recovery: Option<palisade_proto::pki::unlock::recovery::RecoveryScope>,
+        _commit_timeout: Duration,
+        _download_ms: u64,
+    ) {
+    }
+
     /// Installs the staged, verified package for `manifest`, keeping the
     /// previous package for rollback.
     ///
@@ -376,6 +660,23 @@ pub trait Installer {
     ///
     /// A message; nothing was changed.
     fn install(&mut self, manifest: &UpdateManifest) -> Result<(), String>;
+    /// Checks the maintenance window at handoff. Backends that stage a helper
+    /// before launching it must check again immediately before spawning it.
+    /// Returns `Ok(false)` when the window has closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the installer error if handoff fails.
+    fn install_if(
+        &mut self,
+        manifest: &UpdateManifest,
+        window_open: &dyn Fn() -> bool,
+    ) -> Result<bool, String> {
+        if !window_open() {
+            return Ok(false);
+        }
+        self.install(manifest).map(|()| true)
+    }
     /// Restores the previous version.
     ///
     /// # Errors
@@ -384,18 +685,18 @@ pub trait Installer {
     fn roll_back(&mut self) -> Result<(), String>;
 }
 
-/// The installer until the updater helper exists (#66, #57, #222): refuses
+/// The installer used when no updater helper binary is available: refuses
 /// every install.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Unsupported;
 
 impl Installer for Unsupported {
     fn install(&mut self, _: &UpdateManifest) -> Result<(), String> {
-        Err("this agent has no updater helper yet".to_owned())
+        Err("this agent has no updater helper configured".to_owned())
     }
 
     fn roll_back(&mut self) -> Result<(), String> {
-        Err("this agent has no updater helper yet".to_owned())
+        Err("this agent has no updater helper configured".to_owned())
     }
 }
 
@@ -423,6 +724,50 @@ pub fn install(
     installer
         .install(manifest)
         .map_err(|e| (UpdateState::Failed, e))
+}
+
+/// Re-hashes the staged MSI on disk, checks its Authenticode signature and
+/// pinned publisher via `verifier` (T-update-01/04/09), and then hands it to
+/// `installer`.
+///
+/// # Errors
+///
+/// Returns `(UpdateState::Failed, reason)` and deletes the staged package on
+/// any digest or signature mismatch.
+pub fn install_verified(
+    manifest: &UpdateManifest,
+    staging: &mut FileStaging,
+    verifier: &dyn PackageVerifier,
+    pin: &PublisherPin,
+    installer: &mut dyn Installer,
+) -> Result<VerifiedPackage, (UpdateState, String)> {
+    let verified = verify_staged(manifest, staging, verifier, pin)?;
+    installer
+        .install(manifest)
+        .map_err(|e| (UpdateState::Failed, e))?;
+    Ok(verified)
+}
+
+fn verify_staged(
+    manifest: &UpdateManifest,
+    staging: &mut FileStaging,
+    verifier: &dyn PackageVerifier,
+    pin: &PublisherPin,
+) -> Result<VerifiedPackage, (UpdateState, String)> {
+    match staging.digests() {
+        Ok(d) if manifest.check_package(&d).is_ok() => {}
+        _ => {
+            staging.clear();
+            return Err((
+                UpdateState::Failed,
+                "the staged package changed after verification".to_owned(),
+            ));
+        }
+    }
+    verifier.verify_package(staging.path(), pin).map_err(|e| {
+        staging.clear();
+        (UpdateState::Failed, e.to_string())
+    })
 }
 
 /// What the new version proved after install.

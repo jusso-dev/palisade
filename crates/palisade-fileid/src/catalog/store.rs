@@ -168,6 +168,8 @@ impl CatalogRecord {
 /// catalog's signature, as kept in its record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogValidity {
+    /// Confirmed signer issue from verifying the catalog itself.
+    pub signer_issue: Option<crate::authenticode::SignerIssue>,
     /// The verdict: [`VerificationError::Ok`], or the first failure.
     pub error: VerificationError,
     /// Every failure, in check order.
@@ -994,6 +996,7 @@ impl CatalogStoreBuilder {
         let report = evaluate_validity(&catalog.signatures, &trust, &ctx);
         let sig = report.signatures.into_iter().next()?;
         Some(CatalogValidity {
+            signer_issue: sig.signer_issue,
             error: sig.error,
             failures: sig.failures,
             signing_time: sig.signing_time,

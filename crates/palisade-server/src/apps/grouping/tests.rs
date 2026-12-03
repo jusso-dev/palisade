@@ -603,3 +603,309 @@ fn a_labelled_dataset_is_grouped_correctly() {
         rows.len()
     );
 }
+
+fn catalogue_entry(
+    id: &str,
+    name: &str,
+    publisher: &str,
+    product: &str,
+    category: Category,
+) -> CatalogueEntry {
+    CatalogueEntry {
+        id: id.into(),
+        name: name.into(),
+        vendor: publisher.into(),
+        homepage: None,
+        category,
+        subcategories: Vec::new(),
+        platforms: Vec::new(),
+        identification: crate::catalogue::Identification {
+            signers: vec![crate::catalogue::Signer {
+                publisher: publisher.into(),
+                tbs_hash: None,
+            }],
+            products: vec![product.into()],
+            ..crate::catalogue::Identification::default()
+        },
+        members: Vec::new(),
+        recommended_rules: Vec::new(),
+        unassessed: true,
+        risk: None,
+        business_value: None,
+        cpe: Vec::new(),
+        advisories: Vec::new(),
+        notes: None,
+        references: Vec::new(),
+        maintainers: Vec::new(),
+        last_reviewed: None,
+        status: crate::catalogue::EntryStatus::Active,
+    }
+}
+
+#[test]
+fn catalogue_assigns_category_and_attributes_shared_runtimes_before_heuristics() {
+    let catalogue = vec![
+        catalogue_entry(
+            "org.example.editor",
+            "Example Editor",
+            "Example Org",
+            "Example Editor",
+            Category::Productivity,
+        ),
+        catalogue_entry(
+            "org.example.runtime",
+            "Example Runtime",
+            "Example Org",
+            "Example Runtime",
+            Category::SharedRuntime,
+        ),
+    ];
+
+    // Runtime DLL lives inside the Editor's install root and is loaded by only
+    // ONE host app (below heuristic SHARED_MIN_HOSTS = 3). Catalogue lookup
+    // must still attribute it as a shared component before heuristic fallback.
+    let ev = Ev::default()
+        .file(
+            &Rec::pe(sha(1), "exe")
+                .signed("Example Org", "Example Editor")
+                .product("Example Org", "Example Editor", "4.1.0.0"),
+            &format!(r"{PF}\Editor\editor.exe"),
+            &[1],
+        )
+        .file(
+            &Rec::pe(sha(2), "dll")
+                .signed("Example Org", "Example Runtime")
+                .product("Example Org", "Example Runtime", "8.0.0.0"),
+            &format!(r"{PF}\Editor\runtime.dll"),
+            &[1],
+        )
+        .file(
+            &Rec::pe(sha(3), "exe").product("Local Corp", "Internal Tool", "1.0.0.0"),
+            &format!(r"{PF}\Internal\tool.exe"),
+            &[1],
+        )
+        .runs(sha(1), 1, 5)
+        .loads(sha(2), sha(1), 1, 5)
+        .build();
+
+    let g = group_with_catalogue(&ev, &[], &catalogue, &mut ids());
+    assert_eq!(g.applications.len(), 3);
+    assert!(
+        !same_app(&g, sha(1), sha(2)),
+        "shared runtime stays separate"
+    );
+
+    let editor = app_of(&g, sha(1)).unwrap();
+    assert_eq!(editor.category.as_deref(), Some("productivity"));
+    assert_eq!(editor.effective_category(), "productivity");
+    assert!(!editor.shared_component);
+
+    let rt = app_of(&g, sha(2)).unwrap();
+    assert!(rt.shared_component);
+    assert_eq!(rt.source, Source::Catalogue);
+    assert_eq!(rt.category.as_deref(), Some("shared_runtime"));
+    assert_eq!(rt.effective_category(), "shared_runtime");
+
+    let lob = app_of(&g, sha(3)).unwrap();
+    assert_eq!(lob.category, None);
+    assert_eq!(lob.effective_category(), crate::apps::UNCATEGORISED);
+}
+
+#[test]
+fn incremental_regrouping_matches_full_and_reuses_unaffected_components() {
+    // Seed 4 unrelated applications.
+    let base_ev = Ev::default()
+        .file(
+            &Rec::pe(sha(1), "exe").product("O1", "App1", "1.0"),
+            &format!(r"{PF}\App1\app1.exe"),
+            &[1],
+        )
+        .file(
+            &Rec::pe(sha(2), "exe").product("O2", "App2", "1.0"),
+            &format!(r"{PF}\App2\app2.exe"),
+            &[1],
+        )
+        .file(
+            &Rec::pe(sha(3), "exe").product("O3", "App3", "1.0"),
+            &format!(r"{PF}\App3\app3.exe"),
+            &[1],
+        )
+        .file(
+            &Rec::pe(sha(4), "exe").product("V", "One", "1.0"),
+            &format!(r"{PF}\Vendor\One\one.exe"),
+            &[1],
+        )
+        .build();
+    let initial = group_with_catalogue(&base_ev, &[], &[], &mut ids());
+    assert_eq!(initial.applications.len(), 4);
+
+    // Scenario A: a new DLL arrives in App1 and a brand-new App5 arrives.
+    // App2, App3, and Vendor\One must be reused without re-clustering.
+    let mut ev_a = base_ev.clone();
+    let dll1 = Rec::pe(sha(10), "dll").name("app1.dll").content();
+    ev_a.add_identity(sha(10), &dll1);
+    ev_a.add_sighting(
+        sha(10),
+        crate::apps::Sighting {
+            device: crate::apps::fixture::device(1),
+            path: Some(format!(r"{PF}\App1\app1.dll")),
+            user_writable: Some(false),
+            fixed_volume: Some(true),
+            first_seen: Some(at(10)),
+        },
+    );
+    let app5 = Rec::pe(sha(11), "exe")
+        .product("O5", "App5", "1.0")
+        .content();
+    ev_a.add_identity(sha(11), &app5);
+    ev_a.add_sighting(
+        sha(11),
+        crate::apps::Sighting {
+            device: crate::apps::fixture::device(2),
+            path: Some(format!(r"{PF}\App5\app5.exe")),
+            user_writable: Some(false),
+            fixed_volume: Some(true),
+            first_seen: Some(at(10)),
+        },
+    );
+    // Also an unsigned copy matching App2's weak company+product signal.
+    let weak = Rec::pe(sha(12), "exe")
+        .product("O2", "App2", "1.0")
+        .content();
+    ev_a.add_identity(sha(12), &weak);
+    ev_a.add_sighting(
+        sha(12),
+        crate::apps::Sighting {
+            device: crate::apps::fixture::device(1),
+            path: Some(r"C:\Scratch\app2-copy.exe".into()),
+            user_writable: Some(true),
+            fixed_volume: Some(true),
+            first_seen: Some(at(10)),
+        },
+    );
+
+    let changed_a: BTreeSet<Sha256Hex> = [sha(10), sha(11), sha(12)].into_iter().collect();
+    let ids_from = |mut n: u32| {
+        move || {
+            n += 1;
+            crate::apps::fixture::uuid(n)
+        }
+    };
+    let inc_a = group_incremental(
+        &ev_a,
+        &initial.applications,
+        &changed_a,
+        &[],
+        &mut ids_from(2000),
+    );
+    let full_a = group_with_catalogue(&ev_a, &initial.applications, &[], &mut ids_from(2000));
+    assert_eq!(
+        inc_a.grouping, full_a,
+        "incremental must match full exactly"
+    );
+    assert_eq!(inc_a.reused_apps, 3, "App2, App3, Vendor\\One reused");
+    assert!(inc_a.recomputed_files < inc_a.total_files);
+    assert_eq!(inc_a.grouping.suggestions.len(), 1);
+
+    // Scenario B: a second product arrives under Vendor\Two, splitting the
+    // Vendor level-1 install root while leaving App1/App2/App3/App5 untouched.
+    let mut ev_b = ev_a.clone();
+    let v2 = Rec::pe(sha(13), "exe").product("V", "Two", "1.0").content();
+    ev_b.add_identity(sha(13), &v2);
+    ev_b.add_sighting(
+        sha(13),
+        crate::apps::Sighting {
+            device: crate::apps::fixture::device(1),
+            path: Some(format!(r"{PF}\Vendor\Two\two.exe")),
+            user_writable: Some(false),
+            fixed_volume: Some(true),
+            first_seen: Some(at(20)),
+        },
+    );
+    let changed_b: BTreeSet<Sha256Hex> = [sha(13)].into_iter().collect();
+    let inc_b = group_incremental(
+        &ev_b,
+        &inc_a.grouping.applications,
+        &changed_b,
+        &[],
+        &mut ids_from(3000),
+    );
+    let full_b = group_with_catalogue(
+        &ev_b,
+        &inc_a.grouping.applications,
+        &[],
+        &mut ids_from(3000),
+    );
+    assert_eq!(
+        inc_b.grouping, full_b,
+        "vendor split must match full exactly"
+    );
+    assert_eq!(inc_b.reused_apps, 4, "App1, App2, App3, App5 reused");
+
+    // Scenario C: a DLL loaded by App1, App2, and App3 becomes a shared
+    // component; App5 and Vendor products remain untouched.
+    let mut ev_c = ev_b.clone();
+    let shared_dll = Rec::pe(sha(14), "dll")
+        .signed("Common Vendor", "Common Lib")
+        .content();
+    ev_c.add_identity(sha(14), &shared_dll);
+    ev_c.add_sighting(
+        sha(14),
+        crate::apps::Sighting {
+            device: crate::apps::fixture::device(1),
+            path: Some(r"C:\Windows\System32\common.dll".into()),
+            user_writable: Some(false),
+            fixed_volume: Some(true),
+            first_seen: Some(at(30)),
+        },
+    );
+    for host in [sha(1), sha(2), sha(3)] {
+        for k in 0..3 {
+            ev_c.executions.push(crate::apps::evidence::Execution {
+                device: crate::apps::fixture::device(1),
+                at: at(30 + k),
+                sha256: host,
+                load: false,
+                host: None,
+                user: Some("S-1-5-21-1-1001".into()),
+                blocked: false,
+                prevented: false,
+                aggregate: None,
+            });
+            ev_c.executions.push(crate::apps::evidence::Execution {
+                device: crate::apps::fixture::device(1),
+                at: at(30 + k),
+                sha256: sha(14),
+                load: true,
+                host: Some(host),
+                user: None,
+                blocked: false,
+                prevented: false,
+                aggregate: None,
+            });
+        }
+    }
+    let changed_c: BTreeSet<Sha256Hex> = [sha(14), sha(1), sha(2), sha(3)].into_iter().collect();
+    let inc_c = group_incremental(
+        &ev_c,
+        &inc_b.grouping.applications,
+        &changed_c,
+        &[],
+        &mut ids_from(4000),
+    );
+    let full_c = group_with_catalogue(
+        &ev_c,
+        &inc_b.grouping.applications,
+        &[],
+        &mut ids_from(4000),
+    );
+    assert_eq!(
+        inc_c.grouping, full_c,
+        "shared DLL promotion must match full"
+    );
+    assert_eq!(
+        inc_c.reused_apps, 3,
+        "App5, Vendor\\One, Vendor\\Two reused"
+    );
+    assert!(app_of(&inc_c.grouping, sha(14)).unwrap().shared_component);
+}

@@ -1,0 +1,44 @@
+version: 1
+name: block-unsigned-exe-in-temp-standard-user
+description: Standard user attempting to launch an unsigned executable from %TEMP% is blocked in enforce mode and generates a Palisade deny event.
+local_only: false
+tags:
+  - e8
+  - enforce
+  - standard-user
+vars:
+  payload_path: "{{env.TEMP}}\\unsigned-probe.exe"
+  marker_path: "{{env.TEMP}}\\unsigned-probe.marker"
+steps:
+  - id: install-agent
+    kind: install_msi
+    as: paladmin
+    msi: "{{artefact.msi}}"
+  - id: enable-enforce
+    kind: set_mode
+    as: paladmin
+    mode: enforce
+  - id: drop-unsigned-exe
+    kind: drop
+    as: paluser
+    dest: "{{vars.payload_path}}"
+    content: "UNSIGNED-TEST-PAYLOAD"
+  - id: run-unsigned-exe
+    kind: run
+    as: paluser
+    path: "{{vars.payload_path}}"
+    marker: "{{vars.marker_path}}"
+    outcome: blocked
+  - id: verify-no-marker
+    kind: expect_file
+    as: paladmin
+    path: "{{vars.marker_path}}"
+    exists: false
+  - id: verify-deny-event
+    kind: expect_event
+    event_type: exec.decision
+    outcome: blocked
+    contains: "unsigned-probe.exe"
+  - id: collect-evidence
+    kind: collect
+    include_etw: true

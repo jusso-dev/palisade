@@ -84,6 +84,7 @@ fn a_timestamped_catalog_stays_valid_after_its_signer_expires() {
     assert_eq!(v.error, VerificationError::Ok, "{v:#?}");
     assert_eq!(v.time_validity, Some(TimeValidity::ValidTimestamped));
     assert_eq!(v.signing_time, Some(Y2021));
+    assert_eq!(v.signer_issue, None);
     assert!(record.usable());
     let m = &store.lookup(&FileDigests::of_bytes(&pe_member())).matches[0];
     assert!(m.usable() && m.trusted());
@@ -104,6 +105,10 @@ fn an_untimestamped_catalog_expires_with_its_signer() {
     assert_eq!(
         record.validity.as_ref().unwrap().error,
         VerificationError::Expired
+    );
+    assert_eq!(
+        record.validity.as_ref().unwrap().signer_issue,
+        Some(palisade_fileid::authenticode::SignerIssue::ExpiredLeaf)
     );
     assert!(!record.usable());
     // Still listed, ranked below usable catalogs, and not usable.

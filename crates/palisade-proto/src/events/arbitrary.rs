@@ -266,7 +266,7 @@ fn process() -> BoxedStrategy<Process> {
                 process_key: key,
                 image_path: image,
             });
-            build_process!(Process, own, { parent, grandparent, process_arch: None, emulated: None })
+            build_process!(Process, own, { parent, grandparent, process_arch: None, emulated: None, creator_key: None })
         })
         .boxed()
 }
@@ -446,6 +446,9 @@ fn agent() -> BoxedStrategy<AgentInfo> {
             dropped_count: d,
             tamper_attempts: ta,
             losses: BoundedVec::new(losses).unwrap(),
+            chain_reset: None,
+            ingest_lag_records: None,
+            ingest_queue_depth: None,
         })
         .boxed()
 }
@@ -1061,6 +1064,7 @@ fn identity() -> BoxedStrategy<Identity> {
             group,
             group_scope: scope,
             member,
+            privileges: None,
         })
         .boxed()
 }
@@ -1157,9 +1161,25 @@ fn learning() -> BoxedStrategy<Learning> {
         1u64..,
         timestamp(),
         of(any::<u64>()),
+        any::<bool>(),
+        of(token()),
+        of((timestamp(), any::<u32>())
+            .prop_map(|(at, index)| LearningTriggerEvidence { at, index })),
     )
         .prop_map(
-            |(status, learn_as, reason, location, ancestry, count, first_seen, rev)| Learning {
+            |(
+                status,
+                learn_as,
+                reason,
+                location,
+                ancestry,
+                count,
+                first_seen,
+                rev,
+                written_by_window_process,
+                denied_location_exception,
+                trigger,
+            )| Learning {
                 status,
                 learn_as,
                 reason,
@@ -1168,6 +1188,9 @@ fn learning() -> BoxedStrategy<Learning> {
                 count: core::num::NonZeroU64::new(count).unwrap(),
                 first_seen,
                 window_revision: rev,
+                written_by_window_process,
+                denied_location_exception,
+                trigger,
             },
         )
         .boxed()
@@ -1432,6 +1455,8 @@ pub fn event() -> BoxedStrategy<Event> {
                     aggregate,
                     learning,
                     mode_change,
+                    time_source: None,
+                    local_ts: None,
                 };
                 // Only allowed decisions of a summarisable type are
                 // summarised.

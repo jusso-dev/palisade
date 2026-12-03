@@ -10,22 +10,31 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::File;
 use std::path::Path;
 
 use palisade_core::platform::Clock as _;
 use palisade_fileid::fsctx::ntfs::JournalData;
+use palisade_fileid::fsctx::streams::{FsStreams, sniff_stream};
+use palisade_fileid::fsctx::volume::LocationClass;
 use palisade_fileid::hash::{HashPurpose, skip_for_inventory};
-use palisade_fileid::identity::{Field, IdentityContext, Tier, Tiers, identify};
+use palisade_fileid::identity::{
+    ContentReadBudget, Field, IdentifyError, IdentityContext, Tier, Tiers, identify_open,
+    identify_open_with_read_budget,
+};
+use palisade_fileid::win::file::list_streams;
 use palisade_fileid::win::journal::JournalVolume;
 use palisade_fileid::win::links::{final_path_of, open_link_itself, read_meta};
 
 use super::changes_from_journal;
 use super::engine::{Identified, Identifier, Listed, SourceError, VolumeSource};
-use super::entry::{EntryKey, IdentitySummary};
-use super::scope::{InventoryScope, VolumeScope};
+use super::entry::{Discovery, EntryKey, IdentitySummary, StreamSummary};
+use super::scope::{InventoryScope, VolumeScope, should_scan_volume};
 use super::store::JournalCursor;
 use super::subsystem::{Volume, VolumeProvider};
 use super::track::Change;
+use super::watch::{DirectoryVolumeSource, PathIdentifier, WindowsDirectoryWatcher};
 use crate::platform::SystemClock;
 
 #[cfg(test)]
@@ -42,9 +51,60 @@ const JOURNAL_ENTRY_DELETED: i32 = 1181;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FixedVolumes;
 
+impl FixedVolumes {
+    fn open_root(
+        root: &str,
+        drive_letter: Option<char>,
+        initial_discovery: Discovery,
+    ) -> Option<Volume> {
+        let dir = open_link_itself(Path::new(root)).ok()?;
+        let info = palisade_fileid::win::volume::read_volume(&dir);
+        let location = info.location_class();
+        let fixed = matches!(
+            location,
+            LocationClass::OsVolume | LocationClass::OtherFixed
+        );
+        let serial = read_meta(&dir).ok().and_then(|m| m.volume_serial);
+
+        if info.supports_usn == Some(true)
+            && let Some(serial) = serial
+            && let Ok(v) = JournalVolume::of_file(&dir)
+        {
+            let v = std::sync::Arc::new(v);
+            return Some(Volume {
+                source: Box::new(JournalSource {
+                    volume: std::sync::Arc::clone(&v),
+                    serial,
+                    fixed_volume: fixed,
+                    location_class: location,
+                }),
+                identifier: Box::new(FileidIdentifier { volume: v }),
+                watcher: None,
+                drive_letter,
+                initial_discovery,
+            });
+        }
+
+        // Non-USN volume (FAT32, exFAT, etc.): directory walk + ReadDirectoryChangesW.
+        Some(Volume {
+            source: Box::new(DirectoryVolumeSource::new(
+                root.to_owned(),
+                serial,
+                Some(fixed),
+                location,
+            )),
+            identifier: Box::new(PathIdentifier::new(root.to_owned())),
+            watcher: Some(Box::new(WindowsDirectoryWatcher::open(root.to_owned()))),
+            drive_letter,
+            initial_discovery,
+        })
+    }
+}
+
 impl VolumeProvider for FixedVolumes {
     fn volumes(&self, scope: &InventoryScope) -> Vec<Volume> {
-        let mut roots = BTreeMap::new();
+        let mut usn_roots = BTreeMap::new();
+        let mut out = Vec::new();
         for letter in 'A'..='Z' {
             let root = format!(r"{letter}:\");
             let Ok(dir) = open_link_itself(Path::new(&root)) else {
@@ -52,50 +112,102 @@ impl VolumeProvider for FixedVolumes {
             };
             let info = palisade_fileid::win::volume::read_volume(&dir);
             let location = info.location_class();
-            let fixed = matches!(
+            let (wanted, fixed) = should_scan_volume(
+                scope,
                 location,
-                palisade_fileid::fsctx::volume::LocationClass::OsVolume
-                    | palisade_fileid::fsctx::volume::LocationClass::OtherFixed
+                info.fs_type.as_ref(),
+                info.is_os_volume == Some(true),
             );
             let wanted = match scope.volumes {
-                VolumeScope::OsOnly => info.is_os_volume == Some(true),
-                VolumeScope::AllFixed => fixed,
-                VolumeScope::AllFixedAndRemovable => {
-                    fixed || location == palisade_fileid::fsctx::volume::LocationClass::Removable
-                }
-                VolumeScope::Custom => false,
+                VolumeScope::Custom => scope
+                    .custom_volumes
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&root)),
+                _ => wanted,
             };
-            if !wanted || info.supports_usn != Some(true) {
+            if !wanted {
                 continue;
             }
-            let Some(serial) = read_meta(&dir).ok().and_then(|m| m.volume_serial) else {
-                continue;
-            };
-            match JournalVolume::of_file(&dir) {
-                Ok(v) => {
-                    roots
-                        .entry(v.root().to_owned())
-                        .or_insert((v, serial, fixed));
+            let serial = read_meta(&dir).ok().and_then(|m| m.volume_serial);
+            if info.supports_usn == Some(true) {
+                let Some(serial) = serial else {
+                    continue;
+                };
+                match JournalVolume::of_file(&dir) {
+                    Ok(v) => {
+                        usn_roots
+                            .entry(v.root().to_owned())
+                            .or_insert((v, serial, fixed, location, letter));
+                    }
+                    Err(e) => {
+                        tracing::warn!(%root, error = %e, "cannot open the volume for the inventory")
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!(%root, error = %e, "cannot open the volume for the inventory")
-                }
+            } else {
+                out.push(Volume {
+                    source: Box::new(DirectoryVolumeSource::new(
+                        root.clone(),
+                        serial,
+                        Some(fixed),
+                        location,
+                    )),
+                    identifier: Box::new(PathIdentifier::new(root.clone())),
+                    watcher: Some(Box::new(WindowsDirectoryWatcher::open(root))),
+                    drive_letter: Some(letter),
+                    initial_discovery: if location == LocationClass::Removable {
+                        Discovery::Removable
+                    } else {
+                        Discovery::InitialScan
+                    },
+                });
             }
         }
-        roots
-            .into_values()
-            .map(|(v, serial, fixed_volume)| {
+        out.extend(usn_roots.into_values().map(
+            |(v, serial, fixed_volume, location_class, letter)| {
                 let v = std::sync::Arc::new(v);
                 Volume {
                     source: Box::new(JournalSource {
                         volume: std::sync::Arc::clone(&v),
                         serial,
                         fixed_volume,
+                        location_class,
                     }),
                     identifier: Box::new(FileidIdentifier { volume: v }),
+                    watcher: None,
+                    drive_letter: Some(letter),
+                    initial_discovery: if location_class == LocationClass::Removable {
+                        Discovery::Removable
+                    } else {
+                        Discovery::InitialScan
+                    },
                 }
-            })
-            .collect()
+            },
+        ));
+        // Configured UNC `network_paths` (#60).
+        for unc in &scope.network_paths {
+            let trimmed = unc.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            out.push(Volume {
+                source: Box::new(DirectoryVolumeSource::new(
+                    trimmed.to_owned(),
+                    None,
+                    Some(false),
+                    LocationClass::Network,
+                )),
+                identifier: Box::new(PathIdentifier::new(trimmed.to_owned())),
+                watcher: Some(Box::new(WindowsDirectoryWatcher::open(trimmed.to_owned()))),
+                drive_letter: None,
+                initial_discovery: Discovery::InitialScan,
+            });
+        }
+        out
+    }
+
+    fn volume_for_root(&self, root: &str, _scope: &InventoryScope) -> Option<Volume> {
+        let letter = root.chars().next().filter(char::is_ascii_alphabetic);
+        Self::open_root(root, letter, Discovery::Removable)
     }
 }
 
@@ -104,6 +216,7 @@ struct JournalSource {
     volume: std::sync::Arc<JournalVolume>,
     serial: u64,
     fixed_volume: bool,
+    location_class: LocationClass,
 }
 
 fn other(e: &std::io::Error) -> SourceError {
@@ -117,6 +230,10 @@ impl VolumeSource for JournalSource {
 
     fn is_fixed_volume(&self) -> Option<bool> {
         Some(self.fixed_volume)
+    }
+
+    fn location_class(&self) -> Option<LocationClass> {
+        Some(self.location_class)
     }
 
     fn journal(&mut self) -> Result<Option<JournalData>, SourceError> {
@@ -202,23 +319,67 @@ struct FileidIdentifier {
 
 impl Identifier for FileidIdentifier {
     fn identify(&mut self, key: EntryKey) -> Identified {
-        let file = match self.volume.open_file_by_id(key.file_id) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Identified::Gone,
-            Err(e) => return Identified::Unreadable(e.to_string()),
+        self.identity(key, None).unwrap_or(Identified::Deferred)
+    }
+
+    fn identify_for_scan(
+        &mut self,
+        key: EntryKey,
+        budget: &mut dyn ContentReadBudget,
+    ) -> Option<Identified> {
+        self.identity(key, Some(budget))
+    }
+
+    fn enumerate_streams(&mut self, key: EntryKey, path: &str) -> Vec<StreamSummary> {
+        let Ok(file) = self.volume.open_file_by_id(key.file_id) else {
+            return Vec::new();
         };
-        // A cloud placeholder is not read: `identify` reopens by path, which
-        // would download it.
+        let Ok(list) = list_streams(&file) else {
+            return Vec::new();
+        };
+        let mut streams = FsStreams::from_list(&list);
+        for info in &mut streams.streams {
+            let mut ads_path = OsString::from(path);
+            ads_path.push(":");
+            ads_path.push(&info.name);
+            if let Ok(mut ads_file) = File::open(&ads_path) {
+                info.is_executable_content = Some(sniff_stream(&mut ads_file, &info.name));
+            }
+        }
+        streams
+            .streams
+            .into_iter()
+            .map(|s| StreamSummary {
+                name: s.name,
+                size: s.size,
+                executable_content: s.is_executable_content,
+            })
+            .collect()
+    }
+}
+
+impl FileidIdentifier {
+    fn identity(
+        &self,
+        key: EntryKey,
+        budget: Option<&mut dyn ContentReadBudget>,
+    ) -> Option<Identified> {
+        let mut file = match self.volume.open_file_by_id(key.file_id) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Identified::Gone),
+            Err(e) => return Some(Identified::Unreadable(e.to_string())),
+        };
+        // Leave cloud placeholders unhydrated.
         match read_meta(&file) {
             Ok(m) if skip_for_inventory(m.attributes.0, HashPurpose::Inventory).is_some() => {
-                return Identified::Deferred;
+                return Some(Identified::Deferred);
             }
             Ok(_) => {}
-            Err(e) => return Identified::Unreadable(e.to_string()),
+            Err(e) => return Some(Identified::Unreadable(e.to_string())),
         }
         let path = match final_path_of(&file) {
             Ok(p) => p.to_win32_string(),
-            Err(e) => return Identified::Unreadable(e.to_string()),
+            Err(e) => return Some(Identified::Unreadable(e.to_string())),
         };
         // The trust anchors and catalogs come with the policy cache (#61);
         // until then nothing is trusted, which only fails closed.
@@ -227,25 +388,31 @@ impl Identifier for FileidIdentifier {
             .union(Tiers::only(Tier::Hash))
             .union(Tiers::only(Tier::Trust))
             .union(Tiers::only(Tier::Context));
-        let id = match identify(Path::new(&path), tiers, &ctx) {
-            Ok(id) => id,
-            Err(e) => return Identified::Unreadable(e.to_string()),
+        let result = match budget {
+            Some(b) => identify_open_with_read_budget(Path::new(&path), &mut file, tiers, &ctx, b),
+            None => identify_open(Path::new(&path), &mut file, tiers, &ctx),
         };
-        // The identity must describe the file asked for: the path could
-        // have been swapped between the open by ID and `identify`.
+        let id = match result {
+            Ok(id) => id,
+            Err(IdentifyError::ReadPaused) => return None,
+            Err(e) => return Some(Identified::Unreadable(e.to_string())),
+        };
+        // Check the reported ID before associating this identity with the entry.
         let want: String = key.file_id.iter().map(|b| format!("{b:02x}")).collect();
         let same = match &id.fs.file_id {
             Field::Computed(f) => f.file_id.as_deref() == Some(want.as_str()),
             _ => false,
         };
         if !same {
-            return Identified::Unreadable("the path no longer names the file".into());
+            return Some(Identified::Unreadable(
+                "the path no longer names the file".into(),
+            ));
         }
         drop(file);
         let user_writable = id.fs.user_writable.computed().map(|w| w.path_user_writable);
-        Identified::Known {
+        Some(Identified::Known {
             summary: Box::new(IdentitySummary::from_identity(&id)),
             user_writable,
-        }
+        })
     }
 }

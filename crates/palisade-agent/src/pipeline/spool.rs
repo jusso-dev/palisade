@@ -17,8 +17,9 @@
 //!   (diagnostics, then summaries, allowed, information, audit). Blocked
 //!   and security events are given up only when the spool is physically
 //!   full of them. A record that cannot be placed is refused. Every
-//!   deletion and refusal is returned as a [`Dropped`], for the pipeline's
-//!   `agent.dropped` event (ADR 0018: a loss is never silent).
+//!   local discard without a handled acknowledgement becomes a [`Dropped`]
+//!   for the pipeline's `agent.dropped` event. If eviction overlaps the
+//!   active upload, its reply settles the overlapping sequence numbers.
 //! - **Age**: unprotected segments whose newest record is older than
 //!   [`SpoolLimits::max_age`] are deleted by [`Spool::expire`], and
 //!   reported the same way.
@@ -42,6 +43,7 @@ use std::io;
 use std::time::Duration;
 
 use super::crc32c::crc32c;
+use super::crypto::SpoolCipher;
 use super::segment::{self, Class, MAGIC, StoredRecord, Tail};
 use super::storage::{SegmentId, Storage};
 
@@ -258,6 +260,15 @@ pub trait Spool: Send {
         max_bytes: usize,
     ) -> Result<Vec<StoredRecord>, SpoolError>;
 
+    /// Track the oldest pending prefix handed to the sole transport worker.
+    /// Evictions still free their disk bytes immediately. Only their loss
+    /// accounting waits for the reply.
+    fn begin_upload(&mut self, class: Class, through: u64);
+
+    /// Stop tracking the snapshot. Return evicted records outside the handled
+    /// prefix, including every deferred eviction when the reply was lost.
+    fn finish_upload(&mut self, handled: Option<u64>) -> Vec<Dropped>;
+
     /// Marks every record of `class` up to `seq` delivered.
     ///
     /// # Errors
@@ -275,6 +286,11 @@ pub trait Spool: Send {
 
     /// The chain head.
     fn head(&self) -> Option<(u64, [u8; 32])>;
+
+    /// Appended records awaiting a segment sync.
+    fn unsynced(&self) -> u64 {
+        self.stats().unsynced
+    }
 
     /// Counts for health and metrics.
     fn stats(&self) -> SpoolStats;
@@ -367,6 +383,35 @@ impl State {
     }
 }
 
+/// Verifies a persisted head and delivery cursors can carry forward across
+/// binary rollback, without opening (and repairing) the live spool.
+pub(crate) fn check_rollback_state(
+    before: Option<&[u8]>,
+    current: Option<&[u8]>,
+) -> io::Result<()> {
+    let decode = |raw: &[u8]| {
+        State::decode(raw).ok_or_else(|| io::Error::other("invalid persisted spool state"))
+    };
+    let old = before.map(decode).transpose()?.unwrap_or_default();
+    let live = current.map(decode).transpose()?.unwrap_or_default();
+    if before.is_some() && current.is_none()
+        || old
+            .acks
+            .iter()
+            .zip(live.acks)
+            .any(|(old, live)| live < *old)
+        || old.head.is_some_and(|(seq, chain)| {
+            live.head
+                .is_none_or(|(n, hash)| n < seq || (seq == n && hash != chain))
+        })
+    {
+        return Err(io::Error::other(
+            "live spool lost its head or acknowledgements",
+        ));
+    }
+    Ok(())
+}
+
 /// The length of a segment's magic.
 const MAGIC_LEN: u64 = MAGIC.len() as u64;
 
@@ -374,15 +419,25 @@ const fn index(class: Class) -> usize {
     class.code() as usize
 }
 
+/// A single transport snapshot. Metadata grows only for its evicted records,
+/// and never beyond the number of records in that batch.
+struct UploadWindow {
+    class: Class,
+    through: u64,
+    evicted: Vec<(u64, DropReason)>,
+}
+
 /// The segmented spool over a [`Storage`].
 pub struct SegmentSpool<S> {
     storage: S,
     limits: SpoolLimits,
+    cipher: Option<SpoolCipher>,
     segments: [VecDeque<Segment>; 7],
     /// Whether each class's newest segment may take more records. A write
     /// that failed closes it, so its damaged tail is never appended to.
     open: [bool; 7],
     state: State,
+    upload: Option<UploadWindow>,
     /// The state last written.
     saved: Option<State>,
     /// Segments with unsynced records.
@@ -395,6 +450,7 @@ impl<S> fmt::Debug for SegmentSpool<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SegmentSpool")
             .field("bytes", &self.bytes)
+            .field("encrypted", &self.cipher.is_some())
             .field("head", &self.state.head.map(|(s, _)| s))
             .finish_non_exhaustive()
     }
@@ -407,7 +463,31 @@ impl<S: Storage> SegmentSpool<S> {
     ///
     /// The storage failed. Damaged data is not an error: it is cut off
     /// and reported in [`Recovery`].
-    pub fn open(mut storage: S, limits: SpoolLimits) -> Result<(Self, Recovery), SpoolError> {
+    pub fn open(storage: S, limits: SpoolLimits) -> Result<(Self, Recovery), SpoolError> {
+        Self::open_with_cipher(storage, limits, None)
+    }
+
+    /// Opens an encrypted-at-rest spool on `storage` (#63), sealing record
+    /// payloads with `cipher` (AES-256-GCM) before writing and authenticating
+    /// them on read and recovery.
+    ///
+    /// # Errors
+    ///
+    /// The storage failed. Damaged or undecryptable tails are cut off and
+    /// reported in [`Recovery`].
+    pub fn open_encrypted(
+        storage: S,
+        limits: SpoolLimits,
+        cipher: SpoolCipher,
+    ) -> Result<(Self, Recovery), SpoolError> {
+        Self::open_with_cipher(storage, limits, Some(cipher))
+    }
+
+    fn open_with_cipher(
+        mut storage: S,
+        limits: SpoolLimits,
+        cipher: Option<SpoolCipher>,
+    ) -> Result<(Self, Recovery), SpoolError> {
         let (state, status) = match storage.read_state()? {
             None => (State::default(), StateStatus::Absent),
             Some(bytes) => match State::decode(&bytes) {
@@ -418,9 +498,11 @@ impl<S: Storage> SegmentSpool<S> {
         let mut spool = Self {
             storage,
             limits,
+            cipher,
             segments: Default::default(),
             open: [true; 7],
             state,
+            upload: None,
             saved: (status == StateStatus::Intact).then_some(state),
             dirty: BTreeSet::new(),
             unsynced: 0,
@@ -461,7 +543,13 @@ impl<S: Storage> SegmentSpool<S> {
     }
 
     fn read_segment(&mut self, id: SegmentId) -> Result<Vec<StoredRecord>, SpoolError> {
-        Ok(segment::decode(&self.storage.read(id)?, id.class).records)
+        let mut records = segment::decode(&self.storage.read(id)?, id.class).records;
+        if let Some(cipher) = &self.cipher {
+            for r in &mut records {
+                r.payload = cipher.open_record(&r.payload)?;
+            }
+        }
+        Ok(records)
     }
 
     fn recover_segment(
@@ -470,7 +558,21 @@ impl<S: Storage> SegmentSpool<S> {
         damaged: &mut Vec<Damaged>,
     ) -> Result<(), SpoolError> {
         let bytes = self.storage.read(id)?;
-        let decoded = segment::decode(&bytes, id.class);
+        let mut decoded = segment::decode(&bytes, id.class);
+        if let Some(cipher) = &self.cipher {
+            let mut offset = MAGIC.len();
+            let mut valid_count = 0usize;
+            for r in &decoded.records {
+                if cipher.open_record(&r.payload).is_err() {
+                    decoded.tail = Tail::Corrupt;
+                    decoded.valid_len = offset;
+                    break;
+                }
+                offset = offset.saturating_add(r.encoded_len());
+                valid_count += 1;
+            }
+            decoded.records.truncate(valid_count);
+        }
         let class = index(id.class);
         let previous = self.segments[class].back().and_then(Segment::last_seq);
         // The name must match the first record, and the segment must
@@ -592,22 +694,26 @@ impl<S: Storage> SegmentSpool<S> {
         let Some(seg) = self.remove_segment(class, true)? else {
             return Ok(None);
         };
-        let lost: Vec<u64> = seg
-            .seqs
-            .iter()
-            .copied()
-            .filter(|&s| ack.is_none_or(|a| s > a))
-            .collect();
-        Ok(match (lost.first(), lost.last()) {
-            (Some(&from), Some(&to)) => Some(Dropped {
+        let pending = &seg.seqs[seg.seqs.len() - seg.above(ack)..];
+        let lost = if let Some(upload) = self.upload.as_mut().filter(|u| u.class == class) {
+            let end = pending.partition_point(|&seq| seq <= upload.through);
+            upload
+                .evicted
+                .extend(pending[..end].iter().map(|&seq| (seq, reason)));
+            &pending[end..]
+        } else {
+            pending
+        };
+        Ok(lost
+            .first()
+            .zip(lost.last())
+            .map(|(&from_seq, &to_seq)| Dropped {
                 class,
                 reason,
                 count: u64::try_from(lost.len()).unwrap_or(u64::MAX),
-                from_seq: from,
-                to_seq: to,
-            }),
-            _ => None,
-        })
+                from_seq,
+                to_seq,
+            }))
     }
 
     /// Gives up segments until `need` more bytes fit, for a record of
@@ -646,7 +752,7 @@ impl<S: Storage> SegmentSpool<S> {
 }
 
 impl<S: Storage> Spool for SegmentSpool<S> {
-    fn append(&mut self, record: StoredRecord) -> Result<Appended, SpoolError> {
+    fn append(&mut self, mut record: StoredRecord) -> Result<Appended, SpoolError> {
         if let Some((head, _)) = self.state.head
             && record.seq <= head
         {
@@ -654,6 +760,9 @@ impl<S: Storage> Spool for SegmentSpool<S> {
                 seq: record.seq,
                 head,
             });
+        }
+        if let Some(cipher) = &mut self.cipher {
+            record.payload = cipher.seal(&record.payload)?;
         }
         let mut encoded = Vec::with_capacity(record.encoded_len());
         segment::encode(&record, &mut encoded).map_err(|_| SpoolError::TooLarge)?;
@@ -765,6 +874,33 @@ impl<S: Storage> Spool for SegmentSpool<S> {
         Ok(out)
     }
 
+    fn begin_upload(&mut self, class: Class, through: u64) {
+        debug_assert!(self.upload.is_none());
+        self.upload = Some(UploadWindow {
+            class,
+            through,
+            evicted: Vec::new(),
+        });
+    }
+
+    fn finish_upload(&mut self, handled: Option<u64>) -> Vec<Dropped> {
+        let Some(upload) = self.upload.take() else {
+            return Vec::new();
+        };
+        upload
+            .evicted
+            .into_iter()
+            .filter(|(seq, _)| handled.is_none_or(|through| *seq > through))
+            .map(|(seq, reason)| Dropped {
+                class: upload.class,
+                reason,
+                count: 1,
+                from_seq: seq,
+                to_seq: seq,
+            })
+            .collect()
+    }
+
     fn ack(&mut self, class: Class, seq: u64) -> Result<(), SpoolError> {
         if self.state.acks[index(class)].is_some_and(|a| a >= seq) {
             return Ok(());
@@ -794,6 +930,10 @@ impl<S: Storage> Spool for SegmentSpool<S> {
 
     fn head(&self) -> Option<(u64, [u8; 32])> {
         self.state.head
+    }
+
+    fn unsynced(&self) -> u64 {
+        self.unsynced
     }
 
     fn stats(&self) -> SpoolStats {

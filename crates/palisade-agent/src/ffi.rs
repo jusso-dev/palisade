@@ -11,17 +11,54 @@
 //! at, for the portable decoders in `platform::nt`, which are tested on
 //! every OS. Nothing here interprets those records.
 //!
-//! Every handle is closed on drop. Every call uses the agent's own
-//! security context; no call follows a path.
+//! Every owned handle is closed on drop. Pipe authorization briefly uses
+//! the connected client's security context on the calling thread.
 
 #![allow(unsafe_code)]
 
+pub(crate) mod cng;
 pub(crate) mod etw;
 pub(crate) mod eventlog;
 pub(crate) mod network;
+pub(crate) mod pipe;
 pub(crate) mod proxy;
 pub(crate) mod security;
 pub(crate) mod snapshot;
+
+/// Applies the device's Windows time zone and dynamic DST rules to a UTC instant.
+pub(crate) fn local_weekday_hour(at: palisade_proto::events::Timestamp) -> Option<(u8, u8)> {
+    use crate::platform::nt::FILETIME_UNIX_EPOCH;
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::{
+        DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
+        SystemTimeToTzSpecificLocalTimeEx, TIME_ZONE_ID_INVALID,
+    };
+
+    // FILETIME counts 100 ns ticks since 1601-01-01 UTC.
+    let ticks = u64::try_from(i128::from(at.unix_micros()) * 10 + FILETIME_UNIX_EPOCH).ok()?;
+    let filetime = FILETIME {
+        dwLowDateTime: u32::try_from(ticks & u64::from(u32::MAX)).ok()?,
+        dwHighDateTime: u32::try_from(ticks >> 32).ok()?,
+    };
+    let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: each buffer is live and distinct. Each output is only used
+    // after the producing call reports success.
+    unsafe {
+        if FileTimeToSystemTime(&filetime, &mut utc) == 0
+            || GetDynamicTimeZoneInformation(&mut zone) == TIME_ZONE_ID_INVALID
+            || SystemTimeToTzSpecificLocalTimeEx(&zone, &utc, &mut local) == 0
+        {
+            return None;
+        }
+    }
+    // SYSTEMTIME weekdays start on Sunday.
+    Some((
+        ((local.wDayOfWeek + 6) % 7).try_into().ok()?,
+        local.wHour.try_into().ok()?,
+    ))
+}
 
 /// Broadcasts a generic file-retrieval notice to all active interactive sessions.
 /// The notice omits paths, filenames and audit details on shared machines.
@@ -149,6 +186,57 @@ fn nt_error(status: NTSTATUS, what: &str) -> io::Error {
 // ---------------------------------------------------------------------------
 // Processes
 // ---------------------------------------------------------------------------
+
+/// Resolve an issuing thread against the original event time. Hold its handle
+/// across both queries and verify the owning process incarnation as well.
+pub(crate) fn thread_owner_at(tid: u32, at: u64) -> Option<palisade_core::platform::ProcessKey> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessIdOfThread, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SYNCHRONIZE,
+    };
+
+    // SAFETY: scalar arguments; a successful call returns a new owned handle.
+    let raw = unsafe {
+        OpenThread(
+            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE,
+            0,
+            tid,
+        )
+    };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: the non-null handle from OpenThread transfers to this sole owner.
+    let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let handle = thread.as_raw_handle();
+    // SAFETY: the handle has synchronization and limited query rights. Poll first,
+    // so the exit FILETIME below is only used if the thread had already exited.
+    let state = unsafe { WaitForSingleObject(handle, 0) };
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: the thread handle is live; all four outputs are distinct and writable.
+    if unsafe { GetThreadTimes(handle, created, exited, kernel, user) } == 0 {
+        return None;
+    }
+    let born = filetime_u64(*created);
+    if born == 0
+        || born > at
+        || !(state == WAIT_TIMEOUT || (state == WAIT_OBJECT_0 && at <= filetime_u64(*exited)))
+    {
+        return None;
+    }
+    // SAFETY: same live thread handle with limited query rights.
+    let pid = unsafe { GetProcessIdOfThread(handle) };
+    let process_born = Process::open(pid).ok()?.creation_time().ok()?;
+    if process_born == 0 || process_born > born {
+        return None;
+    }
+    Some(palisade_core::platform::ProcessKey {
+        pid,
+        created: crate::platform::nt::filetime_to_utc(process_born),
+    })
+}
 
 /// An open process handle, closed on drop. Holding it keeps the process
 /// object alive, so its ID cannot be reused while the handle is open.
@@ -291,6 +379,10 @@ impl Process {
 
     /// The full Win32 path of the process's image.
     pub(crate) fn image_path(&self) -> io::Result<String> {
+        self.image_name(0)
+    }
+
+    fn image_name(&self, flags: u32) -> io::Result<String> {
         let mut units = 512_usize;
         loop {
             let mut buf = vec![0_u16; units];
@@ -300,7 +392,7 @@ impl Process {
             // writable buffer of `len` UTF-16 units, the size passed, and
             // `len` a live local the OS updates.
             let ok = unsafe {
-                QueryFullProcessImageNameW(self.handle, 0, buf.as_mut_ptr(), &raw mut len)
+                QueryFullProcessImageNameW(self.handle, flags, buf.as_mut_ptr(), &raw mut len)
             };
             if ok != 0 {
                 buf.truncate(usize::try_from(len).unwrap_or(0).min(buf.len()));
@@ -384,6 +476,206 @@ impl Process {
             1024,
             "ProcessCommandLineInformation",
         )
+    }
+
+    /// The `PS_PROTECTION` byte from `ProcessProtectionInformation` (class 61).
+    pub(crate) fn protection(&self) -> io::Result<u8> {
+        /// `ProcessProtectionInformation` (`PROCESSINFOCLASS = 61`).
+        const PROCESS_PROTECTION_INFORMATION: PROCESSINFOCLASS = 61;
+        let mut level = 0_u8;
+        let mut needed = 0_u32;
+        // SAFETY: `self.handle` is an open process handle with
+        // `PROCESS_QUERY_LIMITED_INFORMATION`; `level` is a live writable byte
+        // of size 1, and `needed` is a live local.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                self.handle,
+                PROCESS_PROTECTION_INFORMATION,
+                (&raw mut level).cast(),
+                1,
+                &raw mut needed,
+            )
+        };
+        if status >= 0 {
+            Ok(level)
+        } else {
+            Err(nt_error(status, "ProcessProtectionInformation"))
+        }
+    }
+
+    /// The package full name via `GetPackageFullName`, resolved dynamically
+    /// from `kernel32.dll` so older builds remain supported. Returns `Ok(None)`
+    /// for unpackaged processes (`APPMODEL_ERROR_NO_PACKAGE`).
+    pub(crate) fn package_full_name(&self) -> io::Result<Option<String>> {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+        /// `APPMODEL_ERROR_NO_PACKAGE` (15700).
+        const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700;
+        /// Maximum package full name length in UTF-16 code units (including NUL).
+        const MAX_PACKAGE_NAME_UNITS: usize = 512;
+
+        type Query = unsafe extern "system" fn(HANDLE, *mut u32, *mut u16) -> u32;
+        static QUERY: OnceLock<Option<Query>> = OnceLock::new();
+        let Some(query) = *QUERY.get_or_init(|| {
+            // SAFETY: `kernel32.dll` is always loaded in the current process.
+            let module = unsafe { GetModuleHandleW(windows_sys::w!("kernel32.dll")) };
+            if module.is_null() {
+                return None;
+            }
+            // SAFETY: NUL-terminated ASCII export name valid for the call.
+            let address = unsafe { GetProcAddress(module, c"GetPackageFullName".as_ptr().cast()) }?;
+            // SAFETY: `GetPackageFullName` has the documented
+            // `LONG(HANDLE, UINT32*, PWSTR)` system ABI and `kernel32.dll`
+            // stays loaded for the process lifetime.
+            Some(unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, Query>(address)
+            })
+        }) else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "GetPackageFullName unavailable",
+            ));
+        };
+
+        let mut len = 0_u32;
+        // SAFETY: `self.handle` has `PROCESS_QUERY_LIMITED_INFORMATION`; a null
+        // buffer with `len = 0` queries the required buffer length.
+        let status = unsafe { query(self.handle, &raw mut len, std::ptr::null_mut()) };
+        if status == APPMODEL_ERROR_NO_PACKAGE {
+            return Ok(None);
+        }
+        if status != ERROR_INSUFFICIENT_BUFFER {
+            return Err(io::Error::from_raw_os_error(
+                i32::try_from(status).unwrap_or(i32::MAX),
+            ));
+        }
+        let units = usize::try_from(len).unwrap_or(0);
+        if units == 0 || units > MAX_PACKAGE_NAME_UNITS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected package full name length",
+            ));
+        }
+        let mut buf = vec![0_u16; units];
+        // SAFETY: `buf` is a live writable buffer of `len` UTF-16 code units.
+        let status = unsafe { query(self.handle, &raw mut len, buf.as_mut_ptr()) };
+        if status == APPMODEL_ERROR_NO_PACKAGE {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(
+                i32::try_from(status).unwrap_or(i32::MAX),
+            ));
+        }
+        let used = usize::try_from(len).unwrap_or(buf.len()).min(buf.len());
+        let slice = buf
+            .get(..used)
+            .unwrap_or(&[])
+            .split(|&u| u == 0)
+            .next()
+            .unwrap_or(&[]);
+        if slice.is_empty() {
+            return Ok(None);
+        }
+        String::from_utf16(slice)
+            .map(Some)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-16 package name"))
+    }
+
+    /// Best-effort read of another process's current working directory from its
+    /// PEB (`RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath`), bounded to
+    /// 32 KiB. Requires `PROCESS_VM_READ` and matching native pointer width;
+    /// returns `None` when access is denied, the process exited, or it runs
+    /// under a different pointer width.
+    pub(crate) fn current_directory(pid: u32, expected_created: u64, peb: usize) -> Option<String> {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::PROCESS_VM_READ;
+
+        // `PEB.ProcessParameters` offset and `RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath`
+        // (`UNICODE_STRING`) offset are fixed in the Windows ABI per pointer width.
+        let (params_offset, cwd_offset) = match size_of::<usize>() {
+            8 => (0x20_usize, 0x38_usize),
+            4 => (0x10_usize, 0x24_usize),
+            _ => return None,
+        };
+        const MAX_CWD_BYTES: usize = 32 * 1024;
+
+        // SAFETY: plain integer arguments; handle is wrapped in `Process` and closed on drop.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_VM_READ,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        let proc = Self {
+            handle,
+            pseudo: false,
+        };
+        if proc.has_exited().ok()? || proc.creation_time().ok()? != expected_created {
+            return None;
+        }
+        let read_mem = |addr: usize, out: &mut [u8]| -> bool {
+            let mut read = 0_usize;
+            // SAFETY: `proc.handle` has `PROCESS_VM_READ`; `addr` is a remote
+            // process address checked by the kernel; `out` is a live writable
+            // slice of `out.len()` bytes and `read` is a live local.
+            let ok = unsafe {
+                ReadProcessMemory(
+                    proc.handle,
+                    addr as *const core::ffi::c_void,
+                    out.as_mut_ptr().cast(),
+                    out.len(),
+                    &raw mut read,
+                )
+            };
+            ok != 0 && read == out.len()
+        };
+
+        let mut params_bytes = [0_u8; size_of::<usize>()];
+        if !read_mem(peb.checked_add(params_offset)?, &mut params_bytes) {
+            return None;
+        }
+        let params_addr = usize::from_ne_bytes(params_bytes);
+        if params_addr == 0 {
+            return None;
+        }
+        // Read `UNICODE_STRING`: Length (u16), MaximumLength (u16), padding, Buffer (usize).
+        let header_len = size_of::<usize>() * 2;
+        let mut hdr = vec![0_u8; header_len];
+        if !read_mem(params_addr.checked_add(cwd_offset)?, &mut hdr) {
+            return None;
+        }
+        let byte_len = usize::from(u16::from_le_bytes([*hdr.first()?, *hdr.get(1)?]));
+        if byte_len == 0 || byte_len % 2 != 0 || byte_len > MAX_CWD_BYTES {
+            return None;
+        }
+        let mut ptr_bytes = [0_u8; size_of::<usize>()];
+        ptr_bytes.copy_from_slice(hdr.get(size_of::<usize>()..header_len)?);
+        let buf_addr = usize::from_ne_bytes(ptr_bytes);
+        if buf_addr == 0 {
+            return None;
+        }
+        let mut raw = vec![0_u8; byte_len];
+        if !read_mem(buf_addr, &mut raw) {
+            return None;
+        }
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .take_while(|&u| u != 0)
+            .collect();
+        if units.is_empty() {
+            return None;
+        }
+        String::from_utf16(&units).ok()
     }
 
     /// The process's primary token, opened for `TOKEN_QUERY`.
@@ -766,21 +1058,20 @@ fn aligned_sid(sid: &[u8]) -> Vec<u32> {
 /// Checks the effective caller, including any restricting SIDs or
 /// impersonation token, for local administrator diagnostic access.
 pub(crate) fn has_admin_access() -> io::Result<bool> {
+    admin_membership(std::ptr::null_mut())
+}
+
+// A null token selects the effective caller. Pipe authorization supplies the
+// impersonation token explicitly so this can never fall back to LocalSystem.
+fn admin_membership(token: HANDLE) -> io::Result<bool> {
     use palisade_fileid::fsctx::sid::well_known::{ADMINISTRATORS, LOCAL_SYSTEM};
     for sid in [ADMINISTRATORS, LOCAL_SYSTEM] {
         let mut words = aligned_sid(&sid.to_bytes());
         let mut member = 0;
-        // SAFETY: null selects the calling thread's effective token. The
+        // SAFETY: token is null or a borrowed, live impersonation token. The
         // valid well-known SID is DWORD-aligned and alive throughout the
         // call, and the output is a writable BOOL.
-        if unsafe {
-            CheckTokenMembership(
-                std::ptr::null_mut(),
-                words.as_mut_ptr().cast(),
-                &raw mut member,
-            )
-        } == 0
-        {
+        if unsafe { CheckTokenMembership(token, words.as_mut_ptr().cast(), &raw mut member) } == 0 {
             return Err(io::Error::last_os_error());
         }
         if member != 0 {
@@ -1180,6 +1471,155 @@ pub(crate) fn dpapi_unprotect(data: &[u8], entropy: &[u8]) -> io::Result<Vec<u8>
 // Resources (#65)
 // ---------------------------------------------------------------------------
 
+/// An anonymous Windows Job Object holding the agent process tree for
+/// `JOB_OBJECT_CPU_RATE_CONTROL` hard-cap enforcement (#65). Closed on drop.
+pub(crate) struct CpuCapJob(HANDLE);
+
+// SAFETY: Win32 job object kernel handles are valid across any thread in the
+// owning process; callers serialize mutations behind a `Mutex`.
+unsafe impl Send for CpuCapJob {}
+
+impl CpuCapJob {
+    /// Creates an anonymous job object and assigns the current process to it.
+    pub(crate) fn create_and_assign_current() -> io::Result<Self> {
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+        // SAFETY: null security attributes and null name create an anonymous
+        // job object with default security descriptor owned by this process.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = Self(handle);
+        // SAFETY: `job.0` is an open job object handle and `GetCurrentProcess`
+        // returns the current-process pseudo-handle.
+        let ok = unsafe { AssignProcessToJobObject(job.0, GetCurrentProcess()) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    /// Sets `JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP` to `cpu_bp` basis points
+    /// (`1..=10_000`, where `100` is `1%`).
+    pub(crate) fn set_cpu_hard_cap(&mut self, cpu_bp: u32) -> io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0,
+            JobObjectCpuRateControlInformation, SetInformationJobObject,
+        };
+
+        let info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: cpu_bp },
+        };
+        // SAFETY: `self.0` is a live job object handle; `info` is an
+        // initialised `JOBOBJECT_CPU_RATE_CONTROL_INFORMATION` whose exact byte
+        // size is passed.
+        let ok = unsafe {
+            SetInformationJobObject(
+                self.0,
+                JobObjectCpuRateControlInformation,
+                (&raw const info).cast(),
+                u32_len(size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>()),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Clears `JOB_OBJECT_CPU_RATE_CONTROL` on this job object.
+    pub(crate) fn clear_cpu_hard_cap(&mut self) -> io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0,
+            JobObjectCpuRateControlInformation, SetInformationJobObject,
+        };
+
+        let info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: 0,
+            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: 0 },
+        };
+        // SAFETY: `self.0` is a live job object handle; `info` is a valid
+        // `JOBOBJECT_CPU_RATE_CONTROL_INFORMATION` disabling rate control.
+        let ok = unsafe {
+            SetInformationJobObject(
+                self.0,
+                JobObjectCpuRateControlInformation,
+                (&raw const info).cast(),
+                u32_len(size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>()),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CpuCapJob {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was created by `CreateJobObjectW` and is closed once.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Reads `(on_battery, charge_pct)` from `GetSystemPowerStatus`.
+pub(crate) fn battery_state() -> Option<(bool, Option<u8>)> {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+
+    let mut power = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `power` is a live, writable structure.
+    if unsafe { GetSystemPowerStatus(&raw mut power) } == 0 {
+        return None;
+    }
+    let on_battery = match power.ACLineStatus {
+        0 => true,
+        1 => false,
+        _ => return None,
+    };
+    let charge = (power.BatteryLifePercent <= 100).then_some(power.BatteryLifePercent);
+    Some((on_battery, charge))
+}
+
+/// Queries the interactive shell notification state via
+/// `SHQueryUserNotificationState` (#65).
+pub(crate) fn user_notification_state() -> Option<i32> {
+    use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
+
+    let mut state = 0_i32;
+    // SAFETY: `state` is a live, writable `QUERY_USER_NOTIFICATION_STATE` (`i32`).
+    let hr = unsafe { SHQueryUserNotificationState(&raw mut state) };
+    (hr >= 0).then_some(state)
+}
+
+/// Time since last user input in the current session via `GetLastInputInfo`.
+pub(crate) fn last_input_idle() -> Option<std::time::Duration> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+
+    let mut info = LASTINPUTINFO {
+        cbSize: u32_len(size_of::<LASTINPUTINFO>()),
+        dwTime: 0,
+    };
+    // SAFETY: `info` is a live, writable `LASTINPUTINFO` with `cbSize` set.
+    if unsafe { GetLastInputInfo(&raw mut info) } == 0 {
+        return None;
+    }
+    // SAFETY: `GetTickCount` takes no arguments and returns 32-bit uptime ms.
+    let now = unsafe { GetTickCount() };
+    Some(std::time::Duration::from_millis(u64::from(
+        now.wrapping_sub(info.dwTime),
+    )))
+}
+
+/// Time since the most recent interactive input: checks active WTS sessions
+/// first (works from Session 0), falling back to `GetLastInputInfo`.
+pub(crate) fn user_idle() -> Option<std::time::Duration> {
+    interactive_idle().or_else(last_input_idle)
+}
+
 /// What [`resource_sample`] read. `None` where a call failed.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ResourceSample {
@@ -1189,6 +1629,7 @@ pub(crate) struct ResourceSample {
     pub(crate) free_disk_bytes: Option<u64>,
     pub(crate) battery_pct: Option<u8>,
     pub(crate) interactive_idle: Option<std::time::Duration>,
+    pub(crate) presentation: Option<bool>,
 }
 
 fn filetime_u64(t: FILETIME) -> u64 {
@@ -1199,14 +1640,16 @@ fn filetime_u64(t: FILETIME) -> u64 {
 /// the volume holding `data_dir`, and the battery charge when on battery,
 /// for the resource governor (#65).
 pub(crate) fn resource_sample(data_dir: Option<&std::path::Path>) -> ResourceSample {
-    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::GetSystemTimes;
 
     let mut out = ResourceSample {
-        interactive_idle: interactive_idle(),
+        interactive_idle: user_idle(),
+        presentation: user_notification_state()
+            .and_then(crate::perf::signals::UserNotificationState::from_raw)
+            .map(crate::perf::signals::UserNotificationState::is_presenting),
         ..Default::default()
     };
     // SAFETY: no arguments; returns a pseudo-handle that needs no closing.
@@ -1275,13 +1718,8 @@ pub(crate) fn resource_sample(data_dir: Option<&std::path::Path>) -> ResourceSam
             out.free_disk_bytes = Some(free);
         }
     }
-    let mut power = SYSTEM_POWER_STATUS::default();
-    // SAFETY: `power` is a live, writable structure.
-    if unsafe { GetSystemPowerStatus(&raw mut power) } != 0
-        && power.ACLineStatus == 0
-        && power.BatteryLifePercent <= 100
-    {
-        out.battery_pct = Some(power.BatteryLifePercent);
+    if let Some((true, Some(pct))) = battery_state() {
+        out.battery_pct = Some(pct);
     }
     out
 }
@@ -1306,9 +1744,331 @@ pub(crate) fn set_background_thread(on: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Result of one non-blocking poll of [`DirChangeStream`].
+pub(crate) enum DirChangePoll {
+    /// No new directory change notifications ready yet.
+    Pending,
+    /// Raw `FILE_NOTIFY_INFORMATION` records copied out of the overlapped buffer.
+    Records(Vec<u8>),
+    /// The kernel notification buffer overflowed; the caller should rescan.
+    Overflow,
+}
+
+/// Non-blocking overlapped `ReadDirectoryChangesW` watcher for volumes without
+/// a USN change journal (FAT, exFAT, network shares, #60).
+pub(crate) struct DirChangeStream {
+    dir: HANDLE,
+    event: HANDLE,
+    overlapped: Box<windows_sys::Win32::System::IO::OVERLAPPED>,
+    buffer: Box<[u32]>,
+    pending: bool,
+}
+
+// SAFETY: `DirChangeStream` exclusively owns its directory handle, event
+// handle, heap-pinned `OVERLAPPED`, and heap-pinned I/O buffer. None of these
+// are thread-affine once opened, and `Drop` cancels and drains any pending I/O
+// before releasing the handles or buffers.
+unsafe impl Send for DirChangeStream {}
+
+impl DirChangeStream {
+    /// Buffer size for `ReadDirectoryChangesW` (64 KiB, aligned to 4 bytes).
+    const BUFFER_LEN: usize = 64 * 1024;
+    /// `ERROR_NOTIFY_ENUM_DIR`.
+    const ERROR_NOTIFY_ENUM_DIR: i32 = 1022;
+
+    /// Opens `root` and issues the first overlapped `ReadDirectoryChangesW`.
+    pub(crate) fn open(root: &str) -> io::Result<Self> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        if root.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory watch path contains NUL",
+            ));
+        }
+        let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path; the returned handle
+        // is checked against `INVALID_HANDLE_VALUE` and owned by `Self`.
+        let dir = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            )
+        };
+        if dir == INVALID_HANDLE_VALUE || dir.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: creating a manual-reset, initially non-signalled unnamed event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: `dir` was just opened by `CreateFileW` and is valid.
+            unsafe {
+                CloseHandle(dir);
+            }
+            return Err(err);
+        }
+        let overlapped = Box::new(OVERLAPPED {
+            hEvent: event,
+            ..OVERLAPPED::default()
+        });
+        let mut stream = Self {
+            dir,
+            event,
+            overlapped,
+            buffer: vec![0u32; Self::BUFFER_LEN / size_of::<u32>()].into_boxed_slice(),
+            pending: false,
+        };
+        stream.arm()?;
+        Ok(stream)
+    }
+
+    fn arm(&mut self) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE,
+            ReadDirectoryChangesW,
+        };
+        use windows_sys::Win32::System::Threading::ResetEvent;
+
+        // SAFETY: `self.event` is a valid event handle owned by `Self`.
+        unsafe {
+            ResetEvent(self.event);
+        }
+        let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_ATTRIBUTES
+            | FILE_NOTIFY_CHANGE_SIZE
+            | FILE_NOTIFY_CHANGE_LAST_WRITE
+            | FILE_NOTIFY_CHANGE_CREATION
+            | FILE_NOTIFY_CHANGE_SECURITY;
+        let byte_len = self.buffer.len() * size_of::<u32>();
+        // SAFETY: `self.dir` is an open overlapped directory handle, `self.buffer`
+        // (4-byte aligned, `byte_len` bytes) and `self.overlapped` are heap-pinned
+        // for the duration of the I/O, and `Drop` cancels and drains any pending
+        // operation before freeing them.
+        let ok = unsafe {
+            ReadDirectoryChangesW(
+                self.dir,
+                self.buffer.as_mut_ptr().cast(),
+                u32_len(byte_len),
+                1,
+                filter,
+                std::ptr::null_mut(),
+                self.overlapped.as_mut(),
+                None,
+            )
+        };
+        if ok != 0 {
+            self.pending = true;
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == i32::try_from(ERROR_IO_PENDING).ok() {
+            self.pending = true;
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+
+    /// Polls for completed notifications without blocking.
+    pub(crate) fn poll(&mut self) -> io::Result<DirChangePoll> {
+        use windows_sys::Win32::System::IO::GetOverlappedResult;
+
+        if !self.pending {
+            self.arm()?;
+        }
+        // SAFETY: `self.event` is a valid event handle; timeout 0 polls without blocking.
+        match unsafe { WaitForSingleObject(self.event, 0) } {
+            WAIT_TIMEOUT => return Ok(DirChangePoll::Pending),
+            WAIT_OBJECT_0 => {}
+            _ => return Err(io::Error::last_os_error()),
+        }
+        self.pending = false;
+        let mut transferred = 0u32;
+        // SAFETY: the event is signalled so the overlapped operation has finished;
+        // `self.dir` and `self.overlapped` remain valid.
+        let ok = unsafe {
+            GetOverlappedResult(self.dir, self.overlapped.as_ref(), &raw mut transferred, 0)
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(Self::ERROR_NOTIFY_ENUM_DIR) {
+                self.arm()?;
+                return Ok(DirChangePoll::Overflow);
+            }
+            return Err(err);
+        }
+        let max_bytes = self.buffer.len() * size_of::<u32>();
+        let len = usize::try_from(transferred).unwrap_or(0).min(max_bytes);
+        if len == 0 {
+            self.arm()?;
+            return Ok(DirChangePoll::Overflow);
+        }
+        let mut out = Vec::with_capacity(len);
+        for &word in &self.buffer[..len.div_ceil(size_of::<u32>())] {
+            let remaining = len.saturating_sub(out.len());
+            let bytes = word.to_ne_bytes();
+            let take = remaining.min(bytes.len());
+            out.extend_from_slice(&bytes[..take]);
+        }
+        self.arm()?;
+        Ok(DirChangePoll::Records(out))
+    }
+}
+
+impl Drop for DirChangeStream {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+
+        if self.pending {
+            let mut transferred = 0u32;
+            // SAFETY: cancel the pending overlapped read and wait for it to
+            // complete before dropping `self.buffer`, `self.overlapped`, or handles.
+            unsafe {
+                let _ = CancelIoEx(self.dir, self.overlapped.as_ref());
+                let _ = GetOverlappedResult(
+                    self.dir,
+                    self.overlapped.as_ref(),
+                    &raw mut transferred,
+                    1,
+                );
+            }
+            self.pending = false;
+        }
+        // SAFETY: both handles were created in `open` and are closed once here.
+        unsafe {
+            CloseHandle(self.event);
+            CloseHandle(self.dir);
+        }
+    }
+}
+
+/// Launches `palisade-session.exe` inside interactive Windows session
+/// `session_id` using `WTSQueryUserToken`, `DuplicateTokenEx`, and
+/// `CreateProcessAsUserW` (#56).
+///
+/// Returns the spawned child PID on success. Both the process and thread
+/// handles returned in `PROCESS_INFORMATION` are closed before returning.
+#[allow(dead_code)]
+pub(crate) fn launch_session_helper(session_id: u32, exe: &std::path::Path) -> io::Result<u32> {
+    use windows_sys::Win32::{
+        Security::{
+            DuplicateTokenEx, SecurityIdentification, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+            TOKEN_QUERY, TokenPrimary,
+        },
+        System::{
+            RemoteDesktop::WTSQueryUserToken,
+            Threading::{
+                CREATE_NO_WINDOW, CreateProcessAsUserW, PROCESS_INFORMATION, STARTUPINFOW,
+            },
+        },
+    };
+
+    let mut raw_token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `raw_token` is a valid writable `HANDLE`; requires LocalSystem
+    // with `SeTcbPrivilege` in the calling service token.
+    if unsafe { WTSQueryUserToken(session_id, &raw mut raw_token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let user_token = Token(raw_token);
+
+    let mut primary_raw: HANDLE = std::ptr::null_mut();
+    // SAFETY: `user_token.0` is an open user token from `WTSQueryUserToken`;
+    // `primary_raw` receives a new primary token wrapped immediately in `Token`.
+    let dup_ok = unsafe {
+        DuplicateTokenEx(
+            user_token.0,
+            TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
+            std::ptr::null(),
+            SecurityIdentification,
+            TokenPrimary,
+            &raw mut primary_raw,
+        )
+    };
+    if dup_ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let primary = Token(primary_raw);
+
+    let app: Vec<u16> = exe.to_string_lossy().encode_utf16().chain([0]).collect();
+    let mut cmdline: Vec<u16> = format!("\"{}\" --session-id {session_id}\0", exe.display())
+        .encode_utf16()
+        .collect();
+    let mut startup: STARTUPINFOW = STARTUPINFOW {
+        cb: u32_len(size_of::<STARTUPINFOW>()),
+        ..Default::default()
+    };
+    let mut proc_info = PROCESS_INFORMATION::default();
+    // SAFETY: `primary.0` is a valid primary token; `app` is NUL-terminated
+    // UTF-16 (`lpApplicationName` prevents path-hijack); `cmdline` is a mutable
+    // NUL-terminated UTF-16 buffer; `startup.cb` is initialized; `proc_info`
+    // handles are closed immediately on success.
+    let ok = unsafe {
+        CreateProcessAsUserW(
+            primary.0,
+            app.as_ptr(),
+            cmdline.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NO_WINDOW,
+            std::ptr::null(),
+            std::ptr::null(),
+            &raw mut startup,
+            &raw mut proc_info,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let pid = proc_info.dwProcessId;
+    // SAFETY: both handles were created by `CreateProcessAsUserW` above.
+    unsafe {
+        if !proc_info.hThread.is_null() {
+            CloseHandle(proc_info.hThread);
+        }
+        if !proc_info.hProcess.is_null() {
+            CloseHandle(proc_info.hProcess);
+        }
+    }
+    Ok(pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issuing_thread_must_exist_at_the_write_time() {
+        use palisade_core::platform::Clock;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+        // SAFETY: returns the current thread's ID without accessing caller memory.
+        let tid = unsafe { GetCurrentThreadId() };
+        let now = crate::platform::SystemClock.now_utc();
+        let at = u64::try_from(i128::from(now.0) * 10 + crate::platform::nt::FILETIME_UNIX_EPOCH)
+            .unwrap();
+        let born = Process::current().creation_time().unwrap();
+        let owner = thread_owner_at(tid, at).unwrap();
+        assert_eq!(owner.pid, std::process::id());
+        assert_eq!(owner.created, crate::platform::nt::filetime_to_utc(born));
+        assert!(thread_owner_at(tid, born - 1).is_none());
+    }
 
     #[test]
     fn dpapi_round_trips_and_binds_the_entropy() {

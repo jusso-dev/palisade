@@ -89,7 +89,7 @@ pub(super) fn open(path: &Path) -> Result<Connection, StoreError> {
             Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
         let version = candidate.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0));
         let id = candidate.query_row("PRAGMA application_id", [], |r| r.get::<_, u32>(0));
-        if !matches!(version, Ok(1))
+        if !matches!(version, Ok(1 | super::SCHEMA_VERSION))
             || !matches!(id, Ok(super::APPLICATION_ID))
             || !matches!(check(&candidate), Ok(true))
         {

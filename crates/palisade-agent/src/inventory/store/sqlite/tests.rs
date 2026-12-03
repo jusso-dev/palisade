@@ -94,3 +94,49 @@ fn corrupt_primary_and_newest_snapshot_restore_previous_and_reconcile() {
     assert_eq!(store.get(&key).unwrap(), Some(item));
     assert_eq!(store.cursor(1).unwrap(), None);
 }
+
+#[test]
+fn sqlite_persists_enriched_m1_fields() {
+    use crate::inventory::entry::WriterProcess;
+    use palisade_fileid::fsctx::volume::LocationClass;
+
+    let temp = TestDb::new("m1-fields");
+    let path = temp.path();
+    let key = EntryKey {
+        volume_serial: 42,
+        file_id: [7; 16],
+    };
+    let mut item = InvEntry::new(
+        key,
+        r"E:\USB\app.exe".into(),
+        UtcTime(100),
+        Discovery::Removable,
+    );
+    item.exec_count_7d = 5;
+    item.writer = Some(WriterProcess {
+        pid: 1234,
+        created_micros: 90,
+        image_path: r"C:\Windows\System32\msiexec.exe".into(),
+        user_sid: Some("S-1-5-18".into()),
+    });
+    item.software_id = Some("App64".into());
+    item.location_class = Some(LocationClass::Removable);
+    item.suppressed_from_upload = true;
+    item.aged_out = true;
+
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.put(item.clone()).unwrap();
+        store
+            .set_cursor(
+                42,
+                JournalCursor {
+                    journal_id: 1,
+                    next_usn: 2,
+                },
+            )
+            .unwrap();
+    }
+    let reopened = SqliteStore::open(&path).unwrap();
+    assert_eq!(reopened.get(&key).unwrap(), Some(item));
+}

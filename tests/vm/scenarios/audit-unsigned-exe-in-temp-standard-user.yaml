@@ -1,0 +1,44 @@
+version: 1
+name: audit-unsigned-exe-in-temp-standard-user
+description: Standard user launching an unsigned executable from %TEMP% in audit mode is allowed and emits a Palisade audit event.
+local_only: false
+tags:
+  - e8
+  - audit
+  - standard-user
+vars:
+  payload_path: "{{env.TEMP}}\\unsigned-audit-probe.exe"
+  marker_path: "{{env.TEMP}}\\unsigned-audit-probe.marker"
+steps:
+  - id: install-agent
+    kind: install_msi
+    as: paladmin
+    msi: "{{artefact.msi}}"
+  - id: enable-audit
+    kind: set_mode
+    as: paladmin
+    mode: audit
+  - id: drop-unsigned-exe
+    kind: drop
+    as: paluser
+    dest: "{{vars.payload_path}}"
+    content: "UNSIGNED-AUDIT-PAYLOAD"
+  - id: run-unsigned-exe
+    kind: run
+    as: paluser
+    path: "{{vars.payload_path}}"
+    marker: "{{vars.marker_path}}"
+    outcome: audited
+  - id: verify-marker-created
+    kind: expect_file
+    as: paladmin
+    path: "{{vars.marker_path}}"
+    exists: true
+  - id: verify-audit-event
+    kind: expect_event
+    event_type: exec.decision
+    outcome: audited
+    contains: "unsigned-audit-probe.exe"
+  - id: collect-evidence
+    kind: collect
+    include_etw: false

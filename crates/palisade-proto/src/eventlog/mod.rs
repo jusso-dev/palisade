@@ -80,6 +80,11 @@ pub const CHANNEL_SUFFIXES: &[ChannelSpec] = &[
         source: Source::Security,
         optional: false,
     },
+    ChannelSpec {
+        suffix: "System",
+        source: Source::System,
+        optional: false,
+    },
 ];
 
 /// Which mapping a channel's records go through.
@@ -91,14 +96,16 @@ pub enum Source {
     RuleCollection,
     /// The PowerShell logs.
     PowerShell,
-    /// The OS Security log (4688, 4624/4625, group membership, 4719, 1102; #207).
+    /// The OS Security log (4688, 4689, 4624/4625/4648/4672, account/group management, 4719, 1102; #207).
     Security,
+    /// The OS System log (104 log cleared, 7045 service installed, 7040 start type changed; #207).
+    System,
 }
 
 /// One channel the agent reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelSpec {
-    /// The end of the channel's full name (or exact name for `"Security"`).
+    /// The end of the channel's full name (or exact name for `"Security"` / `"System"`).
     pub suffix: &'static str,
     /// Its records' source.
     pub source: Source,
@@ -107,14 +114,14 @@ pub struct ChannelSpec {
 }
 
 /// The channel spec whose suffix `channel` ends with, ASCII
-/// case-insensitively. For `"Security"`, matches the exact channel name so
-/// unrelated channels ending in `"Security"` are not misclassified.
+/// case-insensitively. For `"Security"` and `"System"`, matches the exact
+/// channel name so unrelated channels ending in those words are not misclassified.
 #[must_use]
 pub fn spec_for(channel: &str) -> Option<&'static ChannelSpec> {
     let lower = channel.to_ascii_lowercase();
     CHANNEL_SUFFIXES.iter().find(|s| {
         let suf = s.suffix.to_ascii_lowercase();
-        if s.source == Source::Security {
+        if matches!(s.source, Source::Security | Source::System) {
             lower == suf
         } else {
             lower.ends_with(&suf)

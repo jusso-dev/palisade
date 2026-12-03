@@ -31,6 +31,9 @@ pub const DEFAULT_FAILURE_WINDOW: Duration = Duration::from_secs(30 * 60);
 /// Default lockout duration: 30 minutes (#222).
 pub const DEFAULT_LOCKOUT_DURATION: Duration = Duration::from_secs(30 * 60);
 
+/// Maximum lockout duration under progressive backoff: 24 hours (#222).
+pub const MAX_PROGRESSIVE_LOCKOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Maximum number of `(UtcDay, Operation)` daily-code redemptions retained.
 pub const MAX_DAILY_USES: usize = 64;
 
@@ -41,8 +44,12 @@ pub struct LockoutPolicy {
     pub max_failures: u32,
     /// Sliding window over which failures are counted.
     pub window: Duration,
-    /// How long CLI break-glass verification stays disabled once locked out.
+    /// Base duration CLI break-glass verification stays disabled once locked out.
     pub lockout_duration: Duration,
+    /// Double the lockout duration on each consecutive lockout without a
+    /// successful authentication or remote admin unlock (capped at
+    /// [`MAX_PROGRESSIVE_LOCKOUT`]).
+    pub progressive: bool,
 }
 
 impl Default for LockoutPolicy {
@@ -51,7 +58,25 @@ impl Default for LockoutPolicy {
             max_failures: DEFAULT_MAX_FAILURES,
             window: DEFAULT_FAILURE_WINDOW,
             lockout_duration: DEFAULT_LOCKOUT_DURATION,
+            progressive: true,
         }
+    }
+}
+
+impl LockoutPolicy {
+    /// Computes the lockout duration for the `strike`-th consecutive lockout
+    /// (1-indexed: first lockout = 1x base duration, second = 2x, third = 4x,
+    /// capped at [`MAX_PROGRESSIVE_LOCKOUT`]).
+    #[must_use]
+    pub fn duration_for_strike(self, strike: u32) -> Duration {
+        if !self.progressive || strike <= 1 {
+            return self.lockout_duration.min(MAX_PROGRESSIVE_LOCKOUT);
+        }
+        let shift = strike.saturating_sub(1).min(16);
+        let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.lockout_duration
+            .saturating_mul(mult)
+            .min(MAX_PROGRESSIVE_LOCKOUT)
     }
 }
 
@@ -93,6 +118,7 @@ pub struct CliLockout {
     policy: LockoutPolicy,
     failures: VecDeque<MonotonicTime>,
     locked_until: Option<MonotonicTime>,
+    consecutive_lockouts: u32,
 }
 
 impl CliLockout {
@@ -107,14 +133,22 @@ impl CliLockout {
             policy,
             failures: VecDeque::new(),
             locked_until: None,
+            consecutive_lockouts: 0,
         }
     }
 
     /// Creates a tracker with the `#222` defaults (3 failures in 30 min →
-    /// 30 min lockout).
+    /// 30 min lockout, progressive backoff enabled).
     #[must_use]
     pub fn with_defaults() -> Self {
         Self::new(LockoutPolicy::default())
+    }
+
+    /// Number of consecutive lockouts since the last successful authentication
+    /// or remote admin unlock.
+    #[must_use]
+    pub const fn consecutive_lockouts(&self) -> u32 {
+        self.consecutive_lockouts
     }
 
     /// Returns `Ok(())` if attempts are permitted at `now`, or
@@ -138,19 +172,22 @@ impl CliLockout {
     }
 
     /// Records a failed verification at `now` and triggers lockout if the
-    /// sliding window reaches `max_failures`.
+    /// sliding window reaches `max_failures`. Consecutive lockouts without a
+    /// successful authentication apply progressive backoff when enabled.
     pub fn record_failure(&mut self, now: MonotonicTime) -> FailureOutcome {
         self.prune_window(now);
         self.failures.push_back(now);
         let attempts = u32::try_from(self.failures.len()).unwrap_or(u32::MAX);
         if attempts >= self.policy.max_failures {
-            let dur_us = duration_to_micros(self.policy.lockout_duration);
+            self.consecutive_lockouts = self.consecutive_lockouts.saturating_add(1);
+            let duration = self.policy.duration_for_strike(self.consecutive_lockouts);
+            let dur_us = duration_to_micros(duration);
             let until = MonotonicTime(now.0.saturating_add(dur_us));
             self.locked_until = Some(until);
             self.failures.clear();
             FailureOutcome::LockedOut {
                 failures: attempts,
-                duration: self.policy.lockout_duration,
+                duration,
                 until,
             }
         } else {
@@ -161,10 +198,25 @@ impl CliLockout {
         }
     }
 
-    /// Clears failure history after a successful authentication.
+    /// Clears failure history and progressive lockout streak after a successful
+    /// authentication.
     pub fn record_success(&mut self) {
         self.failures.clear();
         self.locked_until = None;
+        self.consecutive_lockouts = 0;
+    }
+
+    /// Clears any active lockout, failure history, and progressive strike count
+    /// in response to an authenticated remote admin unlock (#222 mechanism D).
+    /// Returns `true` if a lockout or failure streak was cleared.
+    pub fn remote_unlock(&mut self) -> bool {
+        let had_state = self.locked_until.is_some()
+            || !self.failures.is_empty()
+            || self.consecutive_lockouts > 0;
+        self.failures.clear();
+        self.locked_until = None;
+        self.consecutive_lockouts = 0;
+        had_state
     }
 
     fn prune_window(&mut self, now: MonotonicTime) {
@@ -733,5 +785,41 @@ mod tests {
             ),
             Err(LocalUnlockError::DailyCodeReplay)
         );
+    }
+
+    #[test]
+    fn progressive_lockout_doubles_and_remote_unlock_resets() {
+        let mut lockout = CliLockout::with_defaults();
+        // First lockout: 30 minutes (1800 s).
+        for i in 0..3 {
+            let out = lockout.record_failure(MonotonicTime((i + 1) * MIN));
+            if i == 2 {
+                assert!(matches!(
+                    out,
+                    FailureOutcome::LockedOut { duration, .. } if duration == Duration::from_secs(30 * 60)
+                ));
+            }
+        }
+        assert_eq!(lockout.consecutive_lockouts(), 1);
+
+        // Wait past first lockout (3 + 30 = 33 min), fail 3 more times -> 60 min lockout.
+        assert!(lockout.check(MonotonicTime(34 * MIN)).is_ok());
+        for i in 0..3 {
+            let out = lockout.record_failure(MonotonicTime((34 + i) * MIN));
+            if i == 2 {
+                assert!(matches!(
+                    out,
+                    FailureOutcome::LockedOut { duration, .. } if duration == Duration::from_secs(60 * 60)
+                ));
+            }
+        }
+        assert_eq!(lockout.consecutive_lockouts(), 2);
+        assert!(lockout.check(MonotonicTime(50 * MIN)).is_err());
+
+        // Remote unlock clears active lockout AND progressive strike counter.
+        assert!(lockout.remote_unlock());
+        assert!(!lockout.remote_unlock());
+        assert_eq!(lockout.consecutive_lockouts(), 0);
+        assert!(lockout.check(MonotonicTime(50 * MIN)).is_ok());
     }
 }

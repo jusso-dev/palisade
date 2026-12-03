@@ -785,8 +785,12 @@ pub fn hash_file(path: &Path, options: &HashOptions) -> Result<HashStatus, HashE
 /// `O_NONBLOCK` is set. The flag has no effect on reads from a regular file,
 /// which is the only kind of handle [`hash_file`] goes on to read. Opening a
 /// named pipe on Windows does not wait for the server, so no flag is needed
-/// there.
-pub(crate) fn open_without_blocking(path: &Path) -> io::Result<File> {
+/// there. Callers that require a regular file must check the returned handle.
+///
+/// # Errors
+///
+/// Returns the operating system's error when the file cannot be opened.
+pub fn open_without_blocking(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

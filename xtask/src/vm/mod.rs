@@ -7,7 +7,7 @@
 //! ```text
 //! cargo xtask vm scenarios                    list every scenario, and which are local-only
 //! cargo xtask vm hosted --current <dir> --next <dir> [--out <dir>] [--scenario <name>]...
-//!                       [--corpus-command <cmd>] [--disposable]
+//!                       [--corpus-command <cmd>] [--offline-scan-script <file>] [--disposable]
 //! ```
 //!
 //! `vm hosted` builds and starts `palisade-server dev-server`, then runs the
@@ -33,9 +33,14 @@
 //! `PALISADE_CORPUS_OUT` set to a folder inside `--out`. Without the
 //! option, it is skipped.
 
+pub mod harness;
 pub mod hosted;
 
 use std::fmt::Write as _;
+
+fn update_trial(name: &str) -> bool {
+    matches!(name, "self-update-commit" | "self-update-rollback")
+}
 
 /// One scenario: what it checks, what must pass first, and whether it can
 /// run on a hosted runner at all.
@@ -89,9 +94,24 @@ pub const SCENARIOS: &[Scenario] = &[
         &["enrol"],
     ),
     scenario(
+        "inventory-delta",
+        "Time four PE changes in the installed inventory and verify the next authenticated deltas",
+        &["check-in"],
+    ),
+    scenario(
         "policy-delivery",
         "The service downloads, verifies and activates a published policy bundle",
         &["check-in"],
+    ),
+    scenario(
+        "self-update-commit",
+        "Signed rollout of a healthy N+1 through the detached updater",
+        &["policy-delivery"],
+    ),
+    scenario(
+        "self-update-rollback",
+        "Signed rollout of N+1 with failing ETW health restores N and halts the canary",
+        &["policy-delivery"],
     ),
     scenario(
         "upgrade",
@@ -102,6 +122,11 @@ pub const SCENARIOS: &[Scenario] = &[
         "check-in-after-upgrade",
         "After the upgrade the service checks in again without enrolling again",
         &["upgrade", "check-in"],
+    ),
+    scenario(
+        "offline-scan-roundtrip",
+        "Import a signed scan from the upgraded pal.exe and simulate its held recommendations (#73)",
+        &["upgrade"],
     ),
     scenario(
         "uninstall-protection",
@@ -117,6 +142,16 @@ pub const SCENARIOS: &[Scenario] = &[
         "corpus-check",
         "The OS-file corpus command runs against the upgraded pal.exe (#331)",
         &["upgrade"],
+    ),
+    scenario(
+        "audit-enforce-parity",
+        "Compare Audit predictions with launches of the same packaged executables in Enforce (#71)",
+        &["check-in"],
+    ),
+    scenario(
+        "installer-learning",
+        "Verify installed MSI and per-user payloads against signed-window learning events (#70)",
+        &["check-in"],
     ),
     scenario(
         "uninstall",
@@ -190,12 +225,24 @@ pub fn find(name: &str) -> Option<&'static Scenario> {
     SCENARIOS.iter().find(|s| s.name == name)
 }
 
-/// The scenarios to run for `selected` (every one if empty), with their
+/// The scenarios to run for `selected` (the default suite if empty), with their
 /// prerequisites added, in [`SCENARIOS`] order. Whenever `install` is in
 /// the plan, `uninstall` is too, so the runner is left clean.
 pub fn plan(selected: &[String]) -> Result<Vec<&'static Scenario>, String> {
     if selected.is_empty() {
-        return Ok(SCENARIOS.iter().collect());
+        return Ok(SCENARIOS
+            .iter()
+            .filter(|s| {
+                !update_trial(s.name)
+                    && !matches!(s.name, "audit-enforce-parity" | "inventory-delta")
+            })
+            .collect());
+    }
+    if selected.len() != 1 && selected.iter().any(|s| s == "audit-enforce-parity") {
+        return Err("select audit-enforce-parity alone on a clean disposable guest".into());
+    }
+    if selected.len() != 1 && selected.iter().any(|s| update_trial(s)) {
+        return Err("select one self-update trial per clean disposable guest".into());
     }
     let mut wanted: Vec<&str> = Vec::new();
     let mut stack: Vec<&str> = Vec::new();
@@ -584,18 +631,19 @@ pub fn needs_server(plan: &[&Scenario]) -> bool {
     plan.iter().any(|s| s.local_only.is_none())
 }
 
-/// Whether the last result is the run's first failure: the moment to save
-/// the machine's state, before `uninstall` changes it.
-pub fn is_first_failure(results: &[ScenarioResult]) -> bool {
-    match results.split_last() {
-        Some((last, before)) => {
-            matches!(last.outcome, Outcome::Failed(_))
-                && !before
-                    .iter()
-                    .any(|r| matches!(r.outcome, Outcome::Failed(_)))
-        }
-        None => false,
+/// Snapshot file suffix for the first failure and a subsequent failed uninstall.
+fn failure_snapshot(results: &[ScenarioResult]) -> Option<&'static str> {
+    let (last, before) = results.split_last()?;
+    if !matches!(last.outcome, Outcome::Failed(_)) {
+        return None;
     }
+    if before
+        .iter()
+        .any(|r| matches!(r.outcome, Outcome::Failed(_)))
+    {
+        return (last.name == "uninstall").then_some("at-uninstall-failure");
+    }
+    Some("at-failure")
 }
 
 /// The executables the package installs into the program folder, each
@@ -606,6 +654,7 @@ pub const INSTALLED_EXECUTABLES: &[(&str, bool)] = &[
     ("pal.exe", true),
     ("palisade-agent.exe", true),
     ("palisade-tray.exe", true),
+    ("palisade-updater.exe", true),
     ("palisade-watchdog.exe", false),
 ];
 
@@ -946,6 +995,7 @@ mod tests {
             "uninstall-needs-token",
             "uninstall",
             "corpus-check",
+            "offline-scan-roundtrip",
         ] {
             assert!(find(name).is_some(), "{name}");
         }
@@ -953,7 +1003,39 @@ mod tests {
 
     #[test]
     fn plans_add_prerequisites_and_cleanup() {
-        assert_eq!(plan(&[]).unwrap().len(), SCENARIOS.len());
+        assert!(plan(&[]).unwrap().iter().all(|s| !update_trial(s.name)));
+        assert!(!names(&plan(&[]).unwrap()).contains(&"inventory-delta"));
+        assert_eq!(
+            names(&plan(&["inventory-delta".into()]).unwrap()),
+            [
+                "install",
+                "enrol",
+                "check-in",
+                "inventory-delta",
+                "uninstall"
+            ]
+        );
+        let parity = "audit-enforce-parity";
+        assert!(!names(&plan(&[]).unwrap()).contains(&parity));
+        assert_eq!(
+            names(&plan(&[parity.into()]).unwrap()),
+            ["install", "enrol", "check-in", parity, "uninstall"]
+        );
+        assert!(plan(&[parity.into(), "installer-learning".into()]).is_err());
+        for trial in ["self-update-commit", "self-update-rollback"] {
+            assert_eq!(
+                names(&plan(&[trial.into()]).unwrap()),
+                [
+                    "install",
+                    "enrol",
+                    "check-in",
+                    "policy-delivery",
+                    trial,
+                    "uninstall"
+                ]
+            );
+            assert!(plan(&[trial.into(), "upgrade".into()]).is_err());
+        }
         assert_eq!(
             names(&plan(&["check-in".into()]).unwrap()),
             ["install", "enrol", "check-in", "uninstall"]
@@ -977,6 +1059,16 @@ mod tests {
             plan(&["nope".into()])
                 .unwrap_err()
                 .contains("no scenario `nope`")
+        );
+    }
+
+    #[test]
+    fn the_signed_scan_runs_against_the_upgraded_package() {
+        let plan = plan(&["offline-scan-roundtrip".into()]).unwrap();
+        assert!(needs_server(&plan));
+        assert_eq!(
+            names(&plan),
+            ["install", "upgrade", "offline-scan-roundtrip", "uninstall"]
         );
     }
 
@@ -1013,28 +1105,28 @@ mod tests {
     }
 
     #[test]
-    fn the_state_is_saved_at_the_first_failure_only() {
+    fn a_failed_uninstall_keeps_its_own_snapshot_after_a_corpus_failure() {
         let r = |name, outcome| ScenarioResult {
             name,
             outcome,
             seconds: 0.0,
         };
         let failed = || Outcome::Failed("x".into());
-        assert!(!is_first_failure(&[]));
-        assert!(!is_first_failure(&[r("install", Outcome::Passed)]));
-        assert!(is_first_failure(&[
-            r("install", Outcome::Passed),
-            r("enrol", failed())
-        ]));
-        assert!(!is_first_failure(&[
-            r("install", Outcome::Passed),
-            r("enrol", failed()),
-            r("uninstall", failed())
-        ]));
-        assert!(!is_first_failure(&[
-            r("enrol", failed()),
-            r("check-in", Outcome::Skipped("needs".into()))
-        ]));
+        assert_eq!(failure_snapshot(&[]), None);
+        assert_eq!(failure_snapshot(&[r("install", Outcome::Passed)]), None);
+        let mut results = vec![
+            r("offline-scan-roundtrip", Outcome::Passed),
+            r("corpus-check", failed()),
+        ];
+        assert_eq!(failure_snapshot(&results), Some("at-failure"));
+        results.push(r("installer-learning", Outcome::Skipped("local".into())));
+        assert_eq!(failure_snapshot(&results), None);
+        results.push(r("uninstall", failed()));
+        assert_eq!(failure_snapshot(&results), Some("at-uninstall-failure"));
+        assert_eq!(
+            failure_snapshot(&[r("uninstall", failed())]),
+            Some("at-failure")
+        );
     }
 
     #[test]
@@ -1385,7 +1477,7 @@ not json
             "code <redacted> token <redacted>"
         );
         // Removal without a token is checked on a service that started
-        // enrolled: the one the post-upgrade check restarted.
+        // enrolled: the one started by the upgrade.
         assert_eq!(
             names(&plan(&["uninstall-needs-token".into()]).unwrap()),
             [

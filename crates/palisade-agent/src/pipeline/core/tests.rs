@@ -87,6 +87,129 @@ fn events_are_stamped_chained_and_spooled_by_class() {
 }
 
 #[test]
+fn full_bulk_batch_survives_loss_of_all_unsynced_bytes_without_a_tick() {
+    let storage = MemoryStorage::default();
+    let mut p = pipeline(&storage);
+    let bulk = event(EventType::ProcessCreated, Outcome::Info, 0);
+    for i in 0..999 {
+        p.submit(bulk.clone(), i);
+    }
+    drop(p);
+    storage.crash(|_| 0);
+    let mut reopened = pipeline(&storage);
+    let recovered = spooled(&mut reopened);
+    assert_eq!(recovered.len(), 500);
+    assert!(chain::verify(None, &recovered));
+}
+
+mod mirror {
+    use std::io;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    use super::*;
+
+    struct Sink {
+        sequences: mpsc::Sender<u64>,
+        flush_gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
+    }
+
+    impl LocalEventSink for Sink {
+        fn write_event(&self, bytes: &[u8]) -> io::Result<()> {
+            let event = Event::from_json(std::str::from_utf8(bytes).unwrap()).unwrap();
+            self.sequences.send(event.seq).unwrap();
+            Ok(())
+        }
+
+        fn flush(&self) -> io::Result<()> {
+            if let Some((entered, release)) = &self.flush_gate {
+                let _ = entered.send(());
+                assert_ne!(
+                    release.lock().unwrap().recv_timeout(Duration::from_secs(5)),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                    "mirror blocked pipeline"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    struct Stalled {
+        pipeline: Pipeline,
+        release: mpsc::Sender<()>,
+        sequences: mpsc::Receiver<u64>,
+    }
+
+    fn stalled_flush() -> Stalled {
+        let (started, entered) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (tx, sequences) = mpsc::channel();
+        let mut pipeline = pipeline(&MemoryStorage::default()).with_local_sink(Arc::new(Sink {
+            sequences: tx,
+            flush_gate: Some((started, Mutex::new(gate))),
+        }));
+        pipeline.submit(event(EventType::ProcessCreated, Outcome::Info, 0), 0);
+        pipeline.tick(at(0), 0);
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        Stalled {
+            pipeline,
+            release,
+            sequences,
+        }
+    }
+
+    #[test]
+    fn queued_records_follow_original_sink_and_overflow_only_affects_mirror() {
+        let Stalled {
+            mut pipeline,
+            release,
+            sequences,
+        } = stalled_flush();
+        let event = event(EventType::ProcessCreated, Outcome::Info, 1);
+        pipeline.submit(event.clone(), 1);
+        pipeline.set_local_sink(None);
+        pipeline.submit(event.clone(), 2);
+        let (tx, replacement) = mpsc::channel();
+        pipeline.set_local_sink(Some(Arc::new(Sink {
+            sequences: tx,
+            flush_gate: None,
+        })));
+        for i in 3..130 {
+            pipeline.submit(event.clone(), i);
+        }
+        pipeline.tick(at(1), 130);
+        assert_eq!(pipeline.spool_mut().unsynced(), 0);
+        assert_eq!(pipeline.stats().spooled, 130);
+        assert_eq!(pipeline.stats().lost, 0);
+        let skipped = pipeline.stats().mirror_skipped;
+        assert!(skipped > 0);
+        drop(release);
+        drop(pipeline);
+        assert_eq!(sequences.into_iter().collect::<Vec<_>>(), [0, 1]);
+        assert!(replacement.into_iter().eq(3..130 - skipped));
+    }
+
+    #[test]
+    fn teardown_returns_while_mirror_flush_is_still_blocked() {
+        let Stalled {
+            mut pipeline,
+            release,
+            sequences,
+        } = stalled_flush();
+        pipeline.submit(event(EventType::ProcessCreated, Outcome::Info, 1), 1);
+        let (finished, done) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            drop(pipeline);
+            finished.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(release);
+        assert_eq!(sequences.into_iter().collect::<Vec<_>>(), [0]);
+        thread.join().unwrap();
+    }
+}
+
+#[test]
 fn the_chain_continues_after_a_restart() {
     let storage = MemoryStorage::default();
     let mut p = pipeline(&storage);
@@ -148,6 +271,129 @@ fn spool_losses_are_reported_as_agent_dropped() {
             .count(),
         1
     );
+}
+
+// The peer commits before returning the ACK. A partial retry crosses a
+// whole-segment eviction, including records outside the committed prefix.
+#[test]
+fn eviction_during_committed_upload_reports_only_missing_sequences() {
+    use crate::pipeline::upload::{Ack, Delivery, DeliverySettings, Pumped, UploadError};
+
+    let peer = rusqlite::Connection::open_in_memory().unwrap();
+    peer.execute("CREATE TABLE receipts(seq INTEGER PRIMARY KEY)", [])
+        .unwrap();
+    let commit = |records: &[StoredRecord]| {
+        let tx = peer.unchecked_transaction().unwrap();
+        for record in records {
+            tx.execute(
+                "INSERT OR IGNORE INTO receipts VALUES (?1)",
+                [i64::try_from(record.seq).unwrap()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    };
+    let storage = MemoryStorage::default();
+    let limits = SpoolLimits {
+        segment_bytes: 4096,
+        max_bytes: 12_000,
+        soft_percent: 75,
+        ..SpoolLimits::default()
+    };
+    let mut p = pipeline_with(&storage, PipelineSettings::default(), limits);
+    let mut delivery = Delivery::new(DeliverySettings {
+        batch_events: 4,
+        ..Default::default()
+    });
+    let mut out = Pumped::default();
+    for i in 0..5 {
+        p.submit(event(EventType::ProcessCreated, Outcome::Info, i), 1);
+    }
+    let first = delivery
+        .next_batch(p.spool_mut(), 1, Some(u64::MAX), &mut out)
+        .unwrap();
+    assert_eq!(first.events.len(), 4);
+    commit(&first.events[..2]);
+    assert!(!delivery.finish_batch(
+        p.spool_mut(),
+        &first,
+        Err(UploadError::Transport("lost ACK".into())),
+        1,
+        &mut out
+    ));
+    let retry = delivery
+        .next_batch(p.spool_mut(), 2, Some(u64::MAX), &mut out)
+        .unwrap();
+    assert_eq!(first, retry);
+    commit(&retry.events[..3]);
+
+    // Hold the reply while the writer evicts the entire snapshot, ticks,
+    // and emits its loss report. The security marker must survive pressure.
+    for i in 5..45 {
+        let ty = if i == 15 {
+            EventType::AgentTamper
+        } else {
+            EventType::ProcessCreated
+        };
+        p.submit(event(ty, Outcome::Info, i), 2);
+        assert!(p.spool_stats().bytes <= limits.max_bytes);
+        assert!(u64::try_from(storage.stored_bytes()).unwrap() <= limits.max_bytes);
+    }
+    assert!(
+        spooled(&mut p)
+            .iter()
+            .all(|e| e.seq > retry.last_seq().unwrap())
+    );
+    p.tick(at(46), 3);
+    assert!(delivery.finish_batch(
+        p.spool_mut(),
+        &retry,
+        Ok(Ack::UpTo(retry.events[2].seq)),
+        3,
+        &mut out
+    ));
+    assert_eq!(out.dropped.len(), 1);
+    assert_eq!(out.dropped[0].from_seq, retry.events[3].seq);
+    for d in &out.dropped {
+        p.spool_dropped(d);
+    }
+    p.tick(at(47), 4);
+    let mut reported = 0;
+    let mut marker_received = false;
+    while let Some(batch) = delivery.next_batch(p.spool_mut(), 5, Some(u64::MAX), &mut out) {
+        for row in &batch.events {
+            let e = Event::from_json(std::str::from_utf8(&row.payload).unwrap()).unwrap();
+            if e.event_type == EventType::AgentDropped {
+                let info = e.agent.unwrap();
+                reported += info.dropped_count.unwrap();
+                assert!(
+                    info.losses
+                        .as_slice()
+                        .iter()
+                        .all(|loss| loss.class == LossClass::Info
+                            && loss.reason == LossReason::SpoolFull
+                            && loss.from_seq.unwrap() > retry.events[2].seq)
+                );
+            } else {
+                marker_received |= e.event_type == EventType::AgentTamper;
+                commit(std::slice::from_ref(row));
+            }
+        }
+        assert!(delivery.finish_batch(
+            p.spool_mut(),
+            &batch,
+            Ok(Ack::UpTo(batch.last_seq().unwrap())),
+            5,
+            &mut out
+        ));
+    }
+    assert!(marker_received, "priority marker delivered");
+    let unique: u32 = peer
+        .query_row("SELECT COUNT(*) FROM receipts", [], |r| r.get(0))
+        .unwrap();
+    assert!(unique < 45);
+    assert_eq!(p.stats().lost, 45 - u64::from(unique));
+    assert_eq!(reported, 45 - u64::from(unique));
 }
 
 #[test]
@@ -526,4 +772,70 @@ fn aggregate_flush_preserves_each_original_owner_across_enrolment() {
         .collect();
     // Late occurrences still belong to the first two owners' summaries.
     assert_eq!(counts, [3, 3, 2]);
+}
+
+/// Write canonical spool records for the xtask's independent server meter check.
+#[test]
+#[ignore = "run cargo xtask analytics-fleet"]
+fn spool_summary_meter_fixture() {
+    use std::io::Write as _;
+
+    let started = std::time::Instant::now();
+    let mut output =
+        std::fs::File::create_new(std::env::var_os("PALISADE_FLEET_RECORDS").unwrap()).unwrap();
+    // 2026-11-02 00:00:00 UTC
+    let midnight =
+        |offset: i64| Timestamp::from_unix_micros((1_793_577_600 + offset) * 1_000_000).unwrap();
+    for dev in 1..=4_u8 {
+        let mut raw = exec(Outcome::Allowed, 0, r"C:\app.exe");
+        raw.host.id = palisade_proto::events::HostId(crate::pipeline::fixed_uuid(dev));
+        raw.file.as_mut().unwrap().hashes.sha256 =
+            Some(palisade_proto::events::Sha256Hex::from_bytes([7; 32]));
+        raw.user = Some(
+            serde_json::from_value(serde_json::json!({
+                "sid": format!("S-1-5-21-{}", dev % 2)
+            }))
+            .unwrap(),
+        );
+        let (spool, recovery) =
+            SegmentSpool::open(MemoryStorage::default(), SpoolLimits::default()).unwrap();
+        let mut agent = Pipeline::new(
+            Identity {
+                tenant: raw.tenant_id,
+                host: raw.host.clone(),
+            },
+            PipelineSettings::default(),
+            Box::new(spool),
+            &recovery,
+            u32::from(dev).to_be_bytes(),
+        );
+        // 200 * dev launches each side of midnight, with a partial at
+        // -100s. No tick at midnight: offers alone must keep the days apart.
+        for (offset, count) in [(-400, 60), (-80, 100), (-1, 40), (0, 140), (1, 60)] {
+            raw.ts = midnight(offset);
+            let mono = u64::try_from(400 + offset).unwrap();
+            for _ in 0..count * u32::from(dev) {
+                agent.submit(raw.clone(), mono);
+            }
+            if offset == -400 {
+                agent.tick(midnight(-100), mono + 300);
+            }
+        }
+        agent.flush(midnight(2), 402);
+        assert_eq!(agent.stats().lost, 0);
+        assert_eq!(agent.stats().spooled, 3);
+        let records = agent
+            .spool_mut()
+            .pending(Class::Summary, None, usize::MAX, usize::MAX)
+            .unwrap();
+        assert_eq!(records.len(), 3);
+        for record in records {
+            output.write_all(&record.payload).unwrap();
+            output.write_all(b"\n").unwrap();
+        }
+    }
+    println!(
+        "Summary agent: 4000 allowed launches spooled in {:?}",
+        started.elapsed()
+    );
 }

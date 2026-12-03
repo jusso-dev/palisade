@@ -130,6 +130,11 @@ pub const WINDOWS_BINARIES: &[Binary] = &[
         description: "Palisade endpoint watchdog service",
     },
     Binary {
+        package: "palisade-agent",
+        bin: "palisade-updater",
+        description: "Palisade agent self-update helper",
+    },
+    Binary {
         package: "palisade-tray",
         bin: "palisade-tray",
         description: "Palisade user notifier",

@@ -1,0 +1,34 @@
+{
+  "schema": "palisade.mdm.lob-app.v1",
+  "displayName": "Palisade Agent",
+  "publisher": "Palisade Project",
+  "description": "Application control agent for Windows endpoints.",
+  "installContext": "system",
+  "supportedArchitectures": ["x64", "arm64"],
+  "minimumOs": "Windows 10 1909 / Windows Server 2019",
+  "lobMsi": {
+    "packageFile": "Palisade-0.1.0-x64.msi",
+    "arguments": "/qn /norestart /l*v \"%WINDIR%\\Temp\\PalisadeAgentInstall.log\" SERVER_URL=https://palisade.example GROUP_KEY=mdm-workstations INITIALMODE=audit TELEMETRYLEVEL=standard LOGLEVEL=info",
+    "ignoreVersionDetection": false
+  },
+  "wrappedWin32App": {
+    "installCommand": "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\\deploy-silent.ps1 -MsiPath .\\Palisade-0.1.0-x64.msi -ServerUrl https://palisade.example -GroupKey mdm-workstations -InitialMode audit -TelemetryLevel standard -LogLevel info",
+    "uninstallCommand": "msiexec.exe /x {PRODUCT_CODE} /qn /norestart /l*v \"%WINDIR%\\Temp\\PalisadeAgentUninstall.log\" UNLOCK_TOKEN=%PALISADE_UNLOCK_TOKEN%",
+    "returnCodes": [
+      { "code": 0, "type": "success" },
+      { "code": 3010, "type": "softReboot" },
+      { "code": 1603, "type": "failed" },
+      { "code": 1618, "type": "retry" }
+    ],
+    "detection": {
+      "script": "detect-agent.ps1",
+      "arguments": "-MinVersion 0.1.0",
+      "runAs32Bit": false,
+      "enforceSignatureCheck": true
+    }
+  },
+  "notes": [
+    "Provide ENROLL_TOKEN only through your MDM secret variable channel or a post-install protected handoff file (%ProgramData%\\Palisade\\enroll.token).",
+    "For air-gapped fleets, replace SERVER_URL/GROUP_KEY with SKIP_ENROLL=1, MODE=enforce, CONFIGFILE=..., and POLICY_BUNDLE=...."
+  ]
+}

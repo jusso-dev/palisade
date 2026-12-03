@@ -128,7 +128,7 @@ fn prevalence_matches_the_ground_truth() {
 
 #[test]
 fn rarity_thresholds() {
-    assert_eq!(Rarity::of(0), Rarity::Singleton);
+    assert_eq!(Rarity::of(0), Rarity::Rare);
     assert_eq!(Rarity::of(1), Rarity::Singleton);
     assert_eq!(Rarity::of(2), Rarity::Rare);
     assert_eq!(Rarity::of(3), Rarity::Common);
@@ -338,6 +338,18 @@ fn meters_count_executions_users_and_peaks() {
 }
 
 #[test]
+fn historical_meter_reports_have_unknown_concurrency() {
+    let report: MeterReport = serde_json::from_value(serde_json::json!({
+        "files": [], "executions": 10, "unique_users": 3, "peak_daily_users": 3,
+        "by_day": {}, "by_user": {}, "by_device": {}
+    }))
+    .unwrap();
+    assert_eq!(report.peak_daily_users, 3);
+    assert_eq!(report.peak_concurrent_users, None);
+    assert_eq!(report.concurrency_coverage, ConcurrencyCoverage::Unknown);
+}
+
+#[test]
 fn meter_csv_quotes_and_defuses_formulas() {
     let mut r = MeterReport::default();
     r.by_day.insert(86_400, 2);
@@ -360,10 +372,12 @@ pub(super) fn hits(
     DeviceHits {
         device: device(device_n),
         report: HitReport {
+            bundle_hash: None,
             policy_id: palisade_policy::model::PolicyId(uuid(1)),
             revision: 1,
             at: t(at_secs),
             snapshot,
+            observed_since: None,
             rules: rules
                 .iter()
                 .map(|(r, n, last)| RuleHits {
@@ -392,6 +406,61 @@ fn usage_merges_reports_across_devices_and_windows() {
     assert_eq!((r.hits_7d, r.hits_30d, r.hits_90d), (4, 10, 110));
     assert_eq!(r.devices_hit, 3, "a snapshot is not a new report");
     assert_eq!(r.last_hit, Some(at(39 * D)));
+}
+
+#[test]
+fn incomplete_or_ambiguous_device_history_cannot_establish_unused() {
+    let doc = hygiene_doc();
+    let devices = [device(1)].into();
+    let mut good = hits(1, 40 * D, &[], false);
+    good.report.policy_id = doc.policy.id;
+    good.report.observed_since = Some(palisade_policy::model::Timestamp(good.report.at.0 - 90 * D));
+    let id = doc.rule_sets[0].rules[0].id;
+    let activity = |reports: &[DeviceHits]| {
+        group_usage(&doc, reports.iter(), &devices, now())
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+            .activity(90, now())
+    };
+    assert_eq!(activity(std::slice::from_ref(&good)), RuleActivity::Unused);
+    for reason in [
+        "legacy", "short", "stale", "future", "snapshot", "policy", "revision", "device", "undated",
+    ] {
+        let mut bad = good.clone();
+        match reason {
+            "legacy" => bad.report.observed_since = None,
+            "short" => bad.report.observed_since.as_mut().unwrap().0 += 1,
+            "stale" => {
+                bad.report.at.0 -= D + 1;
+                bad.report.observed_since.as_mut().unwrap().0 -= D + 1;
+            }
+            "future" => bad.report.at.0 += 1,
+            "snapshot" => bad.report.snapshot = true,
+            "policy" => bad.report.policy_id = palisade_policy::model::PolicyId(uuid(99)),
+            "revision" => bad.report.revision += 1,
+            "device" => bad.device = device(2),
+            "undated" => bad.report.rules = hits(1, 40 * D, &[(1, 1, None)], false).report.rules,
+            _ => unreachable!(),
+        }
+        assert_eq!(activity(&[bad]), RuleActivity::Unknown, "{reason}");
+    }
+    let mut conflicting = good.clone();
+    conflicting.report.observed_since = None;
+    for pair in [
+        [good.clone(), conflicting.clone()],
+        [conflicting, good.clone()],
+    ] {
+        assert_eq!(activity(&pair), RuleActivity::Unknown);
+    }
+    let mut checkpoint = good.clone();
+    checkpoint.report.snapshot = true;
+    assert_eq!(activity(&[good.clone(), checkpoint]), RuleActivity::Unknown);
+    // An out-of-order report from an older revision does not displace the latest one.
+    let mut older = good.clone();
+    older.report.at.0 -= 1;
+    older.report.revision = 0;
+    assert_eq!(activity(&[good, older]), RuleActivity::Unused);
 }
 
 pub(super) fn hygiene_doc() -> PolicyDocument {
@@ -429,8 +498,12 @@ fn hygiene_flags_unused_stale_and_risky_rules_and_changes_nothing() {
     let mut usage: BTreeMap<RuleId, RuleUsage> = BTreeMap::new();
     let used = |days_ago: i64| RuleUsage {
         last_hit: Some(at(40 * D - days_ago * D)),
-        hits_90d: 1,
+        hits_90d: u64::from(days_ago < 90),
         devices_hit: 1,
+        coverage: Some(ObservationWindow {
+            since: at(-90 * D),
+            through: now(),
+        }),
         ..RuleUsage::default()
     };
     usage.insert(RuleId(uuid(1)), used(1));
@@ -465,7 +538,7 @@ fn hygiene_flags_unused_stale_and_risky_rules_and_changes_nothing() {
         .unwrap();
     assert!(unused.notes.iter().any(|n| n == "last hit 120 days ago"));
 
-    // No usage at all: every enabled rule is unused (fail closed).
+    // No telemetry cannot establish inactivity.
     let r = hygiene(
         &doc,
         &BTreeMap::new(),
@@ -474,7 +547,8 @@ fn hygiene_flags_unused_stale_and_risky_rules_and_changes_nothing() {
         &HygieneParams::default(),
         now(),
     );
-    assert_eq!(r.unused, 4);
+    assert_eq!(r.unused, 0);
+    assert!(r.rules.iter().all(|r| r.activity == RuleActivity::Unknown));
     // A shorter threshold.
     let r = hygiene(
         &doc,
@@ -539,66 +613,13 @@ fn sightings_count_as_presence_without_executions() {
     assert_eq!((f.devices_present, f.devices_executed.all), (1, 0));
 }
 
-/// The xtask runs this deterministic fixture at acceptance and performance sizes.
-/// All counts are synthetic and every expected value is independent of the tally.
+mod fleet;
+
 #[test]
 #[ignore = "run cargo xtask analytics-fleet for the 100k-hash fixture"]
 fn fleet_ground_truth_at_scale() {
-    const HASHES: u32 = 100_000;
-    for fleet_size in [1_000, 10_000] {
-        let devices: Vec<_> = (0..fleet_size).map(device).collect();
-        let mut ev = Evidence::default();
-        for file in 0..HASHES {
-            let mut bytes = [0; 32];
-            bytes[28..].copy_from_slice(&file.to_be_bytes());
-            let sha256 = Sha256Hex::from_bytes(bytes);
-            // 1/2/3 distinct hosts per file, each with one run. Two event
-            // windows also check 7-day, 30-day and all-time counters.
-            for offset in 0..=file % 3 {
-                let host = devices[((file + offset) % fleet_size) as usize];
-                ev.executions.push(Execution {
-                    device: host,
-                    at: if offset == 0 { now() } else { at(30 * D) },
-                    sha256,
-                    user: Some(format!("user-{offset}")),
-                    load: false,
-                    host: None,
-                    prevented: false,
-                    blocked: false,
-                    aggregate: None,
-                });
-            }
-        }
-        let started = std::time::Instant::now();
-        let result = prevalence(&ev, &[], now());
-        let elapsed = started.elapsed();
-        assert_eq!(result.active_devices, fleet_size as usize);
-        assert_eq!(result.files.len(), HASHES as usize);
-        for f in &result.files {
-            let file = u32::from_str_radix(&f.key[f.key.len() - 8..], 16).unwrap();
-            let n = (1 + file % 3) as usize;
-            assert_eq!(
-                (f.devices_present, f.users, f.first_seen_device.len()),
-                (n, n, n)
-            );
-            assert_eq!(
-                f.devices_executed,
-                Windows {
-                    d1: 1,
-                    d7: 1,
-                    d30: n,
-                    all: n
-                }
-            );
-            assert_eq!((f.executions_7d, f.executions_30d), (1, n as u64));
-            let expected = f64::from(1 + file % 3) * 100.0 / f64::from(fleet_size);
-            assert!((f.prevalence_pct - expected).abs() < f64::EPSILON);
-        }
-        println!(
-            "synthetic: {fleet_size} devices, {HASHES} hashes, {} executions; full prevalence calculation {elapsed:?}",
-            ev.executions.len()
-        );
-    }
+    fleet::check_summary_meter();
+    fleet::check_prevalence();
 }
 
 #[test]
@@ -666,24 +687,14 @@ fn propagation_waits_for_the_whole_percentage_threshold() {
 }
 
 #[test]
-fn expired_temporary_allows_are_flagged_and_unused_retire_is_one_change() {
-    use palisade_policy::lifecycle::{BulkOp, RuleLocation, bulk};
+fn expired_temporary_allows_are_flagged_without_usage() {
     let mut doc = hygiene_doc();
     let at = palisade_policy::model::Timestamp(now().unix_micros().div_euclid(1_000_000));
     doc.rule_sets[0].rules[0].expires_at = Some(at);
     doc.rule_sets[0].rules[1].expires_at = Some(palisade_policy::model::Timestamp(at.0 + 1));
-    let used = &doc.rule_sets[0].rules[1];
-    let usage = [(
-        used.id,
-        RuleUsage {
-            last_hit: Some(now()),
-            ..RuleUsage::default()
-        },
-    )]
-    .into();
     let hygiene = hygiene(
         &doc,
-        &usage,
+        &BTreeMap::new(),
         &BTreeSet::new(),
         &fleet(),
         &HygieneParams::default(),
@@ -696,27 +707,7 @@ fn expired_temporary_allows_are_flagged_and_unused_retire_is_one_change() {
         .map(|r| r.rule_id)
         .collect();
     assert_eq!(expired, [doc.rule_sets[0].rules[0].id]);
-    let unused: Vec<_> = hygiene
-        .rules
-        .iter()
-        .filter(|r| r.flags.contains(&Flag::Unused))
-        .map(|r| RuleLocation {
-            rule_id: r.rule_id,
-            rule_set_id: r.rule_set_id,
-        })
-        .collect();
-    assert_eq!(unused.len(), 3);
-    let recorded = bulk(
-        &mut doc,
-        &unused,
-        &BulkOp::Retire,
-        "Reviewer",
-        "Quarterly validation",
-        at,
-    )
-    .unwrap();
-    assert_eq!(recorded.changes.len(), 3);
-    assert!(recorded.changes.iter().all(|c| c.enabled == (true, false)));
+    assert_eq!(hygiene.unused, 0);
 }
 
 #[test]

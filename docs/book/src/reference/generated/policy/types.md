@@ -19,6 +19,19 @@ Which allow decides among allows of different kinds.
 | `most_restrictive` | `allow_contained`, then `allow`, then `allow_elevated` (with `condition: always` before `if_required`). The default. |
 | `most_permissive` | The reverse: `allow_elevated` (`if_required` before `always`), then `allow`, then `allow_contained`. |
 
+## AllowedEventsMode
+
+How allowed execution decisions are reported by the agent event pipeline
+(#63, #197).
+
+| Value | Meaning |
+|---|---|
+| `complete` | Upload every allowed decision in full. |
+| `first_seen` | Upload the first occurrence per tuple per window in full, then count repeats. |
+| `summary` | Aggregate allowed decisions into periodic summaries (default). |
+| `per_rule` | Upload full allowed events only for rules with `effects.log = always`; other allowed decisions are summarised. |
+| `off` | Suppress allowed execution events (only for explicitly configured exceptions). |
+
 ## ApprovalScope
 
 Who a device-local approval applies to.
@@ -27,6 +40,17 @@ Who a device-local approval applies to.
 |---|---|
 | `user` | Only the user who approved it. The default. |
 | `device` | Every user of the device. |
+
+## AutoPromote
+
+When learned items are automatically materialised into allow rules
+through the recommendation guardrails (#69, #75).
+
+| Value | Meaning |
+|---|---|
+| `never` | Learned items enter the review queue only; never auto-promoted (the default). |
+| `daily` | Eligible learned items that pass every `#75` guardrail are promoted once per day. |
+| `on_window_end` | Eligible learned items that pass every `#75` guardrail are promoted when the learning window ends. |
 
 ## Cadence
 
@@ -148,6 +172,17 @@ How one rule relates to the policy mode (#36).
 | `inherit` | Follow the effective mode. The default. |
 | `always_enforce` | Enforce this rule even in audit or learning mode. |
 | `never_enforce` | Never enforce this rule: it only reports what it would block. |
+
+## EventFilterOp
+
+Comparison operator for a field predicate in `EventFilterExpr` (#63, #197).
+
+| Value | Meaning |
+|---|---|
+| `equals` | Exact match (case-insensitive for paths and names). |
+| `starts_with` | Prefix match (case-insensitive for paths and names). |
+| `ends_with` | Suffix match (case-insensitive for paths and names). |
+| `contains` | Substring match (case-insensitive for paths and names). |
 
 ## EventSeverity
 
@@ -273,6 +308,14 @@ matcher.
 | `fs.folder` | Context (#329): whether the folder `target` exists. User-controlled, as `fs.file`. |
 | `process.command_line` | Context (#329): the command line the process was started with, as the agent captured it at creation. Attacker-controlled: whoever starts a process chooses its arguments, so it can only narrow a rule. |
 | `process.argv` | Context (#329): the process's arguments, split as `CommandLineToArgvW` splits them. With `arg_index`, the argument at that position (0 is the program name, -1 the last); without it, any argument after the program name. Attacker-controlled, as `process.command_line`. |
+| `parent.path` | Context (#74, #75): the immediate parent process's normalised image path. |
+| `parent.file_name` | Context (#74, #75): the immediate parent process's image file name. |
+| `parent.hash_sha256` | Context (#74, #75): the immediate parent process image's SHA-256 hash. |
+| `parent.publisher` | Context (#74, #75): the immediate parent process image's trusted signer publisher. |
+| `grandparent.path` | Context (#74, #75): the grandparent process's normalised image path. |
+| `grandparent.file_name` | Context (#74, #75): the grandparent process's image file name. |
+| `grandparent.hash_sha256` | Context (#74, #75): the grandparent process image's SHA-256 hash. |
+| `grandparent.publisher` | Context (#74, #75): the grandparent process image's trusted signer publisher. |
 
 ## FindingSeverity
 
@@ -301,6 +344,17 @@ How an offline device uses directory memberships absent from the process token.
 |---|---|
 | `use_cache` | Use cached memberships within the policy freshness window. |
 | `treat_as_not_member` | The user is treated as outside cloud directory groups while disconnected. |
+
+## ImplicitBaselineOnEnforce
+
+Whether files on a device become visible, time-bounded device-local allows
+when the device transitions into `enforce` mode (#69).
+
+| Value | Meaning |
+|---|---|
+| `none` | No implicit device-local allows are created (the default). |
+| `existing_at_install` | Files present at the initial inventory scan (#60) and unchanged since become visible, time-bounded device-local allows. |
+| `seen_during_learning` | Files observed and learned during the learning window become visible, time-bounded device-local allows. |
 
 ## Level
 
@@ -578,6 +632,16 @@ Where a rule came from.
 | `api` | Created through the API (#15). |
 | `approval_request` | From an approved user request (#11). |
 
+## ScanPriority
+
+Cooperative scheduling of initial inventory pages within the resource budgets.
+
+| Value | Meaning |
+|---|---|
+| `low` | Yield for at least 20 ms before each listing page. |
+| `normal` | Yield for at least 2 ms before each listing page. |
+| `high` | Start the next page as soon as the resource governor permits. |
+
 ## SchemaVersion
 
 A semantic version MAJOR.MINOR.PATCH, without pre-release or build suffixes.
@@ -642,6 +706,17 @@ compares (#31).
 | `cn` | The common name. |
 | `o` | The organisation. |
 | `full_dn` | The whole distinguished name, as RFC 4514 writes it. |
+
+## TamperLevel
+
+Tamper protection enforcement level delivered by policy (#220).
+
+| Value | Meaning |
+|---|---|
+| `off` | Tamper protection disabled (requires break-glass or server-side RBAC change). |
+| `minimal` | File and registry ACL hardening plus mutual watchdog monitoring only. |
+| `moderate` | Adds IPC caller verification, process mitigation policies, and driver-backed handle and registry protection when the driver is present. Default for servers and workstations (#220). |
+| `strong` | Adds strict image signature policy, call-stack/caller-image IPC checks, and denial of debugger attach even for local administrators. |
 
 ## TbsPosition
 
@@ -710,6 +785,26 @@ How a deny rule treats a result it cannot decide (#32, #35).
 | `no_match` | The rule does not apply. The default. |
 | `match` | The rule applies, so the deny blocks. |
 
+## UpdateMode
+
+How the agent applies software updates (`update.mode`, #66).
+
+| Value | Meaning |
+|---|---|
+| `off` | Never self-update. |
+| `manual` | Only install when an administrator explicitly requests an update for this device. |
+| `auto` | Follow staged rollouts automatically. |
+
+## UpdateRestartPolicy
+
+How an update that requires a reboot handles restarts (`update.restart_policy`, #66).
+
+| Value | Meaning |
+|---|---|
+| `never` | Never trigger a reboot automatically. |
+| `prompt_user` | Prompt the signed-in user to reboot. |
+| `force_in_window` | Force a reboot inside the configured maintenance window. |
+
 ## Upload
 
 When an event is sent to the server.
@@ -731,6 +826,16 @@ Type: string; format `date`.
 A UUID version 7 in canonical lowercase form.
 
 Type: string; matches `^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`.
+
+## VdiIdentityMode
+
+How the server manages device records for VDI clones (#68).
+
+| Value | Meaning |
+|---|---|
+| `per_clone` | Each clone boot enrols as a new device; offline clones are cleaned up after `stale_after_hours`. |
+| `reuse_by_hostname` | Clones with the same hostname reuse the existing server device record, matching pooled-desktop naming. |
+| `reuse_by_persistent_id` | Clones reuse the server device record keyed by a platform-supplied persistent identifier (registry key or environment variable). |
 
 ## Weekday
 

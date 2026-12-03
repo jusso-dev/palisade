@@ -396,6 +396,65 @@ impl FileRequest {
     }
 }
 
+/// Default ETL capture duration in seconds for [`DiagnosticsRequest`].
+pub const DEFAULT_DIAG_ETL_DURATION_S: u32 = 60;
+/// Maximum ETL capture duration in seconds for [`DiagnosticsRequest`] (10 minutes, #67).
+pub const MAX_DIAG_ETL_DURATION_S: u32 = 600;
+/// Maximum support bundle upload size in bytes (200 MB decimal, #67).
+pub const MAX_DIAG_BUNDLE_BYTES: u64 = 200_000_000;
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_diag_etl_duration_s() -> u32 {
+    DEFAULT_DIAG_ETL_DURATION_S
+}
+
+/// A server request to collect a redacted (and optionally encrypted) support
+/// bundle and upload it through the `#64` chunked upload seam (#67).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticsRequest {
+    /// The request's ID, which every uploaded chunk and refusal names.
+    pub id: Uuid7,
+    /// Include policy rule bodies in addition to policy version metadata.
+    #[serde(default)]
+    pub include_policy: bool,
+    /// Pseudonymise user names and command lines (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub redact_pii: bool,
+    /// Include an ETL trace capture of the agent's own provider.
+    #[serde(default)]
+    pub include_etl: bool,
+    /// ETL capture duration in seconds (default 60, capped at 600).
+    #[serde(default = "default_diag_etl_duration_s")]
+    pub etl_duration_s: u32,
+    /// Tenant's 32-byte X25519 support public key to encrypt the bundle to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_public_key: Option<Base64<32>>,
+    /// Maximum bundle size in bytes, capped at [`MAX_DIAG_BUNDLE_BYTES`].
+    pub max_size: u64,
+    /// Why diagnostics were requested, for audit records.
+    pub reason: Text<256>,
+    /// The administrator who asked, for audit records.
+    pub requested_by: Text<256>,
+}
+
+impl DiagnosticsRequest {
+    /// [`Self::max_size`] clamped to [`MAX_DIAG_BUNDLE_BYTES`].
+    #[must_use]
+    pub fn size_limit(&self) -> u64 {
+        self.max_size.min(MAX_DIAG_BUNDLE_BYTES)
+    }
+
+    /// [`Self::etl_duration_s`] clamped to `1..=MAX_DIAG_ETL_DURATION_S`.
+    #[must_use]
+    pub fn etl_duration_secs(&self) -> u32 {
+        self.etl_duration_s.clamp(1, MAX_DIAG_ETL_DURATION_S)
+    }
+}
+
 /// Something the server asks the agent to do, delivered with check-in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -419,6 +478,16 @@ pub enum Command {
         /// The command's ID.
         id: Uuid7,
     },
+    /// Pull the complete inventory, or a filtered path-prefix subset, on demand (#60).
+    PullInventory {
+        /// The command's ID.
+        id: Uuid7,
+        /// Optional path prefix filter. When `None`, pulls the full inventory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_prefix: Option<Text<MAX_PATH>>,
+    },
+    /// Collect a redacted support bundle and upload it via chunked upload (#67).
+    CollectDiagnostics(DiagnosticsRequest),
 }
 
 impl Command {
@@ -426,8 +495,11 @@ impl Command {
     #[must_use]
     pub fn id(&self) -> Uuid7 {
         match self {
-            Self::RequestIdentity { id, .. } | Self::ResetUploaded { id } => *id,
+            Self::RequestIdentity { id, .. }
+            | Self::ResetUploaded { id }
+            | Self::PullInventory { id, .. } => *id,
             Self::UploadFile(r) => r.id,
+            Self::CollectDiagnostics(r) => r.id,
         }
     }
 }
@@ -667,6 +739,14 @@ mod tests {
                 requested_by: Text::new("admin@example").unwrap(),
             }),
             Command::ResetUploaded { id },
+            Command::PullInventory {
+                id,
+                path_prefix: None,
+            },
+            Command::PullInventory {
+                id,
+                path_prefix: Some(Text::new(r"C:\Program Files").unwrap()),
+            },
         ];
         for c in &commands {
             let text = serde_json::to_string(c).unwrap();

@@ -46,14 +46,17 @@ its superseded run. The `ci-ok` check is reserved for full runs.
 | `runner-guard` | ubuntu-latest | `cargo xtask check-workflows` ([Runner and action policy](#runner-and-action-policy)), `cargo xtask adr lint` (ADR format and index, [docs/adr/PROCESS.md](adr/PROCESS.md#index-and-tooling)), and the tests of the snapshot script (`bash .github/scripts/main-snapshot.test.sh`) |
 | `doc-checks` | ubuntu-latest | `cargo xtask threat-coverage`: the threat model's tables are complete and consistent, and every test, fuzz target and CI check it cites exists ([threat model](security/threat-model.md#keeping-it-current)) |
 | `workflow-lint` | ubuntu-latest | `actionlint` (checksum-verified release) and `zizmor --offline` |
-| `package` | windows-latest (x64), windows-11-arm (ARM64, native) | `cargo xtask dist --msi --sign none`, then the same with `--bump-patch`, then `packaging/wix/smoke-test.ps1`: install, upgrade, downgrade, repair and removal of the package on the runner ([packaging.md](packaging.md#tests-in-ci)); then `cargo xtask vm hosted`, the integration harness: install, enrol with a dev server, check in, upgrade, protection hooks, the OS-file identity corpus against OS tooling and osquery (`cargo xtask gen-fileid-fixtures`, after `.github/scripts/install-osquery.ps1` unpacks a pinned, checksum-verified osquery), uninstall, with the reports in the job log and summary ([testing.md](testing.md#os-file-identity-corpus-331)) |
+| `package` | windows-latest (x64), windows-11-arm (ARM64, native) | `cargo xtask dist --msi --sign none`, then the same with `--bump-patch`, then `packaging/wix/smoke-test.ps1`: install, upgrade, downgrade, repair and removal of the package on the runner ([packaging.md](packaging.md#tests-in-ci)); then `cargo xtask vm hosted`, the integration harness: install, enrol with a dev server, check in, upgrade, signed offline-scan import and simulation, protection hooks, the OS-file identity corpus against OS tooling and osquery (`cargo xtask gen-fileid-fixtures`, after `.github/scripts/install-osquery.ps1` unpacks a pinned, checksum-verified osquery), uninstall, with the reports in the job log and summary ([testing.md](testing.md#os-file-identity-corpus-331)) |
 | `sign-test` | windows-latest | Code signing end to end with throwaway certificates made on the runner and deleted: `cargo xtask dist --msi --sign test-ca`, `cargo xtask release verify` of every signature including inside the packages, then `packaging/sign/ci-test.ps1` (the `pfx` signer with a canary password that must not appear in the output, and a signed package of unsigned executables that verification must reject). No secrets ([releasing.md](releasing.md#dry-run-on-pull-requests)) |
 | `installed-package` | windows-latest | `cargo test -p palisade-fileid --features os-trust --test package_installed` with `PALISADE_INSTALL_TEST_PACKAGE=1`: packs and signs a test package with a throwaway self-signed certificate made on the runner, trusts it in the machine's TrustedPeople store, installs it, checks every user's package listing (stub flag and users), executable mapping and app execution alias resolution, then removes the package and the certificate. Then the `win::package_manager` unit tests. No secrets (#333) |
 | `server-image` | ubuntu-latest | `cargo xtask dist` (the Linux server binary), `podman build` of `packaging/server/Containerfile`, and `palisade-server version` in the image |
+| `Installed update (commit)`, `Installed update (rollback)` | windows-latest (x64) | Extra `installed-package` matrix entries on ready PRs labelled `installed-update-pilot`. Each runs one [signed installed self-update trial](testing.md#installed-self-update-health-and-rollback-66) on its own guest. |
 | `ci-ok` | ubuntu-latest | Passes only if every job above succeeded |
 | `snapshot-prepare`, `snapshot`, `snapshot-finish` | ubuntu-latest; windows-latest and windows-11-arm | Pushes to `main` only, after `ci-ok`: the [`main-snapshot`](#main-snapshot) pre-release |
 
 The merge policy requires **`ci-ok`** and the `PR title` check below.
+On ready PRs labelled `audit-enforce-pilot`, the x64 `installed-package` APPX job also runs the
+[controlled-device Audit/Enforce trial](testing.md#controlled-device-auditenforce-parity-71).
 On a full run, `ci-ok` depends on every validation job and fails if any
 failed, was cancelled or was skipped. Add `ci-ok` as a required check in the
 [`main` ruleset](repo-settings.md#branch-protection-for-main) to enforce it
@@ -104,11 +107,9 @@ Details and local commands are in [testing.md](testing.md).
   indirectly, must re-lock that workspace; this job says so in seconds, with
   the minimal re-lock command (`cargo metadata --manifest-path <dir>/Cargo.toml`,
   which upgrades nothing). The `fuzz` job waits for it.
-- `fuzz` runs `cargo xtask fuzz`, split across a matrix of 6 shards that
-  run in parallel. Shard `I` runs `cargo xtask fuzz --shard I/6`: the
-  targets whose position in the list in `xtask/src/fuzz.rs` (in project
-  order, counted from 0 across all projects) is `I` modulo 6. Together the
-  shards run every target exactly once. Each shard builds only the projects
+- `fuzz` runs `cargo xtask fuzz` across eight parallel jobs. Shard `I`
+  runs `cargo xtask fuzz --shard I/8` for a contiguous slice of targets in
+  project order. Together the shards run every target exactly once. Each shard builds only the projects
   it has a target in, each from its fuzz workspace's committed `Cargo.lock`,
   seeds each corpus from the crate's synthetic fixtures, and runs each of
   its targets for 60 s. A crash, hang, leak or out-of-memory input fails
@@ -116,16 +117,10 @@ Details and local commands are in [testing.md](testing.md).
   (`fail-fast: false`), and each shard's summary shows each failing input up
   to 64 KiB as base64, with the command that reproduces it.
 
-  Shards keep each job well under its 30-minute limit as targets are added.
-  As one job, the 17 targets took 26 minutes (1,581 s) on `main`:
-  about 7 minutes building the three projects (fileid about 70 s, proto
-  about 175 s, policy about 155 s on a hosted runner), and 60 to 85 s per
-  target with its seeding. With 6 shards each runs at most 3 targets
-  (18 with the bundle decoder) and builds at most two projects, about
-  8 minutes in all. A unit test in `xtask/src/fuzz.rs` reads the shard count
-  from `ci.yml` and fails once a shard would get more than 5 targets; then
-  add shards: extend the `shard` list and change the `/6` in the job's
-  `SHARD` to match (a test in `xtask/src/ci.rs` checks the two agree).
+  Grouping adjacent targets reduces the number of cold workspace builds.
+  Each shard has a 30-minute limit. A unit test in `xtask/src/fuzz.rs` limits
+  each shard to five targets. To add shards, extend the matrix and update
+  the denominator in `SHARD` to match.
 
   The nightly toolchain is pinned by date. cargo-fuzz has no prebuilt
   binary in the install action, so it is built from crates.io with
@@ -194,6 +189,7 @@ input is in the failed job's summary.
 | Job | Runners | What it runs |
 |---|---|---|
 | `compare` | ubuntu-latest | `cargo xtask bench-compare --base <commit>`: every criterion bench at the base commit and at the head, in the same job, twice each, alternating, keeping each side's faster median; fails if any median is more than 10% slower with non-overlapping 95% confidence intervals |
+| `windows-foreground` | windows-latest | Manual dispatch with `windows_foreground_only=true`. Measures a pinned reference agent and the candidate on the same runner. Fails if CPU, active launch p50/p95, or p99 working set regresses by more than 10%. |
 
 The weekly run compares `main` with `main` a week earlier. Run it on demand
 from the Actions tab for any branch, with `base` (default `main`) to compare

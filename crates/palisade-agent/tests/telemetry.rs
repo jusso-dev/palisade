@@ -9,14 +9,19 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-use palisade_agent::telemetry::kernel::{ImageEvent, ProcessStart, ProcessStop, RawEvent, encode};
+use palisade_agent::telemetry::kernel::{
+    FileEvent, FileRecordKind, ImageEvent, ProcessStart, ProcessStop, RawEvent, encode,
+};
 use palisade_agent::telemetry::monitor::{
     Enricher, Enrichment, MonitorSettings, NoEnrichment, ProcessMonitor,
 };
-use palisade_agent::telemetry::output::{ChannelSink, Counters, TelemetryEvent};
+use palisade_agent::telemetry::output::{
+    ChannelSink, Counters, FileOperation, ImageKind, TelemetryEvent,
+};
 use palisade_agent::telemetry::tree::{DEFAULT_CAPACITY, DEFAULT_RETENTION, ProcessTree};
 use palisade_core::path::VolumeMap;
 use palisade_core::platform::{Elevation, IntegrityLevel, ProcessKey, UtcTime};
+use palisade_policy::model::{AdvancedValue, PolicySettings};
 
 const T0: i64 = 1_795_000_000_000_000;
 
@@ -28,6 +33,7 @@ fn start(pid: u32, created: i64, parent: u32, sequence: u64, parent_sequence: u6
         parent_pid: parent,
         parent_sequence: Some(parent_sequence),
         session_id: 1,
+        user_sid: None,
         flags: Some(0),
         elevation: Some(Elevation::Limited),
         elevated: Some(false),
@@ -57,9 +63,8 @@ struct CmdLine;
 impl Enricher for CmdLine {
     fn enrich(&self, key: ProcessKey) -> Enrichment {
         Enrichment {
-            machine: None,
             command_line: Some(format!("cmd /c echo {}", key.pid)),
-            token: None,
+            ..Enrichment::default()
         }
     }
 }
@@ -211,6 +216,411 @@ fn forced_pid_reuse_does_not_corrupt_ancestry() {
             }
         }
     }
+}
+
+/// `Kernel-File` create, write, rename, and delete records resolve NT paths
+/// via `FileObject`/`FileKey`, normalise drive letters, and attribute every
+/// event to the exact writer process key even across PID reuse (#59, #60, #70).
+#[test]
+fn kernel_file_create_write_rename_delete_tracks_writer_across_pid_reuse() {
+    let (mut m, rx, counters) = monitor();
+
+    // Generation 1 of PID 700 (installer).
+    let mut writer1 = start(700, T0, 4, 10, 0);
+    writer1.image_name = "\\Device\\HarddiskVolume3\\Installers\\setup.exe".into();
+    m.handle(&encode::process_start(&writer1, 4, 0), &NoEnrichment);
+
+    let file_obj = 0xffff_8000_0000_1111_u64;
+    let file_key = 0xffff_8000_0000_2222_u64;
+    let nt_orig = "\\Device\\HarddiskVolume3\\Program Files\\Acme\\drop.tmp";
+    let nt_final = "\\Device\\HarddiskVolume3\\Program Files\\Acme\\app.exe";
+
+    // NameCreate caches the FileKey -> path mapping without emitting FileActivity.
+    m.handle(
+        &encode::file_event(
+            &FileEvent {
+                kind: FileRecordKind::NameCreate,
+                pid: 4,
+                tid: 1,
+                file_object: 0,
+                file_key,
+                file_name: Some(nt_orig.into()),
+                byte_offset: None,
+                io_size: None,
+                timestamp: UtcTime(T0 + 5),
+            },
+            8,
+        ),
+        &NoEnrichment,
+    );
+
+    // Create binds FileObject -> path and emits FileActivity(Create).
+    m.handle(
+        &encode::file_event(
+            &FileEvent {
+                kind: FileRecordKind::Create,
+                pid: 700,
+                tid: 12,
+                file_object: file_obj,
+                file_key,
+                file_name: Some(nt_orig.into()),
+                byte_offset: None,
+                io_size: None,
+                timestamp: UtcTime(T0 + 10),
+            },
+            8,
+        ),
+        &NoEnrichment,
+    );
+
+    // Write carries no inline path and resolves via FileObject.
+    m.handle(
+        &encode::file_event(
+            &FileEvent {
+                kind: FileRecordKind::Write,
+                pid: 700,
+                tid: 12,
+                file_object: file_obj,
+                file_key,
+                file_name: None,
+                byte_offset: Some(0),
+                io_size: Some(4096),
+                timestamp: UtcTime(T0 + 20),
+            },
+            8,
+        ),
+        &NoEnrichment,
+    );
+
+    // RenamePath updates the mapping and preserves previous_path_normalised.
+    m.handle(
+        &encode::file_event(
+            &FileEvent {
+                kind: FileRecordKind::Rename,
+                pid: 700,
+                tid: 12,
+                file_object: file_obj,
+                file_key,
+                file_name: Some(nt_final.into()),
+                byte_offset: None,
+                io_size: None,
+                timestamp: UtcTime(T0 + 30),
+            },
+            8,
+        ),
+        &NoEnrichment,
+    );
+
+    // Stop writer1 and immediately reuse PID 700 with a different image.
+    m.handle(
+        &encode::process_stop(&stop(700, T0, T0 + 40, 10), 2, 0),
+        &NoEnrichment,
+    );
+    let mut writer2 = start(700, T0 + 50, 4, 11, 0);
+    writer2.image_name = "\\Device\\HarddiskVolume3\\Windows\\System32\\clean.exe".into();
+    m.handle(&encode::process_start(&writer2, 4, 0), &NoEnrichment);
+
+    // A delayed write timestamped while writer1 was still alive resolves to
+    // writer1's ProcessKey rather than writer2's reused PID.
+    m.handle(
+        &encode::file_event(
+            &FileEvent {
+                kind: FileRecordKind::Write,
+                pid: 700,
+                tid: 12,
+                file_object: file_obj,
+                file_key,
+                file_name: None,
+                byte_offset: Some(4096),
+                io_size: Some(512),
+                timestamp: UtcTime(T0 + 35),
+            },
+            8,
+        ),
+        &NoEnrichment,
+    );
+
+    // A delete issued after writer2 started resolves to writer2.
+    m.handle(
+        &encode::file_event(
+            &FileEvent {
+                kind: FileRecordKind::Delete,
+                pid: 700,
+                tid: 99,
+                file_object: file_obj,
+                file_key,
+                file_name: Some(nt_final.into()),
+                byte_offset: None,
+                io_size: None,
+                timestamp: UtcTime(T0 + 60),
+            },
+            8,
+        ),
+        &NoEnrichment,
+    );
+
+    // Close cleans up the FileObject entry without emitting FileActivity.
+    m.handle(
+        &encode::file_event(
+            &FileEvent {
+                kind: FileRecordKind::Close,
+                pid: 700,
+                tid: 99,
+                file_object: file_obj,
+                file_key,
+                file_name: None,
+                byte_offset: None,
+                io_size: None,
+                timestamp: UtcTime(T0 + 65),
+            },
+            8,
+        ),
+        &NoEnrichment,
+    );
+
+    let files: Vec<_> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            TelemetryEvent::FileActivity(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(files.len(), 5);
+
+    let key1 = ProcessKey {
+        pid: 700,
+        created: UtcTime(T0),
+    };
+    let key2 = ProcessKey {
+        pid: 700,
+        created: UtcTime(T0 + 50),
+    };
+
+    // 0: Create
+    assert_eq!(files[0].operation, FileOperation::Create);
+    assert_eq!(
+        files[0].path_normalised.as_deref(),
+        Some("C:\\Program Files\\Acme\\drop.tmp")
+    );
+    assert_eq!(files[0].writer, Some(key1));
+    assert_eq!(
+        files[0].writer_image.as_deref(),
+        Some("C:\\Installers\\setup.exe")
+    );
+
+    // 1: Write (resolved via FileObject)
+    assert_eq!(files[1].operation, FileOperation::Write);
+    assert_eq!(
+        files[1].path_normalised.as_deref(),
+        Some("C:\\Program Files\\Acme\\drop.tmp")
+    );
+    assert_eq!(files[1].io_size, Some(4096));
+    assert_eq!(files[1].writer, Some(key1));
+
+    // 2: Rename
+    assert_eq!(files[2].operation, FileOperation::Rename);
+    assert_eq!(
+        files[2].previous_path_normalised.as_deref(),
+        Some("C:\\Program Files\\Acme\\drop.tmp")
+    );
+    assert_eq!(
+        files[2].path_normalised.as_deref(),
+        Some("C:\\Program Files\\Acme\\app.exe")
+    );
+    assert_eq!(files[2].writer, Some(key1));
+
+    // 3: Late Write (attributed to generation 1 despite PID 700 reuse)
+    assert_eq!(files[3].operation, FileOperation::Write);
+    assert_eq!(
+        files[3].path_normalised.as_deref(),
+        Some("C:\\Program Files\\Acme\\app.exe")
+    );
+    assert_eq!(files[3].io_size, Some(512));
+    assert_eq!(files[3].writer, Some(key1));
+    assert_eq!(
+        files[3].writer_image.as_deref(),
+        Some("C:\\Installers\\setup.exe")
+    );
+
+    // 4: Delete (attributed to generation 2)
+    assert_eq!(files[4].operation, FileOperation::Delete);
+    assert_eq!(
+        files[4].path_normalised.as_deref(),
+        Some("C:\\Program Files\\Acme\\app.exe")
+    );
+    assert_eq!(files[4].writer, Some(key2));
+    assert_eq!(
+        files[4].writer_image.as_deref(),
+        Some("C:\\Windows\\System32\\clean.exe")
+    );
+
+    assert_eq!(Counters::get(&counters.decode_errors), 0);
+    assert_eq!(Counters::get(&counters.dropped), 0);
+}
+
+/// The `kernel_file` policy setting toggles `Kernel-File` handling off and on
+/// cleanly without counting skipped records as decode errors (#59).
+#[test]
+fn kernel_file_policy_toggle_disables_and_reenables_events() {
+    let mut policy = PolicySettings::default();
+    policy
+        .advanced
+        .insert("kernel_file".into(), AdvancedValue::Bool(false));
+    let settings = MonitorSettings::from_policy(&policy);
+    assert!(!settings.file_writes);
+
+    let (sink, rx) = ChannelSink::bounded(64);
+    let counters = Arc::new(Counters::default());
+    let mut volumes = VolumeMap::new();
+    volumes.insert("\\Device\\HarddiskVolume3", 'c');
+    let mut m = ProcessMonitor::new(
+        ProcessTree::new(DEFAULT_CAPACITY, DEFAULT_RETENTION),
+        settings,
+        volumes,
+        sink,
+        Arc::clone(&counters),
+    );
+
+    m.handle(
+        &encode::process_start(&start(800, T0, 4, 1, 0), 4, 0),
+        &NoEnrichment,
+    );
+    let write_rec = encode::file_event(
+        &FileEvent {
+            kind: FileRecordKind::Create,
+            pid: 800,
+            tid: 1,
+            file_object: 0x100,
+            file_key: 0x200,
+            file_name: Some("\\Device\\HarddiskVolume3\\Temp\\a.exe".into()),
+            byte_offset: None,
+            io_size: None,
+            timestamp: UtcTime(T0 + 5),
+        },
+        8,
+    );
+
+    // Disabled by policy: ignored silently.
+    m.handle(&write_rec, &NoEnrichment);
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e, TelemetryEvent::FileActivity(_)))
+    );
+    assert_eq!(Counters::get(&counters.decode_errors), 0);
+
+    // Re-enabled dynamically: subsequent records emit FileActivity.
+    m.set_file_writes(true);
+    m.handle(&write_rec, &NoEnrichment);
+    let after: Vec<_> = rx.try_iter().collect();
+    assert_eq!(
+        after
+            .iter()
+            .filter(|e| matches!(e, TelemetryEvent::FileActivity(_)))
+            .count(),
+        1
+    );
+    assert_eq!(Counters::get(&counters.decode_errors), 0);
+}
+
+/// Classic `NT Kernel Logger` MOF records (fallback for older Windows builds)
+/// drive `ProcessMonitor` start, image-load, and stop tracking cleanly (#59).
+#[test]
+fn nt_kernel_logger_classic_records_drive_process_monitor() {
+    use palisade_agent::telemetry::monitor::DllEvents;
+
+    let (sink, rx) = ChannelSink::bounded(64);
+    let counters = Arc::new(Counters::default());
+    let mut volumes = VolumeMap::new();
+    volumes.insert("\\Device\\HarddiskVolume3", 'c');
+    let mut m = ProcessMonitor::new(
+        ProcessTree::new(DEFAULT_CAPACITY, DEFAULT_RETENTION),
+        MonitorSettings {
+            dll_events: DllEvents::All,
+            ..MonitorSettings::default()
+        },
+        volumes,
+        sink,
+        Arc::clone(&counters),
+    );
+
+    let mut proc_start = start(900, T0, 4, 0, 0);
+    proc_start.image_name = "tool.exe".into();
+    proc_start.sequence = None;
+    proc_start.parent_sequence = None;
+
+    m.handle(
+        &encode::nt_process(&proc_start, true, 0, 4, 8, None, "tool.exe --flag"),
+        &NoEnrichment,
+    );
+    // DLL load inside PID 900.
+    m.handle(
+        &encode::nt_image(
+            &ImageEvent {
+                pid: 900,
+                base: 0x7ff8_0000_0000,
+                size: 0x2000,
+                checksum: 0x10,
+                time_date_stamp: 0x20,
+                default_base: 0x7ff8_0000_0000,
+                image_name: "\\Device\\HarddiskVolume3\\Tools\\helper.dll".into(),
+                timestamp: UtcTime(T0 + 1),
+            },
+            true,
+            8,
+        ),
+        &NoEnrichment,
+    );
+    // Kernel driver load (pid 4).
+    m.handle(
+        &encode::nt_image(
+            &ImageEvent {
+                pid: 4,
+                base: 0xffff_f800_0000_1000,
+                size: 0x4000,
+                checksum: 0x30,
+                time_date_stamp: 0x40,
+                default_base: 0xffff_f800_0000_1000,
+                image_name: "\\SystemRoot\\System32\\drivers\\sample.sys".into(),
+                timestamp: UtcTime(T0 + 2),
+            },
+            true,
+            8,
+        ),
+        &NoEnrichment,
+    );
+    let mut proc_end = proc_start.clone();
+    proc_end.created = UtcTime(T0 + 50);
+    m.handle(
+        &encode::nt_process(&proc_end, false, 0, 4, 8, None, ""),
+        &NoEnrichment,
+    );
+
+    let events: Vec<_> = rx.try_iter().collect();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        TelemetryEvent::ProcessStart { process, .. } if process.key.pid == 900
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        TelemetryEvent::ImageLoad(img)
+            if img.kind == ImageKind::Library
+                && img.image_path_normalised.as_deref() == Some("C:\\Tools\\helper.dll")
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        TelemetryEvent::ImageLoad(img)
+            if img.kind == ImageKind::Driver
+                && img.image_path == "\\SystemRoot\\System32\\drivers\\sample.sys"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        TelemetryEvent::ProcessStop { process, keyed: false }
+            if process.key.pid == 900 && process.end_time == Some(UtcTime(T0 + 50))
+    )));
+    assert!(m.tree().alive_at(900, UtcTime(T0 + 51)).is_none());
+    assert_eq!(Counters::get(&counters.decode_errors), 0);
 }
 
 /// Seeds for the `kernel_records` fuzz target, in its input format.

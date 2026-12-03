@@ -33,10 +33,12 @@ use crate::apps::{FileFacts, FileKind};
 use crate::recommend::draft;
 
 /// Schema version for exported [`SignedBaseline`] JSON envelopes.
-pub const SIGNED_BASELINE_SCHEMA: &str = "palisade.signed-baseline.v1";
+pub const SIGNED_BASELINE_SCHEMA: &str = "palisade.signed-baseline.v2";
 
-/// Domain-separation prefix embedded inside the signed baseline payload so a
-/// baseline signature can never collide with a policy bundle.
+const LEGACY_SCHEMA: &str = "palisade.signed-baseline.v1";
+
+/// Stable framing for the baseline fields. The outer PKI domain distinguishes
+/// current content signatures from legacy policy-domain signatures.
 const SIGNED_PAYLOAD_PREFIX: &[u8] = b"palisade.signed-baseline.v1\0";
 
 /// Hash-remainder size above which [`TrustSourceCompilation::large_hash_warning`]
@@ -269,7 +271,7 @@ const fn file_kind_label(kind: crate::apps::evidence::FileKind) -> &'static str 
     }
 }
 
-/// Signs `baseline` with `kid` from `signer`, returning a [`SignedBaseline`]
+/// Signs `baseline` with the P-384 content key `kid`, returning a [`SignedBaseline`]
 /// envelope (#481).
 ///
 /// # Errors
@@ -287,7 +289,7 @@ pub fn sign_baseline(
     }
     let payload = signing_payload(&baseline, signed_at);
     let sig = signer
-        .sign(kid, Domain::Policy, &payload)
+        .sign(kid, Domain::Baseline, &payload)
         .map_err(|e| SignedBaselineError::Signing(e.to_string()))?;
     let signature = Base64::new(sig.bytes().to_vec())
         .map_err(|e| SignedBaselineError::Signing(e.to_string()))?;
@@ -311,7 +313,10 @@ pub fn export_signed_json(signed: &SignedBaseline) -> Result<String, SignedBasel
 }
 
 /// Verifies `signed` against `trusted_keys` (keyed by [`Kid`]) and recomputes
-/// its entry digest, returning the verified [`Baseline`] (#481).
+/// its entry digest, returning the verified [`Baseline`] (#481). V1 reads use
+/// the legacy policy domain. V2 reads use the baseline content domain. The
+/// returned source describes the sender; persistent imports record local import
+/// provenance before using the entries for proposals.
 ///
 /// # Errors
 ///
@@ -321,11 +326,19 @@ pub fn verify_signed_baseline(
     signed: &SignedBaseline,
     trusted_keys: &BTreeMap<Kid, PublicKey>,
 ) -> Result<Baseline, SignedBaselineError> {
-    if signed.schema_version != SIGNED_BASELINE_SCHEMA {
-        return Err(SignedBaselineError::UnsupportedSchema(
-            signed.schema_version.clone(),
-        ));
-    }
+    verify(signed, trusted_keys)?;
+    Ok(signed.baseline.clone())
+}
+
+pub(super) fn verify(
+    signed: &SignedBaseline,
+    trusted_keys: &BTreeMap<Kid, PublicKey>,
+) -> Result<(), SignedBaselineError> {
+    let domain = match signed.schema_version.as_str() {
+        SIGNED_BASELINE_SCHEMA => Domain::Baseline,
+        LEGACY_SCHEMA => Domain::Policy,
+        other => return Err(SignedBaselineError::UnsupportedSchema(other.to_owned())),
+    };
     if digest(&signed.baseline.entries) != signed.baseline.digest {
         return Err(SignedBaselineError::DigestMismatch);
     }
@@ -337,14 +350,16 @@ pub fn verify_signed_baseline(
     let key = trusted_keys
         .get(&kid)
         .ok_or(SignedBaselineError::UnknownKey(kid))?;
-    if key.key_type() != alg.key_algorithm().key_type() {
+    if (domain == Domain::Baseline && alg != SignatureAlgorithm::EcdsaP384Sha384)
+        || key.key_type() != alg.key_algorithm().key_type()
+    {
         return Err(SignedBaselineError::AlgorithmMismatch);
     }
     let payload = signing_payload(&signed.baseline, signed.signed_at);
-    if !key.verify(alg, Domain::Policy, &payload, signed.signature.as_bytes()) {
+    if !key.verify(alg, domain, &payload, signed.signature.as_bytes()) {
         return Err(SignedBaselineError::InvalidSignature);
     }
-    Ok(signed.baseline.clone())
+    Ok(())
 }
 
 /// Parses and verifies a signed baseline JSON export against `trusted_keys`.
@@ -358,7 +373,8 @@ pub fn import_signed_json(
 ) -> Result<Baseline, SignedBaselineError> {
     let env: SignedBaseline =
         serde_json::from_str(json_str).map_err(|e| SignedBaselineError::Json(e.to_string()))?;
-    verify_signed_baseline(&env, trusted_keys)
+    verify(&env, trusted_keys)?;
+    Ok(env.baseline)
 }
 
 /// Why compiling a baseline into `TrustSource` allow rules failed.
@@ -413,6 +429,17 @@ pub struct TrustSourceCompilation {
     pub skipped_entries: usize,
     /// `true` when `hash_remainder_count > LARGE_HASH_WARNING_THRESHOLD` (`10_000`).
     pub large_hash_warning: bool,
+    /// Explicit human-readable bloat warning when `large_hash_warning` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloat_warning: Option<String>,
+}
+
+impl TrustSourceCompilation {
+    /// Total number of compiled allow rules (`signer_rule_count + hash_rule_count`).
+    #[must_use]
+    pub fn total_rule_count(&self) -> usize {
+        self.rules.len()
+    }
 }
 
 /// Compiles an agent-collected baseline into validated `palisade-policy` allow
@@ -523,18 +550,40 @@ pub fn compile_trust_source(
     }
 
     draft::validate(&rules).map_err(TrustSourceError::InvalidRules)?;
+    // Defense in depth (#481): compiled TrustSource rules must never violate
+    // blocking #75 guardrails (for example weak hashes, bare publishers, or
+    // unsafe path rules).
+    let default_guard = crate::recommend::guard::Settings::default();
+    let blocked_guardrails: Vec<String> = rules
+        .iter()
+        .flat_map(|r| crate::recommend::guard::check_rule(r, &default_guard))
+        .filter(|g| g.severity == crate::recommend::guard::Severity::Block)
+        .map(|g| format!("{}: {}", g.id.code(), g.message))
+        .collect();
+    if !blocked_guardrails.is_empty() {
+        return Err(TrustSourceError::InvalidRules(blocked_guardrails));
+    }
     let hash_remainder_count = distinct_hashes.len();
+    let large_hash_warning = hash_remainder_count > LARGE_HASH_WARNING_THRESHOLD;
+    let bloat_warning = large_hash_warning.then(|| {
+        format!(
+            "TrustSource compilation emitted {hash_remainder_count} hash remainder entries \
+             ({hash_rule_count} hash rules), exceeding the {LARGE_HASH_WARNING_THRESHOLD} \
+             hash threshold; sign internal binaries or use ReferenceOnly mode to avoid policy bloat"
+        )
+    });
     Ok(TrustSourceCompilation {
         rules,
         signer_rule_count,
         hash_rule_count,
         hash_remainder_count,
         skipped_entries,
-        large_hash_warning: hash_remainder_count > LARGE_HASH_WARNING_THRESHOLD,
+        large_hash_warning,
+        bloat_warning,
     })
 }
 
-fn entry_object_type(entry: &Entry) -> Option<ObjectType> {
+pub(super) fn entry_object_type(entry: &Entry) -> Option<ObjectType> {
     let facts = FileFacts {
         sha256: Some(entry.sha256),
         kind: Some(entry.kind),
@@ -633,6 +682,7 @@ mod tests {
                 fixed_volume: Some(true),
                 user_writable: Some(false),
                 executed: true,
+                blocked: false,
             },
             // Signed OS DLL (same publisher+product -> merged into signer rule).
             InventoryFile {
@@ -651,6 +701,7 @@ mod tests {
                 fixed_volume: Some(true),
                 user_writable: Some(false),
                 executed: true,
+                blocked: false,
             },
             // Signed driver -> must compile to hash remainder, never publisher-only.
             InventoryFile {
@@ -668,6 +719,7 @@ mod tests {
                 fixed_volume: Some(true),
                 user_writable: Some(false),
                 executed: true,
+                blocked: false,
             },
             // Unsigned local helper -> hash remainder.
             InventoryFile {
@@ -683,12 +735,14 @@ mod tests {
                 fixed_volume: Some(true),
                 user_writable: Some(false),
                 executed: false,
+                blocked: false,
             },
         ];
         let inv = Inventory {
             device: HostId(uuid(1)),
             name: Some("ref-win11".to_owned()),
             group: None,
+            arch: Some("x64".to_owned()),
             files,
             partial: false,
         };
@@ -721,7 +775,10 @@ mod tests {
     fn signed_baseline_round_trip_and_tamper_rejection() {
         let mut signer = SoftwareSigner::new();
         let kid = signer
-            .generate(KeyPurpose::PolicySigning, SignatureAlgorithm::Ed25519)
+            .generate(
+                KeyPurpose::ContentSigning,
+                SignatureAlgorithm::EcdsaP384Sha384,
+            )
             .unwrap();
         let pub_key = signer.public_key(&kid).unwrap();
         let mut trusted = BTreeMap::new();
@@ -790,11 +847,27 @@ mod tests {
     }
 
     #[test]
+    fn policy_keys_cannot_sign_for_content_export() {
+        let mut signer = SoftwareSigner::new();
+        let kid = signer
+            .generate(
+                KeyPurpose::PolicySigning,
+                SignatureAlgorithm::EcdsaP384Sha384,
+            )
+            .unwrap();
+        assert!(matches!(
+            sign_baseline(sample_baseline(), &signer, &kid, ts()),
+            Err(SignedBaselineError::Signing(_))
+        ));
+    }
+
+    #[test]
     fn trust_source_handles_signer_product_and_missing_version_product_mismatch() {
         let mut inv = Inventory {
             device: HostId(uuid(1)),
             name: Some("golden-mismatch".to_owned()),
             group: None,
+            arch: Some("x64".to_owned()),
             files: vec![
                 // Signed file whose Authenticode signer_product differs from PE version ProductName.
                 InventoryFile {
@@ -812,6 +885,7 @@ mod tests {
                     fixed_volume: Some(true),
                     user_writable: Some(false),
                     executed: true,
+                    blocked: false,
                 },
                 // Signed file with signer_product only (no PE version ProductName).
                 InventoryFile {
@@ -829,6 +903,7 @@ mod tests {
                     fixed_volume: Some(true),
                     user_writable: Some(false),
                     executed: true,
+                    blocked: false,
                 },
             ],
             partial: false,
@@ -934,5 +1009,72 @@ mod tests {
                 BaselineSource::OfflineScan
             ))
         );
+    }
+
+    #[test]
+    fn trust_source_emits_explicit_bloat_warning_above_ten_thousand_hashes() {
+        let count = LARGE_HASH_WARNING_THRESHOLD + 1;
+        let mut files = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let mut f = InventoryFile::new(Sha256Hex::from_bytes(bytes));
+            f.path = Some(format!(r"C:\Program Files\Unsigned\tool_{i:05}.exe"));
+            f.facts.kind = Some(FileKind::Exe);
+            files.push(f);
+        }
+        let inv = Inventory {
+            device: HostId(uuid(1)),
+            name: Some("unsigned-heavy".to_owned()),
+            group: None,
+            arch: Some("x64".to_owned()),
+            files,
+            partial: false,
+        };
+        let meta = Meta {
+            name: "Unsigned Heavy".to_owned(),
+            arch: Some("x64".to_owned()),
+            ..Meta::default()
+        };
+        let filter = Filter::default();
+        let baseline = capture(
+            &Capture {
+                id: uuid(8),
+                version: 1,
+                meta: &meta,
+                source: BaselineSource::TemplateImage,
+                source_ref: uuid(1).to_string(),
+                at: ts(),
+                by: "admin",
+                filter: &filter,
+            },
+            &inv,
+        )
+        .unwrap();
+
+        let mut seq = 1u64;
+        let compiled = compile_trust_source(&baseline, &mut || {
+            let mut b = [0u8; 16];
+            b[8..16].copy_from_slice(&seq.to_be_bytes());
+            b[6] = 0x70;
+            b[8] = 0x80 | (b[8] & 0x3f);
+            seq += 1;
+            Uuid7::from_bytes(b).unwrap()
+        })
+        .unwrap();
+
+        assert_eq!(compiled.signer_rule_count, 0);
+        assert_eq!(compiled.hash_remainder_count, count);
+        assert_eq!(
+            compiled.total_rule_count(),
+            compiled.signer_rule_count + compiled.hash_rule_count
+        );
+        assert!(compiled.large_hash_warning);
+        let warning = compiled
+            .bloat_warning
+            .as_deref()
+            .expect("explicit bloat warning must be set above 10,000 hashes");
+        assert!(warning.contains("10001"), "{warning}");
+        assert!(warning.contains("10000"), "{warning}");
     }
 }

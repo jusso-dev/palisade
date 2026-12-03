@@ -24,6 +24,9 @@ Options:
       --corpus-command <command>
           A PowerShell command for the corpus-check scenario (#331); it gets PALISADE_PAL and PALISADE_CORPUS_OUT
 
+      --offline-scan-script <file>
+          Python script to qualify the upgraded offline scanner against the dev server (#73)
+
       --server-exe <exe>
           Use this prebuilt dev server on a guest without a Rust toolchain
 

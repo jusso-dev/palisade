@@ -8,8 +8,10 @@
 //! ```
 //!
 //! Each `<event>` is the event's canonical JSON exactly as the agent
-//! chained it, so the agent writes the body from its spool without parsing
-//! the events again ([`write_batch`]).
+//! chained it. [`write_batch`] copies those bytes from the spool. A server
+//! advertising [`summary_chain::VERSION`] also accepts compact Summary batches.
+//! The receiver reconstructs the complete canonical body and checks its digest
+//! before passing any item to ingestion.
 //!
 //! The server reads the batch item by item ([`read_batch`]), so one bad
 //! event does not hide the rest. It walks the batch in order and stops at
@@ -29,6 +31,8 @@
 //! The device and tenant come from the client certificate (ADR 0016), never
 //! from the body: an event whose `host.id` or `tenant_id` is not the
 //! authenticated device's is rejected as [`RejectReason::WrongDevice`].
+
+pub mod summary_chain;
 
 use serde::{Deserialize, Serialize};
 
@@ -143,6 +147,13 @@ pub fn read_batch(body: &[u8]) -> Result<Vec<Item>, super::WireError> {
     if body.len() > MAX_EVENTS_BODY {
         return Err(super::WireError::TooLarge);
     }
+    let expanded;
+    let body = if body.starts_with(summary_chain::PREFIX) {
+        expanded = summary_chain::expand(body)?;
+        &expanded
+    } else {
+        body
+    };
     let raw: RawBatch = serde_json::from_slice(body).map_err(|_| super::WireError::Malformed)?;
     Ok(raw.events.iter().map(read_item).collect())
 }

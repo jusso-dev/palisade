@@ -586,6 +586,7 @@ fn unresolved_triage_and_coverage_gate_enforce_transition() {
         ignore: None,
         decision: None,
         retrieval: None,
+        ticket_request: None,
         resolution: None,
         revision: 1,
     };
@@ -637,9 +638,20 @@ fn unresolved_triage_and_coverage_gate_enforce_transition() {
         Err(TransitionError::ReadinessAckRequired)
     );
     move_req.readiness_ack = true;
+    for reason in [None, Some("   ")] {
+        move_req.reason = reason.map(str::to_owned);
+        assert_eq!(
+            machine.transition(&move_req, &gov, now),
+            Err(TransitionError::ReasonRequired)
+        );
+        assert_eq!(machine.stored(), Mode::Audit);
+    }
+    move_req.reason = Some("Pilot owner accepted the remaining triage item".to_owned());
     let changes = machine.transition(&move_req, &gov, now).unwrap();
     assert_eq!(changes.len(), 1);
     assert!(changes[0].readiness_acked);
+    assert_eq!(changes[0].reason, move_req.reason);
+    assert_eq!(changes[0].actor.as_deref(), Some("admin@example.test"));
 
     // Once triage items are resolved (count <= 0), the report is ready and
     // does not require readiness_ack unless base governance already required it.
@@ -662,3 +674,443 @@ fn unresolved_triage_and_coverage_gate_enforce_transition() {
             .readiness_ack_required
     );
 }
+
+#[test]
+fn enriched_replay_extracts_path_vars_group_sids_signer_status_and_process_context() {
+    use palisade_policy::trace::simulate::{Simulator, SnapshotSignerStatus};
+
+    let mut v = serde_json::to_value(event(&ev(0, 1, 0, UNKNOWN))).unwrap();
+    v["schema_version"] = json!("1.7.0");
+    v["file"] = json!({
+        "path": "C:\\Program Files\\Acme\\tool.exe",
+        "path_normalised": "%PROGRAMFILES%\\Acme\\tool.exe",
+        "device_type": "fixed",
+        "user_writable_location": false,
+        "hashes": {"sha256": UNKNOWN},
+        "signers": [{
+            "publisher": "Acme Corp",
+            "issuer": "Acme Root CA",
+            "chain_valid": true,
+            "signature_type": 3,
+            "verification_error": 0,
+            "leaf_thumbprint": "ef".repeat(32),
+            "tbs_hash": "12".repeat(32)
+        }]
+    });
+    v["host"]["groups"] = json!(["S-1-5-21-1-2-3-515"]);
+    v["host"]["os_build"] = json!("26100.2314");
+    v["user"] = json!({
+        "sid": "S-1-5-21-1-2-3-1001",
+        "name": "ada",
+        "domain": "CORP",
+        "session_id": 2,
+        "session": {
+            "kind": "remote_desktop",
+            "client_hostname": "RDP-CLIENT",
+            "client_ip": "10.0.0.5"
+        }
+    });
+    v["process"] = json!({
+        "cmdline": "tool.exe --verify --safe",
+        "integrity_level": "high",
+        "token_elevation_type": "full"
+    });
+    v["labels"] = json!({
+        "user.groups": "S-1-5-21-1-2-3-513,S-1-5-32-544",
+        "var.windir": "C:\\Windows",
+        "device.tags": "tier=prod,ring=canary"
+    });
+    let rich_ev = Event::from_json(&v.to_string()).unwrap();
+    rich_ev.validate().unwrap();
+
+    let snap = replay::snapshot(&rich_ev).unwrap();
+    assert_eq!(
+        snap.facts.path.as_ref().unwrap().path,
+        "C:\\Program Files\\Acme\\tool.exe"
+    );
+    assert_eq!(
+        snap.variables.get("PROGRAMFILES"),
+        Some(&vec!["C:\\Program Files".to_owned()])
+    );
+    assert_eq!(
+        snap.variables.get("WINDIR"),
+        Some(&vec!["C:\\Windows".to_owned()])
+    );
+    assert_eq!(
+        snap.context.user_groups.as_deref(),
+        Some(&["S-1-5-21-1-2-3-513".to_owned(), "S-1-5-32-544".to_owned()][..])
+    );
+    assert_eq!(
+        snap.context.device_groups.as_deref(),
+        Some(&["S-1-5-21-1-2-3-515".to_owned()][..])
+    );
+    assert_eq!(snap.context.device_os_build, Some(26100));
+    assert_eq!(snap.context.user_integrity_level.as_deref(), Some("high"));
+    assert_eq!(snap.context.user_is_elevated, Some(true));
+    assert_eq!(snap.context.session_type.as_deref(), Some("rdp"));
+    assert_eq!(snap.context.session_is_remote, Some(true));
+    assert_eq!(
+        snap.context.session_client_hostname.as_deref(),
+        Some("RDP-CLIENT")
+    );
+    assert_eq!(snap.context.session_client_ip.as_deref(), Some("10.0.0.5"));
+    assert_eq!(snap.context.session_id, Some(2));
+    assert_eq!(
+        snap.context.process_command_line.as_deref(),
+        Some("tool.exe --verify --safe")
+    );
+    let signer = &snap.facts.signers.as_ref().unwrap()[0];
+    assert_eq!(signer.status, SnapshotSignerStatus::CatalogSigned);
+    assert!(signer.catalog);
+    assert_eq!(
+        signer.leaf_tbs_hash.as_deref(),
+        Some("12".repeat(32).as_str())
+    );
+
+    // Policy requiring ALL of these enriched facts allows this event cleanly.
+    let rich_policy = PolicyDocument::from_json(
+        &json!({
+            "schema_version": "1.0.0",
+            "policy": {"id": POLICY, "name": "Rich", "revision": 1, "mode": "enforce",
+                       "rule_sets": [set_id(1)]},
+            "rule_sets": [{
+                "id": set_id(1), "name": "Allow", "kind": "allowlist",
+                "rules": [{
+                    "id": rule_id(1), "name": "enriched-allow", "object_types": ["executable"],
+                    "match": {"all": [
+                        {"criterion": {"field": "path.full", "operator": "wildcard", "values": ["%PROGRAMFILES%\\Acme\\*.exe"]}},
+                        {"criterion": {"field": "user.groups", "operator": "member_of", "values": ["S-1-5-32-544"]}},
+                        {"criterion": {"field": "device.groups", "operator": "member_of", "values": ["S-1-5-21-1-2-3-515"]}},
+                        {"criterion": {"field": "signer.publisher", "operator": "equals", "values": ["Acme Corp"]}},
+                        {"criterion": {"field": "process.command_line", "operator": "contains", "values": ["--safe"]}},
+                        {"criterion": {"field": "user.integrity_level", "operator": "ge", "values": ["high"]}}
+                    ]},
+                    "action": {"type": "allow"}
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap()
+    .validate()
+    .unwrap();
+    let sim = Simulator::new(&rich_policy).unwrap();
+    let dec = sim.decide_all(std::slice::from_ref(&snap)).unwrap();
+    assert_eq!(
+        dec[0].as_ref().unwrap().outcome(),
+        palisade_policy::decision::Outcome::Allowed
+    );
+    assert!(
+        FidelityIndex::new(&rich_policy)
+            .check_snapshot(&snap)
+            .is_empty()
+    );
+
+    // Display-name device groups fail closed (None) rather than creating a partial list.
+    v["host"]["groups"] = json!(["Workstations"]);
+    let named = replay::snapshot(&Event::from_json(&v.to_string()).unwrap()).unwrap();
+    assert!(named.context.device_groups.is_none());
+
+    // Specific verification error codes map to exact untrusted signer statuses.
+    for (code, expected) in [
+        (4u8, SnapshotSignerStatus::Revoked),
+        (5u8, SnapshotSignerStatus::Expired),
+        (1u8, SnapshotSignerStatus::DigestMismatch),
+    ] {
+        v["file"]["signers"] =
+            json!([{"publisher": "Acme Corp", "chain_valid": false, "verification_error": code}]);
+        let s = replay::snapshot(&Event::from_json(&v.to_string()).unwrap()).unwrap();
+        assert_eq!(s.facts.signers.as_ref().unwrap()[0].status, expected);
+    }
+}
+
+#[test]
+fn unsimulatable_rules_are_flagged_in_lookback_report_while_failing_closed() {
+    let policy = PolicyDocument::from_json(
+        &json!({
+            "schema_version": "1.0.0",
+            "policy": {"id": POLICY, "name": "Unsim", "revision": 2, "mode": "audit",
+                       "rule_sets": [set_id(1)]},
+            "rule_sets": [{
+                "id": set_id(1), "name": "Allow", "kind": "allowlist",
+                "rules": [
+                    {
+                        "id": rule_id(1), "name": "needs-group", "object_types": ["executable"],
+                        "match": {"all": [
+                            {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [UNKNOWN]}},
+                            {"criterion": {"field": "user.groups", "operator": "member_of", "values": ["S-1-5-32-544"]}}
+                        ]},
+                        "action": {"type": "allow"}
+                    },
+                    {
+                        "id": rule_id(2), "name": "needs-var", "object_types": ["executable"],
+                        "match": {"criterion": {"field": "path.full", "operator": "wildcard", "values": ["%PROGRAMFILES%\\Tools\\*.exe"]}},
+                        "action": {"type": "allow"}
+                    },
+                    {
+                        "id": rule_id(3), "name": "needs-signer", "object_types": ["executable"],
+                        "match": {"criterion": {"field": "signer.publisher", "operator": "equals", "values": ["Trusted Corp"]}},
+                        "action": {"type": "allow"}
+                    }
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap()
+    .validate()
+    .unwrap();
+
+    // Event lacks user groups, path variable binding, and verified signer status.
+    let mut e = ev(0, 1, 0, UNKNOWN);
+    e.signer = Some(json!({"publisher": "Trusted Corp"}));
+    let report = analyse(&request(&policy, &[1]), &[event(&e)]).unwrap();
+    // Fails closed: still counted as would_block.
+    assert_eq!(report.totals.would_block, 1);
+    assert_eq!(report.unsimulatable_rules.len(), 3);
+    let find = |name: &str| {
+        report
+            .unsimulatable_rules
+            .iter()
+            .find(|u| u.rule_name == name)
+            .unwrap()
+    };
+    assert!(
+        find("needs-group")
+            .reasons
+            .contains(&"missing_group_sids".to_owned())
+    );
+    assert!(
+        find("needs-var")
+            .reasons
+            .contains(&"unresolved_path_variable".to_owned())
+    );
+    assert!(
+        find("needs-signer")
+            .reasons
+            .contains(&"unverified_signer_details".to_owned())
+    );
+    assert_eq!(find("needs-group").affected_events, 1);
+}
+
+#[test]
+fn simulated_deny_items_carry_metadata_and_rank_by_would_blocks() {
+    let p = policy("audit");
+    let sha_high = "1111111111111111111111111111111111111111111111111111111111111111";
+    let sha_mid = "2222222222222222222222222222222222222222222222222222222222222222";
+    let mut events = vec![
+        event(&ev(0, 1, 0, sha_high)),
+        event(&ev(1, 1, 0, sha_high)),
+        event(&ev(2, 1, 0, sha_high)),
+        event(&ev(3, 1, 1, sha_mid)),
+        event(&ev(4, 1, 1, DENIED)),
+    ];
+    let mut enforced_only = ev(5, 1, 2, UNKNOWN);
+    enforced_only.mode = Some("enforce");
+    enforced_only.outcome = "blocked";
+    events.push(event(&enforced_only));
+
+    let r = analyse(&request(&p, &[1]), &events).unwrap();
+    assert_eq!(r.top_items.len(), 4);
+    // Ranking: most would-blocks first, then enforced blocks.
+    assert_eq!(r.top_items[0].key, format!("sha256:{sha_high}"));
+    assert_eq!(r.top_items[0].totals.would_block, 3);
+    assert!(r.top_items[0].simulated);
+    assert_eq!(
+        r.top_items[0].decision_trace_ref.as_ref().unwrap().len(),
+        32
+    );
+    assert!(r.top_items[0].rule_ids.is_empty());
+    assert_eq!(r.top_items[0].mode_source.as_deref(), Some("device_mode"));
+
+    let denied_item = r
+        .top_items
+        .iter()
+        .find(|i| i.key == format!("sha256:{DENIED}"))
+        .unwrap();
+    assert!(denied_item.simulated);
+    assert_eq!(denied_item.rule_ids, vec![rule_id(9)]);
+    assert!(denied_item.decision_trace_ref.is_some());
+    assert_eq!(denied_item.mode_source.as_deref(), Some("device_mode"));
+
+    let real_only = r
+        .top_items
+        .iter()
+        .find(|i| i.key == format!("sha256:{UNKNOWN}"))
+        .unwrap();
+    assert!(!real_only.simulated);
+    assert_eq!(real_only.totals.blocked, 1);
+    assert_eq!(real_only.totals.would_block, 0);
+    assert!(real_only.decision_trace_ref.is_some());
+    assert_eq!(real_only.mode_source.as_deref(), Some("device_mode"));
+}
+
+#[test]
+fn replay_determinism_100_percent_over_recorded_events_with_full_inputs() {
+    use palisade_policy::trace::simulate::{Simulator, cross_check};
+
+    let policy = PolicyDocument::from_json(
+        &json!({
+            "schema_version": "1.0.0",
+            "policy": {"id": POLICY, "name": "Det", "revision": 11, "mode": "audit",
+                       "rule_sets": [set_id(1), set_id(2)]},
+            "rule_sets": [
+                {
+                    "id": set_id(1), "name": "Allow", "kind": "allowlist",
+                    "rules": [
+                        {
+                            "id": rule_id(1), "name": "hash-allow", "object_types": ["executable"],
+                            "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [ALLOWED]}},
+                            "action": {"type": "allow"}
+                        },
+                        {
+                            "id": rule_id(2), "name": "path-var-allow", "object_types": ["executable"],
+                            "match": {"all": [
+                                {"criterion": {"field": "path.full", "operator": "wildcard", "values": ["%PROGRAMFILES%\\Corp\\*.exe"]}},
+                                {"criterion": {"field": "user.groups", "operator": "member_of", "values": ["S-1-5-32-544"]}}
+                            ]},
+                            "action": {"type": "allow"}
+                        },
+                        {
+                            "id": rule_id(3), "name": "pub-allow", "object_types": ["executable"],
+                            "match": {"criterion": {"field": "signer.publisher", "operator": "equals", "values": ["Trusted Corp"]}},
+                            "action": {"type": "allow"}
+                        }
+                    ]
+                },
+                {
+                    "id": set_id(2), "name": "Deny", "kind": "blocklist",
+                    "rules": [
+                        {
+                            "id": rule_id(9), "name": "bad-hash", "object_types": ["executable"],
+                            "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [DENIED]}},
+                            "action": {"type": "deny"}
+                        },
+                        {
+                            "id": rule_id(10), "name": "bad-cmd", "object_types": ["executable"],
+                            "match": {"all": [
+                                {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [ALLOWED]}},
+                                {"criterion": {"field": "process.command_line", "operator": "contains", "values": ["--evil"]}}
+                            ]},
+                            "action": {"type": "deny"}
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap()
+    .validate()
+    .unwrap();
+
+    let sim = Simulator::new(&policy).unwrap();
+
+    // Build a diverse set of events with full inputs, evaluate each through E02,
+    // record the exact decision outcome + deciding rule_id on the canonical Event,
+    // then replay through both lookback::analyse and cross_check.
+    let cases: Vec<serde_json::Value> = vec![
+        // 1. Allowed by hash (audit)
+        json!({"sha": ALLOWED, "mode": "audit", "path": "C:\\Apps\\a.exe", "norm": "C:\\Apps\\a.exe", "uw": false, "groups": "S-1-5-32-545", "cmd": "a.exe"}),
+        // 2. Allowed by %PROGRAMFILES% + group SID (enforce)
+        json!({"sha": UNKNOWN, "mode": "enforce", "path": "C:\\Program Files\\Corp\\tool.exe", "norm": "%PROGRAMFILES%\\Corp\\tool.exe", "uw": false, "groups": "S-1-5-32-544", "cmd": "tool.exe"}),
+        // 3. Allowed by verified publisher (enforce)
+        json!({"sha": UNKNOWN, "mode": "enforce", "path": "C:\\Tmp\\signed.exe", "norm": "C:\\Tmp\\signed.exe", "uw": true, "groups": "S-1-5-32-545", "cmd": "signed.exe", "signer": {"publisher": "Trusted Corp", "chain_valid": true}}),
+        // 4. Denied by explicit hash in enforce
+        json!({"sha": DENIED, "mode": "enforce", "path": "C:\\Tmp\\bad.exe", "norm": "C:\\Tmp\\bad.exe", "uw": true, "groups": "S-1-5-32-545", "cmd": "bad.exe"}),
+        // 5. Denied by command line in audit (would-block)
+        json!({"sha": ALLOWED, "mode": "audit", "path": "C:\\Apps\\a.exe", "norm": "C:\\Apps\\a.exe", "uw": false, "groups": "S-1-5-32-545", "cmd": "a.exe --evil"}),
+        // 6. Implicit deny in monitor (would-block)
+        json!({"sha": UNKNOWN, "mode": "monitor", "path": "C:\\Tmp\\unlisted.exe", "norm": "C:\\Tmp\\unlisted.exe", "uw": true, "groups": "S-1-5-32-545", "cmd": "unlisted.exe"}),
+    ];
+
+    let mut recorded_events = Vec::new();
+    let mut snapshots = Vec::new();
+    for (i, c) in cases.iter().enumerate() {
+        let mut raw = serde_json::to_value(event(&ev(i as u64, 1, 0, UNKNOWN))).unwrap();
+        raw["mode"] = c["mode"].clone();
+        raw["file"] = json!({
+            "path": c["path"],
+            "path_normalised": c["norm"],
+            "device_type": "fixed",
+            "user_writable_location": c["uw"],
+            "hashes": {"sha256": c["sha"]},
+        });
+        if let Some(s) = c.get("signer") {
+            raw["file"]["signers"] = json!([s]);
+        }
+        raw["process"] = json!({"cmdline": c["cmd"]});
+        raw["labels"] = json!({"user.groups": c["groups"]});
+        let probe_ev = Event::from_json(&raw.to_string()).unwrap();
+        let snap = replay::snapshot(&probe_ev).unwrap();
+        let dec = sim
+            .decide_all(std::slice::from_ref(&snap))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        raw["outcome"] = json!(match dec.outcome() {
+            palisade_policy::decision::Outcome::Allowed => "allowed",
+            palisade_policy::decision::Outcome::Blocked => "blocked",
+            palisade_policy::decision::Outcome::AllowedAudit => "audited",
+            other => panic!("unexpected outcome: {other:?}"),
+        });
+        let mut pol = json!({"id": POLICY, "version": 11});
+        if let Some(r) = dec.matched_rule() {
+            pol["rule_id"] = json!(r.rule_id.to_string());
+        }
+        raw["policy"] = pol;
+        let final_ev = Event::from_json(&raw.to_string()).unwrap();
+        final_ev.validate().unwrap();
+        snapshots.push(replay::snapshot(&final_ev).unwrap());
+        recorded_events.push(final_ev);
+    }
+
+    let report = analyse(&request(&policy, &[1]), &recorded_events).unwrap();
+    assert_eq!(report.totals.events, 6);
+    assert_eq!(report.replay_mismatches, 0, "100% replay determinism");
+    assert!(
+        cross_check(&sim, &snapshots).unwrap().is_empty(),
+        "bit-for-bit outcome and rule_id reproduction"
+    );
+}
+
+#[test]
+fn draft_policy_diff_reports_newly_blocked_and_newly_allowed_accurately() {
+    let base = policy("enforce");
+    let mut e1 = ev(0, 1, 0, ALLOWED);
+    e1.mode = None;
+    let mut e2 = ev(1, 1, 0, UNKNOWN);
+    e2.mode = None;
+
+    // Draft removes ALLOWED and adds UNKNOWN -> ALLOWED becomes newly_blocked, UNKNOWN newly_allowed.
+    let draft = PolicyDocument::from_json(
+        &json!({
+            "schema_version": "1.0.0",
+            "policy": {"id": POLICY, "name": "Draft", "revision": 8, "mode": "enforce",
+                       "rule_sets": [set_id(1)]},
+            "rule_sets": [{
+                "id": set_id(1), "name": "Allow", "kind": "allowlist",
+                "rules": [{
+                    "id": rule_id(3), "name": "allow-unknown", "object_types": ["executable"],
+                    "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": [UNKNOWN]}},
+                    "action": {"type": "allow"}
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut req = request(&base, &[1]);
+    req.candidate = Some(draft);
+    let report = analyse(&req, &[event(&e1), event(&e2)]).unwrap();
+    let diff = report.candidate.unwrap();
+    assert_eq!(diff.revision, Some(8));
+    assert_eq!(diff.summary.newly_blocked, 1);
+    assert_eq!(diff.summary.newly_allowed, 1);
+    assert_eq!(diff.newly_blocked, vec![format!("sha256:{ALLOWED}")]);
+    assert_eq!(diff.newly_allowed, vec![format!("sha256:{UNKNOWN}")]);
+}
+
+mod scale;

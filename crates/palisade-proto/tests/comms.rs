@@ -35,7 +35,9 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
             macs: BoundedVec::default(),
             domain: None,
             agent_version: Text::new("0.1.0").unwrap(),
+            server_roles: BoundedVec::default(),
         },
+        escrowed_secret: None,
     };
     let enrol = serde_json::to_vec(&EnrolRequest::sign(&payload, &key).unwrap()).unwrap();
     let check_in = serde_json::to_vec(&CheckIn {
@@ -52,9 +54,16 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         mode: None,
         identity_room: None,
         detail: None,
+        health_version: None,
+        health_delta: None,
         confirmed_unlock_revocations: BoundedVec::default(),
         arch: None,
         update_report: None,
+        smbios_uuid: None,
+        macs: BoundedVec::default(),
+        confirmed_cli_lockout_reset: None,
+        confirmed_release_nonce: None,
+        server_roles: BoundedVec::default(),
     })
     .unwrap();
     let reply = serde_json::to_vec(&CheckInResponse {
@@ -66,6 +75,11 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         commands: BoundedVec::default(),
         revoked_unlock_nonces: BoundedVec::default(),
         update_offer: None,
+        revocation_version: 0,
+        quarantined: false,
+        cli_lockout_reset_id: None,
+        release_command: None,
+        resync_health: false,
     })
     .unwrap();
     let tag = |t: u8, body: &[u8]| {

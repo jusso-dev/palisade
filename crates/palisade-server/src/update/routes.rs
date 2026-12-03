@@ -303,6 +303,13 @@ fn new_uuid7(now: Timestamp) -> Option<Uuid7> {
 
 fn map_store_error(err: UpdateStoreError) -> Response {
     match err {
+        UpdateStoreError::Persistence(msg) => {
+            tracing::error!(error = %msg, "rollout storage unavailable");
+            problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "rollout storage unavailable",
+            )
+        }
         UpdateStoreError::InvalidConfig(msg) => problem(StatusCode::BAD_REQUEST, msg),
         UpdateStoreError::InvalidRoot(msg) | UpdateStoreError::InvalidRelease(msg) => {
             problem(StatusCode::BAD_REQUEST, msg)
@@ -342,7 +349,10 @@ async fn create_rollout(
 }
 
 async fn list_rollouts(State(s): State<DevUpdateRoutes>) -> Response {
-    let rollouts = s.store.list_rollouts(s.tenant);
+    let rollouts = match s.store.list_rollouts(s.tenant) {
+        Ok(result) => result,
+        Err(e) => return map_store_error(e),
+    };
     (StatusCode::OK, axum::Json(json!({ "rollouts": rollouts }))).into_response()
 }
 
@@ -351,8 +361,8 @@ async fn get_rollout(State(s): State<DevUpdateRoutes>, Path(id_str): Path<String
         return problem(StatusCode::BAD_REQUEST, "invalid rollout ID");
     };
     match s.store.rollout(s.tenant, id) {
-        Some(summary) => (StatusCode::OK, axum::Json(summary)).into_response(),
-        None => problem(StatusCode::NOT_FOUND, "update rollout not found"),
+        Ok(summary) => (StatusCode::OK, axum::Json(summary)).into_response(),
+        Err(e) => map_store_error(e),
     }
 }
 
@@ -414,7 +424,10 @@ async fn get_device_history(
     let Ok(id) = id_str.parse::<Uuid7>() else {
         return problem(StatusCode::BAD_REQUEST, "invalid device ID");
     };
-    let history = s.store.device_history(s.tenant, HostId(id));
+    let history = match s.store.device_history(s.tenant, HostId(id)) {
+        Ok(result) => result,
+        Err(e) => return map_store_error(e),
+    };
     (StatusCode::OK, axum::Json(json!({ "history": history }))).into_response()
 }
 

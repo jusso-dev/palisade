@@ -22,6 +22,7 @@ axum = { workspace = true, features = ["json", "matched-path", "tracing"] }
 base64 = { workspace = true }
 clap = { workspace = true }
 form_urlencoded = { workspace = true }
+hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true }
 if-addrs = { workspace = true }
 # Path normalisation for path rule drafts (#74).
@@ -37,6 +38,9 @@ palisade-fileid = { workspace = true }
 # recommendations (#74), and the evaluator that replays recorded events for
 # the lookback and readiness report (#71).
 palisade-policy = { workspace = true }
+miniz_oxide = { workspace = true }
+pdf-writer = { workspace = true }
+rusqlite = { workspace = true, features = ["cache", "fallible_uint"] }
 rustls = { workspace = true }
 schemars = { workspace = true }
 semver = { workspace = true }
@@ -54,10 +58,14 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["json", "registry"] }
 zeroize = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+# Inspect and create private files through their Windows security descriptors.
+palisade-fileid = { workspace = true, features = ["file-security"] }
+
 [dev-dependencies]
 tonic = { workspace = true, features = ["channel"] }
 ring = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 
 [lints]
 workspace = true

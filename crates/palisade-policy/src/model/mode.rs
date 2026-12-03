@@ -27,12 +27,41 @@ pub mod limits {
     pub const TIME_BOX_MIN_SECS: i64 = 15 * 60;
     /// Longest time box, in seconds (90 days, #69).
     pub const TIME_BOX_MAX_SECS: i64 = 90 * 86_400;
+    /// Longest `initial_learning_hours` (90 days, #69).
+    pub const INITIAL_LEARNING_HOURS_MAX: u32 = 2_160;
 }
 
-use limits::{DISCONNECTED_AFTER_MAX, DISCONNECTED_AFTER_MIN, DISCONNECTED_AFTER_POLLS};
+use limits::{
+    DISCONNECTED_AFTER_MAX, DISCONNECTED_AFTER_MIN, DISCONNECTED_AFTER_POLLS,
+    INITIAL_LEARNING_HOURS_MAX,
+};
+
+/// Whether files on a device become visible, time-bounded device-local allows
+/// when the device transitions into `enforce` mode (#69).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImplicitBaselineOnEnforce {
+    /// No implicit device-local allows are created (the default).
+    #[default]
+    None,
+    /// Files present at the initial inventory scan (#60) and unchanged since
+    /// become visible, time-bounded device-local allows.
+    ExistingAtInstall,
+    /// Files observed and learned during the learning window become visible,
+    /// time-bounded device-local allows.
+    SeenDuringLearning,
+}
+
+impl ImplicitBaselineOnEnforce {
+    /// serde's `skip_serializing_if` passes a reference.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    const fn is_default(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
 
 /// Mode settings besides the base `mode`. Each is optional in a document.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModeOptions {
     /// The mode per object type, replacing the base mode for that type:
@@ -64,6 +93,52 @@ pub struct ModeOptions {
     /// with the built-in location rules ([`crate::learning`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learning: Option<super::LearningScope>,
+    /// Hours a newly enrolled device stays in `learning` before entering
+    /// the policy's base `mode` (#69): `0` (the default) disables initial
+    /// learning; at most 2160 (90 days).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[schemars(range(max = INITIAL_LEARNING_HOURS_MAX))]
+    pub initial_learning_hours: u32,
+    /// Whether leaving initial learning waits for the device's initial
+    /// baseline inventory scan (#60) to finish. Default `true`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub wait_for_baseline: bool,
+    /// Whether files present at install or seen during learning become
+    /// visible, time-bounded device-local allows when transitioning to
+    /// `enforce` (#69). Default `none`.
+    #[serde(default, skip_serializing_if = "ImplicitBaselineOnEnforce::is_default")]
+    pub implicit_baseline_on_enforce: ImplicitBaselineOnEnforce,
+}
+
+impl Default for ModeOptions {
+    fn default() -> Self {
+        Self {
+            mode_by_type: BTreeMap::new(),
+            mode_disconnected: None,
+            disconnected_after_secs: None,
+            time_box: None,
+            learning: None,
+            initial_learning_hours: 0,
+            wait_for_baseline: true,
+            implicit_baseline_on_enforce: ImplicitBaselineOnEnforce::None,
+        }
+    }
+}
+
+/// serde's `skip_serializing_if` passes a reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// serde's `skip_serializing_if` passes a reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_true(b: &bool) -> bool {
+    *b
 }
 
 /// A time-boxed base mode carried in the policy (#69, `mode_until`).

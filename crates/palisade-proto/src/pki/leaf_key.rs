@@ -149,6 +149,19 @@ impl LeafKey {
             .map_err(|e| SignerError::Failed(e.0))
     }
 
+    /// Signs a chain-reset attestation payload: the fixed-length `r ‖ s`
+    /// signature over the [`Domain::ChainReset`] prefix and `payload` (#63).
+    /// Check it with [`verify_chain_reset`].
+    ///
+    /// # Errors
+    ///
+    /// [`SignerError::Failed`] if the back end fails.
+    pub fn sign_chain_reset(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        self.private
+            .sign(&self.rng, &Domain::ChainReset.message(payload))
+            .map_err(|e| SignerError::Failed(e.0))
+    }
+
     /// Signs a TLS handshake message: a DER `ECDSA-Sig-Value` over the
     /// SHA-384 of `message`, the `ecdsa_secp384r1_sha384` scheme.
     ///
@@ -174,6 +187,88 @@ impl fmt::Debug for LeafKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "LeafKey(kid {})", self.public.kid())
     }
+}
+
+/// Signing seam for a device's ECDSA P-384 leaf key (#223): implemented by
+/// [`LeafKey`] (software) and by hardware-backed CNG TPM 2.0 KSP keys in the
+/// agent so private key material never leaves its storage provider.
+pub trait DeviceSigner: Send + Sync + fmt::Debug {
+    /// The public key certified by the device certificate.
+    fn public_key(&self) -> &PublicKey;
+
+    /// Signs an enrolment proof of possession (`r ‖ s` over [`Domain::Enrol`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SignerError`] if the underlying key provider fails.
+    fn sign_enrolment(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError>;
+
+    /// Signs a renewal proof of possession (`r ‖ s` over [`Domain::Renew`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SignerError`] if the underlying key provider fails.
+    fn sign_renewal(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError>;
+
+    /// Signs a TLS handshake message as a DER `ECDSA-Sig-Value` over SHA-384.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerError::NotX509`] if `message` starts with a Palisade domain
+    /// prefix, or [`SignerError::Failed`] if signing fails.
+    fn sign_tls(&self, message: &[u8]) -> Result<Vec<u8>, SignerError>;
+}
+
+impl DeviceSigner for LeafKey {
+    fn public_key(&self) -> &PublicKey {
+        Self::public_key(self)
+    }
+
+    fn sign_enrolment(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        Self::sign_enrolment(self, payload)
+    }
+
+    fn sign_renewal(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        Self::sign_renewal(self, payload)
+    }
+
+    fn sign_tls(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
+        Self::sign_tls(self, message)
+    }
+}
+
+impl<T: DeviceSigner + ?Sized> DeviceSigner for std::sync::Arc<T> {
+    fn public_key(&self) -> &PublicKey {
+        (**self).public_key()
+    }
+
+    fn sign_enrolment(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        (**self).sign_enrolment(payload)
+    }
+
+    fn sign_renewal(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        (**self).sign_renewal(payload)
+    }
+
+    fn sign_tls(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
+        (**self).sign_tls(message)
+    }
+}
+
+/// Converts a 96-byte fixed-length P-384 ECDSA signature (`r ‖ s`, each 48
+/// bytes big-endian, as returned by CNG `NCryptSignHash`) into a DER
+/// `ECDSA-Sig-Value` for TLS handshakes.
+///
+/// # Errors
+///
+/// [`SignerError::Failed`] if `fixed` is not 96 bytes.
+pub fn fixed_ecdsa_to_der(fixed: &[u8]) -> Result<Vec<u8>, SignerError> {
+    if fixed.len() != ALGORITHM.signature_len() {
+        return Err(SignerError::Failed(
+            "expected a 96-byte P-384 r||s signature",
+        ));
+    }
+    Ok(crypto::ecdsa_fixed_to_der(fixed))
 }
 
 /// Checks an enrolment proof of possession: `signature` is `public_key`'s
@@ -215,6 +310,28 @@ pub fn verify_renewal(
         return Err(KeyError::KeyTypeMismatch);
     }
     if public_key.verify(ALGORITHM, Domain::Renew, payload, signature) {
+        Ok(())
+    } else {
+        Err(KeyError::UnsupportedPublicKey)
+    }
+}
+
+/// Checks a chain-reset attestation signature: `signature` is `public_key`'s
+/// `r ‖ s` signature over the [`Domain::ChainReset`] prefix and `payload` (#63).
+///
+/// # Errors
+///
+/// [`KeyError::KeyTypeMismatch`] unless the key is P-384, and
+/// [`KeyError::UnsupportedPublicKey`] if the signature does not verify.
+pub fn verify_chain_reset(
+    public_key: &PublicKey,
+    payload: &[u8],
+    signature: &[u8],
+) -> Result<(), KeyError> {
+    if public_key.key_type() != KeyType::P384 {
+        return Err(KeyError::KeyTypeMismatch);
+    }
+    if public_key.verify(ALGORITHM, Domain::ChainReset, payload, signature) {
         Ok(())
     } else {
         Err(KeyError::UnsupportedPublicKey)

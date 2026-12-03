@@ -92,6 +92,7 @@ fn hold() -> GuardrailResult {
         id: GuardId::LowEvidence,
         severity: Severity::Hold,
         message: "few".into(),
+        custom_id: None,
     }
 }
 
@@ -100,6 +101,7 @@ fn block() -> GuardrailResult {
         id: GuardId::UserWritablePath,
         severity: Severity::Block,
         message: "writable".into(),
+        custom_id: None,
     }
 }
 
@@ -126,6 +128,43 @@ fn intake_proposes_new_recommendations_and_holds_held_ones() {
     );
     assert!(held.items.iter().all(|x| x.status == Status::Held));
     assert!(held.entries[0].guardrails.contains(&"G013:hold".to_owned()));
+}
+
+#[test]
+fn group_intake_preserves_a_global_review_with_the_same_key() {
+    let recommendations = recs();
+    let mut existing = items(vec![hold()]).remove(0);
+    existing.destination.global = true;
+    let scoped = checked(&recommendations[..1], vec![]);
+    let intake = intake(
+        std::slice::from_ref(&existing),
+        &scoped,
+        uuid(901),
+        at(21),
+        &mut ids(),
+    );
+    assert_eq!(intake.destination_conflicts, [existing.key]);
+    assert!(intake.items.is_empty() && intake.entries.is_empty());
+}
+
+#[test]
+fn regeneration_preserves_pending_authored_matches_and_their_audit_revision() {
+    let recommendations = recs();
+    let mut pending = items(vec![block()]).remove(0);
+    pending.authored_from_revision = Some(1);
+    pending.revision = 2;
+    pending.simulation = None;
+    let checked = checked(&recommendations[..1], vec![]);
+    assert_eq!(pending.key, checked[0].recommendation.key);
+    let refreshed = intake(
+        std::slice::from_ref(&pending),
+        &checked,
+        uuid(901),
+        at(21),
+        &mut ids(),
+    );
+    assert!(refreshed.items.is_empty());
+    assert!(refreshed.entries.is_empty());
 }
 
 #[test]
@@ -426,6 +465,7 @@ fn newly_accepted_catalogue_risk_changes_an_open_review() {
         id: GuardId::CatalogueRisk,
         severity: Severity::Hold,
         message: "priority review".into(),
+        custom_id: None,
     };
     let mut held = intake(
         &first,
@@ -688,6 +728,7 @@ fn auto_apply_takes_only_clean_strong_items_to_named_destinations() {
         id: GuardId::ExcessiveScope,
         severity: Severity::Warn,
         message: "w".into(),
+        custom_id: None,
     }];
     i[2].identity = Identity::PublisherProduct;
     let s = auto_select(&i, &auto_on(), 0);
@@ -709,6 +750,124 @@ fn auto_apply_takes_only_clean_strong_items_to_named_destinations() {
         ..auto_on()
     };
     assert_eq!(auto_select(&i, &global, 0).chosen, [i[1].id]);
+}
+
+#[test]
+fn edited_rules_and_historical_replays_are_checked_before_auto_apply() {
+    let mut pending = items(vec![]);
+    let tree = super::super::draft::publisher_tree("Vendor", "Suite", None);
+    pending[0].rules[0].match_ = tree;
+    pending[1].simulation.as_mut().unwrap().unreplayable = 1;
+    pending[2].rules[0].match_ =
+        super::super::draft::publisher_tree("Vendor", "Suite", Some("1.0.0.0"));
+    pending[2].identity = Identity::PublisherProductVersion;
+    assert_eq!(auto_select(&pending, &auto_on(), 0).chosen, [pending[2].id]);
+}
+
+#[test]
+fn authored_ancestor_edits_record_g003_and_require_fresh_manual_approval() {
+    use palisade_policy::model::Criterion;
+
+    let mut item = items(vec![]).remove(0);
+    act(&mut item, Action::Approve, "first reviewer", None, at(19)).unwrap();
+    let original = item.rules.clone();
+    let mut settings = Settings::default();
+    settings.blocked_parents.insert("fleet-launcher.exe".into());
+
+    for (field, name, blocked) in [
+        (Field::ParentFileName, "fleet-launcher.exe", true),
+        (Field::GrandparentFileName, "suite-updater.exe", false),
+    ] {
+        let mut rules = original.clone();
+        rules[0].match_ = Match::All(vec![
+            rules[0].match_.clone(),
+            Match::Criterion(Criterion::new(field, Operator::Equals, [name])),
+        ]);
+        let audit = edit_with_settings(
+            &mut item,
+            rules,
+            vec![],
+            Some(clean()),
+            "editor",
+            at(20),
+            &settings,
+        )
+        .unwrap();
+        assert_eq!(item.status, Status::Proposed);
+        assert!(item.approvals.is_empty());
+        assert_eq!(audit.guardrails.contains(&"G003:block".to_owned()), blocked);
+        assert!(auto_approve(&mut item, at(21)).is_err());
+
+        let approved = act_with_settings(
+            &mut item,
+            Action::Approve,
+            "reviewer",
+            None,
+            at(22),
+            &settings,
+        );
+        if blocked {
+            assert_eq!(approved, Err(ReviewError::Blocked(vec!["G003".into()])));
+        } else {
+            assert_eq!(approved.unwrap().to, Status::Approved);
+            assert_eq!(item.approvals[0].actor, "reviewer");
+            let mut legacy = item.clone();
+            legacy.approvals.clear();
+            assert!(
+                matches!(apply(&doc(), &mut [legacy], "publisher", at(23), &mut ids()),
+                Err(ReviewError::Items(reason)) if reason.contains("manual review"))
+            );
+            apply(
+                &doc(),
+                std::slice::from_mut(&mut item),
+                "publisher",
+                at(23),
+                &mut ids(),
+            )
+            .unwrap();
+            assert_eq!(item.status, Status::Applied);
+        }
+    }
+}
+
+#[test]
+fn stale_publisher_proposals_with_ancestor_trust_stay_out_of_auto_apply() {
+    use palisade_policy::model::Criterion;
+    let mut pending = items(vec![]);
+    // Stored items with clean replay and an eligible label can predate a guardrail change.
+    for (item, (field, name)) in pending.iter_mut().zip([
+        (Field::ParentFileName, "chrome.exe"),
+        (Field::GrandparentFileName, "acme-updater.exe"),
+    ]) {
+        let mut tree = super::super::draft::publisher_tree("Vendor", "Suite", Some("1.0.0.0"));
+        let Match::All(terms) = &mut tree else {
+            panic!("expected publisher rule")
+        };
+        terms.push(Match::Criterion(Criterion::new(
+            field,
+            Operator::Equals,
+            [name],
+        )));
+        item.identity = Identity::PublisherProductVersion;
+        item.rules[0].match_ = tree;
+    }
+    let approved_id = pending[2].id;
+    let (selection, step) = auto_apply(&doc(), &mut pending, &auto_on(), 0, at(20), &mut ids())
+        .unwrap()
+        .unwrap();
+    assert_eq!(selection.chosen, [approved_id]);
+    assert_eq!(step.changes[0].items, [approved_id]);
+    for item in &mut pending[..2] {
+        assert_eq!(item.status, Status::Proposed);
+        assert!(item.change.is_none());
+        assert!(auto_approve(item, at(21)).is_err());
+        assert!(item.approvals.is_empty());
+    }
+    assert_eq!(
+        act(&mut pending[0], Action::Approve, "reviewer", None, at(22)),
+        Err(ReviewError::Blocked(vec!["G003".to_owned()]))
+    );
+    act(&mut pending[1], Action::Approve, "reviewer", None, at(22)).unwrap();
 }
 
 #[test]
@@ -750,8 +909,66 @@ fn weaker_identities_can_never_be_configured_for_auto_apply() {
 async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
     let store = MemoryReview::default();
     let published = doc();
-    let r = recs();
-    let intake = intake(&[], &checked(&r, vec![]), uuid(900), at(10), &mut ids());
+    let validated = published.clone().validate().unwrap();
+    let evaluator = Evaluator::new(&validated).unwrap();
+    let mut ev = Evidence::default();
+    let mut events = Vec::new();
+    let mut fresh = ids();
+    // Deterministic protocol fixtures. The public inventory supplies no execution telemetry.
+    for n in 1..=3u8 {
+        for day in 0..=2 {
+            let e = crate::apps::fixture::event(
+                "exec.decision",
+                1 + day % 2,
+                json!({
+                    "event_id": fresh(), "ts": at(i64::from(day) * 86_400),
+                    "file": {"path_normalised": format!(r"{PF}\Suite{n}\s{n}.exe"), "hashes": {"sha256": sha(n)}}
+                }),
+            );
+            ev.add_event(&e);
+            events.push(e);
+        }
+    }
+    let now = at(3 * 86_400);
+    let apps = group(&ev, &[], &mut fresh).applications;
+    let report = recommend(
+        &ev,
+        &apps,
+        Some(&evaluator),
+        &Config::default(),
+        now,
+        &mut fresh,
+    );
+    let destination = dest();
+    let checked: Vec<_> = report
+        .recommendations
+        .iter()
+        .map(|r| {
+            let own = r.evidence.files.iter().copied().collect();
+            let simulation =
+                guard::simulate(&validated, &r.chosen.rules, &own, &events, &mut fresh).unwrap();
+            assert_eq!((simulation.events, simulation.newly_allowed), (9, 3));
+            let context = guard::Context {
+                evidence: &ev,
+                current: Some(&evaluator),
+                destination: &destination,
+                simulation: Some(&simulation),
+                catalogue: None,
+                malicious_files: None,
+                provenance: None,
+                reference_baseline: None,
+            };
+            let guardrails = guard::check(r, &context, &guard::Settings::default());
+            assert!(guardrails.is_empty(), "{guardrails:?}");
+            Checked {
+                recommendation: r,
+                guardrails,
+                simulation: Some(simulation),
+                destination: destination.clone(),
+            }
+        })
+        .collect();
+    let intake = intake(&[], &checked, uuid(900), now, &mut fresh);
     store
         .commit(
             tenant(),
@@ -770,18 +987,12 @@ async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
     let day = store.auto_applied_since(tenant(), at(0)).await.unwrap();
     let settings = AutoApply {
         max_per_run: 2,
+        max_per_day: 2,
         ..auto_on()
     };
-    let (selection, step) = auto_apply(
-        &published,
-        &mut pending,
-        &settings,
-        day,
-        at(100),
-        &mut ids(),
-    )
-    .unwrap()
-    .unwrap();
+    let (selection, step) = auto_apply(&published, &mut pending, &settings, day, now, &mut fresh)
+        .unwrap()
+        .unwrap();
     assert_eq!(selection.chosen.len(), 2);
     let record = step.changes[0].clone();
     store.commit(tenant(), step).await.unwrap();
@@ -800,7 +1011,6 @@ async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
     }
 
     // Decisions before and after, by the real evaluator.
-    let ev = evidence();
     let decide = |d: &PolicyDocument| -> Vec<bool> {
         let v = d.clone().validate().unwrap();
         let e = Evaluator::new(&v).unwrap();
@@ -814,14 +1024,21 @@ async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
     assert_eq!(applied.iter().filter(|a| **a).count(), 2);
 
     // The history has proposed, approve and apply for each applied item.
-    let h = store.history(tenant(), record.items[0]).await.unwrap();
-    let actions: Vec<&Action> = h.iter().map(|e| &e.action).collect();
-    assert!(matches!(
-        actions[..],
-        [Action::Proposed, Action::Approve, Action::Apply { .. }]
-    ));
-    assert_eq!(h[1].actor, AUTO_ACTOR);
-
+    for id in &record.items {
+        let h = store.history(tenant(), *id).await.unwrap();
+        assert_eq!(h.len(), 3);
+        assert_eq!(h[0].action, Action::Proposed);
+        assert_eq!(h[1].action, Action::Approve);
+        assert_eq!(h[2].action, Action::Apply { change: record.id });
+        for action in &h[1..] {
+            assert_eq!(action.actor, AUTO_ACTOR);
+            assert_eq!(action.item, *id);
+            assert!(!action.key.is_empty());
+            assert_eq!(action.at, now);
+            assert!(action.guardrails.is_empty());
+            assert_eq!(action.simulation, Some((9, 3, 0)));
+        }
+    }
     // The kill switch: with auto-apply off, the next run applies nothing.
     let mut rest = store
         .items(tenant(), &[Status::Proposed, Status::Held])
@@ -834,11 +1051,36 @@ async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
             &mut rest,
             &AutoApply::default(),
             2,
-            at(200),
+            now,
             &mut ids()
         )
         .unwrap()
         .is_none()
+    );
+
+    // A second run selected a different item against a stale daily count.
+    let (_, stale_step) = auto_apply(
+        &record.change.document,
+        &mut rest,
+        &settings,
+        0,
+        now,
+        &mut fresh,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        store.commit(tenant(), stale_step).await,
+        Err(store::StoreError::AutoApplyLimit)
+    );
+    assert_eq!(
+        store
+            .item(tenant(), rest[0].id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Proposed
     );
 
     // Revert the run.
@@ -852,14 +1094,15 @@ async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
         &mut run_items,
         "ann",
         Some("full-run revert"),
-        at(300),
-        &mut ids(),
+        now,
+        &mut fresh,
     )
     .unwrap();
     store
         .commit(
             tenant(),
             Step {
+                max_per_day: None,
                 changes: vec![back.clone(), original],
                 items: run_items,
                 entries,
@@ -868,9 +1111,20 @@ async fn auto_apply_end_to_end_with_revert_restoring_the_decisions() {
         .await
         .unwrap();
     assert_eq!(decide(&back.change.document), before);
+    assert_eq!(
+        back.change.document.policy.revision,
+        published.policy.revision + 2
+    );
+    assert_ne!(
+        back.change.document.to_json_pretty().unwrap(),
+        published.to_json_pretty().unwrap()
+    );
     let mut expected = published;
     expected.policy.revision = back.change.document.policy.revision;
-    assert_eq!(back.change.document, expected, "the diff is empty");
+    assert_eq!(
+        back.change.document.to_json_pretty().unwrap().as_bytes(),
+        expected.to_json_pretty().unwrap().as_bytes()
+    );
     assert_eq!(
         store
             .change(tenant(), record.id)
@@ -931,4 +1185,305 @@ fn statuses_round_trip_by_name() {
         assert_eq!(serde_json::to_value(s).unwrap(), json!(s.as_str()));
     }
     assert_eq!(Status::parse("nope"), None);
+}
+
+fn result(id: GuardId, severity: Severity) -> GuardrailResult {
+    GuardrailResult {
+        id,
+        custom_id: None,
+        severity,
+        message: "test".to_owned(),
+    }
+}
+
+#[test]
+fn dual_approval_is_configurable_per_guardrail_id() {
+    let rec = recs().remove(0);
+    let mut settings = guard::Settings::default();
+    // Removing LowEvidence from require_dual_approval_for lets a single reviewer approve.
+    settings
+        .require_dual_approval_for
+        .remove(&GuardId::LowEvidence);
+    let mut item = intake_with_settings(
+        &[],
+        &[Checked {
+            recommendation: &rec,
+            guardrails: vec![result(GuardId::LowEvidence, Severity::Hold)],
+            simulation: None,
+            destination: dest(),
+        }],
+        uuid(400),
+        at(0),
+        &settings,
+        &mut ids(),
+    )
+    .items
+    .remove(0);
+    assert_eq!(item.status, Status::Held);
+    act_with_settings(&mut item, Action::Approve, "ann", None, at(1), &settings).unwrap();
+    assert_eq!(item.status, Status::Approved);
+
+    // Adding ExcessiveScope to require_dual_approval_for forces two distinct reviewers.
+    let mut stricter = guard::Settings::default();
+    stricter
+        .require_dual_approval_for
+        .insert(GuardId::ExcessiveScope);
+    let mut item2 = intake_with_settings(
+        &[],
+        &[Checked {
+            recommendation: &rec,
+            guardrails: vec![result(GuardId::ExcessiveScope, Severity::Warn)],
+            simulation: None,
+            destination: dest(),
+        }],
+        uuid(401),
+        at(0),
+        &stricter,
+        &mut ids(),
+    )
+    .items
+    .remove(0);
+    assert_eq!(item2.status, Status::Held);
+    act_with_settings(&mut item2, Action::Approve, "ann", None, at(1), &stricter).unwrap();
+    assert_eq!(item2.status, Status::Held);
+    act_with_settings(&mut item2, Action::Approve, "bob", None, at(2), &stricter).unwrap();
+    assert_eq!(item2.status, Status::Approved);
+}
+
+#[test]
+fn edit_metadata_updates_rule_name_review_by_and_destination() {
+    let mut item = items(vec![]).remove(0);
+    let review_at = palisade_policy::model::Date::parse("2027-06-01").unwrap();
+    let mut new_dest = dest();
+    new_dest.group = Some(uuid(0x0000_9999));
+    let entry = edit_metadata(
+        &mut item,
+        Some("Allow Acme Suite (custom)"),
+        Some(review_at),
+        Some(new_dest.clone()),
+        "ann",
+        at(20),
+    )
+    .unwrap();
+    assert_eq!(entry.action, Action::Edit);
+    assert_eq!(item.rules[0].name, "Allow Acme Suite (custom)");
+    assert_eq!(item.rules[0].metadata.review_by, Some(review_at));
+    assert_eq!(item.destination, new_dest);
+    // Reject blank rule name.
+    assert!(edit_metadata(&mut item, Some("   "), None, None, "ann", at(21)).is_err());
+}
+
+#[test]
+fn individual_item_undo_within_a_multi_item_change_leaves_siblings_applied() {
+    let mut fresh = ids();
+    let published = doc();
+    let mut ev = Evidence::default();
+    for n in 1..=3u8 {
+        for day in 0..=2 {
+            let e = crate::apps::fixture::event(
+                "exec.decision",
+                1 + day % 2,
+                json!({
+                    "event_id": fresh(),
+                    "ts": at(i64::from(day) * 86_400),
+                    "file": {"path_normalised": format!(r"{PF}\UndoApp{n}\a{n}.exe"), "hashes": {"sha256": sha(n)}}
+                }),
+            );
+            ev.add_event(&e);
+        }
+    }
+    let apps = group(&ev, &[], &mut fresh).applications;
+    let report = recommend(
+        &ev,
+        &apps,
+        None,
+        &Config::default(),
+        at(3 * 86_400),
+        &mut fresh,
+    );
+    let checked: Vec<_> = report
+        .recommendations
+        .iter()
+        .map(|r| Checked {
+            recommendation: r,
+            guardrails: vec![],
+            simulation: None,
+            destination: dest(),
+        })
+        .collect();
+    let mut all = intake(&[], &checked, uuid(700), at(0), &mut fresh).items;
+    assert_eq!(all.len(), 3);
+    for it in &mut all {
+        act(it, Action::Approve, "ann", None, at(1)).unwrap();
+    }
+    let (record, _) = apply(&published, &mut all, "ann", at(2), &mut fresh).unwrap();
+    assert_eq!(record.items.len(), 3);
+
+    // Undo only the middle item!
+    let mut middle = all[1].clone();
+    let (undo_record, undo_entry) = revert_item(
+        &record.change.document,
+        &record,
+        &mut middle,
+        "bob",
+        Some("false positive on item 2"),
+        at(3),
+        &mut fresh,
+    )
+    .unwrap();
+    assert_eq!(middle.status, Status::Reverted);
+    assert_eq!(undo_record.items, vec![middle.id]);
+    assert_eq!(undo_entry.actor, "bob");
+
+    // Re-evaluating the new policy allows items 0 and 2, and blocks item 1!
+    let validated = undo_record.change.document.validate().unwrap();
+    let evaluator = Evaluator::new(&validated).unwrap();
+    let allows_item =
+        |it: &Item| crate::recommend::draft::allows(&evaluator, &ev.files[&it.files[0]], None);
+    assert!(allows_item(&all[0]));
+    assert!(!allows_item(&middle));
+    assert!(allows_item(&all[2]));
+}
+
+#[test]
+fn preview_bulk_combines_rules_and_runs_single_replay() {
+    let mut fresh = ids();
+    let published = doc();
+    let validated = published.validate().unwrap();
+    let mut ev = Evidence::default();
+    let mut events = Vec::new();
+    for n in 1..=2u8 {
+        for day in 0..=2 {
+            let e = crate::apps::fixture::event(
+                "exec.decision",
+                1 + day % 2,
+                json!({
+                    "event_id": fresh(),
+                    "ts": at(i64::from(day) * 86_400),
+                    "file": {"path_normalised": format!(r"{PF}\Bulk{n}\b{n}.exe"), "hashes": {"sha256": sha(n)}}
+                }),
+            );
+            ev.add_event(&e);
+            events.push(e);
+        }
+    }
+    let apps = group(&ev, &[], &mut fresh).applications;
+    let report = recommend(
+        &ev,
+        &apps,
+        None,
+        &Config::default(),
+        at(3 * 86_400),
+        &mut fresh,
+    );
+    let checked: Vec<_> = report
+        .recommendations
+        .iter()
+        .map(|r| Checked {
+            recommendation: r,
+            guardrails: vec![],
+            simulation: None,
+            destination: dest(),
+        })
+        .collect();
+    let all = intake(&[], &checked, uuid(710), at(0), &mut fresh).items;
+    assert_eq!(all.len(), 2);
+
+    let all_refs: Vec<&Item> = all.iter().collect();
+    let preview = preview_bulk(
+        &validated,
+        &palisade_policy::scope::NoLibrary,
+        &all_refs,
+        &events,
+        Some(&ev),
+        &mut fresh,
+    )
+    .unwrap();
+    assert_eq!(preview.items.len(), 2);
+    assert_eq!(preview.rule_count, 2);
+    assert_eq!(preview.simulation.events, 6);
+    assert_eq!(preview.simulation.newly_allowed, 6);
+    assert!(preview.simulation.outside.is_empty());
+}
+
+#[test]
+fn auto_apply_supports_application_destinations_and_numeric_risk_threshold() {
+    let rec = recs().remove(0);
+    let app_id = uuid(0x00aa_0001);
+    let mut app_item = intake(
+        &[],
+        &[Checked {
+            recommendation: &rec,
+            guardrails: vec![],
+            simulation: Some(clean()),
+            destination: dest(),
+        }],
+        uuid(720),
+        at(0),
+        &mut ids(),
+    )
+    .items
+    .remove(0);
+    app_item.cluster = format!("app:{app_id}");
+    app_item.key = format!("app:{app_id}");
+
+    // Matching application_destinations selects it even when `destinations` doesn't list its group.
+    let app_only_settings = AutoApply {
+        mode: Mode::AutoApply,
+        destinations: Default::default(),
+        application_destinations: [app_id].into(),
+        max_risk: 10,
+        ..AutoApply::default()
+    };
+    assert!(app_only_settings.check().is_ok());
+    let picked = auto_select(&[app_item.clone()], &app_only_settings, 0);
+    assert_eq!(picked.chosen, vec![app_item.id]);
+
+    // Item with a warning has risk score 10; max_risk = 5 excludes it.
+    let mut warned = app_item;
+    warned.guardrails = vec![result(GuardId::DeveloperArtifacts, Severity::Warn)];
+    assert_eq!(warned.risk_score(), 10);
+    let tight = AutoApply {
+        allow_warnings: true,
+        max_risk: 5,
+        ..app_only_settings
+    };
+    let skipped = auto_select(&[warned.clone()], &tight, 0);
+    assert!(skipped.chosen.is_empty());
+    assert!(skipped.skipped[0].1.contains("risk score"));
+}
+
+#[tokio::test]
+async fn memory_review_persists_and_validates_group_profiles() {
+    use crate::recommend::profile::{GroupProfile, Schedule, ScheduleCadence, VersionFloorPolicy};
+
+    let store = MemoryReview::default();
+    let group = uuid(0x0099_0001);
+    assert_eq!(store.group_profile(tenant(), group).await.unwrap(), None);
+
+    let mut profile = GroupProfile::default();
+    profile.config.version_floor_policy = VersionFloorPolicy::ObservedMinMinusMajor;
+    profile.schedule = Schedule {
+        cadence: ScheduleCadence::Daily,
+        hour_utc: 4,
+        weekday: None,
+    };
+    store
+        .save_group_profile(tenant(), group, profile.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.group_profile(tenant(), group).await.unwrap(),
+        Some(profile)
+    );
+
+    // Invalid schedule (hour_utc = 24) is refused.
+    let mut bad = GroupProfile::default();
+    bad.schedule.hour_utc = 24;
+    assert!(
+        store
+            .save_group_profile(tenant(), group, bad)
+            .await
+            .is_err()
+    );
 }

@@ -371,10 +371,10 @@ mod tests {
     }
 
     /// A fake namespace: referrals by entry, a call counter, and an
-    /// optional delay.
+    /// optional gate for blocking a lookup.
     struct Fake {
         referrals: Vec<(&'static str, &'static str)>,
-        delay: Duration,
+        gate: Option<Arc<Mutex<()>>>,
         calls: Arc<Mutex<usize>>,
         /// Every path looked up, folded.
         asked: Arc<Mutex<Vec<String>>>,
@@ -385,7 +385,7 @@ mod tests {
         fn referral(&self, path: &NormalizedPath) -> io::Result<Option<DfsReferral>> {
             *self.calls.lock().unwrap() += 1;
             self.asked.lock().unwrap().push(path.case_folded());
-            std::thread::sleep(self.delay);
+            let _gate = self.gate.as_ref().map(|gate| gate.lock().unwrap());
             if self.fail {
                 return Err(io::Error::other("server unreachable"));
             }
@@ -404,7 +404,7 @@ mod tests {
         (
             Fake {
                 referrals,
-                delay: Duration::ZERO,
+                gate: None,
                 calls: Arc::clone(&calls),
                 asked: Arc::new(Mutex::new(Vec::new())),
                 fail: false,
@@ -572,8 +572,10 @@ mod tests {
 
     #[test]
     fn slow_and_failing_servers() {
-        let (mut f, calls) = fake(vec![(r"\\corp\dfs\apps", r"\\srv\apps")]);
-        f.delay = Duration::from_millis(500);
+        let (mut f, _) = fake(vec![(r"\\corp\dfs\apps", r"\\srv\apps")]);
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        f.gate = Some(Arc::clone(&gate));
         let mut c = DfsCache::new(f);
         c.timeout = Duration::from_millis(20);
         let now = Instant::now();
@@ -588,14 +590,19 @@ mod tests {
             c.resolve_at(&p(r"\\corp\dfs\apps\b.exe"), now),
             DfsOutcome::TimedOut
         );
-        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(c.in_flight.load(Ordering::Acquire), 1);
         // Lookups left running are bounded.
         c.max_in_flight = 1;
         assert_eq!(
             c.resolve_at(&p(r"\\other\dfs\c.exe"), now),
             DfsOutcome::TimedOut
         );
-        assert_eq!(*calls.lock().unwrap(), 1, "no new thread past the bound");
+        assert_eq!(
+            c.in_flight.load(Ordering::Acquire),
+            1,
+            "no new thread past the bound"
+        );
+        drop(held);
 
         let (mut f, _) = fake(vec![]);
         f.fail = true;

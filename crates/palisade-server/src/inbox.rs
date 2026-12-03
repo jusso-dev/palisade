@@ -58,7 +58,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use palisade_policy::model::{
     Action as RuleAction, Metadata, PolicyDocument, Rule, RuleId, RuleMetadata, RuleSource,
 };
-use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Uuid7};
+use palisade_proto::events::{HostId, Sha256Hex, Timestamp, Token, Uuid7};
 use serde::{Deserialize, Serialize};
 
 use crate::apps::FileFacts;
@@ -118,6 +118,8 @@ pub enum Kind {
     Blocked,
     /// No rule handles it, and it is spreading (#76).
     Propagating,
+    /// A scoped discovery upload reports the file.
+    ImportedDiscovery,
     /// An agent reported that it could not learn a member file.
     NotLearned,
     /// Recommendation review holds one or more member files.
@@ -245,6 +247,8 @@ pub struct CatalogueView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceSource {
+    /// An authenticated group discovery upload.
+    ImportedDiscovery,
     /// An observed file on a device.
     FileSighting,
     /// A file decision event.
@@ -262,11 +266,17 @@ pub enum EvidenceSource {
 /// Observed values for inbox filters and grouping. Old items acquire them on refresh.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dimensions {
+    /// Discovery formats and their advisory confidence (percent), by observed file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub imported: BTreeMap<Sha256Hex, BTreeMap<palisade_proto::discovery::DiscoverySource, u8>>,
     /// Evidence types supporting this subject.
     #[serde(default)]
     pub sources: BTreeSet<EvidenceSource>,
     /// All member files observed in scope, including decided files.
     pub files: BTreeSet<Sha256Hex>,
+    /// Signature evidence across scoped members. Empty on legacy rows.
+    #[serde(default)]
+    pub signatures: BTreeSet<crate::apps::evidence::SignaturePresence>,
     /// Trusted publishers of member files.
     pub publishers: BTreeSet<String>,
     /// Devices that saw or ran member files.
@@ -277,11 +287,27 @@ pub struct Dimensions {
     pub locations: BTreeSet<palisade_policy::model::LocationClass>,
 }
 
+/// The latest rejection of a file on one device in the inbox scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotLearnedEvidence {
+    /// Source device.
+    pub device: HostId,
+    /// Agent's policy revision for this learning window, if reported.
+    pub window_revision: Option<u64>,
+    /// Location class reported by the agent.
+    pub location: Token,
+    /// Agent's reason, absent when the source event omitted it.
+    pub reason: Option<Token>,
+}
+
 /// File-linked learning, approval and recommendation records.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkedEvidence {
     /// Member files whose latest learning result on a scoped device was not learned.
     pub not_learned_files: BTreeSet<Sha256Hex>,
+    /// Rejection details by member hash and device, in device order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub not_learned_evidence: BTreeMap<Sha256Hex, Vec<NotLearnedEvidence>>,
     /// Observed end-user approval request IDs from scoped events.
     pub related_request_ids: BTreeSet<Uuid7>,
     /// Recommendation review IDs currently held in the same group.
@@ -295,6 +321,27 @@ pub struct Retrieval {
     pub device: HostId,
     /// The bounded and attributed repository command.
     pub request: palisade_proto::comms::repo::FileRequest,
+}
+
+/// A local ticket request keyed by its inbox item. External delivery belongs to E16.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketRequest {
+    /// Verified operator who first requested this ticket.
+    pub requested_by: String,
+    /// Time of the first request.
+    pub requested_at: Timestamp,
+    /// Context supplied by the operator.
+    pub reason: Option<String>,
+    /// Current state of delivery to ITSM.
+    pub delivery: TicketDelivery,
+}
+
+/// Delivery state exposed to inbox clients.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketDelivery {
+    /// The request is recorded locally and no ITSM connector is available.
+    Unavailable,
 }
 
 /// One inbox item.
@@ -358,6 +405,9 @@ pub struct Item {
     /// Last file retrieval requested, if any.
     #[serde(default)]
     pub retrieval: Option<Retrieval>,
+    /// First ticket request for this item, retained across refreshes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_request: Option<TicketRequest>,
     /// How it was resolved.
     pub resolution: Option<Resolution>,
     /// The stored revision: 0 until first saved.
@@ -395,6 +445,7 @@ impl Item {
             ignore: None,
             decision: None,
             retrieval: None,
+            ticket_request: None,
             resolution: None,
             revision: 0,
         };
@@ -483,6 +534,8 @@ pub enum Action {
     },
     /// Asked an enrolled device to upload an observed file through the repository.
     RequestFile(Retrieval),
+    /// Recorded a local request for an ITSM ticket.
+    TicketRequested,
     /// Reopened by a person.
     Reopen,
 }
@@ -1081,6 +1134,7 @@ fn deny_rules(
     for s in &item.files {
         let t = facts
             .get(s)
+            .filter(|facts| facts.sha256 == Some(*s))
             .and_then(draft::object_type)
             .ok_or_else(|| TriageError::Draft(format!("the kind of file {s} is not known")))?;
         by_type.entry(t).or_default().push(s.to_string());

@@ -5,16 +5,11 @@
 //! `--disposable` is given or the `CI` environment variable is `true`.
 //! Only use it on a throwaway machine.
 //!
-//! The installed service reads its server settings from the environment
-//! (`PALISADE_SERVER`, `PALISADE_CA_PIN`, `PALISADE_REGCODE`) until the
-//! installer writes them to the agent's configuration (#57). The harness sets
-//! them as the service's own environment, in the `Environment` value of the
-//! service's registry key, which only SYSTEM and Administrators can read.
-//! A running service reads its environment only when it starts, so the
-//! harness restarts it after writing the value ([`super::ENROL_STEPS`]).
-//! A major upgrade removes the service and creates it again, which drops
-//! the value, so the harness writes it again after the upgrade. It removes
-//! it before uninstalling.
+//! The harness provisions `PALISADE_SERVER`, `PALISADE_CA_PIN` and
+//! `PALISADE_REGCODE` in the service's registry `Environment` for its first
+//! enrolment, then restarts it to pick them up ([`super::ENROL_STEPS`]).
+//! MSI recreates the service on upgrade. Its next check-in must succeed
+//! using the stored identity, without another bootstrap or harness restart.
 //!
 //! No artefact upload action is allowed in CI, so when a scenario fails the
 //! harness prints the end of the agent's log, the dev server's log and the
@@ -28,6 +23,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::{EnrolStep, Outcome, Scenario, ScenarioResult, UpgradeStep};
+
+#[cfg(test)]
+mod diagnostics;
 
 /// The service the package installs.
 const SERVICE: &str = "PalisadeAgent";
@@ -54,6 +52,7 @@ pub struct Options {
     pub out: PathBuf,
     pub scenarios: Vec<String>,
     pub corpus_command: Option<String>,
+    pub offline_scan_script: Option<PathBuf>,
     pub server_exe: Option<PathBuf>,
     pub disposable: bool,
 }
@@ -252,7 +251,13 @@ fn build_server(root: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "cargo build did not report the palisade-server executable".to_owned())
 }
 
-fn start_server(exe: PathBuf, work: &Path) -> Result<DevServer, String> {
+fn start_server(
+    exe: PathBuf,
+    work: &Path,
+    update_source: Option<&Path>,
+    recovery_trial: bool,
+    inventory_fixture: Option<&Path>,
+) -> Result<DevServer, String> {
     let (admin, agent) = crate::e2e::free_ports()?;
     // The dev server writes its TLS file paths into its configuration as
     // given, and the configuration resolves relative paths against its own
@@ -262,11 +267,24 @@ fn start_server(exe: PathBuf, work: &Path) -> Result<DevServer, String> {
     let log = work.join("server.log");
     let log_file =
         std::fs::File::create(&log).map_err(|e| format!("cannot create {}: {e}", log.display()))?;
-    let mut child = Command::new(&exe)
+    let mut command = Command::new(&exe);
+    command
         .arg("dev-server")
         .arg(work.join("server"))
         .args(["--admin-port", &admin.to_string()])
-        .args(["--agent-port", &agent.to_string()])
+        .args(["--agent-port", &agent.to_string()]);
+    if let Some(path) = update_source {
+        command.arg("--update-source").arg(path);
+    }
+    if let Some(dir) = inventory_fixture {
+        command.env("PALISADE_TEST_INVENTORY_DIR", dir);
+    } else {
+        command.env_remove("PALISADE_TEST_INVENTORY_DIR");
+    }
+    if recovery_trial {
+        command.env("PALISADE_TEST_INSTALLED_RECOVERY", "1");
+    }
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(log_file)
         .spawn()
@@ -360,6 +378,25 @@ fn agent_log() -> PathBuf {
     data_dir().join("logs").join("agent.log")
 }
 
+/// SCM recovery can restart the agent minutes before MSI returns. Preserve
+/// the shutdown outcomes even when newer activity has displaced the log tail.
+fn agent_failure_excerpt(path: &Path, secrets: &[String]) -> String {
+    let previous = std::fs::read_to_string(path.with_extension("log.1")).unwrap_or_default();
+    let current =
+        std::fs::read_to_string(path).unwrap_or_else(|e| format!("({}: {e})", path.display()));
+    let outcomes = previous
+        .lines()
+        .chain(current.lines())
+        .rev()
+        .filter(|line| line.contains("subsystem stopped"))
+        .take(REPORT_LINES)
+        .collect::<Vec<_>>();
+    let mut lines = outcomes.into_iter().rev().collect::<Vec<_>>();
+    lines.push("--- agent log tail ---");
+    lines.extend(super::tail(&current, REPORT_LINES));
+    super::redact_all(&lines.join("\n"), secrets)
+}
+
 /// Sets (or with `None`, removes) the service's environment block. The
 /// values reach PowerShell through its own environment, never a command
 /// line, so the registration code does not show in a process listing.
@@ -385,11 +422,8 @@ fn set_service_env(values: Option<&[(&str, String)]>) -> (bool, String) {
 }
 
 /// Writes the service's environment and restarts it, in
-/// [`super::ENROL_STEPS`] order, up to (not including) the waits. A service
-/// that started enrolled refuses `STOP` (#220), so for one, `unlock` is a
-/// `stop` token redeemed just before the restart, as an administrator
-/// would.
-fn point_service_at(server: &DevServer, unlock: Option<&str>) -> Result<(), String> {
+/// [`super::ENROL_STEPS`] order, up to (not including) the waits.
+fn point_service_at(server: &DevServer) -> Result<(), String> {
     let env = super::service_env(server.admin_port, &server.pin, &server.code);
     for step in super::ENROL_STEPS {
         match step {
@@ -402,12 +436,7 @@ fn point_service_at(server: &DevServer, unlock: Option<&str>) -> Result<(), Stri
                     ));
                 }
             }
-            EnrolStep::RestartService => {
-                if let Some(token) = unlock {
-                    unlock_stop(token)?;
-                }
-                restart_service()?;
-            }
+            EnrolStep::RestartService => restart_service()?,
             EnrolStep::WaitForEnrolment | EnrolStep::WaitForIdentity => break,
         }
     }
@@ -445,24 +474,6 @@ fn restart_service() -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Redeems a `stop` token with the installed agent, which then lets the
-/// running service be stopped once. The output never holds the token.
-fn unlock_stop(token: &str) -> Result<(), String> {
-    let agent = installed_pal().with_file_name("palisade-agent.exe");
-    let (ok, out) = run(
-        &agent.display().to_string(),
-        &[&format!("--unlock-stop={token}")],
-    );
-    if ok {
-        Ok(())
-    } else {
-        Err(format!(
-            "palisade-agent --unlock-stop failed: {}",
-            out.trim()
-        ))
-    }
 }
 
 /// A single-use unlock token from the dev server for the enrolled device,
@@ -533,7 +544,9 @@ fn installed_pal() -> PathBuf {
 }
 
 struct Run<'a> {
+    root: &'a Path,
     opts: &'a Options,
+    inventory_fixture: Option<PathBuf>,
     current: PathBuf,
     next: PathBuf,
     logs: PathBuf,
@@ -541,6 +554,7 @@ struct Run<'a> {
     /// The dev server's `agent.checkin` count once the upgrade's installer
     /// returned.
     checkins_after_upgrade: usize,
+    enrolments_before_upgrade: usize,
     /// Every unlock token issued, redacted like the registration code.
     tokens: Vec<String>,
     /// The `msiexec` runs (log names) that failed unexpectedly, whose
@@ -549,7 +563,7 @@ struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    fn prepare(root: &Path, opts: &'a Options) -> Result<Self, String> {
+    fn prepare(root: &'a Path, opts: &'a Options) -> Result<Self, String> {
         let logs = opts.out.join("logs");
         std::fs::create_dir_all(&logs)
             .map_err(|e| format!("cannot create {}: {e}", logs.display()))?;
@@ -559,14 +573,72 @@ impl<'a> Run<'a> {
             Some(exe) => std::path::absolute(exe).map_err(|e| e.to_string())?,
             None => build_server(root)?,
         };
-        let server = start_server(exe, &opts.out)?;
+        let trial = opts.scenarios.iter().any(|s| super::update_trial(s));
+        let parity = opts.scenarios.iter().any(|s| s == "audit-enforce-parity");
+        let inventory_trial = opts.scenarios.iter().any(|s| s == "inventory-delta");
+        if (trial || parity || inventory_trial)
+            && (service_registered()? || data_dir().exists() || opts.out.join("server").exists())
+        {
+            return Err("selected trial needs a fresh guest and fresh server directory".into());
+        }
+        let source = if trial {
+            for dir in [&opts.current, &opts.next] {
+                crate::release::verify_dir(
+                    root,
+                    dir,
+                    &opts.out.join("verify"),
+                    crate::release::sign::Timestamp::Skip,
+                )?;
+            }
+            let release =
+                std::path::absolute(opts.out.join("release")).map_err(|e| e.to_string())?;
+            let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+                .current_dir(root)
+                .args([
+                    "run",
+                    "--locked",
+                    "-p",
+                    "palisade-server",
+                    "--example",
+                    "vm_update_source",
+                    "--",
+                ])
+                .arg(&current)
+                .arg(&next)
+                .arg(&release)
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("cannot stage signed trial manifests: {status}"));
+            }
+            Some(release.join("updates.toml"))
+        } else {
+            None
+        };
+        let recovery_trial = opts.scenarios.iter().any(|s| s == "self-update-rollback");
+        let inventory_fixture = if inventory_trial {
+            let profile = std::env::var_os("USERPROFILE").ok_or("missing Windows user profile")?;
+            Some(PathBuf::from(profile).join(format!("palisade-inventory-{}", std::process::id())))
+        } else {
+            None
+        };
+        let server = start_server(
+            exe,
+            &opts.out,
+            source.as_deref(),
+            recovery_trial,
+            inventory_fixture.as_deref(),
+        )?;
         Ok(Self {
+            root,
             opts,
+            inventory_fixture,
             current,
             next,
             logs,
             server,
             checkins_after_upgrade: 0,
+            enrolments_before_upgrade: 0,
             tokens: Vec::new(),
             failed_msi: Vec::new(),
         })
@@ -612,7 +684,7 @@ impl<'a> Run<'a> {
             }
             "enrol" => {
                 // Not enrolled yet, so nothing is protected: no token.
-                point_service_at(&self.server, None)?;
+                point_service_at(&self.server)?;
                 if !wait_for_events(&self.server, "enrol.succeeded", 0, ENROL_TIMEOUT)? {
                     return Err(self.with_agent_log(&format!(
                         "the dev server recorded no enrolment in {} s",
@@ -637,7 +709,23 @@ impl<'a> Run<'a> {
             "policy-delivery" => {
                 const TARGET_VERSION: u64 = 1;
                 let policy_file = self.logs.join("dev-policy.json");
-                std::fs::write(&policy_file, super::dev_audit_policy_json(TARGET_VERSION))
+                let mut policy = super::dev_audit_policy_json(TARGET_VERSION);
+                if self.opts.scenarios.iter().any(|s| super::update_trial(s)) {
+                    let mut doc: serde_json::Value =
+                        serde_json::from_str(&policy).map_err(|e| e.to_string())?;
+                    let version = self
+                        .next
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(super::package_version)
+                        .ok_or("invalid N+1 package name")?;
+                    doc["policy"]["settings"] = serde_json::json!({"update": {
+                        "mode": "auto", "target": {"type": "pinned", "pinned_version": version},
+                        "commit_timeout_secs": 180
+                    }});
+                    policy = doc.to_string();
+                }
+                std::fs::write(&policy_file, policy)
                     .map_err(|e| format!("cannot write {}: {e}", policy_file.display()))?;
                 let root_ca = self.server.dir.join("root.crt");
                 let url = format!("https://localhost:{}/dev/v1/policy", self.server.admin_port);
@@ -696,6 +784,32 @@ impl<'a> Run<'a> {
                 }
                 Ok(())
             }
+            trial if super::update_trial(trial) => {
+                let device = server_log(&self.server)
+                    .and_then(|log| super::enrolled_device_id(&log))
+                    .ok_or("missing enrolled service identity")?;
+                let status = Command::new("python.exe")
+                    // The trial calls Get-Acl in Windows PowerShell 5.1 (see powershell_command).
+                    .env_remove("PSModulePath")
+                    .arg("-I")
+                    .arg(self.root.join(".github/scripts/installed-update.py"))
+                    .arg(trial)
+                    .arg(&self.server.exe)
+                    .arg(&self.current)
+                    .arg(&self.next)
+                    .arg(self.server.admin_port.to_string())
+                    .arg(self.server.dir.join("root.crt"))
+                    .arg(device)
+                    .arg(&self.server.log)
+                    .arg(&self.opts.out)
+                    .status()
+                    .map_err(|e| format!("cannot run installed update trial: {e}"))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("{trial} exited {status}"))
+                }
+            }
             "upgrade" => {
                 for step in super::UPGRADE_STEPS {
                     self.upgrade_step(*step)?;
@@ -703,20 +817,14 @@ impl<'a> Run<'a> {
                 Ok(())
             }
             "check-in-after-upgrade" => {
-                let enrolments = server_events(&self.server, "enrol.succeeded")?;
                 // Counted once the upgrade's installer returned, when the
                 // old service had stopped.
                 let before = self.checkins_after_upgrade;
-                // The major upgrade deleted and recreated the service, and
-                // its `Environment` value with it: without the server URL
-                // the upgraded service would leave comms off. It started
-                // enrolled, so it refuses `STOP` without a token (#220).
-                let token = self.unlock_token("stop")?;
-                point_service_at(&self.server, token.as_deref())?;
                 if !wait_for_events(&self.server, "agent.checkin", before, CHECKIN_TIMEOUT)? {
                     return Err(self.with_agent_log("no check-in after the upgrade"));
                 }
-                if server_events(&self.server, "enrol.succeeded")? != enrolments {
+                if server_events(&self.server, "enrol.succeeded")? != self.enrolments_before_upgrade
+                {
                     return Err(
                         "the upgraded service enrolled again instead of keeping its identity"
                             .into(),
@@ -822,6 +930,27 @@ impl<'a> Run<'a> {
                 }
                 Ok(())
             }
+            "offline-scan-roundtrip" => {
+                let script = self.opts.offline_scan_script.as_ref().ok_or_else(|| {
+                    "skip: no --offline-scan-script given for the signed scan round trip".to_owned()
+                })?;
+                let status = Command::new("python.exe")
+                    .arg("-I")
+                    .arg(script)
+                    .arg("--pal")
+                    .arg(installed_pal())
+                    .arg("--admin-url")
+                    .arg(format!("https://localhost:{}", self.server.admin_port))
+                    .arg("--root-ca")
+                    .arg(self.server.dir.join("root.crt"))
+                    .status()
+                    .map_err(|e| format!("cannot run {}: {e}", script.display()))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("signed scan round trip exited {status}"))
+                }
+            }
             "corpus-check" => {
                 let Some(command) = &self.opts.corpus_command else {
                     return Err(
@@ -849,7 +978,71 @@ impl<'a> Run<'a> {
                     Err(format!("the corpus command exited {status}"))
                 }
             }
+            "installer-learning" | "audit-enforce-parity" | "inventory-delta" => {
+                if name == "installer-learning"
+                    && !self.opts.scenarios.iter().any(|s| s == name)
+                    && !std::env::var("PALISADE_TEST_INSTALLER_LEARNING").is_ok_and(|v| v == "true")
+                {
+                    return Err("skip: select installer-learning or enable the ETW pilot".into());
+                }
+                let mut command = Command::new("python.exe");
+                command
+                    .arg("-I")
+                    .arg(self.root.join(format!(".github/scripts/{name}.py")));
+                if name == "installer-learning" {
+                    let wix = crate::dist::msi::ensure_wix(&crate::dist::target_dir(self.root)?)?;
+                    command.arg("--wix").arg(wix);
+                } else if name == "inventory-delta" {
+                    command.arg("--fixture-dir").arg(
+                        self.inventory_fixture
+                            .as_ref()
+                            .ok_or("missing inventory fixture path")?,
+                    );
+                } else {
+                    command.arg("--pal").arg(installed_pal());
+                }
+                let device = server_log(&self.server)
+                    .and_then(|log| super::enrolled_device_id(&log))
+                    .ok_or("missing enrolled service identity")?;
+                if name != "inventory-delta" {
+                    command
+                        .arg("--port")
+                        .arg(self.server.admin_port.to_string())
+                        .arg("--ca")
+                        .arg(self.server.dir.join("root.crt"))
+                        .arg("--events")
+                        .arg(&self.server.events);
+                }
+                let status = command
+                    .arg("--server-log")
+                    .arg(&self.server.log)
+                    .arg("--device")
+                    .arg(device)
+                    .arg("--out")
+                    .arg(self.opts.out.join(format!("{name}.json")))
+                    .status()
+                    .map_err(|e| format!("cannot run {name}: {e}"))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("{name} exited {status}"))
+                }
+            }
             "uninstall" => {
+                if self.opts.scenarios.iter().any(|s| super::update_trial(s)) {
+                    // An evidence check can fail while the detached helper still owns the MSI.
+                    let (ok, out) = powershell(
+                        "$ErrorActionPreference = 'Stop'
+                         $helpers = Get-Process -Name palisade-updater -ErrorAction SilentlyContinue
+                         foreach ($helper in $helpers) {
+                           if (-not $helper.WaitForExit(900000)) { throw 'updater still running' }
+                         }
+                         exit 0",
+                    );
+                    if !ok {
+                        return Err(format!("cannot uninstall during a self-update: {out}"));
+                    }
+                }
                 let _ = set_service_env(None);
                 // An enrolled device needs a break-glass token to be
                 // removed (#222). The installer reads it from its hidden
@@ -949,17 +1142,32 @@ impl<'a> Run<'a> {
         let _ = std::fs::write(self.logs.join("service-queryex.txt"), query);
     }
 
-    /// Saves the service's state when a scenario first fails, before
-    /// `uninstall` removes the service, so the evidence shows whether it
-    /// was running then.
-    fn save_failure_state(&self) {
-        let (_, query) = run("sc.exe", &["queryex", SERVICE]);
-        let _ = std::fs::write(self.logs.join("service-queryex-at-failure.txt"), query);
+    fn save_failure_state(&self, scenario: &str, suffix: &str) {
+        let secrets = self.secrets();
+        let query = [SERVICE, "PalisadeWatchdog"]
+            .map(|service| {
+                let (_, output) = run("sc.exe", &["queryex", service]);
+                format!("sc queryex {service}\n{output}")
+            })
+            .join("\n");
+        let query = super::redact_all(&query, &secrets);
+        println!("::group::vm: service state after {scenario} failed\n{query}\n::endgroup::");
+        let _ = std::fs::write(
+            self.logs.join(format!("service-queryex-{suffix}.txt")),
+            query,
+        );
+        let agent = agent_failure_excerpt(&agent_log(), &secrets);
+        println!("::group::vm: agent log after {scenario} failed\n{agent}\n::endgroup::");
+        let path = self.logs.join(format!("agent-{suffix}.txt"));
+        if let Err(e) = std::fs::write(&path, agent) {
+            eprintln!("vm: cannot save {}: {e}", path.display());
+        }
     }
 
     fn upgrade_step(&mut self, step: UpgradeStep) -> Result<(), String> {
         match step {
             UpgradeStep::RunInstaller => {
+                self.enrolments_before_upgrade = server_events(&self.server, "enrol.succeeded")?;
                 let msi = self.next.display().to_string();
                 // A service that started enrolled refuses `STOP`; the
                 // installer redeems UNLOCK_TOKEN before stopping it. One
@@ -1036,10 +1244,6 @@ impl<'a> Run<'a> {
             println!("::endgroup::");
         };
         section(
-            "the agent's log (last lines)",
-            &log_tail(&agent_log(), secrets, REPORT_LINES),
-        );
-        section(
             "the dev server's log (last lines)",
             &log_tail(&self.server.log, secrets, REPORT_LINES),
         );
@@ -1054,9 +1258,6 @@ impl<'a> Run<'a> {
                 &events,
             );
         }
-        let at_failure = std::fs::read_to_string(self.logs.join("service-queryex-at-failure.txt"))
-            .unwrap_or_default();
-        section("service state at the first failure", &at_failure);
         let (_, query) = run("sc.exe", &["queryex", SERVICE]);
         section("service state now", &query);
         // `collect` already redacted these logs in place.
@@ -1131,8 +1332,30 @@ pub fn run_hosted(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
 
 fn run_disposable(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, String> {
     let plan = super::plan(&opts.scenarios)?;
+    // Installed trials extract allowlisted evidence in the guest before uninstall.
+    // Generic dumps can include verbose MSI properties and service logs.
+    let installed_trial = opts.scenarios.iter().any(|s| super::update_trial(s));
     std::fs::create_dir_all(&opts.out)
         .map_err(|e| format!("cannot create {}: {e}", opts.out.display()))?;
+    // A setup failure or skipped prerequisite must never leave an older qualification behind.
+    for (scenario, files) in [
+        (
+            "audit-enforce-parity",
+            &["audit-enforce-parity.json", "audit-enforce-parity.md"][..],
+        ),
+        ("inventory-delta", &["inventory-delta.json"][..]),
+    ] {
+        if opts.scenarios.iter().any(|s| s == scenario) {
+            for file in files {
+                let report = opts.out.join(file);
+                if let Err(e) = std::fs::remove_file(&report)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(format!("cannot clear {}: {e}", report.display()));
+                }
+            }
+        }
+    }
     let mut results = Vec::new();
     let mut state = if super::needs_server(&plan) {
         let start = Instant::now();
@@ -1154,8 +1377,8 @@ fn run_disposable(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
     for scenario in plan {
         if let Some(state) = &mut state {
             results.push(run_one(state, scenario, &results));
-            if super::is_first_failure(&results) {
-                state.save_failure_state();
+            if !installed_trial && let Some(suffix) = super::failure_snapshot(&results) {
+                state.save_failure_state(scenario.name, suffix);
             }
         } else {
             let reason = super::blocked(scenario, &results)
@@ -1168,7 +1391,7 @@ fn run_disposable(root: &Path, opts: &Options) -> Result<Vec<ScenarioResult>, St
         }
         print_result(results.last());
     }
-    if let Some(state) = state {
+    if !installed_trial && let Some(state) = state {
         state.collect();
         if results
             .iter()
@@ -1237,6 +1460,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_output_does_not_hide_the_redacted_shutdown_outcome() {
+        let dir = std::env::temp_dir().join(format!("palisade-vm-stop-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("agent.log");
+        std::fs::write(
+            path.with_extension("log.1"),
+            "subsystem stopped subsystem=comms outcome=Error(test-canary)\n",
+        )
+        .unwrap();
+        std::fs::write(&path, "new activity\n".repeat(REPORT_LINES + 1)).unwrap();
+        let excerpt = agent_failure_excerpt(&path, &["test-canary".into()]);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(excerpt.contains("subsystem=comms outcome=Error(<redacted>)"));
+        assert_eq!(excerpt.matches("new activity").count(), REPORT_LINES);
+        assert!(!excerpt.contains("test-canary"));
+    }
+
+    #[test]
     fn missing_package_overwrites_stale_reports_with_a_setup_failure() {
         let out = std::env::temp_dir().join(format!("palisade-vm-report-{}", std::process::id()));
         std::fs::create_dir(&out).unwrap();
@@ -1246,6 +1487,7 @@ mod tests {
             out: out.clone(),
             scenarios: vec!["server-core".into()],
             corpus_command: None,
+            offline_scan_script: None,
             server_exe: None,
             disposable: true,
         };
@@ -1260,6 +1502,21 @@ mod tests {
         let results = run_disposable(&out, &opts).unwrap();
         let xml = std::fs::read_to_string(out.join("junit.xml")).unwrap();
         let summary = std::fs::read_to_string(out.join("summary.md")).unwrap();
+        opts.scenarios = vec!["audit-enforce-parity".into()];
+        let evidence =
+            ["audit-enforce-parity.json", "audit-enforce-parity.md"].map(|f| out.join(f));
+        for file in &evidence {
+            std::fs::write(file, "stale").unwrap();
+        }
+        let parity = run_disposable(&out, &opts).unwrap();
+        assert!(matches!(parity[0].outcome, Outcome::Failed(_)));
+        assert!(evidence.iter().all(|p| !p.exists()));
+        opts.scenarios = vec!["inventory-delta".into()];
+        let inventory = out.join("inventory-delta.json");
+        std::fs::write(&inventory, "stale").unwrap();
+        let trial = run_disposable(&out, &opts).unwrap();
+        assert!(matches!(trial[0].outcome, Outcome::Failed(_)));
+        assert!(!inventory.exists());
         std::fs::remove_dir_all(out).unwrap();
         let report = crate::junit::parse(&xml).unwrap();
         assert_eq!(report.failures, 1);

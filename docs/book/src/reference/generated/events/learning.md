@@ -15,11 +15,14 @@ Appears at: `/learning`.
 |---|---|---|---|---|---|---|
 | `ancestry` | array of string | no |  | at most 8 items | 1.5.0 | The image paths of the processes above it, nearest first, at most 8. |
 | `count` | integer | yes |  | at least 1; format `uint64` | 1.5.0 | How many times it was seen in this window, at least 1. |
+| `denied_location_exception` | [`Token`](types.md#token) | no |  |  | 1.9.0 | Non-`None` when a file in a denied location was exempted for learning strictly as hash or publisher (`catalogue_entry` or `trusted_publisher`) and flagged for review (#70, #78). Since 1.9. |
 | `first_seen` | [`Timestamp`](types.md#timestamp) | yes |  |  | 1.5.0 | When it was first seen in this window. |
 | `learn_as` | [`Token`](types.md#token) | no |  |  | 1.5.0 | How it may be allowed when learned: `path_publisher_or_hash` or `hash_or_publisher`. |
 | `location` | [`Token`](types.md#token) | yes |  |  | 1.5.0 | Where it was, for learning: `protected`, `protected_writable`, `per_user_programs`, `other`, `denied_*` or `unknown`. |
 | `reason` | [`Token`](types.md#token) | no |  |  | 1.5.0 | Why it was not learned: `denied_location`, `unknown_location`, `no_identity` or `over_limit`. |
 | `status` | [`LearningStatus`](types.md#learningstatus) | yes |  |  | 1.5.0 | Learned or not. |
+| `trigger` | [`LearningTriggerEvidence`](learning-trigger-evidence.md) | no |  |  | 1.10.0 | First witnessed trigger for this signed bundle on this device. Since 1.10. |
 | `window_revision` | integer | no |  | at least 0; format `uint64` | 1.5.0 | The policy revision whose learning window it was seen in. |
+| `written_by_window_process` | constant | no |  | always `true` | 1.9.0 | True when the file was captured as written by a scoped window or installer process tree rather than observed executing (#70). Since 1.9. |
 
 Unknown fields are rejected.

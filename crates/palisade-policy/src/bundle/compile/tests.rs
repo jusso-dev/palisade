@@ -1099,3 +1099,100 @@ fn a_network_set_shared_with_a_scope_does_not_satisfy_a_hash_criterion() {
         Err(CompileError::UnresolvedSet { .. })
     ));
 }
+
+#[test]
+fn learning_end_preserves_signed_inputs_and_requires_an_active_window() {
+    use crate::model::{Mode, ModeTimeBox};
+
+    let limits = BundleLimits::DEFAULT;
+    let cat = catalogue();
+    for restored in [Mode::Audit, Mode::Enforce] {
+        let mut doc = policy(json!(2)).into_document();
+        doc.policy.mode = restored;
+        doc.policy.metadata.tags = vec!["pilot".into()];
+        doc.policy.mode_options.time_box = Some(ModeTimeBox {
+            mode: Mode::Learning,
+            from: Timestamp(1000),
+            until: Timestamp(4600),
+            reason: "Observe pilot".into(),
+            ticket: None,
+        });
+        let draft = doc.validate().unwrap();
+        let inputs = source(&draft, &cat);
+        let mut h = header();
+        h.expires_at = Some(9_000_000_000);
+        let base = compile(&inputs, h, &limits).unwrap().bundle;
+        for at in [999_999_999, 4_600_000_000] {
+            assert!(compile_learning_end(&base, at, &limits).is_err());
+        }
+        let end = compile_learning_end(&base, 1_000_000_000, &limits)
+            .unwrap()
+            .bundle;
+        let mut expected = draft.into_document();
+        expected.policy.mode_options.time_box = None;
+        expected.policy.revision += 1;
+        let expected = expected.validate().unwrap();
+        let expected = compile(
+            &source(&expected, &cat),
+            Header {
+                policy_version: h.policy_version + 1,
+                generated_at: 1_000_000_000,
+                ..h
+            },
+            &limits,
+        )
+        .unwrap()
+        .bundle;
+        assert_eq!(end, expected);
+        assert!(compile_learning_end(&end, 1_000_000_001, &limits).is_err());
+    }
+}
+
+#[test]
+fn file_signing_settings_survive_compilation_and_delta_removal() {
+    use crate::bundle::{apply, diff, load};
+    use crate::model::file_signing::FileSigningSettings;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let cat = catalogue();
+    let limits = &BundleLimits::DEFAULT;
+    let legacy = policy(json!(1));
+    let mut doc = legacy.document().clone();
+    let input = FileSigningSettings {
+        code_roots: vec![STANDARD.encode(include_bytes!(
+            "../../../../palisade-fileid/tests/fixtures/timestamp/root.der"
+        ))],
+        ..Default::default()
+    };
+    doc.policy.settings.file_signing = Some(input.clone());
+    let validated = doc.validate().unwrap();
+    let first = compile(&source(&validated, &cat), header(), limits).unwrap();
+    let loaded = load(&first.bytes, limits, None).unwrap();
+    assert_eq!(
+        loaded
+            .policy()
+            .document()
+            .policy
+            .settings
+            .file_signing
+            .as_ref(),
+        Some(&input)
+    );
+    let next = Header {
+        policy_version: header().policy_version + 1,
+        ..header()
+    };
+    let second = compile(&source(&legacy, &cat), next, limits).unwrap();
+    let delta = diff(&first.bundle, &second.bundle).unwrap();
+    assert_eq!(apply(&first.bytes, &delta, limits).unwrap().1, second.bytes);
+    assert!(
+        load(&second.bytes, limits, None)
+            .unwrap()
+            .policy()
+            .document()
+            .policy
+            .settings
+            .file_signing
+            .is_none()
+    );
+}

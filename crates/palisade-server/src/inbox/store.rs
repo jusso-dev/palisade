@@ -203,6 +203,83 @@ impl PgInbox {
     pub const fn new(db: Database) -> Self {
         Self { db }
     }
+
+    /// Write triage and audit in the same transaction as the inventory projection.
+    pub(crate) async fn commit_in(
+        tx: &mut crate::db::TenantTx,
+        tenant: TenantId,
+        items: Vec<Item>,
+        entries: Vec<AuditEntry>,
+    ) -> Result<Vec<Item>, StoreError> {
+        let t = uuid(tenant.0);
+        let mut saved = Vec::new();
+        for i in items {
+            let mut stored = i.clone();
+            stored.revision = 0;
+            let body = json(&stored)?;
+            let revision: Option<i64> = if i.revision == 0 {
+                sqlx::query_scalar(
+                    "INSERT INTO palisade.inbox_item
+                        (id, tenant_id, group_id, key, status, score, opened_at, escalated_at,
+                         assignee, item)
+                     VALUES ($1, $2, $3, $4, $5::palisade.inbox_status, $6,
+                             'epoch'::timestamptz + $7 * interval '1 microsecond',
+                             'epoch'::timestamptz + $8 * interval '1 microsecond', $9, $10)
+                     ON CONFLICT DO NOTHING RETURNING revision",
+                )
+                .bind(uuid(i.id))
+                .bind(t)
+                .bind(i.group.map(uuid))
+                .bind(&i.key)
+                .bind(i.status.as_str())
+                .bind(i64::try_from(i.score).unwrap_or(i64::MAX))
+                .bind(i.opened_at.unix_micros())
+                .bind(micros(i.escalated_at))
+                .bind(&i.assignee)
+                .bind(&body)
+                .fetch_optional(tx.conn())
+                .await?
+            } else {
+                sqlx::query_scalar(
+                    "UPDATE palisade.inbox_item
+                     SET status = $3::palisade.inbox_status, score = $4,
+                         opened_at = 'epoch'::timestamptz + $5 * interval '1 microsecond',
+                         escalated_at = 'epoch'::timestamptz + $6 * interval '1 microsecond',
+                         assignee = $7, item = $8
+                     WHERE id = $1 AND revision = $2 RETURNING revision",
+                )
+                .bind(uuid(i.id))
+                .bind(i64::try_from(i.revision).unwrap_or(-1))
+                .bind(i.status.as_str())
+                .bind(i64::try_from(i.score).unwrap_or(i64::MAX))
+                .bind(i.opened_at.unix_micros())
+                .bind(micros(i.escalated_at))
+                .bind(&i.assignee)
+                .bind(&body)
+                .fetch_optional(tx.conn())
+                .await?
+            };
+            let Some(rev) = revision else {
+                return Err(StoreError::Stale(i.id));
+            };
+            stored.revision = u64::try_from(rev).unwrap_or(0);
+            saved.push(stored);
+        }
+        for e in &entries {
+            sqlx::query(
+                "INSERT INTO palisade.inbox_audit (tenant_id, item_id, at, actor, entry)
+                 VALUES ($1, $2, 'epoch'::timestamptz + $3 * interval '1 microsecond', $4, $5)",
+            )
+            .bind(t)
+            .bind(uuid(e.item))
+            .bind(e.at.unix_micros())
+            .bind(&e.actor)
+            .bind(json(e)?)
+            .execute(tx.conn())
+            .await?;
+        }
+        Ok(saved)
+    }
 }
 
 fn uuid(id: Uuid7) -> Uuid {
@@ -298,75 +375,8 @@ impl InboxStore for PgInbox {
         entries: Vec<AuditEntry>,
     ) -> BoxFuture<'_, Result<Vec<Item>, StoreError>> {
         Box::pin(async move {
-            let t = uuid(tenant.0);
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            let mut saved = Vec::new();
-            for i in items {
-                let mut stored = i.clone();
-                stored.revision = 0;
-                let body = json(&stored)?;
-                let revision: Option<i64> = if i.revision == 0 {
-                    sqlx::query_scalar(
-                        "INSERT INTO palisade.inbox_item
-                            (id, tenant_id, group_id, key, status, score, opened_at, escalated_at,
-                             assignee, item)
-                         VALUES ($1, $2, $3, $4, $5::palisade.inbox_status, $6,
-                                 'epoch'::timestamptz + $7 * interval '1 microsecond',
-                                 'epoch'::timestamptz + $8 * interval '1 microsecond', $9, $10)
-                         ON CONFLICT DO NOTHING RETURNING revision",
-                    )
-                    .bind(uuid(i.id))
-                    .bind(t)
-                    .bind(i.group.map(uuid))
-                    .bind(&i.key)
-                    .bind(i.status.as_str())
-                    .bind(i64::try_from(i.score).unwrap_or(i64::MAX))
-                    .bind(i.opened_at.unix_micros())
-                    .bind(micros(i.escalated_at))
-                    .bind(&i.assignee)
-                    .bind(&body)
-                    .fetch_optional(tx.conn())
-                    .await?
-                } else {
-                    sqlx::query_scalar(
-                        "UPDATE palisade.inbox_item
-                         SET status = $3::palisade.inbox_status, score = $4,
-                             opened_at = 'epoch'::timestamptz + $5 * interval '1 microsecond',
-                             escalated_at = 'epoch'::timestamptz + $6 * interval '1 microsecond',
-                             assignee = $7, item = $8
-                         WHERE id = $1 AND revision = $2 RETURNING revision",
-                    )
-                    .bind(uuid(i.id))
-                    .bind(i64::try_from(i.revision).unwrap_or(-1))
-                    .bind(i.status.as_str())
-                    .bind(i64::try_from(i.score).unwrap_or(i64::MAX))
-                    .bind(i.opened_at.unix_micros())
-                    .bind(micros(i.escalated_at))
-                    .bind(&i.assignee)
-                    .bind(&body)
-                    .fetch_optional(tx.conn())
-                    .await?
-                };
-                let Some(rev) = revision else {
-                    tx.rollback().await?;
-                    return Err(StoreError::Stale(i.id));
-                };
-                stored.revision = u64::try_from(rev).unwrap_or(0);
-                saved.push(stored);
-            }
-            for e in &entries {
-                sqlx::query(
-                    "INSERT INTO palisade.inbox_audit (tenant_id, item_id, at, actor, entry)
-                     VALUES ($1, $2, 'epoch'::timestamptz + $3 * interval '1 microsecond', $4, $5)",
-                )
-                .bind(t)
-                .bind(uuid(e.item))
-                .bind(e.at.unix_micros())
-                .bind(&e.actor)
-                .bind(json(e)?)
-                .execute(tx.conn())
-                .await?;
-            }
+            let saved = Self::commit_in(&mut tx, tenant, items, entries).await?;
             tx.commit().await?;
             Ok(saved)
         })

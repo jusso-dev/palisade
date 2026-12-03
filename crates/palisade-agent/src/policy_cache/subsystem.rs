@@ -35,6 +35,7 @@ pub struct PolicyCacheSubsystem {
     clock: Arc<dyn Clock + Send + Sync>,
     health: Mutex<Health>,
     reverify_every: Duration,
+    offline_mode: Option<Arc<crate::mode::ModeController>>,
     offline_store: Option<(std::path::PathBuf, crate::config::AgentConfig)>,
 }
 
@@ -51,6 +52,7 @@ impl PolicyCacheSubsystem {
             health: Mutex::new(Health::Unhealthy("not loaded yet".into())),
             reverify_every: REVERIFY_INTERVAL,
             offline_store: None,
+            offline_mode: None,
         }
     }
 
@@ -69,6 +71,12 @@ impl PolicyCacheSubsystem {
         config: crate::config::AgentConfig,
     ) -> Self {
         self.offline_store = Some((dir, config));
+        self
+    }
+
+    /// Restore the enrolled device's initial-learning origin on an offline boot.
+    pub(crate) fn with_offline_mode(mut self, mode: Arc<crate::mode::ModeController>) -> Self {
+        self.offline_mode = Some(mode);
         self
     }
 
@@ -189,6 +197,7 @@ impl Subsystem for PolicyCacheSubsystem {
             let cache = Arc::clone(&self.cache);
             let now = self.now();
             let offline = self.offline_store.clone();
+            let offline_mode = self.offline_mode.clone();
             let report = tokio::task::spawn_blocking(move || {
                 if let Some((dir, config)) = offline {
                     match crate::admin::stored_policy(
@@ -196,6 +205,7 @@ impl Subsystem for PolicyCacheSubsystem {
                         now,
                         &config,
                         Arc::clone(cache.events()),
+                        offline_mode.as_deref(),
                     ) {
                         Ok(Some(setup)) => return cache.attach(setup, now),
                         Ok(None) => {}

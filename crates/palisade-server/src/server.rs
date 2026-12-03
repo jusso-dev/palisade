@@ -31,16 +31,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
 use axum::http::Request;
+use hyper::server::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use rustls::ServerConfig;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
@@ -246,6 +248,8 @@ pub struct Server {
     addrs: AddrSource,
     tuning: Tuning,
     database: bool,
+    learning_worker: Option<crate::enrol::learning_daily::Worker>,
+    drift_worker: Option<crate::baseline::scheduled::Worker>,
 }
 
 impl Server {
@@ -258,6 +262,8 @@ impl Server {
             addrs: Arc::new(net::host_addrs),
             tuning: Tuning::default(),
             database: false,
+            drift_worker: None,
+            learning_worker: None,
         }
     }
 
@@ -279,6 +285,19 @@ impl Server {
             None => router,
         };
         self.routes.insert(kind, merged);
+        self
+    }
+
+    pub(crate) fn with_learning_worker(
+        mut self,
+        worker: crate::enrol::learning_daily::Worker,
+    ) -> Self {
+        self.learning_worker = Some(worker);
+        self
+    }
+
+    pub(crate) fn with_drift_worker(mut self, worker: crate::baseline::scheduled::Worker) -> Self {
+        self.drift_worker = Some(worker);
         self
     }
 
@@ -306,6 +325,32 @@ impl Server {
         let (phase_tx, phase_rx) = watch::channel(Phase::Running);
         let (drain_tx, drain_rx) = mpsc::channel::<()>(1);
         let mut supervisors = JoinSet::new();
+        if let Some(worker) = self.drift_worker
+            && let Some(enrol) = &self.config.enrol
+            && !enrol.drift_scheduler_tenants.is_empty()
+        {
+            let tenants = enrol.drift_scheduler_tenants.clone();
+            let mut shutdown = phase_rx.clone();
+            supervisors.spawn(async move {
+                tokio::select! {
+                    () = worker.run(&tenants) => {},
+                    _ = shutdown.changed() => {},
+                }
+            });
+        }
+        if let Some(worker) = self.learning_worker
+            && let Some(enrol) = &self.config.enrol
+            && !enrol.learning_scheduler_tenants.is_empty()
+        {
+            let tenants = enrol.learning_scheduler_tenants.clone();
+            let mut shutdown = phase_rx.clone();
+            supervisors.spawn(async move {
+                tokio::select! {
+                    () = worker.run(&tenants) => {},
+                    _ = shutdown.changed() => {},
+                }
+            });
+        }
         for settings in self.config.listeners.clone() {
             let Some(tls) = self.prepared.tls.get(&settings.kind).cloned() else {
                 // `prepare` builds one configuration per listener.
@@ -352,17 +397,13 @@ impl Server {
 }
 
 /// The HTTP/1.1-only and HTTP/2-only connection builders.
-fn http_builders(
-    head_timeout: Duration,
-) -> (auto::Builder<TokioExecutor>, auto::Builder<TokioExecutor>) {
-    let mut h1 = auto::Builder::new(TokioExecutor::new()).http1_only();
-    h1.http1()
-        .timer(TokioTimer::new())
+fn http_builders(head_timeout: Duration) -> (http1::Builder, http2::Builder<TokioExecutor>) {
+    let mut h1 = http1::Builder::new();
+    h1.timer(TokioTimer::new())
         .header_read_timeout(head_timeout)
         .max_buf_size(H1_MAX_BUF);
-    let mut h2 = auto::Builder::new(TokioExecutor::new()).http2_only();
-    h2.http2()
-        .timer(TokioTimer::new())
+    let mut h2 = http2::Builder::new(TokioExecutor::new());
+    h2.timer(TokioTimer::new())
         .max_concurrent_streams(H2_MAX_STREAMS)
         .max_header_list_size(H2_MAX_HEADER_LIST)
         .keep_alive_interval(H2_KEEPALIVE_INTERVAL)
@@ -434,8 +475,8 @@ struct ListenerCtx {
     settings: ListenerSettings,
     acceptor: TlsAcceptor,
     router: Router,
-    h1: auto::Builder<TokioExecutor>,
-    h2: auto::Builder<TokioExecutor>,
+    h1: http1::Builder,
+    h2: http2::Builder<TokioExecutor>,
     request_head_timeout: Duration,
     conn_limit: Arc<Semaphore>,
 }
@@ -657,7 +698,7 @@ async fn serve_connection(
     _drain: mpsc::Sender<()>,
 ) {
     let kind = ctx.settings.kind;
-    let tls = tokio::select! {
+    let mut tls = tokio::select! {
         r = tokio::time::timeout(HANDSHAKE_TIMEOUT, ctx.acceptor.accept(stream)) => match r {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
@@ -673,11 +714,7 @@ async fn serve_connection(
     };
     // The protocol follows ALPN (RFC 7301): `h2` means HTTP/2, anything
     // else HTTP/1.1. The client cannot switch by sending another preface.
-    let builder = if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
-        &ctx.h2
-    } else {
-        &ctx.h1
-    };
+    let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
     // Set when the first request reaches the router. Until then the
     // connection is on a deadline, which also covers the HTTP/2 preface and
     // settings exchange that hyper does not time.
@@ -700,33 +737,60 @@ async fn serve_connection(
         }
         req
     });
-    let conn = builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(service));
+    let result = {
+        let io = TokioIo::new(&mut tls);
+        let service = TowerToHyperService::new(service);
+        let serve = async {
+            if is_h2 {
+                let conn = ctx.h2.serve_connection(io, service);
+                drive_connection(conn, http2::Connection::graceful_shutdown, &mut phase).await
+            } else {
+                let conn = ctx.h1.serve_connection(io, service);
+                drive_connection(conn, http1::Connection::graceful_shutdown, &mut phase).await
+            }
+        };
+        tokio::pin!(serve);
+        match tokio::time::timeout(ctx.request_head_timeout, &mut serve).await {
+            Ok(result) => Some(result),
+            Err(_) if started.load(Ordering::Relaxed) => Some(serve.await),
+            Err(_) => None,
+        }
+    };
+    match result {
+        None => {
+            tracing::debug!(listener = %kind, peer = %peer, "no request before the request-head timeout; closing");
+            // Send close_notify while the socket is writable. A stalled peer
+            // must not keep its connection slot waiting for the alert to flush.
+            let _ = tokio::time::timeout(Duration::ZERO, tls.shutdown()).await;
+        }
+        Some(Err(e)) => {
+            tracing::debug!(listener = %kind, peer = %peer, error = %e, "connection ended with an error")
+        }
+        Some(Ok(())) => {}
+    }
+}
+
+async fn drive_connection<C>(
+    conn: C,
+    graceful_shutdown: fn(Pin<&mut C>),
+    phase: &mut watch::Receiver<Phase>,
+) -> Result<(), hyper::Error>
+where
+    C: Future<Output = Result<(), hyper::Error>>,
+{
     tokio::pin!(conn);
-    let first_request = tokio::time::sleep(ctx.request_head_timeout);
-    tokio::pin!(first_request);
     let mut draining = false;
     match *phase.borrow_and_update() {
         Phase::Running => {}
         Phase::Draining => {
             draining = true;
-            conn.as_mut().graceful_shutdown();
+            graceful_shutdown(conn.as_mut());
         }
-        Phase::Force => return,
+        Phase::Force => return Ok(()),
     }
     loop {
         tokio::select! {
-            r = conn.as_mut() => {
-                if let Err(e) = r {
-                    tracing::debug!(listener = %kind, peer = %peer, error = %e, "connection ended with an error");
-                }
-                break;
-            }
-            () = &mut first_request, if !started.load(Ordering::Relaxed) => {
-                if !started.load(Ordering::Relaxed) {
-                    tracing::debug!(listener = %kind, peer = %peer, "no request before the request-head timeout; closing");
-                    break;
-                }
-            }
+            r = conn.as_mut() => return r,
             changed = phase.changed() => {
                 if changed.is_err() {
                     break;
@@ -734,7 +798,7 @@ async fn serve_connection(
                 match *phase.borrow_and_update() {
                     Phase::Draining if !draining => {
                         draining = true;
-                        conn.as_mut().graceful_shutdown();
+                        graceful_shutdown(conn.as_mut());
                     }
                     Phase::Force => break,
                     _ => {}
@@ -742,6 +806,7 @@ async fn serve_connection(
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

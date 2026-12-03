@@ -77,3 +77,23 @@
 - name: blocked
   color: "5a5a5a"
   description: Waiting on another issue or a decision
+
+# Opt-in checks on disposable Windows runners.
+- name: recommend-pilot
+  color: "5319e7"
+  description: "Run the controlled Windows process-start recommendation pilot"
+- name: catalogue-pilot
+  color: "406b78"
+  description: Collect public Windows application inventory in the hosted package jobs
+- name: etw-pilot
+  color: "166b57"
+  description: Collect native process-monitor acceptance evidence on disposable Windows runners
+- name: diagnostics-pilot
+  color: "166b57"
+  description: Test live diagnostics with the installed signed CLI on a disposable Windows runner
+- name: installed-update-pilot
+  color: "166b57"
+  description: Test signed self-update commit and rollback on separate disposable Windows runners
+- name: audit-enforce-pilot
+  color: "166b57"
+  description: Compare Audit predictions with observed Enforce launches on disposable x64 Windows

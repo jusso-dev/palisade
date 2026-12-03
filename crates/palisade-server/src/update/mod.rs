@@ -7,14 +7,16 @@
 //! assigns devices to staged rollout rings (`canary`, `early`, `broad`),
 //! enforces `max_concurrent_pct` and `max_per_hour` throttling, tracks the
 //! last 20 update history entries per device, halts active rollouts immediately
-//! when an incoming report trips a health gate, and promotes rings when an
-//! operator or external scheduler invokes [`MemoryUpdateStore::evaluate_promotion`]
-//! (or `POST /dev/v1/updates/rollouts/{id}/evaluate`), advancing at most one
-//! ring per call once soak time and health criteria are met.
+//! when an incoming report trips a health gate, and evaluates ring promotion
+//! when an update-capable device checks in or an operator requests evaluation.
+//! Each evaluation advances at most one ring, after soak time, outstanding
+//! reservations and health criteria have been checked.
 
 #![forbid(unsafe_code)]
 
+mod persistence;
 pub mod routes;
+pub(crate) mod source;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -126,7 +128,7 @@ impl RingSchedule {
 pub struct HealthGate {
     /// Hours a ring must soak before automatic promotion.
     pub soak_hours: u32,
-    /// Minimum devices that must report [`UpdateState::Succeeded`] before promotion.
+    /// Minimum distinct devices that must succeed since the last cohort expansion.
     pub min_succeeded: usize,
     /// Maximum allowed failure/rollback share in basis points (`0..=10_000`; 500 = 5%).
     pub max_failure_rate_bps: u16,
@@ -249,6 +251,7 @@ pub struct DeviceRolloutState {
 /// A verified release bundle stored on the server for serving to agents.
 #[derive(Clone, Debug)]
 pub struct StoredRelease {
+    manifest_sha256: Sha256Hex,
     /// Parsed manifest fields.
     pub manifest: UpdateManifest,
     /// Raw signed manifest JSON bytes (served verbatim on `/v1/update/manifest`).
@@ -314,7 +317,7 @@ pub enum PromotionOutcome {
         /// Why the gate failed.
         reason: String,
     },
-    /// Still waiting for soak time or minimum successful devices.
+    /// Waiting for soak time, minimum successes, or outstanding reservations.
     Soaking {
         /// Remaining soak seconds (`0` once elapsed).
         remaining_secs: u64,
@@ -333,6 +336,8 @@ pub enum PromotionOutcome {
 /// Outcome of recording an agent's [`UpdateReport`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportOutcome {
+    /// True when this observation added a history entry.
+    pub recorded: bool,
     /// Whether the report matched an active rollout for the target version.
     pub matched_rollout: Option<Uuid7>,
     /// If the report tripped a health gate, the halt reason.
@@ -342,6 +347,8 @@ pub struct ReportOutcome {
 /// Errors returned by [`MemoryUpdateStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateStoreError {
+    /// Reading or committing rollout decisions failed.
+    Persistence(String),
     /// Configuration or input validation failed.
     InvalidConfig(&'static str),
     /// The update root failed parsing or size validation.
@@ -361,6 +368,7 @@ pub enum UpdateStoreError {
 impl fmt::Display for UpdateStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Persistence(msg) => write!(f, "update decision storage: {msg}"),
             Self::InvalidConfig(msg) => f.write_str(msg),
             Self::InvalidRoot(msg) => write!(f, "invalid update root: {msg}"),
             Self::NoRoot => f.write_str("no update root has been published"),
@@ -374,14 +382,16 @@ impl fmt::Display for UpdateStoreError {
 
 impl std::error::Error for UpdateStoreError {}
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Reservation {
-    offered_at: Timestamp,
-    reported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    running_version: Option<AgentVersion>,
+    last_activity_at: Timestamp,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct RolloutRecord {
+    manifest_sha256: Sha256Hex,
     id: Uuid7,
     tenant: TenantId,
     target_version: AgentVersion,
@@ -391,6 +401,7 @@ struct RolloutRecord {
     ring: RolloutRing,
     percent: u8,
     ring_started_at: Timestamp,
+    successes_before_expansion: usize,
     status: RolloutStatus,
     schedule: RingSchedule,
     health_gate: HealthGate,
@@ -402,6 +413,67 @@ struct RolloutRecord {
 }
 
 impl RolloutRecord {
+    fn release_available(&self, releases: &Releases) -> bool {
+        releases
+            .get(&(self.target_version, arch_key(self.arch)))
+            .is_some_and(|release| release.manifest_sha256 == self.manifest_sha256)
+    }
+
+    fn evaluate_promotion(&mut self, now: Timestamp) -> PromotionOutcome {
+        if self.status != RolloutStatus::Active {
+            return PromotionOutcome::NotActive {
+                status: self.status.clone(),
+            };
+        }
+        if let Some(reason) = self.check_health_gate_failure() {
+            self.status = RolloutStatus::Halted {
+                reason: reason.clone(),
+            };
+            return PromotionOutcome::Halted { reason };
+        }
+        let (total_succeeded, _, _) = self.counts();
+        let succeeded = total_succeeded.saturating_sub(self.successes_before_expansion);
+        let remaining_micros = self.remaining_soak_micros(now);
+        self.reclaim_stale_offers(now);
+        if remaining_micros > 0
+            || succeeded < self.health_gate.min_succeeded
+            || !self.in_flight.is_empty()
+        {
+            let remaining_secs = remaining_micros.unsigned_abs().div_ceil(1_000_000);
+            return PromotionOutcome::Soaking {
+                remaining_secs,
+                succeeded,
+                min_succeeded: self.health_gate.min_succeeded,
+            };
+        }
+        if let Some(next_ring) = self.ring.next() {
+            let next_percent = self.schedule.percent_for(next_ring);
+            if next_percent > self.percent
+                || self.group_rings.values().any(|&ring| ring == next_ring)
+            {
+                self.successes_before_expansion = total_succeeded;
+            }
+            self.ring = next_ring;
+            self.percent = next_percent;
+            self.ring_started_at = now;
+            PromotionOutcome::Promoted {
+                ring: next_ring,
+                percent: self.percent,
+            }
+        } else {
+            self.status = RolloutStatus::Completed;
+            PromotionOutcome::Completed
+        }
+    }
+
+    fn remaining_soak_micros(&self, now: Timestamp) -> i64 {
+        let required_micros = i64::from(self.health_gate.soak_hours).saturating_mul(HOUR_MICROS);
+        let elapsed_micros = now
+            .unix_micros()
+            .saturating_sub(self.ring_started_at.unix_micros());
+        required_micros.saturating_sub(elapsed_micros).max(0)
+    }
+
     fn counts(&self) -> (usize, usize, usize) {
         let mut succeeded = 0usize;
         let mut rolled_back = 0usize;
@@ -489,7 +561,7 @@ impl RolloutRecord {
             .saturating_mul(1_000_000);
         let now_us = now.unix_micros();
         self.in_flight.retain(|_, res| {
-            res.reported || now_us.saturating_sub(res.offered_at.unix_micros()) < ttl_micros
+            now_us.saturating_sub(res.last_activity_at.unix_micros()) < ttl_micros
         });
     }
 
@@ -513,12 +585,17 @@ const fn arch_key(arch: Arch) -> u8 {
 #[derive(Default)]
 struct Inner {
     root: Option<(UpdateRoot, Vec<u8>)>,
-    releases: BTreeMap<(AgentVersion, u8), StoredRelease>,
-    rollouts: BTreeMap<(TenantId, Uuid7), RolloutRecord>,
-    /// Tracks which rollout issued an offer for `(tenant, device, target_version)`
-    /// until the device reports a terminal state.
-    active_offers: BTreeMap<(TenantId, HostId, AgentVersion), Uuid7>,
-    history: BTreeMap<(TenantId, HostId), VecDeque<UpdateHistoryEntry>>,
+    releases: Releases,
+    decisions: persistence::Backend,
+}
+
+type Releases = BTreeMap<(AgentVersion, u8), StoredRelease>;
+
+#[derive(Default, Serialize, Deserialize)]
+struct Decisions {
+    rollouts: BTreeMap<Uuid7, RolloutRecord>,
+    active_offers: BTreeMap<HostId, BTreeMap<AgentVersion, Uuid7>>,
+    history: BTreeMap<HostId, VecDeque<UpdateHistoryEntry>>,
 }
 
 /// Context for deciding whether to offer an update to a checking-in device.
@@ -561,8 +638,9 @@ pub struct CreateRollout {
     pub group_rings: BTreeMap<Uuid7, RolloutRing>,
 }
 
-/// In-memory store managing verified update releases, staged rollouts,
-/// throttling, health gates and per-device update history (#66).
+/// Verified release cache and rollout decisions (#66). The default store is
+/// ephemeral. The development server opens a durable decision backend and
+/// repopulates the release cache from its verified source at startup.
 #[derive(Default)]
 pub struct MemoryUpdateStore {
     inner: Mutex<Inner>,
@@ -574,14 +652,55 @@ impl fmt::Debug for MemoryUpdateStore {
         f.debug_struct("MemoryUpdateStore")
             .field("has_root", &inner.root.is_some())
             .field("releases", &inner.releases.len())
-            .field("rollouts", &inner.rollouts.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl MemoryUpdateStore {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Opens durable rollout decisions and loads the signed releases named by the operator.
+    /// The source must match the update root in the ceremony-signed trust set.
+    ///
+    /// # Errors
+    ///
+    /// Fails on unreadable storage or source, or a mismatched root.
+    pub fn open_verified(
+        state: &std::path::Path,
+        source: &std::path::Path,
+        expected: UpdateRootPointer,
+        now: Timestamp,
+    ) -> Result<Self, String> {
+        let store = Self::open(state).map_err(|e| e.to_string())?;
+        if source::load(&store, source, now)? != expected {
+            return Err("configured update source differs from ceremony update root".into());
+        }
+        Ok(store)
+    }
+
+    pub(crate) fn open(path: &std::path::Path) -> Result<Self, UpdateStoreError> {
+        Ok(Self {
+            inner: Mutex::new(Inner {
+                decisions: persistence::Backend::open(path)?,
+                ..Inner::default()
+            }),
+        })
+    }
+
+    fn change<T>(
+        &self,
+        tenant: TenantId,
+        apply: impl FnOnce(&mut Decisions, &Releases) -> T,
+    ) -> Result<T, UpdateStoreError> {
+        let mut inner = self.lock();
+        let Inner {
+            decisions,
+            releases,
+            ..
+        } = &mut *inner;
+        decisions.change(tenant, |state| apply(state, releases))
     }
 
     /// Publishes an `UpdateRoot` document after verifying it against `pointer`.
@@ -664,6 +783,7 @@ impl MemoryUpdateStore {
             key,
             StoredRelease {
                 manifest: manifest.clone(),
+                manifest_sha256: palisade_proto::comms::repo::content_sha256(&manifest_bytes),
                 manifest_bytes: Arc::from(manifest_bytes),
                 package_bytes: Arc::from(package_bytes),
             },
@@ -720,87 +840,319 @@ impl MemoryUpdateStore {
                 "canary_percent is 0 with min_succeeded > 0 and no canary group assigned",
             ));
         }
-        let mut inner = self.lock();
-        if inner.rollouts.contains_key(&(req.tenant, req.id)) {
-            return Err(UpdateStoreError::InvalidState("rollout ID already exists"));
-        }
-        let Some(rel) = inner
-            .releases
-            .get(&(req.target_version, arch_key(req.arch)))
-        else {
-            return Err(UpdateStoreError::ReleaseNotFound);
-        };
-        let channel = rel.manifest.channel;
-        let min_from_version = rel.manifest.min_from_version;
-        let record = RolloutRecord {
-            id: req.id,
-            tenant: req.tenant,
-            target_version: req.target_version,
-            min_from_version,
-            arch: req.arch,
-            channel,
-            ring: RolloutRing::Canary,
-            percent: req.schedule.percent_for(RolloutRing::Canary),
-            ring_started_at: now,
-            status: RolloutStatus::Active,
-            schedule: req.schedule,
-            health_gate: req.health_gate,
-            throttle: req.throttle,
-            group_rings: req.group_rings,
-            devices: BTreeMap::new(),
-            in_flight: BTreeMap::new(),
-            recent_offers: VecDeque::new(),
-        };
-        let summary = record.summary();
-        inner.rollouts.insert((req.tenant, req.id), record);
-        Ok(summary)
+        self.change(req.tenant, |inner, releases| {
+            if inner.rollouts.contains_key(&req.id) {
+                return Err(UpdateStoreError::InvalidState("rollout ID already exists"));
+            }
+            let Some(rel) = releases.get(&(req.target_version, arch_key(req.arch))) else {
+                return Err(UpdateStoreError::ReleaseNotFound);
+            };
+            let channel = rel.manifest.channel;
+            let min_from_version = rel.manifest.min_from_version;
+            let record = RolloutRecord {
+                manifest_sha256: rel.manifest_sha256,
+                id: req.id,
+                tenant: req.tenant,
+                target_version: req.target_version,
+                min_from_version,
+                arch: req.arch,
+                channel,
+                ring: RolloutRing::Canary,
+                percent: req.schedule.percent_for(RolloutRing::Canary),
+                ring_started_at: now,
+                successes_before_expansion: 0,
+                status: RolloutStatus::Active,
+                schedule: req.schedule,
+                health_gate: req.health_gate,
+                throttle: req.throttle,
+                group_rings: req.group_rings,
+                devices: BTreeMap::new(),
+                in_flight: BTreeMap::new(),
+                recent_offers: VecDeque::new(),
+            };
+            let summary = record.summary();
+            inner.rollouts.insert(req.id, record);
+            Ok(summary)
+        })?
     }
 
     /// Lists all rollouts for `tenant`.
-    #[must_use]
-    pub fn list_rollouts(&self, tenant: TenantId) -> Vec<RolloutSummary> {
-        self.lock()
-            .rollouts
-            .iter()
-            .filter(|((t, _), _)| *t == tenant)
-            .map(|(_, r)| r.summary())
-            .collect()
+    pub fn list_rollouts(&self, tenant: TenantId) -> Result<Vec<RolloutSummary>, UpdateStoreError> {
+        self.lock().decisions.read(tenant, |state| {
+            state
+                .rollouts
+                .values()
+                .map(RolloutRecord::summary)
+                .collect()
+        })
     }
 
-    /// Reads one rollout for `tenant`.
-    #[must_use]
-    pub fn rollout(&self, tenant: TenantId, id: Uuid7) -> Option<RolloutSummary> {
-        self.lock()
-            .rollouts
-            .get(&(tenant, id))
-            .map(RolloutRecord::summary)
+    /// Reads one rollout for `tenant`, or returns [`UpdateStoreError::RolloutNotFound`].
+    pub fn rollout(&self, tenant: TenantId, id: Uuid7) -> Result<RolloutSummary, UpdateStoreError> {
+        self.lock().decisions.read(tenant, |state| {
+            state
+                .rollouts
+                .get(&id)
+                .map(RolloutRecord::summary)
+                .ok_or(UpdateStoreError::RolloutNotFound)
+        })?
     }
 
-    /// Computes an [`UpdateOffer`] for a checking-in device, enforcing ring
-    /// membership (group assignment or stable percentage hash),
-    /// `min_from_version` / no-downgrade eligibility, `max_concurrent_pct`, and
-    /// `max_per_hour` throttling (#66).
-    #[must_use]
-    pub fn offer_for_device(&self, ctx: &DeviceOfferContext) -> Option<UpdateOffer> {
-        let mut inner = self.lock();
+    /// Reserves capacity and evaluates eligible rollouts atomically.
+    pub fn offer_for_device(
+        &self,
+        ctx: &DeviceOfferContext,
+    ) -> Result<Option<UpdateOffer>, UpdateStoreError> {
+        self.change(ctx.tenant, |state, releases| {
+            state.offer(ctx, releases, None)
+        })
+    }
+
+    /// Checks the device's committed reservation and both currently verified releases.
+    pub(crate) fn matches_recovery_offer(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        scope: &palisade_proto::pki::unlock::recovery::RecoveryScope,
+    ) -> Result<bool, UpdateStoreError> {
+        use palisade_proto::pki::unlock::recovery::{RecoveryRelease, rollout_transaction};
+        let inner = self.lock();
+        inner.decisions.read(tenant, |state| {
+            let assigned = state
+                .active_offers
+                .get(&device)
+                .and_then(|offers| offers.get(&scope.source.version))
+                .and_then(|id| state.rollouts.get(id));
+            assigned.is_some_and(|r| {
+                r.status == RolloutStatus::Active
+                    && r.arch == scope.arch
+                    && r.in_flight.get(&device).and_then(|res| res.running_version)
+                        == Some(scope.destination.version)
+                    && rollout_transaction(r.id, device) == scope.transaction
+                    && r.release_available(&inner.releases)
+            }) && [scope.source, scope.destination].iter().all(|release| {
+                inner
+                    .releases
+                    .get(&(release.version, arch_key(scope.arch)))
+                    .is_some_and(|r| RecoveryRelease::from(&r.manifest) == *release)
+            })
+        })
+    }
+
+    /// Records one observation and applies its health gate in the same commit.
+    pub fn record_report(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        report: &UpdateReport,
+        now: Timestamp,
+    ) -> Result<ReportOutcome, UpdateStoreError> {
+        self.change(tenant, |state, _| state.report(device, report, now))
+    }
+
+    /// Commit a heartbeat's report, promotion and reservation before replying.
+    pub(crate) fn check_in(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        now: Timestamp,
+        report: Option<&UpdateReport>,
+        ctx: Option<&DeviceOfferContext>,
+    ) -> Result<(Option<ReportOutcome>, Option<UpdateOffer>), UpdateStoreError> {
+        if ctx.is_none() && report.is_none() {
+            return Ok((None, None));
+        }
+        self.change(tenant, |state, releases| {
+            let outcome = report.map(|r| state.report(device, r, now));
+            // A failed report identifies only its version. Until the device
+            // acknowledges this reply, its retry could otherwise count as a
+            // failure of a newly assigned rollout for the same version.
+            let failed_version = report
+                .filter(|r| r.state == UpdateState::Failed)
+                .map(|r| r.version);
+            let offer = ctx.and_then(|c| state.offer(c, releases, failed_version));
+            (outcome, offer)
+        })
+    }
+
+    /// Evaluates soak duration and health gates on `rollout_id`, automatically
+    /// promoting `canary -> early -> broad -> completed` or halting on failure.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateStoreError::RolloutNotFound`] if the rollout does not exist.
+    pub fn evaluate_promotion(
+        &self,
+        tenant: TenantId,
+        rollout_id: Uuid7,
+        now: Timestamp,
+    ) -> Result<PromotionOutcome, UpdateStoreError> {
+        self.change(tenant, |inner, releases| {
+            let Some(rollout) = inner.rollouts.get_mut(&rollout_id) else {
+                return Err(UpdateStoreError::RolloutNotFound);
+            };
+            if rollout.status == RolloutStatus::Active && !rollout.release_available(releases) {
+                return Err(UpdateStoreError::ReleaseNotFound);
+            }
+            Ok(rollout.evaluate_promotion(now))
+        })?
+    }
+
+    /// Pauses an active rollout.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateStoreError::RolloutNotFound`] or [`UpdateStoreError::InvalidState`].
+    pub fn pause_rollout(
+        &self,
+        tenant: TenantId,
+        rollout_id: Uuid7,
+    ) -> Result<RolloutSummary, UpdateStoreError> {
+        self.change(tenant, |inner, _| {
+            let Some(rollout) = inner.rollouts.get_mut(&rollout_id) else {
+                return Err(UpdateStoreError::RolloutNotFound);
+            };
+            if rollout.status != RolloutStatus::Active {
+                return Err(UpdateStoreError::InvalidState(
+                    "only an active rollout can be paused",
+                ));
+            }
+            rollout.status = RolloutStatus::Paused;
+            Ok(rollout.summary())
+        })?
+    }
+
+    /// Resumes a paused rollout.
+    ///
+    /// If reports recorded while paused tripped the health gate, the rollout
+    /// transitions directly to [`RolloutStatus::Halted`] and returns
+    /// [`UpdateStoreError::InvalidState`].
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateStoreError::RolloutNotFound`] or [`UpdateStoreError::InvalidState`].
+    pub fn resume_rollout(
+        &self,
+        tenant: TenantId,
+        rollout_id: Uuid7,
+    ) -> Result<RolloutSummary, UpdateStoreError> {
+        self.change(tenant, |inner, _| {
+            let Some(rollout) = inner.rollouts.get_mut(&rollout_id) else {
+                return Err(UpdateStoreError::RolloutNotFound);
+            };
+            if rollout.status != RolloutStatus::Paused {
+                return Err(UpdateStoreError::InvalidState(
+                    "only a paused rollout can be resumed",
+                ));
+            }
+            if let Some(reason) = rollout.check_health_gate_failure() {
+                rollout.status = RolloutStatus::Halted { reason };
+                return Err(UpdateStoreError::InvalidState(
+                    "rollout failed health gate while paused and has been halted",
+                ));
+            }
+            rollout.status = RolloutStatus::Active;
+            Ok(rollout.summary())
+        })?
+    }
+
+    /// Manually halts a rollout with `reason`.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateStoreError::RolloutNotFound`] or [`UpdateStoreError::InvalidState`].
+    pub fn halt_rollout(
+        &self,
+        tenant: TenantId,
+        rollout_id: Uuid7,
+        reason: String,
+    ) -> Result<RolloutSummary, UpdateStoreError> {
+        self.change(tenant, |inner, _| {
+            let Some(rollout) = inner.rollouts.get_mut(&rollout_id) else {
+                return Err(UpdateStoreError::RolloutNotFound);
+            };
+            if rollout.status == RolloutStatus::Completed {
+                return Err(UpdateStoreError::InvalidState(
+                    "a completed rollout cannot be halted",
+                ));
+            }
+            rollout.status = RolloutStatus::Halted { reason };
+            Ok(rollout.summary())
+        })?
+    }
+
+    /// Returns the last [`MAX_DEVICE_HISTORY`] update reports recorded for `device`.
+    pub fn device_history(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+    ) -> Result<Vec<UpdateHistoryEntry>, UpdateStoreError> {
+        self.lock().decisions.read(tenant, |state| {
+            state
+                .history
+                .get(&device)
+                .map(|q| q.iter().cloned().collect())
+                .unwrap_or_default()
+        })
+    }
+}
+
+impl Decisions {
+    fn offer(
+        &mut self,
+        ctx: &DeviceOfferContext,
+        releases: &Releases,
+        failed_version: Option<AgentVersion>,
+    ) -> Option<UpdateOffer> {
+        // Evaluate before testing ring membership: the first heartbeat from a
+        // wider ring after the soak can receive the offer in this response.
+        for rollout in self.rollouts.values_mut().filter(|r| {
+            r.release_available(releases)
+                && r.arch == ctx.arch
+                && r.status == RolloutStatus::Active
+                && r.remaining_soak_micros(ctx.now) == 0
+        }) {
+            rollout.evaluate_promotion(ctx.now);
+        }
+        // Reports identify a version, not a rollout. While a reservation
+        // exists, a competing rollout of the same version cannot take it.
+        let assigned = self.active_offers.get(&ctx.device);
+        if let Some(offers) = assigned {
+            for owner in offers.values() {
+                if let Some(r) = self.rollouts.get_mut(owner) {
+                    r.reclaim_stale_offers(ctx.now);
+                }
+            }
+        }
         // Pick the highest target version among active rollouts matching tenant + arch
         // where the device can legally upgrade (min_from_version <= running < target).
-        let candidate_key = inner
+        let candidate_key = self
             .rollouts
             .iter()
-            .filter(|((t, _), r)| {
-                *t == ctx.tenant
+            .filter(|(_, r)| {
+                r.release_available(releases)
                     && r.arch == ctx.arch
                     && r.status == RolloutStatus::Active
                     && ctx.running_version >= r.min_from_version
+                    && Some(r.target_version) != failed_version
                     && ctx.running_version < r.target_version
                     && r.device_eligible(ctx.device, ctx.group)
+            })
+            .filter(|(id, r)| {
+                assigned
+                    .and_then(|offers| offers.get(&r.target_version))
+                    .is_none_or(|owner| {
+                        owner == *id
+                            || !self.rollouts.get(owner).is_some_and(|previous| {
+                                previous.in_flight.contains_key(&ctx.device)
+                            })
+                    })
             })
             .max_by_key(|(_, r)| r.target_version)
             .map(|(k, _)| *k)?;
 
         let offer = {
-            let rollout = inner.rollouts.get_mut(&candidate_key)?;
+            let rollout = self.rollouts.get_mut(&candidate_key)?;
             // Devices that already completed or failed this rollout are not re-offered.
             if let Some(st) = rollout.devices.get(&ctx.device)
                 && matches!(
@@ -816,12 +1168,8 @@ impl MemoryUpdateStore {
             // Devices already granted an in-flight offer keep receiving it without
             // consuming an extra concurrency or hourly quota slot.
             if let Some(res) = rollout.in_flight.get_mut(&ctx.device) {
-                res.offered_at = ctx.now;
-                UpdateOffer {
-                    version: rollout.target_version,
-                    rollout: rollout.id,
-                    percent: rollout.percent,
-                }
+                res.last_activity_at = ctx.now;
+                res.running_version = Some(ctx.running_version);
             } else {
                 // Enforce max_concurrent_pct against fleet_size (100 means uncapped).
                 if rollout.throttle.max_concurrent_pct < 100 {
@@ -851,73 +1199,93 @@ impl MemoryUpdateStore {
                 rollout.in_flight.insert(
                     ctx.device,
                     Reservation {
-                        offered_at: ctx.now,
-                        reported: false,
+                        running_version: Some(ctx.running_version),
+                        last_activity_at: ctx.now,
                     },
                 );
                 rollout.recent_offers.push_back(ctx.now);
-                UpdateOffer {
-                    version: rollout.target_version,
-                    rollout: rollout.id,
-                    percent: rollout.percent,
-                }
+            }
+            // The agent also checks the percentage locally. A group admitted
+            // explicitly is already eligible, irrespective of its hash bucket.
+            let assigned_group = ctx
+                .group
+                .is_some_and(|group| rollout.group_rings.contains_key(&group));
+            UpdateOffer {
+                version: rollout.target_version,
+                rollout: rollout.id,
+                percent: if assigned_group { 100 } else { rollout.percent },
             }
         };
-        inner
-            .active_offers
-            .insert((ctx.tenant, ctx.device, offer.version), offer.rollout);
+        self.active_offers
+            .entry(ctx.device)
+            .or_default()
+            .insert(offer.version, offer.rollout);
         Some(offer)
     }
 
-    /// Records an agent's [`UpdateReport`], appends it to the device's bounded
-    /// update history (last [`MAX_DEVICE_HISTORY`]), and immediately halts any
-    /// active rollout whose health gate fails.
-    ///
-    /// Reports are only attributed to the exact rollout that previously issued
-    /// an offer to `(tenant, device, report.version)`; unsolicited reports are
-    /// kept in per-device history without mutating any rollout's state.
-    pub fn record_report(
-        &self,
-        tenant: TenantId,
-        device: HostId,
-        report: &UpdateReport,
-        now: Timestamp,
-    ) -> ReportOutcome {
-        let mut inner = self.lock();
+    fn clear_offer(&mut self, device: HostId, version: AgentVersion) {
+        if let Some(offers) = self.active_offers.get_mut(&device) {
+            offers.remove(&version);
+            if offers.is_empty() {
+                self.active_offers.remove(&device);
+            }
+        }
+    }
+
+    fn report(&mut self, device: HostId, report: &UpdateReport, now: Timestamp) -> ReportOutcome {
         let entry = UpdateHistoryEntry {
             version: report.version,
             state: report.state,
             reason: report.reason.as_ref().map(|r| r.as_str().to_owned()),
             at: now,
         };
-        let hist = inner.history.entry((tenant, device)).or_default();
+        let rollout_id = self
+            .active_offers
+            .get(&device)
+            .and_then(|offers| offers.get(&report.version))
+            .copied();
+        let terminal = matches!(
+            report.state,
+            UpdateState::Succeeded | UpdateState::RolledBack | UpdateState::Failed
+        );
+        let hist = self.history.entry(device).or_default();
+        // Check-in retries carry no report ID. Compare the last observation
+        // within its rollout so a new assignment can record the same state.
+        let same_observation = hist.back().is_some_and(|last| {
+            last.version == entry.version
+                && last.state == entry.state
+                && last.reason == entry.reason
+        });
+        let already_recorded = rollout_id.is_none_or(|id| {
+            self.rollouts
+                .get(&id)
+                .and_then(|r| r.devices.get(&device))
+                .is_some_and(|last| last.state == entry.state && last.reason == entry.reason)
+        });
+        if same_observation && already_recorded {
+            return ReportOutcome {
+                matched_rollout: rollout_id,
+                halted_reason: None,
+                recorded: false,
+            };
+        }
         if hist.len() >= MAX_DEVICE_HISTORY {
             hist.pop_front();
         }
         hist.push_back(entry);
-
-        let Some(rollout_id) = inner
-            .active_offers
-            .get(&(tenant, device, report.version))
-            .copied()
-        else {
+        let Some(rollout_id) = rollout_id else {
             return ReportOutcome {
+                recorded: true,
                 matched_rollout: None,
                 halted_reason: None,
             };
         };
 
-        let terminal = matches!(
-            report.state,
-            UpdateState::Succeeded | UpdateState::RolledBack | UpdateState::Failed
-        );
-
         let halted_reason = {
-            let Some(rollout) = inner.rollouts.get_mut(&(tenant, rollout_id)) else {
-                inner
-                    .active_offers
-                    .remove(&(tenant, device, report.version));
+            let Some(rollout) = self.rollouts.get_mut(&rollout_id) else {
+                self.clear_offer(device, report.version);
                 return ReportOutcome {
+                    recorded: true,
                     matched_rollout: None,
                     halted_reason: None,
                 };
@@ -937,10 +1305,10 @@ impl MemoryUpdateStore {
                 rollout
                     .in_flight
                     .entry(device)
-                    .and_modify(|res| res.reported = true)
+                    .and_modify(|res| res.last_activity_at = now)
                     .or_insert(Reservation {
-                        offered_at: now,
-                        reported: true,
+                        running_version: None,
+                        last_activity_at: now,
                     });
             }
 
@@ -959,162 +1327,14 @@ impl MemoryUpdateStore {
         };
 
         if terminal {
-            inner
-                .active_offers
-                .remove(&(tenant, device, report.version));
+            self.clear_offer(device, report.version);
         }
 
         ReportOutcome {
+            recorded: true,
             matched_rollout: Some(rollout_id),
             halted_reason,
         }
-    }
-
-    /// Evaluates soak duration and health gates on `rollout_id`, automatically
-    /// promoting `canary -> early -> broad -> completed` or halting on failure.
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateStoreError::RolloutNotFound`] if the rollout does not exist.
-    pub fn evaluate_promotion(
-        &self,
-        tenant: TenantId,
-        rollout_id: Uuid7,
-        now: Timestamp,
-    ) -> Result<PromotionOutcome, UpdateStoreError> {
-        let mut inner = self.lock();
-        let Some(rollout) = inner.rollouts.get_mut(&(tenant, rollout_id)) else {
-            return Err(UpdateStoreError::RolloutNotFound);
-        };
-        if rollout.status != RolloutStatus::Active {
-            return Ok(PromotionOutcome::NotActive {
-                status: rollout.status.clone(),
-            });
-        }
-        if let Some(reason) = rollout.check_health_gate_failure() {
-            rollout.status = RolloutStatus::Halted {
-                reason: reason.clone(),
-            };
-            return Ok(PromotionOutcome::Halted { reason });
-        }
-        let (succeeded, _, _) = rollout.counts();
-        let required_micros = i64::from(rollout.health_gate.soak_hours).saturating_mul(HOUR_MICROS);
-        let elapsed_micros = now
-            .unix_micros()
-            .saturating_sub(rollout.ring_started_at.unix_micros());
-        if elapsed_micros < required_micros || succeeded < rollout.health_gate.min_succeeded {
-            let remaining_micros =
-                u64::try_from(required_micros.saturating_sub(elapsed_micros).max(0))
-                    .unwrap_or(u64::MAX);
-            let remaining_secs = remaining_micros.div_ceil(1_000_000);
-            return Ok(PromotionOutcome::Soaking {
-                remaining_secs,
-                succeeded,
-                min_succeeded: rollout.health_gate.min_succeeded,
-            });
-        }
-        if let Some(next_ring) = rollout.ring.next() {
-            rollout.ring = next_ring;
-            rollout.percent = rollout.schedule.percent_for(next_ring);
-            rollout.ring_started_at = now;
-            Ok(PromotionOutcome::Promoted {
-                ring: next_ring,
-                percent: rollout.percent,
-            })
-        } else {
-            rollout.status = RolloutStatus::Completed;
-            Ok(PromotionOutcome::Completed)
-        }
-    }
-
-    /// Pauses an active rollout.
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateStoreError::RolloutNotFound`] or [`UpdateStoreError::InvalidState`].
-    pub fn pause_rollout(
-        &self,
-        tenant: TenantId,
-        rollout_id: Uuid7,
-    ) -> Result<RolloutSummary, UpdateStoreError> {
-        let mut inner = self.lock();
-        let Some(rollout) = inner.rollouts.get_mut(&(tenant, rollout_id)) else {
-            return Err(UpdateStoreError::RolloutNotFound);
-        };
-        if rollout.status != RolloutStatus::Active {
-            return Err(UpdateStoreError::InvalidState(
-                "only an active rollout can be paused",
-            ));
-        }
-        rollout.status = RolloutStatus::Paused;
-        Ok(rollout.summary())
-    }
-
-    /// Resumes a paused rollout.
-    ///
-    /// If reports recorded while paused tripped the health gate, the rollout
-    /// transitions directly to [`RolloutStatus::Halted`] and returns
-    /// [`UpdateStoreError::InvalidState`].
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateStoreError::RolloutNotFound`] or [`UpdateStoreError::InvalidState`].
-    pub fn resume_rollout(
-        &self,
-        tenant: TenantId,
-        rollout_id: Uuid7,
-    ) -> Result<RolloutSummary, UpdateStoreError> {
-        let mut inner = self.lock();
-        let Some(rollout) = inner.rollouts.get_mut(&(tenant, rollout_id)) else {
-            return Err(UpdateStoreError::RolloutNotFound);
-        };
-        if rollout.status != RolloutStatus::Paused {
-            return Err(UpdateStoreError::InvalidState(
-                "only a paused rollout can be resumed",
-            ));
-        }
-        if let Some(reason) = rollout.check_health_gate_failure() {
-            rollout.status = RolloutStatus::Halted { reason };
-            return Err(UpdateStoreError::InvalidState(
-                "rollout failed health gate while paused and has been halted",
-            ));
-        }
-        rollout.status = RolloutStatus::Active;
-        Ok(rollout.summary())
-    }
-
-    /// Manually halts a rollout with `reason`.
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateStoreError::RolloutNotFound`] or [`UpdateStoreError::InvalidState`].
-    pub fn halt_rollout(
-        &self,
-        tenant: TenantId,
-        rollout_id: Uuid7,
-        reason: String,
-    ) -> Result<RolloutSummary, UpdateStoreError> {
-        let mut inner = self.lock();
-        let Some(rollout) = inner.rollouts.get_mut(&(tenant, rollout_id)) else {
-            return Err(UpdateStoreError::RolloutNotFound);
-        };
-        if rollout.status == RolloutStatus::Completed {
-            return Err(UpdateStoreError::InvalidState(
-                "a completed rollout cannot be halted",
-            ));
-        }
-        rollout.status = RolloutStatus::Halted { reason };
-        Ok(rollout.summary())
-    }
-
-    /// Returns the last [`MAX_DEVICE_HISTORY`] update reports recorded for `device`.
-    #[must_use]
-    pub fn device_history(&self, tenant: TenantId, device: HostId) -> Vec<UpdateHistoryEntry> {
-        self.lock()
-            .history
-            .get(&(tenant, device))
-            .map(|q| q.iter().cloned().collect())
-            .unwrap_or_default()
     }
 }
 
@@ -1199,8 +1419,13 @@ mod tests {
         publish_signed_test_release(&store, "0.2.0", Arch::X86_64, b"fake-msi-payload-0.2.0");
 
         let canary_group = uuid(50);
-        let mut group_rings = BTreeMap::new();
-        group_rings.insert(canary_group, RolloutRing::Canary);
+        let early_group = uuid(51);
+        let broad_group = uuid(52);
+        let group_rings = BTreeMap::from([
+            (canary_group, RolloutRing::Canary),
+            (early_group, RolloutRing::Early),
+            (broad_group, RolloutRing::Broad),
+        ]);
 
         let rollout_id = uuid(2);
         store
@@ -1228,35 +1453,41 @@ mod tests {
             )
             .unwrap();
 
-        // 10 canary devices receive the offer and report Succeeded.
-        for i in 1..=10u8 {
-            let dev = HostId(uuid(100 + i));
-            let offer = store
-                .offer_for_device(&DeviceOfferContext {
-                    tenant,
-                    device: dev,
-                    group: Some(canary_group),
-                    running_version: running,
-                    arch: Arch::X86_64,
-                    fleet_size: 100,
-                    now: ts(10),
-                })
-                .expect("canary device should receive offer");
-            assert_eq!(offer.version, target);
-            assert_eq!(offer.rollout, rollout_id);
-            let outcome = store.record_report(
-                tenant,
-                dev,
-                &UpdateReport {
-                    version: target,
-                    state: UpdateState::Succeeded,
-                    reason: None,
-                },
-                ts(60),
-            );
-            assert_eq!(outcome.matched_rollout, Some(rollout_id));
-            assert!(outcome.halted_reason.is_none());
-        }
+        let report_cohort = |group, first: u8, at| {
+            for i in 1..=10u8 {
+                let dev = HostId(uuid(first + i));
+                let offer = store
+                    .offer_for_device(&DeviceOfferContext {
+                        tenant,
+                        device: dev,
+                        group: Some(group),
+                        running_version: running,
+                        arch: Arch::X86_64,
+                        fleet_size: 100,
+                        now: ts(at),
+                    })
+                    .unwrap()
+                    .expect("eligible cohort should receive offer");
+                assert!(in_rollout(dev, offer.rollout, offer.percent));
+                assert_eq!(offer.version, target);
+                assert_eq!(offer.rollout, rollout_id);
+                let outcome = store
+                    .record_report(
+                        tenant,
+                        dev,
+                        &UpdateReport {
+                            version: target,
+                            state: UpdateState::Succeeded,
+                            reason: None,
+                        },
+                        ts(at),
+                    )
+                    .unwrap();
+                assert_eq!(outcome.matched_rollout, Some(rollout_id));
+                assert!(outcome.halted_reason.is_none());
+            }
+        };
+        report_cohort(canary_group, 100, 60);
 
         // Before 24h soak finishes, stays in Soaking.
         let early_eval = store
@@ -1264,35 +1495,35 @@ mod tests {
             .unwrap();
         assert!(matches!(early_eval, PromotionOutcome::Soaking { .. }));
 
-        // After 24h soak, promotes Canary -> Early (25%).
-        let promoted = store
-            .evaluate_promotion(tenant, rollout_id, ts(24 * 3600))
-            .unwrap();
-        assert_eq!(
-            promoted,
-            PromotionOutcome::Promoted {
-                ring: RolloutRing::Early,
-                percent: 25
-            }
-        );
-
-        // After another 24h soak, promotes Early -> Broad (100%).
-        let broad = store
-            .evaluate_promotion(tenant, rollout_id, ts(48 * 3600))
-            .unwrap();
-        assert_eq!(
-            broad,
-            PromotionOutcome::Promoted {
-                ring: RolloutRing::Broad,
-                percent: 100
-            }
-        );
-
-        // After final 24h soak, rollout completes.
-        let completed = store
-            .evaluate_promotion(tenant, rollout_id, ts(72 * 3600))
-            .unwrap();
-        assert_eq!(completed, PromotionOutcome::Completed);
+        // An already updated canary keeps checking in. Its heartbeat advances
+        // at most one ring after each soak, without consuming a new offer.
+        let heartbeat = |hours: i64| {
+            assert!(
+                store
+                    .offer_for_device(&DeviceOfferContext {
+                        tenant,
+                        device: HostId(uuid(101)),
+                        group: Some(canary_group),
+                        running_version: target,
+                        arch: Arch::X86_64,
+                        fleet_size: 100,
+                        now: ts(hours * 3600),
+                    })
+                    .unwrap()
+                    .is_none()
+            );
+            store.rollout(tenant, rollout_id).unwrap()
+        };
+        assert_eq!(heartbeat(23).ring, RolloutRing::Canary);
+        assert_eq!(heartbeat(24).ring, RolloutRing::Early);
+        assert_eq!(heartbeat(24).ring, RolloutRing::Early);
+        // Retrying canaries cannot vouch for a wider stage.
+        assert_eq!(heartbeat(48).ring, RolloutRing::Early);
+        report_cohort(early_group, 110, 48 * 3600);
+        assert_eq!(heartbeat(48).ring, RolloutRing::Broad);
+        assert_eq!(heartbeat(72).status, RolloutStatus::Active);
+        report_cohort(broad_group, 120, 72 * 3600);
+        assert_eq!(heartbeat(72).status, RolloutStatus::Completed);
     }
 
     #[test]
@@ -1341,18 +1572,21 @@ mod tests {
                     fleet_size: 10,
                     now: ts(1),
                 })
+                .unwrap()
                 .is_some()
         );
-        let outcome = store.record_report(
-            tenant,
-            dev1,
-            &UpdateReport {
-                version: target,
-                state: UpdateState::RolledBack,
-                reason: Some(Text::new("ETW session failed during commit").unwrap()),
-            },
-            ts(120),
-        );
+        let outcome = store
+            .record_report(
+                tenant,
+                dev1,
+                &UpdateReport {
+                    version: target,
+                    state: UpdateState::RolledBack,
+                    reason: Some(Text::new("ETW session failed during commit").unwrap()),
+                },
+                ts(120),
+            )
+            .unwrap();
         assert!(outcome.halted_reason.is_some());
 
         // No further devices receive the broken rollout, and promotion is blocked.
@@ -1367,6 +1601,7 @@ mod tests {
                     fleet_size: 10,
                     now: ts(125),
                 })
+                .unwrap()
                 .is_none()
         );
         let eval = store
@@ -1428,40 +1663,44 @@ mod tests {
         };
 
         // First 2 devices admitted concurrently (10% of 20 = 2).
-        assert!(store.offer_for_device(&ctx(d1, 1)).is_some());
-        assert!(store.offer_for_device(&ctx(d2, 2)).is_some());
+        assert!(store.offer_for_device(&ctx(d1, 1)).unwrap().is_some());
+        assert!(store.offer_for_device(&ctx(d2, 2)).unwrap().is_some());
         // Third blocked by max_concurrent_pct while d1 & d2 are in-flight.
-        assert!(store.offer_for_device(&ctx(d3, 3)).is_none());
+        assert!(store.offer_for_device(&ctx(d3, 3)).unwrap().is_none());
         // Already in-flight d1 still receives its offer on retry.
-        assert!(store.offer_for_device(&ctx(d1, 4)).is_some());
+        assert!(store.offer_for_device(&ctx(d1, 4)).unwrap().is_some());
 
         // d1 finishes -> concurrency slot opens -> d3 admitted (3rd offer this hour).
-        store.record_report(
-            tenant,
-            d1,
-            &UpdateReport {
-                version: target,
-                state: UpdateState::Succeeded,
-                reason: None,
-            },
-            ts(5),
-        );
-        assert!(store.offer_for_device(&ctx(d3, 6)).is_some());
+        store
+            .record_report(
+                tenant,
+                d1,
+                &UpdateReport {
+                    version: target,
+                    state: UpdateState::Succeeded,
+                    reason: None,
+                },
+                ts(5),
+            )
+            .unwrap();
+        assert!(store.offer_for_device(&ctx(d3, 6)).unwrap().is_some());
 
         // d2 finishes -> concurrency slot opens, BUT max_per_hour=3 blocks d4 until +1h.
-        store.record_report(
-            tenant,
-            d2,
-            &UpdateReport {
-                version: target,
-                state: UpdateState::Succeeded,
-                reason: None,
-            },
-            ts(7),
-        );
-        assert!(store.offer_for_device(&ctx(d4, 8)).is_none());
+        store
+            .record_report(
+                tenant,
+                d2,
+                &UpdateReport {
+                    version: target,
+                    state: UpdateState::Succeeded,
+                    reason: None,
+                },
+                ts(7),
+            )
+            .unwrap();
+        assert!(store.offer_for_device(&ctx(d4, 8)).unwrap().is_none());
         // After 1 hour elapses, d4 is admitted.
-        assert!(store.offer_for_device(&ctx(d4, 3602)).is_some());
+        assert!(store.offer_for_device(&ctx(d4, 3602)).unwrap().is_some());
     }
 
     #[test]
@@ -1472,18 +1711,20 @@ mod tests {
         let ver: AgentVersion = "0.2.0".parse().unwrap();
 
         for i in 0..25i64 {
-            store.record_report(
-                tenant,
-                dev,
-                &UpdateReport {
-                    version: ver,
-                    state: UpdateState::Downloading,
-                    reason: Some(Text::new(format!("step-{i}")).unwrap()),
-                },
-                ts(i),
-            );
+            store
+                .record_report(
+                    tenant,
+                    dev,
+                    &UpdateReport {
+                        version: ver,
+                        state: UpdateState::Downloading,
+                        reason: Some(Text::new(format!("step-{i}")).unwrap()),
+                    },
+                    ts(i),
+                )
+                .unwrap();
         }
-        let history = store.device_history(tenant, dev);
+        let history = store.device_history(tenant, dev).unwrap();
         assert_eq!(history.len(), MAX_DEVICE_HISTORY);
         assert_eq!(history.first().unwrap().reason.as_deref(), Some("step-5"));
         assert_eq!(history.last().unwrap().reason.as_deref(), Some("step-24"));
@@ -1651,6 +1892,7 @@ mod tests {
                     fleet_size: 2,
                     now: ts(1),
                 })
+                .unwrap()
                 .is_none()
         );
         assert!(
@@ -1664,6 +1906,7 @@ mod tests {
                     fleet_size: 2,
                     now: ts(1),
                 })
+                .unwrap()
                 .is_none()
         );
 
@@ -1679,6 +1922,7 @@ mod tests {
                     fleet_size: 2,
                     now: ts(10),
                 })
+                .unwrap()
                 .is_some()
         );
         // Before TTL expires, d_active is blocked.
@@ -1693,6 +1937,7 @@ mod tests {
                     fleet_size: 2,
                     now: ts(30),
                 })
+                .unwrap()
                 .is_none()
         );
         // After TTL expires, d_stale's reservation is reclaimed and d_active is admitted.
@@ -1707,19 +1952,22 @@ mod tests {
                     fleet_size: 2,
                     now: ts(71),
                 })
+                .unwrap()
                 .is_some()
         );
-        // Once d_active reports Downloading, its slot is NOT reclaimed even past TTL.
-        store.record_report(
-            tenant,
-            d_active,
-            &UpdateReport {
-                version: target,
-                state: UpdateState::Downloading,
-                reason: None,
-            },
-            ts(72),
-        );
+        // Progress reports refresh the reservation TTL so active downloads keep holding the slot.
+        store
+            .record_report(
+                tenant,
+                d_active,
+                &UpdateReport {
+                    version: target,
+                    state: UpdateState::Downloading,
+                    reason: None,
+                },
+                ts(100),
+            )
+            .unwrap();
         assert!(
             store
                 .offer_for_device(&DeviceOfferContext {
@@ -1729,9 +1977,26 @@ mod tests {
                     running_version: "0.2.0".parse().unwrap(),
                     arch: Arch::X86_64,
                     fleet_size: 2,
-                    now: ts(500),
+                    now: ts(150),
                 })
+                .unwrap()
                 .is_none()
+        );
+        // Once a non-terminal device stops reporting past TTL, its stale reservation is reclaimed
+        // so silent/decommissioned devices cannot stall the rollout indefinitely.
+        assert!(
+            store
+                .offer_for_device(&DeviceOfferContext {
+                    tenant,
+                    device: d_waiter,
+                    group: None,
+                    running_version: "0.2.0".parse().unwrap(),
+                    arch: Arch::X86_64,
+                    fleet_size: 2,
+                    now: ts(161),
+                })
+                .unwrap()
+                .is_some()
         );
 
         // max_concurrent_pct == 100 bypasses the concurrency cap even when fleet_size == 1.
@@ -1774,6 +2039,7 @@ mod tests {
                         fleet_size: 1,
                         now: ts(10),
                     })
+                    .unwrap()
                     .is_some()
             );
         }
@@ -1833,19 +2099,24 @@ mod tests {
         let dev_unsolicited = HostId(uuid(96));
 
         // Unsolicited report is stored in device history only and never mutates any rollout.
-        let unsolicited = store.record_report(
-            tenant,
-            dev_unsolicited,
-            &UpdateReport {
-                version: target,
-                state: UpdateState::RolledBack,
-                reason: Some(Text::new("unsolicited").unwrap()),
-            },
-            ts(5),
-        );
+        let unsolicited = store
+            .record_report(
+                tenant,
+                dev_unsolicited,
+                &UpdateReport {
+                    version: target,
+                    state: UpdateState::RolledBack,
+                    reason: Some(Text::new("unsolicited").unwrap()),
+                },
+                ts(5),
+            )
+            .unwrap();
         assert!(unsolicited.matched_rollout.is_none());
         assert!(unsolicited.halted_reason.is_none());
-        assert_eq!(store.device_history(tenant, dev_unsolicited).len(), 1);
+        assert_eq!(
+            store.device_history(tenant, dev_unsolicited).unwrap().len(),
+            1
+        );
         assert_eq!(
             store.rollout(tenant, x64_id).unwrap().status,
             RolloutStatus::Active
@@ -1866,20 +2137,23 @@ mod tests {
                 fleet_size: 10,
                 now: ts(10),
             })
+            .unwrap()
             .unwrap();
         assert_eq!(offer.rollout, x64_id);
         store.pause_rollout(tenant, x64_id).unwrap();
 
-        let reported = store.record_report(
-            tenant,
-            dev_x64,
-            &UpdateReport {
-                version: target,
-                state: UpdateState::RolledBack,
-                reason: Some(Text::new("rollback while paused").unwrap()),
-            },
-            ts(20),
-        );
+        let reported = store
+            .record_report(
+                tenant,
+                dev_x64,
+                &UpdateReport {
+                    version: target,
+                    state: UpdateState::RolledBack,
+                    reason: Some(Text::new("rollback while paused").unwrap()),
+                },
+                ts(20),
+            )
+            .unwrap();
         // Attributed strictly to x64_id (NOT arm_id even though arm_id > x64_id).
         assert_eq!(reported.matched_rollout, Some(x64_id));
         assert_eq!(store.rollout(tenant, arm_id).unwrap().rolled_back, 0);
@@ -1894,5 +2168,210 @@ mod tests {
             store.rollout(tenant, x64_id).unwrap().status,
             RolloutStatus::Halted { .. }
         ));
+    }
+
+    #[test]
+    fn canary_ring_of_ten_promotes_when_healthy_and_halts_on_broken_build_rollback() {
+        let store = MemoryUpdateStore::default();
+        let mut signer = SoftwareSigner::new();
+        let kid = signer
+            .generate(
+                KeyPurpose::UpdateSigning,
+                SignatureAlgorithm::EcdsaP384Sha384,
+            )
+            .unwrap();
+        let root = UpdateRoot::new(1, 1, vec![signer.public_key(&kid).unwrap()]).unwrap();
+        store
+            .set_root(root.encode().unwrap(), &root.pointer().unwrap())
+            .unwrap();
+        let tenant = TenantId(uuid(10));
+        let canary_group = uuid(20);
+        let early_group = uuid(21);
+
+        // 1. Good release 0.2.0: 10 canary devices update, commit cleanly, soak, and promote to Early.
+        let (m_good, pkg_good) = sign_release(
+            &signer,
+            &kid,
+            "0.2.0",
+            "0.1.0",
+            Arch::X86_64,
+            b"msi-good-0.2.0",
+        );
+        store.publish_release(m_good, pkg_good, ts(10)).unwrap();
+        let good_rollout = uuid(30);
+        let mut group_rings = BTreeMap::new();
+        group_rings.insert(canary_group, RolloutRing::Canary);
+        group_rings.insert(early_group, RolloutRing::Early);
+        store
+            .create_rollout(
+                CreateRollout {
+                    id: good_rollout,
+                    tenant,
+                    target_version: "0.2.0".parse().unwrap(),
+                    arch: Arch::X86_64,
+                    schedule: RingSchedule {
+                        canary_percent: 0,
+                        early_percent: 25,
+                        broad_percent: 100,
+                    },
+                    health_gate: HealthGate {
+                        soak_hours: 1,
+                        min_succeeded: 10,
+                        max_failure_rate_bps: 500,
+                        halt_on_any_rollback: true,
+                    },
+                    throttle: ThrottlePolicy {
+                        max_concurrent_pct: 100,
+                        max_per_hour: 0,
+                        offer_reservation_ttl_secs: 3600,
+                    },
+                    group_rings: group_rings.clone(),
+                },
+                ts(20),
+            )
+            .unwrap();
+
+        for i in 1u8..=10 {
+            let dev = HostId(uuid(100 + i));
+            let offer = store
+                .offer_for_device(&DeviceOfferContext {
+                    tenant,
+                    device: dev,
+                    group: Some(canary_group),
+                    running_version: "0.1.0".parse().unwrap(),
+                    arch: Arch::X86_64,
+                    fleet_size: 100,
+                    now: ts(30 + i64::from(i)),
+                })
+                .unwrap()
+                .expect("canary device must receive offer");
+            assert_eq!(offer.rollout, good_rollout);
+            let outcome = store
+                .record_report(
+                    tenant,
+                    dev,
+                    &UpdateReport {
+                        version: "0.2.0".parse().unwrap(),
+                        state: UpdateState::Succeeded,
+                        reason: Some(Text::new("committed: total=4200ms").unwrap()),
+                    },
+                    ts(100 + i64::from(i)),
+                )
+                .unwrap();
+            assert!(outcome.recorded);
+            assert!(outcome.halted_reason.is_none());
+            assert_eq!(store.device_history(tenant, dev).unwrap().len(), 1);
+        }
+        // Before 1h soak finishes, still Soaking.
+        assert!(matches!(
+            store
+                .evaluate_promotion(tenant, good_rollout, ts(20 + 1800))
+                .unwrap(),
+            PromotionOutcome::Soaking { succeeded: 10, .. }
+        ));
+        // After 1h soak, promotes Canary -> Early!
+        assert_eq!(
+            store
+                .evaluate_promotion(tenant, good_rollout, ts(20 + 3600))
+                .unwrap(),
+            PromotionOutcome::Promoted {
+                ring: RolloutRing::Early,
+                percent: 25,
+            }
+        );
+
+        // 2. Broken release 0.3.0: canary device rolls back within commit timeout -> rollout halts immediately!
+        let (m_bad, pkg_bad) = sign_release(
+            &signer,
+            &kid,
+            "0.3.0",
+            "0.1.0",
+            Arch::X86_64,
+            b"msi-bad-0.3.0",
+        );
+        store.publish_release(m_bad, pkg_bad, ts(4000)).unwrap();
+        let bad_rollout = uuid(31);
+        store
+            .create_rollout(
+                CreateRollout {
+                    id: bad_rollout,
+                    tenant,
+                    target_version: "0.3.0".parse().unwrap(),
+                    arch: Arch::X86_64,
+                    schedule: RingSchedule {
+                        canary_percent: 0,
+                        early_percent: 25,
+                        broad_percent: 100,
+                    },
+                    health_gate: HealthGate {
+                        soak_hours: 1,
+                        min_succeeded: 10,
+                        max_failure_rate_bps: 500,
+                        halt_on_any_rollback: true,
+                    },
+                    throttle: ThrottlePolicy {
+                        max_concurrent_pct: 100,
+                        max_per_hour: 0,
+                        offer_reservation_ttl_secs: 3600,
+                    },
+                    group_rings,
+                },
+                ts(4010),
+            )
+            .unwrap();
+        let canary_dev = HostId(uuid(101));
+        let offer_bad = store
+            .offer_for_device(&DeviceOfferContext {
+                tenant,
+                device: canary_dev,
+                group: Some(canary_group),
+                running_version: "0.2.0".parse().unwrap(),
+                arch: Arch::X86_64,
+                fleet_size: 100,
+                now: ts(4020),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(offer_bad.rollout, bad_rollout);
+        let rollback = store
+            .record_report(
+                tenant,
+                canary_dev,
+                &UpdateReport {
+                    version: "0.3.0".parse().unwrap(),
+                    state: UpdateState::RolledBack,
+                    reason: Some(Text::new("commit timed out: self-tests failed").unwrap()),
+                },
+                ts(4620),
+            )
+            .unwrap();
+        assert!(rollback.halted_reason.is_some());
+        assert!(matches!(
+            store.rollout(tenant, bad_rollout).unwrap().status,
+            RolloutStatus::Halted { .. }
+        ));
+        // Promotion is halted and no further devices receive offers.
+        assert!(matches!(
+            store
+                .evaluate_promotion(tenant, bad_rollout, ts(9000))
+                .unwrap(),
+            PromotionOutcome::NotActive {
+                status: RolloutStatus::Halted { .. }
+            }
+        ));
+        assert!(
+            store
+                .offer_for_device(&DeviceOfferContext {
+                    tenant,
+                    device: HostId(uuid(102)),
+                    group: Some(canary_group),
+                    running_version: "0.2.0".parse().unwrap(),
+                    arch: Arch::X86_64,
+                    fleet_size: 100,
+                    now: ts(4700),
+                })
+                .unwrap()
+                .is_none()
+        );
     }
 }

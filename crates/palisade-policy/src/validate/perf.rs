@@ -67,6 +67,28 @@ impl Validator {
                     ),
                 );
             }
+            if let Some(cap) = eff.cpu_hard_cap_pct.map(crate::model::CpuPercent::as_bp)
+                && cap < avg
+            {
+                let path = if perf.by_device_class.contains_key(&class) {
+                    format!(
+                        "/policy/perf/by_device_class/{}/cpu_hard_cap_pct",
+                        class.as_str()
+                    )
+                } else {
+                    "/policy/perf/cpu_hard_cap_pct".to_owned()
+                };
+                self.push(
+                    ErrorCode::SettingOutOfRange,
+                    &path,
+                    format!(
+                        "for device class `{}` effective cpu_hard_cap_pct ({:.2}%) is below cpu_avg_pct ({:.2}%)",
+                        class.as_str(),
+                        f64::from(cap) / 100.0,
+                        f64::from(avg) / 100.0,
+                    ),
+                );
+            }
             let soft = eff.memory_soft_mb.unwrap_or(def_soft);
             let hard = eff.memory_hard_mb.unwrap_or(def_hard);
             if hard <= soft {
@@ -98,6 +120,15 @@ impl Validator {
                 ErrorCode::SettingOutOfRange,
                 &format!("{base}/cpu_burst_pct"),
                 format!("cpu_burst_pct ({burst}%) must be at least cpu_avg_pct ({avg}%)"),
+            );
+        }
+        if let (Some(avg), Some(cap)) = (b.cpu_avg_pct, b.cpu_hard_cap_pct)
+            && cap < avg
+        {
+            self.push(
+                ErrorCode::SettingOutOfRange,
+                &format!("{base}/cpu_hard_cap_pct"),
+                format!("cpu_hard_cap_pct ({cap}%) must be at least cpu_avg_pct ({avg}%)"),
             );
         }
         if let Some(soft) = b.memory_soft_mb
@@ -596,6 +627,7 @@ mod tests {
             PerfBudgets {
                 cpu_avg_pct: Some("8".parse().unwrap()),
                 cpu_burst_pct: Some("4".parse().unwrap()),
+                cpu_hard_cap_pct: None,
                 memory_soft_mb: Some(500),
                 memory_hard_mb: Some(400),
                 io_read_mbps_background: Some(20_000),
@@ -615,6 +647,48 @@ mod tests {
         soft_only.policy.perf.memory_soft_mb = Some(400);
         let errs = soft_only.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.code == ErrorCode::SettingOutOfRange));
+    }
+
+    #[test]
+    fn cpu_hard_cap_pct_validates_against_cpu_avg_pct() {
+        let mut ok = PolicyBuilder::new().build();
+        ok.policy.perf.cpu_hard_cap_pct = Some("30".parse().unwrap());
+        ok.policy.perf.by_device_class.insert(
+            PerfDeviceClass::Server,
+            PerfBudgets {
+                cpu_hard_cap_pct: Some("15".parse().unwrap()),
+                ..PerfBudgets::default()
+            },
+        );
+        assert!(ok.validate().is_ok());
+
+        // Below workstation default cpu_avg_pct (1%).
+        let mut too_low = PolicyBuilder::new().build();
+        too_low.policy.perf.cpu_hard_cap_pct = Some("0.5".parse().unwrap());
+        let errs = too_low.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.code == ErrorCode::SettingOutOfRange
+                    && e.path.contains("cpu_hard_cap_pct"))
+        );
+
+        // Explicitly below block's cpu_avg_pct.
+        let mut block_low = PolicyBuilder::new().build();
+        block_low.policy.perf.by_device_class.insert(
+            PerfDeviceClass::Server,
+            PerfBudgets {
+                cpu_avg_pct: Some("5".parse().unwrap()),
+                cpu_burst_pct: Some("10".parse().unwrap()),
+                cpu_hard_cap_pct: Some("4".parse().unwrap()),
+                ..PerfBudgets::default()
+            },
+        );
+        let errs = block_low.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.code == ErrorCode::SettingOutOfRange
+                    && e.path.contains("cpu_hard_cap_pct"))
+        );
     }
 
     #[test]

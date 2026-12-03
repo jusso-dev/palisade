@@ -101,6 +101,22 @@ pub struct CheckInReport {
     pub arch: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "16")]
     pub update_report: ::core::option::Option<UpdateReport>,
+    #[prost(string, optional, tag = "17")]
+    pub confirmed_cli_lockout_reset: ::core::option::Option<
+        ::prost::alloc::string::String,
+    >,
+    #[prost(string, optional, tag = "18")]
+    pub confirmed_release_nonce: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "19")]
+    pub server_roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(uint64, optional, tag = "20")]
+    pub health_version: ::core::option::Option<u64>,
+    #[prost(message, optional, tag = "21")]
+    pub health_delta: ::core::option::Option<HealthDelta>,
+    #[prost(string, optional, tag = "22")]
+    pub smbios_uuid: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "23")]
+    pub macs: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -130,7 +146,7 @@ pub struct PolicySectionHashes {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ModeReport {
     #[prost(string, tag = "1")]
     pub mode: ::prost::alloc::string::String,
@@ -140,6 +156,30 @@ pub struct ModeReport {
     pub until: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(bool, tag = "4")]
     pub time_box_held: bool,
+    #[prost(message, optional, tag = "5")]
+    pub class_defaults: ::core::option::Option<ClassDefaults>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClassDefaults {
+    #[prost(uint64, tag = "1")]
+    pub policy_version: u64,
+    #[prost(string, tag = "2")]
+    pub bundle_hash: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "3")]
+    pub modes: ::prost::alloc::vec::Vec<ClassMode>,
+    #[prost(string, optional, tag = "4")]
+    pub next_change_at: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClassMode {
+    #[prost(string, tag = "1")]
+    pub object_type: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub mode: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -155,6 +195,83 @@ pub struct HealthDetail {
     pub subsystems: ::prost::alloc::vec::Vec<SubsystemHealth>,
     #[prost(message, optional, tag = "5")]
     pub native_policies: ::core::option::Option<NativePolicyInventory>,
+    #[prost(message, optional, tag = "6")]
+    pub selftest: ::core::option::Option<SelftestSummary>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SelftestSummary {
+    #[prost(string, tag = "1")]
+    pub ran_at: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub overall: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "3")]
+    pub checks: ::prost::alloc::vec::Vec<SelftestCheck>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SelftestCheck {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub status: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "3")]
+    pub message: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(uint32, tag = "4")]
+    pub duration_ms: u32,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HealthDelta {
+    #[prost(uint64, tag = "1")]
+    pub base_version: u64,
+    #[prost(uint64, tag = "2")]
+    pub version: u64,
+    #[prost(string, optional, tag = "3")]
+    pub state: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "4")]
+    pub protection: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "5")]
+    pub degraded_reasons: ::core::option::Option<DegradedReasons>,
+    #[prost(message, repeated, tag = "6")]
+    pub subsystems_changed: ::prost::alloc::vec::Vec<SubsystemHealth>,
+    #[prost(string, repeated, tag = "7")]
+    pub subsystems_removed: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "8")]
+    pub native_policies: ::core::option::Option<NativePolicyPatch>,
+    #[prost(message, optional, tag = "9")]
+    pub selftest: ::core::option::Option<SelftestPatch>,
+}
+/// An absent list preserves the previous reasons. A present, empty list clears them.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DegradedReasons {
+    #[prost(string, repeated, tag = "1")]
+    pub reasons: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct NativePolicyPatch {
+    #[prost(string, tag = "1")]
+    pub op: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: ::core::option::Option<NativePolicyInventory>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SelftestPatch {
+    #[prost(string, tag = "1")]
+    pub op: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: ::core::option::Option<SelftestSummary>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -248,6 +365,16 @@ pub struct CheckInReply {
     pub revoked_unlock_nonces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "8")]
     pub update_offer: ::core::option::Option<UpdateOffer>,
+    #[prost(string, optional, tag = "9")]
+    pub cli_lockout_reset_id: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "10")]
+    pub release_command: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bool, tag = "11")]
+    pub resync_health: bool,
+    #[prost(uint64, tag = "12")]
+    pub revocation_version: u64,
+    #[prost(bool, tag = "13")]
+    pub quarantined: bool,
 }
 /// The validated repository command union from the JSON contract. Required
 /// fields depend on the type and are checked before dispatch on both transports.
@@ -277,6 +404,9 @@ pub struct RepositoryCommand {
     #[prost(string, optional, tag = "8")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_by: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "9")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_prefix: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PolicyRequest {}
@@ -341,6 +471,67 @@ pub struct InventoryReceipt {
     pub complete: bool,
     #[prost(bool, tag = "4")]
     pub resync_required: bool,
+}
+/// Signed server commands (#62): end-to-end signed payloads verified against
+/// the tenant trust set before execution, with explicit acknowledgements.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommandRequest {}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommandSignature {
+    #[prost(string, tag = "1")]
+    pub kid: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub alg: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub sig: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CommandEnvelope {
+    #[prost(string, tag = "1")]
+    pub payload: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "2")]
+    pub signatures: ::prost::alloc::vec::Vec<CommandSignature>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CommandBatch {
+    #[prost(message, repeated, tag = "1")]
+    pub commands: ::prost::alloc::vec::Vec<CommandEnvelope>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommandAck {
+    #[prost(string, tag = "1")]
+    pub command_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub status: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub acknowledged_at: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "4")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CommandAckBatch {
+    #[prost(message, repeated, tag = "1")]
+    pub acks: ::prost::alloc::vec::Vec<CommandAck>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommandAckReceipt {
+    #[prost(uint32, tag = "1")]
+    pub acknowledged: u32,
+    #[prost(uint32, tag = "2")]
+    pub unknown: u32,
 }
 /// Generated client implementations.
 pub mod agent_service_client {
@@ -537,6 +728,55 @@ pub mod agent_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        pub async fn get_commands(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CommandRequest>,
+        ) -> std::result::Result<tonic::Response<super::CommandBatch>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = crate::comms::strict::StrictCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/palisade.agent.v1.AgentService/GetCommands",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("palisade.agent.v1.AgentService", "GetCommands"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        pub async fn ack_commands(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CommandAckBatch>,
+        ) -> std::result::Result<
+            tonic::Response<super::CommandAckReceipt>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = crate::comms::strict::StrictCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/palisade.agent.v1.AgentService/AckCommands",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("palisade.agent.v1.AgentService", "AckCommands"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
         pub async fn stream_push(
             &mut self,
             request: impl tonic::IntoRequest<super::Subscribe>,
@@ -597,6 +837,17 @@ pub mod agent_service_server {
             request: tonic::Request<super::UploadBatch>,
         ) -> std::result::Result<
             tonic::Response<super::InventoryReceipt>,
+            tonic::Status,
+        >;
+        async fn get_commands(
+            &self,
+            request: tonic::Request<super::CommandRequest>,
+        ) -> std::result::Result<tonic::Response<super::CommandBatch>, tonic::Status>;
+        async fn ack_commands(
+            &self,
+            request: tonic::Request<super::CommandAckBatch>,
+        ) -> std::result::Result<
+            tonic::Response<super::CommandAckReceipt>,
             tonic::Status,
         >;
         /// Server streaming response type for the StreamPush method.
@@ -893,6 +1144,96 @@ pub mod agent_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = UploadInventorySvc(inner);
+                        let codec = crate::comms::strict::StrictCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/palisade.agent.v1.AgentService/GetCommands" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetCommandsSvc<T: AgentService>(pub Arc<T>);
+                    impl<
+                        T: AgentService,
+                    > tonic::server::UnaryService<super::CommandRequest>
+                    for GetCommandsSvc<T> {
+                        type Response = super::CommandBatch;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::CommandRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as AgentService>::get_commands(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetCommandsSvc(inner);
+                        let codec = crate::comms::strict::StrictCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/palisade.agent.v1.AgentService/AckCommands" => {
+                    #[allow(non_camel_case_types)]
+                    struct AckCommandsSvc<T: AgentService>(pub Arc<T>);
+                    impl<
+                        T: AgentService,
+                    > tonic::server::UnaryService<super::CommandAckBatch>
+                    for AckCommandsSvc<T> {
+                        type Response = super::CommandAckReceipt;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::CommandAckBatch>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as AgentService>::ack_commands(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = AckCommandsSvc(inner);
                         let codec = crate::comms::strict::StrictCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

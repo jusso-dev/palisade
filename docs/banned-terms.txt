@@ -81,3 +81,8 @@ allow testdata/os-corpus/windows-arm64.jsonl Native version resources, installer
 allow .github/scripts/collect-windows-pilot.ps1 The uninstall registry key and runtime registry type namespaces must match Windows exactly for the opt-in catalogue pilot (#78)
 allow .github/scripts/server-core-2022.image Exact upstream registry and digest for the Windows Server Core acceptance guest (#68)
 allow crates/palisade-agent/src/policy_cache/windows-os-publisher.txt Exact certificate publisher for the operating system image baseline.
+allow testdata/os-corpus/trust-source-signers.json Exact PE product name and certificate common name recorded for the native OS corpus (#77).
+allow crates/palisade-cli/src/os_ids.rs Windows uninstall registry key paths for offline software inventory enumeration, which the OS matches byte for byte (#73).
+allow packaging/eventlog/Palisade-Agent.man Windows Event Log instrumentation manifest XML namespace required verbatim by wevtutil (#56, #220).
+allow crates/palisade-vmtest/src/os_ids.rs Windows autounattend.xml schema namespaces, setup component names, and OS event-log channel names matched byte for byte (#26).
+allow crates/palisade-server/tests/fixtures/recommend/windows-2022-sources.json Exact certificate subjects, package identifiers and upstream source URLs for the frozen native inventory comparison (#74)

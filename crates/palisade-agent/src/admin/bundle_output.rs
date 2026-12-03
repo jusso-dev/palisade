@@ -29,22 +29,7 @@ impl<'a> BundleOutput<'a> {
     }
 
     pub(super) fn read_log(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
-        let file = std::fs::File::open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "not a regular log file",
-            ));
-        }
-        let limit = self.remaining as u64;
-        if metadata.len() > limit {
-            return Ok(None);
-        }
-        // Rotation can append more data between metadata() and reading EOF.
-        let mut bytes = Vec::new();
-        file.take(limit + 1).read_to_end(&mut bytes)?;
-        Ok((bytes.len() <= self.remaining).then_some(bytes))
+        read_log(path, self.remaining)
     }
 
     pub(super) fn write(&mut self, name: &str, text: &str) -> Result<(), String> {
@@ -103,4 +88,23 @@ impl<'a> BundleOutput<'a> {
             self.skip_for_limit(&name);
         }
     }
+}
+
+pub(super) fn read_log(path: &Path, remaining: usize) -> io::Result<Option<Vec<u8>>> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular log file",
+        ));
+    }
+    let limit = remaining as u64;
+    if metadata.len() > limit {
+        return Ok(None);
+    }
+    // Rotation can append more data between metadata() and reading EOF.
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= remaining).then_some(bytes))
 }

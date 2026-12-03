@@ -130,6 +130,43 @@ fn group_readable_key_is_refused() {
     assert!(err.contains("chmod 600"), "{err}");
 }
 
+#[cfg(unix)]
+#[test]
+fn check_config_rejects_a_key_fifo_without_a_writer() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let pki = pki("cli-key-fifo", &["localhost"]);
+    let path = write_config(&pki, &config_body(1, 2, ""));
+    std::fs::remove_file(&pki.server_key).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pki.server_key)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut child = Command::new(BIN)
+        .args(["check-config", "-c"])
+        .arg(path)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("checking the TLS key waited for a FIFO writer");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not a regular file"), "{err}");
+}
+
 #[test]
 fn missing_config_is_a_usage_error() {
     let (code, _, err) = run(&["check-config"], &[]);

@@ -160,6 +160,26 @@ pub fn set_log_level(level: LogLevel) -> bool {
     true
 }
 
+/// Temporarily raises the agent log level (globally or for one subsystem) for
+/// `duration_secs` (clamped to `1..=86400`), reverting automatically at expiry (#67).
+pub fn set_temporary_log_level(
+    level: LogLevel,
+    subsystem: Option<String>,
+    duration_secs: u32,
+) -> bool {
+    let Some(handle) = LOG_LEVEL.get() else {
+        return false;
+    };
+    let duration = Duration::from_secs(u64::from(duration_secs.clamp(1, 86_400)));
+    let _ = handle.set_temporary_override(
+        level_filter(level),
+        subsystem,
+        duration,
+        std::time::Instant::now(),
+    );
+    true
+}
+
 /// Routes panics to the log, with a backtrace. Panics inside subsystem tasks
 /// are then contained by the supervisor; this only records them.
 pub fn install_panic_hook() {
@@ -178,11 +198,13 @@ pub fn install_panic_hook() {
     });
 }
 
-/// The `config` subsystem: holds the effective configuration and publishes
-/// every change of it.
+/// The `config` subsystem: holds the effective configuration (install-time
+/// file overlaid with policy-delivered agent settings, including `tamper.*`)
+/// and publishes every change of it.
 ///
-/// Other subsystems get a receiver from [`ConfigSubsystem::subscribe`] when
-/// they are registered, and declare a dependency on [`ConfigSubsystem::NAME`].
+/// Other subsystems get a receiver from [`ConfigSubsystem::subscribe`] or
+/// [`ConfigSubsystem::subscribe_effective`] when they are registered, and
+/// declare a dependency on [`ConfigSubsystem::NAME`].
 ///
 /// On [`HostEvent::ParamChange`] (the service's `PARAMCHANGE` control), it
 /// reads the configuration again from where it was first read: the same
@@ -190,12 +212,13 @@ pub fn install_panic_hook() {
 /// reload that fails keeps the current configuration and logs the error;
 /// it never falls back to the defaults, which could be weaker (ADR 0018).
 /// The log level applies at once. Runtime sizes apply at the next start.
-///
-/// The policy-delivered and local-override layers come with the policy
-/// cache (#61).
 #[derive(Debug)]
 pub struct ConfigSubsystem {
+    base: std::sync::Mutex<LoadedConfig>,
     current: watch::Sender<LoadedConfig>,
+    effective: watch::Sender<crate::settings::Effective>,
+    last_policy: std::sync::Mutex<Option<crate::settings::PolicySettings>>,
+    policy_cache: std::sync::Mutex<Option<Arc<crate::policy_cache::PolicyCache>>>,
 }
 
 impl ConfigSubsystem {
@@ -204,9 +227,24 @@ impl ConfigSubsystem {
 
     /// Wraps a loaded configuration.
     pub fn new(loaded: LoadedConfig) -> Self {
+        let eff = crate::settings::resolve(&loaded, None, None);
         Self {
+            base: std::sync::Mutex::new(loaded.clone()),
             current: watch::channel(loaded).0,
+            effective: watch::channel(eff).0,
+            last_policy: std::sync::Mutex::new(None),
+            policy_cache: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Attaches the live [`crate::policy_cache::PolicyCache`] so policy-delivered
+    /// settings (`tamper.level`, `tamper.config_read_level`, `advanced.*`) are
+    /// resolved automatically as bundles activate (#56, #220).
+    pub fn attach_policy_cache(&self, cache: Arc<crate::policy_cache::PolicyCache>) {
+        *self
+            .policy_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
     }
 
     /// The effective configuration now.
@@ -214,18 +252,98 @@ impl ConfigSubsystem {
         self.current.borrow().config.clone()
     }
 
+    /// The full resolved configuration, including layer sources and validated
+    /// advanced settings.
+    pub fn effective(&self) -> crate::settings::Effective {
+        self.effective.borrow().clone()
+    }
+
     /// A receiver that sees every change of the effective configuration.
     pub fn subscribe(&self) -> watch::Receiver<LoadedConfig> {
         self.current.subscribe()
     }
 
+    /// A receiver that sees every change of the full [`crate::settings::Effective`].
+    pub fn subscribe_effective(&self) -> watch::Receiver<crate::settings::Effective> {
+        self.effective.subscribe()
+    }
+
+    /// Applies policy-delivered [`palisade_policy::model::PolicySettings`] onto
+    /// the install-time configuration layer, publishing updates if anything
+    /// changed. Returns `true` when the effective configuration changed.
+    pub fn apply_policy(&self, policy: &palisade_policy::model::PolicySettings) -> bool {
+        let mapped = crate::settings::PolicySettings::from_policy(policy);
+        let base = self
+            .base
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let next_eff = crate::settings::resolve(&base, Some(&mapped), None);
+        *self
+            .last_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mapped);
+        if next_eff == *self.effective.borrow() {
+            return false;
+        }
+        let next_loaded = LoadedConfig {
+            config: next_eff.config.clone(),
+            source: base.source,
+        };
+        let previous = self.current.borrow().clone();
+        if next_loaded.config.log_level != previous.config.log_level {
+            set_log_level(next_loaded.config.log_level);
+        }
+        tracing::info!(
+            tamper_level = next_loaded.config.tamper.level.as_str(),
+            config_read_level = next_loaded.config.tamper.config_read_level,
+            "policy-delivered agent settings applied"
+        );
+        self.effective.send_replace(next_eff);
+        self.current.send_replace(next_loaded);
+        true
+    }
+
+    fn sync_from_policy_cache(&self) {
+        let cache = self
+            .policy_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cache) = cache {
+            let active = cache.current();
+            let snapshot = active.policy();
+            let settings = &snapshot.policy().document().policy.settings;
+            let _ = self.apply_policy(settings);
+        }
+    }
+
     /// Reads the configuration again and applies it if it loaded. Returns
     /// whether it changed.
     pub fn reload(&self) -> Result<bool, config::ConfigError> {
-        let source = self.current.borrow().source.clone();
-        let next = config::load(source.as_deref())?;
+        let source = self
+            .base
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .source
+            .clone();
+        let next_base = config::load(source.as_deref())?;
+        let policy = self
+            .last_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let next_eff = crate::settings::resolve(&next_base, policy.as_ref(), None);
+        let next = LoadedConfig {
+            config: next_eff.config.clone(),
+            source: next_base.source.clone(),
+        };
         let previous = self.current.borrow().clone();
-        if next == previous {
+        *self
+            .base
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_base;
+        if next == previous && next_eff == *self.effective.borrow() {
             return Ok(false);
         }
         if next.config.runtime != previous.config.runtime
@@ -241,9 +359,12 @@ impl ConfigSubsystem {
         tracing::info!(
             fail_mode = ?next.config.fail_mode,
             safe_mode_behaviour = ?next.config.safe_mode_behaviour,
+            tamper_level = next.config.tamper.level.as_str(),
+            config_read_level = next.config.tamper.config_read_level,
             log_level = ?next.config.log_level,
             "configuration reloaded"
         );
+        self.effective.send_replace(next_eff);
         self.current.send_replace(next);
         Ok(true)
     }
@@ -261,19 +382,25 @@ impl Subsystem for ConfigSubsystem {
     fn run(self: Arc<Self>, ctx: SubsystemContext) -> BoxFuture<Result<(), SubsystemError>> {
         Box::pin(async move {
             let mut events = ctx.host_events();
+            self.sync_from_policy_cache();
             {
                 let loaded = self.current.borrow();
                 tracing::info!(
                     source = %loaded.source.as_ref().map_or("built-in defaults".into(), |p| p.display().to_string()),
                     fail_mode = ?loaded.config.fail_mode,
                     safe_mode_behaviour = ?loaded.config.safe_mode_behaviour,
+                    tamper_level = loaded.config.tamper.level.as_str(),
+                    config_read_level = loaded.config.tamper.config_read_level,
                     "configuration loaded"
                 );
             }
             ctx.set_ready();
+            let mut policy_sync = tokio::time::interval(Duration::from_secs(5));
+            policy_sync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     _ = ctx.stopped() => return Ok(()),
+                    _ = policy_sync.tick() => self.sync_from_policy_cache(),
                     event = events.recv() => match event {
                         // A lagged receiver may have missed a reload request.
                         Ok(HostEvent::ParamChange) | Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -308,7 +435,7 @@ impl Subsystem for ConfigSubsystem {
 /// The service and console select the platform inventory in [`agent_supervisor_with`].
 pub fn builtin_subsystems(loaded: &LoadedConfig) -> Vec<Arc<dyn Subsystem>> {
     let inventory = InventorySubsystem::new(Default::default(), Arc::new(NoVolumes));
-    with_events(loaded, None, inventory, false)
+    with_events(loaded, None, inventory, false, None, |_| Vec::new())
 }
 
 /// The service and console use the platform inventory and attach the OS monitor
@@ -318,6 +445,8 @@ fn with_events(
     spool_dir: Option<std::path::PathBuf>,
     inventory: InventorySubsystem,
     monitor_os: bool,
+    guard: Option<Arc<crate::tamper::Guard>>,
+    extra: impl FnOnce(&Arc<crate::policy_cache::PolicyCache>) -> Vec<Arc<dyn Subsystem>>,
 ) -> Vec<Arc<dyn Subsystem>> {
     let config = Arc::new(ConfigSubsystem::new(loaded.clone()));
     let clock = Arc::new(ClockMonitor::new(SystemClock));
@@ -338,11 +467,12 @@ fn with_events(
         });
     let events = crate::pipeline::subsystem::EventPipeline::new(
         SystemClock,
-        spool_dir,
+        spool_dir.clone(),
         Arc::new(live_uploader.clone()),
     )
     .with_clock_jumps(clock.subscribe())
-    .with_server_time(server_time_rx);
+    .with_server_time(server_time_rx)
+    .with_time_sync(Arc::new(crate::platform::OsTimeSync));
     #[cfg(windows)]
     let events = events.with_native_channels(monitor_os, loaded.config.eventlog);
     let events = Arc::new(events);
@@ -363,23 +493,23 @@ fn with_events(
         }
     });
     let cache = Arc::new(cache);
+    events.attach_policy_cache(Arc::clone(&cache));
+    config.attach_policy_cache(Arc::clone(&cache));
     let diagnostics = Arc::new(diagnostics::DebugSource::new(&cache));
     if let Some(filter) = LOG_LEVEL.get() {
         filter.attach(Arc::clone(&diagnostics));
     }
-    let comms = crate::comms::config_from_env(|k| std::env::var(k).ok());
+    let comms = crate::comms::host_config(
+        &loaded.config,
+        &|k| std::env::var(k).ok(),
+        &crate::comms::installed_transport,
+    );
     let data_dir = crate::health::data_dir(|k| std::env::var(k).ok());
     let mut policy =
         crate::policy_cache::PolicyCacheSubsystem::new(Arc::clone(&cache), Arc::new(SystemClock))
             .with_reverify_interval(std::time::Duration::from_secs(u64::from(
                 loaded.config.policy.reverify_interval_secs,
             )));
-    if !matches!(&comms, Ok(Some(_)))
-        && let Some(dir) = &data_dir
-    {
-        policy = policy.with_offline_store(dir.clone(), loaded.config.clone());
-    }
-    let policy = Arc::new(policy);
     // Resource budgets (#65, #446): the device class from the platform profile
     // (#68) picks the defaults; the policy cache overrides them and supplies
     // validated performance exclusions.
@@ -388,31 +518,82 @@ fn with_events(
         crate::perf::governor::ResourceGovernor::for_platform(profile.device_class())
             .with_policy_cache(Arc::clone(&cache)),
     );
-    let inventory = Arc::new(inventory.with_live_budgets(
-        resources.decision(),
-        resources.io_bytes_per_sec(),
-        resources.exclusions(),
-    ));
+    let inventory = Arc::new(
+        inventory
+            .with_scan_cluster_shared_volumes(loaded.config.inventory.scan_cluster_shared_volumes)
+            .with_policy_cache(Arc::clone(&cache))
+            .with_live_budgets(
+                resources.decision(),
+                resources.io_bytes_per_sec(),
+                resources.exclusions(),
+            ),
+    );
     // The device's mode over time (#69, #447), from the running policy.
-    let mode_controller = Arc::new(crate::mode::ModeController::new(
-        Arc::new(SystemClock),
-        Arc::new(events.mode_sink()),
-    ));
+    let mode_controller = Arc::new(
+        crate::mode::ModeController::new(Arc::new(SystemClock), Arc::new(events.mode_sink()))
+            .with_baseline_flag(inventory.baseline_complete()),
+    );
+    if !matches!(&comms, Ok(Some(_)))
+        && let Some(dir) = &data_dir
+    {
+        policy = policy
+            .with_offline_store(dir.clone(), loaded.config.clone())
+            .with_offline_mode(mode_controller.clone());
+    }
+    let policy = Arc::new(policy);
+    let existing_files = inventory.files();
+    mode_controller.set_existing_at_install_source(Arc::new(move || {
+        existing_files.existing_at_install_candidates()
+    }));
     let mode = Arc::new(crate::mode::ModeSubsystem::new(
         Arc::clone(&mode_controller),
         Arc::clone(&cache),
     ));
     let nudge = Arc::new(tokio::sync::Notify::new());
+    let mut selftest_probe = crate::health::selftest::LocalSelftestProbe::offline(
+        Some(Arc::clone(&cache)),
+        data_dir.clone(),
+        std::env::var("PALISADE_SERVER").ok(),
+    );
+    selftest_probe.spool_dir = spool_dir;
+    #[cfg(windows)]
+    let monitor = monitor_os.then(|| {
+        let monitor = Arc::new(crate::telemetry::evaluating_monitor(
+            events.intake(),
+            Arc::clone(&cache),
+            Arc::clone(&mode_controller),
+        ));
+        let live = Arc::clone(&monitor);
+        selftest_probe.etw_hook = Some(Arc::new(move || live.etw_liveness()));
+        monitor
+    });
     let health = crate::health::subsystem::HealthSubsystem::new(
         Some(Arc::clone(&cache)),
         Arc::new(SystemClock),
         data_dir,
         Arc::clone(&nudge),
-    );
+    )
+    .with_selftest_probe(Arc::new(selftest_probe));
     #[cfg(windows)]
-    let health = health.with_native(native.clone());
-    let health = Arc::new(health);
-    let intake = events.intake();
+    let health = {
+        let eventlog_cfg = loaded.config.eventlog;
+        let audit_checker: crate::eventlog::audit_check::AuditConfigChecker = Arc::new(move || {
+            crate::eventlog::audit_check::evaluate_audit_config(
+                &crate::eventlog::audit_check::WindowsAuditPolicyReader,
+                &crate::platform::windows::WindowsRegistry,
+                &crate::eventlog::channel_mgmt::WindowsChannelConfigBackend,
+                &eventlog_cfg,
+            )
+        });
+        health
+            .with_native(native.clone())
+            .with_audit_check(audit_checker)
+    };
+    let health = Arc::new(if monitor_os {
+        health.watch_update_journal()
+    } else {
+        health
+    });
     let mut subsystems: Vec<Arc<dyn Subsystem>> = vec![
         config,
         clock,
@@ -423,19 +604,16 @@ fn with_events(
         mode,
         health,
     ];
-    if monitor_os {
-        subsystems.extend(crate::telemetry::evaluating_subsystems(
-            intake,
-            Arc::clone(&cache),
-            Arc::clone(&mode_controller),
-        ));
+    #[cfg(windows)]
+    if let Some(monitor) = monitor {
+        subsystems.push(monitor);
     }
-    // Server communication (#223, #62), when an install-time server URL is
-    // set. A bad value stops nothing else: it is logged and comms stays off.
+    // A configuration error disables comms while other subsystems keep running.
     match comms {
         Ok(Some(c)) => {
             let files = Arc::new(inventory.files());
             let comms = crate::comms::subsystem::CommsSubsystem::for_platform(c)
+                .with_diagnostics_config(loaded.clone())
                 .with_mode(mode_controller)
                 .with_files(Arc::clone(&files) as Arc<dyn crate::comms::repo::FileAccess>)
                 .with_inventory(files)
@@ -443,13 +621,17 @@ fn with_events(
                     loaded.config.tamper.config_read_level == 2,
                     loaded.config.policy,
                 )
-                .with_enrolling_cache(cache)
+                .with_enrolling_cache(Arc::clone(&cache))
                 .with_event_uploader(live_uploader)
                 .with_server_time(Arc::new(move |ts| {
                     diagnostics.server_time(ts, std::time::Instant::now());
                     let _ = server_time_tx.send(Some(ts));
                 }))
                 .nudged_by(nudge);
+            let comms = match guard {
+                Some(g) => comms.with_guard(g),
+                None => comms,
+            };
             #[cfg(windows)]
             let comms = comms.with_native(native);
             subsystems.push(Arc::new(comms));
@@ -459,6 +641,7 @@ fn with_events(
             tracing::error!(error = %e, "server communication is misconfigured; it stays off")
         }
     }
+    subsystems.extend(extra(&cache));
     subsystems
 }
 
@@ -581,12 +764,38 @@ pub fn agent_supervisor_with(
     loaded: &LoadedConfig,
     extra: Vec<Arc<dyn Subsystem>>,
 ) -> Result<Supervisor, SupervisorError> {
+    agent_supervisor_with_guard(loaded, extra, None)
+}
+
+/// [`agent_supervisor_with`], also wiring the concrete break-glass tamper
+/// [`crate::tamper::Guard`] into [`crate::comms::subsystem::CommsSubsystem`]
+/// so check-ins anchor trusted time, propagate unlock revocations, apply remote
+/// CLI lockout resets, and verify signed release commands (#222).
+pub fn agent_supervisor_with_guard(
+    loaded: &LoadedConfig,
+    extra: Vec<Arc<dyn Subsystem>>,
+    guard: Option<Arc<crate::tamper::Guard>>,
+) -> Result<Supervisor, SupervisorError> {
+    agent_supervisor_with_cache(loaded, guard, |_| extra)
+}
+
+pub(crate) fn agent_supervisor_with_cache(
+    loaded: &LoadedConfig,
+    guard: Option<Arc<crate::tamper::Guard>>,
+    extra: impl FnOnce(&Arc<crate::policy_cache::PolicyCache>) -> Vec<Arc<dyn Subsystem>>,
+) -> Result<Supervisor, SupervisorError> {
     let spool_dir = crate::pipeline::subsystem::spool_dir().unwrap_or_else(|e| {
         tracing::error!(error = %e, "no spool directory; events are kept in memory");
         None
     });
-    let mut subsystems = with_events(loaded, spool_dir, InventorySubsystem::for_platform(), true);
-    subsystems.extend(extra);
+    let subsystems = with_events(
+        loaded,
+        spool_dir,
+        InventorySubsystem::for_platform(),
+        true,
+        guard,
+        extra,
+    );
     supervisor_with(subsystems, loaded, boot::current())
 }
 
@@ -638,16 +847,49 @@ impl ConsoleSignals {
     }
 }
 
+/// Applies MSI install-time settings (`SKIP_ENROLL`, `LOGLEVEL`,
+/// `TELEMETRYLEVEL`) when no install-time `agent.toml` file overrides them.
+pub fn apply_install_settings(
+    loaded: &mut LoadedConfig,
+    settings: &crate::bootstrap::InstallSettings,
+) {
+    if loaded.source.is_some() {
+        return;
+    }
+    if settings.skip_enroll {
+        loaded.config.offline = true;
+    }
+    if let Some(level) = settings.log_level {
+        loaded.config.log_level = level;
+    }
+    if let Some(telemetry) = settings.telemetry_level {
+        loaded.config.telemetry_level = telemetry;
+    }
+}
+
 /// Loads configuration and starts logging. Errors are printed to standard
 /// error, since logging may not be set up yet.
 pub fn prepare(args: &Args) -> Result<LoadedConfig, ExitCode> {
     match config::load(args.config.as_deref()) {
         Ok(loaded) => {
+            #[cfg(windows)]
+            let loaded = {
+                let mut loaded = loaded;
+                if loaded.source.is_none()
+                    && let Ok((settings, _)) = crate::bootstrap::InstallSettings::read(
+                        &crate::platform::windows::WindowsRegistry,
+                    )
+                {
+                    apply_install_settings(&mut loaded, &settings);
+                }
+                loaded
+            };
             init_logging(
                 loaded.config.log_level,
                 open_log_file(loaded.config.log_files),
             );
             install_panic_hook();
+            crate::tamper::memory::harden_process_crash_dumps();
             Ok(loaded)
         }
         Err(e) => {
@@ -663,6 +905,18 @@ pub fn run_console(args: &Args) -> ExitCode {
         Ok(loaded) => loaded,
         Err(code) => return code,
     };
+    #[cfg(windows)]
+    match crate::update::journal::store_at_boot() {
+        Ok((_, crate::update::journal::StoreBoot::RecoverFirst)) => {
+            tracing::error!("store rollback in progress; recover before starting the console");
+            return ExitCode::FAILURE;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "cannot check store rollback phase");
+            return ExitCode::FAILURE;
+        }
+    }
     let supervisor = match agent_supervisor(&loaded) {
         Ok(supervisor) => supervisor,
         Err(e) => {

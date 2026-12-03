@@ -47,7 +47,7 @@ use palisade_proto::discovery::{
     self as parse, Action, DiscoveryItem, DiscoverySource, ImportError, InstalledProgram, Limits,
     Rejected,
 };
-use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
+use palisade_proto::events::{Event, HostId, Sha256Hex, TenantId, Timestamp, Uuid7};
 use palisade_proto::mapping::MappingSet;
 use serde::{Deserialize, Serialize};
 
@@ -68,14 +68,30 @@ pub const fn confidence(source: DiscoverySource) -> u8 {
     match source {
         DiscoverySource::Evtx => 70,
         DiscoverySource::OfflineScan => 60,
-        DiscoverySource::Osquery => 50,
+        DiscoverySource::Osquery | DiscoverySource::Forwarded => 50,
         DiscoverySource::Csv => 40,
     }
+}
+
+/// Extracts [`DiscoveryItem`]s tagged [`DiscoverySource::Forwarded`] from any
+/// forwarded canonical events stored in an event journal (#73).
+#[must_use]
+pub fn forwarded_items_from_events<'a>(
+    events: impl IntoIterator<Item = &'a Event>,
+) -> Vec<DiscoveryItem> {
+    events
+        .into_iter()
+        .filter(|e| parse::is_forwarded_event(e))
+        .filter_map(parse::forwarded::item_from_event)
+        .collect()
 }
 
 /// One stored upload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Import {
+    /// Group selected on the authenticated upload route. Legacy uploads have no scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Uuid7>,
     /// Its ID.
     pub id: Uuid7,
     /// The source format.
@@ -106,6 +122,9 @@ pub struct Import {
     pub skipped: u64,
     /// The item limit stopped the read.
     pub truncated: bool,
+    /// The offline scanner reported incomplete coverage (distinct from server truncation).
+    #[serde(default)]
+    pub partial: bool,
 }
 
 impl Import {
@@ -113,6 +132,7 @@ impl Import {
     #[must_use]
     pub fn summary(&self) -> ImportSummary {
         ImportSummary {
+            group: self.group,
             id: self.id,
             source: self.source,
             file_name: self.file_name.clone(),
@@ -125,6 +145,7 @@ impl Import {
             rejected: self.rejected_total,
             skipped: self.skipped,
             truncated: self.truncated,
+            partial: self.partial,
         }
     }
 }
@@ -132,6 +153,9 @@ impl Import {
 /// An upload's audit line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportSummary {
+    /// Group selected on the authenticated upload route. Legacy uploads have no scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Uuid7>,
     /// Its ID.
     pub id: Uuid7,
     /// The source format.
@@ -157,6 +181,9 @@ pub struct ImportSummary {
     pub skipped: u64,
     /// Whether the item limit stopped the read.
     pub truncated: bool,
+    /// Whether the offline scanner reported incomplete coverage.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// What an upload is and who sent it.
@@ -176,6 +203,8 @@ pub struct Upload<'a> {
     pub device_name: Option<&'a str>,
     /// A CSV column profile; `None` is the built-in one.
     pub csv_profile: Option<&'a parse::csv::Profile>,
+    /// Optional out-of-band pin for the public key of a signed offline scan.
+    pub scan_key_sha256: Option<Sha256Hex>,
 }
 
 /// The longest file name or uploader kept, in characters.
@@ -203,14 +232,23 @@ pub fn run(
     mappings: &MappingSet,
     limits: Limits,
 ) -> Result<Import, ImportError> {
+    if upload.scan_key_sha256.is_some() && upload.source != DiscoverySource::OfflineScan {
+        return Err(ImportError::Format(
+            "a scan key pin requires an offline scan".into(),
+        ));
+    }
     let file_name = label_text("the file name", upload.file_name)?;
     let uploaded_by = label_text("the uploader", upload.uploaded_by)?;
     let device_name = upload
         .device_name
         .map(|d| label_text("the device name", d))
         .transpose()?;
-    let (outcome, device_name) = match upload.source {
-        DiscoverySource::Evtx => (parse::evtx::import(data, mappings, limits)?, device_name),
+    let (outcome, device_name, partial) = match upload.source {
+        DiscoverySource::Evtx => (
+            parse::evtx::import(data, mappings, limits)?,
+            device_name,
+            false,
+        ),
         DiscoverySource::Csv => {
             let builtin;
             let profile = match upload.csv_profile {
@@ -220,18 +258,29 @@ pub fn run(
                     &builtin
                 }
             };
-            (parse::csv::import(data, profile, limits)?, device_name)
+            (
+                parse::csv::import(data, profile, limits)?,
+                device_name,
+                false,
+            )
         }
         DiscoverySource::Osquery => (
             parse::osquery::import(data, device_name.as_deref(), limits)?,
             device_name,
+            false,
         ),
         DiscoverySource::OfflineScan => {
-            let scan = parse::scan::import(data, limits)?;
-            (scan.outcome, Some(scan.device.name))
+            let scan = parse::scan::import_with_key(data, limits, upload.scan_key_sha256)?;
+            (scan.outcome, Some(scan.device.name), scan.partial)
         }
+        DiscoverySource::Forwarded => (
+            parse::forwarded::import(data, device_name.as_deref(), upload.at, limits)?,
+            device_name,
+            false,
+        ),
     };
     Ok(Import {
+        group: None,
         id: upload.id,
         source: upload.source,
         file_name,
@@ -246,6 +295,7 @@ pub fn run(
         rejected_total: outcome.rejected_total,
         skipped: outcome.skipped,
         truncated: outcome.truncated,
+        partial,
     })
 }
 
@@ -322,6 +372,8 @@ pub(crate) fn facts(it: &DiscoveryItem) -> FileFacts {
     f.publisher = None;
     f.signer_product = None;
     f.signer_tbs = None;
+    f.package_verified = false;
+    f.installer_verified = false;
     f.sha256 = it.sha256;
     if f.kind.is_none() {
         let (kind, script) = it

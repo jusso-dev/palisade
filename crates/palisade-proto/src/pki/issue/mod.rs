@@ -238,6 +238,82 @@ impl CaCertificate {
         })
     }
 
+    /// Loads a stored DER CA certificate (`root-ca` or `issuing-ca`) for
+    /// offline ceremonies and server start-up (#224).
+    ///
+    /// Parses the certificate with `palisade-fileid`'s strict X.509 parser,
+    /// verifies that `basicConstraints` marks it a CA with no unhandled
+    /// critical extensions, checks its P-384 `SubjectPublicKeyInfo` against
+    /// the parsed summary, and extracts its common name, serial and validity
+    /// window.
+    ///
+    /// # Errors
+    ///
+    /// [`IssueError::InvalidCertificate`] if `purpose` is not a CA purpose or
+    /// the DER does not parse as a CA certificate with a valid common name,
+    /// serial and validity, and [`IssueError::UnsupportedSubjectKey`] unless
+    /// the public key is P-384.
+    pub fn from_der(der: impl AsRef<[u8]>, purpose: KeyPurpose) -> Result<Self, IssueError> {
+        let der = der.as_ref();
+        if !matches!(purpose, KeyPurpose::RootCa | KeyPurpose::IssuingCa) {
+            return Err(IssueError::InvalidCertificate(
+                "purpose must be root-ca or issuing-ca",
+            ));
+        }
+        let summary = palisade_fileid::authenticode::CertSummary::from_der(der)
+            .map_err(|_| IssueError::InvalidCertificate("not a valid DER X.509 certificate"))?;
+        if !summary.basic_constraints.as_ref().is_some_and(|bc| bc.ca) {
+            return Err(IssueError::InvalidCertificate(
+                "certificate basicConstraints is not CA:TRUE",
+            ));
+        }
+        if !summary.unhandled_critical_extensions.is_empty() {
+            return Err(IssueError::InvalidCertificate(
+                "certificate has unhandled critical extensions",
+            ));
+        }
+        let common_name = summary
+            .subject
+            .common_name()
+            .ok_or(IssueError::InvalidCertificate(
+                "certificate has no common name",
+            ))?;
+        let _ = name(common_name)?;
+        let spki = extract_cert_spki(der)
+            .ok_or(IssueError::InvalidCertificate("could not locate SPKI"))?;
+        let public_key =
+            PublicKey::from_spki_der(spki).map_err(|_| IssueError::UnsupportedSubjectKey)?;
+        p384(&public_key)?;
+        if public_key.spki_sha256().to_string() != summary.spki_sha256 {
+            return Err(IssueError::InvalidCertificate(
+                "SPKI digest disagrees with parsed certificate",
+            ));
+        }
+        let serial = decode_hex(&summary.serial)
+            .filter(|s| !s.is_empty() && s.len() <= 20)
+            .ok_or(IssueError::BadSerial)?;
+        let not_before = summary
+            .not_before
+            .checked_mul(MICROS_PER_SECOND)
+            .and_then(Timestamp::from_unix_micros)
+            .ok_or(IssueError::TimeOutOfRange)?;
+        let not_after = summary
+            .not_after
+            .checked_mul(MICROS_PER_SECOND)
+            .and_then(Timestamp::from_unix_micros)
+            .ok_or(IssueError::TimeOutOfRange)?;
+        let validity = Validity::new(not_before, not_after)
+            .map_err(|_| IssueError::InvalidCertificate("invalid certificate validity window"))?;
+        Ok(Self {
+            der: der.to_vec(),
+            name: common_name.to_owned(),
+            public_key,
+            purpose,
+            validity,
+            serial,
+        })
+    }
+
     /// The certificate, DER.
     #[must_use]
     pub fn der(&self) -> &[u8] {
@@ -632,6 +708,9 @@ pub enum IssueError {
     Signer(SignerError),
     /// The certificate could not be encoded.
     Encoding,
+    /// A stored certificate could not be parsed or did not match the expected
+    /// CA profile.
+    InvalidCertificate(&'static str),
 }
 
 impl fmt::Display for IssueError {
@@ -664,6 +743,7 @@ impl fmt::Display for IssueError {
             Self::TimeOutOfRange => f.write_str("the time cannot be written in a certificate"),
             Self::Signer(e) => write!(f, "signing failed: {e}"),
             Self::Encoding => f.write_str("the certificate could not be encoded"),
+            Self::InvalidCertificate(reason) => write!(f, "invalid CA certificate: {reason}"),
         }
     }
 }
@@ -883,4 +963,100 @@ fn set_serial(params: &mut CertificateParams) -> Result<Vec<u8>, IssueError> {
     }
     params.serial_number = Some(SerialNumber::from_slice(&serial));
     Ok(serial.to_vec())
+}
+
+struct DerTlv<'a> {
+    tag: u8,
+    tlv: &'a [u8],
+    value: &'a [u8],
+    rest: &'a [u8],
+}
+
+/// Reads one DER TLV.
+fn read_der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
+    let (&tag, rest) = input.split_first()?;
+    let (&len_byte, rest) = rest.split_first()?;
+    let (header_len, value_len) = if len_byte & 0x80 == 0 {
+        (2usize, usize::from(len_byte))
+    } else {
+        let count = usize::from(len_byte & 0x7f);
+        if count == 0 || count > 4 {
+            return None;
+        }
+        let len_bytes = rest.get(..count)?;
+        let mut val = 0usize;
+        for &b in len_bytes {
+            val = val.checked_shl(8)?.checked_add(usize::from(b))?;
+        }
+        (2usize.checked_add(count)?, val)
+    };
+    let total = header_len.checked_add(value_len)?;
+    let tlv = input.get(..total)?;
+    let value = tlv.get(header_len..)?;
+    let rest = input.get(total..)?;
+    Some(DerTlv {
+        tag,
+        tlv,
+        value,
+        rest,
+    })
+}
+
+/// Extracts the raw DER `SubjectPublicKeyInfo` TLV from a DER X.509
+/// `Certificate`.
+fn extract_cert_spki(cert_der: &[u8]) -> Option<&[u8]> {
+    let cert = read_der_tlv(cert_der)?;
+    if cert.tag != 0x30 || !cert.rest.is_empty() {
+        return None;
+    }
+    let tbs = read_der_tlv(cert.value)?;
+    if tbs.tag != 0x30 {
+        return None;
+    }
+    let mut cur = tbs.value;
+    // Optional explicit [0] version tag.
+    if cur.first() == Some(&0xA0) {
+        cur = read_der_tlv(cur)?.rest;
+    }
+    // Skip serialNumber (0x02), signature (0x30), issuer (0x30),
+    // validity (0x30), subject (0x30).
+    for expected_tag in [0x02u8, 0x30, 0x30, 0x30, 0x30] {
+        let field = read_der_tlv(cur)?;
+        if field.tag != expected_tag {
+            return None;
+        }
+        cur = field.rest;
+    }
+    let spki = read_der_tlv(cur)?;
+    if spki.tag != 0x30 {
+        return None;
+    }
+    Some(spki.tlv)
+}
+
+/// Decodes a lowercase/uppercase hex string of even length into bytes.
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[h, l] in pairs {
+        let hi = nibble(h)?;
+        let lo = nibble(l)?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
 }

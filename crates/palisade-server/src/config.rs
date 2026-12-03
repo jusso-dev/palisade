@@ -25,6 +25,12 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// Largest per-listener request body limit, in bytes (1 GiB). Larger
 /// uploads belong to a streaming route class of their own.
 const MAX_BODY_LIMIT: u64 = 1024 * 1024 * 1024;
+/// Upper bound on configurable discovery import size cap (16 GiB; default is 2 GiB, #73).
+const MAX_DISCOVERY_IMPORT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Upper bound on configurable discovery items per import.
+const MAX_DISCOVERY_IMPORT_ITEMS: u64 = 10_000_000;
+/// Upper bound on configurable listed rejected rows per import.
+const MAX_DISCOVERY_REJECTED_LISTED: u64 = 100_000;
 const MAX_REQUEST_TIMEOUT_SECS: u64 = 3600;
 const MAX_GRACE_SECS: u64 = 3600;
 /// The clock health check (#224): the default largest offset from NTP
@@ -54,12 +60,55 @@ pub const ENV_CONFIG: &str = "PALISADE_CONFIG";
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
     deployment: RawDeployment,
+    crypto: RawCrypto,
     tls: RawTls,
     listen: RawListen,
     shutdown: RawShutdown,
     log: RawLog,
     database: Option<RawDatabase>,
     clock: RawClock,
+    discovery: RawDiscovery,
+    enrol: Option<RawEnrol>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawDiscovery {
+    max_import_bytes: Option<u64>,
+    max_import_items: Option<u64>,
+    max_rejected_listed: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawCrypto {
+    profile: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawEnrol {
+    root_cert_file: Option<PathBuf>,
+    issuing_cert_file: Option<PathBuf>,
+    issuing_key_file: Option<PathBuf>,
+    trust_set_file: Option<PathBuf>,
+    pepper_file: Option<PathBuf>,
+    policy_key_file: Option<PathBuf>,
+    unlock_key_file: Option<PathBuf>,
+    escrow_kek_file: Option<PathBuf>,
+    update_source_file: Option<PathBuf>,
+    rollout_state_file: Option<PathBuf>,
+    operator_tokens_file: Option<PathBuf>,
+    drift_scheduler_tenants: Vec<String>,
+    learning_scheduler_tenants: Vec<String>,
+    cert_days: Option<u16>,
+    checkin_interval_s: Option<u32>,
+    allow_reenrol_on_expiry: Option<bool>,
+    reenrol_grace_days: Option<u16>,
+    duplicate_window_secs: Option<u64>,
+    auto_quarantine_duplicates: Option<bool>,
+    stale_after_days: Option<u16>,
+    delete_stale_after_days: Option<u16>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -381,6 +430,40 @@ pub struct DatabaseSettings {
     pub auto_migrate: bool,
 }
 
+/// The validated `[enrol]` section for production device enrolment and
+/// operator management (#223).
+#[derive(Debug, Clone)]
+pub struct EnrolConfig {
+    /// Ceremony root CA certificate (PEM, public).
+    pub root_cert_file: PathBuf,
+    /// Ceremony issuing CA certificate (PEM, public).
+    pub issuing_cert_file: PathBuf,
+    /// Ceremony issuing CA private key (PEM PKCS#8 P-384, secret file).
+    pub issuing_key_file: PathBuf,
+    /// Signed trust-set envelope (binary, verified against `root_cert_file`).
+    pub trust_set_file: PathBuf,
+    /// Registration code HMAC pepper key (secret file).
+    pub pepper_file: PathBuf,
+    /// Optional policy signing key (PEM PKCS#8 P-384, secret file).
+    pub policy_key_file: Option<PathBuf>,
+    /// Optional break-glass unlock token signing key (PEM PKCS#8 P-384, secret file).
+    pub unlock_key_file: Option<PathBuf>,
+    /// Optional 32-byte KEK file for envelope-encrypting escrowed device daily-code secrets.
+    pub escrow_kek_file: Option<PathBuf>,
+    /// Pinned release source for production update and recovery delivery.
+    pub update_source_file: Option<PathBuf>,
+    /// Durable SQLite rollout assignments associated with the release source.
+    pub rollout_state_file: Option<PathBuf>,
+    /// Optional JSON file of pre-hashed operator API tokens (secret file).
+    pub operator_tokens_file: Option<PathBuf>,
+    /// Tenant scopes this node polls for assigned drift schedules.
+    pub drift_scheduler_tenants: Vec<palisade_proto::events::TenantId>,
+    /// Tenant scopes this node polls for Daily learning review.
+    pub learning_scheduler_tenants: Vec<palisade_proto::events::TenantId>,
+    /// Enrolment lifecycle and check-in settings.
+    pub settings: crate::enrol::EnrolSettings,
+}
+
 /// The validated server configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -398,6 +481,44 @@ pub struct Config {
     pub database: Option<DatabaseSettings>,
     /// The clock health check.
     pub clock: ClockSettings,
+    /// Imported and offline discovery settings (#73).
+    pub discovery: DiscoverySettings,
+    /// Production enrolment, check-in and operator API configuration, when enabled (#223).
+    pub enrol: Option<EnrolConfig>,
+}
+
+/// Validated `[discovery]` settings (#73).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscoverySettings {
+    /// Maximum upload size per discovery import, in bytes (default 2 GiB).
+    pub max_import_bytes: usize,
+    /// Maximum items retained per discovery import.
+    pub max_import_items: usize,
+    /// Maximum rejected rows listed in an import response.
+    pub max_rejected_listed: usize,
+}
+
+impl DiscoverySettings {
+    /// Converts these settings into [`palisade_proto::discovery::Limits`].
+    #[must_use]
+    pub const fn limits(self) -> palisade_proto::discovery::Limits {
+        palisade_proto::discovery::Limits {
+            max_bytes: self.max_import_bytes,
+            max_items: self.max_import_items,
+            max_rejected_listed: self.max_rejected_listed,
+        }
+    }
+}
+
+impl Default for DiscoverySettings {
+    fn default() -> Self {
+        let d = palisade_proto::discovery::Limits::DEFAULT;
+        Self {
+            max_import_bytes: d.max_bytes,
+            max_import_items: d.max_items,
+            max_rejected_listed: d.max_rejected_listed,
+        }
+    }
 }
 
 /// The clock health check (#224, ISM-0988): which NTP servers to compare
@@ -545,10 +666,87 @@ fn apply_env(
     let path = || Some(PathBuf::from(value));
     match segments.as_slice() {
         ["DEPLOYMENT", "PROFILE"] => raw.deployment.profile = text(),
+        ["CRYPTO", "PROFILE"] => raw.crypto.profile = text(),
         ["TLS", "CERT_FILE"] => raw.tls.cert_file = path(),
         ["TLS", "KEY_FILE"] => raw.tls.key_file = path(),
         ["TLS", "MIN_VERSION"] => raw.tls.min_version = text(),
         ["TLS", "PROFILE"] => raw.tls.profile = text(),
+        ["ENROL", key] => {
+            const KEYS: [&str; 21] = [
+                "ROOT_CERT_FILE",
+                "ISSUING_CERT_FILE",
+                "ISSUING_KEY_FILE",
+                "TRUST_SET_FILE",
+                "PEPPER_FILE",
+                "POLICY_KEY_FILE",
+                "UNLOCK_KEY_FILE",
+                "ESCROW_KEK_FILE",
+                "UPDATE_SOURCE_FILE",
+                "ROLLOUT_STATE_FILE",
+                "OPERATOR_TOKENS_FILE",
+                "DRIFT_SCHEDULER_TENANTS",
+                "LEARNING_SCHEDULER_TENANTS",
+                "CERT_DAYS",
+                "CHECKIN_INTERVAL_S",
+                "ALLOW_REENROL_ON_EXPIRY",
+                "REENROL_GRACE_DAYS",
+                "DUPLICATE_WINDOW_SECS",
+                "AUTO_QUARANTINE_DUPLICATES",
+                "STALE_AFTER_DAYS",
+                "DELETE_STALE_AFTER_DAYS",
+            ];
+            if !KEYS.contains(key) {
+                warnings.push(format!("ignoring unknown environment variable {name}"));
+                return;
+            }
+            let enrol = raw.enrol.get_or_insert_with(RawEnrol::default);
+            match *key {
+                "ROOT_CERT_FILE" => enrol.root_cert_file = path(),
+                "ISSUING_CERT_FILE" => enrol.issuing_cert_file = path(),
+                "ISSUING_KEY_FILE" => enrol.issuing_key_file = path(),
+                "TRUST_SET_FILE" => enrol.trust_set_file = path(),
+                "PEPPER_FILE" => enrol.pepper_file = path(),
+                "POLICY_KEY_FILE" => enrol.policy_key_file = path(),
+                "UNLOCK_KEY_FILE" => enrol.unlock_key_file = path(),
+                "UPDATE_SOURCE_FILE" => enrol.update_source_file = path(),
+                "ROLLOUT_STATE_FILE" => enrol.rollout_state_file = path(),
+                "ESCROW_KEK_FILE" => enrol.escrow_kek_file = path(),
+                "OPERATOR_TOKENS_FILE" => enrol.operator_tokens_file = path(),
+                "DRIFT_SCHEDULER_TENANTS" | "LEARNING_SCHEDULER_TENANTS" => {
+                    let list = if *key == "DRIFT_SCHEDULER_TENANTS" {
+                        &mut enrol.drift_scheduler_tenants
+                    } else {
+                        &mut enrol.learning_scheduler_tenants
+                    };
+                    *list = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+                "CERT_DAYS" => set_env_int(&mut enrol.cert_days, name, value, errors),
+                "CHECKIN_INTERVAL_S" => {
+                    set_env_int(&mut enrol.checkin_interval_s, name, value, errors);
+                }
+                "ALLOW_REENROL_ON_EXPIRY" => {
+                    set_env_bool(&mut enrol.allow_reenrol_on_expiry, name, value, errors);
+                }
+                "REENROL_GRACE_DAYS" => {
+                    set_env_int(&mut enrol.reenrol_grace_days, name, value, errors);
+                }
+                "DUPLICATE_WINDOW_SECS" => {
+                    set_env_int(&mut enrol.duplicate_window_secs, name, value, errors);
+                }
+                "AUTO_QUARANTINE_DUPLICATES" => {
+                    set_env_bool(&mut enrol.auto_quarantine_duplicates, name, value, errors);
+                }
+                "STALE_AFTER_DAYS" => {
+                    set_env_int(&mut enrol.stale_after_days, name, value, errors);
+                }
+                _ => set_env_int(&mut enrol.delete_stale_after_days, name, value, errors),
+            }
+        }
         ["SHUTDOWN", "GRACE_SECS"] => {
             set_env_int(&mut raw.shutdown.grace_secs, name, value, errors);
         }
@@ -569,6 +767,15 @@ fn apply_env(
         }
         ["CLOCK", "CHECK_INTERVAL_SECS"] => {
             set_env_int(&mut raw.clock.check_interval_secs, name, value, errors);
+        }
+        ["DISCOVERY", "MAX_IMPORT_BYTES"] => {
+            set_env_int(&mut raw.discovery.max_import_bytes, name, value, errors);
+        }
+        ["DISCOVERY", "MAX_IMPORT_ITEMS"] => {
+            set_env_int(&mut raw.discovery.max_import_items, name, value, errors);
+        }
+        ["DISCOVERY", "MAX_REJECTED_LISTED"] => {
+            set_env_int(&mut raw.discovery.max_rejected_listed, name, value, errors);
         }
         ["DATABASE", "MIGRATION", key] => {
             if !matches!(*key, "USER" | "PASSWORD_FILE") {
@@ -685,6 +892,14 @@ fn set_env_int<T: std::str::FromStr>(
     }
 }
 
+fn set_env_bool(slot: &mut Option<bool>, name: &str, value: &str, errors: &mut Vec<String>) {
+    match value.trim() {
+        "true" => *slot = Some(true),
+        "false" => *slot = Some(false),
+        _ => errors.push(format!("{name}: expected `true` or `false`, got `{value}`")),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Validation.
 // ---------------------------------------------------------------------------
@@ -706,7 +921,7 @@ fn validate(
         }
     };
 
-    let tls = validate_tls(raw.tls, base, errors);
+    let tls = validate_tls(raw.tls, raw.crypto, base, errors);
 
     let mut listeners = Vec::new();
     for (kind, raw_listener) in [
@@ -750,12 +965,30 @@ fn validate(
     };
 
     let clock = validate_clock(raw.clock, errors);
+    let discovery = validate_discovery(raw.discovery, errors);
 
     let start = errors.len();
     let database = raw
         .database
         .and_then(|d| validate_database(d, base, errors, warnings));
     let database_ok = errors.len() == start;
+
+    let enrol_start = errors.len();
+    let agent_public_url = listeners
+        .iter()
+        .find(|l| l.kind == ListenerKind::Agent)
+        .and_then(|l| l.public_url.as_ref().map(|u| u.url.clone()));
+    let enrol = raw
+        .enrol
+        .and_then(|e| validate_enrol(e, agent_public_url, base, errors));
+    if enrol
+        .as_ref()
+        .is_some_and(|cfg| cfg.update_source_file.is_some())
+        && database.is_none()
+    {
+        errors.push("recovery delivery requires [database]".into());
+    }
+    let enrol_ok = errors.len() == enrol_start;
 
     let config = Config {
         profile: profile?,
@@ -765,8 +998,44 @@ fn validate(
         log_level: log_level?,
         database,
         clock: clock?,
+        discovery: discovery?,
+        enrol,
     };
-    database_ok.then_some(config)
+    (database_ok && enrol_ok).then_some(config)
+}
+
+fn validate_discovery(raw: RawDiscovery, errors: &mut Vec<String>) -> Option<DiscoverySettings> {
+    let start = errors.len();
+    let defaults = palisade_proto::discovery::Limits::DEFAULT;
+    let max_bytes_u64 = raw.max_import_bytes.unwrap_or(defaults.max_bytes as u64);
+    let max_bytes_cap = MAX_DISCOVERY_IMPORT_BYTES.min(usize::MAX as u64);
+    if max_bytes_u64 == 0 || max_bytes_u64 > max_bytes_cap {
+        errors.push(format!(
+            "discovery.max_import_bytes: must be between 1 and {max_bytes_cap}, got {max_bytes_u64}"
+        ));
+    }
+    let max_items_u64 = raw.max_import_items.unwrap_or(defaults.max_items as u64);
+    if max_items_u64 == 0 || max_items_u64 > MAX_DISCOVERY_IMPORT_ITEMS {
+        errors.push(format!(
+            "discovery.max_import_items: must be between 1 and {MAX_DISCOVERY_IMPORT_ITEMS}, got {max_items_u64}"
+        ));
+    }
+    let max_rejected_u64 = raw
+        .max_rejected_listed
+        .unwrap_or(defaults.max_rejected_listed as u64);
+    if max_rejected_u64 == 0 || max_rejected_u64 > MAX_DISCOVERY_REJECTED_LISTED {
+        errors.push(format!(
+            "discovery.max_rejected_listed: must be between 1 and {MAX_DISCOVERY_REJECTED_LISTED}, got {max_rejected_u64}"
+        ));
+    }
+    if errors.len() != start {
+        return None;
+    }
+    Some(DiscoverySettings {
+        max_import_bytes: usize::try_from(max_bytes_u64).ok()?,
+        max_import_items: usize::try_from(max_items_u64).ok()?,
+        max_rejected_listed: usize::try_from(max_rejected_u64).ok()?,
+    })
 }
 
 fn validate_clock(raw: RawClock, errors: &mut Vec<String>) -> Option<ClockSettings> {
@@ -1016,7 +1285,30 @@ fn resolve_path(base: &Path, p: PathBuf) -> PathBuf {
     if p.is_absolute() { p } else { base.join(p) }
 }
 
-fn validate_tls(raw: RawTls, base: &Path, errors: &mut Vec<String>) -> Option<TlsSettings> {
+fn parse_crypto_profile(
+    value: Option<&str>,
+    key: &str,
+    errors: &mut Vec<String>,
+) -> Option<Option<CryptoProfile>> {
+    match value {
+        None => Some(None),
+        Some("default") => Some(Some(CryptoProfile::Default)),
+        Some("asd-strict") => Some(Some(CryptoProfile::AsdStrict)),
+        Some(other) => {
+            errors.push(format!(
+                "{key}: expected `default` or `asd-strict`, got `{other}`"
+            ));
+            None
+        }
+    }
+}
+
+fn validate_tls(
+    raw: RawTls,
+    crypto: RawCrypto,
+    base: &Path,
+    errors: &mut Vec<String>,
+) -> Option<TlsSettings> {
     let cert_file = required_path(raw.cert_file, "tls.cert_file", base, errors);
     let key_file = required_path(raw.key_file, "tls.key_file", base, errors);
     let min_version = match raw.min_version.as_deref() {
@@ -1029,21 +1321,193 @@ fn validate_tls(raw: RawTls, base: &Path, errors: &mut Vec<String>) -> Option<Tl
             None
         }
     };
-    let profile = match raw.profile.as_deref() {
-        None | Some("default") => Some(CryptoProfile::Default),
-        Some("asd-strict") => Some(CryptoProfile::AsdStrict),
-        Some(other) => {
+    let tls_profile = parse_crypto_profile(raw.profile.as_deref(), "tls.profile", errors);
+    let crypto_profile = parse_crypto_profile(crypto.profile.as_deref(), "crypto.profile", errors);
+    let profile = match (tls_profile?, crypto_profile?) {
+        (Some(a), Some(b)) if a != b => {
             errors.push(format!(
-                "tls.profile: expected `default` or `asd-strict`, got `{other}`"
+                "crypto.profile (`{}`) conflicts with tls.profile (`{}`)",
+                b.as_str(),
+                a.as_str()
             ));
             None
         }
+        (Some(p), _) | (_, Some(p)) => Some(p),
+        (None, None) => Some(CryptoProfile::Default),
     };
     Some(TlsSettings {
         cert_file: cert_file?,
         key_file: key_file?,
         min_version: min_version?,
         profile: profile?,
+    })
+}
+
+fn optional_path(
+    p: Option<PathBuf>,
+    key: &str,
+    base: &Path,
+    errors: &mut Vec<String>,
+) -> Option<PathBuf> {
+    match p {
+        None => None,
+        Some(p) if p.as_os_str().is_empty() => {
+            errors.push(format!("{key}: must not be empty"));
+            None
+        }
+        Some(p) => Some(resolve_path(base, p)),
+    }
+}
+
+fn validate_enrol(
+    raw: RawEnrol,
+    checkin_url: Option<String>,
+    base: &Path,
+    errors: &mut Vec<String>,
+) -> Option<EnrolConfig> {
+    let start = errors.len();
+    let root_cert_file = required_path(raw.root_cert_file, "enrol.root_cert_file", base, errors);
+    let issuing_cert_file = required_path(
+        raw.issuing_cert_file,
+        "enrol.issuing_cert_file",
+        base,
+        errors,
+    );
+    let issuing_key_file =
+        required_path(raw.issuing_key_file, "enrol.issuing_key_file", base, errors);
+    let trust_set_file = required_path(raw.trust_set_file, "enrol.trust_set_file", base, errors);
+    let pepper_file = required_path(raw.pepper_file, "enrol.pepper_file", base, errors);
+    let policy_key_file = optional_path(raw.policy_key_file, "enrol.policy_key_file", base, errors);
+    let unlock_key_file = optional_path(raw.unlock_key_file, "enrol.unlock_key_file", base, errors);
+    let escrow_kek_file = optional_path(raw.escrow_kek_file, "enrol.escrow_kek_file", base, errors);
+    let update_source_file = optional_path(
+        raw.update_source_file,
+        "enrol.update_source_file",
+        base,
+        errors,
+    );
+    let rollout_state_file = optional_path(
+        raw.rollout_state_file,
+        "enrol.rollout_state_file",
+        base,
+        errors,
+    );
+    if update_source_file.is_some() != rollout_state_file.is_some() {
+        errors.push(
+            "enrol.update_source_file and enrol.rollout_state_file must be configured together"
+                .into(),
+        );
+    }
+    if update_source_file.is_some() && (unlock_key_file.is_none() || escrow_kek_file.is_none()) {
+        errors.push(
+            "recovery delivery requires enrol.unlock_key_file and enrol.escrow_kek_file".into(),
+        );
+    }
+    let operator_tokens_file = optional_path(
+        raw.operator_tokens_file,
+        "enrol.operator_tokens_file",
+        base,
+        errors,
+    );
+
+    let defaults = crate::enrol::EnrolSettings::default();
+    let cert_days = raw.cert_days.unwrap_or(defaults.cert_days);
+    if !(1..=90).contains(&cert_days) {
+        errors.push(format!(
+            "enrol.cert_days: must be between 1 and 90, got {cert_days}"
+        ));
+    }
+    let checkin_interval_s = raw
+        .checkin_interval_s
+        .unwrap_or(defaults.checkin_interval_s);
+    if !(10..=86_400).contains(&checkin_interval_s) {
+        errors.push(format!(
+            "enrol.checkin_interval_s: must be between 10 and 86400, got {checkin_interval_s}"
+        ));
+    }
+    let allow_reenrol_on_expiry = raw
+        .allow_reenrol_on_expiry
+        .unwrap_or(defaults.allow_reenrol_on_expiry);
+    let reenrol_grace_days = raw
+        .reenrol_grace_days
+        .unwrap_or(defaults.reenrol_grace_days);
+    if !(1..=365).contains(&reenrol_grace_days) {
+        errors.push(format!(
+            "enrol.reenrol_grace_days: must be between 1 and 365, got {reenrol_grace_days}"
+        ));
+    }
+    let duplicate_window_secs = raw
+        .duplicate_window_secs
+        .unwrap_or(defaults.duplicate_window_secs);
+    if !(1..=86_400).contains(&duplicate_window_secs) {
+        errors.push(format!(
+            "enrol.duplicate_window_secs: must be between 1 and 86400, got {duplicate_window_secs}"
+        ));
+    }
+    let auto_quarantine_duplicates = raw
+        .auto_quarantine_duplicates
+        .unwrap_or(defaults.auto_quarantine_duplicates);
+    let stale_after_days = raw.stale_after_days.unwrap_or(defaults.stale_after_days);
+    let delete_stale_after_days = raw
+        .delete_stale_after_days
+        .unwrap_or(defaults.delete_stale_after_days);
+    if !(1..=3650).contains(&stale_after_days) {
+        errors.push(format!(
+            "enrol.stale_after_days: must be between 1 and 3650, got {stale_after_days}"
+        ));
+    }
+    if !(1..=3650).contains(&delete_stale_after_days) || delete_stale_after_days < stale_after_days
+    {
+        errors.push(format!(
+            "enrol.delete_stale_after_days: must be between {stale_after_days} and 3650, got {delete_stale_after_days}"
+        ));
+    }
+
+    let mut scheduler_tenants = |name, values: Vec<String>| {
+        let mut tenants = std::collections::BTreeSet::new();
+        for raw_id in values {
+            match raw_id.parse() {
+                Ok(id) => {
+                    tenants.insert(palisade_proto::events::TenantId(id));
+                }
+                Err(_) => errors.push(format!("enrol.{name}: expected a tenant UUIDv7")),
+            }
+        }
+        tenants.into_iter().collect()
+    };
+    let drift_scheduler_tenants =
+        scheduler_tenants("drift_scheduler_tenants", raw.drift_scheduler_tenants);
+    let learning_scheduler_tenants =
+        scheduler_tenants("learning_scheduler_tenants", raw.learning_scheduler_tenants);
+
+    if errors.len() != start {
+        return None;
+    }
+    Some(EnrolConfig {
+        root_cert_file: root_cert_file?,
+        issuing_cert_file: issuing_cert_file?,
+        issuing_key_file: issuing_key_file?,
+        trust_set_file: trust_set_file?,
+        pepper_file: pepper_file?,
+        policy_key_file,
+        unlock_key_file,
+        escrow_kek_file,
+        update_source_file,
+        rollout_state_file,
+        operator_tokens_file,
+        drift_scheduler_tenants,
+        learning_scheduler_tenants,
+        settings: crate::enrol::EnrolSettings {
+            cert_days,
+            checkin_interval_s,
+            checkin_url,
+            allow_reenrol_on_expiry,
+            reenrol_grace_days,
+            duplicate_window_secs,
+            auto_quarantine_duplicates,
+            stale_after_days,
+            delete_stale_after_days,
+        },
     })
 }
 
@@ -1302,6 +1766,7 @@ impl Config {
             .collect();
         json!({
             "deployment": { "profile": self.profile.as_str() },
+            "crypto": { "profile": self.tls.profile.as_str() },
             "tls": {
                 "cert_file": self.tls.cert_file.display().to_string(),
                 "key_file": format!("{} (secret file; contents never shown)", self.tls.key_file.display()),
@@ -1320,7 +1785,55 @@ impl Config {
                 "max_offset_ms": self.clock.max_offset.as_millis(),
                 "check_interval_secs": self.clock.interval.as_secs(),
             },
+            "discovery": {
+                "max_import_bytes": self.discovery.max_import_bytes,
+                "max_import_items": self.discovery.max_import_items,
+                "max_rejected_listed": self.discovery.max_rejected_listed,
+            },
+            "enrol": self.enrol.as_ref().map(EnrolConfig::effective_json),
         })
+    }
+}
+
+impl EnrolConfig {
+    fn effective_json(&self) -> Value {
+        let secret = |p: &Path| format!("{} (secret file; contents never shown)", p.display());
+        let mut v = json!({
+            "root_cert_file": self.root_cert_file.display().to_string(),
+            "issuing_cert_file": self.issuing_cert_file.display().to_string(),
+            "issuing_key_file": secret(&self.issuing_key_file),
+            "trust_set_file": self.trust_set_file.display().to_string(),
+            "pepper_file": secret(&self.pepper_file),
+            "drift_scheduler_tenants": self.drift_scheduler_tenants,
+            "learning_scheduler_tenants": self.learning_scheduler_tenants,
+            "cert_days": self.settings.cert_days,
+            "checkin_interval_s": self.settings.checkin_interval_s,
+            "allow_reenrol_on_expiry": self.settings.allow_reenrol_on_expiry,
+            "reenrol_grace_days": self.settings.reenrol_grace_days,
+            "duplicate_window_secs": self.settings.duplicate_window_secs,
+            "auto_quarantine_duplicates": self.settings.auto_quarantine_duplicates,
+            "stale_after_days": self.settings.stale_after_days,
+            "delete_stale_after_days": self.settings.delete_stale_after_days,
+        });
+        if let Some(p) = &self.policy_key_file {
+            v["policy_key_file"] = json!(secret(p));
+        }
+        if let Some(p) = &self.unlock_key_file {
+            v["unlock_key_file"] = json!(secret(p));
+        }
+        if let Some(p) = &self.escrow_kek_file {
+            v["escrow_kek_file"] = json!(secret(p));
+        }
+        if let Some(p) = &self.update_source_file {
+            v["update_source_file"] = json!(p);
+        }
+        if let Some(p) = &self.rollout_state_file {
+            v["rollout_state_file"] = json!(p);
+        }
+        if let Some(p) = &self.operator_tokens_file {
+            v["operator_tokens_file"] = json!(secret(p));
+        }
+        v
     }
 }
 
@@ -1972,5 +2485,50 @@ mod tests {
         let db = l.config.database.unwrap();
         assert!(db.auto_migrate && db.migration.is_some());
         assert_eq!(db.tls, DbTls::VerifyFull);
+    }
+
+    #[test]
+    fn discovery_limits_default_to_two_gib_and_are_configurable() {
+        let def = load_ok(MINIMAL, &[]).config;
+        assert_eq!(
+            def.discovery.max_import_bytes,
+            palisade_proto::discovery::Limits::DEFAULT.max_bytes
+        );
+        assert_eq!(
+            def.discovery.limits(),
+            palisade_proto::discovery::Limits::DEFAULT
+        );
+
+        let text = format!(
+            "{MINIMAL}\n[discovery]\nmax_import_bytes = 1048576\nmax_import_items = 500\nmax_rejected_listed = 50\n"
+        );
+        let cfg = load_ok(&text, &[]).config;
+        assert_eq!(cfg.discovery.max_import_bytes, 1_048_576);
+        assert_eq!(cfg.discovery.max_import_items, 500);
+        assert_eq!(cfg.discovery.max_rejected_listed, 50);
+        let json = cfg.effective_json();
+        assert_eq!(json["discovery"]["max_import_bytes"], 1_048_576);
+
+        let overridden = load_ok(
+            &text,
+            &[
+                ("PALISADE_DISCOVERY__MAX_IMPORT_BYTES", "2097152"),
+                ("PALISADE_DISCOVERY__MAX_IMPORT_ITEMS", "1000"),
+                ("PALISADE_DISCOVERY__MAX_REJECTED_LISTED", "25"),
+            ],
+        )
+        .config;
+        assert_eq!(overridden.discovery.max_import_bytes, 2_097_152);
+        assert_eq!(overridden.discovery.max_import_items, 1_000);
+        assert_eq!(overridden.discovery.max_rejected_listed, 25);
+
+        for (extra, want) in [
+            ("max_import_bytes = 0", "discovery.max_import_bytes"),
+            ("max_import_items = 0", "discovery.max_import_items"),
+            ("max_rejected_listed = 0", "discovery.max_rejected_listed"),
+        ] {
+            let errs = load_err(&format!("{MINIMAL}\n[discovery]\n{extra}\n"), &[]);
+            assert!(errs.iter().any(|m| m.contains(want)), "{errs:?}");
+        }
     }
 }

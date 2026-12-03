@@ -15,6 +15,8 @@
 # Process, token, session and local-group queries for the agent's
 # identity and process backends (#29).
 crates/palisade-agent/src/ffi.rs
+# Connected diagnostic pipe peer identity (#220).
+crates/palisade-agent/src/ffi/pipe.rs
 # The process monitor's ETW session (#59).
 crates/palisade-agent/src/ffi/etw.rs
 # Event Log push subscriptions, channel discovery and rendering (#58).
@@ -27,11 +29,17 @@ crates/palisade-agent/src/ffi/snapshot.rs
 # The security of the agent's folders, settings key and services, read
 # and repaired by tamper protection (#220).
 crates/palisade-agent/src/ffi/security.rs
+# Windows TPM 2.0 CNG Key Storage Provider calls for non-exportable P-384 device keys (#223).
+crates/palisade-agent/src/ffi/cng.rs
+# #67: suppress console echo around the local support passphrase prompt.
+crates/palisade-agent/src/ffi/passphrase.rs
 # The per-session policy signature warning icon (#326).
 crates/palisade-tray/src/ffi.rs
 # Security descriptors and the OS access check (#54).
 crates/palisade-fileid/src/win/security.rs
 # File and volume calls for the Windows backend (#46, #54).
 crates/palisade-fileid/src/win/sys.rs
+# Handle-bound local pipe server identity and overlapped client transport (#220).
+crates/palisade-fileid/src/win/pipe.rs
 # The OS trust-verification cross-check (#48).
 crates/palisade-fileid/src/win/trust.rs

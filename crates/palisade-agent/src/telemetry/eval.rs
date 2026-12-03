@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use palisade_core::path::VolumeMap;
-use palisade_core::platform::{Clock, ProcessKey};
+use palisade_core::platform::{
+    Clock, IntegrityLevel as CoreIntegrityLevel, ProcessKey, UserFolderResolver, UtcTime,
+};
 use palisade_fileid::authenticode::{RevocationSet, TrustConfig, ValidityPolicy};
 use palisade_fileid::fsctx::AdminSids;
 use palisade_fileid::hash::{AlgorithmSet, FileKey, HashOptions};
@@ -36,7 +38,10 @@ use palisade_fileid::identity::{
     FileIdentity, IdentityContext, MASQUERADE_THRESHOLD, MAX_IN_MEMORY, ProtectedList, Tier, Tiers,
     identify,
 };
-use palisade_policy::context::{EvaluationContext, SessionContext, SessionType, UserContext};
+use palisade_policy::context::{
+    EvaluationContext, IntegrityLevel as PolicyIntegrityLevel, ProcessContext, SessionContext,
+    SessionType, UserContext,
+};
 use palisade_policy::decision::{Decision, Outcome as PolicyOutcome, TraceId};
 use palisade_policy::demand::FactSet;
 use palisade_policy::engine::{self, Outcome as EngineOutcome};
@@ -48,12 +53,16 @@ use palisade_proto::events::{
     Sha256Hex, TerminalSessionKind, Timestamp, User,
 };
 
-use super::output::{ImageKind, ImageLoad, TelemetryEvent, TelemetrySink, start_with_ancestry};
+use super::output::{
+    FileActivity, FileOperation, ImageKind, ImageLoad, TelemetryEvent, TelemetrySink,
+    start_with_ancestry,
+};
 use crate::facts::{admin_sids_from_policy, from_identity};
 use crate::learning::{LearningRecorder, Observation, Observed, PolicyView};
 use crate::mode::{ModeController, TrustedTime};
 use crate::pipeline::core::new_event;
 use crate::pipeline::intake::Intake;
+use crate::platform::apply_user_folders;
 use crate::policy_cache::{Active, PolicyCache};
 
 /// Default capacity of [`IdentityCache`].
@@ -61,6 +70,11 @@ pub const DEFAULT_IDENTITY_CACHE_CAPACITY: usize = 16_384;
 
 /// Maximum active processes tracked for `ImageMismatch` and `capture_modules`.
 pub const MAX_TRACKED_PROCESSES: usize = 65_536;
+
+/// Maximum recent file-writer provenance entries retained for `#60` and `#70`.
+pub const MAX_TRACKED_FILE_WRITERS: usize = 65_536;
+/// Maximum concurrent sessions tracked for optional `logon_grace` (#68).
+pub const MAX_LOGON_GRACE_SESSIONS: usize = 4_096;
 
 /// Maximum lazy fact-demand escalation rounds per evaluation (matches
 /// `FactSet::ROUNDS.len() + 1`).
@@ -327,6 +341,27 @@ fn missing_tiers(have: Tiers, want: Tiers) -> Tiers {
     out
 }
 
+fn policy_integrity(level: CoreIntegrityLevel) -> PolicyIntegrityLevel {
+    match level {
+        CoreIntegrityLevel::Untrusted => PolicyIntegrityLevel::Untrusted,
+        CoreIntegrityLevel::Low => PolicyIntegrityLevel::Low,
+        CoreIntegrityLevel::Medium => PolicyIntegrityLevel::Medium,
+        CoreIntegrityLevel::MediumPlus => PolicyIntegrityLevel::MediumPlus,
+        CoreIntegrityLevel::High => PolicyIntegrityLevel::High,
+        CoreIntegrityLevel::System => PolicyIntegrityLevel::System,
+        CoreIntegrityLevel::Protected => PolicyIntegrityLevel::Protected,
+    }
+}
+
+fn is_builtin_service_sid(sid: &str) -> bool {
+    sid.eq_ignore_ascii_case("S-1-5-18")
+        || sid.eq_ignore_ascii_case("S-1-5-19")
+        || sid.eq_ignore_ascii_case("S-1-5-20")
+        || sid
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("S-1-5-80-"))
+}
+
 /// Preserve the OS token's deny-only flags for scope checks. Cloud facts
 /// retain the directory sync timestamp and are never refreshed by a logon.
 pub(crate) fn user_context(
@@ -379,6 +414,11 @@ pub(crate) fn user_context(
         user: UserContext {
             sid: facts.user_sid.clone(),
             groups,
+            is_admin: facts.is_admin(),
+            is_elevated: facts.elevated,
+            is_service_account: facts.user_sid.as_deref().map(is_builtin_service_sid),
+            is_system: facts.is_system(),
+            integrity_level: facts.integrity.map(policy_integrity),
             ..UserContext::default()
         },
         scope: ScopeFacts {
@@ -414,10 +454,19 @@ fn session_context(user: Option<&User>) -> SessionContext {
 
 #[derive(Clone, Debug)]
 struct TrackedProcess {
-    image_path: String,
+    image_path: Arc<str>,
+    /// Opened image's final path for scoped process-tree matching.
+    learning_path: Option<Arc<str>>,
+    process_context: ProcessContext,
+    is_service_account: Option<bool>,
+    ancestors: Vec<Arc<str>>,
+    ancestor_keys: Vec<ProcessKey>,
     token: Arc<super::tree::TokenFacts>,
     user: Option<User>,
-    learned: bool,
+    learned_revision: Option<u64>,
+    /// True when this process or a tracked ancestor had a masquerade score at
+    /// or above [`MASQUERADE_THRESHOLD`] (#55, #69).
+    masquerading: bool,
 }
 
 /// Result of evaluating one [`TelemetryEvent`].
@@ -429,6 +478,65 @@ pub struct EvalOutput {
     pub decision: Option<Decision>,
     /// Learning outcome, if a [`LearningRecorder`] was attached and invoked.
     pub learning: Option<Observed>,
+}
+
+/// Writing-process provenance recorded from `Kernel-File` events (#59, #60
+/// `writer`, #70 `written_by_window_process`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileWriter {
+    /// Writing process identity (`pid` + `created` timestamp).
+    pub writer: ProcessKey,
+    /// Normalised image path of the writing process, when known.
+    pub writer_image: Option<String>,
+    /// When the file was created, written, or renamed.
+    pub written_at: UtcTime,
+    /// Whether the writing process was observed/learned in the active
+    /// learning window (#70 `written_by_window_process`).
+    pub written_by_window_process: bool,
+}
+
+#[derive(Debug, Default)]
+struct WriterTracker {
+    entries: BTreeMap<String, (UtcTime, Option<FileWriter>)>,
+    order: VecDeque<String>,
+}
+
+impl WriterTracker {
+    fn record(&mut self, path: &str, time: UtcTime, writer: Option<FileWriter>) -> bool {
+        let key = path.to_ascii_lowercase();
+        if let Some(existing) = self.entries.get_mut(&key) {
+            if time < existing.0 {
+                return false;
+            }
+            if time == existing.0
+                && existing.1.as_ref().map(|w| w.writer) != writer.as_ref().map(|w| w.writer)
+            {
+                existing.1 = None;
+                return false;
+            }
+            *existing = (time, writer);
+            return true;
+        }
+        while self.entries.len() >= MAX_TRACKED_FILE_WRITERS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, (time, writer));
+        true
+    }
+
+    fn get(&self, path: &str) -> Option<FileWriter> {
+        self.entries.get(&path.to_ascii_lowercase())?.1.clone()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LogonGraceSession {
+    started_at_micros: i64,
+    shell_started: bool,
 }
 
 /// Counters maintained by [`ExecutionEvaluator`].
@@ -444,6 +552,10 @@ pub struct EvalCounters {
     pub image_mismatches: AtomicU64,
     /// `ParentSpoof` signals forwarded.
     pub parent_spoofs: AtomicU64,
+    /// `Kernel-File` file activity events processed for writer provenance.
+    pub file_events: AtomicU64,
+    /// Process starts evaluated under an active `logon_grace` window (#68).
+    pub logon_grace_applied: AtomicU64,
 }
 
 struct EngineClockAdapter<'a> {
@@ -473,8 +585,11 @@ pub struct ExecutionEvaluator {
     clock: Arc<dyn Clock + Send + Sync>,
     volumes: VolumeMap,
     variables: PathVariables,
+    user_folders: Option<Arc<dyn UserFolderResolver>>,
     cache: Mutex<IdentityCache>,
     processes: Mutex<BTreeMap<ProcessKey, TrackedProcess>>,
+    file_writers: Mutex<WriterTracker>,
+    logon_grace: Mutex<BTreeMap<u32, LogonGraceSession>>,
     trace_seq: AtomicU64,
     counters: EvalCounters,
 }
@@ -506,8 +621,11 @@ impl ExecutionEvaluator {
             clock,
             volumes,
             variables,
+            user_folders: None,
             cache: Mutex::new(IdentityCache::new(DEFAULT_IDENTITY_CACHE_CAPACITY)),
             processes: Mutex::new(BTreeMap::new()),
+            file_writers: Mutex::new(WriterTracker::default()),
+            logon_grace: Mutex::new(BTreeMap::new()),
             trace_seq: AtomicU64::new(1),
             counters: EvalCounters::default(),
         }
@@ -536,6 +654,23 @@ impl ExecutionEvaluator {
         self
     }
 
+    /// Attaches a per-user [`UserFolderResolver`] (#70) so live evaluation and
+    /// scoped learning expand `%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`
+    /// and `%TEMP%` for the acting user SID rather than the service account.
+    #[must_use]
+    pub fn with_user_folders(mut self, resolver: Arc<dyn UserFolderResolver>) -> Self {
+        self.user_folders = Some(resolver);
+        self
+    }
+
+    fn variables_for_user(&self, user_sid: Option<&str>) -> PathVariables {
+        let Some(resolver) = &self.user_folders else {
+            return self.variables.clone();
+        };
+        let folders = user_sid.and_then(|sid| resolver.resolve(sid).ok().flatten());
+        apply_user_folders(&self.variables, folders.as_ref())
+    }
+
     /// Evaluation counters.
     #[must_use]
     pub const fn counters(&self) -> &EvalCounters {
@@ -549,6 +684,48 @@ impl ExecutionEvaluator {
         (g.hits(), g.misses(), g.len())
     }
 
+    /// The most recently observed writer process for `path` from `Kernel-File`,
+    /// for `#60` inventory provenance and `#70` learning attribution.
+    #[must_use]
+    pub fn last_writer(&self, path: &str) -> Option<FileWriter> {
+        self.file_writers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+    }
+
+    /// Records the logon timestamp for `session_id` (UTC microseconds) so
+    /// optional `settings.logon_grace` can apply a bounded audit-only window
+    /// for that session (#68).
+    pub fn on_session_logon(&self, session_id: u32, at_micros: i64) {
+        let mut sessions = self
+            .logon_grace
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sessions.len() >= MAX_LOGON_GRACE_SESSIONS
+            && !sessions.contains_key(&session_id)
+            && let Some(oldest) = sessions.keys().next().copied()
+        {
+            sessions.remove(&oldest);
+        }
+        sessions.insert(
+            session_id,
+            LogonGraceSession {
+                started_at_micros: at_micros,
+                shell_started: false,
+            },
+        );
+    }
+
+    /// Clears any tracked `logon_grace` state when `session_id` logs off or
+    /// terminates (#68).
+    pub fn on_session_logoff(&self, session_id: u32) {
+        self.logon_grace
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&session_id);
+    }
+
     /// Evaluates one [`TelemetryEvent`] end-to-end and returns the resulting
     /// canonical events, policy decision, and learning status.
     pub fn evaluate_event(&self, event: &TelemetryEvent) -> EvalOutput {
@@ -557,7 +734,11 @@ impl ExecutionEvaluator {
                 self.handle_process_start(process, ancestry)
             }
             TelemetryEvent::ImageLoad(load) => self.handle_image_load(load),
-            TelemetryEvent::ProcessStop { process } => {
+            TelemetryEvent::FileActivity(activity) => self.handle_file_activity(activity),
+            TelemetryEvent::ProcessStop { process, .. } => {
+                if let Some(learning) = &self.learning {
+                    learning.forget_process(process.key);
+                }
                 self.processes
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -608,33 +789,76 @@ impl ExecutionEvaluator {
             .unwrap_or(&process.image_path);
         let at = Timestamp::from_unix_micros(process.key.created.0).unwrap_or(Timestamp::MIN);
         let active = self.policy_cache.current();
-        let state = self.device_state(&active);
         let trusted_secs = self.trusted_now_secs();
+        let mut state = self.device_state(&active, trusted_secs);
+        let snap = active.policy();
+        self.apply_logon_grace(
+            &snap.policy().document().policy.settings,
+            process.session_id,
+            path,
+            process.key.created.0,
+            &mut state,
+        );
+        let view = PolicyView {
+            snapshot: &snap,
+            state: &state,
+            revision: active.policy_version(),
+            bundle_hash: active.bundle_sha256(),
+            activation: active
+                .learning_activation
+                .as_ref()
+                .filter(|_| process.observed_start),
+            trusted_now: trusted_secs,
+        };
 
-        // Arm trigger-based learning windows before evaluating (#70).
-        if let Some(learning) = &self.learning {
-            let snap = active.policy();
-            let view = PolicyView {
-                snapshot: &snap,
-                state: &state,
-                revision: active.policy_version(),
-                trusted_now: trusted_secs,
-            };
-            learning.process_started(&view, path, &self.variables);
+        let user_vars = self.variables_for_user(process.token.user_sid.as_deref());
+
+        let mut ancestors = Vec::new();
+        let mut ancestor_keys = Vec::new();
+        let mut parent_masquerading = false;
+        // Follow the observed creator when it differs from the recorded
+        // parent. Each process retains this chain after its ancestors exit.
+        if !process.unresolved_creator
+            && let Some(key) = process.creator.as_ref().or_else(|| ancestry.first())
+            && let Some(parent) = self
+                .processes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key)
+        {
+            parent_masquerading = parent.masquerading;
+            if let Some(parent_path) = &parent.learning_path {
+                ancestors = std::iter::once(parent_path)
+                    .chain(&parent.ancestors)
+                    .take(palisade_core::platform::MAX_ANCESTRY)
+                    .cloned()
+                    .collect();
+            }
+            ancestor_keys = std::iter::once(*key)
+                .chain(parent.ancestor_keys.iter().copied())
+                .take(palisade_core::platform::MAX_ANCESTRY)
+                .collect();
         }
+        let ancestor_strings: Vec<String> = ancestors.iter().map(ToString::to_string).collect();
 
         let user = super::output::process_user(process, process.session.clone());
         let mut context = user_context(&process.token, &active, state, trusted_secs);
+        if process.is_service == Some(true) {
+            context.user.is_service_account = Some(true);
+        }
+        if let Some(cmd) = process.command_line.text() {
+            context.process = ProcessContext::with_command_line(cmd);
+        }
         context.session = session_context(user.as_ref());
 
         let (identity, bridged, decision) = self.resolve_and_evaluate(
             &active,
             path,
             None,
-            ObjectType::Executable,
+            Some(ObjectType::Executable),
+            &user_vars,
             &context,
-            &state,
-            trusted_secs.is_some(),
+            &view,
         );
 
         let mut out = EvalOutput {
@@ -643,37 +867,90 @@ impl ExecutionEvaluator {
             learning: None,
         };
 
-        // Feed learning recorder with full bridged facts (#70).
-        let mut learned = false;
+        // Feed learning recorder with full bridged facts (#70) and masquerade
+        // gating (#55, #69).
+        let mut learned_revision = None;
+        // Process filters consume plain strings, so only pass final paths
+        // whose folding semantics those filters can represent.
+        let learning_path = bridged
+            .facts
+            .path
+            .as_ref()
+            .filter(|p| {
+                p.path.is_resolved()
+                    && !p.case_sensitive_dir
+                    && !p.fold_unknown
+                    && !p.short_name_unresolved
+            })
+            .map(|p| Arc::<str>::from(p.path.as_str()));
+        let self_masquerade = identity.as_ref().map(|id| id.masquerade.score);
+        let masquerading =
+            parent_masquerading || self_masquerade.is_some_and(|s| s >= MASQUERADE_THRESHOLD);
+        let effective_masquerade_score = if masquerading {
+            Some(self_masquerade.unwrap_or(0).max(MASQUERADE_THRESHOLD))
+        } else {
+            self_masquerade
+        };
         if let Some(learning) = &self.learning {
-            let snap = active.policy();
-            let view = PolicyView {
-                snapshot: &snap,
-                state: &state,
-                revision: active.policy_version(),
-                trusted_now: trusted_secs,
-            };
+            let started_in_learning = self
+                .device_state(&active, Some(process.key.created.0.div_euclid(1_000_000)))
+                .mode
+                == palisade_policy::model::Mode::Learning;
+            if started_in_learning {
+                let registered = learning_path.as_deref().is_some_and(|final_path| {
+                    learning.register_window_process(
+                        &view,
+                        process.key,
+                        final_path,
+                        Some(&ancestor_strings),
+                        &ancestor_keys,
+                        &user_vars,
+                    )
+                });
+                tracing::debug!(
+                    revision = view.revision,
+                    pid = process.key.pid,
+                    created_us = process.key.created.0,
+                    verified_path = learning_path.is_some(),
+                    registered,
+                    "learning process registration"
+                );
+            }
             let obs = Observation {
                 object_type: ObjectType::Executable,
                 facts: bridged.facts.clone(),
-                variables: self.variables.clone(),
+                variables: user_vars,
                 user_sid: process.token.user_sid.clone(),
-                ancestors: None,
+                ancestors: Some(ancestor_strings),
                 loaded_by_learned: false,
+                written_by_window_process: false,
+                catalogue_match: false,
+                masquerade_score: effective_masquerade_score,
                 at,
             };
-            let status = learning.observe(&view, &obs);
-            learned = status == Observed::Learned;
+            let (status, learned) = learning.record(&view, &obs, || {
+                decision.as_ref().is_some_and(Decision::learning_candidate)
+            });
+            if learned && started_in_learning && learning_path.is_some() {
+                learning.learned_process(view.revision, process.key);
+            }
+            learned_revision = learned.then_some(view.revision);
             out.learning = Some(status);
         }
 
         self.track_process(
             process.key,
             TrackedProcess {
-                image_path: path.to_owned(),
+                image_path: Arc::from(path),
+                learning_path,
+                process_context: context.process,
+                is_service_account: context.user.is_service_account,
+                ancestors,
+                ancestor_keys,
                 token: Arc::new(process.token.clone()),
                 user: user.clone(),
-                learned,
+                learned_revision,
+                masquerading,
             },
         );
 
@@ -688,6 +965,12 @@ impl ExecutionEvaluator {
                 at,
             )
         {
+            if let Some(ref mut file) = ev.file
+                && file.package_name.is_none()
+                && let Some(ref pfn) = process.package_full_name
+            {
+                file.package_name = Name::new(pfn.clone()).ok();
+            }
             ev.process = Some(start_with_ancestry(process, ancestry));
             ev.user = user.clone();
             out.events.push(ev);
@@ -725,6 +1008,59 @@ impl ExecutionEvaluator {
         }
 
         out
+    }
+
+    fn handle_file_activity(&self, activity: &FileActivity) -> EvalOutput {
+        self.counters.file_events.fetch_add(1, Ordering::Relaxed);
+        let path = activity
+            .path_normalised
+            .as_deref()
+            .unwrap_or(&activity.path);
+        // Identity reads by this agent also produce Kernel-File open records.
+        if activity.writer_pid == std::process::id() && activity.operation == FileOperation::Create
+        {
+            return EvalOutput::default();
+        }
+        let writer = activity
+            .writer
+            .filter(|key| key.pid == activity.writer_pid && key.created <= activity.time);
+        let mut writers = self
+            .file_writers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if activity.operation == FileOperation::Delete {
+            writers.record(path, activity.time, None);
+            return EvalOutput::default();
+        }
+        if activity.operation == FileOperation::Rename
+            && let Some(previous) = activity
+                .previous_path_normalised
+                .as_deref()
+                .or(activity.previous_path.as_deref())
+        {
+            writers.record(previous, activity.time, None);
+        }
+        let provenance = writer.map(|key| FileWriter {
+            writer: key,
+            writer_image: activity.writer_image.clone(),
+            written_at: activity.time,
+            written_by_window_process: false,
+        });
+        if !writers.record(path, activity.time, provenance) {
+            return EvalOutput::default();
+        }
+        drop(writers);
+        // Kernel-File Create includes ordinary read opens. Rename identifies
+        // the mover, which need not be the process that wrote the bytes.
+        if activity.operation != FileOperation::Write
+            || !activity.io_size.is_some_and(|size| size > 0)
+        {
+            return EvalOutput::default();
+        }
+        let (Some(key), Some(at)) = (writer, Timestamp::from_unix_micros(activity.time.0)) else {
+            return EvalOutput::default();
+        };
+        self.evaluate_file_write(key, path, None, false, at)
     }
 
     fn handle_image_load(&self, load: &ImageLoad) -> EvalOutput {
@@ -775,8 +1111,17 @@ impl ExecutionEvaluator {
         };
 
         let active = self.policy_cache.current();
-        let state = self.device_state(&active);
         let trusted_secs = self.trusted_now_secs();
+        let state = self.device_state(&active, trusted_secs);
+        let snap = active.policy();
+        let view = PolicyView {
+            snapshot: &snap,
+            state: &state,
+            revision: active.policy_version(),
+            bundle_hash: active.bundle_sha256(),
+            activation: active.learning_activation.as_ref(),
+            trusted_now: trusted_secs,
+        };
         let reported_sid = load
             .user
             .as_deref()
@@ -803,34 +1148,51 @@ impl ExecutionEvaluator {
             None
         };
 
-        let (_identity, bridged, decision) = self.resolve_and_evaluate(
+        let user_vars = self.variables_for_user(user_sid.as_deref());
+        let (identity, bridged, decision) = self.resolve_and_evaluate(
             &active,
             path,
             pe_hint,
-            object_type,
+            Some(object_type),
+            &user_vars,
             &context,
-            &state,
-            trusted_secs.is_some(),
+            &view,
         );
 
         if let Some(learning) = &self.learning {
-            let snap = active.policy();
-            let view = PolicyView {
-                snapshot: &snap,
-                state: &state,
-                revision: active.policy_version(),
-                trusted_now: trusted_secs,
+            let self_masquerade = identity.as_ref().map(|id| id.masquerade.score);
+            let proc_masquerading = tracked.as_ref().is_some_and(|p| p.masquerading);
+            let effective_masquerade_score = if proc_masquerading {
+                Some(self_masquerade.unwrap_or(0).max(MASQUERADE_THRESHOLD))
+            } else {
+                self_masquerade
             };
             let obs = Observation {
                 object_type,
                 facts: bridged.facts.clone(),
-                variables: self.variables.clone(),
+                variables: user_vars,
+                loaded_by_learned: tracked.as_ref().is_some_and(|p| {
+                    p.learned_revision == Some(view.revision) && user_sid == p.token.user_sid
+                }),
+                written_by_window_process: false,
+                catalogue_match: false,
+                masquerade_score: effective_masquerade_score,
                 user_sid,
-                ancestors: tracked.as_ref().map(|p| vec![p.image_path.clone()]),
-                loaded_by_learned: tracked.as_ref().is_some_and(|p| p.learned),
+                ancestors: tracked.as_ref().map(|p| {
+                    std::iter::once(&p.image_path)
+                        .chain(&p.ancestors)
+                        .map(ToString::to_string)
+                        .collect()
+                }),
                 at,
             };
-            out.learning = Some(learning.observe(&view, &obs));
+            out.learning = Some(
+                learning
+                    .record(&view, &obs, || {
+                        decision.as_ref().is_some_and(Decision::learning_candidate)
+                    })
+                    .0,
+            );
         }
 
         if let Some(ref dec) = decision
@@ -844,6 +1206,11 @@ impl ExecutionEvaluator {
                 at,
             )
         {
+            ev.process = load.process.map(|key| palisade_proto::events::Process {
+                pid: Some(key.pid),
+                process_key: Name::new(super::tree::key_text(key)).ok(),
+                ..Default::default()
+            });
             ev.user = load.user.as_deref().cloned();
             out.events.push(ev);
         }
@@ -851,35 +1218,185 @@ impl ExecutionEvaluator {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Evaluates a file write reported by Kernel-File / USN tracking during
+    /// an active learning window (#70).
+    ///
+    /// Files written by a scoped installer process or its verified descendants
+    /// are identified, evaluated against policy and scope/location rules, and
+    /// recorded with `written_by_window_process = true`. Unrelated concurrent
+    /// writers are excluded with [`Observed::OutOfScope`]. Pass `None` when
+    /// the source has no object type so the opened file supplies it.
+    pub fn evaluate_file_write(
+        &self,
+        writer: ProcessKey,
+        path: &str,
+        object_type: impl Into<Option<ObjectType>>,
+        catalogue_match: bool,
+        at: Timestamp,
+    ) -> EvalOutput {
+        let known_type = object_type.into();
+        let Some(learning) = &self.learning else {
+            return EvalOutput::default();
+        };
+        let skipped = |status| EvalOutput {
+            learning: Some(status),
+            ..EvalOutput::default()
+        };
+        if writer.pid == std::process::id() || writer.created.0 > at.unix_micros() {
+            return skipped(Observed::OutOfScope);
+        }
+        let active = self.policy_cache.current();
+        let trusted_secs = self.trusted_now_secs();
+        let state = self.device_state(&active, trusted_secs);
+        let snap = active.policy();
+        let view = PolicyView {
+            snapshot: &snap,
+            state: &state,
+            revision: active.policy_version(),
+            bundle_hash: active.bundle_sha256(),
+            activation: active.learning_activation.as_ref(),
+            trusted_now: trusted_secs,
+        };
+        if state.mode != palisade_policy::model::Mode::Learning
+            || self
+                .device_state(&active, Some(at.unix_micros().div_euclid(1_000_000)))
+                .mode
+                != palisade_policy::model::Mode::Learning
+        {
+            return skipped(Observed::Skipped);
+        }
+        if learning.open(&view) && !learning.is_window_process(writer) {
+            return skipped(Observed::OutOfScope);
+        }
+        let Some(proc_rec) = self
+            .processes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&writer)
+            .cloned()
+        else {
+            return skipped(Observed::OutOfScope);
+        };
+        let user_vars = self.variables_for_user(proc_rec.token.user_sid.as_deref());
+        learning.witnessed_write(&view, path, &user_vars, at);
+        if !learning.open_at(&view, at) {
+            return skipped(Observed::Skipped);
+        }
+        if !learning.is_window_process(writer) {
+            return skipped(Observed::OutOfScope);
+        }
+        let Some(writer_path) = proc_rec.learning_path.as_ref() else {
+            return skipped(Observed::OutOfScope);
+        };
+        if let Some((_, Some(current))) = self
+            .file_writers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .get_mut(&path.to_ascii_lowercase())
+            && current.writer == writer
+            && current.written_at.0 == at.unix_micros()
+        {
+            current.written_by_window_process = true;
+        }
+        let mut context = user_context(&proc_rec.token, &active, state, trusted_secs);
+        context.process = proc_rec.process_context.clone();
+        context.user.is_service_account = proc_rec.is_service_account;
+        context.session = session_context(proc_rec.user.as_ref());
+        let (identity, bridged, decision) =
+            self.resolve_and_evaluate(&active, path, None, known_type, &user_vars, &context, &view);
+        let object_type = known_type.or_else(|| written_object_type(identity.as_ref()?));
+        tracing::trace!(
+            pid = writer.pid, at_us = at.unix_micros(), identified = identity.is_some(),
+            typed = object_type.is_some(), sha256 = bridged.facts.get(PolicyField::HashSha256),
+            path_id = %super::diagnostic_path_id(path), "learning write identity"
+        );
+        let Some(object_type) = object_type else {
+            return EvalOutput::default();
+        };
+        if bridged.facts.get(PolicyField::HashSha256).is_none() {
+            return EvalOutput::default();
+        }
+        let writer_ancestry: Vec<String> = std::iter::once(writer_path)
+            .chain(&proc_rec.ancestors)
+            .map(ToString::to_string)
+            .collect();
+        let obs = Observation {
+            object_type,
+            facts: bridged.facts,
+            variables: user_vars,
+            user_sid: proc_rec.token.user_sid.clone(),
+            ancestors: Some(writer_ancestry),
+            loaded_by_learned: false,
+            written_by_window_process: true,
+            catalogue_match,
+            masquerade_score: if proc_rec.masquerading {
+                Some(MASQUERADE_THRESHOLD)
+            } else {
+                identity.as_ref().map(|id| id.masquerade.score)
+            },
+            at,
+        };
+        // Identification may span the deadline or an active policy swap.
+        let trusted_secs = self.trusted_now_secs();
+        let state = self.device_state(&active, trusted_secs);
+        let view = PolicyView {
+            state: &state,
+            trusted_now: trusted_secs,
+            ..view
+        };
+        let current = self.policy_cache.current();
+        if current.policy_version() != view.revision
+            || current.bundle_sha256() != view.bundle_hash
+            || !learning.open_at(&view, at)
+        {
+            return skipped(Observed::Skipped);
+        }
+        let (status, _) = learning.record_file_write(&view, Some(writer), &obs, || {
+            decision.as_ref().is_some_and(Decision::learning_candidate)
+        });
+        tracing::debug!(
+            revision = view.revision,
+            writer_pid = writer.pid,
+            sha256 = obs.facts.get(PolicyField::HashSha256),
+            ?status,
+            "learning write assessment"
+        );
+        EvalOutput {
+            events: Vec::new(),
+            decision,
+            learning: Some(status),
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal evaluation helper")]
     fn resolve_and_evaluate(
         &self,
         active: &Active,
         path: &str,
         pe_hint: Option<(u32, u32)>,
-        object_type: ObjectType,
+        known_type: Option<ObjectType>,
+        variables: &PathVariables,
         context: &EvaluationContext,
-        state: &DeviceState,
-        trusted: bool,
+        view: &PolicyView<'_>,
     ) -> (
         Option<FileIdentity>,
         crate::facts::Bridged,
         Option<Decision>,
     ) {
         self.counters.evaluated.fetch_add(1, Ordering::Relaxed);
-        let snap = active.policy();
+        let state = view.state;
+        let trusted = view.trusted_now.is_some();
+        let snap = view.snapshot;
         let settings = &snap.policy().document().policy.settings;
         let Ok(admin_sids) = admin_sids_from_policy(settings) else {
             // Fail closed if policy has a malformed admin SID.
             tracing::error!("malformed admin_sids in active policy; failing closed");
             let empty = crate::facts::Bridged::default();
-            let req = empty.request(
-                object_type,
-                &self.variables,
-                context,
-                state,
-                self.next_trace_id(),
-            );
+            let Some(object_type) = known_type else {
+                return (None, empty, None);
+            };
+            let req = empty.request(object_type, variables, context, state, self.next_trace_id());
             let adapter = EngineClockAdapter {
                 clock: self.clock.as_ref(),
                 trusted,
@@ -894,11 +1411,17 @@ impl ExecutionEvaluator {
             .filter(|key| !key.is_weak());
         // Mounts can change while the file's strong version stays the same.
         // Keep checking that version on every open, but sample volume facts anew.
-        let refresh_volume = snap
-            .evaluator()
-            .required_facts()
-            .reads
-            .intersects(FactSet::VOLUME);
+        let collecting = self.learning.as_ref().is_some_and(|r| {
+            r.open(view)
+                || (known_type == Some(ObjectType::Executable)
+                    && r.may_trigger_start(view, path, variables))
+        });
+        let refresh_volume = collecting
+            || snap
+                .evaluator()
+                .required_facts()
+                .reads
+                .intersects(FactSet::VOLUME);
         let cache_key =
             version
                 .as_ref()
@@ -919,16 +1442,31 @@ impl ExecutionEvaluator {
                 .get(key)
         });
         let mut dirty = cached.is_none();
+        // A policy without hash rules may decide at Stat. Learning still
+        // needs a content identity for upload and fresh location evidence.
+        let mut initial = Tiers::only(Tier::Stat);
+        if collecting {
+            initial.insert(Tier::Classify);
+            initial.insert(Tier::Hash);
+            initial.insert(Tier::Context);
+            if snap
+                .policy()
+                .document()
+                .policy
+                .mode_options
+                .learning
+                .as_ref()
+                .is_some_and(|scope| scope.signed_only)
+            {
+                initial.insert(Tier::Trust);
+            }
+        }
         let (mut have_tiers, mut identity) = match cached {
             Some((tiers, id)) => (tiers, Some(id)),
             None => (
-                Tiers::only(Tier::Stat),
-                self.identifier.identify_version(
-                    path,
-                    Tiers::only(Tier::Stat),
-                    &admin_sids,
-                    version.as_ref(),
-                ),
+                initial,
+                self.identifier
+                    .identify_version(path, initial, &admin_sids, version.as_ref()),
             ),
         };
         let adapter = EngineClockAdapter {
@@ -943,7 +1481,12 @@ impl ExecutionEvaluator {
 
         let decision = 'evaluate: {
             for _ in 0..MAX_EVAL_ROUNDS {
-                let req = bridged.request(object_type, &self.variables, context, state, trace_id);
+                let Some(object_type) =
+                    known_type.or_else(|| written_object_type(identity.as_ref()?))
+                else {
+                    break 'evaluate None;
+                };
+                let req = bridged.request(object_type, variables, context, state, trace_id);
                 let verdict = active.evaluate(&req, &adapter);
                 match verdict.outcome {
                     EngineOutcome::Decided(decided) => {
@@ -983,8 +1526,12 @@ impl ExecutionEvaluator {
 
             // Bounded-loop fallback: mark all remaining facts computed and decide
             // once so we never spin and always fail closed.
+            let Some(object_type) = known_type.or_else(|| written_object_type(identity.as_ref()?))
+            else {
+                break 'evaluate None;
+            };
             bridged.computed = FactSet::ALL;
-            let req = bridged.request(object_type, &self.variables, context, state, trace_id);
+            let req = bridged.request(object_type, variables, context, state, trace_id);
             extract_decision(active.evaluate(&req, &adapter).outcome)
         };
         if dirty && let (Some(key), Some(id)) = (cache_key, &identity) {
@@ -993,14 +1540,31 @@ impl ExecutionEvaluator {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(key, have_tiers, id.clone());
         }
+        if let Some(dec) = decision.as_ref() {
+            let object_bytes = bridged
+                .facts
+                .get(PolicyField::HashSha256)
+                .unwrap_or(path)
+                .as_bytes();
+            let at_secs = self.clock.now_utc().0.div_euclid(1_000_000);
+            active.counters().record(
+                dec,
+                object_bytes,
+                palisade_policy::model::Timestamp(at_secs),
+            );
+        }
         (identity, bridged, decision)
     }
 
-    fn device_state(&self, active: &Active) -> DeviceState {
-        if let Some(mode) = &self.mode {
-            return mode.device_state();
+    fn device_state(&self, active: &Active, trusted: Option<i64>) -> DeviceState {
+        let snapshot = active.policy();
+        let policy = &snapshot.policy().document().policy;
+        if let Some(controller) = &self.mode {
+            return controller.observation_state(policy, trusted);
         }
-        DeviceState::of(&active.policy().policy().document().policy)
+        let mut state = DeviceState::of(policy);
+        state.mode = palisade_policy::mode::time_box::base_mode(policy, trusted).0;
+        state
     }
 
     fn trusted_now_secs(&self) -> Option<i64> {
@@ -1029,9 +1593,106 @@ impl ExecutionEvaluator {
             && let Some(oldest) = procs.keys().next().copied()
         {
             procs.remove(&oldest);
+            if let Some(learning) = &self.learning {
+                learning.forget_process(oldest);
+            }
         }
         procs.insert(key, info);
     }
+
+    /// Applies optional `settings.logon_grace` for `session_id`: caps the
+    /// effective mode to [`Mode::Audit`] for the bounded grace window while
+    /// leaving lockdown, mandatory rule sets, and `AlwaysEnforce` denies
+    /// enforced (#68).
+    fn apply_logon_grace(
+        &self,
+        settings: &palisade_policy::model::PolicySettings,
+        session_id: Option<u32>,
+        path: &str,
+        at_micros: i64,
+        state: &mut DeviceState,
+    ) -> bool {
+        let Some(grace) = settings.logon_grace.as_ref().filter(|g| g.enabled) else {
+            return false;
+        };
+        let Some(session_id) = session_id else {
+            return false;
+        };
+        let max_micros = i64::from(grace.max_duration_secs.clamp(1, 300)).saturating_mul(1_000_000);
+        let mut sessions = self
+            .logon_grace
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = sessions.get_mut(&session_id) else {
+            return false;
+        };
+        let elapsed = at_micros.checked_sub(entry.started_at_micros);
+        if entry.shell_started {
+            return false;
+        }
+        if !elapsed.is_some_and(|e| (0..=max_micros).contains(&e)) {
+            if elapsed.is_some_and(|e| e > max_micros) {
+                sessions.remove(&session_id);
+            }
+            return false;
+        }
+        if grace.end_on_shell_start && is_shell_image(path) {
+            entry.shell_started = true;
+        }
+        drop(sessions);
+        // Cap only the device mode to Audit: lockdown, mandatory rule sets, and
+        // AlwaysEnforce denies still enforce inside `palisade_policy::mode::resolve`.
+        state.mode = palisade_policy::mode::capped(state.mode, palisade_policy::model::Mode::Audit);
+        self.counters
+            .logon_grace_applied
+            .fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
+/// Kernel-File supplies no policy object type. Use the same file identity
+/// used for the decision, including after a lazy tier read.
+fn written_object_type(identity: &FileIdentity) -> Option<ObjectType> {
+    use palisade_core::ScriptKind;
+    let kind = identity.kind.computed()?;
+    if !kind.executable_content || kind.parse_error.is_some() {
+        return None;
+    }
+    Some(match kind.content_kind.as_str() {
+        "pe" => match kind.pe_sub_kind.as_deref()? {
+            "exe" | "efi" | "scr" => ObjectType::Executable,
+            "dll" | "ocx" | "resource_only" => ObjectType::Library,
+            "driver" => ObjectType::Driver,
+            "cpl" => ObjectType::ControlPanelApplet,
+            _ => return None,
+        },
+        "ne16" | "le" | "lx" | "mz16" | "com" => ObjectType::Executable,
+        "msi" | "msp" | "mst" | "msm" | "msix" | "appx" | "msix_bundle" | "appx_bundle" => {
+            ObjectType::Installer
+        }
+        "hta" => ObjectType::HtmlApplication,
+        "chm" => ObjectType::CompiledHtml,
+        "jar" => ObjectType::Script(ScriptKind::Java),
+        "reg" => ObjectType::Script(ScriptKind::Reg),
+        "script" => ObjectType::Script(match kind.script_kind.as_deref()? {
+            "power_shell" => ScriptKind::Powershell,
+            "batch" if identity.name.extension.as_deref() == Some("cmd") => ScriptKind::Cmd,
+            "batch" => ScriptKind::Batch,
+            "vb_script" => ScriptKind::Vbscript,
+            "j_script" => ScriptKind::Jscript,
+            "wsf" => ScriptKind::Wsf,
+            "wsc" => ScriptKind::Wsc,
+            "python" => ScriptKind::Python,
+            _ => ScriptKind::Other,
+        }),
+        _ => return None,
+    })
+}
+
+fn is_shell_image(path: &str) -> bool {
+    path.rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
 }
 
 fn extract_decision(outcome: EngineOutcome) -> Option<Decision> {
@@ -1142,7 +1803,7 @@ impl EvaluatingSink {
 impl TelemetrySink for EvaluatingSink {
     fn offer(&self, event: TelemetryEvent) -> bool {
         let output = self.evaluator.evaluate_event(&event);
-        let mut all_ok = true;
+        let mut all_ok = output.learning != Some(Observed::Dropped);
         if let TelemetryEvent::ProcessStart { process, ancestry } = &event {
             if let Some(mut created) = Intake::process_created(process, ancestry) {
                 let mut description = created.description.as_str().to_owned();
@@ -1166,6 +1827,9 @@ impl TelemetrySink for EvaluatingSink {
                 all_ok = false;
             }
         }
+        if matches!(event, TelemetryEvent::ProcessStop { .. }) {
+            all_ok &= TelemetrySink::offer(&self.intake, event);
+        }
         for ev in output.events {
             if self.intake.offer(ev) {
                 self.evaluator
@@ -1181,6 +1845,20 @@ impl TelemetrySink for EvaluatingSink {
             }
         }
         all_ok
+    }
+
+    fn on_session_change(&self, change: crate::control::SessionChange, session_id: u32) {
+        use crate::control::SessionChange;
+        match change {
+            SessionChange::Logon => {
+                self.evaluator
+                    .on_session_logon(session_id, self.evaluator.clock.now_utc().0);
+            }
+            SessionChange::Logoff | SessionChange::Terminate => {
+                self.evaluator.on_session_logoff(session_id);
+            }
+            _ => {}
+        }
     }
 }
 

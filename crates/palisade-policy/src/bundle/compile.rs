@@ -173,31 +173,10 @@ pub fn compile(
     header: Header,
     limits: &BundleLimits,
 ) -> Result<Compiled, CompileError> {
-    if let Some(e) = source
-        .policy
-        .warnings()
-        .iter()
-        .find(|w| w.severity == Severity::Error)
-    {
-        return Err(CompileError::Invalid(e.to_string()));
-    }
-    let gate = analyse(source, &header)?;
+    check_policy(source.policy)?;
+    let gate = analyse(source.policy, &source.facts, source.admin.as_ref(), &header)?;
     let mut doc = source.policy.document().clone();
-    if doc
-        .rule_sets
-        .iter()
-        .any(crate::unknown::baseline::is_system_baseline)
-    {
-        return Err(CompileError::Invalid(
-            "the policy holds the managed `system_baseline`; the agent adds it from its own facts after it loads the bundle (`ValidatedPolicy::with_system_baseline`), so compile the policy without it".to_owned(),
-        ));
-    }
-    if doc.schema_version != header.schema_version {
-        return Err(CompileError::Invalid(format!(
-            "the header says schema {} and the policy {}",
-            header.schema_version, doc.schema_version
-        )));
-    }
+    check_document(&doc, &header)?;
     let mut libraries = Vec::new();
     // Each distinct set version is copied into the bundle once, however
     // many references name it: a large set referenced from many scopes
@@ -294,6 +273,156 @@ pub fn compile(
         .libraries
         .extend(libraries.iter().map(|l| (l.id, l.resolved_version)));
     let body = Body::new(doc, libraries, sources).map_err(CompileError::Encode)?;
+    finish(header, body, limits, gate)
+}
+
+/// Compiles a mode-only Enforce draft against the exact, already verified group bundle.
+/// The authored metadata, pinned libraries and all other settings must reproduce
+/// the base. Promotion cannot override a policy-assistant error.
+///
+/// # Errors
+///
+/// Refuses a mismatched draft or any ordinary compiler validation or publication error.
+pub fn compile_enforce_draft(
+    base: &PolicyBundle,
+    draft: &ValidatedPolicy,
+    generated_at: i64,
+    limits: &BundleLimits,
+) -> Result<Compiled, CompileError> {
+    let old = &base.body.document().policy;
+    let proposed = &draft.document().policy;
+    if proposed.mode != crate::model::Mode::Enforce
+        || old.revision.checked_add(1) != Some(proposed.revision)
+    {
+        return Err(CompileError::Invalid(
+            "expected an Enforce draft at the next revision".into(),
+        ));
+    }
+    check_policy(draft)?;
+    check_document(draft.document(), &base.header)?;
+    let mut prior = draft.document().clone();
+    prior.policy.mode = old.mode;
+    prior.policy.revision = old.revision;
+    let libraries = base.body.libraries();
+    let mut sources = base.body.source_revisions().clone();
+    let prior =
+        Body::new(prior, libraries.to_vec(), sources.clone()).map_err(CompileError::Encode)?;
+    if prior != base.body || sources.policies != [(old.id, old.revision)] {
+        return Err(CompileError::Invalid(
+            "draft must match the observed single-policy group bundle except for mode and revision"
+                .into(),
+        ));
+    }
+    sources.policies = vec![(proposed.id, proposed.revision)];
+    let header = next_header(base.header, generated_at)?;
+    let gate = analyse(draft, &Facts::default(), None, &header)?;
+    let body = Body::new(draft.document().clone(), libraries.to_vec(), sources)
+        .map_err(CompileError::Encode)?;
+    finish(header, body, limits, gate)
+}
+
+/// Closes the active signed Learning time box, restoring its existing base mode.
+/// The signed metadata digest and all pinned libraries carry forward.
+///
+/// # Errors
+///
+/// Refuses inactive windows, ambiguous policy provenance, exhausted versions
+/// and ordinary compiler validation or publication errors.
+pub fn compile_learning_end(
+    base: &PolicyBundle,
+    generated_at: i64,
+    limits: &BundleLimits,
+) -> Result<Compiled, CompileError> {
+    use crate::mode::time_box::{BoxState, base_mode};
+    use crate::model::Mode;
+
+    let mut doc = base
+        .validate()
+        .map_err(|_| CompileError::Invalid("invalid signed base policy".into()))?
+        .into_document();
+    if base_mode(&doc.policy, Some(generated_at.div_euclid(1_000_000)))
+        != (Mode::Learning, BoxState::Active)
+        || !matches!(doc.policy.mode, Mode::Audit | Mode::Enforce)
+    {
+        return Err(CompileError::Invalid(
+            "expected an active Learning time box over Audit or Enforce".into(),
+        ));
+    }
+    let mut sources = base.body.source_revisions().clone();
+    if sources.policies != [(doc.policy.id, doc.policy.revision)] {
+        return Err(CompileError::Invalid(
+            "expected a single source at the signed policy revision".into(),
+        ));
+    }
+    doc.policy.mode_options.time_box = None;
+    doc.policy.revision = doc
+        .policy
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| CompileError::Invalid("policy revision exhausted".into()))?;
+    sources.policies[0].1 = doc.policy.revision;
+    let draft = doc
+        .validate()
+        .map_err(|errors| CompileError::Invalid(format!("invalid restored policy: {errors:?}")))?;
+    let header = next_header(base.header, generated_at)?;
+    check_policy(&draft)?;
+    check_document(draft.document(), &header)?;
+    let gate = analyse(&draft, &Facts::default(), None, &header)?;
+    let body = Body::with_digest(
+        draft.into_document(),
+        base.body.libraries().to_vec(),
+        sources,
+        *base.body.metadata_digest(),
+    )
+    .map_err(CompileError::Encode)?;
+    finish(header, body, limits, gate)
+}
+
+fn next_header(mut header: Header, generated_at: i64) -> Result<Header, CompileError> {
+    header.generated_at = generated_at;
+    header.policy_version = header
+        .policy_version
+        .checked_add(1)
+        .ok_or_else(|| CompileError::Invalid("policy version exhausted".into()))?;
+    Ok(header)
+}
+
+fn check_document(doc: &crate::model::PolicyDocument, header: &Header) -> Result<(), CompileError> {
+    if doc
+        .rule_sets
+        .iter()
+        .any(crate::unknown::baseline::is_system_baseline)
+    {
+        return Err(CompileError::Invalid(
+            "the policy holds the managed `system_baseline`; the agent adds it from its own facts after it loads the bundle (`ValidatedPolicy::with_system_baseline`), so compile the policy without it".to_owned(),
+        ));
+    }
+    if doc.schema_version != header.schema_version {
+        return Err(CompileError::Invalid(format!(
+            "the header says schema {} and the policy {}",
+            header.schema_version, doc.schema_version
+        )));
+    }
+    Ok(())
+}
+
+fn check_policy(policy: &ValidatedPolicy) -> Result<(), CompileError> {
+    if let Some(e) = policy
+        .warnings()
+        .iter()
+        .find(|w| w.severity == Severity::Error)
+    {
+        return Err(CompileError::Invalid(e.to_string()));
+    }
+    Ok(())
+}
+
+fn finish(
+    header: Header,
+    body: Body,
+    limits: &BundleLimits,
+    gate: Gate,
+) -> Result<Compiled, CompileError> {
     let bundle = PolicyBundle::new(header, body);
     let bytes = bundle.to_bytes().map_err(CompileError::Encode)?;
     if bytes.len() > limits.max_bytes {
@@ -350,7 +479,12 @@ pub struct Compiled {
 
 /// Runs the policy assistant (#40) on the source policy as of the header's
 /// `generated_at`, and applies the publish gate.
-fn analyse(source: &Source<'_>, header: &Header) -> Result<Gate, CompileError> {
+fn analyse(
+    policy: &ValidatedPolicy,
+    facts: &Facts,
+    admin: Option<&Override>,
+    header: &Header,
+) -> Result<Gate, CompileError> {
     // `generated_at` is in microseconds, the assistant's clock in seconds.
     // A time it cannot represent fails rather than skipping the
     // time-dependent checks.
@@ -360,8 +494,8 @@ fn analyse(source: &Source<'_>, header: &Header) -> Result<Gate, CompileError> {
             header.generated_at
         ))
     })?;
-    let findings = analysis::analyse(source.policy.document(), &source.facts, now);
-    match analysis::publish_gate(&findings, source.admin.as_ref()) {
+    let findings = analysis::analyse(policy.document(), facts, now);
+    match analysis::publish_gate(&findings, admin) {
         Gate::Blocked(errors) => Err(CompileError::Blocked(errors)),
         gate => Ok(gate),
     }

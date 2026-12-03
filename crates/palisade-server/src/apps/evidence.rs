@@ -9,11 +9,13 @@
 //! not a fact, so a malformed record yields fewer facts and never a
 //! stronger identity than the evidence holds.
 
+mod lifetimes;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use palisade_proto::comms::repo::{IdentityContent, Observation};
 use palisade_proto::events::{
-    DeviceType, Event, EventType, HostId, Outcome, Sha256Hex, Timestamp, Uuid7,
+    DeviceType, Event, EventType, HostId, ObjectType, Outcome, Sha256Hex, Timestamp, Uuid7,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -38,6 +40,47 @@ pub enum FileKind {
     Other,
 }
 
+/// Evidence of an embedded signature or a listing in a signing catalog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignaturePresence {
+    /// Signature presence was not established.
+    #[default]
+    Unknown,
+    /// A signature or catalog listing was observed, irrespective of trust.
+    Signed,
+    /// Both embedded signatures and catalog listings were ruled out.
+    Unsigned,
+}
+
+impl SignaturePresence {
+    fn from_signing_state(state: Option<&Map<String, Value>>) -> Self {
+        let Some(state) = state else {
+            return Self::Unknown;
+        };
+        match state.get("state").and_then(Value::as_str) {
+            Some("trusted" | "untrusted") => Self::Signed,
+            Some("unsigned") => Self::Unsigned,
+            // A revoked hash can be invalid even without a signature. An incomplete
+            // embedded check can leave an observed catalog listing unverified.
+            Some("invalid" | "unverified") => {
+                let embedded = state.get("embedded").and_then(Value::as_str);
+                let catalog = state.get("catalog").and_then(Value::as_str);
+                match (embedded, catalog) {
+                    (Some("valid" | "invalid"), _)
+                    | (
+                        _,
+                        Some("listed_untrusted" | "listed_trusted_sha1_only" | "listed_trusted"),
+                    ) => Self::Signed,
+                    (Some("unsigned"), Some("not_listed")) => Self::Unsigned,
+                    _ => Self::Unknown,
+                }
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// What the stored identity says about the content, for grouping and rules.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileFacts {
@@ -48,12 +91,24 @@ pub struct FileFacts {
     /// For a script, the classifier's script kind (`power_shell`,
     /// `batch`, `vb_script` and so on).
     pub script_kind: Option<String>,
+    /// Signature presence from the computed signing state.
+    #[serde(default)]
+    pub signature: SignaturePresence,
+    /// Positive signer evidence reported at fileid verification time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_issue: Option<palisade_fileid::authenticode::SignerIssue>,
     /// The publisher of the trusted signer, if one vouches for the file.
     pub publisher: Option<String>,
     /// The product name the trusted signer's rule would use.
     pub signer_product: Option<String>,
     /// The leaf certificate's TBS hash (SHA-256), for the trusted signer.
     pub signer_tbs: Option<String>,
+    /// Whether the trusted signer vouches for the file via a signed catalog.
+    #[serde(default)]
+    pub catalog_signed: bool,
+    /// Dotted EKU OIDs on the trusted signer's leaf certificate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signer_ekus: Vec<String>,
     /// The version resource's `ProductName`.
     pub product_name: Option<String>,
     /// The version resource's `CompanyName`: free text, never a publisher.
@@ -95,7 +150,9 @@ impl FileFacts {
     #[must_use]
     pub fn from_map(m: &Map<String, Value>) -> Self {
         let hashes = computed(m.get("hashes"));
-        let signer = computed(m.get("signing_state"))
+        let signing = computed(m.get("signing_state"));
+        let signature = SignaturePresence::from_signing_state(signing);
+        let signer = signing
             .filter(|s| s.get("state").and_then(Value::as_str) == Some("trusted"))
             .and_then(|s| s.get("signer"))
             .and_then(Value::as_object);
@@ -130,6 +187,12 @@ impl FileFacts {
         Self {
             sha256: content_sha256(m),
             kind: file_kind,
+            signature,
+            signer_issue: signing
+                .filter(|_| signature == SignaturePresence::Signed)
+                .and_then(|s| s.get("signer_issue"))
+                .filter(|v| v.is_string())
+                .and_then(|v| Deserialize::deserialize(v).ok()),
             script_kind: kind.and_then(|k| text(k.get("script_kind"))),
             publisher: signer.and_then(|s| text(s.get("publisher_name"))),
             signer_product: signer.and_then(|s| text(s.get("product_name"))),
@@ -138,6 +201,18 @@ impl FileFacts {
                 .and_then(|l| text(l.get("tbs_hash_sha256")))
                 .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
                 .map(|h| h.to_ascii_lowercase()),
+            catalog_signed: signer.and_then(|s| s.get("source")).and_then(Value::as_str)
+                == Some("catalog")
+                || signing
+                    .and_then(|s| s.get("catalog"))
+                    .and_then(Value::as_str)
+                    == Some("listed_trusted"),
+            signer_ekus: signer
+                .and_then(|s| s.get("leaf"))
+                .and_then(|l| l.get("extended_key_usage"))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(|v| text(Some(v))).collect())
+                .unwrap_or_default(),
             product_name: version.and_then(|v| text(v.get("product_name"))),
             company_name: version.and_then(|v| text(v.get("company_name"))),
             file_version: quad(version, "file_version_quad", "file_version"),
@@ -181,10 +256,14 @@ impl FileFacts {
             .as_deref()
             .or(self.product_name.as_deref())
     }
+
+    pub(crate) fn matches_product(&self, publisher: &str, product: &str) -> bool {
+        self.publisher.as_deref() == Some(publisher) && self.product() == Some(product)
+    }
 }
 
 /// The value of a `{ "status": "computed", "value": ... }` member.
-fn computed(v: Option<&Value>) -> Option<&Map<String, Value>> {
+pub(super) fn computed(v: Option<&Value>) -> Option<&Map<String, Value>> {
     let v = v?.as_object()?;
     if v.get("status").and_then(Value::as_str) != Some("computed") {
         return None;
@@ -309,12 +388,11 @@ impl Execution {
         let file = e.file.as_ref()?;
         let sha256 = file.hashes.sha256?;
         let process = e.process.as_ref();
+        let parent = process.and_then(|p| p.parent.as_deref());
         let host = if load {
             process.and_then(|p| p.hashes.sha256)
         } else {
-            process
-                .and_then(|p| p.parent.as_deref())
-                .and_then(|p| p.hashes.sha256)
+            parent.and_then(|p| p.hashes.sha256)
         };
         let sighting = Sighting {
             device: e.host.id,
@@ -348,17 +426,40 @@ impl Execution {
     }
 }
 
+/// Observed parent and grandparent process context for a file's execution (#74, #75).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AncestorObservation {
+    /// Immediate parent image SHA-256, when known.
+    pub parent_sha256: Option<Sha256Hex>,
+    /// Immediate parent normalised image path, when known.
+    pub parent_path: Option<String>,
+    /// Immediate parent trusted signer publisher, when known.
+    pub parent_publisher: Option<String>,
+    /// Grandparent image SHA-256, when known.
+    pub grandparent_sha256: Option<Sha256Hex>,
+    /// Grandparent normalised image path, when known.
+    pub grandparent_path: Option<String>,
+    /// Grandparent trusted signer publisher, when known.
+    pub grandparent_publisher: Option<String>,
+}
+
 /// Everything grouping and recommendation know about one tenant's files.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Evidence {
     /// The facts of each file, by SHA-256.
     pub files: BTreeMap<Sha256Hex, FileFacts>,
+    /// Tenant inventory flags for hashes observed in this group.
+    pub(crate) tenant_file_rarity: BTreeMap<Sha256Hex, crate::analytics::rarity::FileRarity>,
     /// Where each file was seen.
     pub sightings: BTreeMap<Sha256Hex, Vec<Sighting>>,
     /// Server edition in each host's latest OS report, ordered by event time and ID.
     server_os: BTreeMap<HostId, (Timestamp, Uuid7, bool)>,
+    /// Observed process endpoints for software metering.
+    pub(crate) lifetimes: lifetimes::Lifetimes,
     /// Executions and loads, in any order.
     pub executions: Vec<Execution>,
+    /// Observed parent and grandparent execution context per file (#74, #75).
+    pub ancestors: BTreeMap<Sha256Hex, Vec<AncestorObservation>>,
 }
 
 impl Evidence {
@@ -411,6 +512,47 @@ impl Evidence {
         }
     }
 
+    /// A learning observation is a sighting. Counting it as a run would invent execution history.
+    pub(crate) fn add_learning_sighting(&mut self, event: &Event) {
+        let (EventType::LearningItem, Some(learning), Some(file)) =
+            (event.event_type, &event.learning, &event.file)
+        else {
+            return;
+        };
+        let Some(hash) = file.hashes.sha256 else {
+            return;
+        };
+        self.add_sighting(
+            hash,
+            Sighting {
+                device: event.host.id,
+                path: file
+                    .path_normalised
+                    .as_ref()
+                    .or(file.path.as_ref())
+                    .map(|p| p.as_str().to_owned()),
+                fixed_volume: file.device_type.map(|v| v == DeviceType::Fixed),
+                user_writable: file.user_writable_location,
+                first_seen: Some(learning.first_seen),
+            },
+        );
+        let (kind, script_kind) = match file.object_type {
+            Some(ObjectType::Executable) => (FileKind::Exe, None),
+            Some(ObjectType::Library) => (FileKind::Dll, None),
+            Some(ObjectType::Driver) => (FileKind::Driver, None),
+            Some(ObjectType::Installer) => (FileKind::Installer, None),
+            Some(ObjectType::PackagedApp) => (FileKind::Package, None),
+            Some(ObjectType::Script(kind)) => (FileKind::Script, Some(kind.as_str().to_owned())),
+            _ => return,
+        };
+        self.files.entry(hash).or_insert_with(|| FileFacts {
+            sha256: Some(hash),
+            kind: Some(kind),
+            script_kind,
+            ..FileFacts::default()
+        });
+    }
+
     /// Adds a stored identity.
     pub fn add_identity(&mut self, sha256: Sha256Hex, content: &IdentityContent) {
         let mut facts = FileFacts::from_content(content);
@@ -431,6 +573,13 @@ impl Evidence {
     /// is never trusted as a publisher: only the repository's identity can
     /// say a signer vouches for the file.
     pub fn add_event(&mut self, e: &Event) {
+        if palisade_proto::discovery::is_forwarded_event(e) {
+            // Forwarded collector events never impersonate live agent evidence;
+            // they enter recommendation and triage pipelines via
+            // `crate::discovery::merge` with `DiscoverySource::Forwarded`.
+            return;
+        }
+        self.lifetimes.observe(e);
         if let Some(os) = &e.host.os {
             let mut words = os.as_str().split_ascii_whitespace();
             let server = words.any(|word| word.eq_ignore_ascii_case("windows"))
@@ -473,6 +622,45 @@ impl Evidence {
         }
         if let Some(s) = sighting {
             self.add_sighting(exec.sha256, s);
+        }
+        if !exec.load
+            && let Some(proc_info) = e.process.as_ref()
+        {
+            let parent = proc_info.parent.as_deref();
+            let obs = AncestorObservation {
+                parent_sha256: parent.and_then(|p| p.hashes.sha256),
+                parent_path: parent
+                    .and_then(|p| p.image_path_normalised.as_ref().or(p.image_path.as_ref()))
+                    .map(|p| p.as_str().to_owned()),
+                parent_publisher: parent.and_then(|p| {
+                    p.signers
+                        .as_slice()
+                        .iter()
+                        .find(|s| {
+                            s.chain_valid == Some(true)
+                                && matches!(s.verification_error, None | Some(0))
+                        })
+                        .and_then(|s| s.publisher.as_ref())
+                        .map(|n| n.as_str().to_owned())
+                }),
+                grandparent_sha256: None,
+                grandparent_path: proc_info
+                    .grandparent
+                    .as_ref()
+                    .and_then(|g| g.image_path.as_ref())
+                    .map(|p| p.as_str().to_owned()),
+                grandparent_publisher: None,
+            };
+            if obs.parent_sha256.is_some()
+                || obs.parent_path.is_some()
+                || obs.parent_publisher.is_some()
+                || obs.grandparent_path.is_some()
+            {
+                let list = self.ancestors.entry(exec.sha256).or_default();
+                if !list.contains(&obs) {
+                    list.push(obs);
+                }
+            }
         }
         self.executions.push(exec);
     }

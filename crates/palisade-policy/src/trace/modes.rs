@@ -314,3 +314,95 @@ fn applied_detail(d: &Decision) -> &'static str {
         _ => "the outcome is the enforce-mode outcome",
     }
 }
+
+/// The `snake_case` source that determined the effective enforcement mode for a
+/// decision (`lockdown`, `mandatory_deny`, `boot_phase`, `override_session`,
+/// `rule_override`, `rule_set_override`, `object_type`, `control_level`,
+/// `disconnected`, `device_mode`, or `policy_mode`).
+#[must_use]
+pub fn mode_source(
+    doc: &crate::model::PolicyDocument,
+    object_type: ObjectType,
+    decision: Option<&Decision>,
+    state: &DeviceState,
+    device_mode_explicit: bool,
+) -> &'static str {
+    let base_source = if device_mode_explicit {
+        "device_mode"
+    } else {
+        "policy_mode"
+    };
+    let Some(decision) = decision else {
+        return base_source;
+    };
+    if state.lockdown {
+        return "lockdown";
+    }
+    let deciding = decision.matched_rule().and_then(|r| {
+        doc.rule_sets
+            .iter()
+            .find(|set| set.id == r.rule_set_id)
+            .and_then(|set| {
+                set.rules
+                    .iter()
+                    .find(|rule| rule.id == r.rule_id)
+                    .map(|rule| (set, rule))
+            })
+    });
+    if deciding.is_some_and(|(set, _)| set.mandatory) {
+        return "mandatory_deny";
+    }
+    let policy = &doc.policy;
+    let effective = mode::resolve(policy, object_type, deciding, state);
+    if effective.by_session {
+        return "override_session";
+    }
+    let device = mode::device_mode(policy, state);
+    let object = mode::object_mode(policy, state, object_type);
+    let mut current = object;
+    let mut source = base_source;
+    if state.connectivity == Connectivity::Disconnected && device != state.mode {
+        source = "disconnected";
+    }
+    let by_type = policy.mode_options.mode_by_type.get(&object_type).copied();
+    let level = mode::control_level(policy, object_type);
+    if object != device {
+        source = if by_type.is_some() {
+            "object_type"
+        } else if level != ControlLevel::Enforce {
+            "control_level"
+        } else {
+            source
+        };
+    }
+    if let Some((set, r)) = deciding {
+        if let Some(o) = set.mode_override {
+            let m = if o == Mode::Disabled {
+                Mode::Monitor
+            } else {
+                o
+            };
+            if m != current {
+                source = "rule_set_override";
+            }
+            current = m;
+        }
+        if matches!(r.action, Action::Deny(_)) {
+            match r.enforcement_override {
+                EnforcementOverride::Inherit => {}
+                EnforcementOverride::AlwaysEnforce => {
+                    if current != Mode::Enforce {
+                        source = "rule_override";
+                    }
+                }
+                EnforcementOverride::NeverEnforce => {
+                    let m = mode::capped(current, Mode::Audit);
+                    if m != current {
+                        source = "rule_override";
+                    }
+                }
+            }
+        }
+    }
+    source
+}

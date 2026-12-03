@@ -9,9 +9,8 @@
 //! - removed: the files in [`PER_DEVICE_FILES`] (the stored enrolment
 //!   token, device key, certificate and ID) and the folders in
 //!   [`PER_DEVICE_DIRS`] (the event spool);
-//! - kept: the policy cache, so a clone enforces the image's policy before
-//!   its first check-in, the inventory and its caches, as the template's
-//!   baseline, the install-time settings, and the logs;
+//! - kept: the signed policy candidate that a registered clone checks against
+//!   its enrolment response, the inventory and its caches, install settings and logs;
 //! - written: [`SEAL_FILE`], recording the machine GUID the OS had when
 //!   the image was sealed.
 //!
@@ -49,10 +48,22 @@ use palisade_proto::events::HostId;
 
 use crate::profile::os_ids as os_keys;
 
+pub mod vdi;
+
+pub use vdi::{
+    CloneAssessment, CloneSignal, CloneSignalProvider, DEFAULT_LOGOFF_FLUSH_TIMEOUT,
+    MAX_LOGOFF_FLUSH_TIMEOUT, MIN_CLONE_SIGNALS, MachineSignals, PlatformCloneSignalProvider,
+    RegistryCloneSignalProvider, RegistryVdiHintProvider, StaticCloneSignalProvider,
+    VDI_PERSISTENT_ID_ENV, VdiHint, VdiHintProvider, VdiProfile, assess_clone, detect_vdi_profile,
+    finish_reidentify_signals, record_identity_signals, write_sealed_signals,
+};
+
 /// The seal marker, in the data folder.
 pub const SEAL_FILE: &str = "image.sealed";
 /// During cleanup neither a template nor a copied image may enrol.
 const SEAL_IN_PROGRESS: &str = "image.sealing";
+/// A registered clone enrolled before its inventory worker took over.
+const INVENTORY_PENDING: &str = "image.inventory-pending";
 /// Retained along with the template baseline on its clones.
 pub(crate) const TEMPLATE_FILE: &str = "image.template";
 /// The machine GUID the device identity was created on, in the data
@@ -64,6 +75,7 @@ pub const PER_DEVICE_FILES: &[&str] = &[
     crate::bootstrap::PROTECTED_FILE,
     crate::bootstrap::HANDOFF_FILE,
     IDENTITY_FILE,
+    INVENTORY_PENDING,
     crate::comms::identity::IDENTITY_FILE,
     "identity.tmp",
     "device.id",
@@ -199,7 +211,6 @@ pub(crate) struct DeviceBinding {
 }
 
 impl DeviceBinding {
-    #[cfg(any(windows, test))]
     pub(crate) fn new(dir: &Path, registry: &dyn Registry) -> Self {
         Self {
             dir: dir.to_owned(),
@@ -221,12 +232,15 @@ impl DeviceBinding {
         Ok(self.guid.is_ok() && state_for_guid(&self.guid, &self.dir)?.identity_usable())
     }
 
-    #[cfg(windows)]
-    pub(crate) fn registered_first_boot(&self) -> bool {
-        matches!(
-            state_for_guid(&self.guid, &self.dir),
-            Ok(IdentityState::FirstBootClone)
-        ) && matches!(self.origin(), Ok(Some(ImageOrigin::Template(_))))
+    #[cfg(any(windows, test))]
+    pub(crate) fn pending_template_inventory(&self) -> Option<PathBuf> {
+        let marker = self.dir.join(INVENTORY_PENDING);
+        let pending = match state_for_guid(&self.guid, &self.dir).ok()? {
+            IdentityState::FirstBootClone => true,
+            IdentityState::Normal => marker.is_file(),
+            _ => false,
+        };
+        (pending && matches!(self.origin(), Ok(Some(ImageOrigin::Template(_))))).then_some(marker)
     }
 
     pub(crate) fn origin(&self) -> io::Result<Option<ImageOrigin>> {
@@ -274,7 +288,17 @@ impl DeviceBinding {
     }
 
     pub(crate) fn finish(&self) -> io::Result<()> {
-        remove_if_exists(&self.dir.join(SEAL_FILE))
+        let seal = self.dir.join(SEAL_FILE);
+        if matches!(self.origin(), Ok(Some(ImageOrigin::Template(_)))) {
+            // --enrol and the service can run in separate processes. Finishing
+            // the identity claim must not also finish the inventory handoff.
+            match fs::rename(seal, self.dir.join(INVENTORY_PENDING)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
+        } else {
+            remove_if_exists(&seal)
+        }
     }
 }
 
@@ -395,10 +419,7 @@ pub(crate) fn seal_with_template(
 /// treats the machine as a first-boot clone again.
 pub fn finish_reidentify(registry: &dyn Registry, data_dir: &Path) -> io::Result<()> {
     record_identity_machine(registry, data_dir)?;
-    match fs::remove_file(data_dir.join(SEAL_FILE)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+    DeviceBinding::new(data_dir, registry).finish()
 }
 
 /// Records the machine GUID the device identity was created on. Enrolment

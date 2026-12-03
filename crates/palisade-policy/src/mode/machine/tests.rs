@@ -93,12 +93,16 @@ const LEGAL: [(Mode, &[Mode]); 5] = [
 #[test]
 fn the_transition_table_is_exactly_the_issue_table() {
     let now = SimClock::start().now();
+    let governance = Governance {
+        may_disable_enforcement: true,
+        ..Governance::default()
+    };
     for (from, targets) in LEGAL {
         for to in ALL {
             let legal = targets.contains(&to);
             assert_eq!(is_legal(from, to), legal, "{from:?} -> {to:?}");
             let mut m = ModeMachine::new(from);
-            let result = m.transition(&minimal(from, to, now), &Governance::default(), now);
+            let result = m.transition(&minimal(from, to, now), &governance, now);
             if legal {
                 let changes = result.unwrap();
                 assert_eq!(changes.len(), 1);
@@ -122,8 +126,8 @@ fn leaving_enforce_needs_a_reason_a_ticket_and_an_expiry() {
     let now = SimClock::start().now();
     let strict = Governance {
         require_ticket: true,
-        may_weaken_permanently: false,
-        readiness_ack_required: false,
+        may_disable_enforcement: true,
+        ..Governance::default()
     };
     for to in [Mode::Audit, Mode::Learning, Mode::Monitor, Mode::Disabled] {
         let ok = full(to, now, DAY);
@@ -190,8 +194,11 @@ fn leaving_enforce_needs_a_reason_a_ticket_and_an_expiry() {
             ticket: None,
             ..ok.clone()
         };
-        m.transition(&no_ticket, &Governance::default(), now)
-            .unwrap();
+        let optional_ticket = Governance {
+            require_ticket: false,
+            ..strict
+        };
+        m.transition(&no_ticket, &optional_ticket, now).unwrap();
         // Exactly 30 days is allowed.
         let mut m = ModeMachine::new(Mode::Enforce);
         let changes = m
@@ -205,6 +212,21 @@ fn leaving_enforce_needs_a_reason_a_ticket_and_an_expiry() {
         assert_eq!(b.prior, Mode::Enforce);
         assert_eq!(b.budget_secs, MAX_TIME_BOX_SECS.unsigned_abs());
     }
+}
+
+#[test]
+fn disabling_enforcement_needs_elevated_permission_even_with_a_valid_time_box() {
+    let now = SimClock::start().now();
+    let mut machine = ModeMachine::new(Mode::Enforce);
+    let permanent_audit_only = Governance {
+        may_weaken_permanently: true,
+        ..Governance::default()
+    };
+    assert_eq!(
+        machine.transition(&full(Mode::Disabled, now, DAY), &permanent_audit_only, now),
+        Err(TransitionError::DisablePermissionRequired)
+    );
+    assert_eq!(machine, ModeMachine::new(Mode::Enforce));
 }
 
 #[test]
@@ -230,9 +252,9 @@ fn entering_disabled_is_always_time_boxed() {
 fn only_enforce_to_audit_can_be_permanent_and_only_with_the_permission() {
     let now = SimClock::start().now();
     let elevated = Governance {
-        require_ticket: false,
+        may_disable_enforcement: true,
         may_weaken_permanently: true,
-        readiness_ack_required: false,
+        ..Governance::default()
     };
     let permanent = |to| Request {
         reason: Some("steady state".to_owned()),
@@ -507,6 +529,7 @@ fn a_gated_move_to_enforce_needs_a_readiness_ack() {
     let to_enforce = Request::new(Mode::Enforce, "admin");
     let acked = Request {
         readiness_ack: true,
+        reason: Some("Pilot devices have a staffed rollback window".into()),
         ..to_enforce.clone()
     };
     for from in [Mode::Disabled, Mode::Monitor, Mode::Audit, Mode::Learning] {
@@ -609,9 +632,10 @@ proptest! {
     fn no_history_reaches_an_illegal_state(
         start in proptest::sample::select(ALL.to_vec()),
         steps in proptest::collection::vec(step(), 1..40),
-        governance in (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(|(t, p, a)| Governance {
+        governance in any::<[bool; 4]>().prop_map(|[t, p, d, a]| Governance {
             require_ticket: t,
             may_weaken_permanently: p,
+            may_disable_enforcement: d,
             readiness_ack_required: a,
         }),
     ) {
@@ -640,6 +664,9 @@ proptest! {
                             let last = changes.last().unwrap();
                             prop_assert_eq!(last.new, to);
                             prop_assert_eq!(last.cause, Cause::Requested);
+                            if last.old == Mode::Enforce && to == Mode::Disabled {
+                                prop_assert!(governance.may_disable_enforcement);
+                            }
                             if needs_time_box(last.old, to) {
                                 prop_assert!(reason);
                                 prop_assert!(!governance.require_ticket || ticket);
@@ -649,7 +676,7 @@ proptest! {
                             let gated = to == Mode::Enforce
                                 && governance.readiness_ack_required
                                 && !restores;
-                            prop_assert!(!gated || ack);
+                            prop_assert!(!gated || (ack && reason));
                             prop_assert_eq!(last.readiness_acked, gated);
                             changes
                         }

@@ -281,6 +281,12 @@ pub struct PerfBudgets {
     /// (`0.01` to `100`, at least `cpu_avg_pct`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_burst_pct: Option<CpuPercent>,
+    /// Optional OS-enforced hard CPU ceiling for the agent process tree
+    /// (Windows Job Object `JOB_OBJECT_CPU_RATE_CONTROL`), in percent (`0.01`
+    /// to `100`, at least `cpu_avg_pct`). Acts as a coarse backstop alongside
+    /// cooperative pacing; unset disables the hard ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_hard_cap_pct: Option<CpuPercent>,
     /// Resident memory threshold above which caches shrink, in MB (at
     /// least 16, below `memory_hard_mb`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -330,6 +336,12 @@ pub struct PerfSettings {
     /// (`0.01` to `100`, at least `cpu_avg_pct`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_burst_pct: Option<CpuPercent>,
+    /// Optional OS-enforced hard CPU ceiling for the agent process tree
+    /// (Windows Job Object `JOB_OBJECT_CPU_RATE_CONTROL`), in percent (`0.01`
+    /// to `100`, at least `cpu_avg_pct`). Acts as a coarse backstop alongside
+    /// cooperative pacing; unset disables the hard ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_hard_cap_pct: Option<CpuPercent>,
     /// Resident memory threshold above which caches shrink, in MB (at
     /// least 16, below `memory_hard_mb`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -374,6 +386,7 @@ impl PerfSettings {
         PerfBudgets {
             cpu_avg_pct: self.cpu_avg_pct,
             cpu_burst_pct: self.cpu_burst_pct,
+            cpu_hard_cap_pct: self.cpu_hard_cap_pct,
             memory_soft_mb: self.memory_soft_mb,
             memory_hard_mb: self.memory_hard_mb,
             io_read_mbps_background: self.io_read_mbps_background,
@@ -393,6 +406,7 @@ impl PerfSettings {
         PerfBudgets {
             cpu_avg_pct: over.cpu_avg_pct.or(base.cpu_avg_pct),
             cpu_burst_pct: over.cpu_burst_pct.or(base.cpu_burst_pct),
+            cpu_hard_cap_pct: over.cpu_hard_cap_pct.or(base.cpu_hard_cap_pct),
             memory_soft_mb: over.memory_soft_mb.or(base.memory_soft_mb),
             memory_hard_mb: over.memory_hard_mb.or(base.memory_hard_mb),
             io_read_mbps_background: over

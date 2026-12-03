@@ -290,6 +290,7 @@ fn install_settings_are_read_and_checked() {
             proxy: Some("system".into()),
             mode: Some(Mode::Enforce),
             skip_enroll: false,
+            ..InstallSettings::default()
         }
     );
     for (name, mode) in [
@@ -360,4 +361,462 @@ fn the_bootstrap_says_what_enrolment_does_next() {
     fs::write(dir.0.join(PROTECTED_FILE), b"x").unwrap();
     let (b, _) = Bootstrap::read(&reg, &dir.0).unwrap();
     assert_eq!(b.next_step(), NextStep::Enrol);
+}
+
+#[test]
+fn proxy_credentials_are_validated_redacted_and_dpapi_stashed() {
+    let creds = ProxyCredentials::parse("svc-agent:s3cr3t:with:colons").unwrap();
+    assert_eq!(creds.username(), "svc-agent");
+    assert_eq!(creds.password(), "s3cr3t:with:colons");
+    let dbg = format!("{creds:?}");
+    assert!(!dbg.contains("svc-agent"));
+    assert!(!dbg.contains("s3cr3t"));
+    assert_eq!(
+        creds.basic_header().as_str(),
+        "Basic c3ZjLWFnZW50OnMzY3IzdDp3aXRoOmNvbG9ucw=="
+    );
+
+    for bad in [
+        "",
+        "no-colon",
+        ":missing-user",
+        "missing-pass:",
+        "bad\nuser:pass",
+        "user:bad\0pass",
+    ] {
+        let err = ProxyCredentials::parse(bad).unwrap_err();
+        if !bad.is_empty() {
+            assert!(!err.to_string().contains(bad));
+        }
+    }
+    assert!(ProxyCredentials::from_parts("user:colon", "pass").is_err());
+
+    let dir = temp("proxy-auth");
+    let protector = MemoryProtector::new().unwrap();
+    let unprotected = descriptors(&dir.0, Some(writable_by(well_known::USERS)), None);
+    let err = stash_proxy_credentials(&unprotected, &protector, &dir.0, &creds).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!dir.0.join(PROXY_AUTH_FILE).exists());
+
+    let protected_fs = descriptors(&dir.0, Some(locked()), None);
+    stash_proxy_credentials(&protected_fs, &protector, &dir.0, &creds).unwrap();
+    let raw = fs::read(dir.0.join(PROXY_AUTH_FILE)).unwrap();
+    assert!(!raw.windows(9).any(|w| w == b"svc-agent"));
+    assert!(!raw.windows(6).any(|w| w == b"s3cr3t"));
+
+    let loaded = load_proxy_credentials(&protector, &dir.0).unwrap().unwrap();
+    assert_eq!(loaded, creds);
+    // Distinct DPAPI purpose: cannot be loaded as an enrolment token.
+    assert!(protector.unprotect(&raw, TOKEN_PURPOSE).is_err());
+    consume_proxy_credentials(&dir.0).unwrap();
+    assert!(
+        load_proxy_credentials(&protector, &dir.0)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn extended_install_settings_cover_all_issue_57_properties() {
+    let (settings, problems) = InstallSettings::read(&registry(&[
+        ("ServerUrl", s("https://palisade.example/")),
+        ("GoldenImage", s("1")),
+        ("Tags", s("env=prod, dept=finance, owner=secops")),
+        (
+            "Relays",
+            s("https://relay1.example:8443, https://relay2.example"),
+        ),
+        ("TelemetryLevel", s("minimal")),
+        ("InitialMode", s("inherit")),
+        ("LogLevel", s("debug")),
+        ("AllowCustomDir", s("1")),
+        ("InstallDir", s(r"D:\Security\Palisade")),
+    ]))
+    .unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(settings.golden_image);
+    assert_eq!(settings.tags.get("env").map(String::as_str), Some("prod"));
+    assert_eq!(
+        settings.tags.get("dept").map(String::as_str),
+        Some("finance")
+    );
+    assert_eq!(
+        settings.tags.get("owner").map(String::as_str),
+        Some("secops")
+    );
+    assert_eq!(
+        settings.relays,
+        vec![
+            "https://relay1.example:8443".to_owned(),
+            "https://relay2.example".to_owned()
+        ]
+    );
+    assert_eq!(settings.telemetry_level, Some(TelemetryLevel::Minimal));
+    assert_eq!(settings.initial_mode, Some(InitialMode::Inherit));
+    assert_eq!(settings.log_level, Some(LogLevel::Debug));
+    assert!(settings.allow_custom_dir);
+    assert_eq!(
+        settings.install_dir.as_deref(),
+        Some(r"D:\Security\Palisade")
+    );
+
+    // INSTALLDIR without ALLOWCUSTOMDIR=1 is ignored; bad values report problems.
+    let (bad, problems) = InstallSettings::read(&registry(&[
+        ("Tags", s("broken-tag, =empty, ok=yes")),
+        ("Relays", s("http://plain.example, https://good.example")),
+        ("TelemetryLevel", s("verbose")),
+        ("InitialMode", s("enforce")),
+        ("LogLevel", s("loud")),
+        ("InstallDir", s(r"C:\Temp\Evil")),
+    ]))
+    .unwrap();
+    assert_eq!(bad.tags.len(), 1);
+    assert_eq!(bad.tags.get("ok").map(String::as_str), Some("yes"));
+    assert_eq!(bad.relays, vec!["https://good.example".to_owned()]);
+    assert_eq!(bad.telemetry_level, None);
+    assert_eq!(bad.initial_mode, None);
+    assert_eq!(bad.log_level, None);
+    assert!(!bad.allow_custom_dir);
+    assert_eq!(bad.install_dir, None);
+    assert!(problems.len() >= 6, "{problems:?}");
+}
+
+#[test]
+fn golden_image_template_does_not_enrol_until_cloned() {
+    use crate::image::IdentityState;
+    let b = Bootstrap {
+        settings: InstallSettings {
+            server_url: Some("https://palisade.example/".into()),
+            golden_image: true,
+            ..InstallSettings::default()
+        },
+        token_waiting: true,
+    };
+    assert_eq!(
+        b.next_step_with_image(&IdentityState::SealedTemplate),
+        NextStep::SealedTemplate
+    );
+    assert_eq!(
+        b.next_step_with_image(&IdentityState::Unknown("no guid".into())),
+        NextStep::SealedTemplate
+    );
+    assert_eq!(
+        b.next_step_with_image(&IdentityState::FirstBootClone),
+        NextStep::Enrol
+    );
+    assert_eq!(
+        b.next_step_with_image(&IdentityState::Normal),
+        NextStep::Enrol
+    );
+}
+
+#[test]
+fn signed_bootstrap_config_verifies_strips_secrets_and_activates_airgapped_policy() {
+    use super::config_file::{BootstrapConfigError, SignedBootstrapConfig, import_signed_config};
+    use palisade_policy::{
+        bundle::{Body, Header, PolicyBundle, SourceRevisions, TargetScope},
+        model::Mode as PolicyMode,
+        test_util::PolicyBuilder,
+    };
+    use palisade_proto::{
+        events::{TenantId, Timestamp, Uuid7},
+        pki::{
+            KeyPurpose, KeyStatus, SignatureAlgorithm, SignedTrustSet, Signer as _, SoftwareSigner,
+            TrustSet, TrustedKey, Validity, spki_sha256,
+        },
+        policy_bundle::{envelope::Envelope, select::Load},
+    };
+    use std::sync::Arc;
+
+    let now = Timestamp::from_unix_micros(1_795_478_400_000_000).unwrap();
+    let validity = Validity::new(
+        Timestamp::from_unix_micros(now.unix_micros() - 86_400 * 1_000_000).unwrap(),
+        Timestamp::from_unix_micros(now.unix_micros() + 30 * 86_400 * 1_000_000).unwrap(),
+    )
+    .unwrap();
+    let mut signer = SoftwareSigner::new();
+    let root_kid = signer
+        .generate(KeyPurpose::RootCa, SignatureAlgorithm::EcdsaP384Sha384)
+        .unwrap();
+    let policy_kid = signer
+        .generate(KeyPurpose::PolicySigning, SignatureAlgorithm::Ed25519)
+        .unwrap();
+    let unlock_kid = signer
+        .generate(KeyPurpose::UnlockToken, SignatureAlgorithm::Ed25519)
+        .unwrap();
+    let root_pub = signer.public_key(&root_kid).unwrap();
+    let mut trust_set = TrustSet::new(
+        1,
+        now,
+        &[
+            SignatureAlgorithm::EcdsaP384Sha384,
+            SignatureAlgorithm::Ed25519,
+        ],
+    )
+    .unwrap();
+    trust_set
+        .add_trust_key(
+            TrustedKey::new(
+                root_pub.clone(),
+                KeyPurpose::RootCa,
+                SignatureAlgorithm::EcdsaP384Sha384,
+                KeyStatus::Active,
+                validity,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    trust_set
+        .add_policy_key(
+            TrustedKey::new(
+                signer.public_key(&policy_kid).unwrap(),
+                KeyPurpose::PolicySigning,
+                SignatureAlgorithm::Ed25519,
+                KeyStatus::Active,
+                validity,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    trust_set
+        .add_unlock_key(
+            TrustedKey::new(
+                signer.public_key(&unlock_kid).unwrap(),
+                KeyPurpose::UnlockToken,
+                SignatureAlgorithm::Ed25519,
+                KeyStatus::Active,
+                validity,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let signed_ts = SignedTrustSet::sign(&trust_set, &signer, &[root_kid])
+        .unwrap()
+        .encode();
+    let root_der = root_pub.spki_der().to_vec();
+    let ca_pin = spki_sha256(&root_der);
+
+    let mut tb = [0x11u8; 16];
+    tb[6] = 0x71;
+    tb[8] = 0x81;
+    let tenant = TenantId(Uuid7::from_bytes(tb).unwrap());
+    let mut gb = [0x22u8; 16];
+    gb[6] = 0x72;
+    gb[8] = 0x82;
+    let group = Uuid7::from_bytes(gb).unwrap();
+
+    // Build a real signed policy bundle for this tenant + group.
+    let doc = PolicyBuilder::new().mode(PolicyMode::Enforce).build();
+    let header = Header::new(
+        palisade_policy::bundle::Target {
+            tenant: tenant.0,
+            scope: TargetScope::Group(group),
+        },
+        1,
+        now.unix_micros(),
+    );
+    let bundle = PolicyBundle::new(
+        header,
+        Body::new(doc, Vec::new(), SourceRevisions::default()).unwrap(),
+    );
+    let bundle_bytes = bundle.to_bytes().unwrap();
+    let policy_env = Envelope::sign_bundle(&bundle_bytes, &signer, &[policy_kid])
+        .unwrap()
+        .encode();
+
+    let dir = temp("signed-config");
+    let install_root = dir.0.join("root");
+    let data_dir = install_root.join("data");
+    let staging = dir.0.join("stage");
+    fs::create_dir_all(&install_root).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+    let policy_file = staging.join("baseline.bundle");
+    fs::write(&policy_file, &policy_env).unwrap();
+
+    let payload_toml = format!(
+        r#"
+offline = true
+telemetry_level = "minimal"
+[log]
+level = "debug"
+
+[bootstrap]
+ca_pin = "sha256/{ca_pin}"
+tenant = "{}"
+group = "{group}"
+enroll_token = "tok-airgap-secret"
+proxy = "http://proxy.local:8080"
+proxy_user = "proxy-u"
+proxy_pass = "proxy-p-secret"
+policy_bundle = "baseline.bundle"
+"#,
+        tenant.0
+    );
+    let signed = SignedBootstrapConfig::sign(
+        payload_toml,
+        root_der.clone(),
+        signed_ts.clone(),
+        policy_kid,
+        &signer,
+    )
+    .unwrap();
+    let signed_toml = signed.to_toml().unwrap();
+    let cfg_path = staging.join("agent.signed.toml");
+    fs::write(&cfg_path, &signed_toml).unwrap();
+
+    // Shared protector simulating machine-scope DPAPI across calls.
+    #[derive(Debug)]
+    struct SharedProt(Arc<MemoryProtector>);
+    impl Protector for SharedProt {
+        fn protect(&self, d: &[u8], p: &[u8]) -> io::Result<Vec<u8>> {
+            self.0.protect(d, p)
+        }
+        fn unprotect(&self, d: &[u8], p: &[u8]) -> io::Result<Vec<u8>> {
+            self.0.unprotect(d, p)
+        }
+    }
+    let shared = Arc::new(MemoryProtector::new().unwrap());
+    let make_prot =
+        || -> io::Result<Box<dyn Protector>> { Ok(Box::new(SharedProt(Arc::clone(&shared)))) };
+
+    // 1. Unsigned plain agent.toml is refused.
+    let unsigned_path = staging.join("unsigned.toml");
+    fs::write(&unsigned_path, "offline = true\n").unwrap();
+    let mock_ok = descriptors(&install_root, Some(locked()), None);
+    assert!(matches!(
+        import_signed_config(
+            &mock_ok,
+            &make_prot,
+            &install_root,
+            &data_dir,
+            &unsigned_path,
+            Some(&ca_pin),
+            now,
+        ),
+        Err(BootstrapConfigError::MalformedEnvelope(_))
+    ));
+
+    // 2. Tampered signed config is refused.
+    let tampered_path = staging.join("tampered.toml");
+    fs::write(&tampered_path, signed_toml.replace("minimal", "full")).unwrap();
+    assert!(matches!(
+        import_signed_config(
+            &mock_ok,
+            &make_prot,
+            &install_root,
+            &data_dir,
+            &tampered_path,
+            Some(&ca_pin),
+            now,
+        ),
+        Err(BootstrapConfigError::BadSignature(_))
+    ));
+
+    // 3. Wrong CA pin is refused.
+    let wrong_pin: palisade_proto::events::Sha256Hex = "0".repeat(64).parse().unwrap();
+    assert!(matches!(
+        import_signed_config(
+            &mock_ok,
+            &make_prot,
+            &install_root,
+            &data_dir,
+            &cfg_path,
+            Some(&wrong_pin),
+            now,
+        ),
+        Err(BootstrapConfigError::PinMismatch)
+    ));
+
+    // 4. Unprotected destination folder is refused.
+    let mock_bad = descriptors(&install_root, Some(writable_by(well_known::USERS)), None);
+    assert!(matches!(
+        import_signed_config(
+            &mock_bad,
+            &make_prot,
+            &install_root,
+            &data_dir,
+            &cfg_path,
+            Some(&ca_pin),
+            now,
+        ),
+        Err(BootstrapConfigError::UnprotectedDestination)
+    ));
+
+    // 5. Valid signed air-gapped config imports cleanly and activates policy!
+    let report = import_signed_config(
+        &mock_ok,
+        &make_prot,
+        &install_root,
+        &data_dir,
+        &cfg_path,
+        Some(&ca_pin),
+        now,
+    )
+    .unwrap();
+    assert!(report.enroll_token_stashed);
+    assert!(report.proxy_credentials_stashed);
+    assert!(report.offline_trust_stored);
+    assert!(matches!(
+        report.policy_activated,
+        Some(crate::policy_cache::Activated::Activated(meta)) if meta.version == 1
+    ));
+
+    // Persisted agent.toml parses strictly and contains ZERO secrets.
+    let persisted = fs::read_to_string(&report.config_written).unwrap();
+    assert!(!persisted.contains("tok-airgap-secret"));
+    assert!(!persisted.contains("proxy-p-secret"));
+    assert!(!persisted.contains("proxy-u"));
+    let parsed_cfg = crate::config::AgentConfig::from_toml(&persisted).unwrap();
+    assert!(parsed_cfg.offline);
+    assert_eq!(parsed_cfg.telemetry_level, TelemetryLevel::Minimal);
+    assert_eq!(parsed_cfg.log_level, LogLevel::Debug);
+
+    // Secrets were stashed DPAPI-protected.
+    assert_eq!(
+        load_token(shared.as_ref(), &install_root)
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "tok-airgap-secret"
+    );
+    let loaded_proxy = load_proxy_credentials(shared.as_ref(), &install_root)
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_proxy.username(), "proxy-u");
+    assert_eq!(loaded_proxy.password(), "proxy-p-secret");
+
+    // On subsequent service startup with NO enrolled identity, the policy cache
+    // loads the verified offline policy version 1 directly from disk!
+    let restarted = crate::admin::open_configured_policy_cache_with_protector(
+        Some(&data_dir),
+        now,
+        &parsed_cfg,
+        &make_prot,
+    )
+    .unwrap();
+    let active = restarted.current();
+    assert!(matches!(active.load(), Load::Active { bundle, .. } if bundle.version == 1));
+}
+
+#[test]
+fn purge_data_dir_removes_files_and_does_not_traverse_symlinks() {
+    let dir = temp("purge");
+    let data_root = dir.0.join("Palisade");
+    let outside = dir.0.join("outside");
+    fs::create_dir_all(data_root.join("policy")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(data_root.join("agent.toml"), "offline = true\n").unwrap();
+    fs::write(data_root.join("policy/active"), b"bundle").unwrap();
+    fs::write(outside.join("precious.txt"), b"keep me").unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, data_root.join("link-out")).unwrap();
+
+    let report = purge_data_dir(&data_root).unwrap();
+    assert_eq!(report.files_removed, 2);
+    assert_eq!(report.dirs_removed, 1);
+    #[cfg(unix)]
+    assert_eq!(report.symlinks_skipped, 1);
+    assert!(outside.join("precious.txt").exists());
+    assert_eq!(fs::read_dir(&data_root).unwrap().count(), 0);
 }

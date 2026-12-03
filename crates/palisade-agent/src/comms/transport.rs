@@ -47,26 +47,26 @@ impl Endpoint {
     pub fn parse(url: &str) -> Result<Self, String> {
         let rest = url
             .strip_prefix("https://")
-            .ok_or_else(|| format!("`{url}` is not an https:// URL"))?;
+            .ok_or_else(|| "the endpoint must use https://".to_owned())?;
         let rest = rest.strip_suffix('/').unwrap_or(rest);
         if rest.is_empty()
             || rest.contains(['/', '?', '#', '@'])
             || rest.chars().any(|c| c.is_whitespace() || c.is_control())
         {
-            return Err(format!(
-                "`{url}` must be https://host[:port] with nothing after it"
-            ));
+            return Err(
+                "the endpoint must be https://host[:port] with nothing after it".to_owned(),
+            );
         }
         let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
             let (host, after) = v6
                 .split_once(']')
-                .ok_or_else(|| format!("`{url}` has an unclosed IPv6 literal"))?;
+                .ok_or_else(|| "the endpoint has an unclosed IPv6 literal".to_owned())?;
             let port = match after {
                 "" => 443,
                 p => p
                     .strip_prefix(':')
                     .and_then(|p| p.parse().ok())
-                    .ok_or_else(|| format!("`{url}` has an invalid port"))?,
+                    .ok_or_else(|| "the endpoint has an invalid port".to_owned())?,
             };
             (host.to_owned(), port)
         } else {
@@ -74,20 +74,20 @@ impl Endpoint {
                 Some((h, p)) => (
                     h.to_owned(),
                     p.parse()
-                        .map_err(|_| format!("`{url}` has an invalid port"))?,
+                        .map_err(|_| "the endpoint has an invalid port".to_owned())?,
                 ),
                 None => (rest.to_owned(), 443),
             }
         };
         if host.is_empty() || port == 0 {
-            return Err(format!("`{url}` has no host or port"));
+            return Err("the endpoint has no host or port".to_owned());
         }
         ServerName::try_from(host.clone())
-            .map_err(|_| format!("`{url}` has an invalid host name"))?;
+            .map_err(|_| "the endpoint has an invalid host name".to_owned())?;
         Ok(Self { host, port })
     }
 
-    fn authority(&self) -> String {
+    pub(super) fn authority(&self) -> String {
         authority(&self.host, self.port)
     }
 }
@@ -102,7 +102,7 @@ fn authority(host: &str, port: u16) -> String {
 
 /// Start the other address family while the first is still connecting, so a
 /// slow IPv6 or IPv4 address cannot consume the entire route deadline.
-async fn connect_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
+pub(super) async fn connect_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
     use hyper_util::client::legacy::connect::HttpConnector;
     use tower::ServiceExt;
 
@@ -236,7 +236,7 @@ impl fmt::Display for TransportError {
 impl std::error::Error for TransportError {}
 
 /// A response: status, `Retry-After` and body.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     /// The status code.
     pub status: u16,
@@ -244,10 +244,29 @@ pub struct Response {
     pub retry_after: Option<u32>,
     /// The authenticated server accepts zstd uploads.
     pub accepts_zstd: bool,
+    /// The authenticated server accepts chain-v1 event batches.
+    pub summary_chain: bool,
+    /// The authenticated server accepts class defaults on check-in.
+    pub class_modes: bool,
     /// The authenticated server offers a gRPC nudge stream.
     pub push: bool,
     /// The body.
     pub body: Vec<u8>,
+}
+
+// Enrolment and grant retrieval can both return credentials in the body.
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("retry_after", &self.retry_after)
+            .field("accepts_zstd", &self.accepts_zstd)
+            .field("summary_chain", &self.summary_chain)
+            .field("class_modes", &self.class_modes)
+            .field("push", &self.push)
+            .field("body_bytes", &self.body.len())
+            .finish()
+    }
 }
 
 /// Shared across inventory, event and repository writers on one device.
@@ -278,30 +297,63 @@ impl UploadBudget {
     }
 }
 
+/// The active transport selected by the ADR 0015 fallback state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportMode {
+    /// Primary gRPC over HTTP/2 transport.
+    Grpc,
+    /// Automatic HTTPS + JSON over HTTP/1.1 fallback transport.
+    HttpsFallback,
+}
+
+/// Diagnostic status of one configured direct or relay route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteStatus {
+    /// Endpoint or relay URL from policy.
+    pub url: String,
+    /// Route priority (lower is preferred).
+    pub priority: u8,
+    /// Failover or load-balance selection mode.
+    pub mode: EndpointMode,
+    /// Whether the route is currently healthy (not in failure cooldown).
+    pub healthy: bool,
+    /// Most recent successful connect latency, if measured.
+    pub latency: Option<Duration>,
+}
+
 #[derive(Clone)]
 struct Route {
     config: CommsEndpoint,
     server: Endpoint,
-    proxy: Option<Proxy>,
+    relay: Option<Proxy>,
     latency: Option<Duration>,
     failed: Option<tokio::time::Instant>,
 }
 
-#[derive(Default)]
 struct Routes {
     list: Vec<Route>,
     turn: usize,
+    cooldown: Duration,
+}
+
+impl Default for Routes {
+    fn default() -> Self {
+        Self {
+            list: Vec::new(),
+            turn: 0,
+            cooldown: Duration::from_secs(5),
+        }
+    }
 }
 
 impl Routes {
     fn ordered(&mut self) -> Vec<Route> {
         let mut routes = self.list.clone();
         let turn = self.turn;
+        let cooldown = self.cooldown;
         self.turn = self.turn.wrapping_add(1);
         routes.sort_by_key(|r| {
-            let recent_failure = r
-                .failed
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+            let recent_failure = r.failed.is_some_and(|t| t.elapsed() < cooldown);
             let latency = if r.config.mode == EndpointMode::Loadbalance {
                 r.latency.unwrap_or_default()
             } else {
@@ -340,6 +392,7 @@ pub struct Client {
     #[cfg(windows)]
     system_proxy: Arc<super::system_proxy::Resolver>,
     uploads_zstd: Arc<AtomicBool>,
+    pub(super) summary_chain: Arc<AtomicBool>,
     push: Arc<AtomicBool>,
     selection: Arc<super::rpc::Selection>,
     grpc_retry_s: Arc<AtomicU32>,
@@ -373,6 +426,7 @@ impl Client {
             no_proxy: Vec::new(),
             #[cfg(windows)]
             system_proxy: Arc::default(),
+            summary_chain: Arc::default(),
             uploads_zstd: Arc::new(AtomicBool::new(false)),
             push: Arc::default(),
             selection: Arc::default(),
@@ -402,7 +456,7 @@ impl Client {
 
     /// Install an already validated signed route list, preserving measurements
     /// while its configuration is unchanged.
-    pub(super) fn configure_routes(&self, configured: &[CommsEndpoint]) {
+    pub fn configure_routes(&self, configured: &[CommsEndpoint]) {
         let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         if routes.list.iter().map(|r| &r.config).eq(configured) {
             return;
@@ -410,25 +464,98 @@ impl Client {
         routes.list = configured
             .iter()
             .filter_map(|config| {
-                let (server, proxy) = if config.url.starts_with("http://") {
+                let (server, relay) = if config.url.starts_with("http://") {
                     (self.endpoint.clone(), Some(Proxy::parse(&config.url).ok()?))
                 } else {
-                    {
-                        let server = Endpoint::parse(&config.url).ok()?;
-                        let proxy = self.direct_proxy(&server).cloned();
-                        (server, proxy)
-                    }
+                    (Endpoint::parse(&config.url).ok()?, None)
                 };
                 Some(Route {
                     config: config.clone(),
                     server,
-                    proxy,
+                    relay,
                     latency: None,
                     failed: None,
                 })
             })
             .collect();
         routes.turn = 0;
+    }
+
+    /// Returns the active transport mode selected by ADR 0015.
+    #[must_use]
+    pub fn transport_mode(&self) -> TransportMode {
+        if self.selection.primary() {
+            TransportMode::Grpc
+        } else {
+            TransportMode::HttpsFallback
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_grpc_probe_due(&self) {
+        self.selection.expire_fallback_due();
+    }
+
+    /// Overrides the failover cooldown window before a failed preferred route is
+    /// retried automatically.
+    pub fn set_failover_cooldown(&self, cooldown: Duration) {
+        self.routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cooldown = cooldown;
+    }
+
+    /// Snapshot of all configured routes and their current health/latency.
+    #[must_use]
+    pub fn route_statuses(&self) -> Vec<RouteStatus> {
+        let guard = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        let cooldown = guard.cooldown;
+        guard
+            .list
+            .iter()
+            .map(|r| RouteStatus {
+                url: r.config.url.clone(),
+                priority: r.config.priority,
+                mode: r.config.mode,
+                healthy: !r.failed.is_some_and(|t| t.elapsed() < cooldown),
+                latency: r.latency,
+            })
+            .collect()
+    }
+
+    /// Probes currently-failed routes for TLS/CONNECT reachability so the
+    /// client can fail back to a preferred relay or server immediately once it
+    /// recovers. Returns how many routes recovered.
+    pub async fn probe_preferred_routes(&self) -> usize {
+        let candidates: Vec<Route> = {
+            let guard = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .list
+                .iter()
+                .filter(|r| r.failed.is_some())
+                .cloned()
+                .collect()
+        };
+        let mut recovered = 0usize;
+        for route in candidates {
+            let started = tokio::time::Instant::now();
+            let ok = tokio::time::timeout(
+                Duration::from_millis(1500),
+                self.connect_route(&route.server, route.relay.as_ref(), self.tls.clone()),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok());
+            if ok {
+                let elapsed = started.elapsed();
+                let mut guard = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.list.iter_mut().find(|r| r.config == route.config) {
+                    entry.failed = None;
+                    entry.latency = Some(elapsed);
+                    recovered = recovered.saturating_add(1);
+                }
+            }
+        }
+        recovered
     }
 
     /// Apply signed upload limits to every clone, including the event worker.
@@ -477,6 +604,8 @@ impl Client {
             if path == comms::PATH_CHECKIN && reply.status == 200 {
                 self.uploads_zstd
                     .store(reply.accepts_zstd, Ordering::Release);
+                self.summary_chain
+                    .store(reply.summary_chain, Ordering::Release);
                 self.push.store(reply.push, Ordering::Release);
             }
             return Ok(reply);
@@ -513,6 +642,8 @@ impl Client {
         if method == "POST" && path == comms::PATH_CHECKIN && response.status == 200 {
             self.uploads_zstd
                 .store(response.accepts_zstd, Ordering::Release);
+            self.summary_chain
+                .store(response.summary_chain, Ordering::Release);
             self.push.store(response.push, Ordering::Release);
         }
         #[cfg(feature = "test-util")]
@@ -543,6 +674,15 @@ impl Client {
             env!("CARGO_PKG_VERSION")
         )
         .into_bytes();
+        if path == palisade_proto::comms::PATH_ENROL
+            && matches!(
+                self.origin,
+                Some(palisade_proto::comms::ImageOrigin::Template(_))
+            )
+        {
+            let header = palisade_proto::comms::ENROL_POLICY_HEADER;
+            request.extend_from_slice(format!("{header}: 1\r\n").as_bytes());
+        }
         if path == palisade_proto::comms::PATH_CHECKIN
             && let Some(origin) = self.origin
         {
@@ -609,9 +749,16 @@ impl Client {
         self.system_proxy.configure(pac);
     }
 
-    #[cfg(windows)]
-    pub(super) fn network_changed(&self) {
+    /// Notifies the transport that network interfaces changed: clears cached
+    /// proxy resolution (on Windows) and resets route failure cooldowns so
+    /// preferred endpoints/relays are re-evaluated immediately.
+    pub fn network_changed(&self) {
+        #[cfg(windows)]
         self.system_proxy.network_changed();
+        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        for route in &mut routes.list {
+            route.failed = None;
+        }
     }
 
     pub(super) fn supports_zstd(&self) -> bool {
@@ -681,12 +828,8 @@ impl Client {
         if routes.is_empty() {
             return Ok((
                 self.endpoint.clone(),
-                self.connect_route(
-                    &self.endpoint,
-                    self.direct_proxy(&self.endpoint),
-                    config.clone(),
-                )
-                .await?,
+                self.connect_route(&self.endpoint, None, config.clone())
+                    .await?,
             ));
         }
         let mut error = TransportError::Timeout;
@@ -695,7 +838,7 @@ impl Client {
             // Five routes fit within the minimum 10 s heartbeat interval.
             let attempt = tokio::time::timeout(
                 Duration::from_millis(1500),
-                self.connect_route(&route.server, route.proxy.as_ref(), config.clone()),
+                self.connect_route(&route.server, route.relay.as_ref(), config.clone()),
             )
             .await
             .unwrap_or(Err(TransportError::Timeout));
@@ -727,9 +870,10 @@ impl Client {
     async fn connect_route(
         &self,
         server: &Endpoint,
-        proxy: Option<&Proxy>,
+        relay: Option<&Proxy>,
         config: Arc<ClientConfig>,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, TransportError> {
+        let proxy = relay.or_else(|| self.direct_proxy(server));
         #[cfg(windows)]
         let system;
         #[cfg(windows)]
@@ -750,7 +894,7 @@ impl Client {
             None => connect_tcp(&server.host, server.port)
                 .await
                 .map_err(|e| TransportError::Connect(e.to_string()))?,
-            Some(proxy) => Self::tunnel(server, proxy).await?,
+            Some(proxy) => Self::tunnel(server, proxy, relay.is_none()).await?,
         };
         let name = ServerName::try_from(server.host.clone())
             .map_err(|e| TransportError::Connect(e.to_string()))?;
@@ -766,7 +910,11 @@ impl Client {
             })
     }
 
-    async fn tunnel(server: &Endpoint, proxy: &Proxy) -> Result<TcpStream, TransportError> {
+    async fn tunnel(
+        server: &Endpoint,
+        proxy: &Proxy,
+        _forward_proxy: bool,
+    ) -> Result<TcpStream, TransportError> {
         let mut tcp = connect_tcp(&proxy.host, proxy.port)
             .await
             .map_err(|e| TransportError::Connect(format!("proxy: {e}")))?;
@@ -793,6 +941,15 @@ impl Client {
             head.extend_from_slice(&byte);
             match proxy::parse_reply(&head) {
                 Ok(reply) if reply.is_open() => return Ok(tcp),
+                #[cfg(windows)]
+                Ok(reply)
+                    if reply.status == 407 && _forward_proxy && proxy.authorization.is_none() =>
+                {
+                    // A relay is never an SSPI peer. Start a fresh, dedicated
+                    // proxy connection: the initial 407 may be close-delimited.
+                    drop(tcp);
+                    return super::integrated_proxy::authenticate(server, proxy, &head).await;
+                }
                 Ok(reply) => {
                     return Err(TransportError::Connect(format!(
                         "the proxy refused the tunnel with status {}",
@@ -877,6 +1034,8 @@ async fn read_response<S: AsyncRead + AsyncWrite + Unpin>(
         status: head.status,
         retry_after: head.retry_after,
         accepts_zstd: head.accepts_zstd,
+        summary_chain: head.summary_chain,
+        class_modes: head.class_modes,
         push: head.push,
         body,
     })
@@ -961,6 +1120,39 @@ mod tests {
         ] {
             assert!(Proxy::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn relay_auth_challenge_is_terminal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Endpoint::parse("https://origin.example:443").unwrap();
+        let tls = super::super::tls::client_config(Vec::new(), None).unwrap();
+        let client = Client::new(server, tls.clone(), None);
+        client.configure_routes(&[CommsEndpoint {
+            url: format!("http://{addr}"),
+            priority: 0,
+            mode: EndpointMode::Failover,
+        }]);
+        let peer = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Nothing listens for another connection. Accept only the expected
+            // anonymous request, then refuse the tunnel as a relay would.
+            drop(listener);
+            let request = proxy::connect_request("origin.example", 443, None).unwrap();
+            let mut received = vec![0; request.len()];
+            socket.read_exact(&mut received).await.unwrap();
+            assert!(received == request);
+            socket.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: NTLM\r\n\r\n").await.unwrap();
+        };
+        let ((), result) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(peer, client.connect(tls))
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(TransportError::Connect(e)) if e == "the proxy refused the tunnel with status 407")
+        );
     }
 
     #[test]

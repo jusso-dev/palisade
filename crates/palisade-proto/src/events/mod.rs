@@ -76,6 +76,12 @@
 //!   canonical form of an older event is unchanged.
 //!
 //! Version 1.7.0 appends terminal session and remote client facts to the user (#68).
+//! Version 1.8.0 adds `policy.native_diagnostic` and appends `native.diagnostics`.
+//! Version 1.9.0 appends `learning.written_by_window_process` and
+//! `learning.denied_location_exception` for installer-aware file-write capture
+//! and flagged denied-location exceptions (#70, #78).
+//!
+//! Version 1.10.0 adds dated, bundle-bound trigger evidence to learning items.
 //!
 //! Readers are strict. They reject unknown fields and unknown enum values,
 //! because events are hash-chained (`seq`, `prev_hash`) and a reader that
@@ -107,6 +113,7 @@ pub mod fieldsets;
 mod registry;
 #[rustfmt::skip]
 mod registry_gen;
+pub mod replay;
 pub mod schema;
 mod value;
 
@@ -125,8 +132,8 @@ pub use fieldsets::{
     Account, Admin, AdminChannel, Approval, ApprovalChannel, ApprovalDecision, ApprovalKind,
     ApprovalScope, AuditCategory, AuditPolicy, AuditPolicyChange, Change, ChangeOp, Device,
     DeviceClass, DeviceInterface, Direction, Elevation, ElevationMethod, EncryptionState, Fim,
-    FimChange, GroupScope, Identity, Learning, LearningStatus, ModeChange, ModeChangeCause,
-    Network, Principal, PrincipalKind, Probe, ProbeStatus, Registry, RegistryData,
+    FimChange, GroupScope, Identity, Learning, LearningStatus, LearningTriggerEvidence, ModeChange,
+    ModeChangeCause, Network, Principal, PrincipalKind, Probe, ProbeStatus, Registry, RegistryData,
     RegistryOperation, RegistryValueType, Remark, ResolutionMethod, Restriction,
 };
 pub use palisade_core::{Mode, ObjectType, PolicyId, RuleId, SchemaVersion, ScriptKind, Uuid7};
@@ -139,7 +146,7 @@ pub use value::{
 };
 
 /// The event schema version this crate writes, and the newest it reads.
-pub const CURRENT: SchemaVersion = V1_8;
+pub const CURRENT: SchemaVersion = V1_10;
 
 /// The first version of the current major: every part of the schema that
 /// has no later `since` version is in it.
@@ -173,6 +180,15 @@ pub const V1_7: SchemaVersion = SchemaVersion::new(1, 7, 0);
 
 /// Native policy diagnostics and provider-reported values (#58).
 pub const V1_8: SchemaVersion = SchemaVersion::new(1, 8, 0);
+
+/// Schema version 1.9: server-corrected timestamps, signed chain resets (#63, #197),
+/// Security/System/PowerShell ingestion + ingest lag (#58, #207), installer-aware
+/// learning writes + denied-location exceptions (#70, #78), and verified creator
+/// instance on process starts (#72).
+pub const V1_9: SchemaVersion = SchemaVersion::new(1, 9, 0);
+
+/// Schema version 1.10 adds the first witnessed Learning trigger.
+pub const V1_10: SchemaVersion = SchemaVersion::new(1, 10, 0);
 
 /// Most signatures recorded for one file or process image.
 pub const MAX_SIGNERS: usize = 64;
@@ -454,6 +470,7 @@ impl FieldSet {
 /// that is in neither the 1.0 schema nor this table.
 pub const ADDED: &[(&str, SchemaVersion)] = &[
     ("/native/diagnostics", V1_8),
+    ("/process/creator_key", V1_9),
     ("/source/format", V1_1),
     ("/source/rule_name", V1_1),
     ("/script/text", V1_1),
@@ -476,6 +493,22 @@ pub const ADDED: &[(&str, SchemaVersion)] = &[
     ("/user/session", V1_7),
     ("/process/process_arch", V1_7),
     ("/process/emulated", V1_7),
+    ("/time_source", V1_9),
+    ("/local_ts", V1_9),
+    ("/agent/chain_reset", V1_9),
+    ("/identity/privileges", V1_9),
+    ("/native/diagnostics/service_name", V1_9),
+    ("/native/diagnostics/service_type", V1_9),
+    ("/native/diagnostics/start_type", V1_9),
+    ("/native/diagnostics/previous_start_type", V1_9),
+    ("/native/diagnostics/context_info", V1_9),
+    ("/native/diagnostics/cleared_channel", V1_9),
+    ("/native/diagnostics/exit_status", V1_9),
+    ("/agent/ingest_lag_records", V1_9),
+    ("/agent/ingest_queue_depth", V1_9),
+    ("/learning/written_by_window_process", V1_9),
+    ("/learning/denied_location_exception", V1_9),
+    ("/learning/trigger", V1_10),
 ];
 
 /// The schema version that added the field at `pointer`: the newest entry
@@ -768,6 +801,49 @@ pub struct Event {
         deserialize_with = "present"
     )]
     pub mode_change: Option<ModeChange>,
+    /// Where `ts` came from: absent (or `system`) means the device's own wall
+    /// clock; `server_corrected` means the agent adjusted `ts` using an
+    /// authenticated server offset because local skew exceeded 2 minutes, and
+    /// preserved the device's raw wall clock in `local_ts` (#63). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub time_source: Option<TimeSource>,
+    /// The device's unadjusted local wall-clock timestamp when `time_source`
+    /// is `server_corrected` (#63). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub local_ts: Option<Timestamp>,
+}
+
+/// Where an event's timestamp (`ts`) came from (#63). Since 1.9.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeSource {
+    /// The device's local wall clock (the default when omitted).
+    #[default]
+    System,
+    /// Server-corrected UTC timestamp; `local_ts` preserves the original
+    /// unadjusted local wall-clock reading.
+    ServerCorrected,
 }
 
 /// The device an event is about.
@@ -1122,16 +1198,19 @@ pub enum SourceKind {
     /// Events imported from another product, in a generic format named by
     /// `source.format`. Since 1.1.
     ThirdParty,
+    /// The OS System log (service installation, start-type changes, log clear; #207). Since 1.9.
+    OsSystem,
 }
 
 impl SourceKind {
     /// Every source kind, in declaration order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::OsCodeIntegrity,
         Self::OsLegacyRuleCollection,
         Self::OsSecurity,
         Self::OsPowershell,
         Self::ThirdParty,
+        Self::OsSystem,
     ];
 
     /// The `snake_case` name.
@@ -1143,6 +1222,7 @@ impl SourceKind {
             Self::OsSecurity => "os_security",
             Self::OsPowershell => "os_powershell",
             Self::ThirdParty => "third_party",
+            Self::OsSystem => "os_system",
         }
     }
 
@@ -1151,6 +1231,7 @@ impl SourceKind {
     pub const fn since(self) -> SchemaVersion {
         match self {
             Self::ThirdParty => V1_1,
+            Self::OsSystem => V1_9,
             _ => V1_0,
         }
     }
@@ -1512,6 +1593,9 @@ process_struct!(
         /// Whether the OS reported this process running under emulation.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         pub emulated: Option<bool>,
+        /// Process key of the observed creator, when its instance could be resolved.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        pub creator_key: Option<Name>,
     }
 );
 
@@ -2034,6 +2118,55 @@ pub struct NativeDiagnostics {
         deserialize_with = "present"
     )]
     pub hvci_audit_failures: Option<u32>,
+    /// OS service name (System 7045, 7040). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub service_name: Option<Name>,
+    /// OS service type (System 7045). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub service_type: Option<Name>,
+    /// OS service start type (System 7045, 7040). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub start_type: Option<Name>,
+    /// Previous OS service start type before a change (System 7040). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub previous_start_type: Option<Name>,
+    /// Script host or module execution context details (PowerShell 4103, 40961, 40962, 53504). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub context_info: Option<LongText>,
+    /// Event log channel cleared by System 104. Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub cleared_channel: Option<Name>,
+    /// Process exit status code (Security 4689). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub exit_status: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2124,6 +2257,129 @@ pub struct AgentInfo {
     /// `seq` is never unexplained. Since 1.4.
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub losses: BoundedVec<Loss, 16>,
+    /// Signed attestation that the device's event hash chain was initialised
+    /// or reset (for example after an agent reinstall) (#63, #220). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub chain_reset: Option<ChainReset>,
+    /// Number of event-log records behind the latest bookmark when lagging (#207). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub ingest_lag_records: Option<u64>,
+    /// Pending event-log ingest queue depth when lagging (#207). Since 1.9.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub ingest_queue_depth: Option<u64>,
+}
+
+/// Signed attestation that the device's event hash chain was initialised or
+/// restarted (for example after an agent reinstall) (#63, #220). Since 1.9.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChainReset {
+    /// Why the chain was initialised or reset (for example `initial`,
+    /// `reinstall`, `state_lost`).
+    pub reason: Token,
+    /// Previous highest sequence number known before the reset, if any.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub previous_seq: Option<u64>,
+    /// SHA-256 of the device public key's DER `SubjectPublicKeyInfo` that
+    /// produced `signature`.
+    pub key_spki_sha256: Sha256Hex,
+    /// Fixed-length ECDSA P-384 (`r ‖ s`, 96 bytes) signature over the
+    /// domain-separated payload ([`ChainReset::signing_payload`]), encoded
+    /// as lowercase hex.
+    pub signature: Hex<96>,
+}
+
+impl ChainReset {
+    /// Deterministic byte payload signed under [`crate::pki::Domain::ChainReset`].
+    #[must_use]
+    pub fn signing_payload(
+        tenant: TenantId,
+        device: HostId,
+        seq: u64,
+        reason: &Token,
+        previous_seq: Option<u64>,
+        ts: Timestamp,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + reason.as_str().len());
+        out.extend_from_slice(tenant.0.as_bytes());
+        out.extend_from_slice(device.0.as_bytes());
+        out.extend_from_slice(&seq.to_be_bytes());
+        match previous_seq {
+            Some(prev) => {
+                out.push(1);
+                out.extend_from_slice(&prev.to_be_bytes());
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&ts.unix_micros().to_be_bytes());
+        out.extend_from_slice(reason.as_str().as_bytes());
+        out
+    }
+
+    /// Signs a chain-reset attestation with the device's [`crate::pki::leaf_key::LeafKey`].
+    ///
+    /// # Errors
+    ///
+    /// [`crate::pki::SignerError`] if the device key fails to sign.
+    pub fn sign(
+        key: &crate::pki::leaf_key::LeafKey,
+        tenant: TenantId,
+        device: HostId,
+        seq: u64,
+        reason: Token,
+        previous_seq: Option<u64>,
+        ts: Timestamp,
+    ) -> Result<Self, crate::pki::SignerError> {
+        let payload = Self::signing_payload(tenant, device, seq, &reason, previous_seq, ts);
+        let raw_sig = key.sign_chain_reset(&payload)?;
+        let sig_arr: [u8; 96] = raw_sig
+            .try_into()
+            .map_err(|_| crate::pki::SignerError::Failed("unexpected signature length"))?;
+        let key_spki_sha256 = crate::pki::spki_sha256(key.public_key().spki_der());
+        Ok(Self {
+            reason,
+            previous_seq,
+            key_spki_sha256,
+            signature: Hex::from_bytes(sig_arr),
+        })
+    }
+
+    /// Verifies this attestation against `public_key` for the given event envelope
+    /// fields. Checks both `key_spki_sha256` and the ECDSA P-384 signature.
+    #[must_use]
+    pub fn verify(
+        &self,
+        public_key: &crate::pki::PublicKey,
+        tenant: TenantId,
+        device: HostId,
+        seq: u64,
+        ts: Timestamp,
+    ) -> bool {
+        let expected_spki = crate::pki::spki_sha256(public_key.spki_der());
+        if self.key_spki_sha256 != expected_spki {
+            return false;
+        }
+        let payload =
+            Self::signing_payload(tenant, device, seq, &self.reason, self.previous_seq, ts);
+        crate::pki::leaf_key::verify_chain_reset(public_key, &payload, self.signature.as_bytes())
+            .is_ok()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2348,6 +2604,9 @@ pub enum EventErrorCode {
     /// A summary on an event that is not an allowed decision of a
     /// summarisable type. Since 1.4.
     SummaryNotAllowed,
+    /// `local_ts` is required exactly when `time_source` is `server_corrected`.
+    /// Since 1.9.
+    ServerCorrectedTime,
 }
 
 impl fmt::Display for EventError {
@@ -2412,6 +2671,11 @@ impl fmt::Display for EventError {
             EventErrorCode::SummaryNotAllowed => write!(
                 f,
                 "{}: only allowed decisions of a summarisable type are summarised",
+                self.path
+            ),
+            EventErrorCode::ServerCorrectedTime => write!(
+                f,
+                "{}: `local_ts` is required exactly when `time_source` is `server_corrected`",
                 self.path
             ),
         }
@@ -2537,6 +2801,9 @@ impl Event {
         {
             fail(EventErrorCode::SummaryNotAllowed, "/aggregate/kind");
         }
+        if (self.time_source == Some(TimeSource::ServerCorrected)) != self.local_ts.is_some() {
+            fail(EventErrorCode::ServerCorrectedTime, "/local_ts");
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -2606,15 +2873,45 @@ impl Event {
         {
             need(V1_7);
         }
+        if self
+            .process
+            .as_ref()
+            .is_some_and(|p| p.creator_key.is_some())
+        {
+            need(V1_9);
+        }
         if self.user.as_ref().is_some_and(|u| u.session.is_some()) {
             need(V1_7);
         }
-        if self
-            .native
-            .as_ref()
-            .is_some_and(|v| v.diagnostics.is_some())
-        {
+        if let Some(d) = self.native.as_ref().and_then(|v| v.diagnostics.as_ref()) {
             need(V1_8);
+            if d.service_name.is_some()
+                || d.service_type.is_some()
+                || d.start_type.is_some()
+                || d.previous_start_type.is_some()
+                || d.context_info.is_some()
+                || d.cleared_channel.is_some()
+                || d.exit_status.is_some()
+            {
+                need(V1_9);
+            }
+        }
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|i| i.privileges.is_some())
+        {
+            need(V1_9);
+        }
+        if self
+            .learning
+            .as_ref()
+            .is_some_and(|l| l.written_by_window_process || l.denied_location_exception.is_some())
+        {
+            need(V1_9);
+        }
+        if self.learning.as_ref().is_some_and(|l| l.trigger.is_some()) {
+            need(V1_10);
         }
         if self.policy.as_ref().is_some_and(|p| p.kid.is_some()) {
             need(pointer_since("/policy/kid"));
@@ -2622,8 +2919,22 @@ impl Event {
         if self.aggregate.is_some() {
             need(pointer_since("/aggregate"));
         }
-        if self.agent.as_ref().is_some_and(|a| !a.losses.is_empty()) {
-            need(pointer_since("/agent/losses"));
+        if let Some(a) = &self.agent {
+            if !a.losses.is_empty() {
+                need(pointer_since("/agent/losses"));
+            }
+            if a.ingest_lag_records.is_some() || a.ingest_queue_depth.is_some() {
+                need(V1_9);
+            }
+        }
+        if self.agent.as_ref().is_some_and(|a| a.chain_reset.is_some()) {
+            need(pointer_since("/agent/chain_reset"));
+        }
+        if self.time_source.is_some() {
+            need(pointer_since("/time_source"));
+        }
+        if self.local_ts.is_some() {
+            need(pointer_since("/local_ts"));
         }
         version
     }

@@ -159,6 +159,14 @@ fn cross_field_rules() -> Vec<Value> {
             }
         }
     }));
+    rules.push(json!({
+        "if": {
+            "properties": { "time_source": { "const": "server_corrected" } },
+            "required": ["time_source"]
+        },
+        "then": { "required": ["local_ts"] },
+        "else": { "not": { "required": ["local_ts"] } }
+    }));
     rules
 }
 

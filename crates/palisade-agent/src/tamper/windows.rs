@@ -30,15 +30,44 @@ fn data_dir() -> Option<PathBuf> {
     crate::comms::data_dir(|k| std::env::var(k).ok()).ok()
 }
 
-/// The guard and its subsystem for the service, if the device is enrolled.
-/// `None` (with the reason logged) means tamper protection is off: there
-/// is no trust set to verify an unlock token against.
+/// Installed updater entry point for a journal- and package-bound recovery
+/// approval. The caller holds the update transaction lock across redemption
+/// and the journaled installer operation.
+///
+/// # Errors
+/// Returns an error if enrollment, verification or durable redemption fails.
+pub fn redeem_recovery_approval(
+    text: &str,
+    scope: &palisade_proto::pki::unlock::recovery::RecoveryScope,
+) -> std::io::Result<super::state::RecoveryRedemption> {
+    let dir = crate::comms::data_dir(|k| std::env::var(k).ok()).map_err(std::io::Error::other)?;
+    StateStore::in_dir(&dir, Box::new(Dpapi))?.redeem_recovery(text, scope, &SystemClock, |now| {
+        enrolled_device(&dir, Box::new(Dpapi), now)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "recovery requires enrollment",
+            )
+        })
+    })
+}
+
+/// The service tamper guard, its optional concrete handle, and its subsystem.
+pub type ServiceGuard = (
+    Arc<dyn TamperGuard>,
+    Option<Arc<Guard>>,
+    Option<GuardSubsystem>,
+);
+
+/// The guard, its optional concrete handle (for comms check-in anchoring and
+/// revocation persistence), and its subsystem for the service, if the device is
+/// enrolled. `None` (with the reason logged) means tamper protection is off:
+/// there is no trust set to verify an unlock token against.
 ///
 /// An identity that exists but cannot be read is not "not enrolled": the
 /// guard is built locked anyway, with no initial floor, so `STOP` stays
 /// closed (fail closed); a token cannot be verified until the identity is
 /// repaired.
-pub fn service_guard() -> Option<(Arc<dyn TamperGuard>, Option<GuardSubsystem>)> {
+pub fn service_guard() -> Option<ServiceGuard> {
     let dir = data_dir()?;
     let initial_floor = match enrolled_device(&dir, Box::new(Dpapi), now()) {
         Ok(None) => {
@@ -56,7 +85,7 @@ pub fn service_guard() -> Option<(Arc<dyn TamperGuard>, Option<GuardSubsystem>)>
         Err(e) => {
             tracing::error!(error = %e, "cannot open the break-glass state; stop stays locked");
             let locked: Arc<dyn TamperGuard> = Arc::new(super::Locked::default());
-            return Some((locked, None));
+            return Some((locked, None, None));
         }
     };
     let guard = Arc::new(Guard::new(
@@ -84,16 +113,68 @@ pub fn service_guard() -> Option<(Arc<dyn TamperGuard>, Option<GuardSubsystem>)>
             );
             reporter.emit(super::TamperEventKind::Detected { object, repaired });
         });
+        let reg = crate::platform::windows::WindowsRegistry;
+        let ifeo =
+            super::checks::check_ifeo_and_silent_exit(&reg, super::checks::PROTECTED_EXECUTABLES);
+        for finding in &ifeo {
+            tracing::error!(
+                subkey = %finding.subkey,
+                value = %finding.value_name,
+                detail = %finding.detail,
+                "IFEO or SilentProcessExit hijack detected"
+            );
+            reporter.emit(super::TamperEventKind::Detected {
+                object: super::events::Object::Registry,
+                repaired: false,
+            });
+        }
+        let safe_boot = super::checks::check_safe_boot_registration(
+            &reg,
+            super::checks::SAFE_BOOT_SERVICES,
+            true,
+        );
+        for finding in &safe_boot {
+            tracing::warn!(
+                subkey = %finding.subkey,
+                service = %finding.service,
+                "SafeBoot service registration missing"
+            );
+            reporter.emit(super::TamperEventKind::Detected {
+                object: super::events::Object::SafeMode,
+                repaired: false,
+            });
+        }
         let stop_authorized = *reporter.stop_permission().borrow();
-        let revived = usize::from(matches!(
+        let revived = matches!(
             crate::watchdog::windows::ensure_watchdog_running(stop_authorized),
             crate::watchdog::WatchdogAction::Restarted { .. }
-        ));
-        pass.repaired.len() + pass.settings.len() + revived
+        );
+        if revived {
+            reporter.emit(super::TamperEventKind::ServiceRevived {
+                service: super::events::RevivedService::Watchdog,
+                reason: super::events::RevivalReason::StoppedUnauthorized,
+            });
+        }
+        pass.repaired.len()
+            + pass.settings.len()
+            + ifeo.len()
+            + safe_boot.len()
+            + usize::from(revived)
     });
+    // Emit `tamper.boot.safe_mode` if Windows was started in Safe Mode.
+    let _ = super::checks::check_safe_mode_boot(
+        &crate::platform::windows::WindowsRegistry,
+        guard.events.as_ref(),
+        guard.clock.as_ref(),
+    );
     Some((
         guard.clone(),
-        Some(GuardSubsystem::new(guard).with_hardener(hardener)),
+        Some(Arc::clone(&guard)),
+        Some(
+            GuardSubsystem::new(guard)
+                .with_hardener(hardener)
+                .with_process_hardening(Arc::new(super::process::WindowsProcessHardening)),
+        ),
     ))
 }
 
@@ -121,6 +202,19 @@ pub fn run_unlock(op: Operation, token: &TokenText) -> ExitCode {
         Ok(Outcome::NotProtected) => {
             println!("palisade-agent: not enrolled; tamper protection is off");
             ExitCode::SUCCESS
+        }
+        Ok(Outcome::Released) => {
+            if signal_service(true) {
+                println!("palisade-agent: device released from management; uninstall permitted");
+                ExitCode::SUCCESS
+            } else {
+                eprintln!(
+                    "palisade-agent: device is released, but the running service did not \
+                     allow stopping within {} s",
+                    STOP_WAIT.as_secs()
+                );
+                ExitCode::FAILURE
+            }
         }
         Ok(Outcome::Unlocked) => {
             if signal_service(true) {
@@ -235,11 +329,17 @@ pub struct Target {
 /// exist (a development build, or the watchdog not shipped) are left out.
 pub fn targets() -> Vec<Target> {
     let mut out = Vec::new();
+    let custom_install =
+        crate::bootstrap::InstallSettings::read(&crate::platform::windows::WindowsRegistry)
+            .ok()
+            .and_then(|(s, _)| s.install_dir)
+            .map(PathBuf::from);
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
-        && dir
+        && (dir
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("Palisade"))
+            || custom_install.as_deref().is_some_and(|c| c == dir))
     {
         out.push(Target {
             name: dir.display().to_string(),

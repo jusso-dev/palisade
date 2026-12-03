@@ -73,6 +73,11 @@ const ACTIONLINT: Tool = Tool {
     version: Some("1.7.12"),
     install: "see https://github.com/rhysd/actionlint/releases (CI uses 1.7.12)",
 };
+const GITLEAKS: Tool = Tool {
+    check: &["gitleaks", "version"],
+    version: Some("8.30.1"),
+    install: "see https://github.com/gitleaks/gitleaks/releases (CI uses 8.30.1)",
+};
 /// `docs build` checks for each of its tools itself (`crate::docs::TOOLS`)
 /// and names every one that is missing; this only gates the step.
 const MDBOOK: Tool = Tool {
@@ -137,6 +142,15 @@ pub const STEPS: &[Step] = &[
             "cargo nextest run --workspace --all-features --locked --profile ci",
         )
     },
+    Step {
+        only_on: Some("macos"),
+        tool: Some(Tool {
+            check: &["softhsm2-util", "--version"],
+            version: None,
+            install: "brew install softhsm",
+        }),
+        ..step("test", "scripts/test-softhsm.sh")
+    },
     step(
         "test",
         "cargo test --workspace --all-features --locked --doc",
@@ -168,14 +182,14 @@ pub const STEPS: &[Step] = &[
     },
     step(
         "bench",
-        "cargo test --workspace --all-features --locked --bench criterion_eval --bench hash_and_parse --bench simulate --bench policy_eval",
+        "cargo test --workspace --all-features --locked --bench criterion_eval --bench etw_decode --bench hash_and_parse --bench policy_eval --bench simulate --bench spool_append --bench usn_process",
     ),
     Step {
         tool: Some(NEXTEST),
         needs_env: Some(POSTGRES_URL),
         ..step(
             "postgres",
-            "cargo nextest run -p palisade-server --test postgres --locked --profile ci",
+            "cargo nextest run -p palisade-server --test postgres --test tls_compliance --locked --profile ci",
         )
     },
     Step {
@@ -201,6 +215,14 @@ pub const STEPS: &[Step] = &[
         ..step("spelling", "typos")
     },
     step("banned-terms", "cargo xtask check-banned-terms"),
+    step("secrets", "cargo xtask check-secrets"),
+    Step {
+        tool: Some(GITLEAKS),
+        ..step(
+            "secrets",
+            "gitleaks dir --no-banner --config .gitleaks.toml .",
+        )
+    },
     step("deps", "cargo xtask check-deps"),
     step("deps", "cargo xtask check-manifests"),
     step("deps", "cargo xtask check-unsafe"),
@@ -259,6 +281,27 @@ pub const STEPS: &[Step] = &[
         // `bash` on Windows is often missing, or a shim for a Linux subsystem.
         only_on: Some("unix"),
         ..step("runner-guard", "bash .github/scripts/main-snapshot.test.sh")
+    },
+    Step {
+        only_on: Some("unix"),
+        ..step(
+            "runner-guard",
+            "python3 -I -B .github/scripts/test_offline_capture.py",
+        )
+    },
+    Step {
+        only_on: Some("unix"),
+        ..step(
+            "runner-guard",
+            "python3 -I -B .github/scripts/test_audit_enforce_parity.py",
+        )
+    },
+    Step {
+        only_on: Some("unix"),
+        ..step(
+            "runner-guard",
+            "python3 -I -B .github/scripts/test_installed_update.py",
+        )
     },
     step("doc-checks", "cargo xtask threat-coverage"),
     // `package` installs a service and writes to HKLM, so its smoke test
@@ -534,6 +577,7 @@ mod tests {
     /// CI commands that are not checks, or that only make sense on a runner.
     fn is_runner_only(command: &str) -> bool {
         command.starts_with("rustup ")
+            || command == "brew install softhsm"
             || command.starts_with("grep ")
             || command.starts_with("cargo xtask test-summary ")
             || command.starts_with("cargo xtask deps-report ")
@@ -544,14 +588,18 @@ mod tests {
             || command.starts_with("archive=")
             || command.starts_with("echo ")
             || command.starts_with("exit ")
-            // The package smoke test installs a service; CI runners only.
+            // The package smoke and live-diagnostics tests install a service; CI runners only.
             || command.starts_with("./packaging/wix/smoke-test.ps1 ")
+            || command.starts_with("./packaging/wix/test-live-diagnostics.ps1 ")
+            || command.starts_with("./packaging/wix/test-installed-update.ps1 ")
+            || command.starts_with("./.github/scripts/installed-update-summary.ps1 ")
             // The Server Core guest needs the disposable x64 runner's Windows container engine.
             || command == "./.github/scripts/test-server-core.ps1"
             // Starts an x64 fixture under the Windows ARM64 emulator.
             || command == "./.github/scripts/test-arm-emulation.ps1"
             // The VM harness installs a service too (#26); CI runners only.
             || command.starts_with("cargo xtask vm hosted ")
+            || command == "./.github/scripts/hosted-audit-enforce-parity.ps1"
             // Exercises a machine-wide kernel trace and real process storm on the hosted VM.
             || command == "cargo test -p palisade-agent --locked --lib telemetry::windows::tests::native_spawn_storm -- --exact --ignored --nocapture"
             // Measures real file identity on the hosted runner's journalled NTFS volume.
@@ -560,13 +608,16 @@ mod tests {
             || command.starts_with("./.github/scripts/install-osquery.ps1 ")
             || command.starts_with("./.github/scripts/corpus-store-package.ps1 ")
             || command.starts_with("Get-Content -Encoding utf8 target/vm-results/hosted/corpus/os-reference.jsonl |")
-            // Opt-in native inventory of the disposable hosted runner (#78).
+            // Opt-in native recommendation and inventory pilots (#74, #78).
+            || command == "./.github/scripts/hosted-recommend-pilot.ps1"
             || command == "./.github/scripts/hosted-catalogue-pilot.ps1"
             // The main-only snapshot publishing jobs.
             || command.starts_with(".github/scripts/main-snapshot.sh ")
             || command == "cargo xtask dist --msi --sign none --out target/dist/snapshot"
             // Trusts a throwaway root machine-wide: CI runners only.
             || command.starts_with("./packaging/sign/")
+            // Exercises live Windows named-pipe diagnostics against an installed MSI: CI runners only.
+            || command.starts_with("./packaging/wix/test-live-diagnostics.ps1 ")
             || command == "cargo xtask release verify target/dist/signed --allow-untimestamped"
     }
 
@@ -617,8 +668,10 @@ mod tests {
             .map(|(job, command)| {
                 // The MSRV job reads its toolchain from an env variable.
                 let command = command.replace("cargo \"+$MSRV\" check", "cargo +$MSRV check");
-                // actionlint runs from where the job downloaded it.
-                let command = command.replace("\"$RUNNER_TEMP/actionlint\"", "actionlint");
+                // actionlint and gitleaks run from where the job downloaded them.
+                let command = command
+                    .replace("\"$RUNNER_TEMP/actionlint\"", "actionlint")
+                    .replace("\"$RUNNER_TEMP/gitleaks\"", "gitleaks");
                 // CI splits the fuzz targets across a matrix of shards
                 // (`SHARD` is `${{ matrix.shard }}/N`); locally one run
                 // covers every shard.
@@ -703,6 +756,7 @@ mod tests {
         assert_eq!(FUZZ.check[1], nightly);
         assert!(FUZZ.install.ends_with(crate::fuzz::CARGO_FUZZ));
         assert!(source.contains("ACTIONLINT_VERSION: \"1.7.12\""));
+        assert!(source.contains("GITLEAKS_VERSION: \"8.30.1\""));
         assert!(source.contains("typos@1.52.2") && TYPOS.install.ends_with("typos-cli@1.52.2"));
         // The docs tools: `docs build` checks for them, and ci.yml installs
         // the same versions.
@@ -726,8 +780,8 @@ mod tests {
     #[test]
     fn every_pinned_tool_version_matches_its_install_hint() {
         for tool in [
-            NEXTEST, DENY, AUDIT, VET, HACK, LLVM_COV, INSTA, FUZZ, ACTIONLINT, MDBOOK, TYPOS,
-            ZIZMOR, PODMAN, DOTNET,
+            NEXTEST, DENY, AUDIT, VET, HACK, LLVM_COV, INSTA, FUZZ, ACTIONLINT, GITLEAKS, MDBOOK,
+            TYPOS, ZIZMOR, PODMAN, DOTNET,
         ] {
             match tool.version {
                 Some(v) => assert!(tool.install.contains(v), "{:?}", tool.check),
@@ -896,8 +950,20 @@ mod tests {
                 None => panic!("{}: no runs-on", s.job),
             };
             runners.dedup();
+            if job["steps"].as_vec().unwrap().iter().any(|entry| {
+                entry["run"].as_str() == Some(s.command)
+                    && entry["if"].as_str() == Some("matrix.os == 'macos-latest'")
+            }) {
+                runners.retain(|runner| runner == "macos-latest");
+                assert!(!runners.is_empty(), "{}: missing macOS runner", s.command);
+            }
             let all_windows = runners.iter().all(|r| r.starts_with("windows"));
             match s.only_on {
+                Some("macos") => assert!(
+                    runners.iter().all(|r| r.starts_with("macos")),
+                    "{}: {runners:?}",
+                    s.command
+                ),
                 Some("windows") => assert!(all_windows, "{}: {runners:?}", s.command),
                 Some("linux") => assert!(
                     runners.iter().all(|r| r.starts_with("ubuntu")),

@@ -17,6 +17,14 @@ path = "src/main.rs"
 name = "palisade-watchdog"
 path = "src/bin/watchdog.rs"
 
+[[bin]]
+name = "palisade-session"
+path = "src/bin/session.rs"
+
+[[bin]]
+name = "palisade-updater"
+path = "src/bin/updater.rs"
+
 [features]
 # `--simulate`: the fake agent, built on the platform mocks in
 # `palisade-core`'s `test-util`. For development builds only; never in a
@@ -44,9 +52,11 @@ tower = { workspace = true, features = ["util"] }
 if-addrs = { workspace = true }
 # Server communication (#223, #62): TLS with the device key as the client
 # identity and pinned server roots, through the same restricted `ring`
-# provider as the server. No HTTP client stack: the agent's own bounded
-# HTTP/1.1 head parser is in `palisade_proto::comms::http`.
+# provider as the server. The agent parses origin HTTP/1.1 responses with
+# the bounded head parser in `palisade_proto::comms::http`.
 rustls = { workspace = true }
+# OS root store when `transport.trust = "pinned+os"` is configured (#223).
+rustls-native-certs = { workspace = true }
 tokio-rustls = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
@@ -68,7 +78,17 @@ toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+# Use the system zone on portable hosts. Windows uses its dynamic time-zone API.
+[target.'cfg(not(windows))'.dependencies]
+jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
+# Frame multi-round CONNECT exchanges on a single proxy connection.
+hyper = { workspace = true, features = ["client", "http1"] }
+base64 = { workspace = true }
 # Account names and the file-system context through `palisade_fileid::win`
 # (ADR 0003: only the agent enables `os-trust`).
 palisade-fileid = { workspace = true, features = ["os-trust"] }
@@ -82,6 +102,7 @@ windows-version = { workspace = true }
 windows-sys = { workspace = true, features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
+    "Win32_System_Console",
     # The primary connection type: the best route's interface row.
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -89,36 +110,62 @@ windows-sys = { workspace = true, features = [
     "Win32_Networking_WinSock",
     "Win32_Networking_WinHttp",
     "Win32_System_Memory",
+    "Win32_System_Pipes",
     "Win32_Security",
+    # `AuditQuerySystemPolicy` / `AuditFree` for audit-configuration checks (#207).
+    "Win32_Security_Authentication_Identity",
     # Reading and repairing the security of the agent's folders, settings
     # key and services, by name (#220).
     "Win32_Security_Authorization",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
     # Machine-scope DPAPI for the policy cache's data keys and
     # anti-rollback record copies (#326).
     "Win32_Security_Cryptography",
-    # `MoveFileExW`, for the policy cache's durable rename (#61), and the
-    # process monitor's drive-to-device map (#59).
+    # `MoveFileExW`, for the policy cache's durable rename (#61), the
+    # process monitor's drive-to-device map (#59), and `ReadDirectoryChangesW` (#60).
     "Win32_Storage_FileSystem",
+    # Overlapped I/O for non-blocking `ReadDirectoryChangesW` (#60).
+    "Win32_System_IO",
     # The process monitor's ETW session (#59).
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_Etw",
+    # Exclude the agent executable from Windows Error Reporting crash dumps (#227).
+    "Win32_System_ErrorReporting",
     "Win32_System_EventLog",
+    "Win32_System_IO",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
     # The resource governor's battery state (#65).
     "Win32_System_Power",
+    # Windows Job Object CPU hard-cap backstop (`perf.cpu_hard_cap_pct`, #65).
+    "Win32_System_JobObjects",
     # The process monitor's startup snapshot (#59), and the agent's own
     # memory for the resource governor (#65).
     "Win32_System_ProcessStatus",
     "Win32_System_RemoteDesktop",
+    # SCM PID-to-service map for `ProcInfo::is_service` (#59).
+    "Win32_System_Services",
     # Resolve the optional process machine query at runtime on older systems.
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     # `EVENT_TRACE_LOGFILEW` (#59).
     "Win32_System_Time",
+    # `GetLastInputInfo` user idle fallback (#65).
+    "Win32_UI_Input_KeyboardAndMouse",
+    # `SHQueryUserNotificationState` fullscreen/presentation detection (#65).
+    "Win32_UI_Shell",
     # Session notification style and response types for WTSSendMessageW (#64).
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
+jiff = { workspace = true }
+criterion = { workspace = true }
+# Exercise the same CONNECT state machine with synthetic tokens on every OS.
+hyper = { workspace = true, features = ["client", "http1"] }
+base64 = { workspace = true }
 # The comms tests run a stand-in server that issues device certificates
 # with the internal CA (#223). Test builds only: the shipped agent never
 # links the issuance code.
@@ -128,6 +175,18 @@ proptest = { workspace = true }
 palisade-core = { workspace = true, features = ["std", "test-util"] }
 palisade-policy = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
+[[bench]]
+name = "etw_decode"
+harness = false
+
+[[bench]]
+name = "spool_append"
+harness = false
+
+[[bench]]
+name = "usn_process"
+harness = false
 
 [lints]
 workspace = true

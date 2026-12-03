@@ -14,6 +14,7 @@ Appears at: `/policy/settings`.
 | `admin_sids` | array of string | no |  | at most 64 items | 1.0.0 | Additional Windows SIDs treated as administrators by path-ACL checks on top of the built-in OS administrator set (SYSTEM, Administrators, TrustedInstaller, etc.) (#328). Additive only: the built-in set always applies. At most 64 SIDs; malformed SIDs fail validation. |
 | `advanced` | map of [`AdvancedValue`](types.md#advancedvalue) | no |  | at most 256 entries; keys: matches `^[a-z][a-z0-9_.-]{0,127}$` | 1.0.0 | Engineering settings, including bounded subsystem diagnostics. Unknown keys require `allow_unknown_advanced`. These settings never relax a decision. |
 | `allow_unknown_advanced` | boolean | no | `false` |  | 1.0.0 | Accept keys in `advanced` that the registry does not know. |
+| `break_glass` | [`BreakGlassSettings`](break-glass-settings.md) | no |  |  | 1.0.0 | Optional break-glass unlock configuration delivered in policy (#222). |
 | `capture_command_line` | boolean | no | `false` |  | 1.0.0 | Whether the agent records process command lines. Off by default for privacy (#18). |
 | `case_sensitivity_defaults` | map of boolean | no |  | keys: one of `path`, `signer`, `meta`, `msi`, `user`, `device`, `session`, `net`, `process`, `env`, `reg` | 1.0.0 | Default case sensitivity per field family (#328). A rule criterion's own `case_sensitive` overrides its family default. A path in a case-sensitive directory always forces exact matching regardless of either setting. |
 | `comms` | [`CommsSettings`](comms-settings.md) | no |  |  | 1.0.0 | Optional transport settings delivered in the signed policy. |
@@ -21,9 +22,13 @@ Appears at: `/policy/settings`.
 | `decision_cache_ttl_secs` | integer | no | `300` | 0 to 86400; format `uint32` | 1.0.0 | How long a decision may be cached, in seconds. `0` disables the cache. |
 | `dll_control` | [`ControlLevel`](types.md#controllevel) | no | `"enforce"` |  | 1.0.0 | Control level for libraries. |
 | `driver_control` | [`ControlLevel`](types.md#controllevel) | no | `"enforce"` |  | 1.0.0 | Control level for drivers. |
+| `events` | [`EventSettings`](event-settings.md) | no |  |  | 1.0.0 | Optional event pipeline, filtering, and redaction settings (#63, #197). |
+| `file_signing` | [`FileSigningSettings`](file-signing-settings.md) | no |  |  | 1.0.0 | Offline file-signing inputs for repository inventory. Omission trusts no publishers. |
 | `file_upload` | [`FileUploadSettings`](file-upload-settings.md) | no |  |  | 1.0.0 | Optional restrictions applied before a requested file may leave the device. |
 | `group_cache_max_age_secs` | integer | no | `86400` | 3600 to 86400; format `uint32` | 1.0.0 | How old cached group memberships that are not in the token (cloud-directory groups) may be before scopes treat them as unknown, in seconds (#38). From 3600 to 86400. |
 | `group_resolution_offline` | [`GroupResolutionOffline`](types.md#groupresolutionoffline) | no |  |  | 1.0.0 | Handling for directory membership while disconnected. OS token groups remain available. The default uses the ordinary signed freshness limit. |
+| `inventory` | [`InventorySettings`](inventory-settings.md) | no |  |  | 1.0.0 | Optional inventory scanning settings (#60, #68). |
+| `logon_grace` | [`LogonGraceSettings`](logon-grace-settings.md) | no |  |  | 1.0.0 | Optional session logon grace settings for multi-session hosts (#68). |
 | `max_ancestor_depth` | integer | no | `8` | 1 to 16; format `uint8` | 1.0.0 | How many ancestors process criteria may inspect (#31). |
 | `max_criteria_per_rule` | integer | no |  | 1 to 32; format `uint8` | 1.0.0 | Most criteria in one rule's match tree (#33): 1 to 32, the fixed maximum and the default. A policy can tighten the limit, never raise it. |
 | `max_tree_depth` | integer | no |  | 1 to 8; format `uint8` | 1.0.0 | Deepest match tree (#33), where a single criterion has depth 1: 1 to 8, the fixed maximum and the default. |
@@ -32,6 +37,11 @@ Appears at: `/policy/settings`.
 | `poll_interval_secs` | integer | no | `900` | 60 to 604800; format `uint32` | 1.0.0 | Agent check-in interval, in seconds. |
 | `script_control` | [`ControlLevel`](types.md#controllevel) | no | `"enforce"` |  | 1.0.0 | Control level for scripts of a kind not listed in `script_control_by_kind`. |
 | `script_control_by_kind` | map of [`ControlLevel`](types.md#controllevel) | no |  | keys: one of `powershell`, `batch`, `cmd`, `vbscript`, `jscript`, `wsf`, `wsc`, `python`, `java`, `reg`, `other` | 1.0.0 | Control level per script kind, overriding `script_control`. |
+| `tamper` | [`TamperSettings`](tamper-settings.md) | no |  |  | 1.0.0 | Optional tamper protection settings delivered in the signed policy (#220). |
 | `time_zone_basis` | [`TimeZoneBasis`](types.md#timezonebasis) | no | `"device_local"` |  | 1.0.0 | Which clock schedules use, unless a schedule sets its own (#38). |
+| `ui` | [`UiSettings`](ui-settings.md) | no |  |  | 1.0.0 | Optional endpoint UI presentation settings (#222 `ui.hide_uninstall`). |
+| `uninstall` | [`UninstallSettings`](uninstall-settings.md) | no |  |  | 1.0.0 | Optional uninstall policy settings (#222 `uninstall.allow_without_token_when_unmanaged`). |
+| `update` | [`UpdateSettings`](update-settings.md) | no |  |  | 1.0.0 | Optional agent self-update settings delivered in policy (#66). |
+| `vdi` | [`VdiSettings`](vdi-settings.md) | no |  |  | 1.0.0 | Optional non-persistent VDI settings (#68). |
 
 Unknown fields are rejected.

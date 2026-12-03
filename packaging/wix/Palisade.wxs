@@ -1,11 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  The Palisade Windows Installer package (#22). Built by `cargo xtask dist
+  The Palisade Windows Installer package (#22, #57). Built by `cargo xtask dist
   - -msi`, which passes the variables used here; see docs/packaging.md.
 
-  Only standard Windows Installer 5 tables are used: no WiX extension, and no
-  custom action code. The custom actions set properties, plus the ones that
-  run the operating system's service-control tool (see ConfigureRecovery).
+  The package uses standard Windows Installer 5 tables. A script filters
+  service settings and locates the previous store for upgrade unlock.
+  The other custom actions set properties/directories, stop with
+  an error, run the operating system's service-control tool (ConfigureRecovery),
+  or run the installed `palisade-agent.exe` for credential stashing, signed
+  config import, golden-image sealing, break-glass unlock, best-effort
+  deregistration, and optional data purge on uninstall.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="Palisade"
@@ -17,42 +21,78 @@
            Language="1033"
            Compressed="yes">
 
-    <!-- A new product code every build. Same-version packages (snapshot
-         builds of main) replace each other in place instead of installing
-         side by side; an older package is refused. -->
-    <!-- Removing the old version inside the install transaction
-         (afterInstallInitialize) means a failed upgrade rolls back to it,
-         instead of leaving neither version installed. -->
-    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
-                  DowngradeErrorMessage="A newer version of [ProductName] is already installed. Remove it first to install this version." />
+    <!-- A new product code every build. Removing the old version inside the
+         install transaction (afterInstallInitialize) means a failed upgrade
+         rolls back to it, instead of leaving neither version installed.
+         AllowDowngrades="yes" lets RemoveExistingProducts remove a newer
+         version ONLY after PreventDowngrade and AuthorizeDowngrade verify
+         ALLOWDOWNGRADE=1 with a signed downgrade token (#57). -->
+    <MajorUpgrade AllowDowngrades="yes" Schedule="afterInstallInitialize" />
+    <Upgrade Id="$(var.UpgradeCode)">
+      <UpgradeVersion OnlyDetect="yes" Minimum="$(var.MsiVersion)" IncludeMinimum="no"
+                      Property="PALISADE_DOWNGRADE_DETECTED" />
+    </Upgrade>
     <MediaTemplate EmbedCab="yes" />
 
     <Property Id="ARPCOMMENTS" Value="Palisade $(var.SemVer). An educational, personal-development project." />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/jusso-dev/palisade" />
     <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- Automatic verbose installer logging when /l*v is omitted, without
+         extra debug ('x') so MsiHiddenProperties values stay masked (#57). -->
+    <Property Id="MsiLogging" Value="voicewarmup" />
 
-    <!-- Public properties (docs/packaging.md). All are optional. -->
+    <!-- Public properties (docs/packaging.md). All are optional. Canonical
+         shipped names SERVER_URL, ENROLL_TOKEN, GROUP_KEY, PROXY, MODE,
+         NO_TRAY, SKIP_ENROLL, ADD_TO_PATH are preserved per 2026-11-29 owner
+         decision (#57). -->
     <Property Id="SERVER_URL" Secure="yes" />
     <Property Id="ENROLL_TOKEN" Secure="yes" Hidden="yes" />
     <Property Id="GROUP_KEY" Secure="yes" />
     <Property Id="PROXY" Secure="yes" />
+    <Property Id="PROXYUSER" Secure="yes" Hidden="yes" />
+    <Property Id="PROXYPASS" Secure="yes" Hidden="yes" />
     <Property Id="MODE" Secure="yes" />
+    <Property Id="INITIALMODE" Secure="yes" />
     <Property Id="NO_TRAY" Secure="yes" />
     <Property Id="SKIP_ENROLL" Secure="yes" />
+    <Property Id="GOLDENIMAGE" Secure="yes" />
+    <Property Id="KEEPDATA" Secure="yes" />
+    <Property Id="PALISADE_RECOVERY" Secure="yes" />
+    <Property Id="ALLOWDOWNGRADE" Secure="yes" />
+    <Property Id="CONFIGFILE" Secure="yes" />
+    <Property Id="POLICY_BUNDLE" Secure="yes" />
+    <Property Id="TAGS" Secure="yes" />
+    <Property Id="RELAYS" Secure="yes" />
+    <Property Id="TELEMETRYLEVEL" Secure="yes" />
+    <Property Id="LOGLEVEL" Secure="yes" />
+    <Property Id="ALLOWCUSTOMDIR" Secure="yes" />
+    <Property Id="INSTALLDIR" Secure="yes" />
     <Property Id="ALLOW_UNINSTALL" Secure="yes" Hidden="yes" />
     <Property Id="UNLOCK_TOKEN" Secure="yes" Hidden="yes" />
     <Property Id="ADD_TO_PATH" Secure="yes" />
 
     <!-- Settings an upgrade or repair keeps when they are not given again:
          each is read from the settings key into R_<name>, then copied to
-         the public property if that was not set on the command line. The
-         enrolment token is never kept; enrolment consumes it (#57).
+         the public property if that was not set on the command line. Hidden
+         secrets (ENROLL_TOKEN, PROXYUSER, PROXYPASS, UNLOCK_TOKEN,
+         ALLOW_UNINSTALL) are never stored in the registry (#57).
 
          All of it runs in the elevated execute sequence only. The key is
          readable by SYSTEM and Administrators only, so in an interactive
          install the user-interface sequence, which runs unelevated, would
          read nothing, default MODE to audit, and the elevated part would
          then skip the search and write those empty values back. -->
+    <Binary Id="KeepTransport" SourceFile="$(var.RepoRoot)\packaging\wix\keep-service-transport.js" />
+    <CustomAction Id="KeepServiceTransport" BinaryRef="KeepTransport" JScriptCall="keepServiceTransport" Bitness="always64" Return="check" />
+    <CustomAction Id="AuthorizeRecoveryV2" BinaryRef="KeepTransport" JScriptCall="authorizeRecoveryV2" Bitness="always64" Return="check" />
+    <CustomAction Id="UnlockCustomStore" BinaryRef="KeepTransport" JScriptCall="unlockCustomStore" Bitness="always64" HideTarget="yes" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="KeepServiceTransport" Before="AuthorizeRecoveryV2" Condition="(Installed OR WIX_UPGRADE_DETECTED OR PALISADE_DOWNGRADE_DETECTED) AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <!-- The helper starts both services after publishing N's store snapshot. -->
+      <StartServices Condition="NOT PALISADE_RECOVERY" />
+      <Custom Action="AuthorizeRecoveryV2" Before="UnlockCustomStore" Condition="PALISADE_RECOVERY" />
+      <Custom Action="UnlockCustomStore" Before="AuthorizeDowngrade" Condition="Keep_PALISADE_DATA_DIR AND NOT PALISADE_RECOVERY AND NOT (REMOVE ~= &quot;ALL&quot;) AND (((Installed OR WIX_UPGRADE_DETECTED) AND UNLOCK_TOKEN AND NOT PALISADE_DOWNGRADE_DETECTED) OR (PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot;))" />
+    </InstallExecuteSequence>
     <Property Id="R_SERVER_URL" Secure="yes">
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="ServerUrl" Type="raw" Bitness="always64" />
     </Property>
@@ -65,8 +105,14 @@
     <Property Id="R_MODE" Secure="yes">
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="Mode" Type="raw" Bitness="always64" />
     </Property>
+    <Property Id="R_INITIALMODE" Secure="yes">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="InitialMode" Type="raw" Bitness="always64" />
+    </Property>
     <Property Id="R_SKIP_ENROLL" Secure="yes">
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="SkipEnroll" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="R_GOLDENIMAGE" Secure="yes">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="GoldenImage" Type="raw" Bitness="always64" />
     </Property>
     <Property Id="R_NO_TRAY" Secure="yes">
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="NoTray" Type="raw" Bitness="always64" />
@@ -74,15 +120,46 @@
     <Property Id="R_ADD_TO_PATH" Secure="yes">
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="AddToPath" Type="raw" Bitness="always64" />
     </Property>
+    <Property Id="R_TAGS" Secure="yes">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="Tags" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="R_RELAYS" Secure="yes">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="Relays" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="R_TELEMETRYLEVEL" Secure="yes">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="TelemetryLevel" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="R_LOGLEVEL" Secure="yes">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="LogLevel" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="R_ALLOWCUSTOMDIR" Secure="yes">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="AllowCustomDir" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="R_INSTALLDIR" Secure="yes">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="InstallDir" Type="raw" Bitness="always64" />
+    </Property>
     <SetProperty Id="SERVER_URL" Value="[R_SERVER_URL]" After="AppSearch" Sequence="execute" Condition="NOT SERVER_URL AND R_SERVER_URL" />
     <SetProperty Id="GROUP_KEY" Value="[R_GROUP_KEY]" After="AppSearch" Sequence="execute" Condition="NOT GROUP_KEY AND R_GROUP_KEY" />
     <SetProperty Id="PROXY" Value="[R_PROXY]" After="AppSearch" Sequence="execute" Condition="NOT PROXY AND R_PROXY" />
+    <SetProperty Id="INITIALMODE" Value="[R_INITIALMODE]" After="AppSearch" Sequence="execute" Condition="NOT INITIALMODE AND R_INITIALMODE" />
     <SetProperty Id="SKIP_ENROLL" Value="[R_SKIP_ENROLL]" After="AppSearch" Sequence="execute" Condition="NOT SKIP_ENROLL AND R_SKIP_ENROLL" />
+    <SetProperty Id="GOLDENIMAGE" Value="[R_GOLDENIMAGE]" After="AppSearch" Sequence="execute" Condition="NOT GOLDENIMAGE AND R_GOLDENIMAGE" />
     <SetProperty Id="NO_TRAY" Value="[R_NO_TRAY]" After="AppSearch" Sequence="execute" Condition="NOT NO_TRAY AND R_NO_TRAY" />
     <SetProperty Id="ADD_TO_PATH" Value="[R_ADD_TO_PATH]" After="AppSearch" Sequence="execute" Condition="NOT ADD_TO_PATH AND R_ADD_TO_PATH" />
+    <SetProperty Id="TAGS" Value="[R_TAGS]" After="AppSearch" Sequence="execute" Condition="NOT TAGS AND R_TAGS" />
+    <SetProperty Id="RELAYS" Value="[R_RELAYS]" After="AppSearch" Sequence="execute" Condition="NOT RELAYS AND R_RELAYS" />
+    <SetProperty Id="TELEMETRYLEVEL" Value="[R_TELEMETRYLEVEL]" After="AppSearch" Sequence="execute" Condition="NOT TELEMETRYLEVEL AND R_TELEMETRYLEVEL" />
+    <SetProperty Id="LOGLEVEL" Value="[R_LOGLEVEL]" After="AppSearch" Sequence="execute" Condition="NOT LOGLEVEL AND R_LOGLEVEL" />
+    <SetProperty Id="ALLOWCUSTOMDIR" Value="[R_ALLOWCUSTOMDIR]" After="AppSearch" Sequence="execute" Condition="NOT ALLOWCUSTOMDIR AND R_ALLOWCUSTOMDIR" />
+    <SetProperty Id="INSTALLDIR" Value="[R_INSTALLDIR]" After="AppSearch" Sequence="execute" Condition="NOT INSTALLDIR AND R_INSTALLDIR" />
     <!-- MODE: the given value, else the kept one, else audit. -->
     <SetProperty Action="KeepMode" Id="MODE" Value="[R_MODE]" After="AppSearch" Sequence="execute" Condition="NOT MODE AND R_MODE" />
     <SetProperty Action="DefaultMode" Id="MODE" Value="audit" After="KeepMode" Sequence="execute" Condition="NOT MODE" />
+
+    <!-- Custom install directory (#57): refused unless ALLOWCUSTOMDIR=1; when
+         accepted, redirects INSTALLFOLDER before CostFinalize and InstallDirAcl
+         applies the hardened SYSTEM/Administrators DACL to it. -->
+    <SetDirectory Action="SetCustomInstallFolder" Id="INSTALLFOLDER" Value="[INSTALLDIR]" Sequence="execute" Condition="INSTALLDIR AND ALLOWCUSTOMDIR = &quot;1&quot;" />
 
     <!-- "Server Core" on a server without the desktop shell (#68). The key
          is the OS's, and readable by everyone. -->
@@ -92,6 +169,7 @@
 
     <InstallUISequence>
       <AppSearch Suppress="yes" />
+      <Custom Action="PreventDowngrade" After="FindRelatedProducts" Condition="PALISADE_DOWNGRADE_DETECTED AND NOT (ALLOWDOWNGRADE = &quot;1&quot;)" />
     </InstallUISequence>
 
     <!-- Launch conditions run in both sequences. In the user-interface
@@ -101,17 +179,35 @@
             Message="SERVER_URL must be an https:// URL." />
     <Launch Condition="Installed OR NOT MODE OR MODE = &quot;audit&quot; OR MODE = &quot;monitor&quot; OR MODE = &quot;learning&quot; OR MODE = &quot;enforce&quot; OR MODE = &quot;disabled&quot;"
             Message="MODE must be one of: audit, monitor, learning, enforce, disabled." />
-    <!-- In the execute sequence, after the kept or default MODE is set,
-         a value the launch condition did not see is checked again. Never
+    <Launch Condition="Installed OR NOT INITIALMODE OR INITIALMODE = &quot;audit&quot; OR INITIALMODE = &quot;inherit&quot;"
+            Message="INITIALMODE must be one of: audit, inherit." />
+    <Launch Condition="Installed OR NOT TELEMETRYLEVEL OR TELEMETRYLEVEL = &quot;full&quot; OR TELEMETRYLEVEL = &quot;standard&quot; OR TELEMETRYLEVEL = &quot;minimal&quot;"
+            Message="TELEMETRYLEVEL must be one of: full, standard, minimal." />
+    <Launch Condition="Installed OR NOT LOGLEVEL OR LOGLEVEL = &quot;error&quot; OR LOGLEVEL = &quot;warn&quot; OR LOGLEVEL = &quot;info&quot; OR LOGLEVEL = &quot;debug&quot; OR LOGLEVEL = &quot;trace&quot;"
+            Message="LOGLEVEL must be one of: error, warn, info, debug, trace." />
+    <Launch Condition="Installed OR NOT INSTALLDIR OR ALLOWCUSTOMDIR = &quot;1&quot;"
+            Message="INSTALLDIR is refused unless ALLOWCUSTOMDIR=1 is also supplied." />
+    <!-- In the execute sequence, after kept or default values are set,
+         values the launch conditions did not see are checked again. Never
          on removal, so a damaged stored value cannot block uninstalling. -->
+    <CustomAction Id="PreventDowngrade" Error="A newer version of [ProductName] is already installed. Remove it first to install this version." />
     <CustomAction Id="CheckMode" Error="MODE must be one of: audit, monitor, learning, enforce, disabled." />
     <CustomAction Id="CheckServerUrl" Error="SERVER_URL must be an https:// URL." />
+    <CustomAction Id="CheckInitialMode" Error="INITIALMODE must be one of: audit, inherit." />
+    <CustomAction Id="CheckTelemetryLevel" Error="TELEMETRYLEVEL must be one of: full, standard, minimal." />
+    <CustomAction Id="CheckLogLevel" Error="LOGLEVEL must be one of: error, warn, info, debug, trace." />
+    <CustomAction Id="CheckCustomDir" Error="INSTALLDIR is refused unless ALLOWCUSTOMDIR=1 is also supplied." />
     <InstallExecuteSequence>
+      <Custom Action="PreventDowngrade" After="FindRelatedProducts" Condition="PALISADE_DOWNGRADE_DETECTED AND NOT (ALLOWDOWNGRADE = &quot;1&quot;)" />
       <!-- The launch condition skips installed products; a repair or
-           reinstall that passes SERVER_URL is checked here. Never on
+           reinstall that passes invalid properties is checked here. Never on
            removal. -->
-      <Custom Action="CheckServerUrl" After="CheckMode" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND SERVER_URL AND NOT (SERVER_URL &lt;&lt; &quot;https://&quot;)" />
       <Custom Action="CheckMode" After="DefaultMode" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND NOT (MODE = &quot;audit&quot; OR MODE = &quot;monitor&quot; OR MODE = &quot;learning&quot; OR MODE = &quot;enforce&quot; OR MODE = &quot;disabled&quot;)" />
+      <Custom Action="CheckServerUrl" After="CheckMode" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND SERVER_URL AND NOT (SERVER_URL &lt;&lt; &quot;https://&quot;)" />
+      <Custom Action="CheckInitialMode" After="CheckServerUrl" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND INITIALMODE AND NOT (INITIALMODE = &quot;audit&quot; OR INITIALMODE = &quot;inherit&quot;)" />
+      <Custom Action="CheckTelemetryLevel" After="CheckInitialMode" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND TELEMETRYLEVEL AND NOT (TELEMETRYLEVEL = &quot;full&quot; OR TELEMETRYLEVEL = &quot;standard&quot; OR TELEMETRYLEVEL = &quot;minimal&quot;)" />
+      <Custom Action="CheckLogLevel" After="CheckTelemetryLevel" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND LOGLEVEL AND NOT (LOGLEVEL = &quot;error&quot; OR LOGLEVEL = &quot;warn&quot; OR LOGLEVEL = &quot;info&quot; OR LOGLEVEL = &quot;debug&quot; OR LOGLEVEL = &quot;trace&quot;)" />
+      <Custom Action="CheckCustomDir" After="CheckLogLevel" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND INSTALLDIR AND NOT (ALLOWCUSTOMDIR = &quot;1&quot;)" />
     </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -126,7 +222,9 @@
     </StandardDirectory>
 
     <Feature Id="Main" Title="Palisade" Level="1" AllowAbsent="no">
+      <ComponentRef Id="InstallDirAcl" />
       <ComponentRef Id="Agent" />
+      <ComponentRef Id="Updater" />
 <?if $(var.Watchdog) = "yes" ?>
       <ComponentRef Id="Watchdog" />
 <?endif?>
@@ -141,14 +239,38 @@
       <ComponentRef Id="SettingGroupKey" />
       <ComponentRef Id="SettingProxy" />
       <ComponentRef Id="SettingMode" />
+      <ComponentRef Id="SettingInitialMode" />
       <ComponentRef Id="SettingSkipEnroll" />
+      <ComponentRef Id="SettingGoldenImage" />
       <ComponentRef Id="SettingNoTray" />
       <ComponentRef Id="SettingAddToPath" />
+      <ComponentRef Id="SettingTags" />
+      <ComponentRef Id="SettingRelays" />
+      <ComponentRef Id="SettingTelemetryLevel" />
+      <ComponentRef Id="SettingLogLevel" />
+      <ComponentRef Id="SettingAllowCustomDir" />
+      <ComponentRef Id="SettingInstallDir" />
     </Feature>
+
+    <!-- Hardened protected DACL on INSTALLFOLDER (default %ProgramFiles%\Palisade
+         or custom INSTALLDIR with ALLOWCUSTOMDIR=1): SYSTEM and Administrators
+         full control, Users read-and-execute, nothing inherited (#57, #220). -->
+    <Component Id="InstallDirAcl" Directory="INSTALLFOLDER" Guid="B8C4F1A2-7D3E-4E91-9A5B-2E6F8C1D4A73">
+      <CreateFolder>
+        <PermissionEx Sddl="O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)" />
+      </CreateFolder>
+    </Component>
 
     <Component Id="Agent" Directory="INSTALLFOLDER">
       <File Id="AgentExe" Source="$(var.BinDir)\palisade-agent.exe" KeyPath="yes" />
-      <!-- Runs as LocalSystem for now; splitting privileges is #18. -->
+      <!-- Runs as LocalSystem with SERVICE_SID_TYPE_UNRESTRICTED and no delayed
+           start (#56). RequiredPrivileges justification (SeSecurityPrivilege,
+           SeBackupPrivilege, SeSystemProfilePrivilege, SeDebugPrivilege,
+           SeTcbPrivilege, SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege,
+           SeChangeNotifyPrivilege, SeTakeOwnershipPrivilege; SeRestorePrivilege
+           omitted) is documented in docs/security/tamper-protection.md. The
+           Palisade-Agent/Operational Event Log channel manifest is defined in
+           packaging/eventlog/Palisade-Agent.man. -->
       <ServiceInstall Name="PalisadeAgent"
                       DisplayName="Palisade Agent"
                       Description="Palisade application allowlisting agent. An educational project; see the licence notice."
@@ -165,6 +287,12 @@
       <!-- Stopped before files change, on install, upgrade and removal;
            started again once the new files are in place. -->
       <ServiceControl Name="PalisadeAgent" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+    </Component>
+
+    <!-- Standalone self-update helper (#66): copied to a SYSTEM-only temp folder
+         before applying an update so the MSI can replace installed binaries cleanly. -->
+    <Component Id="Updater" Directory="INSTALLFOLDER">
+      <File Id="UpdaterExe" Source="$(var.BinDir)\palisade-updater.exe" KeyPath="yes" />
     </Component>
 
     <!-- Recovery: restart after 1, 5 and 30 seconds (the owner's decision
@@ -214,55 +342,66 @@
     </InstallExecuteSequence>
 <?endif?>
 
-    <!-- The enrolment token (#57). It is never written as a registry value
-         or file row, which a verbose log would record. The installed agent
-         protects it with machine-scope data protection and stores it in
-         the SYSTEM-only data folder (its stash-enroll-token switch, see
-         crates/palisade-agent/src/bootstrap.rs), run deferred, as SYSTEM,
-         with its target hidden from the log. The agent refuses to store
-         it if the folder is not SYSTEM- and Administrators-only, and a
-         failure fails the install. It runs after the folder ACLs are
-         applied and before the service starts. The token is already on
-         the msiexec command line, so the child process adds no new
-         exposure. Removing the product leaves a token not yet used in the
-         SYSTEM-only data folder, like the agent's other state; removing
-         data on uninstall is #222. -->
+    <!-- Install-time bootstrap hooks (#57), all deferred, as SYSTEM, after
+         files and protected data folders exist and before StartServices:
+         1. SealGoldenImage (GOLDENIMAGE=1): seals the template without enrolling.
+         2. ImportBootstrapConfig (CONFIGFILE): verifies signed agent.toml,
+            persists secret-free config, stashes embedded secrets with DPAPI,
+            stores offline trust anchor, and activates any bundled policy.
+         3. StageOfflinePolicy (POLICY_BUNDLE): verifies and activates a
+            signed offline policy bundle into the local cache.
+         4. StashEnrollToken (ENROLL_TOKEN): DPAPI-protects the enrolment token
+            with its target hidden from logs.
+         5. StashProxyAuth (PROXYUSER/PROXYPASS): DPAPI-protects proxy
+            credentials with their target hidden from logs. -->
+    <CustomAction Id="SealGoldenImage" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --seal-image" />
+    <CustomAction Id="ImportBootstrapConfig" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --import-config &quot;[CONFIGFILE]&quot;" />
+    <CustomAction Id="StageOfflinePolicy" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --policy-import &quot;[POLICY_BUNDLE]&quot;" />
     <CustomAction Id="StashEnrollToken" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --stash-enroll-token=[ENROLL_TOKEN]" />
+    <CustomAction Id="StashProxyAuth" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes"
+                  ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; &quot;--stash-proxy-auth=[PROXYUSER]:[PROXYPASS]&quot;" />
     <InstallExecuteSequence>
-      <Custom Action="StashEnrollToken" Before="StartServices" Condition="ENROLL_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="SealGoldenImage" Before="ImportBootstrapConfig" Condition="GOLDENIMAGE = &quot;1&quot; AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="ImportBootstrapConfig" Before="StageOfflinePolicy" Condition="CONFIGFILE AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="StageOfflinePolicy" Before="StashEnrollToken" Condition="POLICY_BUNDLE AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="StashEnrollToken" Before="StashProxyAuth" Condition="ENROLL_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="StashProxyAuth" Before="StartServices" Condition="(PROXYUSER OR PROXYPASS) AND NOT (REMOVE ~= &quot;ALL&quot;)" />
     </InstallExecuteSequence>
 
-    <!-- Stop and uninstall protection (#220, #222). Once the device is
-         enrolled the agent does not offer STOP to the service control
-         manager, so the installer cannot stop it, and an upgrade, repair
-         or removal fails and rolls back, unless a break-glass unlock token
-         from the server is given: UNLOCK_TOKEN=<token> (ALLOW_UNINSTALL is
-         accepted as another name). The installed agent redeems it, as
-         SYSTEM, with its target hidden from the log, before the services
-         are stopped; the running service then offers STOP for the token's
-         session. On an unenrolled device nothing is protected and no token
-         is needed. A refused token fails the action and logs
-         uninstall.blocked or unlock.rejected on the device.
-         An upgrade or repair runs the installed agent with the token too
-         (UnlockForUpgrade), before the old version is stopped and removed.
-         The installed agent may predate this switch, so its exit code is
-         not checked: the gate is the service itself, which refuses STOP
-         without a session, so the upgrade fails and rolls back.
-         UnlockForUpgrade is immediate, before InstallInitialize, and runs
-         as the installing administrator: the old version is removed right
-         after InstallInitialize (MajorUpgrade, afterInstallInitialize), and
-         Windows Installer refuses an install script that writes anything
-         before RemoveExistingProducts (error 2613), so a deferred action
-         there failed every upgrade given a token (ICE63). -->
+    <!-- Stop, downgrade and uninstall protection (#220, #222, #57).
+         - UnlockForUninstall: deferred as SYSTEM, Return="check", HideTarget.
+         - DeregisterOnUninstall: deferred as SYSTEM, Return="ignore", runs
+           right after UnlockForUninstall and before StopServices to send a
+           best-effort authenticated deregistration notice when online; never
+           blocks an authorised offline uninstall.
+         - PurgeDataOnUninstall: deferred as SYSTEM, Return="ignore", runs
+           after StopServices and before RemoveFiles when KEEPDATA is not "1".
+         - AuthorizeDowngrade: immediate, before InstallInitialize, Return="check",
+           HideTarget; requires a verified signed downgrade token whenever
+           ALLOWDOWNGRADE=1 and a newer version is installed.
+         - UnlockForUpgrade: immediate, before InstallInitialize, Return="ignore",
+           HideTarget; unlocks STOP for an upgrade/repair. -->
     <SetProperty Action="UnlockTokenFromAllowUninstall" Id="UNLOCK_TOKEN" Value="[ALLOW_UNINSTALL]" After="AppSearch" Sequence="execute" Condition="NOT UNLOCK_TOKEN AND ALLOW_UNINSTALL" />
     <CustomAction Id="UnlockForUninstall" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-uninstall=[UNLOCK_TOKEN]" />
+    <CustomAction Id="DeregisterOnUninstall" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --deregister-uninstall" />
+    <CustomAction Id="PurgeDataOnUninstall" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --purge-data" />
+    <CustomAction Id="AuthorizeDowngrade" Directory="INSTALLFOLDER" Execute="immediate" Return="check" HideTarget="yes"
+                  ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-downgrade=[UNLOCK_TOKEN]" />
     <CustomAction Id="UnlockForUpgrade" Directory="INSTALLFOLDER" Execute="immediate" Return="ignore" HideTarget="yes"
                   ExeCommand="&quot;[INSTALLFOLDER]palisade-agent.exe&quot; --unlock-stop=[UNLOCK_TOKEN]" />
     <InstallExecuteSequence>
-      <Custom Action="UnlockForUninstall" Before="StopServices" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="UnlockForUpgrade" Before="InstallInitialize" Condition="UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND (Installed OR WIX_UPGRADE_DETECTED)" />
+      <Custom Action="UnlockForUninstall" Before="DeregisterOnUninstall" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="DeregisterOnUninstall" Before="StopServices" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="PurgeDataOnUninstall" Before="RemoveFiles" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT (KEEPDATA = &quot;1&quot;)" />
+      <Custom Action="AuthorizeDowngrade" Before="UnlockForUpgrade" Condition="NOT PALISADE_RECOVERY AND NOT Keep_PALISADE_DATA_DIR AND PALISADE_DOWNGRADE_DETECTED AND ALLOWDOWNGRADE = &quot;1&quot; AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="UnlockForUpgrade" Before="InstallInitialize" Condition="NOT Keep_PALISADE_DATA_DIR AND UNLOCK_TOKEN AND NOT (REMOVE ~= &quot;ALL&quot;) AND NOT PALISADE_DOWNGRADE_DETECTED AND (Installed OR WIX_UPGRADE_DETECTED)" />
     </InstallExecuteSequence>
 
     <Component Id="Tray" Directory="INSTALLFOLDER" Transitive="yes" Condition="NOT (INSTALLATION_TYPE = &quot;Server Core&quot;)">
@@ -300,7 +439,8 @@
     <!-- %ProgramData%\Palisade: SYSTEM and Administrators full control,
          nothing inherited, so other users have no access. The policy cache,
          queue and logs below inherit it. Files the agent writes there are
-         not the installer's, so upgrades and repairs keep them. -->
+         not the installer's, so upgrades and repairs keep them. On full
+         uninstall, PurgeDataOnUninstall removes them unless KEEPDATA=1. -->
     <!-- Each folder gets the protected DACL and owner itself, not only by
          inheritance: a standard user may create folders under ProgramData
          before the install, and an explicit ACL on a pre-created folder
@@ -323,18 +463,24 @@
 
     <!-- HKLM\SOFTWARE\Palisade\Agent: the install-time settings, for the
          agent's enrolment bootstrap (#57). SYSTEM and Administrators only.
-         The enrolment token is not among them: a verbose installer log records
-         every registry value written, hidden property or not, so the
-         package never writes the token anywhere. The agent stores it
-         protected instead (StashEnrollToken). -->
+         Secrets (ENROLL_TOKEN, PROXYUSER, PROXYPASS, UNLOCK_TOKEN,
+         ALLOW_UNINSTALL) are never written here: a verbose installer log
+         records every registry value written, hidden property or not. -->
     <Component Id="Settings" Directory="INSTALLFOLDER" Guid="A64E8849-FD5C-4FB8-BE18-3B0F2C5AE112">
       <!-- The ACL is set through the value row: Windows Installer secures
            the key that holds a value, and does not apply one given on the
            key-creation row. -->
       <RegistryKey Root="HKLM" Key="SOFTWARE\Palisade\Agent" ForceCreateOnInstall="yes" ForceDeleteOnUninstall="yes">
+        <RegistryValue Name="ProductCode" Type="string" Value="[ProductCode]" />
         <RegistryValue Name="Version" Type="string" Value="$(var.SemVer)" KeyPath="yes">
           <PermissionEx Sddl="O:SYG:SYD:PAI(A;CI;KA;;;SY)(A;CI;KA;;;BA)" />
         </RegistryValue>
+        <RegistryValue Name="PALISADE_DATA_DIR" Type="string" Value="[Keep_PALISADE_DATA_DIR]" />
+        <RegistryValue Name="PALISADE_PROXY" Type="string" Value="[Keep_PALISADE_PROXY]" />
+        <RegistryValue Name="NO_PROXY" Type="string" Value="[Keep_NO_PROXY]" />
+        <RegistryValue Name="PALISADE_CRYPTO_PROFILE" Type="string" Value="[Keep_PALISADE_CRYPTO_PROFILE]" />
+        <RegistryValue Name="PALISADE_TRANSPORT_TRUST" Type="string" Value="[Keep_PALISADE_TRANSPORT_TRUST]" />
+        <RegistryValue Name="PALISADE_REQUIRE_HARDWARE_KEY" Type="string" Value="[Keep_PALISADE_REQUIRE_HARDWARE_KEY]" />
       </RegistryKey>
     </Component>
     <Component Id="SettingServerUrl" Directory="INSTALLFOLDER" Transitive="yes" Condition="SERVER_URL">
@@ -349,14 +495,38 @@
     <Component Id="SettingMode" Directory="INSTALLFOLDER">
       <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="Mode" Type="string" Value="[MODE]" KeyPath="yes" />
     </Component>
+    <Component Id="SettingInitialMode" Directory="INSTALLFOLDER" Transitive="yes" Condition="INITIALMODE">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="InitialMode" Type="string" Value="[INITIALMODE]" KeyPath="yes" />
+    </Component>
     <Component Id="SettingSkipEnroll" Directory="INSTALLFOLDER" Transitive="yes" Condition="SKIP_ENROLL = &quot;1&quot;">
       <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="SkipEnroll" Type="string" Value="1" KeyPath="yes" />
+    </Component>
+    <Component Id="SettingGoldenImage" Directory="INSTALLFOLDER" Transitive="yes" Condition="GOLDENIMAGE = &quot;1&quot;">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="GoldenImage" Type="string" Value="1" KeyPath="yes" />
     </Component>
     <Component Id="SettingNoTray" Directory="INSTALLFOLDER" Transitive="yes" Condition="NO_TRAY = &quot;1&quot;">
       <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="NoTray" Type="string" Value="1" KeyPath="yes" />
     </Component>
     <Component Id="SettingAddToPath" Directory="INSTALLFOLDER" Transitive="yes" Condition="ADD_TO_PATH = &quot;1&quot;">
       <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="AddToPath" Type="string" Value="1" KeyPath="yes" />
+    </Component>
+    <Component Id="SettingTags" Directory="INSTALLFOLDER" Transitive="yes" Condition="TAGS">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="Tags" Type="string" Value="[TAGS]" KeyPath="yes" />
+    </Component>
+    <Component Id="SettingRelays" Directory="INSTALLFOLDER" Transitive="yes" Condition="RELAYS">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="Relays" Type="string" Value="[RELAYS]" KeyPath="yes" />
+    </Component>
+    <Component Id="SettingTelemetryLevel" Directory="INSTALLFOLDER" Transitive="yes" Condition="TELEMETRYLEVEL">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="TelemetryLevel" Type="string" Value="[TELEMETRYLEVEL]" KeyPath="yes" />
+    </Component>
+    <Component Id="SettingLogLevel" Directory="INSTALLFOLDER" Transitive="yes" Condition="LOGLEVEL">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="LogLevel" Type="string" Value="[LOGLEVEL]" KeyPath="yes" />
+    </Component>
+    <Component Id="SettingAllowCustomDir" Directory="INSTALLFOLDER" Transitive="yes" Condition="ALLOWCUSTOMDIR = &quot;1&quot;">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="AllowCustomDir" Type="string" Value="1" KeyPath="yes" />
+    </Component>
+    <Component Id="SettingInstallDir" Directory="INSTALLFOLDER" Transitive="yes" Condition="INSTALLDIR AND ALLOWCUSTOMDIR = &quot;1&quot;">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Palisade\Agent" Name="InstallDir" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
     </Component>
 
     <UIRef Id="PalisadeUI" />

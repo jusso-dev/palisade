@@ -1,6 +1,9 @@
 // Tests may index: a panic is a test failure.
 #![allow(clippy::indexing_slicing)]
 
+mod ipc_mutation;
+mod recovery;
+
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -305,6 +308,28 @@ fn sample_state() -> State {
             detail: 0,
             at: NOW,
         }],
+        revoked: vec![Redeemed {
+            nonce: [2; 16],
+            expires: NOW + DAY,
+        }],
+        pending_revocation_acks: vec![[2; 16]],
+        daily_used: vec![state::DailyUse {
+            unix_days: 20_781,
+            op_bit: Operation::Stop.bit(),
+        }],
+        daily_high_water: Some(20_781),
+        lockout: state::PersistedLockout {
+            failures: vec![NOW - MINUTE],
+            locked_until_floor: Some(NOW + 30 * MINUTE),
+            consecutive_lockouts: 1,
+            last_remote_reset_id: Some(uuid(9)),
+        },
+        release: Some(state::DeviceRelease {
+            nonce: [3; 16],
+            issued_at: NOW - MINUTE,
+            expires: NOW + DAY,
+            allow_without_token: true,
+        }),
     }
 }
 
@@ -324,9 +349,22 @@ fn the_state_round_trips_and_rejects_anything_else() {
         trailing.push(0);
         assert_eq!(State::decode(&trailing), Err(StateError::Malformed));
     }
-    let mut v2 = State::default().encode();
-    v2[0] = 2;
-    assert_eq!(State::decode(&v2), Err(StateError::Malformed));
+    // Version 1 payloads still decode cleanly with empty v2 extensions.
+    let mut v1 = Vec::new();
+    v1.push(1);
+    v1.extend_from_slice(&NOW.to_be_bytes());
+    v1.extend_from_slice(&0u16.to_be_bytes());
+    v1.push(0);
+    v1.push(0);
+    let decoded_v1 = State::decode(&v1).unwrap();
+    assert_eq!(decoded_v1.floor, NOW);
+    assert!(decoded_v1.revoked.is_empty());
+    assert!(decoded_v1.release.is_none());
+
+    // Unknown version rejected.
+    let mut v3 = State::default().encode();
+    v3[0] = 3;
+    assert_eq!(State::decode(&v3), Err(StateError::Malformed));
     // Too many redeemed entries, an unknown session flag, an unknown notice.
     let mut many = State::default().encode();
     many[9..11].copy_from_slice(&u16::try_from(MAX_REDEEMED + 1).unwrap().to_be_bytes());
@@ -334,11 +372,11 @@ fn the_state_round_trips_and_rejects_anything_else() {
     let mut flag = State::default().encode();
     flag[11] = 2;
     assert_eq!(State::decode(&flag), Err(StateError::Malformed));
-    let mut notice = State::default().encode();
-    *notice.last_mut().unwrap() = 1;
-    notice.extend_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(State::decode(&notice), Err(StateError::Malformed));
-    let mut notices = State::default().encode();
+    let mut bad_notice = v1.clone();
+    *bad_notice.last_mut().unwrap() = 1;
+    bad_notice.extend_from_slice(&[99, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(State::decode(&bad_notice), Err(StateError::Malformed));
+    let mut notices = v1;
     *notices.last_mut().unwrap() = u8::try_from(MAX_NOTICES + 1).unwrap();
     assert_eq!(State::decode(&notices), Err(StateError::Malformed));
     assert!(!StateError::Full.to_string().is_empty());
@@ -979,6 +1017,645 @@ fn server_revoked_nonces_end_active_session_and_block_offline_redemption() {
         reason: EndReason::Revoked,
     }));
 
-    // Presenting the unused revoked token offline is now rejected as replay/revoked.
-    assert!(rig.unlock(&unused_tok, Operation::Stop).is_err());
+    // Presenting the unused revoked token offline is now rejected as revoked.
+    assert!(matches!(
+        rig.unlock(&unused_tok, Operation::Stop),
+        Err(UnlockError::Refused(RedeemError::Revoked))
+    ));
+    // Pending revocation acks persist across restarts until explicitly cleared.
+    assert_eq!(
+        guard.pending_revocation_acks().unwrap(),
+        vec![[41; 16], [42; 16]]
+    );
+    let restarted = rig.guard();
+    assert_eq!(
+        restarted.pending_revocation_acks().unwrap(),
+        vec![[41; 16], [42; 16]]
+    );
+    restarted.ack_revocations(&[[41; 16]]).unwrap();
+    assert_eq!(restarted.pending_revocation_acks().unwrap(), vec![[42; 16]]);
+
+    // Reusable diagnostics tokens are ALSO blocked once revoked.
+    let diag_tok = rig
+        .pki
+        .token_with(&[Operation::Diagnostics], 43, NOW - MINUTE, HOUR, false);
+    assert!(rig.unlock(&diag_tok, Operation::Diagnostics).is_ok());
+    restarted
+        .revoke_nonces(&[[43; 16]], NOW + 31 * DAY)
+        .unwrap();
+    assert!(matches!(
+        rig.unlock(&diag_tok, Operation::Diagnostics),
+        Err(UnlockError::Refused(RedeemError::Revoked))
+    ));
+}
+
+fn fast_argon2() -> palisade_proto::pki::secret_code::Argon2Params {
+    palisade_proto::pki::secret_code::Argon2Params {
+        memory_kib: 1024,
+        iterations: 1,
+        parallelism: 1,
+    }
+}
+
+#[test]
+fn mechanism_b_group_stop_code_verifies_argon2id_enforces_scope_and_lockout() {
+    use palisade_proto::pki::secret_code::SecretCodeHash;
+    use redeem::{BreakGlassCredential, BreakGlassPolicy};
+    use std::time::Duration;
+
+    let rig = Rig::new("mech-b");
+    let guard = rig.guard();
+    let hash = SecretCodeHash::hash_argon2id("GrpStop-Code#2026!", fast_argon2()).unwrap();
+
+    // Disabled by default (policy opt-in required).
+    let disabled = BreakGlassPolicy::default();
+    assert_eq!(
+        guard.redeem_credential(
+            BreakGlassCredential::GroupStopCode("GrpStop-Code#2026!"),
+            &rig.pki.device,
+            None,
+            &disabled,
+            Operation::Stop,
+        ),
+        Err(RedeemError::MechanismDisabled)
+    );
+
+    let policy = BreakGlassPolicy {
+        stopcode_enabled: true,
+        stopcode_hash: Some(hash),
+        lockout: lockout::LockoutPolicy {
+            max_failures: 2,
+            window: Duration::from_secs(600),
+            lockout_duration: Duration::from_secs(1800),
+            progressive: true,
+        },
+        ..BreakGlassPolicy::default()
+    };
+
+    // Scope restricted to Stop and Uninstall only.
+    assert_eq!(
+        guard.redeem_credential(
+            BreakGlassCredential::GroupStopCode("GrpStop-Code#2026!"),
+            &rig.pki.device,
+            None,
+            &policy,
+            Operation::Downgrade,
+        ),
+        Err(RedeemError::NotAllowed(Operation::Downgrade))
+    );
+
+    // Wrong codes trip progressive lockout.
+    assert_eq!(
+        guard.redeem_credential(
+            BreakGlassCredential::GroupStopCode("wrong-code-1"),
+            &rig.pki.device,
+            None,
+            &policy,
+            Operation::Stop,
+        ),
+        Err(RedeemError::InvalidCredential)
+    );
+    assert!(matches!(
+        guard.redeem_credential(
+            BreakGlassCredential::GroupStopCode("wrong-code-2"),
+            &rig.pki.device,
+            None,
+            &policy,
+            Operation::Stop,
+        ),
+        Err(RedeemError::LockedOut {
+            remaining_secs: 1800
+        })
+    ));
+    // Even the right code is refused while locked out.
+    assert!(matches!(
+        guard.redeem_credential(
+            BreakGlassCredential::GroupStopCode("GrpStop-Code#2026!"),
+            &rig.pki.device,
+            None,
+            &policy,
+            Operation::Stop,
+        ),
+        Err(RedeemError::LockedOut { .. })
+    ));
+
+    // Advance past lockout window -> succeeds and emits audited events.
+    rig.clock.advance(31 * MINUTE);
+    rig.kinds();
+    guard
+        .redeem_credential(
+            BreakGlassCredential::GroupStopCode("GrpStop-Code#2026!"),
+            &rig.pki.device,
+            None,
+            &policy,
+            Operation::Uninstall,
+        )
+        .unwrap();
+    assert!(guard.allows(Operation::Uninstall));
+    assert!(stop_allowed(&guard));
+    let kinds = rig.kinds();
+    assert!(kinds.contains(&TamperEventKind::GroupStopCodeUsed {
+        ops: Operation::Uninstall.bit(),
+    }));
+    assert!(kinds.contains(&TamperEventKind::OperationAuthorized {
+        op: Operation::Uninstall.bit(),
+    }));
+}
+
+#[test]
+fn mechanism_c_offline_daily_code_verifies_skew_floor_and_single_use() {
+    use palisade_proto::pki::daily_code::{DailyCode, DeviceSecret, UtcDay};
+    use redeem::{BreakGlassCredential, BreakGlassPolicy};
+
+    let rig = Rig::new("mech-c");
+    let guard = rig.guard();
+    let secret = DeviceSecret::from_bytes([0x5a; 32]);
+    let policy = BreakGlassPolicy {
+        daily_code_enabled: true,
+        daily_code_tolerance_days: 1,
+        ..BreakGlassPolicy::default()
+    };
+
+    let today = UtcDay::from_timestamp(ts(NOW));
+    let yesterday = today.prev_day().unwrap();
+    let two_days_ago = yesterday.prev_day().unwrap();
+    let stop_ops = Operations::new(&[Operation::Stop]).unwrap();
+    let uninstall_ops = Operations::new(&[Operation::Uninstall]).unwrap();
+
+    // Outside ±1 day tolerance is refused.
+    let stale_code = DailyCode::derive(&secret, two_days_ago, stop_ops);
+    assert_eq!(
+        guard.redeem_credential(
+            BreakGlassCredential::DailyCode(&stale_code.to_text()),
+            &rig.pki.device,
+            Some(&secret),
+            &policy,
+            Operation::Stop,
+        ),
+        Err(RedeemError::InvalidCredential)
+    );
+
+    // Code derived for a different operation does not work for Stop.
+    let uninstall_code = DailyCode::derive(&secret, today, uninstall_ops);
+    assert_eq!(
+        guard.redeem_credential(
+            BreakGlassCredential::DailyCode(&uninstall_code.to_text()),
+            &rig.pki.device,
+            Some(&secret),
+            &policy,
+            Operation::Stop,
+        ),
+        Err(RedeemError::InvalidCredential)
+    );
+
+    // Valid code within ±1 day tolerance succeeds once, then replay is rejected.
+    let yday_code = DailyCode::derive(&secret, yesterday, stop_ops);
+    rig.kinds();
+    guard
+        .redeem_credential(
+            BreakGlassCredential::DailyCode(&yday_code.to_text()),
+            &rig.pki.device,
+            Some(&secret),
+            &policy,
+            Operation::Stop,
+        )
+        .unwrap();
+    assert!(guard.allows(Operation::Stop));
+    assert!(rig.kinds().contains(&TamperEventKind::DailyCodeUsed {
+        ops: Operation::Stop.bit(),
+    }));
+
+    assert_eq!(
+        guard.redeem_credential(
+            BreakGlassCredential::DailyCode(&yday_code.to_text()),
+            &rig.pki.device,
+            Some(&secret),
+            &policy,
+            Operation::Stop,
+        ),
+        Err(RedeemError::Replay)
+    );
+
+    // Clock rollback cannot replay yesterday's code or lower the trusted day floor.
+    rig.clock.set_utc(NOW - 5 * DAY);
+    assert_eq!(
+        guard.redeem_credential(
+            BreakGlassCredential::DailyCode(&yday_code.to_text()),
+            &rig.pki.device,
+            Some(&secret),
+            &policy,
+            Operation::Stop,
+        ),
+        Err(RedeemError::Replay)
+    );
+}
+
+#[test]
+fn mechanism_d_cli_password_progressive_lockout_and_remote_unlock() {
+    use palisade_proto::pki::secret_code::SecretCodeHash;
+    use redeem::{BreakGlassCredential, BreakGlassPolicy};
+    use std::time::Duration;
+
+    let rig = Rig::new("mech-d");
+    let guard = rig.guard();
+    let hash =
+        SecretCodeHash::hash_cli_password_with_params("Correct-Horse#Battery99", fast_argon2())
+            .unwrap();
+    let policy = BreakGlassPolicy {
+        cli_password_hash: Some(hash),
+        lockout: lockout::LockoutPolicy {
+            max_failures: 2,
+            window: Duration::from_secs(600),
+            lockout_duration: Duration::from_secs(1800),
+            progressive: true,
+        },
+        ..BreakGlassPolicy::default()
+    };
+
+    // First lockout strike: 30 minutes (1800s).
+    assert_eq!(
+        guard.redeem_credential(
+            BreakGlassCredential::CliPassword("wrong-1"),
+            &rig.pki.device,
+            None,
+            &policy,
+            Operation::Maintenance,
+        ),
+        Err(RedeemError::InvalidCredential)
+    );
+    assert_eq!(
+        guard.redeem_credential(
+            BreakGlassCredential::CliPassword("wrong-2"),
+            &rig.pki.device,
+            None,
+            &policy,
+            Operation::Maintenance,
+        ),
+        Err(RedeemError::LockedOut {
+            remaining_secs: 1800,
+        })
+    );
+
+    // Advance past first lockout; second strike doubles to 60 minutes (3600s).
+    rig.clock.advance(31 * MINUTE);
+    assert_eq!(
+        guard.redeem_credential(
+            BreakGlassCredential::CliPassword("wrong-3"),
+            &rig.pki.device,
+            None,
+            &policy,
+            Operation::Maintenance,
+        ),
+        Err(RedeemError::InvalidCredential)
+    );
+    assert_eq!(
+        guard.redeem_credential(
+            BreakGlassCredential::CliPassword("wrong-4"),
+            &rig.pki.device,
+            None,
+            &policy,
+            Operation::Maintenance,
+        ),
+        Err(RedeemError::LockedOut {
+            remaining_secs: 3600,
+        })
+    );
+
+    // Remote admin unlock on check-in clears the lockout immediately and idempotently.
+    let reset_id = uuid(44);
+    assert!(guard.clear_cli_lockout(reset_id).unwrap());
+    assert!(!guard.clear_cli_lockout(reset_id).unwrap());
+    assert!(rig.kinds().contains(&TamperEventKind::CliLockoutCleared));
+
+    // Valid password now succeeds immediately for a protected operation.
+    guard
+        .redeem_credential(
+            BreakGlassCredential::CliPassword("Correct-Horse#Battery99"),
+            &rig.pki.device,
+            None,
+            &policy,
+            Operation::Maintenance,
+        )
+        .unwrap();
+    assert!(guard.authorize(Operation::Maintenance).is_ok());
+    assert!(rig.kinds().contains(&TamperEventKind::CliPasswordUsed {
+        ops: Operation::Maintenance.bit(),
+    }));
+}
+
+#[test]
+fn break_glass_authorizes_and_audits_all_eight_protected_operations() {
+    let rig = Rig::new("all-8-ops");
+    let guard = rig.guard();
+
+    for (idx, &op) in Operation::ALL.iter().enumerate() {
+        // Without a token covering `op`, authorization is denied and audited.
+        rig.kinds();
+        assert_eq!(
+            guard.authorize(op),
+            Err(OperationDeniedError { op }),
+            "op {op} should be denied before unlock"
+        );
+        let denied_events = rig.kinds();
+        assert!(denied_events.contains(&TamperEventKind::OperationDenied { op: op.bit() }));
+        if op == Operation::Uninstall {
+            assert!(denied_events.contains(&TamperEventKind::UninstallBlocked));
+        }
+
+        // Redeem a scoped token for `op` only; `op` succeeds while every other op is denied.
+        let nonce = u8::try_from(60 + idx).unwrap();
+        let tok = rig.pki.token(&[op], nonce, HOUR);
+        rig.unlock(&tok, op).unwrap();
+        assert!(guard.claim().unwrap());
+        rig.kinds();
+
+        assert!(guard.authorize(op).is_ok());
+        assert!(
+            rig.kinds()
+                .contains(&TamperEventKind::OperationAuthorized { op: op.bit() })
+        );
+        for &other in Operation::ALL {
+            if other != op {
+                assert_eq!(
+                    guard.authorize(other),
+                    Err(OperationDeniedError { op: other })
+                );
+            }
+        }
+        guard.interrupt(EndReason::Restart).unwrap();
+    }
+}
+
+#[test]
+fn signed_release_command_enables_unmanaged_uninstall_only_when_policy_allows() {
+    use palisade_proto::pki::unlock::{ReleaseClaims, ReleaseCommand};
+
+    let rig = Rig::new("release-unmanaged");
+    let guard = rig.guard();
+
+    let cmd = ReleaseCommand::sign(
+        ReleaseClaims {
+            kid: rig.pki.unlock,
+            device: rig.pki.device.device,
+            tenant: rig.pki.device.tenant,
+            issued_at: ts(NOW - MINUTE),
+            expires: ts(NOW + DAY),
+            nonce: [77; 16],
+            issuer: uuid(8),
+            reason: "device decommissioned".to_owned(),
+        },
+        &rig.pki.signer,
+    )
+    .unwrap();
+
+    // When policy has `allow_without_token_when_unmanaged: false`, release is verified
+    // and recorded, but tokenless uninstall remains blocked.
+    let nonce = guard
+        .apply_release_command(&cmd, &rig.pki.device, false, ts(NOW))
+        .unwrap();
+    assert_eq!(nonce, [77; 16]);
+    assert!(guard.authorize(Operation::Uninstall).is_err());
+    assert!(!stop_allowed(&guard));
+
+    // When policy enables `allow_without_token_when_unmanaged: true`, release opens
+    // unmanaged uninstall without a break-glass token.
+    let cmd2 = ReleaseCommand::sign(
+        ReleaseClaims {
+            kid: rig.pki.unlock,
+            device: rig.pki.device.device,
+            tenant: rig.pki.device.tenant,
+            issued_at: ts(NOW - MINUTE),
+            expires: ts(NOW + DAY),
+            nonce: [78; 16],
+            issuer: uuid(8),
+            reason: "device decommissioned".to_owned(),
+        },
+        &rig.pki.signer,
+    )
+    .unwrap();
+    guard
+        .apply_release_command(&cmd2, &rig.pki.device, true, ts(NOW))
+        .unwrap();
+    assert!(stop_allowed(&guard));
+    assert!(guard.authorize(Operation::Uninstall).is_ok());
+    assert!(rig.kinds().contains(&TamperEventKind::DeviceReleased));
+
+    // CLI unlock for Uninstall returns Outcome::Released when no token is passed.
+    let cli_outcome = unlock(
+        &rig.store(),
+        Ok(Some(rig.pki.device.clone())),
+        &TokenText::new("").unwrap(),
+        Operation::Uninstall,
+        ts(NOW),
+    )
+    .unwrap();
+    assert_eq!(cli_outcome, Outcome::Released);
+
+    // Once the release command expires, unmanaged uninstall is refused again.
+    rig.clock.advance(2 * DAY);
+    assert!(guard.authorize(Operation::Uninstall).is_err());
+}
+
+#[test]
+fn downgrade_requires_verified_signed_token_even_when_unenrolled() {
+    let rig = Rig::new("downgrade-gate");
+    let now = Timestamp::from_unix_micros(NOW).unwrap();
+    let empty = TokenText::new("").unwrap();
+
+    // Unenrolled device: Stop/Uninstall are NotProtected, but Downgrade is ALWAYS refused.
+    assert_eq!(
+        unlock(&rig.store(), Ok(None), &empty, Operation::Uninstall, now).unwrap(),
+        Outcome::NotProtected
+    );
+    assert!(matches!(
+        unlock(&rig.store(), Ok(None), &empty, Operation::Downgrade, now),
+        Err(UnlockError::DowngradeRequiresSignedToken)
+    ));
+
+    // Enrolled device: missing token or wrong-op token is refused; signed Downgrade token works once.
+    assert!(matches!(
+        unlock(
+            &rig.store(),
+            Ok(Some(rig.pki.device.clone())),
+            &empty,
+            Operation::Downgrade,
+            now
+        ),
+        Err(UnlockError::DowngradeRequiresSignedToken)
+    ));
+    let stop_only = rig.pki.token(&[Operation::Stop], 70, HOUR);
+    assert!(matches!(
+        rig.unlock(&stop_only, Operation::Downgrade),
+        Err(UnlockError::Refused(RedeemError::NotAllowed(
+            Operation::Downgrade
+        )))
+    ));
+    let downgrade_tok = rig.pki.token(&[Operation::Downgrade], 71, HOUR);
+    assert_eq!(
+        rig.unlock(&downgrade_tok, Operation::Downgrade).unwrap(),
+        Outcome::Unlocked
+    );
+    // Single-use replay is rejected.
+    assert!(matches!(
+        rig.unlock(&downgrade_tok, Operation::Downgrade),
+        Err(UnlockError::Refused(RedeemError::Replay))
+    ));
+}
+
+#[test]
+fn has_authorized_session_checks_operation_and_expiry() {
+    use super::unlock_cli::has_authorized_session;
+    let rig = Rig::new("auth-session");
+    let now = Timestamp::from_unix_micros(NOW).unwrap();
+
+    assert!(!has_authorized_session(&rig.store(), Operation::Uninstall, now).unwrap());
+    let stop_tok = rig.pki.token(&[Operation::Stop], 80, HOUR);
+    rig.unlock(&stop_tok, Operation::Stop).unwrap();
+    assert!(!has_authorized_session(&rig.store(), Operation::Uninstall, now).unwrap());
+
+    let uninstall_tok = rig.pki.token(&[Operation::Uninstall], 81, HOUR);
+    rig.unlock(&uninstall_tok, Operation::Uninstall).unwrap();
+    assert!(has_authorized_session(&rig.store(), Operation::Uninstall, now).unwrap());
+    let after_expiry = Timestamp::from_unix_micros(NOW + 2 * HOUR).unwrap();
+    assert!(!has_authorized_session(&rig.store(), Operation::Uninstall, after_expiry).unwrap());
+}
+
+#[tokio::test]
+async fn policy_tamper_updates_watch_triggers_and_debugger_detection_flow_through_subsystem() {
+    use crate::subsystem::Subsystem as _;
+    use palisade_policy::model::{PolicySettings as BundleSettings, TamperLevel, TamperSettings};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct StubHardening {
+        applied: std::sync::Mutex<Vec<TamperLevel>>,
+        debugger: bool,
+    }
+    impl super::process::ProcessHardening for StubHardening {
+        fn apply_mitigations(&self, level: TamperLevel) -> super::process::MitigationReport {
+            self.applied.lock().unwrap().push(level);
+            super::process::MitigationReport {
+                applied: vec!["ProcessDynamicCodePolicy"],
+                failed: Vec::new(),
+            }
+        }
+        fn check_debugger(&self) -> super::process::DebuggerStatus {
+            super::process::DebuggerStatus {
+                local: self.debugger,
+                remote: false,
+            }
+        }
+    }
+
+    let rig = Rig::new("policy-watch-debug");
+    let guard = Arc::new(rig.guard());
+
+    // Clock skew detection against trusted floor.
+    rig.clock.set_utc(NOW - 10 * MINUTE);
+    assert!(guard.check_clock_skew(300).is_some());
+    assert!(
+        rig.kinds()
+            .iter()
+            .any(|k| matches!(k, TamperEventKind::ClockSkew { .. }))
+    );
+    rig.clock.set_utc(NOW);
+
+    let cfg = Arc::new(crate::host::ConfigSubsystem::new(
+        crate::config::LoadedConfig {
+            config: crate::config::AgentConfig::default(),
+            source: None,
+        },
+    ));
+    let harden_runs = Arc::new(AtomicUsize::new(0));
+    let runs_clone = Arc::clone(&harden_runs);
+    let hardening = Arc::new(StubHardening {
+        applied: std::sync::Mutex::new(Vec::new()),
+        debugger: true,
+    });
+    let (watch_tx, watch_rx) = tokio::sync::mpsc::channel(8);
+
+    let sub = Arc::new(
+        GuardSubsystem::new(Arc::clone(&guard))
+            .with_hardener(Box::new(move || {
+                runs_clone.fetch_add(1, Ordering::SeqCst);
+                0
+            }))
+            .with_process_hardening(
+                Arc::clone(&hardening) as Arc<dyn super::process::ProcessHardening>
+            )
+            .with_watch_triggers(watch_rx)
+            .with_config_updates(cfg.subscribe()),
+    );
+    let (ctx, ctrl) = crate::subsystem::SubsystemContext::for_test();
+    let task = tokio::spawn(sub.run(ctx));
+    ctrl.wait_ready().await;
+
+    // Wait for startup harden + debugger check.
+    for _ in 0..50 {
+        if harden_runs.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(harden_runs.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        hardening.applied.lock().unwrap().as_slice(),
+        &[TamperLevel::Moderate]
+    );
+
+    // Policy update raises tamper level to Strong & config_read_level to 2.
+    assert!(cfg.apply_policy(&BundleSettings {
+        tamper: Some(TamperSettings {
+            level: TamperLevel::Strong,
+            config_read_level: 2,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    for _ in 0..50 {
+        if guard.level() == TamperLevel::Strong {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(guard.level(), TamperLevel::Strong);
+    assert_eq!(guard.config_read_level(), 2);
+
+    // Watch trigger runs a debounced verify-and-repair pass immediately.
+    let before = harden_runs.load(Ordering::SeqCst);
+    watch_tx
+        .send(super::checks::WatchTrigger::RegistryKeyChanged(
+            r"SOFTWARE\Palisade\Agent".into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if harden_runs.load(Ordering::SeqCst) > before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(harden_runs.load(Ordering::SeqCst) > before);
+
+    ctrl.stop();
+    task.await.unwrap().unwrap();
+
+    let kinds = rig.kinds();
+    assert!(
+        kinds
+            .iter()
+            .any(|k| matches!(k, TamperEventKind::DebuggerDetected { remote: false })),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.iter().any(|k| matches!(
+            k,
+            TamperEventKind::LevelChanged {
+                from: TamperLevel::Moderate,
+                to: TamperLevel::Strong,
+                reboot_required: true,
+            }
+        )),
+        "{kinds:?}"
+    );
 }

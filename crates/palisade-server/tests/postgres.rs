@@ -14,32 +14,21 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use palisade_server::config::{self, DatabaseSettings};
+use palisade_server::config;
 use palisade_server::db::{self, Database, SchemaVerdict, TenantScope};
 use palisade_server::health::{DatabaseHealth, Health};
-use sqlx::postgres::PgConnectOptions;
 use sqlx::types::Uuid;
-use sqlx::{Connection as _, Executor as _, PgConnection};
+use sqlx::{Connection as _, Executor as _};
 
-const ADMIN_URL: &str = "PALISADE_TEST_DATABASE_ADMIN_URL";
+#[path = "common/postgres.rs"]
+mod pg_fixture;
+use pg_fixture::*;
 const BIN: &str = env!("CARGO_BIN_EXE_palisade-server");
-const BOOTSTRAP: &str = include_str!("../sql/bootstrap.sql");
-
-fn admin_url() -> Option<String> {
-    match std::env::var(ADMIN_URL) {
-        Ok(u) if !u.is_empty() => Some(u),
-        _ => {
-            eprintln!("skipping: {ADMIN_URL} is not set");
-            None
-        }
-    }
-}
-
 /// The refused `PG*` variables already set in this test process. The hosted
 /// Windows x64 runner sets `PGPASSWORD` for its bundled PostgreSQL, so on that
 /// runner the server's environment check (rightly) refuses before any
@@ -56,315 +45,6 @@ fn assert_refused_for(e: &db::DbError, names: &[&str]) {
     for n in names {
         assert!(e.0.contains(n), "the refusal should name {n}: {}", e.0);
     }
-}
-
-static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-/// A database with its owner and runtime roles, made by the bootstrap
-/// script, plus a palisade-server configuration for it. Dropped at the end
-/// of the test.
-struct Fixture {
-    admin_url: String,
-    database: String,
-    owner: String,
-    runtime: String,
-    dir: PathBuf,
-    settings: DatabaseSettings,
-    config_path: PathBuf,
-    /// Holds a session advisory lock, shared or exclusive, until the fixture
-    /// is dropped (see [`ROLE_LOCK`]).
-    _lock: PgConnection,
-}
-
-/// `palisade_runtime` is one role for the whole Postgres cluster, so a test
-/// that gives a runtime login a dangerous membership (correctly) makes
-/// `verify_structure` fail for every other database. Such tests hold this
-/// advisory lock exclusively and every other fixture holds it shared, so
-/// they never overlap. It works across test processes (nextest) and
-/// threads (`cargo test`) alike.
-const ROLE_LOCK: i64 = 0x7061_6c69_7361_6465; // "palisade"
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Roles {
-    /// The test leaves roles and memberships alone.
-    Untouched,
-    /// The test changes role attributes or memberships.
-    Changed,
-}
-
-/// A fresh random password, as hex.
-fn password() -> String {
-    let mut b = [0u8; 18];
-    palisade_server::tls::fill_random(&mut b).unwrap();
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-async fn admin(url: &str) -> PgConnection {
-    PgConnection::connect(url).await.unwrap()
-}
-
-/// Runs the bootstrap script with the psql variables substituted. The
-/// names are generated here, from `[a-z0-9_]` only, so substituting them
-/// as quoted identifiers is safe. The script has one `\connect` line; the
-/// part after it runs in the new database.
-async fn bootstrap(url: &str, owner: &str, runtime: &str, database: &str) {
-    let script = BOOTSTRAP
-        .replace(":\"owner\"", &format!("\"{owner}\""))
-        .replace(":\"runtime_user\"", &format!("\"{runtime}\""))
-        .replace(":\"database\"", &format!("\"{database}\""));
-    let body: String = script
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("--"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let (before, after) = body
-        .split_once(&format!("\\connect \"{database}\""))
-        .expect("bootstrap.sql has one \\connect line");
-    let mut conn = admin(url).await;
-    // CREATE DATABASE cannot run inside a multi-statement batch, so run
-    // each statement on its own. The DO block contains semicolons inside
-    // `$$`, so split on statement ends outside dollar quotes.
-    for stmt in split_statements(before) {
-        conn.execute(sqlx::AssertSqlSafe(stmt)).await.unwrap();
-    }
-    conn.close().await.unwrap();
-    let mut conn = admin(&db_url(url, database)).await;
-    for stmt in split_statements(after) {
-        conn.execute(sqlx::AssertSqlSafe(stmt)).await.unwrap();
-    }
-    conn.close().await.unwrap();
-}
-
-fn split_statements(sql: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_dollar = false;
-    let mut chars = sql.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '$' && chars.peek() == Some(&'$') {
-            chars.next();
-            in_dollar = !in_dollar;
-            cur.push_str("$$");
-            continue;
-        }
-        if c == ';' && !in_dollar {
-            if !cur.trim().is_empty() {
-                out.push(cur.trim().to_owned());
-            }
-            cur.clear();
-            continue;
-        }
-        cur.push(c);
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_owned());
-    }
-    out
-}
-
-/// `url` with its database replaced.
-fn db_url(url: &str, database: &str) -> String {
-    let (base, _) = url.rsplit_once('/').unwrap();
-    let base = base.to_owned();
-    format!("{base}/{database}")
-}
-
-fn write_password(path: &Path, pw: &str) {
-    common::write_secret(path, &format!("{pw}\n"));
-}
-
-impl Fixture {
-    async fn new(tag: &str) -> Option<Self> {
-        Self::with(tag, Roles::Untouched).await
-    }
-
-    async fn with(tag: &str, roles: Roles) -> Option<Self> {
-        let admin_url = admin_url()?;
-        let mut lock = admin(&admin_url).await;
-        let take = match roles {
-            Roles::Untouched => "SELECT pg_advisory_lock_shared($1)",
-            Roles::Changed => "SELECT pg_advisory_lock($1)",
-        };
-        sqlx::query(take)
-            .bind(ROLE_LOCK)
-            .execute(&mut lock)
-            .await
-            .unwrap();
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let suffix = format!("{}_{}_{n}", tag, std::process::id());
-        let database = format!("pal_{suffix}");
-        let owner = format!("pal_owner_{suffix}");
-        let runtime = format!("pal_app_{suffix}");
-        bootstrap(&admin_url, &owner, &runtime, &database).await;
-
-        let owner_pw = password();
-        let runtime_pw = password();
-        let mut conn = admin(&admin_url).await;
-        for (role, pw) in [(&owner, &owner_pw), (&runtime, &runtime_pw)] {
-            // ALTER ROLE does not take bind parameters; both values are
-            // generated above from a fixed alphabet.
-            conn.execute(sqlx::AssertSqlSafe(format!(
-                "ALTER ROLE \"{role}\" PASSWORD '{pw}'"
-            )))
-            .await
-            .unwrap();
-        }
-        conn.close().await.unwrap();
-
-        let dir = common::temp_dir(&format!("pg-{tag}"));
-        write_password(&dir.join("owner.password"), &owner_pw);
-        write_password(&dir.join("runtime.password"), &runtime_pw);
-        let opts: PgConnectOptions = admin_url.parse().unwrap();
-        let toml = format!(
-            "[database]\nhost = \"{}\"\nport = {}\nname = \"{database}\"\nuser = \"{runtime}\"\n\
-             password_file = \"runtime.password\"\ntls = \"disable\"\nconnect_timeout_secs = 5\n\
-             [database.migration]\nuser = \"{owner}\"\npassword_file = \"owner.password\"\n",
-            opts.get_host(),
-            opts.get_port(),
-        );
-        let config_path = dir.join("db.toml");
-        std::fs::write(&config_path, format!("{SERVER_PART}{toml}")).unwrap();
-        let settings = db_settings(&toml, &dir);
-        Some(Self {
-            admin_url,
-            database,
-            owner,
-            runtime,
-            dir,
-            settings,
-            config_path,
-            _lock: lock,
-        })
-    }
-
-    async fn migrate(&self) {
-        let mut conn = db::connect_migration(&self.settings).await.unwrap();
-        let state = db::migrate_up(&mut conn).await.unwrap();
-        assert_eq!(state.verdict(), SchemaVerdict::Current);
-        conn.close().await.unwrap();
-    }
-
-    async fn owner_conn(&self) -> PgConnection {
-        db::connect_migration(&self.settings).await.unwrap()
-    }
-
-    async fn runtime_conn(&self) -> PgConnection {
-        let options = db::connect_options(&self.settings, &self.settings.runtime).unwrap();
-        db::connect(&options, Duration::from_secs(5)).await.unwrap()
-    }
-
-    async fn superuser_db_conn(&self) -> PgConnection {
-        admin(&db_url(&self.admin_url, &self.database)).await
-    }
-}
-
-/// The non-database part of a valid configuration. `migrate` loads and
-/// validates the whole file, as `serve` does, but never reads the TLS files.
-const SERVER_PART: &str = "[tls]\ncert_file = \"c\"\nkey_file = \"k\"\n\
-    [listen.admin]\nbind = \"127.0.0.1\"\nport = 1\n\
-    [listen.agent]\nbind = \"127.0.0.1\"\nport = 2\nclient_ca_file = \"a\"\n";
-
-impl Drop for Fixture {
-    /// Drops the database and roles even when the test panicked. Runs on its
-    /// own thread and runtime, because `Drop` cannot be async and the test's
-    /// runtime may be shutting down.
-    fn drop(&mut self) {
-        let admin_url = self.admin_url.clone();
-        let database = self.database.clone();
-        // Extra roles a test made from the owner's name, then the two
-        // fixture roles.
-        let prefix = self.owner.clone();
-        let roles = [self.owner.clone(), self.runtime.clone()];
-        let cleanup = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async move {
-                let mut conn = admin(&admin_url).await;
-                conn.execute(sqlx::AssertSqlSafe(format!(
-                    "DROP DATABASE IF EXISTS \"{database}\" WITH (FORCE)"
-                )))
-                .await
-                .unwrap();
-                let extra: Vec<String> = sqlx::query_scalar(
-                    "SELECT rolname::text FROM pg_roles WHERE starts_with(rolname, $1 || '_')
-                     ORDER BY length(rolname) DESC",
-                )
-                .bind(&prefix)
-                .fetch_all(&mut conn)
-                .await
-                .unwrap();
-                for role in extra.into_iter().chain(roles) {
-                    conn.execute(sqlx::AssertSqlSafe(format!(
-                        "DROP ROLE IF EXISTS \"{role}\""
-                    )))
-                    .await
-                    .unwrap();
-                }
-                conn.close().await.unwrap();
-            });
-        });
-        let _ = cleanup.join();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-/// Parses a `[database]` TOML fragment into settings, with relative paths
-/// resolved against `dir`.
-fn db_settings(toml: &str, dir: &Path) -> DatabaseSettings {
-    let full = format!("{SERVER_PART}{toml}");
-    config::load_str(&full, "db.toml", dir, &[])
-        .unwrap()
-        .config
-        .database
-        .unwrap()
-}
-
-/// Inserts a root tenant and one organisation tenant with a group, as the
-/// migration role, which owns the tables. FORCE ROW LEVEL SECURITY applies
-/// to it too, so it sets its own scope.
-async fn seed(f: &Fixture, root: Uuid, org: Uuid, group: Uuid, name: &str) {
-    let mut conn = f.owner_conn().await;
-    let mut tx = conn.begin().await.unwrap();
-    sqlx::query("SELECT set_config('palisade.tenant_ids', $1, true)")
-        .bind(format!("{{{root},{org}}}"))
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO palisade.tenant (id, parent_id, kind, slug, display_name)
-         VALUES ($1, NULL, 'root', 'root', 'Root')
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(root)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO palisade.tenant (id, parent_id, kind, slug, display_name)
-         VALUES ($1, $2, 'organisation', $3, $3)",
-    )
-    .bind(org)
-    .bind(root)
-    .bind(name)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO palisade.computer_group (id, tenant_id, name) VALUES ($1, $2, $3)")
-        .bind(group)
-        .bind(org)
-        .bind(format!("{name} workstations"))
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    conn.close().await.unwrap();
-}
-
-fn id(n: u128) -> Uuid {
-    // Version-7-shaped constants, distinct per test value.
-    Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0000 | n)
 }
 
 #[tokio::test]
@@ -1894,6 +1574,7 @@ async fn legacy_reviewer_hold_is_recovered_from_the_items_audit_history() {
             id: GuardId::LowEvidence,
             severity: Severity::Hold,
             message: "few devices".into(),
+            custom_id: None,
         });
         assert!(
             !serde_json::to_value(&item)
@@ -1907,6 +1588,8 @@ async fn legacy_reviewer_hold_is_recovered_from_the_items_audit_history() {
             .map(|action| {
                 let proposed = action == Action::Proposed;
                 AuditEntry {
+                    match_edit: None,
+                    authored_approval: None,
                     item: item.id,
                     key: item.key.clone(),
                     at: item.created_at,
@@ -1960,6 +1643,46 @@ async fn legacy_reviewer_hold_is_recovered_from_the_items_audit_history() {
 }
 
 #[tokio::test]
+async fn pg_review_group_profiles_persist_with_tenant_isolation() {
+    use palisade_proto::events::{TenantId, Uuid7};
+    use palisade_server::recommend::profile::{
+        GroupProfile, Schedule, ScheduleCadence, VersionFloorPolicy,
+    };
+    use palisade_server::recommend::review::store::{PgReview, ReviewStore};
+
+    let Some(f) = Fixture::new("review_profiles").await else {
+        return;
+    };
+    f.migrate().await;
+    let (root, a, b) = (id(1), id(0xa), id(0xb));
+    seed(&f, root, a, id(0xa1), "tenant-a").await;
+    seed(&f, root, b, id(0xb1), "tenant-b").await;
+    let tenant = |u: Uuid| TenantId(Uuid7::from_bytes(*u.as_bytes()).unwrap());
+    let group = Uuid7::from_bytes(*id(0xa1).as_bytes()).unwrap();
+    let store = PgReview::new(Database::connect_runtime(&f.settings).unwrap());
+
+    assert_eq!(store.group_profile(tenant(a), group).await.unwrap(), None);
+
+    let mut profile = GroupProfile::default();
+    profile.config.version_floor_policy = VersionFloorPolicy::ObservedMinMinusMajor;
+    profile.schedule = Schedule {
+        cadence: ScheduleCadence::Daily,
+        hour_utc: 5,
+        weekday: None,
+    };
+    store
+        .save_group_profile(tenant(a), group, profile.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.group_profile(tenant(a), group).await.unwrap(),
+        Some(profile)
+    );
+    // Tenant B cannot see tenant A's saved group profile.
+    assert_eq!(store.group_profile(tenant(b), group).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn recommendation_review_is_tenant_scoped_and_append_only() {
     use palisade_proto::events::{TenantId, Timestamp, Uuid7};
     use palisade_server::recommend::review::store::{PgReview, ReviewStore, Step, StoreError};
@@ -1981,6 +1704,8 @@ async fn recommendation_review_is_tenant_scoped_and_append_only() {
 
     let item = review_item(0x100);
     let entry = AuditEntry {
+        match_edit: None,
+        authored_approval: None,
         item: item.id,
         key: item.key.clone(),
         at: now,
@@ -2099,6 +1824,7 @@ async fn recommendation_review_is_tenant_scoped_and_append_only() {
         .commit(
             tenant(a),
             Step {
+                max_per_day: Some(1),
                 changes: vec![record.clone()],
                 items: vec![applied],
                 ..Step::default()
@@ -2117,6 +1843,32 @@ async fn recommendation_review_is_tenant_scoped_and_append_only() {
         Some(record.clone())
     );
     assert_eq!(store.change(tenant(b), record.id).await.unwrap(), None);
+    // Two workers each see one slot left. Only one new draft may commit.
+    let next_step = |n: u128| {
+        let mut item = review_item(n);
+        let change = u7(id(n + 0x10));
+        item.status = Status::Applied;
+        item.change = Some(change);
+        Step {
+            max_per_day: Some(2),
+            changes: vec![ChangeRecord {
+                id: change,
+                items: vec![item.id],
+                ..record.clone()
+            }],
+            items: vec![item],
+            ..Step::default()
+        }
+    };
+    let (one, two) = tokio::join!(
+        store.commit(tenant(a), next_step(0x210)),
+        store.commit(tenant(a), next_step(0x211))
+    );
+    assert!(matches!(
+        (one, two),
+        (Ok(_), Err(StoreError::AutoApplyLimit)) | (Err(StoreError::AutoApplyLimit), Ok(_))
+    ));
+    assert_eq!(store.auto_applied_since(tenant(a), now).await.unwrap(), 2);
     let back = ChangeRecord {
         id: u7(id(0x201)),
         actor: "ann".into(),
@@ -2194,6 +1946,7 @@ fn discovery_import(id_n: u128) -> palisade_server::discovery::Import {
         it
     };
     palisade_server::discovery::Import {
+        group: None,
         id: Uuid7::from_bytes(*id(id_n).as_bytes()).unwrap(),
         source: DiscoverySource::Csv,
         file_name: "export.csv".into(),
@@ -2211,6 +1964,7 @@ fn discovery_import(id_n: u128) -> palisade_server::discovery::Import {
         rejected_total: 1,
         skipped: 0,
         truncated: false,
+        partial: false,
     }
 }
 
@@ -2242,6 +1996,46 @@ async fn discovery_imports_are_tenant_scoped() {
     assert!(store.list(tenant(b), 10).await.unwrap().is_empty());
     assert!(store.items(tenant(b)).await.unwrap().is_empty());
     assert!(store.save(tenant(a), &one).await.is_err());
+
+    let group_a = tenant(id(0xa1)).0;
+    let group_b = tenant(id(0xb1)).0;
+    assert!(
+        store
+            .group_items(tenant(a), group_a)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut scoped = discovery_import(0x101);
+    scoped.group = Some(group_a);
+    store.save(tenant(a), &scoped).await.unwrap();
+    assert_eq!(
+        store.get(tenant(a), scoped.id).await.unwrap(),
+        Some(scoped.clone())
+    );
+    assert_eq!(
+        store.group_items(tenant(a), group_a).await.unwrap(),
+        scoped.items
+    );
+    assert!(
+        store
+            .group_items(tenant(a), group_b)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .group_items(tenant(b), group_a)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.groups(tenant(a)).await.unwrap(), [group_a].into());
+    assert!(store.groups(tenant(b)).await.unwrap().is_empty());
+    scoped.id = tenant(id(0x102)).0;
+    scoped.group = Some(group_b);
+    assert!(store.save(tenant(a), &scoped).await.is_err());
 
     // Imports are never updated, and A cannot write into B.
     let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();
@@ -2875,6 +2669,7 @@ async fn pg_enrol_store_enforces_rls_cert_rotation_and_nonces() {
         revoked: false,
         allowed_sources: vec![IpNet::from_str("10.0.0.0/8").unwrap()],
         require_hardware_key: true,
+        permit_replace: false,
     };
     store.add_code(code_hash, &code).await.unwrap();
     let outside: IpAddr = "192.0.2.5".parse().unwrap();
@@ -2982,6 +2777,14 @@ async fn pg_enrol_store_enforces_rls_cert_rotation_and_nonces() {
         enrolled_at: ts(10),
         last_seen: None,
         revoked: false,
+        quarantined: false,
+        duplicate_suspected: false,
+        smbios_uuid: None,
+        macs: Vec::new(),
+        last_ip: None,
+        cert_expires_at: None,
+        stale_at: None,
+        replaced_by: None,
     };
     store.add_device(&rec).await.unwrap();
     assert_eq!(
@@ -3174,7 +2977,14 @@ async fn exercise_health_receipts(store: &palisade_server::enrol::health::Store)
         .unwrap()
     };
     // An older detailed request can finish after a newer, coarse-only check-in.
-    store.record(a, device, at(5), Healthy, None).await.unwrap();
+    let mode = serde_json::from_value(serde_json::json!({
+        "mode": "enforce", "status": "protected_partial"
+    }))
+    .unwrap();
+    store
+        .record_with_mode(a, device, at(5), Healthy, None, Some(&mode))
+        .await
+        .unwrap();
     store
         .record(a, device, at(3), Degraded, Some(&detail(3)))
         .await
@@ -3192,6 +3002,7 @@ async fn exercise_health_receipts(store: &palisade_server::enrol::health::Store)
         snapshot.detail.unwrap().subsystems.as_slice()[0].restarts,
         3
     );
+    assert_eq!(snapshot.mode, Some(mode));
     store.record(a, device, at(8), Healthy, None).await.unwrap();
     store
         .record(a, device, at(6), Degraded, Some(&detail(6)))
@@ -3210,6 +3021,7 @@ async fn exercise_health_receipts(store: &palisade_server::enrol::health::Store)
         (snapshot.received_at, snapshot.summary, snapshot.detail_at),
         (at(8), Healthy, Some(at(6)))
     );
+    assert!(snapshot.mode.is_none());
     assert!(
         !serde_json::to_string(&snapshot)
             .unwrap()
@@ -3752,11 +3564,15 @@ async fn inventory_top_tracks_committed_snapshots_retries_group_changes_and_rest
     restarted.close().await;
 }
 
+#[path = "postgres/prevalence_rank.rs"]
+mod prevalence_rank;
+
 #[tokio::test]
 #[ignore = "large PostgreSQL backfill and query plan; requires PALISADE_TEST_DATABASE_ADMIN_URL"]
 async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_hashes() {
     use palisade_proto::events::{TenantId, Uuid7};
     use palisade_server::analytics::inventory::top_inventory_files;
+    let fixture_start = std::time::Instant::now();
     let f = Fixture::new("inventory_scale")
         .await
         .expect("PALISADE_TEST_DATABASE_ADMIN_URL must name a disposable PostgreSQL instance");
@@ -3798,6 +3614,13 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
         WHERE s.tenant_id=$1 AND s.device_id=c.device_id")
         .bind(a).execute(tx.conn()).await.unwrap();
     tx.commit().await.unwrap();
+    // Load classified legacy rows before the identity-revision trigger exists.
+    // Later migrations build the same generated dimensions as a real upgrade.
+    let mut owner = f.owner_conn().await;
+    db::migrator().run_to(24, &mut owner).await.unwrap();
+    owner.close().await.unwrap();
+    prevalence_rank::seed_attribution(&db, a).await;
+
     f.migrate().await;
     let mut admin = f.superuser_db_conn().await;
     sqlx::query("ANALYZE palisade.inventory_presence_rank")
@@ -3805,6 +3628,10 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
         .await
         .unwrap();
     admin.close().await.unwrap();
+    eprintln!(
+        "10k fleet setup and migrations: {:?}",
+        fixture_start.elapsed()
+    );
     let mut tx = db.tenant_tx(&TenantScope::one(a)).await.unwrap();
     let ground_truth: (i64, i64) = sqlx::query_as(
         "SELECT count(*),sum(devices_present)::bigint
@@ -3815,6 +3642,16 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
     .await
     .unwrap();
     assert_eq!(ground_truth, (100_000, 199_999));
+    // Legacy observations prove presence, but provide no continuous first-seen
+    // time. Upgrading a fleet must never turn those rows into fresh crossings.
+    let migrated: (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*),count(since_micros),(SELECT count(*) FROM palisade.propagation_alert)
+         FROM palisade.propagation_presence",
+    )
+    .fetch_one(tx.conn())
+    .await
+    .unwrap();
+    assert_eq!(migrated, (199_999, 0, 0));
     let incorrect: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM generate_series(0,99999) n
         LEFT JOIN palisade.inventory_presence_rank r ON r.sha256 = decode(lpad(to_hex(n),64,'0'),'hex')
@@ -3826,7 +3663,106 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
     .await
     .unwrap();
     assert_eq!(incorrect, 0);
+    // Legacy inventory proves a dated copy, while its first sighting and
+    // execution history remain unavailable. Check every hash's distinct hosts.
+    let incorrect_metrics: i64 = sqlx::query_scalar(
+        "WITH hashes AS (
+            SELECT sha256,count(DISTINCT device_id) AS devices,count(first_micros) AS firsts,count(last_run) AS runs
+            FROM palisade.file_metric_device WHERE tenant_id=$1 GROUP BY sha256
+        ) SELECT count(*) FROM generate_series(0,99999) n
+          LEFT JOIN hashes h ON h.sha256=decode(lpad(to_hex(n),64,'0'),'hex')
+          WHERE h.devices IS DISTINCT FROM (1+n%3)::bigint OR h.firsts<>0 OR h.runs<>0",
+    ).bind(a).fetch_one(tx.conn()).await.unwrap();
+    assert_eq!(incorrect_metrics, 0);
+    let as_of: i64 = sqlx::query_scalar("SELECT (extract(epoch FROM now())*1000000)::bigint")
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
+    // One component per thousand hashes. Each of the ten base hosts has
+    // ten such components, spanning all three spread widths in the fixture.
+    tx.commit().await.unwrap();
+    let ingestion = std::time::Instant::now();
+    let mut tx = db.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    let app_id = id(99);
+    sqlx::query(
+        "INSERT INTO palisade.application (tenant_id,id,name,source,confidence)
+                 VALUES ($1,$2,'Scale','manual',100)",
+    )
+    .bind(a)
+    .bind(app_id)
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO palisade.application_member (tenant_id,application_id,sha256,role,confidence,version)
+        SELECT $1,$2,decode(lpad(to_hex(n),64,'0'),'hex'),'exe',100,'1'
+        FROM generate_series(0,99000,1000) n")
+        .bind(a).bind(app_id).execute(tx.conn()).await.unwrap();
+    let certificate = serde_json::json!({"tbs_hash_sha256":"ab".repeat(32)});
+    let identity = serde_json::json!({
+        "schema":"fileid.v1","library_version":"1.0.0",
+        "signing_state":{"status":"computed","value":{"state":"trusted",
+            "signer":{"leaf":certificate,"pca":certificate,"product_name":"Scale"}}},
+        "pe":{"status":"computed","value":{"version":{"file_version":"1"}}}
+    });
+    sqlx::query("INSERT INTO palisade.file_identity (tenant_id,sha256,lib_version,content,first_stored_micros)
+        SELECT tenant_id,sha256,'1.0.0',($2::jsonb || jsonb_build_object('content_sha256',encode(sha256,'hex')))::text,$3
+        FROM palisade.application_member WHERE tenant_id=$1 AND application_id=$4")
+        .bind(a).bind(identity).bind(as_of).bind(app_id).execute(tx.conn()).await.unwrap();
+    tx.commit().await.unwrap();
+    eprintln!(
+        "100 live application members and identities including commit: {:?}",
+        ingestion.elapsed()
+    );
+    let mut tx = db.tenant_tx(&TenantScope::one(a)).await.unwrap();
     for group in [None, Some(g)] {
+        use sqlx::Row as _;
+        for dimension in ["application", "leaf", "pca"] {
+            let started = std::time::Instant::now();
+            let metrics = sqlx::query(include_str!("../src/enrol/file_metrics.sql"))
+                .bind(a)
+                .bind(group)
+                .bind([0xab_u8; 32].as_slice())
+                .bind(as_of)
+                .bind(dimension)
+                .bind(Some("Scale"))
+                .bind(app_id)
+                .fetch_one(tx.conn())
+                .await
+                .unwrap();
+            eprintln!(
+                "local {dimension} detail query ({group:?}): {:?}",
+                started.elapsed()
+            );
+            assert_eq!(metrics.get::<i64, _>("distinct_files"), 100);
+            assert_eq!(metrics.get::<i64, _>("distinct_versions"), 1);
+            assert_eq!(metrics.get::<i64, _>("present"), 30);
+            assert_eq!(
+                metrics.get::<serde_json::Value, _>("versions"),
+                serde_json::json!({"1":30})
+            );
+        }
+        let mut digest = [0_u8; 32];
+        digest[31] = 2;
+        let started = std::time::Instant::now();
+        let metrics = sqlx::query(include_str!("../src/enrol/file_metrics.sql"))
+            .bind(a)
+            .bind(group)
+            .bind(digest.as_slice())
+            .bind(as_of)
+            .bind("file")
+            .bind(None::<&str>)
+            .bind(None::<Uuid>)
+            .fetch_one(tx.conn())
+            .await
+            .unwrap();
+        eprintln!(
+            "local per-file detail query ({group:?}): {:?}",
+            started.elapsed()
+        );
+        assert_eq!(metrics.get::<i64, _>("present"), 3);
+        assert_eq!(metrics.get::<i64, _>("active_devices"), 10_000);
+        assert_eq!(metrics.get::<Option<i64>, _>("first_at"), None);
+        assert_eq!(metrics.get::<i64, _>("ever"), 0);
         let plan = match group {
             None => sqlx::query_scalar::<_,String>("EXPLAIN (ANALYZE,BUFFERS) SELECT sha256,devices_present
                 FROM palisade.inventory_presence_rank WHERE tenant_id=$1 AND group_id IS NULL AND devices_present>0
@@ -3861,5 +3797,676 @@ async fn inventory_top_backfills_ten_thousand_devices_and_a_hundred_thousand_has
         }
     }
     tx.commit().await.unwrap();
+    prevalence_rank::check(&db, a, g).await;
+
     db.close().await;
 }
+
+#[tokio::test]
+async fn group_baseline_assignments_survive_upgrade_and_enforce_scope() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode},
+    };
+    use palisade_proto::{
+        events::{TenantId, Uuid7},
+        pki::FixedClock,
+    };
+    use palisade_server::{
+        baseline::{
+            BaselineSource,
+            assignment::admin_routes,
+            store::{BaselineStore, PgBaselines},
+        },
+        token::{CreateTokenRequest, MemoryTokenStore, TokenStore},
+    };
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    let Some(f) = Fixture::new("assignment").await else {
+        return;
+    };
+    let mut owner = f.owner_conn().await;
+    db::migrator().run_to(14, &mut owner).await.unwrap();
+    owner.close().await.unwrap();
+    let (a, b, group, foreign) = (id(10), id(11), id(12), id(13));
+    seed(&f, id(1), a, group, "tenant-a").await;
+    seed(&f, id(1), b, foreign, "tenant-b").await;
+    let tenant = |id: Uuid| TenantId(Uuid7::from_bytes(*id.as_bytes()).unwrap());
+    let database = Database::connect_runtime(&f.settings).unwrap();
+    let sibling = id(14);
+    let mut tx = database.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    sqlx::query(
+        "INSERT INTO palisade.computer_group (id, tenant_id, name) VALUES ($1, $2, 'sibling')",
+    )
+    .bind(sibling)
+    .bind(a)
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let store = PgBaselines::new(database.clone());
+    let mut complete = baseline(0x101, 1);
+    complete.partial = false;
+    let partial = baseline(0x102, 2);
+    let mut legacy = baseline(0x103, 3);
+    legacy.arch = None;
+    let mut offline = baseline(0x104, 4);
+    offline.partial = false;
+    offline.source = BaselineSource::OfflineScan;
+    let other = baseline(0x105, 1);
+    let mut unknown = baseline(0x107, 5);
+    unknown.arch = Some("unknown".into());
+    unknown.partial = false;
+    for base in [&complete, &partial, &legacy, &offline, &unknown] {
+        store.save(tenant(a), base).await.unwrap();
+    }
+    store.save(tenant(b), &other).await.unwrap();
+    f.migrate().await;
+    assert_eq!(
+        store.get(tenant(a), legacy.id).await.unwrap(),
+        Some(legacy.clone())
+    );
+
+    let now = complete.created_at;
+    let tokens = Arc::new(MemoryTokenStore::default());
+    let issue = |t, scopes| {
+        tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant: tenant(t),
+                    env: "test".into(),
+                    scopes,
+                    description: "assignment test".into(),
+                    created_by: "operator".into(),
+                    expires_at: None,
+                },
+                now,
+            )
+            .unwrap()
+    };
+    let wide = issue(
+        a,
+        vec![
+            "baseline:tenant_write".into(),
+            "baseline:tenant_read".into(),
+        ],
+    );
+    let writer = issue(a, vec![format!("baseline:group_write:{group}")]);
+    let reader = issue(a, vec![format!("baseline:group_read:{group}")]);
+    let tenant_b = issue(
+        b,
+        vec![
+            "baseline:tenant_write".into(),
+            "baseline:tenant_read".into(),
+        ],
+    );
+    let app = |db| admin_routes(db, tokens.clone(), Arc::new(FixedClock(now)));
+    let call = |app: axum::Router, method: Method, group, token: Option<&str>, payload: Value| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/groups/{group}/baseline"));
+        if let Some(bearer) = token {
+            req = req.header("authorization", format!("Bearer {bearer}"));
+        }
+        let req = req
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        async move {
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = to_bytes(res.into_body(), 8192).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).ok())
+        }
+    };
+    let read = Some(reader.token.expose().as_str());
+    let write = Some(writer.token.expose().as_str());
+    let admin_a = Some(wide.token.expose().as_str());
+    let admin_b = Some(tenant_b.token.expose().as_str());
+    let router = app(database.clone());
+    let fetch = |g, t| call(router.clone(), Method::GET, g, t, Value::Null);
+    let put = |g, t, v| call(router.clone(), Method::PUT, g, t, v);
+    let reference = json!({"baseline_id":partial.id, "target_arch":" AMD64 "});
+    let trust = json!({"baseline_id":complete.id,"target_arch":"x86_64","mode":"trust_source"});
+    assert_eq!(
+        put(
+            sibling,
+            admin_a,
+            json!({"baseline_id":unknown.id,"target_arch":"unknown"})
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT,
+        "matching free-text labels remain valid for reference-only use"
+    );
+    assert_eq!(
+        put(sibling, admin_a, reference.clone()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(fetch(sibling, read).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        put(sibling, write, trust.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(fetch(group, None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(fetch(group, read).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        put(group, read, reference.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put(foreign, write, reference.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put(foreign, admin_a, reference.clone()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        put(group, write, reference.clone()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let expected = json!({"group_id":group.to_string(),"baseline_id":partial.id,
+        "mode":"reference_only","target_arch":"x64","assigned_by":"operator"});
+    assert_eq!(
+        fetch(group, read).await,
+        (StatusCode::OK, Some(expected.clone()))
+    );
+    assert_eq!(fetch(group, admin_b).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(fetch(foreign, read).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        put(
+            group,
+            write,
+            json!({"baseline_id":other.id,"target_arch":"x64"})
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    for invalid in [
+        json!({"baseline_id":complete.id,"target_arch":"arm64"}),
+        json!({"baseline_id":complete.id,"target_arch":"arm64","mode":"trust_source"}),
+        json!({"baseline_id":complete.id,"target_arch":""}),
+        json!({"baseline_id":legacy.id,"target_arch":"x64"}),
+        json!({"baseline_id":unknown.id,"target_arch":"unknown","mode":"trust_source"}),
+        json!({"baseline_id":partial.id,"target_arch":"x64","mode":"trust_source"}),
+        json!({"baseline_id":offline.id,"target_arch":"x64","mode":"trust_source"}),
+        json!({"baseline_id":complete.id,"target_arch":"x64","mode":"implicit"}),
+    ] {
+        assert!(put(group, write, invalid).await.0.is_client_error());
+    }
+    assert_eq!(fetch(group, read).await.1, Some(expected));
+    assert_eq!(put(group, write, trust).await.0, StatusCode::NO_CONTENT);
+    store.save(tenant(a), &baseline(0x106, 6)).await.unwrap();
+    database.close().await;
+
+    let reopened = Database::connect_runtime(&f.settings).unwrap();
+    let router = app(reopened.clone());
+    let saved = call(router.clone(), Method::GET, group, read, Value::Null)
+        .await
+        .1
+        .unwrap();
+    assert_eq!(saved["baseline_id"], json!(complete.id));
+    assert_eq!(saved["mode"], "trust_source");
+    let mut tx = reopened.tenant_tx(&TenantScope::one(a)).await.unwrap();
+    let published: i64 = sqlx::query_scalar("SELECT count(*) FROM palisade.published_policy")
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
+    assert_eq!(published, 0);
+    tx.commit().await.unwrap();
+    let mut tx = reopened.tenant_tx(&TenantScope::one(b)).await.unwrap();
+    let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM palisade.group_baseline")
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
+    assert_eq!(visible, 0);
+    tx.commit().await.unwrap();
+    for (g, t, status) in [
+        (group, read, StatusCode::FORBIDDEN),
+        (sibling, write, StatusCode::FORBIDDEN),
+        (foreign, write, StatusCode::FORBIDDEN),
+        (group, admin_b, StatusCode::NOT_FOUND),
+        (group, write, StatusCode::NO_CONTENT),
+    ] {
+        assert_eq!(
+            call(router.clone(), Method::DELETE, g, t, Value::Null)
+                .await
+                .0,
+            status
+        );
+    }
+    assert_eq!(
+        call(router, Method::GET, group, read, Value::Null).await.0,
+        StatusCode::NOT_FOUND
+    );
+    reopened.close().await;
+}
+
+#[tokio::test]
+async fn assigned_reference_drift_uses_the_pin_and_live_group_membership() {
+    check_assigned_drift(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL and Poppler pdftotext/pdftoppm"]
+async fn assigned_drift_pdf_text_and_pages() {
+    assert!(
+        admin_url().is_some(),
+        "set PALISADE_TEST_DATABASE_ADMIN_URL"
+    );
+    check_assigned_drift(true).await;
+}
+
+async fn check_assigned_drift(inspect_pdf: bool) {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode},
+    };
+    use palisade_proto::{
+        comms::{
+            KeyProtection,
+            inventory::{BatchKind, InventoryBatch},
+        },
+        events::{BoundedVec, HostId, Sha256Hex, TenantId, Uuid7},
+        pki::FixedClock,
+    };
+    use palisade_server::{
+        baseline::digest,
+        enrol::{
+            DeviceInventoryStore, DeviceRecord, EnrolStore,
+            dev::{DEV_GROUP, DEV_TENANT, DevServer},
+        },
+        token::{CreateTokenRequest, TokenStore},
+    };
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    let Some(f) = Fixture::new("assigned_drift").await else {
+        return;
+    };
+    f.migrate().await;
+    let tenant = TenantId(DEV_TENANT.parse().unwrap());
+    let group: Uuid7 = DEV_GROUP.parse().unwrap();
+    let uid = |n| Uuid7::from_bytes(*id(n).as_bytes()).unwrap();
+    let foreign = TenantId(uid(11));
+    let sibling = uid(12);
+    seed(
+        &f,
+        id(1),
+        DEV_TENANT.parse().unwrap(),
+        DEV_GROUP.parse().unwrap(),
+        "drift",
+    )
+    .await;
+    let mut capture = baseline(0x101, 1);
+    capture.partial = false;
+    if inspect_pdf {
+        capture.entries[0].path = Some(format!(
+            r"c:\café\Ω\東京\{}\(final)-🙂.exe",
+            "long-path".repeat(730)
+        ));
+        capture.digest = digest(&capture.entries);
+    }
+    let now = capture.created_at;
+    let db = Database::connect_runtime(&f.settings).unwrap();
+    let mut dev = DevServer::create_with_clock(
+        &f.dir,
+        &["localhost".parse().unwrap()],
+        Default::default(),
+        Arc::new(FixedClock(now)),
+    )
+    .unwrap();
+    let router = dev
+        .persistent_baseline_routes(db.clone())
+        .merge(dev.baseline_routes());
+    dev.baselines.save(tenant, &capture).await.unwrap();
+    let device = HostId(uid(30));
+    let member = DeviceRecord {
+        device,
+        tenant,
+        group,
+        key_sha256: Sha256Hex::from_bytes([42; 32]),
+        serial: vec![1],
+        key_protection: KeyProtection::Software,
+        hostname: "member".into(),
+        vdi_clone: false,
+        template_id: None,
+        enrolled_at: now,
+        last_seen: None,
+        revoked: false,
+        quarantined: false,
+        duplicate_suspected: false,
+        smbios_uuid: None,
+        macs: Vec::new(),
+        last_ip: None,
+        cert_expires_at: None,
+        stale_at: None,
+        replaced_by: None,
+    };
+    dev.store.add_device(member.clone());
+    for d in [
+        DeviceRecord {
+            device: HostId(uid(31)),
+            group: sibling,
+            ..member.clone()
+        },
+        DeviceRecord {
+            device: HostId(uid(32)),
+            tenant: foreign,
+            ..member.clone()
+        },
+        DeviceRecord {
+            device: HostId(uid(33)),
+            revoked: true,
+            ..member.clone()
+        },
+    ] {
+        dev.store.add_device(d);
+    }
+    let token = |tenant, scope: String| {
+        dev.unlock_tokens
+            .issue(
+                CreateTokenRequest {
+                    tenant,
+                    env: "test".into(),
+                    scopes: vec![scope],
+                    description: "drift".into(),
+                    created_by: "operator".into(),
+                    expires_at: None,
+                },
+                now,
+            )
+            .unwrap()
+    };
+    let reader = token(tenant, format!("baseline:group_read:{group}"));
+    let writer = token(tenant, format!("baseline:group_write:{group}"));
+    let tenant_reader = token(tenant, "baseline:tenant_read".into());
+    let other_reader = token(foreign, "baseline:tenant_read".into());
+    let call = |method, path: String, token: Option<&str>, body: Value| {
+        let mut req = Request::builder().method(method).uri(path);
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let req = req
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let router = router.clone();
+        async move {
+            let res = router.oneshot(req).await.unwrap();
+            let status = res.status();
+            let is_pdf = res
+                .headers()
+                .get("content-type")
+                .is_some_and(|v| v == "application/pdf");
+            let bytes = to_bytes(res.into_body(), 1 << 23).await.unwrap();
+            assert_eq!(is_pdf, bytes.starts_with(b"%PDF-"));
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                bytes,
+            )
+        }
+    };
+    let path = format!("/api/v1/groups/{group}/baseline");
+    let read = Some(reader.token.expose().as_str());
+    let write = Some(writer.token.expose().as_str());
+    let get = |g, d, t, view| {
+        call(
+            Method::GET,
+            format!("/api/v1/groups/{g}/baseline/drift/{d}{view}"),
+            t,
+            Value::Null,
+        )
+    };
+    let assign = |baseline_id, mode| {
+        call(
+            Method::PUT,
+            path.clone(),
+            write,
+            json!({"baseline_id":baseline_id,"target_arch":"x64","mode":mode}),
+        )
+    };
+    for view in ["", "?view=pdf"] {
+        assert_eq!(
+            get(group, device.0, read, view).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        assign(capture.id, "reference_only").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, result, _) = get(group, device.0, read, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["drift"]["missing_unknown"], true);
+    assert_eq!(result["drift"]["missing"], 0);
+    let (status, _, empty) = get(group, device.0, read, "?view=pdf").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(empty.starts_with(b"%PDF-"));
+    if inspect_pdf {
+        let file = f.dir.join("empty.pdf");
+        std::fs::write(&file, empty).unwrap();
+        let pages = pdf_text(&file);
+        assert!(pages.contains("No findings or execution mismatches."));
+        assert!(pages.contains("missing files could not be assessed"));
+    }
+
+    let empty = InventoryBatch {
+        generation: 1,
+        seq: 1,
+        kind: BatchKind::Snapshot { final_batch: true },
+        entries: BoundedVec::new(vec![]).unwrap(),
+    };
+    assert!(
+        dev.inventory
+            .apply_batch(tenant, device, &empty, now)
+            .await
+            .unwrap()
+            .complete
+    );
+    let mut next = baseline(0x102, 2);
+    next.entries.truncate(1);
+    next.digest = digest(&next.entries);
+    dev.baselines.save(tenant, &next).await.unwrap();
+    let (status, result, _) = get(group, device.0, read, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["baseline"]["id"], json!(capture.id));
+    assert_eq!(result["drift"]["device"], json!(device));
+    assert_eq!(result["drift"]["missing"], 2);
+    assert_eq!(result["drift"]["missing_unknown"], false);
+    let (status, _, pdf) = get(group, device.0, read, "?view=pdf").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert_eq!(pdf, get(group, device.0, read, "?view=pdf").await.2);
+    assert_eq!(
+        pdf,
+        get(
+            group,
+            device.0,
+            Some(tenant_reader.token.expose()),
+            "?view=pdf"
+        )
+        .await
+        .2
+    );
+    if inspect_pdf {
+        let file = f.dir.join("drift.pdf");
+        std::fs::write(&file, pdf).unwrap();
+        let text = pdf_text(&file);
+        assert!(text.matches("Baseline drift report").count() >= 2);
+        let joined: String = text
+            .lines()
+            .filter(|l| !l.contains("Baseline drift report") && !l.trim().starts_with("Page "))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert!(joined.contains(capture.entries[0].path.as_deref().unwrap()));
+        for expected in [
+            capture.id.to_string(),
+            capture.digest.to_string(),
+            device.0.to_string(),
+            capture.entries[1].sha256.to_string(),
+        ] {
+            assert!(text.contains(&expected), "missing {expected}");
+        }
+        let raster = Command::new("pdftoppm")
+            .args([
+                "-f",
+                "2",
+                "-l",
+                "2",
+                "-singlefile",
+                "-r",
+                "72",
+                "-x",
+                "35",
+                "-y",
+                "62",
+                "-W",
+                "530",
+                "-H",
+                "580",
+                "-gray",
+            ])
+            .arg(file)
+            .arg(f.dir.join("render"))
+            .output()
+            .unwrap();
+        assert!(raster.status.success() && raster.stderr.is_empty());
+        let pixels = std::fs::read(f.dir.join("render.pgm")).unwrap();
+        assert!(pixels.starts_with(b"P5") && pixels.iter().filter(|b| **b < 128).count() > 100);
+    }
+    if inspect_pdf {
+        for (target, device_count) in [(group, 1), (uid(99), 0)] {
+            let (status, definition, _) = call(Method::POST, "/dev/v1/drift/reports".into(), None,
+                json!({"name":"PDF test", "target":{"kind":"group", "group":target},
+                       "reference":{"kind":"baseline", "id":capture.id}, "thresholds":{"total":{"drift":1}}})).await;
+            assert_eq!(status, StatusCode::CREATED, "{definition}");
+            let root = format!(
+                "/dev/v1/drift/reports/{}",
+                definition["id"].as_str().unwrap()
+            );
+            let (status, run, _) =
+                call(Method::POST, format!("{root}/run"), None, Value::Null).await;
+            assert_eq!(status, StatusCode::CREATED, "{run}");
+            assert_eq!(run["devices"].as_array().unwrap().len(), device_count);
+            let (status, _, pdf) = call(
+                Method::GET,
+                format!("{root}/latest?view=pdf"),
+                None,
+                Value::Null,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let file = f.dir.join("saved.pdf");
+            std::fs::write(&file, pdf).unwrap();
+            let text = pdf_text(&file);
+            assert!(text.contains(run["id"].as_str().unwrap()));
+            if device_count == 0 {
+                assert!(text.contains("No devices in this run."));
+            } else {
+                assert!(text.contains(&device.0.to_string()) && text.contains("Alert: Total"));
+                assert!(
+                    !text.contains(&uid(31).to_string()) && !text.contains(&uid(32).to_string())
+                );
+            }
+        }
+    }
+    for view in ["", "?view=pdf"] {
+        for d in [31, 32, 33, 34] {
+            assert_eq!(
+                get(group, uid(d), read, view).await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            get(group, device.0, None, view).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            get(group, device.0, write, view).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            get(sibling, device.0, read, view).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            get(group, device.0, Some(other_reader.token.expose()), view)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        assign(next.id, "reference_only").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, result, _) = get(group, device.0, read, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["baseline"]["id"], json!(next.id));
+    assert_eq!(result["drift"]["missing"], 1);
+    dev.store.add_device(DeviceRecord {
+        group: sibling,
+        ..member.clone()
+    });
+    for view in ["", "?view=pdf"] {
+        assert_eq!(
+            get(group, device.0, read, view).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    dev.store.add_device(member);
+    assert_eq!(
+        assign(capture.id, "trust_source").await.0,
+        StatusCode::NO_CONTENT
+    );
+    for view in ["", "?view=pdf"] {
+        assert_eq!(
+            get(group, device.0, read, view).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    db.close().await;
+}
+
+fn pdf_text(path: &Path) -> String {
+    let parsed = Command::new("pdftotext")
+        .arg("-layout")
+        .arg(path)
+        .arg("-")
+        .output()
+        .unwrap();
+    assert!(
+        parsed.status.success() && parsed.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&parsed.stderr)
+    );
+    String::from_utf8(parsed.stdout).unwrap()
+}
+
+#[path = "postgres/baseline_transfer.rs"]
+mod baseline_transfer;
+
+#[path = "postgres/baseline_http.rs"]
+mod baseline_http;
+
+#[path = "postgres/clone_drift.rs"]
+mod clone_drift;
+
+#[path = "postgres/trust_source.rs"]
+mod trust_source;
+
+#[path = "postgres/inbox_ticket.rs"]
+mod inbox_ticket;
+
+#[path = "postgres/group_enforcement.rs"]
+mod group_enforcement;
+
+#[path = "postgres/authored_match.rs"]
+mod authored_match;

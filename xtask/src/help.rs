@@ -71,8 +71,8 @@ mod tests {
     #[test]
     fn every_command_help_is_snapshotted() {
         let paths = command_paths();
-        // The top level, 33 commands and 20 sub-commands.
-        assert_eq!(paths.len(), 55, "{paths:?}");
+        // The top level, 34 commands and 27 sub-commands.
+        assert_eq!(paths.len(), 62, "{paths:?}");
         for path in paths {
             let name = if path.is_empty() {
                 "help".to_owned()
@@ -104,6 +104,7 @@ mod tests {
             &["check-deps"],
             &["check-fuzz-locks"],
             &["check-manifests"],
+            &["check-secrets"],
             &["check-supply-chain"],
             &["check-testdata"],
             &["check-unsafe"],
@@ -128,6 +129,43 @@ mod tests {
                 "target/dist/next",
                 "--out",
                 "target/vm-results/hosted",
+            ],
+            &[
+                "vm",
+                "image",
+                "build",
+                "--os",
+                "win11-24h2",
+                "--arch",
+                "x64",
+                "--iso",
+                "win11.iso",
+                "--test-signing",
+            ],
+            &["vm", "image", "list"],
+            &["vm", "image", "delete", "win11-24h2-x64"],
+            &[
+                "vm",
+                "test",
+                "--scenario",
+                "block-unsigned-exe-in-temp-standard-user",
+                "--os",
+                "win11-24h2",
+                "--arch",
+                "x64",
+                "--jobs",
+                "2",
+                "--keep",
+            ],
+            &[
+                "vm",
+                "matrix",
+                "--profile",
+                "e8-ml2",
+                "--os",
+                "win11-24h2",
+                "--arch",
+                "x64",
             ],
             &["e2e"],
             &["gen-fileid-fixtures", "--require-osquery"],

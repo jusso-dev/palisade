@@ -1,0 +1,2 @@
+# Keep the frozen cohort digest portable across Windows and offline replay hosts.
+crates/palisade-server/tests/fixtures/recommend/hosted-cohort.json text eol=lf

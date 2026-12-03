@@ -23,8 +23,9 @@ use super::checkin::{self, Round};
 use super::enrol::EnrolError;
 use super::events::LiveEventUploader;
 use super::inventory::{InventorySource, InventorySync};
+use super::network::NetworkMonitor;
 use super::repo::FileAccess;
-use super::{CommsConfig, StartError, context, device_facts, load_or_enrol, run};
+use super::{CommsConfig, StartError, context, device_facts_with_roles, load_or_enrol, run};
 use crate::mode::ModeController;
 use crate::policy_cache::{PolicyCache, Protector, SharedTrust};
 use crate::subsystem::{
@@ -36,12 +37,17 @@ use crate::tamper::Guard;
 /// one).
 pub type ProtectorFactory = Box<dyn Fn() -> std::io::Result<Box<dyn Protector>> + Send + Sync>;
 
+/// Observer invoked for each cryptographically verified signed server command (#62).
+pub type CommandHandler =
+    Arc<dyn Fn(&palisade_proto::comms::commands::CommandPayload) + Send + Sync>;
+
 /// The comms subsystem.
 pub struct CommsSubsystem {
     #[cfg(windows)]
     native: Option<Arc<crate::eventlog::reconcile::windows::Probe>>,
     config: CommsConfig,
-    protector: ProtectorFactory,
+    diagnostics_config: crate::config::LoadedConfig,
+    protector: Arc<dyn Fn() -> std::io::Result<Box<dyn Protector>> + Send + Sync>,
     clock: Arc<dyn Clock + Send + Sync>,
     hostname: String,
     trust: Option<SharedTrust>,
@@ -54,7 +60,7 @@ pub struct CommsSubsystem {
     mode: Option<Arc<ModeController>>,
     files: Option<Arc<dyn FileAccess>>,
     inventory: Option<Arc<dyn InventorySource>>,
-    template_inventory: Mutex<Option<super::inventory::InventoryListing>>,
+    template_inventory: Mutex<Option<(std::path::PathBuf, super::inventory::InventoryListing)>>,
     /// The cache whose state the health report describes (#67). Read
     /// only: bundles are delivered to [`Self::cache`].
     reported: Option<Arc<PolicyCache>>,
@@ -62,6 +68,9 @@ pub struct CommsSubsystem {
     event_uploader: Option<LiveEventUploader>,
     guard: Option<Arc<Guard>>,
     server_time: Option<Arc<dyn Fn(Timestamp) + Send + Sync>>,
+    role_detector: Arc<dyn crate::profile::ServerRoleDetector>,
+    network_monitor: Option<Arc<dyn NetworkMonitor>>,
+    command_handler: Option<CommandHandler>,
     health: Mutex<Health>,
 }
 
@@ -90,7 +99,8 @@ impl CommsSubsystem {
             #[cfg(windows)]
             native: None,
             config,
-            protector,
+            diagnostics_config: Default::default(),
+            protector: protector.into(),
             clock,
             hostname,
             trust: None,
@@ -107,6 +117,9 @@ impl CommsSubsystem {
             event_uploader: None,
             guard: None,
             server_time: None,
+            role_detector: Arc::new(crate::profile::PlatformServerRoleDetector),
+            network_monitor: None,
+            command_handler: None,
             health: Mutex::new(Health::Degraded("not checked in yet".into())),
         }
     }
@@ -146,11 +159,9 @@ impl CommsSubsystem {
         // the inherited inventory database while it still describes the sealed
         // image, before the local journal adds the clone's changes.
         #[cfg(windows)]
-        if crate::image::DeviceBinding::installed(&self.config.data_dir).registered_first_boot() {
-            match source.snapshot() {
-                Ok(listing) => self.template_inventory = Mutex::new(Some(listing)),
-                Err(reason) => tracing::warn!(%reason, "cannot read template inventory"),
-            }
+        {
+            let binding = crate::image::DeviceBinding::installed(&self.config.data_dir);
+            self.template_inventory = Mutex::new(capture_template(&binding, source.as_ref()));
         }
         self.inventory = Some(source);
         self
@@ -169,7 +180,36 @@ impl CommsSubsystem {
     /// its status in check-in health (#61, #451).
     #[must_use]
     pub fn with_enrolling_cache(mut self, cache: Arc<PolicyCache>) -> Self {
+        #[cfg(windows)]
+        Self::hold_registered_clone(
+            &cache,
+            &crate::image::DeviceBinding::installed(&self.config.data_dir),
+            self.policy_settings.enforcement_strategy,
+        );
         self.enrolling_cache = Some(cache);
+        self
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn hold_registered_clone(
+        cache: &PolicyCache,
+        binding: &crate::image::DeviceBinding,
+        enforcement: crate::policy_cache::Enforcement,
+    ) {
+        if matches!(
+            binding.origin(),
+            Ok(Some(palisade_proto::comms::ImageOrigin::Template(_))) | Err(_)
+        ) {
+            // The policy worker can start before the enrolment worker. Never
+            // expose first-install audit while this clone awaits its own cache.
+            cache.storage_failed(enforcement);
+        }
+    }
+
+    /// Uses the host's install-time configuration and tenant support recipient.
+    #[must_use]
+    pub fn with_diagnostics_config(mut self, loaded: crate::config::LoadedConfig) -> Self {
+        self.diagnostics_config = loaded;
         self
     }
 
@@ -233,6 +273,33 @@ impl CommsSubsystem {
         self
     }
 
+    /// Uses `detector` to report installed Windows Server roles at enrolment
+    /// and check-in (#68).
+    #[must_use]
+    pub fn with_role_detector(
+        mut self,
+        detector: Arc<dyn crate::profile::ServerRoleDetector>,
+    ) -> Self {
+        self.role_detector = detector;
+        self
+    }
+
+    /// Overrides the [`NetworkMonitor`] used for network-location classification
+    /// and interface-change check-in nudges (#62).
+    #[must_use]
+    pub fn with_network_monitor(mut self, monitor: Arc<dyn NetworkMonitor>) -> Self {
+        self.network_monitor = Some(monitor);
+        self
+    }
+
+    /// Observes every cryptographically verified signed server command executed
+    /// during `GetCommands` / `AckCommands` sync (#62).
+    #[must_use]
+    pub fn with_command_handler(mut self, handler: CommandHandler) -> Self {
+        self.command_handler = Some(handler);
+        self
+    }
+
     #[cfg(windows)]
     pub(crate) fn with_native(
         mut self,
@@ -280,8 +347,9 @@ impl CommsSubsystem {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = health;
     }
 
-    async fn start(&self) -> Result<checkin::CheckInContext, StartError> {
-        let facts = device_facts(&self.hostname)
+    pub(super) async fn start(&self) -> Result<checkin::CheckInContext, StartError> {
+        let roles = self.role_detector.detect_roles();
+        let facts = device_facts_with_roles(&self.hostname, &roles)
             .ok_or_else(|| StartError::BadIdentity("the device facts are invalid".to_owned()))?;
         let protector = (self.protector)().map_err(StartError::Identity)?;
         let (identity, store) = load_or_enrol(&self.config, protector, facts, self.now()).await?;
@@ -293,44 +361,31 @@ impl CommsSubsystem {
             self.cache.clone(),
             self.now(),
         )?;
+        if let Some(mode) = &self.mode {
+            mode.set_enrolled_identity(&identity);
+        }
+        ctx.role_detector = Arc::clone(&self.role_detector);
         if ctx.cache.is_none()
             && let Some(cache) = self.enrolling_cache.clone()
         {
-            let record_protector = (self.protector)().map_err(StartError::Identity)?;
-            let cache_protector = (self.protector)().map_err(StartError::Identity)?;
+            let protector = Arc::clone(&self.protector);
             let encrypt_cache = self.encrypt_cache;
             let policy = self.policy_settings;
             let data_dir = self.config.data_dir.clone();
-            let target = palisade_proto::policy_bundle::Target {
-                tenant: identity.tenant,
-                scope: palisade_proto::policy_bundle::Scope::Group(identity.group),
-            };
+            let owner = crate::policy_cache::PolicyOwner::from(&identity);
             let trust = Arc::clone(&ctx.trust);
             let attach_cache = Arc::clone(&cache);
             let now = self.now();
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                let key = crate::tamper::keys::record_key(&data_dir, record_protector.as_ref())?;
-                let store = crate::policy_cache::PolicyStore::for_enrolment(
-                    &data_dir.join("policy"),
+                let setup = crate::policy_cache::CacheSetup::installed(
+                    &data_dir,
+                    owner,
+                    trust,
+                    policy,
                     encrypt_cache,
-                    cache_protector,
+                    Arc::clone(attach_cache.events()),
+                    protector.as_ref(),
                 )?;
-                let records = Box::new(crate::policy_cache::ProtectedRecordStore::for_enrolment(
-                    &data_dir.join("record"),
-                    record_protector,
-                )?);
-                let setup = crate::policy_cache::CacheSetup {
-                    target,
-                    store,
-                    records,
-                    key,
-                    verifier: Box::new(crate::policy_cache::SignedEnvelopes::new(trust)),
-                    facts: crate::policy_cache::AgentFacts::installed(policy.enforcement_strategy),
-                    events: Arc::clone(attach_cache.events()),
-                    mode: policy.effective_mode(),
-                    stale_after: policy.stale_after(),
-                    engine: palisade_policy::engine::EngineConfig::default(),
-                };
                 let report = attach_cache.attach(setup, now);
                 tracing::info!(
                     event = "policy.cache.attached",
@@ -347,33 +402,110 @@ impl CommsSubsystem {
         }
         ctx.mode = self.mode.clone();
         ctx.guard = self.guard.clone();
+        if let Some(running) =
+            palisade_proto::update::AgentVersion::running(env!("CARGO_PKG_VERSION"))
+        {
+            let mut mgr = crate::update::UpdateManager::new(
+                &self.config.data_dir,
+                identity.device,
+                running,
+                Arc::clone(&self.clock),
+            )
+            .with_recovery(
+                identity.tenant,
+                ctx.trust.clone(),
+                (self.protector)().map_err(StartError::Identity)?,
+            );
+            if let Ok(current_exe) = std::env::current_exe()
+                && let Some(dir) = current_exe.parent()
+            {
+                let helper_name = if cfg!(windows) {
+                    "palisade-updater.exe"
+                } else {
+                    "palisade-updater"
+                };
+                let helper_exe = dir.join(helper_name);
+                if helper_exe.is_file() {
+                    let pin = crate::update::PublisherPin::by_cn("Palisade Project");
+                    let commit_secs =
+                        u32::try_from(mgr.policy().commit_timeout.as_secs()).unwrap_or(600);
+                    mgr =
+                        mgr.with_installer(Box::new(crate::update::HelperLauncherInstaller::new(
+                            &self.config.data_dir,
+                            helper_exe,
+                            running,
+                            pin,
+                            commit_secs,
+                        )));
+                }
+            }
+            mgr.check_external_update_at_startup(self.now());
+            ctx.update = Some(mgr);
+        }
         if let Some(sink) = self.server_time.clone() {
             ctx.on_server_time = Some(Box::new(move |ts| sink(ts)));
+        }
+        if let Some(monitor) = self.network_monitor.clone() {
+            ctx.network_monitor = Some(monitor);
+        }
+        if let Some(handler) = self.command_handler.clone() {
+            ctx.on_command = Some(Box::new(move |cmd| handler(cmd)));
         }
         ctx.configure_uploads();
         if let Some(uploader) = &self.event_uploader {
             uploader.attach(ctx.client.clone(), tokio::runtime::Handle::current());
         }
-        if let (Some(repo), Some(files)) = (ctx.repo.as_mut(), self.files.clone()) {
-            repo.set_files(Box::new(files));
+        if let Some(repo) = ctx.repo.as_mut() {
+            if let Some(files) = self.files.clone() {
+                repo.set_files(Box::new(files));
+            }
+            let data_dir = Some(self.config.data_dir.clone());
+            let log_dir = crate::config::log_dir().ok().flatten();
+            let collector = Arc::new(
+                crate::admin::bundle_collect::AgentDiagnosticsCollector::new(
+                    self.diagnostics_config.clone(),
+                    identity.tenant,
+                    data_dir.clone(),
+                    log_dir,
+                    Arc::new(crate::admin::bundle_collect::LocalPlatformCollector { data_dir }),
+                    Arc::clone(&self.clock),
+                    |k| std::env::var(k).ok(),
+                ),
+            );
+            repo.set_diagnostics(collector);
         }
         if let Some(source) = self.inventory.clone() {
             // Seed a fresh monotonic generation from the current clock so a
             // restarted agent never reuses a prior snapshot generation after
             // losing in-memory upload state (#480).
             let gen_seed = u64::try_from(self.now().unix_micros()).unwrap_or(1).max(1);
-            let mut sync = InventorySync::new(source).with_initial_generation(gen_seed);
-            if let Some(template) = self
+            let captured = self
                 .template_inventory
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
-                sync = sync.with_template(template);
-            }
-            ctx.inventory = Some(sync);
+                .take();
+            ctx.inventory = Some(
+                InventorySync::new(source)
+                    .with_initial_generation(gen_seed)
+                    .with_captured_template(captured),
+            );
         }
         Ok(ctx)
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn capture_template(
+    binding: &crate::image::DeviceBinding,
+    source: &dyn InventorySource,
+) -> Option<(std::path::PathBuf, super::inventory::InventoryListing)> {
+    let marker = binding.pending_template_inventory()?;
+    match source.snapshot() {
+        Ok(listing) => Some((marker, listing)),
+        Err(reason) => {
+            tracing::warn!(%reason, "cannot read template inventory");
+            None
+        }
     }
 }
 
