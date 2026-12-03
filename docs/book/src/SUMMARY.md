@@ -200,6 +200,7 @@
     - [Developing on Windows](../../dev/windows.md)
     - [Developing on Linux and other desktop OS](../../dev/unix.md)
     - [Testing](../../testing.md)
+    - [Core engine performance report](../../performance-report.md)
     - [Continuous integration](../../ci.md)
     - [Packaging](../../packaging.md)
     - [Releasing](../../releasing.md)

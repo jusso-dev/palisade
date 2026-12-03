@@ -52,7 +52,7 @@ pub enum Asn1ErrorKind {
     LengthTooLarge,
     /// Multi-octet (high) tag number.
     HighTagNumber,
-    /// Constructed elements nested past [`MAX_DEPTH`].
+    /// Constructed elements nested past `MAX_DEPTH` (64).
     TooDeep,
     /// Found a different tag than required.
     UnexpectedTag {
