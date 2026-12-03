@@ -301,7 +301,7 @@ fn identity_record(
     r
 }
 
-/// Computes the tagged `APPX` digest blob (`AXPC`/`AXCD`/`AXCT`/`AXBM`[/`AXCI`]) under `alg`.
+/// Computes the tagged `APPX` digest blob (`AXPC`/`AXCD`/`AXCT`/`AXBM`, optionally `AXCI`) under `alg`.
 #[must_use]
 pub fn signed_digest(archive: &Archive<'_>, alg: DigestAlgorithm) -> Option<Vec<u8>> {
     signed_digest_checked(archive, alg).ok().flatten()
