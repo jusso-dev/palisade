@@ -1,13 +1,5 @@
-//! Certificate parsing, chain building, signer trust and identity tests
-//! (#49).
-//!
-//! The certificates in `fixtures/chain` were made by `generate.sh` there,
-//! with throwaway test CAs. `expected.txt` holds reference values for each
-//! one (thumbprints, TBS hashes, serial), computed by Python's hashlib from
-//! the DER, independently of this crate.
+//! Certificate parsing, chain building, signer trust, and identity tests (#49).
 
-// Test code: helpers may unwrap or index, since a failure should fail
-// loudly.
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
@@ -20,14 +12,16 @@ use std::collections::HashMap;
 
 use common::*;
 use palisade_fileid::authenticode::{
-    AnchorSource, AttributeKind, CertOrigin, CertSummary, CertificateError, CertificatePin,
-    ChainIssue, ChainPath, Curve, DigestAlgorithm, IdentityIssue, KeyAlgorithm, MAX_CHAIN_LENGTH,
+    AnchorSource, Asn1Error, Asn1ErrorKind, AttributeKind, CertOrigin, CertSummary,
+    CertificateError, CertificatePin, ChainIssue, ChainPath, ChainReport, Curve, DigestAlgorithm,
+    Eku, IdentityIssue, KeyAlgorithm, MAX_CHAIN_ISSUES, MAX_CHAIN_LENGTH,
     MAX_EMBEDDED_CERTIFICATES, NameSource, ObjectId, OsRuleRoot, PackagePublisherError,
-    SignatureAlgorithm, SignatureReport, TrustConfig, UntrustedReason, VerifyOptions, build_chain,
-    eku, evaluate_trust, verify_pe,
+    RevocationSet, SignatureAlgorithm, SignatureInfo, SignatureReport, TrustConfig,
+    UntrustedReason, ValidityContext, ValidityPolicy, VerifyOptions, build_chain, eku,
+    evaluate_trust, evaluate_validity, verify_pe,
 };
 use palisade_fileid::pe;
-use palisade_fileid::pe::version::{FileVersionQuad, VersionField};
+use palisade_fileid::pe::version::{FileVersionQuad, VersionField, VersionInfo};
 use proptest::prelude::*;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chain");
@@ -35,37 +29,43 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chai
 fn der(name: &str) -> Vec<u8> {
     std::fs::read(format!("{FIXTURES}/{name}.der")).unwrap()
 }
-
+fn p7(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{FIXTURES}/{name}.p7")).unwrap()
+}
 fn cert(name: &str) -> CertSummary {
     CertSummary::from_der(&der(name)).unwrap()
 }
+fn chain_of(names: &[&str]) -> Vec<Vec<u8>> {
+    names.iter().map(|n| der(n)).collect()
+}
+fn find(der: &[u8], needle: &[u8]) -> usize {
+    der.windows(needle.len()).position(|w| w == needle).unwrap()
+}
 
-/// `name -> [sha1, sha256, tbs under own digest, tbs sha256, serial]`.
 fn expected() -> HashMap<String, Vec<String>> {
     std::fs::read_to_string(format!("{FIXTURES}/expected.txt"))
         .unwrap()
         .lines()
         .map(|line| {
             let mut parts = line.split(' ').map(str::to_owned);
-            let name = parts.next().unwrap();
-            (name, parts.collect())
+            (parts.next().unwrap(), parts.collect())
         })
         .collect()
 }
 
 fn config(anchors: &[&str]) -> TrustConfig {
-    let mut config = TrustConfig::new();
+    let mut cfg = TrustConfig::new();
     for a in anchors {
-        config.add_anchor(*a, &der(a)).unwrap();
+        cfg.add_anchor(*a, &der(a)).unwrap();
     }
-    config
+    cfg
 }
 
-fn chain_of(names: &[&str]) -> Vec<Vec<u8>> {
-    names.iter().map(|n| der(n)).collect()
+fn build(names: &[&str], anchors: &[&str]) -> ChainReport {
+    build_chain(&chain_of(names), 0, &config(anchors)).unwrap()
 }
 
-fn subjects(report: &palisade_fileid::authenticode::ChainReport, path: &ChainPath) -> Vec<String> {
+fn subjects(report: &ChainReport, path: &ChainPath) -> Vec<String> {
     path.certs
         .iter()
         .map(|i| {
@@ -79,24 +79,199 @@ fn subjects(report: &palisade_fileid::authenticode::ChainReport, path: &ChainPat
         .collect()
 }
 
-// --- Certificate attributes. -----------------------------------------------
-
-#[test]
-fn thumbprints_tbs_hashes_and_serials_match_independent_values() {
-    let expected = expected();
-    assert!(expected.len() >= 40, "{}", expected.len());
-    for (name, values) in &expected {
-        let c = cert(name);
-        assert_eq!(c.sha1_thumbprint, values[0], "{name}");
-        assert_eq!(c.sha256_thumbprint, values[1], "{name}");
-        assert_eq!(c.tbs_hash.as_deref(), Some(values[2].as_str()), "{name}");
-        assert_eq!(c.tbs_hash_sha256, values[3], "{name}");
-        assert_eq!(c.serial, values[4], "{name}");
+fn header(der: &[u8], at: usize) -> (usize, usize) {
+    let first = der[at + 1];
+    if first < 0x80 {
+        (2, first as usize)
+    } else {
+        let n = (first & 0x7f) as usize;
+        (
+            2 + n,
+            der[at + 2..at + 2 + n]
+                .iter()
+                .fold(0_usize, |a, b| (a << 8) | *b as usize),
+        )
     }
 }
 
+fn encode_len(len: usize) -> Vec<u8> {
+    if len < 0x80 {
+        vec![len as u8]
+    } else {
+        let bytes: Vec<u8> = len
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|b| *b == 0)
+            .collect();
+        [vec![0x80 | bytes.len() as u8], bytes].concat()
+    }
+}
+
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    [vec![tag], encode_len(content.len()), content.to_vec()].concat()
+}
+
+fn tbs_parts(cert_der: &[u8]) -> (Vec<Vec<u8>>, usize) {
+    let (h, _) = header(cert_der, 0);
+    let (th, tl) = header(cert_der, h);
+    let (mut kids, mut at) = (Vec::new(), h + th);
+    while at < h + th + tl {
+        let (kh, kl) = header(cert_der, at);
+        kids.push(cert_der[at..at + kh + kl].to_vec());
+        at += kh + kl;
+    }
+    (kids, h + th + tl)
+}
+
+fn with_extra_extension(template: &[u8], extension: &[u8]) -> Vec<u8> {
+    let (mut kids, rest_at) = tbs_parts(template);
+    let last = kids.last_mut().unwrap();
+    assert_eq!(last[0], 0xa3);
+    let (eh, _) = header(last, 0);
+    let (sh, sl) = header(last, eh);
+    *last = tlv(
+        0xa3,
+        &tlv(0x30, &[&last[eh + sh..eh + sh + sl], extension].concat()),
+    );
+    tlv(
+        0x30,
+        &[tlv(0x30, &kids.concat()).as_slice(), &template[rest_at..]].concat(),
+    )
+}
+
+fn clone_with_issuer(template: &[u8], issuer_from: &[u8], serial: u8) -> Vec<u8> {
+    let (mut kids, rest_at) = tbs_parts(template);
+    kids[1] = vec![0x02, 0x01, serial];
+    kids[3] = tbs_parts(issuer_from).0[5].clone();
+    tlv(
+        0x30,
+        &[tlv(0x30, &kids.concat()).as_slice(), &template[rest_at..]].concat(),
+    )
+}
+
+fn flip_sig_copies(base: &[u8], count: usize) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|i| {
+            let mut c = base.to_vec();
+            let at = c.len() - 1 - (i / 8);
+            c[at] ^= 1 << (i % 8);
+            c
+        })
+        .collect()
+}
+
+fn flip_modulus_copies(base: &[u8], count: usize) -> Vec<Vec<u8>> {
+    let modulus = find(base, &[0x02, 0x82, 0x01, 0x01, 0x00]) + 5;
+    (0..count)
+        .map(|i| {
+            let mut c = base.to_vec();
+            c[modulus + 8 + i / 8] ^= 1 << (i % 8);
+            c
+        })
+        .collect()
+}
+
+fn entry(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 16);
+    out.extend_from_slice(&(u32::try_from(data.len()).unwrap() + 8).to_le_bytes());
+    out.extend_from_slice(&0x0200_u16.to_le_bytes());
+    out.extend_from_slice(&2_u16.to_le_bytes());
+    out.extend_from_slice(data);
+    while out.len() % 8 != 0 {
+        out.push(0);
+    }
+    out
+}
+
+fn signed(blob: &[u8]) -> SignatureReport {
+    let img = PeBuilder {
+        certificate: Some(entry(blob)),
+        ..PeBuilder::default()
+    }
+    .build();
+    verify_pe(&img, &VerifyOptions::default()).unwrap()
+}
+
+fn version_info() -> VersionInfo {
+    let img = with_version(&VersionSpec {
+        fixed: Some(fixed_info((1, 2, 3, 4), (1, 2, 0, 0))),
+        tables: vec![("040904B0", all_standard_strings())],
+        translations: vec![(0x0409, 0x04b0)],
+    })
+    .build();
+    pe::parse(&img).unwrap().version_info.unwrap()
+}
+
+fn with_certs(
+    report: &SignatureReport,
+    certs: Vec<Vec<u8>>,
+    digest: DigestAlgorithm,
+    signer_digest: DigestAlgorithm,
+) -> SignatureInfo {
+    let mut sig = report.signatures[0].clone();
+    sig.certs_in_blob = certs;
+    sig.signer.as_mut().unwrap().signer_cert = 0;
+    sig.digest_alg = Some(digest);
+    sig.signer_digest_alg = Some(signer_digest);
+    sig
+}
+
+fn report_of(sigs: Vec<SignatureInfo>) -> SignatureReport {
+    let mut report = signed(&p7("leaf-inter-root"));
+    report.signatures = sigs
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut s)| {
+            s.index = i;
+            s
+        })
+        .collect();
+    report
+}
+
+fn decode_base64(text: &str) -> Vec<u8> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => 0,
+    };
+    let bytes: Vec<u8> = text.bytes().filter(|b| *b != b'=').collect();
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        let v = chunk.iter().enumerate().fold(0_u32, |acc, (i, c)| {
+            acc | (u32::from(val(*c)) << (18 - 6 * i))
+        });
+        for i in 0..chunk.len().saturating_sub(1) {
+            out.push((v >> (16 - 8 * i)) as u8);
+        }
+    }
+    out
+}
+
+// --- Certificate parsing, attributes, and exports. ---------------------------
+
 #[test]
-fn tbs_hash_uses_the_certificates_own_digest() {
+fn certificate_parsing_attributes_and_exports() {
+    // Independent thumbprints, TBS hashes, and serials.
+    let exp = expected();
+    assert!(exp.len() >= 40, "{}", exp.len());
+    for (name, v) in &exp {
+        let c = cert(name);
+        assert_eq!(
+            (
+                &c.sha1_thumbprint,
+                &c.sha256_thumbprint,
+                c.tbs_hash.as_deref(),
+                &c.tbs_hash_sha256,
+                &c.serial
+            ),
+            (&v[0], &v[1], Some(v[2].as_str()), &v[3], &v[4]),
+            "{name}"
+        );
+    }
     for (name, alg, len) in [
         ("leaf-sha1", DigestAlgorithm::Sha1, 40),
         ("leaf", DigestAlgorithm::Sha256, 64),
@@ -105,32 +280,39 @@ fn tbs_hash_uses_the_certificates_own_digest() {
         ("ecc-leaf", DigestAlgorithm::Sha384, 96),
     ] {
         let c = cert(name);
-        assert_eq!(c.tbs_hash_alg, Some(alg), "{name}");
-        assert_eq!(c.tbs_hash.unwrap().len(), len, "{name}");
-        assert_eq!(c.tbs_hash_sha256.len(), 64, "{name}");
+        assert_eq!(
+            (
+                c.tbs_hash_alg,
+                c.tbs_hash.unwrap().len(),
+                c.tbs_hash_sha256.len()
+            ),
+            (Some(alg), len, 64),
+            "{name}"
+        );
     }
-}
 
-#[test]
-fn rich_leaf_attributes() {
+    // Rich leaf attributes, canonical DN, extensions, PEM, and JSON export.
     let c = cert("leaf");
-    assert_eq!(c.version, 3);
     assert_eq!(
-        c.sig_alg,
-        SignatureAlgorithm::RsaPkcs1(DigestAlgorithm::Sha256)
-    );
-    assert_eq!(
-        (c.public_key_alg.clone(), c.key_bits),
-        (KeyAlgorithm::Rsa, Some(2048))
+        (
+            c.version,
+            &c.sig_alg,
+            &c.public_key_alg,
+            c.key_bits,
+            c.is_self_signed
+        ),
+        (
+            3,
+            &SignatureAlgorithm::RsaPkcs1(DigestAlgorithm::Sha256),
+            &KeyAlgorithm::Rsa,
+            Some(2048),
+            false
+        )
     );
     assert!(c.not_before < c.not_after);
-    assert!(!c.is_self_signed);
-
-    // Subject: ordered RDNs, typed components, canonical rendering.
     let s = &c.subject;
-    let order: Vec<Option<AttributeKind>> = s.attributes().map(|a| a.kind).collect();
     assert_eq!(
-        order,
+        s.attributes().map(|a| a.kind).collect::<Vec<_>>(),
         [
             AttributeKind::Country,
             AttributeKind::State,
@@ -145,19 +327,21 @@ fn rich_leaf_attributes() {
         ]
         .map(Some)
     );
-    assert_eq!(s.common_name(), Some("Palisade Test Publisher"));
-    assert_eq!(s.organization(), Some("Palisade Tests, Pty"));
-    let value = |k| s.first(k).unwrap().value.as_str();
-    assert_eq!(value(AttributeKind::Locality), "Melbourne");
-    assert_eq!(value(AttributeKind::State), "Victoria");
-    assert_eq!(value(AttributeKind::Country), "AU");
-    assert_eq!(value(AttributeKind::Email), "signing@example.test");
-    assert_eq!(value(AttributeKind::SerialNumber), "12345");
     assert_eq!(
-        value(AttributeKind::BusinessCategory),
-        "Private Organization"
+        (s.common_name(), s.organization()),
+        (Some("Palisade Test Publisher"), Some("Palisade Tests, Pty"))
     );
-    assert_eq!(value(AttributeKind::JurisdictionCountry), "AU");
+    for (k, want) in [
+        (AttributeKind::Locality, "Melbourne"),
+        (AttributeKind::State, "Victoria"),
+        (AttributeKind::Country, "AU"),
+        (AttributeKind::Email, "signing@example.test"),
+        (AttributeKind::SerialNumber, "12345"),
+        (AttributeKind::BusinessCategory, "Private Organization"),
+        (AttributeKind::JurisdictionCountry, "AU"),
+    ] {
+        assert_eq!(s.first(k).unwrap().value.as_str(), want);
+    }
     assert_eq!(
         s.canonical,
         "OID.1.3.6.1.4.1.311.60.2.1.3=AU, OID.2.5.4.15=Private Organization, \
@@ -165,13 +349,12 @@ fn rich_leaf_attributes() {
          O=\"Palisade Tests, Pty\", L=Melbourne, S=Victoria, C=AU"
     );
     assert_eq!(s.to_string(), s.canonical);
-    // The raw DER is kept, and is what the issuer field of a child matches.
-    assert_eq!(cert("leaf").issuer.der, cert("inter").subject.der);
-    assert_eq!(c.issuer.canonical, "CN=Palisade Chain CA, O=Palisade Tests");
-
-    // Extensions.
-    let bc = c.basic_constraints.unwrap();
-    assert!(!bc.ca);
+    let inter = cert("inter");
+    assert_eq!(
+        (&c.issuer.der, c.issuer.canonical.as_str()),
+        (&inter.subject.der, "CN=Palisade Chain CA, O=Palisade Tests")
+    );
+    assert!(!c.basic_constraints.unwrap().ca);
     assert_eq!(
         c.key_usage.unwrap().names().collect::<Vec<_>>(),
         ["digital_signature", "non_repudiation"]
@@ -198,8 +381,7 @@ fn rich_leaf_attributes() {
             ("1.2.3.4.5.6".to_owned(), None),
         ]
     );
-    assert!(c.has_eku(&eku::LIFETIME_SIGNING.id()));
-    assert!(!c.has_eku(&eku::TIME_STAMPING.id()));
+    assert!(c.has_eku(&eku::LIFETIME_SIGNING.id()) && !c.has_eku(&eku::TIME_STAMPING.id()));
     assert_eq!(
         c.certificate_policies
             .iter()
@@ -208,76 +390,33 @@ fn rich_leaf_attributes() {
         ["1.2.3.4", "2.23.140.1.3"]
     );
     assert_eq!(
-        c.crl_distribution_points,
-        ["http://crl.example.test/ca.crl"]
+        (
+            &c.crl_distribution_points[..],
+            &c.ocsp_urls[..],
+            &c.ca_issuers_urls[..]
+        ),
+        (
+            &["http://crl.example.test/ca.crl".to_owned()][..],
+            &["http://ocsp.example.test".to_owned()][..],
+            &["http://ca.example.test/ca.crt".to_owned()][..]
+        )
     );
-    assert_eq!(c.ocsp_urls, ["http://ocsp.example.test"]);
-    assert_eq!(c.ca_issuers_urls, ["http://ca.example.test/ca.crt"]);
-    let inter = cert("inter");
-    assert_eq!(c.authority_key_id, inter.subject_key_id);
-    assert_eq!(c.subject_key_id.as_ref().unwrap().len(), 40);
-    assert!(c.unhandled_critical_extensions.is_empty());
-}
-
-#[test]
-fn ca_attributes_and_self_signed_roots() {
-    let inter = cert("inter");
-    let bc = inter.basic_constraints.unwrap();
-    assert!(bc.ca);
-    assert_eq!(bc.path_len, Some(0));
     assert_eq!(
-        inter.key_usage.unwrap().names().collect::<Vec<_>>(),
-        ["key_cert_sign", "crl_sign"]
+        (
+            &c.authority_key_id,
+            c.subject_key_id.as_ref().unwrap().len(),
+            c.unhandled_critical_extensions.is_empty()
+        ),
+        (&inter.subject_key_id, 40, true)
     );
-    assert_eq!(inter.extended_key_usage, None);
-    assert!(cert("root").is_self_signed);
-    assert!(cert("leaf-self-signed").is_self_signed);
-    assert!(cert("ecc-root").is_self_signed);
-    // Self-issued but not self-signed: same name, another key's signature.
-    assert!(!cert("cross-root").is_self_signed);
-    assert_eq!(cert("cross-root").subject.der, cert("root").subject.der);
-}
-
-#[test]
-fn ecc_and_other_key_types() {
-    let leaf = cert("ecc-leaf");
-    assert_eq!(leaf.public_key_alg, KeyAlgorithm::Ec(Curve::P256));
-    assert_eq!(leaf.key_bits, Some(256));
     assert_eq!(
-        leaf.sig_alg,
-        SignatureAlgorithm::Ecdsa(DigestAlgorithm::Sha384)
+        c.pem(),
+        std::fs::read_to_string(format!("{FIXTURES}/leaf.pem.txt")).unwrap()
     );
-    let root = cert("ecc-root");
-    assert_eq!(root.public_key_alg, KeyAlgorithm::Ec(Curve::P384));
-    // The #48 Ed25519 fixture.
-    let ed = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/authenticode/ed25519-leaf.der"
-    ))
-    .unwrap();
-    let ed = CertSummary::from_der(&ed).unwrap();
-    assert_eq!(ed.public_key_alg, KeyAlgorithm::Ed25519);
-}
 
-#[test]
-fn utf8_names_and_organization_only_subjects() {
-    let c = cert("leaf-o-only");
-    assert_eq!(c.subject.common_name(), None);
-    assert_eq!(c.subject.organization(), Some("Palisade Tésts"));
-    assert_eq!(c.subject.canonical, "O=Palisade Tésts, C=AU");
-}
-
-#[test]
-fn pem_export_matches_openssl() {
-    let pem = std::fs::read_to_string(format!("{FIXTURES}/leaf.pem.txt")).unwrap();
-    assert_eq!(cert("leaf").pem(), pem);
-}
-
-#[test]
-fn json_export_has_stable_field_names() {
-    let c = cert("leaf");
+    // JSON export stability.
     let json: serde_json::Value = serde_json::to_value(&c).unwrap();
-    let keys: Vec<&str> = json
+    let mut got: Vec<&str> = json
         .as_object()
         .unwrap()
         .keys()
@@ -312,99 +451,177 @@ fn json_export_has_stable_field_names() {
         "unhandled_critical_extensions",
         "der",
     ];
-    let mut got = keys.clone();
     got.sort_unstable();
     want.sort_unstable();
     assert_eq!(got, want);
     assert_eq!(json["sig_alg"], serde_json::json!({"rsa_pkcs1": "sha256"}));
-    assert_eq!(json["public_key_alg"], "rsa");
-    assert_eq!(json["tbs_hash_alg"], "sha256");
-    assert_eq!(json["subject"]["canonical"], c.subject.canonical);
+    assert_eq!(
+        (
+            &json["public_key_alg"],
+            &json["tbs_hash_alg"],
+            &json["subject"]["canonical"]
+        ),
+        (
+            &serde_json::json!("rsa"),
+            &serde_json::json!("sha256"),
+            &serde_json::json!(c.subject.canonical)
+        )
+    );
     assert_eq!(
         json["key_usage"],
         serde_json::json!(["digital_signature", "non_repudiation"])
     );
     assert_eq!(
         json["extended_key_usage"][0],
-        serde_json::json!({
-            "oid": "1.3.6.1.5.5.7.3.3",
-            "name": "Code Signing",
-            "os_policy_value": "01082B06010505070303",
-        })
+        serde_json::json!({"oid": "1.3.6.1.5.5.7.3.3", "name": "Code Signing", "os_policy_value": "01082B06010505070303"})
     );
-    assert_eq!(json["certificate_policies"][1], "2.23.140.1.3");
-    assert_eq!(json["subject"]["rdns"][0][0]["kind"], "country");
-    let pem_body: String = c
-        .pem()
-        .lines()
-        .filter(|l| !l.starts_with("-----"))
-        .collect();
-    assert_eq!(json["der"], pem_body);
-}
+    assert_eq!(
+        (
+            &json["certificate_policies"][1],
+            &json["subject"]["rdns"][0][0]["kind"]
+        ),
+        (
+            &serde_json::json!("2.23.140.1.3"),
+            &serde_json::json!("country")
+        )
+    );
+    assert_eq!(
+        json["der"],
+        c.pem()
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect::<String>()
+    );
 
-// --- Malformed certificates. -----------------------------------------------
+    // CA, self-signed, ECC, Ed25519, UTF-8 O-only, unhandled critical ext, EKU OS policy value.
+    let bc = inter.basic_constraints.unwrap();
+    assert_eq!(
+        (bc.ca, bc.path_len, inter.extended_key_usage.is_none()),
+        (true, Some(0), true)
+    );
+    assert_eq!(
+        inter.key_usage.unwrap().names().collect::<Vec<_>>(),
+        ["key_cert_sign", "crl_sign"]
+    );
+    assert!(
+        cert("root").is_self_signed
+            && cert("leaf-self-signed").is_self_signed
+            && cert("ecc-root").is_self_signed
+    );
+    assert!(
+        !cert("cross-root").is_self_signed
+            && cert("cross-root").subject.der == cert("root").subject.der
+    );
 
-/// Header length and content length of the element at `at`.
-fn header(der: &[u8], at: usize) -> (usize, usize) {
-    let first = der[at + 1];
-    if first < 0x80 {
-        (2, first as usize)
-    } else {
-        let n = (first & 0x7f) as usize;
-        let len = der[at + 2..at + 2 + n]
+    let ecc = cert("ecc-leaf");
+    assert_eq!(
+        (ecc.public_key_alg, ecc.key_bits, ecc.sig_alg),
+        (
+            KeyAlgorithm::Ec(Curve::P256),
+            Some(256),
+            SignatureAlgorithm::Ecdsa(DigestAlgorithm::Sha384)
+        )
+    );
+    assert_eq!(
+        cert("ecc-root").public_key_alg,
+        KeyAlgorithm::Ec(Curve::P384)
+    );
+    let ed_der = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/authenticode/ed25519-leaf.der"
+    ))
+    .unwrap();
+    assert_eq!(
+        CertSummary::from_der(&ed_der).unwrap().public_key_alg,
+        KeyAlgorithm::Ed25519
+    );
+
+    let o_only = cert("leaf-o-only");
+    assert_eq!(
+        (
+            o_only.subject.common_name(),
+            o_only.subject.organization(),
+            o_only.subject.canonical.as_str()
+        ),
+        (None, Some("Palisade Tésts"), "O=Palisade Tésts, C=AU")
+    );
+    assert_eq!(
+        cert("inter-name-constraints")
+            .unhandled_critical_extensions
             .iter()
-            .fold(0_usize, |a, b| (a << 8) | *b as usize);
-        (2 + n, len)
-    }
-}
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["2.5.29.30"]
+    );
 
-/// The offset of the first occurrence of `needle`.
-fn find(der: &[u8], needle: &[u8]) -> usize {
-    der.windows(needle.len()).position(|w| w == needle).unwrap()
+    let e = Eku::new(ObjectId::from_dotted("1.3.6.1.4.1.311.10.3.5").unwrap());
+    assert_eq!(
+        (e.name, e.os_policy_value().unwrap().as_str()),
+        (
+            Some("Hardware Driver Certification"),
+            "010A2B0601040182370A0305"
+        )
+    );
 }
 
 #[test]
-fn malformed_certificates_are_rejected() {
+fn malformed_and_v1_v2_certificates() {
     let good = der("leaf");
-    // Trailing data after the certificate.
+    let invalid_at = |offset| {
+        CertificateError::Asn1(Asn1Error {
+            kind: Asn1ErrorKind::InvalidValue,
+            offset,
+        })
+    };
+
     let mut trailing = good.clone();
     trailing.push(0);
     assert!(matches!(
         CertSummary::from_der(&trailing),
         Err(CertificateError::Asn1(_))
     ));
-    // Truncated.
-    assert!(
-        CertificateError::Asn1(palisade_fileid::authenticode::Asn1Error {
-            kind: palisade_fileid::authenticode::Asn1ErrorKind::Truncated,
+    assert_eq!(
+        CertSummary::from_der(&good[..good.len() - 1]).unwrap_err(),
+        CertificateError::Asn1(Asn1Error {
+            kind: Asn1ErrorKind::Truncated,
             offset: 0
-        }) == CertSummary::from_der(&good[..good.len() - 1]).unwrap_err()
-    );
-    // The leaf's keyUsage extension is critical: OID 2.5.29.15, then the
-    // `critical` BOOLEAN TRUE.
-    let ku_critical = find(&good, &[0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff]) + 5;
-    let invalid_at = |offset| {
-        CertificateError::Asn1(palisade_fileid::authenticode::Asn1Error {
-            kind: palisade_fileid::authenticode::Asn1ErrorKind::InvalidValue,
-            offset,
         })
-    };
-    // A `critical` BOOLEAN that is not DER (0x01 instead of 0xff).
-    let mut bad_bool = good.clone();
-    bad_bool[ku_critical + 2] = 0x01;
-    assert_eq!(
-        CertSummary::from_der(&bad_bool).unwrap_err(),
-        invalid_at(ku_critical)
     );
-    // `critical` explicitly FALSE: DER omits a DEFAULT value.
-    let mut explicit_false = good.clone();
-    explicit_false[ku_critical + 2] = 0x00;
-    assert_eq!(
-        CertSummary::from_der(&explicit_false).unwrap_err(),
-        invalid_at(ku_critical)
-    );
-    // basicConstraints `cA` explicitly FALSE. `inter` encodes
-    // `SEQUENCE { cA TRUE, pathLen 0 }` inside the extension's OCTET STRING.
+
+    let ku_crit = find(&good, &[0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff]) + 5;
+    let ver = find(&good, &[0xa0, 0x03, 0x02, 0x01, 0x02]);
+    let policies = find(&good, &[0x06, 0x03, 0x55, 0x1d, 0x20]);
+    let sha256_rsa = [
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b,
+    ];
+    let outer_alg = good
+        .windows(sha256_rsa.len())
+        .rposition(|w| w == sha256_rsa)
+        .unwrap()
+        + sha256_rsa.len()
+        - 1;
+    for (at, val, want) in [
+        (ku_crit + 2, 0x01, invalid_at(ku_crit)),
+        (ku_crit + 2, 0x00, invalid_at(ku_crit)),
+        (ver + 4, 0x03, CertificateError::UnsupportedVersion(4)),
+        (
+            outer_alg,
+            0x0c,
+            CertificateError::SignatureAlgorithmMismatch,
+        ),
+        (
+            policies + 4,
+            0x25,
+            CertificateError::DuplicateExtension(ObjectId::from_dotted("2.5.29.37").unwrap()),
+        ),
+        (ver + 4, 0x01, CertificateError::FieldNotAllowed),
+        (ver + 4, 0x00, invalid_at(ver)),
+    ] {
+        let mut b = good.clone();
+        b[at] = val;
+        assert_eq!(CertSummary::from_der(&b).unwrap_err(), want);
+    }
+
     let inter = der("inter");
     let bc = find(&inter, &[0x06, 0x03, 0x55, 0x1d, 0x13]);
     let ca =
@@ -412,191 +629,191 @@ fn malformed_certificates_are_rejected() {
             &inter[bc..],
             &[0x30, 0x06, 0x01, 0x01, 0xff, 0x02, 0x01, 0x00],
         ) + 2;
-    let mut ca_false = inter.clone();
+    let mut ca_false = inter;
     ca_false[ca + 2] = 0x00;
     assert_eq!(
         CertSummary::from_der(&ca_false).unwrap_err(),
         invalid_at(ca)
     );
-    // An unknown version (v4).
-    let at = find(&good, &[0xa0, 0x03, 0x02, 0x01, 0x02]);
-    let mut v4 = good.clone();
-    v4[at + 4] = 0x03;
+
+    // Version 1 & 2 certificates and unique-ID BIT STRING strictness.
+    let v1 = cert("root-v1");
     assert_eq!(
-        CertSummary::from_der(&v4).unwrap_err(),
-        CertificateError::UnsupportedVersion(4)
+        (
+            v1.version,
+            v1.is_self_signed,
+            v1.basic_constraints,
+            v1.extended_key_usage
+        ),
+        (1, true, None, None)
     );
-    // The outer and inner signature algorithms disagree.
-    let sha256_rsa = [
-        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b,
-    ];
-    let mut mismatch = good.clone();
-    let last = mismatch
-        .windows(sha256_rsa.len())
-        .rposition(|w| w == sha256_rsa)
-        .unwrap();
-    mismatch[last + sha256_rsa.len() - 1] = 0x0c;
+    let v2 = cert("leaf-v2");
     assert_eq!(
-        CertSummary::from_der(&mismatch).unwrap_err(),
-        CertificateError::SignatureAlgorithmMismatch
+        (v2.version, v2.subject.common_name()),
+        (2, Some("Palisade V2 Signer"))
     );
-    // A duplicated extension: certificatePolicies (2.5.29.32) renamed to
-    // extKeyUsage (2.5.29.37), which the leaf already has.
-    let policies = find(&good, &[0x06, 0x03, 0x55, 0x1d, 0x20]);
-    let mut dup = good.clone();
-    dup[policies + 4] = 0x25;
-    assert_eq!(
-        CertSummary::from_der(&dup).unwrap_err(),
-        CertificateError::DuplicateExtension(ObjectId::from_dotted("2.5.29.37").unwrap())
+    assert!(build(&["leaf-v1"], &["root-v1"]).full_chain.anchored);
+    assert!(
+        build(&["leaf-v2", "root-v1"], &["root-v1"])
+            .full_chain
+            .anchored
     );
-    // Extensions in a v2 certificate.
-    let version = find(&good, &[0xa0, 0x03, 0x02, 0x01, 0x02]);
-    let mut v2_ext = good.clone();
-    v2_ext[version + 4] = 0x01;
-    assert_eq!(
-        CertSummary::from_der(&v2_ext).unwrap_err(),
-        CertificateError::FieldNotAllowed
-    );
-    // An explicit v1 version: DER omits the DEFAULT, so this is not DER.
-    let mut explicit_v1 = good.clone();
-    explicit_v1[version + 4] = 0x00;
-    assert_eq!(
-        CertSummary::from_der(&explicit_v1).unwrap_err(),
-        invalid_at(version)
-    );
+    let prov = build(&["leaf-v1", "root-v1"], &[]);
+    assert_eq!(prov.as_provided.certs, [0]);
+    assert!(prov.issues.contains(&ChainIssue::IssuerNotCa { issuer: 1 }));
+
+    let v2_der = der("leaf-v2");
+    let uid = find(&v2_der, &[0x82, 0x02, 0x04, 0xf0]);
+    for (off, val) in [(3, 0xf1), (2, 0x08)] {
+        let mut bad = v2_der.clone();
+        bad[uid + off] = val;
+        assert!(CertSummary::from_der(&bad).is_err());
+    }
 }
 
+// --- Chain building basics. --------------------------------------------------
+
 #[test]
-fn unknown_critical_extensions_are_recorded() {
-    let c = cert("inter-name-constraints");
+fn chain_building_paths_anchors_and_metadata() {
+    // Leaf only & leaf + intermediate.
+    let r = build(&["leaf"], &[]);
     assert_eq!(
-        c.unhandled_critical_extensions
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
-        ["2.5.29.30"]
+        (
+            &r.as_provided.certs[..],
+            r.pca,
+            r.root_as_provided,
+            r.intermediates.is_empty(),
+            r.chain_complete,
+            r.anchor_source,
+            r.anchored_to
+        ),
+        (&[0][..], None, None, true, false, AnchorSource::None, None)
     );
-}
 
-// --- Chain building. -------------------------------------------------------
-
-#[test]
-fn leaf_only() {
-    let report = build_chain(&chain_of(&["leaf"]), 0, &TrustConfig::new()).unwrap();
-    assert_eq!(report.as_provided.certs, [0]);
-    assert_eq!((report.pca, report.root_as_provided), (None, None));
-    assert!(report.intermediates.is_empty());
-    assert!(!report.chain_complete);
-    assert_eq!(report.anchor_source, AnchorSource::None);
-    assert_eq!(report.anchored_to, None);
-}
-
-#[test]
-fn leaf_and_intermediate() {
-    let report = build_chain(&chain_of(&["leaf", "inter"]), 0, &TrustConfig::new()).unwrap();
+    let r = build(&["leaf", "inter"], &[]);
     assert_eq!(
-        subjects(&report, &report.as_provided),
+        subjects(&r, &r.as_provided),
         ["Palisade Test Publisher", "Palisade Chain CA"]
     );
-    assert_eq!(report.intermediates, [1]);
-    assert_eq!(report.pca, Some(1));
-    assert_eq!(report.root_as_provided, None);
-    assert!(!report.chain_complete);
-    assert_eq!(report.pca_cert().unwrap().tbs_hash, cert("inter").tbs_hash);
-}
-
-#[test]
-fn full_chain_in_any_order_anchored_by_policy() {
-    // Blob order root, leaf, intermediate; the signer is index 1.
-    let certs = chain_of(&["root", "leaf", "inter"]);
-    let report = build_chain(&certs, 1, &config(&["root"])).unwrap();
-    assert_eq!(report.leaf, 0);
-    assert_eq!(report.certificates[0].origin, CertOrigin::Embedded(1));
     assert_eq!(
-        subjects(&report, &report.as_provided),
+        (
+            &r.intermediates[..],
+            r.pca,
+            r.root_as_provided,
+            r.chain_complete
+        ),
+        (&[1][..], Some(1), None, false)
+    );
+    assert_eq!(r.pca_cert().unwrap().tbs_hash, cert("inter").tbs_hash);
+
+    // Full chain in arbitrary order, anchored by policy, and JSON serialization.
+    let r = build_chain(&chain_of(&["root", "leaf", "inter"]), 1, &config(&["root"])).unwrap();
+    assert_eq!(
+        (r.leaf, r.certificates[0].origin),
+        (0, CertOrigin::Embedded(1))
+    );
+    assert_eq!(
+        subjects(&r, &r.as_provided),
         [
             "Palisade Test Publisher",
             "Palisade Chain CA",
             "Palisade Chain Root"
         ]
     );
-    assert!(report.as_provided.complete && !report.as_provided.anchored);
-    assert_eq!(
-        report.pca_cert().unwrap().subject.common_name(),
-        Some("Palisade Chain CA")
+    assert!(
+        r.as_provided.complete
+            && !r.as_provided.anchored
+            && r.full_chain.anchored
+            && r.chain_complete
     );
     assert_eq!(
-        report.root_cert().unwrap().subject.common_name(),
-        Some("Palisade Chain Root")
+        (
+            r.pca_cert().unwrap().subject.common_name(),
+            r.root_cert().unwrap().subject.common_name()
+        ),
+        (Some("Palisade Chain CA"), Some("Palisade Chain Root"))
     );
-    assert_eq!(report.full_chain.certs, report.as_provided.certs);
-    assert!(report.full_chain.anchored && report.chain_complete);
-    assert_eq!(report.anchor_source, AnchorSource::Policy);
-    let anchor = report.anchored_to.unwrap();
-    assert_eq!((anchor.index, anchor.label.as_str()), (0, "root"));
-    assert_eq!(anchor.sha256_thumbprint, cert("root").sha256_thumbprint);
-    // The embedded root is recognised as the anchor.
     assert_eq!(
-        report.certificates[report.full_chain.certs[2]].anchor,
-        Some(0)
+        (
+            &r.full_chain.certs,
+            r.anchor_source,
+            r.certificates[r.full_chain.certs[2]].anchor
+        ),
+        (&r.as_provided.certs, AnchorSource::Policy, Some(0))
     );
-    assert!(report.issues.is_empty(), "{:?}", report.issues);
-}
+    let anchor = r.anchored_to.as_ref().unwrap();
+    assert_eq!(
+        (
+            anchor.index,
+            anchor.label.as_str(),
+            &anchor.sha256_thumbprint
+        ),
+        (0, "root", &cert("root").sha256_thumbprint)
+    );
+    assert!(r.issues.is_empty(), "{:?}", r.issues);
 
-#[test]
-fn policy_anchors_and_intermediates_complete_a_short_chain() {
+    let json = serde_json::to_value(build(&["leaf", "inter", "root"], &["root"])).unwrap();
+    assert_eq!(
+        (
+            &json["anchor_source"],
+            &json["chain_complete"],
+            &json["pca"],
+            &json["certificates"][0]["origin"]
+        ),
+        (
+            &serde_json::json!("policy"),
+            &serde_json::json!(true),
+            &serde_json::json!(1),
+            &serde_json::json!({"embedded": 0})
+        )
+    );
+
+    // Policy intermediates complete short chain; intermediate as anchor; cross-signed paths.
     let mut cfg = config(&["root"]);
     cfg.add_intermediate(&der("inter")).unwrap();
-    let report = build_chain(&chain_of(&["leaf"]), 0, &cfg).unwrap();
-    // Nothing is provided above the leaf...
-    assert_eq!(report.as_provided.certs, [0]);
-    assert_eq!(report.pca, None);
-    // ...but the full chain uses policy certificates.
-    assert_eq!(report.full_chain.certs.len(), 3);
-    let origins: Vec<CertOrigin> = report
-        .full_chain
-        .certs
-        .iter()
-        .map(|i| report.certificates[*i].origin)
-        .collect();
+    let r = build_chain(&chain_of(&["leaf"]), 0, &cfg).unwrap();
     assert_eq!(
-        origins,
+        (
+            &r.as_provided.certs[..],
+            r.pca,
+            r.full_chain.certs.len(),
+            r.chain_complete,
+            r.anchor_source
+        ),
+        (&[0][..], None, 3, true, AnchorSource::Policy)
+    );
+    assert_eq!(
+        r.full_chain
+            .certs
+            .iter()
+            .map(|i| r.certificates[*i].origin)
+            .collect::<Vec<_>>(),
         [
             CertOrigin::Embedded(0),
             CertOrigin::PolicyIntermediate(0),
             CertOrigin::PolicyAnchor(0)
         ]
     );
-    assert!(report.chain_complete);
-    assert_eq!(report.anchor_source, AnchorSource::Policy);
-}
 
-#[test]
-fn an_intermediate_can_be_the_anchor() {
-    let report = build_chain(&chain_of(&["leaf", "inter"]), 0, &config(&["inter"])).unwrap();
-    assert_eq!(report.full_chain.certs, [0, 1]);
-    assert!(report.full_chain.anchored);
-    assert_eq!(report.pca, Some(1));
-}
-
-#[test]
-fn cross_signed_paths_are_all_recorded() {
-    // The root is also cross-signed by a second root. Both are embedded.
-    let certs = chain_of(&["leaf", "inter", "cross-root", "root", "root2"]);
-    let report = build_chain(&certs, 0, &config(&["root2"])).unwrap();
-    // As provided: two complete paths; the shorter (to the self-signed
-    // root) is chosen, the cross-signed one is the alternative.
+    let r = build(&["leaf", "inter"], &["inter"]);
     assert_eq!(
-        subjects(&report, &report.as_provided),
+        (&r.full_chain.certs[..], r.full_chain.anchored, r.pca),
+        (&[0, 1][..], true, Some(1))
+    );
+
+    let cross = ["leaf", "inter", "cross-root", "root", "root2"];
+    let r = build(&cross, &["root2"]);
+    assert_eq!(
+        subjects(&r, &r.as_provided),
         [
             "Palisade Test Publisher",
             "Palisade Chain CA",
             "Palisade Chain Root"
         ]
     );
-    assert_eq!(report.as_provided_alternatives.len(), 1);
+    assert_eq!(r.as_provided_alternatives.len(), 1);
     assert_eq!(
-        subjects(&report, &report.as_provided_alternatives[0]),
+        subjects(&r, &r.as_provided_alternatives[0]),
         [
             "Palisade Test Publisher",
             "Palisade Chain CA",
@@ -604,644 +821,156 @@ fn cross_signed_paths_are_all_recorded() {
             "Palisade Second Root"
         ]
     );
-    // Only root2 is trusted, so the longer path is the full chain. An
-    // anchored full chain lists only anchored alternatives; the path to the
-    // untrusted self-signed root is in `as_provided`.
-    assert_eq!(report.full_chain.certs.len(), 4);
-    assert!(report.full_chain.anchored);
-    assert!(report.alternatives.iter().all(|p| p.anchored));
-    assert!(report.as_provided.complete && !report.as_provided.anchored);
-    // With both trusted, the shortest anchored path wins.
-    let both = build_chain(&certs, 0, &config(&["root", "root2"])).unwrap();
-    assert_eq!(both.full_chain.certs.len(), 3);
-    assert_eq!(both.anchored_to.unwrap().label, "root");
-}
-
-#[test]
-fn forged_issuer_name_with_the_wrong_key_is_not_a_link() {
-    // The leaf names "Palisade Chain CA" as its issuer, but a different key
-    // signed it. Neither has key identifiers, so only the signature check
-    // can tell.
-    let certs = chain_of(&["leaf-forged", "inter", "root"]);
-    let report = build_chain(&certs, 0, &config(&["root"])).unwrap();
-    assert_eq!(report.as_provided.certs, [0]);
-    assert_eq!(report.full_chain.certs, [0]);
-    assert!(!report.chain_complete);
-    assert_eq!(report.anchor_source, AnchorSource::None);
-    assert!(
-        report.issues.contains(&ChainIssue::SignatureInvalid {
-            child: 0,
-            issuer: 1
-        }),
-        "{:?}",
-        report.issues
-    );
-}
-
-#[test]
-fn key_identifier_mismatch_is_not_a_link() {
-    // `inter-rekeyed` has the intermediate's name but another key, so its
-    // subject key identifier differs from the leaf's authority key
-    // identifier. It is rejected before any signature check; the real
-    // intermediate links.
-    let certs = chain_of(&["leaf", "inter-rekeyed", "inter"]);
-    let report = build_chain(&certs, 0, &TrustConfig::new()).unwrap();
-    assert_eq!(report.as_provided.certs, [0, 2]);
-    assert!(report.as_provided_alternatives.is_empty());
-    assert!(
-        report.issues.contains(&ChainIssue::KeyIdMismatch {
-            child: 0,
-            issuer: 1
-        }),
-        "{:?}",
-        report.issues
-    );
-    assert!(
-        !report
-            .issues
-            .iter()
-            .any(|i| matches!(i, ChainIssue::SignatureInvalid { .. })),
-        "{:?}",
-        report.issues
-    );
-}
-
-#[test]
-fn issuers_must_be_cas_with_cert_sign_and_path_room() {
-    // Not a CA.
-    let r = build_chain(
-        &chain_of(&["leaf-under-not-ca", "inter-not-ca", "root"]),
-        0,
-        &config(&["root"]),
-    )
-    .unwrap();
-    assert_eq!(r.full_chain.certs, [0]);
-    assert!(
-        r.issues.contains(&ChainIssue::IssuerNotCa { issuer: 1 }),
-        "{:?}",
-        r.issues
-    );
-    // pathlen 0 on `inter`, with a sub-CA below it.
-    let r = build_chain(
-        &chain_of(&["leaf-too-deep", "inter-sub", "inter", "root"]),
-        0,
-        &config(&["root"]),
-    )
-    .unwrap();
-    assert_eq!(r.full_chain.certs, [0, 1]);
-    assert!(!r.chain_complete);
-    assert!(
-        r.issues
-            .contains(&ChainIssue::PathLengthExceeded { issuer: 2 }),
-        "{:?}",
-        r.issues
-    );
-    // A critical extension this crate does not process (name constraints).
-    let r = build_chain(
-        &chain_of(&[
-            "leaf-under-name-constraints",
-            "inter-name-constraints",
-            "root",
-        ]),
-        0,
-        &config(&["root"]),
-    )
-    .unwrap();
-    assert_eq!(r.full_chain.certs, [0]);
-    assert!(
-        r.issues
-            .iter()
-            .any(|i| matches!(i, ChainIssue::UnhandledCriticalExtension { cert: 1, .. }))
-    );
-    // ...unless the policy trusts it as an anchor.
-    let r = build_chain(
-        &chain_of(&["leaf-under-name-constraints", "inter-name-constraints"]),
-        0,
-        &config(&["inter-name-constraints"]),
-    )
-    .unwrap();
-    assert!(r.full_chain.anchored);
-}
-
-#[test]
-fn loops_are_detected() {
-    let certs = chain_of(&["leaf-loop", "loop-a", "loop-b"]);
-    let report = build_chain(&certs, 0, &TrustConfig::new()).unwrap();
-    assert_eq!(report.as_provided.certs, [0, 1, 2]);
-    assert!(!report.chain_complete);
-    assert!(
-        report.issues.contains(&ChainIssue::Loop { cert: 1 }),
-        "{:?}",
-        report.issues
-    );
-}
-
-#[test]
-fn depth_is_capped() {
-    // A root, eleven intermediates and a leaf: 13 certificates.
-    let mut names: Vec<String> = (0..=12).rev().map(|i| format!("depth-{i:02}")).collect();
-    names.rotate_left(0);
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let report = build_chain(&chain_of(&refs), 0, &config(&["depth-00"])).unwrap();
-    assert_eq!(report.as_provided.certs.len(), MAX_CHAIN_LENGTH);
-    assert!(!report.chain_complete);
-    assert!(report.issues.contains(&ChainIssue::TooLong));
-    // Ten certificates fit: depth-03 as the anchor makes a 10-long path.
-    let report = build_chain(&chain_of(&refs), 0, &config(&["depth-03"])).unwrap();
-    assert_eq!(report.full_chain.certs.len(), 10);
-    assert!(report.full_chain.anchored);
-}
-
-#[test]
-fn hostile_certificate_sets_hit_the_work_limit_and_fail_closed() {
-    // `leaf-forged` names "Palisade Chain CA" as its issuer and has no key
-    // identifier, so every certificate with that subject is a candidate
-    // whose signature must be checked. Checks are cached per key, so the
-    // copies of `inter` each get a different key (one modulus bit flipped).
-    // One signature's set stays under the per-build budget; ten signatures
-    // carrying such sets exhaust the file-wide one, and the later ones are
-    // cut short, failing closed.
-    let inter = der("inter");
-    let modulus = find(&inter, &[0x02, 0x82, 0x01, 0x01, 0x00]) + 5;
-    let mut certs = vec![der("leaf-forged")];
-    for i in 0..MAX_EMBEDDED_CERTIFICATES - 1 {
-        let mut c = inter.clone();
-        c[modulus + 8 + i / 8] ^= 1 << (i % 8);
-        certs.push(c);
-    }
-    let one = build_chain(&certs, 0, &TrustConfig::new()).unwrap();
-    assert_eq!(one.full_chain.certs, [0]);
-    assert!(!one.issues.contains(&ChainIssue::WorkLimitReached));
-    assert!(one.issues.len() <= palisade_fileid::authenticode::MAX_CHAIN_ISSUES + 5);
-    assert!(one.issues.contains(&ChainIssue::IssuesTruncated));
-
-    let base = signed(&p7("leaf-inter-root"));
-    let sigs: Vec<_> = (0..10)
-        .map(|_| {
-            with_certs(
-                &base,
-                certs.clone(),
-                DigestAlgorithm::Sha256,
-                DigestAlgorithm::Sha256,
-            )
-        })
-        .collect();
-    let trust = evaluate_trust(&report_of(sigs), &TrustConfig::new(), None);
-    assert_eq!(trust.primary, None);
-    let last = trust.signers.last().unwrap().chain.as_ref().unwrap();
-    assert_eq!(last.full_chain.certs, [0]);
-    assert!(
-        last.issues.contains(&ChainIssue::WorkLimitReached),
-        "{:?}",
-        last.issues
-    );
-}
-
-#[test]
-fn copies_of_one_key_cost_one_check() {
-    // 150 copies of `inter` that differ only in their signature bits share
-    // a key, so the forged leaf's signature is checked against it once.
-    let mut certs = vec![der("leaf-forged")];
-    for i in 0..150 {
-        let mut c = der("inter");
-        let at = c.len() - 1 - (i / 8);
-        c[at] ^= 1 << (i % 8);
-        certs.push(c);
-    }
-    let report = build_chain(&certs, 0, &TrustConfig::new()).unwrap();
-    assert!(!report.issues.contains(&ChainIssue::WorkLimitReached));
-    let invalid = report
-        .issues
-        .iter()
-        .filter(|i| matches!(i, ChainIssue::SignatureInvalid { .. }))
-        .count();
-    assert_eq!(invalid, 1, "{:?}", report.issues);
-}
-
-#[test]
-fn untrusted_certificates_cannot_spend_the_trust_budget() {
-    // As many certificates as a signature keeps, all claiming the root as
-    // their issuer (copies of the real intermediate with one signature bit
-    // flipped, so each needs its own check with the root's key), placed
-    // ahead of the real intermediate. Trust is still decided.
-    let inter = der("inter");
-    let decoys = MAX_EMBEDDED_CERTIFICATES - 2;
-    let mut certs = vec![der("leaf")];
-    for i in 0..decoys {
-        let mut c = inter.clone();
-        let at = c.len() - 1 - (i / 8);
-        c[at] ^= 1 << (i % 8);
-        certs.push(c);
-    }
-    certs.push(inter.clone());
-    let report = build_chain(&certs, 0, &config(&["root"])).unwrap();
-    assert!(report.full_chain.anchored, "{:?}", report.issues);
-    assert!(!report.issues.contains(&ChainIssue::WorkLimitReached));
     assert_eq!(
-        report.pca_cert().unwrap().sha256_thumbprint,
-        cert("inter").sha256_thumbprint
+        (
+            r.full_chain.certs.len(),
+            r.full_chain.anchored,
+            r.as_provided.complete,
+            r.as_provided.anchored
+        ),
+        (4, true, true, false)
     );
-    // The same with the intermediate only in policy.
-    let mut cfg = config(&["root"]);
-    cfg.add_intermediate(&inter).unwrap();
-    let report = build_chain(&certs[..=decoys], 0, &cfg).unwrap();
-    assert!(report.full_chain.anchored, "{:?}", report.issues);
-    // Distinct keys under the intermediate's name (the untrusted search's
-    // worst case) do not affect trust either.
-    let modulus = find(&inter, &[0x02, 0x82, 0x01, 0x01, 0x00]) + 5;
-    let mut keyed = vec![der("leaf")];
-    for i in 0..decoys {
-        let mut c = inter.clone();
-        c[modulus + 8 + i / 8] ^= 1 << (i % 8);
-        keyed.push(c);
-    }
-    keyed.push(inter);
-    let report = build_chain(&keyed, 0, &config(&["root"])).unwrap();
-    assert!(report.full_chain.anchored, "{:?}", report.issues);
-}
-
-#[test]
-fn certificates_beyond_the_limit_are_ignored() {
-    // The signer is always used; the rest are capped.
-    let mut certs = vec![der("inter"); MAX_EMBEDDED_CERTIFICATES + 5];
-    for (i, c) in certs.iter_mut().enumerate() {
-        let at = c.len() - 1 - (i / 8);
-        c[at] ^= 1 << (i % 8);
-    }
-    certs.push(der("leaf"));
-    let signer = certs.len() - 1;
-    let report = build_chain(&certs, signer, &config(&["root"])).unwrap();
-    assert_eq!(report.certificates[0].origin, CertOrigin::Embedded(signer));
-    assert!(report.issues.contains(&ChainIssue::TooManyCertificates));
-    assert!(
-        report
-            .certificates
-            .iter()
-            .filter(|c| matches!(c.origin, CertOrigin::Embedded(_)))
-            .count()
-            <= MAX_EMBEDDED_CERTIFICATES
-    );
-}
-
-#[test]
-fn decoys_cannot_starve_trust_with_rekeyed_cas() {
-    // Policy holds two trusted CAs with the same name and different keys
-    // (`inter` and `inter-rekeyed`, both issued by the root). Decoy leaves
-    // claiming that name as their issuer are checked against both keys,
-    // which is the most a file can make the trust walk do. The real leaf's
-    // link still verifies.
-    let mut cfg = config(&["root"]);
-    cfg.add_intermediate(&der("inter-rekeyed")).unwrap();
-    cfg.add_intermediate(&der("inter")).unwrap();
-    let mut certs = vec![der("leaf")];
-    let forged = der("leaf-forged");
-    for i in 0..MAX_EMBEDDED_CERTIFICATES - 1 {
-        let mut c = forged.clone();
-        let at = c.len() - 1 - (i / 8);
-        c[at] ^= 1 << (i % 8);
-        certs.push(c);
-    }
-    let report = build_chain(&certs, 0, &cfg).unwrap();
-    assert!(report.full_chain.anchored, "{:?}", report.issues);
-    assert!(!report.issues.contains(&ChainIssue::WorkLimitReached));
-}
-
-#[test]
-fn file_certificates_cannot_starve_trust_with_many_same_name_anchors() {
-    // Policy trusts 67 CAs named "Palisade Chain CA": 66 copies of `inter`
-    // with distinct keys (one modulus bit flipped), then `inter` itself,
-    // the only one whose key verifies the leaf. The file adds 63
-    // certificates with that name as both subject and issuer, so each is a
-    // candidate child of every anchor (rejected by key identifier, but
-    // only after a candidate step). They take 63 of every anchor's steps:
-    // on one shared step count they would use up all 4096 before the last
-    // anchor is reached. Added certificates spend only their own pool, so
-    // the leaf is still checked against every anchor.
-    let inter = der("inter");
-    let modulus = find(&inter, &[0x02, 0x82, 0x01, 0x01, 0x00]) + 5;
-    let mut cfg = TrustConfig::new();
-    let copies = 66;
-    for i in 0..copies {
-        let mut c = inter.clone();
-        c[modulus + 8 + i / 8] ^= 1 << (i % 8);
-        cfg.add_anchor(format!("copy {i}"), &c).unwrap();
-    }
-    cfg.add_anchor("inter", &inter).unwrap();
-    let mut certs = vec![der("leaf")];
-    for i in 0..MAX_EMBEDDED_CERTIFICATES - 1 {
-        certs.push(clone_with_issuer(&inter, &inter, i as u8));
-    }
-    let candidates = (copies + 1) * (MAX_EMBEDDED_CERTIFICATES - 1);
-    assert!(candidates > 4096, "{candidates}");
-    let report = build_chain(&certs, 0, &cfg).unwrap();
-    assert!(report.full_chain.anchored, "{:?}", report.issues);
-    assert_eq!(report.anchored_to.as_ref().unwrap().index, copies);
-    // The added certificates' own pool ran out, and the report says so.
-    assert!(report.issues.contains(&ChainIssue::WorkLimitReached));
-}
-
-/// `template` with `extension` (a DER `Extension`) appended to its
-/// extensions. The signature is left as it is, so it no longer verifies:
-/// only usable as an anchor, whose own signature is never relied on.
-fn with_extra_extension(template: &[u8], extension: &[u8]) -> Vec<u8> {
-    let tlv = |tag: u8, content: &[u8]| {
-        let mut out = vec![tag];
-        out.extend(encode_len(content.len()));
-        out.extend_from_slice(content);
-        out
-    };
-    let (h, _) = header(template, 0);
-    let (th, tl) = header(template, h);
-    let mut kids = Vec::new();
-    let mut at = h + th;
-    while at < h + th + tl {
-        let (kh, kl) = header(template, at);
-        kids.push(template[at..at + kh + kl].to_vec());
-        at += kh + kl;
-    }
-    let last = kids.last_mut().unwrap();
-    assert_eq!(last[0], 0xa3);
-    let (eh, _) = header(last, 0);
-    let (sh, sl) = header(last, eh);
-    let mut list = last[eh + sh..eh + sh + sl].to_vec();
-    list.extend_from_slice(extension);
-    *last = tlv(0xa3, &tlv(0x30, &list));
-    let tbs = tlv(0x30, &kids.concat());
-    tlv(0x30, &[tbs.as_slice(), &template[h + th + tl..]].concat())
-}
-
-#[test]
-fn the_chosen_chain_prefers_a_path_that_permits_code_signing() {
-    // Two anchors with the intermediate's subject and key: the first
-    // restricted to TLS server use, the second (`inter`) unrestricted.
-    // Both are anchored paths of the same length; the one that permits
-    // code signing is chosen, so the signer is trusted and the restricted
-    // path is only an alternative.
-    let eku_server_auth = [
-        0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06,
-        0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
-    ];
-    let restricted = with_extra_extension(&der("inter"), &eku_server_auth);
-    let parsed = CertSummary::from_der(&restricted).unwrap();
-    assert!(!parsed.permits_eku(&eku::CODE_SIGNING.id()));
-    assert_eq!(parsed.spki_sha256, cert("inter").spki_sha256);
-    let mut cfg = TrustConfig::new();
-    cfg.add_anchor("restricted", &restricted).unwrap();
-    cfg.add_anchor("inter", &der("inter")).unwrap();
-
-    let report = build_chain(&chain_of(&["leaf"]), 0, &cfg).unwrap();
-    assert!(report.full_chain.anchored);
-    assert_eq!(report.anchored_to.as_ref().unwrap().label, "inter");
-    assert!(report.permits_code_signing());
-    assert_eq!(report.alternatives.len(), 1);
-
-    let base = signed(&p7("leaf-inter-root"));
-    let sig = with_certs(
-        &base,
-        chain_of(&["leaf"]),
-        DigestAlgorithm::Sha256,
-        DigestAlgorithm::Sha256,
-    );
-    let trust = evaluate_trust(&report_of(vec![sig]), &cfg, None);
-    assert_eq!(trust.primary, Some(0), "{:?}", trust.signers[0].untrusted);
-    assert!(trust.identity.is_some());
-}
-
-#[test]
-fn os_rules_are_only_given_for_os_ci_compatible_signers() {
-    // A trusted ECC chain with a PCA and a CN: every other identity string
-    // is made, but the OS Publisher levels are not, because OS code
-    // integrity would not honour them.
-    let base = signed(&p7("leaf-inter-root"));
-    let sig = with_certs(
-        &base,
-        chain_of(&["ecc-leaf", "ecc-inter"]),
-        DigestAlgorithm::Sha256,
-        DigestAlgorithm::Sha256,
-    );
-    let trust = evaluate_trust(
-        &report_of(vec![sig]),
-        &config(&["ecc-root"]),
-        Some(&version_info()),
-    );
-    let signer = trust.primary_signer().unwrap();
-    assert!(signer.trusted, "{:?}", signer.untrusted);
-    assert!(!signer.os_ci_compatible);
-    assert!(signer.chain.as_ref().unwrap().pca.is_some());
-    let id = trust.identity.unwrap();
-    assert!(id.publisher_name.is_some() && id.publisher_product.is_some());
-    assert_eq!(id.publisher_os_rule, None);
-    assert_eq!(id.file_publisher_os_rule, None);
-    assert_eq!(id.issues, [IdentityIssue::NotOsCiCompatible]);
-}
-
-#[test]
-fn same_name_anchors_are_not_checked_against_each_other() {
-    // `root` and `cross-root` share a subject. Both trusted, neither is
-    // checked as the other's child, so no issue is recorded.
-    let report = build_chain(
-        &chain_of(&["leaf", "inter"]),
-        0,
-        &config(&["root", "cross-root"]),
-    )
-    .unwrap();
-    assert!(report.full_chain.anchored);
-    assert!(report.issues.is_empty(), "{:?}", report.issues);
-}
-
-#[test]
-fn an_embedded_copy_of_a_policy_intermediate_keeps_policy_priority() {
-    // The policy intermediate is also embedded, behind 62 decoys that
-    // claim the same issuer. It is still reached and trusted.
-    let inter = der("inter");
-    let mut certs = vec![der("leaf")];
-    for i in 0..MAX_EMBEDDED_CERTIFICATES - 2 {
-        let mut c = inter.clone();
-        let at = c.len() - 1 - (i / 8);
-        c[at] ^= 1 << (i % 8);
-        certs.push(c);
-    }
-    certs.push(inter.clone());
-    let mut cfg = config(&["root"]);
-    cfg.add_intermediate(&inter).unwrap();
-    let report = build_chain(&certs, 0, &cfg).unwrap();
-    assert!(report.full_chain.anchored, "{:?}", report.issues);
-    let pca = report.pca.unwrap();
-    assert!(matches!(
-        report.certificates[pca].origin,
-        CertOrigin::Embedded(_)
-    ));
-}
-
-#[test]
-fn unrelated_policy_entries_do_not_appear_in_reports() {
-    // Policy holds another chain (the ECC root and CA) and a pinned
-    // non-CA certificate: none is reachable from this leaf, so none is
-    // checked, reported or listed.
-    let mut cfg = config(&["root", "ecc-root", "leaf-pinned"]);
-    cfg.add_intermediate(&der("ecc-inter")).unwrap();
-    cfg.add_intermediate(&der("inter-name-constraints"))
-        .unwrap();
-    let report = build_chain(&chain_of(&["leaf", "inter"]), 0, &cfg).unwrap();
-    assert!(report.full_chain.anchored);
-    assert!(report.issues.is_empty(), "{:?}", report.issues);
-    assert_eq!(report.certificates.len(), 3);
-}
-
-#[test]
-fn self_issued_anchors_are_roots_even_if_their_self_signature_is_unchecked() {
-    // A root whose own signature does not verify here (one bit flipped,
-    // standing in for an algorithm that is not verified, such as MD5 or
-    // P-521) is self-issued but not self-signed. Configured as the anchor
-    // and embedded, it is still the root, not the PCA; and its own
-    // signature algorithm is not counted.
-    let mut root = der("root");
-    let last = root.len() - 1;
-    root[last] ^= 1;
-    let summary = CertSummary::from_der(&root).unwrap();
-    assert!(!summary.is_self_signed);
-    let mut cfg = TrustConfig::new();
-    cfg.add_anchor("root", &root).unwrap();
-    let certs = vec![der("leaf"), der("inter"), root.clone()];
-    let report = build_chain(&certs, 0, &cfg).unwrap();
-    assert!(report.full_chain.anchored);
-    assert_eq!(report.root_as_provided, Some(2));
-    assert_eq!(report.pca, Some(1));
-    assert_eq!(report.intermediates, [1]);
-    // No false loop for the self-issued root.
-    assert!(
-        !report
-            .issues
-            .iter()
-            .any(|i| matches!(i, ChainIssue::Loop { .. })),
-        "{:?}",
-        report.issues
-    );
-    assert!(report.cert_sig_algs_allowed(&[SignatureAlgorithm::RsaPkcs1(DigestAlgorithm::Sha256)]));
-    // Appending the anchor to a [leaf, inter] file does not change the PCA.
-    let short = build_chain(&chain_of(&["leaf", "inter"]), 0, &cfg).unwrap();
+    assert!(r.alternatives.iter().all(|p| p.anchored));
+    let both = build(&cross, &["root", "root2"]);
     assert_eq!(
-        short.pca_cert().unwrap().tbs_hash,
-        report.pca_cert().unwrap().tbs_hash
+        (
+            both.full_chain.certs.len(),
+            both.anchored_to.unwrap().label.as_str()
+        ),
+        (3, "root")
     );
-}
 
-#[test]
-fn expired_intermediates_still_chain() {
-    // Validity is #50's job; chains are built regardless.
-    let certs = chain_of(&["leaf-expired-ca", "inter-expired", "root"]);
-    let report = build_chain(&certs, 0, &config(&["root"])).unwrap();
-    assert!(report.full_chain.anchored);
-    assert!(report.pca_cert().unwrap().not_after < 1_100_000_000);
-}
+    // Expired intermediates, time-nesting violations, self-signed leaf, ECC chains, EKU & sigalg predicates.
+    let exp = build(&["leaf-expired-ca", "inter-expired", "root"], &["root"]);
+    assert!(exp.full_chain.anchored && exp.pca_cert().unwrap().not_after < 1_100_000_000);
+    assert_eq!(
+        (&exp.full_chain.certs[..], &exp.time_nesting_violations[..]),
+        (&[0, 1, 2][..], &[0, 1][..])
+    );
+    assert!(
+        build(&["leaf", "inter", "root"], &["root"])
+            .time_nesting_violations
+            .is_empty()
+    );
 
-#[test]
-fn self_signed_leaf() {
-    let report = build_chain(&chain_of(&["leaf-self-signed"]), 0, &TrustConfig::new()).unwrap();
-    assert_eq!(report.as_provided.certs, [0]);
-    assert_eq!(report.root_as_provided, Some(0));
-    assert_eq!(report.pca, None);
-    assert!(report.chain_complete);
-    assert_eq!(report.anchor_source, AnchorSource::None);
-    let trusted = build_chain(
-        &chain_of(&["leaf-self-signed"]),
-        0,
-        &config(&["leaf-self-signed"]),
-    )
-    .unwrap();
-    assert!(trusted.full_chain.anchored);
-}
+    let ss = build(&["leaf-self-signed"], &[]);
+    assert_eq!(
+        (
+            &ss.as_provided.certs[..],
+            ss.root_as_provided,
+            ss.pca,
+            ss.chain_complete,
+            ss.anchor_source
+        ),
+        (&[0][..], Some(0), None, true, AnchorSource::None)
+    );
+    assert!(
+        build(&["leaf-self-signed"], &["leaf-self-signed"])
+            .full_chain
+            .anchored
+    );
 
-#[test]
-fn ecc_chains() {
-    let certs = chain_of(&["ecc-leaf", "ecc-inter", "ecc-root"]);
-    let report = build_chain(&certs, 0, &config(&["ecc-root"])).unwrap();
-    assert_eq!(report.full_chain.certs, [0, 1, 2]);
-    assert!(report.full_chain.anchored);
-    assert!(!report.meets_min_key_bits(2048, 384));
-    assert!(report.meets_min_key_bits(2048, 256));
-}
+    let ecc = build(&["ecc-leaf", "ecc-inter", "ecc-root"], &["ecc-root"]);
+    assert_eq!(
+        (&ecc.full_chain.certs[..], ecc.full_chain.anchored),
+        (&[0, 1, 2][..], true)
+    );
+    assert!(!ecc.meets_min_key_bits(2048, 384) && ecc.meets_min_key_bits(2048, 256));
 
-#[test]
-fn eku_constraints() {
-    let certs = chain_of(&["leaf", "inter", "root"]);
-    let report = build_chain(&certs, 0, &config(&["root"])).unwrap();
+    let good = build(&["leaf", "inter", "root"], &["root"]);
     let lifetime = eku::LIFETIME_SIGNING.id();
-    assert!(report.leaf_has_eku(&lifetime));
-    assert!(report.chain_has_eku(&lifetime));
-    assert!(!report.leaf_has_eku(&eku::TIME_STAMPING.id()));
-    assert!(report.permits_code_signing());
-    // An issuer restricted to TLS server auth blocks code signing.
-    let tls = build_chain(
-        &chain_of(&["leaf-under-tls-ca", "inter-tls", "root"]),
-        0,
-        &config(&["root"]),
-    )
-    .unwrap();
-    assert!(tls.full_chain.anchored);
-    assert!(tls.leaf_has_eku(&eku::CODE_SIGNING.id()));
-    assert!(!tls.chain_has_eku(&eku::CODE_SIGNING.id()));
-    assert!(!tls.permits_code_signing());
-    // A TLS leaf does not permit code signing either.
-    let leaf_tls = build_chain(
-        &chain_of(&["leaf-tls", "inter", "root"]),
-        0,
-        &config(&["root"]),
-    )
-    .unwrap();
-    assert!(!leaf_tls.permits_code_signing());
-    // Signature algorithms.
+    assert!(
+        good.leaf_has_eku(&lifetime)
+            && good.chain_has_eku(&lifetime)
+            && !good.leaf_has_eku(&eku::TIME_STAMPING.id())
+            && good.permits_code_signing()
+    );
+    let tls = build(&["leaf-under-tls-ca", "inter-tls", "root"], &["root"]);
+    assert!(
+        tls.full_chain.anchored
+            && tls.leaf_has_eku(&eku::CODE_SIGNING.id())
+            && !tls.chain_has_eku(&eku::CODE_SIGNING.id())
+            && !tls.permits_code_signing()
+    );
+    assert!(!build(&["leaf-tls", "inter", "root"], &["root"]).permits_code_signing());
     let sha256 = SignatureAlgorithm::RsaPkcs1(DigestAlgorithm::Sha256);
-    assert!(report.cert_sig_algs_allowed(std::slice::from_ref(&sha256)));
-    let sha1 = build_chain(
-        &chain_of(&["leaf-sha1", "inter", "root"]),
-        0,
+    assert!(good.cert_sig_algs_allowed(std::slice::from_ref(&sha256)));
+    assert!(!build(&["leaf-sha1", "inter", "root"], &["root"]).cert_sig_algs_allowed(&[sha256]));
+
+    // Well-known roots (from full chain only) + validation errors.
+    let root = cert("root");
+    let mut wk = config(&["root"]);
+    wk.add_well_known_root(6, &root.tbs_hash.clone().unwrap().to_ascii_uppercase())
+        .unwrap();
+    assert_eq!(
+        (
+            wk.well_known_root_id(&root),
+            wk.well_known_root_id(&cert("inter"))
+        ),
+        (Some(6), None)
+    );
+    assert_eq!(
+        build_chain(&chain_of(&["leaf", "inter", "root"]), 0, &wk)
+            .unwrap()
+            .well_known_root_id,
+        Some(6)
+    );
+    assert_eq!(
+        build_chain(&chain_of(&["leaf", "inter"]), 0, &wk)
+            .unwrap()
+            .well_known_root_id,
+        Some(6)
+    );
+    assert!(
+        wk.add_well_known_root(1, "abcd").is_err()
+            && wk.add_well_known_root(1, &"zz".repeat(32)).is_err()
+    );
+
+    let mut wk2 = config(&["root2"]);
+    wk2.add_well_known_root(9, &root.tbs_hash.unwrap()).unwrap();
+    let r = build_chain(&chain_of(&["leaf", "inter", "cross-root", "root"]), 0, &wk2).unwrap();
+    assert!(r.full_chain.anchored && r.well_known_root_id.is_none());
+
+    // Duplicate & unparseable embedded certs.
+    let dup = build_chain(
+        &chain_of(&["inter", "leaf", "inter", "leaf", "root"]),
+        1,
         &config(&["root"]),
     )
     .unwrap();
-    assert!(!sha1.cert_sig_algs_allowed(&[sha256]));
-}
+    assert_eq!(
+        (
+            dup.certificates.len(),
+            &dup.full_chain.certs[..],
+            dup.alternatives.is_empty()
+        ),
+        (3, &[0, 1, 2][..], true)
+    );
 
-#[test]
-fn well_known_roots_resolve_by_tbs_hash() {
-    let root = cert("root");
-    let mut cfg = config(&["root"]);
-    cfg.add_well_known_root(6, &root.tbs_hash.clone().unwrap().to_ascii_uppercase())
-        .unwrap();
-    assert_eq!(cfg.well_known_root_id(&root), Some(6));
-    assert_eq!(cfg.well_known_root_id(&cert("inter")), None);
-    let report = build_chain(&chain_of(&["leaf", "inter", "root"]), 0, &cfg).unwrap();
-    assert_eq!(report.well_known_root_id, Some(6));
-    // Without the root embedded, the policy anchor resolves it.
-    let report = build_chain(&chain_of(&["leaf", "inter"]), 0, &cfg).unwrap();
-    assert_eq!(report.well_known_root_id, Some(6));
-    assert!(cfg.add_well_known_root(1, "abcd").is_err());
-    assert!(cfg.add_well_known_root(1, &"zz".repeat(32)).is_err());
-}
-
-#[test]
-fn unparseable_embedded_certificates_are_skipped() {
     let mut certs = chain_of(&["leaf", "inter"]);
     certs.insert(1, vec![0x30, 0x03, 0x02, 0x01, 0x01]);
-    let report = build_chain(&certs, 0, &TrustConfig::new()).unwrap();
-    assert_eq!(report.pca, Some(1));
-    assert_eq!(report.certificates[1].origin, CertOrigin::Embedded(2));
+    let r = build_chain(&certs, 0, &TrustConfig::new()).unwrap();
+    assert_eq!(
+        (r.pca, r.certificates[1].origin),
+        (Some(1), CertOrigin::Embedded(2))
+    );
     assert!(matches!(
-        report.issues[0],
+        r.issues[0],
         ChainIssue::UnparseableCertificate { embedded: 1, .. }
     ));
-    // The signer itself must parse.
-    assert!(build_chain(&certs, 1, &TrustConfig::new()).is_err());
-    // Entries that fail to parse count against the limit too: the builder
-    // stops after MAX_EMBEDDED_CERTIFICATES attempts, signer included.
+    assert!(
+        build_chain(&certs, 1, &TrustConfig::new()).is_err()
+            && build_chain(&certs, 9, &TrustConfig::new()).is_err()
+    );
+
     let mut junk = vec![der("leaf")];
     junk.extend(std::iter::repeat_n(
         vec![0x30, 0x00],
         3 * MAX_EMBEDDED_CERTIFICATES,
     ));
-    let report = build_chain(&junk, 0, &TrustConfig::new()).unwrap();
-    assert!(report.issues.contains(&ChainIssue::TooManyCertificates));
-    let unparseable: Vec<usize> = report
+    let r = build_chain(&junk, 0, &TrustConfig::new()).unwrap();
+    assert!(r.issues.contains(&ChainIssue::TooManyCertificates));
+    let unp: Vec<usize> = r
         .issues
         .iter()
         .filter_map(|i| match i {
@@ -1249,332 +978,281 @@ fn unparseable_embedded_certificates_are_skipped() {
             _ => None,
         })
         .collect();
-    // Issues are capped, so only the first ones are listed, and none is
-    // past the limit.
-    assert!(!unparseable.is_empty());
-    assert!(unparseable.iter().all(|i| *i < MAX_EMBEDDED_CERTIFICATES));
-    assert!(build_chain(&certs, 9, &TrustConfig::new()).is_err());
-}
+    assert!(!unp.is_empty() && unp.iter().all(|i| *i < MAX_EMBEDDED_CERTIFICATES));
 
-#[test]
-fn duplicate_certificates_are_used_once() {
-    let certs = chain_of(&["inter", "leaf", "inter", "leaf", "root"]);
-    let report = build_chain(&certs, 1, &config(&["root"])).unwrap();
-    assert_eq!(report.certificates.len(), 3);
-    assert_eq!(report.full_chain.certs, [0, 1, 2]);
-    assert!(report.alternatives.is_empty());
-}
-
-#[test]
-fn chain_reports_serialise() {
-    let certs = chain_of(&["leaf", "inter", "root"]);
-    let report = build_chain(&certs, 0, &config(&["root"])).unwrap();
-    let json = serde_json::to_value(&report).unwrap();
-    assert_eq!(json["anchor_source"], "policy");
-    assert_eq!(json["chain_complete"], true);
-    assert_eq!(json["pca"], 1);
+    // OS-store anchors and intermediates.
+    let mut os = TrustConfig::new();
+    os.add_os_store_anchor("machine root", &der("root"))
+        .unwrap();
+    let r = build_chain(&chain_of(&["leaf", "inter"]), 0, &os).unwrap();
     assert_eq!(
-        json["certificates"][0]["origin"],
-        serde_json::json!({"embedded": 0})
+        (
+            r.full_chain.anchored,
+            r.anchor_source,
+            os.anchors()[0].source
+        ),
+        (true, AnchorSource::OsStore, AnchorSource::OsStore)
+    );
+    os.add_os_store_intermediate(&der("inter")).unwrap();
+    assert_eq!(
+        (os.intermediate_source(0), os.intermediate_source(1)),
+        (Some(AnchorSource::OsStore), None)
+    );
+    let r = build_chain(&chain_of(&["leaf"]), 0, &os).unwrap();
+    assert_eq!(
+        (r.full_chain.anchored, r.anchor_source),
+        (true, AnchorSource::OsStore)
+    );
+    let mut both = config(&["root"]);
+    both.add_os_store_anchor("machine root", &der("root"))
+        .unwrap();
+    assert_eq!(
+        build_chain(&chain_of(&["leaf", "inter"]), 0, &both)
+            .unwrap()
+            .anchor_source,
+        AnchorSource::Policy
+    );
+    let json =
+        serde_json::to_value(build_chain(&chain_of(&["leaf", "inter"]), 0, &os).unwrap()).unwrap();
+    assert_eq!(
+        (&json["anchor_source"], &json["basic_constraints_ignored"]),
+        (&serde_json::json!("os_store"), &serde_json::json!([]))
     );
 }
 
-// --- Anchors are held to CA rules when they issue. --------------------------
+// --- Chain security, CA constraints, and anchor rules. -----------------------
 
 #[test]
-fn an_end_entity_anchor_cannot_issue() {
-    // A pinned self-signed signer (CA:FALSE, no keyCertSign) is trusted as
-    // itself...
-    let cfg = config(&["leaf-pinned"]);
-    let own = build_chain(&chain_of(&["leaf-pinned"]), 0, &cfg).unwrap();
-    assert!(own.full_chain.anchored);
-    // ...but a certificate signed with its key is not.
-    let evil = build_chain(
-        &chain_of(&["leaf-issued-by-pinned", "leaf-pinned"]),
-        0,
-        &cfg,
-    )
-    .unwrap();
-    assert_eq!(evil.full_chain.certs, [0]);
-    assert!(!evil.full_chain.anchored);
+fn chain_security_constraints_and_anchor_rules() {
+    // Forged issuer name & AKI/SKI mismatch.
+    let r = build(&["leaf-forged", "inter", "root"], &["root"]);
+    assert_eq!(
+        (
+            &r.as_provided.certs[..],
+            &r.full_chain.certs[..],
+            r.chain_complete,
+            r.anchor_source
+        ),
+        (&[0][..], &[0][..], false, AnchorSource::None)
+    );
+    assert!(r.issues.contains(&ChainIssue::SignatureInvalid {
+        child: 0,
+        issuer: 1
+    }));
+
+    let r = build(&["leaf", "inter-rekeyed", "inter"], &[]);
+    assert_eq!(
+        (
+            &r.as_provided.certs[..],
+            r.as_provided_alternatives.is_empty()
+        ),
+        (&[0, 2][..], true)
+    );
+    assert!(r.issues.contains(&ChainIssue::KeyIdMismatch {
+        child: 0,
+        issuer: 1
+    }));
     assert!(
-        evil.issues.contains(&ChainIssue::IssuerNotCa { issuer: 1 }),
-        "{:?}",
-        evil.issues
+        !r.issues
+            .iter()
+            .any(|i| matches!(i, ChainIssue::SignatureInvalid { .. }))
     );
-    // The same with the pinned certificate only in policy.
-    let evil = build_chain(&chain_of(&["leaf-issued-by-pinned"]), 0, &cfg).unwrap();
-    assert!(!evil.full_chain.anchored);
-}
 
-#[test]
-fn an_anchor_without_cert_sign_cannot_issue() {
-    let cfg = config(&["root-no-cert-sign"]);
-    let r = build_chain(&chain_of(&["leaf-under-no-cert-sign"]), 0, &cfg).unwrap();
+    // CA basic constraints, pathlen, critical extensions (exempt only as anchor), loops, depth cap.
+    let r = build(&["leaf-under-not-ca", "inter-not-ca", "root"], &["root"]);
+    assert_eq!(r.full_chain.certs, [0]);
+    assert!(r.issues.contains(&ChainIssue::IssuerNotCa { issuer: 1 }));
+
+    let r = build(&["leaf-too-deep", "inter-sub", "inter", "root"], &["root"]);
+    assert_eq!(
+        (&r.full_chain.certs[..], r.chain_complete),
+        (&[0, 1][..], false)
+    );
+    assert!(
+        r.issues
+            .contains(&ChainIssue::PathLengthExceeded { issuer: 2 })
+    );
+
+    let r = build(
+        &[
+            "leaf-under-name-constraints",
+            "inter-name-constraints",
+            "root",
+        ],
+        &["root"],
+    );
+    assert_eq!(r.full_chain.certs, [0]);
+    assert!(
+        r.issues
+            .iter()
+            .any(|i| matches!(i, ChainIssue::UnhandledCriticalExtension { cert: 1, .. }))
+    );
+
+    let r = build(
+        &["leaf-under-name-constraints", "inter-name-constraints"],
+        &["inter-name-constraints"],
+    );
+    assert_eq!(
+        (
+            &r.as_provided.certs[..],
+            r.full_chain.anchored,
+            &r.full_chain.certs[..]
+        ),
+        (&[0][..], true, &[0, 1][..])
+    );
+
+    let r = build(&["leaf-loop", "loop-a", "loop-b"], &[]);
+    assert_eq!(
+        (&r.as_provided.certs[..], r.chain_complete),
+        (&[0, 1, 2][..], false)
+    );
+    assert!(r.issues.contains(&ChainIssue::Loop { cert: 1 }));
+
+    let names: Vec<String> = (0..=12).rev().map(|i| format!("depth-{i:02}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let r = build(&refs, &["depth-00"]);
+    assert_eq!(
+        (r.as_provided.certs.len(), r.chain_complete),
+        (MAX_CHAIN_LENGTH, false)
+    );
+    assert!(r.issues.contains(&ChainIssue::TooLong));
+    let r = build(&refs, &["depth-03"]);
+    assert_eq!(
+        (r.full_chain.certs.len(), r.full_chain.anchored),
+        (10, true)
+    );
+
+    // Anchors held to CA rules when issuing: end-entity, no keyCertSign, pathlen 0.
+    assert!(
+        build(&["leaf-pinned"], &["leaf-pinned"])
+            .full_chain
+            .anchored
+    );
+    let evil = build(&["leaf-issued-by-pinned", "leaf-pinned"], &["leaf-pinned"]);
+    assert_eq!(
+        (&evil.full_chain.certs[..], evil.full_chain.anchored),
+        (&[0][..], false)
+    );
+    assert!(evil.issues.contains(&ChainIssue::IssuerNotCa { issuer: 1 }));
+    assert!(
+        !build(&["leaf-issued-by-pinned"], &["leaf-pinned"])
+            .full_chain
+            .anchored
+    );
+
+    let r = build(&["leaf-under-no-cert-sign"], &["root-no-cert-sign"]);
     assert!(!r.full_chain.anchored);
-    let anchor = r
+    let anchor_i = r
         .certificates
         .iter()
         .position(|c| c.anchor == Some(0))
         .unwrap();
     assert!(
         r.issues
-            .contains(&ChainIssue::IssuerKeyUsage { issuer: anchor }),
-        "{:?}",
-        r.issues
+            .contains(&ChainIssue::IssuerKeyUsage { issuer: anchor_i })
     );
-}
 
-#[test]
-fn an_anchors_path_length_is_enforced() {
-    // `inter` has pathlen 0. Trusted as an anchor, it still may not have a
-    // CA below it.
-    let r = build_chain(
-        &chain_of(&["leaf-too-deep", "inter-sub", "inter"]),
-        0,
-        &config(&["inter"]),
-    )
-    .unwrap();
-    assert!(!r.full_chain.anchored);
+    let r = build(&["leaf-too-deep", "inter-sub", "inter"], &["inter"]);
     assert!(
-        r.issues
-            .contains(&ChainIssue::PathLengthExceeded { issuer: 2 }),
-        "{:?}",
-        r.issues
+        !r.full_chain.anchored
+            && r.issues
+                .contains(&ChainIssue::PathLengthExceeded { issuer: 2 })
     );
-}
 
-#[test]
-fn critical_extension_exemption_is_for_anchors_only() {
-    // As provided (no anchors in play), the name-constrained CA is not used
-    // even if policy trusts it.
-    let r = build_chain(
-        &chain_of(&["leaf-under-name-constraints", "inter-name-constraints"]),
-        0,
-        &config(&["inter-name-constraints"]),
-    )
-    .unwrap();
-    assert_eq!(r.as_provided.certs, [0]);
-    assert!(r.full_chain.anchored);
-    assert_eq!(r.full_chain.certs, [0, 1]);
-}
+    // Same-name anchors, unrelated policy entries, unchecked self-issued root, and code-signing preference.
+    let r = build(&["leaf", "inter"], &["root", "cross-root"]);
+    assert!(r.full_chain.anchored && r.issues.is_empty());
 
-// --- Version 1 and 2 certificates. ------------------------------------------
-
-#[test]
-fn version_1_and_2_certificates() {
-    let root = cert("root-v1");
-    assert_eq!(root.version, 1);
-    assert!(root.is_self_signed);
-    assert_eq!(root.basic_constraints, None);
-    assert_eq!(root.extended_key_usage, None);
-    let v2 = cert("leaf-v2");
-    assert_eq!(v2.version, 2);
-    assert_eq!(v2.subject.common_name(), Some("Palisade V2 Signer"));
-    // A v1 root is a CA only as a configured anchor.
-    let anchored = build_chain(&chain_of(&["leaf-v1"]), 0, &config(&["root-v1"])).unwrap();
-    assert!(anchored.full_chain.anchored, "{:?}", anchored.issues);
-    let anchored =
-        build_chain(&chain_of(&["leaf-v2", "root-v1"]), 0, &config(&["root-v1"])).unwrap();
-    assert!(anchored.full_chain.anchored, "{:?}", anchored.issues);
-    let provided = build_chain(&chain_of(&["leaf-v1", "root-v1"]), 0, &TrustConfig::new()).unwrap();
-    assert_eq!(provided.as_provided.certs, [0]);
-    assert!(
-        provided
-            .issues
-            .contains(&ChainIssue::IssuerNotCa { issuer: 1 })
-    );
-}
-
-#[test]
-fn unique_identifier_bit_strings_must_be_der() {
-    let good = der("leaf-v2");
-    // subjectUniqueID [2] = 04 f0: four unused bits, all zero.
-    let at = find(&good, &[0x82, 0x02, 0x04, 0xf0]);
-    let mut dirty = good.clone();
-    dirty[at + 3] = 0xf1;
-    assert!(CertSummary::from_der(&dirty).is_err());
-    let mut too_many = good.clone();
-    too_many[at + 2] = 0x08;
-    assert!(CertSummary::from_der(&too_many).is_err());
-}
-
-// --- The embedded certificate set cannot steer the PCA or the search. -----
-
-/// A certificate with `template`'s TBS fields (subject, key, extensions)
-/// but `issuer_name`, signed by nobody: the attacker's copy of a real
-/// intermediate, made without any CA key.
-fn clone_with_issuer(template: &[u8], issuer_from: &[u8], serial: u8) -> Vec<u8> {
-    // tbsCertificate children: [0] version, serial, sigAlg, issuer, ...
-    let (h, _) = header(template, 0);
-    let tbs_at = h;
-    let (th, tl) = header(template, tbs_at);
-    let mut kids = Vec::new();
-    let mut at = tbs_at + th;
-    while at < tbs_at + th + tl {
-        let (kh, kl) = header(template, at);
-        kids.push(template[at..at + kh + kl].to_vec());
-        at += kh + kl;
-    }
-    // Replace the serial and the issuer.
-    kids[1] = vec![0x02, 0x01, serial];
-    let other_subject = {
-        let (oh, _) = header(issuer_from, 0);
-        let (ith, itl) = header(issuer_from, oh);
-        let mut a = oh + ith;
-        let mut found = Vec::new();
-        let mut n = 0;
-        while a < oh + ith + itl {
-            let (kh, kl) = header(issuer_from, a);
-            if n == 5 {
-                found = issuer_from[a..a + kh + kl].to_vec();
-            }
-            n += 1;
-            a += kh + kl;
-        }
-        found
-    };
-    kids[3] = other_subject;
-    let tbs_content = kids.concat();
-    let mut tbs = vec![0x30];
-    tbs.extend(encode_len(tbs_content.len()));
-    tbs.extend(tbs_content);
-    // Keep the original signature algorithm and a junk signature.
-    let rest_at = tbs_at + th + tl;
-    let rest = &template[rest_at..];
-    let content = [tbs.as_slice(), rest].concat();
-    let mut out = vec![0x30];
-    out.extend(encode_len(content.len()));
-    out.extend(content);
-    out
-}
-
-#[test]
-fn injected_clones_of_the_intermediate_never_become_the_pca() {
-    // The file carries the real chain, plus a copy of the intermediate
-    // (same subject, key and key identifier, so the leaf's signature
-    // verifies with it) that claims a self-signed attacker root as its
-    // issuer, and that attacker root.
-    let fake = clone_with_issuer(&der("inter"), &der("leaf-self-signed"), 0x77);
-    let fake_summary = CertSummary::from_der(&fake).unwrap();
-    assert_eq!(fake_summary.subject.der, cert("inter").subject.der);
-    assert_eq!(fake_summary.spki_sha256, cert("inter").spki_sha256);
-    let certs = vec![der("leaf"), fake, der("leaf-self-signed"), der("inter")];
-    let report = build_chain(&certs, 0, &config(&["root"])).unwrap();
-    assert!(report.full_chain.anchored);
-    let pca = report.pca_cert().unwrap();
-    assert_eq!(pca.sha256_thumbprint, cert("inter").sha256_thumbprint);
-    assert_eq!(report.root_as_provided, None);
-    // The PCA is on the full chain.
-    assert!(report.full_chain.certs.contains(&report.pca.unwrap()));
-}
-
-#[test]
-fn dead_end_clones_cannot_crowd_out_the_trusted_chain() {
-    // Twenty clones of the intermediate, each naming a different missing
-    // issuer, are dead ends. The real chain is still found, through the
-    // embedded intermediate or the policy one.
-    let mut certs = vec![der("leaf")];
-    for i in 0..20_u8 {
-        let mut fake = clone_with_issuer(&der("inter"), &der("leaf-self-signed"), i);
-        // Make each claimed issuer distinct and absent: flip a byte of the
-        // issuer CN.
-        let cn = find(&fake, b"Palisade Self Signer");
-        fake[cn] = b'A' + i;
-        certs.push(fake);
-    }
-    certs.push(der("inter"));
-    let report = build_chain(&certs, 0, &config(&["root"])).unwrap();
-    assert!(report.full_chain.anchored, "{:?}", report.issues);
-    assert_eq!(
-        report.pca_cert().unwrap().sha256_thumbprint,
-        cert("inter").sha256_thumbprint
-    );
-    assert!(report.issues.contains(&ChainIssue::TooManyPaths));
-    // With the intermediate only in policy.
-    certs.pop();
-    let mut cfg = config(&["root"]);
-    cfg.add_intermediate(&der("inter")).unwrap();
-    let report = build_chain(&certs, 0, &cfg).unwrap();
-    assert!(report.full_chain.anchored, "{:?}", report.issues);
-    assert_eq!(report.pca, None);
-}
-
-#[test]
-fn empty_subjects_have_no_dn() {
-    // Replace the leaf's subject with an empty Name. The certificate's
-    // signature breaks, so trust it directly as an anchor.
-    let leaf = der("leaf");
-    let subject = cert("leaf").subject.der;
-    let at = find(&leaf, &subject);
-    let tbs_at = header(&leaf, 0).0;
-    let (th, tl) = header(&leaf, tbs_at);
-    let mut tbs = leaf[tbs_at + th..at].to_vec();
-    tbs.extend([0x30, 0x00]);
-    tbs.extend(&leaf[at + subject.len()..tbs_at + th + tl]);
-    let mut tbs_der = vec![0x30];
-    tbs_der.extend(encode_len(tbs.len()));
-    tbs_der.extend(tbs);
-    let content = [tbs_der.as_slice(), &leaf[tbs_at + th + tl..]].concat();
-    let mut empty = vec![0x30];
-    empty.extend(encode_len(content.len()));
-    empty.extend(content);
-    let c = CertSummary::from_der(&empty).unwrap();
-    assert!(c.subject.rdns.is_empty());
-    let base = signed(&p7("leaf-inter-root"));
-    let sig = with_certs(
-        &base,
-        vec![empty.clone()],
-        DigestAlgorithm::Sha256,
-        DigestAlgorithm::Sha256,
-    );
-    let mut cfg = TrustConfig::new();
-    cfg.add_anchor("leaf", &empty).unwrap();
-    let id = evaluate_trust(&report_of(vec![sig]), &cfg, None)
-        .identity
+    let mut noisy_cfg = config(&["root", "ecc-root", "leaf-pinned"]);
+    noisy_cfg.add_intermediate(&der("ecc-inter")).unwrap();
+    noisy_cfg
+        .add_intermediate(&der("inter-name-constraints"))
         .unwrap();
-    assert_eq!(id.publisher_dn, None);
-    assert_eq!(id.publisher_name, None);
-    assert!(id.issues.contains(&IdentityIssue::NoName));
-}
+    let r = build_chain(&chain_of(&["leaf", "inter"]), 0, &noisy_cfg).unwrap();
+    assert!(r.full_chain.anchored && r.issues.is_empty() && r.certificates.len() == 3);
 
-#[test]
-fn unparseable_signer_certificates_are_untrusted() {
+    let mut bad_root = der("root");
+    *bad_root.last_mut().unwrap() ^= 1;
+    assert!(!CertSummary::from_der(&bad_root).unwrap().is_self_signed);
+    let mut br_cfg = TrustConfig::new();
+    br_cfg.add_anchor("root", &bad_root).unwrap();
+    let r = build_chain(&[der("leaf"), der("inter"), bad_root], 0, &br_cfg).unwrap();
+    assert_eq!(
+        (
+            r.full_chain.anchored,
+            r.root_as_provided,
+            r.pca,
+            &r.intermediates[..]
+        ),
+        (true, Some(2), Some(1), &[1][..])
+    );
+    assert!(
+        !r.issues
+            .iter()
+            .any(|i| matches!(i, ChainIssue::Loop { .. }))
+    );
+    assert!(r.cert_sig_algs_allowed(&[SignatureAlgorithm::RsaPkcs1(DigestAlgorithm::Sha256)]));
+    let short = build_chain(&chain_of(&["leaf", "inter"]), 0, &br_cfg).unwrap();
+    assert_eq!(
+        short.pca_cert().unwrap().tbs_hash,
+        r.pca_cert().unwrap().tbs_hash
+    );
+
+    // Prefer path permitting code signing when two same-length anchors compete.
+    let eku_srv = [
+        0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06,
+        0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+    ];
+    let restricted = with_extra_extension(&der("inter"), &eku_srv);
+    let parsed = CertSummary::from_der(&restricted).unwrap();
+    assert!(
+        !parsed.permits_eku(&eku::CODE_SIGNING.id())
+            && parsed.spki_sha256 == cert("inter").spki_sha256
+    );
+    let mut pref_cfg = TrustConfig::new();
+    pref_cfg.add_anchor("restricted", &restricted).unwrap();
+    pref_cfg.add_anchor("inter", &der("inter")).unwrap();
+    let r = build_chain(&chain_of(&["leaf"]), 0, &pref_cfg).unwrap();
+    assert_eq!(
+        (
+            r.full_chain.anchored,
+            r.anchored_to.as_ref().unwrap().label.as_str(),
+            r.permits_code_signing(),
+            r.alternatives.len()
+        ),
+        (true, "inter", true, 1)
+    );
     let base = signed(&p7("leaf-inter-root"));
-    let mut bad = der("leaf");
-    bad.push(0);
-    assert!(CertSummary::from_der(&bad).is_err());
     let sig = with_certs(
         &base,
-        vec![bad],
+        chain_of(&["leaf"]),
         DigestAlgorithm::Sha256,
         DigestAlgorithm::Sha256,
     );
-    let trust = evaluate_trust(&report_of(vec![sig]), &config(&["root"]), None);
-    assert!(matches!(
-        trust.signers[0].untrusted.as_slice(),
-        [UntrustedReason::SignerCertificate(_)]
-    ));
-    assert_eq!(trust.primary, None);
+    let tr = evaluate_trust(&report_of(vec![sig]), &pref_cfg, None);
+    assert_eq!((tr.primary, tr.identity.is_some()), (Some(0), true));
 }
 
+// --- Work budgets, decoys, clones, and starvation resistance. ----------------
+
 #[test]
-fn earlier_untrusted_signatures_cannot_starve_later_trusted_ones() {
-    // Ten signatures over certificate sets that each spend 63 untrusted
-    // checks (one per distinct key a signature keeps), 630 in all, then a
-    // trusted SHA-256 one. The file-wide budget (512) runs out before the
-    // last, but trust for it is decided on its own budget.
-    let base = signed(&p7("leaf-inter-root"));
-    let inter = der("inter");
-    let modulus = find(&inter, &[0x02, 0x82, 0x01, 0x01, 0x00]) + 5;
-    let mut hostile = vec![der("leaf-forged")];
-    for i in 0..150 {
-        let mut c = inter.clone();
-        c[modulus + 8 + i / 8] ^= 1 << (i % 8);
-        hostile.push(c);
-    }
-    let hostile_sets = 10;
-    let mut sigs: Vec<_> = (0..hostile_sets)
+fn hostile_certificate_sets_hit_the_work_limit_and_fail_closed() {
+    let (inter, forged, base) = (
+        der("inter"),
+        der("leaf-forged"),
+        signed(&p7("leaf-inter-root")),
+    );
+    let mut hostile = vec![forged];
+    hostile.extend(flip_modulus_copies(&inter, MAX_EMBEDDED_CERTIFICATES - 1));
+    let one = build_chain(&hostile, 0, &TrustConfig::new()).unwrap();
+    assert_eq!(one.full_chain.certs, [0]);
+    assert!(
+        !one.issues.contains(&ChainIssue::WorkLimitReached)
+            && one.issues.len() <= MAX_CHAIN_ISSUES + 5
+            && one.issues.contains(&ChainIssue::IssuesTruncated)
+    );
+
+    let sigs10: Vec<_> = (0..10)
         .map(|_| {
             with_certs(
                 &base,
@@ -1584,140 +1262,375 @@ fn earlier_untrusted_signatures_cannot_starve_later_trusted_ones() {
             )
         })
         .collect();
-    sigs.push(with_certs(
+    let tr = evaluate_trust(&report_of(sigs10), &TrustConfig::new(), None);
+    assert_eq!(tr.primary, None);
+    let last = tr.signers.last().unwrap().chain.as_ref().unwrap();
+    assert_eq!(last.full_chain.certs, [0]);
+    assert!(last.issues.contains(&ChainIssue::WorkLimitReached));
+}
+
+#[test]
+fn work_budgets_decoys_and_clones() {
+    let inter = der("inter");
+    let leaf = der("leaf");
+    let forged = der("leaf-forged");
+    let base = signed(&p7("leaf-inter-root"));
+
+    // Hostile certificate sets cannot starve a later trusted signature.
+    let mut hostile150 = vec![forged.clone()];
+    hostile150.extend(flip_modulus_copies(&inter, 150));
+    let mut sigs11: Vec<_> = (0..10)
+        .map(|_| {
+            with_certs(
+                &base,
+                hostile150.clone(),
+                DigestAlgorithm::Sha256,
+                DigestAlgorithm::Sha256,
+            )
+        })
+        .collect();
+    sigs11.push(with_certs(
         &base,
         chain_of(&["leaf", "inter"]),
         DigestAlgorithm::Sha256,
         DigestAlgorithm::Sha256,
     ));
-    let trust = evaluate_trust(&report_of(sigs), &config(&["root"]), None);
-    // The file-wide budget is spent: the last hostile set is cut short.
-    let last_hostile = trust.signers[hostile_sets - 1].chain.as_ref().unwrap();
+    let tr = evaluate_trust(&report_of(sigs11), &config(&["root"]), None);
     assert!(
-        last_hostile.issues.contains(&ChainIssue::WorkLimitReached),
-        "{:?}",
-        last_hostile.issues
+        tr.signers[9]
+            .chain
+            .as_ref()
+            .unwrap()
+            .issues
+            .contains(&ChainIssue::WorkLimitReached)
     );
-    assert_eq!(trust.primary, Some(hostile_sets));
-    let chain = trust.signers[hostile_sets].chain.as_ref().unwrap();
-    assert!(chain.full_chain.anchored, "{:?}", chain.issues);
+    assert_eq!(tr.primary, Some(10));
+    let ch10 = tr.signers[10].chain.as_ref().unwrap();
+    assert!(
+        ch10.full_chain.anchored
+            && ch10.pca_cert().unwrap().sha256_thumbprint == cert("inter").sha256_thumbprint
+    );
+
+    // 150 copies sharing one key cost only 1 signature check.
+    let mut one_key = vec![forged.clone()];
+    one_key.extend(flip_sig_copies(&inter, 150));
+    let r = build_chain(&one_key, 0, &TrustConfig::new()).unwrap();
+    assert!(!r.issues.contains(&ChainIssue::WorkLimitReached));
     assert_eq!(
-        chain.pca_cert().unwrap().sha256_thumbprint,
+        r.issues
+            .iter()
+            .filter(|i| matches!(i, ChainIssue::SignatureInvalid { .. }))
+            .count(),
+        1
+    );
+
+    // Untrusted decoys (same key or distinct keys) cannot spend the trust budget.
+    let decoys = MAX_EMBEDDED_CERTIFICATES - 2;
+    let mut certs = vec![leaf.clone()];
+    certs.extend(flip_sig_copies(&inter, decoys));
+    certs.push(inter.clone());
+    let r = build_chain(&certs, 0, &config(&["root"])).unwrap();
+    assert!(r.full_chain.anchored && !r.issues.contains(&ChainIssue::WorkLimitReached));
+    assert_eq!(
+        r.pca_cert().unwrap().sha256_thumbprint,
         cert("inter").sha256_thumbprint
     );
-}
 
-#[test]
-fn well_known_root_comes_only_from_the_full_chain() {
-    // The well-known root is embedded but the full chain anchors elsewhere
-    // (root2 via the cross-certificate): no well-known ID.
-    let mut cfg = config(&["root2"]);
-    cfg.add_well_known_root(9, &cert("root").tbs_hash.unwrap())
-        .unwrap();
-    let certs = chain_of(&["leaf", "inter", "cross-root", "root"]);
-    let r = build_chain(&certs, 0, &cfg).unwrap();
-    assert!(r.full_chain.anchored);
-    assert_eq!(r.well_known_root_id, None);
-}
+    let mut cfg_pi = config(&["root"]);
+    cfg_pi.add_intermediate(&inter).unwrap();
+    assert!(
+        build_chain(&certs[..=decoys], 0, &cfg_pi)
+            .unwrap()
+            .full_chain
+            .anchored
+    );
+    // Embedded copy of policy intermediate keeps policy priority and embedded origin.
+    let r_emb = build_chain(&certs, 0, &cfg_pi).unwrap();
+    assert!(
+        r_emb.full_chain.anchored
+            && matches!(
+                r_emb.certificates[r_emb.pca.unwrap()].origin,
+                CertOrigin::Embedded(_)
+            )
+    );
 
-// --- Trust evaluation and identity. -----------------------------------------
+    let mut keyed = vec![leaf.clone()];
+    keyed.extend(flip_modulus_copies(&inter, decoys));
+    keyed.push(inter.clone());
+    assert!(
+        build_chain(&keyed, 0, &config(&["root"]))
+            .unwrap()
+            .full_chain
+            .anchored
+    );
 
-fn p7(name: &str) -> Vec<u8> {
-    std::fs::read(format!("{FIXTURES}/{name}.p7")).unwrap()
-}
+    // Embedded certs beyond limit are ignored while keeping signer.
+    let mut over = flip_sig_copies(&inter, MAX_EMBEDDED_CERTIFICATES + 5);
+    over.push(leaf.clone());
+    let signer_i = over.len() - 1;
+    let r = build_chain(&over, signer_i, &config(&["root"])).unwrap();
+    assert_eq!(r.certificates[0].origin, CertOrigin::Embedded(signer_i));
+    assert!(r.issues.contains(&ChainIssue::TooManyCertificates));
+    assert!(
+        r.certificates
+            .iter()
+            .filter(|c| matches!(c.origin, CertOrigin::Embedded(_)))
+            .count()
+            <= MAX_EMBEDDED_CERTIFICATES
+    );
 
-fn entry(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&(u32::try_from(data.len()).unwrap() + 8).to_le_bytes());
-    out.extend_from_slice(&0x0200_u16.to_le_bytes());
-    out.extend_from_slice(&2_u16.to_le_bytes());
-    out.extend_from_slice(data);
-    while out.len() % 8 != 0 {
-        out.push(0);
+    // Decoys with rekeyed CAs + many same-name anchors.
+    let mut rekey_cfg = config(&["root"]);
+    rekey_cfg.add_intermediate(&der("inter-rekeyed")).unwrap();
+    rekey_cfg.add_intermediate(&inter).unwrap();
+    let mut decoy_leaves = vec![leaf.clone()];
+    decoy_leaves.extend(flip_sig_copies(&forged, MAX_EMBEDDED_CERTIFICATES - 1));
+    let r = build_chain(&decoy_leaves, 0, &rekey_cfg).unwrap();
+    assert!(r.full_chain.anchored && !r.issues.contains(&ChainIssue::WorkLimitReached));
+
+    let copies = 66;
+    let mut many_anchors = TrustConfig::new();
+    for (i, c) in flip_modulus_copies(&inter, copies).into_iter().enumerate() {
+        many_anchors.add_anchor(format!("copy {i}"), &c).unwrap();
     }
-    out
-}
-
-fn signed(blob: &[u8]) -> SignatureReport {
-    let image = PeBuilder {
-        certificate: Some(entry(blob)),
-        ..PeBuilder::default()
+    many_anchors.add_anchor("inter", &inter).unwrap();
+    let mut self_iss = vec![leaf.clone()];
+    for i in 0..MAX_EMBEDDED_CERTIFICATES - 1 {
+        self_iss.push(clone_with_issuer(&inter, &inter, i as u8));
     }
-    .build();
-    verify_pe(&image, &VerifyOptions::default()).unwrap()
-}
+    assert!((copies + 1) * (MAX_EMBEDDED_CERTIFICATES - 1) > 4096);
+    let r = build_chain(&self_iss, 0, &many_anchors).unwrap();
+    assert!(
+        r.full_chain.anchored
+            && r.anchored_to.as_ref().unwrap().index == copies
+            && r.issues.contains(&ChainIssue::WorkLimitReached)
+    );
 
-fn version_info() -> pe::version::VersionInfo {
-    let image = with_version(&VersionSpec {
-        fixed: Some(fixed_info((1, 2, 3, 4), (1, 2, 0, 0))),
-        tables: vec![("040904B0", all_standard_strings())],
-        translations: vec![(0x0409, 0x04b0)],
-    })
-    .build();
-    pe::parse(&image).unwrap().version_info.unwrap()
-}
-
-#[test]
-fn untrusted_nested_signer_never_becomes_primary() {
-    // A SHA-1 signature by chain A, with a nested SHA-256 signature by
-    // chain B. Both are cryptographically valid; #48 alone picks the
-    // SHA-256 one.
-    let report = signed(&p7("dual-a-sha1-b-sha256"));
-    assert_eq!(report.signatures.len(), 2);
-    assert!(report.signatures.iter().all(|s| s.status.is_valid()));
-    assert_eq!(report.primary, Some(1));
-
-    // Only root A is trusted: the SHA-1 signature is primary.
-    let trust = evaluate_trust(&report, &config(&["root-a"]), None);
-    assert_eq!(trust.primary, Some(0));
-    assert!(trust.signers[0].trusted);
-    assert!(!trust.signers[1].trusted);
-    assert_eq!(trust.signers[1].untrusted, [UntrustedReason::NoTrustAnchor]);
-    let id = trust.identity.unwrap();
-    assert_eq!(id.signature, 0);
-    assert_eq!(id.publisher_name.unwrap().value, "Palisade Signer A");
-
-    // Only root B: the nested one is primary.
-    let trust = evaluate_trust(&report, &config(&["root-b"]), None);
-    assert_eq!(trust.primary, Some(1));
-    // Both: the stronger digest wins.
-    let trust = evaluate_trust(&report, &config(&["root-a", "root-b"]), None);
-    assert_eq!(trust.primary, Some(1));
-    // Neither: no primary and no identity.
-    let trust = evaluate_trust(&report, &TrustConfig::new(), None);
-    assert_eq!((trust.primary, trust.identity), (None, None));
-}
-
-#[test]
-fn identity_strings_for_a_trusted_signer() {
-    let report = signed(&p7("leaf-inter-root"));
-    let sig = &report.signatures[0];
-    assert!(sig.status.is_valid(), "{sig:#?}");
-    let version = version_info();
-    let trust = evaluate_trust(&report, &config(&["root"]), Some(&version));
-    let signer = trust.primary_signer().unwrap();
-    assert!(signer.trusted, "{:?}", signer.untrusted);
-    assert!(signer.os_ci_compatible);
-    assert!(signer.meets_min_key_bits(2048, 256));
-    assert!(!signer.meets_min_key_bits(3072, 256));
-    let chain = signer.chain.as_ref().unwrap();
-    // Embedded in the order leaf, root, intermediate; built leaf upwards.
+    // Injected clones and dead-end clones never become PCA or crowd out trusted chain.
+    let fake = clone_with_issuer(&inter, &der("leaf-self-signed"), 0x77);
+    let fs = CertSummary::from_der(&fake).unwrap();
     assert_eq!(
-        subjects(chain, &chain.as_provided),
+        (&fs.subject.der, &fs.spki_sha256),
+        (&cert("inter").subject.der, &cert("inter").spki_sha256)
+    );
+    let r = build_chain(
+        &[leaf.clone(), fake, der("leaf-self-signed"), inter.clone()],
+        0,
+        &config(&["root"]),
+    )
+    .unwrap();
+    assert!(
+        r.full_chain.anchored
+            && r.root_as_provided.is_none()
+            && r.full_chain.certs.contains(&r.pca.unwrap())
+    );
+    assert_eq!(
+        r.pca_cert().unwrap().sha256_thumbprint,
+        cert("inter").sha256_thumbprint
+    );
+
+    let mut dead = vec![leaf];
+    for i in 0..20_u8 {
+        let mut c = clone_with_issuer(&inter, &der("leaf-self-signed"), i);
+        let at = find(&c, b"Palisade Self Signer");
+        c[at] = b'A' + i;
+        dead.push(c);
+    }
+    dead.push(inter);
+    let r = build_chain(&dead, 0, &config(&["root"])).unwrap();
+    assert!(
+        r.full_chain.anchored
+            && r.pca_cert().unwrap().sha256_thumbprint == cert("inter").sha256_thumbprint
+            && r.issues.contains(&ChainIssue::TooManyPaths)
+    );
+    dead.pop();
+    let r = build_chain(&dead, 0, &cfg_pi).unwrap();
+    assert!(r.full_chain.anchored && r.pca.is_none());
+}
+
+// --- Basic constraints relaxations. ------------------------------------------
+
+#[test]
+fn basic_constraints_relaxations() {
+    let not_ca_chain = chain_of(&["leaf-under-not-ca", "inter-not-ca", "root"]);
+    let strict = build_chain(&not_ca_chain, 0, &config(&["root"])).unwrap();
+    assert!(!strict.full_chain.anchored && strict.basic_constraints_ignored.is_empty());
+
+    // Thumbprint (uppercase) & TBS hash relax non-CA; unrelated pin does not.
+    let mut cfg = config(&["root"]);
+    cfg.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(
+        cert("inter-not-ca").sha256_thumbprint.to_ascii_uppercase(),
+    ));
+    let r = build_chain(&not_ca_chain, 0, &cfg).unwrap();
+    assert_eq!(
+        (
+            r.full_chain.anchored,
+            &r.full_chain.certs[..],
+            &r.basic_constraints_ignored[..],
+            &r.as_provided.certs[..]
+        ),
+        (true, &[0, 1, 2][..], &[1][..], &[0][..])
+    );
+    assert!(r.issues.contains(&ChainIssue::IssuerNotCa { issuer: 1 }));
+
+    let mut cfg_tbs = config(&["root"]);
+    cfg_tbs.ignore_basic_constraints(CertificatePin::TbsHash(
+        cert("inter-not-ca").tbs_hash_sha256,
+    ));
+    let r = build_chain(&not_ca_chain, 0, &cfg_tbs).unwrap();
+    assert_eq!(
+        (r.full_chain.anchored, &r.basic_constraints_ignored[..]),
+        (true, &[1][..])
+    );
+
+    let mut cfg_other = config(&["root"]);
+    cfg_other.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(
+        cert("inter").sha256_thumbprint,
+    ));
+    let r = build_chain(&not_ca_chain, 0, &cfg_other).unwrap();
+    assert!(!r.full_chain.anchored && r.basic_constraints_ignored.is_empty());
+
+    // Relaxes pathlen, reported only when actually needed (not on direct leaf or v1 anchor).
+    let r = build_chain(
+        &chain_of(&["leaf-too-deep", "inter-sub", "inter", "root"]),
+        0,
+        &cfg_other,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            r.full_chain.anchored,
+            &r.full_chain.certs[..],
+            &r.basic_constraints_ignored[..]
+        ),
+        (true, &[0, 1, 2, 3][..], &[2][..])
+    );
+    let r = build_chain(&chain_of(&["leaf", "inter", "root"]), 0, &cfg_other).unwrap();
+    assert!(r.full_chain.anchored && r.basic_constraints_ignored.is_empty());
+
+    let mut cfg_v1 = config(&["root-v1"]);
+    cfg_v1.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(
+        cert("root-v1").sha256_thumbprint,
+    ));
+    let r = build_chain(&chain_of(&["leaf-v1", "root-v1"]), 0, &cfg_v1).unwrap();
+    assert!(r.full_chain.anchored && r.basic_constraints_ignored.is_empty());
+
+    // Keeps key usage, signature check, and anchor requirement intact.
+    let mut cfg_pin = config(&["leaf-pinned"]);
+    cfg_pin.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(
+        cert("leaf-pinned").sha256_thumbprint,
+    ));
+    let r = build_chain(
+        &chain_of(&["leaf-issued-by-pinned", "leaf-pinned"]),
+        0,
+        &cfg_pin,
+    )
+    .unwrap();
+    assert!(!r.full_chain.anchored && r.issues.contains(&ChainIssue::IssuerKeyUsage { issuer: 1 }));
+
+    let forged = clone_with_issuer(&der("leaf-under-not-ca"), &der("inter-not-ca"), 9);
+    let r = build_chain(&[forged, der("inter-not-ca"), der("root")], 0, &cfg).unwrap();
+    assert!(!r.full_chain.anchored && r.basic_constraints_ignored.is_empty());
+
+    let mut cfg_unanc = TrustConfig::new();
+    cfg_unanc.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(
+        cert("inter-not-ca").sha256_thumbprint,
+    ));
+    let r = build_chain(&not_ca_chain, 0, &cfg_unanc).unwrap();
+    assert_eq!(
+        (
+            r.full_chain.anchored,
+            r.chain_complete,
+            &r.basic_constraints_ignored[..],
+            r.anchor_source
+        ),
+        (false, true, &[1][..], AnchorSource::None)
+    );
+}
+
+// --- Trust evaluation and signer identity. -----------------------------------
+
+#[test]
+fn trust_evaluation_and_identity() {
+    // Dual-signed: untrusted nested never becomes primary; stronger trusted digest wins.
+    let dual = signed(&p7("dual-a-sha1-b-sha256"));
+    assert_eq!((dual.signatures.len(), dual.primary), (2, Some(1)));
+    assert!(dual.signatures.iter().all(|s| s.status.is_valid()));
+
+    let tr_a = evaluate_trust(&dual, &config(&["root-a"]), None);
+    assert_eq!(
+        (
+            tr_a.primary,
+            tr_a.signers[0].trusted,
+            tr_a.signers[1].trusted
+        ),
+        (Some(0), true, false)
+    );
+    assert_eq!(tr_a.signers[1].untrusted, [UntrustedReason::NoTrustAnchor]);
+    let id_a = tr_a.identity.unwrap();
+    assert_eq!(
+        (id_a.signature, id_a.publisher_name.unwrap().value.as_str()),
+        (0, "Palisade Signer A")
+    );
+    assert_eq!(
+        evaluate_trust(&dual, &config(&["root-b"]), None).primary,
+        Some(1)
+    );
+    assert_eq!(
+        evaluate_trust(&dual, &config(&["root-a", "root-b"]), None).primary,
+        Some(1)
+    );
+    let tr_none = evaluate_trust(&dual, &TrustConfig::new(), None);
+    assert_eq!((tr_none.primary, tr_none.identity), (None, None));
+
+    // Leaf + root only has no PCA (no OS rules) but keeps publisher+product.
+    let tr_b = evaluate_trust(&dual, &config(&["root-b"]), Some(&version_info()));
+    let ch_b = tr_b.primary_signer().unwrap().chain.as_ref().unwrap();
+    assert!(ch_b.pca.is_none() && ch_b.root_as_provided.is_some());
+    let id_b = tr_b.identity.unwrap();
+    assert_eq!(
+        (id_b.publisher_os_rule, id_b.file_publisher_os_rule),
+        (None, None)
+    );
+    assert!(id_b.issues.contains(&IdentityIssue::NoPca));
+    assert_eq!(
+        id_b.publisher_product,
+        Some(("Palisade Signer B".to_owned(), "Example Suite".to_owned()))
+    );
+
+    // Full identity strings, OS rules, well-known root override, and package display name attachment + validity handoff.
+    let rep = signed(&p7("leaf-inter-root"));
+    assert!(rep.signatures[0].status.is_valid());
+    let ver = version_info();
+    let tr = evaluate_trust(&rep, &config(&["root"]), Some(&ver));
+    let signer = tr.primary_signer().unwrap();
+    assert!(
+        signer.trusted
+            && signer.os_ci_compatible
+            && signer.meets_min_key_bits(2048, 256)
+            && !signer.meets_min_key_bits(3072, 256)
+    );
+    assert_eq!(
+        subjects(
+            signer.chain.as_ref().unwrap(),
+            &signer.chain.as_ref().unwrap().as_provided
+        ),
         [
             "Palisade Test Publisher",
             "Palisade Chain CA",
             "Palisade Chain Root"
         ]
     );
-    let id = trust.identity.unwrap();
+    let id = tr.identity.unwrap();
     let name = id.publisher_name.unwrap();
     assert_eq!(
         (name.value.as_str(), name.source),
         ("Palisade Test Publisher", NameSource::CommonName)
     );
-    assert_eq!(id.publisher_dn, Some(cert("leaf").subject.canonical));
-    assert_eq!(id.product_name.as_deref(), Some("Example Suite"));
+    assert_eq!(
+        (id.publisher_dn, id.product_name.as_deref()),
+        (Some(cert("leaf").subject.canonical), Some("Example Suite"))
+    );
     assert_eq!(
         id.publisher_product,
         Some((
@@ -1727,365 +1640,437 @@ fn identity_strings_for_a_trusted_signer() {
     );
     let rule = id.publisher_os_rule.unwrap();
     assert_eq!(
-        rule.root,
-        OsRuleRoot::PcaTbsHash(cert("inter").tbs_hash.unwrap())
+        (&rule.root, rule.leaf_cn.as_str()),
+        (
+            &OsRuleRoot::PcaTbsHash(cert("inter").tbs_hash.unwrap()),
+            "Palisade Test Publisher"
+        )
     );
-    assert_eq!(rule.leaf_cn, "Palisade Test Publisher");
     let file = id.file_publisher_os_rule.unwrap();
-    assert_eq!(file.publisher, rule);
-    assert_eq!(file.file_name, "extool.exe");
-    assert_eq!(file.file_name_field, VersionField::OriginalFileName);
-    assert_eq!(file.min_version, FileVersionQuad(1, 2, 3, 4));
-    assert!(id.issues.is_empty(), "{:?}", id.issues);
-    assert_eq!(trust.vendor_hint, None);
-    let json = serde_json::to_value(&file).unwrap();
-    assert_eq!(json["file_name_field"], "OriginalFileName");
-    assert_eq!(json["min_version"], "1.2.3.4");
-}
+    assert_eq!(
+        (
+            &file.publisher,
+            file.file_name.as_str(),
+            file.file_name_field,
+            file.min_version
+        ),
+        (
+            &rule,
+            "extool.exe",
+            VersionField::OriginalFileName,
+            FileVersionQuad(1, 2, 3, 4)
+        )
+    );
+    assert!(id.issues.is_empty() && tr.vendor_hint.is_none());
+    let fjson = serde_json::to_value(&file).unwrap();
+    assert_eq!(
+        (&fjson["file_name_field"], &fjson["min_version"]),
+        (
+            &serde_json::json!("OriginalFileName"),
+            &serde_json::json!("1.2.3.4")
+        )
+    );
 
-#[test]
-fn well_known_root_replaces_the_pca_in_os_rules() {
-    let report = signed(&p7("leaf-inter-root"));
-    let mut cfg = config(&["root"]);
-    cfg.add_well_known_root(10, &cert("root").tbs_hash.unwrap())
+    let mut wk = config(&["root"]);
+    wk.add_well_known_root(10, &cert("root").tbs_hash.unwrap())
         .unwrap();
-    let trust = evaluate_trust(&report, &cfg, None);
-    let id = trust.identity.unwrap();
+    let wk_id = evaluate_trust(&rep, &wk, None).identity.unwrap();
     assert_eq!(
-        id.publisher_os_rule.unwrap().root,
-        OsRuleRoot::WellKnown(10)
+        (
+            wk_id.publisher_os_rule.unwrap().root,
+            wk_id.publisher_product
+        ),
+        (OsRuleRoot::WellKnown(10), None)
     );
-    assert!(id.issues.contains(&IdentityIssue::NoProductName));
-    assert!(id.issues.contains(&IdentityIssue::NoFileNameOrVersion));
-    assert_eq!(id.publisher_product, None);
-}
+    assert!(
+        wk_id.issues.contains(&IdentityIssue::NoProductName)
+            && wk_id.issues.contains(&IdentityIssue::NoFileNameOrVersion)
+    );
 
-#[test]
-fn leaf_and_root_only_has_no_pca() {
-    // The dual fixture's chains are leaf + root.
-    let report = signed(&p7("dual-a-sha1-b-sha256"));
-    let trust = evaluate_trust(&report, &config(&["root-b"]), Some(&version_info()));
-    let chain = trust.primary_signer().unwrap().chain.as_ref().unwrap();
-    assert_eq!(chain.pca, None);
-    assert!(chain.root_as_provided.is_some());
-    let id = trust.identity.unwrap();
-    assert_eq!(id.publisher_os_rule, None);
-    assert_eq!(id.file_publisher_os_rule, None);
-    assert!(id.issues.contains(&IdentityIssue::NoPca));
-    // Publisher plus product still works without a PCA.
+    // Package publisher display name rules + evaluate_validity carryover.
+    let mut tr_pkg = evaluate_trust(&rep, &config(&["root"]), None);
+    let mut id_pkg = tr_pkg.identity.clone().unwrap();
+    assert_eq!(id_pkg.package_display_name, None);
+    let dn = id_pkg.publisher_dn.clone().unwrap();
     assert_eq!(
-        id.publisher_product,
-        Some(("Palisade Signer B".to_owned(), "Example Suite".to_owned()))
+        id_pkg.attach_package_publisher("CN=Someone Else, O=Elsewhere", "Someone"),
+        Err(PackagePublisherError::PublisherMismatch)
     );
-}
+    assert_eq!(id_pkg.package_display_name, None);
+    assert_eq!(
+        id_pkg.attach_package_publisher(&dn, " \u{7}bell "),
+        Err(PackagePublisherError::UnusableDisplayName)
+    );
+    assert_eq!(
+        id_pkg.attach_package_publisher(&dn, "   "),
+        Err(PackagePublisherError::UnusableDisplayName)
+    );
+    id_pkg
+        .attach_package_publisher(&format!(" {dn} "), " Palisade Tests ")
+        .unwrap();
+    assert_eq!(
+        id_pkg.package_display_name.as_deref(),
+        Some("Palisade Tests")
+    );
+    let mut no_dn = id_pkg.clone();
+    no_dn.publisher_dn = None;
+    assert_eq!(
+        no_dn.attach_package_publisher(&dn, "x"),
+        Err(PackagePublisherError::NoSignerDn)
+    );
 
-#[test]
-fn unsigned_files_get_an_unverified_vendor_hint() {
-    let image = with_version(&VersionSpec {
+    tr_pkg
+        .identity
+        .as_mut()
+        .unwrap()
+        .attach_package_publisher(&dn, "Palisade Tests")
+        .unwrap();
+    let (pol, rev, tsa) = (
+        ValidityPolicy::default(),
+        RevocationSet::new(),
+        TrustConfig::new(),
+    );
+    let ctx = ValidityContext {
+        now: cert("leaf").not_before + 86_400,
+        clock_floor: None,
+        policy: &pol,
+        revocation: &rev,
+        tsa_trust: &tsa,
+        file_digests: &[],
+        version: None,
+    };
+    let v = evaluate_validity(&rep, &tr_pkg, &ctx);
+    assert_eq!(
+        (
+            v.primary,
+            v.identity.unwrap().package_display_name.as_deref()
+        ),
+        (tr_pkg.primary, Some("Palisade Tests"))
+    );
+    let mut other_pkg = tr_pkg;
+    other_pkg.identity.as_mut().unwrap().signature = 7;
+    let v2 = evaluate_validity(&rep, &other_pkg, &ctx);
+    assert_eq!(
+        (v2.primary, v2.identity.unwrap().package_display_name),
+        (Some(0), None)
+    );
+
+    // Unsigned & untrusted files get unverified vendor hint.
+    let uns_img = with_version(&VersionSpec {
         fixed: None,
         tables: vec![("040904B0", all_standard_strings())],
         translations: vec![],
     })
     .build();
-    let info = pe::parse(&image).unwrap();
-    let report = verify_pe(&image, &VerifyOptions::default()).unwrap();
-    let trust = evaluate_trust(&report, &config(&["root"]), info.version_info.as_ref());
-    assert!(trust.signers.is_empty());
-    assert_eq!((trust.primary, trust.identity.clone()), (None, None));
-    let hint = trust.vendor_hint.unwrap();
-    assert_eq!(hint.company_name, "Example Org");
-    assert!(hint.unverified);
-    // An untrusted signed file gets the hint too.
-    let report = signed(&p7("leaf-inter-root"));
-    let trust = evaluate_trust(&report, &TrustConfig::new(), info.version_info.as_ref());
-    assert!(trust.vendor_hint.is_some() && trust.identity.is_none());
+    let uns_info = pe::parse(&uns_img).unwrap();
+    let uns_rep = verify_pe(&uns_img, &VerifyOptions::default()).unwrap();
+    let tr_uns = evaluate_trust(&uns_rep, &config(&["root"]), uns_info.version_info.as_ref());
+    assert!(tr_uns.signers.is_empty() && tr_uns.primary.is_none() && tr_uns.identity.is_none());
+    let hint = tr_uns.vendor_hint.unwrap();
+    assert_eq!(
+        (hint.company_name.as_str(), hint.unverified),
+        ("Example Org", true)
+    );
+    let tr_untr = evaluate_trust(&rep, &TrustConfig::new(), uns_info.version_info.as_ref());
+    assert!(tr_untr.vendor_hint.is_some() && tr_untr.identity.is_none());
+
+    // Organization-only signer, ECC (no OS rules), unusable names, empty subject, unparseable signer, weaker-digest ranking.
+    let sig_o = with_certs(
+        &rep,
+        chain_of(&["leaf-o-only", "inter"]),
+        DigestAlgorithm::Sha256,
+        DigestAlgorithm::Sha256,
+    );
+    let id_o = evaluate_trust(&report_of(vec![sig_o]), &config(&["root"]), Some(&ver))
+        .identity
+        .unwrap();
+    let nm_o = id_o.publisher_name.unwrap();
+    assert_eq!(
+        (
+            nm_o.value.as_str(),
+            nm_o.source,
+            id_o.publisher_os_rule,
+            id_o.file_publisher_os_rule
+        ),
+        ("Palisade Tésts", NameSource::Organization, None, None)
+    );
+    assert!(id_o.issues.contains(&IdentityIssue::NoCommonName));
+    assert_eq!(
+        id_o.publisher_product,
+        Some(("Palisade Tésts".to_owned(), "Example Suite".to_owned()))
+    );
+
+    let sig_ecc = with_certs(
+        &rep,
+        chain_of(&["ecc-leaf", "ecc-inter"]),
+        DigestAlgorithm::Sha256,
+        DigestAlgorithm::Sha256,
+    );
+    let tr_ecc = evaluate_trust(
+        &report_of(vec![sig_ecc]),
+        &config(&["ecc-root"]),
+        Some(&ver),
+    );
+    let s_ecc = tr_ecc.primary_signer().unwrap();
+    assert!(
+        s_ecc.trusted && !s_ecc.os_ci_compatible && s_ecc.chain.as_ref().unwrap().pca.is_some()
+    );
+    let id_ecc = tr_ecc.identity.unwrap();
+    assert!(
+        id_ecc.publisher_name.is_some()
+            && id_ecc.publisher_product.is_some()
+            && id_ecc.publisher_os_rule.is_none()
+            && id_ecc.file_publisher_os_rule.is_none()
+    );
+    assert_eq!(id_ecc.issues, [IdentityIssue::NotOsCiCompatible]);
+
+    // Unclean names (lossy PrintableString, embedded NUL, blank) and empty subject DN.
+    let cn_bytes = b"Palisade Test Publisher";
+    let cn_at = find(&der("leaf"), cn_bytes);
+    let trust_self = |leaf_der: Vec<u8>| {
+        let mut cfg = TrustConfig::new();
+        cfg.add_anchor("leaf", &leaf_der).unwrap();
+        let sig = with_certs(
+            &rep,
+            vec![leaf_der, der("inter")],
+            DigestAlgorithm::Sha256,
+            DigestAlgorithm::Sha256,
+        );
+        evaluate_trust(&report_of(vec![sig]), &cfg, None)
+            .identity
+            .unwrap()
+    };
+    let mut lossy = der("leaf");
+    lossy[cn_at - 2] = 0x13;
+    lossy[cn_at] = 0xc0;
+    let a = CertSummary::from_der(&lossy)
+        .unwrap()
+        .subject
+        .first(AttributeKind::CommonName)
+        .unwrap()
+        .clone();
+    assert!(a.lossy && !a.is_clean());
+    let id_l = trust_self(lossy);
+    assert_eq!(
+        (
+            id_l.publisher_name,
+            id_l.publisher_os_rule,
+            id_l.publisher_dn
+        ),
+        (None, None, None)
+    );
+    assert!(
+        id_l.issues.contains(&IdentityIssue::UnusableName)
+            && id_l.issues.contains(&IdentityIssue::UnusableDn)
+    );
+
+    let mut nul = der("leaf");
+    nul[cn_at + 8] = 0;
+    let a = CertSummary::from_der(&nul)
+        .unwrap()
+        .subject
+        .first(AttributeKind::CommonName)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (a.value.as_str(), a.is_clean()),
+        ("Palisade\0Test Publisher", false)
+    );
+    let id_n = trust_self(nul);
+    assert!(id_n.publisher_name.is_none() && id_n.issues.contains(&IdentityIssue::UnusableName));
+
+    let mut blank = der("leaf");
+    blank[cn_at..cn_at + cn_bytes.len()].fill(b' ');
+    assert!(
+        !CertSummary::from_der(&blank)
+            .unwrap()
+            .subject
+            .first(AttributeKind::CommonName)
+            .unwrap()
+            .is_clean()
+    );
+    let id_bl = trust_self(blank);
+    assert!(id_bl.publisher_name.is_none() && id_bl.issues.contains(&IdentityIssue::UnusableName));
+
+    let (mut kids, rest_at) = tbs_parts(&der("leaf"));
+    kids[5] = vec![0x30, 0x00];
+    let empty_sub = tlv(
+        0x30,
+        &[
+            tlv(0x30, &kids.concat()).as_slice(),
+            &der("leaf")[rest_at..],
+        ]
+        .concat(),
+    );
+    assert!(
+        CertSummary::from_der(&empty_sub)
+            .unwrap()
+            .subject
+            .rdns
+            .is_empty()
+    );
+    let id_e = trust_self(empty_sub);
+    assert_eq!((id_e.publisher_dn, id_e.publisher_name), (None, None));
+    assert!(id_e.issues.contains(&IdentityIssue::NoName));
+
+    let mut bad_signer = der("leaf");
+    bad_signer.push(0);
+    assert!(CertSummary::from_der(&bad_signer).is_err());
+    let tr_bad = evaluate_trust(
+        &report_of(vec![with_certs(
+            &rep,
+            vec![bad_signer],
+            DigestAlgorithm::Sha256,
+            DigestAlgorithm::Sha256,
+        )]),
+        &config(&["root"]),
+        None,
+    );
+    assert!(
+        matches!(
+            tr_bad.signers[0].untrusted.as_slice(),
+            [UntrustedReason::SignerCertificate(_)]
+        ) && tr_bad.primary.is_none()
+    );
+
+    let mixed = with_certs(
+        &rep,
+        chain_of(&["leaf", "inter"]),
+        DigestAlgorithm::Sha256,
+        DigestAlgorithm::Sha1,
+    );
+    let full = with_certs(
+        &rep,
+        chain_of(&["leaf", "inter"]),
+        DigestAlgorithm::Sha256,
+        DigestAlgorithm::Sha256,
+    );
+    assert_eq!(
+        evaluate_trust(
+            &report_of(vec![mixed.clone(), full.clone()]),
+            &config(&["root"]),
+            None
+        )
+        .primary,
+        Some(1)
+    );
+    assert_eq!(
+        evaluate_trust(
+            &report_of(vec![full.clone(), full]),
+            &config(&["root"]),
+            None
+        )
+        .primary,
+        Some(0)
+    );
+    assert_eq!(
+        evaluate_trust(&report_of(vec![mixed]), &config(&["root"]), None).primary,
+        Some(0)
+    );
 }
 
 #[test]
 fn invalid_signatures_are_never_trusted() {
-    // Tamper with the image: the digest no longer matches.
-    let blob = p7("leaf-inter-root");
-    let mut image = PeBuilder {
-        certificate: Some(entry(&blob)),
+    let mut tampered = PeBuilder {
+        certificate: Some(entry(&p7("leaf-inter-root"))),
         ..PeBuilder::default()
     }
     .build();
-    image[0x400] ^= 0xff; // the first byte of .text
-    let report = verify_pe(
-        &image,
+    tampered[0x400] ^= 0xff;
+    let rep_t = verify_pe(
+        &tampered,
         &VerifyOptions {
             tolerate_digest_mismatch: true,
         },
     )
     .unwrap();
-    assert!(!report.signatures[0].status.is_valid());
-    assert!(report.signatures[0].signer.is_some());
-    let trust = evaluate_trust(&report, &config(&["root"]), None);
-    assert_eq!(trust.primary, None);
-    assert_eq!(trust.signers[0].untrusted, [UntrustedReason::NotValid]);
-    assert!(trust.signers[0].chain.is_none());
-}
-
-/// `report`'s signature 0 with its embedded certificates replaced by
-/// `certs` (signer first) and its digests set. The trust layer reads only
-/// these fields, so this exercises it on certificates no fixture signature
-/// carries.
-fn with_certs(
-    report: &SignatureReport,
-    certs: Vec<Vec<u8>>,
-    digest: DigestAlgorithm,
-    signer_digest: DigestAlgorithm,
-) -> palisade_fileid::authenticode::SignatureInfo {
-    let mut sig = report.signatures[0].clone();
-    sig.certs_in_blob = certs;
-    sig.signer.as_mut().unwrap().signer_cert = 0;
-    sig.digest_alg = Some(digest);
-    sig.signer_digest_alg = Some(signer_digest);
-    sig
-}
-
-fn report_of(sigs: Vec<palisade_fileid::authenticode::SignatureInfo>) -> SignatureReport {
-    let mut report = signed(&p7("leaf-inter-root"));
-    report.signatures = sigs
-        .into_iter()
-        .enumerate()
-        .map(|(i, mut s)| {
-            s.index = i;
-            s
-        })
-        .collect();
-    report
-}
-
-#[test]
-fn organization_only_signer_identity() {
-    let base = signed(&p7("leaf-inter-root"));
-    let sig = with_certs(
-        &base,
-        chain_of(&["leaf-o-only", "inter"]),
-        DigestAlgorithm::Sha256,
-        DigestAlgorithm::Sha256,
-    );
-    let trust = evaluate_trust(
-        &report_of(vec![sig]),
-        &config(&["root"]),
-        Some(&version_info()),
-    );
-    let id = trust.identity.unwrap();
-    let name = id.publisher_name.unwrap();
+    assert!(!rep_t.signatures[0].status.is_valid() && rep_t.signatures[0].signer.is_some());
+    let tr_t = evaluate_trust(&rep_t, &config(&["root"]), None);
     assert_eq!(
-        (name.value.as_str(), name.source),
-        ("Palisade Tésts", NameSource::Organization)
+        (
+            tr_t.primary,
+            &tr_t.signers[0].untrusted[..],
+            tr_t.signers[0].chain.is_none()
+        ),
+        (None, &[UntrustedReason::NotValid][..], true)
     );
-    assert_eq!(id.publisher_os_rule, None);
-    assert_eq!(id.file_publisher_os_rule, None);
-    assert!(
-        id.issues.contains(&IdentityIssue::NoCommonName),
-        "{:?}",
-        id.issues
-    );
-    assert_eq!(
-        id.publisher_product,
-        Some(("Palisade Tésts".to_owned(), "Example Suite".to_owned()))
-    );
-}
-
-#[test]
-fn names_that_do_not_decode_exactly_are_not_identities() {
-    let base = signed(&p7("leaf-inter-root"));
-    let cn = b"Palisade Test Publisher";
-    let at = find(&der("leaf"), cn);
-    let trust_for = |leaf: Vec<u8>| {
-        let sig = with_certs(
-            &base,
-            vec![leaf, der("inter")],
-            DigestAlgorithm::Sha256,
-            DigestAlgorithm::Sha256,
-        );
-        // The edited leaf's signature no longer verifies, so trust it
-        // directly as an anchor: the name logic is what is tested.
-        let mut cfg = TrustConfig::new();
-        cfg.add_anchor("leaf", &sig.certs_in_blob[0]).unwrap();
-        evaluate_trust(&report_of(vec![sig]), &cfg, None)
-    };
-    // A PrintableString holding a non-ASCII byte: lossy.
-    let mut lossy = der("leaf");
-    lossy[at - 2] = 0x13;
-    lossy[at] = 0xc0;
-    let c = CertSummary::from_der(&lossy).unwrap();
-    let attr = c.subject.first(AttributeKind::CommonName).unwrap();
-    assert!(attr.lossy && !attr.is_clean());
-    let id = trust_for(lossy).identity.unwrap();
-    assert_eq!(id.publisher_name, None);
-    assert_eq!(id.publisher_os_rule, None);
-    assert_eq!(id.publisher_dn, None);
-    assert!(id.issues.contains(&IdentityIssue::UnusableName));
-    assert!(id.issues.contains(&IdentityIssue::UnusableDn));
-    // A NUL is kept, makes the name unclean, and there is no fallback to O.
-    let mut nul = der("leaf");
-    nul[at + 8] = 0;
-    let c = CertSummary::from_der(&nul).unwrap();
-    let attr = c.subject.first(AttributeKind::CommonName).unwrap();
-    assert_eq!(attr.value, "Palisade\0Test Publisher");
-    assert!(!attr.is_clean());
-    let id = trust_for(nul).identity.unwrap();
-    assert_eq!(id.publisher_name, None);
-    assert!(id.issues.contains(&IdentityIssue::UnusableName));
-    // Blank: a CN of spaces.
-    let mut blank = der("leaf");
-    blank[at..at + cn.len()].fill(b' ');
-    let c = CertSummary::from_der(&blank).unwrap();
-    assert!(
-        !c.subject
-            .first(AttributeKind::CommonName)
-            .unwrap()
-            .is_clean()
-    );
-    let id = trust_for(blank).identity.unwrap();
-    assert_eq!(id.publisher_name, None);
-    assert!(id.issues.contains(&IdentityIssue::UnusableName));
 }
 
 #[test]
 fn signers_restricted_from_code_signing_are_untrusted() {
-    let base = signed(&p7("leaf-inter-root"));
-    // A TLS-only issuer.
-    let tls_ca = with_certs(
-        &base,
-        chain_of(&["leaf-under-tls-ca", "inter-tls"]),
-        DigestAlgorithm::Sha256,
-        DigestAlgorithm::Sha256,
-    );
-    // A TLS server leaf: wrong EKU and no code signing.
-    let tls_leaf = with_certs(
-        &base,
-        chain_of(&["leaf-tls", "inter"]),
-        DigestAlgorithm::Sha256,
-        DigestAlgorithm::Sha256,
-    );
-    // A leaf whose key usage lacks digitalSignature: the sub-CA, used as a
-    // signer (keyCertSign and cRLSign only).
-    let no_ds = with_certs(
-        &base,
-        chain_of(&["inter-sub", "inter"]),
-        DigestAlgorithm::Sha256,
-        DigestAlgorithm::Sha256,
-    );
-    let trust = evaluate_trust(
-        &report_of(vec![tls_ca, tls_leaf, no_ds]),
+    let rep = signed(&p7("leaf-inter-root"));
+    let tr_res = evaluate_trust(
+        &report_of(vec![
+            with_certs(
+                &rep,
+                chain_of(&["leaf-under-tls-ca", "inter-tls"]),
+                DigestAlgorithm::Sha256,
+                DigestAlgorithm::Sha256,
+            ),
+            with_certs(
+                &rep,
+                chain_of(&["leaf-tls", "inter"]),
+                DigestAlgorithm::Sha256,
+                DigestAlgorithm::Sha256,
+            ),
+            with_certs(
+                &rep,
+                chain_of(&["inter-sub", "inter"]),
+                DigestAlgorithm::Sha256,
+                DigestAlgorithm::Sha256,
+            ),
+        ]),
         &config(&["root"]),
         None,
     );
-    assert_eq!(trust.primary, None);
+    assert_eq!(tr_res.primary, None);
     assert_eq!(
-        trust.signers[0].untrusted,
+        tr_res.signers[0].untrusted,
         [UntrustedReason::CodeSigningNotPermitted]
     );
     assert_eq!(
-        trust.signers[1].untrusted,
+        tr_res.signers[1].untrusted,
         [UntrustedReason::CodeSigningNotPermitted]
     );
     assert_eq!(
-        trust.signers[2].untrusted,
+        tr_res.signers[2].untrusted,
         [UntrustedReason::SignerKeyUsage]
     );
     assert!(
-        trust
+        tr_res
             .signers
             .iter()
             .all(|s| s.chain.as_ref().unwrap().full_chain.anchored)
     );
 }
 
-#[test]
-fn primary_ranks_by_the_weaker_digest() {
-    let base = signed(&p7("leaf-inter-root"));
-    let certs = || chain_of(&["leaf", "inter"]);
-    // SHA-256 image digest but a SHA-1 SignerInfo digest, then a full
-    // SHA-256 signature: the second is stronger.
-    let mixed = with_certs(
-        &base,
-        certs(),
-        DigestAlgorithm::Sha256,
-        DigestAlgorithm::Sha1,
-    );
-    let full = with_certs(
-        &base,
-        certs(),
-        DigestAlgorithm::Sha256,
-        DigestAlgorithm::Sha256,
-    );
-    let trust = evaluate_trust(
-        &report_of(vec![mixed.clone(), full.clone()]),
-        &config(&["root"]),
-        None,
-    );
-    assert_eq!(trust.primary, Some(1));
-    // Equal strength: the first wins.
-    let trust = evaluate_trust(
-        &report_of(vec![full.clone(), full]),
-        &config(&["root"]),
-        None,
-    );
-    assert_eq!(trust.primary, Some(0));
-    let trust = evaluate_trust(&report_of(vec![mixed]), &config(&["root"]), None);
-    assert_eq!(trust.primary, Some(0));
-}
-
-#[test]
-fn eku_values_for_os_policy() {
-    let e = palisade_fileid::authenticode::Eku::new(
-        ObjectId::from_dotted("1.3.6.1.4.1.311.10.3.5").unwrap(),
-    );
-    assert_eq!(e.name, Some("Hardware Driver Certification"));
-    assert_eq!(e.os_policy_value().unwrap(), "010A2B0601040182370A0305");
-}
-
-// --- Properties. -------------------------------------------------------------
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// Re-encoding a certificate (taking it apart into `tbsCertificate`,
-    /// `signatureAlgorithm` and `signatureValue`, and encoding the SEQUENCE
-    /// again; and separately, a PEM round trip) and re-parsing it gives the
-    /// same TBS hash. The TBS hash never depends on anything outside
-    /// `tbsCertificate`.
     #[test]
     fn tbs_hash_is_stable(index in 0_usize..64, flip in 0_usize..256) {
-        let expected = expected();
-        let mut names: Vec<&String> = expected.keys().collect();
+        let exp = expected();
+        let mut names: Vec<&String> = exp.keys().collect();
         names.sort();
-        let name = names[index % names.len()];
-        let original = der(name);
+        let original = der(names[index % names.len()]);
         let a = CertSummary::from_der(&original).unwrap();
-        // Re-encode from the parts.
         let (h, len) = header(&original, 0);
-        let mut parts = Vec::new();
-        let mut at = h;
+        let (mut parts, mut at) = (Vec::new(), h);
         while at < h + len {
             let (ph, pl) = header(&original, at);
             parts.push(original[at..at + ph + pl].to_vec());
             at += ph + pl;
         }
         prop_assert_eq!(parts.len(), 3);
-        let content = parts.concat();
-        let mut reencoded = vec![0x30];
-        reencoded.extend(encode_len(content.len()));
-        reencoded.extend(content);
+        let reencoded = tlv(0x30, &parts.concat());
         prop_assert_eq!(&reencoded, &original);
         let r = CertSummary::from_der(&reencoded).unwrap();
-        prop_assert_eq!(&a.tbs_hash, &r.tbs_hash);
-        prop_assert_eq!(&a, &r);
-        // Round trip through the PEM export.
+        prop_assert_eq!((&a.tbs_hash, &a), (&r.tbs_hash, &r));
         let body: String = a.pem().lines().filter(|l| !l.starts_with("-----")).collect();
         let decoded = decode_base64(&body);
         prop_assert_eq!(&decoded, &original);
         let b = CertSummary::from_der(&decoded).unwrap();
-        prop_assert_eq!(&a.tbs_hash, &b.tbs_hash);
-        prop_assert_eq!(&a.tbs_hash_sha256, &b.tbs_hash_sha256);
-        // Changing a signature bit changes the thumbprint but not the TBS
-        // hash.
+        prop_assert_eq!((&a.tbs_hash, &a.tbs_hash_sha256), (&b.tbs_hash, &b.tbs_hash_sha256));
         let mut changed = original.clone();
         let last = changed.len() - 1 - (flip % 32);
         changed[last] ^= 0x01;
@@ -2094,14 +2079,13 @@ proptest! {
         prop_assert_ne!(&a.sha256_thumbprint, &c.sha256_thumbprint);
     }
 
-    /// No input panics the certificate parser or the chain builder.
     #[test]
     fn hostile_certificates_never_panic(
         index in 0_usize..64,
         edits in proptest::collection::vec((any::<usize>(), any::<u8>()), 1..8),
     ) {
-        let expected = expected();
-        let mut names: Vec<&String> = expected.keys().collect();
+        let exp = expected();
+        let mut names: Vec<&String> = exp.keys().collect();
         names.sort();
         let mut bytes = der(names[index % names.len()]);
         for (at, value) in edits {
@@ -2109,67 +2093,20 @@ proptest! {
             bytes[i] = value;
         }
         let _ = CertSummary::from_der(&bytes);
-        let certs = vec![bytes, der("inter"), der("root")];
-        let _ = build_chain(&certs, 0, &config(&["root"]));
+        let _ = build_chain(&[bytes, der("inter"), der("root")], 0, &config(&["root"]));
     }
 }
 
-fn encode_len(len: usize) -> Vec<u8> {
-    if len < 0x80 {
-        vec![len as u8]
-    } else {
-        let bytes: Vec<u8> = len
-            .to_be_bytes()
-            .into_iter()
-            .skip_while(|b| *b == 0)
-            .collect();
-        let mut out = vec![0x80 | bytes.len() as u8];
-        out.extend(bytes);
-        out
-    }
-}
-
-fn decode_base64(text: &str) -> Vec<u8> {
-    let value = |c: u8| match c {
-        b'A'..=b'Z' => c - b'A',
-        b'a'..=b'z' => c - b'a' + 26,
-        b'0'..=b'9' => c - b'0' + 52,
-        b'+' => 62,
-        b'/' => 63,
-        _ => 0,
-    };
-    let bytes: Vec<u8> = text.bytes().filter(|b| *b != b'=').collect();
-    let mut out = Vec::new();
-    for chunk in bytes.chunks(4) {
-        let v = chunk.iter().enumerate().fold(0_u32, |acc, (i, c)| {
-            acc | (u32::from(value(*c)) << (18 - 6 * i))
-        });
-        let n = chunk.len().saturating_sub(1);
-        for i in 0..n {
-            out.push((v >> (16 - 8 * i)) as u8);
-        }
-    }
-    out
-}
-
-/// Writes seed inputs for the `x509_chain` fuzz target: each committed
-/// certificate on its own, and the leaf, intermediate and root joined with the
-/// target's certificate marker, so the fuzzer starts from a real chain.
-///
-/// ```sh
-/// PALISADE_FUZZ_SEED_DIR="$PWD/fuzz/corpus/x509_chain" \
-///     cargo test -p palisade-fileid --test chain -- --ignored write_x509_chain_fuzz_seeds
-/// ```
+/// Writes seed inputs for the `x509_chain` fuzz target.
 #[test]
 #[ignore = "writes files; run on demand to seed the fuzz corpus"]
 fn write_x509_chain_fuzz_seeds() {
-    /// Must match `MARKER` in `fuzz/fuzz_targets/x509_chain.rs`.
     const MARKER: &[u8] = b"\xff\xfeCERT";
     let dir = std::env::var_os("PALISADE_FUZZ_SEED_DIR").expect("set PALISADE_FUZZ_SEED_DIR");
     let dir = std::path::Path::new(&dir);
     std::fs::create_dir_all(dir).unwrap();
-    for entry in std::fs::read_dir(FIXTURES).unwrap() {
-        let path = entry.unwrap().path();
+    for ent in std::fs::read_dir(FIXTURES).unwrap() {
+        let path = ent.unwrap().path();
         if path.extension().is_some_and(|e| e == "der") {
             let name = path.file_stem().unwrap().to_string_lossy().into_owned();
             std::fs::copy(&path, dir.join(format!("seed-{name}"))).unwrap();
@@ -2183,263 +2120,4 @@ fn write_x509_chain_fuzz_seeds() {
         chain.extend(std::fs::read(format!("{FIXTURES}/{name}.der")).unwrap());
     }
     std::fs::write(dir.join("seed-leaf-inter-root"), chain).unwrap();
-}
-
-#[test]
-fn os_store_anchors_report_their_source() {
-    let mut cfg = TrustConfig::new();
-    cfg.add_os_store_anchor("machine root", &der("root"))
-        .unwrap();
-    let report = build_chain(&chain_of(&["leaf", "inter"]), 0, &cfg).unwrap();
-    assert!(report.full_chain.anchored);
-    assert_eq!(report.anchor_source, AnchorSource::OsStore);
-    assert_eq!(cfg.anchors()[0].source, AnchorSource::OsStore);
-    // An OS-store intermediate completes the chain too, and says where it
-    // came from.
-    cfg.add_os_store_intermediate(&der("inter")).unwrap();
-    assert_eq!(cfg.intermediate_source(0), Some(AnchorSource::OsStore));
-    assert_eq!(cfg.intermediate_source(1), None);
-    let report = build_chain(&chain_of(&["leaf"]), 0, &cfg).unwrap();
-    assert!(report.full_chain.anchored);
-    assert_eq!(report.anchor_source, AnchorSource::OsStore);
-    // A policy anchor for the same root wins nothing by itself: the anchor
-    // reached is the first configured with that certificate.
-    let mut both = config(&["root"]);
-    both.add_os_store_anchor("machine root", &der("root"))
-        .unwrap();
-    let report = build_chain(&chain_of(&["leaf", "inter"]), 0, &both).unwrap();
-    assert_eq!(report.anchor_source, AnchorSource::Policy);
-    let json =
-        serde_json::to_value(build_chain(&chain_of(&["leaf", "inter"]), 0, &cfg).unwrap()).unwrap();
-    assert_eq!(json["anchor_source"], "os_store");
-    assert_eq!(json["basic_constraints_ignored"], serde_json::json!([]));
-}
-
-#[test]
-fn ignoring_basic_constraints_lets_a_pinned_non_ca_issue() {
-    let chain = chain_of(&["leaf-under-not-ca", "inter-not-ca", "root"]);
-    // Without the relaxation the non-CA cannot issue (as above).
-    let strict = build_chain(&chain, 0, &config(&["root"])).unwrap();
-    assert!(!strict.full_chain.anchored);
-    assert!(strict.basic_constraints_ignored.is_empty());
-    // Pinned by thumbprint (uppercase, as OS tooling prints it).
-    let mut cfg = config(&["root"]);
-    cfg.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(
-        cert("inter-not-ca").sha256_thumbprint.to_ascii_uppercase(),
-    ));
-    let r = build_chain(&chain, 0, &cfg).unwrap();
-    assert!(r.full_chain.anchored, "{:?}", r.issues);
-    assert_eq!(r.full_chain.certs, [0, 1, 2]);
-    assert_eq!(r.basic_constraints_ignored, [1]);
-    // The as-provided chain shows the file's own chain, without policy: the
-    // non-CA does not issue there.
-    assert_eq!(r.as_provided.certs, [0]);
-    assert!(r.issues.contains(&ChainIssue::IssuerNotCa { issuer: 1 }));
-    // By TBS hash, the same.
-    let mut cfg = config(&["root"]);
-    cfg.ignore_basic_constraints(CertificatePin::TbsHash(
-        cert("inter-not-ca").tbs_hash_sha256,
-    ));
-    let r = build_chain(&chain, 0, &cfg).unwrap();
-    assert!(r.full_chain.anchored);
-    assert_eq!(r.basic_constraints_ignored, [1]);
-    // A pin on another certificate relaxes nothing.
-    let mut cfg = config(&["root"]);
-    cfg.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(
-        cert("inter").sha256_thumbprint,
-    ));
-    let r = build_chain(&chain, 0, &cfg).unwrap();
-    assert!(!r.full_chain.anchored);
-    assert!(r.basic_constraints_ignored.is_empty());
-}
-
-#[test]
-fn ignoring_basic_constraints_relaxes_path_length() {
-    let chain = chain_of(&["leaf-too-deep", "inter-sub", "inter", "root"]);
-    let mut cfg = config(&["root"]);
-    cfg.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(
-        cert("inter").sha256_thumbprint,
-    ));
-    let r = build_chain(&chain, 0, &cfg).unwrap();
-    assert!(r.full_chain.anchored, "{:?}", r.issues);
-    assert_eq!(r.full_chain.certs, [0, 1, 2, 3]);
-    // Only `inter`'s link to `inter-sub` needed it.
-    assert_eq!(r.basic_constraints_ignored, [2]);
-}
-
-#[test]
-fn ignoring_basic_constraints_keeps_every_other_check() {
-    // Key usage still applies: the pinned signer has no keyCertSign.
-    let mut cfg = config(&["leaf-pinned"]);
-    cfg.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(
-        cert("leaf-pinned").sha256_thumbprint,
-    ));
-    let r = build_chain(
-        &chain_of(&["leaf-issued-by-pinned", "leaf-pinned"]),
-        0,
-        &cfg,
-    )
-    .unwrap();
-    assert!(!r.full_chain.anchored);
-    assert!(r.issues.contains(&ChainIssue::IssuerKeyUsage { issuer: 1 }));
-    // The signature must still verify: a forged child under the pinned
-    // non-CA's name does not link.
-    let mut cfg = config(&["root"]);
-    cfg.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(
-        cert("inter-not-ca").sha256_thumbprint,
-    ));
-    let forged = clone_with_issuer(&der("leaf-under-not-ca"), &der("inter-not-ca"), 9);
-    let r = build_chain(&[forged, der("inter-not-ca"), der("root")], 0, &cfg).unwrap();
-    assert!(!r.full_chain.anchored);
-    assert!(r.basic_constraints_ignored.is_empty());
-    // With no anchor the relaxation still shapes the full chain (which
-    // reports it), but never anchors it.
-    let mut cfg = TrustConfig::new();
-    cfg.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(
-        cert("inter-not-ca").sha256_thumbprint,
-    ));
-    let r = build_chain(
-        &chain_of(&["leaf-under-not-ca", "inter-not-ca", "root"]),
-        0,
-        &cfg,
-    )
-    .unwrap();
-    assert!(!r.full_chain.anchored);
-    assert!(r.chain_complete);
-    assert_eq!(r.basic_constraints_ignored, [1]);
-    assert_eq!(r.anchor_source, AnchorSource::None);
-}
-
-#[test]
-fn package_publisher_display_names_attach_only_to_their_signer() {
-    let report = signed(&p7("leaf-inter-root"));
-    let trust = evaluate_trust(&report, &config(&["root"]), None);
-    let mut id = trust.identity.unwrap();
-    assert_eq!(id.package_display_name, None);
-    let dn = id.publisher_dn.clone().unwrap();
-    // Another publisher's DN: refused, nothing changes.
-    assert_eq!(
-        id.attach_package_publisher("CN=Someone Else, O=Elsewhere", "Someone"),
-        Err(PackagePublisherError::PublisherMismatch)
-    );
-    assert_eq!(id.package_display_name, None);
-    // A display name that cannot be shown safely.
-    assert_eq!(
-        id.attach_package_publisher(&dn, " \u{7}bell "),
-        Err(PackagePublisherError::UnusableDisplayName)
-    );
-    assert_eq!(
-        id.attach_package_publisher(&dn, "   "),
-        Err(PackagePublisherError::UnusableDisplayName)
-    );
-    // The signer's own DN: attached, trimmed.
-    id.attach_package_publisher(&format!(" {dn} "), " Palisade Tests ")
-        .unwrap();
-    assert_eq!(id.package_display_name.as_deref(), Some("Palisade Tests"));
-    // Without a usable DN nothing can be compared.
-    id.publisher_dn = None;
-    assert_eq!(
-        id.attach_package_publisher(&dn, "x"),
-        Err(PackagePublisherError::NoSignerDn)
-    );
-}
-
-#[test]
-fn chains_report_time_nesting_violations() {
-    // `inter-expired` was valid only in 2001; `leaf-expired-ca`, which it
-    // issued, is valid from 2026: not time nested.
-    let r = build_chain(
-        &chain_of(&["leaf-expired-ca", "inter-expired", "root"]),
-        0,
-        &config(&["root"]),
-    )
-    .unwrap();
-    assert!(r.full_chain.anchored);
-    assert_eq!(r.full_chain.certs, [0, 1, 2]);
-    // The leaf is outside its issuer's period; the intermediate (2001) is
-    // also outside the root's (2026 on).
-    assert_eq!(r.time_nesting_violations, [0, 1]);
-    // `leaf`, `inter` and `root` were made together with equal periods:
-    // nested.
-    let r = build_chain(&chain_of(&["leaf", "inter", "root"]), 0, &config(&["root"])).unwrap();
-    assert!(r.time_nesting_violations.is_empty());
-}
-
-#[test]
-fn relaxations_are_reported_only_where_the_chosen_chain_needs_them() {
-    // A v1 anchor is a CA in a trusted search without any relaxation, so
-    // pinning it reports nothing, even though the file embeds it and the
-    // as-provided search (which does not treat it as a CA) sees it too.
-    let mut cfg = config(&["root-v1"]);
-    cfg.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(
-        cert("root-v1").sha256_thumbprint,
-    ));
-    let r = build_chain(&chain_of(&["leaf-v1", "root-v1"]), 0, &cfg).unwrap();
-    assert!(r.full_chain.anchored);
-    assert!(r.basic_constraints_ignored.is_empty(), "{r:#?}");
-    // A pathlen-0 CA pinned for relaxation issues the leaf directly: no
-    // intermediate sits below it, so nothing was relaxed on that chain.
-    let mut cfg = config(&["root"]);
-    cfg.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(
-        cert("inter").sha256_thumbprint,
-    ));
-    let r = build_chain(&chain_of(&["leaf", "inter", "root"]), 0, &cfg).unwrap();
-    assert!(r.full_chain.anchored);
-    assert!(r.basic_constraints_ignored.is_empty());
-    // With the sub-CA below it, it is.
-    let r = build_chain(
-        &chain_of(&["leaf-too-deep", "inter-sub", "inter", "root"]),
-        0,
-        &cfg,
-    )
-    .unwrap();
-    assert_eq!(r.basic_constraints_ignored, [2]);
-}
-
-#[test]
-fn validity_keeps_a_checked_package_display_name_for_the_same_primary() {
-    use palisade_fileid::authenticode::{
-        RevocationSet, ValidityContext, ValidityPolicy, evaluate_validity,
-    };
-    let report = signed(&p7("leaf-inter-root"));
-    let mut trust = evaluate_trust(&report, &config(&["root"]), None);
-    let dn = trust
-        .identity
-        .as_ref()
-        .unwrap()
-        .publisher_dn
-        .clone()
-        .unwrap();
-    trust
-        .identity
-        .as_mut()
-        .unwrap()
-        .attach_package_publisher(&dn, "Palisade Tests")
-        .unwrap();
-    let policy = ValidityPolicy::default();
-    let revocation = RevocationSet::new();
-    let tsa = TrustConfig::new();
-    let leaf = cert("leaf");
-    let ctx = ValidityContext {
-        now: leaf.not_before + 86_400,
-        clock_floor: None,
-        policy: &policy,
-        revocation: &revocation,
-        tsa_trust: &tsa,
-        file_digests: &[],
-        version: None,
-    };
-    let v = evaluate_validity(&report, &trust, &ctx);
-    assert_eq!(v.primary, trust.primary);
-    assert_eq!(
-        v.identity.unwrap().package_display_name.as_deref(),
-        Some("Palisade Tests")
-    );
-    // When the trust identity belongs to another signature than the
-    // validity primary, nothing is carried over.
-    let mut other = trust.clone();
-    other.identity.as_mut().unwrap().signature = 7;
-    let v = evaluate_validity(&report, &other, &ctx);
-    assert_eq!(v.primary, Some(0));
-    assert_eq!(v.identity.unwrap().package_display_name, None);
 }

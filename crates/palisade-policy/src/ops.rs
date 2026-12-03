@@ -1021,47 +1021,152 @@ impl CompiledCriterion {
                 Tri::from_bool(want.contains(&have))
             }
             (ContextFact::Set(members), Values::Principals(want)) => {
-                // A member that is neither a SID nor an object ID could be
-                // any principal, so a value it might be is unknown rather
-                // than absent: it must not let `not_member_of` match, nor
-                // fail an `all_of` that the readable members satisfy. The
-                // members are normalised into a reused buffer, so the test
-                // does not allocate (#42).
-                scratch::with_buffer(|canon| {
-                    let mut unreadable = false;
-                    for member in members {
-                        canon.clear();
-                        unreadable |= !normalize_principal_into(member, canon);
+                // Single-pass principal evaluation: validate and normalise each
+                // member once (with a zero-copy fast path for already-canonical
+                // SIDs / object IDs) while tracking matched `want` entries.
+                let is_all_of = self.operator == Operator::AllOf;
+                let mut unreadable = false;
+                if want.len() <= 64 {
+                    let all_mask = if want.len() == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << want.len()) - 1
+                    };
+                    let mut matched_mask = 0u64;
+                    let check_one = |canon: &str, mask: &mut u64| {
+                        let remaining = all_mask & !*mask;
+                        if remaining == 0 {
+                            return;
+                        }
+                        let mut bits = remaining;
+                        while bits != 0 {
+                            let idx = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if want[idx] == canon {
+                                *mask |= 1u64 << idx;
+                            }
+                        }
+                    };
+                    let mut resume_at = members.len();
+                    for (idx, member) in members.iter().enumerate() {
+                        if crate::context::is_canonical_principal(member) {
+                            check_one(member, &mut matched_mask);
+                        } else {
+                            resume_at = idx;
+                            break;
+                        }
+                    }
+                    if resume_at < members.len() {
+                        scratch::with_buffer(|canon| {
+                            for member in &members[resume_at..] {
+                                if crate::context::is_canonical_principal(member) {
+                                    check_one(member, &mut matched_mask);
+                                } else {
+                                    canon.clear();
+                                    if normalize_principal_into(member, canon) {
+                                        check_one(canon, &mut matched_mask);
+                                    } else {
+                                        unreadable = true;
+                                    }
+                                }
+                            }
+                        });
                     }
                     if unreadable {
                         notes.insert(Note::FactMalformed);
                     }
-                    let mut held = |w: &String| {
-                        let found = members.iter().any(|member| {
-                            canon.clear();
-                            normalize_principal_into(member, canon) && canon == w
-                        });
-                        if found {
+                    if is_all_of {
+                        if matched_mask == all_mask {
                             Tri::Match
                         } else if unreadable {
                             Tri::Unknown
                         } else {
                             Tri::NoMatch
                         }
-                    };
-                    if self.operator == Operator::AllOf {
-                        want.iter().map(&mut held).fold(Tri::Match, Tri::and)
+                    } else if matched_mask != 0 {
+                        Tri::Match
+                    } else if want.is_empty() || !unreadable {
+                        Tri::NoMatch
                     } else {
-                        want.iter().map(&mut held).fold(Tri::NoMatch, Tri::or)
+                        Tri::Unknown
                     }
-                })
+                } else {
+                    scratch::with_buffer(|canon| {
+                        for member in members {
+                            if !crate::context::is_canonical_principal(member) {
+                                canon.clear();
+                                unreadable |= !normalize_principal_into(member, canon);
+                            }
+                        }
+                        if unreadable {
+                            notes.insert(Note::FactMalformed);
+                        }
+                        let mut held = |w: &String| {
+                            let found = members.iter().any(|member| {
+                                if crate::context::is_canonical_principal(member) {
+                                    member == w
+                                } else {
+                                    canon.clear();
+                                    normalize_principal_into(member, canon) && canon == w
+                                }
+                            });
+                            if found {
+                                Tri::Match
+                            } else if unreadable {
+                                Tri::Unknown
+                            } else {
+                                Tri::NoMatch
+                            }
+                        };
+                        if is_all_of {
+                            want.iter().map(&mut held).fold(Tri::Match, Tri::and)
+                        } else {
+                            want.iter().map(&mut held).fold(Tri::NoMatch, Tri::or)
+                        }
+                    })
+                }
             }
             (ContextFact::Set(members), Values::Tags(want)) => {
-                self.set_test(want.iter().map(|w| {
-                    members
-                        .iter()
-                        .any(|m| with_folded(m, self.case_sensitive, |m| m == w))
-                }))
+                if want.len() <= 64 {
+                    let all_mask = if want.len() == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << want.len()) - 1
+                    };
+                    let mut matched_mask = 0u64;
+                    let is_all_of = self.operator == Operator::AllOf;
+                    for member in members {
+                        let remaining = all_mask & !matched_mask;
+                        if remaining == 0 {
+                            break;
+                        }
+                        with_folded(member, self.case_sensitive, |folded| {
+                            let mut bits = remaining;
+                            while bits != 0 {
+                                let idx = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                if want[idx] == folded {
+                                    matched_mask |= 1u64 << idx;
+                                }
+                            }
+                        });
+                        if !is_all_of && matched_mask != 0 {
+                            break;
+                        }
+                    }
+                    let positive = if is_all_of {
+                        matched_mask == all_mask
+                    } else {
+                        matched_mask != 0
+                    };
+                    Tri::from_bool(positive)
+                } else {
+                    self.set_test(want.iter().map(|w| {
+                        members
+                            .iter()
+                            .any(|m| with_folded(m, self.case_sensitive, |m| m == w))
+                    }))
+                }
             }
             (ContextFact::Number(n), _) => self.ordered(Ordinal::Number(n)),
             (ContextFact::Level(l), _) => self.ordered(Ordinal::Level(l)),
@@ -1751,19 +1856,33 @@ fn compile_values(
     let invalid = |why: &str| CompileErrorKind::InvalidValue(why.to_owned());
 
     Ok(match field.class() {
-        FieldClass::Hash { hex_len } => Values::Hash(
-            each(values, |v| {
-                match normalize_hex(v).as_deref().and_then(anchor::decode_hex) {
-                    Some(bytes) if bytes.len() * 2 == hex_len => Ok(bytes),
-                    _ => Err(CompileErrorKind::InvalidValue(format!(
-                        "expected {hex_len} hexadecimal digits, optionally after `0x`"
-                    ))),
+        FieldClass::Hash { hex_len } => {
+            let byte_len = hex_len / 2;
+            let mut out = Vec::with_capacity(values.len().saturating_mul(byte_len));
+            let mut errors = Vec::new();
+            for (index, v) in values.iter().enumerate() {
+                let raw = v
+                    .strip_prefix("0x")
+                    .or_else(|| v.strip_prefix("0X"))
+                    .unwrap_or(v);
+                let start = out.len();
+                out.resize(start + byte_len, 0);
+                if raw.len() != hex_len || anchor::decode_hex_into(raw, &mut out[start..]).is_none()
+                {
+                    out.truncate(start);
+                    errors.push(CompileError {
+                        value: Some(index),
+                        kind: CompileErrorKind::InvalidValue(format!(
+                            "expected {hex_len} hexadecimal digits, optionally after `0x`"
+                        )),
+                    });
                 }
-            })?
-            .concat()
-            .into_boxed_slice(),
-            hex_len,
-        ),
+            }
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+            Values::Hash(out.into_boxed_slice(), hex_len)
+        }
         FieldClass::Digest => Values::Text(each(values, |v| match normalize_hex(v) {
             Some(hex) if matches!(hex.len(), 40 | 64 | 96 | 128) => Ok(hex),
             _ => Err(invalid(
@@ -2165,12 +2284,15 @@ pub(crate) fn canonical_guid(s: &str) -> Option<String> {
         .strip_prefix('{')
         .and_then(|b| b.strip_suffix('}'))
         .unwrap_or(s);
-    let groups: Vec<&str> = bare.split('-').collect();
-    let ok = groups.len() == 5
-        && groups
-            .iter()
-            .zip([8, 4, 4, 4, 12])
-            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()));
+    let b = bare.as_bytes();
+    let ok = b.len() == 36
+        && b.iter().enumerate().all(|(i, &c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
     ok.then(|| format!("{{{}}}", bare.to_ascii_uppercase()))
 }
 

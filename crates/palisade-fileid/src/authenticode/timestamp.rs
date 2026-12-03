@@ -1,55 +1,12 @@
-//! Timestamps on Authenticode signatures (#50).
-//!
-//! A signature's unauthenticated attributes can carry timestamps that say
-//! when it was made. [`verify_timestamps`] parses and verifies every one
-//! that [`super::verify_certificate_table`] collected
-//! ([`SignatureInfo::timestamp_tokens`]):
-//!
-//! - **Legacy Authenticode timestamps**: a PKCS #9 countersignature
-//!   (1.2.840.113549.1.9.6), a SignerInfo whose `messageDigest` attribute is
-//!   the hash of the primary signature value and whose `signingTime`
-//!   attribute is the time. Its signer certificate is one of the primary
-//!   signature's embedded certificates.
-//! - **RFC 3161 timestamp tokens** (1.3.6.1.4.1.311.3.3.1, or the standard
-//!   `id-aa-timeStampToken` 1.2.840.113549.1.9.16.2.14): a SignedData over a
-//!   `TSTInfo`, whose `messageImprint` must be the hash of the primary
-//!   signature value and whose `genTime` is the time. Its signer
-//!   certificate is in the token, or else among the primary signature's
-//!   certificates.
-//!
-//! A timestamp is [`TimestampStatus::Valid`] only when all of these hold:
-//! it parses as strict DER; it covers this signature's value; its own
-//! signature verifies with its signer certificate's key (and that
-//! certificate matches the ESS `signingCertificate` attribute, when there is
-//! one); no digest is MD2 or MD5; the signer certificate chains to an
-//! anchor of the **TSA** [`TrustConfig`] the caller supplies; the chain is in
-//! force for the Time Stamping EKU (the TSA certificate lists it, and no
-//! issuer restricts it away); the TSA key usage, if restricted, allows
-//! digital signatures; and the timestamp's time, widened by its stated
-//! accuracy, lies inside every chain certificate's validity period.
-//!
-//! What a valid timestamp means for the signature (expiry, revocation,
-//! policy constraints) is decided by [`super::evaluate_validity`].
-//!
-//! # Untrusted input
-//!
-//! Every byte goes through the strict DER reader in `asn1.rs`, and
-//! cryptography through `crypto.rs` (ADR 0008). At most
-//! [`super::MAX_TIMESTAMPS`] timestamps are kept per signature,
-//! [`MAX_FILE_TIMESTAMPS`] are verified per file, and chain checks that use
-//! keys a file supplies share one budget of
-//! [`super::MAX_FILE_SIGNATURE_CHECKS`] per file, so a hostile file cannot
-//! make verification expensive. Nothing panics.
+//! Authenticode timestamp parsing and verification (legacy countersignatures and RFC 3161 tokens).
 
 #![forbid(unsafe_code)]
-
-use std::fmt;
 
 use serde::Serialize;
 
 use super::asn1::{self, Asn1Error, ObjectId, Tlv, oid, read_oid, read_small_uint, tag};
 use super::chain::{ChainReport, MAX_FILE_SIGNATURE_CHECKS, TrustConfig, build_chain_within};
-use super::crypto::{self, PublicKey, Verified};
+use super::crypto::{self, Verified};
 use super::eku;
 use super::pkcs7::{self, CertKey, DigestId};
 use super::signature::{
@@ -60,12 +17,11 @@ use super::verify;
 use super::x509::{self, Budget, CertSummary, CertificateError, KeyUsage};
 use crate::hash::{AlgorithmSet, hash_bytes};
 
-/// The most timestamps verified for one file, across all its signatures.
-/// Later ones are reported as [`TimestampStatus::NotChecked`].
+/// Maximum timestamps verified for one file; later ones report [`TimestampStatus::NotChecked`].
 pub const MAX_FILE_TIMESTAMPS: usize = 32;
-/// The most certificates kept from one RFC 3161 token.
+/// Maximum certificates kept from one RFC 3161 token.
 pub const MAX_TOKEN_CERTIFICATES: usize = super::MAX_CERTIFICATES;
-/// The most warnings kept for one timestamp.
+/// Maximum warnings kept for one timestamp.
 pub const MAX_TIMESTAMP_WARNINGS: usize = 16;
 
 /// Why a timestamp could not be parsed.
@@ -73,24 +29,21 @@ pub const MAX_TIMESTAMP_WARNINGS: usize = 16;
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TimestampError {
-    /// The DER encoding is invalid.
+    /// Invalid DER encoding.
     Asn1(Asn1Error),
-    /// A part shared with signature parsing (an algorithm identifier, an
-    /// attribute) is invalid.
+    /// Shared signature-parsing component (algorithm identifier or attribute) is invalid.
     Signature(SignatureError),
-    /// The RFC 3161 token is not a `signedData` ContentInfo.
+    /// RFC 3161 token is not a `signedData` ContentInfo.
     NotSignedData(ObjectId),
-    /// The token's content type is not `id-ct-TSTInfo`.
+    /// Token's content type is not `id-ct-TSTInfo`.
     NotTstInfo(ObjectId),
-    /// The token has no encapsulated content.
+    /// Token has no encapsulated content.
     MissingContent,
-    /// The token does not have exactly one SignerInfo.
+    /// Token does not have exactly one SignerInfo.
     SignerCount(usize),
-    /// The timestamp's SignerInfo has no authenticated attributes.
+    /// Timestamp's SignerInfo has no authenticated attributes.
     MissingAuthenticatedAttributes,
-    /// A required authenticated attribute is missing (`contentType` and
-    /// `messageDigest` for a token, `messageDigest` and `signingTime` for a
-    /// countersignature).
+    /// A required authenticated attribute is missing.
     MissingAttribute(ObjectId),
     /// An authenticated attribute appears more than once.
     DuplicateAttribute(ObjectId),
@@ -102,12 +55,11 @@ pub enum TimestampError {
     UnsupportedVersion(u32),
     /// `genTime` is not a GeneralizedTime.
     NotGeneralizedTime,
-    /// The `accuracy` field is out of range (millis or micros outside 1 to
-    /// 999).
+    /// `accuracy` millis or micros is outside 1..=999.
     BadAccuracy,
-    /// The message imprint is not as long as its algorithm's output.
+    /// Message imprint length does not match its algorithm's output.
     DigestLength,
-    /// `TSTInfo` has a critical extension, which nothing here processes.
+    /// `TSTInfo` has an unprocessed critical extension.
     CriticalExtension(ObjectId),
     /// The `tsa` name could not be parsed.
     TsaName(CertificateError),
@@ -115,38 +67,28 @@ pub enum TimestampError {
     SignerCertificate(CertificateError),
 }
 
-impl fmt::Display for TimestampError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Asn1(e) => write!(f, "invalid DER: {e}"),
-            Self::Signature(e) => write!(f, "{e}"),
-            Self::NotSignedData(o) => write!(f, "token content type {o} is not signedData"),
-            Self::NotTstInfo(o) => write!(f, "token content type {o} is not TSTInfo"),
-            Self::MissingContent => f.write_str("the token has no content"),
-            Self::SignerCount(n) => write!(f, "{n} SignerInfos; a token has exactly one"),
-            Self::MissingAuthenticatedAttributes => f.write_str("no authenticated attributes"),
-            Self::MissingAttribute(o) => write!(f, "missing authenticated attribute {o}"),
-            Self::DuplicateAttribute(o) => write!(f, "authenticated attribute {o} appears twice"),
-            Self::DuplicateExtension(o) => write!(f, "TSTInfo extension {o} appears twice"),
-            Self::ContentTypeMismatch(o) => write!(f, "unexpected contentType attribute {o}"),
-            Self::UnsupportedVersion(v) => write!(f, "TSTInfo version {v} is not 1"),
-            Self::NotGeneralizedTime => f.write_str("genTime is not a GeneralizedTime"),
-            Self::BadAccuracy => f.write_str("accuracy millis or micros out of range"),
-            Self::DigestLength => f.write_str("the message imprint has the wrong length"),
-            Self::CriticalExtension(o) => write!(f, "unprocessed critical TSTInfo extension {o}"),
-            Self::TsaName(e) => write!(f, "invalid tsa name: {e}"),
-            Self::SignerCertificate(e) => write!(f, "invalid TSA certificate: {e}"),
-        }
-    }
-}
+crate::impl_display_error!(TimestampError => {
+    Self::Asn1(e) => "invalid DER: {e}";
+    Self::Signature(e) => "{e}";
+    Self::NotSignedData(o) => "token content type {o} is not signedData";
+    Self::NotTstInfo(o) => "token content type {o} is not TSTInfo";
+    Self::MissingContent => "the token has no content";
+    Self::SignerCount(n) => "{n} SignerInfos; a token has exactly one";
+    Self::MissingAuthenticatedAttributes => "no authenticated attributes";
+    Self::MissingAttribute(o) => "missing authenticated attribute {o}";
+    Self::DuplicateAttribute(o) => "authenticated attribute {o} appears twice";
+    Self::DuplicateExtension(o) => "TSTInfo extension {o} appears twice";
+    Self::ContentTypeMismatch(o) => "unexpected contentType attribute {o}";
+    Self::UnsupportedVersion(v) => "TSTInfo version {v} is not 1";
+    Self::NotGeneralizedTime => "genTime is not a GeneralizedTime";
+    Self::BadAccuracy => "accuracy millis or micros out of range";
+    Self::DigestLength => "the message imprint has the wrong length";
+    Self::CriticalExtension(o) => "unprocessed critical TSTInfo extension {o}";
+    Self::TsaName(e) => "invalid tsa name: {e}";
+    Self::SignerCertificate(e) => "invalid TSA certificate: {e}";
+});
 
-impl std::error::Error for TimestampError {}
-
-impl From<Asn1Error> for TimestampError {
-    fn from(e: Asn1Error) -> Self {
-        Self::Asn1(e)
-    }
-}
+asn1::impl_from_asn1!(TimestampError);
 
 impl From<SignatureError> for TimestampError {
     fn from(e: SignatureError) -> Self {
@@ -159,65 +101,46 @@ impl From<SignatureError> for TimestampError {
 
 type Result<T> = std::result::Result<T, TimestampError>;
 
-/// The verdict on one timestamp. Anything but [`TimestampStatus::Valid`]
-/// means the timestamp is not used.
+/// Verdict on one timestamp; anything except [`TimestampStatus::Valid`] is unused.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TimestampStatus {
-    /// Every check passed (see the module documentation).
+    /// Every check passed.
     Valid,
-    /// The timestamp could not be parsed.
+    /// Timestamp could not be parsed.
     Malformed(TimestampError),
-    /// The timestamp does not cover this signature: the RFC 3161
-    /// `messageImprint`, or the countersignature's `messageDigest`
-    /// attribute, is not the hash of the primary signature value. A
-    /// timestamp copied from another signature, or forged, ends here.
+    /// Timestamp imprint or countersignature `messageDigest` does not match primary signature value.
     ImprintMismatch,
-    /// The RFC 3161 token's `messageDigest` attribute is not the hash of
-    /// its `TSTInfo`: the content was changed after signing.
+    /// RFC 3161 token's `messageDigest` does not match its `TSTInfo`.
     ContentDigestMismatch,
     /// No certificate matches the timestamp's signer identifier.
     SignerCertificateNotFound,
-    /// The timestamp's signature does not verify with its signer
-    /// certificate's key.
+    /// Timestamp's signature does not verify with its signer certificate's key.
     SignatureInvalid,
-    /// The signer certificate is not the one the ESS `signingCertificate`
-    /// attribute names.
+    /// Signer certificate does not match the ESS `signingCertificate` attribute.
     SigningCertificateMismatch,
     /// A digest is MD2 or MD5.
     WeakAlgorithm(DigestAlgorithm),
-    /// The timestamp could not be verified.
+    /// Timestamp could not be verified due to an unsupported algorithm or parameter.
     Unsupported(Unsupported),
-    /// The TSA certificate chains to no anchor of the TSA trust
-    /// configuration.
+    /// TSA certificate chains to no anchor in the TSA trust configuration.
     UntrustedTsa,
-    /// The TSA chain could be built only by relaxing an issuer's basic
-    /// constraints ([`super::TrustConfig::ignore_basic_constraints`]). Those
-    /// relaxations are for code signers' chains; a TSA chain that needs one
-    /// is never trusted, even when the TSA trust configuration is shared
-    /// with code signing.
+    /// TSA chain required relaxing an issuer's basic constraints, which is disallowed for TSAs.
     TsaBasicConstraintsRelaxed,
-    /// The TSA chain is not in force for the Time Stamping EKU.
+    /// TSA chain is not in force for the Time Stamping EKU.
     MissingTimeStampingEku,
-    /// The TSA certificate's key usage does not include
-    /// `digitalSignature`.
+    /// TSA certificate's key usage omits `digitalSignature`.
     TsaKeyUsage,
-    /// The timestamp's time (widened by its accuracy) is outside the
-    /// validity period of a certificate in the TSA chain.
+    /// Timestamp time (widened by accuracy) lies outside a TSA chain certificate's validity.
     TsaNotValidAtTime,
-    /// A certificate in the TSA chain is revoked (set by
-    /// [`super::evaluate_validity`]).
+    /// A certificate in the TSA chain is revoked (set by [`super::evaluate_validity`]).
     TsaRevoked,
-    /// The revocation state of a certificate in the TSA chain could not be
-    /// obtained, and policy fails closed (set by
-    /// [`super::evaluate_validity`]).
+    /// Revocation state of a TSA chain certificate could not be obtained under fail-closed policy.
     TsaRevocationUnknown,
-    /// The timestamp uses SHA-1 and its time is after the configured SHA-1
-    /// cutoff (set by [`super::evaluate_validity`]).
+    /// Timestamp uses SHA-1 past the configured cutoff (set by [`super::evaluate_validity`]).
     Sha1PastCutoff,
-    /// Not verified: [`MAX_FILE_TIMESTAMPS`] were already verified for this
-    /// file.
+    /// Not verified because [`MAX_FILE_TIMESTAMPS`] were already checked for this file.
     NotChecked,
 }
 
@@ -229,98 +152,86 @@ impl TimestampStatus {
     }
 }
 
-/// Something unusual about a timestamp that does not change its status.
+/// Non-fatal anomaly observed on a timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TimestampWarning {
-    /// The token has no ESS `signingCertificate` attribute (RFC 3161
-    /// requires one), so the signer certificate is bound only by its key.
+    /// Token has no ESS `signingCertificate` attribute.
     NoSigningCertificateAttribute,
-    /// An authenticated attribute of an unknown type was ignored.
+    /// Unknown authenticated attribute was ignored.
     UnknownAttribute(ObjectId),
-    /// The SignerInfo version does not match its signer identifier form.
+    /// SignerInfo version does not match its signer identifier form.
     SignerVersionMismatch(u32),
-    /// The TSA certificate lists more extended key usages than Time
-    /// Stamping (RFC 3161 asks for exactly one).
+    /// TSA certificate lists extended key usages beyond Time Stamping.
     TsaEkuNotSole,
-    /// The `tsa` field is not a directory name, so it is not reported.
+    /// `tsa` field is not a directory name and is not reported.
     TsaNameNotDirectory,
-    /// The token holds more than [`MAX_TOKEN_CERTIFICATES`] certificates;
-    /// the rest were ignored.
+    /// Token holds more than [`MAX_TOKEN_CERTIFICATES`] certificates; extras ignored.
     TooManyCertificates,
-    /// A `CertificateChoices` entry that is not an X.509 certificate was
-    /// skipped.
+    /// Non-X.509 `CertificateChoices` entry was skipped.
     NonX509Certificate,
-    /// The timestamp's digests (imprint or signer) use SHA-1.
+    /// Timestamp imprint or signer digest uses SHA-1.
     Sha1Digest,
-    /// More than [`MAX_TIMESTAMP_WARNINGS`] warnings; the rest were dropped.
+    /// More than [`MAX_TIMESTAMP_WARNINGS`] warnings; extras dropped.
     WarningsTruncated,
 }
 
 /// One verified timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TimestampInfo {
-    /// Its position in [`SignatureInfo::timestamp_tokens`].
+    /// Position in [`SignatureInfo::timestamp_tokens`].
     pub index: usize,
     /// Legacy countersignature or RFC 3161 token.
     pub kind: TimestampKind,
-    /// The time it states, in seconds since the Unix epoch (UTC): the
-    /// countersignature's `signingTime`, or the token's `genTime` (any
-    /// fraction of a second dropped). `None` if it did not parse.
+    /// Stated UTC time in Unix seconds (`signingTime` or `genTime` truncated); `None` if unparsed.
     pub time: Option<i64>,
-    /// The stated accuracy, rounded up to whole seconds, plus one second
-    /// when `genTime` had a fraction. 0 for a countersignature or a token
-    /// without `accuracy`.
+    /// Stated accuracy rounded up to whole seconds (plus 1 if `genTime` had a fraction).
     pub accuracy_secs: u64,
-    /// The digest over the primary signature value: the RFC 3161 imprint
-    /// algorithm, or the countersigner's digest algorithm.
+    /// Digest algorithm over the primary signature value.
     pub digest_alg: Option<DigestAlgorithm>,
-    /// The digest the timestamp's SignerInfo uses.
+    /// Digest algorithm used by the timestamp's SignerInfo.
     pub signer_digest_alg: Option<DigestAlgorithm>,
-    /// The RFC 3161 TSA policy.
+    /// RFC 3161 TSA policy OID.
     pub policy: Option<ObjectId>,
-    /// The RFC 3161 serial number, lowercase hex as encoded.
+    /// RFC 3161 serial number as lowercase hex.
     pub serial_number: Option<String>,
-    /// The RFC 3161 `tsa` field, when it is a directory name: its canonical
-    /// DN string. Informational: it is not checked against the certificate.
+    /// Canonical DN of the RFC 3161 `tsa` directoryName, if present (informational).
     pub tsa_name: Option<String>,
-    /// The TSA (signer) certificate, if it was found and parsed.
+    /// TSA (signer) certificate, if found and parsed.
     pub tsa_cert: Option<CertSummary>,
-    /// The TSA certificate's chains, built against the TSA trust
-    /// configuration.
+    /// TSA certificate chains built against the TSA trust configuration.
     pub tsa_chain: Option<ChainReport>,
-    /// The verdict.
+    /// Verification verdict.
     pub status: TimestampStatus,
     /// Whether [`Self::status`] is [`TimestampStatus::Valid`].
     pub valid: bool,
-    /// Anything unusual.
+    /// Non-fatal warnings.
     pub warnings: Vec<TimestampWarning>,
 }
 
 impl TimestampInfo {
-    /// The earliest time the timestamp allows: its time less its accuracy.
+    /// Earliest time the timestamp allows (`time - accuracy_secs`).
     #[must_use]
     pub fn earliest(&self) -> Option<i64> {
         self.time
             .map(|t| t.saturating_sub(accuracy_i64(self.accuracy_secs)))
     }
 
-    /// The latest time the timestamp allows: its time plus its accuracy.
+    /// Latest time the timestamp allows (`time + accuracy_secs`).
     #[must_use]
     pub fn latest(&self) -> Option<i64> {
         self.time
             .map(|t| t.saturating_add(accuracy_i64(self.accuracy_secs)))
     }
 
-    /// Whether the imprint or the signer digest is SHA-1.
+    /// Whether the imprint or signer digest is SHA-1.
     #[must_use]
     pub fn uses_sha1(&self) -> bool {
         self.digest_alg == Some(DigestAlgorithm::Sha1)
             || self.signer_digest_alg == Some(DigestAlgorithm::Sha1)
     }
 
-    /// Sets the status, keeping [`Self::valid`] in step.
     pub(crate) fn set_status(&mut self, status: TimestampStatus) {
         self.valid = status.is_valid();
         self.status = status;
@@ -331,25 +242,20 @@ fn accuracy_i64(secs: u64) -> i64 {
     i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
-/// Collects warnings up to [`MAX_TIMESTAMP_WARNINGS`].
 #[derive(Debug, Default)]
 struct Warnings(Vec<TimestampWarning>);
 
 impl Warnings {
     fn push(&mut self, warning: TimestampWarning) {
-        if self.0.contains(&warning) {
-            return;
-        }
-        if self.0.len() < MAX_TIMESTAMP_WARNINGS {
-            self.0.push(warning);
-        } else if !self.0.contains(&TimestampWarning::WarningsTruncated) {
-            self.0.push(TimestampWarning::WarningsTruncated);
-        }
+        asn1::push_capped(
+            &mut self.0,
+            warning,
+            MAX_TIMESTAMP_WARNINGS,
+            TimestampWarning::WarningsTruncated,
+        );
     }
 }
 
-/// The work one file may cause: timestamps verified, and chain checks with
-/// keys the file supplies.
 #[derive(Debug)]
 pub(crate) struct TimestampBudget {
     tokens_left: usize,
@@ -357,7 +263,6 @@ pub(crate) struct TimestampBudget {
 }
 
 impl TimestampBudget {
-    /// The budget for one file.
     pub(crate) const fn for_file() -> Self {
         Self {
             tokens_left: MAX_FILE_TIMESTAMPS,
@@ -375,17 +280,12 @@ impl TimestampBudget {
     }
 }
 
-/// Parses and verifies every timestamp of `sig` against `tsa`, the trust
-/// configuration for timestamping authorities (which may be the same as the
-/// code signing one). Returns one [`TimestampInfo`] per entry of
-/// [`SignatureInfo::timestamp_tokens`], in order. A signature that did not
-/// parse has no timestamps.
+/// Parses and verifies every timestamp of `sig` against TSA trust configuration `tsa`.
 #[must_use]
 pub fn verify_timestamps(sig: &SignatureInfo, tsa: &TrustConfig) -> Vec<TimestampInfo> {
     verify_timestamps_within(sig, tsa, &mut TimestampBudget::for_file())
 }
 
-/// [`verify_timestamps`] with a file-wide budget.
 pub(crate) fn verify_timestamps_within(
     sig: &SignatureInfo,
     tsa: &TrustConfig,
@@ -432,34 +332,25 @@ fn blank(index: usize, kind: TimestampKind) -> TimestampInfo {
     }
 }
 
-/// The parts of a timestamp's SignerInfo that verification needs.
 struct TsSigner<'a> {
     sid: SignerIdentifier,
     digest_alg: DigestId,
-    /// The authenticated attributes with the SET tag: what the signature
-    /// covers.
     signed_attrs: Vec<u8>,
     content_type: Option<&'a [u8]>,
     message_digest: Option<&'a [u8]>,
     signing_time: Option<i64>,
-    /// Every ESS certificate binding: `signingCertificate` and
-    /// `signingCertificateV2`, at most one of each. All must match.
     signing_certs: Vec<EssCertId<'a>>,
     sig_alg: SignatureAlgorithm,
     signature: &'a [u8],
 }
 
-/// The first `ESSCertID` (or `ESSCertIDv2`) of a `signingCertificate`
-/// attribute: the hash of the signer certificate.
 struct EssCertId<'a> {
     alg: DigestId,
     hash: &'a [u8],
 }
 
-/// A parsed RFC 3161 token.
 struct Token<'a> {
     tst: TstInfo<'a>,
-    /// The DER `TSTInfo`: what the `messageDigest` attribute hashes.
     tst_der: &'a [u8],
     certificates: Vec<&'a [u8]>,
     signer: TsSigner<'a>,
@@ -511,6 +402,10 @@ fn verify_one(
     info.set_status(status);
 }
 
+fn missing_attr(id: &[u8]) -> TimestampStatus {
+    TimestampStatus::Malformed(TimestampError::MissingAttribute(ObjectId::from_der(id)))
+}
+
 fn verify_rfc3161(
     info: &mut TimestampInfo,
     der: &[u8],
@@ -542,16 +437,10 @@ fn verify_rfc3161(
                 ObjectId::from_der(other),
             ));
         }
-        None => {
-            return TimestampStatus::Malformed(TimestampError::MissingAttribute(
-                ObjectId::from_der(oid::CONTENT_TYPE),
-            ));
-        }
+        None => return missing_attr(oid::CONTENT_TYPE),
     }
     let Some(message_digest) = token.signer.message_digest else {
-        return TimestampStatus::Malformed(TimestampError::MissingAttribute(ObjectId::from_der(
-            oid::MESSAGE_DIGEST,
-        )));
+        return missing_attr(oid::MESSAGE_DIGEST);
     };
     if let Err(status) = check_digest(&token.signer.digest_alg, message_digest, token.tst_der) {
         return match status {
@@ -562,7 +451,6 @@ fn verify_rfc3161(
     if token.signer.signing_certs.is_empty() {
         warnings.push(TimestampWarning::NoSigningCertificateAttribute);
     }
-    // The token's own certificates first, then the signature's.
     let certs: Vec<Vec<u8>> = token
         .certificates
         .iter()
@@ -591,22 +479,16 @@ fn verify_legacy(
     info.digest_alg = signer.digest_alg.as_ref().ok().copied();
     info.signer_digest_alg = info.digest_alg;
     info.time = signer.signing_time;
-    // RFC 5652 leaves `contentType` out of countersignatures; Authenticode
-    // signers put `data` there. Anything else is not a countersignature.
     if let Some(ct) = signer.content_type.filter(|ct| *ct != oid::DATA) {
         return TimestampStatus::Malformed(TimestampError::ContentTypeMismatch(
             ObjectId::from_der(ct),
         ));
     }
     let Some(message_digest) = signer.message_digest else {
-        return TimestampStatus::Malformed(TimestampError::MissingAttribute(ObjectId::from_der(
-            oid::MESSAGE_DIGEST,
-        )));
+        return missing_attr(oid::MESSAGE_DIGEST);
     };
     if signer.signing_time.is_none() {
-        return TimestampStatus::Malformed(TimestampError::MissingAttribute(ObjectId::from_der(
-            oid::SIGNING_TIME,
-        )));
+        return missing_attr(oid::SIGNING_TIME);
     }
     if let Err(status) = check_digest(&signer.digest_alg, message_digest, signature_value) {
         return status;
@@ -614,8 +496,6 @@ fn verify_legacy(
     verify_signer_and_tsa(info, &signer, outer_certs, tsa, checks, warnings)
 }
 
-/// Checks that `digest` is the hash of `data` under `alg`. A broken or
-/// unknown algorithm fails first.
 fn check_digest(
     alg: &DigestId,
     digest: &[u8],
@@ -646,8 +526,6 @@ fn check_digest(
     }
 }
 
-/// Finds the signer certificate, verifies the timestamp's signature, and
-/// judges the TSA chain.
 fn verify_signer_and_tsa(
     info: &mut TimestampInfo,
     signer: &TsSigner<'_>,
@@ -659,29 +537,22 @@ fn verify_signer_and_tsa(
     let signer_alg = match &signer.digest_alg {
         Ok(alg) if alg.is_broken() => return TimestampStatus::WeakAlgorithm(*alg),
         Ok(alg) => *alg,
-        Err(oid) => {
-            return TimestampStatus::Unsupported(Unsupported::UnknownDigest(oid.clone()));
-        }
+        Err(oid) => return TimestampStatus::Unsupported(Unsupported::UnknownDigest(oid.clone())),
     };
-    let found = certs.iter().enumerate().find_map(|(i, der)| {
+    let Some((cert_index, cert)) = certs.iter().enumerate().find_map(|(i, der)| {
         pkcs7::parse_certificate(der)
             .ok()
             .filter(|c| pkcs7::matches(c, &signer.sid))
             .map(|c| (i, c))
-    });
-    let Some((cert_index, cert)) = found else {
+    }) else {
         return TimestampStatus::SignerCertificateNotFound;
     };
     let scheme = match verify::scheme(&signer.sig_alg, signer_alg) {
         Ok(scheme) => scheme,
         Err(why) => return TimestampStatus::Unsupported(why),
     };
-    let key = match cert.key {
-        Some(CertKey::Rsa { der, bits }) => PublicKey::Rsa { der, bits },
-        Some(CertKey::Ec { curve, point }) => PublicKey::Ec { curve, point },
-        None => {
-            return TimestampStatus::Unsupported(Unsupported::KeyAlgorithm(cert.key_alg.clone()));
-        }
+    let Some(key) = cert.key.map(CertKey::to_public_key) else {
+        return TimestampStatus::Unsupported(Unsupported::KeyAlgorithm(cert.key_alg.clone()));
     };
     match crypto::verify(scheme, key, &signer.signed_attrs, signer.signature) {
         Verified::Valid => {}
@@ -697,7 +568,6 @@ fn verify_signer_and_tsa(
             };
         }
     }
-
     let chain = match build_chain_within(certs, cert_index, tsa, checks) {
         Ok(chain) => chain,
         Err(e) => return TimestampStatus::Malformed(TimestampError::SignerCertificate(e)),
@@ -708,9 +578,6 @@ fn verify_signer_and_tsa(
     status
 }
 
-/// The TSA chain checks: anchored with no basic-constraint relaxation, Time
-/// Stamping EKU, key usage, and the time inside every certificate's
-/// validity.
 fn judge_tsa(
     info: &TimestampInfo,
     chain: &ChainReport,
@@ -722,14 +589,13 @@ fn judge_tsa(
     if !chain.basic_constraints_ignored.is_empty() {
         return TimestampStatus::TsaBasicConstraintsRelaxed;
     }
-    let time_stamping = eku::TIME_STAMPING.id();
-    if !chain.chain_has_eku(&time_stamping) {
+    if !chain.chain_has_eku(&eku::TIME_STAMPING.id()) {
         return TimestampStatus::MissingTimeStampingEku;
     }
     let leaf = chain.leaf_cert();
     if leaf
         .and_then(|c| c.extended_key_usage.as_ref())
-        .is_some_and(|list| list.len() > 1)
+        .is_some_and(|l| l.len() > 1)
     {
         warnings.push(TimestampWarning::TsaEkuNotSole);
     }
@@ -751,8 +617,6 @@ fn judge_tsa(
     TimestampStatus::Valid
 }
 
-/// Parses an RFC 3161 token: a `ContentInfo` holding a SignedData over a
-/// `TSTInfo`.
 fn parse_token<'a>(der: &'a [u8], warnings: &mut Warnings) -> Result<Token<'a>> {
     let content_info = asn1::single(der, 0, tag::SEQUENCE)?;
     let mut ci = content_info.reader();
@@ -764,19 +628,14 @@ fn parse_token<'a>(der: &'a [u8], warnings: &mut Warnings) -> Result<Token<'a>> 
     }
     let explicit = ci.read(tag::context_cons(0))?;
     ci.finish()?;
-    let sd = asn1::single(explicit.content, explicit.content_offset, tag::SEQUENCE)?;
-    let mut r = sd.reader();
+    let mut r = explicit.inner(tag::SEQUENCE)?.reader();
     read_small_uint(&mut r)?;
-    let digest_algorithms = r.read(tag::SET)?;
-    let mut d = digest_algorithms.reader();
+    let mut d = r.read(tag::SET)?.reader();
     while !d.is_empty() {
-        // Each identifier must be well formed; which ones are listed does
-        // not matter, because the SignerInfo names its own digest.
         let _listed = pkcs7::parse_digest_alg(&d.read(tag::SEQUENCE)?)?;
     }
 
-    let encap = r.read(tag::SEQUENCE)?;
-    let mut e = encap.reader();
+    let mut e = r.read(tag::SEQUENCE)?.reader();
     let econtent_type = read_oid(&mut e)?;
     if econtent_type != oid::TST_INFO {
         return Err(TimestampError::NotTstInfo(ObjectId::from_der(
@@ -787,7 +646,7 @@ fn parse_token<'a>(der: &'a [u8], warnings: &mut Warnings) -> Result<Token<'a>> 
         .read_optional(tag::context_cons(0))?
         .ok_or(TimestampError::MissingContent)?;
     e.finish()?;
-    let octets = asn1::single(content.content, content.content_offset, tag::OCTET_STRING)?;
+    let octets = content.inner(tag::OCTET_STRING)?;
     let tst = parse_tst_info(octets.content, octets.content_offset, warnings)?;
 
     let mut certificates = Vec::new();
@@ -811,8 +670,7 @@ fn parse_token<'a>(der: &'a [u8], warnings: &mut Warnings) -> Result<Token<'a>> 
     let signer_infos = r.read(tag::SET)?;
     r.finish()?;
     let mut infos = signer_infos.reader();
-    let mut count = 0_usize;
-    let mut first = None;
+    let (mut count, mut first) = (0_usize, None);
     while !infos.is_empty() {
         let info = infos.read_any()?;
         count = count.saturating_add(1);
@@ -832,7 +690,6 @@ fn parse_token<'a>(der: &'a [u8], warnings: &mut Warnings) -> Result<Token<'a>> 
     })
 }
 
-/// `TSTInfo` (RFC 3161, 2.4.2).
 fn parse_tst_info<'a>(der: &'a [u8], base: usize, warnings: &mut Warnings) -> Result<TstInfo<'a>> {
     let seq = asn1::single(der, base, tag::SEQUENCE)?;
     let mut r = seq.reader();
@@ -858,16 +715,15 @@ fn parse_tst_info<'a>(der: &'a [u8], base: usize, warnings: &mut Warnings) -> Re
     };
     let time = asn1::time(&gen_time)?;
     let fraction = u64::from(gen_time.content.contains(&b'.'));
-    let mut accuracy_secs = 0_u64;
-    if let Some(accuracy) = r.read_optional(tag::SEQUENCE)? {
-        accuracy_secs = parse_accuracy(&accuracy)?;
+    let accuracy_secs = match r.read_optional(tag::SEQUENCE)? {
+        Some(acc) => parse_accuracy(&acc)?,
+        None => 0,
     }
-    accuracy_secs = accuracy_secs.saturating_add(fraction);
-    if let Some(ordering) = r.read_optional(tag::BOOLEAN)? {
-        // `ordering BOOLEAN DEFAULT FALSE`: DER omits FALSE.
-        if !asn1::boolean(&ordering)? {
-            return Err(ordering.error(asn1::Asn1ErrorKind::InvalidValue).into());
-        }
+    .saturating_add(fraction);
+    if let Some(ordering) = r.read_optional(tag::BOOLEAN)?
+        && !asn1::boolean(&ordering)?
+    {
+        return Err(ordering.error(asn1::Asn1ErrorKind::InvalidValue).into());
     }
     if let Some(nonce) = r.read_optional(tag::INTEGER)? {
         asn1::integer_bytes(&nonce)?;
@@ -879,15 +735,15 @@ fn parse_tst_info<'a>(der: &'a [u8], base: usize, warnings: &mut Warnings) -> Re
         t.finish()?;
         asn1::validate(&name)?;
         if name.tag == tag::context_cons(4) {
-            let dn = asn1::single(name.content, name.content_offset, tag::SEQUENCE)?;
-            let parsed = x509::parse_name(&dn).map_err(TimestampError::TsaName)?;
-            tsa_name = Some(parsed.canonical);
+            tsa_name = Some(
+                x509::parse_name(&name.inner(tag::SEQUENCE)?)
+                    .map_err(TimestampError::TsaName)?
+                    .canonical,
+            );
         } else if name.tag & 0xc0 == 0x80
             && name.tag & 0x1f <= 8
             && name.tag != tag::context_prim(4)
         {
-            // Another GeneralName choice ([0] to [8], but never a primitive
-            // [4]: directoryName is explicitly tagged): valid, not reported.
             warnings.push(TimestampWarning::TsaNameNotDirectory);
         } else {
             return Err(name
@@ -905,16 +761,7 @@ fn parse_tst_info<'a>(der: &'a [u8], base: usize, warnings: &mut Warnings) -> Re
         }
         let mut seen = std::collections::HashSet::new();
         while !l.is_empty() {
-            let ext = l.read(tag::SEQUENCE)?;
-            let mut x = ext.reader();
-            let id = read_oid(&mut x)?;
-            let critical = match x.read_optional(tag::BOOLEAN)? {
-                Some(flag) if asn1::boolean(&flag)? => true,
-                Some(flag) => return Err(flag.error(asn1::Asn1ErrorKind::InvalidValue).into()),
-                None => false,
-            };
-            asn1::validate(&x.read(tag::OCTET_STRING)?)?;
-            x.finish()?;
+            let (id, critical, _) = asn1::read_extension(&mut l)?;
             if !seen.insert(id) {
                 return Err(TimestampError::DuplicateExtension(ObjectId::from_der(id)));
             }
@@ -935,9 +782,6 @@ fn parse_tst_info<'a>(der: &'a [u8], base: usize, warnings: &mut Warnings) -> Re
     })
 }
 
-/// `Accuracy ::= SEQUENCE { seconds INTEGER OPTIONAL, millis [0] INTEGER
-/// (1..999) OPTIONAL, micros [1] INTEGER (1..999) OPTIONAL }`, rounded up
-/// to whole seconds.
 fn parse_accuracy(accuracy: &Tlv<'_>) -> Result<u64> {
     let mut r = accuracy.reader();
     let seconds = match r.read_optional(tag::INTEGER)? {
@@ -957,8 +801,16 @@ fn parse_accuracy(accuracy: &Tlv<'_>) -> Result<u64> {
     Ok(seconds.saturating_add(u64::from(fraction)))
 }
 
-/// A timestamp's SignerInfo: the countersignature itself, or the token's
-/// only SignerInfo.
+fn set_once<T>(slot: &mut Option<T>, val: T, attr_type: &[u8]) -> Result<()> {
+    if slot.replace(val).is_some() {
+        Err(TimestampError::DuplicateAttribute(ObjectId::from_der(
+            attr_type,
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 fn parse_ts_signer<'a>(info: &Tlv<'a>, warnings: &mut Warnings) -> Result<TsSigner<'a>> {
     let mut r = info.expect(tag::SEQUENCE)?.reader();
     let version = read_small_uint(&mut r)?;
@@ -982,44 +834,39 @@ fn parse_ts_signer<'a>(info: &Tlv<'a>, warnings: &mut Warnings) -> Result<TsSign
     if let Some(first) = signed_attrs.first_mut() {
         *first = tag::SET;
     }
-    let mut content_type = None;
-    let mut message_digest = None;
-    let mut signing_time = None;
-    let mut ess_v1 = None;
-    let mut ess_v2 = None;
+    let (mut content_type, mut message_digest, mut signing_time) = (None, None, None);
+    let (mut ess_v1, mut ess_v2) = (None, None);
     let mut a = attrs.reader();
     while !a.is_empty() {
         let (attr_type, values) = pkcs7::read_attribute(&mut a)?;
-        let duplicate = || TimestampError::DuplicateAttribute(ObjectId::from_der(attr_type));
         match attr_type {
             oid::CONTENT_TYPE => {
-                let value = pkcs7::single_value(attr_type, &values)?;
-                if content_type.replace(asn1::oid_bytes(&value)?).is_some() {
-                    return Err(duplicate());
-                }
+                set_once(
+                    &mut content_type,
+                    asn1::oid_bytes(&pkcs7::single_value(attr_type, &values)?)?,
+                    attr_type,
+                )?;
             }
             oid::MESSAGE_DIGEST => {
-                let value = pkcs7::single_value(attr_type, &values)?.expect(tag::OCTET_STRING)?;
-                if message_digest.replace(value.content).is_some() {
-                    return Err(duplicate());
-                }
+                let v = pkcs7::single_value(attr_type, &values)?.expect(tag::OCTET_STRING)?;
+                set_once(&mut message_digest, v.content, attr_type)?;
             }
             oid::SIGNING_TIME => {
-                let value = pkcs7::single_value(attr_type, &values)?;
-                if signing_time.replace(asn1::time(&value)?).is_some() {
-                    return Err(duplicate());
-                }
+                set_once(
+                    &mut signing_time,
+                    asn1::time(&pkcs7::single_value(attr_type, &values)?)?,
+                    attr_type,
+                )?;
             }
             oid::SIGNING_CERTIFICATE | oid::SIGNING_CERTIFICATE_V2 => {
-                let value = pkcs7::single_value(attr_type, &values)?;
                 let v2 = attr_type == oid::SIGNING_CERTIFICATE_V2;
-                // A token may carry both forms (RFC 5816); each binds the
-                // certificate, so both are checked.
-                let parsed = parse_signing_certificate(&value, v2)?;
-                let slot = if v2 { &mut ess_v2 } else { &mut ess_v1 };
-                if slot.replace(parsed).is_some() {
-                    return Err(duplicate());
-                }
+                let parsed =
+                    parse_signing_certificate(&pkcs7::single_value(attr_type, &values)?, v2)?;
+                set_once(
+                    if v2 { &mut ess_v2 } else { &mut ess_v1 },
+                    parsed,
+                    attr_type,
+                )?;
             }
             other => {
                 asn1::validate(&values)?;
@@ -1042,10 +889,6 @@ fn parse_ts_signer<'a>(info: &Tlv<'a>, warnings: &mut Warnings) -> Result<TsSign
     })
 }
 
-/// `SigningCertificate ::= SEQUENCE { certs SEQUENCE OF ESSCertID,
-/// policies OPTIONAL }` (RFC 2634), or `SigningCertificateV2` (RFC 5035)
-/// with `ESSCertIDv2 ::= SEQUENCE { hashAlgorithm DEFAULT sha256, certHash,
-/// issuerSerial OPTIONAL }`. Returns the first entry.
 fn parse_signing_certificate<'a>(value: &Tlv<'a>, v2: bool) -> Result<EssCertId<'a>> {
     let mut r = value.expect(tag::SEQUENCE)?.reader();
     let certs = r.read(tag::SEQUENCE)?;
@@ -1075,8 +918,7 @@ fn parse_signing_certificate<'a>(value: &Tlv<'a>, v2: bool) -> Result<EssCertId<
     Ok(EssCertId { alg, hash })
 }
 
-/// Parses one timestamp attribute value without verifying it, for the fuzz
-/// target and tests: returns the stated time.
+/// Parses one timestamp attribute value without verifying it; returns the stated time.
 #[doc(hidden)]
 pub fn parse_timestamp_time(kind: TimestampKind, der: &[u8]) -> Option<i64> {
     let mut warnings = Warnings::default();
@@ -1091,72 +933,58 @@ pub fn parse_timestamp_time(kind: TimestampKind, der: &[u8]) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    use super::asn1::tlv;
     use super::*;
 
-    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-        let mut out = asn1::header(tag, content.len());
-        out.extend_from_slice(content);
-        out
-    }
-
-    fn accuracy(content: &[u8]) -> Result<u64> {
-        let der = tlv(tag::SEQUENCE, content);
-        let seq = asn1::single(&der, 0, tag::SEQUENCE)?;
-        parse_accuracy(&seq)
+    fn accuracy(c: &[u8]) -> Result<u64> {
+        let der = tlv(tag::SEQUENCE, c);
+        parse_accuracy(&asn1::single(&der, 0, tag::SEQUENCE)?)
     }
 
     #[test]
     fn accuracy_rounds_up_and_checks_ranges() {
-        assert_eq!(accuracy(&[]).unwrap(), 0);
-        assert_eq!(accuracy(&[0x02, 0x01, 0x05]).unwrap(), 5);
-        assert_eq!(
-            accuracy(&[0x02, 0x01, 0x01, 0x80, 0x02, 0x01, 0xf4]).unwrap(),
-            2
-        );
-        assert_eq!(accuracy(&[0x81, 0x01, 0x64]).unwrap(), 1);
-        assert_eq!(
-            accuracy(&[0x80, 0x02, 0x03, 0xe8]).unwrap_err(),
-            TimestampError::BadAccuracy
-        );
-        assert_eq!(
-            accuracy(&[0x81, 0x01, 0x00]).unwrap_err(),
-            TimestampError::BadAccuracy
-        );
+        for (bytes, want) in [
+            (&[][..], 0),
+            (&[0x02, 0x01, 0x05], 5),
+            (&[0x02, 0x01, 0x01, 0x80, 0x02, 0x01, 0xf4], 2),
+            (&[0x81, 0x01, 0x64], 1),
+        ] {
+            assert_eq!(accuracy(bytes).unwrap(), want);
+        }
+        for bad in [&[0x80, 0x02, 0x03, 0xe8][..], &[0x81, 0x01, 0x00]] {
+            assert_eq!(accuracy(bad).unwrap_err(), TimestampError::BadAccuracy);
+        }
         assert!(accuracy(&[0x80, 0x00]).is_err());
-        // Out of order.
         assert!(accuracy(&[0x80, 0x01, 0x01, 0x02, 0x01, 0x01]).is_err());
     }
 
-    /// A `TSTInfo` with `tail` after `genTime`.
+    fn sha256_alg() -> Vec<u8> {
+        tlv(tag::SEQUENCE, &tlv(tag::OID, oid::SHA256))
+    }
+
     fn tst(tail: &[u8]) -> Vec<u8> {
-        let sha256 = tlv(
-            tag::SEQUENCE,
-            &tlv(
-                tag::OID,
-                &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01],
-            ),
-        );
         let imprint = tlv(
             tag::SEQUENCE,
-            &[sha256, tlv(tag::OCTET_STRING, &[0; 32])].concat(),
+            &[sha256_alg(), tlv(tag::OCTET_STRING, &[0; 32])].concat(),
         );
-        let body = [
-            tlv(tag::INTEGER, &[1]),
-            tlv(tag::OID, &[0x2a, 0x03]),
-            imprint,
-            tlv(tag::INTEGER, &[7]),
-            tlv(tag::GENERALIZED_TIME, b"20210101000000Z"),
-            tail.to_vec(),
-        ]
-        .concat();
-        tlv(tag::SEQUENCE, &body)
+        tlv(
+            tag::SEQUENCE,
+            &[
+                tlv(tag::INTEGER, &[1]),
+                tlv(tag::OID, &[0x2a, 0x03]),
+                imprint,
+                tlv(tag::INTEGER, &[7]),
+                tlv(tag::GENERALIZED_TIME, b"20210101000000Z"),
+                tail.to_vec(),
+            ]
+            .concat(),
+        )
     }
 
     fn parse_tst(tail: &[u8]) -> (Result<i64>, Vec<TimestampWarning>) {
         let der = tst(tail);
-        let mut warnings = Warnings::default();
-        let r = parse_tst_info(&der, 0, &mut warnings).map(|t| t.time);
-        (r, warnings.0)
+        let mut w = Warnings::default();
+        (parse_tst_info(&der, 0, &mut w).map(|t| t.time), w.0)
     }
 
     #[test]
@@ -1164,45 +992,40 @@ mod tests {
         let (r, w) = parse_tst(&[]);
         assert_eq!(r.unwrap(), 1_609_459_200);
         assert!(w.is_empty());
-        // A directory name is reported; a DNS name only warns.
-        let dn = tlv(
+
+        let atv = tlv(
             tag::SEQUENCE,
-            &tlv(
-                tag::SET,
-                &tlv(
-                    tag::SEQUENCE,
-                    &[tlv(tag::OID, &[0x55, 0x04, 0x03]), tlv(0x0c, b"TSA")].concat(),
-                ),
-            ),
+            &[tlv(tag::OID, oid::AT_COMMON_NAME), tlv(0x0c, b"TSA")].concat(),
         );
+        let dn = tlv(tag::SEQUENCE, &tlv(tag::SET, &atv));
         let der = tst(&tlv(tag::context_cons(0), &tlv(tag::context_cons(4), &dn)));
-        let mut warnings = Warnings::default();
         assert_eq!(
-            parse_tst_info(&der, 0, &mut warnings)
+            parse_tst_info(&der, 0, &mut Warnings::default())
                 .unwrap()
                 .tsa_name
                 .as_deref(),
             Some("CN=TSA")
         );
+
         let (r, w) = parse_tst(&tlv(
             tag::context_cons(0),
             &tlv(tag::context_prim(2), b"tsa.test"),
         ));
-        assert!(r.is_ok());
-        assert_eq!(w, vec![TimestampWarning::TsaNameNotDirectory]);
-        // Not a GeneralName at all, or a primitive directoryName.
-        let (r, _) = parse_tst(&tlv(tag::context_cons(0), &tlv(tag::OCTET_STRING, b"x")));
-        assert!(r.is_err());
-        let (r, _) = parse_tst(&tlv(tag::context_cons(0), &tlv(tag::context_prim(4), b"x")));
-        assert!(r.is_err());
-        // Extensions: empty, duplicate, critical.
-        let ext = |critical: bool| {
-            let mut body = tlv(tag::OID, &[0x2a, 0x04]);
-            if critical {
-                body.extend(tlv(tag::BOOLEAN, &[0xff]));
+        assert!(r.is_ok() && w == [TimestampWarning::TsaNameNotDirectory]);
+        for bad in [
+            tlv(tag::OCTET_STRING, b"x"),
+            tlv(tag::context_prim(4), b"x"),
+        ] {
+            assert!(parse_tst(&tlv(tag::context_cons(0), &bad)).0.is_err());
+        }
+
+        let ext = |crit: bool| {
+            let mut b = tlv(tag::OID, &[0x2a, 0x04]);
+            if crit {
+                b.extend(tlv(tag::BOOLEAN, &[0xff]));
             }
-            body.extend(tlv(tag::OCTET_STRING, &[0x05, 0x00]));
-            tlv(tag::SEQUENCE, &body)
+            b.extend(tlv(tag::OCTET_STRING, &[0x05, 0x00]));
+            tlv(tag::SEQUENCE, &b)
         };
         assert!(parse_tst(&tlv(tag::context_cons(1), &ext(false))).0.is_ok());
         assert!(parse_tst(&tlv(tag::context_cons(1), &[])).0.is_err());
@@ -1223,50 +1046,37 @@ mod tests {
         ));
     }
 
-    fn ess_attr(oid: &[u8], hash: &[u8]) -> Vec<u8> {
-        let ess_id = tlv(tag::SEQUENCE, &tlv(tag::OCTET_STRING, hash));
-        let value = tlv(tag::SEQUENCE, &tlv(tag::SEQUENCE, &ess_id));
+    fn ess_attr(id: &[u8], hash: &[u8]) -> Vec<u8> {
+        let v = tlv(
+            tag::SEQUENCE,
+            &tlv(
+                tag::SEQUENCE,
+                &tlv(tag::SEQUENCE, &tlv(tag::OCTET_STRING, hash)),
+            ),
+        );
         tlv(
             tag::SEQUENCE,
-            &[tlv(tag::OID, oid), tlv(tag::SET, &value)].concat(),
+            &[tlv(tag::OID, id), tlv(tag::SET, &v)].concat(),
         )
     }
 
-    /// A SignerInfo (not validly signed) with these authenticated
-    /// attributes.
-    fn signer_info(attrs: &[Vec<u8>]) -> Vec<u8> {
-        let sha256 = tlv(
-            tag::SEQUENCE,
-            &tlv(
-                tag::OID,
-                &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01],
-            ),
-        );
+    fn signer(attrs: &[Vec<u8>]) -> Result<usize> {
         let rsa = tlv(
             tag::SEQUENCE,
+            &[tlv(tag::OID, oid::RSA_ENCRYPTION), vec![0x05, 0x00]].concat(),
+        );
+        let der = tlv(
+            tag::SEQUENCE,
             &[
-                tlv(
-                    tag::OID,
-                    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01],
-                ),
-                vec![0x05, 0x00],
+                tlv(tag::INTEGER, &[3]),
+                tlv(tag::context_prim(0), &[1, 2, 3]),
+                sha256_alg(),
+                tlv(tag::context_cons(0), &attrs.concat()),
+                rsa,
+                tlv(tag::OCTET_STRING, &[0; 4]),
             ]
             .concat(),
         );
-        let body = [
-            tlv(tag::INTEGER, &[3]),
-            tlv(tag::context_prim(0), &[1, 2, 3]),
-            sha256,
-            tlv(tag::context_cons(0), &attrs.concat()),
-            rsa,
-            tlv(tag::OCTET_STRING, &[0; 4]),
-        ]
-        .concat();
-        tlv(tag::SEQUENCE, &body)
-    }
-
-    fn signer(attrs: &[Vec<u8>]) -> Result<usize> {
-        let der = signer_info(attrs);
         let info = asn1::single(&der, 0, tag::SEQUENCE)?;
         parse_ts_signer(&info, &mut Warnings::default()).map(|s| s.signing_certs.len())
     }
@@ -1287,31 +1097,24 @@ mod tests {
     #[test]
     fn a_tsa_chain_that_needs_a_relaxed_issuer_is_never_trusted() {
         use super::super::chain::{CertificatePin, TrustConfig, build_chain};
-        let fixture = |n: &str| {
+        let fix = |n: &str| {
             std::fs::read(format!(
                 "{}/tests/fixtures/chain/{n}.der",
                 env!("CARGO_MANIFEST_DIR")
             ))
             .unwrap()
         };
-        let certs = vec![
-            fixture("leaf-under-not-ca"),
-            fixture("inter-not-ca"),
-            fixture("root"),
-        ];
+        let certs = vec![fix("leaf-under-not-ca"), fix("inter-not-ca"), fix("root")];
         let mut config = TrustConfig::new();
-        config.add_anchor("root", &fixture("root")).unwrap();
-        // A configuration relaxed for code signing, shared with TSAs.
-        let inter = super::super::x509::CertSummary::from_der(&certs[1]).unwrap();
+        config.add_anchor("root", &fix("root")).unwrap();
+        let inter = CertSummary::from_der(&certs[1]).unwrap();
         config.ignore_basic_constraints(CertificatePin::Sha256Thumbprint(inter.sha256_thumbprint));
         let chain = build_chain(&certs, 0, &config).unwrap();
-        assert!(chain.full_chain.anchored);
-        assert_eq!(chain.basic_constraints_ignored, [1]);
+        assert!(chain.full_chain.anchored && chain.basic_constraints_ignored == [1]);
         let mut info = blank(0, TimestampKind::Rfc3161);
         info.time = Some(1_900_000_000);
-        let mut warnings = Warnings::default();
         assert_eq!(
-            judge_tsa(&info, &chain, &mut warnings),
+            judge_tsa(&info, &chain, &mut Warnings::default()),
             TimestampStatus::TsaBasicConstraintsRelaxed
         );
     }
@@ -1325,31 +1128,36 @@ mod tests {
         assert_eq!((info.earliest(), info.latest()), (Some(95), Some(105)));
         info.time = Some(i64::MAX);
         info.accuracy_secs = u64::MAX;
-        assert_eq!(info.latest(), Some(i64::MAX));
-        assert_eq!(info.earliest(), Some(0));
+        assert_eq!((info.latest(), info.earliest()), (Some(i64::MAX), Some(0)));
     }
 
     #[test]
     fn digest_checks_fail_closed() {
-        assert_eq!(
-            check_digest(&Ok(DigestAlgorithm::Md5), &[0; 16], b"x"),
-            Err(TimestampStatus::WeakAlgorithm(DigestAlgorithm::Md5))
-        );
-        assert_eq!(
-            check_digest(&Ok(DigestAlgorithm::Md2), &[0; 16], b"x"),
-            Err(TimestampStatus::WeakAlgorithm(DigestAlgorithm::Md2))
-        );
-        assert_eq!(
-            check_digest(&Ok(DigestAlgorithm::Sha256), &[0; 32], b"x"),
-            Err(TimestampStatus::ImprintMismatch)
-        );
         let unknown = ObjectId::from_der(&[0x2a, 0x03]);
-        assert_eq!(
-            check_digest(&Err(unknown.clone()), &[0; 32], b"x"),
-            Err(TimestampStatus::Unsupported(Unsupported::UnknownDigest(
-                unknown
-            )))
-        );
+        for (alg, digest, want) in [
+            (
+                Ok(DigestAlgorithm::Md5),
+                &[0; 16][..],
+                TimestampStatus::WeakAlgorithm(DigestAlgorithm::Md5),
+            ),
+            (
+                Ok(DigestAlgorithm::Md2),
+                &[0; 16][..],
+                TimestampStatus::WeakAlgorithm(DigestAlgorithm::Md2),
+            ),
+            (
+                Ok(DigestAlgorithm::Sha256),
+                &[0; 32][..],
+                TimestampStatus::ImprintMismatch,
+            ),
+            (
+                Err(unknown.clone()),
+                &[0; 32][..],
+                TimestampStatus::Unsupported(Unsupported::UnknownDigest(unknown)),
+            ),
+        ] {
+            assert_eq!(check_digest(&alg, digest, b"x"), Err(want));
+        }
     }
 
     #[test]

@@ -1,51 +1,25 @@
 //! Feature-gated cloud KMS [`Signer`] adapter (`kms` feature, #224).
-//!
-//! [`KmsSigner`] implements [`Signer`] (including [`Signer::sign_x509`]) over a
-//! pluggable [`KmsClient`] trait without pulling any cloud provider SDK into
-//! `palisade-proto`. Every Palisade security invariant is enforced inside
-//! [`KmsSigner`] before calling the remote client:
-//!
-//! - Purpose separation: keys are bound to a single [`KeyPurpose`] at
-//!   registration time, and [`Domain::signed_by`] / [`signs_x509`] are checked
-//!   before any remote call is made (threats: T-signer-02, T-signer-06).
-//! - Domain separation: [`KmsSigner::sign`] always prepends [`Domain::prefix`]
-//!   before delegating to [`KmsClient::sign`].
-//! - X.509 separation: [`KmsSigner::sign_x509`] only allows `root-ca` and
-//!   `issuing-ca` keys (P-384) and rejects messages that do not start with the
-//!   DER `SEQUENCE` tag (`0x30`).
-//! - Signature canonicalisation: cloud key services return ECDSA P-384
-//!   signatures either as fixed-width `r ‖ s` (96 bytes) or as DER
-//!   `ECDSA-Sig-Value`. [`KmsSigner`] converts between the two forms cleanly so
-//!   domain envelopes always carry 96-byte fixed signatures and X.509
-//!   structures always carry canonical DER `ECDSA-Sig-Value`.
-//!
-//! [`InMemoryKmsClient`] provides a deterministic in-memory [`KmsClient`] for
-//! unit and integration tests without network I/O or cloud credentials.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use super::Domain;
 use super::crypto::{self, PrivateKey, Rng};
 use super::key::{KeyError, KeyPurpose, KeyType, Kid, PublicKey, SignatureAlgorithm};
 use super::signer::{Signature, Signer, SignerError, signs_x509};
 
-/// The DER `SEQUENCE` tag every X.509 structure starts with.
 const DER_SEQUENCE: u8 = 0x30;
-/// Width of one P-384 scalar coordinate (`r` or `s`) in bytes.
 const P384_HALF_LEN: usize = 48;
 
 /// Wire encoding returned by a [`KmsClient`] for an asymmetric signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KmsRawSignature {
-    /// Fixed-width signature: 96-byte `r ‖ s` for ECDSA P-384, or 64 bytes for
-    /// Ed25519.
+    /// Fixed-width signature: 96-byte `r ‖ s` for ECDSA P-384, or 64 bytes for Ed25519.
     Fixed(Vec<u8>),
-    /// Canonical DER `ECDSA-Sig-Value` (`SEQUENCE { INTEGER r, INTEGER s }`),
-    /// as returned by many cloud KMS APIs for ECDSA keys.
+    /// Canonical DER `ECDSA-Sig-Value` (`SEQUENCE { INTEGER r, INTEGER s }`).
     EcdsaDer(Vec<u8>),
 }
 
@@ -54,8 +28,7 @@ pub enum KmsRawSignature {
 pub enum KmsError {
     /// The remote key reference does not exist in the KMS.
     KeyNotFound(String),
-    /// A key-inventory rule was violated (e.g., disallowed algorithm or wrong
-    /// public key type).
+    /// A key-inventory rule was violated.
     Key(KeyError),
     /// This key ID is already registered on the signer.
     DuplicateKey(Kid),
@@ -63,50 +36,18 @@ pub enum KmsError {
     Backend(String),
 }
 
-impl fmt::Display for KmsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::KeyNotFound(key_ref) => write!(f, "KMS key not found: {key_ref}"),
-            Self::Key(e) => e.fmt(f),
-            Self::DuplicateKey(kid) => write!(f, "KMS key {kid} is already registered"),
-            Self::Backend(msg) => write!(f, "KMS backend error: {msg}"),
-        }
-    }
-}
+crate::impl_display_error!(KmsError {
+    Self::KeyNotFound(key_ref) => "KMS key not found: {key_ref}",
+    Self::Key(e) => "{e}",
+    Self::DuplicateKey(kid) => "KMS key {kid} is already registered",
+    Self::Backend(msg) => "KMS backend error: {msg}",
+});
 
-impl std::error::Error for KmsError {}
-
-/// Pluggable asymmetric signing interface for a cloud key-management service
-/// (#224).
-///
-/// Implementations translate `key_ref` (for example a cloud key URI, key ID or
-/// alias) into remote KMS `GetPublicKey` and `Sign` API calls. The caller
-/// ([`KmsSigner`]) handles domain prefixes, purpose checks and signature
-/// encoding normalisation.
+/// Pluggable asymmetric signing interface for a cloud key-management service (#224).
 pub trait KmsClient: Send + Sync {
-    /// Fetches the DER `SubjectPublicKeyInfo` of the asymmetric key named by
-    /// `key_ref`.
-    ///
-    /// # Errors
-    ///
-    /// [`KmsError::KeyNotFound`] if the key does not exist, [`KmsError::Key`]
-    /// if the returned SPKI is not a supported Palisade key type, or
-    /// [`KmsError::Backend`] on transport/service failure.
+    /// Fetches the DER `SubjectPublicKeyInfo` of the asymmetric key named by `key_ref`.
     fn public_key(&self, key_ref: &str) -> Result<PublicKey, KmsError>;
-
     /// Signs `message` using the key named by `key_ref` under `algorithm`.
-    ///
-    /// For [`SignatureAlgorithm::EcdsaP384Sha384`], the KMS hashes `message`
-    /// with SHA-384 (or the adapter computes SHA-384 locally before calling a
-    /// digest-signing KMS endpoint) and returns either
-    /// [`KmsRawSignature::Fixed`] or [`KmsRawSignature::EcdsaDer`].
-    ///
-    /// For [`SignatureAlgorithm::Ed25519`], the KMS signs `message` with pure
-    /// Ed25519 and returns [`KmsRawSignature::Fixed`] (64 bytes).
-    ///
-    /// # Errors
-    ///
-    /// [`KmsError::KeyNotFound`] or [`KmsError::Backend`].
     fn sign(
         &self,
         key_ref: &str,
@@ -129,9 +70,6 @@ pub struct KmsKeyBinding {
 }
 
 /// A [`Signer`] backed by a pluggable [`KmsClient`] (#224).
-///
-/// `Debug` prints only registered key IDs, purposes and remote key references,
-/// never key material.
 pub struct KmsSigner<C> {
     client: C,
     keys: BTreeMap<Kid, KmsKeyBinding>,
@@ -148,16 +86,6 @@ impl<C: KmsClient> KmsSigner<C> {
     }
 
     /// Registers a remote KMS key reference for `purpose` and `algorithm`.
-    ///
-    /// Fetches the public key from the KMS, validates that `purpose` allows
-    /// `algorithm` and that the returned public key matches `algorithm`'s key
-    /// type, and derives the Palisade [`Kid`].
-    ///
-    /// # Errors
-    ///
-    /// [`KmsError::Key`] if the purpose/algorithm/key-type rules fail,
-    /// [`KmsError::DuplicateKey`] if the key is already registered, or any
-    /// error returned by [`KmsClient::public_key`].
     pub fn register(
         &mut self,
         key_ref: impl Into<String>,
@@ -197,12 +125,10 @@ impl<C: KmsClient> KmsSigner<C> {
     pub fn binding(&self, kid: &Kid) -> Option<&KmsKeyBinding> {
         self.keys.get(kid)
     }
-
     /// The IDs of all registered KMS keys, in ascending order.
     pub fn kids(&self) -> impl Iterator<Item = Kid> + '_ {
         self.keys.keys().copied()
     }
-
     /// Shared access to the underlying KMS client.
     #[must_use]
     pub const fn client(&self) -> &C {
@@ -226,7 +152,6 @@ impl<C: KmsClient> Signer for KmsSigner<C> {
     fn public_key(&self, kid: &Kid) -> Option<PublicKey> {
         self.keys.get(kid).map(|b| b.public_key.clone())
     }
-
     fn purpose(&self, kid: &Kid) -> Option<KeyPurpose> {
         self.keys.get(kid).map(|b| b.purpose)
     }
@@ -239,10 +164,13 @@ impl<C: KmsClient> Signer for KmsSigner<C> {
                 domain,
             });
         }
-        let msg = domain.message(payload);
         let raw = self
             .client
-            .sign(&binding.key_ref, binding.algorithm, &msg)
+            .sign(
+                &binding.key_ref,
+                binding.algorithm,
+                &domain.message(payload),
+            )
             .map_err(|_| SignerError::Failed("KMS signing failed"))?;
         let fixed = match (binding.algorithm, raw) {
             (_, KmsRawSignature::Fixed(bytes)) => bytes,
@@ -272,20 +200,17 @@ impl<C: KmsClient> Signer for KmsSigner<C> {
             .client
             .sign(&binding.key_ref, binding.algorithm, tbs)
             .map_err(|_| SignerError::Failed("KMS X.509 signing failed"))?;
-        match raw {
-            KmsRawSignature::Fixed(bytes) => {
-                if bytes.len() != SignatureAlgorithm::EcdsaP384Sha384.signature_len() {
-                    return Err(SignerError::BadSignatureLength);
-                }
-                Ok(crypto::ecdsa_fixed_to_der(&bytes))
+        let fixed = match raw {
+            KmsRawSignature::Fixed(bytes)
+                if bytes.len() == SignatureAlgorithm::EcdsaP384Sha384.signature_len() =>
+            {
+                bytes
             }
-            KmsRawSignature::EcdsaDer(der) => {
-                // Validate canonical DER encoding before returning.
-                let fixed = crypto::ecdsa_der_to_fixed(&der, P384_HALF_LEN)
-                    .ok_or(SignerError::BadSignatureLength)?;
-                Ok(crypto::ecdsa_fixed_to_der(&fixed))
-            }
-        }
+            KmsRawSignature::EcdsaDer(der) => crypto::ecdsa_der_to_fixed(&der, P384_HALF_LEN)
+                .ok_or(SignerError::BadSignatureLength)?,
+            KmsRawSignature::Fixed(_) => return Err(SignerError::BadSignatureLength),
+        };
+        Ok(crypto::ecdsa_fixed_to_der(&fixed))
     }
 }
 
@@ -304,9 +229,6 @@ struct InMemoryKmsKey {
 }
 
 /// Deterministic in-memory [`KmsClient`] for tests and local verification.
-///
-/// Private keys stay inside the simulated KMS and are never exported; callers
-/// only receive `key_ref` strings, public keys and signatures.
 pub struct InMemoryKmsClient {
     rng: Rng,
     format: KmsSignatureFormat,
@@ -326,12 +248,13 @@ impl InMemoryKmsClient {
         }
     }
 
+    fn lock_keys(&self) -> Result<MutexGuard<'_, BTreeMap<String, InMemoryKmsKey>>, KmsError> {
+        self.keys
+            .lock()
+            .map_err(|_| KmsError::Backend("KMS lock poisoned".to_owned()))
+    }
+
     /// Generates a new key inside the simulated KMS under `key_ref`.
-    ///
-    /// # Errors
-    ///
-    /// [`KmsError::Backend`] if `key_ref` already exists or key generation
-    /// fails.
     pub fn create_key(
         &self,
         key_ref: impl Into<String>,
@@ -346,10 +269,7 @@ impl InMemoryKmsClient {
         };
         let public =
             PublicKey::from_raw(key_type, private.raw_public_key()).map_err(KmsError::Key)?;
-        let mut guard = self
-            .keys
-            .lock()
-            .map_err(|_| KmsError::Backend("KMS lock poisoned".to_owned()))?;
+        let mut guard = self.lock_keys()?;
         if guard.contains_key(&key_ref) {
             return Err(KmsError::Backend(format!(
                 "key_ref already exists: {key_ref}"
@@ -365,8 +285,7 @@ impl InMemoryKmsClient {
         Ok(public)
     }
 
-    /// Causes the next [`KmsClient::sign`] call to fail, simulating a transient
-    /// KMS outage in tests.
+    /// Causes the next [`KmsClient::sign`] call to fail, simulating a transient KMS outage in tests.
     pub fn fail_next_sign(&self) {
         if let Ok(mut flag) = self.fail_next_sign.lock() {
             *flag = true;
@@ -390,11 +309,7 @@ impl fmt::Debug for InMemoryKmsClient {
 
 impl KmsClient for InMemoryKmsClient {
     fn public_key(&self, key_ref: &str) -> Result<PublicKey, KmsError> {
-        let guard = self
-            .keys
-            .lock()
-            .map_err(|_| KmsError::Backend("KMS lock poisoned".to_owned()))?;
-        guard
+        self.lock_keys()?
             .get(key_ref)
             .map(|k| k.public.clone())
             .ok_or_else(|| KmsError::KeyNotFound(key_ref.to_owned()))
@@ -412,10 +327,7 @@ impl KmsClient for InMemoryKmsClient {
             *flag = false;
             return Err(KmsError::Backend("injected KMS outage".to_owned()));
         }
-        let guard = self
-            .keys
-            .lock()
-            .map_err(|_| KmsError::Backend("KMS lock poisoned".to_owned()))?;
+        let guard = self.lock_keys()?;
         let key = guard
             .get(key_ref)
             .ok_or_else(|| KmsError::KeyNotFound(key_ref.to_owned()))?;
@@ -439,33 +351,41 @@ impl KmsClient for InMemoryKmsClient {
 mod tests {
     use super::*;
 
+    fn mk_signer(
+        fmt: KmsSignatureFormat,
+        key_ref: &str,
+        purpose: KeyPurpose,
+        alg: SignatureAlgorithm,
+    ) -> (KmsSigner<InMemoryKmsClient>, Kid) {
+        let client = InMemoryKmsClient::new(fmt);
+        client.create_key(key_ref, alg).unwrap();
+        let mut signer = KmsSigner::new(client);
+        let kid = signer.register(key_ref, purpose, alg).unwrap();
+        (signer, kid)
+    }
+
     #[test]
     fn der_and_fixed_ecdsa_round_trip() {
-        let client = InMemoryKmsClient::new(KmsSignatureFormat::EcdsaDer);
-        client
-            .create_key("kms://keys/policy-1", SignatureAlgorithm::EcdsaP384Sha384)
-            .unwrap();
-        let mut signer = KmsSigner::new(client);
-        let kid = signer
-            .register(
-                "kms://keys/policy-1",
-                KeyPurpose::PolicySigning,
-                SignatureAlgorithm::EcdsaP384Sha384,
-            )
-            .unwrap();
-
+        let (signer, kid) = mk_signer(
+            KmsSignatureFormat::EcdsaDer,
+            "kms://keys/policy-1",
+            KeyPurpose::PolicySigning,
+            SignatureAlgorithm::EcdsaP384Sha384,
+        );
         let payload = b"canonical-policy-payload";
         let sig = signer.sign(&kid, Domain::Policy, payload).unwrap();
         assert_eq!(sig.bytes().len(), 96);
-        let pk = signer.public_key(&kid).unwrap();
-        assert!(pk.verify(sig.algorithm(), Domain::Policy, payload, sig.bytes()));
-
-        // Cross-domain and X.509 misuse are refused before reaching the KMS.
+        assert!(signer.public_key(&kid).unwrap().verify(
+            sig.algorithm(),
+            Domain::Policy,
+            payload,
+            sig.bytes()
+        ));
         assert_eq!(
             signer.sign(&kid, Domain::Unlock, payload).unwrap_err(),
             SignerError::WrongPurpose {
                 purpose: KeyPurpose::PolicySigning,
-                domain: Domain::Unlock,
+                domain: Domain::Unlock
             }
         );
         assert_eq!(
@@ -479,33 +399,25 @@ mod tests {
     #[test]
     fn x509_signing_works_for_both_der_and_fixed_kms_backends() {
         for format in [KmsSignatureFormat::Fixed, KmsSignatureFormat::EcdsaDer] {
-            let client = InMemoryKmsClient::new(format);
-            client
-                .create_key("kms://keys/issuing-ca", SignatureAlgorithm::EcdsaP384Sha384)
-                .unwrap();
-            let mut signer = KmsSigner::new(client);
-            let kid = signer
-                .register(
-                    "kms://keys/issuing-ca",
-                    KeyPurpose::IssuingCa,
-                    SignatureAlgorithm::EcdsaP384Sha384,
-                )
-                .unwrap();
-
-            // Non-SEQUENCE payload is rejected.
+            let (signer, kid) = mk_signer(
+                format,
+                "kms://keys/issuing-ca",
+                KeyPurpose::IssuingCa,
+                SignatureAlgorithm::EcdsaP384Sha384,
+            );
             assert_eq!(
                 signer
                     .sign_x509(&kid, b"palisade-policy-v1\0test")
                     .unwrap_err(),
                 SignerError::NotX509
             );
-
             let tbs = [0x30, 0x05, 0x02, 0x01, 0x01, 0x05, 0x00];
             let der_sig = signer.sign_x509(&kid, &tbs).unwrap();
-            let pk = signer.public_key(&kid).unwrap();
-            assert!(crypto::verify_p384_der(pk.raw(), &tbs, &der_sig));
-
-            // Outage surfaces cleanly as SignerError::Failed.
+            assert!(crypto::verify_p384_der(
+                signer.public_key(&kid).unwrap().raw(),
+                &tbs,
+                &der_sig
+            ));
             signer.client().fail_next_sign();
             assert!(matches!(
                 signer.sign_x509(&kid, &tbs),
@@ -521,16 +433,14 @@ mod tests {
             .create_key("kms://keys/unlock-ed", SignatureAlgorithm::Ed25519)
             .unwrap();
         let mut signer = KmsSigner::new(client);
-
         assert!(matches!(
             signer.register(
                 "kms://keys/unlock-ed",
                 KeyPurpose::RootCa,
-                SignatureAlgorithm::Ed25519,
+                SignatureAlgorithm::Ed25519
             ),
             Err(KmsError::Key(KeyError::AlgorithmNotAllowed { .. }))
         ));
-
         let kid = signer
             .register(
                 "kms://keys/unlock-ed",
@@ -546,14 +456,12 @@ mod tests {
             b"token-body",
             sig.bytes()
         ));
-
-        // Duplicate registration fails closed.
         assert_eq!(
             signer
                 .register(
                     "kms://keys/unlock-ed",
                     KeyPurpose::UnlockToken,
-                    SignatureAlgorithm::Ed25519,
+                    SignatureAlgorithm::Ed25519
                 )
                 .unwrap_err(),
             KmsError::DuplicateKey(kid)
@@ -563,11 +471,10 @@ mod tests {
     #[cfg(feature = "issuance")]
     #[test]
     fn kms_signer_issues_full_ca_chain() {
-        use std::str::FromStr;
-
         use crate::events::Timestamp;
         use crate::pki::Validity;
         use crate::pki::issue::CaCertificate;
+        use std::str::FromStr;
 
         let client = InMemoryKmsClient::new(KmsSignatureFormat::EcdsaDer);
         client
@@ -599,18 +506,18 @@ mod tests {
         let root =
             CaCertificate::self_signed_root(&signer, &root_kid, "Palisade KMS Root", validity)
                 .unwrap();
-        let issuing_pk = signer.public_key(&issuing_kid).unwrap();
         let issuing = CaCertificate::issuing_ca(
             &signer,
             &root,
-            &issuing_pk,
+            &signer.public_key(&issuing_kid).unwrap(),
             "Palisade KMS Issuing CA",
             validity,
         )
         .unwrap();
         let reloaded = CaCertificate::from_der(issuing.der(), KeyPurpose::IssuingCa).unwrap();
-        assert_eq!(reloaded.kid(), issuing.kid());
-        assert_eq!(reloaded.serial(), issuing.serial());
-        assert_eq!(reloaded.name(), "Palisade KMS Issuing CA");
+        assert_eq!(
+            (reloaded.kid(), reloaded.serial(), reloaded.name()),
+            (issuing.kid(), issuing.serial(), "Palisade KMS Issuing CA")
+        );
     }
 }

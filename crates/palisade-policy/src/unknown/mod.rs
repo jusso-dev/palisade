@@ -1,105 +1,8 @@
 //! Unknown and unhandled applications: stage 6 of the pipeline (#39).
 //!
-//! When no rule decides, the policy's [`UnknownPolicy`] does. Stage 6 runs
-//! only after stages 1 to 5 decided nothing, so it can never override an
-//! explicit deny or allow. The default configuration blocks every unknown
-//! object, which is the implicit deny of #35 and ADR 0004.
-//!
-//! # Level
-//!
-//! The level is the most restrictive of the entries that apply to the
-//! object ([`resolve_level`]): its type's `by_type` entry, the `by_location`
-//! entry of each location class it is in, and the `by_origin` entry of each
-//! origin. `default` applies only when no entry does. The location classes
-//! come from [`ObjectFacts::location_class`], or, when the agent did not
-//! set them, from the path ([`location::classify`]). The origins come from
-//! [`ObjectFacts::origin`].
-//!
-//! # Missing facts never make an object look safer
-//!
-//! Each location class and origin is three-valued: the facts establish it
-//! (`Match`), rule it out (`NoMatch`), or a missing fact could make it true
-//! (`Unknown`). The level above is resolved from the `Match` classes and
-//! applied; then each `Unknown` class's entry (or `default` where it has
-//! none) is applied too, and the most restrictive applied level wins, with
-//! [`FallbackReason::MissingFact`]. Removing a fact can only turn a class
-//! `Unknown`, so it never lowers the level (ADR 0018). The decision lists
-//! the `Unknown` classes and the missing facts ([`UnknownHandling`]), and the
-//! explanation names them. [`location`] says what makes a location class
-//! `Unknown`.
-//!
-//! Origins: when the agent's origin collection did not report
-//! ([`ObjectFacts::origin`] is `None`), the origin is `unknown`, and every
-//! other origin is `Unknown`, so the strictest matching `by_origin` entry
-//! applies. Under the default `preexisting_policy: baseline_only`, the
-//! `preexisting` origin then blocks: **an agent that sends no origin facts
-//! gets every unknown object blocked in enforce mode** (in `audit`,
-//! `monitor` and `learning` it shows as would-block), and `missing_facts`
-//! names `origin`. A reported set is complete; an empty one means no
-//! evidence was found, which is exactly `{unknown}`.
-//!
-//! # What each level decides
-//!
-//! | Level | Outcome | Reason | Action | Directives |
-//! |---|---|---|---|---|
-//! | `block` | `blocked` | `implicit_deny_unknown` | `deny` | `request` if `allow_request` |
-//! | `restrict` | `allowed` | `unknown_restricted` | `allow_contained` | `containment` |
-//! | `prompt` | `pending_user` | `unknown_prompt` | `deny` | `prompt` |
-//! | `detect` | `allowed` | `unknown_detected` | `allow` | none |
-//! | `allow` | `allowed` | `unknown_allowed` | `allow` | none |
-//!
-//! Every stage-6 decision is *unhandled* ([`Decision::unhandled`]) and
-//! carries an [`UnknownHandling`] that says which entries applied and why a
-//! fallback was taken. The policy's `unknown.effects` apply to every level.
-//! A field left unset takes the level's default: `block` and `prompt` take
-//! a deny's defaults, except that `prompt` shows no notification (the
-//! prompt is the notification). `restrict` and `detect` log every
-//! decision at once with severity medium. `allow` takes an allow's
-//! defaults, so it is silent.
-//!
-//! # Fallbacks, all closed
-//!
-//! Some levels cannot apply. Each case is recorded in
-//! [`UnknownHandling::fallback`]:
-//!
-//! - `prompt` is never offered for an object that a blocklist rule matched
-//!   (a deny, or any rule of a `blocklist` rule set, including one that a
-//!   non-enforcing mode set aside), for a library or a driver, or when the
-//!   session has no interactive user ([`SessionContext`](crate::context::SessionContext):
-//!   only `console` and `rdp` sessions of a user who is not the system
-//!   account are interactive). Those use the prompt's `fallback`.
-//! - `restrict` needs the containment component
-//!   ([`DeviceContext::containment_available`](crate::context::DeviceContext::containment_available)).
-//!   If it is not known to be installed, or the object's type cannot be
-//!   contained, the object is blocked with `restrict_unavailable`.
-//! - With `preexisting_policy: baseline_only` (the default), an object
-//!   whose origin is `preexisting` is blocked: only the approved baseline,
-//!   whose rules decide at stage 4, lets it run.
-//!
-//! # Modes
-//!
-//! Stage 6 decides as enforce mode sees it. [`Evaluator::evaluate_in`]
-//! relaxes a `blocked` or `pending_user` result in a mode that does not
-//! enforce, as it relaxes the implicit deny (#36): no prompt is shown in
-//! `audit`, `monitor` or `learning`. In `learning`, every object stage 6
-//! decides is a learning candidate, whatever its level. An object that a
-//! deny rule would block never is.
-//!
-//! A driver loaded during early boot ([`BootPhase::Early`]) follows
-//! `driver_boot_policy`: with `audit`, the default, stage 6 only reports
-//! what it would block. Explicit rules still apply.
-//!
-//! # Palisade's own images
-//!
-//! [`Evaluator::with_self_images`] pins the agent's own binaries by hash
-//! and signer. A pinned image is allowed right after stage 1, whatever
-//! the tenant's ordinary rules say. The mandatory tier still runs first
-//! (ADR 0004), so [`PolicyDocument::validate_with_self_images`] rejects
-//! every deny that could match one ([`selfpin`]).
-//!
-//! [`Evaluator::evaluate_in`]: crate::evaluate::Evaluator::evaluate_in
-//! [`Evaluator::with_self_images`]: crate::evaluate::Evaluator::with_self_images
-//! [`PolicyDocument::validate_with_self_images`]: crate::model::PolicyDocument::validate_with_self_images
+//! When stages 1 to 5 decide nothing, [`UnknownPolicy`] resolves the strictest
+//! applicable level (`block`, `restrict`, `prompt`, `detect`, `allow`) across
+//! object type, location class, and origin, failing closed on missing facts.
 
 pub mod baseline;
 pub mod location;
@@ -146,15 +49,11 @@ pub enum EntryKind {
 pub struct AppliedEntry {
     /// Which map the entry is in.
     pub kind: EntryKind,
-    /// The key: an object type, location class or origin name. `default`
-    /// for the default.
+    /// The key: an object type, location class, origin name, or `default`.
     pub key: String,
     /// The entry's level.
     pub level: Level,
-    /// The entry belongs to a class a missing fact left `Unknown`, and it
-    /// made the decision stricter: the object might not be in that class
-    /// ([`FallbackReason::MissingFact`]). `false` for an entry of a class the
-    /// facts establish.
+    /// True when the entry came from an `Unknown` class and tightened the decision.
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub possible: bool,
 }
@@ -173,34 +72,23 @@ pub enum FallbackReason {
     RestrictNotValidForType,
     /// The containment component is not known to be installed.
     RestrictUnavailable,
-    /// The object was present at install, and only the baseline may allow
-    /// it (`preexisting_policy: baseline_only`).
+    /// The object was preexisting and only the baseline may allow it.
     PreexistingBaselineOnly,
-    /// The subject is outside the policy's `scope` (or, in an effective
-    /// policy, outside every contributing policy's scope), or a fact the
-    /// scope needs is unknown. The policy's unknown settings do not apply,
-    /// so the built-in implicit deny decides (#38).
+    /// The subject is outside the policy's scope, so the built-in implicit deny decides.
     PolicyOutOfScope,
-    /// A fact stage 6 needed was missing, so a location or origin class it
-    /// could not rule out applied, and the object got a stricter level than
-    /// the classes it is known to be in would give it. The facts are in
-    /// [`UnknownHandling::missing_facts`].
+    /// A missing fact left a class `Unknown` and tightened the applied level.
     MissingFact,
 }
 
 /// A fact whose absence left a location or origin class `Unknown` (#39).
-/// A missing fact never makes an object look safer: stage 6 applies the
-/// level of every class it cannot rule out ([`UnknownHandling`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissingFact {
-    /// The object's path, or a usable (drive or UNC, fully expanded) path.
+    /// The object's path, or a usable expanded drive/UNC path.
     Path,
     /// The kind of volume the file is on ([`crate::facts::PathFact::volume`]).
     VolumeKind,
-    /// Whether a non-administrator can write the file
-    /// ([`crate::facts::PathFact::user_writable`]). Without it,
-    /// `user_writable_other` is `Unknown`.
+    /// Whether a non-administrator can write the file.
     UserWritable,
     /// `%WINDIR%`.
     Windir,
@@ -256,10 +144,7 @@ impl MissingFact {
     }
 }
 
-/// What the facts say about each class of one kind (location or origin):
-/// `Match` (the facts establish it), `NoMatch` (they rule it out) or
-/// `Unknown` (a missing fact could make it true), with the crate's Kleene
-/// logic ([`Tri`]).
+/// Kleene three-valued membership for each class of one kind (location or origin).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Classes<K: Ord + Copy> {
     map: BTreeMap<K, Tri>,
@@ -274,8 +159,7 @@ impl<K: Ord + Copy> Classes<K> {
         }
     }
 
-    /// The classes the facts establish: those in `set`, and none of the
-    /// others.
+    /// The classes established by `set`, with all others `NoMatch`.
     #[must_use]
     pub fn certain(all: &[K], set: &BTreeSet<K>) -> Self {
         Self::new(all, |k| Tri::from_bool(set.contains(&k)))
@@ -323,20 +207,15 @@ pub struct UnknownHandling {
     pub locations: Vec<LocationClass>,
     /// The origins the facts establish, sorted.
     pub origins: Vec<OriginClass>,
-    /// The location classes a missing fact left `Unknown`, sorted. Each
-    /// one's entry, or `default` if it has none, was applied too.
+    /// The location classes a missing fact left `Unknown`, sorted.
     pub unknown_locations: Vec<LocationClass>,
-    /// The origins a missing fact left `Unknown`, sorted, applied the same
-    /// way.
+    /// The origins a missing fact left `Unknown`, sorted.
     pub unknown_origins: Vec<OriginClass>,
-    /// The facts that were missing, sorted. When one of them made the
-    /// object stricter, `fallback` is `missing_fact`.
+    /// The facts that were missing, sorted.
     pub missing_facts: Vec<MissingFact>,
 }
 
-/// The level of an object of type `t` in `locations` with `origins`: the
-/// most restrictive entry that applies, or `default` when none does. The
-/// entries are returned sorted.
+/// Strictest entry across `by_type`, `locations`, and `origins`, or `default` when none apply.
 #[must_use]
 pub fn resolve_level(
     policy: &UnknownPolicy,
@@ -345,51 +224,41 @@ pub fn resolve_level(
     origins: &BTreeSet<OriginClass>,
 ) -> (Level, Vec<AppliedEntry>) {
     let mut entries = Vec::new();
-    if let Some(&level) = policy.by_type.get(&t) {
+    let mut push = |kind, key: String, level| {
         entries.push(AppliedEntry {
-            kind: EntryKind::Type,
-            key: t.to_string(),
+            kind,
+            key,
             level,
             possible: false,
         });
+    };
+    if let Some(&l) = policy.by_type.get(&t) {
+        push(EntryKind::Type, t.to_string(), l);
     }
-    for class in locations {
-        if let Some(&level) = policy.by_location.get(class) {
-            entries.push(AppliedEntry {
-                kind: EntryKind::Location,
-                key: class.as_str().to_owned(),
-                level,
-                possible: false,
-            });
+    for c in locations {
+        if let Some(&l) = policy.by_location.get(c) {
+            push(EntryKind::Location, c.as_str().to_owned(), l);
         }
     }
-    for origin in origins {
-        if let Some(&level) = policy.by_origin.get(origin) {
-            entries.push(AppliedEntry {
-                kind: EntryKind::Origin,
-                key: origin.as_str().to_owned(),
-                level,
-                possible: false,
-            });
+    for o in origins {
+        if let Some(&l) = policy.by_origin.get(o) {
+            push(EntryKind::Origin, o.as_str().to_owned(), l);
         }
     }
     let Some(level) = entries.iter().map(|e| e.level).max() else {
-        return (
-            policy.default,
-            vec![AppliedEntry {
-                kind: EntryKind::Default,
-                key: "default".to_owned(),
-                level: policy.default,
-                possible: false,
-            }],
-        );
+        let def = AppliedEntry {
+            kind: EntryKind::Default,
+            key: "default".to_owned(),
+            level: policy.default,
+            possible: false,
+        };
+        return (policy.default, vec![def]);
     };
     entries.sort();
     (level, entries)
 }
 
-/// The object types `restrict` may contain: executables, scripts and
-/// installers.
+/// The object types `restrict` may contain: executables, scripts, and installers.
 #[must_use]
 pub const fn restrict_valid_for(t: ObjectType) -> bool {
     matches!(
@@ -398,16 +267,13 @@ pub const fn restrict_valid_for(t: ObjectType) -> bool {
     )
 }
 
-/// The object types a prompt may be shown for: every type but libraries and
-/// drivers, which load without a user action to answer.
+/// The object types a prompt may be shown for: every type except libraries and drivers.
 #[must_use]
 pub const fn prompt_valid_for(t: ObjectType) -> bool {
     !matches!(t, ObjectType::Library | ObjectType::Driver)
 }
 
-/// Whether the session has an interactive user who can answer a prompt:
-/// a `console` or `rdp` session of a user who is not the system account.
-/// A session whose type is not known has none.
+/// Whether the session has an interactive non-system user (`console` or `rdp`).
 #[must_use]
 pub fn interactive(context: &EvaluationContext) -> bool {
     matches!(
@@ -416,9 +282,6 @@ pub fn interactive(context: &EvaluationContext) -> bool {
     ) && context.user.is_system != Some(true)
 }
 
-/// The origins that make an `allow_always_local` approval temporary:
-/// internet, email attachments, removable media and network shares, and
-/// an unknown origin.
 const TEMPORARY_ORIGINS: [OriginClass; 5] = [
     OriginClass::Internet,
     OriginClass::EmailAttachment,
@@ -427,7 +290,6 @@ const TEMPORARY_ORIGINS: [OriginClass; 5] = [
     OriginClass::Unknown,
 ];
 
-/// The locations that make an `allow_always_local` approval temporary.
 const TEMPORARY_LOCATIONS: [LocationClass; 3] = [
     LocationClass::Removable,
     LocationClass::Network,
@@ -450,9 +312,7 @@ pub struct PromptFallback {
 /// The prompt a `pending_user` decision asks the agent to show (#11).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct PromptDirective {
-    /// The answers offered, in the policy's order. `allow_always_local` is
-    /// left out when the object's SHA-256 is not known, because the
-    /// approval pins that hash.
+    /// Offered answers in policy order (`allow_always_local` omitted without SHA-256).
     pub options: Vec<PromptOption>,
     /// The user must give a reason.
     pub require_justification: bool,
@@ -464,21 +324,13 @@ pub struct PromptDirective {
     pub fallback: PromptFallback,
     /// Who an `allow_always_local` approval applies to.
     pub local_approval_scope: ApprovalScope,
-    /// How long an `allow_always_local` approval lasts, in days, or `null`
-    /// if it does not expire. Set for objects from the internet, removable
-    /// media or a network, or of unknown origin.
+    /// Expiry in days for `allow_always_local` on temporary origins/locations, or `null`.
     pub temp_approval_days: Option<u16>,
-    /// The object's SHA-256, lowercase hex, if known: what an approval pins.
+    /// The object's SHA-256, lowercase hex, if known.
     pub sha256: Option<String>,
 }
 
-/// Where a policy's unknown settings apply (#38): its `scope`, its
-/// `unknown.scopes` and its `unknown.scope_limits`, compiled. The settings
-/// apply to a subject only when the `scope` is `Match`, one of `scopes` is
-/// `Match` (if there are any), and one limit holds (if there are any): all
-/// of its `all_of` and, if it has any, one of its `any_of`. Facts are read so that the settings apply less,
-/// and an `Unknown` result counts as out of scope, so a missing fact never
-/// lets the settings allow what the built-in implicit deny would block.
+/// Compiled policy `scope`, `unknown.scopes`, and `unknown.scope_limits` (#38).
 #[derive(Debug, Default)]
 pub(crate) struct UnknownScope {
     policy: Option<Arc<CompiledScope>>,
@@ -486,13 +338,10 @@ pub(crate) struct UnknownScope {
     limits: Vec<CompiledLimit>,
 }
 
-/// One compiled [`ScopeLimit`](crate::model::ScopeLimit): `all_of`, then
-/// `any_of`.
+/// One compiled [`ScopeLimit`](crate::model::ScopeLimit): `all_of`, then `any_of`.
 pub(crate) type CompiledLimit = (Vec<Arc<CompiledScope>>, Vec<Arc<CompiledScope>>);
 
 impl UnknownScope {
-    /// The compiled policy `scope`, `unknown.scopes` and
-    /// `unknown.scope_limits`.
     pub(crate) const fn new(
         policy: Option<Arc<CompiledScope>>,
         any_of: Vec<Arc<CompiledScope>>,
@@ -505,60 +354,49 @@ impl UnknownScope {
         }
     }
 
-    /// Whether the settings apply in `context`, and what the scopes noticed.
     fn applies(&self, context: &EvaluationContext) -> (bool, ScopeNotes) {
-        let eval = |s: &Arc<CompiledScope>| {
-            eval_chain(
-                &[(ScopeLevel::Policy, Arc::clone(s))],
-                context,
-                Bias::Permissive,
-            )
-        };
         let mut notes = ScopeNotes::default();
-        let mut result = Tri::Match;
-        if let Some(s) = &self.policy {
-            let e = eval(s);
-            notes.extend(e.notes);
-            result = result.and(e.result);
-        }
-        if !self.any_of.is_empty() {
-            let mut any = Tri::NoMatch;
-            for s in &self.any_of {
-                let e = eval(s);
+        let mut fold = |scopes: &[Arc<CompiledScope>], all: bool| {
+            let init = if all { Tri::Match } else { Tri::NoMatch };
+            scopes.iter().fold(init, |acc, s| {
+                let e = eval_chain(
+                    &[(ScopeLevel::Policy, Arc::clone(s))],
+                    context,
+                    Bias::Permissive,
+                );
                 notes.extend(e.notes);
-                any = any.or(e.result);
-            }
-            result = result.and(any);
+                if all {
+                    acc.and(e.result)
+                } else {
+                    acc.or(e.result)
+                }
+            })
+        };
+        let mut result = self
+            .policy
+            .as_ref()
+            .map_or(Tri::Match, |s| fold(core::slice::from_ref(s), true));
+        if !self.any_of.is_empty() {
+            result = result.and(fold(&self.any_of, false));
         }
         if !self.limits.is_empty() {
-            let mut any = Tri::NoMatch;
-            for (all_of, any_of) in &self.limits {
-                let mut holds = Tri::Match;
-                for s in all_of {
-                    let e = eval(s);
-                    notes.extend(e.notes);
-                    holds = holds.and(e.result);
-                }
-                if !any_of.is_empty() {
-                    let mut one = Tri::NoMatch;
-                    for s in any_of {
-                        let e = eval(s);
-                        notes.extend(e.notes);
-                        one = one.or(e.result);
+            let any = self
+                .limits
+                .iter()
+                .fold(Tri::NoMatch, |acc, (all_of, any_of)| {
+                    let mut holds = fold(all_of, true);
+                    if !any_of.is_empty() {
+                        holds = holds.and(fold(any_of, false));
                     }
-                    holds = holds.and(one);
-                }
-                any = any.or(holds);
-            }
+                    acc.or(holds)
+                });
             result = result.and(any);
         }
         (result == Tri::Match, notes)
     }
 }
 
-/// What stage 6 needs about one evaluation. The location classes, origins
-/// and hash are only computed when stage 6 runs, so an object that a rule
-/// decides pays nothing for them.
+/// Inputs to stage 6, evaluated lazily only when stages 1-5 do not decide.
 #[derive(Debug)]
 pub(crate) struct StageSix<'a> {
     policy: &'a UnknownPolicy,
@@ -568,17 +406,12 @@ pub(crate) struct StageSix<'a> {
     variables: &'a PathVariables,
     context: &'a EvaluationContext,
     blocklisted: bool,
-    /// Early boot, a driver, and `driver_boot_policy: audit`.
     pub(crate) boot_audit: bool,
 }
 
-/// The facts stage 6 decides on, computed when it runs.
 struct Known<'a> {
     six: &'a StageSix<'a>,
-    /// The settings that decide: the policy's, or the built-in default
-    /// when the subject is out of the policy's scope.
     policy: &'a UnknownPolicy,
-    /// The subject is out of the policy's scope.
     out_of_scope: bool,
     locations: Classes<LocationClass>,
     origins: Classes<OriginClass>,
@@ -589,8 +422,6 @@ struct Known<'a> {
 }
 
 impl<'a> StageSix<'a> {
-    /// The inputs of stage 6 for one object. `blocklisted` says whether any
-    /// rule that would block it matched.
     pub(crate) fn new(
         policy: &'a UnknownPolicy,
         scope: &'a UnknownScope,
@@ -600,6 +431,9 @@ impl<'a> StageSix<'a> {
         context: &'a EvaluationContext,
         blocklisted: bool,
     ) -> Self {
+        let boot_audit = object_type == ObjectType::Driver
+            && context.device.boot_phase == Some(BootPhase::Early)
+            && policy.driver_boot_policy == DriverBootPolicy::Audit;
         Self {
             policy,
             scope,
@@ -608,23 +442,16 @@ impl<'a> StageSix<'a> {
             variables,
             context,
             blocklisted,
-            // From the policy even out of its scope: the built-in default is
-            // `audit` too, so the policy's choice is never weaker.
-            boot_audit: object_type == ObjectType::Driver
-                && context.device.boot_phase == Some(BootPhase::Early)
-                && policy.driver_boot_policy == DriverBootPolicy::Audit,
+            boot_audit,
         }
     }
 
-    /// The stage-6 decision, as enforce mode sees it. Out of the policy's
-    /// scope, the built-in default decides: the implicit deny.
     pub(crate) fn decide(&self, trace_id: TraceId) -> Decision {
         let (in_scope, notes) = self.scope.applies(self.context);
         if in_scope {
             return self.decide_with(self.policy, false, trace_id);
         }
-        let builtin = UnknownPolicy::default();
-        self.decide_with(&builtin, true, trace_id)
+        self.decide_with(&UnknownPolicy::default(), true, trace_id)
             .with_scope_notes(notes)
     }
 
@@ -639,7 +466,6 @@ impl<'a> StageSix<'a> {
             classes: locations,
             mut missing,
         } = match &facts.location_class {
-            // The agent's classes are facts: those, and no others.
             Some(set) if !set.is_empty() => Classified {
                 classes: Classes::certain(&LocationClass::ALL, set),
                 missing: BTreeSet::new(),
@@ -652,12 +478,8 @@ impl<'a> StageSix<'a> {
                 }),
         };
         let origins = match &facts.origin {
-            // Collection ran, and its set is complete.
             Some(set) if !set.is_empty() => Classes::certain(&OriginClass::ALL, set),
-            // Collection ran and found no evidence: exactly `{unknown}`.
             Some(_) => Classes::certain(&OriginClass::ALL, &BTreeSet::from([OriginClass::Unknown])),
-            // Collection did not run or report: the object could have any
-            // origin, `unknown` included, so every origin is `Unknown`.
             None => {
                 missing.insert(MissingFact::Origin);
                 Classes::new(&OriginClass::ALL, |_| Tri::Unknown)
@@ -683,28 +505,16 @@ impl<'a> StageSix<'a> {
 }
 
 impl Known<'_> {
-    /// The level applied, the reason for any fallback, and the entries.
-    ///
-    /// The level is resolved from the classes the facts establish, as
-    /// [`resolve_level`] does, and applied ([`Known::applicable`]). Then
-    /// every class a missing fact left `Unknown` is applied on its own: its
-    /// entry, or `default` if it has none. The most restrictive of all these
-    /// applied levels is the one applied. Each is applied before the
-    /// maximum is taken, so a `prompt` that a missing fact brings in cannot
-    /// undercut, through its fallback, a level the known classes give.
-    /// Removing a fact only turns a `Match` or `NoMatch` class into
-    /// `Unknown`, which only adds levels to that maximum, so a missing fact
-    /// never makes the object look safer (ADR 0018).
     fn levels(&self) -> (Level, Level, Option<FallbackReason>, Vec<AppliedEntry>) {
-        let t = self.six.object_type;
         let known_locations = self.locations.matching();
         let known_origins = self.origins.matching();
-        // The trace shows what the policy's own entries resolved to, even
-        // when the policy does not apply.
-        let (resolved, entries) =
-            resolve_level(self.six.policy, t, &known_locations, &known_origins);
+        let (resolved, mut entries) = resolve_level(
+            self.six.policy,
+            self.six.object_type,
+            &known_locations,
+            &known_origins,
+        );
         if self.out_of_scope {
-            // The built-in default, the implicit deny, blocks everything.
             return (
                 resolved,
                 Level::Block,
@@ -721,21 +531,19 @@ impl Known<'_> {
         } else {
             self.applicable(resolved)
         };
-        // Each class a missing fact left `Unknown` is a candidate: its
-        // entry, or `default` where it has none.
-        let entry = |kind: EntryKind, key: &str, level: Option<Level>| AppliedEntry {
-            kind: if level.is_some() {
-                kind
-            } else {
-                EntryKind::Default
+        let entry = |kind, key: &str, level: Option<Level>| match level {
+            Some(level) => AppliedEntry {
+                kind,
+                key: key.to_owned(),
+                level,
+                possible: true,
             },
-            key: if level.is_some() {
-                key.to_owned()
-            } else {
-                "default".to_owned()
+            None => AppliedEntry {
+                kind: EntryKind::Default,
+                key: "default".to_owned(),
+                level: self.policy.default,
+                possible: true,
             },
-            level: level.unwrap_or(self.policy.default),
-            possible: true,
         };
         let mut candidates: Vec<AppliedEntry> = self
             .locations
@@ -756,11 +564,7 @@ impl Known<'_> {
                 )
             }))
             .collect();
-        // An origin that could be `preexisting` is blocked under
-        // `baseline_only`, as a known one is.
-        let possibly_preexisting =
-            baseline_only && self.origins.get(OriginClass::Preexisting) == Tri::Unknown;
-        if possibly_preexisting {
+        if baseline_only && self.origins.get(OriginClass::Preexisting) == Tri::Unknown {
             candidates.push(AppliedEntry {
                 kind: EntryKind::Origin,
                 key: OriginClass::Preexisting.as_str().to_owned(),
@@ -768,8 +572,6 @@ impl Known<'_> {
                 possible: true,
             });
         }
-        // The level the facts alone give; a candidate changes the decision
-        // only if it applies a stricter one.
         let definite = applied;
         let mut decisive: Vec<(AppliedEntry, Option<FallbackReason>)> = Vec::new();
         for c in candidates {
@@ -785,9 +587,6 @@ impl Known<'_> {
             }
         }
         if applied > definite {
-            // A possible `restrict` that cannot contain keeps its own reason,
-            // so the decision says why it blocked; the missing facts are in
-            // `missing_facts`.
             fallback = decisive
                 .iter()
                 .find_map(|(_, r)| match r {
@@ -800,7 +599,6 @@ impl Known<'_> {
                 .filter(|_| decisive.iter().all(|(c, _)| c.level == Level::Restrict))
                 .or(Some(FallbackReason::MissingFact));
         }
-        let mut entries = entries;
         for (e, _) in decisive {
             if !entries.contains(&e) {
                 entries.push(e);
@@ -810,7 +608,13 @@ impl Known<'_> {
         (resolved, applied, fallback, entries)
     }
 
-    /// `level`, or the level that replaces it when it cannot apply.
+    const fn prompt_fallback_level(&self) -> Level {
+        match self.policy.prompt.fallback {
+            Level::Prompt => Level::Block,
+            other => other,
+        }
+    }
+
     fn applicable(&self, level: Level) -> (Level, Option<FallbackReason>) {
         match level {
             Level::Prompt => {
@@ -825,15 +629,9 @@ impl Known<'_> {
                 };
                 match reason {
                     None => (Level::Prompt, None),
-                    Some(reason) => {
-                        // Validation keeps `prompt` out of the fallback; if
-                        // it is there anyway, it blocks.
-                        let fallback = match self.policy.prompt.fallback {
-                            Level::Prompt => Level::Block,
-                            other => other,
-                        };
-                        let (applied, second) = self.applicable(fallback);
-                        (applied, second.or(Some(reason)))
+                    Some(r) => {
+                        let (applied, second) = self.applicable(self.prompt_fallback_level());
+                        (applied, second.or(Some(r)))
                     }
                 }
             }
@@ -868,10 +666,8 @@ impl Known<'_> {
         let effects = self.effects(applied);
         let mut directives = Directives::default();
         match applied {
-            Level::Block => {
-                if self.policy.allow_request && effects.notify != Notify::None {
-                    directives.request = Some(RequestDirective { template: None });
-                }
+            Level::Block if self.policy.allow_request && effects.notify != Notify::None => {
+                directives.request = Some(RequestDirective { template: None });
             }
             Level::Restrict => {
                 directives.containment = self
@@ -881,14 +677,13 @@ impl Known<'_> {
                     .map(|profile_id| Containment { profile_id });
             }
             Level::Prompt => directives.prompt = Some(self.prompt_directive()),
-            Level::Detect | Level::Allow => {}
+            Level::Block | Level::Detect | Level::Allow => {}
         }
         Decision::unknown_handling(
             outcome, action, directives, effects, reason, handling, trace_id,
         )
     }
 
-    /// The outcome, action and reason of an applied level.
     const fn shape(
         &self,
         applied: Level,
@@ -928,9 +723,6 @@ impl Known<'_> {
         }
     }
 
-    /// The policy's effects, with the level's defaults for unset fields.
-    /// A decision that shows no notification carries no notification text
-    /// or link either.
     fn effects(&self, applied: Level) -> crate::model::ResolvedEffects {
         let mut e: Effects = self.policy.effects.clone();
         let kind = match applied {
@@ -945,7 +737,6 @@ impl Known<'_> {
         }
         let mut r = e.resolve(kind);
         if applied == Level::Prompt {
-            // The prompt is the notification.
             r.notify = Notify::None;
         }
         if r.notify == Notify::None {
@@ -957,13 +748,8 @@ impl Known<'_> {
 
     fn prompt_directive(&self) -> PromptDirective {
         let p = &self.policy.prompt;
-        let fallback_level = match p.fallback {
-            Level::Prompt => Level::Block,
-            other => other,
-        };
-        let (level, reason) = self.applicable(fallback_level);
-        let restrict_unavailable = reason.is_some();
-        let (outcome, _, reason_code) = self.shape(level, restrict_unavailable);
+        let (level, reason) = self.applicable(self.prompt_fallback_level());
+        let (outcome, _, reason_code) = self.shape(level, reason.is_some());
         let fallback = PromptFallback {
             level,
             outcome,
@@ -973,7 +759,7 @@ impl Known<'_> {
                 .flatten()
                 .map(|profile_id| Containment { profile_id }),
         };
-        let mut options: Vec<PromptOption> = Vec::new();
+        let mut options = Vec::new();
         for o in &p.options {
             if (*o != PromptOption::AllowAlwaysLocal || self.sha256.is_some())
                 && !options.contains(o)
@@ -996,8 +782,6 @@ impl Known<'_> {
         }
     }
 
-    /// Whether an approval of this object is temporary: it is, or could
-    /// be, from a temporary origin or in a temporary location.
     fn temporary(&self) -> bool {
         TEMPORARY_ORIGINS
             .iter()
@@ -1017,8 +801,7 @@ pub enum PromptAnswer {
         option: PromptOption,
         /// The reason the user gave, if any.
         justification: Option<String>,
-        /// Whether the user completed the re-authentication the prompt asks
-        /// for.
+        /// Whether the user completed required re-authentication.
         reauthenticated: bool,
     },
     /// The prompt timed out.
@@ -1036,15 +819,13 @@ pub struct AnswerResult {
     pub reason_code: ReasonCode,
     /// The containment profile to run it under, if any.
     pub containment: Option<Containment>,
-    /// The device-local approval to store and upload for review, for
-    /// `allow_always_local`.
+    /// The device-local approval to store and upload for review.
     pub approval: Option<LocalApproval>,
     /// Raise an approval request (#11).
     pub request_approval: bool,
 }
 
-/// A device-local approval of one exact file, from `allow_always_local`
-/// (#39). The agent stores it (#69) and uploads it for review (#10, #11).
+/// A device-local approval of one exact file, from `allow_always_local` (#39).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct LocalApproval {
     /// The approved file's SHA-256, lowercase hex.
@@ -1059,15 +840,12 @@ pub struct LocalApproval {
     pub expires_at: Option<i64>,
     /// The reason the user gave.
     pub justification: Option<String>,
-    /// The approval is uploaded to the server for review. Always `true`.
+    /// Always `true`: uploaded to the server for review.
     pub upload_for_review: bool,
 }
 
 impl LocalApproval {
-    /// Whether the approval applies to a file with `sha256`, run by the
-    /// user with `user_sid`, at wall-clock time `now`. An approval whose
-    /// end is at or before `now` never applies again; the agent keeps the
-    /// floor of ADR 0012 so that setting the clock back cannot revive it.
+    /// Whether this approval applies to `sha256` for `user_sid` at wall-clock time `now`.
     #[must_use]
     pub fn applies(&self, sha256: &str, user_sid: Option<&str>, now: i64) -> bool {
         let hash = crate::ops::normalize_hex(sha256).filter(|h| h.len() == 64);
@@ -1102,8 +880,7 @@ pub enum AnswerError {
     UserUnknown,
     /// The approval's end is past the largest representable time.
     TimeOverflow,
-    /// The reason is longer than 4096 characters, or holds control or
-    /// bidirectional formatting characters other than tab and line breaks.
+    /// The reason is too long or contains forbidden control or bidi characters.
     InvalidJustification,
 }
 
@@ -1123,18 +900,10 @@ impl core::fmt::Display for AnswerError {
 
 impl std::error::Error for AnswerError {}
 
-/// What the user's answer to a `pending_user` decision does.
-///
-/// `now` is the wall-clock time, in seconds since 1970, on the agent's
-/// anchored clock (ADR 0012); `user_sid` is the user who answered. A
-/// timeout or a prompt that could not be shown applies the prompt's
-/// fallback. An answer that does not count is an error; the agent then
-/// applies the fallback too.
+/// Resolves the user's answer to a `pending_user` decision at anchored time `now`.
 ///
 /// # Errors
-///
-/// Returns [`AnswerError`] if the decision is not a prompt, or the answer
-/// does not satisfy it.
+/// Returns [`AnswerError`] if the decision is not a prompt or the answer is invalid.
 pub fn answer(
     decision: &Decision,
     answer: &PromptAnswer,
@@ -1147,20 +916,19 @@ pub fn answer(
         .as_ref()
         .filter(|_| decision.outcome() == Outcome::PendingUser)
         .ok_or(AnswerError::NotAPrompt)?;
-    let fallback = || AnswerResult {
-        outcome: prompt.fallback.outcome,
-        reason_code: prompt.fallback.reason_code,
-        containment: prompt.fallback.containment,
-        approval: None,
-        request_approval: false,
-    };
     let PromptAnswer::Chose {
         option,
         justification,
         reauthenticated,
     } = answer
     else {
-        return Ok(fallback());
+        return Ok(AnswerResult {
+            outcome: prompt.fallback.outcome,
+            reason_code: prompt.fallback.reason_code,
+            containment: prompt.fallback.containment,
+            approval: None,
+            request_approval: false,
+        });
     };
     if !prompt.options.contains(option) {
         return Err(AnswerError::NotOffered);
@@ -1193,26 +961,18 @@ pub fn answer(
     if prompt.reauth != Reauth::None && !reauthenticated && *option != PromptOption::Block {
         return Err(AnswerError::ReauthRequired);
     }
-    let allowed = |approval| AnswerResult {
-        outcome: Outcome::Allowed,
+    let result = |outcome, approval, request_approval| AnswerResult {
+        outcome,
         reason_code: ReasonCode::UnknownPrompt,
         containment: None,
         approval,
-        request_approval: false,
-    };
-    let blocked = |request_approval| AnswerResult {
-        outcome: Outcome::Blocked,
-        reason_code: ReasonCode::UnknownPrompt,
-        containment: None,
-        approval: None,
         request_approval,
     };
     Ok(match option {
-        PromptOption::AllowOnce => allowed(None),
-        PromptOption::Block => blocked(false),
-        PromptOption::RequestApproval => blocked(true),
+        PromptOption::AllowOnce => result(Outcome::Allowed, None, false),
+        PromptOption::Block => result(Outcome::Blocked, None, false),
+        PromptOption::RequestApproval => result(Outcome::Blocked, None, true),
         PromptOption::AllowAlwaysLocal => {
-            // Only offered when the hash is known.
             let sha256 = prompt.sha256.clone().ok_or(AnswerError::NotOffered)?;
             let user_sid = match prompt.local_approval_scope {
                 ApprovalScope::Device => None,
@@ -1229,15 +989,19 @@ pub fn answer(
                         .ok_or(AnswerError::TimeOverflow)?,
                 ),
             };
-            allowed(Some(LocalApproval {
-                sha256,
-                scope: prompt.local_approval_scope,
-                user_sid,
-                approved_at: now,
-                expires_at,
-                justification,
-                upload_for_review: true,
-            }))
+            result(
+                Outcome::Allowed,
+                Some(LocalApproval {
+                    sha256,
+                    scope: prompt.local_approval_scope,
+                    user_sid,
+                    approved_at: now,
+                    expires_at,
+                    justification,
+                    upload_for_review: true,
+                }),
+                false,
+            )
         }
     })
 }

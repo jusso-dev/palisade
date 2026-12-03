@@ -1,8 +1,4 @@
 //! Tests of the precedence models (#35).
-//!
-//! Unit tests pin each model's documented choice, and property tests check
-//! that every model is deterministic and never depends on the order of the
-//! match set, and that `deny_wins` always lets a deny decide.
 
 use proptest::prelude::*;
 
@@ -11,7 +7,9 @@ use crate::decision::RuleRef;
 use crate::model::{Criterion, PolicyId};
 use palisade_core::Uuid7;
 
-/// A UUIDv7 whose time is `n`, so a larger `n` is a newer rule.
+const ALWAYS: Verdict = Verdict::AllowElevated(ElevationCondition::Always);
+const IF_REQUIRED: Verdict = Verdict::AllowElevated(ElevationCondition::IfRequired);
+
 fn uuid(n: u64) -> Uuid7 {
     let mut b = [0u8; 16];
     b[..6].copy_from_slice(&n.to_be_bytes()[2..]);
@@ -20,7 +18,7 @@ fn uuid(n: u64) -> Uuid7 {
     Uuid7::from_bytes(b).unwrap()
 }
 
-fn candidate(n: u64, set: u64, verdict: Verdict, tier: Tier) -> Candidate {
+fn cand_in(n: u64, set: u64, verdict: Verdict, tier: Tier) -> Candidate {
     Candidate {
         rule: RuleRef {
             rule_id: RuleId(uuid(n)),
@@ -37,35 +35,33 @@ fn candidate(n: u64, set: u64, verdict: Verdict, tier: Tier) -> Candidate {
         band: 0,
     }
 }
-
+fn cand(n: u64, v: Verdict, t: Tier) -> Candidate {
+    cand_in(n, 0, v, t)
+}
 fn set(candidates: &[Candidate]) -> MatchSet {
     MatchSet {
         candidates: candidates.to_vec(),
     }
 }
-
-/// The rule number of the winner.
-fn winner(model: &impl Precedence, candidates: &[Candidate]) -> Option<RuleId> {
-    let m = set(candidates);
+fn winner(model: &impl Precedence, cs: &[Candidate]) -> Option<RuleId> {
+    let m = set(cs);
     model
         .resolve(&m)
         .winner
         .map(|i| m.candidates[i].rule.rule_id)
 }
-
 fn id(n: u64) -> Option<RuleId> {
     Some(RuleId(uuid(n)))
 }
-
-const ALWAYS: Verdict = Verdict::AllowElevated(ElevationCondition::Always);
-const IF_REQUIRED: Verdict = Verdict::AllowElevated(ElevationCondition::IfRequired);
-
 fn resolver(model: PrecedenceModel) -> Resolver {
     Resolver::new(model, &PrecedenceOptions::default())
 }
+fn crit(f: Field, op: Operator, vals: &[&str]) -> Match {
+    Match::Criterion(Criterion::new(f, op, vals.iter().copied()))
+}
 
 #[test]
-fn an_empty_match_set_has_no_winner() {
+fn all_precedence_models_and_tiebreakers() {
     for model in [
         PrecedenceModel::DenyWins,
         PrecedenceModel::AllowWins,
@@ -75,220 +71,234 @@ fn an_empty_match_set_has_no_winner() {
     ] {
         assert_eq!(resolver(model).resolve(&MatchSet::default()).winner, None);
     }
-}
 
-#[test]
-fn deny_wins_prefers_any_deny_then_the_most_restrictive_allow() {
-    let m = resolver(PrecedenceModel::DenyWins);
-    let hash_allow = candidate(1, 0, Verdict::Allow, Tier::Hash);
-    let folder_deny = candidate(2, 0, Verdict::Deny, Tier::PathDirectory);
-    assert_eq!(winner(&m, &[hash_allow, folder_deny]), id(2));
-    // Among allows: allow_contained, allow, allow_elevated (always), then
-    // if_required, whatever their specificity.
+    // deny_wins
+    let dw = resolver(PrecedenceModel::DenyWins);
+    assert_eq!(
+        winner(
+            &dw,
+            &[
+                cand(1, Verdict::Allow, Tier::Hash),
+                cand(2, Verdict::Deny, Tier::PathDirectory)
+            ]
+        ),
+        id(2)
+    );
     let allows = [
-        candidate(3, 0, IF_REQUIRED, Tier::Hash),
-        candidate(4, 0, ALWAYS, Tier::Hash),
-        candidate(5, 0, Verdict::Allow, Tier::Hash),
-        candidate(6, 0, Verdict::AllowContained, Tier::Metadata),
+        cand(3, IF_REQUIRED, Tier::Hash),
+        cand(4, ALWAYS, Tier::Hash),
+        cand(5, Verdict::Allow, Tier::Hash),
+        cand(6, Verdict::AllowContained, Tier::Metadata),
     ];
     for n in 0..allows.len() {
-        // Each allow beats every one listed before it.
-        assert_eq!(winner(&m, &allows[..=n]), id(3 + u64::try_from(n).unwrap()));
+        assert_eq!(
+            winner(&dw, &allows[..=n]),
+            id(3 + u64::try_from(n).unwrap())
+        );
     }
-    // most_permissive reverses the order.
-    let permissive = Resolver::new(
+    let perm_dw = Resolver::new(
         PrecedenceModel::DenyWins,
         &PrecedenceOptions {
             allow_tiebreak: AllowTiebreak::MostPermissive,
             ..PrecedenceOptions::default()
         },
     );
-    assert_eq!(winner(&permissive, &allows), id(3));
-    // Among denies, the most specific, then the oldest.
-    let denies = [
-        candidate(7, 0, Verdict::Deny, Tier::Signer),
-        candidate(8, 0, Verdict::Deny, Tier::Hash),
-        candidate(9, 0, Verdict::Deny, Tier::Hash),
-    ];
-    assert_eq!(winner(&m, &denies), id(8));
-}
+    assert_eq!(winner(&perm_dw, &allows), id(3));
+    assert_eq!(
+        winner(
+            &dw,
+            &[
+                cand(7, Verdict::Deny, Tier::Signer),
+                cand(8, Verdict::Deny, Tier::Hash),
+                cand(9, Verdict::Deny, Tier::Hash)
+            ]
+        ),
+        id(8)
+    );
 
-#[test]
-fn allow_wins_prefers_any_allow() {
-    let m = resolver(PrecedenceModel::AllowWins);
-    let folder_allow = candidate(1, 0, Verdict::Allow, Tier::PathDirectory);
-    let hash_deny = candidate(2, 0, Verdict::Deny, Tier::Hash);
-    assert_eq!(winner(&m, &[hash_deny, folder_allow]), id(1));
-    assert_eq!(winner(&m, &[hash_deny]), id(2));
-}
-
-#[test]
-fn allow_wins_with_granularity_keeps_a_denied_file_in_an_allowed_folder_denied() {
-    let m = Resolver::new(
+    // allow_wins + granularity + most_permissive
+    let aw = resolver(PrecedenceModel::AllowWins);
+    let (f_allow, h_deny, f_deny, other_allow) = (
+        cand(1, Verdict::Allow, Tier::PathDirectory),
+        cand(2, Verdict::Deny, Tier::Hash),
+        cand(2, Verdict::Deny, Tier::PathFile),
+        cand_in(3, 1, Verdict::Allow, Tier::PathDirectory),
+    );
+    assert_eq!(
+        (
+            winner(&aw, &[h_deny, f_allow]),
+            winner(&aw, &[h_deny]),
+            winner(&aw, &[f_allow, f_deny])
+        ),
+        (id(1), id(2), id(1))
+    );
+    let gran = Resolver::new(
         PrecedenceModel::AllowWins,
         &PrecedenceOptions {
             granularity_tiebreak: true,
             ..PrecedenceOptions::default()
         },
     );
-    let folder_allow = candidate(1, 0, Verdict::Allow, Tier::PathDirectory);
-    let file_deny = candidate(2, 0, Verdict::Deny, Tier::PathFile);
-    assert_eq!(winner(&m, &[folder_allow, file_deny]), id(2));
-    // Granularity only applies within one rule set: an allow in another
-    // set still wins.
-    let other_set_allow = candidate(3, 1, Verdict::Allow, Tier::PathDirectory);
     assert_eq!(
-        winner(&m, &[folder_allow, file_deny, other_set_allow]),
-        id(3)
-    );
-    // Without the option, the folder allow wins.
-    assert_eq!(
-        winner(
-            &resolver(PrecedenceModel::AllowWins),
-            &[folder_allow, file_deny]
+        (
+            winner(&gran, &[f_allow, f_deny]),
+            winner(&gran, &[f_allow, f_deny, other_allow])
         ),
-        id(1)
+        (id(2), id(3))
     );
-}
-
-#[test]
-fn allow_wins_lets_the_most_lenient_of_several_rules_win() {
-    // A regression from the products that resolve towards the most lenient
-    // rule: a user-wide deny and an administrators' allow both match, and
-    // the allow wins. With most_permissive, the elevation wins over a
-    // plain allow too.
-    let m = Resolver::new(
+    let len = Resolver::new(
         PrecedenceModel::AllowWins,
         &PrecedenceOptions {
             allow_tiebreak: AllowTiebreak::MostPermissive,
             ..PrecedenceOptions::default()
         },
     );
-    let everyone_deny = candidate(1, 0, Verdict::Deny, Tier::Signer);
-    let admin_allow = candidate(2, 1, Verdict::Allow, Tier::Signer);
-    let admin_elevate = candidate(3, 1, ALWAYS, Tier::Signer);
-    assert_eq!(winner(&m, &[everyone_deny, admin_allow]), id(2));
-    assert_eq!(
-        winner(&m, &[everyone_deny, admin_allow, admin_elevate]),
-        id(3)
+    let (e_d, a_a, a_e) = (
+        cand(1, Verdict::Deny, Tier::Signer),
+        cand_in(2, 1, Verdict::Allow, Tier::Signer),
+        cand_in(3, 1, ALWAYS, Tier::Signer),
     );
-}
+    assert_eq!(
+        (winner(&len, &[e_d, a_a]), winner(&len, &[e_d, a_a, a_e])),
+        (id(2), id(3))
+    );
 
-#[test]
-fn specificity_ranks_tiers_then_breaks_ties_by_action() {
-    let m = resolver(PrecedenceModel::Specificity);
-    let hash_allow = candidate(1, 0, Verdict::Allow, Tier::Hash);
-    let signer_deny = candidate(2, 0, Verdict::Deny, Tier::Signer);
-    assert_eq!(winner(&m, &[signer_deny, hash_allow]), id(1));
-    let signer_allow = candidate(3, 0, Verdict::Allow, Tier::Signer);
-    assert_eq!(winner(&m, &[signer_deny, signer_allow]), id(2));
-    let allow_ties = Resolver::new(
+    // specificity
+    let sp = resolver(PrecedenceModel::Specificity);
+    let sp_a = Resolver::new(
         PrecedenceModel::Specificity,
         &PrecedenceOptions {
             same_tier_tiebreak: TierTiebreak::Allow,
             ..PrecedenceOptions::default()
         },
     );
-    assert_eq!(winner(&allow_ties, &[signer_deny, signer_allow]), id(3));
-    // A deeper directory beats a shallower one.
-    let mut shallow_allow = candidate(4, 0, Verdict::Allow, Tier::PathDirectory);
-    shallow_allow.spec.depth = 1;
-    let mut deep_deny = candidate(5, 0, Verdict::Deny, Tier::PathDirectory);
-    deep_deny.spec.depth = 3;
-    assert_eq!(winner(&m, &[shallow_allow, deep_deny]), id(5));
-    assert_eq!(winner(&allow_ties, &[shallow_allow, deep_deny]), id(5));
-}
+    let (ha, sd, sa) = (
+        cand(1, Verdict::Allow, Tier::Hash),
+        cand(2, Verdict::Deny, Tier::Signer),
+        cand(3, Verdict::Allow, Tier::Signer),
+    );
+    assert_eq!(
+        (
+            winner(&sp, &[sd, ha]),
+            winner(&sp, &[sd, sa]),
+            winner(&sp_a, &[sd, sa])
+        ),
+        (id(1), id(2), id(3))
+    );
+    let shallow = Candidate {
+        spec: Spec {
+            tier: Tier::PathDirectory,
+            depth: 1,
+        },
+        ..cand(4, Verdict::Allow, Tier::PathDirectory)
+    };
+    let deep = Candidate {
+        spec: Spec {
+            tier: Tier::PathDirectory,
+            depth: 3,
+        },
+        ..cand(5, Verdict::Deny, Tier::PathDirectory)
+    };
+    assert_eq!(
+        (
+            winner(&sp, &[shallow, deep]),
+            winner(&sp_a, &[shallow, deep])
+        ),
+        (id(5), id(5))
+    );
 
-#[test]
-fn first_match_takes_the_lowest_order_then_the_newer_rule() {
-    let m = resolver(PrecedenceModel::FirstMatch);
-    let mut late_deny = candidate(1, 0, Verdict::Deny, Tier::Hash);
-    late_deny.order = Some(200_000);
-    let mut early_allow = candidate(2, 0, Verdict::Allow, Tier::Metadata);
-    early_allow.order = Some(150_000);
-    assert_eq!(winner(&m, &[late_deny, early_allow]), id(2));
-    // Equal orders: the newer rule (the larger UUIDv7) wins.
-    let mut old = candidate(3, 0, Verdict::Deny, Tier::Hash);
-    old.order = Some(150_000);
-    let mut new = candidate(4, 0, Verdict::Allow, Tier::Hash);
-    new.order = Some(150_000);
-    assert_eq!(winner(&m, &[old, new]), id(4));
-    // A rule without an order sorts last.
-    let unordered = candidate(5, 0, Verdict::Deny, Tier::Hash);
-    assert_eq!(winner(&m, &[unordered, late_deny]), id(1));
-}
-
-#[test]
-fn first_match_puts_curated_rules_first_unless_turned_off() {
-    let mut custom = candidate(1, 0, Verdict::Allow, Tier::Hash);
-    custom.order = Some(100_001);
-    let mut curated = candidate(2, 1, Verdict::Deny, Tier::Hash);
-    curated.order = Some(100_000);
-    curated.curated = true;
-    let mut late_curated = curated;
-    late_curated.rule.rule_id = RuleId(uuid(3));
-    late_curated.order = Some(999_000);
-    let m = resolver(PrecedenceModel::FirstMatch);
-    assert_eq!(winner(&m, &[custom, late_curated]), id(3));
-    let off = Resolver::new(
+    // first_match + curated_first
+    let ord = |n, s, v, t, o, cur| Candidate {
+        order: o,
+        curated: cur,
+        ..cand_in(n, s, v, t)
+    };
+    let fm = resolver(PrecedenceModel::FirstMatch);
+    let fm_off = Resolver::new(
         PrecedenceModel::FirstMatch,
         &PrecedenceOptions {
             curated_first: false,
             ..PrecedenceOptions::default()
         },
     );
-    assert_eq!(winner(&off, &[custom, late_curated]), id(1));
-    assert_eq!(winner(&off, &[custom, curated]), id(2));
-}
+    let (late, early) = (
+        ord(1, 0, Verdict::Deny, Tier::Hash, Some(200_000), false),
+        ord(2, 0, Verdict::Allow, Tier::Metadata, Some(150_000), false),
+    );
+    assert_eq!(winner(&fm, &[late, early]), id(2));
+    assert_eq!(
+        winner(
+            &fm,
+            &[
+                ord(3, 0, Verdict::Deny, Tier::Hash, Some(150_000), false),
+                ord(4, 0, Verdict::Allow, Tier::Hash, Some(150_000), false)
+            ]
+        ),
+        id(4)
+    );
+    assert_eq!(
+        winner(&fm, &[cand(5, Verdict::Deny, Tier::Hash), late]),
+        id(1)
+    );
+    let (custom, curated, late_cur) = (
+        ord(1, 0, Verdict::Allow, Tier::Hash, Some(100_001), false),
+        ord(2, 1, Verdict::Deny, Tier::Hash, Some(100_000), true),
+        ord(3, 1, Verdict::Deny, Tier::Hash, Some(999_000), true),
+    );
+    assert_eq!(
+        (
+            winner(&fm, &[custom, late_cur]),
+            winner(&fm_off, &[custom, late_cur]),
+            winner(&fm_off, &[custom, curated])
+        ),
+        (id(3), id(1), id(2))
+    );
 
-#[test]
-fn priority_takes_the_winning_number_then_the_fixed_action_order() {
-    let mk = |n, verdict, p| {
-        let mut c = candidate(n, 0, verdict, Tier::Hash);
-        c.priority = Some(p);
-        c
+    // priority
+    let prio = |n, v, p| Candidate {
+        priority: Some(p),
+        ..cand(n, v, Tier::Hash)
     };
-    let m = resolver(PrecedenceModel::Priority);
-    let low_allow = mk(1, Verdict::Allow, -5);
-    let high_deny = mk(2, Verdict::Deny, 10);
-    assert_eq!(winner(&m, &[high_deny, low_allow]), id(1));
-    let higher = Resolver::new(
+    let pr = resolver(PrecedenceModel::Priority);
+    let pr_hi = Resolver::new(
         PrecedenceModel::Priority,
         &PrecedenceOptions {
             priority_direction: PriorityDirection::HigherWins,
             ..PrecedenceOptions::default()
         },
     );
-    assert_eq!(winner(&higher, &[high_deny, low_allow]), id(2));
-    // Equal priority: deny, allow_contained, allow, always, if_required.
+    let (lo, hi) = (prio(1, Verdict::Allow, -5), prio(2, Verdict::Deny, 10));
+    assert_eq!(
+        (winner(&pr, &[hi, lo]), winner(&pr_hi, &[hi, lo])),
+        (id(1), id(2))
+    );
     let band = [
-        mk(3, IF_REQUIRED, 0),
-        mk(4, ALWAYS, 0),
-        mk(5, Verdict::Allow, 0),
-        mk(6, Verdict::AllowContained, 0),
-        mk(7, Verdict::Deny, 0),
+        prio(3, IF_REQUIRED, 0),
+        prio(4, ALWAYS, 0),
+        prio(5, Verdict::Allow, 0),
+        prio(6, Verdict::AllowContained, 0),
+        prio(7, Verdict::Deny, 0),
     ];
     for n in 0..band.len() {
-        assert_eq!(winner(&m, &band[..=n]), id(3 + u64::try_from(n).unwrap()));
+        assert_eq!(winner(&pr, &band[..=n]), id(3 + u64::try_from(n).unwrap()));
     }
-    // i32 extremes do not overflow.
-    let min = mk(8, Verdict::Allow, i32::MIN);
-    let max = mk(9, Verdict::Allow, i32::MAX);
-    assert_eq!(winner(&m, &[max, min]), id(8));
-    assert_eq!(winner(&higher, &[max, min]), id(9));
-}
-
-fn crit(field: Field, operator: Operator, values: &[&str]) -> Match {
-    Match::Criterion(Criterion::new(field, operator, values.iter().copied()))
+    let (min, max) = (
+        prio(8, Verdict::Allow, i32::MIN),
+        prio(9, Verdict::Allow, i32::MAX),
+    );
+    assert_eq!(
+        (winner(&pr, &[max, min]), winner(&pr_hi, &[max, min])),
+        (id(8), id(9))
+    );
 }
 
 #[test]
-fn tiers_come_from_the_strongest_guaranteed_identity() {
+fn tiers_directory_depth_and_compatibility_hashes() {
     let hash = crit(Field::HashSha256, Operator::Equals, &[&"a".repeat(64)]);
-    let publisher = crit(Field::SignerPublisher, Operator::Equals, &["Example Ltd"]);
-    let product = crit(Field::MetaProductName, Operator::Equals, &["Editor"]);
+    let pub_ = crit(Field::SignerPublisher, Operator::Equals, &["Example Ltd"]);
+    let prod = crit(Field::MetaProductName, Operator::Equals, &["Editor"]);
     let file = crit(Field::MetaOriginalFilename, Operator::Equals, &["edit.exe"]);
-    let version = crit(Field::MetaFileVersion, Operator::VersionGe, &["1.0"]);
+    let ver = crit(Field::MetaFileVersion, Operator::VersionGe, &["1.0"]);
     let full = crit(Field::PathFull, Operator::Equals, &["C:\\Tools\\a.exe"]);
     let dir = crit(
         Field::PathDirectory,
@@ -296,130 +306,108 @@ fn tiers_come_from_the_strongest_guaranteed_identity() {
         &["C:\\Tools\\Sub"],
     );
     let ext = crit(Field::PathExtension, Operator::Equals, &["exe"]);
-    let issuer = crit(Field::SignerIssuer, Operator::Equals, &["Example CA"]);
-    let admin = crit(Field::UserIsAdmin, Operator::IsTrue, &[]);
+    let iss = crit(Field::SignerIssuer, Operator::Equals, &["Example CA"]);
+    let adm = crit(Field::UserIsAdmin, Operator::IsTrue, &[]);
     let all = |v: &[&Match]| Match::All(v.iter().map(|m| (*m).clone()).collect());
     let any = |v: &[&Match]| Match::Any(v.iter().map(|m| (*m).clone()).collect());
-    let tier = |m: &Match| Spec::of(m).tier.number();
-    assert_eq!(tier(&hash), 1);
-    assert_eq!(tier(&all(&[&publisher, &file, &version])), 2);
-    // Nested `all` nodes combine too.
-    assert_eq!(tier(&all(&[&publisher, &all(&[&file, &version])])), 2);
-    assert_eq!(tier(&all(&[&publisher, &product])), 3);
-    assert_eq!(tier(&publisher), 4);
-    assert_eq!(tier(&full), 5);
-    assert_eq!(tier(&dir), 6);
-    assert_eq!(tier(&ext), 7);
-    // An issuer names a whole certification authority.
-    assert_eq!(tier(&issuer), 7);
-    assert_eq!(tier(&all(&[&issuer, &product])), 7);
-    // `all` takes the strongest, `any` the weakest.
-    assert_eq!(tier(&all(&[&dir, &hash])), 1);
-    assert_eq!(tier(&any(&[&dir, &hash])), 6);
-    // Negations and context identify nothing.
-    assert_eq!(tier(&Match::Not(Box::new(hash.clone()))), 7);
-    assert_eq!(tier(&all(&[&admin, &publisher])), 4);
-    assert_eq!(tier(&any(&[&admin, &hash])), 7);
-    // A signer and a product across an `any` are not tested together.
-    assert_eq!(tier(&all(&[&publisher, &any(&[&product, &ext])])), 4);
-}
-
-#[test]
-fn directory_depth_counts_fixed_components() {
-    let depth = |op, v: &str| Spec::of(&crit(Field::PathDirectory, op, &[v])).depth;
-    assert_eq!(depth(Operator::StartsWith, "C:\\"), 0);
-    assert_eq!(depth(Operator::StartsWith, "C:\\Tools"), 1);
-    assert_eq!(depth(Operator::StartsWith, "C:\\Tools\\Sub\\"), 2);
-    assert_eq!(depth(Operator::Wildcard, "C:\\Tools\\*\\Bin"), 1);
-    assert_eq!(depth(Operator::StartsWith, "%PROGRAMFILES%\\App"), 2);
-    assert_eq!(depth(Operator::StartsWith, "%TEMP%"), 5);
-    assert_eq!(depth(Operator::StartsWith, "\\\\server\\share\\dir"), 1);
-    assert_eq!(depth(Operator::Regex, "C:\\\\Tools\\\\.*"), 0);
-    // Values are normalised as matching normalises them.
-    assert_eq!(depth(Operator::StartsWith, "C:\\a\\..\\.."), 0);
-    assert_eq!(depth(Operator::StartsWith, "C:\\Tools\\.\\.\\."), 1);
-    assert_eq!(depth(Operator::StartsWith, "C:\\Tools\\Sub\\.."), 1);
-    assert_eq!(depth(Operator::StartsWith, "C:\\A\\B\\..\\..\\Tools"), 1);
-    assert_eq!(depth(Operator::StartsWith, "\\??\\C:\\Tools\\Sub"), 2);
-    assert_eq!(depth(Operator::StartsWith, "\\\\?\\UNC\\server\\share"), 0);
-    assert_eq!(
-        depth(Operator::StartsWith, "\\\\?\\UNC\\server\\share\\dir"),
-        1
-    );
-    assert_eq!(depth(Operator::StartsWith, "C:\\\\Tools\\\\Sub"), 2);
-    assert_eq!(depth(Operator::StartsWith, "C:/Tools/Sub"), 2);
-    // A wildcard drive fixes nothing; `[` is literal outside wildcards.
-    assert_eq!(depth(Operator::Wildcard, "*:\\Tools\\Sub"), 0);
-    assert_eq!(depth(Operator::Wildcard, "?:\\Tools\\Sub"), 0);
-    // A wildcard UNC server or share fixes nothing either.
-    for root in [
-        "\\\\*\\*\\Tools\\Sub\\Bin",
-        "\\\\server\\*\\Tools\\Sub",
-        "\\\\**\\Tools\\Sub\\Bin",
-        "\\\\?\\UNC\\*\\share\\Tools\\Sub",
-        "\\\\srv?\\share\\Tools",
-        "\\\\server\\sh[a]re\\Tools",
+    for (m, want) in [
+        (hash.clone(), 1),
+        (all(&[&pub_, &file, &ver]), 2),
+        (all(&[&pub_, &all(&[&file, &ver])]), 2),
+        (all(&[&pub_, &prod]), 3),
+        (pub_.clone(), 4),
+        (full, 5),
+        (dir.clone(), 6),
+        (ext.clone(), 7),
+        (iss.clone(), 7),
+        (all(&[&iss, &prod]), 7),
+        (all(&[&dir, &hash]), 1),
+        (any(&[&dir, &hash]), 6),
+        (Match::Not(Box::new(hash.clone())), 7),
+        (all(&[&adm, &pub_]), 4),
+        (any(&[&adm, &hash]), 7),
+        (all(&[&pub_, &any(&[&prod, &ext])]), 4),
     ] {
-        assert_eq!(depth(Operator::Wildcard, root), 0, "{root}");
+        assert_eq!(Spec::of(&m).tier.number(), want, "{m:?}");
     }
-    // Under `starts_with` they are literal names.
-    assert_eq!(depth(Operator::StartsWith, "\\\\server\\sh[a]re\\Tools"), 1);
-    // A wildcard allow across every share never outranks a concrete deny.
-    let any_share = Spec::of(&crit(
-        Field::PathDirectory,
-        Operator::Wildcard,
-        &["\\\\*\\*\\Tools\\Sub\\Bin"],
-    ));
-    let restricted = Spec::of(&crit(
-        Field::PathDirectory,
-        Operator::StartsWith,
-        &["\\\\corp-fs\\restricted\\Tools"],
-    ));
-    assert!(restricted < any_share);
-    assert_eq!(depth(Operator::StartsWith, "C:\\Apps\\[v2]\\Sub"), 3);
-    assert_eq!(depth(Operator::Wildcard, "C:\\Apps\\[v2]\\Sub"), 1);
-    assert_eq!(depth(Operator::StartsWith, "%PROGRAMFILES%\\App\\Bin"), 3);
-    // An unresolvable value fixes nothing.
-    assert_eq!(depth(Operator::StartsWith, "relative\\dir"), 0);
-    // A parent written with `..` never outranks its subdirectory.
-    let parent = Spec::of(&crit(
-        Field::PathDirectory,
-        Operator::StartsWith,
-        &["C:\\Tools\\Sub\\.."],
-    ));
-    let sub = Spec::of(&crit(
-        Field::PathDirectory,
-        Operator::StartsWith,
-        &["C:\\Tools\\Sub"],
-    ));
-    assert!(sub < parent);
-    // Several values: the shallowest, since any may match.
-    let both = crit(
-        Field::PathDirectory,
-        Operator::StartsWith,
-        &["C:\\A\\B\\C", "C:\\A"],
-    );
-    assert_eq!(Spec::of(&both).depth, 1);
-    let deeper = Spec::of(&crit(
-        Field::PathDirectory,
-        Operator::StartsWith,
-        &["C:\\A\\B"],
-    ));
-    let shallower = Spec::of(&crit(
-        Field::PathDirectory,
-        Operator::StartsWith,
-        &["C:\\A"],
-    ));
-    assert!(deeper < shallower);
-}
 
-#[test]
-fn spec_of_a_tree_deeper_than_the_limit_is_the_least_specific() {
-    let mut tree = crit(Field::HashSha256, Operator::Equals, &[&"a".repeat(64)]);
-    for _ in 0..10_000 {
-        tree = Match::All(vec![tree]);
+    use Operator::{Regex, StartsWith as Sw, Wildcard as Wc};
+    let sd = |op, vals: &[&str]| Spec::of(&crit(Field::PathDirectory, op, vals));
+    for (op, path, want) in [
+        (Sw, "C:\\", 0),
+        (Sw, "C:\\Tools", 1),
+        (Sw, "C:\\Tools\\Sub\\", 2),
+        (Wc, "C:\\Tools\\*\\Bin", 1),
+        (Sw, "%PROGRAMFILES%\\App", 2),
+        (Sw, "%TEMP%", 5),
+        (Sw, "\\\\server\\share\\dir", 1),
+        (Regex, "C:\\\\Tools\\\\.*", 0),
+        (Sw, "C:\\a\\..\\..", 0),
+        (Sw, "C:\\Tools\\.\\.\\.", 1),
+        (Sw, "C:\\Tools\\Sub\\..", 1),
+        (Sw, "C:\\A\\B\\..\\..\\Tools", 1),
+        (Sw, "\\??\\C:\\Tools\\Sub", 2),
+        (Sw, "\\\\?\\UNC\\server\\share", 0),
+        (Sw, "\\\\?\\UNC\\server\\share\\dir", 1),
+        (Sw, "C:\\\\Tools\\\\Sub", 2),
+        (Sw, "C:/Tools/Sub", 2),
+        (Wc, "*:\\Tools\\Sub", 0),
+        (Wc, "?:\\Tools\\Sub", 0),
+        (Wc, "\\\\*\\*\\Tools\\Sub\\Bin", 0),
+        (Wc, "\\\\server\\*\\Tools\\Sub", 0),
+        (Wc, "\\\\**\\Tools\\Sub\\Bin", 0),
+        (Wc, "\\\\?\\UNC\\*\\share\\Tools\\Sub", 0),
+        (Wc, "\\\\srv?\\share\\Tools", 0),
+        (Wc, "\\\\server\\sh[a]re\\Tools", 0),
+        (Sw, "\\\\server\\sh[a]re\\Tools", 1),
+        (Sw, "C:\\Apps\\[v2]\\Sub", 3),
+        (Wc, "C:\\Apps\\[v2]\\Sub", 1),
+        (Sw, "%PROGRAMFILES%\\App\\Bin", 3),
+        (Sw, "relative\\dir", 0),
+    ] {
+        assert_eq!(sd(op, &[path]).depth, want, "{op:?} {path}");
     }
-    assert_eq!(Spec::of(&tree), Spec::LEAST);
+    assert!(sd(Sw, &["\\\\corp-fs\\restricted\\Tools"]) < sd(Wc, &["\\\\*\\*\\Tools\\Sub\\Bin"]));
+    assert!(sd(Sw, &["C:\\Tools\\Sub"]) < sd(Sw, &["C:\\Tools\\Sub\\.."]));
+    assert_eq!(sd(Sw, &["C:\\A\\B\\C", "C:\\A"]).depth, 1);
+    assert!(sd(Sw, &["C:\\A\\B"]) < sd(Sw, &["C:\\A"]));
+
+    let deep = (0..10_000).fold(hash, |acc, _| Match::All(vec![acc]));
+    assert_eq!(Spec::of(&deep), Spec::LEAST);
+
+    for field in [
+        Field::HashSha1,
+        Field::HashMd5,
+        Field::HashPageSha1,
+        Field::HashAuthenticodeSha1,
+        Field::HashSha256,
+    ] {
+        let crate::model::FieldClass::Hash { hex_len } = field.class() else {
+            unreachable!()
+        };
+        assert_eq!(
+            Spec::of(&Match::Criterion(Criterion::new(
+                field,
+                Operator::Equals,
+                ["a".repeat(hex_len)]
+            )))
+            .tier,
+            Tier::Hash
+        );
+    }
+    assert_eq!(
+        winner(
+            &Specificity {
+                same_tier_tiebreak: TierTiebreak::Deny,
+                allow_tiebreak: AllowTiebreak::MostRestrictive
+            },
+            &[
+                cand_in(2, 1, Verdict::Allow, Tier::Signer),
+                cand_in(1, 1, Verdict::Deny, Tier::Hash)
+            ]
+        ),
+        id(1)
+    );
 }
 
 fn verdict() -> impl Strategy<Value = Verdict> {
@@ -428,7 +416,7 @@ fn verdict() -> impl Strategy<Value = Verdict> {
         Just(Verdict::AllowContained),
         Just(Verdict::Allow),
         Just(ALWAYS),
-        Just(IF_REQUIRED),
+        Just(IF_REQUIRED)
     ]
 }
 
@@ -444,8 +432,6 @@ fn tier() -> impl Strategy<Value = Tier> {
     ])
 }
 
-/// Up to 12 candidates with unique rule IDs, in 3 rule sets, with small
-/// ranges of order and priority so that ties are common.
 fn candidates() -> impl Strategy<Value = Vec<Candidate>> {
     proptest::collection::btree_map(
         0u64..64,
@@ -463,7 +449,7 @@ fn candidates() -> impl Strategy<Value = Vec<Candidate>> {
     .prop_map(|m| {
         m.into_iter()
             .map(|(n, (s, verdict, tier, depth, order, priority, curated))| {
-                let mut c = candidate(n, s, verdict, tier);
+                let mut c = cand_in(n, s, verdict, tier);
                 c.spec.depth = if tier == Tier::PathDirectory {
                     depth
                 } else {
@@ -495,10 +481,6 @@ fn any_resolver() -> impl Strategy<Value = Resolver> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2048))]
 
-    /// Every model: the same input gives the same winner, and shuffling the
-    /// match set never changes which rule wins. For `first_match` and
-    /// `priority` this is the guarantee that only `order`, `priority` and
-    /// the rule ID matter, never the position of a rule in a list.
     #[test]
     fn winners_are_deterministic_and_order_independent(
         m in any_resolver(),
@@ -507,35 +489,27 @@ proptest! {
         let first = winner(&m, &cs);
         prop_assert_eq!(winner(&m, &cs), first);
         prop_assert_eq!(winner(&m, &shuffled), first);
-        // Some candidate wins whenever there is one.
         prop_assert_eq!(first.is_some(), !cs.is_empty());
     }
 
-    /// `deny_wins`: whenever a deny matches, a deny decides (ADR 0004, the
-    /// invariant behind #125 for ordinary rules).
     #[test]
     fn deny_wins_never_lets_an_allow_beat_a_deny(cs in candidates(), o in crate::model::arbitrary::precedence_options()) {
         let m = Resolver::new(PrecedenceModel::DenyWins, &o);
         let set = set(&cs);
         if let Some(i) = m.resolve(&set).winner {
-            let any_deny = cs.iter().any(|c| !c.verdict.allows());
-            prop_assert_eq!(set.candidates[i].verdict.allows(), !any_deny);
+            prop_assert_eq!(set.candidates[i].verdict.allows(), !cs.iter().any(|c| !c.verdict.allows()));
         }
     }
 
-    /// `allow_wins` without granularity: whenever an allow matches, an
-    /// allow decides.
     #[test]
     fn allow_wins_lets_any_allow_decide(cs in candidates()) {
         let m = resolver(PrecedenceModel::AllowWins);
         let set = set(&cs);
         if let Some(i) = m.resolve(&set).winner {
-            let any_allow = cs.iter().any(|c| c.verdict.allows());
-            prop_assert_eq!(set.candidates[i].verdict.allows(), any_allow);
+            prop_assert_eq!(set.candidates[i].verdict.allows(), cs.iter().any(|c| c.verdict.allows()));
         }
     }
 
-    /// `specificity`: no candidate is more specific than the winner.
     #[test]
     fn specificity_picks_a_most_specific_rule(cs in candidates()) {
         let m = resolver(PrecedenceModel::Specificity);
@@ -545,37 +519,4 @@ proptest! {
             prop_assert!(cs.iter().all(|c| c.spec >= w));
         }
     }
-}
-
-/// #329 asked whether SHA-1 should rank below SHA-256. It does not: every
-/// file hash is tier 1, so under `specificity` a deny of a known-bad SHA-1
-/// still outranks a publisher allow (ADR 0008, ADR 0018).
-#[test]
-fn compatibility_hashes_stay_in_the_hash_tier() {
-    for field in [
-        crate::model::Field::HashSha1,
-        crate::model::Field::HashMd5,
-        crate::model::Field::HashPageSha1,
-        crate::model::Field::HashAuthenticodeSha1,
-        crate::model::Field::HashSha256,
-    ] {
-        let hex = match field.class() {
-            crate::model::FieldClass::Hash { hex_len } => "a".repeat(hex_len),
-            _ => unreachable!(),
-        };
-        let tree = Match::Criterion(Criterion::new(field, crate::model::Operator::Equals, [hex]));
-        assert_eq!(Spec::of(&tree).tier, Tier::Hash, "{field:?}");
-    }
-    let sha1_deny = candidate(1, 1, Verdict::Deny, Tier::Hash);
-    let publisher_allow = candidate(2, 1, Verdict::Allow, Tier::Signer);
-    assert_eq!(
-        winner(
-            &Specificity {
-                same_tier_tiebreak: TierTiebreak::Deny,
-                allow_tiebreak: AllowTiebreak::MostRestrictive,
-            },
-            &[publisher_allow, sha1_deny]
-        ),
-        id(1)
-    );
 }

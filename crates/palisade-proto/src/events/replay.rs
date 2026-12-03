@@ -1,12 +1,4 @@
 //! Recorded canonical decision events as simulator inputs (#71).
-//!
-//! [`snapshot`] turns one canonical decision event (`exec.decision`,
-//! `library.decision` and the other file decisions) into the
-//! [`FactsSnapshot`] that `palisade_policy::trace::simulate` replays. The
-//! mapping copies every runtime fact the event faithfully records — file
-//! hashes, paths, path variables, signer verification status and details,
-//! user/device group SIDs, session facts, and process context — and never
-//! fabricates missing ones, so absent facts remain unknown and fail closed.
 
 use std::collections::BTreeMap;
 
@@ -21,7 +13,7 @@ use palisade_policy::trace::simulate::{
 
 use super::{
     DeviceType, Event, EventMode, EventType, File, IntegrityLevel, LogonType, Outcome, Signer,
-    TerminalSessionKind, TokenElevationType, VersionInfo,
+    TerminalSessionKind, TokenElevationType,
 };
 
 /// Seconds since the Unix epoch of an event's time.
@@ -30,9 +22,7 @@ pub fn event_secs(event: &Event) -> i64 {
     event.ts.unix_micros().div_euclid(1_000_000)
 }
 
-/// Whether `event` records a decision on a file that the simulator can
-/// replay: a file decision type, with an `allowed`, `blocked` or `audited`
-/// outcome.
+/// Whether `event` records a decision on a file that the simulator can replay.
 #[must_use]
 pub fn is_replayable(event: &Event) -> bool {
     object_type(event).is_some()
@@ -42,9 +32,6 @@ pub fn is_replayable(event: &Event) -> bool {
         )
 }
 
-/// The object type a decision event is about, from the event's own
-/// `file.object_type`, or else from its type. `None` for an event that is
-/// not a file decision.
 fn object_type(event: &Event) -> Option<ObjectType> {
     let by_type = match event.event_type {
         EventType::ExecDecision => ObjectType::Executable,
@@ -70,8 +57,7 @@ fn object_type(event: &Event) -> Option<ObjectType> {
     )
 }
 
-/// The snapshot of a replayable event, or `None` for any other event
-/// ([`is_replayable`]).
+/// The snapshot of a replayable event, or `None` for any other event ([`is_replayable`]).
 #[must_use]
 pub fn snapshot(event: &Event) -> Option<FactsSnapshot> {
     if !is_replayable(event) {
@@ -97,9 +83,6 @@ pub fn snapshot(event: &Event) -> Option<FactsSnapshot> {
     })
 }
 
-/// The policy mode an event's mode stands for. `maintenance` and
-/// `simulate` are not device modes the evaluator knows: the snapshot then
-/// follows the policy's mode.
 const fn mode(m: EventMode) -> Option<Mode> {
     match m {
         EventMode::Enforce => Some(Mode::Enforce),
@@ -146,7 +129,18 @@ fn facts(event: &Event, variables: &mut BTreeMap<String, Vec<String>>) -> Snapsh
             Field::HashAuthenticodeSha1,
             h.authenticode_sha1.as_ref().map(ToString::to_string),
         );
-        version_facts(&file.version_info, &mut put);
+        let v = &file.version_info;
+        for (field, val) in [
+            (Field::MetaOriginalFilename, &v.original_filename),
+            (Field::MetaInternalName, &v.internal_name),
+            (Field::MetaProductName, &v.product_name),
+            (Field::MetaCompanyName, &v.company),
+            (Field::MetaFileVersion, &v.file_version),
+            (Field::MetaProductVersion, &v.product_version),
+            (Field::MetaFileDescription, &v.description),
+        ] {
+            put(field, val.as_ref().map(|n| n.as_str().to_owned()));
+        }
         put(Field::MetaFileSize, file.size.map(|n| n.to_string()));
         put(
             Field::PackageFamilyName,
@@ -154,12 +148,12 @@ fn facts(event: &Event, variables: &mut BTreeMap<String, Vec<String>>) -> Snapsh
         );
     }
     if !values.contains_key(&Field::HashSha256)
-        && let Some(script_hash) = event
+        && let Some(sh) = event
             .script
             .as_ref()
             .and_then(|s| s.content_sha256.as_ref())
     {
-        values.insert(Field::HashSha256, script_hash.to_string());
+        values.insert(Field::HashSha256, sh.to_string());
     }
     let path = event
         .file
@@ -190,20 +184,6 @@ fn facts(event: &Event, variables: &mut BTreeMap<String, Vec<String>>) -> Snapsh
     }
 }
 
-fn version_facts(v: &VersionInfo, put: &mut impl FnMut(Field, Option<String>)) {
-    let text = |t: &Option<super::Name>| t.as_ref().map(|n| n.as_str().to_owned());
-    put(Field::MetaOriginalFilename, text(&v.original_filename));
-    put(Field::MetaInternalName, text(&v.internal_name));
-    put(Field::MetaProductName, text(&v.product_name));
-    put(Field::MetaCompanyName, text(&v.company));
-    put(Field::MetaFileVersion, text(&v.file_version));
-    put(Field::MetaProductVersion, text(&v.product_version));
-    put(Field::MetaFileDescription, text(&v.description));
-}
-
-/// The path: the normalised form when it is already a concrete drive/UNC path,
-/// or the concrete `file.path` when `path_normalised` uses a leading `%VAR%`
-/// substitution (which also binds that path variable for simulation).
 fn path(file: &File, variables: &mut BTreeMap<String, Vec<String>>) -> Option<SnapshotPath> {
     let chosen = match (&file.path_normalised, &file.path) {
         (Some(norm), Some(raw)) => {
@@ -240,15 +220,9 @@ fn path(file: &File, variables: &mut BTreeMap<String, Vec<String>>) -> Option<Sn
     })
 }
 
-/// Infers a `%VAR%` binding when `normalised` starts with `%VAR%\<suffix>` and
-/// `raw` is a concrete resolved drive/UNC path ending with the same `<suffix>`
-/// (case-insensitively).
 fn infer_path_variable(normalised: &str, raw: &str) -> Option<(String, String)> {
-    let rest = normalised.strip_prefix('%')?;
-    let end = rest.find('%')?;
-    let var_name = &rest[..end];
+    let (var_name, suffix) = normalised.strip_prefix('%')?.split_once('%')?;
     let canonical = canonical_var_name(PathVariable::from_name(var_name)?);
-    let suffix = &rest[end + 1..];
     if suffix.is_empty() || !suffix.starts_with(['\\', '/']) {
         return None;
     }
@@ -258,48 +232,43 @@ fn infer_path_variable(normalised: &str, raw: &str) -> Option<(String, String)> 
     }
     let raw_str = norm_raw.as_str();
     let suffix_norm = suffix.replace('/', "\\");
-    if raw_str.len() <= suffix_norm.len() {
+    let split = raw_str.len().checked_sub(suffix_norm.len())?;
+    if split == 0
+        || !raw_str.is_char_boundary(split)
+        || !raw_str.get(split..)?.eq_ignore_ascii_case(&suffix_norm)
+    {
         return None;
     }
-    let split = raw_str.len() - suffix_norm.len();
-    if !raw_str.is_char_boundary(split) {
-        return None;
-    }
-    if !raw_str[split..].eq_ignore_ascii_case(&suffix_norm) {
-        return None;
-    }
-    let root = &raw_str[..split];
+    let root = raw_str.get(..split)?;
     let root_candidate = if root.len() == 2 && root.ends_with(':') {
         format!("{root}\\")
     } else {
         root.to_owned()
     };
-    if palisade_core::path::normalize(&root_candidate).is_resolved() {
-        Some((canonical.to_owned(), root_candidate))
-    } else {
-        None
-    }
+    palisade_core::path::normalize(&root_candidate)
+        .is_resolved()
+        .then(|| (canonical.to_owned(), root_candidate))
 }
 
-/// Extracts explicit path variable bindings from `event.labels` under
-/// `var.<name>` or `path_var.<name>` (values separated by `;`).
 fn extract_label_variables(event: &Event, variables: &mut BTreeMap<String, Vec<String>>) {
     for (k, v) in event.labels.as_map() {
-        let key = k.as_str();
-        let Some(raw_name) = key
+        let Some(var) = k
+            .as_str()
             .strip_prefix("var.")
-            .or_else(|| key.strip_prefix("path_var."))
+            .or_else(|| k.as_str().strip_prefix("path_var."))
+            .and_then(PathVariable::from_name)
         else {
             continue;
         };
-        let Some(var) = PathVariable::from_name(raw_name) else {
-            continue;
-        };
         let canonical = canonical_var_name(var);
-        for part in v.as_str().split(';') {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() && palisade_core::path::normalize(trimmed).is_resolved() {
-                bind_variable(variables, canonical, trimmed.to_owned());
+        for part in v
+            .as_str()
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if palisade_core::path::normalize(part).is_resolved() {
+                bind_variable(variables, canonical, part.to_owned());
             }
         }
     }
@@ -332,7 +301,6 @@ const fn canonical_var_name(var: PathVariable) -> &'static str {
     }
 }
 
-/// The signers, only when every signer's verification result is known.
 fn signers(list: &[Signer]) -> Option<Vec<SnapshotSigner>> {
     if list.is_empty() {
         return None;
@@ -352,23 +320,19 @@ fn signers(list: &[Signer]) -> Option<Vec<SnapshotSigner>> {
                     )
                 });
             let status = signer_status(s.chain_valid, s.verification_error, catalog)?;
-            let leaf_thumbprint_sha256 = s
-                .leaf_thumbprint
-                .as_ref()
-                .filter(|t| t.as_bytes().len() == 32)
-                .map(ToString::to_string);
-            let leaf_thumbprint_sha1 = s
-                .leaf_thumbprint
-                .as_ref()
-                .filter(|t| t.as_bytes().len() == 20)
-                .map(ToString::to_string);
+            let tp = |n: usize| {
+                s.leaf_thumbprint
+                    .as_ref()
+                    .filter(|t| t.as_bytes().len() == n)
+                    .map(ToString::to_string)
+            };
             Some(SnapshotSigner {
                 status,
                 catalog,
                 publisher: s.publisher.as_ref().map(|p| p.as_str().to_owned()),
                 issuer: s.issuer.as_ref().map(|p| p.as_str().to_owned()),
-                leaf_thumbprint_sha256,
-                leaf_thumbprint_sha1,
+                leaf_thumbprint_sha256: tp(32),
+                leaf_thumbprint_sha1: tp(20),
                 leaf_tbs_hash: s.tbs_hash.as_ref().map(ToString::to_string),
                 timestamp: s.timestamp.map(|t| t.unix_micros().div_euclid(1_000_000)),
             })
@@ -402,9 +366,16 @@ fn signer_status(
     }
 }
 
+fn basename(path: Option<&str>) -> Option<String> {
+    path?
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn context(event: &Event) -> SnapshotContext {
-    let user = event.user.as_ref();
-    let process = event.process.as_ref();
+    let (user, process) = (event.user.as_ref(), event.process.as_ref());
     let text = |t: Option<&super::Name>| t.map(|n| n.as_str().to_owned());
 
     let user_sid = user
@@ -415,15 +386,11 @@ fn context(event: &Event) -> SnapshotContext {
         .as_deref()
         .map(|s| s.eq_ignore_ascii_case("S-1-5-18"));
     let user_is_service_account = user_sid.as_deref().and_then(|s| {
-        if s.eq_ignore_ascii_case("S-1-5-19")
+        (s.eq_ignore_ascii_case("S-1-5-19")
             || s.eq_ignore_ascii_case("S-1-5-20")
             || s.get(..9)
-                .is_some_and(|p| p.eq_ignore_ascii_case("S-1-5-80-"))
-        {
-            Some(true)
-        } else {
-            None
-        }
+                .is_some_and(|p| p.eq_ignore_ascii_case("S-1-5-80-")))
+        .then_some(true)
     });
     let user_is_elevated = user.and_then(|u| u.elevated).or_else(|| {
         process
@@ -434,88 +401,84 @@ fn context(event: &Event) -> SnapshotContext {
                 TokenElevationType::Default => None,
             })
     });
-    let user_integrity_level = process
-        .and_then(|p| p.integrity_level)
-        .map(|l| integrity_name(l).to_owned());
-
-    let user_groups = extract_principal_list_from_labels(event, "user.groups", "user_groups");
-    let user_primary_group = label_value(event, "user.primary_group")
-        .or_else(|| label_value(event, "user_primary_group"))
-        .filter(|s| is_sid_or_object_id(s))
-        .map(str::to_owned);
-
-    let device_groups = extract_device_groups(event);
-    let device_tags = extract_tags_from_labels(event);
-    let device_os_build = event
-        .host
-        .os_build
-        .as_ref()
-        .and_then(|b| parse_os_build(b.as_str()));
-
     let (session_type, session_is_remote, session_client_hostname, session_client_ip) =
         extract_session(user);
-
     let parent = process.and_then(|p| p.parent.as_deref());
     let parent_path = parent
         .and_then(|p| p.image_path_normalised.as_ref().or(p.image_path.as_ref()))
         .map(|p| p.as_str().to_owned());
-    let parent_file_name = parent_path
-        .as_deref()
-        .and_then(|p| p.rsplit(['\\', '/']).next())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let parent_hash_sha256 = parent.and_then(|p| p.hashes.sha256).map(|h| h.to_string());
-    let parent_publisher = parent.and_then(|p| {
-        p.signers
-            .as_slice()
-            .iter()
-            .find(|s| s.chain_valid == Some(true) && matches!(s.verification_error, None | Some(0)))
-            .and_then(|s| s.publisher.as_ref())
-            .map(|n| n.as_str().to_owned())
-    });
     let grandparent_path = process
         .and_then(|p| p.grandparent.as_ref())
         .and_then(|g| g.image_path.as_ref())
         .map(|p| p.as_str().to_owned());
-    let grandparent_file_name = grandparent_path
-        .as_deref()
-        .and_then(|p| p.rsplit(['\\', '/']).next())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
     SnapshotContext {
         user_sid,
-        user_account_name: user.and_then(|u| match (&u.domain, &u.name) {
-            (Some(d), Some(n)) => Some(format!("{}\\{}", d.as_str(), n.as_str())),
-            _ => None,
+        user_account_name: user.and_then(|u| {
+            Some(format!(
+                "{}\\{}",
+                u.domain.as_ref()?.as_str(),
+                u.name.as_ref()?.as_str()
+            ))
         }),
         user_upn: user.and_then(|u| text(u.upn.as_ref())),
-        user_groups,
-        user_primary_group,
+        user_groups: extract_principal_list_from_labels(event, "user.groups", "user_groups"),
+        user_primary_group: label_value(event, "user.primary_group")
+            .or_else(|| label_value(event, "user_primary_group"))
+            .filter(|s| is_sid_or_object_id(s))
+            .map(str::to_owned),
         user_is_admin: user.and_then(|u| u.is_admin),
         user_is_elevated,
         user_is_service_account,
         user_is_system,
-        user_integrity_level,
+        user_integrity_level: process
+            .and_then(|p| p.integrity_level)
+            .map(|l| integrity_name(l).to_owned()),
         device_hostname: text(event.host.name.as_ref()),
         device_fqdn: text(event.host.fqdn.as_ref()),
         device_domain: text(event.host.domain.as_ref()),
-        device_groups,
-        device_tags,
+        device_groups: if !event.host.groups.is_empty() {
+            parse_sid_or_object_id_list(event.host.groups.iter().map(super::Name::as_str))
+        } else {
+            extract_principal_list_from_labels(event, "device.groups", "device_groups")
+        },
+        device_tags: label_value(event, "device.tags")
+            .or_else(|| label_value(event, "device_tags"))
+            .and_then(|raw| {
+                let tags: Vec<String> = raw
+                    .split([',', ';'])
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                (!tags.is_empty()).then_some(tags)
+            }),
         device_os_version: text(event.host.os_build.as_ref().or(event.host.os.as_ref())),
-        device_os_build,
+        device_os_build: event
+            .host
+            .os_build
+            .as_ref()
+            .and_then(|b| b.as_str().split('.').next()?.trim().parse::<u32>().ok()),
         device_arch: text(event.host.arch.as_ref()),
         session_type,
         session_id: user.and_then(|u| u.session_id),
         session_client_hostname,
         session_client_ip,
         session_is_remote,
+        parent_file_name: basename(parent_path.as_deref()),
         parent_path,
-        parent_file_name,
-        parent_hash_sha256,
-        parent_publisher,
+        parent_hash_sha256: parent.and_then(|p| p.hashes.sha256).map(|h| h.to_string()),
+        parent_publisher: parent.and_then(|p| {
+            p.signers
+                .as_slice()
+                .iter()
+                .find(|s| {
+                    s.chain_valid == Some(true) && matches!(s.verification_error, None | Some(0))
+                })
+                .and_then(|s| s.publisher.as_ref())
+                .map(|n| n.as_str().to_owned())
+        }),
+        grandparent_file_name: basename(grandparent_path.as_deref()),
         grandparent_path,
-        grandparent_file_name,
         process_command_line: process
             .and_then(|p| p.cmdline.as_ref())
             .map(|c| c.as_str().to_owned()),
@@ -545,22 +508,20 @@ fn extract_session(
             TerminalSessionKind::Services => "service",
         };
         let remote = session.kind == TerminalSessionKind::RemoteDesktop;
-        let client_hostname = remote
-            .then(|| {
-                session
-                    .client_hostname
-                    .as_ref()
-                    .map(|n| n.as_str().to_owned())
-            })
-            .flatten();
-        let client_ip = remote
-            .then(|| session.client_ip.map(|ip| ip.0.to_string()))
-            .flatten();
         return (
             Some(kind.to_owned()),
             Some(remote),
-            client_hostname,
-            client_ip,
+            remote
+                .then(|| {
+                    session
+                        .client_hostname
+                        .as_ref()
+                        .map(|n| n.as_str().to_owned())
+                })
+                .flatten(),
+            remote
+                .then(|| session.client_ip.map(|ip| ip.0.to_string()))
+                .flatten(),
         );
     }
     if let Some(logon) = user.and_then(|u| u.logon_type) {
@@ -592,32 +553,21 @@ fn label_value<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
 
 fn extract_principal_list_from_labels(
     event: &Event,
-    primary_key: &str,
-    alt_key: &str,
+    primary: &str,
+    alt: &str,
 ) -> Option<Vec<String>> {
-    let raw = label_value(event, primary_key).or_else(|| label_value(event, alt_key))?;
-    parse_sid_or_object_id_list(raw.split([',', ';']))
+    parse_sid_or_object_id_list(
+        label_value(event, primary)
+            .or_else(|| label_value(event, alt))?
+            .split([',', ';']),
+    )
 }
 
-fn extract_device_groups(event: &Event) -> Option<Vec<String>> {
-    if !event.host.groups.is_empty() {
-        return parse_sid_or_object_id_list(event.host.groups.iter().map(super::Name::as_str));
-    }
-    extract_principal_list_from_labels(event, "device.groups", "device_groups")
-}
-
-/// Keeps a group list only when every entry is a SID or directory object ID
-/// (UUID), so display-name groups never turn into an incomplete list that
-/// could falsely satisfy `not_member_of`.
 fn parse_sid_or_object_id_list<'a>(
     items: impl IntoIterator<Item = &'a str>,
 ) -> Option<Vec<String>> {
     let mut out = Vec::new();
-    for raw in items {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    for trimmed in items.into_iter().map(str::trim).filter(|s| !s.is_empty()) {
         if !is_sid_or_object_id(trimmed) {
             return None;
         }
@@ -628,20 +578,4 @@ fn parse_sid_or_object_id_list<'a>(
 
 fn is_sid_or_object_id(s: &str) -> bool {
     s.parse::<super::Sid>().is_ok() || s.parse::<super::Guid>().is_ok()
-}
-
-fn extract_tags_from_labels(event: &Event) -> Option<Vec<String>> {
-    let raw = label_value(event, "device.tags").or_else(|| label_value(event, "device_tags"))?;
-    let tags: Vec<String> = raw
-        .split([',', ';'])
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .collect();
-    (!tags.is_empty()).then_some(tags)
-}
-
-fn parse_os_build(raw: &str) -> Option<u32> {
-    let head = raw.split('.').next()?.trim();
-    head.parse::<u32>().ok()
 }

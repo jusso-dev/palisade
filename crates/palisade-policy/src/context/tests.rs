@@ -3,95 +3,116 @@
 use proptest::prelude::*;
 
 use super::{
-    Date, DeviceContext, EvaluationContext, IntegrityLevel, NetworkContext, SessionContext,
-    SessionType, TimeContext, UserContext, Weekday, normalize_object_id, normalize_principal,
-    normalize_sid, parse_time_of_day,
+    Date, DeviceContext, EvaluationContext, IntegrityLevel, NetworkContext, Probe, Probes,
+    ProcessAncestor, ProcessContext, SessionContext, SessionType, TimeContext, UserContext,
+    Weekday, normalize_object_id, normalize_principal, normalize_sid, parse_time_of_day,
 };
 use crate::facts::{ObjectFacts, PathVariables};
-use crate::model::{ActionKind, Criterion, Field, FieldClass, Operator};
+use crate::model::{ActionKind, Cadence, CostClass, Criterion, Field, FieldClass, Operator};
 use crate::ops::{CompileErrorKind, CompiledCriterion, EvalContext, Note, Tri};
-
 use Tri::{Match, NoMatch, Unknown};
 
 const ADMINS: &str = "S-1-5-32-544";
 const USERS: &str = "S-1-5-32-545";
 const GROUP_ID: &str = "6F1C2A3B-4D5E-4F60-8A9B-0C1D2E3F4A5B";
 
-fn crit(field: Field, operator: Operator, values: &[&str]) -> Criterion {
-    Criterion::new(field, operator, values.iter().copied())
+fn s(v: &str) -> Option<String> {
+    Some(v.to_owned())
 }
-
-fn compile(field: Field, operator: Operator, values: &[&str]) -> CompiledCriterion {
-    CompiledCriterion::compile(&crit(field, operator, values))
-        .unwrap_or_else(|e| panic!("{field:?} {operator:?} {values:?}: {e:?}"))
+fn sv(vs: &[&str]) -> Option<Vec<String>> {
+    Some(vs.iter().map(|v| (*v).to_owned()).collect())
 }
-
-fn compile_err(field: Field, operator: Operator, values: &[&str]) -> CompileErrorKind {
-    match CompiledCriterion::compile(&crit(field, operator, values)) {
-        Ok(_) => panic!("{field:?} {operator:?} {values:?} compiled"),
+fn crit(f: Field, op: Operator, vals: &[&str]) -> Criterion {
+    Criterion::new(f, op, vals.iter().copied())
+}
+fn compile(f: Field, op: Operator, vals: &[&str]) -> CompiledCriterion {
+    CompiledCriterion::compile(&crit(f, op, vals))
+        .unwrap_or_else(|e| panic!("{f:?} {op:?} {vals:?}: {e:?}"))
+}
+fn compile_err(f: Field, op: Operator, vals: &[&str]) -> CompileErrorKind {
+    match CompiledCriterion::compile(&crit(f, op, vals)) {
+        Ok(_) => panic!("{f:?} {op:?} {vals:?} compiled"),
         Err(mut e) => e.remove(0).kind,
     }
 }
-
+fn assert_invalid(f: Field, op: Operator, vals: &[&str]) {
+    assert!(
+        matches!(compile_err(f, op, vals), CompileErrorKind::InvalidValue(_)),
+        "{f:?} {op:?} {vals:?}"
+    );
+}
 fn eval_in(c: &CompiledCriterion, context: &EvaluationContext, action: ActionKind) -> (Tri, bool) {
     let variables = PathVariables::new();
-    let ctx = EvalContext {
-        action,
-        variables: &variables,
-        context,
-    };
-    let e = c.eval(&ObjectFacts::new(), &ctx);
+    let e = c.eval(
+        &ObjectFacts::new(),
+        &EvalContext {
+            action,
+            variables: &variables,
+            context,
+        },
+    );
     (e.result, e.notes.contains(Note::FactMissing))
 }
-
-fn eval(c: &CompiledCriterion, context: &EvaluationContext) -> Tri {
-    eval_in(c, context, ActionKind::Deny).0
+fn eval(c: &CompiledCriterion, ctx: &EvaluationContext) -> Tri {
+    eval_in(c, ctx, ActionKind::Deny).0
+}
+fn check(f: Field, op: Operator, vals: &[&str], ctx: &EvaluationContext) -> Tri {
+    eval(&compile(f, op, vals), ctx)
+}
+fn with_full(f: impl FnOnce(&mut EvaluationContext)) -> EvaluationContext {
+    let mut ctx = full();
+    f(&mut ctx);
+    ctx
+}
+fn ancestor(path: &str, name: &str, ch: &str, publisher: &str) -> ProcessAncestor {
+    ProcessAncestor {
+        path: s(path),
+        file_name: s(name),
+        sha256: Some(ch.repeat(32)),
+        publisher: s(publisher),
+    }
 }
 
 /// A context with every fact collected.
 fn full() -> EvaluationContext {
     EvaluationContext {
         user: UserContext {
-            sid: Some("S-1-5-21-1004336348-1177238915-682003330-1001".to_owned()),
-            account_name: Some("EXAMPLE\\alice".to_owned()),
-            upn: Some("alice@example.org".to_owned()),
-            groups: Some(vec![
-                USERS.to_owned(),
-                "s-1-5-32-0544".to_owned(),
-                GROUP_ID.to_ascii_lowercase(),
-            ]),
-            primary_group: Some("S-1-5-21-1004336348-1177238915-682003330-513".to_owned()),
+            sid: s("S-1-5-21-1004336348-1177238915-682003330-1001"),
+            account_name: s("EXAMPLE\\alice"),
+            upn: s("alice@example.org"),
+            groups: sv(&[USERS, "s-1-5-32-0544", &GROUP_ID.to_ascii_lowercase()]),
+            primary_group: s("S-1-5-21-1004336348-1177238915-682003330-513"),
             is_admin: Some(true),
             is_elevated: Some(false),
             is_service_account: Some(false),
             is_system: Some(false),
             integrity_level: Some(IntegrityLevel::Medium),
-            dn: Some("CN=alice,OU=Accounts,OU=Finance,DC=corp,DC=example,DC=org".to_owned()),
+            dn: s("CN=alice,OU=Accounts,OU=Finance,DC=corp,DC=example,DC=org"),
         },
         device: DeviceContext {
-            hostname: Some("WS-0042".to_owned()),
-            fqdn: Some("ws-0042.corp.example.org".to_owned()),
-            domain: Some("corp.example.org".to_owned()),
-            netbios: Some("WS-0042".to_owned()),
-            ad_site: Some("Sydney".to_owned()),
-            groups: Some(vec!["S-1-5-21-1-2-3-4001".to_owned()]),
-            tags: Some(vec!["Finance".to_owned(), "env.prod".to_owned()]),
-            os_version: Some("10.0.22631.4460".to_owned()),
-            os_edition: Some("Enterprise".to_owned()),
-            arch: Some("x64".to_owned()),
+            hostname: s("WS-0042"),
+            fqdn: s("ws-0042.corp.example.org"),
+            domain: s("corp.example.org"),
+            netbios: s("WS-0042"),
+            ad_site: s("Sydney"),
+            groups: sv(&["S-1-5-21-1-2-3-4001"]),
+            tags: sv(&["Finance", "env.prod"]),
+            os_version: s("10.0.22631.4460"),
+            os_edition: s("Enterprise"),
+            arch: s("x64"),
             is_server: Some(false),
             is_domain_controller: Some(false),
             is_laptop: Some(true),
             is_vdi: Some(false),
             is_terminal_server: Some(false),
             os_build: Some(22631),
-            dn: Some("CN=WS-0042,OU=Workstations,DC=corp,DC=example,DC=org".to_owned()),
+            dn: s("CN=WS-0042,OU=Workstations,DC=corp,DC=example,DC=org"),
             boot_phase: None,
             containment_available: None,
         },
         session: SessionContext {
             session_type: Some(SessionType::Rdp),
-            client_hostname: Some("THIN-07".to_owned()),
+            client_hostname: s("THIN-07"),
             is_remote: Some(true),
             id: Some(3),
             client_ip: Some("192.168.10.25".parse().unwrap()),
@@ -102,105 +123,82 @@ fn full() -> EvaluationContext {
                 "fe80::1".parse().unwrap(),
             ]),
             macs: Some(vec![[0xaa, 0xbb, 0xcc, 0x01, 0x02, 0x03]]),
-            dns_suffixes: Some(vec!["corp.example.org".to_owned()]),
+            dns_suffixes: sv(&["corp.example.org"]),
             gateway_macs: Some(vec![[0xaa, 0xbb, 0xcc, 0xff, 0xff, 0x01]]),
             server_reachable: Some(true),
-            locations: Some(vec!["corporate".to_owned()]),
+            locations: sv(&["corporate"]),
         },
         time: TimeContext {
             weekday: Some(Weekday::Wed),
             minute_of_day: Some(9 * 60 + 30),
             date: Date::new(2026, 11, 25),
         },
-        probes: crate::context::Probes::default()
-            .with(
-                Field::EnvVar,
-                "BUILD",
-                None,
-                crate::context::Probe::Text("x".to_owned()),
-            )
-            .with(
-                Field::RegKey,
-                "HKLM\\Software\\X",
-                None,
-                crate::context::Probe::Present,
-            )
-            .with(
-                Field::RegValue,
-                "HKLM\\Software\\X",
-                None,
-                crate::context::Probe::Number(1),
-            )
-            .with(Field::FsFile, "C:\\x", None, crate::context::Probe::Absent)
-            .with(
-                Field::FsFolder,
-                "C:\\x",
-                None,
-                crate::context::Probe::Present,
+        probes: Probes::default()
+            .with(Field::EnvVar, "BUILD", None, Probe::Text("x".to_owned()))
+            .with(Field::RegKey, "HKLM\\Software\\X", None, Probe::Present)
+            .with(Field::RegValue, "HKLM\\Software\\X", None, Probe::Number(1))
+            .with(Field::FsFile, "C:\\x", None, Probe::Absent)
+            .with(Field::FsFolder, "C:\\x", None, Probe::Present),
+        process: ProcessContext {
+            parent: ancestor(
+                r"C:\Program Files\Acme\updater.exe",
+                "updater.exe",
+                "aa",
+                "Acme Corp",
             ),
-        process: crate::context::ProcessContext {
-            parent: crate::context::ProcessAncestor {
-                path: Some(r"C:\Program Files\Acme\updater.exe".to_owned()),
-                file_name: Some("updater.exe".to_owned()),
-                sha256: Some("aa".repeat(32)),
-                publisher: Some("Acme Corp".to_owned()),
-            },
-            grandparent: crate::context::ProcessAncestor {
-                path: Some(r"C:\Program Files\Acme\launcher.exe".to_owned()),
-                file_name: Some("launcher.exe".to_owned()),
-                sha256: Some("bb".repeat(32)),
-                publisher: Some("Acme Corp".to_owned()),
-            },
-            ..crate::context::ProcessContext::with_command_line("a.exe x")
+            grandparent: ancestor(
+                r"C:\Program Files\Acme\launcher.exe",
+                "launcher.exe",
+                "bb",
+                "Acme Corp",
+            ),
+            ..ProcessContext::with_command_line("a.exe x")
         },
         ..EvaluationContext::default()
     }
 }
 
-/// A valid criterion for each context field, with an operator that takes
-/// values where the field has any.
 fn sample(field: Field) -> Criterion {
-    let target = match field {
-        Field::EnvVar => "BUILD",
-        Field::RegKey | Field::RegValue => "HKLM\\Software\\X",
-        Field::FsFile | Field::FsFolder => "C:\\x",
-        _ => "",
-    };
+    use {FieldClass as C, Operator as O};
     if field.is_probe() {
-        let (operator, values): (Operator, &[&str]) = if field.class() == FieldClass::Presence {
-            (Operator::Exists, &[])
+        let target = match field {
+            Field::EnvVar => "BUILD",
+            Field::RegKey | Field::RegValue => "HKLM\\Software\\X",
+            _ => "C:\\x",
+        };
+        let (op, vals): (O, &[&str]) = if field.class() == C::Presence {
+            (O::Exists, &[])
         } else {
-            (Operator::Equals, &["x"])
+            (O::Equals, &["x"])
         };
         return Criterion {
             target: Some(target.to_owned()),
-            evaluate: (field.cost_class() == crate::model::CostClass::Cold)
-                .then_some(crate::model::Cadence::OncePerBoot),
-            ..crit(field, operator, values)
+            evaluate: (field.cost_class() == CostClass::Cold).then_some(Cadence::OncePerBoot),
+            ..crit(field, op, vals)
         };
     }
-    match field.class() {
-        FieldClass::Sid => crit(field, Operator::Equals, &[ADMINS]),
-        FieldClass::PrincipalSet => crit(field, Operator::MemberOf, &[ADMINS]),
-        FieldClass::TagSet => crit(field, Operator::MemberOf, &["finance"]),
-        FieldClass::Bool => crit(field, Operator::IsTrue, &[]),
-        FieldClass::SessionType => crit(field, Operator::Equals, &["console"]),
-        FieldClass::Version => crit(field, Operator::VersionGe, &["10.0"]),
-        FieldClass::Number => crit(field, Operator::Ge, &["1"]),
-        FieldClass::IntegrityLevel => crit(field, Operator::Ge, &["medium"]),
-        FieldClass::Date => crit(field, Operator::Ge, &["2026-01-01"]),
-        FieldClass::DistinguishedName => crit(field, Operator::Equals, &["DC=example,DC=org"]),
-        FieldClass::Ip => crit(field, Operator::IpInCidr, &["192.168.0.0/16"]),
-        FieldClass::IpSet => crit(field, Operator::IpInCidr, &["10.0.0.0/8"]),
-        FieldClass::MacSet => crit(field, Operator::MemberOf, &["aa:bb:cc:01:02:03"]),
-        FieldClass::NameSet => crit(field, Operator::MemberOf, &["x"]),
-        FieldClass::Weekday => crit(field, Operator::WeekdayIn, &["mon"]),
-        FieldClass::TimeOfDay => crit(field, Operator::TimeBetween, &["08:00", "17:00"]),
-        _ => crit(field, Operator::Equals, &["x"]),
-    }
+    let (op, vals): (O, &[&str]) = match field.class() {
+        C::Sid => (O::Equals, &[ADMINS]),
+        C::PrincipalSet => (O::MemberOf, &[ADMINS]),
+        C::TagSet => (O::MemberOf, &["finance"]),
+        C::Bool => (O::IsTrue, &[]),
+        C::SessionType => (O::Equals, &["console"]),
+        C::Version => (O::VersionGe, &["10.0"]),
+        C::Number => (O::Ge, &["1"]),
+        C::IntegrityLevel => (O::Ge, &["medium"]),
+        C::Date => (O::Ge, &["2026-01-01"]),
+        C::DistinguishedName => (O::Equals, &["DC=example,DC=org"]),
+        C::Ip => (O::IpInCidr, &["192.168.0.0/16"]),
+        C::IpSet => (O::IpInCidr, &["10.0.0.0/8"]),
+        C::MacSet => (O::MemberOf, &["aa:bb:cc:01:02:03"]),
+        C::NameSet => (O::MemberOf, &["x"]),
+        C::Weekday => (O::WeekdayIn, &["mon"]),
+        C::TimeOfDay => (O::TimeBetween, &["08:00", "17:00"]),
+        _ => (O::Equals, &["x"]),
+    };
+    crit(field, op, vals)
 }
 
-/// The negation of `sample`'s operator, where there is one.
 fn negated(c: &Criterion) -> Option<Criterion> {
     let operator = match c.operator {
         Operator::Equals => Operator::NotEquals,
@@ -217,42 +215,50 @@ fn negated(c: &Criterion) -> Option<Criterion> {
 }
 
 #[test]
-fn every_context_field_is_unknown_when_not_collected() {
-    let empty = EvaluationContext::new();
+fn every_context_field_is_unknown_and_ignores_object_facts() {
+    let (empty, collected) = (EvaluationContext::new(), full());
     let fields: Vec<Field> = Field::ALL.into_iter().filter(|f| f.is_context()).collect();
     assert_eq!(fields.len(), 55);
     for field in fields {
-        let c = sample(field);
-        for c in std::iter::once(c.clone()).chain(negated(&c)) {
+        let base = sample(field);
+        for c in std::iter::once(base.clone()).chain(negated(&base)) {
             let compiled = CompiledCriterion::compile(&c).unwrap();
             for action in [ActionKind::Allow, ActionKind::Deny, ActionKind::Audit] {
-                let (result, missing) = eval_in(&compiled, &empty, action);
-                assert_eq!(result, Unknown, "{field:?} {:?}", c.operator);
-                assert!(missing, "{field:?}");
+                assert_eq!(
+                    eval_in(&compiled, &empty, action),
+                    (Unknown, true),
+                    "{field:?} {:?}",
+                    c.operator
+                );
             }
-            // And every collected fact gives a definite answer.
             assert_ne!(
-                eval(&compiled, &full()),
+                eval(&compiled, &collected),
                 Unknown,
                 "{field:?} {:?}",
                 c.operator
             );
         }
     }
-}
-
-#[test]
-fn context_fields_never_read_object_facts() {
-    // An object fact recorded under a context field is ignored.
-    let facts = ObjectFacts::new().with(Field::DeviceHostname, "WS-0042");
-    assert_eq!(facts.get(Field::DeviceHostname), None);
+    assert_eq!(
+        ObjectFacts::new()
+            .with(Field::DeviceHostname, "WS-0042")
+            .get(Field::DeviceHostname),
+        None
+    );
     for field in Field::ALL {
         assert_eq!(field.is_context(), field.strength().is_none(), "{field:?}");
+        let expected_cost = match field {
+            Field::EnvVar | Field::RegKey | Field::RegValue => CostClass::Warm,
+            Field::FsFile | Field::FsFolder => CostClass::Cold,
+            _ => CostClass::Hot,
+        };
+        assert_eq!(field.cost_class(), expected_cost, "{field:?}");
     }
+    assert!(CostClass::Hot < CostClass::Warm && CostClass::Warm < CostClass::Cold);
 }
 
 #[test]
-fn sids_compare_in_canonical_form() {
+fn sids_and_object_ids_canonicalise() {
     for (raw, canonical) in [
         ("S-1-5-32-544", Some("S-1-5-32-544")),
         ("s-1-5-32-544", Some("S-1-5-32-544")),
@@ -274,7 +280,6 @@ fn sids_compare_in_canonical_form() {
             Some("S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15"),
         ),
         ("S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15-16", None),
-        // Leading zeros never count towards the 10 significant digits.
         (
             "S-1-5-21-01004336348-1177238915-682003330-513",
             Some("S-1-5-21-1004336348-1177238915-682003330-513"),
@@ -284,7 +289,6 @@ fn sids_compare_in_canonical_form() {
         ("S-1-5-000", Some("S-1-5-0")),
         ("S-1-5-04294967295", Some("S-1-5-4294967295")),
         ("S-1-5-14294967295", None),
-        // A 48-bit authority of 2^32 or more stays in hex, lowercase.
         ("S-1-0x000100000000-1", Some("S-1-0x000100000000-1")),
         ("s-1-0XFFFFFFFFFFFF-7", Some("S-1-0xffffffffffff-7")),
         ("S-1-0x0000FFFFFFFF-1", Some("S-1-4294967295-1")),
@@ -293,47 +297,42 @@ fn sids_compare_in_canonical_form() {
         ("", None),
     ] {
         assert_eq!(normalize_sid(raw).as_deref(), canonical, "{raw}");
-        // The canonical form is canonical.
         if let Some(c) = canonical {
             assert_eq!(normalize_sid(c).as_deref(), Some(c), "{c}");
         }
     }
-    let c = compile(
-        Field::UserPrimaryGroup,
-        Operator::Equals,
-        &["s-1-5-21-1004336348-1177238915-682003330-0513"],
+    let ctx = full();
+    assert_eq!(
+        check(
+            Field::UserPrimaryGroup,
+            Operator::Equals,
+            &["s-1-5-21-1004336348-1177238915-682003330-0513"],
+            &ctx
+        ),
+        Match
     );
-    assert_eq!(eval(&c, &full()), Match);
-    let c = compile(Field::UserSid, Operator::NotEquals, &["S-1-5-18"]);
-    assert_eq!(eval(&c, &full()), Match);
-    // A fact that is not a SID is unknown, never a mismatch.
-    let mut odd = full();
-    odd.user.sid = Some("alice".to_owned());
-    let compiled = compile(Field::UserSid, Operator::NotEquals, &["S-1-5-18"]);
-    let variables = PathVariables::new();
-    let e = compiled.eval(
+    assert_eq!(
+        check(Field::UserSid, Operator::NotEquals, &["S-1-5-18"], &ctx),
+        Match
+    );
+    let odd = with_full(|c| c.user.sid = s("alice"));
+    let vars = PathVariables::new();
+    let e = compile(Field::UserSid, Operator::NotEquals, &["S-1-5-18"]).eval(
         &ObjectFacts::new(),
         &EvalContext {
             action: ActionKind::Deny,
-            variables: &variables,
+            variables: &vars,
             context: &odd,
         },
     );
     assert_eq!(e.result, Unknown);
     assert!(e.notes.contains(Note::FactMalformed));
-    // Values must be SIDs.
-    assert!(matches!(
-        compile_err(
-            Field::UserSid,
-            Operator::Equals,
-            &["BUILTIN\\Administrators"]
-        ),
-        CompileErrorKind::InvalidValue(_)
-    ));
-}
+    assert_invalid(
+        Field::UserSid,
+        Operator::Equals,
+        &["BUILTIN\\Administrators"],
+    );
 
-#[test]
-fn object_ids_are_guids_in_any_case() {
     assert_eq!(
         normalize_object_id(GROUP_ID).as_deref(),
         Some("6f1c2a3b-4d5e-4f60-8a9b-0c1d2e3f4a5b")
@@ -350,349 +349,249 @@ fn object_ids_are_guids_in_any_case() {
 }
 
 #[test]
-fn group_membership() {
+fn group_membership_and_set_operators() {
+    use {Field as F, Operator as O};
     let ctx = full();
-    for (operator, values, expected) in [
-        // The fact holds `s-1-5-32-0544`, the same SID.
-        (Operator::MemberOf, vec![ADMINS], Match),
-        (Operator::MemberOf, vec!["S-1-5-32-551", USERS], Match),
-        (Operator::MemberOf, vec!["S-1-5-32-551"], NoMatch),
-        (Operator::MemberOf, vec![GROUP_ID], Match),
-        (Operator::NotMemberOf, vec![ADMINS], NoMatch),
-        // Neither value: every value must be absent.
+    let cases: &[(F, O, &[&str], Tri)] = &[
+        (F::UserGroups, O::MemberOf, &[ADMINS], Match),
+        (F::UserGroups, O::MemberOf, &["S-1-5-32-551", USERS], Match),
+        (F::UserGroups, O::MemberOf, &["S-1-5-32-551"], NoMatch),
+        (F::UserGroups, O::MemberOf, &[GROUP_ID], Match),
+        (F::UserGroups, O::NotMemberOf, &[ADMINS], NoMatch),
         (
-            Operator::NotMemberOf,
-            vec!["S-1-5-32-551", "S-1-5-32-552"],
+            F::UserGroups,
+            O::NotMemberOf,
+            &["S-1-5-32-551", "S-1-5-32-552"],
             Match,
         ),
-        (Operator::NotMemberOf, vec!["S-1-5-32-551", USERS], NoMatch),
-    ] {
-        let c = compile(Field::UserGroups, operator, &values);
-        assert_eq!(eval(&c, &ctx), expected, "{operator:?} {values:?}");
-    }
-    // A known empty set holds nothing.
-    let mut none = full();
-    none.user.groups = Some(Vec::new());
-    assert_eq!(
-        eval(
-            &compile(Field::UserGroups, Operator::MemberOf, &[ADMINS]),
-            &none
+        (
+            F::UserGroups,
+            O::NotMemberOf,
+            &["S-1-5-32-551", USERS],
+            NoMatch,
         ),
+        (F::UserGroups, O::AnyOf, &["S-1-5-32-551", USERS], Match),
+        (F::UserGroups, O::AnyOf, &["S-1-5-32-551"], NoMatch),
+        (F::UserGroups, O::AllOf, &[ADMINS, USERS], Match),
+        (F::UserGroups, O::AllOf, &[ADMINS, "S-1-5-32-551"], NoMatch),
+        (F::UserGroups, O::AllOf, &[GROUP_ID, USERS], Match),
+        (
+            F::DeviceGroups,
+            O::MemberOf,
+            &["S-1-5-21-1-2-3-4001"],
+            Match,
+        ),
+        (F::DeviceTags, O::MemberOf, &["FINANCE"], Match),
+        (F::DeviceTags, O::MemberOf, &["lab"], NoMatch),
+        (F::DeviceTags, O::NotMemberOf, &["lab"], Match),
+        (F::DeviceTags, O::AllOf, &["finance", "ENV.PROD"], Match),
+        (F::DeviceTags, O::AllOf, &["finance", "lab"], NoMatch),
+        (F::NetDnsSuffix, O::AnyOf, &["CORP.example.org"], Match),
+        (F::NetLocation, O::MemberOf, &["corporate"], Match),
+        (
+            F::NetLocation,
+            O::NotMemberOf,
+            &["offline", "remote"],
+            Match,
+        ),
+    ];
+    for &(f, op, vals, exp) in cases {
+        assert_eq!(check(f, op, vals, &ctx), exp, "{f:?} {op:?} {vals:?}");
+    }
+    let mut cs = crit(F::DeviceTags, O::MemberOf, &["FINANCE"]);
+    cs.case_sensitive = Some(true);
+    assert_eq!(
+        eval(&CompiledCriterion::compile(&cs).unwrap(), &ctx),
         NoMatch
     );
+    let none = with_full(|c| c.user.groups = Some(Vec::new()));
     assert_eq!(
-        eval(
-            &compile(Field::UserGroups, Operator::NotMemberOf, &[ADMINS]),
-            &none
+        (
+            check(F::UserGroups, O::MemberOf, &[ADMINS], &none),
+            check(F::UserGroups, O::NotMemberOf, &[ADMINS], &none)
         ),
-        Match
+        (NoMatch, Match)
     );
-    // A member that is neither a SID nor an object ID is unknown, so it
-    // cannot make `not_member_of` match; a readable member still decides.
-    let mut junk = full();
-    junk.user.groups = Some(vec!["Administrators".to_owned()]);
-    let member = compile(Field::UserGroups, Operator::MemberOf, &[ADMINS]);
-    let not_member = compile(Field::UserGroups, Operator::NotMemberOf, &[ADMINS]);
-    assert_eq!(eval(&member, &junk), Unknown);
-    assert_eq!(eval(&not_member, &junk), Unknown);
-    junk.user.groups = Some(vec!["Administrators".to_owned(), ADMINS.to_owned()]);
-    assert_eq!(eval(&member, &junk), Match);
-    assert_eq!(eval(&not_member, &junk), NoMatch);
-    // Device groups work the same way.
-    let c = compile(
-        Field::DeviceGroups,
-        Operator::MemberOf,
-        &["S-1-5-21-1-2-3-4001"],
+    let (member, not_member) = (
+        compile(F::UserGroups, O::MemberOf, &[ADMINS]),
+        compile(F::UserGroups, O::NotMemberOf, &[ADMINS]),
     );
-    assert_eq!(eval(&c, &ctx), Match);
-    // Values must be SIDs or object IDs, and names are rejected.
-    assert!(matches!(
-        compile_err(Field::UserGroups, Operator::MemberOf, &["Domain Admins"]),
-        CompileErrorKind::InvalidValue(_)
-    ));
+    let mut junk = with_full(|c| c.user.groups = sv(&["Administrators"]));
+    assert_eq!(
+        (eval(&member, &junk), eval(&not_member, &junk)),
+        (Unknown, Unknown)
+    );
+    junk.user.groups = sv(&["Administrators", ADMINS]);
+    assert_eq!(
+        (eval(&member, &junk), eval(&not_member, &junk)),
+        (Match, NoMatch)
+    );
+    assert_eq!(
+        (
+            check(F::UserGroups, O::AllOf, &[ADMINS], &junk),
+            check(F::UserGroups, O::AllOf, &[ADMINS, USERS], &junk)
+        ),
+        (Match, Unknown)
+    );
+    assert_invalid(F::UserGroups, O::MemberOf, &["Domain Admins"]);
 }
 
 #[test]
-fn tags_fold_case_unless_asked() {
+fn principal_bool_session_and_device_facts() {
+    use {Field as F, Operator as O};
     let ctx = full();
-    assert_eq!(
-        eval(
-            &compile(Field::DeviceTags, Operator::MemberOf, &["FINANCE"]),
-            &ctx
+    let cases: &[(F, O, &[&str], Tri)] = &[
+        (F::UserName, O::Equals, &["example\\ALICE"], Match),
+        (F::UserName, O::Equals, &["Alice@Example.org"], Match),
+        (F::UserName, O::Equals, &["EXAMPLE\\bob"], NoMatch),
+        (F::UserName, O::EndsWith, &["@example.org"], Match),
+        (F::UserName, O::Wildcard, &["EXAMPLE\\*"], Match),
+        (F::UserName, O::NotEquals, &["EXAMPLE\\alice"], NoMatch),
+        (F::UserName, O::NotEquals, &["EXAMPLE\\bob"], Match),
+        (F::UserIsAdmin, O::IsTrue, &[], Match),
+        (F::UserIsAdmin, O::IsFalse, &[], NoMatch),
+        (F::UserIsElevated, O::IsTrue, &[], NoMatch),
+        (F::UserIsElevated, O::IsFalse, &[], Match),
+        (F::DeviceIsLaptop, O::IsTrue, &[], Match),
+        (F::SessionIsRemote, O::IsFalse, &[], NoMatch),
+        (F::SessionType, O::Equals, &["console", "rdp"], Match),
+        (F::SessionType, O::NotEquals, &["rdp"], NoMatch),
+        (F::SessionType, O::NotEquals, &["console"], Match),
+        (F::DeviceHostname, O::Wildcard, &["ws-*"], Match),
+        (F::DeviceHostname, O::Regex, &["WS-[0-9]{4}"], Match),
+        (F::DeviceFqdn, O::EndsWith, &[".corp.example.org"], Match),
+        (F::DeviceDomain, O::Equals, &["CORP.EXAMPLE.ORG"], Match),
+        (F::DeviceNetbios, O::NotEquals, &["WS-0042"], NoMatch),
+        (F::DeviceAdSite, O::Equals, &["Melbourne"], NoMatch),
+        (F::DeviceOsEdition, O::Contains, &["enter"], Match),
+        (F::DeviceArch, O::Equals, &["arm64"], NoMatch),
+        (F::DeviceOsVersion, O::VersionGe, &["10.0.22000"], Match),
+        (
+            F::DeviceOsVersion,
+            O::VersionBetween,
+            &["10.0", "10.0.19045.9999"],
+            NoMatch,
         ),
-        Match
-    );
-    assert_eq!(
-        eval(
-            &compile(Field::DeviceTags, Operator::MemberOf, &["lab"]),
-            &ctx
-        ),
-        NoMatch
-    );
-    assert_eq!(
-        eval(
-            &compile(Field::DeviceTags, Operator::NotMemberOf, &["lab"]),
-            &ctx
-        ),
-        Match
-    );
-    let mut c = crit(Field::DeviceTags, Operator::MemberOf, &["FINANCE"]);
-    c.case_sensitive = Some(true);
-    let compiled = CompiledCriterion::compile(&c).unwrap();
-    assert_eq!(eval(&compiled, &ctx), NoMatch);
-}
-
-#[test]
-fn user_name_matches_either_form() {
-    let ctx = full();
-    for (operator, value, expected) in [
-        (Operator::Equals, "example\\ALICE", Match),
-        (Operator::Equals, "Alice@Example.org", Match),
-        (Operator::Equals, "EXAMPLE\\bob", NoMatch),
-        (Operator::EndsWith, "@example.org", Match),
-        (Operator::Wildcard, "EXAMPLE\\*", Match),
-        (Operator::NotEquals, "EXAMPLE\\alice", NoMatch),
-        (Operator::NotEquals, "EXAMPLE\\bob", Match),
-    ] {
-        let c = compile(Field::UserName, operator, &[value]);
-        assert_eq!(eval(&c, &ctx), expected, "{operator:?} {value}");
+        (F::DeviceOsVersion, O::Equals, &["10.0.22631.4460"], Match),
+        (F::SessionClientHostname, O::StartsWith, &["thin-"], Match),
+        (F::NetConnectedToServer, O::IsTrue, &[], Match),
+    ];
+    for &(f, op, vals, exp) in cases {
+        assert_eq!(check(f, op, vals, &ctx), exp, "{f:?} {op:?} {vals:?}");
     }
-    // With one form missing, a negative test cannot be satisfied: the
-    // missing form might be the excluded name.
-    let mut account_only = full();
-    account_only.user.upn = None;
-    let c = compile(Field::UserName, Operator::NotEquals, &["bob@example.org"]);
+    let acct_only = with_full(|c| c.user.upn = None);
     assert_eq!(
-        eval_in(&c, &account_only, ActionKind::Deny),
+        eval_in(
+            &compile(F::UserName, O::NotEquals, &["bob@example.org"]),
+            &acct_only,
+            ActionKind::Deny
+        ),
         (Unknown, true)
     );
-    let c = compile(Field::UserName, Operator::Equals, &["EXAMPLE\\alice"]);
-    // The account name decides, so the missing form is not even looked at.
-    assert_eq!(eval_in(&c, &account_only, ActionKind::Deny), (Match, false));
-    // Regular expressions are not allowed on principal names (#32).
     assert_eq!(
-        compile_err(Field::UserName, Operator::Regex, &["EXAMPLE\\\\.*"]),
+        eval_in(
+            &compile(F::UserName, O::Equals, &["EXAMPLE\\alice"]),
+            &acct_only,
+            ActionKind::Deny
+        ),
+        (Match, false)
+    );
+    assert_eq!(
+        compile_err(F::UserName, O::Regex, &["EXAMPLE\\\\.*"]),
         CompileErrorKind::OperatorFieldMismatch
     );
     assert_eq!(
-        compile_err(Field::UserName, Operator::NotRegex, &["x"]),
+        compile_err(F::UserName, O::NotRegex, &["x"]),
         CompileErrorKind::OperatorFieldMismatch
     );
-}
-
-#[test]
-fn yes_or_no_facts() {
-    let ctx = full();
-    for (field, operator, expected) in [
-        (Field::UserIsAdmin, Operator::IsTrue, Match),
-        (Field::UserIsAdmin, Operator::IsFalse, NoMatch),
-        (Field::UserIsElevated, Operator::IsTrue, NoMatch),
-        (Field::UserIsElevated, Operator::IsFalse, Match),
-        (Field::DeviceIsLaptop, Operator::IsTrue, Match),
-        (Field::SessionIsRemote, Operator::IsFalse, NoMatch),
-    ] {
-        assert_eq!(
-            eval(&compile(field, operator, &[]), &ctx),
-            expected,
-            "{field:?} {operator:?}"
-        );
-    }
-    // They take no values.
     assert_eq!(
-        compile_err(Field::UserIsAdmin, Operator::IsTrue, &["true"]),
+        compile_err(F::UserIsAdmin, O::IsTrue, &["true"]),
         CompileErrorKind::ValueCount
     );
     assert_eq!(
-        compile_err(Field::UserIsAdmin, Operator::Equals, &["true"]),
+        compile_err(F::UserIsAdmin, O::Equals, &["true"]),
         CompileErrorKind::OperatorFieldMismatch
     );
-}
-
-#[test]
-fn session_type_names() {
-    let ctx = full();
+    assert_invalid(F::SessionType, O::Equals, &["RDP"]);
     assert_eq!(
-        eval(
-            &compile(Field::SessionType, Operator::Equals, &["console", "rdp"]),
-            &ctx
+        check(
+            F::DeviceOsVersion,
+            O::VersionGe,
+            &["10.0"],
+            &with_full(|c| c.device.os_version = s("unknown"))
         ),
-        Match
+        Unknown
     );
     assert_eq!(
-        eval(
-            &compile(Field::SessionType, Operator::NotEquals, &["rdp"]),
-            &ctx
+        check(
+            F::NetConnectedToServer,
+            O::IsTrue,
+            &[],
+            &with_full(|c| c.network.server_reachable = Some(false))
         ),
         NoMatch
-    );
-    assert_eq!(
-        eval(
-            &compile(Field::SessionType, Operator::NotEquals, &["console"]),
-            &ctx
-        ),
-        Match
     );
     for t in SessionType::ALL {
         assert_eq!(SessionType::from_name(t.as_str()), Some(t));
     }
-    // Names are exact.
-    assert!(matches!(
-        compile_err(Field::SessionType, Operator::Equals, &["RDP"]),
-        CompileErrorKind::InvalidValue(_)
-    ));
-}
-
-#[test]
-fn device_text_and_version_facts() {
-    let ctx = full();
-    for (field, operator, values, expected) in [
-        (
-            Field::DeviceHostname,
-            Operator::Wildcard,
-            vec!["ws-*"],
-            Match,
-        ),
-        (
-            Field::DeviceHostname,
-            Operator::Regex,
-            vec!["WS-[0-9]{4}"],
-            Match,
-        ),
-        (
-            Field::DeviceFqdn,
-            Operator::EndsWith,
-            vec![".corp.example.org"],
-            Match,
-        ),
-        (
-            Field::DeviceDomain,
-            Operator::Equals,
-            vec!["CORP.EXAMPLE.ORG"],
-            Match,
-        ),
-        (
-            Field::DeviceNetbios,
-            Operator::NotEquals,
-            vec!["WS-0042"],
-            NoMatch,
-        ),
-        (
-            Field::DeviceAdSite,
-            Operator::Equals,
-            vec!["Melbourne"],
-            NoMatch,
-        ),
-        (
-            Field::DeviceOsEdition,
-            Operator::Contains,
-            vec!["enter"],
-            Match,
-        ),
-        (Field::DeviceArch, Operator::Equals, vec!["arm64"], NoMatch),
-        (
-            Field::DeviceOsVersion,
-            Operator::VersionGe,
-            vec!["10.0.22000"],
-            Match,
-        ),
-        (
-            Field::DeviceOsVersion,
-            Operator::VersionBetween,
-            vec!["10.0", "10.0.19045.9999"],
-            NoMatch,
-        ),
-        (
-            Field::DeviceOsVersion,
-            Operator::Equals,
-            vec!["10.0.22631.4460"],
-            Match,
-        ),
-        (
-            Field::SessionClientHostname,
-            Operator::StartsWith,
-            vec!["thin-"],
-            Match,
-        ),
-    ] {
-        let c = compile(field, operator, &values);
-        assert_eq!(
-            eval(&c, &ctx),
-            expected,
-            "{field:?} {operator:?} {values:?}"
-        );
+    for l in IntegrityLevel::ALL {
+        assert_eq!(IntegrityLevel::from_name(l.as_str()), Some(l));
     }
-    let mut odd = full();
-    odd.device.os_version = Some("unknown".to_owned());
-    let c = compile(Field::DeviceOsVersion, Operator::VersionGe, &["10.0"]);
-    assert_eq!(eval(&c, &odd), Unknown);
+    for d in Weekday::ALL {
+        assert_eq!(Weekday::from_name(d.as_str()), Some(d));
+    }
+    assert_eq!(EvaluationContext::EMPTY, EvaluationContext::new());
 }
 
 #[test]
 fn context_compatibility_table() {
+    use {FieldClass as C, Operator as O};
     for field in Field::ALL.into_iter().filter(|f| f.is_context()) {
         let class = field.class();
-        for op in Operator::ALL {
+        for op in O::ALL {
             let expected = match class {
-                FieldClass::Sid | FieldClass::SessionType => {
-                    matches!(op, Operator::Equals | Operator::NotEquals)
+                C::Sid | C::SessionType | C::DistinguishedName => {
+                    matches!(op, O::Equals | O::NotEquals)
                 }
-                FieldClass::PrincipalSet
-                | FieldClass::TagSet
-                | FieldClass::NameSet
-                | FieldClass::MacSet => matches!(
-                    op,
-                    Operator::MemberOf | Operator::NotMemberOf | Operator::AnyOf | Operator::AllOf
-                ),
-                FieldClass::Number | FieldClass::IntegrityLevel => op.is_ordered(),
-                FieldClass::Date => op.is_ordered() || op == Operator::DateBetween,
-                FieldClass::DistinguishedName => {
-                    matches!(op, Operator::Equals | Operator::NotEquals)
+                C::PrincipalSet | C::TagSet | C::NameSet | C::MacSet => {
+                    matches!(op, O::MemberOf | O::NotMemberOf | O::AnyOf | O::AllOf)
                 }
-                FieldClass::Ip => {
-                    op.is_network() || matches!(op, Operator::Equals | Operator::NotEquals)
-                }
-                FieldClass::IpSet => op.is_network() || op.is_set(),
-                FieldClass::Weekday => op == Operator::WeekdayIn,
-                FieldClass::TimeOfDay => op == Operator::TimeBetween,
-                FieldClass::Bool => matches!(op, Operator::IsTrue | Operator::IsFalse),
-                FieldClass::PrincipalName => op.is_text() && !op.is_regex(),
-                FieldClass::Text => op.is_text(),
-                FieldClass::Version => {
-                    op.is_version() || matches!(op, Operator::Equals | Operator::NotEquals)
-                }
-                // Probed facts (#329).
-                FieldClass::Presence => matches!(op, Operator::Exists | Operator::NotExists),
-                FieldClass::ProbeValue => {
-                    op.is_text()
-                        || op.is_ordered()
-                        || matches!(op, Operator::Exists | Operator::NotExists)
+                C::Number | C::IntegrityLevel => op.is_ordered(),
+                C::Date => op.is_ordered() || op == O::DateBetween,
+                C::Ip => op.is_network() || matches!(op, O::Equals | O::NotEquals),
+                C::IpSet => op.is_network() || op.is_set(),
+                C::Weekday => op == O::WeekdayIn,
+                C::TimeOfDay => op == O::TimeBetween,
+                C::Bool => matches!(op, O::IsTrue | O::IsFalse),
+                C::PrincipalName => op.is_text() && !op.is_regex(),
+                C::Text => op.is_text(),
+                C::Version => op.is_version() || matches!(op, O::Equals | O::NotEquals),
+                C::Presence => matches!(op, O::Exists | O::NotExists),
+                C::ProbeValue => {
+                    op.is_text() || op.is_ordered() || matches!(op, O::Exists | O::NotExists)
                 }
                 other => panic!("{field:?} has identity class {other:?}"),
             };
             assert_eq!(op.applies_to(class), expected, "{field:?} {op:?}");
         }
     }
-    // The set, yes-or-no, ordered, network and time operators apply to no
-    // identity field, except the set operators to `signer.eku` (#31), the
-    // ordered ones to `meta.file_size` and the yes-or-no ones to
-    // `meta.is_dotnet` and the yes-or-no `path.*` facts (#328).
     for field in Field::ALL
         .into_iter()
         .filter(|f| !f.is_context() && *f != Field::SignerEku)
     {
-        for op in Operator::ALL.into_iter().filter(|op| {
+        for op in O::ALL.into_iter().filter(|op| {
             op.is_set()
                 || op.is_ordered()
                 || op.is_network()
                 || matches!(
                     op,
-                    Operator::IsTrue
-                        | Operator::IsFalse
-                        | Operator::Exists
-                        | Operator::NotExists
-                        | Operator::WeekdayIn
-                        | Operator::TimeBetween
-                        | Operator::DateBetween
+                    O::IsTrue
+                        | O::IsFalse
+                        | O::Exists
+                        | O::NotExists
+                        | O::WeekdayIn
+                        | O::TimeBetween
+                        | O::DateBetween
                 )
         }) {
             let expected = match field {
@@ -700,7 +599,7 @@ fn context_compatibility_table() {
                 Field::MetaIsDotnet
                 | Field::PathIsUnc
                 | Field::PathIsAds
-                | Field::PathUserCanChangeAcl => matches!(op, Operator::IsTrue | Operator::IsFalse),
+                | Field::PathUserCanChangeAcl => matches!(op, O::IsTrue | O::IsFalse),
                 _ => false,
             };
             assert_eq!(op.applies_to(field.class()), expected, "{field:?} {op:?}");
@@ -726,14 +625,11 @@ proptest! {
             format!("0x{authority:012x}")
         };
         let mut raw = format!("{}-1-{authority}", if lower { "s" } else { "S" });
-        for sub in &subs {
-            raw.push_str(&format!("-{pad}{sub}"));
-        }
+        for sub in &subs { raw.push_str(&format!("-{pad}{sub}")); }
         let once = normalize_sid(&raw);
         prop_assert!(once.is_some(), "{}", raw);
         let once = once.unwrap();
         prop_assert_eq!(normalize_sid(&once), Some(once.clone()));
-        // Every sub-authority survives, without its leading zeros.
         let tail: Vec<String> = subs.iter().map(u32::to_string).collect();
         prop_assert!(once.ends_with(&format!("-{}", tail.join("-"))), "{}", once);
     }
@@ -746,368 +642,208 @@ proptest! {
     }
 }
 
-/// One row per new operator on its context field: match, no match, and
-/// unknown when the fact was not collected, with several values.
 #[test]
-fn numeric_level_date_operators() {
-    let ctx = full();
-    for (field, operator, values, expected) in [
+fn numeric_level_date_network_and_ordered_operators() {
+    use {Field as F, Operator as O};
+    let (ctx, empty) = (full(), EvaluationContext::new());
+    let cases: &[(F, O, &[&str], Tri)] = &[
+        (F::DeviceOsBuild, O::Eq, &["19045", "22631"], Match),
+        (F::DeviceOsBuild, O::Ne, &["19045", "22631"], NoMatch),
+        (F::DeviceOsBuild, O::Ne, &["19045", "22000"], Match),
+        (F::DeviceOsBuild, O::Gt, &["22631"], NoMatch),
+        (F::DeviceOsBuild, O::Ge, &["22631"], Match),
+        (F::DeviceOsBuild, O::Lt, &["22632"], Match),
+        (F::DeviceOsBuild, O::Le, &["22630"], NoMatch),
+        (F::DeviceOsBuild, O::Between, &["22000", "22631"], Match),
+        (F::DeviceOsBuild, O::Between, &["22632", "30000"], NoMatch),
+        (F::SessionId, O::Eq, &["0", "3"], Match),
+        (F::UserIntegrityLevel, O::Ge, &["medium"], Match),
+        (F::UserIntegrityLevel, O::Ge, &["high"], NoMatch),
+        (F::UserIntegrityLevel, O::Lt, &["high"], Match),
         (
-            Field::DeviceOsBuild,
-            Operator::Eq,
-            vec!["19045", "22631"],
+            F::UserIntegrityLevel,
+            O::Between,
+            &["low", "medium_plus"],
+            Match,
+        ),
+        (F::TimeDate, O::Ge, &["2026-11-25"], Match),
+        (F::TimeDate, O::Gt, &["2026-11-25"], NoMatch),
+        (
+            F::TimeDate,
+            O::DateBetween,
+            &["2026-11-01", "2026-11-30"],
             Match,
         ),
         (
-            Field::DeviceOsBuild,
-            Operator::Ne,
-            vec!["19045", "22631"],
+            F::TimeDate,
+            O::DateBetween,
+            &["2026-12-01", "2026-12-31"],
             NoMatch,
         ),
         (
-            Field::DeviceOsBuild,
-            Operator::Ne,
-            vec!["19045", "22000"],
+            F::SessionClientIp,
+            O::IpInCidr,
+            &["10.0.0.0/8", "192.168.0.0/16"],
             Match,
         ),
-        (Field::DeviceOsBuild, Operator::Gt, vec!["22631"], NoMatch),
-        (Field::DeviceOsBuild, Operator::Ge, vec!["22631"], Match),
-        (Field::DeviceOsBuild, Operator::Lt, vec!["22632"], Match),
-        (Field::DeviceOsBuild, Operator::Le, vec!["22630"], NoMatch),
+        (F::SessionClientIp, O::IpInCidr, &["10.0.0.0/8"], NoMatch),
         (
-            Field::DeviceOsBuild,
-            Operator::Between,
-            vec!["22000", "22631"],
+            F::SessionClientIp,
+            O::IpBetween,
+            &["192.168.10.20-30"],
             Match,
         ),
         (
-            Field::DeviceOsBuild,
-            Operator::Between,
-            vec!["22632", "30000"],
+            F::SessionClientIp,
+            O::IpBetween,
+            &["192.168.10.26-30"],
             NoMatch,
         ),
-        (Field::SessionId, Operator::Eq, vec!["0", "3"], Match),
+        (F::SessionClientIp, O::IpWildcard, &["192.168.*.*"], Match),
+        (F::SessionClientIp, O::IpWildcard, &["10.*.*.*"], NoMatch),
         (
-            Field::UserIntegrityLevel,
-            Operator::Ge,
-            vec!["medium"],
+            F::SessionClientIp,
+            O::Equals,
+            &["::ffff:192.168.10.25"],
             Match,
         ),
         (
-            Field::UserIntegrityLevel,
-            Operator::Ge,
-            vec!["high"],
+            F::SessionClientIp,
+            O::NotEquals,
+            &["192.168.10.25"],
             NoMatch,
         ),
-        (Field::UserIntegrityLevel, Operator::Lt, vec!["high"], Match),
-        (
-            Field::UserIntegrityLevel,
-            Operator::Between,
-            vec!["low", "medium_plus"],
-            Match,
-        ),
-        (Field::TimeDate, Operator::Ge, vec!["2026-11-25"], Match),
-        (Field::TimeDate, Operator::Gt, vec!["2026-11-25"], NoMatch),
-        (
-            Field::TimeDate,
-            Operator::DateBetween,
-            vec!["2026-11-01", "2026-11-30"],
-            Match,
-        ),
-        (
-            Field::TimeDate,
-            Operator::DateBetween,
-            vec!["2026-12-01", "2026-12-31"],
-            NoMatch,
-        ),
-    ] {
-        let c = compile(field, operator, &values);
+        (F::NetIp, O::IpInCidr, &["10.20.0.0/16"], Match),
+        (F::NetIp, O::IpInCidr, &["fe80::/10"], Match),
+        (F::NetIp, O::IpInCidr, &["172.16.0.0/12"], NoMatch),
+        (F::NetIp, O::MemberOf, &["10.20.30.40"], Match),
+        (F::NetIp, O::AllOf, &["10.20.30.40", "fe80::1"], Match),
+        (F::NetIp, O::AllOf, &["10.20.30.40", "fe80::2"], NoMatch),
+        (F::NetMac, O::AnyOf, &["AA-BB-CC-01-02-03"], Match),
+        (F::NetMac, O::NotMemberOf, &["aabbcc010203"], NoMatch),
+    ];
+    for &(f, op, vals, exp) in cases {
+        let c = compile(f, op, vals);
         assert_eq!(
-            eval(&c, &ctx),
-            expected,
-            "{field:?} {operator:?} {values:?}"
-        );
-        assert_eq!(
-            eval(&c, &EvaluationContext::new()),
-            Unknown,
-            "{field:?} {operator:?} on a missing fact"
+            (eval(&c, &ctx), eval(&c, &empty)),
+            (exp, Unknown),
+            "{f:?} {op:?} {vals:?}"
         );
     }
-    // Values must parse, and ranges be ordered.
-    for (field, operator, values) in [
-        (Field::DeviceOsBuild, Operator::Eq, vec!["-1"]),
-        (Field::DeviceOsBuild, Operator::Eq, vec!["+1"]),
-        (Field::DeviceOsBuild, Operator::Eq, vec!["1.5"]),
-        (
-            Field::DeviceOsBuild,
-            Operator::Eq,
-            vec!["99999999999999999999999"],
-        ),
-        (Field::DeviceOsBuild, Operator::Between, vec!["9", "1"]),
-        (Field::UserIntegrityLevel, Operator::Eq, vec!["Medium"]),
-        (Field::TimeDate, Operator::Ge, vec!["2026-02-30"]),
-        (Field::TimeDate, Operator::Ge, vec!["26-1-1"]),
-        (
-            Field::TimeDate,
-            Operator::DateBetween,
-            vec!["2026-12-01", "2026-01-01"],
-        ),
-    ] {
-        assert!(
-            matches!(
-                compile_err(field, operator, &values),
-                CompileErrorKind::InvalidValue(_)
-            ),
-            "{field:?} {operator:?} {values:?}"
-        );
+    let bad: &[(F, O, &[&str])] = &[
+        (F::DeviceOsBuild, O::Eq, &["-1"]),
+        (F::DeviceOsBuild, O::Eq, &["+1"]),
+        (F::DeviceOsBuild, O::Eq, &["1.5"]),
+        (F::DeviceOsBuild, O::Eq, &["99999999999999999999999"]),
+        (F::DeviceOsBuild, O::Between, &["9", "1"]),
+        (F::UserIntegrityLevel, O::Eq, &["Medium"]),
+        (F::TimeDate, O::Ge, &["2026-02-30"]),
+        (F::TimeDate, O::Ge, &["26-1-1"]),
+        (F::TimeDate, O::DateBetween, &["2026-12-01", "2026-01-01"]),
+        (F::NetIp, O::IpInCidr, &["10.1.2.3/8"]),
+        (F::NetIp, O::IpBetween, &["10.0.0.9-1"]),
+        (F::NetIp, O::IpWildcard, &["10.*"]),
+        (F::SessionClientIp, O::Equals, &["server01"]),
+        (F::NetMac, O::MemberOf, &["aa:bb:cc"]),
+    ];
+    for &(f, op, vals) in bad {
+        assert_invalid(f, op, vals);
     }
     assert_eq!(
-        compile_err(Field::DeviceOsBuild, Operator::Gt, &["1", "2"]),
+        compile_err(F::DeviceOsBuild, O::Gt, &["1", "2"]),
         CompileErrorKind::ValueCount
     );
     assert_eq!(
-        compile_err(Field::DeviceOsBuild, Operator::VersionGe, &["1"]),
+        compile_err(F::DeviceOsBuild, O::VersionGe, &["1"]),
         CompileErrorKind::OperatorFieldMismatch
     );
-    // Leap years.
-    assert!(Date::parse("2024-02-29").is_some());
-    assert!(Date::parse("2100-02-29").is_none());
-    assert!(Date::parse("2000-02-29").is_some());
-    assert!(Date::parse("0000-01-01").is_none());
+    assert!(Date::parse("2024-02-29").is_some() && Date::parse("2100-02-29").is_none());
+    assert!(Date::parse("2000-02-29").is_some() && Date::parse("0000-01-01").is_none());
     assert_eq!(Date::parse("2026-11-25").unwrap().to_string(), "2026-11-25");
-}
-
-#[test]
-fn network_operators() {
-    let ctx = full();
-    for (field, operator, values, expected) in [
-        (
-            Field::SessionClientIp,
-            Operator::IpInCidr,
-            vec!["10.0.0.0/8", "192.168.0.0/16"],
-            Match,
-        ),
-        (
-            Field::SessionClientIp,
-            Operator::IpInCidr,
-            vec!["10.0.0.0/8"],
-            NoMatch,
-        ),
-        (
-            Field::SessionClientIp,
-            Operator::IpBetween,
-            vec!["192.168.10.20-30"],
-            Match,
-        ),
-        (
-            Field::SessionClientIp,
-            Operator::IpBetween,
-            vec!["192.168.10.26-30"],
-            NoMatch,
-        ),
-        (
-            Field::SessionClientIp,
-            Operator::IpWildcard,
-            vec!["192.168.*.*"],
-            Match,
-        ),
-        (
-            Field::SessionClientIp,
-            Operator::IpWildcard,
-            vec!["10.*.*.*"],
-            NoMatch,
-        ),
-        (
-            Field::SessionClientIp,
-            Operator::Equals,
-            vec!["::ffff:192.168.10.25"],
-            Match,
-        ),
-        (
-            Field::SessionClientIp,
-            Operator::NotEquals,
-            vec!["192.168.10.25"],
-            NoMatch,
-        ),
-        // Any local address may match.
-        (
-            Field::NetIp,
-            Operator::IpInCidr,
-            vec!["10.20.0.0/16"],
-            Match,
-        ),
-        (Field::NetIp, Operator::IpInCidr, vec!["fe80::/10"], Match),
-        (
-            Field::NetIp,
-            Operator::IpInCidr,
-            vec!["172.16.0.0/12"],
-            NoMatch,
-        ),
-        (Field::NetIp, Operator::MemberOf, vec!["10.20.30.40"], Match),
-        (
-            Field::NetIp,
-            Operator::AllOf,
-            vec!["10.20.30.40", "fe80::1"],
-            Match,
-        ),
-        (
-            Field::NetIp,
-            Operator::AllOf,
-            vec!["10.20.30.40", "fe80::2"],
-            NoMatch,
-        ),
-        (
-            Field::NetMac,
-            Operator::AnyOf,
-            vec!["AA-BB-CC-01-02-03"],
-            Match,
-        ),
-        (
-            Field::NetMac,
-            Operator::NotMemberOf,
-            vec!["aabbcc010203"],
-            NoMatch,
-        ),
-    ] {
-        let c = compile(field, operator, &values);
-        assert_eq!(
-            eval(&c, &ctx),
-            expected,
-            "{field:?} {operator:?} {values:?}"
-        );
-        assert_eq!(
-            eval(&c, &EvaluationContext::new()),
-            Unknown,
-            "{field:?} {operator:?}"
-        );
-    }
-    for (field, operator, value) in [
-        (Field::NetIp, Operator::IpInCidr, "10.1.2.3/8"),
-        (Field::NetIp, Operator::IpBetween, "10.0.0.9-1"),
-        (Field::NetIp, Operator::IpWildcard, "10.*"),
-        (Field::SessionClientIp, Operator::Equals, "server01"),
-        (Field::NetMac, Operator::MemberOf, "aa:bb:cc"),
-    ] {
-        assert!(
-            matches!(
-                compile_err(field, operator, &[value]),
-                CompileErrorKind::InvalidValue(_)
-            ),
-            "{field:?} {operator:?} {value}"
-        );
-    }
-    // A known empty set of addresses holds none.
-    let mut none = full();
-    none.network.addresses = Some(Vec::new());
     assert_eq!(
-        eval(
-            &compile(Field::NetIp, Operator::IpInCidr, &["0.0.0.0/0"]),
-            &none
+        check(
+            F::NetIp,
+            O::IpInCidr,
+            &["0.0.0.0/0"],
+            &with_full(|c| c.network.addresses = Some(Vec::new()))
         ),
         NoMatch
     );
+
+    // Every ordered operator in both directions across number, integrity level, and date.
+    for (f, below, at, above) in [
+        (F::DeviceOsBuild, "22630", "22631", "22632"),
+        (F::UserIntegrityLevel, "low", "medium", "medium_plus"),
+        (F::TimeDate, "2026-11-24", "2026-11-25", "2026-11-26"),
+    ] {
+        for (op, expect) in [
+            (O::Eq, [NoMatch, Match, NoMatch]),
+            (O::Ne, [Match, NoMatch, Match]),
+            (O::Gt, [Match, NoMatch, NoMatch]),
+            (O::Ge, [Match, Match, NoMatch]),
+            (O::Lt, [NoMatch, NoMatch, Match]),
+            (O::Le, [NoMatch, Match, Match]),
+        ] {
+            for (v, exp) in [below, at, above].into_iter().zip(expect) {
+                assert_eq!(check(f, op, &[v], &ctx), exp, "{f:?} {op:?} {v}");
+            }
+        }
+        for (range, exp) in [
+            ([below, at], Match),
+            ([at, above], Match),
+            ([at, at], Match),
+            ([below, below], NoMatch),
+            ([above, above], NoMatch),
+        ] {
+            assert_eq!(
+                check(f, O::Between, &range, &ctx),
+                exp,
+                "{f:?} between {range:?}"
+            );
+        }
+    }
 }
 
 #[test]
-fn set_operators_any_and_all() {
-    let ctx = full();
-    for (operator, values, expected) in [
-        (Operator::AnyOf, vec!["S-1-5-32-551", USERS], Match),
-        (Operator::AnyOf, vec!["S-1-5-32-551"], NoMatch),
-        (Operator::AllOf, vec![ADMINS, USERS], Match),
-        (Operator::AllOf, vec![ADMINS, "S-1-5-32-551"], NoMatch),
-        (Operator::AllOf, vec![GROUP_ID, USERS], Match),
-    ] {
-        let c = compile(Field::UserGroups, operator, &values);
-        assert_eq!(eval(&c, &ctx), expected, "{operator:?} {values:?}");
-    }
-    // `all_of` with an unreadable member is unknown unless a value is
-    // missing from what can be read.
-    let mut junk = full();
-    junk.user.groups = Some(vec!["Administrators".to_owned(), ADMINS.to_owned()]);
+fn time_ou_dn_escapes_and_ancestors() {
+    let mut ctx = full();
     assert_eq!(
-        eval(
-            &compile(Field::UserGroups, Operator::AllOf, &[ADMINS]),
-            &junk
+        check(
+            Field::TimeWeekday,
+            Operator::WeekdayIn,
+            &["mon", "wed"],
+            &ctx
         ),
         Match
     );
     assert_eq!(
-        eval(
-            &compile(Field::UserGroups, Operator::AllOf, &[ADMINS, USERS]),
-            &junk
+        check(
+            Field::TimeWeekday,
+            Operator::WeekdayIn,
+            &["sat", "sun"],
+            &ctx
         ),
-        Unknown
+        NoMatch
     );
-    // Tags and names.
-    for (field, operator, values, expected) in [
-        (
-            Field::DeviceTags,
-            Operator::AllOf,
-            vec!["finance", "ENV.PROD"],
-            Match,
-        ),
-        (
-            Field::DeviceTags,
-            Operator::AllOf,
-            vec!["finance", "lab"],
-            NoMatch,
-        ),
-        (
-            Field::NetDnsSuffix,
-            Operator::AnyOf,
-            vec!["CORP.example.org"],
-            Match,
-        ),
-        (
-            Field::NetLocation,
-            Operator::MemberOf,
-            vec!["corporate"],
-            Match,
-        ),
-        (
-            Field::NetLocation,
-            Operator::NotMemberOf,
-            vec!["offline", "remote"],
-            Match,
-        ),
-    ] {
-        let c = compile(field, operator, &values);
-        assert_eq!(
-            eval(&c, &ctx),
-            expected,
-            "{field:?} {operator:?} {values:?}"
-        );
-    }
-}
-
-#[test]
-fn time_operators() {
-    let mut ctx = full();
-    let day = |values: &[&str]| compile(Field::TimeWeekday, Operator::WeekdayIn, values);
-    assert_eq!(eval(&day(&["mon", "wed"]), &ctx), Match);
-    assert_eq!(eval(&day(&["sat", "sun"]), &ctx), NoMatch);
-    assert!(matches!(
-        compile_err(Field::TimeWeekday, Operator::WeekdayIn, &["Monday"]),
-        CompileErrorKind::InvalidValue(_)
-    ));
+    assert_invalid(Field::TimeWeekday, Operator::WeekdayIn, &["Monday"]);
     let window = |a: &str, b: &str| compile(Field::TimeLocalTime, Operator::TimeBetween, &[a, b]);
-    // 09:30: inside a day window, outside a night window that wraps.
-    assert_eq!(eval(&window("08:00", "17:00"), &ctx), Match);
-    assert_eq!(eval(&window("22:00", "06:00"), &ctx), NoMatch);
-    // The end is excluded and the start included.
-    assert_eq!(eval(&window("09:30", "10:00"), &ctx), Match);
-    assert_eq!(eval(&window("08:00", "09:30"), &ctx), NoMatch);
-    for (minute, expected) in [
+    for (a, b, exp) in [
+        ("08:00", "17:00", Match),
+        ("22:00", "06:00", NoMatch),
+        ("09:30", "10:00", Match),
+        ("08:00", "09:30", NoMatch),
+    ] {
+        assert_eq!(eval(&window(a, b), &ctx), exp, "{a}-{b}");
+    }
+    for (minute, exp) in [
         (23 * 60, Match),
         (0, Match),
         (5 * 60 + 59, Match),
         (6 * 60, NoMatch),
     ] {
         ctx.time.minute_of_day = Some(minute);
-        assert_eq!(eval(&window("22:00", "06:00"), &ctx), expected, "{minute}");
+        assert_eq!(eval(&window("22:00", "06:00"), &ctx), exp, "{minute}");
     }
-    // A minute past the end of the day is not a time.
     ctx.time.minute_of_day = Some(24 * 60);
     assert_eq!(eval(&window("00:00", "23:59"), &ctx), Unknown);
     for bad in [
@@ -1116,230 +852,126 @@ fn time_operators() {
         ["09:60", "10:00"],
         ["10:00", "10:00"],
     ] {
-        assert!(
-            matches!(
-                compile_err(Field::TimeLocalTime, Operator::TimeBetween, &bad),
-                CompileErrorKind::InvalidValue(_)
-            ),
-            "{bad:?}"
-        );
+        assert_invalid(Field::TimeLocalTime, Operator::TimeBetween, &bad);
     }
-    assert_eq!(parse_time_of_day("23:59"), Some(1439));
-    assert_eq!(parse_time_of_day("00:00"), Some(0));
-    assert_eq!(parse_time_of_day("0:00"), None);
-}
+    assert_eq!(
+        (
+            parse_time_of_day("23:59"),
+            parse_time_of_day("00:00"),
+            parse_time_of_day("0:00")
+        ),
+        (Some(1439), Some(0), None)
+    );
 
-#[test]
-fn organisational_units() {
-    let ctx = full();
-    // alice is in OU=Accounts,OU=Finance,DC=corp,DC=example,DC=org.
-    let ou = |field, value: &str, sub: Option<bool>| {
-        let mut c = crit(field, Operator::Equals, &[value]);
+    // OUs and RFC 4514 DN escapes.
+    let ou = |f, v: &str, sub: Option<bool>| {
+        let mut c = crit(f, Operator::Equals, &[v]);
         c.include_sub_ous = sub;
         CompiledCriterion::compile(&c).unwrap()
     };
-    let finance = "OU=Finance,DC=corp,DC=example,DC=org";
-    let accounts = "ou=accounts, OU=Finance,dc=CORP,DC=example,DC=org";
-    assert_eq!(eval(&ou(Field::UserOu, accounts, None), &ctx), Match);
-    assert_eq!(eval(&ou(Field::UserOu, finance, None), &ctx), NoMatch);
-    assert_eq!(eval(&ou(Field::UserOu, finance, Some(true)), &ctx), Match);
+    let fin = "OU=Finance,DC=corp,DC=example,DC=org";
+    for (f, v, sub, exp) in [
+        (
+            Field::UserOu,
+            "ou=accounts, OU=Finance,dc=CORP,DC=example,DC=org",
+            None,
+            Match,
+        ),
+        (Field::UserOu, fin, None, NoMatch),
+        (Field::UserOu, fin, Some(true), Match),
+        (
+            Field::UserOu,
+            "OU=Fin,DC=example,DC=org",
+            Some(true),
+            NoMatch,
+        ),
+        (
+            Field::DeviceOu,
+            "OU=Workstations,DC=corp,DC=example,DC=org",
+            None,
+            Match,
+        ),
+    ] {
+        assert_eq!(eval(&ou(f, v, sub), &ctx), exp, "{f:?} {v}");
+    }
     assert_eq!(
         eval(
-            &ou(Field::UserOu, "OU=Fin,DC=example,DC=org", Some(true)),
-            &ctx
+            &ou(Field::UserOu, fin, Some(true)),
+            &with_full(|c| c.user.dn = s("not a dn"))
         ),
-        NoMatch
+        Unknown
     );
-    assert_eq!(
-        eval(
-            &ou(
-                Field::DeviceOu,
-                "OU=Workstations,DC=corp,DC=example,DC=org",
-                None
-            ),
-            &ctx
-        ),
-        Match
-    );
-    // A distinguished name that cannot be read is unknown.
-    let mut odd = full();
-    odd.user.dn = Some("not a dn".to_owned());
-    assert_eq!(eval(&ou(Field::UserOu, finance, Some(true)), &odd), Unknown);
-    // The option only applies to these fields.
-    let mut c = crit(Field::DeviceHostname, Operator::Equals, &["x"]);
-    c.include_sub_ous = Some(true);
+    let mut bad_opt = crit(Field::DeviceHostname, Operator::Equals, &["x"]);
+    bad_opt.include_sub_ous = Some(true);
     assert!(matches!(
-        CompiledCriterion::compile(&c).unwrap_err()[0].kind,
+        CompiledCriterion::compile(&bad_opt).unwrap_err()[0].kind,
         CompileErrorKind::OptionNotApplicable("include_sub_ous", _)
     ));
-    assert!(matches!(
-        compile_err(Field::UserOu, Operator::Equals, &["Finance"]),
-        CompileErrorKind::InvalidValue(_)
-    ));
-}
+    assert_invalid(Field::UserOu, Operator::Equals, &["Finance"]);
 
-#[test]
-fn distinguished_names_compare_after_decoding_their_escapes() {
-    let unit = |value: &str| {
-        CompiledCriterion::compile(&crit(Field::UserOu, Operator::Equals, &[value])).unwrap()
-    };
-    let in_dn = |dn: &str| {
-        let mut ctx = full();
-        ctx.user.dn = Some(dn.to_owned());
-        ctx
-    };
-    // `\,` and `\2C` are the same comma, kept inside the component.
-    let rule = unit(r"OU=Sales\, West,DC=corp");
-    assert_eq!(
-        eval(&rule, &in_dn(r"CN=Alice,OU=Sales\2C West,DC=corp")),
-        Match
-    );
-    assert_eq!(
-        eval(&rule, &in_dn(r"CN=Alice,OU=Sales\, West,DC=corp")),
-        Match
-    );
-    assert_eq!(
-        eval(
-            &unit(r"OU=Sales\2c West,DC=corp"),
-            &in_dn(r"CN=Alice,OU=Sales\, West,DC=corp")
+    let in_dn = |dn: &str| with_full(|c| c.user.dn = s(dn));
+    for (rv, dn, exp) in [
+        (
+            r"OU=Sales\, West,DC=corp",
+            r"CN=Alice,OU=Sales\2C West,DC=corp",
+            Match,
         ),
-        Match
-    );
-    // The escaped comma does not split the unit.
-    assert_eq!(
-        eval(&rule, &in_dn("CN=Alice,OU=Sales,OU= West,DC=corp")),
-        NoMatch
-    );
-    // Hex escapes decode as UTF-8, and other special characters escape too.
-    assert_eq!(
-        eval(
-            &unit("OU=Caf\\C3\\A9,DC=corp"),
-            &in_dn("CN=x,OU=café,DC=corp")
+        (
+            r"OU=Sales\, West,DC=corp",
+            r"CN=Alice,OU=Sales\, West,DC=corp",
+            Match,
         ),
-        Match
-    );
-    assert_eq!(
-        eval(
-            &unit(r"OU=a\+b\=c,DC=corp"),
-            &in_dn("CN=x,OU=a\\2Bb\\3Dc,DC=corp")
+        (
+            r"OU=Sales\2c West,DC=corp",
+            r"CN=Alice,OU=Sales\, West,DC=corp",
+            Match,
         ),
-        Match
-    );
-    // An escape RFC 4514 does not define: an invalid rule value, and an
-    // unknown fact.
+        (
+            r"OU=Sales\, West,DC=corp",
+            "CN=Alice,OU=Sales,OU= West,DC=corp",
+            NoMatch,
+        ),
+        ("OU=Caf\\C3\\A9,DC=corp", "CN=x,OU=café,DC=corp", Match),
+        (r"OU=a\+b\=c,DC=corp", "CN=x,OU=a\\2Bb\\3Dc,DC=corp", Match),
+    ] {
+        assert_eq!(
+            eval(&ou(Field::UserOu, rv, None), &in_dn(dn)),
+            exp,
+            "{rv} vs {dn}"
+        );
+    }
+    let mut sc = crit(Field::UserOu, Operator::Equals, &["OU=Sales,DC=corp"]);
+    sc.safety_critical = true;
+    let sc = CompiledCriterion::compile(&sc).unwrap();
     for bad in [
         r"OU=Sa\qles,DC=corp",
         r"OU=Sales\",
         r"OU=Sales\2,DC=corp",
         r"OU=\FF,DC=corp",
     ] {
-        assert!(
-            matches!(
-                compile_err(Field::UserOu, Operator::Equals, &[bad]),
-                CompileErrorKind::InvalidValue(_)
-            ),
+        assert_invalid(Field::UserOu, Operator::Equals, &[bad]);
+        assert_eq!(
+            eval_in(&sc, &in_dn(&format!("CN=x,{bad}")), ActionKind::Deny).0,
+            Unknown,
             "{bad}"
         );
-        let mut c = crit(Field::UserOu, Operator::Equals, &["OU=Sales,DC=corp"]);
-        c.safety_critical = true;
-        let c = CompiledCriterion::compile(&c).unwrap();
-        let (result, _) = eval_in(&c, &in_dn(&format!("CN=x,{bad}")), ActionKind::Deny);
-        assert_eq!(result, Unknown, "{bad}");
     }
-}
 
-#[test]
-fn new_facts_are_read_from_their_place() {
-    let ctx = full();
-    assert_eq!(
-        eval(
-            &compile(Field::NetConnectedToServer, Operator::IsTrue, &[]),
-            &ctx
-        ),
-        Match
+    // Parent and grandparent process context criteria.
+    let (aa, ff, bb, ee) = (
+        "aa".repeat(32),
+        "ff".repeat(32),
+        "bb".repeat(32),
+        "ee".repeat(32),
     );
-    let mut off = full();
-    off.network.server_reachable = Some(false);
-    assert_eq!(
-        eval(
-            &compile(Field::NetConnectedToServer, Operator::IsTrue, &[]),
-            &off
-        ),
-        NoMatch
-    );
-    for level in IntegrityLevel::ALL {
-        assert_eq!(IntegrityLevel::from_name(level.as_str()), Some(level));
-    }
-    for day in Weekday::ALL {
-        assert_eq!(Weekday::from_name(day.as_str()), Some(day));
-    }
-    assert_eq!(EvaluationContext::EMPTY, EvaluationContext::new());
-}
-
-/// Every ordered operator against a value below, at and above the fact,
-/// for each kind of ordered fact, so no comparison can point the wrong way.
-#[test]
-fn ordered_operators_compare_in_the_right_direction() {
-    let ctx = full();
-    // (field, below, at, above) for facts 22631, `medium` and 2026-11-25.
-    let kinds = [
-        (Field::DeviceOsBuild, "22630", "22631", "22632"),
-        (Field::UserIntegrityLevel, "low", "medium", "medium_plus"),
-        (Field::TimeDate, "2026-11-24", "2026-11-25", "2026-11-26"),
-    ];
-    for (field, below, at, above) in kinds {
-        for (operator, expect) in [
-            (Operator::Eq, [NoMatch, Match, NoMatch]),
-            (Operator::Ne, [Match, NoMatch, Match]),
-            (Operator::Gt, [Match, NoMatch, NoMatch]),
-            (Operator::Ge, [Match, Match, NoMatch]),
-            (Operator::Lt, [NoMatch, NoMatch, Match]),
-            (Operator::Le, [NoMatch, Match, Match]),
-        ] {
-            for (value, expected) in [below, at, above].into_iter().zip(expect) {
-                let c = compile(field, operator, &[value]);
-                assert_eq!(eval(&c, &ctx), expected, "{field:?} {operator:?} {value}");
-            }
-        }
-        // `between` includes both ends, and excludes a range beside the fact.
-        for (range, expected) in [
-            ([below, at], Match),
-            ([at, above], Match),
-            ([at, at], Match),
-            ([below, below], NoMatch),
-            ([above, above], NoMatch),
-        ] {
-            let c = compile(field, Operator::Between, &range);
-            assert_eq!(eval(&c, &ctx), expected, "{field:?} between {range:?}");
-        }
-    }
-}
-
-#[test]
-fn cost_classes() {
-    use crate::model::CostClass;
-    for field in Field::ALL {
-        let expected = match field {
-            Field::EnvVar | Field::RegKey | Field::RegValue => CostClass::Warm,
-            Field::FsFile | Field::FsFolder => CostClass::Cold,
-            _ => CostClass::Hot,
-        };
-        assert_eq!(field.cost_class(), expected, "{field:?}");
-    }
-    assert!(CostClass::Hot < CostClass::Warm && CostClass::Warm < CostClass::Cold);
-}
-
-#[test]
-fn parent_and_grandparent_context_criteria_match_and_fail_closed() {
-    let ctx = full();
-    for (field, hit, miss) in [
+    for (f, hit, miss) in [
         (
             Field::ParentPath,
             r"C:\Program Files\Acme\updater.exe",
             r"C:\Windows\System32\cmd.exe",
         ),
         (Field::ParentFileName, "updater.exe", "cmd.exe"),
-        (Field::ParentHashSha256, &"aa".repeat(32), &"ff".repeat(32)),
+        (Field::ParentHashSha256, aa.as_str(), ff.as_str()),
         (Field::ParentPublisher, "Acme Corp", "Other Vendor"),
         (
             Field::GrandparentPath,
@@ -1347,28 +979,26 @@ fn parent_and_grandparent_context_criteria_match_and_fail_closed() {
             r"C:\Windows\explorer.exe",
         ),
         (Field::GrandparentFileName, "launcher.exe", "explorer.exe"),
-        (
-            Field::GrandparentHashSha256,
-            &"bb".repeat(32),
-            &"ee".repeat(32),
-        ),
+        (Field::GrandparentHashSha256, bb.as_str(), ee.as_str()),
         (Field::GrandparentPublisher, "Acme Corp", "Other Vendor"),
     ] {
-        assert!(field.is_context());
-        let yes = compile(field, Operator::Equals, &[hit]);
-        let no = compile(field, Operator::Equals, &[miss]);
-        assert_eq!(eval(&yes, &ctx), Match, "{field:?} should match");
-        assert_eq!(eval(&no, &ctx), NoMatch, "{field:?} should not match");
+        assert!(f.is_context());
+        let yes = compile(f, Operator::Equals, &[hit]);
         assert_eq!(
-            eval(&yes, &EvaluationContext::EMPTY),
-            Unknown,
-            "{field:?} must be unknown when missing"
+            (
+                eval(&yes, &ctx),
+                check(f, Operator::Equals, &[miss], &ctx),
+                eval(&yes, &EvaluationContext::EMPTY)
+            ),
+            (Match, NoMatch, Unknown),
+            "{f:?}"
         );
     }
-    assert!(Field::ParentPath.is_parent_context());
-    assert!(!Field::ParentPath.is_grandparent_context());
-    assert!(Field::GrandparentPath.is_grandparent_context());
-    assert!(!Field::GrandparentPath.is_parent_context());
+    assert!(Field::ParentPath.is_parent_context() && !Field::ParentPath.is_grandparent_context());
+    assert!(
+        Field::GrandparentPath.is_grandparent_context()
+            && !Field::GrandparentPath.is_parent_context()
+    );
 }
 
 proptest! {

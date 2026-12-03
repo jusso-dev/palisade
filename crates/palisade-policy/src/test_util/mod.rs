@@ -1,19 +1,11 @@
-//! Builders for tests: policies, rule sets, rules, match trees, object facts
-//! and evaluation contexts (#25).
+//! Deterministic test builders for policies, rule sets, rules, match trees, facts, and contexts (#25).
 //!
-//! Only compiled with the `test-util` feature, which only
-//! `[dev-dependencies]` turn on (`cargo xtask check-manifests` enforces it),
-//! so none of this reaches a release build. Other crates' tests use it with
+//! Only compiled with `test-util` (dev-dependencies only):
 //!
 //! ```toml
 //! [dev-dependencies]
 //! palisade-policy = { workspace = true, features = ["test-util"] }
 //! ```
-//!
-//! Every builder starts from the smallest valid value and changes only what
-//! the test sets, so a test states what matters to it and nothing else.
-//! IDs are deterministic: the same calls give the same document, so
-//! snapshots of it are stable.
 //!
 //! ```
 //! use palisade_policy::model::ObjectType;
@@ -44,97 +36,89 @@ use crate::facts::{
 };
 use crate::mode::DeviceState;
 use crate::model::{
-    Action, Criterion, Field, Match, Metadata, Mode, ObjectType, Operator, Policy, PolicyDocument,
-    PrecedenceModel, Rule, RuleSet, RuleSetKind,
+    Action, Criterion, Effects, EnforcementOverride, Field, GovernanceSettings, Match, Metadata,
+    Mode, ModeOptions, ObjectType, OnExpire, Operator, OriginClass, Os, PerfExclusions,
+    PerfSettings, Policy, PolicyDocument, PolicySettings, PrecedenceModel, PrecedenceOptions, Rule,
+    RuleMetadata, RuleSet, RuleSetKind, UnknownPolicy,
 };
+use crate::unknown::VolumeKind;
 use crate::validate::ValidatedPolicy;
 
-/// The trace ID every [`SubjectBuilder::decide`] uses, so decisions are
-/// reproducible.
+/// Reproducible trace ID used by [`SubjectBuilder`] helpers.
 pub const TRACE: TraceId = TraceId([7; 16]);
 
-/// A UUIDv7 with a fixed time and variant, whose last 12 bits are `kind`
-/// and whose low 32 bits are `n`. IDs of different kinds never collide.
 fn uuid7(kind: u16, n: u32) -> Uuid7 {
-    let text = format!("01936b2e-8c4a-7{:03x}-9f21-0000{n:08x}", kind & 0xfff);
-    text.parse().expect("a valid UUIDv7")
+    format!("01936b2e-8c4a-7{:03x}-9f21-0000{n:08x}", kind & 0xfff)
+        .parse()
+        .expect("a valid UUIDv7")
 }
 
-/// The ID of policy `n`.
+/// Deterministic ID for policy `n`.
 #[must_use]
 pub fn policy_id(n: u32) -> PolicyId {
     PolicyId::from(uuid7(1, n))
 }
-
-/// The ID of rule set `n`.
+/// Deterministic ID for rule set `n`.
 #[must_use]
 pub fn rule_set_id(n: u32) -> RuleSetId {
     RuleSetId::from(uuid7(2, n))
 }
-
-/// The ID of rule `n`.
+/// Deterministic ID for rule `n`.
 #[must_use]
 pub fn rule_id(n: u32) -> RuleId {
     RuleId::from(uuid7(3, n))
 }
 
-/// A 64-character SHA-256 made of one repeated hex digit, such as
-/// `aaaa…`. Different digits give different hashes.
+/// Returns a 64-character lowercase SHA-256 hex string repeating `digit`.
 #[must_use]
 pub fn sha256_of(digit: char) -> String {
     assert!(digit.is_ascii_hexdigit(), "{digit:?} is not a hex digit");
     std::iter::repeat_n(digit.to_ascii_lowercase(), 64).collect()
 }
 
-/// One criterion.
+/// Builds a single criterion node.
 #[must_use]
 pub fn criterion(field: Field, operator: Operator, values: &[&str]) -> Match {
     Match::Criterion(Criterion::new(field, operator, values.iter().copied()))
 }
-
-/// `hash.sha256 equals` [`sha256_of`]`(digit)`.
+/// Builds `hash.sha256 equals` [`sha256_of`]`(digit)`.
 #[must_use]
 pub fn hash(digit: char) -> Match {
     criterion(Field::HashSha256, Operator::Equals, &[&sha256_of(digit)])
 }
-
-/// `signer.publisher equals publisher`.
+/// Builds `signer.publisher equals publisher`.
 #[must_use]
 pub fn publisher(publisher: &str) -> Match {
     criterion(Field::SignerPublisher, Operator::Equals, &[publisher])
 }
-
-/// `path.directory starts_with dir`.
+/// Builds `path.directory starts_with dir`.
 #[must_use]
 pub fn under(dir: &str) -> Match {
     criterion(Field::PathDirectory, Operator::StartsWith, &[dir])
 }
-
-/// Every child matches.
+/// Builds a [`Match::All`] node.
 #[must_use]
 pub fn all(children: Vec<Match>) -> Match {
     Match::All(children)
 }
-
-/// Any child matches.
+/// Builds a [`Match::Any`] node.
 #[must_use]
 pub fn any(children: Vec<Match>) -> Match {
     Match::Any(children)
 }
-
-/// The child does not match.
+/// Builds a [`Match::Not`] node.
 #[must_use]
 pub fn not(child: Match) -> Match {
     Match::Not(Box::new(child))
 }
 
-/// A rule. Starts enabled, for executables and installers.
+/// Builder for a [`Rule`] (enabled, executables & installers by default).
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct RuleBuilder(Rule);
 
 impl RuleBuilder {
-    /// Rule `n`, matching `tree`, with `action`.
+    /// Creates rule `n` matching `tree` with `action`.
     pub fn new(n: u32, tree: Match, action: Action) -> Self {
         Self(Rule {
             id: rule_id(n),
@@ -144,73 +128,65 @@ impl RuleBuilder {
             enabled: true,
             activates_at: None,
             expires_at: None,
-            on_expire: crate::model::OnExpire::default(),
+            on_expire: OnExpire::default(),
             object_types: vec![ObjectType::Executable, ObjectType::Installer],
             match_: tree,
             catch_all: false,
             attribute: false,
             action,
-            effects: crate::model::Effects::default(),
+            effects: Effects::default(),
             order: None,
             priority: None,
-            enforcement_override: crate::model::EnforcementOverride::default(),
+            enforcement_override: EnforcementOverride::default(),
             scope: None,
-            metadata: crate::model::RuleMetadata::default(),
+            metadata: RuleMetadata::default(),
         })
     }
-
-    /// An allow rule.
+    /// Creates an allow rule.
     pub fn allow(n: u32, tree: Match) -> Self {
         Self::new(n, tree, Action::Allow {})
     }
-
-    /// A deny rule with default options.
+    /// Creates a deny rule with default options.
     pub fn deny(n: u32, tree: Match) -> Self {
         Self::new(n, tree, Action::deny())
     }
-
-    /// An audit rule.
+    /// Creates an audit rule.
     pub fn audit(n: u32, tree: Match) -> Self {
         Self::new(n, tree, Action::Audit {})
     }
-
-    /// The object types it applies to. Empty means every type.
+    /// Sets applicable object types (empty means all types).
     pub fn object_types(mut self, types: &[ObjectType]) -> Self {
         self.0.object_types = types.to_vec();
         self
     }
-
     /// Disables the rule.
     pub fn disabled(mut self) -> Self {
         self.0.enabled = false;
         self
     }
-
-    /// The `first_match` position.
+    /// Sets the `first_match` order.
     pub fn order(mut self, order: u32) -> Self {
         self.0.order = Some(order);
         self
     }
-
-    /// The `priority` model priority.
+    /// Sets the `priority` model priority.
     pub fn priority(mut self, priority: i32) -> Self {
         self.0.priority = Some(priority);
         self
     }
-
-    /// The rule.
+    /// Builds the [`Rule`].
     pub fn build(self) -> Rule {
         self.0
     }
 }
 
-/// A rule set. Starts empty, for Windows, not mandatory.
+/// Builder for a [`RuleSet`] (empty, Windows, non-mandatory by default).
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct RuleSetBuilder(RuleSet);
 
 impl RuleSetBuilder {
-    /// Rule set `n` of `kind`.
+    /// Creates rule set `n` of `kind`.
     pub fn new(n: u32, kind: RuleSetKind) -> Self {
         Self(RuleSet {
             id: rule_set_id(n),
@@ -219,7 +195,7 @@ impl RuleSetBuilder {
             version: None,
             kind,
             mandatory: false,
-            os: crate::model::Os::default(),
+            os: Os::default(),
             read_only: false,
             hidden: false,
             mode_override: None,
@@ -230,50 +206,41 @@ impl RuleSetBuilder {
             metadata: Metadata::default(),
         })
     }
-
-    /// An allowlist.
+    /// Creates an allowlist rule set.
     pub fn allowlist(n: u32) -> Self {
         Self::new(n, RuleSetKind::Allowlist)
     }
-
-    /// A blocklist.
+    /// Creates a blocklist rule set.
     pub fn blocklist(n: u32) -> Self {
         Self::new(n, RuleSetKind::Blocklist)
     }
-
-    /// A mandatory blocklist: its denies are evaluated first and cannot be
-    /// overridden (ADR 0004).
+    /// Creates a mandatory blocklist rule set (ADR 0004).
     pub fn mandatory_blocklist(n: u32) -> Self {
         let mut b = Self::blocklist(n);
         b.0.mandatory = true;
         b
     }
-
-    /// A mixed rule set.
+    /// Creates a mixed rule set.
     pub fn mixed(n: u32) -> Self {
         Self::new(n, RuleSetKind::Mixed)
     }
-
-    /// Adds a rule.
+    /// Appends a rule.
     pub fn rule(mut self, rule: RuleBuilder) -> Self {
         self.0.rules.push(rule.build());
         self
     }
-
-    /// Marks the rule set curated (read-only).
+    /// Marks the rule set read-only (curated).
     pub fn read_only(mut self) -> Self {
         self.0.read_only = true;
         self
     }
-
-    /// The rule set.
+    /// Builds the [`RuleSet`].
     pub fn build(self) -> RuleSet {
         self.0
     }
 }
 
-/// A policy document. Starts as policy 1, revision 1, `enforce`,
-/// `deny_wins`, with no rule sets.
+/// Builder for a [`PolicyDocument`] (policy 1, rev 1, `enforce`, `deny_wins`).
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct PolicyBuilder(PolicyDocument);
@@ -285,7 +252,7 @@ impl Default for PolicyBuilder {
 }
 
 impl PolicyBuilder {
-    /// The smallest valid policy.
+    /// Creates the smallest valid policy document.
     pub fn new() -> Self {
         Self(PolicyDocument {
             schema_version: crate::schema::CURRENT,
@@ -295,14 +262,14 @@ impl PolicyBuilder {
                 description: None,
                 revision: 1,
                 precedence_model: PrecedenceModel::default(),
-                precedence_options: crate::model::PrecedenceOptions::default(),
+                precedence_options: PrecedenceOptions::default(),
                 mode: Mode::Enforce,
-                mode_options: crate::model::ModeOptions::default(),
-                settings: crate::model::PolicySettings::default(),
-                unknown: crate::model::UnknownPolicy::default(),
-                governance: crate::model::GovernanceSettings::default(),
-                perf: crate::model::PerfSettings::default(),
-                exclusions: crate::model::PerfExclusions::default(),
+                mode_options: ModeOptions::default(),
+                settings: PolicySettings::default(),
+                unknown: UnknownPolicy::default(),
+                governance: GovernanceSettings::default(),
+                perf: PerfSettings::default(),
+                exclusions: PerfExclusions::default(),
                 rule_sets: Vec::new(),
                 scope: None,
                 rule_set_scopes: Vec::new(),
@@ -313,42 +280,33 @@ impl PolicyBuilder {
             rule_sets: Vec::new(),
         })
     }
-
-    /// The precedence model.
+    /// Sets the precedence model.
     pub fn precedence(mut self, model: PrecedenceModel) -> Self {
         self.0.policy.precedence_model = model;
         self
     }
-
-    /// The base mode. [`SubjectBuilder::decide`] decides as enforce mode
-    /// sees it, whatever this is; [`SubjectBuilder::decide_in_mode`] applies
-    /// it.
+    /// Sets the base policy mode.
     pub fn mode(mut self, mode: Mode) -> Self {
         self.0.policy.mode = mode;
         self
     }
-
-    /// The schema version the document says it was written for.
+    /// Sets the document schema version.
     pub fn schema_version(mut self, version: SchemaVersion) -> Self {
         self.0.schema_version = version;
         self
     }
-
-    /// Adds a rule set, and references it from the policy, in order.
+    /// Adds a rule set and references it from the policy.
     pub fn rule_set(mut self, set: RuleSetBuilder) -> Self {
         let set = set.build();
         self.0.policy.rule_sets.push(set.id);
         self.0.rule_sets.push(set);
         self
     }
-
-    /// The document, unvalidated.
+    /// Builds the unvalidated [`PolicyDocument`].
     pub fn build(self) -> PolicyDocument {
         self.0
     }
-
-    /// The document, validated. Panics with the validation errors if it is
-    /// not valid.
+    /// Validates and builds the policy, panicking on validation errors.
     pub fn validate(self) -> ValidatedPolicy {
         match self.0.validate() {
             Ok(policy) => policy,
@@ -357,7 +315,7 @@ impl PolicyBuilder {
     }
 }
 
-/// Object facts. Starts with no facts.
+/// Builder for [`ObjectFacts`].
 #[derive(Clone, Debug, Default)]
 #[must_use]
 pub struct FactsBuilder(ObjectFacts);
@@ -368,10 +326,7 @@ pub fn facts() -> FactsBuilder {
 }
 
 impl FactsBuilder {
-    /// A hash or version-resource fact (`hash.*`, `meta.*`). Panics for any
-    /// other field, which [`ObjectFacts`] would otherwise drop silently:
-    /// use [`Self::path`] for `path.*`, [`Self::signer`] for `signer.*`, and
-    /// [`context`] for user, device and session fields.
+    /// Sets a `hash.*` or `meta.*` fact, panicking for other fields.
     pub fn with(mut self, field: Field, value: &str) -> Self {
         assert!(
             self.0.set(field, value),
@@ -379,53 +334,42 @@ impl FactsBuilder {
         );
         self
     }
-
-    /// `hash.sha256` = [`sha256_of`]`(digit)`.
+    /// Sets `hash.sha256` to [`sha256_of`]`(digit)`.
     pub fn sha256(self, digit: char) -> Self {
         self.with(Field::HashSha256, &sha256_of(digit))
     }
-
-    /// The path, not user-writable, on a fixed volume, with no volume
-    /// mapping: a path an allow can trust.
+    /// Sets a non-user-writable path on a fixed volume.
     pub fn path(mut self, path: &str) -> Self {
         self.0 = self.0.with_path(
             PathFact::new(path, &VolumeMap::new())
                 .with_user_writable(false)
-                .with_volume(crate::unknown::VolumeKind::Fixed),
+                .with_volume(VolumeKind::Fixed),
         );
         self
     }
-
-    /// The path, writable by a standard user.
+    /// Sets a user-writable path.
     pub fn user_writable_path(mut self, path: &str) -> Self {
         self.0 = self
             .0
             .with_path(PathFact::new(path, &VolumeMap::new()).with_user_writable(true));
         self
     }
-
-    /// The kind of volume the path is on (#39). Call after [`Self::path`]
-    /// or [`Self::user_writable_path`]; without one it panics.
-    pub fn volume(mut self, volume: crate::unknown::VolumeKind) -> Self {
+    /// Sets the volume kind of an already-configured path.
+    pub fn volume(mut self, volume: VolumeKind) -> Self {
         let path = self.0.path.take().expect("set the path before its volume");
         self.0 = self.0.with_path(path.with_volume(volume));
         self
     }
-
-    /// The origins the agent's origin collection found (#39). An empty list
-    /// means it ran and found nothing: origin `unknown`. Without this call
-    /// the facts have no origin fact at all, which stage 6 treats as missing.
-    pub fn origins(mut self, origins: &[crate::model::OriginClass]) -> Self {
+    /// Sets the collected origins for stage 6 (#39).
+    pub fn origins(mut self, origins: &[OriginClass]) -> Self {
         self.0 = self.0.with_origin(origins.iter().copied());
         self
     }
-
-    /// One valid embedded signature by `publisher`.
+    /// Appends one valid embedded signature by `publisher`.
     pub fn signed_by(self, publisher: &str) -> Self {
         self.signer(SignerStatus::Valid, publisher)
     }
-
-    /// One embedded signature by `publisher` with `status`.
+    /// Appends one embedded signature by `publisher` with `status`.
     pub fn signer(mut self, status: SignerStatus, publisher: &str) -> Self {
         let mut signers = self.0.signers.clone().unwrap_or_default();
         signers.push(SignerFact {
@@ -439,15 +383,13 @@ impl FactsBuilder {
         self.0 = self.0.with_signers(signers);
         self
     }
-
-    /// The facts.
+    /// Builds the [`ObjectFacts`].
     pub fn build(self) -> ObjectFacts {
         self.0
     }
 }
 
-/// An evaluation context. Starts with no facts: every context criterion is
-/// unknown.
+/// Builder for [`EvaluationContext`].
 #[derive(Clone, Debug, Default)]
 #[must_use]
 pub struct ContextBuilder(EvaluationContext);
@@ -458,39 +400,34 @@ pub fn context() -> ContextBuilder {
 }
 
 impl ContextBuilder {
-    /// The user's SID and groups.
+    /// Sets the user's SID and groups.
     pub fn user(mut self, sid: &str, groups: &[&str]) -> Self {
         self.0.user.sid = Some(sid.to_owned());
         self.0.user.groups = Some(groups.iter().map(|g| (*g).to_owned()).collect());
         self
     }
-
-    /// Whether the user is an administrator.
+    /// Sets whether the user is an administrator.
     pub fn admin(mut self, is_admin: bool) -> Self {
         self.0.user.is_admin = Some(is_admin);
         self
     }
-
-    /// The device's host name.
+    /// Sets the device hostname.
     pub fn hostname(mut self, hostname: &str) -> Self {
         self.0.device.hostname = Some(hostname.to_owned());
         self
     }
-
-    /// The device's tags.
+    /// Sets the device tags.
     pub fn device_tags(mut self, tags: &[&str]) -> Self {
         self.0.device.tags = Some(tags.iter().map(|t| (*t).to_owned()).collect());
         self
     }
-
-    /// The context.
+    /// Builds the [`EvaluationContext`].
     pub fn build(self) -> EvaluationContext {
         self.0
     }
 }
 
-/// What to decide: an object of a type, with facts, in a context. Starts as
-/// an executable, in an empty context, with no path variables.
+/// Builder for a [`Subject`] (executable, empty context and variables by default).
 #[derive(Debug)]
 #[must_use]
 pub struct SubjectBuilder<'a> {
@@ -500,8 +437,7 @@ pub struct SubjectBuilder<'a> {
     variables: PathVariables,
 }
 
-/// Starts a [`SubjectBuilder`] over `facts` (a [`FactsBuilder`] or the
-/// [`ObjectFacts`] themselves).
+/// Starts a [`SubjectBuilder`] over `facts`.
 pub fn subject<F: AsRef<ObjectFacts> + ?Sized>(facts: &F) -> SubjectBuilder<'_> {
     SubjectBuilder {
         facts: facts.as_ref(),
@@ -518,19 +454,17 @@ impl AsRef<ObjectFacts> for FactsBuilder {
 }
 
 impl<'a> SubjectBuilder<'a> {
-    /// The object type.
+    /// Sets the object type.
     pub fn object_type(mut self, object_type: ObjectType) -> Self {
         self.object_type = object_type;
         self
     }
-
-    /// The context.
+    /// Sets the evaluation context.
     pub fn context(mut self, context: ContextBuilder) -> Self {
         self.context = context.build();
         self
     }
-
-    /// The path variables.
+    /// Sets the path variables.
     pub fn variables(mut self, variables: PathVariables) -> Self {
         self.variables = variables;
         self
@@ -544,31 +478,24 @@ impl<'a> SubjectBuilder<'a> {
             context: &self.context,
         }
     }
-
-    /// Decides the subject against `policy` as enforce mode sees it
-    /// ([`Evaluator::evaluate`]), with the trace ID [`TRACE`]. The policy's
-    /// modes are not applied; use [`Self::decide_in_mode`] for that.
+    /// Evaluates the subject against `policy` in enforce mode with [`TRACE`].
     #[must_use]
     pub fn decide(&self, policy: &ValidatedPolicy) -> Decision {
-        let evaluator = Evaluator::new(policy).expect("a validated policy compiles");
-        evaluator.evaluate(&self.as_subject(), TRACE)
+        Evaluator::new(policy)
+            .expect("a validated policy compiles")
+            .evaluate(&self.as_subject(), TRACE)
     }
-
-    /// Decides the subject on a connected device in the policy's own mode,
-    /// with no override session and no lockdown ([`Evaluator::evaluate_in`]
-    /// with [`DeviceState::of`]), with the trace ID [`TRACE`]. `None` when
-    /// the device is disabled.
+    /// Evaluates the subject in the policy's own mode with [`TRACE`].
     #[must_use]
     pub fn decide_in_mode(&self, policy: &ValidatedPolicy) -> Option<Decision> {
         self.decide_on(policy, &DeviceState::of(&policy.document().policy))
     }
-
-    /// Decides the subject on a device in `state` ([`Evaluator::evaluate_in`]),
-    /// with the trace ID [`TRACE`].
+    /// Evaluates the subject under `state` with [`TRACE`].
     #[must_use]
     pub fn decide_on(&self, policy: &ValidatedPolicy, state: &DeviceState) -> Option<Decision> {
-        let evaluator = Evaluator::new(policy).expect("a validated policy compiles");
-        evaluator.evaluate_in(&self.as_subject(), state, TRACE)
+        Evaluator::new(policy)
+            .expect("a validated policy compiles")
+            .evaluate_in(&self.as_subject(), state, TRACE)
     }
 }
 

@@ -1,4 +1,3 @@
-// Tests may index: a panic is a test failure.
 #![allow(clippy::indexing_slicing)]
 
 use std::collections::HashSet;
@@ -23,8 +22,6 @@ fn sealed(ring: &mut KeyRing, plaintext: &[u8]) -> Vec<u8> {
     ring.seal(plaintext).unwrap()
 }
 
-/// AES-256-GCM known answer: test case 16 of the GCM specification
-/// (McGrew and Viega), which NIST's GCMVS vectors include.
 #[test]
 fn aes_256_gcm_known_answer() {
     let key: [u8; 32] = hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
@@ -32,14 +29,11 @@ fn aes_256_gcm_known_answer() {
         .unwrap();
     let nonce: [u8; 12] = hex("cafebabefacedbaddecaf888").try_into().unwrap();
     let plaintext = hex(
-        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
-         1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
     );
     let aad = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
     let expected = hex(
-        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa\
-         8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662\
-         76fc6ece0f4e1768cddf8853bb2d551b",
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b",
     );
     let k = AeadKey::new(&key).unwrap();
     assert_eq!(k.seal_with_nonce(nonce, &aad, &plaintext), expected);
@@ -54,15 +48,10 @@ fn aes_256_gcm_known_answer() {
 fn a_sealed_file_opens_to_its_plaintext_and_nothing_else() {
     let mut r = ring();
     let file = sealed(&mut r, b"envelope bytes");
-    assert!(looks_sealed(&file));
-    assert_eq!(file.len(), b"envelope bytes".len() + OVERHEAD);
+    assert!(looks_sealed(&file) && file.len() == b"envelope bytes".len() + OVERHEAD);
     assert_eq!(r.open(&file).unwrap(), b"envelope bytes");
-    // An empty plaintext seals too.
     let empty = sealed(&mut r, b"");
     assert_eq!(r.open(&empty).unwrap(), b"");
-
-    // Any flipped byte fails: header (key ID, magic, version), nonce, body
-    // or tag.
     for i in 0..file.len() {
         let mut bad = file.clone();
         bad[i] ^= 1;
@@ -71,7 +60,6 @@ fn a_sealed_file_opens_to_its_plaintext_and_nothing_else() {
     for n in 0..OVERHEAD {
         assert!(r.open(&file[..n]).is_err(), "length {n}");
     }
-    // Another keyring cannot open it.
     assert_eq!(ring().open(&file), Err(AtRestError::UnknownKey));
 }
 
@@ -85,41 +73,36 @@ fn every_seal_needs_a_reservation() {
     r.seal(b"x").unwrap();
     r.seal(b"x").unwrap();
     assert_eq!(r.seal(b"x"), Err(AtRestError::NotReserved));
-    // A keyring read back holds no reservation, only the count.
     let mut back = KeyRing::decode(&r.encode()).unwrap();
-    assert_eq!(back.seals(), 2);
-    assert_eq!(back.seal(b"x"), Err(AtRestError::NotReserved));
+    assert_eq!(
+        (back.seals(), back.seal(b"x")),
+        (2, Err(AtRestError::NotReserved))
+    );
 }
 
 #[test]
 fn many_seals_never_repeat_a_nonce() {
-    let mut r = ring();
-    let mut nonces = HashSet::new();
+    let (mut r, mut nonces) = (ring(), HashSet::new());
     for _ in 0..10_000 {
         let file = sealed(&mut r, b"same plaintext");
-        let nonce = file[HEADER_LEN..HEADER_LEN + NONCE_LEN].to_vec();
-        assert!(nonces.insert(nonce));
+        assert!(nonces.insert(file[HEADER_LEN..HEADER_LEN + NONCE_LEN].to_vec()));
     }
 }
 
 #[test]
 fn a_used_up_key_rotates_and_the_one_before_still_opens() {
     let mut r = ring().with_limit(2);
-    let first = sealed(&mut r, b"1");
-    let second = sealed(&mut r, b"2");
-    assert!(r.reserve().unwrap(), "the third seal rotates");
+    let (first, second) = (sealed(&mut r, b"1"), sealed(&mut r, b"2"));
+    assert!(r.reserve().unwrap());
     let third = r.seal(b"3").unwrap();
-    assert_eq!(r.seals(), 1);
-    assert_ne!(first[5..HEADER_LEN], third[5..HEADER_LEN]);
+    assert!(r.seals() == 1 && first[5..HEADER_LEN] != third[5..HEADER_LEN]);
     for (file, text) in [(&first, b"1"), (&second, b"2"), (&third, b"3")] {
         assert_eq!(r.open(file).unwrap(), text);
     }
-    // A second rotation drops the first key.
     r.reserve().unwrap();
     assert!(r.reserve().unwrap());
     assert_eq!(r.open(&first), Err(AtRestError::UnknownKey));
     assert_eq!(r.open(&third).unwrap(), b"3");
-    // The limit is capped.
     assert_eq!(ring().with_limit(u64::MAX).limit, KeyRing::SEAL_LIMIT);
 }
 
@@ -127,42 +110,40 @@ fn a_used_up_key_rotates_and_the_one_before_still_opens() {
 fn the_keyring_round_trips_and_refuses_anything_else() {
     let mut r = ring().with_limit(1);
     let one = r.encode();
-    assert_eq!(one.len(), KEYRING_ONE);
-    assert_eq!(KeyRing::decode(&one).unwrap().encode(), one);
+    assert_eq!(
+        (one.len(), KeyRing::decode(&one).unwrap().encode()),
+        (KEYRING_ONE, one.clone())
+    );
     let file = sealed(&mut r, b"x");
     r.reserve().unwrap();
     let two = r.encode();
     assert_eq!(two.len(), KEYRING_TWO);
     let back = KeyRing::decode(&two).unwrap();
-    assert_eq!(back.encode(), two);
-    assert_eq!(back.open(&file).unwrap(), b"x");
+    assert_eq!(
+        (back.encode(), back.open(&file).unwrap()),
+        (two.clone(), b"x".to_vec())
+    );
     assert!(!format!("{back:?}").contains(&format!("{:?}", &two[13..45])));
 
-    let mut cases = vec![Vec::new(), one[..one.len() - 1].to_vec(), {
-        let mut b = one.clone();
-        b.push(0);
-        b
-    }];
+    let mut cases = vec![
+        Vec::new(),
+        one[..one.len() - 1].to_vec(),
+        [one.as_slice(), &[0]].concat(),
+    ];
     for i in [0, 4] {
         let mut b = one.clone();
         b[i] ^= 1;
         cases.push(b);
     }
-    // Flag says "retired" with no retired key, and the other way round.
-    let mut b = one.clone();
-    b[KEYRING_ONE - 1] = 1;
-    cases.push(b);
-    let mut b = two.clone();
-    b[KEYRING_ONE - 1] = 0;
-    cases.push(b);
-    let mut b = two.clone();
-    b[KEYRING_ONE - 1] = 2;
-    cases.push(b);
-    // The retired key has the current key's ID.
-    let mut b = two.clone();
-    let id = b[13..29].to_vec();
-    b[KEYRING_ONE..KEYRING_ONE + 16].copy_from_slice(&id);
-    cases.push(b);
+    for (base, val) in [(&one, 1), (&two, 0), (&two, 2)] {
+        let mut b = base.clone();
+        b[KEYRING_ONE - 1] = val;
+        cases.push(b);
+    }
+    let mut dup = two;
+    let id = dup[13..29].to_vec();
+    dup[KEYRING_ONE..KEYRING_ONE + 16].copy_from_slice(&id);
+    cases.push(dup);
     for case in cases {
         assert_eq!(
             KeyRing::decode(&case).unwrap_err(),
@@ -188,8 +169,7 @@ fn every_error_displays() {
 proptest! {
     #[test]
     fn opening_arbitrary_bytes_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..128)) {
-        let r = ring();
-        prop_assert!(r.open(&bytes).is_err());
+        prop_assert!(ring().open(&bytes).is_err());
         let _ = KeyRing::decode(&bytes);
     }
 

@@ -1,22 +1,4 @@
 //! TUF-style 4-role update metadata chain (#226).
-//!
-//! # Role hierarchy
-//!
-//! ```text
-//! pinned root v1 ──(old & new threshold, v1 -> v2 -> ...)──▶ root vN
-//!     ├── delegates (threshold)──▶ timestamp (short-lived, default 7d)
-//!     │       ──pins version, length, SHA-256──▶ snapshot
-//!     ├── delegates (threshold)──▶ snapshot
-//!     │       ──pins version, length, SHA-256──▶ targets
-//!     ├── delegates (threshold)──▶ targets
-//!     │       ──length, SHA-256, SHA-512, metadata──▶ release artefact
-//!     └── carries optional Authenticode publisher SPKI pins
-//! ```
-//!
-//! Each role is signed as exact UTF-8 JSON bytes inside a [`SignedTufMetadata`]
-//! envelope over `Domain::Update` prefixed with a role-specific tag
-//! (`tuf-<role>-v1\0`), preventing cross-role and cross-domain signature replay.
-//! Both ECDSA P-384 (default, ADR 0017) and Ed25519 keys are supported.
 
 #![forbid(unsafe_code)]
 
@@ -99,7 +81,6 @@ impl TufRole {
             Self::Timestamp => b"tuf-timestamp-v1\0",
         }
     }
-
     /// Maximum accepted envelope size in bytes for this role (endless-data cap).
     #[must_use]
     pub const fn max_bytes(self) -> usize {
@@ -110,7 +91,6 @@ impl TufRole {
             Self::Timestamp => MAX_TUF_TIMESTAMP_BYTES,
         }
     }
-
     /// Lowercase role name.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -122,12 +102,7 @@ impl TufRole {
         }
     }
 }
-
-impl fmt::Display for TufRole {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+crate::impl_display!(TufRole, |s, f| f.write_str(s.as_str()));
 
 /// Target platform identifier in TUF `targets` metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -149,7 +124,6 @@ impl TufPlatform {
             Arch::Aarch64 => Self::WindowsArm64,
         }
     }
-
     /// Converts to [`Arch`].
     #[must_use]
     pub const fn to_arch(self) -> Arch {
@@ -158,7 +132,6 @@ impl TufPlatform {
             Self::WindowsArm64 => Arch::Aarch64,
         }
     }
-
     /// Wire string representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -168,16 +141,9 @@ impl TufPlatform {
         }
     }
 }
-
-impl fmt::Display for TufPlatform {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
+crate::impl_display!(TufPlatform, |s, f| f.write_str(s.as_str()));
 impl FromStr for TufPlatform {
     type Err = TufError;
-
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "windows-x64" => Ok(Self::WindowsX64),
@@ -210,16 +176,9 @@ impl TufChannel {
         }
     }
 }
-
-impl fmt::Display for TufChannel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
+crate::impl_display!(TufChannel, |s, f| f.write_str(s.as_str()));
 impl FromStr for TufChannel {
     type Err = TufError;
-
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "stable" => Ok(Self::Stable),
@@ -249,14 +208,11 @@ impl fmt::Debug for TufKeyPair {
 }
 
 impl TufKeyPair {
-    /// Generates a new in-memory TUF key pair for `alg` (`EcdsaP384Sha384` or `Ed25519`).
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::Sign`] if key generation fails.
-    pub fn generate(alg: SignatureAlgorithm) -> Result<Self, TufError> {
-        let rng = Rng::new();
-        let private = PrivateKey::generate(alg, &rng).map_err(|_| TufError::Sign)?;
+    fn from_private(
+        alg: SignatureAlgorithm,
+        private: PrivateKey,
+        rng: Rng,
+    ) -> Result<Self, TufError> {
         let public = PublicKey::from_raw(alg.key_algorithm().key_type(), private.raw_public_key())
             .map_err(|_| TufError::Sign)?;
         Ok(Self {
@@ -265,99 +221,76 @@ impl TufKeyPair {
             rng,
         })
     }
-
+    /// Generates a new in-memory TUF key pair for `alg`.
+    pub fn generate(alg: SignatureAlgorithm) -> Result<Self, TufError> {
+        let rng = Rng::new();
+        let private = PrivateKey::generate(alg, &rng).map_err(|_| TufError::Sign)?;
+        Self::from_private(alg, private, rng)
+    }
     /// Generates a new PKCS#8 private key document and matching [`TufKeyPair`].
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::Sign`] if key generation fails.
     pub fn generate_with_pkcs8(
         alg: SignatureAlgorithm,
     ) -> Result<(Zeroizing<Vec<u8>>, Self), TufError> {
-        let rng = Rng::new();
         let pkcs8 = Zeroizing::new(
-            crate::pki::crypto::generate_pkcs8(alg, &rng).map_err(|_| TufError::Sign)?,
+            crate::pki::crypto::generate_pkcs8(alg, &Rng::new()).map_err(|_| TufError::Sign)?,
         );
         let pair = Self::from_pkcs8(alg, &pkcs8)?;
         Ok((pkcs8, pair))
     }
-
     /// Loads a TUF key pair from unencrypted PKCS#8 DER bytes.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::Sign`] if the bytes are not a valid PKCS#8 key for `alg`.
     pub fn from_pkcs8(alg: SignatureAlgorithm, der: &[u8]) -> Result<Self, TufError> {
         let rng = Rng::new();
         let private = PrivateKey::from_pkcs8(alg, der, &rng).map_err(|_| TufError::Sign)?;
-        let public = PublicKey::from_raw(alg.key_algorithm().key_type(), private.raw_public_key())
-            .map_err(|_| TufError::Sign)?;
-        Ok(Self {
-            private,
-            public,
-            rng,
-        })
+        Self::from_private(alg, private, rng)
     }
-
-    /// Loads a TUF key pair from unencrypted PKCS#8 DER bytes, trying ECDSA P-384
-    /// first and then Ed25519.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::Sign`] if neither algorithm parses the key.
+    /// Loads a TUF key pair from unencrypted PKCS#8 DER bytes, trying ECDSA P-384 then Ed25519.
     pub fn from_pkcs8_auto(der: &[u8]) -> Result<Self, TufError> {
         Self::from_pkcs8(SignatureAlgorithm::EcdsaP384Sha384, der)
             .or_else(|_| Self::from_pkcs8(SignatureAlgorithm::Ed25519, der))
     }
-
     /// The public key half.
     #[must_use]
     pub const fn public_key(&self) -> &PublicKey {
         &self.public
     }
-
     /// The key's derived [`Kid`].
     #[must_use]
     pub fn kid(&self) -> Kid {
         self.public.kid()
     }
-
     /// The signature algorithm.
     #[must_use]
     pub fn algorithm(&self) -> SignatureAlgorithm {
         self.private.algorithm()
     }
-
     /// Signs a role payload with full domain and role separation.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::Sign`] if signing fails.
     pub fn sign_role(&self, role: TufRole, payload: &[u8]) -> Result<ManifestSignature, TufError> {
-        let role_payload = role_payload_bytes(role, payload);
-        let message = Domain::Update.message(&role_payload);
+        let msg = Domain::Update.message(&role_payload_bytes(role, payload));
         let sig_bytes = self
             .private
-            .sign(&self.rng, &message)
+            .sign(&self.rng, &msg)
             .map_err(|_| TufError::Sign)?;
         let alg = self.private.algorithm();
         let sig = Signature::new(self.kid(), alg, sig_bytes).map_err(|_| TufError::Sign)?;
-        Ok(ManifestSignature {
-            kid: Text::new(self.kid().to_string()).map_err(|_| TufError::Sign)?,
-            alg: Text::new(alg.label()).map_err(|_| TufError::Sign)?,
-            sig: Base64::new(sig.bytes().to_vec()).map_err(|_| TufError::Sign)?,
-        })
+        manifest_sig(self.kid(), alg, sig.bytes())
     }
 }
 
-/// Abstract signer for one TUF role signature, implemented for [`TufKeyPair`]
-/// and for PKI [`Signer`] handles with a specific [`Kid`].
+fn manifest_sig(
+    kid: Kid,
+    alg: SignatureAlgorithm,
+    bytes: &[u8],
+) -> Result<ManifestSignature, TufError> {
+    Ok(ManifestSignature {
+        kid: Text::new(kid.to_string()).map_err(|_| TufError::Sign)?,
+        alg: Text::new(alg.label()).map_err(|_| TufError::Sign)?,
+        sig: Base64::new(bytes.to_vec()).map_err(|_| TufError::Sign)?,
+    })
+}
+
+/// Abstract signer for one TUF role signature.
 pub trait TufRoleSigner {
     /// Produces a signature for `role` over the exact JSON `payload` bytes.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::Sign`] on signing failure.
     fn sign_tuf_role(&self, role: TufRole, payload: &[u8]) -> Result<ManifestSignature, TufError>;
 }
 
@@ -367,8 +300,7 @@ impl TufRoleSigner for TufKeyPair {
     }
 }
 
-/// Adapter allowing any [`Signer`] key with `KeyPurpose::UpdateSigning` to sign
-/// TUF metadata roles.
+/// Adapter allowing any [`Signer`] key with `KeyPurpose::UpdateSigning` to sign TUF metadata roles.
 #[derive(Debug)]
 pub struct PkiTufSigner<'a, S: Signer + ?Sized> {
     /// Underlying PKI signer.
@@ -379,16 +311,15 @@ pub struct PkiTufSigner<'a, S: Signer + ?Sized> {
 
 impl<S: Signer + ?Sized> TufRoleSigner for PkiTufSigner<'_, S> {
     fn sign_tuf_role(&self, role: TufRole, payload: &[u8]) -> Result<ManifestSignature, TufError> {
-        let role_payload = role_payload_bytes(role, payload);
         let sig = self
             .signer
-            .sign(&self.kid, Domain::Update, &role_payload)
+            .sign(
+                &self.kid,
+                Domain::Update,
+                &role_payload_bytes(role, payload),
+            )
             .map_err(|_: SignerError| TufError::Sign)?;
-        Ok(ManifestSignature {
-            kid: Text::new(self.kid.to_string()).map_err(|_| TufError::Sign)?,
-            alg: Text::new(sig.algorithm().label()).map_err(|_| TufError::Sign)?,
-            sig: Base64::new(sig.bytes().to_vec()).map_err(|_| TufError::Sign)?,
-        })
+        manifest_sig(self.kid, sig.algorithm(), sig.bytes())
     }
 }
 
@@ -412,11 +343,6 @@ pub struct RoleDelegation {
 
 impl RoleDelegation {
     /// Constructs a validated role delegation from key IDs and threshold.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::BadRoot`] if `key_ids` is empty, has duplicates, exceeds
-    /// [`MAX_TUF_ROLE_KEYS`], or `threshold` is 0 or larger than `key_ids.len()`.
     pub fn new(kids: &[Kid], threshold: u8) -> Result<Self, TufError> {
         if kids.is_empty()
             || kids.len() > MAX_TUF_ROLE_KEYS
@@ -425,8 +351,7 @@ impl RoleDelegation {
         {
             return Err(TufError::BadRoot);
         }
-        let mut unique = BTreeSet::new();
-        let mut encoded = Vec::with_capacity(kids.len());
+        let (mut unique, mut encoded) = (BTreeSet::new(), Vec::with_capacity(kids.len()));
         for kid in kids {
             if !unique.insert(*kid) {
                 return Err(TufError::BadRoot);
@@ -484,9 +409,7 @@ impl RootRoles {
     }
 }
 
-/// TUF `root` role metadata: offline trust anchor delegating keys and
-/// thresholds for `root`, `targets`, `snapshot`, and `timestamp`, plus
-/// optional Authenticode publisher certificate SPKI pins.
+/// TUF `root` role metadata delegating keys and thresholds for all four roles.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RootMetadata {
@@ -504,8 +427,7 @@ pub struct RootMetadata {
     pub keys: BTreeMap<Text<32>, Base64<MAX_SPKI_LEN>>,
     /// Role key delegations and thresholds.
     pub roles: RootRoles,
-    /// Optional Authenticode publisher certificate SPKI SHA-256 pins
-    /// (leaf or intermediate certificates).
+    /// Optional Authenticode publisher certificate SPKI SHA-256 pins.
     #[serde(default, skip_serializing_if = "is_empty_pins")]
     pub publisher_spki_pins: BoundedVec<Sha256Hex, MAX_PUBLISHER_SPKI_PINS>,
 }
@@ -515,14 +437,7 @@ fn is_empty_pins(pins: &BoundedVec<Sha256Hex, MAX_PUBLISHER_SPKI_PINS>) -> bool 
 }
 
 impl RootMetadata {
-    /// Constructs a validated `root` metadata document from public keys, role
-    /// delegations, validity window, and optional Authenticode publisher SPKI pins.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::BadRoot`] if the version is 0, keys exceed [`MAX_TUF_KEYS`],
-    /// any delegated key is missing from `public_keys`, or pins exceed
-    /// [`MAX_PUBLISHER_SPKI_PINS`].
+    /// Constructs a validated `root` metadata document.
     pub fn new(
         version: u64,
         issued_at: Timestamp,
@@ -538,13 +453,13 @@ impl RootMetadata {
         for pk in public_keys {
             let kid_text = Text::new(pk.kid().to_string()).map_err(|_| TufError::BadRoot)?;
             let spki = Base64::new(pk.spki_der().to_vec()).map_err(|_| TufError::BadRoot)?;
-            if let Some(existing) = keys.insert(kid_text, spki.clone())
-                && existing != spki
+            if keys
+                .insert(kid_text, spki.clone())
+                .is_some_and(|e| e != spki)
             {
                 return Err(TufError::BadRoot);
             }
         }
-        let pins = BoundedVec::new(publisher_spki_pins).map_err(|_| TufError::BadRoot)?;
         let root = Self {
             spec_version: TUF_SPEC_VERSION,
             role: TufRole::Root,
@@ -553,17 +468,14 @@ impl RootMetadata {
             expires_at,
             keys,
             roles,
-            publisher_spki_pins: pins,
+            publisher_spki_pins: BoundedVec::new(publisher_spki_pins)
+                .map_err(|_| TufError::BadRoot)?,
         };
         root.validate()?;
         Ok(root)
     }
 
     /// Validates every structural invariant of this `root` metadata document.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::BadRoot`] if any invariant fails.
     pub fn validate(&self) -> Result<(), TufError> {
         if self.spec_version != TUF_SPEC_VERSION
             || self.role != TufRole::Root
@@ -581,22 +493,20 @@ impl RootMetadata {
             TufRole::Snapshot,
             TufRole::Timestamp,
         ] {
-            let kids = self.roles.for_role(role).parsed_kids()?;
-            for kid in kids {
-                if !parsed.contains_key(&kid) {
-                    return Err(TufError::BadRoot);
-                }
+            if self
+                .roles
+                .for_role(role)
+                .parsed_kids()?
+                .iter()
+                .any(|k| !parsed.contains_key(k))
+            {
+                return Err(TufError::BadRoot);
             }
         }
         Ok(())
     }
 
     /// Parses and returns the validated public key map keyed by [`Kid`].
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::BadRoot`] if any key fails SPKI parsing or its [`Kid`] does
-    /// not match the map key.
     pub fn parsed_keys(&self) -> Result<BTreeMap<Kid, PublicKey>, TufError> {
         let mut out = BTreeMap::new();
         for (kid_text, spki) in &self.keys {
@@ -610,14 +520,7 @@ impl RootMetadata {
         Ok(out)
     }
 
-    /// Verifies `envelope` as a valid signed document for `role` against this
-    /// root's key map and threshold.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::BadSignature`] if an authorized key produced an invalid or
-    /// mislabelled signature, or [`TufError::NotEnoughSignatures`] if fewer
-    /// than the role's threshold of distinct authorized keys signed.
+    /// Verifies `envelope` as a valid signed document for `role` against this root's key map and threshold.
     pub fn verify_role_signatures(
         &self,
         role: TufRole,
@@ -628,18 +531,14 @@ impl RootMetadata {
         let authorized = delegation.parsed_kids()?;
         let role_payload = role_payload_bytes(role, envelope.payload.as_bytes());
         let mut valid: BTreeSet<Kid> = BTreeSet::new();
-
         for s in envelope.signatures.iter() {
             let Ok(kid) = s.kid.as_str().parse::<Kid>() else {
                 continue;
             };
             if !authorized.contains(&kid) {
-                // Unknown or non-authorized key: ignored for rotation overlap.
                 continue;
             }
-            let Some(key) = parsed_keys.get(&kid) else {
-                return Err(TufError::BadRoot);
-            };
+            let key = parsed_keys.get(&kid).ok_or(TufError::BadRoot)?;
             let alg = alg_of(key);
             let sig = Signature::new(kid, alg, s.sig.as_bytes().to_vec())
                 .map_err(|_| TufError::BadSignature(role))?;
@@ -650,7 +549,6 @@ impl RootMetadata {
             }
             valid.insert(kid);
         }
-
         if valid.len() < usize::from(delegation.threshold) {
             return Err(TufError::NotEnoughSignatures(role));
         }
@@ -658,10 +556,6 @@ impl RootMetadata {
     }
 
     /// Computes the [`UpdateRootPointer`] for a serialized signed root envelope.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::BadRoot`] if the root bytes exceed [`MAX_TUF_ROOT_BYTES`].
     pub fn pointer_for_bytes(
         version: u64,
         root_envelope_bytes: &[u8],
@@ -697,8 +591,6 @@ pub struct TargetEntry {
     /// Oldest installed version allowed to upgrade directly to this version.
     pub min_from_version: AgentVersion,
     /// Whether this target is signed as an explicit downgrade target.
-    /// Installing a downgrade STILL requires a verified `#222` unlock token
-    /// with `Operation::Downgrade`.
     #[serde(default)]
     pub allow_downgrade: bool,
     /// Whether installing this package requires a reboot.
@@ -707,20 +599,13 @@ pub struct TargetEntry {
     /// Optional release notes HTTPS URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_notes_url: Option<Text<2048>>,
-    /// Optional per-target Authenticode publisher SPKI pins. When non-empty,
-    /// these pins are combined with [`RootMetadata::publisher_spki_pins`].
+    /// Optional per-target Authenticode publisher SPKI pins.
     #[serde(default, skip_serializing_if = "is_empty_pins")]
     pub publisher_spki_pins: BoundedVec<Sha256Hex, MAX_PUBLISHER_SPKI_PINS>,
 }
 
 impl TargetEntry {
-    /// Checks a downloaded package's length, SHA-256, and SHA-512 against this
-    /// target entry.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::EndlessData`] if `package.size > self.length`, or
-    /// [`TufError::HashMismatch`] if the length or either digest differs.
+    /// Checks a downloaded package's length, SHA-256, and SHA-512 against this target entry.
     pub fn check_package(&self, package: &PackageDigests) -> Result<(), TufError> {
         if package.size > self.length {
             return Err(TufError::EndlessData(TufRole::Targets));
@@ -735,39 +620,23 @@ impl TargetEntry {
     }
 
     /// Checks both the package digests and Authenticode publisher SPKI pins.
-    ///
-    /// Pins are collected from `root.publisher_spki_pins`, `self.publisher_spki_pins`,
-    /// and any additional `extra_pins`. If the combined pin set is empty, fails
-    /// closed with [`TufError::PublisherPin`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TufError::EndlessData`], [`TufError::HashMismatch`], or
-    /// [`TufError::PublisherPin`].
     pub fn verify_package_bytes(
         &self,
         package_bytes: &[u8],
         root: &RootMetadata,
         extra_pins: &[Sha256Hex],
     ) -> Result<VerifiedPublisher, TufError> {
-        let size = u64::try_from(package_bytes.len()).unwrap_or(u64::MAX);
-        if size > self.length {
+        if u64::try_from(package_bytes.len()).unwrap_or(u64::MAX) > self.length {
             return Err(TufError::EndlessData(TufRole::Targets));
         }
-        let digests = PackageDigests::of(package_bytes);
-        self.check_package(&digests)?;
+        self.check_package(&PackageDigests::of(package_bytes))?;
         let mut pins = Vec::new();
-        for &p in root.publisher_spki_pins.iter() {
-            if !pins.contains(&p) {
-                pins.push(p);
-            }
-        }
-        for &p in self.publisher_spki_pins.iter() {
-            if !pins.contains(&p) {
-                pins.push(p);
-            }
-        }
-        for &p in extra_pins {
+        for &p in root
+            .publisher_spki_pins
+            .iter()
+            .chain(self.publisher_spki_pins.iter())
+            .chain(extra_pins)
+        {
             if !pins.contains(&p) {
                 pins.push(p);
             }
@@ -796,10 +665,6 @@ pub struct TargetsMetadata {
 
 impl TargetsMetadata {
     /// Validates structural invariants of `targets` metadata.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::Malformed`] if any field is invalid or duplicate names exist.
     pub fn validate(&self) -> Result<(), TufError> {
         if self.spec_version != TUF_SPEC_VERSION
             || self.role != TufRole::Targets
@@ -820,13 +685,11 @@ impl TargetsMetadata {
         }
         Ok(())
     }
-
     /// Finds a target entry by exact artefact filename.
     #[must_use]
     pub fn find_by_name(&self, name: &str) -> Option<&TargetEntry> {
         self.targets.iter().find(|t| t.name.as_str() == name)
     }
-
     /// Finds a target entry matching version, platform, and channel.
     #[must_use]
     pub fn find(
@@ -855,10 +718,6 @@ pub struct MetaFileRef {
 
 impl MetaFileRef {
     /// Computes a [`MetaFileRef`] for a serialized metadata envelope.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::Malformed`] if `version == 0` or the byte length overflows `u64`.
     pub fn of(role: TufRole, version: u64, envelope_bytes: &[u8]) -> Result<Self, TufError> {
         if version == 0 || envelope_bytes.is_empty() {
             return Err(TufError::Malformed(role));
@@ -872,8 +731,7 @@ impl MetaFileRef {
     }
 }
 
-/// TUF `snapshot` role metadata pinning the exact `targets` metadata file
-/// (mix-and-match protection).
+/// TUF `snapshot` role metadata pinning the exact `targets` metadata file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotMetadata {
@@ -893,30 +751,21 @@ pub struct SnapshotMetadata {
 
 impl SnapshotMetadata {
     /// Validates structural invariants of `snapshot` metadata.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::Malformed`] or [`TufError::EndlessData`] if invalid.
     pub fn validate(&self) -> Result<(), TufError> {
-        if self.spec_version != TUF_SPEC_VERSION
-            || self.role != TufRole::Snapshot
-            || self.version == 0
-            || self.expires_at <= self.issued_at
-            || self.targets.version == 0
-            || self.targets.length == 0
-        {
-            return Err(TufError::Malformed(TufRole::Snapshot));
-        }
-        let max_targets = u64::try_from(MAX_TUF_TARGETS_BYTES).unwrap_or(u64::MAX);
-        if self.targets.length > max_targets {
-            return Err(TufError::EndlessData(TufRole::Targets));
-        }
-        Ok(())
+        validate_ref_meta(
+            TufRole::Snapshot,
+            self.spec_version,
+            self.role,
+            self.version,
+            self.issued_at,
+            self.expires_at,
+            self.targets,
+            TufRole::Targets,
+        )
     }
 }
 
-/// TUF `timestamp` role metadata (short-lived, default 7 days) pinning the
-/// exact `snapshot` metadata file (freeze protection).
+/// TUF `timestamp` role metadata pinning the exact `snapshot` metadata file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimestampMetadata {
@@ -936,26 +785,44 @@ pub struct TimestampMetadata {
 
 impl TimestampMetadata {
     /// Validates structural invariants of `timestamp` metadata.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::Malformed`] or [`TufError::EndlessData`] if invalid.
     pub fn validate(&self) -> Result<(), TufError> {
-        if self.spec_version != TUF_SPEC_VERSION
-            || self.role != TufRole::Timestamp
-            || self.version == 0
-            || self.expires_at <= self.issued_at
-            || self.snapshot.version == 0
-            || self.snapshot.length == 0
-        {
-            return Err(TufError::Malformed(TufRole::Timestamp));
-        }
-        let max_snapshot = u64::try_from(MAX_TUF_SNAPSHOT_BYTES).unwrap_or(u64::MAX);
-        if self.snapshot.length > max_snapshot {
-            return Err(TufError::EndlessData(TufRole::Snapshot));
-        }
-        Ok(())
+        validate_ref_meta(
+            TufRole::Timestamp,
+            self.spec_version,
+            self.role,
+            self.version,
+            self.issued_at,
+            self.expires_at,
+            self.snapshot,
+            TufRole::Snapshot,
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_ref_meta(
+    expected_role: TufRole,
+    spec: u8,
+    role: TufRole,
+    version: u64,
+    issued_at: Timestamp,
+    expires_at: Timestamp,
+    pinned: MetaFileRef,
+    child_role: TufRole,
+) -> Result<(), TufError> {
+    if spec != TUF_SPEC_VERSION
+        || role != expected_role
+        || version == 0
+        || expires_at <= issued_at
+        || pinned.version == 0
+        || pinned.length == 0
+    {
+        return Err(TufError::Malformed(expected_role));
+    }
+    if pinned.length > u64::try_from(child_role.max_bytes()).unwrap_or(u64::MAX) {
+        return Err(TufError::EndlessData(child_role));
+    }
+    Ok(())
 }
 
 /// Signed envelope for any TUF role: exact JSON payload bytes plus signatures.
@@ -969,25 +836,14 @@ pub struct SignedTufMetadata {
 }
 
 impl SignedTufMetadata {
-    /// Decodes a served TUF envelope, enforcing `role.max_bytes()` before
-    /// parsing any JSON (endless-data protection).
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::EndlessData`] if `bytes.len() > role.max_bytes()`, or
-    /// [`TufError::Malformed`] if JSON parsing fails.
+    /// Decodes a served TUF envelope, enforcing `role.max_bytes()` before parsing any JSON.
     pub fn decode(role: TufRole, bytes: &[u8]) -> Result<Self, TufError> {
         if bytes.len() > role.max_bytes() {
             return Err(TufError::EndlessData(role));
         }
         serde_json::from_slice(bytes).map_err(|_| TufError::Malformed(role))
     }
-
     /// Serializes this signed envelope to JSON bytes.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::Malformed`] if serialization fails.
     pub fn encode(&self, role: TufRole) -> Result<Vec<u8>, TufError> {
         let bytes = serde_json::to_vec(self).map_err(|_| TufError::Malformed(role))?;
         if bytes.len() > role.max_bytes() {
@@ -995,12 +851,7 @@ impl SignedTufMetadata {
         }
         Ok(bytes)
     }
-
     /// Signs a serializable TUF role document with one or more signers.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::Sign`] or [`TufError::Malformed`] if signing or encoding fails.
     pub fn sign<T: Serialize, S: TufRoleSigner + ?Sized>(
         role: TufRole,
         doc: &T,
@@ -1010,37 +861,28 @@ impl SignedTufMetadata {
         if payload.len() > role.max_bytes() {
             return Err(TufError::EndlessData(role));
         }
-        let mut sigs = Vec::with_capacity(signers.len());
-        for signer in signers {
-            sigs.push(signer.sign_tuf_role(role, &payload)?);
-        }
+        let sigs = signers
+            .iter()
+            .map(|s| s.sign_tuf_role(role, &payload))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             payload: Base64::new(payload).map_err(|_| TufError::EndlessData(role))?,
             signatures: BoundedVec::new(sigs).map_err(|_| TufError::Malformed(role))?,
         })
     }
-
-    /// Appends another signature over the exact existing payload bytes
-    /// (useful for multi-party offline threshold signing).
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::Sign`] or [`TufError::Malformed`] if signing fails or the
-    /// signature cap is exceeded.
+    /// Appends another signature over the exact existing payload bytes.
     pub fn add_signature<S: TufRoleSigner + ?Sized>(
         &mut self,
         role: TufRole,
         signer: &S,
     ) -> Result<(), TufError> {
-        let sig = signer.sign_tuf_role(role, self.payload.as_bytes())?;
         let mut sigs = self.signatures.as_slice().to_vec();
-        sigs.push(sig);
+        sigs.push(signer.sign_tuf_role(role, self.payload.as_bytes())?);
         self.signatures = BoundedVec::new(sigs).map_err(|_| TufError::Malformed(role))?;
         Ok(())
     }
 }
 
-/// Checks whether `now` is within `[issued_at - skew, expires_at + skew]`.
 fn check_window(
     role: TufRole,
     issued_at: Timestamp,
@@ -1053,22 +895,16 @@ fn check_window(
         return Err(TufError::NotYetValid(role));
     }
     if now.unix_micros() > expires_at.unix_micros().saturating_add(skew) {
-        if role == TufRole::Timestamp {
-            return Err(TufError::MetadataStale);
-        }
-        return Err(TufError::Expired(role));
+        return Err(if role == TufRole::Timestamp {
+            TufError::MetadataStale
+        } else {
+            TufError::Expired(role)
+        });
     }
     Ok(())
 }
 
-/// Opens an initial trusted root envelope against an [`UpdateRootPointer`],
-/// verifying its SHA-256, self-signatures, and structure.
-///
-/// # Errors
-///
-/// Returns [`TufError`] if the pointer is missing, the bytes do not match the
-/// pointer's SHA-256 or version, the root is malformed, or it does not meet
-/// its own root signing threshold.
+/// Opens an initial trusted root envelope against an [`UpdateRootPointer`].
 pub fn open_pinned_root(
     bytes: &[u8],
     pointer: Option<UpdateRootPointer>,
@@ -1091,22 +927,7 @@ pub fn open_pinned_root(
     Ok(root)
 }
 
-/// Verifies a chained version-by-version root rotation (`v1 -> v2 -> ... -> vN`)
-/// starting from `trusted_root`.
-///
-/// Each step must:
-/// 1. Fit within [`MAX_TUF_ROOT_BYTES`];
-/// 2. Have `next.version == current.version + 1` (strict consecutive versions);
-/// 3. Pass structural validation;
-/// 4. Satisfy the `root` threshold of `current` (old root keys);
-/// 5. Satisfy the `root` threshold of `next` (new root keys).
-///
-/// After applying the entire chain, the final root must be valid at `now`.
-///
-/// # Errors
-///
-/// Returns [`TufError`] on any chain gap, rollback, signature failure,
-/// endless-data violation, or final root expiry.
+/// Verifies a chained version-by-version root rotation (`v1 -> v2 -> ... -> vN`) starting from `trusted_root`.
 pub fn verify_root_chain(
     trusted_root: &RootMetadata,
     chain: &[&[u8]],
@@ -1115,31 +936,26 @@ pub fn verify_root_chain(
 ) -> Result<RootMetadata, TufError> {
     trusted_root.validate()?;
     let mut current = trusted_root.clone();
-
     for &next_bytes in chain {
         let env = SignedTufMetadata::decode(TufRole::Root, next_bytes)?;
         let next: RootMetadata =
             serde_json::from_slice(env.payload.as_bytes()).map_err(|_| TufError::BadRoot)?;
         next.validate()?;
-
-        let expected_version = current.version.checked_add(1).ok_or(TufError::BadRoot)?;
-        match next.version.cmp(&expected_version) {
+        let expected = current.version.checked_add(1).ok_or(TufError::BadRoot)?;
+        match next.version.cmp(&expected) {
             Ordering::Less => return Err(TufError::Rollback(TufRole::Root)),
             Ordering::Greater => {
                 return Err(TufError::RootChainGap {
-                    expected: expected_version,
+                    expected,
                     found: next.version,
                 });
             }
             Ordering::Equal => {}
         }
-
-        // Must be signed by threshold of OLD root keys AND threshold of NEW root keys.
         current.verify_role_signatures(TufRole::Root, &env)?;
         next.verify_role_signatures(TufRole::Root, &env)?;
         current = next;
     }
-
     check_window(
         TufRole::Root,
         current.issued_at,
@@ -1150,8 +966,7 @@ pub fn verify_root_chain(
     Ok(current)
 }
 
-/// Persistent client state for TUF rollback and equivocation protection across
-/// all four roles.
+/// Persistent client state for TUF rollback and equivocation protection across all four roles.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TufClientState {
     /// Current verified root metadata.
@@ -1173,7 +988,7 @@ pub struct TufClientState {
 /// Raw TUF metadata inputs fetched from a server, mirror, or air-gapped bundle.
 #[derive(Clone, Copy, Debug)]
 pub struct TufMetadataBundle<'a> {
-    /// Zero or more consecutive next root envelopes (`(current+1).root.json`, ...).
+    /// Zero or more consecutive next root envelopes.
     pub root_chain: &'a [&'a [u8]],
     /// Raw `timestamp.json` envelope bytes.
     pub timestamp: &'a [u8],
@@ -1198,10 +1013,6 @@ pub struct VerifiedTufMetadata {
 
 impl TufClientState {
     /// Initializes client state from a trusted root metadata document.
-    ///
-    /// # Errors
-    ///
-    /// [`TufError::BadRoot`] if `root` is structurally invalid.
     pub fn new(root: RootMetadata) -> Result<Self, TufError> {
         root.validate()?;
         Ok(Self {
@@ -1215,37 +1026,22 @@ impl TufClientState {
         })
     }
 
-    /// Runs the full TUF client verification workflow (`root` rotation ->
-    /// `timestamp` -> `snapshot` -> `targets`) atomically.
-    ///
-    /// State is updated ONLY if all four roles pass verification. On any
-    /// failure, `self` remains unchanged (fail closed; existing enforcement
-    /// continues uninterrupted).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TufError`] describing the exact security check that failed,
-    /// including [`TufError::MetadataStale`] for expired timestamp metadata.
+    /// Runs the full TUF client verification workflow atomically.
     pub fn verify_and_advance(
         &mut self,
         bundle: &TufMetadataBundle<'_>,
         now: Timestamp,
         skew: SkewTolerance,
     ) -> Result<VerifiedTufMetadata, TufError> {
-        // Step 1: Verify root rotation chain (v1 -> v2 -> ... -> vN).
         let root = verify_root_chain(&self.root, bundle.root_chain, now, skew)?;
 
-        // Step 2: Verify `timestamp` (freeze, rollback, equivocation, endless-data).
-        let timestamp_env = SignedTufMetadata::decode(TufRole::Timestamp, bundle.timestamp)?;
-        root.verify_role_signatures(TufRole::Timestamp, &timestamp_env)?;
-        let timestamp: TimestampMetadata = serde_json::from_slice(timestamp_env.payload.as_bytes())
-            .map_err(|_| TufError::Malformed(TufRole::Timestamp))?;
+        let (timestamp, ts_hash): (TimestampMetadata, _) =
+            decode_and_verify(&root, TufRole::Timestamp, bundle.timestamp, None)?;
         timestamp.validate()?;
-        let timestamp_hash = sha256(bundle.timestamp);
         check_monotonic(
             TufRole::Timestamp,
             timestamp.version,
-            timestamp_hash,
+            ts_hash,
             self.timestamp_version,
             self.timestamp_sha256,
         )?;
@@ -1260,21 +1056,20 @@ impl TufClientState {
             return Err(TufError::Rollback(TufRole::Snapshot));
         }
 
-        // Step 3: Verify `snapshot` pinned by `timestamp` (mix-and-match, rollback, endless-data).
-        check_pinned_bytes(TufRole::Snapshot, bundle.snapshot, &timestamp.snapshot)?;
-        let snapshot_env = SignedTufMetadata::decode(TufRole::Snapshot, bundle.snapshot)?;
-        root.verify_role_signatures(TufRole::Snapshot, &snapshot_env)?;
-        let snapshot: SnapshotMetadata = serde_json::from_slice(snapshot_env.payload.as_bytes())
-            .map_err(|_| TufError::Malformed(TufRole::Snapshot))?;
+        let (snapshot, snap_hash): (SnapshotMetadata, _) = decode_and_verify(
+            &root,
+            TufRole::Snapshot,
+            bundle.snapshot,
+            Some(&timestamp.snapshot),
+        )?;
         snapshot.validate()?;
         if snapshot.version != timestamp.snapshot.version {
             return Err(TufError::MixAndMatch(TufRole::Snapshot));
         }
-        let snapshot_hash = sha256(bundle.snapshot);
         check_monotonic(
             TufRole::Snapshot,
             snapshot.version,
-            snapshot_hash,
+            snap_hash,
             self.snapshot_version,
             self.snapshot_sha256,
         )?;
@@ -1289,21 +1084,20 @@ impl TufClientState {
             return Err(TufError::Rollback(TufRole::Targets));
         }
 
-        // Step 4: Verify `targets` pinned by `snapshot` (mix-and-match, rollback, endless-data).
-        check_pinned_bytes(TufRole::Targets, bundle.targets, &snapshot.targets)?;
-        let targets_env = SignedTufMetadata::decode(TufRole::Targets, bundle.targets)?;
-        root.verify_role_signatures(TufRole::Targets, &targets_env)?;
-        let targets: TargetsMetadata = serde_json::from_slice(targets_env.payload.as_bytes())
-            .map_err(|_| TufError::Malformed(TufRole::Targets))?;
+        let (targets, tgt_hash): (TargetsMetadata, _) = decode_and_verify(
+            &root,
+            TufRole::Targets,
+            bundle.targets,
+            Some(&snapshot.targets),
+        )?;
         targets.validate()?;
         if targets.version != snapshot.targets.version {
             return Err(TufError::MixAndMatch(TufRole::Targets));
         }
-        let targets_hash = sha256(bundle.targets);
         check_monotonic(
             TufRole::Targets,
             targets.version,
-            targets_hash,
+            tgt_hash,
             self.targets_version,
             self.targets_sha256,
         )?;
@@ -1315,15 +1109,13 @@ impl TufClientState {
             skew,
         )?;
 
-        // Commit state atomically now that all four roles verified.
         self.root = root.clone();
         self.timestamp_version = timestamp.version;
-        self.timestamp_sha256 = Some(timestamp_hash);
+        self.timestamp_sha256 = Some(ts_hash);
         self.snapshot_version = snapshot.version;
-        self.snapshot_sha256 = Some(snapshot_hash);
+        self.snapshot_sha256 = Some(snap_hash);
         self.targets_version = targets.version;
-        self.targets_sha256 = Some(targets_hash);
-
+        self.targets_sha256 = Some(tgt_hash);
         Ok(VerifiedTufMetadata {
             root,
             timestamp,
@@ -1333,44 +1125,50 @@ impl TufClientState {
     }
 }
 
+fn decode_and_verify<T: serde::de::DeserializeOwned>(
+    root: &RootMetadata,
+    role: TufRole,
+    bytes: &[u8],
+    pinned: Option<&MetaFileRef>,
+) -> Result<(T, Sha256Hex), TufError> {
+    if let Some(expected) = pinned {
+        check_pinned_bytes(role, bytes, expected)?;
+    }
+    let env = SignedTufMetadata::decode(role, bytes)?;
+    root.verify_role_signatures(role, &env)?;
+    let doc: T =
+        serde_json::from_slice(env.payload.as_bytes()).map_err(|_| TufError::Malformed(role))?;
+    Ok((doc, sha256(bytes)))
+}
+
 fn check_monotonic(
     role: TufRole,
-    new_version: u64,
-    new_hash: Sha256Hex,
-    prev_version: u64,
-    prev_hash: Option<Sha256Hex>,
+    new_v: u64,
+    new_h: Sha256Hex,
+    prev_v: u64,
+    prev_h: Option<Sha256Hex>,
 ) -> Result<(), TufError> {
-    if new_version < prev_version {
+    if new_v < prev_v {
         return Err(TufError::Rollback(role));
     }
-    if new_version == prev_version
-        && prev_version > 0
-        && prev_hash.is_some_and(|prev| prev != new_hash)
-    {
+    if new_v == prev_v && prev_v > 0 && prev_h.is_some_and(|p| p != new_h) {
         return Err(TufError::Equivocation(role));
     }
     Ok(())
 }
 
 fn check_pinned_bytes(role: TufRole, bytes: &[u8], expected: &MetaFileRef) -> Result<(), TufError> {
-    let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let max_len = u64::try_from(role.max_bytes()).unwrap_or(u64::MAX);
-    if actual_len > max_len || actual_len > expected.length {
+    let actual = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if actual > u64::try_from(role.max_bytes()).unwrap_or(u64::MAX) || actual > expected.length {
         return Err(TufError::EndlessData(role));
     }
-    if actual_len != expected.length || sha256(bytes) != expected.sha256 {
+    if actual != expected.length || sha256(bytes) != expected.sha256 {
         return Err(TufError::MixAndMatch(role));
     }
     Ok(())
 }
 
-/// Verifies a `#222` break-glass [`UnlockToken`] specifically for authorizing
-/// an agent downgrade (`Operation::Downgrade`).
-///
-/// # Errors
-///
-/// [`UpdateError::Downgrade`] if the token fails cryptographic/device/window
-/// verification against `trust_set` or does not authorize [`Operation::Downgrade`].
+/// Verifies a `#222` break-glass [`UnlockToken`] specifically for authorizing an agent downgrade.
 pub fn verify_downgrade_token(
     token: &UnlockToken,
     trust_set: &TrustSet,
@@ -1389,11 +1187,6 @@ pub fn verify_downgrade_token(
 }
 
 /// Decides what the agent should do with a verified TUF [`TargetEntry`].
-///
-/// Downgrades (`target.version < running`) require **BOTH**:
-/// 1. `target.allow_downgrade == true` in the signed TUF `targets` entry; AND
-/// 2. `downgrade_token_verified == true` (from a verified `#222` unlock token
-///    carrying [`Operation::Downgrade`]).
 #[must_use]
 pub fn decide_target(
     target: &TargetEntry,
@@ -1403,14 +1196,11 @@ pub fn decide_target(
     channel: TufChannel,
     downgrade_token_verified: bool,
 ) -> Decision {
-    if target.version != offered {
+    if target.version != offered || target.channel != channel {
         return Decision::Refuse(UpdateError::NotOffered);
     }
     if Some(target.platform) != platform {
         return Decision::Refuse(UpdateError::WrongArch);
-    }
-    if target.channel != channel {
-        return Decision::Refuse(UpdateError::NotOffered);
     }
     match target.version.cmp(&running) {
         Ordering::Equal => Decision::Current,
@@ -1452,8 +1242,7 @@ pub enum TufError {
     NotYetValid(TufRole),
     /// Role metadata (`root`, `snapshot`, or `targets`) has expired.
     Expired(TufRole),
-    /// Short-lived `timestamp` metadata has expired (freeze protection);
-    /// enforcement continues and raises `update.metadata_stale`.
+    /// Short-lived `timestamp` metadata has expired (freeze protection).
     MetadataStale,
     /// Role version is older than the last accepted version (rollback attack).
     Rollback(TufRole),
@@ -1477,56 +1266,36 @@ impl TufError {
     }
 }
 
-impl fmt::Display for TufError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoRoot => f.write_str("the trust set names no update root"),
-            Self::RootPointerMismatch => {
-                f.write_str("the update root does not match the trust set's update-root pointer")
-            }
-            Self::BadRoot => f.write_str("the TUF root metadata is invalid"),
-            Self::RootChainGap { expected, found } => write!(
-                f,
-                "TUF root rotation skipped versions: expected v{expected}, got v{found}"
-            ),
-            Self::Malformed(role) => write!(f, "TUF {role} metadata is malformed"),
-            Self::EndlessData(role) => {
-                write!(f, "TUF {role} data exceeded its maximum allowed length")
-            }
-            Self::BadSignature(role) => {
-                write!(f, "TUF {role} signature from an authorized key is invalid")
-            }
-            Self::NotEnoughSignatures(role) => {
-                write!(f, "TUF {role} metadata has too few valid signatures")
-            }
-            Self::NotYetValid(role) => write!(f, "TUF {role} metadata is not valid yet"),
-            Self::Expired(role) => write!(f, "TUF {role} metadata has expired"),
-            Self::MetadataStale => write!(
-                f,
-                "TUF timestamp metadata is expired ({EVENT_METADATA_STALE})"
-            ),
-            Self::Rollback(role) => {
-                write!(f, "TUF {role} metadata version rolled back")
-            }
-            Self::Equivocation(role) => {
-                write!(
-                    f,
-                    "TUF {role} metadata equivocated at an already-accepted version"
-                )
-            }
-            Self::MixAndMatch(role) => {
-                write!(
-                    f,
-                    "TUF {role} metadata does not match the pinned hash or version"
-                )
-            }
-            Self::HashMismatch => {
-                f.write_str("package length or digest does not match TUF targets metadata")
-            }
-            Self::PublisherPin(e) => write!(f, "publisher SPKI pin check failed: {e}"),
-            Self::Sign => f.write_str("TUF metadata could not be signed"),
-        }
-    }
-}
-
-impl std::error::Error for TufError {}
+crate::impl_display_error!(TufError, |s, f| match s {
+    Self::NoRoot => f.write_str("the trust set names no update root"),
+    Self::RootPointerMismatch =>
+        f.write_str("the update root does not match the trust set's update-root pointer"),
+    Self::BadRoot => f.write_str("the TUF root metadata is invalid"),
+    Self::RootChainGap { expected, found } => write!(
+        f,
+        "TUF root rotation skipped versions: expected v{expected}, got v{found}"
+    ),
+    Self::Malformed(r) => write!(f, "TUF {r} metadata is malformed"),
+    Self::EndlessData(r) => write!(f, "TUF {r} data exceeded its maximum allowed length"),
+    Self::BadSignature(r) => write!(f, "TUF {r} signature from an authorized key is invalid"),
+    Self::NotEnoughSignatures(r) => write!(f, "TUF {r} metadata has too few valid signatures"),
+    Self::NotYetValid(r) => write!(f, "TUF {r} metadata is not valid yet"),
+    Self::Expired(r) => write!(f, "TUF {r} metadata has expired"),
+    Self::MetadataStale => write!(
+        f,
+        "TUF timestamp metadata is expired ({EVENT_METADATA_STALE})"
+    ),
+    Self::Rollback(r) => write!(f, "TUF {r} metadata version rolled back"),
+    Self::Equivocation(r) => write!(
+        f,
+        "TUF {r} metadata equivocated at an already-accepted version"
+    ),
+    Self::MixAndMatch(r) => write!(
+        f,
+        "TUF {r} metadata does not match the pinned hash or version"
+    ),
+    Self::HashMismatch =>
+        f.write_str("package length or digest does not match TUF targets metadata"),
+    Self::PublisherPin(e) => write!(f, "publisher SPKI pin check failed: {e}"),
+    Self::Sign => f.write_str("TUF metadata could not be signed"),
+});

@@ -1,36 +1,4 @@
 //! Event upload (#63, #62): `POST /v1/events` over mTLS.
-//!
-//! The agent sends a batch of canonical events ([`crate::events::Event`]),
-//! all of one upload class, in ascending sequence order:
-//!
-//! ```text
-//! {"events":[<event>,<event>,...]}
-//! ```
-//!
-//! Each `<event>` is the event's canonical JSON exactly as the agent
-//! chained it. [`write_batch`] copies those bytes from the spool. A server
-//! advertising [`summary_chain::VERSION`] also accepts compact Summary batches.
-//! The receiver reconstructs the complete canonical body and checks its digest
-//! before passing any item to ingestion.
-//!
-//! The server reads the batch item by item ([`read_batch`]), so one bad
-//! event does not hide the rest. It walks the batch in order and stops at
-//! the first item whose sequence number cannot be read or is not above the
-//! one before it. Every item before that point is either stored (or was
-//! already stored: the server de-duplicates by `(host, seq)`), or
-//! rejected with a [`RejectReason`]; the [`EventAck`] names the last of
-//! them in `acked_seq`. The agent drops everything up to `acked_seq` from
-//! its spool and sends the rest again later (at-least-once).
-//!
-//! A rejected event is acknowledged, not stored. Holding it back would
-//! block every event behind it forever, and it cannot become valid by
-//! being sent again: the agent built it wrongly, or it names another
-//! device. The server logs every rejection, and the gap it leaves in the
-//! sequence is visible to the chain verifier (#202).
-//!
-//! The device and tenant come from the client certificate (ADR 0016), never
-//! from the body: an event whose `host.id` or `tenant_id` is not the
-//! authenticated device's is rejected as [`RejectReason::WrongDevice`].
 
 pub mod summary_chain;
 
@@ -42,8 +10,7 @@ use crate::events::{BoundedVec, Event};
 pub const PATH_EVENTS: &str = "/v1/events";
 /// The most events in one batch (#63: batches of up to 1,000 events).
 pub const MAX_BATCH_EVENTS: usize = 1000;
-/// The largest batch body, in bytes. The agent's batches carry up to 1 MiB
-/// of event payload (#63); this leaves room for one larger event alone.
+/// The largest batch body, in bytes.
 pub const MAX_EVENTS_BODY: usize = 4 << 20;
 /// The largest acknowledgement body the agent reads, in bytes.
 pub const MAX_ACK_BODY: usize = 128 * 1024;
@@ -52,8 +19,7 @@ pub const MAX_ACK_BODY: usize = 128 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RejectReason {
-    /// Not an event of a schema version the server reads, or an event
-    /// that breaks a schema rule ([`Event::validate`]).
+    /// Not an event of a schema version the server reads, or an event that breaks a schema rule ([`Event::validate`]).
     Invalid,
     /// `host.id` or `tenant_id` is not the authenticated device's.
     WrongDevice,
@@ -73,9 +39,7 @@ pub struct Rejected {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventAck {
-    /// The last sequence number of the batch's handled prefix: every event
-    /// up to and including it is stored, was already stored, or is listed
-    /// in `rejected`. `None` when not even the first event was handled.
+    /// The last sequence number of the batch's handled prefix: every event up to and including it is stored, was already stored, or is listed in `rejected`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acked_seq: Option<u64>,
     /// Events newly stored.
@@ -88,8 +52,6 @@ pub struct EventAck {
 }
 
 /// Writes a batch body from events already in canonical JSON, in order.
-/// The events are copied as they are: the caller vouches that each is one
-/// JSON object.
 #[must_use]
 pub fn write_batch<'a>(events: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut body = b"{\"events\":[".to_vec();
@@ -135,14 +97,7 @@ struct RawBatch {
     events: BoundedVec<serde_json::Value, MAX_BATCH_EVENTS>,
 }
 
-/// Reads a batch body: the envelope must be well-formed with at most
-/// [`MAX_BATCH_EVENTS`] items, then each item is read and validated on its
-/// own.
-///
-/// # Errors
-///
-/// [`super::WireError::TooLarge`] for a body over [`MAX_EVENTS_BODY`], and
-/// [`super::WireError::Malformed`] if the envelope is not a batch.
+/// Reads a batch body: the envelope must be well-formed with at most [`MAX_BATCH_EVENTS`] items, then each item is read and validated on its own.
 pub fn read_batch(body: &[u8]) -> Result<Vec<Item>, super::WireError> {
     if body.len() > MAX_EVENTS_BODY {
         return Err(super::WireError::TooLarge);
@@ -154,8 +109,106 @@ pub fn read_batch(body: &[u8]) -> Result<Vec<Item>, super::WireError> {
     } else {
         body
     };
+    if let Some(items) = try_read_batch_fast(body) {
+        return Ok(items);
+    }
     let raw: RawBatch = serde_json::from_slice(body).map_err(|_| super::WireError::Malformed)?;
     Ok(raw.events.iter().map(read_item).collect())
+}
+
+/// Zero-DOM single-pass reader for standard `{"events":[...]}` UTF-8 payloads.
+fn try_read_batch_fast(body: &[u8]) -> Option<Vec<Item>> {
+    let text = core::str::from_utf8(body).ok()?.trim();
+    let rest = text.strip_prefix('{')?.trim_start();
+    let rest = rest.strip_prefix("\"events\"")?.trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('[')?.trim_start();
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut items = Vec::new();
+    if bytes.get(i) == Some(&b']') {
+        i += 1;
+    } else {
+        loop {
+            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            if bytes.get(i) != Some(&b'{') {
+                return None;
+            }
+            let start = i;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut escape = false;
+            while let Some(&b) = bytes.get(i) {
+                if in_str {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.checked_sub(1)?;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            if depth != 0 || items.len() >= MAX_BATCH_EVENTS {
+                return None;
+            }
+            let slice = rest.get(start..i)?;
+            items.push(read_item_str(slice)?);
+            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            match bytes.get(i) {
+                Some(b',') => i += 1,
+                Some(b']') => {
+                    i += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    let tail = rest.get(i..)?.trim();
+    if tail != "}" {
+        return None;
+    }
+    Some(items)
+}
+
+fn read_item_str(text: &str) -> Option<Item> {
+    if let Ok(event) = Event::from_json(text) {
+        return Some(if event.validate().is_ok() {
+            Item::Event(Box::new(event))
+        } else {
+            Item::Invalid { seq: event.seq }
+        });
+    }
+    #[derive(Deserialize)]
+    struct SeqOnly {
+        seq: Option<serde_json::Value>,
+    }
+    // Validate JSON syntax strictly; malformed JSON returns `None` so caller
+    // falls back to `RawBatch` and yields `WireError::Malformed`.
+    let peek: SeqOnly = serde_json::from_str(text).ok()?;
+    Some(match peek.seq.and_then(|v| v.as_u64()) {
+        Some(seq) => Item::Invalid { seq },
+        None => Item::Unreadable,
+    })
 }
 
 fn read_item(value: &serde_json::Value) -> Item {

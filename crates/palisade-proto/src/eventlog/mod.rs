@@ -1,21 +1,4 @@
 //! OS code integrity and rule-collection event-log records (#58, #73).
-//!
-//! The pure, portable steps that read untrusted event-log data. The agent
-//! runs them on records its subscription renders (#58); the server runs
-//! them on records read from an imported `.evtx` file (#73). Both see the
-//! same [`decode::Record`](crate::mapping::Record)s and map them through
-//! the same files in [`crate::mapping`], so an imported event means what
-//! the agent's would.
-//!
-//! - [`decode`] turns rendered event XML into a mapping `Record`.
-//! - [`correlate`] groups each decision with its per-signature records,
-//!   behind a token-bucket rate limit.
-//! - [`evtx`] reads an exported event-log file: its chunks and records,
-//!   each record's binary XML rendered as the XML [`decode`] reads.
-//!
-//! Nothing here has `unsafe` code or calls the OS, and every step is
-//! fuzzed (`eventlog_records` in the agent's fuzz project, `evtx_file`
-//! here).
 
 #![forbid(unsafe_code)]
 
@@ -25,9 +8,7 @@ pub mod evtx;
 pub mod os_ids;
 pub mod script_block;
 
-/// The channels the agent reads (and an import accepts), by the suffix of
-/// their resolved name (#58, #207). The OS vendor prefix is resolved at run
-/// time by enumerating the channels, so it is not written here.
+/// The channels the agent reads (and an import accepts), by the suffix of their resolved name (#58, #207).
 pub const CHANNEL_SUFFIXES: &[ChannelSpec] = &[
     ChannelSpec {
         suffix: "-Windows-CodeIntegrity/Operational",
@@ -113,9 +94,7 @@ pub struct ChannelSpec {
     pub optional: bool,
 }
 
-/// The channel spec whose suffix `channel` ends with, ASCII
-/// case-insensitively. For `"Security"` and `"System"`, matches the exact
-/// channel name so unrelated channels ending in those words are not misclassified.
+/// The channel spec whose suffix `channel` ends with, ASCII case-insensitively.
 #[must_use]
 pub fn spec_for(channel: &str) -> Option<&'static ChannelSpec> {
     let lower = channel.to_ascii_lowercase();

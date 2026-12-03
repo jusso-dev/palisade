@@ -1,11 +1,4 @@
-//! Shared secret-handling primitives (#227):
-//!
-//! - [`token`]: admin API tokens (`pal_<env>_<8-char id>_<32-byte base62>`),
-//!   strict `Authorization` header parsing and constant-time hash checks.
-//! - [`envelope`]: row-level AES-256-GCM envelope encryption (ADR 0017) with
-//!   per-row DEKs, table/column/row AAD and KEK rotation via re-wrap.
-//! - [`constant_time_eq`] and [`sha256_hex`]: thin wrappers over the crate's
-//!   `crypto` module so call sites never import `ring` directly (ADR 0017).
+//! Shared secret-handling primitives (#227).
 
 #![forbid(unsafe_code)]
 

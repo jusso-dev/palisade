@@ -1,37 +1,4 @@
-//! File-system context (#54): the attributes of a file that come from where
-//! and how it is stored, not from its content.
-//!
-//! Path rules, owner-based trust, location conditions and download
-//! provenance all depend on these. Everything in this module is pure and
-//! portable, so it is unit-tested on every OS:
-//!
-//! - [`path`]: one canonical form for every way of naming a file (device
-//!   paths, `\\?\`, `\??\`, `GLOBALROOT`, UNC, trailing dots and spaces,
-//!   streams, case folding, an 8.3 short-name hook);
-//! - [`vars`]: Palisade path variables such as `%WINDIR%`;
-//! - [`sid`]: security identifiers;
-//! - [`acl`]: security descriptors, owner classification and the
-//!   user-writability decision for a file and its ancestor folders;
-//! - [`volume`]: file system, drive and bus types, and the location class;
-//! - [`motw`]: the `Zone.Identifier` mark-of-the-web;
-//! - [`ntfs`]: the stream list and change-journal records the OS returns;
-//! - [`dfs`]: DFS namespace resolution with a timeout and a cache;
-//! - [`meta`]: file IDs, USNs, timestamps, attributes and hard links;
-//! - [`reparse`]: reparse data buffers (links, junctions, mount points,
-//!   app execution aliases, cloud placeholders, deduplication);
-//! - [`streams`]: alternate data streams, tagged and sniffed;
-//! - [`upcase`]: which upcase table a volume records, so path keys are
-//!   refused where names may fold differently (#332);
-//! - [`writable`]: the per-descriptor writability cache, streaming
-//!   ancestor assessment and `enumerate_user_writable_dirs`.
-//!
-//! The OS reads live in the Windows-only `palisade_fileid::win::fsctx`
-//! module (ADR 0003), compiled only on Windows with the `os-trust` feature.
-//! It reads a file's final path, its `Zone.Identifier` stream, owners and
-//! security descriptors, writability of real paths, and the OS access
-//! check (`palisade_fileid::win::access`). [`FsContext`] keeps every attribute
-//! optional, so a caller fills in what it could read and leaves the rest
-//! `None`, and a consumer never mistakes "not read" for "absent".
+//! File-system context (#54): path normalisation, ACLs, volume/bus, MotW, NTFS, DFS, reparse, streams.
 
 #![forbid(unsafe_code)]
 
@@ -68,40 +35,33 @@ pub use volume::{
     parse_storage_device_descriptor,
 };
 
-/// The forms of one file's path. Only `original` is always present; each
-/// other form needs an OS lookup and is `None` until one fills it.
+/// All known path forms for one file (`original` is always present; others require OS lookups).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathForms {
-    /// The path as given.
+    /// Path as originally supplied.
     pub original: String,
-    /// `original`, normalised. `Err` if it cannot be (a relative path, a
-    /// reserved device name and so on).
+    /// Normalised form of `original`.
     pub normalized: Result<NormalizedPath, PathError>,
-    /// The NT device form (`\Device\HarddiskVolumeN\...`).
+    /// NT device form (`\Device\HarddiskVolumeN\...`).
     pub nt_path: Option<NormalizedPath>,
-    /// The drive-letter form (`C:\...`).
+    /// Drive-letter form (`C:\...`).
     pub dos_path: Option<NormalizedPath>,
-    /// The volume GUID form (`\\?\Volume{GUID}\...`).
+    /// Volume GUID form (`\\?\Volume{GUID}\...`).
     pub volume_guid_path: Option<NormalizedPath>,
-    /// The path with every 8.3 short name expanded.
+    /// Form with all 8.3 short names expanded.
     pub long_path: Option<NormalizedPath>,
-    /// The UNC form, for a mapped drive or a network path.
+    /// UNC form for network paths or mapped drives.
     pub unc_path: Option<NormalizedPath>,
-    /// The DFS target, for a path in a DFS namespace.
+    /// Resolved DFS target path.
     pub dfs_target: Option<NormalizedPath>,
-    /// What the DFS lookup of the UNC form said. `None` if none was made.
-    /// [`Self::network_key`] reads it: a timed-out or failed lookup leaves
-    /// the file without a network key, never with the namespace's.
+    /// Outcome of DFS namespace lookup, if attempted.
     pub dfs: Option<dfs::DfsOutcome>,
-    /// The final path of the opened handle, with links and junctions
-    /// resolved. Decisions should use this form (threat model T-agent-13).
+    /// Final resolved path of the opened handle (preferred for policy decisions).
     pub final_path: Option<NormalizedPath>,
 }
 
 impl PathForms {
-    /// The forms that can be worked out without the OS: `normalized`, and
-    /// `dos_path` or `unc_path` when the path is already in that form and
-    /// holds no short-name candidate (so it is also `long_path`).
+    /// Builds all offline-derivable forms from a Win32 path string.
     #[must_use]
     pub fn from_original(original: &str) -> Self {
         Self::from_normalized(original, normalize_win32(original))
@@ -135,59 +95,31 @@ impl PathForms {
         forms
     }
 
-    /// As [`Self::from_original`], for an NT object path as the kernel
-    /// reports image paths (`\Device\HarddiskVolume3\...`).
+    /// Builds offline-derivable forms from an NT object path (`\Device\HarddiskVolumeN\...`).
     #[must_use]
     pub fn from_nt(original: &str) -> Self {
         Self::from_normalized(original, normalize_nt(original))
     }
 
-    /// The form to match rules about the opened file against: the final
-    /// path of the opened handle. `None` until a caller has read it.
-    ///
-    /// The other forms describe the name as written. Through a symbolic
-    /// link, junction or mount point, that name can belong to a different
-    /// file from the one opened, so there is no fallback to them here
-    /// (threat model T-agent-13). Use [`Self::lexical`] to match the name
-    /// itself.
+    /// Link-resolved handle path used for policy matching (no fallback to unverified lexical names).
     #[must_use]
     pub fn canonical(&self) -> Option<&NormalizedPath> {
         self.final_path.as_ref()
     }
 
-    /// [`NormalizedPath::match_key`] of [`Self::canonical`]: the key for
-    /// link-aware rule matching. `None` until the final path is known.
+    /// Case-folded match key of [`Self::canonical`].
     #[must_use]
     pub fn case_folded(&self) -> Option<String> {
         self.canonical().and_then(|p| p.match_key().ok())
     }
 
-    /// The name as written, with every short name expanded: the long path.
-    /// It does not resolve links, so it says what the path names, not which
-    /// file opening it reaches.
+    /// Long lexical path (short names expanded, links not resolved).
     #[must_use]
     pub fn lexical(&self) -> Option<&NormalizedPath> {
         self.long_path.as_ref()
     }
 
-    /// The key of the file's network name: the DFS target when known,
-    /// otherwise the UNC form (for a UNC path, or a mapped drive the OS
-    /// resolved). A mapped drive, a DFS namespace path and a short-name
-    /// spelling of one file on a share all give the key of its long UNC
-    /// path. `None` for a local file, while a short name is unexpanded,
-    /// and when a DFS lookup timed out or failed ([`Self::dfs_unresolved`]):
-    /// the UNC form may then be a namespace path whose target is unknown,
-    /// and its key would not match the target's rules. A caller treats such
-    /// a file as unknown, never as matching no network rule.
-    ///
-    /// The key is folded with the standard table even when the opened
-    /// file's volume is "unknown fold" (as every network share is, #332).
-    /// That is deliberate: the share's own folding is the server's and
-    /// cannot be known, and folding can only make the key match more
-    /// spellings, never fewer. So a deny rule on a share still matches
-    /// (stricter), and a path allow on a share is refused anyway, because
-    /// a path is trusted only on a fixed local volume (#363). Dropping the
-    /// key instead would let a deny rule on a share stop matching.
+    /// Folded network key (DFS target or UNC form); `None` if local, short-named, or DFS-unresolved.
     #[must_use]
     pub fn network_key(&self) -> Option<String> {
         if self.dfs_unresolved() {
@@ -199,8 +131,7 @@ impl PathForms {
             .and_then(|p| p.match_key().ok())
     }
 
-    /// True if a DFS lookup was made and did not finish (timed out or
-    /// failed), so the path may be in a namespace whose target is unknown.
+    /// Returns whether a DFS lookup timed out or failed.
     #[must_use]
     pub fn dfs_unresolved(&self) -> bool {
         matches!(
@@ -209,50 +140,40 @@ impl PathForms {
         )
     }
 
-    /// [`NormalizedPath::match_key`] of [`Self::lexical`], for matching the
-    /// name rather than the opened file.
+    /// Case-folded match key of [`Self::lexical`].
     #[must_use]
     pub fn lexical_key(&self) -> Option<String> {
         self.lexical().and_then(|p| p.match_key().ok())
     }
 }
 
-/// Everything known about where a file is stored. See the module
-/// documentation. The Palisade provenance tag comes with the rest of #54.
+/// Collected file-system context attributes for a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsContext {
-    /// The path forms.
+    /// Path forms.
     pub path: PathForms,
-    /// The volume the file is on.
+    /// Volume classification and storage metadata.
     pub volume: Option<VolumeInfo>,
-    /// The owner.
+    /// File owner classification.
     pub owner: Option<OwnerInfo>,
-    /// Writability by non-administrators. Expensive, so computed on demand.
+    /// Non-administrator writability assessment.
     pub writability: Option<Writability>,
-    /// The mark-of-the-web. `None` means it was not read; a read that found
-    /// no `Zone.Identifier` stream is `Some(None)`.
+    /// Mark-of-the-Web (`None` = unread, `Some(None)` = no stream).
     pub motw: Option<Option<Motw>>,
-    /// The Palisade path variables that cover the canonical path.
+    /// Matched Palisade path variables.
     pub path_variables_matched: Option<Vec<PathVariable>>,
-    /// The file ID, USN, timestamps and attributes.
+    /// File ID, USN, timestamps, and attributes.
     pub meta: Option<meta::FileMeta>,
-    /// The hard links.
+    /// Hard link metadata.
     pub hard_links: Option<meta::HardLinks>,
-    /// The alternate data streams.
+    /// Alternate data streams.
     pub streams: Option<streams::FsStreams>,
-    /// The reparse point of the name's **last component** itself (a link,
-    /// junction or alias at that name). `None` means it was not read; a
-    /// read that found none is `Some(None)`.
-    ///
-    /// A folder above it can be a junction or mount point too, and this
-    /// does not say so. Whether the name reaches a different file from the
-    /// one it spells is told by comparing the original path with
-    /// [`PathForms::final_path`]; rules match the final path (T-agent-13).
+    /// Reparse point on the final path component (`None` = unread, `Some(None)` = not a reparse point).
     pub reparse: Option<Option<reparse::ReparsePoint>>,
 }
 
 impl FsContext {
-    /// A context holding only the path forms that need no OS lookup.
+    /// Creates a context containing only offline-derivable path forms.
     #[must_use]
     pub fn from_path(original: &str) -> Self {
         Self {
@@ -275,7 +196,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn path_forms_without_the_os() {
+    fn path_forms_dfs_and_canonical_keys() {
         let f = PathForms::from_original(r"c:\windows\system32\cmd.exe.");
         assert_eq!(
             f.dos_path
@@ -288,42 +209,34 @@ mod tests {
             f.lexical_key().as_deref(),
             Some(r"C:\WINDOWS\SYSTEM32\CMD.EXE")
         );
-        // With no final path there is no link-aware key, only the lexical one.
-        assert_eq!(f.canonical(), None);
-        assert_eq!(f.case_folded(), None);
+        assert_eq!((f.canonical(), f.case_folded()), (None, None));
 
         let s = PathForms::from_original(r"C:\PROGRA~1\x.exe");
-        assert!(s.normalized.is_ok());
-        assert_eq!(s.long_path, None);
-        assert_eq!(s.lexical_key(), None);
-        assert_eq!(s.case_folded(), None);
-
+        assert!(
+            s.normalized.is_ok()
+                && s.long_path.is_none()
+                && s.lexical_key().is_none()
+                && s.case_folded().is_none()
+        );
         let u = PathForms::from_original(r"\\srv\share\x.exe");
-        assert!(u.unc_path.is_some());
-        assert!(u.dos_path.is_none());
-
+        assert!(u.unc_path.is_some() && u.dos_path.is_none());
         let bad = PathForms::from_original(r"relative\x.exe");
         assert_eq!(bad.normalized, Err(PathError::NotFullyQualified));
-        assert_eq!(bad.canonical(), None);
-        assert_eq!(bad.lexical(), None);
-
+        assert!(bad.canonical().is_none() && bad.lexical().is_none());
         let nt = PathForms::from_nt(r"\Device\HarddiskVolume3\Windows\x.exe");
-        assert!(nt.nt_path.is_some());
-        assert!(nt.lexical().is_some());
-        assert!(nt.canonical().is_none());
-
+        assert!(nt.nt_path.is_some() && nt.lexical().is_some() && nt.canonical().is_none());
         let ctx = FsContext::from_path(r"C:\x.exe");
-        assert!(ctx.motw.is_none());
-        assert!(ctx.meta.is_none() && ctx.hard_links.is_none());
-        assert!(ctx.streams.is_none() && ctx.reparse.is_none());
-        assert!(ctx.path.lexical().is_some());
-        assert!(ctx.path.canonical().is_none());
-    }
+        assert!(
+            ctx.motw.is_none()
+                && ctx.meta.is_none()
+                && ctx.hard_links.is_none()
+                && ctx.streams.is_none()
+                && ctx.reparse.is_none()
+                && ctx.path.lexical().is_some()
+                && ctx.path.canonical().is_none()
+        );
 
-    #[test]
-    fn an_unresolved_dfs_lookup_gives_no_network_key() {
-        let ns = r"\\corp\dfs\apps\tool.exe";
-        let mut f = PathForms::from_original(ns);
+        let mut f = PathForms::from_original(r"\\corp\dfs\apps\tool.exe");
         let key = f.network_key();
         assert_eq!(key.as_deref(), Some(r"\\CORP\DFS\APPS\TOOL.EXE"));
         f.dfs = Some(dfs::DfsOutcome::NotDfs);
@@ -334,20 +247,13 @@ mod tests {
             dfs::DfsOutcome::Failed("unreachable".into()),
         ] {
             f.dfs = Some(outcome);
-            assert!(f.dfs_unresolved());
-            assert_eq!(f.network_key(), None);
-            // The name itself can still be matched lexically.
-            assert!(f.lexical_key().is_some());
+            assert!(f.dfs_unresolved() && f.network_key().is_none() && f.lexical_key().is_some());
         }
         let target = normalize_win32(r"\\srv\apps\tool.exe").unwrap();
         f.dfs = Some(dfs::DfsOutcome::Resolved(target.clone()));
         f.dfs_target = Some(target);
         assert_eq!(f.network_key().as_deref(), Some(r"\\SRV\APPS\TOOL.EXE"));
-    }
 
-    #[test]
-    fn rule_key_uses_the_final_path() {
-        // `C:\trusted\link.exe` is a link to `C:\untrusted\payload.exe`.
         let mut f = PathForms::from_original(r"C:\trusted\link.exe");
         assert_eq!(f.case_folded(), None);
         f.final_path = normalize_win32(r"C:\untrusted\payload.exe").ok();
@@ -356,10 +262,8 @@ mod tests {
             Some(r"C:\UNTRUSTED\PAYLOAD.EXE")
         );
         assert_eq!(f.lexical_key().as_deref(), Some(r"C:\TRUSTED\LINK.EXE"));
-        // A final path with an unexpanded short name still yields no key.
         f.final_path = normalize_win32(r"C:\PROGRA~1\x.exe").ok();
         assert_eq!(f.case_folded(), None);
-        // Nor does one on a volume whose upcase table is unknown (#332).
         let mut odd = normalize_win32(r"D:\x.exe").unwrap();
         odd.mark_fold_unknown();
         f.final_path = Some(odd);

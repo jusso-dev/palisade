@@ -1,7 +1,5 @@
 //! Group provenance in traces and the effective view (#41, #37).
-//!
-//! The JSON is snapshot-tested in `tests/snapshots/trace/` with the other
-//! trace snapshots (`PALISADE_BLESS=1 cargo test -p palisade-policy trace::`).
+//! Snapshots live in `tests/snapshots/trace/` (`PALISADE_BLESS=1 cargo test -p palisade-policy trace::`).
 
 use std::path::PathBuf;
 
@@ -11,7 +9,7 @@ use super::*;
 use crate::decision::TraceId;
 use crate::evaluate::Subject;
 use crate::facts::{ObjectFacts, PathVariables};
-use crate::hierarchy::tests::{base_nodes, id, policy, rule, set, snapshot, validated};
+use crate::hierarchy::tests::{base_nodes, id, node, policy, rule, set, snapshot, validated};
 use crate::hierarchy::{Membership, ValidatedHierarchy};
 use crate::mode::DeviceState;
 use crate::model::{Field, ObjectType};
@@ -23,6 +21,12 @@ const TRACE: TraceId = TraceId([0x37; 16]);
 fn node_id(n: u32) -> NodeId {
     NodeId(id(n).parse().unwrap())
 }
+fn assign(p: u32) -> Value {
+    json!([{"policy": id(p), "slot_order": 0}])
+}
+fn kinds(steps: &[InheritanceStep]) -> Vec<(&'static str, Option<&'static str>)> {
+    steps.iter().map(|s| (s.node, s.outcome)).collect()
+}
 
 fn set_node(nodes: &mut [Value], n: u32, extra: Value) {
     let target = json!(id(n));
@@ -33,23 +37,6 @@ fn set_node(nodes: &mut [Value], n: u32, extra: Value) {
     }
 }
 
-fn assign(policy: u32) -> Value {
-    json!([{"policy": id(policy), "slot_order": 0}])
-}
-
-fn sha(c: char) -> String {
-    std::iter::repeat_n(c, 64).collect()
-}
-
-/// The hierarchy of the snapshots:
-///
-/// - the global node assigns policy 50 with an allowlist (rules 70 for
-///   hash `a`, 71 for hash `b`);
-/// - group 10 (`Finance`) assigns policy 51 with a blocklist (rule 72 for
-///   hash `c`), and suppresses rule 71;
-/// - template 40 (`Kiosk baseline`), linked from group 11, assigns
-///   policy 52 with an allowlist (rule 73 for hash `e`);
-/// - device 20 is in group 11, under group 10.
 fn hierarchy() -> ValidatedHierarchy {
     let mut nodes = base_nodes();
     set_node(
@@ -68,7 +55,7 @@ fn hierarchy() -> ValidatedHierarchy {
         json!({"name": "Finance kiosks", "template": id(40)}),
     );
     set_node(&mut nodes, 20, json!({"name": "KIOSK-07"}));
-    nodes.push(crate::hierarchy::tests::node(
+    nodes.push(node(
         40,
         "template",
         Some(2),
@@ -107,32 +94,43 @@ fn device(h: &ValidatedHierarchy) -> EffectivePolicy {
         .unwrap_or_else(|e| panic!("{e:#?}"))
 }
 
-fn trace(e: &EffectivePolicy, h: &ValidatedHierarchy, hash: char, options: &TraceOptions) -> Trace {
+fn run_trace(
+    e: &EffectivePolicy,
+    h: &ValidatedHierarchy,
+    hash: char,
+    options: &TraceOptions,
+    with_groups: bool,
+) -> Trace {
     let policy = e.policy().unwrap();
-    let facts = ObjectFacts::new().with(Field::HashSha256, sha(hash));
-    let vars = PathVariables::new();
-    let context = crate::context::EvaluationContext::default();
+    let facts = ObjectFacts::new().with(
+        Field::HashSha256,
+        std::iter::repeat_n(hash, 64).collect::<String>(),
+    );
+    let (vars, context) = (
+        PathVariables::new(),
+        crate::context::EvaluationContext::default(),
+    );
     let subject = Subject {
         object_type: ObjectType::Executable,
         facts: &facts,
         variables: &vars,
         context: &context,
     };
-    Tracer::new(policy)
-        .unwrap()
-        .with_groups(GroupProvenance::new(e, h))
-        .trace(
-            &subject,
-            &ObjectExtras::default(),
-            &DeviceState::of(&policy.document().policy),
-            TRACE,
-            options,
-        )
+    let mut tracer = Tracer::new(policy).unwrap();
+    if with_groups {
+        tracer = tracer.with_groups(GroupProvenance::new(e, h));
+    }
+    tracer.trace(
+        &subject,
+        &ObjectExtras::default(),
+        &DeviceState::of(&policy.document().policy),
+        TRACE,
+        options,
+    )
 }
 
 fn snapshot_json(name: &str, value: &impl serde::Serialize) {
-    let mut text = serde_json::to_string_pretty(value).unwrap();
-    text.push('\n');
+    let text = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/snapshots/trace")
         .join(format!("{name}.json"));
@@ -145,86 +143,97 @@ fn snapshot_json(name: &str, value: &impl serde::Serialize) {
         .replace("\r\n", "\n");
     assert!(
         committed == text,
-        "{} differs:\n{text}\nRegenerate it with:\n  PALISADE_BLESS=1 cargo test -p palisade-policy trace::",
+        "{} differs:\n{text}\nRegenerate with PALISADE_BLESS=1 cargo test -p palisade-policy trace::",
         path.display()
     );
 }
 
-fn kinds(steps: &[InheritanceStep]) -> Vec<(&'static str, Option<&'static str>)> {
-    steps.iter().map(|s| (s.node, s.outcome)).collect()
-}
-
 #[test]
-fn the_deciding_rule_names_the_groups_it_came_from() {
+fn trace_provenance_effective_view_and_via() {
     let h = hierarchy();
     let e = device(&h);
-    let t = trace(&e, &h, 'c', &TraceOptions::at(TraceLevel::Standard));
+    let std_opts = TraceOptions::at(TraceLevel::Standard);
+
+    let t = run_trace(&e, &h, 'c', &std_opts, true);
     assert_eq!(
         t.decision.as_ref().unwrap().outcome(),
         crate::decision::Outcome::Blocked
     );
-    // Rule 72 comes from Finance through policy 51, then the document.
     assert_eq!(
         kinds(&t.inheritance),
         [
             ("group", Some("contributed")),
             ("policy", None),
             ("rule_set", None),
-            ("rule", None),
+            ("rule", None)
         ]
     );
-    let finance = &t.inheritance[0];
-    assert_eq!(finance.id, id(10));
-    assert_eq!(finance.name, "Finance");
+    let fin = &t.inheritance[0];
     assert_eq!(
-        finance.via.as_deref(),
-        Some(format!("policy {} (slot 0)", id(51)).as_str())
+        (fin.id.as_str(), fin.name.as_str(), fin.via.as_deref()),
+        (
+            id(10).as_str(),
+            "Finance",
+            Some(format!("policy {} (slot 0)", id(51)).as_str())
+        )
     );
     snapshot_json("inheritance-groups", &t.inheritance);
-}
 
-#[test]
-fn a_template_layer_names_the_node_that_links_it() {
-    let h = hierarchy();
-    let e = device(&h);
-    let t = trace(&e, &h, 'e', &TraceOptions::at(TraceLevel::Standard));
-    let first = &t.inheritance[0];
+    let tpl = &run_trace(&e, &h, 'e', &std_opts, true).inheritance[0];
     assert_eq!(
-        (first.node, first.name.as_str()),
-        ("template", "Kiosk baseline")
+        (tpl.node, tpl.name.as_str(), tpl.template_for.as_deref()),
+        ("template", "Kiosk baseline", Some(id(11).as_str()))
     );
-    assert_eq!(first.template_for.as_deref(), Some(id(11).as_str()));
-}
 
-#[test]
-fn a_suppressed_rule_names_the_group_that_suppressed_it() {
-    let h = hierarchy();
-    let e = device(&h);
     let g = GroupProvenance::new(&e, &h);
-    let p = e
+    let p71 = e
         .rule(crate::model::RuleId(id(71).parse().unwrap()))
         .unwrap();
-    let steps = g.steps(p.rule_set_id, p.rule_id, &Privacy::DEFAULT);
+    let steps = g.steps(p71.rule_set_id, p71.rule_id, &Privacy::DEFAULT);
     assert_eq!(
-        kinds(&steps),
-        [
-            ("global", Some("contributed")),
-            ("group", Some("suppressed"))
-        ]
+        (kinds(&steps), steps[1].name.as_str()),
+        (
+            vec![
+                ("global", Some("contributed")),
+                ("group", Some("suppressed"))
+            ],
+            "Finance"
+        )
     );
-    assert_eq!(steps[1].name, "Finance");
-}
 
-#[test]
-fn a_reasserted_rule_says_the_suppression_was_overridden() {
-    // Group 10 suppresses rule 70, but the device assigns its rule set
-    // again, so it stays active.
+    for (pat, want) in [("Finance", "[redacted]"), ("ance$", "Fin[redacted]")] {
+        let opts = TraceOptions {
+            privacy: Privacy {
+                redactor: Redactor::new(&[pat]).unwrap(),
+                ..Privacy::DEFAULT
+            },
+            ..TraceOptions::at(TraceLevel::Standard)
+        };
+        let tr = run_trace(&e, &h, 'c', &opts, true);
+        assert_eq!(
+            (
+                tr.inheritance[0].name.as_str(),
+                tr.inheritance[0].id.as_str()
+            ),
+            (want, id(10).as_str())
+        );
+    }
+    assert!(
+        run_trace(&e, &h, 'c', &TraceOptions::at(TraceLevel::Minimal), true)
+            .inheritance
+            .is_empty()
+    );
+    assert_eq!(
+        kinds(&run_trace(&e, &h, 'c', &std_opts, false).inheritance),
+        [("policy", None), ("rule_set", None), ("rule", None)]
+    );
+
     let s = set(60, "allowlist", false, vec![rule(70, "allow", 'a')]);
     let mut nodes = base_nodes();
     set_node(&mut nodes, 1, json!({"assignments": assign(50)}));
     set_node(&mut nodes, 10, json!({"suppress_inherited": [id(70)]}));
     set_node(&mut nodes, 20, json!({"assignments": assign(51)}));
-    let h = validated(&snapshot(
+    let h2 = validated(&snapshot(
         nodes,
         vec![
             policy(50, "enforce", vec![s.clone()]),
@@ -232,151 +241,85 @@ fn a_reasserted_rule_says_the_suppression_was_overridden() {
         ],
         vec![],
     ));
-    let e = device(&h);
-    let t = trace(&e, &h, 'a', &TraceOptions::at(TraceLevel::Standard));
+    let e2 = device(&h2);
     assert_eq!(
-        kinds(&t.inheritance)[..3],
+        kinds(&run_trace(&e2, &h2, 'a', &std_opts, true).inheritance)[..3],
         [
             ("global", Some("contributed")),
             ("device", Some("contributed")),
-            ("group", Some("suppression_overridden")),
+            ("group", Some("suppression_overridden"))
         ]
     );
-}
 
-#[test]
-fn group_names_follow_the_trace_redaction() {
-    let h = hierarchy();
-    let e = device(&h);
-    let options = TraceOptions {
-        privacy: Privacy {
-            redactor: Redactor::new(&["Finance"]).unwrap(),
-            ..Privacy::DEFAULT
-        },
-        ..TraceOptions::at(TraceLevel::Standard)
-    };
-    let t = trace(&e, &h, 'c', &options);
-    assert_eq!(t.inheritance[0].name, "[redacted]");
-    // The ID is always written, so the step can still be looked up.
-    assert_eq!(t.inheritance[0].id, id(10));
-    // Names pass the same writer as every value: a redaction pattern
-    // that matches part of a name redacts that part.
-    let options = TraceOptions {
-        privacy: Privacy {
-            redactor: Redactor::new(&["ance$"]).unwrap(),
-            ..Privacy::DEFAULT
-        },
-        ..TraceOptions::at(TraceLevel::Standard)
-    };
-    let t = trace(&e, &h, 'c', &options);
-    assert_eq!(t.inheritance[0].name, "Fin[redacted]");
-}
-
-#[test]
-fn a_minimal_trace_has_no_provenance() {
-    let h = hierarchy();
-    let e = device(&h);
-    let t = trace(&e, &h, 'c', &TraceOptions::at(TraceLevel::Minimal));
-    assert!(t.inheritance.is_empty());
-}
-
-#[test]
-fn a_tracer_without_groups_names_only_the_document() {
-    let h = hierarchy();
-    let e = device(&h);
-    let policy = e.policy().unwrap();
-    let facts = ObjectFacts::new().with(Field::HashSha256, sha('c'));
-    let vars = PathVariables::new();
-    let context = crate::context::EvaluationContext::default();
-    let t = Tracer::new(policy).unwrap().trace(
-        &Subject {
-            object_type: ObjectType::Executable,
-            facts: &facts,
-            variables: &vars,
-            context: &context,
-        },
-        &ObjectExtras::default(),
-        &DeviceState::of(&policy.document().policy),
-        TRACE,
-        &TraceOptions::at(TraceLevel::Standard),
-    );
-    assert_eq!(
-        kinds(&t.inheritance),
-        [("policy", None), ("rule_set", None), ("rule", None)]
-    );
-}
-
-#[test]
-fn the_effective_view_shows_group_provenance_for_every_rule() {
-    let h = hierarchy();
-    let e = device(&h);
+    // Effective view with and without groups, unknown nodes/rules, and `via` descriptions.
     let policy = e.policy().unwrap();
     let state = DeviceState::of(&policy.document().policy);
-    let g = GroupProvenance::new(&e, &h);
     let v = effective_view_with_groups(policy, &state, None, &g, &Privacy::DEFAULT);
-    let by_rule = |n: u32| {
+    let by_rule = |n| {
         v.rules
             .iter()
             .find(|r| r.rule.rule_id.to_string() == id(n))
             .unwrap()
     };
-    assert_eq!(by_rule(70).provenance[0].node, "global");
-    assert_eq!(by_rule(72).provenance[0].name, "Finance");
-    assert_eq!(by_rule(73).provenance[0].node, "template");
-    // The suppressed rule shows who suppressed it, and is inactive.
-    let suppressed = by_rule(71);
-    assert!(!suppressed.active);
-    assert_eq!(suppressed.inactive_reason, Some("suppressed"));
-    assert!(
-        suppressed
-            .provenance
-            .iter()
-            .any(|s| s.outcome == Some("suppressed") && s.name == "Finance")
+    assert_eq!(
+        (
+            by_rule(70).provenance[0].node,
+            by_rule(72).provenance[0].name.as_str(),
+            by_rule(73).provenance[0].node
+        ),
+        ("global", "Finance", "template")
     );
-    // Every rule ends with its policy and rule set.
+    let sup = by_rule(71);
+    assert!(
+        !sup.active
+            && sup.inactive_reason == Some("suppressed")
+            && sup
+                .provenance
+                .iter()
+                .any(|s| s.outcome == Some("suppressed") && s.name == "Finance")
+    );
     for r in &v.rules {
-        let tail: Vec<&str> = r.provenance.iter().rev().take(2).map(|s| s.node).collect();
-        assert_eq!(tail, ["rule_set", "policy"]);
+        assert_eq!(
+            r.provenance
+                .iter()
+                .rev()
+                .take(2)
+                .map(|s| s.node)
+                .collect::<Vec<_>>(),
+            ["rule_set", "policy"]
+        );
     }
-    // Without groups, the same view lists only the document, and the
-    // suppressed rule is only `disabled`.
     let plain = effective_view(policy, &state, None);
-    assert!(plain.rules.iter().all(|r| r.provenance.len() == 2));
     assert!(
-        plain
-            .rules
-            .iter()
-            .any(|r| r.inactive_reason == Some("disabled"))
+        plain.rules.iter().all(|r| r.provenance.len() == 2)
+            && plain
+                .rules
+                .iter()
+                .any(|r| r.inactive_reason == Some("disabled"))
+            && plain.rules.len() == v.rules.len()
     );
-    assert_eq!(plain.rules.len(), v.rules.len());
     snapshot_json("effective-view-groups", &v);
-}
 
-#[test]
-fn unknown_nodes_and_rules_are_handled() {
-    // Provenance from one hierarchy, names from another that lacks the
-    // nodes: each is named by its ID, with the kind `node`.
-    let h = hierarchy();
-    let e = device(&h);
     let empty = validated(&snapshot(base_nodes(), vec![], vec![]));
-    let g = GroupProvenance::new(&e, &empty);
-    let p = e
+    let g_empty = GroupProvenance::new(&e, &empty);
+    let p73 = e
         .rule(crate::model::RuleId(id(73).parse().unwrap()))
         .unwrap();
-    let steps = g.steps(p.rule_set_id, p.rule_id, &Privacy::DEFAULT);
-    assert_eq!(steps[0].node, "node");
-    assert_eq!(steps[0].name, id(40));
-    // A rule set the provenance does not hold has no group steps.
-    let none = g.steps(
-        crate::model::RuleSetId(id(999).parse().unwrap()),
-        crate::model::RuleId(id(998).parse().unwrap()),
-        &Privacy::DEFAULT,
+    let steps = g_empty.steps(p73.rule_set_id, p73.rule_id, &Privacy::DEFAULT);
+    assert_eq!(
+        (steps[0].node, steps[0].name.as_str()),
+        ("node", id(40).as_str())
     );
-    assert!(none.is_empty());
-}
+    assert!(
+        g_empty
+            .steps(
+                crate::model::RuleSetId(id(999).parse().unwrap()),
+                crate::model::RuleId(id(998).parse().unwrap()),
+                &Privacy::DEFAULT
+            )
+            .is_empty()
+    );
 
-#[test]
-fn each_way_a_node_contributes_is_described() {
     let lib = crate::library::LibraryId(id(5).parse().unwrap());
     let c = |via| Contribution {
         node: node_id(1),
@@ -394,7 +337,7 @@ fn each_way_a_node_contributes_is_described() {
         super::via(&c(Via::Category {
             category: "Security".to_owned(),
             library: lib,
-            version: 2,
+            version: 2
         })),
         format!("category Security: library {} v2", id(5))
     );

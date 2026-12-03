@@ -31,33 +31,27 @@ impl Validator {
                 );
             }
         }
-        if let Some(offline) = o.mode_disconnected {
-            // The same mode, or a stricter one: an equally strict other
-            // mode (`learning` for `audit`) would never apply.
-            if offline == Mode::Disabled
-                || (offline != policy.mode && strictness(offline) <= strictness(policy.mode))
-            {
-                self.push(
-                    ErrorCode::ModeDisconnectedWeaker,
-                    "/policy/mode_options/mode_disconnected",
-                    format!(
-                        "`{}` is not stricter than the policy's mode `{}`; a disconnected device must be as strict or stricter",
-                        serde_name(&offline),
-                        serde_name(&policy.mode)
-                    ),
-                );
-            }
+        if let Some(offline) = o.mode_disconnected
+            && (offline == Mode::Disabled
+                || (offline != policy.mode && strictness(offline) <= strictness(policy.mode)))
+        {
+            self.push(
+                ErrorCode::ModeDisconnectedWeaker,
+                "/policy/mode_options/mode_disconnected",
+                format!(
+                    "`{}` is not stricter than the policy's mode `{}`; a disconnected device must be as strict or stricter",
+                    serde_name(&offline),
+                    serde_name(&policy.mode)
+                ),
+            );
         }
         if let Some(secs) = o.disconnected_after_secs {
-            let poll = policy.settings.poll_interval_secs;
-            let min = DISCONNECTED_AFTER_MIN.max(poll);
+            let min = DISCONNECTED_AFTER_MIN.max(policy.settings.poll_interval_secs);
             if !(min..=DISCONNECTED_AFTER_MAX).contains(&secs) {
                 self.push(
                     ErrorCode::SettingOutOfRange,
                     "/policy/mode_options/disconnected_after_secs",
-                    format!(
-                        "{secs} is outside {min}..={DISCONNECTED_AFTER_MAX}; it must be at least the check-in interval"
-                    ),
+                    format!("{secs} is outside {min}..={DISCONNECTED_AFTER_MAX}; it must be at least the check-in interval"),
                 );
             }
         }
@@ -109,8 +103,7 @@ impl Validator {
         }
     }
 
-    /// A time box (#69): `learning` or `audit`, no stricter than the
-    /// policy's `mode`, from 15 minutes to 90 days, with a reason.
+    /// A time box (#69): `learning` or `audit`, no stricter than the policy's `mode`, 15 min to 90 days.
     fn time_box(&mut self, base: Mode, b: &ModeTimeBox) {
         const PATH: &str = "/policy/mode_options/time_box";
         if !matches!(b.mode, Mode::Learning | Mode::Audit) {
@@ -123,9 +116,6 @@ impl Validator {
                 ),
             );
         } else if strictness(b.mode) > strictness(base) || b.mode == base {
-            // A box in the policy's own mode changes nothing, and one that
-            // is stricter would relax the device when it ends. `learning`
-            // under `audit` (equally strict) is allowed.
             self.push(
                 ErrorCode::ModeTimeBoxNotWeaker,
                 &format!("{PATH}/mode"),
@@ -141,9 +131,7 @@ impl Validator {
             self.push(
                 ErrorCode::SettingOutOfRange,
                 &format!("{PATH}/until"),
-                format!(
-                    "the time box lasts {len} s; it must last {TIME_BOX_MIN_SECS} to {TIME_BOX_MAX_SECS} s (15 minutes to 90 days)"
-                ),
+                format!("the time box lasts {len} s; it must last {TIME_BOX_MIN_SECS} to {TIME_BOX_MAX_SECS} s (15 minutes to 90 days)"),
             );
         }
         if b.reason.trim().is_empty() || b.reason.chars().count() > 1024 {
@@ -163,12 +151,8 @@ impl Validator {
             );
         }
     }
-}
 
-impl Validator {
-    /// A learning scope (#70): patterns that compile, users that are SIDs,
-    /// at most 64 entries a list, unique object types, and
-    /// `post_trigger_secs` only with triggers, in range.
+    /// A learning scope (#70): bounded lists, unique object types, valid patterns/SIDs, and trigger bounds.
     fn learning(&mut self, l: &LearningScope) {
         const PATH: &str = "/policy/mode_options/learning";
         for (name, len) in [
@@ -223,40 +207,52 @@ impl Validator {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use crate::model::learning::limits::MAX_ENTRIES;
-    use crate::model::{LearningScope, Mode, ObjectType, PolicyDocument, RuleSetKind};
+    use crate::model::{
+        AutoPromote, ImplicitBaselineOnEnforce, LearningScope, LearningTrigger, Mode, ModeTimeBox,
+        ObjectType, PolicyDocument, RuleSetKind, Timestamp,
+    };
     use crate::validate::ErrorCode;
 
     fn doc(mode: Mode) -> PolicyDocument {
-        let json = serde_json::json!({
+        let j = json!({
             "schema_version": "1.0.0",
             "policy": {
-                "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f",
-                "name": "Modes",
-                "revision": 1,
-                "mode": mode,
-                "rule_sets": ["01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60"],
+                "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f", "name": "Modes",
+                "revision": 1, "mode": mode, "rule_sets": ["01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60"],
             },
-            "rule_sets": [{
-                "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60",
-                "name": "Blocklist",
-                "kind": "blocklist",
-            }],
+            "rule_sets": [{"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60", "name": "Blocklist", "kind": "blocklist"}],
         });
-        PolicyDocument::from_json(&json.to_string()).unwrap()
+        PolicyDocument::from_json(&j.to_string()).unwrap()
     }
 
     fn codes(doc: PolicyDocument) -> Vec<(ErrorCode, String)> {
-        match doc.validate() {
-            Ok(_) => Vec::new(),
-            Err(e) => e.into_iter().map(|f| (f.code, f.path)).collect(),
+        doc.validate().err().map_or_else(Vec::new, |e| {
+            e.into_iter().map(|f| (f.code, f.path)).collect()
+        })
+    }
+
+    fn time_box(mode: Mode, from: i64, until: i64) -> ModeTimeBox {
+        ModeTimeBox {
+            mode,
+            from: Timestamp(from),
+            until: Timestamp(until),
+            reason: "pilot".to_owned(),
+            ticket: None,
         }
+    }
+
+    fn with_box(base: Mode, b: ModeTimeBox) -> Vec<(ErrorCode, String)> {
+        let mut d = doc(base);
+        d.policy.mode_options.time_box = Some(b);
+        codes(d)
     }
 
     #[test]
     fn mode_disconnected_is_the_same_or_stricter() {
-        const ENABLED: [Mode; 4] = [Mode::Monitor, Mode::Audit, Mode::Learning, Mode::Enforce];
-        for mode in ENABLED {
+        for mode in [Mode::Monitor, Mode::Audit, Mode::Learning, Mode::Enforce] {
             for offline in [
                 Mode::Disabled,
                 Mode::Monitor,
@@ -268,15 +264,15 @@ mod tests {
                 d.policy.mode_options.mode_disconnected = Some(offline);
                 let ok = offline == mode
                     || crate::mode::strictness(offline) > crate::mode::strictness(mode);
-                let expected = if ok {
-                    Vec::new()
+                let want = if ok {
+                    vec![]
                 } else {
                     vec![(
                         ErrorCode::ModeDisconnectedWeaker,
                         "/policy/mode_options/mode_disconnected".to_owned(),
                     )]
                 };
-                assert_eq!(codes(d), expected, "{mode:?} offline {offline:?}");
+                assert_eq!(codes(d), want, "{mode:?} offline {offline:?}");
             }
         }
     }
@@ -318,21 +314,14 @@ mod tests {
 
     #[test]
     fn enforcement_override_is_only_for_denies() {
-        let rule = |action: serde_json::Value, enforcement: &str| {
+        let rule = |action: &str, enforcement: &str| {
             let mut d = doc(Mode::Audit);
             d.rule_sets[0].kind = RuleSetKind::Mixed;
-            d.rule_sets[0].rules = vec![
-                serde_json::from_value(serde_json::json!({
-                    "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e61",
-                    "name": "Rule",
-                    "match": {"criterion": {
-                        "field": "hash.sha256", "operator": "equals", "values": ["a".repeat(64)]
-                    }},
-                    "action": action,
-                    "enforcement_override": enforcement,
-                }))
-                .unwrap(),
-            ];
+            d.rule_sets[0].rules = vec![serde_json::from_value(json!({
+                "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e61", "name": "Rule",
+                "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": ["a".repeat(64)]}},
+                "action": {"type": action}, "enforcement_override": enforcement,
+            })).unwrap()];
             codes(d)
         };
         let finding = [(
@@ -340,16 +329,12 @@ mod tests {
             "/rule_sets/0/rules/0/enforcement_override".to_owned(),
         )];
         for enforcement in ["always_enforce", "never_enforce"] {
-            assert!(rule(serde_json::json!({"type": "deny"}), enforcement).is_empty());
+            assert!(rule("deny", enforcement).is_empty());
             for action in ["allow", "audit"] {
-                assert_eq!(
-                    rule(serde_json::json!({"type": action}), enforcement),
-                    finding,
-                    "{action} {enforcement}"
-                );
+                assert_eq!(rule(action, enforcement), finding, "{action} {enforcement}");
             }
         }
-        assert!(rule(serde_json::json!({"type": "allow"}), "inherit").is_empty());
+        assert!(rule("allow", "inherit").is_empty());
     }
 
     #[test]
@@ -379,23 +364,12 @@ mod tests {
         );
     }
 
-    fn time_box(mode: Mode, from: i64, until: i64) -> crate::model::ModeTimeBox {
-        crate::model::ModeTimeBox {
-            mode,
-            from: crate::model::Timestamp(from),
-            until: crate::model::Timestamp(until),
-            reason: "pilot".to_owned(),
-            ticket: None,
-        }
-    }
-
     #[test]
     fn a_time_box_is_learning_or_audit_and_weaker_than_the_policy() {
         const P: &str = "/policy/mode_options/time_box/mode";
-        let cases = [
+        for (base, boxed, want) in [
             (Mode::Enforce, Mode::Learning, None),
             (Mode::Enforce, Mode::Audit, None),
-            // Equally strict, but a different mode: allowed.
             (Mode::Audit, Mode::Learning, None),
             (Mode::Learning, Mode::Audit, None),
             (
@@ -423,12 +397,13 @@ mod tests {
                 Mode::Disabled,
                 Some(ErrorCode::ModeNotAllowed),
             ),
-        ];
-        for (base, boxed, want) in cases {
-            let mut d = doc(base);
-            d.policy.mode_options.time_box = Some(time_box(boxed, 0, 3600));
+        ] {
             let want: Vec<_> = want.into_iter().map(|c| (c, P.to_owned())).collect();
-            assert_eq!(codes(d), want, "{base:?} boxed {boxed:?}");
+            assert_eq!(
+                with_box(base, time_box(boxed, 0, 3600)),
+                want,
+                "{base:?} boxed {boxed:?}"
+            );
         }
     }
 
@@ -443,14 +418,16 @@ mod tests {
             (0, false),
             (-3600, false),
         ] {
-            let mut d = doc(Mode::Enforce);
-            d.policy.mode_options.time_box = Some(time_box(Mode::Audit, 1_000, 1_000 + len));
             let want = if ok {
-                Vec::new()
+                vec![]
             } else {
                 vec![(ErrorCode::SettingOutOfRange, P.to_owned())]
             };
-            assert_eq!(codes(d), want, "{len}");
+            assert_eq!(
+                with_box(Mode::Enforce, time_box(Mode::Audit, 1_000, 1_000 + len)),
+                want,
+                "{len}"
+            );
         }
     }
 
@@ -459,10 +436,8 @@ mod tests {
         let mut b = time_box(Mode::Audit, 0, 3600);
         b.reason = "  ".to_owned();
         b.ticket = Some(String::new());
-        let mut d = doc(Mode::Enforce);
-        d.policy.mode_options.time_box = Some(b.clone());
         assert_eq!(
-            codes(d),
+            with_box(Mode::Enforce, b.clone()),
             [
                 (
                     ErrorCode::InvalidText,
@@ -476,14 +451,10 @@ mod tests {
         );
         b.reason = "x".repeat(1025);
         b.ticket = Some("T".repeat(129));
-        let mut d = doc(Mode::Enforce);
-        d.policy.mode_options.time_box = Some(b.clone());
-        assert_eq!(codes(d).len(), 2);
+        assert_eq!(with_box(Mode::Enforce, b.clone()).len(), 2);
         b.reason = "pilot".to_owned();
         b.ticket = Some("CHG-1".to_owned());
-        let mut d = doc(Mode::Enforce);
-        d.policy.mode_options.time_box = Some(b);
-        assert!(codes(d).is_empty());
+        assert!(with_box(Mode::Enforce, b).is_empty());
     }
 
     #[test]
@@ -491,7 +462,7 @@ mod tests {
         const P: &str = "/policy/mode_options/learning";
         let mut d = doc(Mode::Enforce);
         d.policy.mode_options.learning = Some(
-            serde_json::from_value(serde_json::json!({
+            serde_json::from_value(json!({
                 "paths": ["%PROGRAMFILES%\\Vendor\\*", "%NOPE%\\x"],
                 "processes": [{"path": "**\\setup.exe"}],
                 "users": ["S-1-5-21-1-2-3-1001", "nobody"],
@@ -519,7 +490,7 @@ mod tests {
 
         let mut d = doc(Mode::Enforce);
         d.policy.mode_options.learning = Some(LearningScope {
-            triggers: vec![crate::model::LearningTrigger::InstallDetected],
+            triggers: vec![LearningTrigger::InstallDetected],
             post_trigger_secs: Some(60),
             extra_denied: vec!["x".to_owned(); MAX_ENTRIES + 1],
             ..LearningScope::default()
@@ -538,8 +509,6 @@ mod tests {
 
     #[test]
     fn initial_learning_hours_is_bounded_and_new_mode_options_roundtrip() {
-        use crate::model::{AutoPromote, ImplicitBaselineOnEnforce};
-
         let mut d = doc(Mode::Enforce);
         d.policy.mode_options.initial_learning_hours = 0;
         d.policy.mode_options.wait_for_baseline = true;
@@ -555,9 +524,10 @@ mod tests {
             ..LearningScope::default()
         });
         assert!(codes(d.clone()).is_empty());
-        let json = d.to_json_pretty().unwrap();
-        let again = PolicyDocument::from_json(&json).unwrap();
-        assert_eq!(again, d);
+        assert_eq!(
+            PolicyDocument::from_json(&d.to_json_pretty().unwrap()).unwrap(),
+            d
+        );
 
         d.policy.mode_options.initial_learning_hours = 2_161;
         assert_eq!(

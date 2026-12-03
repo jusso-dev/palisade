@@ -6,11 +6,11 @@ use super::*;
 use crate::pki::SoftwareSigner;
 
 const SEC: i64 = 1_000_000;
+const P384: SignatureAlgorithm = SignatureAlgorithm::EcdsaP384Sha384;
 
 fn ts(s: i64) -> Timestamp {
     Timestamp::from_unix_micros(1_800_000_000 * SEC + s * SEC).unwrap()
 }
-
 fn v(s: &str) -> AgentVersion {
     s.parse().unwrap()
 }
@@ -23,14 +23,7 @@ struct Keys {
 fn keys(n: usize) -> Keys {
     let mut signer = SoftwareSigner::new();
     let kids = (0..n)
-        .map(|_| {
-            signer
-                .generate(
-                    KeyPurpose::UpdateSigning,
-                    SignatureAlgorithm::EcdsaP384Sha384,
-                )
-                .unwrap()
-        })
+        .map(|_| signer.generate(KeyPurpose::UpdateSigning, P384).unwrap())
         .collect();
     Keys { signer, kids }
 }
@@ -64,10 +57,22 @@ fn manifest() -> UpdateManifest {
     }
 }
 
+fn raw_signed(k: &Keys, payload: Vec<u8>) -> SignedManifest {
+    let sig = k.signer.sign(&k.kids[0], Domain::Update, &payload).unwrap();
+    SignedManifest {
+        payload: Base64::new(payload).unwrap(),
+        signatures: BoundedVec::new(vec![ManifestSignature {
+            kid: Text::new(k.kids[0].to_string()).unwrap(),
+            alg: Text::new(sig.algorithm().label()).unwrap(),
+            sig: Base64::new(sig.bytes().to_vec()).unwrap(),
+        }])
+        .unwrap(),
+    }
+}
+
 #[test]
 fn versions_parse_strictly_and_order_numerically() {
-    assert!(v("0.10.0") > v("0.9.9"));
-    assert_eq!(v("1.2.3").to_string(), "1.2.3");
+    assert!(v("0.10.0") > v("0.9.9") && v("1.2.3").to_string() == "1.2.3");
     for bad in [
         "",
         "1.2",
@@ -79,8 +84,13 @@ fn versions_parse_strictly_and_order_numerically() {
     ] {
         assert!(AgentVersion::from_str(bad).is_err(), "{bad}");
     }
-    assert_eq!(AgentVersion::running("0.1.0"), Some(v("0.1.0")));
-    assert_eq!(AgentVersion::running("0.1.0-dev"), None);
+    assert_eq!(
+        (
+            AgentVersion::running("0.1.0"),
+            AgentVersion::running("0.1.0-dev")
+        ),
+        (Some(v("0.1.0")), None)
+    );
     assert_eq!(serde_json::to_string(&v("1.0.0")).unwrap(), r#""1.0.0""#);
     assert!(serde_json::from_str::<AgentVersion>(r#""1.0""#).is_err());
     assert!(Arch::current().is_some() || !matches!(std::env::consts::ARCH, "x86_64" | "aarch64"));
@@ -88,37 +98,38 @@ fn versions_parse_strictly_and_order_numerically() {
 
 #[test]
 fn the_update_root_must_match_the_trust_set_pointer() {
-    let k = keys(2);
-    let r = root(&k, 2);
-    let bytes = r.encode().unwrap();
-    let pointer = r.pointer().unwrap();
-    assert_eq!(UpdateRoot::open(&bytes, Some(pointer)).unwrap(), r);
-    assert_eq!(r.version(), 3);
-    // No pointer: no signed releases yet.
-    assert_eq!(UpdateRoot::open(&bytes, None), Err(UpdateError::NoRoot));
-    // Other bytes, even a valid root.
-    let other = root(&keys(1), 1).encode().unwrap();
+    let r = root(&keys(2), 2);
+    let (bytes, pointer) = (r.encode().unwrap(), r.pointer().unwrap());
     assert_eq!(
-        UpdateRoot::open(&other, Some(pointer)),
+        (
+            UpdateRoot::open(&bytes, Some(pointer)).unwrap(),
+            r.version()
+        ),
+        (r, 3)
+    );
+    assert_eq!(UpdateRoot::open(&bytes, None), Err(UpdateError::NoRoot));
+    assert_eq!(
+        UpdateRoot::open(&root(&keys(1), 1).encode().unwrap(), Some(pointer)),
         Err(UpdateError::RootMismatch)
     );
-    // A pointer with another version.
-    let wrong = UpdateRootPointer {
-        version: 4,
-        ..pointer
-    };
     assert_eq!(
-        UpdateRoot::open(&bytes, Some(wrong)),
+        UpdateRoot::open(
+            &bytes,
+            Some(UpdateRootPointer {
+                version: 4,
+                ..pointer
+            })
+        ),
         Err(UpdateError::BadRoot)
     );
-    // Bytes matching the pointer but not a root.
-    let junk = b"{}";
-    let junk_ptr = UpdateRootPointer {
-        version: 3,
-        sha256: sha256(junk),
-    };
     assert_eq!(
-        UpdateRoot::open(junk, Some(junk_ptr)),
+        UpdateRoot::open(
+            b"{}",
+            Some(UpdateRootPointer {
+                version: 3,
+                sha256: sha256(b"{}")
+            })
+        ),
         Err(UpdateError::BadRoot)
     );
     let big = vec![b' '; MAX_ROOT_BYTES + 1];
@@ -138,65 +149,71 @@ fn the_update_root_must_match_the_trust_set_pointer() {
 fn roots_refuse_bad_thresholds_duplicates_and_wrong_key_types() {
     let k = keys(2);
     let pk = |i: usize| k.signer.public_key(&k.kids[i]).unwrap();
-    assert_eq!(UpdateRoot::new(1, 1, vec![]), Err(UpdateError::BadRoot));
-    assert_eq!(
-        UpdateRoot::new(1, 0, vec![pk(0)]),
-        Err(UpdateError::BadRoot)
-    );
-    assert_eq!(
-        UpdateRoot::new(1, 2, vec![pk(0)]),
-        Err(UpdateError::BadRoot)
-    );
-    assert_eq!(
-        UpdateRoot::new(1, 1, vec![pk(0), pk(0)]),
-        Err(UpdateError::BadRoot)
-    );
     let mut ed = SoftwareSigner::new();
     let ed_kid = ed
         .generate(KeyPurpose::PolicySigning, SignatureAlgorithm::Ed25519)
         .unwrap();
-    assert_eq!(
-        UpdateRoot::new(1, 1, vec![ed.public_key(&ed_kid).unwrap()]),
-        Err(UpdateError::BadRoot)
-    );
+    for (thresh, list) in [
+        (1, vec![]),
+        (0, vec![pk(0)]),
+        (2, vec![pk(0)]),
+        (1, vec![pk(0), pk(0)]),
+        (1, vec![ed.public_key(&ed_kid).unwrap()]),
+    ] {
+        assert_eq!(UpdateRoot::new(1, thresh, list), Err(UpdateError::BadRoot));
+    }
 }
 
 #[test]
 fn manifests_need_a_threshold_of_valid_signatures_in_their_window() {
-    let k = keys(3);
+    let (k, skew) = (keys(3), SkewTolerance::DEFAULT);
     let r = root(&k, 2);
-    let skew = SkewTolerance::DEFAULT;
     let two = SignedManifest::sign(&manifest(), &k.signer, &k.kids[..2]).unwrap();
     assert_eq!(two.verify(&r, ts(10), skew, None).unwrap(), manifest());
-    let json = serde_json::to_vec(&two).unwrap();
-    let back: SignedManifest = serde_json::from_slice(&json).unwrap();
-    assert_eq!(back, two);
+    assert_eq!(
+        serde_json::from_slice::<SignedManifest>(&serde_json::to_vec(&two).unwrap()).unwrap(),
+        two
+    );
 
     let one = SignedManifest::sign(&manifest(), &k.signer, &k.kids[..1]).unwrap();
     assert_eq!(
         one.verify(&r, ts(10), skew, None),
         Err(UpdateError::NotEnoughSignatures)
     );
-    // The same key twice counts once.
     let mut doubled = one.clone();
-    doubled.signatures = BoundedVec::new(vec![
-        one.signatures.as_slice()[0].clone(),
-        one.signatures.as_slice()[0].clone(),
-    ])
-    .unwrap();
+    doubled.signatures = BoundedVec::new(vec![one.signatures.as_slice()[0].clone(); 2]).unwrap();
     assert_eq!(
         doubled.verify(&r, ts(10), skew, None),
         Err(UpdateError::NotEnoughSignatures)
     );
-    // A key the root does not list is ignored.
+
+    let with_sigs = |edit: &dyn Fn(&mut Vec<ManifestSignature>)| {
+        let mut copy = two.clone();
+        let mut sigs: Vec<_> = two.signatures.iter().cloned().collect();
+        edit(&mut sigs);
+        copy.signatures = BoundedVec::new(sigs).unwrap();
+        copy.verify(&r, ts(10), skew, None)
+    };
     let stranger = keys(1);
-    let mut mixed = two.clone();
     let extra = SignedManifest::sign(&manifest(), &stranger.signer, &stranger.kids).unwrap();
-    let mut sigs: Vec<_> = two.signatures.iter().cloned().collect();
-    sigs.push(extra.signatures.as_slice()[0].clone());
-    mixed.signatures = BoundedVec::new(sigs).unwrap();
-    assert!(mixed.verify(&r, ts(10), skew, None).is_ok());
-    // A changed payload, a mislabelled or bad signature from a listed key.
+    assert!(with_sigs(&|s| s.push(extra.signatures.as_slice()[0].clone())).is_ok());
+    assert!(
+        with_sigs(&|s| s.push(ManifestSignature {
+            kid: Text::new("zz").unwrap(),
+            alg: Text::new("x").unwrap(),
+            sig: Base64::new(vec![0]).unwrap()
+        }))
+        .is_ok()
+    );
+    assert_eq!(
+        with_sigs(&|s| s[0].alg = Text::new("ed25519").unwrap()),
+        Err(UpdateError::BadSignature)
+    );
+    assert_eq!(
+        with_sigs(&|s| s[0].sig = Base64::new(vec![1; 10]).unwrap()),
+        Err(UpdateError::BadSignature)
+    );
+
     let mut changed = two.clone();
     let mut m = manifest();
     m.size = 8;
@@ -205,33 +222,6 @@ fn manifests_need_a_threshold_of_valid_signatures_in_their_window() {
         changed.verify(&r, ts(10), skew, None),
         Err(UpdateError::BadSignature)
     );
-    let mut relabelled = two.clone();
-    let mut sigs: Vec<_> = two.signatures.iter().cloned().collect();
-    sigs[0].alg = Text::new("ed25519").unwrap();
-    relabelled.signatures = BoundedVec::new(sigs).unwrap();
-    assert_eq!(
-        relabelled.verify(&r, ts(10), skew, None),
-        Err(UpdateError::BadSignature)
-    );
-    let mut short = two.clone();
-    let mut sigs: Vec<_> = two.signatures.iter().cloned().collect();
-    sigs[0].sig = Base64::new(vec![1; 10]).unwrap();
-    short.signatures = BoundedVec::new(sigs).unwrap();
-    assert_eq!(
-        short.verify(&r, ts(10), skew, None),
-        Err(UpdateError::BadSignature)
-    );
-    // An unparseable kid is ignored.
-    let mut odd = two.clone();
-    let mut sigs: Vec<_> = two.signatures.iter().cloned().collect();
-    sigs.push(ManifestSignature {
-        kid: Text::new("zz").unwrap(),
-        alg: Text::new("x").unwrap(),
-        sig: Base64::new(vec![0]).unwrap(),
-    });
-    odd.signatures = BoundedVec::new(sigs).unwrap();
-    assert!(odd.verify(&r, ts(10), skew, None).is_ok());
-    // The window.
     assert_eq!(
         two.verify(&r, ts(-3600), skew, None),
         Err(UpdateError::NotYetValid)
@@ -246,12 +236,7 @@ fn manifests_need_a_threshold_of_valid_signatures_in_their_window() {
 #[test]
 fn only_update_keys_sign_and_bad_payloads_are_refused() {
     let mut s = SoftwareSigner::new();
-    let policy = s
-        .generate(
-            KeyPurpose::PolicySigning,
-            SignatureAlgorithm::EcdsaP384Sha384,
-        )
-        .unwrap();
+    let policy = s.generate(KeyPurpose::PolicySigning, P384).unwrap();
     assert!(matches!(
         SignedManifest::sign(&manifest(), &s, &[policy]),
         Err(UpdateError::Sign(_))
@@ -267,59 +252,57 @@ fn only_update_keys_sign_and_bad_payloads_are_refused() {
             Err(UpdateError::Malformed)
         );
     }
-    // Signed bytes that are not a manifest.
-    let sig = k.signer.sign(&k.kids[0], Domain::Update, b"{}").unwrap();
-    let junk = SignedManifest {
-        payload: Base64::new(b"{}".to_vec()).unwrap(),
-        signatures: BoundedVec::new(vec![ManifestSignature {
-            kid: Text::new(k.kids[0].to_string()).unwrap(),
-            alg: Text::new(sig.algorithm().label()).unwrap(),
-            sig: Base64::new(sig.bytes().to_vec()).unwrap(),
-        }])
-        .unwrap(),
-    };
     assert_eq!(
-        junk.verify(&r, ts(10), SkewTolerance::DEFAULT, None),
+        raw_signed(&k, b"{}".to_vec()).verify(&r, ts(10), SkewTolerance::DEFAULT, None),
         Err(UpdateError::Malformed)
     );
 }
 
 #[test]
 fn decisions_refuse_downgrades_wrong_targets_and_upgrade_paths() {
-    let m = manifest();
-    let x = Some(Arch::X86_64);
-    assert_eq!(
-        decide(&m, v("0.2.0"), v("0.1.0"), x, false),
-        Decision::Install
-    );
-    assert_eq!(
-        decide(&m, v("0.2.0"), v("0.2.0"), x, false),
-        Decision::Current
-    );
-    assert_eq!(
-        decide(&m, v("0.2.0"), v("0.3.0"), x, false),
-        Decision::Refuse(UpdateError::Downgrade)
-    );
-    assert_eq!(
-        decide(&m, v("0.2.0"), v("0.3.0"), x, true),
-        Decision::Install
-    );
-    assert_eq!(
-        decide(&m, v("0.3.0"), v("0.1.0"), x, false),
-        Decision::Refuse(UpdateError::NotOffered)
-    );
-    assert_eq!(
-        decide(&m, v("0.2.0"), v("0.1.0"), Some(Arch::Aarch64), false),
-        Decision::Refuse(UpdateError::WrongArch)
-    );
-    assert_eq!(
-        decide(&m, v("0.2.0"), v("0.1.0"), None, false),
-        Decision::Refuse(UpdateError::WrongArch)
-    );
-    assert_eq!(
-        decide(&m, v("0.2.0"), v("0.0.9"), x, false),
-        Decision::Refuse(UpdateError::UpgradePath)
-    );
+    let (m, x) = (manifest(), Some(Arch::X86_64));
+    for (offered, running, arch, downgrade, want) in [
+        ("0.2.0", "0.1.0", x, false, Decision::Install),
+        ("0.2.0", "0.2.0", x, false, Decision::Current),
+        (
+            "0.2.0",
+            "0.3.0",
+            x,
+            false,
+            Decision::Refuse(UpdateError::Downgrade),
+        ),
+        ("0.2.0", "0.3.0", x, true, Decision::Install),
+        (
+            "0.3.0",
+            "0.1.0",
+            x,
+            false,
+            Decision::Refuse(UpdateError::NotOffered),
+        ),
+        (
+            "0.2.0",
+            "0.1.0",
+            Some(Arch::Aarch64),
+            false,
+            Decision::Refuse(UpdateError::WrongArch),
+        ),
+        (
+            "0.2.0",
+            "0.1.0",
+            None,
+            false,
+            Decision::Refuse(UpdateError::WrongArch),
+        ),
+        (
+            "0.2.0",
+            "0.0.9",
+            x,
+            false,
+            Decision::Refuse(UpdateError::UpgradePath),
+        ),
+    ] {
+        assert_eq!(decide(&m, v(offered), v(running), arch, downgrade), want);
+    }
 }
 
 #[test]
@@ -334,17 +317,13 @@ fn rollout_buckets_are_stable_and_grow_with_the_percentage() {
             .filter(|d| in_rollout(**d, rollout, p))
             .count()
     };
-    assert_eq!(count(0), 0);
-    assert_eq!(count(100), 1000);
-    assert_eq!(count(255), 1000);
-    let ten = count(10);
-    assert!((50..=150).contains(&ten), "{ten}");
-    // Monotone: everyone in at 10% is in at 50%.
-    for d in &devices {
-        if in_rollout(*d, rollout, 10) {
-            assert!(in_rollout(*d, rollout, 50));
-        }
-    }
+    assert_eq!((count(0), count(100), count(255)), (0, 1000, 1000));
+    assert!((50..=150).contains(&count(10)));
+    assert!(
+        devices
+            .iter()
+            .all(|d| !in_rollout(*d, rollout, 10) || in_rollout(*d, rollout, 50))
+    );
 }
 
 #[test]
@@ -354,16 +333,20 @@ fn messages_round_trip_and_errors_have_text() {
         rollout: Uuid7::from_str("019a0000-0000-7000-8000-00000000a001").unwrap(),
         percent: 10,
     };
-    let text = serde_json::to_string(&offer).unwrap();
-    assert_eq!(serde_json::from_str::<UpdateOffer>(&text).unwrap(), offer);
+    assert_eq!(
+        serde_json::from_str::<UpdateOffer>(&serde_json::to_string(&offer).unwrap()).unwrap(),
+        offer
+    );
     let report = UpdateReport {
         version: v("0.2.0"),
         state: UpdateState::RolledBack,
         reason: Some(Text::new("health check failed").unwrap()),
     };
     let text = serde_json::to_string(&report).unwrap();
-    assert!(text.contains("rolled_back"));
-    assert_eq!(serde_json::from_str::<UpdateReport>(&text).unwrap(), report);
+    assert!(
+        text.contains("rolled_back")
+            && serde_json::from_str::<UpdateReport>(&text).unwrap() == report
+    );
     for e in [
         UpdateError::Malformed,
         UpdateError::NoRoot,
@@ -388,32 +371,28 @@ fn messages_round_trip_and_errors_have_text() {
 
 #[test]
 fn an_older_manifest_or_another_at_an_accepted_version_is_refused() {
-    let k = keys(1);
+    let (k, skew) = (keys(1), SkewTolerance::DEFAULT);
     let r = root(&k, 1);
-    let skew = SkewTolerance::DEFAULT;
     let signed = SignedManifest::sign(&manifest(), &k.signer, &k.kids).unwrap();
-    let m = signed.verify(&r, ts(10), skew, None).unwrap();
-    let accepted = signed.accepted(&m);
+    let accepted = signed.accepted(&signed.verify(&r, ts(10), skew, None).unwrap());
     assert_eq!(accepted.manifest_version, 5);
-    // The same manifest again is fine (a retry after a restart).
     assert!(signed.verify(&r, ts(10), skew, Some(accepted)).is_ok());
-    // A newer one is fine.
-    let mut newer = manifest();
-    newer.manifest_version = 6;
-    let newer = SignedManifest::sign(&newer, &k.signer, &k.kids).unwrap();
-    assert!(newer.verify(&r, ts(10), skew, Some(accepted)).is_ok());
-    // An older one is a rollback, even validly signed and unexpired.
-    let mut older = manifest();
-    older.manifest_version = 4;
-    let older = SignedManifest::sign(&older, &k.signer, &k.kids).unwrap();
+
+    let sign_edit = |edit: fn(&mut UpdateManifest)| {
+        let mut m = manifest();
+        edit(&mut m);
+        SignedManifest::sign(&m, &k.signer, &k.kids).unwrap()
+    };
+    assert!(
+        sign_edit(|m| m.manifest_version = 6)
+            .verify(&r, ts(10), skew, Some(accepted))
+            .is_ok()
+    );
     assert_eq!(
-        older.verify(&r, ts(10), skew, Some(accepted)),
+        sign_edit(|m| m.manifest_version = 4).verify(&r, ts(10), skew, Some(accepted)),
         Err(UpdateError::Rollback)
     );
-    // Another manifest reusing the accepted version is equivocation.
-    let mut other = manifest();
-    other.requires_reboot = true;
-    let other = SignedManifest::sign(&other, &k.signer, &k.kids).unwrap();
+    let other = sign_edit(|m| m.requires_reboot = true);
     assert!(other.verify(&r, ts(10), skew, None).is_ok());
     assert_eq!(
         other.verify(&r, ts(10), skew, Some(accepted)),
@@ -428,18 +407,16 @@ fn envelopes_are_bounded_and_strict() {
     let signed = SignedManifest::sign(&manifest(), &k.signer, &k.kids).unwrap();
     let bytes = signed.encode().unwrap();
     assert_eq!(SignedManifest::decode(&bytes).unwrap(), signed);
-    // Over the limit: refused before parsing, even if it would parse.
+
     let mut padded = bytes.clone();
     padded.extend(std::iter::repeat_n(b' ', MAX_MANIFEST_BYTES));
     assert_eq!(SignedManifest::decode(&padded), Err(UpdateError::Malformed));
-    // An unknown field in the envelope.
     let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     json["extra"] = serde_json::Value::Bool(true);
     assert_eq!(
         SignedManifest::decode(json.to_string().as_bytes()),
         Err(UpdateError::Malformed)
     );
-    // A duplicate field in the envelope.
     let dup = format!(
         "{{\"payload\":\"e30=\",{}",
         std::str::from_utf8(&bytes[1..]).unwrap()
@@ -448,22 +425,16 @@ fn envelopes_are_bounded_and_strict() {
         SignedManifest::decode(dup.as_bytes()),
         Err(UpdateError::Malformed)
     );
-    // An unknown field in the signed payload: signed, but not a manifest.
+
     let mut payload: serde_json::Value = serde_json::to_value(manifest()).unwrap();
     payload["allow_anything"] = serde_json::Value::Bool(true);
-    let payload = serde_json::to_vec(&payload).unwrap();
-    let sig = k.signer.sign(&k.kids[0], Domain::Update, &payload).unwrap();
-    let unknown = SignedManifest {
-        payload: Base64::new(payload).unwrap(),
-        signatures: BoundedVec::new(vec![ManifestSignature {
-            kid: Text::new(k.kids[0].to_string()).unwrap(),
-            alg: Text::new(sig.algorithm().label()).unwrap(),
-            sig: Base64::new(sig.bytes().to_vec()).unwrap(),
-        }])
-        .unwrap(),
-    };
     assert_eq!(
-        unknown.verify(&r, ts(10), SkewTolerance::DEFAULT, None),
+        raw_signed(&k, serde_json::to_vec(&payload).unwrap()).verify(
+            &r,
+            ts(10),
+            SkewTolerance::DEFAULT,
+            None
+        ),
         Err(UpdateError::Malformed)
     );
 }
@@ -472,20 +443,10 @@ fn envelopes_are_bounded_and_strict() {
 fn a_package_must_match_length_and_both_digests() {
     let m = manifest();
     assert_eq!(m.check_package(&PackageDigests::of(b"package")), Ok(()));
-    // Another length.
-    assert_eq!(
-        m.check_package(&PackageDigests::of(b"package!")),
-        Err(UpdateError::PackageMismatch)
-    );
-    // Same length, other bytes.
-    assert_eq!(
-        m.check_package(&PackageDigests::of(b"packagf")),
-        Err(UpdateError::PackageMismatch)
-    );
-    // Each digest is checked on its own.
-    let good = PackageDigests::of(b"package");
-    let bad = PackageDigests::of(b"other");
-    for digests in [
+    let (good, bad) = (PackageDigests::of(b"package"), PackageDigests::of(b"other"));
+    for d in [
+        PackageDigests::of(b"package!"),
+        PackageDigests::of(b"packagf"),
         PackageDigests {
             sha256: bad.sha256,
             ..good
@@ -495,12 +456,10 @@ fn a_package_must_match_length_and_both_digests() {
             ..good
         },
     ] {
-        assert_eq!(m.check_package(&digests), Err(UpdateError::PackageMismatch));
+        assert_eq!(m.check_package(&d), Err(UpdateError::PackageMismatch));
     }
-    // SHA-512 of the empty input, as a known answer.
     assert_eq!(
         PackageDigests::of(b"").sha512.to_string(),
-        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce\
-         47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
     );
 }

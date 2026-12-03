@@ -1,13 +1,6 @@
 //! Content tagging (#44, feature `content-rules`).
-//!
-//! Every fixture is built byte by byte here or by `common::PeBuilder`: a
-//! minimal instance of the structure each built-in rule looks for. No
-//! third-party installer, archive or sample is checked in.
 
 #![allow(clippy::cast_possible_truncation, clippy::unwrap_used)]
-// The fixtures and the fuzz seed writer build without the feature, because
-// `cargo xtask fuzz` seeds the corpus with plain `cargo test`; the tests
-// themselves need it.
 #![cfg_attr(not(feature = "content-rules"), allow(dead_code))]
 
 mod common;
@@ -15,14 +8,14 @@ mod common;
 use common::*;
 
 fn hex(h: &str) -> Vec<u8> {
-    let digits: Vec<u8> = h.bytes().filter(u8::is_ascii_hexdigit).collect();
-    digits
+    h.bytes()
+        .filter(u8::is_ascii_hexdigit)
+        .collect::<Vec<_>>()
         .chunks(2)
         .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
         .collect()
 }
 
-/// A plain executable with `overlay` appended.
 fn pe_with_overlay(overlay: &[u8]) -> Vec<u8> {
     PeBuilder {
         overlay: overlay.to_vec(),
@@ -31,7 +24,6 @@ fn pe_with_overlay(overlay: &[u8]) -> Vec<u8> {
     .build()
 }
 
-/// A plain executable with `data` in a second, read-only data section.
 fn pe_with_data(data: Vec<u8>) -> Vec<u8> {
     PeBuilder::default()
         .section(
@@ -42,7 +34,6 @@ fn pe_with_data(data: Vec<u8>) -> Vec<u8> {
         .build()
 }
 
-/// A plain executable with `data` as a data (`RT_RCDATA`) resource.
 fn pe_with_resource(name_id: u16, data: Vec<u8>) -> Vec<u8> {
     let mut b = PeBuilder::default();
     b.resources.push(Leaf {
@@ -54,12 +45,6 @@ fn pe_with_resource(name_id: u16, data: Vec<u8>) -> Vec<u8> {
     b.build()
 }
 
-// ---------------------------------------------------------------------------
-// Structures the built-in rules look for
-// ---------------------------------------------------------------------------
-
-/// A minimal version 3 compound file header and root entry with the
-/// installer database CLSID.
 fn msi() -> Vec<u8> {
     let mut out = vec![0_u8; 1024];
     out[..8].copy_from_slice(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
@@ -73,41 +58,42 @@ fn msi() -> Vec<u8> {
     out
 }
 
-/// The scripted installer's first header: flags, signature, marker, then
-/// two lengths.
 fn scripted_setup_header() -> Vec<u8> {
-    let mut h = 0_u32.to_le_bytes().to_vec();
-    h.extend_from_slice(&0xdead_beef_u32.to_le_bytes());
-    for word in [0x6c6c_754e_u32, 0x7466_6f73, 0x7473_6e49] {
-        h.extend_from_slice(&word.to_le_bytes());
-    }
-    h.extend_from_slice(&0x100_u32.to_le_bytes());
-    h.extend_from_slice(&0x200_u32.to_le_bytes());
-    h
+    [
+        0_u32,
+        0xdead_beef,
+        0x6c6c_754e,
+        0x7466_6f73,
+        0x7473_6e49,
+        0x100,
+        0x200,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect()
 }
 
-/// The setup loader offset table, version `version`.
 fn setup_loader_table(version: u32) -> Vec<u8> {
-    let mut t = hex("72 44 6C 50 74 53 CD E6 D7 7B 0B 2A");
-    t.extend_from_slice(&version.to_le_bytes());
-    t.extend_from_slice(&[0; 40]);
-    t
+    [
+        hex("72 44 6C 50 74 53 CD E6 D7 7B 0B 2A"),
+        version.to_le_bytes().to_vec(),
+        vec![0; 40],
+    ]
+    .concat()
 }
 
-/// The bundle bootstrapper's section header: magic, version, a bundle
-/// code, then zeroed fields and one container.
 fn bundle_section(version: u32) -> Vec<u8> {
-    let mut s = 0x00f1_4300_u32.to_le_bytes().to_vec();
-    s.extend_from_slice(&version.to_le_bytes());
-    s.extend_from_slice(&[0x11; 16]);
-    s.extend_from_slice(&[0; 20]);
-    s.extend_from_slice(&1_u32.to_le_bytes());
-    s.extend_from_slice(&0x400_u32.to_le_bytes());
-    s
+    [
+        0x00f1_4300_u32.to_le_bytes().as_slice(),
+        &version.to_le_bytes(),
+        &[0x11; 16],
+        &[0; 20],
+        &1_u32.to_le_bytes(),
+        &0x400_u32.to_le_bytes(),
+    ]
+    .concat()
 }
 
-/// A bundle bootstrapper: its own section, named by the bootstrapper's
-/// 8-byte section name.
 fn bundle(version: u32) -> Vec<u8> {
     let mut b = PeBuilder::default().section(
         "",
@@ -118,20 +104,19 @@ fn bundle(version: u32) -> Vec<u8> {
     b.build()
 }
 
-/// A cabinet header: signature, reserved zero, sizes.
 fn cab() -> Vec<u8> {
-    let mut c = b"MSCF\0\0\0\0".to_vec();
-    c.extend_from_slice(&0x60_u32.to_le_bytes());
-    c.extend_from_slice(&[0; 52]);
-    c
+    [
+        b"MSCF\0\0\0\0".as_slice(),
+        &0x60_u32.to_le_bytes(),
+        &[0; 52],
+    ]
+    .concat()
 }
 
-/// A stored ZIP of one empty entry.
 fn zip() -> Vec<u8> {
     let mut z = b"PK\x03\x04\x14\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0a".to_vec();
     let dir = z.len() as u32;
-    z.extend_from_slice(b"PK\x01\x02\x14\0\x14\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
-    z.extend_from_slice(b"\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0a");
+    z.extend_from_slice(b"PK\x01\x02\x14\0\x14\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0a");
     let size = z.len() as u32 - dir;
     z.extend_from_slice(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
     z.extend_from_slice(&size.to_le_bytes());
@@ -141,32 +126,28 @@ fn zip() -> Vec<u8> {
 }
 
 fn seven_zip() -> Vec<u8> {
-    let mut s = hex("37 7A BC AF 27 1C 00 04");
-    s.extend_from_slice(&[0; 24]);
-    s
+    [hex("37 7A BC AF 27 1C 00 04"), vec![0; 24]].concat()
 }
 
-/// The compiled automation script marker, then a version tag.
 fn automation_script() -> Vec<u8> {
-    let mut s = hex("A3 48 4B BE 98 6C 4A A9 99 4C 53 0A 86 D6 48 7D");
-    s.extend_from_slice(&[0x11; 8]);
-    s.extend_from_slice(&[0x5a; 32]);
-    s
+    [
+        hex("A3 48 4B BE 98 6C 4A A9 99 4C 53 0A 86 D6 48 7D"),
+        vec![0x11; 8],
+        vec![0x5a; 32],
+    ]
+    .concat()
 }
 
-/// The frozen Python archive cookie, then lengths and a library name.
 fn frozen_python_cookie() -> Vec<u8> {
     let mut c = hex("4D 45 49 0C 0B 0A 0B 0E");
-    c.extend_from_slice(&0x1000_u32.to_be_bytes());
-    c.extend_from_slice(&0x800_u32.to_be_bytes());
-    c.extend_from_slice(&0x10_u32.to_be_bytes());
-    c.extend_from_slice(&312_u32.to_be_bytes());
+    for w in [0x1000_u32, 0x800, 0x10, 312] {
+        c.extend_from_slice(&w.to_be_bytes());
+    }
     c.extend_from_slice(&[0; 64]);
     c
 }
 
-/// The standard anti-malware test file, assembled from hex so that no
-/// source file or build artefact is itself the test file.
+/// Assembled from hex so no source file carries the test string verbatim.
 fn malware_test_file() -> Vec<u8> {
     hex(
         "58 35 4F 21 50 25 40 41 50 5B 34 5C 50 5A 58 35 34 28 50 5E 29 37 43 43 \
@@ -174,10 +155,6 @@ fn malware_test_file() -> Vec<u8> {
          49 52 55 53 2D 54 45 53 54 2D 46 49 4C 45 21 24 48 2B 48 2A",
     )
 }
-
-// ---------------------------------------------------------------------------
-// Fuzz seeds
-// ---------------------------------------------------------------------------
 
 fn seeds() -> Vec<Vec<u8>> {
     vec![
@@ -192,9 +169,6 @@ fn seeds() -> Vec<Vec<u8>> {
         [b"xx".to_vec(), PeBuilder::dll().build()].concat(),
         pe_with_overlay(&automation_script()),
         pe_with_overlay(&frozen_python_cookie()),
-        // Not the anti-malware test file: seeds are written to disk, where
-        // a local scanner would quarantine it. Its rule is anchored at
-        // offset 0, so the fuzzer gains little from it.
         zip(),
         msi(),
     ]
@@ -232,37 +206,41 @@ mod scanning {
     };
     use proptest::prelude::*;
 
-    /// Deterministic limits: the budgets of the defaults, but no wall clock.
     fn limits() -> ScanLimits {
         ScanLimits {
             timeout: None,
             ..ScanLimits::default()
         }
     }
-
     fn builtin() -> ContentRules {
         ContentRules::new(None).unwrap()
     }
-
     fn scan(data: &[u8]) -> TagReport {
         tags::scan_bytes(data, &builtin(), &limits())
     }
-
-    /// The tags of `data`, without the status tag.
-    fn tags_of(data: &[u8]) -> Vec<String> {
-        let r = scan(data);
-        assert_eq!(r.status, ScanStatus::Complete, "{r:?}");
-        r.tags
-    }
-
     #[track_caller]
     fn assert_tags(data: &[u8], want: &[&str]) {
-        assert_eq!(tags_of(data), want);
+        let r = scan(data);
+        assert_eq!(r.status, ScanStatus::Complete, "{r:?}");
+        assert_eq!(r.tags, want);
     }
 
-    // ---------------------------------------------------------------------------
-    // The built-in tag set
-    // ---------------------------------------------------------------------------
+    fn org_rule(tag: &str, strings: Vec<StringSource>, condition: Condition) -> RuleSource {
+        RuleSource {
+            tag: tag.to_owned(),
+            require_pe: false,
+            max_file_size: None,
+            unless_start: None,
+            strings,
+            condition,
+        }
+    }
+    fn s(pattern: PatternSource, location: Location) -> StringSource {
+        StringSource { pattern, location }
+    }
+    fn org(rules: Vec<RuleSource>) -> ContentRules {
+        ContentRules::new(Some(&RuleSetSource { version: 3, rules })).unwrap()
+    }
 
     #[test]
     fn every_built_in_tag_has_a_fixture() {
@@ -302,186 +280,164 @@ mod scanning {
             ),
             (TEST_MALWARE_TEST_FILE, malware_test_file()),
         ];
-        let covered: Vec<&str> = fixtures.iter().map(|(t, _)| *t).collect();
         assert_eq!(
-            covered, BUILTIN_TAGS,
+            fixtures.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            BUILTIN_TAGS,
             "one fixture per built-in tag, in order"
         );
         for (tag, data) in &fixtures {
             let r = scan(data);
-            assert!(r.has(tag), "{tag}: {r:?}");
-            assert_eq!(r.status, ScanStatus::Complete, "{tag}");
-        }
-    }
-
-    #[test]
-    fn installer_engines() {
-        assert_tags(&pe_with_overlay(&msi()), &[INSTALLER_MSI_WRAPPER]);
-        assert_tags(&pe_with_data(msi()), &[INSTALLER_MSI_WRAPPER]);
-        // The header without the installer CLSID is some other compound file.
-        let mut other = msi();
-        other[512 + 0x50] = 0x86;
-        assert_tags(&pe_with_overlay(&other), &[]);
-        // A bare installer database is not a wrapper: there is no executable.
-        assert_tags(&msi(), &[]);
-
-        assert_tags(
-            &pe_with_overlay(&scripted_setup_header()),
-            &[INSTALLER_SCRIPTED_SETUP],
-        );
-        // The header must be in the appended data, not in a section.
-        assert_tags(&pe_with_data(scripted_setup_header()), &[]);
-        // And after an executable.
-        assert_tags(&[vec![0; 512], scripted_setup_header()].concat(), &[]);
-        let mut wrong = scripted_setup_header();
-        wrong[4] ^= 1;
-        assert_tags(&pe_with_overlay(&wrong), &[]);
-
-        for version in [1, 2] {
-            assert_tags(
-                &pe_with_resource(11111, setup_loader_table(version)),
-                &[INSTALLER_SETUP_LOADER],
+            assert!(
+                r.has(tag) && r.status == ScanStatus::Complete,
+                "{tag}: {r:?}"
             );
         }
-        assert_tags(&pe_with_resource(11111, setup_loader_table(0x10)), &[]);
-
-        assert_tags(&bundle(2), &[INSTALLER_BUNDLE_BOOTSTRAPPER]);
-        assert_tags(&bundle(3), &[]);
-        // The magic alone, without the section name, is not enough.
-        assert_tags(&pe_with_data(bundle_section(2)), &[]);
-
-        assert_tags(
-            &pe_with_overlay(&hex("49 6E 73 74 61 6C 6C 53 68 69 65 6C 64 00 07 00")),
-            &[INSTALLER_SETUP_STREAM],
-        );
-        assert_tags(&pe_with_data(b"ISSetupStream\0".to_vec()), &[]);
     }
 
     #[test]
-    fn self_extracting_and_embedded_archives() {
-        assert_tags(
-            &pe_with_overlay(&zip()),
-            &[ARCHIVE_SELF_EXTRACTING_ZIP, ARCHIVE_EMBEDDED_ARCHIVE],
-        );
-        assert_tags(
-            &pe_with_overlay(&seven_zip()),
-            &[ARCHIVE_SELF_EXTRACTING_7Z, ARCHIVE_EMBEDDED_ARCHIVE],
-        );
-        assert_tags(
-            &pe_with_overlay(&cab()),
-            &[ARCHIVE_SELF_EXTRACTING_CAB, ARCHIVE_EMBEDDED_ARCHIVE],
-        );
-        // A cabinet inside the sections, as in a data resource.
-        assert_tags(
-            &pe_with_resource(1, cab()),
-            &[ARCHIVE_SELF_EXTRACTING_CAB, ARCHIVE_EMBEDDED_ARCHIVE],
-        );
-        // A ZIP local header inside a section is not self-extracting.
-        assert_tags(&pe_with_data(zip()), &[ARCHIVE_EMBEDDED_ARCHIVE]);
-
-        // Plain archives are not embedded in anything.
-        for archive in [cab(), seven_zip(), zip(), b"Rar!\x1a\x07\x01\0".to_vec()] {
-            assert_tags(&archive, &[]);
-        }
-        // A ZIP has a local header for every entry: not an embedded archive.
-        let two = [zip(), zip()].concat();
-        assert_tags(&two, &[]);
-        // RAR 4 and 5 after the start.
-        assert_tags(
-            &[b"x".to_vec(), b"Rar!\x1a\x07\0".to_vec()].concat(),
-            &[ARCHIVE_EMBEDDED_ARCHIVE],
-        );
-        assert_tags(
-            &[b"x".to_vec(), b"Rar!\x1a\x07\x01\0".to_vec()].concat(),
-            &[ARCHIVE_EMBEDDED_ARCHIVE],
-        );
-        // A cabinet signature with a non-zero reserved field is not one.
-        assert_tags(&[b"x".to_vec(), b"MSCF\x01\0\0\0".to_vec()].concat(), &[]);
-    }
-
-    #[test]
-    fn embedded_executables() {
+    fn builtin_rules_positive_and_negative() {
+        let mut other_cfb = msi();
+        other_cfb[512 + 0x50] = 0x86;
+        let mut wrong_setup = scripted_setup_header();
+        wrong_setup[4] ^= 1;
         let inner = PeBuilder::dll().build();
-        assert_tags(
-            &[vec![0; 3], inner.clone()].concat(),
-            &[ARCHIVE_EMBEDDED_PE],
-        );
-        // An executable inside an executable's appended data.
-        assert_tags(&pe_with_overlay(&inner), &[ARCHIVE_EMBEDDED_PE]);
-        // The file itself is not embedded in anything.
-        assert_tags(&inner, &[]);
-        // `MZ` without a PE header after it is not an image.
-        let mut fake = inner.clone();
-        fake[E_LFANEW] = b'X';
-        assert_tags(&[vec![0; 3], fake].concat(), &[]);
-        // `MZ` near the end of the file, with `e_lfanew` past it.
-        assert_tags(b"....MZ", &[]);
-        // A text file full of `MZ` costs one cheap check per candidate.
-        let noise = b"MZ".repeat(100_000);
-        let r = scan(&noise);
-        assert!(r.tags.is_empty());
-        // 100,000 candidates at one step each plus an 8-step check, and the
-        // 68-byte check of the test file string at offset 0.
-        assert!(r.match_steps <= 9 * 100_000 + 68, "{}", r.match_steps);
-    }
+        let mut fake_pe = inner.clone();
+        fake_pe[E_LFANEW] = b'X';
+        let eicar = malware_test_file();
+        let mut cut_eicar = eicar.clone();
+        cut_eicar.pop();
 
-    #[test]
-    fn compiled_script_markers() {
-        assert_tags(
-            &pe_with_overlay(&automation_script()),
-            &[SCRIPT_COMPILED_AUTOMATION],
-        );
-        assert_tags(
-            &pe_with_resource(1, automation_script()),
-            &[SCRIPT_COMPILED_AUTOMATION],
-        );
-        // The marker outside an executable is not a compiled script.
-        assert_tags(&automation_script(), &[]);
+        let cases: Vec<(Vec<u8>, &[&str])> = vec![
+            // Installers.
+            (pe_with_overlay(&msi()), &[INSTALLER_MSI_WRAPPER]),
+            (pe_with_data(msi()), &[INSTALLER_MSI_WRAPPER]),
+            (pe_with_overlay(&other_cfb), &[]),
+            (msi(), &[]),
+            (
+                pe_with_overlay(&scripted_setup_header()),
+                &[INSTALLER_SCRIPTED_SETUP],
+            ),
+            (pe_with_data(scripted_setup_header()), &[]),
+            ([vec![0; 512], scripted_setup_header()].concat(), &[]),
+            (pe_with_overlay(&wrong_setup), &[]),
+            (
+                pe_with_resource(11111, setup_loader_table(1)),
+                &[INSTALLER_SETUP_LOADER],
+            ),
+            (
+                pe_with_resource(11111, setup_loader_table(2)),
+                &[INSTALLER_SETUP_LOADER],
+            ),
+            (pe_with_resource(11111, setup_loader_table(0x10)), &[]),
+            (bundle(2), &[INSTALLER_BUNDLE_BOOTSTRAPPER]),
+            (bundle(3), &[]),
+            (pe_with_data(bundle_section(2)), &[]),
+            (
+                pe_with_overlay(&hex("49 6E 73 74 61 6C 6C 53 68 69 65 6C 64 00 07 00")),
+                &[INSTALLER_SETUP_STREAM],
+            ),
+            (pe_with_data(b"ISSetupStream\0".to_vec()), &[]),
+            // Self-extracting & embedded archives.
+            (
+                pe_with_overlay(&zip()),
+                &[ARCHIVE_SELF_EXTRACTING_ZIP, ARCHIVE_EMBEDDED_ARCHIVE],
+            ),
+            (
+                pe_with_overlay(&seven_zip()),
+                &[ARCHIVE_SELF_EXTRACTING_7Z, ARCHIVE_EMBEDDED_ARCHIVE],
+            ),
+            (
+                pe_with_overlay(&cab()),
+                &[ARCHIVE_SELF_EXTRACTING_CAB, ARCHIVE_EMBEDDED_ARCHIVE],
+            ),
+            (
+                pe_with_resource(1, cab()),
+                &[ARCHIVE_SELF_EXTRACTING_CAB, ARCHIVE_EMBEDDED_ARCHIVE],
+            ),
+            (pe_with_data(zip()), &[ARCHIVE_EMBEDDED_ARCHIVE]),
+            (cab(), &[]),
+            (seven_zip(), &[]),
+            (zip(), &[]),
+            (b"Rar!\x1a\x07\x01\0".to_vec(), &[]),
+            ([zip(), zip()].concat(), &[]),
+            (
+                [b"x".to_vec(), b"Rar!\x1a\x07\0".to_vec()].concat(),
+                &[ARCHIVE_EMBEDDED_ARCHIVE],
+            ),
+            (
+                [b"x".to_vec(), b"Rar!\x1a\x07\x01\0".to_vec()].concat(),
+                &[ARCHIVE_EMBEDDED_ARCHIVE],
+            ),
+            ([b"x".to_vec(), b"MSCF\x01\0\0\0".to_vec()].concat(), &[]),
+            (
+                [b"PKXY".to_vec(), vec![0x20; 50], cab()].concat(),
+                &[ARCHIVE_EMBEDDED_ARCHIVE],
+            ),
+            (
+                [b"PK\x03\x04".to_vec(), vec![0x20; 50], cab()].concat(),
+                &[],
+            ),
+            // Embedded PE.
+            ([vec![0; 3], inner.clone()].concat(), &[ARCHIVE_EMBEDDED_PE]),
+            (pe_with_overlay(&inner), &[ARCHIVE_EMBEDDED_PE]),
+            (inner, &[]),
+            ([vec![0; 3], fake_pe].concat(), &[]),
+            (b"....MZ".to_vec(), &[]),
+            // Compiled scripts.
+            (
+                pe_with_overlay(&automation_script()),
+                &[SCRIPT_COMPILED_AUTOMATION],
+            ),
+            (
+                pe_with_resource(1, automation_script()),
+                &[SCRIPT_COMPILED_AUTOMATION],
+            ),
+            (automation_script(), &[]),
+            (
+                pe_with_overlay(&frozen_python_cookie()),
+                &[SCRIPT_FROZEN_PYTHON],
+            ),
+            (
+                [vec![0x41; 200_000], frozen_python_cookie()].concat(),
+                &[SCRIPT_FROZEN_PYTHON],
+            ),
+            (
+                [vec![0x41; 10], frozen_python_cookie(), vec![0x41; 70_000]].concat(),
+                &[],
+            ),
+            (
+                [pe_with_data(frozen_python_cookie()), vec![0; 70_000]].concat(),
+                &[],
+            ),
+            // Anti-malware test file.
+            (eicar.clone(), &[TEST_MALWARE_TEST_FILE]),
+            (
+                [eicar.clone(), b"\r\n".to_vec()].concat(),
+                &[TEST_MALWARE_TEST_FILE],
+            ),
+            (
+                [eicar.clone(), vec![b' '; 60]].concat(),
+                &[TEST_MALWARE_TEST_FILE],
+            ),
+            ([eicar.clone(), vec![b' '; 61]].concat(), &[]),
+            ([b" ".to_vec(), eicar].concat(), &[]),
+            (cut_eicar, &[]),
+        ];
+        for (data, want) in cases {
+            assert_tags(&data, want);
+        }
 
-        assert_tags(
-            &pe_with_overlay(&frozen_python_cookie()),
-            &[SCRIPT_FROZEN_PYTHON],
+        // `MZ` noise stays within step budget.
+        let r = scan(&b"MZ".repeat(100_000));
+        assert!(
+            r.tags.is_empty() && r.match_steps <= 9 * 100_000 + 68,
+            "{}",
+            r.match_steps
         );
-        // The cookie is at the end of the archive, which may be on its own.
-        assert_tags(
-            &[vec![0x41; 200_000], frozen_python_cookie()].concat(),
-            &[SCRIPT_FROZEN_PYTHON],
-        );
-        // But not far from the end of a file that is not an executable.
-        let far = [vec![0x41; 10], frozen_python_cookie(), vec![0x41; 70_000]].concat();
-        assert_tags(&far, &[]);
-        // Inside an executable's sections it is not appended data.
-        assert_tags(
-            &[pe_with_data(frozen_python_cookie()), vec![0; 70_000]].concat(),
-            &[],
-        );
-    }
-
-    #[test]
-    fn malware_test_file_rule() {
-        let file = malware_test_file();
-        assert_tags(&file, &[TEST_MALWARE_TEST_FILE]);
-        // Trailing whitespace is allowed, up to 128 bytes in all.
-        assert_tags(
-            &[file.clone(), b"\r\n".to_vec()].concat(),
-            &[TEST_MALWARE_TEST_FILE],
-        );
-        assert_tags(
-            &[file.clone(), vec![b' '; 60]].concat(),
-            &[TEST_MALWARE_TEST_FILE],
-        );
-        assert_tags(&[file.clone(), vec![b' '; 61]].concat(), &[]);
-        // It must start the file.
-        assert_tags(&[b" ".to_vec(), file.clone()].concat(), &[]);
-        let mut cut = file;
-        cut.pop();
-        assert_tags(&cut, &[]);
     }
 
     #[test]
     fn source_files_do_not_carry_the_test_string() {
-        // The test file's string is written as hex everywhere, so no source
-        // file is itself the test file (or tagged as it by other scanners).
         let needle = malware_test_file();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut dirs: Vec<_> = ["src", "tests", "fuzz/fuzz_targets"]
@@ -506,7 +462,6 @@ mod scanning {
             }
         }
         assert!(files > 20, "the walk found the sources");
-        // And no seed written to disk is the test file.
         assert!(
             seeds()
                 .iter()
@@ -516,51 +471,24 @@ mod scanning {
 
     #[test]
     fn tags_agree_with_the_classifier_on_pe_images() {
-        // `require_pe` rules see a PE image exactly when the classifier does.
-        let samples = [
+        let mut broken = PeBuilder::default().build();
+        broken[COFF_OFFSET + 16] = 0xff;
+        for data in [
             PeBuilder::default().build(),
             PeBuilder::pe32().build(),
             pe_with_overlay(&zip()),
             msi(),
             zip(),
             b"MZ".to_vec(),
-            {
-                let mut broken = PeBuilder::default().build();
-                broken[COFF_OFFSET + 16] = 0xff;
-                broken
-            },
-        ];
-        for data in samples {
+            broken,
+        ] {
             let c = filetype::classify_bytes(&data, None);
             assert_eq!(scan(&data).is_pe, c.content_kind == FileKind::Pe, "{c:?}");
         }
     }
 
-    // ---------------------------------------------------------------------------
-    // Organisation rules
-    // ---------------------------------------------------------------------------
-
-    fn org_rule(tag: &str, strings: Vec<StringSource>, condition: Condition) -> RuleSource {
-        RuleSource {
-            tag: tag.to_owned(),
-            require_pe: false,
-            max_file_size: None,
-            unless_start: None,
-            strings,
-            condition,
-        }
-    }
-
-    fn s(pattern: PatternSource, location: Location) -> StringSource {
-        StringSource { pattern, location }
-    }
-
-    fn org(rules: Vec<RuleSource>) -> ContentRules {
-        ContentRules::new(Some(&RuleSetSource { version: 3, rules })).unwrap()
-    }
-
     #[test]
-    fn organisation_rules() {
+    fn organisation_rules_serde_and_chunk_boundaries() {
         let rules = org(vec![
             org_rule(
                 "script:downloads-and-executes",
@@ -602,42 +530,38 @@ mod scanning {
         ]);
         let run = |data: &[u8]| tags::scan_bytes(data, &rules, &limits()).tags;
         assert_eq!(rules.rules_version(), Some(3));
-        assert!(rules.rules_digest().is_some());
-        assert_eq!(rules.tags().count(), BUILTIN_TAGS.len() + 3);
+        assert!(rules.rules_digest().is_some() && rules.tags().count() == BUILTIN_TAGS.len() + 3);
 
-        let script = b"$c.DownloadFile($u, $p); Start-Process $p";
-        assert_eq!(run(script), ["script:downloads-and-executes"]);
         let wide: Vec<u8> = "Invoke-Item x".bytes().flat_map(|b| [b, 0]).collect();
-        assert_eq!(
-            run(&[b"DownloadFile(".to_vec(), wide].concat()),
-            ["script:downloads-and-executes"]
-        );
-        assert!(run(b"$c.DownloadFile($u, $p)").is_empty(), "one of three");
-
-        assert_eq!(
-            run(b"0123\xca\xfe\x00\x00\x05\x99"),
-            ["vendor:in-house:signed-build"]
-        );
-        assert!(
-            run(b"0123\xca\xfe\x00\x00\x15\x99").is_empty(),
-            "nibble mask"
-        );
-        assert!(run(b"01234\xca\xfe\x00\x00\x05\x99").is_empty(), "offset");
-
-        assert_eq!(
-            run(&pe_with_overlay(b"HOUSE-SETUP")),
-            ["installer:in-house"]
-        );
-        assert!(run(&pe_with_data(b"HOUSE-SETUP".to_vec())).is_empty());
-        assert!(run(b"HOUSE-SETUP").is_empty());
-
+        for (data, want) in [
+            (
+                b"$c.DownloadFile($u, $p); Start-Process $p".to_vec(),
+                vec!["script:downloads-and-executes"],
+            ),
+            (
+                [b"DownloadFile(".to_vec(), wide].concat(),
+                vec!["script:downloads-and-executes"],
+            ),
+            (b"$c.DownloadFile($u, $p)".to_vec(), vec![]),
+            (
+                b"0123\xca\xfe\x00\x00\x05\x99".to_vec(),
+                vec!["vendor:in-house:signed-build"],
+            ),
+            (b"0123\xca\xfe\x00\x00\x15\x99".to_vec(), vec![]),
+            (b"01234\xca\xfe\x00\x00\x05\x99".to_vec(), vec![]),
+            (pe_with_overlay(b"HOUSE-SETUP"), vec!["installer:in-house"]),
+            (pe_with_data(b"HOUSE-SETUP".to_vec()), vec![]),
+            (b"HOUSE-SETUP".to_vec(), vec![]),
+        ] {
+            assert_eq!(run(&data), want);
+        }
         let report = tags::scan_bytes(b"", &rules, &limits());
-        assert_eq!(report.rules_version, Some(3));
-        assert_eq!(report.builtin_version, BUILTIN_VERSION);
-    }
+        assert_eq!(
+            (report.rules_version, report.builtin_version),
+            (Some(3), BUILTIN_VERSION)
+        );
 
-    #[test]
-    fn built_in_tags_cannot_be_redefined() {
+        // Built-in tags cannot be redefined.
         let set = RuleSetSource {
             version: 1,
             rules: vec![org_rule(
@@ -651,10 +575,8 @@ mod scanning {
             (e.builtin, e.rule, e.kind),
             (false, Some(0), RuleErrorKind::ReservedTag)
         );
-    }
 
-    #[test]
-    fn rule_sets_round_trip_through_serde() {
+        // Serde round-trip and unknown-field rejection.
         let set = RuleSetSource {
             version: 9,
             rules: vec![org_rule(
@@ -671,19 +593,17 @@ mod scanning {
         };
         let json = serde_json::to_string(&set).unwrap();
         assert_eq!(serde_json::from_str::<RuleSetSource>(&json).unwrap(), set);
-        // Unknown fields are rejected, so a typo cannot silently drop a limit.
-        let typo = json.replace("\"require_pe\"", "\"requires_pe\"");
-        assert!(serde_json::from_str::<RuleSetSource>(&typo).is_err());
-        // Inside a location too.
+        assert!(
+            serde_json::from_str::<RuleSetSource>(
+                &json.replace("\"require_pe\"", "\"requires_pe\"")
+            )
+            .is_err()
+        );
         let extra = json.replace("\"end\":9", "\"end\":9,\"max\":4");
         assert_ne!(extra, json);
         assert!(serde_json::from_str::<RuleSetSource>(&extra).is_err());
-    }
 
-    #[test]
-    fn matches_across_chunk_boundaries() {
-        // 1 MiB chunks: put a string across every boundary, with its atom on
-        // either side.
+        // Chunk boundary matches (anywhere & fixed offset).
         let rules = org(vec![org_rule(
             "a:boundary",
             vec![s(
@@ -693,14 +613,16 @@ mod scanning {
             Condition::Any,
         )]);
         let needle = [1, 2, 3, 4, 0xee, 6, 7, 8];
-        for shift in 0..needle.len() + 1 {
+        for shift in 0..=needle.len() {
             let mut data = vec![0_u8; 3 << 20];
             let at = (1 << 20) - shift;
             data[at..at + needle.len()].copy_from_slice(&needle);
-            let r = tags::scan_bytes(&data, &rules, &limits());
-            assert_eq!(r.tags, ["a:boundary"], "shift {shift}");
+            assert_eq!(
+                tags::scan_bytes(&data, &rules, &limits()).tags,
+                ["a:boundary"],
+                "shift {shift}"
+            );
         }
-        // A string at a fixed offset just before a boundary.
         let rules = org(vec![org_rule(
             "a:fixed",
             vec![s(
@@ -714,11 +636,8 @@ mod scanning {
         assert_eq!(tags::scan_bytes(&data, &rules, &limits()).tags, ["a:fixed"]);
     }
 
-    // ---------------------------------------------------------------------------
-    // Budgets: tagging never stalls and never errors
-    // ---------------------------------------------------------------------------
+    // --- Readers for budget, error, and timeout tests. ---
 
-    /// A sparse virtual file: zeros, with `data` placed at offsets.
     struct Sparse {
         len: u64,
         pos: u64,
@@ -726,7 +645,6 @@ mod scanning {
         read: u64,
         fail_after: Option<u64>,
     }
-
     impl Sparse {
         fn new(len: u64, parts: Vec<(u64, Vec<u8>)>) -> Self {
             Self {
@@ -738,7 +656,6 @@ mod scanning {
             }
         }
     }
-
     impl Read for Sparse {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if self.fail_after.is_some_and(|n| self.read >= n) {
@@ -759,7 +676,6 @@ mod scanning {
             Ok(n)
         }
     }
-
     impl Seek for Sparse {
         fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
             self.pos = match pos {
@@ -771,211 +687,6 @@ mod scanning {
         }
     }
 
-    #[test]
-    fn a_match_across_the_size_limit_is_found() {
-        // Just over the size limit, the tail overlaps the start, and a
-        // frozen-application cookie that straddles the limit is found.
-        let d = ScanLimits::default();
-        let cookie = frozen_python_cookie();
-        let len = d.max_file_size + 84;
-        let at = len - cookie.len() as u64;
-        assert!(at < d.max_file_size && at + 8 > d.max_file_size);
-        let mut file = Sparse::new(len, vec![(at, cookie)]);
-        let r = tags::scan(&mut file, &builtin(), &limits());
-        assert_eq!(r.status, ScanStatus::Partial);
-        assert_eq!(r.tags, [SCRIPT_FROZEN_PYTHON, CONTENT_SCAN_PARTIAL]);
-        // Each byte is read once, plus the short start-of-file probes.
-        assert!(file.read <= len + 4096, "{}", file.read);
-    }
-
-    #[test]
-    fn offsets_from_the_file_never_seek_past_its_end() {
-        /// Refuses any seek past the end.
-        struct Strict(Cursor<Vec<u8>>);
-        impl Read for Strict {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                self.0.read(buf)
-            }
-        }
-        impl Seek for Strict {
-            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-                let len = self.0.get_ref().len() as u64;
-                let to = match pos {
-                    SeekFrom::Start(p) => p,
-                    SeekFrom::End(d) => len.checked_add_signed(d).unwrap(),
-                    SeekFrom::Current(d) => self.0.position().checked_add_signed(d).unwrap(),
-                };
-                if to > len {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                self.0.seek(SeekFrom::Start(to))
-            }
-        }
-        // `MZ` with an `e_lfanew` past the end, and an empty file.
-        let mut mz = vec![0_u8; 0x80];
-        mz[..2].copy_from_slice(b"MZ");
-        mz[0x3c..0x40].copy_from_slice(&0x9000_u32.to_le_bytes());
-        mz.extend_from_slice(&seven_zip());
-        let rules = org(vec![RuleSource {
-            unless_start: Some(PatternSource::Hex("FF FE".into())),
-            ..org_rule(
-                "a:b",
-                vec![s(PatternSource::Text("xyz".into()), Location::Anywhere)],
-                Condition::Any,
-            )
-        }]);
-        for (data, want) in [(mz, vec![ARCHIVE_EMBEDDED_ARCHIVE]), (Vec::new(), vec![])] {
-            let r = tags::scan(&mut Strict(Cursor::new(data)), &rules, &limits());
-            assert_eq!(r.status, ScanStatus::Complete);
-            assert_eq!(r.tags, want);
-        }
-    }
-
-    #[test]
-    fn a_one_gib_sparse_file_is_scanned_in_part() {
-        // The issue's test: a rule over a 1 GiB sparse file ends cleanly, with
-        // a status tag, never an error, reading only the bounded start and tail.
-        const GIB: u64 = 1 << 30;
-        let mut file = Sparse::new(
-            GIB,
-            vec![
-                (100, seven_zip()),
-                (GIB - 1000, frozen_python_cookie()),
-                (GIB / 2, cab()),
-            ],
-        );
-        // The default budgets, without the wall clock: on a slow runner
-        // (coverage builds) the clock could stop the scan first, which is
-        // `wall_clock_gives_a_timeout_tag`'s job, not this test's.
-        let r = tags::scan(&mut file, &builtin(), &limits());
-        assert_eq!(r.status, ScanStatus::Partial);
-        assert_eq!(r.file_size, GIB);
-        // Found at the start and in the tail; the middle is not scanned.
-        assert_eq!(
-            r.tags,
-            [
-                ARCHIVE_EMBEDDED_ARCHIVE,
-                SCRIPT_FROZEN_PYTHON,
-                CONTENT_SCAN_PARTIAL
-            ]
-        );
-        let d = ScanLimits::default();
-        assert!(file.read <= d.max_file_size + tags::TAIL_SCAN_LEN + 4096);
-        assert!(r.bytes_scanned <= d.max_scan_bytes);
-    }
-
-    #[test]
-    fn a_one_gib_sparse_file_times_out_cleanly() {
-        // With no size limit, the byte budget stops the scan: a timeout
-        // tag, never an error, and the tags found before the stop are kept.
-        const GIB: u64 = 1 << 30;
-        let mut file = Sparse::new(GIB, vec![(100, seven_zip())]);
-        let no_size_limit = ScanLimits {
-            max_file_size: u64::MAX,
-            ..limits()
-        };
-        let r = tags::scan(&mut file, &builtin(), &no_size_limit);
-        assert_eq!(r.status, ScanStatus::Timeout);
-        assert_eq!(r.tags, [ARCHIVE_EMBEDDED_ARCHIVE, CONTENT_SCAN_TIMEOUT]);
-        assert!(file.read <= no_size_limit.max_scan_bytes);
-    }
-
-    #[test]
-    fn byte_budget_gives_a_timeout_tag() {
-        let mut file = Sparse::new(64 << 20, vec![(10, seven_zip())]);
-        let tight = ScanLimits {
-            max_file_size: u64::MAX,
-            max_scan_bytes: 8 << 20,
-            ..limits()
-        };
-        let r = tags::scan(&mut file, &builtin(), &tight);
-        assert_eq!(r.status, ScanStatus::Timeout);
-        // What was found before the budget ran out is kept.
-        assert_eq!(r.tags, [ARCHIVE_EMBEDDED_ARCHIVE, CONTENT_SCAN_TIMEOUT]);
-        assert!(file.read <= 8 << 20);
-        assert!(r.bytes_scanned <= 8 << 20);
-    }
-
-    #[test]
-    fn step_budget_gives_a_timeout_tag() {
-        // Pathological input: an atom on every byte, each with a long check.
-        let rules = org(vec![org_rule(
-            "a:slow",
-            vec![s(
-                PatternSource::Hex(format!("41 41 {}", "?? ".repeat(250))),
-                Location::Anywhere,
-            )],
-            Condition::Any,
-        )]);
-        let data = vec![0x41_u8; 4 << 20];
-        let r = tags::scan_bytes(&data, &rules, &limits());
-        // The default step budget covers it...
-        assert_eq!(r.status, ScanStatus::Complete);
-        assert!(r.has("a:slow"));
-        // ...and one string is checked once it has matched, so a flood of
-        // candidates after the first costs one step each.
-        assert!(r.match_steps < 2 * data.len() as u64, "{}", r.match_steps);
-
-        // A rule that never matches checks every candidate in full.
-        let rules = org(vec![org_rule(
-            "a:never",
-            vec![s(
-                PatternSource::Hex(format!("41 41 {}42", "?? ".repeat(250))),
-                Location::Anywhere,
-            )],
-            Condition::Any,
-        )]);
-        let tight = ScanLimits {
-            max_match_steps: 1 << 20,
-            ..limits()
-        };
-        let r = tags::scan_bytes(&data, &rules, &tight);
-        assert_eq!(r.status, ScanStatus::Timeout);
-        assert_eq!(r.tags, [CONTENT_SCAN_TIMEOUT]);
-        assert!(r.match_steps <= 1 << 20);
-    }
-
-    #[test]
-    fn wall_clock_gives_a_timeout_tag() {
-        let mut file = Sparse::new(16 << 20, vec![]);
-        let zero = ScanLimits {
-            timeout: Some(Duration::ZERO),
-            ..ScanLimits::default()
-        };
-        let r = tags::scan(&mut file, &builtin(), &zero);
-        assert_eq!(r.status, ScanStatus::Timeout);
-        assert_eq!(r.tags, [CONTENT_SCAN_TIMEOUT]);
-    }
-
-    #[test]
-    fn read_errors_give_an_error_tag() {
-        let mut file = Sparse::new(4 << 20, vec![(10, seven_zip())]);
-        file.fail_after = Some(2 << 20);
-        let r = tags::scan(&mut file, &builtin(), &limits());
-        assert_eq!(
-            r.status,
-            ScanStatus::ReadError(io::ErrorKind::PermissionDenied)
-        );
-        assert_eq!(r.tags, [ARCHIVE_EMBEDDED_ARCHIVE, CONTENT_SCAN_ERROR]);
-
-        struct NoSeek;
-        impl Read for NoSeek {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Ok(0)
-            }
-        }
-        impl Seek for NoSeek {
-            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
-                Err(io::ErrorKind::Unsupported.into())
-            }
-        }
-        let r = tags::scan(&mut NoSeek, &builtin(), &limits());
-        assert_eq!(r.tags, [CONTENT_SCAN_ERROR]);
-    }
-
-    /// Returns `data` in reads of at most `step` bytes, then fails with
-    /// `PermissionDenied` once `fail_at` bytes have been returned. Reports
-    /// `len` as its length.
     struct Flaky {
         data: Vec<u8>,
         pos: usize,
@@ -984,14 +695,15 @@ mod scanning {
         fail_at: usize,
         interrupt_forever: bool,
     }
-
     impl Read for Flaky {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if self.pos >= self.fail_at {
-                if self.interrupt_forever {
-                    return Err(io::ErrorKind::Interrupted.into());
+                return Err(if self.interrupt_forever {
+                    io::ErrorKind::Interrupted
+                } else {
+                    io::ErrorKind::PermissionDenied
                 }
-                return Err(io::ErrorKind::PermissionDenied.into());
+                .into());
             }
             let n = buf
                 .len()
@@ -1003,7 +715,6 @@ mod scanning {
             Ok(n)
         }
     }
-
     impl Seek for Flaky {
         fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
             match pos {
@@ -1016,7 +727,6 @@ mod scanning {
             }
         }
     }
-
     fn flaky(data: Vec<u8>, fail_at: usize) -> Flaky {
         let len = data.len() as u64;
         Flaky {
@@ -1029,64 +739,99 @@ mod scanning {
         }
     }
 
-    #[test]
-    fn bytes_before_a_read_error_are_counted_and_scanned() {
-        // A 7z signature in the first bytes of a chunk whose read then
-        // fails: the bytes that arrived are scanned and counted, and the
-        // error is still reported.
-        let data = [vec![0x20; 40], seven_zip(), vec![0x20; 4000]].concat();
-        let mut r = flaky(data, 100);
-        let report = tags::scan(&mut r, &builtin(), &limits());
-        assert_eq!(
-            report.status,
-            ScanStatus::ReadError(io::ErrorKind::PermissionDenied)
-        );
-        assert_eq!(report.tags, [ARCHIVE_EMBEDDED_ARCHIVE, CONTENT_SCAN_ERROR]);
-        // The 4-byte start-of-file filter, the 64-byte DOS header probe,
-        // and the 100 bytes that arrived before the error.
-        assert_eq!(report.bytes_scanned, 4 + 64 + 100);
+    struct Liar(Cursor<Vec<u8>>, u64);
+    impl Read for Liar {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Seek for Liar {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            match pos {
+                SeekFrom::End(_) => Ok(self.1),
+                other => self.0.seek(other),
+            }
+        }
     }
 
     #[test]
-    fn a_short_read_then_a_spent_budget_is_an_error() {
-        // The reader ends early, then the step budget runs out on the bytes
-        // it gave: the reader is the reason, so the status is an error,
-        // not a timeout.
-        let rules = org(vec![RuleSource {
-            unless_start: Some(PatternSource::Hex("FF FE".into())),
-            ..org_rule(
-                "a:b",
-                vec![s(PatternSource::Hex("41 42 43".into()), Location::At(4))],
-                Condition::Any,
+    fn size_and_byte_budgets_on_sparse_files() {
+        const GIB: u64 = 1 << 30;
+        let d = ScanLimits::default();
+
+        // Match straddling max_file_size.
+        let cookie = frozen_python_cookie();
+        let len = d.max_file_size + 84;
+        let at = len - cookie.len() as u64;
+        assert!(at < d.max_file_size && at + 8 > d.max_file_size);
+        let mut file = Sparse::new(len, vec![(at, cookie)]);
+        let r = tags::scan(&mut file, &builtin(), &limits());
+        assert_eq!(
+            (r.status, r.tags.as_slice()),
+            (
+                ScanStatus::Partial,
+                &[SCRIPT_FROZEN_PYTHON.into(), CONTENT_SCAN_PARTIAL.into()][..]
             )
-        }]);
-        // Enough steps for the two start-of-file filters (the built-in
-        // 4-byte ZIP header and this rule's 2 bytes), not for the 3-byte
-        // check. A reported length under 64 skips the PE probe, so the
-        // short read happens in the chunk scan.
-        let tight = ScanLimits {
-            max_match_steps: 6,
-            ..limits()
-        };
-        let mut r = Liar(Cursor::new(b"0123ABC456".to_vec()), 50);
-        let report = tags::scan(&mut r, &rules, &tight);
-        assert_eq!(
-            report.status,
-            ScanStatus::ReadError(io::ErrorKind::UnexpectedEof),
-            "{report:?}"
         );
-        assert_eq!(report.tags, [CONTENT_SCAN_ERROR]);
-    }
+        assert!(file.read <= len + 4096, "{}", file.read);
 
-    #[test]
-    fn an_oversized_file_stays_partial_when_it_stops_early() {
-        // Over the size limit, then out of byte budget: both are reported.
-        let mut file = Sparse::new(64 << 20, vec![(10, seven_zip())]);
-        let tight = ScanLimits {
-            max_scan_bytes: 4 << 20,
+        // 1 GiB sparse file: partial scan finds head & tail, skips middle.
+        let mut file = Sparse::new(
+            GIB,
+            vec![
+                (100, seven_zip()),
+                (GIB - 1000, frozen_python_cookie()),
+                (GIB / 2, cab()),
+            ],
+        );
+        let r = tags::scan(&mut file, &builtin(), &limits());
+        assert_eq!((r.status, r.file_size), (ScanStatus::Partial, GIB));
+        assert_eq!(
+            r.tags,
+            [
+                ARCHIVE_EMBEDDED_ARCHIVE,
+                SCRIPT_FROZEN_PYTHON,
+                CONTENT_SCAN_PARTIAL
+            ]
+        );
+        assert!(
+            file.read <= d.max_file_size + tags::TAIL_SCAN_LEN + 4096
+                && r.bytes_scanned <= d.max_scan_bytes
+        );
+
+        // 1 GiB with no size limit: byte budget stops scan cleanly.
+        let no_size = ScanLimits {
+            max_file_size: u64::MAX,
             ..limits()
         };
+        let mut file = Sparse::new(GIB, vec![(100, seven_zip())]);
+        let r = tags::scan(&mut file, &builtin(), &no_size);
+        assert_eq!(r.status, ScanStatus::Timeout);
+        assert_eq!(r.tags, [ARCHIVE_EMBEDDED_ARCHIVE, CONTENT_SCAN_TIMEOUT]);
+        assert!(file.read <= no_size.max_scan_bytes);
+
+        // Tight byte budget.
+        let tight = ScanLimits {
+            max_file_size: u64::MAX,
+            max_scan_bytes: 8 << 20,
+            ..limits()
+        };
+        let mut file = Sparse::new(64 << 20, vec![(10, seven_zip())]);
         let r = tags::scan(&mut file, &builtin(), &tight);
+        assert_eq!(r.status, ScanStatus::Timeout);
+        assert_eq!(r.tags, [ARCHIVE_EMBEDDED_ARCHIVE, CONTENT_SCAN_TIMEOUT]);
+        assert!(file.read <= 8 << 20 && r.bytes_scanned <= 8 << 20);
+
+        // Oversized + tight byte budget or read error reports both status tags.
+        let mut file = Sparse::new(64 << 20, vec![(10, seven_zip())]);
+        let r = tags::scan(
+            &mut file,
+            &builtin(),
+            &ScanLimits {
+                max_scan_bytes: 4 << 20,
+                ..limits()
+            },
+        );
         assert_eq!(r.status, ScanStatus::Timeout);
         assert_eq!(
             r.tags,
@@ -1096,7 +841,7 @@ mod scanning {
                 CONTENT_SCAN_TIMEOUT
             ]
         );
-        // Over the size limit, then a read error.
+
         let mut file = Sparse::new(64 << 20, vec![]);
         file.fail_after = Some(1 << 20);
         let r = tags::scan(&mut file, &builtin(), &limits());
@@ -1108,25 +853,79 @@ mod scanning {
     }
 
     #[test]
-    fn interrupted_reads_stop_at_the_deadline() {
-        // A reader that only ever says "interrupted" cannot keep the scan
-        // past its time limit.
+    fn step_and_wall_clock_budgets() {
+        let data = vec![0x41_u8; 4 << 20];
+        let rules = org(vec![org_rule(
+            "a:slow",
+            vec![s(
+                PatternSource::Hex(format!("41 41 {}", "?? ".repeat(250))),
+                Location::Anywhere,
+            )],
+            Condition::Any,
+        )]);
+        let r = tags::scan_bytes(&data, &rules, &limits());
+        assert!(
+            r.status == ScanStatus::Complete
+                && r.has("a:slow")
+                && r.match_steps < 2 * data.len() as u64,
+            "{}",
+            r.match_steps
+        );
+
+        let rules = org(vec![org_rule(
+            "a:never",
+            vec![s(
+                PatternSource::Hex(format!("41 41 {}42", "?? ".repeat(250))),
+                Location::Anywhere,
+            )],
+            Condition::Any,
+        )]);
+        let r = tags::scan_bytes(
+            &data,
+            &rules,
+            &ScanLimits {
+                max_match_steps: 1 << 20,
+                ..limits()
+            },
+        );
+        assert_eq!(
+            (r.status, r.tags.as_slice()),
+            (ScanStatus::Timeout, &[CONTENT_SCAN_TIMEOUT.into()][..])
+        );
+        assert!(r.match_steps <= 1 << 20);
+
+        // Wall-clock zero timeout.
+        let mut file = Sparse::new(16 << 20, vec![]);
+        let r = tags::scan(
+            &mut file,
+            &builtin(),
+            &ScanLimits {
+                timeout: Some(Duration::ZERO),
+                ..ScanLimits::default()
+            },
+        );
+        assert_eq!(
+            (r.status, r.tags.as_slice()),
+            (ScanStatus::Timeout, &[CONTENT_SCAN_TIMEOUT.into()][..])
+        );
+
+        // Interrupted reads stop at deadline.
         let mut r = flaky(vec![0; 4096], 0);
         r.interrupt_forever = true;
-        let short = ScanLimits {
-            timeout: Some(Duration::from_millis(50)),
-            ..ScanLimits::default()
-        };
         let started = std::time::Instant::now();
-        let report = tags::scan(&mut r, &builtin(), &short);
+        let report = tags::scan(
+            &mut r,
+            &builtin(),
+            &ScanLimits {
+                timeout: Some(Duration::from_millis(50)),
+                ..ScanLimits::default()
+            },
+        );
         assert_eq!(report.status, ScanStatus::Timeout);
         assert_eq!(report.tags, [CONTENT_SCAN_TIMEOUT]);
         assert!(started.elapsed() < Duration::from_secs(30));
-    }
 
-    #[test]
-    fn a_slow_first_seek_and_a_late_last_read_count_against_the_clock() {
-        /// Sleeps in its end seek, or in its last read.
+        // Slow first seek and late last read both count against deadline.
         struct Slow {
             inner: Cursor<Vec<u8>>,
             in_seek: bool,
@@ -1166,55 +965,137 @@ mod scanning {
     }
 
     #[test]
-    fn a_pk_prefix_alone_does_not_hide_embedded_archives() {
-        // Only a full ZIP local header at the start excludes the file.
-        let data = [b"PKXY".to_vec(), vec![0x20; 50], cab()].concat();
-        assert_tags(&data, &[ARCHIVE_EMBEDDED_ARCHIVE]);
-        let zip_start = [b"PK\x03\x04".to_vec(), vec![0x20; 50], cab()].concat();
-        assert_tags(&zip_start, &[]);
-    }
-
-    /// Reports `len` from the end seek, but holds only `data`.
-    struct Liar(Cursor<Vec<u8>>, u64);
-    impl Read for Liar {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.0.read(buf)
-        }
-    }
-    impl Seek for Liar {
-        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-            match pos {
-                SeekFrom::End(_) => Ok(self.1),
-                other => self.0.seek(other),
+    fn read_errors_short_reads_seeks_and_start_filters() {
+        // Strict seeker refuses seeks past EOF.
+        struct Strict(Cursor<Vec<u8>>);
+        impl Read for Strict {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buf)
             }
         }
-    }
+        impl Seek for Strict {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                let len = self.0.get_ref().len() as u64;
+                let to = match pos {
+                    SeekFrom::Start(p) => p,
+                    SeekFrom::End(d) => len.checked_add_signed(d).unwrap(),
+                    SeekFrom::Current(d) => self.0.position().checked_add_signed(d).unwrap(),
+                };
+                if to > len {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                self.0.seek(SeekFrom::Start(to))
+            }
+        }
+        let mut mz = vec![0_u8; 0x80];
+        mz[..2].copy_from_slice(b"MZ");
+        mz[0x3c..0x40].copy_from_slice(&0x9000_u32.to_le_bytes());
+        mz.extend_from_slice(&seven_zip());
+        let filt_rules = org(vec![RuleSource {
+            unless_start: Some(PatternSource::Hex("FF FE".into())),
+            ..org_rule(
+                "a:b",
+                vec![s(PatternSource::Text("xyz".into()), Location::Anywhere)],
+                Condition::Any,
+            )
+        }]);
+        for (data, want) in [(mz, vec![ARCHIVE_EMBEDDED_ARCHIVE]), (Vec::new(), vec![])] {
+            let r = tags::scan(&mut Strict(Cursor::new(data)), &filt_rules, &limits());
+            assert_eq!(
+                (r.status, r.tags),
+                (
+                    ScanStatus::Complete,
+                    want.into_iter().map(String::from).collect()
+                )
+            );
+        }
 
-    #[test]
-    fn a_file_shorter_than_reported_fails_conservative() {
-        // The bytes that did arrive are scanned, and their tags kept, but
-        // the scan is not called complete: the rest was never seen.
+        // Read errors keep prior tags; unseekable reader errors cleanly.
+        let mut file = Sparse::new(4 << 20, vec![(10, seven_zip())]);
+        file.fail_after = Some(2 << 20);
+        let r = tags::scan(&mut file, &builtin(), &limits());
+        assert_eq!(
+            r.status,
+            ScanStatus::ReadError(io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(r.tags, [ARCHIVE_EMBEDDED_ARCHIVE, CONTENT_SCAN_ERROR]);
+
+        struct NoSeek;
+        impl Read for NoSeek {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Seek for NoSeek {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+        assert_eq!(
+            tags::scan(&mut NoSeek, &builtin(), &limits()).tags,
+            [CONTENT_SCAN_ERROR]
+        );
+
+        // Bytes before read error are counted and scanned.
+        let data = [vec![0x20; 40], seven_zip(), vec![0x20; 4000]].concat();
+        let report = tags::scan(&mut flaky(data, 100), &builtin(), &limits());
+        assert_eq!(
+            report.status,
+            ScanStatus::ReadError(io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(report.tags, [ARCHIVE_EMBEDDED_ARCHIVE, CONTENT_SCAN_ERROR]);
+        assert_eq!(report.bytes_scanned, 4 + 64 + 100);
+
+        // Short read followed by spent step budget is still ReadError.
+        let rules = org(vec![RuleSource {
+            unless_start: Some(PatternSource::Hex("FF FE".into())),
+            ..org_rule(
+                "a:b",
+                vec![s(PatternSource::Hex("41 42 43".into()), Location::At(4))],
+                Condition::Any,
+            )
+        }]);
+        let report = tags::scan(
+            &mut Liar(Cursor::new(b"0123ABC456".to_vec()), 50),
+            &rules,
+            &ScanLimits {
+                max_match_steps: 6,
+                ..limits()
+            },
+        );
+        assert_eq!(
+            report.status,
+            ScanStatus::ReadError(io::ErrorKind::UnexpectedEof),
+            "{report:?}"
+        );
+        assert_eq!(report.tags, [CONTENT_SCAN_ERROR]);
+
+        // File shorter than reported fails conservatively.
         let data = [vec![1; 50], seven_zip()].concat();
-        let mut r = Liar(Cursor::new(data.clone()), 10 << 20);
-        let report = tags::scan(&mut r, &builtin(), &limits());
+        let report = tags::scan(
+            &mut Liar(Cursor::new(data.clone()), 10 << 20),
+            &builtin(),
+            &limits(),
+        );
         assert_eq!(
             report.status,
             ScanStatus::ReadError(io::ErrorKind::UnexpectedEof)
         );
         assert_eq!(report.tags, [ARCHIVE_EMBEDDED_ARCHIVE, CONTENT_SCAN_ERROR]);
-        // Only the bytes actually read are counted.
         assert!(
             report.bytes_scanned <= 2 * data.len() as u64,
             "{}",
             report.bytes_scanned
         );
-        // A file that ends inside its PE headers, or inside a chunk.
         for len in [10, 0x41, 0x100, 0x500] {
-            let mut r = Liar(
-                Cursor::new(PeBuilder::default().build()[..len].to_vec()),
-                1 << 20,
+            let report = tags::scan(
+                &mut Liar(
+                    Cursor::new(PeBuilder::default().build()[..len].to_vec()),
+                    1 << 20,
+                ),
+                &builtin(),
+                &limits(),
             );
-            let report = tags::scan(&mut r, &builtin(), &limits());
             assert_eq!(
                 report.status,
                 ScanStatus::ReadError(io::ErrorKind::UnexpectedEof),
@@ -1225,27 +1106,22 @@ mod scanning {
                 Some(CONTENT_SCAN_ERROR)
             );
         }
-    }
 
-    #[test]
-    fn an_unchecked_start_filter_never_lets_a_rule_through() {
-        // The embedded archive rule must not fire on a plain ZIP, whose
-        // later entries carry local headers, even when the first bytes of
-        // the file are outside the scanned range or the budget runs out.
-        let mut archive = zip();
-        archive.extend_from_slice(&vec![0; 3 << 20]);
-        archive.extend_from_slice(&zip());
-        // 1. A size limit smaller than the filter: only the tail is
-        //    scanned past it, but the filter is still checked first.
-        let tiny = ScanLimits {
-            max_file_size: 1,
-            ..limits()
-        };
-        let r = tags::scan_bytes(&archive, &builtin(), &tiny);
-        assert_eq!(r.status, ScanStatus::Partial);
-        assert_eq!(r.tags, [CONTENT_SCAN_PARTIAL]);
-        // 2. A step budget that runs out right after a rule's own string:
-        //    the filter was checked before any rule string.
+        // Unchecked start filter never lets a rule through.
+        let archive = [zip(), vec![0; 3 << 20], zip()].concat();
+        let r = tags::scan_bytes(
+            &archive,
+            &builtin(),
+            &ScanLimits {
+                max_file_size: 1,
+                ..limits()
+            },
+        );
+        assert_eq!(
+            (r.status, r.tags.as_slice()),
+            (ScanStatus::Partial, &[CONTENT_SCAN_PARTIAL.into()][..])
+        );
+
         let rules = org(vec![RuleSource {
             unless_start: Some(PatternSource::Hex("AA BB".into())),
             ..org_rule(
@@ -1256,26 +1132,26 @@ mod scanning {
         }]);
         let data = [vec![0xaa, 0xbb], vec![0; 100]].concat();
         for steps in 0..200 {
-            let tight = ScanLimits {
-                max_match_steps: steps,
-                ..limits()
-            };
-            let r = tags::scan_bytes(&data, &rules, &tight);
+            let r = tags::scan_bytes(
+                &data,
+                &rules,
+                &ScanLimits {
+                    max_match_steps: steps,
+                    ..limits()
+                },
+            );
             assert!(!r.has("a:filtered"), "{steps}: {r:?}");
         }
-        // Without the filter's bytes, the rule fires.
-        let r = tags::scan_bytes(&[0xaa, 0xcc], &rules, &limits());
-        assert!(r.has("a:filtered"));
-        // A file that ended before the filter could be read decides
-        // nothing.
-        let mut short = Liar(Cursor::new(vec![0xaa]), 100);
-        assert!(!tags::scan(&mut short, &rules, &limits()).has("a:filtered"));
+        assert!(tags::scan_bytes(&[0xaa, 0xcc], &rules, &limits()).has("a:filtered"));
+        assert!(
+            !tags::scan(&mut Liar(Cursor::new(vec![0xaa]), 100), &rules, &limits())
+                .has("a:filtered")
+        );
     }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
-        /// No input panics, the budgets hold, and the result is consistent.
         #[test]
         fn scans_are_bounded_and_consistent(
             seed in 0..13_usize,
@@ -1289,19 +1165,16 @@ mod scanning {
                 data[at % len] = b;
             }
             data.truncate(cut % (data.len() + 1));
-            let limits = ScanLimits { max_scan_bytes, ..limits() };
-            let r = tags::scan_bytes(&data, &builtin(), &limits);
+            let lim = ScanLimits { max_scan_bytes, ..limits() };
+            let r = tags::scan_bytes(&data, &builtin(), &lim);
             prop_assert!(r.bytes_scanned <= max_scan_bytes);
-            prop_assert!(r.match_steps <= limits.max_match_steps);
+            prop_assert!(r.match_steps <= lim.max_match_steps);
             prop_assert_eq!(r.file_size, data.len() as u64);
             let status_tags = r.tags.iter().filter(|t| t.starts_with("content_scan_")).count();
-            // Files here are under the size limit, so at most one.
             prop_assert_eq!(status_tags, usize::from(r.status != ScanStatus::Complete));
             if r.status == ScanStatus::Complete {
-                // A full scan agrees with the classifier about PE images...
                 let c = filetype::classify_bytes(&data, None);
                 prop_assert_eq!(r.is_pe, c.content_kind == FileKind::Pe);
-                // ...and does not depend on the byte budget.
                 prop_assert_eq!(&r, &scan(&data));
             }
         }

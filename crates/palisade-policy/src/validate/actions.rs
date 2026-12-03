@@ -1,5 +1,4 @@
-//! Validation of rule actions and effect flags (#34): the validity matrix,
-//! action options and effect flags.
+//! Validation of rule actions and effect flags (#34).
 
 use std::collections::BTreeSet;
 
@@ -15,14 +14,10 @@ use crate::model::effects::limits::{
 use crate::model::{Action, ActionKind, Effects, Notify, ObjectType, Rule, RuleSet};
 
 impl Validator {
-    /// Checks a rule's action against the validity matrix, its options, and
-    /// its effect flags.
     pub(super) fn action(&mut self, base: &str, set: &RuleSet, rule: &Rule) {
         let kind = rule.action.kind();
         let path = format!("{base}/action");
 
-        // A mandatory rule set only holds denies, which the mandatory
-        // checks report; this check would repeat them.
         if !set.mandatory && !kind.valid_in_rule_set(set.kind) {
             self.push(
                 ErrorCode::ActionNotValidInRuleSet,
@@ -40,46 +35,28 @@ impl Validator {
 
         match &rule.action {
             Action::Deny(o) => {
-                if o.kill_running {
-                    self.kill_running(&path, &rule.object_types);
-                }
+                if o.kill_running { self.kill_running(&path, &rule.object_types); }
                 if o.request_template.is_some() && !o.allow_request {
-                    self.push(
-                        ErrorCode::InvalidActionOption,
-                        &format!("{path}/request_template"),
-                        "`request_template` needs `allow_request: true`",
-                    );
+                    self.push(ErrorCode::InvalidActionOption, &format!("{path}/request_template"), "`request_template` needs `allow_request: true`");
                 }
                 if o.allow_request && set.mandatory {
-                    self.push(
-                        ErrorCode::InvalidActionOption,
-                        &format!("{path}/allow_request"),
-                        "a mandatory deny cannot be overridden by an approval request (ADR 0004)",
-                    );
+                    self.push(ErrorCode::InvalidActionOption, &format!("{path}/allow_request"), "a mandatory deny cannot be overridden by an approval request (ADR 0004)");
                 } else if o.allow_request && rule.effects.notify_for(kind) == Notify::None {
-                    self.push(
-                        ErrorCode::InvalidActionOption,
-                        &format!("{path}/allow_request"),
-                        "the user can only raise a request from a notification; `notify: none` hides it",
-                    );
+                    self.push(ErrorCode::InvalidActionOption, &format!("{path}/allow_request"), "the user can only raise a request from a notification; `notify: none` hides it");
                 }
             }
             Action::AllowElevated(e) => {
-                if let Some(prompt) = &e.reason_prompt {
-                    let chars = prompt.chars().count();
-                    if prompt.trim().is_empty()
+                if let Some(prompt) = &e.reason_prompt
+                    && (prompt.trim().is_empty()
                         || prompt.trim() != prompt
-                        || chars > MAX_REASON_PROMPT_CHARS
-                        || prompt.chars().any(|c| c.is_control() || super::is_bidi_control(c))
-                    {
-                        self.push(
-                            ErrorCode::InvalidActionOption,
-                            &format!("{path}/reason_prompt"),
-                            format!(
-                                "a reason prompt is 1 to {MAX_REASON_PROMPT_CHARS} characters, trimmed, with no control or bidirectional formatting characters"
-                            ),
-                        );
-                    }
+                        || prompt.chars().count() > MAX_REASON_PROMPT_CHARS
+                        || prompt.chars().any(|c| c.is_control() || super::is_bidi_control(c)))
+                {
+                    self.push(
+                        ErrorCode::InvalidActionOption,
+                        &format!("{path}/reason_prompt"),
+                        format!("a reason prompt is 1 to {MAX_REASON_PROMPT_CHARS} characters, trimmed, with no control or bidirectional formatting characters"),
+                    );
                 }
             }
             Action::TrustSource(t) => self.scope_paths(&format!("{path}/scope_paths"), &t.scope_paths),
@@ -91,11 +68,9 @@ impl Validator {
             Action::Allow {} | Action::Audit {} | Action::AllowContained(_) | Action::Defer {} => {}
         }
 
-        self.effects(&format!("{base}/effects"), rule);
+        self.effect_flags(&format!("{base}/effects"), kind, &rule.effects);
     }
 
-    /// Reports object types that `valid` rejects. An empty list means
-    /// every object type, so it is reported when any type is rejected.
     fn object_types(
         &mut self,
         base: &str,
@@ -128,13 +103,12 @@ impl Validator {
     }
 
     fn kill_running(&mut self, path: &str, types: &[ObjectType]) {
-        let valid = ActionKind::kill_running_valid_for;
         let message = if types.is_empty() {
             Some("`kill_running` cannot apply to every object type: drivers and libraries are not processes; list the object types".to_owned())
         } else {
             let bad: Vec<String> = types
                 .iter()
-                .filter(|t| !valid(**t))
+                .filter(|t| !ActionKind::kill_running_valid_for(**t))
                 .map(|t| format!("`{t}`"))
                 .collect();
             (!bad.is_empty()).then(|| {
@@ -173,19 +147,12 @@ impl Validator {
                 self.push(
                     ErrorCode::InvalidActionOption,
                     &at,
-                    format!(
-                        "scope path `{p}` is repeated: paths compare without case or a trailing `\\`"
-                    ),
+                    format!("scope path `{p}` is repeated: paths compare without case or a trailing `\\`"),
                 );
             }
         }
     }
 
-    fn effects(&mut self, base: &str, rule: &Rule) {
-        self.effect_flags(base, rule.action.kind(), &rule.effects);
-    }
-
-    /// Checks effect flags as those of an action of `kind`.
     pub(super) fn effect_flags(&mut self, base: &str, kind: ActionKind, e: &Effects) {
         if matches!(kind, ActionKind::Ignore | ActionKind::Defer) {
             if !e.is_empty() {
@@ -197,18 +164,13 @@ impl Validator {
             }
             return;
         }
-
         if let Some(log) = e.log.filter(|l| !l.allowed_for(kind)) {
             self.push(
                 ErrorCode::LogLevelNotAllowed,
                 &format!("{base}/log"),
-                format!(
-                    "`{kind}` needs an event per decision, so `{}` is not allowed; use `always` or `sampled`",
-                    super::serde_name(&log)
-                ),
+                format!("`{kind}` needs an event per decision, so `{}` is not allowed; use `always` or `sampled`", super::serde_name(&log)),
             );
         }
-
         let notify = e.notify_for(kind);
         if notify == Notify::Custom && e.notification_text.is_none() {
             self.push(
@@ -232,18 +194,12 @@ impl Validator {
         if let Some(url) = &e.help_url {
             let path = format!("{base}/help_url");
             if notify == Notify::None {
-                self.push(
-                    ErrorCode::InvalidNotification,
-                    &path,
-                    "`help_url` is only shown with a notification; it has no effect with `notify: none`",
-                );
+                self.push(ErrorCode::InvalidNotification, &path, "`help_url` is only shown with a notification; it has no effect with `notify: none`");
             } else if let Some(problem) = help_url_problem(url) {
                 self.push(ErrorCode::InvalidNotification, &path, problem);
             }
         }
-
         self.tags(&format!("{base}/tags"), &e.tags);
-
         if let Some(secs) = e.suppress_duplicates_secs
             && secs > MAX_SUPPRESS_DUPLICATES_SECS
         {
@@ -256,10 +212,8 @@ impl Validator {
     }
 }
 
-/// The object types `valid` accepts, for messages. Script kinds are
-/// written once, as `script.*`.
 fn valid_types(valid: &impl Fn(ObjectType) -> bool) -> String {
-    let mut names: Vec<String> = Vec::new();
+    let mut names = Vec::new();
     for t in ObjectType::ALL.into_iter().filter(|t| valid(*t)) {
         let name = match t {
             ObjectType::Script(_) => "`script.*`".to_owned(),
@@ -272,12 +226,6 @@ fn valid_types(valid: &impl Fn(ObjectType) -> bool) -> String {
     names.join(", ")
 }
 
-/// Why a notification text is not acceptable, if it is not.
-///
-/// It is 1 to 2048 characters, with no control or bidirectional formatting
-/// characters other than tab and line breaks. `{name}` is a placeholder
-/// and must be one of [`NOTIFICATION_PLACEHOLDERS`]; `{{` and `}}` are
-/// literal braces.
 pub(crate) fn notification_text_problem(text: &str) -> Option<String> {
     let chars = text.chars().count();
     if text.trim().is_empty() {
@@ -292,10 +240,7 @@ pub(crate) fn notification_text_problem(text: &str) -> Option<String> {
         .chars()
         .any(|c| (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || super::is_bidi_control(c))
     {
-        return Some(
-            "must not contain control or bidirectional formatting characters other than tab and line breaks"
-                .to_owned(),
-        );
+        return Some("must not contain control or bidirectional formatting characters other than tab and line breaks".to_owned());
     }
     let mut rest = text;
     while let Some(i) = rest.find(['{', '}']) {
@@ -314,13 +259,13 @@ pub(crate) fn notification_text_problem(text: &str) -> Option<String> {
             };
             let name = &after[..end];
             if !NOTIFICATION_PLACEHOLDERS.contains(&name) {
+                let all = NOTIFICATION_PLACEHOLDERS
+                    .iter()
+                    .map(|p| format!("`{{{p}}}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Some(format!(
-                    "unknown placeholder `{{{name}}}`; the placeholders are {}",
-                    NOTIFICATION_PLACEHOLDERS
-                        .iter()
-                        .map(|p| format!("`{{{p}}}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "unknown placeholder `{{{name}}}`; the placeholders are {all}"
                 ));
             }
             rest = &after[end + 1..];
@@ -331,16 +276,6 @@ pub(crate) fn notification_text_problem(text: &str) -> Option<String> {
     None
 }
 
-/// Why a help URL is not acceptable, if it is not.
-///
-/// It must be an `https` URL of at most 2048 bytes, in printable ASCII with
-/// none of the characters RFC 3986 never allows in a URL (`"`, `<`, `>`,
-/// `\\`, `^`, `` ` ``, `{`, `|`, `}`); browsers read `\\` as `/`, so
-/// `https://\\evil` would have no host. The authority is a host name
-/// (labels of letters, digits and `-`, not starting or ending with `-`,
-/// so an internationalised name is written in its ASCII form) or a
-/// bracketed IPv6 address, then an optional port from 1 to 65535. User
-/// information (`user@`) is rejected.
 pub(crate) fn help_url_problem(url: &str) -> Option<&'static str> {
     if url.len() > MAX_HELP_URL_BYTES {
         return Some("at most 2048 bytes are allowed");
@@ -375,7 +310,7 @@ pub(crate) fn help_url_problem(url: &str) -> Option<&'static str> {
         }
     } else {
         match authority.split_once(':') {
-            Some((host, port)) => (host, Some(port)),
+            Some((h, p)) => (h, Some(p)),
             None => (authority, None),
         }
     };
@@ -389,7 +324,6 @@ pub(crate) fn help_url_problem(url: &str) -> Option<&'static str> {
                 && !l.starts_with('-')
                 && !l.ends_with('-')
         };
-        // One trailing dot (a fully qualified name) is allowed.
         let name = host.strip_suffix('.').unwrap_or(host);
         if host.len() > 253 || !name.split('.').all(label_ok) {
             return Some(
@@ -409,18 +343,6 @@ pub(crate) fn help_url_problem(url: &str) -> Option<&'static str> {
     None
 }
 
-/// Why a trust-source scope path is not acceptable, if it is not.
-///
-/// A scope path is an absolute folder: a drive path (`C:\...`), a UNC path
-/// (`\\server\share...`), or a known path variable ([`PathVariable`], such
-/// as `%PROGRAMFILES%`) at the start, alone or followed by `\`. It is
-/// written with `\`, at most 1024 bytes. Rejected: wildcards; `%` anywhere
-/// else (a variable is only expanded at the start, as in criteria);
-/// characters Windows does not allow in names (`<`, `>`, `"`, `|`); `.`
-/// and `..` components; components ending in `.` or a space, which
-/// Windows drops; `:` after the drive (data streams); device paths
-/// (`\\?\`, `\\.\`); and control or bidirectional formatting characters.
-/// Matching the paths is #114.
 pub(crate) fn scope_path_problem(path: &str) -> Option<String> {
     if path.is_empty() {
         return Some("must not be empty".to_owned());
@@ -448,13 +370,10 @@ pub(crate) fn scope_path_problem(path: &str) -> Option<String> {
     }
     let bytes = path.as_bytes();
     let rest: Vec<&str> = if let Some(unc) = path.strip_prefix("\\\\") {
-        // UNC: `\\server\share`, then optional components. `\\?\` was
-        // rejected above (`?`), and `\\.\` is caught below (`.`). The
-        // server and share are components too.
         let parts: Vec<&str> = unc.split('\\').collect();
-        let server = parts.first().copied().unwrap_or_default();
-        let share = parts.get(1).copied().unwrap_or_default();
-        if server.is_empty() || share.is_empty() {
+        if parts.first().copied().unwrap_or_default().is_empty()
+            || parts.get(1).copied().unwrap_or_default().is_empty()
+        {
             return Some("a UNC path needs a server and a share: `\\\\server\\share`".to_owned());
         }
         parts
@@ -478,36 +397,26 @@ pub(crate) fn scope_path_problem(path: &str) -> Option<String> {
         match after[end + 1..].strip_prefix('\\') {
             Some(tail) => tail.split('\\').collect(),
             None if after.len() == end + 1 => Vec::new(),
-            None => {
-                return Some("a path variable is followed by `\\` or ends the path".to_owned());
-            }
+            None => return Some("a path variable is followed by `\\` or ends the path".to_owned()),
         }
     } else {
-        return Some(
-            "must be absolute: `C:\\...`, `\\\\server\\share\\...` or a path variable such as `%PROGRAMFILES%\\...`"
-                .to_owned(),
-        );
+        return Some("must be absolute: `C:\\...`, `\\\\server\\share\\...` or a path variable such as `%PROGRAMFILES%\\...`".to_owned());
     };
-    // A trailing `\` leaves one empty last component; any other empty
-    // component is a doubled `\`.
     let last = rest.len().saturating_sub(1);
-    for (i, component) in rest.iter().enumerate() {
-        if component.is_empty() && i != last {
+    for (i, c) in rest.iter().enumerate() {
+        if c.is_empty() && i != last {
             return Some("must not contain an empty component (`\\\\`)".to_owned());
         }
-        if matches!(*component, "." | "..") {
+        if matches!(*c, "." | "..") {
             return Some("must not contain `.` or `..` components".to_owned());
         }
-        // Windows drops trailing dots and spaces from a name, so `Apps.`
-        // would name `Apps`; and `:` after the drive names a data stream.
-        // Either would make the path mean something other than it reads.
-        if component.ends_with(['.', ' ']) {
+        if c.ends_with(['.', ' ']) {
             return Some("a component must not end with `.` or a space".to_owned());
         }
-        if component.contains(':') {
+        if c.contains(':') {
             return Some("`:` is only allowed after the drive letter".to_owned());
         }
-        if component.contains('%') {
+        if c.contains('%') {
             return Some(
                 "`%` is only allowed in a path variable at the start of the path".to_owned(),
             );
@@ -516,11 +425,6 @@ pub(crate) fn scope_path_problem(path: &str) -> Option<String> {
     None
 }
 
-/// The key two scope paths are compared by: without a trailing `\` (except
-/// on a drive root), with a leading variable written by its canonical name
-/// (`%TMP%` is `%TEMP%`), and folded as the engine folds path values (NFC,
-/// then the NTFS upcase table, [`crate::ops::fold_path_value`]). Only for paths
-/// [`scope_path_problem`] accepts.
 pub(crate) fn scope_path_key(path: &str) -> String {
     let trimmed = match path.strip_suffix('\\') {
         Some(t) if !(t.len() == 2 && t.ends_with(':')) => t,
@@ -541,7 +445,6 @@ pub(crate) fn scope_path_key(path: &str) -> String {
     crate::ops::fold_path_value(&canonical, false)
 }
 
-/// The canonical name of a path variable, without the `%` signs.
 const fn variable_name(v: PathVariable) -> &'static str {
     match v {
         PathVariable::Windir => "WINDIR",

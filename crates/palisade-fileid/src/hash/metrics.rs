@@ -1,12 +1,11 @@
-//! Hashing and cache counters, for health reporting (#46, #67).
+//! Monotonic hashing and cache counters for health reporting (#46, #67).
 
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Counters updated by the hash cache and [`super::cache::hash_through`].
-/// Every counter only goes up; read them with [`Self::snapshot`].
+/// Atomic counters updated by [`super::HashCache`] and [`super::cache::hash_through`].
 #[derive(Debug, Default)]
 pub struct HashMetrics {
     bytes_hashed: AtomicU64,
@@ -19,37 +18,36 @@ pub struct HashMetrics {
     unstable: AtomicU64,
 }
 
-/// The counters at one moment.
+/// Point-in-time snapshot of [`HashMetrics`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HashMetricsSnapshot {
-    /// Bytes read and hashed.
+    /// Total bytes read and hashed.
     pub bytes_hashed: u64,
-    /// Files hashed (each attempt counts, including ones thrown away
-    /// because the file changed).
+    /// Total hashing attempts (including discarded retries).
     pub hashes: u64,
-    /// Total time spent hashing.
+    /// Cumulative wall time spent hashing.
     pub hash_time: Duration,
-    /// Cache lookups that returned a value.
+    /// Cache hits.
     pub hits: u64,
-    /// Cache lookups that did not.
+    /// Cache misses.
     pub misses: u64,
-    /// Entries evicted to stay within the cache's bounds.
+    /// Entries evicted due to cache bounds.
     pub evictions: u64,
-    /// Persisted records rejected because their MAC did not verify.
+    /// Persisted records rejected due to invalid MAC.
     pub tamper_events: u64,
-    /// Files that kept changing while they were hashed.
+    /// Files that remained unstable across all retries.
     pub unstable: u64,
 }
 
 impl HashMetricsSnapshot {
-    /// Hits over lookups, from 0.0 to 1.0. `None` before any lookup.
+    /// Cache hit ratio in `0.0..=1.0`, or `None` if no lookups occurred.
     #[must_use]
     pub fn hit_ratio(&self) -> Option<f64> {
         let lookups = self.hits.saturating_add(self.misses);
         (lookups > 0).then(|| to_f64(self.hits) / to_f64(lookups))
     }
 
-    /// The mean time per hash. `None` before any hash.
+    /// Mean hashing duration, or `None` if no hashes completed.
     #[must_use]
     pub fn average_latency(&self) -> Option<Duration> {
         (self.hashes > 0).then(|| {
@@ -59,13 +57,13 @@ impl HashMetricsSnapshot {
     }
 }
 
-#[allow(clippy::cast_precision_loss)] // A ratio needs no exact counts.
+#[allow(clippy::cast_precision_loss)]
 const fn to_f64(n: u64) -> f64 {
     n as f64
 }
 
 impl HashMetrics {
-    /// The counters now.
+    /// Captures the current counter values.
     #[must_use]
     pub fn snapshot(&self) -> HashMetricsSnapshot {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
@@ -81,7 +79,7 @@ impl HashMetrics {
         }
     }
 
-    /// Records one hash of `bytes` bytes that took `elapsed`.
+    /// Records one completed hash attempt of `bytes` taking `elapsed`.
     pub fn record_hash(&self, bytes: u64, elapsed: Duration) {
         add(&self.bytes_hashed, bytes);
         add(&self.hashes, 1);
@@ -94,38 +92,28 @@ impl HashMetrics {
     pub(crate) fn record_hit(&self) {
         add(&self.hits, 1);
     }
-
     pub(crate) fn record_miss(&self) {
         add(&self.misses, 1);
     }
-
     pub(crate) fn record_eviction(&self) {
         add(&self.evictions, 1);
     }
-
     pub(crate) fn record_tamper(&self) {
         add(&self.tamper_events, 1);
     }
-
     pub(crate) fn record_unstable(&self) {
         add(&self.unstable, 1);
     }
 }
 
-/// Adds without wrapping: a counter stops at `u64::MAX`.
 fn add(counter: &AtomicU64, n: u64) {
-    // A compare-exchange loop: `fetch_update` is deprecated on the pinned
-    // toolchain, and this works on every supported one.
     let mut current = counter.load(Ordering::Relaxed);
-    loop {
-        match counter.compare_exchange_weak(
-            current,
-            current.saturating_add(n),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return,
-            Err(actual) => current = actual,
-        }
+    while let Err(actual) = counter.compare_exchange_weak(
+        current,
+        current.saturating_add(n),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        current = actual;
     }
 }

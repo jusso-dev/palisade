@@ -4,14 +4,6 @@ use proptest::prelude::*;
 
 use super::*;
 
-fn split(s: &str) -> Vec<String> {
-    split_args(s)
-}
-
-/// Joins arguments into a command line that splits back into them: the
-/// program name quoted unless it holds a quote (then it has no white
-/// space), each argument quoted with its quotes and the backslashes before
-/// them escaped.
 fn join(args: &[String]) -> String {
     let mut line = String::new();
     let Some((name, rest)) = args.split_first() else {
@@ -50,10 +42,10 @@ fn join(args: &[String]) -> String {
 }
 
 #[test]
-fn splits_as_command_line_to_argv_does() {
-    for (line, args) in [
-        ("", &[][..]),
-        ("a.exe", &["a.exe"][..]),
+fn splits_as_command_line_to_argv_and_wines_table() {
+    let cases: &[(&str, &[&str])] = &[
+        ("", &[]),
+        ("a.exe", &["a.exe"]),
         ("a.exe b c", &["a.exe", "b", "c"]),
         ("a.exe  b\t\tc  ", &["a.exe", "b", "c"]),
         (
@@ -72,18 +64,8 @@ fn splits_as_command_line_to_argv_does() {
         (" a.exe", &["", "a.exe"]),
         (r#"C:\a\b.exe "#, &[r"C:\a\b.exe"]),
         (r#""unterminated name"#, &["unterminated name"]),
-    ] {
-        assert_eq!(split(line), args, "{line:?}");
-    }
-}
-
-/// Wine's `CommandLineToArgvW` table (dlls/shell32/tests/shlexec.c), which
-/// Wine runs against Windows itself. The strings are copied as written in
-/// C, whose escapes here mean the same as Rust's.
-#[test]
-fn splits_as_windows_does_in_wines_table() {
-    for (line, args) in [
-        ("exe", &["exe"][..]),
+        // Wine's CommandLineToArgvW table (dlls/shell32/tests/shlexec.c)
+        ("exe", &["exe"]),
         (
             "exe arg1 arg2 \"arg three\" 'four five` six\\ $even)",
             &[
@@ -209,77 +191,54 @@ fn splits_as_windows_does_in_wines_table() {
         ("\"three\"\"\" arg2", &["three", "", "arg2"]),
         ("\"four\"\"\"\"arg1", &["four", "\"arg1"]),
         (" \"arg\"one argtwo", &["", "argone", "argtwo"]),
-    ] {
-        assert_eq!(split(line), args, "{line:?}");
-    }
-}
-
-/// Command lines that would hide an argument from a `process.argv` deny if
-/// they were split differently from Windows.
-#[test]
-fn no_argument_hides_from_a_criterion() {
-    for (line, args) in [
-        // The program name ends at its closing quote.
-        (r#""a.exe"--blocked x"#, &["a.exe", "--blocked", "x"][..]),
+        // Anti-evasion shapes
+        (r#""a.exe"--blocked x"#, &["a.exe", "--blocked", "x"]),
         (r#""C:\x y\a.exe"-s"#, &[r"C:\x y\a.exe", "-s"]),
-        // Quotes inside an unquoted program name are literal, and so are
-        // backslashes.
         (r#"a"b"c.exe -s"#, &[r#"a"b"c.exe"#, "-s"]),
         (r#"C:\dir\"a.exe -s"#, &[r#"C:\dir\"a.exe"#, "-s"]),
-        // `""` inside quotes gives `"` and closes the quotes.
         (r#"a.exe "x"" --blocked"#, &["a.exe", r#"x""#, "--blocked"]),
         (r#"test.exe "0 1"" 2"#, &["test.exe", r#"0 1""#, "2"]),
-        // `"""` inside quotes gives `"` and stays open.
         (r#"test.exe "0 1""" 2"#, &["test.exe", r#"0 1" 2"#]),
-        // Backslashes before a run of quotes.
         (r#"a.exe \\"" b"#, &["a.exe", r"\", "b"]),
         (r#"a.exe \\\""" b"#, &["a.exe", r#"\""#, "b"]),
         (r#"a.exe "x\\" y"#, &["a.exe", r"x\", "y"]),
-        // Empty quotes are an empty argument.
         (r#"a.exe "" b"#, &["a.exe", "", "b"]),
         (r#""" b"#, &["", "b"]),
-        // Trailing white space gives no argument.
         ("a.exe b \t ", &["a.exe", "b"]),
         ("\"a.exe\" \t", &["a.exe"]),
-    ] {
-        assert_eq!(split(line), args, "{line:?}");
+    ];
+    for &(line, args) in cases {
+        assert_eq!(split_args(line), args, "{line:?}");
     }
-}
 
-#[test]
-fn arguments_are_counted_from_either_end() {
-    let args = split("a.exe -r -t 30");
-    assert_eq!(arg_at(&args, 0), Some("a.exe"));
-    assert_eq!(arg_at(&args, 1), Some("-r"));
-    assert_eq!(arg_at(&args, 3), Some("30"));
-    assert_eq!(arg_at(&args, 4), None);
-    assert_eq!(arg_at(&args, -1), Some("30"));
-    assert_eq!(arg_at(&args, -4), Some("a.exe"));
-    assert_eq!(arg_at(&args, -5), None);
+    let args = split_args("a.exe -r -t 30");
+    for (idx, want) in [
+        (0, Some("a.exe")),
+        (1, Some("-r")),
+        (3, Some("30")),
+        (4, None),
+        (-1, Some("30")),
+        (-4, Some("a.exe")),
+        (-5, None),
+        (i16::MIN, None),
+    ] {
+        assert_eq!(arg_at(&args, idx), want, "{idx}");
+    }
     assert_eq!(arg_at(&[], -1), None);
-    assert_eq!(arg_at(&args, i16::MIN), None);
 }
 
 proptest! {
-    /// Splitting never panics, and gives at most one argument per byte,
-    /// plus one.
     #[test]
-    fn splitting_is_bounded(line in ".{0,200}") {
-        let args = split(&line);
-        prop_assert!(args.len() <= line.len() + 1);
-    }
+    fn splitting_is_bounded(line in ".{0,200}") { prop_assert!(split_args(&line).len() <= line.len() + 1); }
 
-    /// Any split survives a join and a second split: there is one reading
-    /// of the arguments.
     #[test]
     fn splitting_is_stable(line in r#"[ab "\\\t]{0,40}"#) {
-        let args = split(&line);
-        prop_assert_eq!(split(&join(&args)), args);
+        let args = split_args(&line);
+        prop_assert_eq!(split_args(&join(&args)), args);
     }
 
-    /// Simple arguments survive a join and a split.
     #[test]
     fn simple_arguments_round_trip(args in prop::collection::vec("[A-Za-z0-9._:/=-]{1,12}", 1..8)) {
-        prop_assert_eq!(split(&args.join(" ")), args);
+        prop_assert_eq!(split_args(&args.join(" ")), args);
     }
 }

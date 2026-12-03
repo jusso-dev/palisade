@@ -1,5 +1,4 @@
-//! Identifiers the OS matches byte for byte. They name the OS vendor, so
-//! this file is excluded from the banned-terms scan (`docs/banned-terms.txt`).
+//! Identifiers the OS matches byte for byte.
 
 #![forbid(unsafe_code)]
 
@@ -17,9 +16,7 @@ pub const PASSES_REPUTATION: &str = "PassesSmartlocker";
 /// Namespace of an OS code integrity policy XML document.
 pub const POLICY_XML_NS: &str = "urn:schemas-microsoft-com:sipolicy";
 
-/// OS-mandated `<Option>` element text in a code integrity policy XML document,
-/// paired with the corresponding bit index in `palisade_core::codeintegrity::POLICY_OPTIONS`
-/// (reported in event 3099 `Options`; #58).
+/// OS-mandated `<Option>` element text in a code integrity policy XML document, paired with the corresponding bit index in `palisade_core::codeintegrity::POLICY_OPTIONS` (reported in event 3099 `Options`; #58).
 pub const POLICY_XML_OPTIONS: &[(u8, &str)] = &[
     (2, "Enabled:UMCI"),
     (3, "Enabled:Boot Menu Protection"),

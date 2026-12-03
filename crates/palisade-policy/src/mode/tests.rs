@@ -1,11 +1,4 @@
 //! Tests of effective-mode resolution and protection status (#36).
-//!
-//! `every_combination_matches_the_spec` enumerates every combination of
-//! device mode, connectivity, `mode_disconnected`, `mode_by_type`, control
-//! level, deciding rule (none, ordinary, mandatory), rule set
-//! `mode_override`, `enforcement_override`, session and lockdown, and
-//! checks [`resolve`] against [`spec`], which states the rules of the
-//! module documentation as a list of cases rather than as a pipeline.
 
 use super::*;
 use crate::model::{PolicyDocument, PolicySettings};
@@ -18,6 +11,13 @@ const MODES: [Mode; 5] = [
     Mode::Enforce,
 ];
 const ENABLED: [Mode; 4] = [Mode::Monitor, Mode::Audit, Mode::Learning, Mode::Enforce];
+const OPT_MODES: [Option<Mode>; 5] = [
+    None,
+    Some(Mode::Monitor),
+    Some(Mode::Audit),
+    Some(Mode::Learning),
+    Some(Mode::Enforce),
+];
 const LEVELS: [ControlLevel; 3] = [
     ControlLevel::Off,
     ControlLevel::Audit,
@@ -33,69 +33,50 @@ const SESSIONS: [Option<SessionKind>; 3] = [
     Some(SessionKind::Audit),
     Some(SessionKind::FullBypass),
 ];
+const T: ObjectType = ObjectType::Script(ScriptKind::Powershell);
 
-/// The decider of one case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Decider {
-    /// The implicit deny.
     None,
-    /// A rule in a blocklist.
     Ordinary,
-    /// A rule in a mandatory blocklist.
     Mandatory,
 }
 
-const T: ObjectType = ObjectType::Script(ScriptKind::Powershell);
-
-/// A policy with one blocklist (mandatory or not) holding one rule.
 fn document() -> PolicyDocument {
-    let json = serde_json::json!({
+    PolicyDocument::from_json(&serde_json::json!({
         "schema_version": "1.0.0",
-        "policy": {
-            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f",
-            "name": "Modes",
-            "revision": 1,
-            "mode": "enforce",
-        },
+        "policy": {"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f", "name": "Modes", "revision": 1, "mode": "enforce"},
         "rule_sets": [{
-            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60",
-            "name": "Blocklist",
-            "kind": "blocklist",
+            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60", "name": "Blocklist", "kind": "blocklist",
             "rules": [{
-                "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e61",
-                "name": "Rule",
-                "match": {"criterion": {
-                    "field": "hash.sha256", "operator": "equals", "values": ["a".repeat(64)]
-                }},
+                "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e61", "name": "Rule",
+                "match": {"criterion": {"field": "hash.sha256", "operator": "equals", "values": ["a".repeat(64)]}},
                 "action": {"type": "deny"},
             }],
         }],
-    });
-    PolicyDocument::from_json(&json.to_string()).unwrap()
+    }).to_string()).unwrap()
 }
 
-/// The rules of the module documentation, written as cases.
 #[allow(clippy::too_many_arguments)]
 fn spec(
     device: Mode,
-    disconnected: bool,
+    disc: bool,
     offline: Option<Mode>,
     by_type: Option<Mode>,
     level: ControlLevel,
     decider: Decider,
     set_mode: Option<Mode>,
-    enforcement: EnforcementOverride,
-    session: Option<SessionKind>,
+    enf: EnforcementOverride,
+    sess: Option<SessionKind>,
     lockdown: bool,
 ) -> (Mode, bool) {
-    let rank = |m: Mode| match m {
+    let rank = |m| match m {
         Mode::Disabled => 0,
         Mode::Monitor => 1,
         Mode::Audit | Mode::Learning => 2,
         Mode::Enforce => 3,
     };
-    let stricter = |a: Mode, b: Mode| if rank(b) > rank(a) { b } else { a };
-    let at_most = |a: Mode, cap: Mode| if rank(a) > rank(cap) { cap } else { a };
+    let at_most = |a, cap| if rank(a) > rank(cap) { cap } else { a };
     if lockdown {
         return (Mode::Enforce, false);
     }
@@ -105,34 +86,67 @@ fn spec(
     if decider == Decider::Mandatory {
         return (Mode::Enforce, false);
     }
-    let raise = |m: Mode| match (disconnected, offline) {
-        (true, Some(o)) => stricter(m, o),
-        _ => m,
+    let base = by_type.unwrap_or(device);
+    let mut mode = match (disc, offline) {
+        (true, Some(o)) if rank(o) > rank(base) => o,
+        _ => base,
     };
-    let mut mode = raise(by_type.unwrap_or(device));
     mode = match level {
         ControlLevel::Enforce => mode,
         ControlLevel::Audit => at_most(mode, Mode::Audit),
         ControlLevel::Off => at_most(mode, Mode::Monitor),
     };
-    let (set_mode, enforcement) = match decider {
-        Decider::None => (None, EnforcementOverride::Inherit),
-        _ => (set_mode, enforcement),
+    let (set_mode, enf) = if decider == Decider::None {
+        (None, EnforcementOverride::Inherit)
+    } else {
+        (set_mode, enf)
     };
     if let Some(m) = set_mode {
         mode = m;
     }
-    match enforcement {
+    match enf {
         EnforcementOverride::AlwaysEnforce => mode = Mode::Enforce,
         EnforcementOverride::NeverEnforce => mode = at_most(mode, Mode::Audit),
         EnforcementOverride::Inherit => {}
     }
-    match session {
+    match sess {
         None => (mode, false),
-        Some(SessionKind::Audit) if enforcement == EnforcementOverride::AlwaysEnforce => {
-            (mode, false)
-        }
+        Some(SessionKind::Audit) if enf == EnforcementOverride::AlwaysEnforce => (mode, false),
         Some(_) => (at_most(mode, Mode::Audit), mode == Mode::Enforce),
+    }
+}
+
+fn check_invariants(
+    got: EffectiveMode,
+    device: Mode,
+    decider: Decider,
+    enf: EnforcementOverride,
+    sess: Option<SessionKind>,
+    lockdown: bool,
+) {
+    if lockdown {
+        assert_eq!(got.mode, Mode::Enforce);
+        return;
+    }
+    if device == Mode::Disabled {
+        assert_eq!(got.mode, Mode::Disabled);
+        return;
+    }
+    assert_ne!(got.mode, Mode::Disabled);
+    if decider == Decider::Mandatory {
+        assert_eq!(got.mode, Mode::Enforce);
+    }
+    if decider == Decider::Ordinary
+        && enf == EnforcementOverride::AlwaysEnforce
+        && sess != Some(SessionKind::FullBypass)
+    {
+        assert_eq!(got.mode, Mode::Enforce);
+    }
+    if decider == Decider::Ordinary && enf == EnforcementOverride::NeverEnforce {
+        assert_ne!(got.mode, Mode::Enforce);
+    }
+    if got.by_session {
+        assert!(sess.is_some() && got.mode != Mode::Enforce);
     }
 }
 
@@ -141,9 +155,9 @@ fn every_combination_matches_the_spec() {
     let base = document();
     let mut cases = 0u32;
     for device in MODES {
-        for disconnected in [false, true] {
-            for offline in std::iter::once(None).chain(ENABLED.map(Some)) {
-                for by_type in std::iter::once(None).chain(ENABLED.map(Some)) {
+        for disc in [false, true] {
+            for offline in OPT_MODES {
+                for by_type in OPT_MODES {
                     for level in LEVELS {
                         let mut doc = base.clone();
                         doc.policy.mode_options.mode_disconnected = offline;
@@ -155,21 +169,20 @@ fn every_combination_matches_the_spec() {
                             ..PolicySettings::default()
                         };
                         for decider in [Decider::None, Decider::Ordinary, Decider::Mandatory] {
-                            for set_mode in std::iter::once(None).chain(ENABLED.map(Some)) {
-                                for enforcement in OVERRIDES {
+                            for set_mode in OPT_MODES {
+                                for enf in OVERRIDES {
                                     let mut doc = doc.clone();
-                                    let set = &mut doc.rule_sets[0];
-                                    set.mandatory = decider == Decider::Mandatory;
-                                    set.mode_override = set_mode;
-                                    set.rules[0].enforcement_override = enforcement;
-                                    let set = &doc.rule_sets[0];
-                                    let rule =
-                                        (decider != Decider::None).then(|| (set, &set.rules[0]));
+                                    let s = &mut doc.rule_sets[0];
+                                    s.mandatory = decider == Decider::Mandatory;
+                                    s.mode_override = set_mode;
+                                    s.rules[0].enforcement_override = enf;
+                                    let s = &doc.rule_sets[0];
+                                    let rule = (decider != Decider::None).then(|| (s, &s.rules[0]));
                                     for session in SESSIONS {
                                         for lockdown in [false, true] {
                                             let state = DeviceState {
                                                 mode: device,
-                                                connectivity: if disconnected {
+                                                connectivity: if disc {
                                                     Connectivity::Disconnected
                                                 } else {
                                                     Connectivity::Connected
@@ -178,30 +191,15 @@ fn every_combination_matches_the_spec() {
                                                 lockdown,
                                             };
                                             let got = resolve(&doc.policy, T, rule, &state);
-                                            let want = spec(
-                                                device,
-                                                disconnected,
-                                                offline,
-                                                by_type,
-                                                level,
-                                                decider,
-                                                set_mode,
-                                                enforcement,
-                                                session,
-                                                lockdown,
-                                            );
                                             assert_eq!(
                                                 (got.mode, got.by_session),
-                                                want,
-                                                "device {device:?} disconnected {disconnected} offline {offline:?} type {by_type:?} level {level:?} {decider:?} set {set_mode:?} {enforcement:?} {session:?} lockdown {lockdown}"
+                                                spec(
+                                                    device, disc, offline, by_type, level, decider,
+                                                    set_mode, enf, session, lockdown
+                                                )
                                             );
                                             check_invariants(
-                                                got,
-                                                device,
-                                                decider,
-                                                enforcement,
-                                                session,
-                                                lockdown,
+                                                got, device, decider, enf, session, lockdown,
                                             );
                                             cases += 1;
                                         }
@@ -217,136 +215,98 @@ fn every_combination_matches_the_spec() {
     assert_eq!(cases, 5 * 2 * 5 * 5 * 3 * 3 * 5 * 3 * 3 * 2);
 }
 
-/// The guarantees the issue states, checked on every combination.
-fn check_invariants(
-    got: EffectiveMode,
-    device: Mode,
-    decider: Decider,
-    enforcement: EnforcementOverride,
-    session: Option<SessionKind>,
-    lockdown: bool,
-) {
-    // Lockdown overrides every weaker setting.
-    if lockdown {
-        assert_eq!(got.mode, Mode::Enforce);
-        return;
-    }
-    if device == Mode::Disabled {
-        assert_eq!(got.mode, Mode::Disabled);
-        return;
-    }
-    // Only a whole device is ever disabled.
-    assert_ne!(got.mode, Mode::Disabled);
-    // A mandatory deny enforces in every mode and every session.
-    if decider == Decider::Mandatory {
-        assert_eq!(got.mode, Mode::Enforce);
-    }
-    // `always_enforce` enforces unless a full-bypass session is active.
-    if decider == Decider::Ordinary
-        && enforcement == EnforcementOverride::AlwaysEnforce
-        && session != Some(SessionKind::FullBypass)
-    {
-        assert_eq!(got.mode, Mode::Enforce);
-    }
-    // `never_enforce` never enforces.
-    if decider == Decider::Ordinary && enforcement == EnforcementOverride::NeverEnforce {
-        assert_ne!(got.mode, Mode::Enforce);
-    }
-    // A session reports itself only when it lowered an enforcing mode.
-    if got.by_session {
-        assert!(session.is_some());
-        assert_ne!(got.mode, Mode::Enforce);
-    }
-}
-
 #[test]
-fn a_session_never_makes_a_mode_stricter_and_disconnection_never_weaker() {
+fn monotonicity_lockdown_controls_connectivity_and_status() {
     let doc = document();
     let set = &doc.rule_sets[0];
     for device in ENABLED {
         for offline in ENABLED {
-            let mut policy = doc.policy.clone();
-            policy.mode_options.mode_disconnected = Some(offline);
-            let state = |connectivity, session| DeviceState {
+            let mut p = doc.policy.clone();
+            p.mode_options.mode_disconnected = Some(offline);
+            let st = |connectivity, session| DeviceState {
                 mode: device,
                 connectivity,
                 session,
                 lockdown: false,
             };
             for rule in [None, Some((set, &set.rules[0]))] {
-                let connected = resolve(&policy, T, rule, &state(Connectivity::Connected, None));
-                let offline_mode =
-                    resolve(&policy, T, rule, &state(Connectivity::Disconnected, None));
-                assert!(strictness(offline_mode.mode) >= strictness(connected.mode));
-                for session in [SessionKind::Audit, SessionKind::FullBypass] {
-                    let s = resolve(
-                        &policy,
-                        T,
-                        rule,
-                        &state(Connectivity::Connected, Some(session)),
+                let conn = resolve(&p, T, rule, &st(Connectivity::Connected, None));
+                assert!(
+                    strictness(resolve(&p, T, rule, &st(Connectivity::Disconnected, None)).mode)
+                        >= strictness(conn.mode)
+                );
+                for sess in [SessionKind::Audit, SessionKind::FullBypass] {
+                    assert!(
+                        strictness(
+                            resolve(&p, T, rule, &st(Connectivity::Connected, Some(sess))).mode
+                        ) <= strictness(conn.mode)
                     );
-                    assert!(strictness(s.mode) <= strictness(connected.mode));
                 }
             }
         }
     }
-}
 
-#[test]
-fn clearing_lockdown_restores_the_prior_modes() {
+    // Lockdown overrides everything (including Disabled) and clearing restores prior modes.
     let mut doc = document();
     doc.policy.mode = Mode::Audit;
     doc.policy
         .mode_options
         .mode_by_type
         .insert(ObjectType::Library, Mode::Monitor);
-    let mut state = DeviceState {
+    let mut st = DeviceState {
         session: Some(SessionKind::Audit),
         ..DeviceState::of(&doc.policy)
     };
     let before: Vec<_> = ObjectType::ALL
         .into_iter()
-        .map(|t| object_mode(&doc.policy, &state, t))
+        .map(|t| object_mode(&doc.policy, &st, t))
         .collect();
-    state.lockdown = true;
+    st.lockdown = true;
     for t in ObjectType::ALL {
-        assert_eq!(object_mode(&doc.policy, &state, t), Mode::Enforce);
-        assert_eq!(resolve(&doc.policy, t, None, &state).mode, Mode::Enforce);
+        assert_eq!(
+            (
+                object_mode(&doc.policy, &st, t),
+                resolve(&doc.policy, t, None, &st).mode
+            ),
+            (Mode::Enforce, Mode::Enforce)
+        );
     }
     assert_eq!(
-        ProtectionStatus::of(&doc.policy, &state),
+        ProtectionStatus::of(&doc.policy, &st),
         ProtectionStatus::Lockdown
     );
-    state.lockdown = false;
-    let after: Vec<_> = ObjectType::ALL
-        .into_iter()
-        .map(|t| object_mode(&doc.policy, &state, t))
-        .collect();
-    assert_eq!(before, after);
+    st.lockdown = false;
     assert_eq!(
-        ProtectionStatus::of(&doc.policy, &state),
+        ObjectType::ALL
+            .into_iter()
+            .map(|t| object_mode(&doc.policy, &st, t))
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert_eq!(
+        ProtectionStatus::of(&doc.policy, &st),
         ProtectionStatus::OverrideActive
     );
-}
-
-#[test]
-fn lockdown_enforces_a_disabled_device() {
-    let doc = document();
-    let state = DeviceState {
+    let dis = DeviceState {
         mode: Mode::Disabled,
         lockdown: true,
         ..DeviceState::of(&doc.policy)
     };
-    assert_eq!(device_mode(&doc.policy, &state), Mode::Enforce);
-    let state = DeviceState {
-        lockdown: false,
-        ..state
-    };
-    assert_eq!(device_mode(&doc.policy, &state), Mode::Disabled);
-}
+    assert_eq!(
+        (
+            device_mode(&doc.policy, &dis),
+            device_mode(
+                &doc.policy,
+                &DeviceState {
+                    lockdown: false,
+                    ..dis
+                }
+            )
+        ),
+        (Mode::Enforce, Mode::Disabled)
+    );
 
-#[test]
-fn control_levels_come_from_the_settings() {
+    // Control levels and connectivity timeout.
     let mut doc = document();
     doc.policy.settings.script_control = ControlLevel::Audit;
     doc.policy
@@ -356,62 +316,53 @@ fn control_levels_come_from_the_settings() {
     doc.policy.settings.dll_control = ControlLevel::Off;
     doc.policy.settings.driver_control = ControlLevel::Audit;
     let p = &doc.policy;
-    assert_eq!(control_level(p, T), ControlLevel::Audit);
+    for (ty, want) in [
+        (T, ControlLevel::Audit),
+        (ObjectType::Script(ScriptKind::Batch), ControlLevel::Off),
+        (ObjectType::Library, ControlLevel::Off),
+        (ObjectType::Driver, ControlLevel::Audit),
+        (ObjectType::Executable, ControlLevel::Enforce),
+    ] {
+        assert_eq!(control_level(p, ty), want);
+    }
+    let s = DeviceState::of(p);
     assert_eq!(
-        control_level(p, ObjectType::Script(ScriptKind::Batch)),
-        ControlLevel::Off
+        (
+            object_mode(p, &s, ObjectType::Library),
+            object_mode(p, &s, ObjectType::Driver)
+        ),
+        (Mode::Monitor, Mode::Audit)
     );
-    assert_eq!(control_level(p, ObjectType::Library), ControlLevel::Off);
-    assert_eq!(control_level(p, ObjectType::Driver), ControlLevel::Audit);
-    assert_eq!(
-        control_level(p, ObjectType::Executable),
-        ControlLevel::Enforce
-    );
-    let state = DeviceState::of(p);
-    assert_eq!(object_mode(p, &state, ObjectType::Library), Mode::Monitor);
-    assert_eq!(object_mode(p, &state, ObjectType::Driver), Mode::Audit);
-}
-
-#[test]
-fn connectivity_follows_the_time_since_check_in() {
-    let doc = document();
-    let after = doc
-        .policy
+    let after = p
         .mode_options
-        .disconnected_after(doc.policy.settings.poll_interval_secs);
-    assert_eq!(after, 2_700);
+        .disconnected_after(p.settings.poll_interval_secs);
     assert_eq!(
-        Connectivity::since_check_in(2_699, after),
-        Connectivity::Connected
+        (
+            after,
+            Connectivity::since_check_in(2_699, after),
+            Connectivity::since_check_in(2_700, after)
+        ),
+        (2_700, Connectivity::Connected, Connectivity::Disconnected)
     );
-    assert_eq!(
-        Connectivity::since_check_in(2_700, after),
-        Connectivity::Disconnected
-    );
-    let mut options = doc.policy.mode_options;
-    options.disconnected_after_secs = Some(600);
-    assert_eq!(options.disconnected_after(900), 600);
-}
+    let mut opts = p.mode_options.clone();
+    opts.disconnected_after_secs = Some(600);
+    assert_eq!(opts.disconnected_after(900), 600);
 
-#[test]
-fn protection_status_distinguishes_partial_enforcement() {
+    // ProtectionStatus and Essential Eight types.
+    let status = |d: &PolicyDocument| ProtectionStatus::of(&d.policy, &DeviceState::of(&d.policy));
     let mut doc = document();
-    let status =
-        |doc: &PolicyDocument| ProtectionStatus::of(&doc.policy, &DeviceState::of(&doc.policy));
     assert_eq!(status(&doc), ProtectionStatus::ProtectedEnforce);
-    // A type outside Essential Eight does not matter.
     doc.policy
         .mode_options
         .mode_by_type
         .insert(ObjectType::PackagedApp, Mode::Audit);
     assert_eq!(status(&doc), ProtectionStatus::ProtectedEnforce);
-    // One script kind in audit makes the device partial.
     doc.policy.mode_options.mode_by_type.insert(T, Mode::Audit);
     assert_eq!(status(&doc), ProtectionStatus::ProtectedPartial);
     doc.policy.mode_options.mode_by_type.clear();
     doc.policy.settings.dll_control = ControlLevel::Off;
     assert_eq!(status(&doc), ProtectionStatus::ProtectedPartial);
-    // A device in audit with every type raised to enforce is enforced.
+
     let mut doc = document();
     doc.policy.mode = Mode::Audit;
     for t in essential_eight_types() {
@@ -421,41 +372,42 @@ fn protection_status_distinguishes_partial_enforcement() {
             .insert(t, Mode::Enforce);
     }
     assert_eq!(status(&doc), ProtectionStatus::ProtectedEnforce);
-    for (mode, expected) in [
+    for (mode, want) in [
         (Mode::Audit, ProtectionStatus::Audit),
         (Mode::Learning, ProtectionStatus::Learning),
         (Mode::Monitor, ProtectionStatus::Monitor),
         (Mode::Disabled, ProtectionStatus::Disabled),
     ] {
-        let mut doc = document();
-        doc.policy.mode = mode;
-        assert_eq!(status(&doc), expected);
+        let mut d = document();
+        d.policy.mode = mode;
+        assert_eq!(status(&d), want);
     }
-    // Disconnected and stricter offline: the offline mode counts.
     let mut doc = document();
     doc.policy.mode = Mode::Audit;
     doc.policy.mode_options.mode_disconnected = Some(Mode::Enforce);
-    let state = DeviceState {
-        connectivity: Connectivity::Disconnected,
-        ..DeviceState::of(&doc.policy)
-    };
     assert_eq!(
-        ProtectionStatus::of(&doc.policy, &state),
+        ProtectionStatus::of(
+            &doc.policy,
+            &DeviceState {
+                connectivity: Connectivity::Disconnected,
+                ..DeviceState::of(&doc.policy)
+            }
+        ),
         ProtectionStatus::ProtectedEnforce
     );
     assert_eq!(
         serde_json::to_value(ProtectionStatus::ProtectedPartial).unwrap(),
         "protected_partial"
     );
-}
-
-#[test]
-fn essential_eight_types_are_the_controlled_classes() {
-    let types = essential_eight_types();
-    assert!(types.contains(&ObjectType::Executable));
-    assert!(types.contains(&ObjectType::Driver));
-    assert!(types.contains(&ObjectType::Script(ScriptKind::Other)));
-    assert!(!types.contains(&ObjectType::PackagedApp));
-    assert!(!types.contains(&ObjectType::Command));
-    assert!(!types.contains(&ObjectType::ComObject));
+    let e8 = essential_eight_types();
+    assert!(
+        e8.contains(&ObjectType::Executable)
+            && e8.contains(&ObjectType::Driver)
+            && e8.contains(&ObjectType::Script(ScriptKind::Other))
+    );
+    assert!(
+        !e8.contains(&ObjectType::PackagedApp)
+            && !e8.contains(&ObjectType::Command)
+            && !e8.contains(&ObjectType::ComObject)
+    );
 }

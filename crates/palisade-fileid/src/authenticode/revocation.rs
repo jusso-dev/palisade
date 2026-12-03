@@ -1,73 +1,27 @@
-//! Revocation data for signature validity (#50).
-//!
-//! This crate does no I/O. Revocation information is **data the caller
-//! supplies** in a [`RevocationSet`]:
-//!
-//! - **offline entries shipped in policy** (#6): revoked certificates by
-//!   SHA-256 thumbprint, by TBS hash or by issuer and serial number, revoked
-//!   file hashes, and the OS vendor's disallowed-certificate list when an
-//!   administrator imports it (as thumbprint entries);
-//! - **CRLs** the agent or server has fetched or cached (#4, #126), parsed
-//!   here by [`Crl::from_der`] and checked against the certificates of each
-//!   chain. A CRL is used only when its signature verifies with the key of
-//!   the certificate it claims to come from (the issuer of the certificate
-//!   being checked, found by name and key identifier on that chain), and
-//!   only for the certificates that issuer issued.
-//! - **OCSP responses** fetched or cached the same way, parsed by
-//!   [`OcspResponse::from_der`] (`ocsp.rs`). A response is used only for a
-//!   certificate its `CertID` names under that certificate's issuer on the
-//!   chain, and only when the issuer, or a responder the issuer delegated
-//!   to, signed it.
-//!
-//! [`super::evaluate_validity`] decides what an entry means for a
-//! signature, including the timestamp rule: a certificate revoked after a
-//! signature's trusted signing time is still good for that signature
-//! (unless the reason is `keyCompromise` and policy says to be strict).
-//!
-//! Fetching CRLs and OCSP responses, the response cache and the
-//! `revocation_mode` network settings are the agent's and server's job;
-//! this module only records which mode the caller ran in, so a missing
-//! answer can be judged (`revocation_failure`), and judges what they
-//! fetched.
-//!
-//! # Untrusted input
-//!
-//! A CRL is attacker-reachable (it is fetched from a URL a certificate
-//! names), so [`Crl::from_der`] reads it with the strict DER reader, keeps
-//! at most [`MAX_CRL_ENTRIES`] entries, rejects a CRL larger than
-//! [`MAX_CRL_SIZE`] and never panics. A fuzz target covers it.
+//! Offline, CRL, and OCSP revocation data and verification (#50).
 
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 
 use serde::Serialize;
 
-use super::asn1::{self, Asn1Error, Asn1ErrorKind, ObjectId, oid, read_oid, tag};
+use super::asn1::{self, Asn1Error, Asn1ErrorKind, ObjectId, oid, tag};
 use super::crypto::Verified;
 use super::ocsp::{OcspCertStatus, OcspResponse, Signer};
 use super::signature::SignatureAlgorithm;
 use super::x509::{self, CertSummary, DistinguishedName, KeyUsage};
 use crate::hash::Digest;
 
-/// The largest CRL [`Crl::from_der`] reads: 8 MiB.
+/// Maximum CRL size read by [`Crl::from_der`]: 8 MiB.
 pub const MAX_CRL_SIZE: usize = 8 * 1024 * 1024;
-/// The most revoked-certificate entries kept from one CRL. A CRL with more
-/// is rejected rather than read in part, so a truncated list can never
-/// make a revoked certificate look good.
+/// Maximum revoked-certificate entries accepted in one CRL.
 pub const MAX_CRL_ENTRIES: usize = 100_000;
-/// The most CRLs a [`RevocationSet`] holds.
+/// Maximum CRLs held by a [`RevocationSet`].
 pub const MAX_CRLS: usize = 256;
-/// The most CRL and OCSP signatures verified for one file by
-/// [`super::evaluate_validity`]. Each CRL check hashes a whole CRL (up to
-/// [`MAX_CRL_SIZE`]), so it is bounded like every other check; an OCSP
-/// response costs the checks it needs, at most
-/// [`OcspResponse::max_checks`]. A certificate whose
-/// CRLs or OCSP responses could not all be checked has the state
-/// [`CertRevocation::NotChecked`], which fails closed.
+/// Maximum CRL and OCSP signature checks performed per file.
 pub const MAX_CRL_CHECKS: usize = 32;
-/// The most OCSP responses a [`RevocationSet`] holds.
+/// Maximum OCSP responses held by a [`RevocationSet`].
 pub const MAX_OCSP_RESPONSES: usize = 256;
 
 /// Why a CRL was rejected.
@@ -75,93 +29,74 @@ pub const MAX_OCSP_RESPONSES: usize = 256;
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CrlError {
-    /// The DER encoding is invalid.
+    /// Invalid DER encoding.
     Asn1(Asn1Error),
-    /// The CRL is larger than [`MAX_CRL_SIZE`].
+    /// CRL exceeds [`MAX_CRL_SIZE`].
     TooLarge(usize),
-    /// The CRL has more than [`MAX_CRL_ENTRIES`] entries.
+    /// CRL has more than [`MAX_CRL_ENTRIES`] entries.
     TooManyEntries,
-    /// The version is not v1 or v2.
+    /// Unsupported CRL version (must be v1 or v2).
     UnsupportedVersion(u32),
-    /// The outer `signatureAlgorithm` differs from the one in `tbsCertList`.
+    /// Outer `signatureAlgorithm` differs from `tbsCertList.signature`.
     SignatureAlgorithmMismatch,
-    /// An algorithm identifier is invalid.
+    /// Invalid algorithm parameters.
     AlgorithmParameters,
-    /// A field the CRL's version does not allow (extensions in a v1 CRL).
+    /// Extensions present in a v1 CRL.
     FieldNotAllowed,
-    /// The issuer name could not be read.
+    /// Issuer name failed to parse.
     BadName,
-    /// The `reasonCode` value is not a defined reason.
+    /// Undefined `reasonCode` value.
     BadReason(u32),
-    /// A CRL or entry extension appears twice.
+    /// Duplicate CRL or entry extension.
     DuplicateExtension(ObjectId),
-    /// A critical CRL or entry extension that this module does not process
-    /// (an issuing distribution point, a delta indicator, a certificate
-    /// issuer, and so on). Such a CRL is not used at all (RFC 5280, 5.2,
-    /// 5.3).
+    /// Unprocessed critical CRL or entry extension.
     UnhandledCriticalExtension(ObjectId),
 }
 
-impl fmt::Display for CrlError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Asn1(e) => write!(f, "invalid DER: {e}"),
-            Self::TooLarge(n) => write!(f, "CRL of {n} bytes is larger than {MAX_CRL_SIZE}"),
-            Self::TooManyEntries => write!(f, "more than {MAX_CRL_ENTRIES} CRL entries"),
-            Self::UnsupportedVersion(v) => write!(f, "unsupported CRL version {v}"),
-            Self::SignatureAlgorithmMismatch => {
-                f.write_str("signatureAlgorithm differs from the tbsCertList signature field")
-            }
-            Self::AlgorithmParameters => f.write_str("invalid algorithm parameters"),
-            Self::FieldNotAllowed => f.write_str("extensions in a v1 CRL"),
-            Self::BadName => f.write_str("invalid issuer name"),
-            Self::BadReason(r) => write!(f, "undefined revocation reason {r}"),
-            Self::DuplicateExtension(o) => write!(f, "extension {o} appears twice"),
-            Self::UnhandledCriticalExtension(o) => {
-                write!(f, "unprocessed critical CRL extension {o}")
-            }
-        }
-    }
-}
+crate::impl_display_error!(CrlError => {
+    Self::Asn1(e) => "invalid DER: {e}";
+    Self::TooLarge(n) => "CRL of {n} bytes is larger than {MAX_CRL_SIZE}";
+    Self::TooManyEntries => "more than {MAX_CRL_ENTRIES} CRL entries";
+    Self::UnsupportedVersion(v) => "unsupported CRL version {v}";
+    Self::SignatureAlgorithmMismatch => "signatureAlgorithm differs from the tbsCertList signature field";
+    Self::AlgorithmParameters => "invalid algorithm parameters";
+    Self::FieldNotAllowed => "extensions in a v1 CRL";
+    Self::BadName => "invalid issuer name";
+    Self::BadReason(r) => "undefined revocation reason {r}";
+    Self::DuplicateExtension(o) => "extension {o} appears twice";
+    Self::UnhandledCriticalExtension(o) => "unprocessed critical CRL extension {o}";
+});
 
-impl std::error::Error for CrlError {}
+asn1::impl_from_asn1!(CrlError);
 
-impl From<Asn1Error> for CrlError {
-    fn from(e: Asn1Error) -> Self {
-        Self::Asn1(e)
-    }
-}
-
-/// A revocation reason (RFC 5280, 5.3.1).
+/// Revocation reason code (RFC 5280 §5.3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevocationReason {
-    /// 0, or no reason given.
+    /// 0 (`unspecified`), or absent.
     Unspecified,
-    /// 1: the private key was compromised. A signature made before the
-    /// revocation date can still be forged, so policy may treat it as bad
-    /// whatever the timestamp says (`strict_key_compromise`).
+    /// 1 (`keyCompromise`).
     KeyCompromise,
-    /// 2: a CA key was compromised.
+    /// 2 (`cACompromise`).
     CaCompromise,
-    /// 3: the subject's affiliation changed.
+    /// 3 (`affiliationChanged`).
     AffiliationChanged,
-    /// 4: the certificate was superseded.
+    /// 4 (`superseded`).
     Superseded,
-    /// 5: the subject ceased operation.
+    /// 5 (`cessationOfOperation`).
     CessationOfOperation,
-    /// 6: the certificate is on hold.
+    /// 6 (`certificateHold`).
     CertificateHold,
-    /// 8: removed from a CRL (delta CRLs only).
+    /// 8 (`removeFromCRL`).
     RemoveFromCrl,
-    /// 9: a privilege was withdrawn.
+    /// 9 (`privilegeWithdrawn`).
     PrivilegeWithdrawn,
-    /// 10: an attribute authority was compromised.
+    /// 10 (`aACompromise`).
     AaCompromise,
 }
 
 impl RevocationReason {
-    /// The reason for `code`, if it is a defined one (7 is unused).
+    /// Converts an RFC 5280 reason code (`7` is unused).
     #[must_use]
     pub const fn from_code(code: u32) -> Option<Self> {
         Some(match code {
@@ -179,9 +114,7 @@ impl RevocationReason {
         })
     }
 
-    /// Whether a signature made before the revocation date may have been
-    /// forged with the compromised key: `keyCompromise`, or a CA or
-    /// attribute authority compromise.
+    /// Whether the reason indicates key, CA, or AA compromise.
     #[must_use]
     pub const fn is_compromise(self) -> bool {
         matches!(
@@ -191,36 +124,26 @@ impl RevocationReason {
     }
 }
 
-/// How an offline entry names a certificate.
+/// How an offline revocation entry identifies a certificate.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CertificateMatch {
-    /// The SHA-256 thumbprint of the whole certificate, lowercase hex.
+    /// Lowercase hex SHA-256 thumbprint of the full certificate.
     Sha256Thumbprint(String),
-    /// A TBS hash, lowercase hex: under the certificate's own signature
-    /// digest ([`CertSummary::tbs_hash`]) or SHA-256
-    /// ([`CertSummary::tbs_hash_sha256`]). This is the form OS-native
-    /// policies use, and it covers every certificate re-issued from the
-    /// same TBS.
+    /// Lowercase hex TBS hash (under own digest or SHA-256).
     TbsHash(String),
-    /// The issuer name (DER) and the serial number (lowercase hex of the
-    /// INTEGER content octets, as [`CertSummary::serial`] gives it).
+    /// DER-encoded issuer `Name` and lowercase hex serial number.
     IssuerSerial {
-        /// The issuer `Name`, DER-encoded.
-        #[serde(serialize_with = "serialize_hex")]
+        /// DER-encoded issuer `Name`.
+        #[serde(serialize_with = "super::x509::serialize_hex")]
         issuer: Vec<u8>,
-        /// The serial, lowercase hex.
+        /// Serial number in lowercase hex.
         serial: String,
     },
 }
 
-fn serialize_hex<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&x509::hex(bytes))
-}
-
 impl CertificateMatch {
-    /// Whether this names `cert`. Hex is compared ignoring case, since OS
-    /// tooling often prints it in uppercase.
+    /// Whether this matcher identifies `cert` (case-insensitive hex).
     #[must_use]
     pub fn matches(&self, cert: &CertSummary) -> bool {
         match self {
@@ -233,8 +156,6 @@ impl CertificateMatch {
     }
 }
 
-/// Whether `hash` (hex, any case) is `cert`'s TBS hash under its own
-/// digest or SHA-256.
 pub(crate) fn tbs_matches(cert: &CertSummary, hash: &str) -> bool {
     cert.tbs_hash
         .as_deref()
@@ -242,105 +163,89 @@ pub(crate) fn tbs_matches(cert: &CertSummary, hash: &str) -> bool {
         || cert.tbs_hash_sha256.eq_ignore_ascii_case(hash)
 }
 
-/// Where a revocation entry came from.
+/// Origin of a revocation entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RevocationSource {
-    /// An offline entry shipped in policy content.
+    /// Offline entry shipped in policy content.
     Policy,
-    /// The OS vendor's disallowed-certificate list, imported by an
-    /// administrator.
+    /// Imported OS disallowed-certificate list.
     OsDisallowedList,
-    /// A CRL, by its index in [`RevocationSet::crls`].
+    /// CRL at the given index in [`RevocationSet::crls`].
     Crl(usize),
-    /// An OCSP response, by its index in [`RevocationSet::ocsp_responses`].
+    /// OCSP response at the given index in [`RevocationSet::ocsp_responses`].
     Ocsp(usize),
 }
 
-/// An offline certificate revocation entry.
+/// Offline or resolved certificate revocation record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RevokedCertificate {
-    /// Which certificate.
+    /// Certificate matcher.
     pub cert: CertificateMatch,
-    /// When it was revoked, in seconds since the Unix epoch. `None` means
-    /// "always": no signature by it is good, whatever its time.
+    /// Revocation timestamp in Unix seconds, or `None` for unconditional revocation.
     pub revoked_at: Option<i64>,
-    /// Why.
+    /// Revocation reason.
     pub reason: RevocationReason,
-    /// Where the entry came from.
+    /// Source of the entry.
     pub source: RevocationSource,
 }
 
-/// How the caller obtained revocation information: the
-/// `revocation_mode` setting it ran under. Fetching is not done here.
+/// Revocation retrieval mode the caller ran under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevocationMode {
-    /// Nothing was fetched: only offline policy entries (and any CRLs or
-    /// OCSP responses shipped with them) are consulted. The agent default.
+    /// Offline policy entries only (default).
     #[default]
     Off,
-    /// The caller supplied CRLs and OCSP responses from its cache, without
-    /// fetching.
+    /// Cached CRLs and OCSP responses without network fetches.
     CacheOnly,
-    /// The caller fetched CRLs and OCSP responses online where it could.
+    /// Online CRL/OCSP fetches where available.
     Online,
-    /// As `Online`, and an answer is required for every certificate that
-    /// names a CRL distribution point or OCSP responder.
+    /// Online fetches required for certificates advertising CRL/OCSP URLs.
     OnlineRequired,
 }
 
-/// What happens when a revocation answer that was looked for could not be
-/// obtained.
+/// Policy when a sought revocation answer is unavailable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevocationFailure {
-    /// The signature is judged without the answer, and a warning is
-    /// recorded (the default).
+    /// Continue with a warning (default).
     #[default]
     FailOpen,
-    /// The signature fails with
-    /// [`palisade_core::VerificationError::RevocationUnavailable`].
+    /// Fail with [`palisade_core::VerificationError::RevocationUnavailable`].
     FailClosed,
 }
 
-/// Every piece of revocation information the caller has: offline entries
-/// from policy, revoked file hashes, parsed CRLs and parsed OCSP responses.
+/// Caller-supplied revocation data: offline entries, file hashes, CRLs, and OCSP responses.
 #[derive(Debug, Clone, Default)]
 pub struct RevocationSet {
     certificates: Vec<RevokedCertificate>,
     file_hashes: Vec<Digest>,
     crls: Vec<Crl>,
     ocsp: Vec<OcspResponse>,
-    /// The mode the caller fetched under.
+    /// Fetch mode the caller ran under.
     pub mode: RevocationMode,
-    /// What to do when an answer is missing.
+    /// Behavior when revocation status is unknown.
     pub failure: RevocationFailure,
-    /// CRL distribution point and OCSP URLs whose fetch the caller
-    /// attempted and could not complete. A certificate that names one of
-    /// these has an unknown status.
+    /// CRL/OCSP URLs that failed to fetch.
     pub unavailable_urls: Vec<String>,
 }
 
-/// What revocation data says about a certificate apart from any entry that
-/// names it.
+/// Revocation coverage status independent of matching revocation entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Coverage {
-    /// Nothing more was needed, or a current CRL from its issuer, or a
-    /// current `good` or `revoked` answer from an OCSP signer its issuer
-    /// authorised (and that can vouch now), covers it.
+    /// Covered by current revocation data or no online answer required.
     Good,
-    /// An answer was looked for and is missing.
+    /// Required or attempted online answer is missing.
     Unknown,
-    /// A CRL or OCSP response that may cover it was not checked
-    /// ([`MAX_CRL_CHECKS`]).
+    /// Signature-check budget ([`MAX_CRL_CHECKS`]) ran out before checking.
     NotChecked,
 }
 
 impl CertRevocation {
-    /// The matching entries (empty unless revoked) and the coverage.
+    /// Matching revocation entries and underlying coverage.
     #[must_use]
     pub fn parts(&self) -> (&[RevokedCertificate], Coverage) {
         match self {
@@ -352,55 +257,43 @@ impl CertRevocation {
     }
 }
 
-/// A certificate's revocation state, as the set knows it.
+/// Revocation state of one certificate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CertRevocation {
-    /// No entry names it, and either nothing more was needed or a current
-    /// CRL or OCSP answer from its issuer (or the issuer's responder) covers
-    /// it.
+    /// Not revoked and adequately covered.
     Good,
-    /// Entries name it: every matching offline, CRL and OCSP entry, so policy can
-    /// judge each (a later `keyCompromise` must not hide behind an earlier
-    /// `superseded`). `coverage` is what the state would be without them:
-    /// when policy excuses every entry (all dated after the trusted signing
-    /// time), the certificate is still judged on it, so an excused entry can
-    /// never hide a CRL that was not checked or an answer that is missing.
+    /// One or more revocation entries match this certificate.
     Revoked {
-        /// The matching entries.
+        /// All matching offline, CRL, and OCSP entries.
         entries: Vec<RevokedCertificate>,
-        /// The state apart from these entries.
+        /// Underlying coverage if every entry were excused.
         coverage: Coverage,
     },
-    /// The caller looked for an answer and could not get one, or
-    /// [`RevocationMode::OnlineRequired`] needs one and there is none.
+    /// Required or attempted revocation answer is missing.
     Unknown,
-    /// A CRL or OCSP response that may cover it (or that may revoke the
-    /// responder that answered for it) was not checked, because
-    /// [`MAX_CRL_CHECKS`] signatures were already verified for this file.
-    /// Always a failure (fails closed).
+    /// Check budget ([`MAX_CRL_CHECKS`]) exhausted (always fails closed).
     NotChecked,
 }
 
 impl RevocationSet {
-    /// An empty set: nothing is revoked, and no online answers were sought.
+    /// Creates an empty revocation set.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Adds an offline certificate entry.
+    /// Adds an offline certificate revocation entry.
     pub fn add_certificate(&mut self, entry: RevokedCertificate) {
         self.certificates.push(entry);
     }
 
-    /// Adds a revoked file hash.
+    /// Adds a revoked file digest.
     pub fn add_file_hash(&mut self, digest: Digest) {
         self.file_hashes.push(digest);
     }
 
-    /// Adds a CRL. Returns its index, or `None` if the set already holds
-    /// [`MAX_CRLS`].
+    /// Adds a parsed CRL, returning its index or `None` if [`MAX_CRLS`] is reached.
     pub fn add_crl(&mut self, crl: Crl) -> Option<usize> {
         if self.crls.len() >= MAX_CRLS {
             return None;
@@ -409,26 +302,25 @@ impl RevocationSet {
         Some(self.crls.len() - 1)
     }
 
-    /// The offline certificate entries.
+    /// Offline certificate entries.
     #[must_use]
     pub fn certificates(&self) -> &[RevokedCertificate] {
         &self.certificates
     }
 
-    /// The revoked file hashes.
+    /// Revoked file digests.
     #[must_use]
     pub fn file_hashes(&self) -> &[Digest] {
         &self.file_hashes
     }
 
-    /// The CRLs.
+    /// Added CRLs.
     #[must_use]
     pub fn crls(&self) -> &[Crl] {
         &self.crls
     }
 
-    /// Adds an OCSP response. Returns its index, or `None` if the set
-    /// already holds [`MAX_OCSP_RESPONSES`].
+    /// Adds a parsed OCSP response, returning its index or `None` if [`MAX_OCSP_RESPONSES`] is reached.
     pub fn add_ocsp(&mut self, response: OcspResponse) -> Option<usize> {
         if self.ocsp.len() >= MAX_OCSP_RESPONSES {
             return None;
@@ -437,14 +329,13 @@ impl RevocationSet {
         Some(self.ocsp.len() - 1)
     }
 
-    /// The OCSP responses.
+    /// Added OCSP responses.
     #[must_use]
     pub fn ocsp_responses(&self) -> &[OcspResponse] {
         &self.ocsp
     }
 
-    /// Whether a file with these digests is revoked by hash. Each listed
-    /// digest is compared with the file's digest of the same algorithm.
+    /// Returns the first revoked file hash matching any digest in `digests`.
     #[must_use]
     pub fn file_revoked(&self, digests: &[Digest]) -> Option<&Digest> {
         self.file_hashes.iter().find(|revoked| {
@@ -454,36 +345,12 @@ impl RevocationSet {
         })
     }
 
-    /// The revocation state of `chain[index]` at time `now`, where `chain`
-    /// is a full chain leaf first, each certificate issued by the next (as
-    /// [`super::ChainReport::full_chain_certs`] gives it). Offline entries
-    /// are checked first, then CRLs whose signature verifies with the key of
-    /// `chain[index + 1]`, then OCSP responses that name the certificate
-    /// under that issuer and that it, or a responder it delegated to,
-    /// signed. A delegated responder must have been valid at `producedAt`
-    /// and must not be revoked by this set (an offline entry, the issuer's
-    /// verified CRL, or the issuer's own OCSP answer); its `good` answers,
-    /// and any of its answers as coverage, count only inside its own
-    /// `notBefore` to `notAfter`. An entry in any such CRL, or a
-    /// `revoked` OCSP answer, counts, however old; but only a CRL or an
-    /// OCSP answer (`good` or `revoked`) current at `now` (`thisUpdate <=
-    /// now <= nextUpdate`, with `nextUpdate` present) is an answer that
-    /// covers the certificate. At most
-    /// [`MAX_CRL_CHECKS`] CRL and OCSP signatures are verified per call.
+    /// Evaluates revocation state of `chain[index]` at `now` (leaf-first chain).
     #[must_use]
     pub fn state_of(&self, chain: &[&CertSummary], index: usize, now: i64) -> CertRevocation {
         self.check(chain, index, now, &mut CrlCache::new())
     }
 
-    /// Whether `responder`, a delegated OCSP responder `issuer` issued and
-    /// that signed a response, is revoked by this set: an offline entry; an
-    /// entry in a CRL `issuer` issued (by the same rules, cache and budget
-    /// as every CRL: [`CrlCache::issued_by`]); or a `revoked` answer about
-    /// it in an OCSP response `issuer` itself signed (cached and budgeted
-    /// too). Any such entry revokes it, whatever its date. Only CRLs and
-    /// responses that name the responder cost a check. When the budget runs
-    /// out before every one is checked, the answer is
-    /// [`Issued::NotChecked`], which fails closed.
     fn responder_revoked(
         &self,
         responder: &CertSummary,
@@ -524,9 +391,7 @@ impl RevocationSet {
         }
     }
 
-    /// A checker that answers [`Self::state_of`] for many certificates of
-    /// one file with a single budget of [`MAX_CRL_CHECKS`] CRL signature
-    /// checks, shared between the calls.
+    /// Creates a [`RevocationChecker`] sharing one [`MAX_CRL_CHECKS`] budget across calls.
     #[must_use]
     pub fn checker(&self) -> RevocationChecker<'_> {
         RevocationChecker {
@@ -535,7 +400,6 @@ impl RevocationSet {
         }
     }
 
-    /// [`Self::state_of`], sharing CRL signature checks across calls.
     pub(crate) fn check(
         &self,
         chain: &[&CertSummary],
@@ -552,8 +416,7 @@ impl RevocationSet {
             .filter(|e| e.cert.matches(cert))
             .cloned()
             .collect();
-        let mut covered = false;
-        let mut not_checked = false;
+        let (mut covered, mut not_checked) = (false, false);
         if let Some(issuer) = chain.get(index + 1).copied() {
             for (crl_index, crl) in self.crls.iter().enumerate() {
                 match crl_cache.issued_by(crl_index, crl, issuer) {
@@ -566,25 +429,20 @@ impl RevocationSet {
                 }
                 covered |= crl.is_current(now);
                 for entry in crl.entries_for(&cert.serial) {
-                    found.push(RevokedCertificate {
-                        cert: CertificateMatch::IssuerSerial {
-                            issuer: cert.issuer.der.clone(),
-                            serial: cert.serial.clone(),
-                        },
-                        revoked_at: Some(entry.effective_date()),
-                        reason: entry.reason,
-                        source: RevocationSource::Crl(crl_index),
-                    });
+                    found.push(revoked_entry(
+                        cert,
+                        entry.effective_date(),
+                        entry.reason,
+                        RevocationSource::Crl(crl_index),
+                    ));
                 }
             }
-            for (index, response) in self.ocsp.iter().enumerate() {
-                // Only a response that names this certificate is worth a
-                // signature check.
+            for (ocsp_index, response) in self.ocsp.iter().enumerate() {
                 let mut singles = response.responses_for(cert, issuer).peekable();
                 if singles.peek().is_none() {
                     continue;
                 }
-                let signer = match crl_cache.ocsp_by(index, response, issuer) {
+                let signer = match crl_cache.ocsp_by(ocsp_index, response, issuer) {
                     Signer::None => continue,
                     Signer::NotChecked => {
                         not_checked = true;
@@ -592,8 +450,6 @@ impl RevocationSet {
                     }
                     signer => signer,
                 };
-                // A delegated responder, already verified, that the set
-                // revokes vouches for nothing.
                 if let Signer::Delegated { responder, .. } = signer {
                     let Some(r) = response.certificates.get(responder) else {
                         continue;
@@ -608,26 +464,16 @@ impl RevocationSet {
                     }
                 }
                 for single in singles.filter(|a| signer.vouches(a, now)) {
-                    // A current answer, `good` or `revoked`, from a signer
-                    // that can vouch now is an answer: coverage, like a
-                    // current CRL. A stale one, `unknown`, or one from a
-                    // responder outside its validity leaves the question
-                    // open.
                     if single.status != OcspCertStatus::Unknown && signer.valid_at(now) {
                         covered |= single.is_current(now);
                     }
-                    match single.status {
-                        OcspCertStatus::Good => {}
-                        OcspCertStatus::Revoked { at, reason } => found.push(RevokedCertificate {
-                            cert: CertificateMatch::IssuerSerial {
-                                issuer: cert.issuer.der.clone(),
-                                serial: cert.serial.clone(),
-                            },
-                            revoked_at: Some(at),
+                    if let OcspCertStatus::Revoked { at, reason } = single.status {
+                        found.push(revoked_entry(
+                            cert,
+                            at,
                             reason,
-                            source: RevocationSource::Ocsp(index),
-                        }),
-                        OcspCertStatus::Unknown => {}
+                            RevocationSource::Ocsp(ocsp_index),
+                        ));
                     }
                 }
             }
@@ -658,16 +504,30 @@ impl RevocationSet {
     }
 }
 
-/// Whether a CRL was issued by a certificate.
+fn revoked_entry(
+    cert: &CertSummary,
+    at: i64,
+    reason: RevocationReason,
+    source: RevocationSource,
+) -> RevokedCertificate {
+    RevokedCertificate {
+        cert: CertificateMatch::IssuerSerial {
+            issuer: cert.issuer.der.clone(),
+            serial: cert.serial.clone(),
+        },
+        revoked_at: Some(at),
+        reason,
+        source,
+    }
+}
+
 enum Issued {
     Yes,
     No,
-    /// It might have been, but the check budget ran out.
     NotChecked,
 }
 
-/// [`RevocationSet::state_of`] over many certificates of one file, with one
-/// shared budget of CRL signature checks. From [`RevocationSet::checker`].
+/// Stateful revocation checker sharing a [`MAX_CRL_CHECKS`] budget across calls.
 #[derive(Debug)]
 pub struct RevocationChecker<'a> {
     set: &'a RevocationSet,
@@ -675,16 +535,12 @@ pub struct RevocationChecker<'a> {
 }
 
 impl RevocationChecker<'_> {
-    /// As [`RevocationSet::state_of`]. Once the shared budget is spent, a
-    /// certificate a CRL might cover is [`CertRevocation::NotChecked`].
+    /// Evaluates revocation state of `chain[index]` at `now` using the shared budget.
     pub fn state_of(&mut self, chain: &[&CertSummary], index: usize, now: i64) -> CertRevocation {
         self.set.check(chain, index, now, &mut self.cache)
     }
 }
 
-/// Which CRLs verify with which issuer key, so each CRL signature is
-/// checked at most once per issuer key, and at most [`MAX_CRL_CHECKS`]
-/// times in all.
 #[derive(Debug)]
 pub(crate) struct CrlCache {
     verified: HashMap<(usize, String), bool>,
@@ -694,7 +550,6 @@ pub(crate) struct CrlCache {
 }
 
 impl CrlCache {
-    /// A cache with the full budget.
     pub(crate) fn new() -> Self {
         Self {
             verified: HashMap::new(),
@@ -704,22 +559,16 @@ impl CrlCache {
         }
     }
 
-    /// Whether `crl` was issued by `issuer`: its issuer name matches the
-    /// issuer's subject, its authority key identifier (if any) matches the
-    /// issuer's subject key identifier (if any), the issuer may sign CRLs,
-    /// and the CRL's signature verifies with the issuer's key.
     fn issued_by(&mut self, index: usize, crl: &Crl, issuer: &CertSummary) -> Issued {
-        if crl.issuer.der != issuer.subject.der {
+        if crl.issuer.der != issuer.subject.der
+            || issuer
+                .key_usage
+                .is_some_and(|ku| !ku.contains(KeyUsage::CRL_SIGN))
+        {
             return Issued::No;
         }
         if let (Some(aki), Some(ski)) = (&crl.authority_key_id, &issuer.subject_key_id)
             && aki != ski
-        {
-            return Issued::No;
-        }
-        if issuer
-            .key_usage
-            .is_some_and(|ku| !ku.contains(KeyUsage::CRL_SIGN))
         {
             return Issued::No;
         }
@@ -737,18 +586,11 @@ impl CrlCache {
         if verified { Issued::Yes } else { Issued::No }
     }
 
-    /// Who signed `response`, for `issuer` ([`OcspResponse::signer_for`]),
-    /// cached per issuer certificate (its SHA-256 thumbprint: the answer
-    /// depends on its name as well as its key), and charged the signature
-    /// checks actually made from the same budget as CRLs. A check cut short
-    /// by the budget is not cached.
     fn ocsp_by(&mut self, index: usize, response: &OcspResponse, issuer: &CertSummary) -> Signer {
         let key = (index, issuer.sha256_thumbprint.clone());
         if let Some(signer) = self.ocsp_verified.get(&key) {
             return *signer;
         }
-        // The issuer's own signature, if [`Self::ocsp_signed_by_issuer`]
-        // already checked it.
         let signer = match self.ocsp_issuer_signed.get(&key) {
             Some(true) => Signer::Issuer,
             Some(false) => response.signer_for_delegates(issuer, &mut self.checks_left),
@@ -760,12 +602,6 @@ impl CrlCache {
         signer
     }
 
-    /// Whether `issuer` itself signed `response` ([`OcspResponse::signed_by`]).
-    /// No check is made, and nothing is charged, when the responder ID
-    /// does not name `issuer`. The answer is shared with [`Self::ocsp_by`]:
-    /// a cached [`Signer`] for the same response and issuer already says
-    /// whether the issuer signed it (it is tried first), and a result found
-    /// here is reused there. One check otherwise, cached.
     fn ocsp_signed_by_issuer(
         &mut self,
         index: usize,
@@ -796,26 +632,21 @@ impl CrlCache {
     }
 }
 
-/// One revoked certificate in a CRL.
+/// One revoked certificate entry in a CRL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CrlEntry {
-    /// The serial number, lowercase hex of the INTEGER content octets.
+    /// Serial number in lowercase hex.
     pub serial: String,
-    /// `revocationDate`, in seconds since the Unix epoch.
+    /// `revocationDate` in Unix seconds.
     pub revocation_date: i64,
-    /// `reasonCode`, or `Unspecified` when absent. Every reason revokes,
-    /// including `certificateHold` and `removeFromCRL` (which only a delta
-    /// CRL may use, and delta CRLs are rejected): failing closed.
+    /// `reasonCode` (defaults to `Unspecified`).
     pub reason: RevocationReason,
-    /// `invalidityDate`, when given: when the key is known or suspected to
-    /// have become unusable. Earlier than the revocation date, it is the
-    /// date used.
+    /// Optional `invalidityDate` in Unix seconds.
     pub invalidity_date: Option<i64>,
 }
 
 impl CrlEntry {
-    /// The date that counts: the revocation date, or an earlier invalidity
-    /// date, which is when the key stopped being trustworthy.
+    /// Earlier of `invalidity_date` and `revocation_date`.
     #[must_use]
     pub fn effective_date(&self) -> i64 {
         self.invalidity_date
@@ -823,27 +654,24 @@ impl CrlEntry {
     }
 }
 
-/// A parsed X.509 CRL (RFC 5280, 5). Its signature is not checked when it
-/// is parsed, only when it is used against an issuer.
+/// Parsed X.509 CRL (RFC 5280 §5); signature verified lazily against an issuer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Crl {
-    /// 1 or 2.
+    /// CRL version (1 or 2).
     pub version: u8,
-    /// The issuer.
+    /// Issuer distinguished name.
     pub issuer: DistinguishedName,
-    /// `thisUpdate`.
+    /// `thisUpdate` in Unix seconds.
     pub this_update: i64,
-    /// `nextUpdate`, if present.
+    /// Optional `nextUpdate` in Unix seconds.
     pub next_update: Option<i64>,
-    /// The signature algorithm.
+    /// CRL signature algorithm.
     pub sig_alg: SignatureAlgorithm,
-    /// The `authorityKeyIdentifier` key ID, lowercase hex.
+    /// Optional `authorityKeyIdentifier` key ID in lowercase hex.
     pub authority_key_id: Option<String>,
-    /// The `cRLNumber`, lowercase hex.
+    /// Optional `cRLNumber` in lowercase hex.
     pub crl_number: Option<String>,
-    /// The revoked certificates, in CRL order (see [`Self::entries`]).
     entries: Vec<CrlEntry>,
-    /// Serial to entry indices, for lookups.
     #[serde(skip)]
     by_serial: HashMap<String, Vec<usize>>,
     #[serde(skip)]
@@ -853,13 +681,12 @@ pub struct Crl {
 }
 
 impl Crl {
-    /// Parses a DER CRL.
+    /// Parses a DER-encoded CRL.
     pub fn from_der(der: &[u8]) -> Result<Self, CrlError> {
         if der.len() > MAX_CRL_SIZE {
             return Err(CrlError::TooLarge(der.len()));
         }
-        let list = asn1::single(der, 0, tag::SEQUENCE)?;
-        let mut c = list.reader();
+        let mut c = asn1::single(der, 0, tag::SEQUENCE)?.reader();
         let tbs = c.read(tag::SEQUENCE)?;
         let outer_alg = c.read(tag::SEQUENCE)?;
         let signature = asn1::bit_string_octets(&c.read(tag::BIT_STRING)?)?;
@@ -868,9 +695,6 @@ impl Crl {
         let mut t = tbs.reader();
         let version = if t.peek_tag() == Some(tag::INTEGER) {
             let v = asn1::read_small_uint(&mut t)?;
-            // v2 is 1; v1 omits the field (DER never encodes v1 as 0 here
-            // because the field is OPTIONAL, not DEFAULT, but RFC 5280
-            // requires it absent for v1).
             if v != 1 {
                 return Err(CrlError::UnsupportedVersion(v.saturating_add(1)));
             }
@@ -884,8 +708,7 @@ impl Crl {
         }
         let sig_alg =
             x509::signature_algorithm(&inner_alg).map_err(|_| CrlError::AlgorithmParameters)?;
-        let issuer_tlv = t.read(tag::SEQUENCE)?;
-        let issuer = x509::parse_name(&issuer_tlv).map_err(|_| CrlError::BadName)?;
+        let issuer = x509::parse_name(&t.read(tag::SEQUENCE)?).map_err(|_| CrlError::BadName)?;
         let this_update = asn1::time(&t.read_any()?)?;
         let next_update = match t.peek_tag() {
             Some(tag::UTC_TIME | tag::GENERALIZED_TIME) => Some(asn1::time(&t.read_any()?)?),
@@ -901,18 +724,15 @@ impl Crl {
                 entries.push(parse_entry(&r.read(tag::SEQUENCE)?, version)?);
             }
         }
-        let mut authority_key_id = None;
-        let mut crl_number = None;
+        let (mut authority_key_id, mut crl_number) = (None, None);
         if let Some(explicit) = t.read_optional(tag::context_cons(0))? {
             if version != 2 {
                 return Err(CrlError::FieldNotAllowed);
             }
-            let list = asn1::single(explicit.content, explicit.content_offset, tag::SEQUENCE)?;
-            for (id, critical, value) in extensions(&list)? {
+            for (id, critical, value) in extensions(&explicit.inner(tag::SEQUENCE)?)? {
                 match id {
                     oid::AUTHORITY_KEY_IDENTIFIER => {
-                        let seq = asn1::single(value.content, value.content_offset, tag::SEQUENCE)?;
-                        let mut a = seq.reader();
+                        let mut a = value.inner(tag::SEQUENCE)?.reader();
                         if let Some(key_id) = a.read_optional(tag::context_prim(0))? {
                             authority_key_id = Some(x509::hex(key_id.content));
                         }
@@ -921,8 +741,8 @@ impl Crl {
                         }
                     }
                     oid::CRL_NUMBER => {
-                        let n = asn1::single(value.content, value.content_offset, tag::INTEGER)?;
-                        crl_number = Some(x509::hex(asn1::integer_bytes(&n)?));
+                        crl_number =
+                            Some(x509::hex(asn1::integer_bytes(&value.inner(tag::INTEGER)?)?));
                     }
                     other if critical => {
                         return Err(CrlError::UnhandledCriticalExtension(ObjectId::from_der(
@@ -953,15 +773,13 @@ impl Crl {
         })
     }
 
-    /// The revoked certificates, in CRL order. Read-only, so the serial
-    /// index cannot drift from them.
+    /// Revoked certificate entries in CRL order.
     #[must_use]
     pub fn entries(&self) -> &[CrlEntry] {
         &self.entries
     }
 
-    /// Every entry for a certificate serial (hex, any case), in CRL order.
-    /// A serial may be listed more than once, with different reasons.
+    /// Iterator of CRL entries matching `serial` (case-insensitive hex).
     pub fn entries_for(&self, serial: &str) -> impl Iterator<Item = &CrlEntry> {
         self.by_serial
             .get(&serial.to_ascii_lowercase())
@@ -970,39 +788,22 @@ impl Crl {
             .filter_map(|i| self.entries.get(*i))
     }
 
-    /// Whether the CRL is current at `now`: `thisUpdate <= now <=
-    /// nextUpdate`. A CRL without `nextUpdate` (which RFC 5280, 5.1.2.5,
-    /// requires) is never current, so it can revoke but never vouch.
+    /// Whether `thisUpdate <= now <= nextUpdate` (`false` when `nextUpdate` is absent).
     #[must_use]
     pub fn is_current(&self, now: i64) -> bool {
         self.this_update <= now && self.next_update.is_some_and(|next| now <= next)
     }
 
-    /// Verifies the CRL's signature with `issuer`'s key. Weak digests are
-    /// never accepted.
     pub(crate) fn verify_with(&self, issuer: &CertSummary) -> Verified {
-        if let Some(d) = x509::signature_digest(&self.sig_alg).filter(|d| d.is_broken()) {
-            return Verified::Unsupported(super::signature::Unsupported::WeakAlgorithm(d));
-        }
-        let Ok(issuer_raw) = x509::split(&issuer.der) else {
-            return Verified::Invalid;
-        };
-        let child = x509::Raw {
-            tbs: &self.tbs,
-            signature: &self.signature,
-            key: None,
-        };
-        x509::check_signed_by(&child, &self.sig_alg, &issuer_raw, &issuer.public_key_alg)
+        x509::verify_tbs(&self.tbs, &self.signature, &self.sig_alg, issuer)
     }
 }
 
-/// One `revokedCertificates` entry.
 fn parse_entry(entry: &asn1::Tlv<'_>, version: u8) -> Result<CrlEntry, CrlError> {
     let mut e = entry.reader();
     let serial = x509::hex(asn1::integer_bytes(&e.read(tag::INTEGER)?)?);
     let revocation_date = asn1::time(&e.read_any()?)?;
-    let mut reason = RevocationReason::Unspecified;
-    let mut invalidity_date = None;
+    let (mut reason, mut invalidity_date) = (RevocationReason::Unspecified, None);
     if let Some(list) = e.read_optional(tag::SEQUENCE)? {
         if version != 2 {
             return Err(CrlError::FieldNotAllowed);
@@ -1010,14 +811,11 @@ fn parse_entry(entry: &asn1::Tlv<'_>, version: u8) -> Result<CrlEntry, CrlError>
         for (id, critical, value) in extensions(&list)? {
             match id {
                 oid::REASON_CODE => {
-                    let code = asn1::single(value.content, value.content_offset, tag::ENUMERATED)?;
-                    let n = asn1::small_uint(&code)?;
+                    let n = asn1::small_uint(&value.inner(tag::ENUMERATED)?)?;
                     reason = RevocationReason::from_code(n).ok_or(CrlError::BadReason(n))?;
                 }
                 oid::INVALIDITY_DATE => {
-                    let t =
-                        asn1::single(value.content, value.content_offset, tag::GENERALIZED_TIME)?;
-                    invalidity_date = Some(asn1::time(&t)?);
+                    invalidity_date = Some(asn1::time(&value.inner(tag::GENERALIZED_TIME)?)?)
                 }
                 other if critical => {
                     return Err(CrlError::UnhandledCriticalExtension(ObjectId::from_der(
@@ -1037,30 +835,16 @@ fn parse_entry(entry: &asn1::Tlv<'_>, version: u8) -> Result<CrlEntry, CrlError>
     })
 }
 
-/// One extension: its OID, whether it is critical, and its value.
 type Extension<'a> = (&'a [u8], bool, asn1::Tlv<'a>);
 
-/// `Extensions ::= SEQUENCE SIZE (1..MAX) OF Extension`: each `(id,
-/// critical, value OCTET STRING)`, checked for duplicates and DER.
 fn extensions<'a>(list: &asn1::Tlv<'a>) -> Result<Vec<Extension<'a>>, CrlError> {
     let mut l = list.reader();
     if l.is_empty() {
         return Err(list.error(Asn1ErrorKind::InvalidValue).into());
     }
-    let mut out: Vec<Extension<'a>> = Vec::new();
-    let mut seen: HashSet<&[u8]> = HashSet::new();
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
     while !l.is_empty() {
-        let ext = l.read(tag::SEQUENCE)?;
-        let mut x = ext.reader();
-        let id = read_oid(&mut x)?;
-        let critical = match x.read_optional(tag::BOOLEAN)? {
-            Some(flag) if asn1::boolean(&flag)? => true,
-            Some(flag) => return Err(flag.error(Asn1ErrorKind::InvalidValue).into()),
-            None => false,
-        };
-        let value = x.read(tag::OCTET_STRING)?;
-        x.finish()?;
-        asn1::validate(&value)?;
+        let (id, critical, value) = asn1::read_extension(&mut l)?;
         if !seen.insert(id) {
             return Err(CrlError::DuplicateExtension(ObjectId::from_der(id)));
         }
@@ -1071,49 +855,22 @@ fn extensions<'a>(list: &asn1::Tlv<'a>) -> Result<Vec<Extension<'a>>, CrlError> 
 
 #[cfg(test)]
 mod tests {
+    use super::asn1::tlv;
     use super::*;
 
-    #[test]
-    fn reasons_round_trip_and_seven_is_unused() {
-        for code in 0..=10 {
-            match RevocationReason::from_code(code) {
-                Some(_) => assert_ne!(code, 7),
-                None => assert_eq!(code, 7),
-            }
+    fn ext(id: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
+        let mut body = tlv(tag::OID, id);
+        if critical {
+            body.extend(tlv(tag::BOOLEAN, &[0xff]));
         }
-        assert!(RevocationReason::from_code(11).is_none());
-        assert!(RevocationReason::KeyCompromise.is_compromise());
-        assert!(!RevocationReason::Superseded.is_compromise());
+        body.extend(tlv(tag::OCTET_STRING, value));
+        tlv(tag::SEQUENCE, &body)
     }
 
-    #[test]
-    fn oversized_crls_are_rejected_before_parsing() {
-        let big = vec![0_u8; MAX_CRL_SIZE + 1];
-        assert_eq!(
-            Crl::from_der(&big).unwrap_err(),
-            CrlError::TooLarge(MAX_CRL_SIZE + 1)
-        );
-    }
-
-    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-        let mut out = asn1::header(tag, content.len());
-        out.extend_from_slice(content);
-        out
-    }
-
-    /// A v2 CRL (not validly signed) with these CRL extensions, or, when
-    /// `in_entry` is set, with one entry carrying them.
     fn crl_with(extensions: &[Vec<u8>], in_entry: bool) -> Vec<u8> {
         let alg = tlv(
             tag::SEQUENCE,
-            &[
-                tlv(
-                    tag::OID,
-                    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b],
-                ),
-                vec![0x05, 0x00],
-            ]
-            .concat(),
+            &[tlv(tag::OID, oid::SHA256_WITH_RSA), vec![0x05, 0x00]].concat(),
         );
         let name = tlv(
             tag::SEQUENCE,
@@ -1121,7 +878,7 @@ mod tests {
                 tag::SET,
                 &tlv(
                     tag::SEQUENCE,
-                    &[tlv(tag::OID, &[0x55, 0x04, 0x03]), tlv(0x0c, b"x")].concat(),
+                    &[tlv(tag::OID, oid::AT_COMMON_NAME), tlv(0x0c, b"x")].concat(),
                 ),
             ),
         );
@@ -1136,51 +893,90 @@ mod tests {
         ]
         .concat();
         if in_entry {
-            let entry = tlv(
+            tbs.extend(tlv(
                 tag::SEQUENCE,
-                &[tlv(tag::INTEGER, &[0x10]), time, list].concat(),
-            );
-            tbs.extend(tlv(tag::SEQUENCE, &entry));
+                &tlv(
+                    tag::SEQUENCE,
+                    &[tlv(tag::INTEGER, &[0x10]), time, list].concat(),
+                ),
+            ));
         } else {
             tbs.extend(tlv(tag::context_cons(0), &list));
         }
-        let tbs = tlv(tag::SEQUENCE, &tbs);
         tlv(
             tag::SEQUENCE,
-            &[tbs, alg, tlv(tag::BIT_STRING, &[0, 1, 2])].concat(),
+            &[
+                tlv(tag::SEQUENCE, &tbs),
+                alg,
+                tlv(tag::BIT_STRING, &[0, 1, 2]),
+            ]
+            .concat(),
         )
     }
 
-    fn ext(id: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
-        let mut body = tlv(tag::OID, id);
-        if critical {
-            body.extend(tlv(tag::BOOLEAN, &[0xff]));
-        }
-        body.extend(tlv(tag::OCTET_STRING, value));
-        tlv(tag::SEQUENCE, &body)
+    #[test]
+    fn oversized_crls_are_rejected_before_parsing() {
+        assert_eq!(
+            Crl::from_der(&vec![0_u8; MAX_CRL_SIZE + 1]).unwrap_err(),
+            CrlError::TooLarge(MAX_CRL_SIZE + 1)
+        );
     }
 
     #[test]
-    fn crl_extension_rules() {
+    fn reasons_bounds_garbage_and_current() {
+        for code in 0..=10 {
+            assert_eq!(RevocationReason::from_code(code).is_some(), code != 7);
+        }
+        assert!(RevocationReason::from_code(11).is_none());
+        assert!(
+            RevocationReason::KeyCompromise.is_compromise()
+                && !RevocationReason::Superseded.is_compromise()
+        );
+        for data in [
+            &[][..],
+            &[0x30],
+            &[0x30, 0x80],
+            &[0x30, 0x00],
+            &[0x04, 0x01, 0x00],
+        ] {
+            assert!(Crl::from_der(data).is_err());
+        }
+        let number = ext(oid::CRL_NUMBER, false, &tlv(tag::INTEGER, &[1]));
+        let mut c = Crl::from_der(&crl_with(&[number], false)).unwrap();
+        assert!(c.is_current(c.this_update));
+        c.next_update = None;
+        assert!(!c.is_current(c.this_update));
+    }
+
+    #[test]
+    fn crl_extension_rules_and_linear_scaling() {
         let number = ext(oid::CRL_NUMBER, false, &tlv(tag::INTEGER, &[1]));
         assert!(Crl::from_der(&crl_with(std::slice::from_ref(&number), false)).is_ok());
         assert_eq!(
             Crl::from_der(&crl_with(&[number.clone(), number], false)).unwrap_err(),
             CrlError::DuplicateExtension(ObjectId::from_der(oid::CRL_NUMBER))
         );
-        // A critical issuing distribution point (2.5.29.28): not processed.
         let idp = ext(&[0x55, 0x1d, 0x1c], true, &tlv(tag::SEQUENCE, &[]));
         assert_eq!(
-            Crl::from_der(&crl_with(std::slice::from_ref(&idp), false)).unwrap_err(),
+            Crl::from_der(&crl_with(&[idp], false)).unwrap_err(),
             CrlError::UnhandledCriticalExtension(ObjectId::from_der(&[0x55, 0x1d, 0x1c]))
         );
-        // Not critical: ignored.
-        let idp = ext(&[0x55, 0x1d, 0x1c], false, &tlv(tag::SEQUENCE, &[]));
-        assert!(Crl::from_der(&crl_with(&[idp], false)).is_ok());
-        // Entry extensions: reason codes, and a critical unknown one.
+        assert!(
+            Crl::from_der(&crl_with(
+                &[ext(&[0x55, 0x1d, 0x1c], false, &tlv(tag::SEQUENCE, &[]))],
+                false
+            ))
+            .is_ok()
+        );
+
         let reason = |r: u8| ext(oid::REASON_CODE, false, &tlv(tag::ENUMERATED, &[r]));
-        let c = Crl::from_der(&crl_with(&[reason(1)], true)).unwrap();
-        assert_eq!(c.entries[0].reason, RevocationReason::KeyCompromise);
+        assert_eq!(
+            Crl::from_der(&crl_with(&[reason(1)], true))
+                .unwrap()
+                .entries[0]
+                .reason,
+            RevocationReason::KeyCompromise
+        );
         assert_eq!(
             Crl::from_der(&crl_with(&[reason(7)], true)).unwrap_err(),
             CrlError::BadReason(7)
@@ -1190,17 +986,17 @@ mod tests {
             Crl::from_der(&crl_with(&[cert_issuer], true)).unwrap_err(),
             CrlError::UnhandledCriticalExtension(_)
         ));
-        // An explicit FALSE `critical` is not DER.
-        let mut body = tlv(tag::OID, oid::CRL_NUMBER);
-        body.extend(tlv(tag::BOOLEAN, &[0x00]));
-        body.extend(tlv(tag::OCTET_STRING, &tlv(tag::INTEGER, &[1])));
-        assert!(Crl::from_der(&crl_with(&[tlv(tag::SEQUENCE, &body)], false)).is_err());
-    }
+        let explicit_false = tlv(
+            tag::SEQUENCE,
+            &[
+                tlv(tag::OID, oid::CRL_NUMBER),
+                tlv(tag::BOOLEAN, &[0x00]),
+                tlv(tag::OCTET_STRING, &tlv(tag::INTEGER, &[1])),
+            ]
+            .concat(),
+        );
+        assert!(Crl::from_der(&crl_with(&[explicit_false], false)).is_err());
 
-    #[test]
-    fn many_extensions_parse_in_linear_time() {
-        // 50,000 distinct extension OIDs: a quadratic duplicate scan would
-        // take billions of comparisons.
         let many: Vec<Vec<u8>> = (0_u32..50_000)
             .map(|i| {
                 let id = [
@@ -1216,27 +1012,5 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(Crl::from_der(&crl_with(&many, false)).is_ok());
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
-    }
-
-    #[test]
-    fn a_crl_without_next_update_is_never_current() {
-        let number = ext(oid::CRL_NUMBER, false, &tlv(tag::INTEGER, &[1]));
-        let mut c = Crl::from_der(&crl_with(&[number], false)).unwrap();
-        assert!(c.is_current(c.this_update));
-        c.next_update = None;
-        assert!(!c.is_current(c.this_update));
-    }
-
-    #[test]
-    fn garbage_is_an_error_not_a_panic() {
-        for data in [
-            &[][..],
-            &[0x30],
-            &[0x30, 0x80],
-            &[0x30, 0x00],
-            &[0x04, 0x01, 0x00],
-        ] {
-            assert!(Crl::from_der(data).is_err());
-        }
     }
 }

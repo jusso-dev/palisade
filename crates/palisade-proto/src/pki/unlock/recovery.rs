@@ -1,9 +1,4 @@
-//! Transaction-scoped recovery approvals. The v2 payload starts with the unlock
-//! claim fields, followed by the transaction UUID, architecture byte, and the
-//! source then destination release (three big-endian u32s, SHA-256, SHA-512).
-//! Only the recovery verifier accepts this version and signature domain.
-
-use std::fmt;
+//! Transaction-scoped recovery approvals.
 
 use serde::{Deserialize, Serialize};
 
@@ -23,9 +18,7 @@ pub const PATH_RECOVERY_GRANT: &str = "/v1/update/recovery-grant";
 /// Upper bound for the grouped textual representation.
 pub const MAX_GRANT_BYTES: usize = MAX_BINARY * 2;
 
-/// One update attempt per enrolled device per rollout. A terminal device is
-/// never re-offered the same rollout. Preserve the rollout's UUIDv7 timestamp
-/// and derive its random field from both identifiers, independent of any grant.
+/// One update attempt per enrolled device per rollout.
 #[must_use]
 pub fn rollout_transaction(rollout: Uuid7, device: HostId) -> Uuid7 {
     let mut input = b"palisade-rollout-transaction-v1\0".to_vec();
@@ -108,9 +101,6 @@ fn valid_scope(claims: &Claims, scope: &RecoveryScope) -> bool {
 }
 
 /// Signs a recovery approval with the management unlock key.
-///
-/// # Errors
-/// Refuses invalid claims, a non-downgrade scope, or a signing failure.
 pub fn sign(
     claims: &Claims,
     scope: &RecoveryScope,
@@ -144,18 +134,13 @@ pub enum RecoveryError {
     UnavailableNonce,
 }
 
-impl fmt::Display for RecoveryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Decode(e) => e.fmt(f),
-            Self::Signature(e) => e.fmt(f),
-            Self::Scope => f.write_str("recovery approval scope mismatch"),
-            Self::OutsideWindow => f.write_str("outside recovery approval validity window"),
-            Self::UnavailableNonce => f.write_str("recovery approval revoked or spent"),
-        }
-    }
-}
-impl std::error::Error for RecoveryError {}
+crate::impl_display_error!(RecoveryError {
+    Self::Decode(e) => "{e}",
+    Self::Signature(e) => "{e}",
+    Self::Scope => "recovery approval scope mismatch",
+    Self::OutsideWindow => "outside recovery approval validity window",
+    Self::UnavailableNonce => "recovery approval revoked or spent",
+});
 
 impl From<DecodeError> for RecoveryError {
     fn from(e: DecodeError) -> Self {
@@ -163,14 +148,7 @@ impl From<DecodeError> for RecoveryError {
     }
 }
 
-/// Verifies an approval against independently established device identity and
-/// journal/package evidence. Returns only its nonce for durable redemption.
-/// The caller supplies trusted time and checks its delivered revocations and
-/// spent nonces. Verification alone does not consume the nonce.
-///
-/// # Errors
-/// Rejects malformed or untrusted approvals, scope mismatches, times outside
-/// the half-open validity window and unavailable nonces.
+/// Verifies an approval against independently established device identity and journal/package evidence.
 pub fn verify(
     text: &str,
     trust: &TrustSet,
@@ -187,8 +165,7 @@ pub fn verify(
     Ok(grant.nonce)
 }
 
-/// Receipt material from verified signed claims. The digest covers the entire
-/// signed payload, including identity, scope, nonce and validity window.
+/// Receipt material from verified signed claims.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VerifiedRecoveryGrant {
@@ -201,10 +178,6 @@ pub struct VerifiedRecoveryGrant {
 }
 
 /// Verifies the signature and exact scope for a protected-state redeemer.
-/// The redeemer must check revocations and commit nonce consumption before use.
-///
-/// # Errors
-/// Rejects malformed, untrusted, out-of-scope or out-of-window grants.
 pub fn verify_grant(
     text: &str,
     trust: &TrustSet,
@@ -221,11 +194,11 @@ pub fn verify_grant(
     if bytes.len() > MAX_BINARY {
         return Err(DecodeError::TooLong.into());
     }
-    let mut reader = Reader(&bytes);
+    let mut reader = Reader::new(&bytes);
     let claims = Claims::decode(&mut reader, VERSION)?;
     let scope = reader.take(SCOPE_LEN)?;
     let payload = bytes
-        .get(..bytes.len() - reader.0.len())
+        .get(..bytes.len() - reader.remaining())
         .ok_or(DecodeError::Truncated)?;
     let alg = SignatureAlgorithm::from_code(reader.u8()?).ok_or(DecodeError::UnknownAlgorithm)?;
     let signature = Signature::new(claims.kid, alg, reader.take(alg.signature_len())?.to_vec())

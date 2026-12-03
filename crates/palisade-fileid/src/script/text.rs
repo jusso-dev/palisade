@@ -1,13 +1,4 @@
-//! A script's text: its encoding, its code units, the signature block's
-//! location, and the digests over the text the block leaves out.
-//!
-//! Nothing here allocates in proportion to the file except the base64
-//! payload of a signature block, which is capped. The text is read in
-//! place, as code units of its encoding (bytes for UTF-8 and BOM-less
-//! text, 16-bit units for UTF-16), and converted to UTF-16LE in small
-//! chunks as it is hashed. Every structural element the block parser looks
-//! for is ASCII, and in UTF-8 an ASCII byte is never part of a multi-byte
-//! sequence, so comparing code units with ASCII is exact in every encoding.
+//! In-place script text decoding, signature block parsing, and SIP/normalised hashing.
 
 #![forbid(unsafe_code)]
 
@@ -17,28 +8,18 @@ use crate::hash::{AlgorithmSet, Digest, FlatHashes, HashAlgorithm, MultiHasher};
 const CR: u16 = 0x0d;
 const LF: u16 = 0x0a;
 
-/// The largest signature, in bytes, a block may decode to: the same 16 MiB
-/// limit as a PE certificate table.
+/// Maximum decoded signature size in bytes (16 MiB).
 pub const MAX_SIGNATURE_SIZE: usize = 16 * 1024 * 1024;
-/// The most base64 characters a block may hold: enough for
-/// [`MAX_SIGNATURE_SIZE`] bytes.
 const MAX_PAYLOAD: usize = MAX_SIGNATURE_SIZE / 3 * 4 + 4;
-/// Bytes buffered before they are fed to a hash.
 const CHUNK: usize = 16 * 1024;
 
-/// A script's text, read in place.
 pub(super) struct Text<'a> {
-    /// The bytes after the byte order mark.
     body: &'a [u8],
-    /// The byte order mark's length.
     bom_len: usize,
     pub encoding: TextEncoding,
 }
 
 impl<'a> Text<'a> {
-    /// Reads `data`'s byte order mark and checks that the rest decodes
-    /// without ambiguity. Returns the text, and what is wrong with it if
-    /// it does not.
     pub fn new(data: &'a [u8]) -> (Self, Option<TextIssue>) {
         let (encoding, bom_len) = match data {
             [0xff, 0xfe, ..] => (TextEncoding::Utf16Le, 2),
@@ -57,10 +38,6 @@ impl<'a> Text<'a> {
 
     fn issue(&self, data: &[u8]) -> Option<TextIssue> {
         match self.encoding {
-            // Without a byte order mark the OS guesses the encoding from
-            // the first bytes and otherwise uses the machine's code page,
-            // so only text that every candidate decodes the same way (ASCII
-            // without NUL, which a guess could take for UTF-16) is read.
             TextEncoding::NoBom => {
                 if self.body.contains(&0) {
                     Some(TextIssue::NulWithoutBom)
@@ -75,7 +52,6 @@ impl<'a> Text<'a> {
                 .then_some(TextIssue::InvalidUtf8),
             TextEncoding::Utf16Le | TextEncoding::Utf16Be => {
                 if data.starts_with(&[0xff, 0xfe, 0, 0]) {
-                    // A UTF-32LE byte order mark starts with the UTF-16LE one.
                     Some(TextIssue::Utf32Bom)
                 } else if !self.body.len().is_multiple_of(2) {
                     Some(TextIssue::OddUtf16Length)
@@ -95,13 +71,10 @@ impl<'a> Text<'a> {
         }
     }
 
-    /// The number of code units after the byte order mark. A trailing odd
-    /// byte of UTF-16 text is not a unit.
     pub fn len(&self) -> usize {
         self.body.len() / self.unit_size()
     }
 
-    /// The code unit at `i`, if there is one.
     fn unit(&self, i: usize) -> Option<u16> {
         match self.encoding {
             TextEncoding::NoBom | TextEncoding::Utf8Bom => self.body.get(i).map(|b| u16::from(*b)),
@@ -117,12 +90,10 @@ impl<'a> Text<'a> {
         }
     }
 
-    /// The UTF-16 units of `start..end`; for UTF-8 text, its bytes.
     fn units_in(&self, start: usize, end: usize) -> impl Iterator<Item = u16> + '_ {
         (start..end).map_while(|i| self.unit(i))
     }
 
-    /// The file offset of unit `i`.
     pub fn byte_offset(&self, i: usize) -> u64 {
         let at = i
             .saturating_mul(self.unit_size())
@@ -130,7 +101,6 @@ impl<'a> Text<'a> {
         u64::try_from(at).unwrap_or(u64::MAX)
     }
 
-    /// Whether units `start..end` are exactly the ASCII text `s`.
     fn is(&self, start: usize, end: usize, s: &str) -> bool {
         end.checked_sub(start) == Some(s.len())
             && end <= self.len()
@@ -140,7 +110,6 @@ impl<'a> Text<'a> {
                 .all(|(u, b)| u == u16::from(b))
     }
 
-    /// How many times the ASCII text `s` occurs, counting at most to 2.
     pub fn count(&self, s: &str) -> usize {
         (0..self.len())
             .filter(|i| self.starts_with_at(*i, s))
@@ -148,36 +117,26 @@ impl<'a> Text<'a> {
             .count()
     }
 
-    /// Whether the units from `at` start with the ASCII text `s`.
     pub fn starts_with_at(&self, at: usize, s: &str) -> bool {
         self.is(at, at.saturating_add(s.len()), s)
     }
 
-    /// The index of the first LF at or after `from`.
     fn next_lf(&self, from: usize) -> Option<usize> {
         (from..self.len()).find(|i| self.unit(*i) == Some(LF))
     }
 
-    /// The first unit at which the ASCII text `s` occurs.
     pub fn find(&self, s: &str) -> Option<usize> {
         (0..self.len()).find(|i| self.starts_with_at(*i, s))
     }
 
-    /// Whether the ASCII text `s` occurs at or after unit `from`.
     pub fn contains_from(&self, from: usize, s: &str) -> bool {
         (from..self.len()).any(|i| self.starts_with_at(i, s))
     }
 
-    /// Whether every code unit is ASCII.
     pub fn is_ascii(&self) -> bool {
         self.units_in(0, self.len()).all(|u| u < 0x80)
     }
 
-    /// Reads the signature block whose `begin` line starts at unit
-    /// `begin`, exactly as signers write it: a CRLF before the begin line,
-    /// the begin line, one `prefix base64 suffix` line per chunk of the
-    /// signature, the end line, every line ending in CRLF; and then, for
-    /// every format but WSF, the end of the file.
     pub fn parse_block(&self, begin: usize, style: &Style) -> Result<Block, BlockError> {
         let crlf_at = |i: usize| self.unit(i) == Some(CR) && self.unit(i + 1) == Some(LF);
         let start = begin
@@ -220,7 +179,6 @@ impl<'a> Text<'a> {
             if payload.len().saturating_add(data_end - data_start) > MAX_PAYLOAD {
                 return Err(BlockError::TooLarge);
             }
-            // Every unit is a base64 character, so it fits in a byte.
             payload.extend(
                 self.units_in(data_start, data_end)
                     .filter_map(|u| u8::try_from(u).ok()),
@@ -241,59 +199,46 @@ impl<'a> Text<'a> {
         })
     }
 
-    /// Hashes units `start..end` into `sink`. Returns the number of UTF-16
-    /// units the range decodes to, or `None` if it does not decode (which
-    /// [`Self::new`] has already ruled out for text it accepts).
     fn feed(&self, start: usize, end: usize, sink: &mut Sink) -> Option<u64> {
         let mut units = 0_u64;
+        let mut push = |c: char| {
+            let mut buf = [0_u16; 2];
+            for unit in c.encode_utf16(&mut buf) {
+                sink.unit(*unit);
+                units += 1;
+            }
+            sink.char(c);
+        };
         match self.encoding {
             TextEncoding::NoBom | TextEncoding::Utf8Bom => {
-                let text = std::str::from_utf8(self.body.get(start..end)?).ok()?;
-                for c in text.chars() {
-                    let mut buf = [0_u16; 2];
-                    for unit in c.encode_utf16(&mut buf) {
-                        sink.unit(*unit);
-                        units += 1;
-                    }
-                    sink.char(c);
-                }
+                std::str::from_utf8(self.body.get(start..end)?)
+                    .ok()?
+                    .chars()
+                    .for_each(push);
             }
             TextEncoding::Utf16Le | TextEncoding::Utf16Be => {
                 for c in char::decode_utf16(self.units_in(start, end)) {
-                    let c = c.ok()?;
-                    let mut buf = [0_u16; 2];
-                    for unit in c.encode_utf16(&mut buf) {
-                        sink.unit(*unit);
-                        units += 1;
-                    }
-                    sink.char(c);
+                    push(c.ok()?);
                 }
             }
         }
         Some(units)
     }
 
-    /// The digests over the text outside `block` (the whole text when
-    /// there is none): the subject interface package's digest under every
-    /// algorithm in `sip`, and the normalised script hash.
     pub fn digests(&self, block: Option<&Block>, style: &Style, sip: AlgorithmSet) -> Digests {
         let mut sink = Sink::new(sip);
         let (before, after) = match block {
             Some(b) => ((0, b.start), (b.end, self.len())),
             None => ((0, self.len()), (self.len(), self.len())),
         };
-        if style.hashes_bom && self.bom_len > 0 {
-            // The byte order mark is hashed as U+FEFF, not as part of the
-            // normalised text.
+        if style.hashes_bom() && self.bom_len > 0 {
             sink.unit(0xfeff);
         }
         let position = self.feed(before.0, before.1, &mut sink);
         let rest = self.feed(after.0, after.1, &mut sink);
         let decoded = position.is_some() && rest.is_some();
         let empty = position.unwrap_or(0) == 0 && rest.unwrap_or(0) == 0;
-        if style.hashes_position {
-            // The block's position in the text, in UTF-16 units, as a
-            // 32-bit little-endian integer.
+        if style.hashes_position() {
             match position.and_then(|p| u32::try_from(p).ok()) {
                 Some(p) => sink.raw(&p.to_le_bytes()),
                 None => sink.sip = None,
@@ -310,34 +255,22 @@ impl<'a> Text<'a> {
 }
 
 fn is_base64(u: u16) -> bool {
-    u8::try_from(u).is_ok_and(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    u8::try_from(u).is_ok_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
-/// A well-formed signature block.
 #[derive(Debug)]
 pub(super) struct Block {
-    /// The unit of the CR before the begin line.
     pub start: usize,
-    /// The unit after the end line's LF.
     pub end: usize,
-    /// The base64 text, every line's data joined.
     pub payload: Vec<u8>,
 }
 
-/// What [`Text::digests`] computes. Either is `None` when the text does
-/// not decode.
 pub(super) struct Digests {
-    /// The subject interface package digests.
     pub sip: Option<FlatHashes>,
-    /// The normalised script hash, SHA-256.
     pub normalised: Option<Digest>,
-    /// Whether the text outside the block is empty, so every digest is a
-    /// well-known constant.
     pub empty: bool,
 }
 
-/// Feeds the UTF-16LE stream to the subject interface package digest and
-/// the decoded characters, line endings normalised, to the normalised hash.
 struct Sink {
     sip: Option<MultiHasher>,
     sip_buf: Vec<u8>,
@@ -371,7 +304,6 @@ impl Sink {
         }
     }
 
-    /// CRLF and a lone CR both become LF.
     fn char(&mut self, c: char) {
         let Some(h) = &mut self.normalised else {
             return;
@@ -410,10 +342,7 @@ impl Sink {
     }
 }
 
-/// Decodes strict base64: the standard alphabet, a length that is a
-/// multiple of four, padding only at the end, and zero bits after the last
-/// encoded byte. Anything else is `None`.
-pub(super) fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
     if text.is_empty() || !text.len().is_multiple_of(4) {
         return None;
     }
@@ -445,7 +374,6 @@ pub(super) fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
         );
         let n = (value(a)? << 18) | (value(b)? << 12) | (value(c)? << 6) | value(d)?;
         let [_, x, y, z] = n.to_be_bytes();
-        // Bits past the last encoded byte must be zero.
         if (pad == 2 && n & 0xffff != 0) || (pad == 1 && n & 0xff != 0) {
             return None;
         }
@@ -467,25 +395,21 @@ mod tests {
 
     #[test]
     fn base64_is_strict() {
-        assert_eq!(decode_base64(b"TWFu").unwrap(), b"Man");
-        assert_eq!(decode_base64(b"TWE=").unwrap(), b"Ma");
-        assert_eq!(decode_base64(b"TQ==").unwrap(), b"M");
-        assert_eq!(decode_base64(b"").as_deref(), None);
-        assert_eq!(decode_base64(b"TWF").as_deref(), None);
-        assert_eq!(decode_base64(b"TQ==TWFu").as_deref(), None, "inner padding");
-        assert_eq!(
-            decode_base64(b"TR==").as_deref(),
-            None,
-            "non-zero spare bits"
-        );
-        assert_eq!(
-            decode_base64(b"TWF=").as_deref(),
-            None,
-            "non-zero spare bits"
-        );
-        assert_eq!(decode_base64(b"T===").as_deref(), None);
-        assert_eq!(decode_base64(b"TW-u").as_deref(), None);
-        assert_eq!(decode_base64(b"=WFu").as_deref(), None);
+        for (input, expected) in [
+            (b"TWFu".as_slice(), Some(b"Man".as_slice())),
+            (b"TWE=", Some(b"Ma")),
+            (b"TQ==", Some(b"M")),
+            (b"", None),
+            (b"TWF", None),
+            (b"TQ==TWFu", None),
+            (b"TR==", None),
+            (b"TWF=", None),
+            (b"T===", None),
+            (b"TW-u", None),
+            (b"=WFu", None),
+        ] {
+            assert_eq!(decode_base64(input).as_deref(), expected, "{input:?}");
+        }
     }
 
     #[test]
@@ -501,18 +425,18 @@ mod tests {
                     .enumerate()
                     .fold(0_u32, |acc, (i, b)| acc | u32::from(*b) << (16 - 8 * i));
                 for i in 0..4 {
-                    if i <= chunk.len() {
-                        text.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize]);
+                    text.push(if i <= chunk.len() {
+                        ALPHABET[(n >> (18 - 6 * i) & 63) as usize]
                     } else {
-                        text.push(b'=');
-                    }
+                        b'='
+                    });
                 }
             }
-            if len == 0 {
-                assert!(decode_base64(&text).is_none());
-            } else {
-                assert_eq!(decode_base64(&text).unwrap(), data, "{len}");
-            }
+            assert_eq!(
+                decode_base64(&text).as_deref(),
+                (len > 0).then_some(data.as_slice()),
+                "{len}"
+            );
         }
     }
 }

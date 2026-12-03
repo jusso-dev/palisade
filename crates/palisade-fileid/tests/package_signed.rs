@@ -1,15 +1,5 @@
-//! App package signatures made at test time (#333): the cases the signed
-//! fixtures cannot reach, because they need a package signed **after** it
-//! was changed, so that its digest matches and only the package checks can
-//! reject it.
-//!
-//! [`PackageSigner`] signs a package the way the OS signing tool does:
-//! `AppxSignature.p7x` is `PKCX` and an Authenticode SignedData whose
-//! indirect data is `SPC_SIPINFO` with the package (or bundle) subject
-//! type, over this crate's own [`signed_digest`]. Its key is a P-256 key
-//! generated per run, and its certificate's subject is the test manifests'
-//! publisher. Nothing here is trusted by anything outside the test.
-
+//! App package signatures made at test time (#333): packages signed *after*
+//! mutation so the digest matches and only package-level checks reject them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -31,19 +21,19 @@ use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use sha2::{Digest as _, Sha256};
 
-// ---------------------------------------------------------------------------
-// DER.
+const SHA256: &str = "2.16.840.1.101.3.4.2.1";
+const ECDSA_SHA256: &str = "1.2.840.10045.4.3.2";
+const SIGNER_CN: &str = "Palisade Test Package Signer";
 
 fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    let len = content.len();
+    let (mut out, len) = (vec![tag], content.len());
     if len < 0x80 {
         out.push(len as u8);
     } else {
-        let bytes = len.to_be_bytes();
-        let skip = bytes.iter().take_while(|b| **b == 0).count();
-        out.push(0x80 | (bytes.len() - skip) as u8);
-        out.extend_from_slice(&bytes[skip..]);
+        let b = len.to_be_bytes();
+        let skip = b.iter().take_while(|&&x| x == 0).count();
+        out.push(0x80 | (b.len() - skip) as u8);
+        out.extend_from_slice(&b[skip..]);
     }
     out.extend_from_slice(content);
     out
@@ -52,47 +42,15 @@ fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
 fn seq(parts: &[&[u8]]) -> Vec<u8> {
     tlv(0x30, &parts.concat())
 }
-
 fn set(parts: &[&[u8]]) -> Vec<u8> {
     tlv(0x31, &parts.concat())
 }
-
-fn int(n: u32) -> Vec<u8> {
-    let bytes = n.to_be_bytes();
-    let skip = bytes.iter().take_while(|b| **b == 0).count().min(3);
-    let mut content = bytes[skip..].to_vec();
-    if content[0] & 0x80 != 0 {
-        content.insert(0, 0);
-    }
-    tlv(0x02, &content)
+fn alg(o: &str) -> Vec<u8> {
+    seq(&[&oid(o)])
 }
-
-fn oid(dotted: &str) -> Vec<u8> {
-    let arcs: Vec<u64> = dotted.split('.').map(|a| a.parse().unwrap()).collect();
-    let mut content = vec![(arcs[0] * 40 + arcs[1]) as u8];
-    for arc in &arcs[2..] {
-        let mut stack = vec![(*arc & 0x7f) as u8];
-        let mut v = *arc >> 7;
-        while v > 0 {
-            stack.push(0x80 | (v & 0x7f) as u8);
-            v >>= 7;
-        }
-        content.extend(stack.iter().rev());
-    }
-    tlv(0x06, &content)
+fn digest_alg() -> Vec<u8> {
+    seq(&[&oid(SHA256), &tlv(0x05, &[])])
 }
-
-fn utf8(s: &str) -> Vec<u8> {
-    tlv(0x0c, s.as_bytes())
-}
-
-/// `O=Palisade Tests, CN=<cn>`, encoded O first, so it renders as
-/// `CN=<cn>, O=Palisade Tests`: the manifests' publisher for the signer.
-fn name(cn: &str) -> Vec<u8> {
-    let rdn = |o: &str, v: &str| set(&[&seq(&[&oid(o), &utf8(v)])]);
-    seq(&[&rdn("2.5.4.10", "Palisade Tests"), &rdn("2.5.4.3", cn)])
-}
-
 fn header_len(der: &[u8]) -> usize {
     if der[1] < 0x80 {
         2
@@ -101,22 +59,37 @@ fn header_len(der: &[u8]) -> usize {
     }
 }
 
-const SHA256: &str = "2.16.840.1.101.3.4.2.1";
-const ECDSA_SHA256: &str = "1.2.840.10045.4.3.2";
-
-fn alg(o: &str) -> Vec<u8> {
-    seq(&[&oid(o)])
+fn int(n: u32) -> Vec<u8> {
+    let b = n.to_be_bytes();
+    let mut c = b[b.iter().take_while(|&&x| x == 0).count().min(3)..].to_vec();
+    if c[0] & 0x80 != 0 {
+        c.insert(0, 0);
+    }
+    tlv(0x02, &c)
 }
 
-fn digest_alg() -> Vec<u8> {
-    seq(&[&oid(SHA256), &tlv(0x05, &[])])
+fn oid(dotted: &str) -> Vec<u8> {
+    let arcs: Vec<u64> = dotted.split('.').map(|a| a.parse().unwrap()).collect();
+    let mut c = vec![(arcs[0] * 40 + arcs[1]) as u8];
+    for &(mut v) in &arcs[2..] {
+        let mut stack = vec![(v & 0x7f) as u8];
+        v >>= 7;
+        while v > 0 {
+            stack.push(0x80 | (v & 0x7f) as u8);
+            v >>= 7;
+        }
+        c.extend(stack.iter().rev());
+    }
+    tlv(0x06, &c)
 }
 
-// ---------------------------------------------------------------------------
-// The signer.
+/// Encoded O first so it renders as `CN=<cn>, O=Palisade Tests`.
+fn name(cn: &str) -> Vec<u8> {
+    let rdn = |o: &str, v: &str| set(&[&seq(&[&oid(o), &tlv(0x0c, v.as_bytes())])]);
+    seq(&[&rdn("2.5.4.10", "Palisade Tests"), &rdn("2.5.4.3", cn)])
+}
 
-/// A per-run P-256 key with a self-signed code-signing certificate whose
-/// subject is the manifests' publisher.
+/// Per-run P-256 key with a self-signed code-signing cert for `cn`.
 struct PackageSigner {
     rng: SystemRandom,
     key: EcdsaKeyPair,
@@ -130,19 +103,15 @@ impl PackageSigner {
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
         let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
             .unwrap();
-        let subject = name(cn);
+        let (subject, pub_bytes) = (name(cn), key.public_key().as_ref());
         let spki = seq(&[
             &seq(&[&oid("1.2.840.10045.2.1"), &oid("1.2.840.10045.3.1.7")]),
-            &tlv(0x03, &[&[0][..], key.public_key().as_ref()].concat()),
+            &tlv(0x03, &[&[0][..], pub_bytes].concat()),
         ]);
-        let ski = Sha256::digest(key.public_key().as_ref())[..20].to_vec();
-        let ext = |id: &str, critical: bool, value: &[u8]| {
-            let crit = if critical {
-                tlv(0x01, &[0xff])
-            } else {
-                Vec::new()
-            };
-            seq(&[&oid(id), &crit, &tlv(0x04, value)])
+        let ski = Sha256::digest(pub_bytes)[..20].to_vec();
+        let ext = |id: &str, crit: bool, val: &[u8]| {
+            let c: &[u8] = if crit { &[0x01, 0x01, 0xff] } else { &[] };
+            seq(&[&oid(id), c, &tlv(0x04, val)])
         };
         let tbs = seq(&[
             &tlv(0xa0, &int(2)),
@@ -175,59 +144,47 @@ impl PackageSigner {
         }
     }
 
-    /// `AppxSignature.p7x` over `digest` for subject type `guid`.
     fn p7x(&self, digest: &[u8], guid: [u8; 16]) -> Vec<u8> {
-        let sip_info = seq(&[
-            &int(0x0101_0000),
-            &tlv(0x04, &guid),
-            &int(0),
-            &int(0),
-            &int(0),
-            &int(0),
-            &int(0),
+        let (z, da) = (int(0), digest_alg());
+        let sip = seq(&[&int(0x0101_0000), &tlv(0x04, &guid), &z, &z, &z, &z, &z]);
+        let indirect = seq(&[
+            &seq(&[&oid("1.3.6.1.4.1.311.2.1.30"), &sip]),
+            &seq(&[&da, &tlv(0x04, digest)]),
         ]);
-        let data = seq(&[&oid("1.3.6.1.4.1.311.2.1.30"), &sip_info]);
-        let indirect = seq(&[&data, &seq(&[&digest_alg(), &tlv(0x04, digest)])]);
-        let message_digest = Sha256::digest(&indirect[header_len(&indirect)..]);
+        let md = Sha256::digest(&indirect[header_len(&indirect)..]);
         let mut attrs = [
             seq(&[
                 &oid("1.2.840.113549.1.9.3"),
                 &set(&[&oid("1.3.6.1.4.1.311.2.1.4")]),
             ]),
-            seq(&[
-                &oid("1.2.840.113549.1.9.4"),
-                &set(&[&tlv(0x04, &message_digest)]),
-            ]),
+            seq(&[&oid("1.2.840.113549.1.9.4"), &set(&[&tlv(0x04, &md)])]),
         ];
         attrs.sort();
-        let attrs_set = set(&attrs.iter().map(Vec::as_slice).collect::<Vec<_>>());
-        let sig = self.key.sign(&self.rng, &attrs_set).unwrap();
-        let mut signed_attrs = attrs_set.clone();
+        let mut signed_attrs = set(&attrs.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        let sig = self.key.sign(&self.rng, &signed_attrs).unwrap();
         signed_attrs[0] = 0xa0;
-        let signer_info = seq(&[
+        let si = seq(&[
             &int(1),
             &seq(&[&self.subject, &int(7)]),
-            &digest_alg(),
+            &da,
             &signed_attrs,
             &alg(ECDSA_SHA256),
             &tlv(0x04, sig.as_ref()),
         ]);
         let sd = seq(&[
             &int(1),
-            &set(&[&digest_alg()]),
+            &set(&[&da]),
             &seq(&[&oid("1.3.6.1.4.1.311.2.1.4"), &tlv(0xa0, &indirect)]),
             &tlv(0xa0, &self.cert),
-            &set(&[&signer_info]),
+            &set(&[&si]),
         ]);
-        let mut out = b"PKCX".to_vec();
-        out.extend_from_slice(&seq(&[&oid("1.2.840.113549.1.7.2"), &tlv(0xa0, &sd)]));
-        out
+        [
+            &b"PKCX"[..],
+            &seq(&[&oid("1.2.840.113549.1.7.2"), &tlv(0xa0, &sd)]),
+        ]
+        .concat()
     }
 
-    /// Signs the unsigned archive `files` (in `style`): computes the
-    /// package digest with a placeholder signature member in place, then
-    /// writes the real one. The digest leaves the signature member out, so
-    /// the placeholder's size does not matter.
     fn sign(&self, files: &[File], style: &ZipStyle, bundle: bool) -> Vec<u8> {
         let guid = if bundle {
             SIP_GUID_BUNDLE
@@ -248,14 +205,8 @@ impl PackageSigner {
     }
 }
 
-/// The publisher's CN in `PUBLISHER`.
-const SIGNER_CN: &str = "Palisade Test Package Signer";
-
-/// The archive members `builder` writes (payload, block map, content
-/// types), without a signature.
-fn unsigned(builder: &AppxBuilder) -> Vec<File> {
-    let data = builder.build();
-    let a = Archive::parse(&data).unwrap();
+fn members_of(data: &[u8]) -> Vec<File> {
+    let a = Archive::parse(data).unwrap();
     a.members
         .iter()
         .map(|m| File {
@@ -266,33 +217,27 @@ fn unsigned(builder: &AppxBuilder) -> Vec<File> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Tests.
+fn unsigned(builder: &AppxBuilder) -> Vec<File> {
+    members_of(&builder.build())
+}
 
 #[test]
 fn the_test_signer_makes_valid_package_signatures() {
-    let signer = PackageSigner::new(SIGNER_CN);
-    let data = signer.sign(
-        &unsigned(&AppxBuilder::package()),
-        &ZipStyle::packaging_tool(),
-        false,
+    let (style, files) = (
+        ZipStyle::packaging_tool(),
+        unsigned(&AppxBuilder::package()),
     );
-    let id = parse_package(&data).unwrap();
+    let id = parse_package(&PackageSigner::new(SIGNER_CN).sign(&files, &style, false)).unwrap();
     let sig = id.signature.as_ref().unwrap();
     assert_eq!(sig.issue, None, "{:?}", sig.report.signatures);
-    assert_eq!(sig.report.signatures[0].status, SignatureStatus::Valid);
+    assert_eq!(
+        (&sig.report.signatures[0].status, sig.status()),
+        (&SignatureStatus::Valid, PackageSignatureStatus::Valid)
+    );
     assert!(id.signature_valid());
-    assert_eq!(sig.status(), PackageSignatureStatus::Valid);
 
-    // The same, signed by another publisher: rejected at package level,
-    // with a digest that matches.
-    let other = PackageSigner::new("Someone Else");
-    let id = parse_package(&other.sign(
-        &unsigned(&AppxBuilder::package()),
-        &ZipStyle::packaging_tool(),
-        false,
-    ))
-    .unwrap();
+    let id =
+        parse_package(&PackageSigner::new("Someone Else").sign(&files, &style, false)).unwrap();
     let sig = id.signature.as_ref().unwrap();
     assert!(matches!(
         sig.status(),
@@ -302,200 +247,170 @@ fn the_test_signer_makes_valid_package_signatures() {
 }
 
 #[test]
-fn a_signed_block_map_must_cover_every_file() {
-    // Signed after the block map left a file out, so the digest matches:
-    // only the block map check can reject it.
-    let signer = PackageSigner::new(SIGNER_CN);
+fn signed_block_map_and_bundle_offset_checks() {
+    let (signer, style) = (PackageSigner::new(SIGNER_CN), ZipStyle::packaging_tool());
+
+    // Signed after leaving a file out of the block map -> digest matches, block map rejects.
     let mut skip = AppxBuilder::package();
     skip.blockmap_skip = Some("logo.png".into());
-    let id =
-        parse_package(&signer.sign(&unsigned(&skip), &ZipStyle::packaging_tool(), false)).unwrap();
+    let id = parse_package(&signer.sign(&unsigned(&skip), &style, false)).unwrap();
     let sig = id.signature.as_ref().unwrap();
-    // The signature itself verified against the digest before the package
-    // check demoted it.
-    assert_eq!(sig.report.signatures[0].digest_match, Some(true));
     assert_eq!(
-        sig.issue,
-        Some(PackageSignatureIssue::BlockMap(BlockMapError::Unlisted(
-            "logo.png".into()
-        )))
+        (
+            sig.report.signatures[0].digest_match,
+            &sig.report.signatures[0].status,
+            &sig.issue
+        ),
+        (
+            Some(true),
+            &SignatureStatus::DigestMismatch,
+            &Some(PackageSignatureIssue::BlockMap(BlockMapError::Unlisted(
+                "logo.png".into()
+            )))
+        )
     );
-    assert!(!id.signature_valid());
-    assert_eq!(
-        sig.report.signatures[0].status,
-        SignatureStatus::DigestMismatch
+    assert!(
+        !id.signature_valid()
+            && matches!(
+                sig.status(),
+                PackageSignatureStatus::Rejected(PackageSignatureIssue::BlockMap(_))
+            )
     );
-    assert!(matches!(
-        sig.status(),
-        PackageSignatureStatus::Rejected(PackageSignatureIssue::BlockMap(_))
-    ));
-}
 
-#[test]
-fn a_signed_bundle_with_a_wrong_payload_offset_is_rejected() {
-    let signer = PackageSigner::new(SIGNER_CN);
-    let style = ZipStyle::packaging_tool();
-    // Intact: valid.
-    let bundle = AppxBuilder::bundle_for(&style);
-    let id = parse_package(&signer.sign(&unsigned(&bundle), &style, true)).unwrap();
+    // Intact signed bundle verifies; moving first payload Offset by 1 byte before signing is rejected.
+    let id = parse_package(&signer.sign(&unsigned(&AppxBuilder::bundle_for(&style)), &style, true))
+        .unwrap();
     assert!(
         id.signature_valid(),
         "{:?}",
         id.signature.as_ref().unwrap().issue
     );
-    // The bundle manifest moves the first payload by one byte, and the
-    // bundle is signed after that, so the digest matches.
     let mut moved = AppxBuilder::bundle_for(&style);
     let manifest = String::from_utf8(moved.bundle_manifest().to_vec()).unwrap();
     let at = manifest.find("Offset=\"").unwrap() + "Offset=\"".len();
     let end = at + manifest[at..].find('"').unwrap();
     let offset: u64 = manifest[at..end].parse().unwrap();
-    let wrong = format!("{}{}{}", &manifest[..at], offset + 1, &manifest[end..]);
     moved
         .files
         .iter_mut()
-        .find(|f| f.name == "AppxMetadata/AppxBundleManifest.xml")
+        .find(|f| f.name == BUNDLE_MANIFEST)
         .unwrap()
-        .data = wrong.into_bytes();
+        .data = format!("{}{}{}", &manifest[..at], offset + 1, &manifest[end..]).into_bytes();
     let id = parse_package(&signer.sign(&unsigned(&moved), &style, true)).unwrap();
     let sig = id.signature.as_ref().unwrap();
-    assert_eq!(sig.report.signatures[0].digest_match, Some(true));
     assert_eq!(
-        sig.issue,
-        Some(PackageSignatureIssue::BlockMap(BlockMapError::Size(
-            "app_x64.msix".into()
-        )))
+        (sig.report.signatures[0].digest_match, &sig.issue),
+        (
+            Some(true),
+            &Some(PackageSignatureIssue::BlockMap(BlockMapError::Size(
+                "app_x64.msix".into()
+            )))
+        )
     );
     assert!(!id.signature_valid());
 }
 
 #[test]
 fn an_unreadable_digest_input_is_named() {
-    let signer = PackageSigner::new(SIGNER_CN);
-    let style = ZipStyle::packaging_tool();
-    let files = unsigned(&AppxBuilder::package());
-    let signed = signer.sign(&files, &style, false);
+    let (style, files) = (
+        ZipStyle::packaging_tool(),
+        unsigned(&AppxBuilder::package()),
+    );
+    let signed = PackageSigner::new(SIGNER_CN).sign(&files, &style, false);
+    let full = Archive::parse(&signed).unwrap();
 
-    // `[Content_Types].xml` over the limit, after signing: no digest, and
-    // the issue names the part and its size.
+    // `[Content_Types].xml` over MAX_METADATA_SIZE.
     let mut big = files.clone();
-    let ct = big
-        .iter_mut()
+    big.iter_mut()
         .find(|f| f.name == "[Content_Types].xml")
-        .unwrap();
-    let limit = usize::try_from(MAX_METADATA_SIZE).unwrap();
-    ct.data = vec![b' '; limit + 1];
+        .unwrap()
+        .data = vec![b' '; usize::try_from(MAX_METADATA_SIZE).unwrap() + 1];
     big.push(File {
         name: "AppxSignature.p7x".into(),
-        data: Archive::parse(&signed)
-            .unwrap()
-            .read(
-                Archive::parse(&signed)
-                    .unwrap()
-                    .member("AppxSignature.p7x")
-                    .unwrap(),
-            )
+        data: full
+            .read(full.member("AppxSignature.p7x").unwrap())
             .unwrap(),
         deflate: false,
     });
     let data = write_zip_with(&big, &style);
-    let a = Archive::parse(&data).unwrap();
+    let too_large = DigestInputError::TooLarge("[Content_Types].xml".into(), MAX_METADATA_SIZE + 1);
     assert_eq!(
-        signed_digest_checked(&a, DigestAlgorithm::Sha256),
-        Err(DigestInputError::TooLarge(
-            "[Content_Types].xml".into(),
-            MAX_METADATA_SIZE + 1
-        ))
+        signed_digest_checked(&Archive::parse(&data).unwrap(), DigestAlgorithm::Sha256),
+        Err(too_large.clone())
     );
     let id = parse_package(&data).unwrap();
     let sig = id.signature.as_ref().unwrap();
     assert_eq!(
         sig.issue,
-        Some(PackageSignatureIssue::DigestInput(
-            DigestInputError::TooLarge("[Content_Types].xml".into(), MAX_METADATA_SIZE + 1)
-        ))
+        Some(PackageSignatureIssue::DigestInput(too_large))
     );
-    // The signature itself had no digest to check against.
     assert!(matches!(
         sig.report.signatures[0].status,
         SignatureStatus::Unsupported(Unsupported::ImageDigestUnavailable(_))
             | SignatureStatus::DigestMismatch
     ));
     assert!(!id.signature_valid());
-    assert!(
-        DigestInputError::TooLarge("x".into(), 1)
-            .to_string()
-            .contains("over the")
-    );
 
-    // A code integrity catalog whose deflated data is broken: unreadable.
+    // Broken deflated CodeIntegrity.cat, missing part -> Ok(None), unsupported hash, Display strings.
     let mut cat = files.clone();
     cat.push(File {
         name: "AppxMetadata/CodeIntegrity.cat".into(),
         data: b"catalog bytes".to_vec(),
         deflate: true,
     });
-    let broken_style = ZipStyle {
+    let broken = ZipStyle {
         raw_deflate: Some((
             "AppxMetadata/CodeIntegrity.cat".into(),
-            // A stored block header claiming more bytes than follow.
             vec![0x01, 0xff, 0x00, 0x00, 0xff],
         )),
         ..ZipStyle::packaging_tool()
     };
-    let data = write_zip_with(&cat, &broken_style);
-    let a = Archive::parse(&data).unwrap();
     assert_eq!(
-        signed_digest_checked(&a, DigestAlgorithm::Sha256),
+        signed_digest_checked(
+            &Archive::parse(&write_zip_with(&cat, &broken)).unwrap(),
+            DigestAlgorithm::Sha256
+        ),
         Err(DigestInputError::Unreadable(
             "AppxMetadata/CodeIntegrity.cat".into()
         ))
     );
-
-    // A missing part is not an error, just no digest.
     let no_ct: Vec<File> = files
         .iter()
         .filter(|f| f.name != "[Content_Types].xml")
         .cloned()
         .collect();
-    let a_data = write_zip_with(&no_ct, &style);
-    let a = Archive::parse(&a_data).unwrap();
-    assert_eq!(signed_digest_checked(&a, DigestAlgorithm::Sha256), Ok(None));
-    // A hash method with no digest here (MD2 is never computed).
-    let full = Archive::parse(&signed).unwrap();
+    assert_eq!(
+        signed_digest_checked(
+            &Archive::parse(&write_zip_with(&no_ct, &style)).unwrap(),
+            DigestAlgorithm::Sha256
+        ),
+        Ok(None)
+    );
     assert_eq!(
         signed_digest_checked(&full, DigestAlgorithm::Md2),
         Err(DigestInputError::HashMethod)
     );
-    assert!(DigestInputError::HashMethod.to_string().contains("hash"));
-    assert!(DigestInputError::EndRecords.to_string().contains("end"));
-    assert!(
-        DigestInputError::Unreadable("p".into())
-            .to_string()
-            .contains("cannot")
-    );
+    for (err, sub) in [
+        (DigestInputError::TooLarge("x".into(), 1), "over the"),
+        (DigestInputError::HashMethod, "hash"),
+        (DigestInputError::EndRecords, "end"),
+        (DigestInputError::Unreadable("p".into()), "cannot"),
+    ] {
+        assert!(err.to_string().contains(sub), "{err}");
+    }
 }
 
 #[test]
 fn a_tampered_package_is_invalid_not_rejected() {
-    // Changed after signing, with nothing wrong at package level: the
-    // package status is `Invalid`, and the report says `DigestMismatch`.
-    let signer = PackageSigner::new(SIGNER_CN);
     let style = ZipStyle::packaging_tool();
-    let files = unsigned(&AppxBuilder::package());
-    let signed = signer.sign(&files, &style, false);
-    let a = Archive::parse(&signed).unwrap();
-    let mut all: Vec<File> = a
-        .members
-        .iter()
-        .map(|m| File {
-            name: m.name.clone(),
-            data: a.read(m).unwrap(),
-            deflate: m.method == 8,
-        })
-        .collect();
-    // Change a payload file and rebuild the block map to match, so the
-    // block map check passes and only the digest fails.
+    let signed =
+        PackageSigner::new(SIGNER_CN).sign(&unsigned(&AppxBuilder::package()), &style, false);
+    let mut all = members_of(&signed);
+    all.iter_mut()
+        .find(|f| f.name == "logo.png")
+        .unwrap()
+        .data
+        .push(1);
     let payload: Vec<File> = all
         .iter()
         .filter(|f| {
@@ -507,33 +422,25 @@ fn a_tampered_package_is_invalid_not_rejected() {
             .contains(&f.name.as_str())
         })
         .cloned()
-        .map(|mut f| {
-            if f.name == "logo.png" {
-                f.data.push(1);
-            }
-            f
-        })
         .collect();
     let map = AppxBuilder {
-        files: payload.clone(),
+        files: payload,
         blockmap_extra: String::new(),
         blockmap_skip: None,
     }
     .block_map();
-    for f in &mut all {
-        if f.name == "logo.png" {
-            f.data.push(1);
-        }
-        if f.name == "AppxBlockMap.xml" {
-            f.data = map.clone().into_bytes();
-        }
-    }
+    all.iter_mut()
+        .find(|f| f.name == "AppxBlockMap.xml")
+        .unwrap()
+        .data = map.into_bytes();
     let id = parse_package(&write_zip_with(&all, &style)).unwrap();
     let sig = id.signature.as_ref().unwrap();
-    assert_eq!(sig.issue, None);
-    assert_eq!(sig.status(), PackageSignatureStatus::Invalid);
     assert_eq!(
-        sig.report.signatures[0].status,
-        SignatureStatus::DigestMismatch
+        (&sig.issue, sig.status(), &sig.report.signatures[0].status),
+        (
+            &None,
+            PackageSignatureStatus::Invalid,
+            &SignatureStatus::DigestMismatch
+        )
     );
 }

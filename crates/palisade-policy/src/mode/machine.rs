@@ -401,12 +401,15 @@ impl ModeMachine {
         if !is_legal(from, r.to) {
             return Err(TransitionError::Illegal { from, to: r.to });
         }
-        if from == Mode::Enforce && r.to == Mode::Disabled && !governance.may_disable_enforcement {
-            return Err(TransitionError::DisablePermissionRequired);
-        }
         // Returning to `enforce` from a box that left it restores
         // enforcement, and is never held back by the gate.
         let restores = self.time_box.is_some_and(|b| b.prior == Mode::Enforce);
+        if (from == Mode::Enforce || restores)
+            && r.to == Mode::Disabled
+            && !governance.may_disable_enforcement
+        {
+            return Err(TransitionError::DisablePermissionRequired);
+        }
         let gated = r.to == Mode::Enforce && governance.readiness_ack_required && !restores;
         if gated && !r.readiness_ack {
             return Err(TransitionError::ReadinessAckRequired);

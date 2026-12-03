@@ -1,89 +1,6 @@
 //! The signed trust-set manifest and the agent's acceptance rule.
-//!
-//! A trust set tells an agent which keys it trusts: the keys that may sign
-//! the next trust set, the server CA public-key pins, the policy-signing and
-//! unlock-token keys, the signature algorithms it accepts, and a pointer to
-//! the update-signing root metadata (#226). It is signed by the offline root
-//! or by a trust-set key that an earlier trust set endorsed.
-//!
-//! # Acceptance rule
-//!
-//! [`TrustAnchor::accept`] takes a new signed trust set only if all of these
-//! hold (threats: T-signer-06, T-ca-01):
-//!
-//! 1. The envelope and manifest decode under the strict rules below.
-//! 2. At least one signature verifies under a key the agent **already**
-//!    trusts: the pinned root, or a `root-ca` or `trust-set` key in the
-//!    *current* trust set. A key listed only in the new set never counts,
-//!    so a set cannot endorse itself.
-//! 3. A current-set key only counts if its validity window contains `now`,
-//!    allowing for clock skew. The pinned root has no window: it is trusted
-//!    until the device is re-enrolled (R-11).
-//! 4. Every signature by a key the agent knows (the pinned root or a current
-//!    trust key) must name that key's own algorithm, an algorithm the
-//!    current set accepts, and must verify, whether or not the key is inside
-//!    its validity window. A bad or mislabelled signature from a known key is
-//!    tampering, not noise, and rejects the whole set. Signatures from
-//!    unknown keys are ignored, which lets a set carry signatures for agents
-//!    on different trust versions during a rotation.
-//! 5. `trust_version` is strictly greater than the current one, so an
-//!    older or replayed set is refused (rollback), and at most
-//!    [`MAX_VERSION_STEP`] greater. Without the cap, a stolen trust-set key
-//!    could publish version `u64::MAX` and no later set, not even one signed
-//!    by the root, could ever be newer (fast-forward). The cap applies to
-//!    root-signed sets too, so recovering agents that a stolen key moved
-//!    far ahead of the rest may need intermediate sets.
-//! 6. `issued_at` is not earlier than the current set's, and not later than
-//!    `now` plus the skew tolerance.
-//!
-//! `now` must be trusted time on the agent (#220). Storing the accepted set
-//! and the last two versions in the protected data directory is also #220.
-//!
-//! # Canonical encoding
-//!
-//! The signed payload is a fixed-layout binary encoding with one valid
-//! encoding per trust set. The decoder enforces that: every list is sorted
-//! strictly ascending (so duplicates are refused), every count and length is
-//! bounded, every code is known, and no bytes may follow the last field.
-//! `encode(decode(bytes)) == bytes` for every accepted input.
-//!
-//! All integers are big-endian. Timestamps are signed 64-bit microseconds
-//! since 1970-01-01T00:00:00Z, within years 0001 to 9999.
-//!
-//! ```text
-//! payload    = version:u8 (= 1)
-//!              trust_version:u64 (>= 1)
-//!              issued_at:i64
-//!              n_algs:u8 (1..=2)   alg:u8 * n_algs          ascending
-//!              n_trust:u8 (1..=64) key * n_trust            ascending kid
-//!              n_pins:u8 (0..=64)  sha256:[u8;32] * n_pins  ascending
-//!              n_policy:u8 (0..=64) key * n_policy          ascending kid
-//!              n_unlock:u8 (0..=64) key * n_unlock          ascending kid
-//!              update_root:u8 (0 | 1)
-//!                [version:u64 sha256:[u8;32]]               if update_root = 1
-//! key        = purpose:u8 status:u8 alg:u8
-//!              not_before:i64 not_after:i64
-//!              spki_len:u8 spki:[u8; spki_len]
-//!
-//! envelope   = version:u8 (= 1)
-//!              payload_len:u32 (1..=65536) payload
-//!              n_sigs:u8 (1..=8) sig * n_sigs               ascending kid
-//! sig        = kid:[u8;16] alg:u8 bytes:[u8; length fixed by alg]
-//! ```
-//!
-//! Codes are [`KeyPurpose::code`], [`KeyStatus::code`] and
-//! [`SignatureAlgorithm::code`]. A key ID appears at most once across all
-//! three key lists, so no key serves two purposes. Each list holds only its
-//! own purposes: `root-ca` or `trust-set`, then `policy-signing`, then
-//! `unlock-token`. Listed keys are `active` or `retiring`: a retired or
-//! compromised key is revoked by leaving it out of the next trust set.
-//!
-//! The issue suggests reusing the policy bundle's canonical CBOR (#225).
-//! That encoder does not exist yet. This format is versioned, so a later
-//! version can move to it without breaking agents on version 1.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 use crate::events::{Sha256Hex, Timestamp};
 
@@ -96,12 +13,9 @@ use super::time::{SkewTolerance, TimeError, Validity};
 
 /// The payload and envelope format version this module reads and writes.
 pub const FORMAT_VERSION: u8 = 1;
-/// The most `trust_version` may grow in one accepted update. Servers
-/// increment it by one per publication, so an agent can miss up to a million
-/// publications and still catch up in one step.
+/// The most `trust_version` may grow in one accepted update.
 pub const MAX_VERSION_STEP: u64 = 1_000_000;
-/// Largest envelope accepted, in bytes: the largest payload, its header
-/// and the most signatures.
+/// Largest envelope accepted, in bytes: the largest payload, its header and the most signatures.
 pub const MAX_ENVELOPE_LEN: usize = 1 + 4 + MAX_PAYLOAD_LEN + 1 + MAX_SIGNATURES * (16 + 1 + 96);
 /// Most keys in each key list.
 pub const MAX_KEYS: usize = 64;
@@ -124,13 +38,6 @@ pub struct TrustedKey {
 
 impl TrustedKey {
     /// A listed key.
-    ///
-    /// # Errors
-    ///
-    /// [`TrustSetError::Key`] if the purpose does not allow the algorithm or
-    /// the public key is of the wrong type, and
-    /// [`TrustSetError::StatusNotTrusted`] unless the status is `active` or
-    /// `retiring`.
     pub fn new(
         public_key: PublicKey,
         purpose: KeyPurpose,
@@ -197,8 +104,7 @@ impl TrustedKey {
     }
 }
 
-/// Where the agent finds the update-signing root metadata (#226): its
-/// version and SHA-256. The metadata format itself belongs to #226.
+/// Where the agent finds the update-signing root metadata (#226): its version and SHA-256.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UpdateRootPointer {
     /// The root metadata version.
@@ -233,9 +139,7 @@ impl List {
         }
     }
 
-    /// The list whose keys sign for `domain`. `None` for a domain no
-    /// trust-set key signs: device keys sign enrolment proofs, and no list
-    /// holds them.
+    /// The list whose keys sign for `domain`.
     const fn for_domain(domain: Domain) -> Option<Self> {
         match domain {
             Domain::TrustSet => Some(Self::Trust),
@@ -254,10 +158,7 @@ impl List {
     }
 }
 
-/// A trust-set manifest. The constructors check every rule the decoder
-/// checks, so every value has exactly one encoding, except that a set
-/// without trust keys is refused by [`Self::encode`] and by
-/// [`TrustAnchor::with_current`].
+/// A trust-set manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustSet {
     trust_version: u64,
@@ -271,13 +172,7 @@ pub struct TrustSet {
 }
 
 impl TrustSet {
-    /// An empty trust set. Add at least one trust key before encoding.
-    ///
-    /// # Errors
-    ///
-    /// [`TrustSetError::ZeroVersion`] if `trust_version` is 0 (the version an
-    /// agent holds before its first trust set), and
-    /// [`TrustSetError::NoAlgorithms`] if `algorithms` is empty.
+    /// An empty trust set.
     pub fn new(
         trust_version: u64,
         issued_at: Timestamp,
@@ -302,38 +197,21 @@ impl TrustSet {
     }
 
     /// Adds a `root-ca` or `trust-set` key, which may sign the next trust set.
-    ///
-    /// # Errors
-    ///
-    /// See [`TrustSetError`].
     pub fn add_trust_key(&mut self, key: TrustedKey) -> Result<(), TrustSetError> {
         self.add_key(List::Trust, key)
     }
 
     /// Adds a `policy-signing` key (#225).
-    ///
-    /// # Errors
-    ///
-    /// See [`TrustSetError`].
     pub fn add_policy_key(&mut self, key: TrustedKey) -> Result<(), TrustSetError> {
         self.add_key(List::Policy, key)
     }
 
     /// Adds an `unlock-token` key (#222).
-    ///
-    /// # Errors
-    ///
-    /// See [`TrustSetError`].
     pub fn add_unlock_key(&mut self, key: TrustedKey) -> Result<(), TrustSetError> {
         self.add_key(List::Unlock, key)
     }
 
-    /// Adds a server CA pin: the SHA-256 of an accepted CA's
-    /// `SubjectPublicKeyInfo` (#223).
-    ///
-    /// # Errors
-    ///
-    /// [`TrustSetError::TooMany`] or [`TrustSetError::DuplicatePin`].
+    /// Adds a server CA pin: the SHA-256 of an accepted CA's `SubjectPublicKeyInfo` (#223).
     pub fn add_server_pin(&mut self, pin: Sha256Hex) -> Result<(), TrustSetError> {
         if self.server_pins.len() >= MAX_PINS {
             return Err(TrustSetError::TooMany("server pins"));
@@ -428,17 +306,7 @@ impl TrustSet {
             .contains(&super::key::spki_sha256(ca_spki_der))
     }
 
-    /// Verifies a signature for `domain` against this set: the signing key
-    /// must be listed for that domain, its algorithm must be accepted, and
-    /// its validity window must contain `now`, allowing for `skew`.
-    ///
-    /// This is the check that policy bundles (#225) and unlock tokens (#222)
-    /// will use. For trust sets, use [`TrustAnchor::accept`] instead, which
-    /// also trusts the pinned root and enforces the version rules.
-    ///
-    /// # Errors
-    ///
-    /// See [`VerifyError`].
+    /// Verifies a signature for `domain` against this set: the signing key must be listed for that domain, its algorithm must be accepted, and its validity window must contain `now`, allowing for `skew`.
     pub fn verify(
         &self,
         domain: Domain,
@@ -476,13 +344,6 @@ impl TrustSet {
     }
 
     /// The canonical payload bytes, the input to signing.
-    ///
-    /// # Errors
-    ///
-    /// [`TrustSetError::NoTrustKeys`] if no trust key is listed. The pinned
-    /// root is outside the set, so a set without trust keys could still be
-    /// followed by a root-signed one, but an empty list is almost always a
-    /// mistake, so the format refuses it.
     pub fn encode(&self) -> Result<Vec<u8>, TrustSetError> {
         if self.trust_keys.is_empty() {
             return Err(TrustSetError::NoTrustKeys);
@@ -513,17 +374,12 @@ impl TrustSet {
         Ok(out)
     }
 
-    /// Decodes canonical payload bytes. Signatures are not checked here.
-    ///
-    /// # Errors
-    ///
-    /// [`DecodeError`] for any input that is not the canonical encoding of a
-    /// valid trust set.
+    /// Decodes canonical payload bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         if bytes.len() > MAX_PAYLOAD_LEN {
             return Err(DecodeError::TooLong);
         }
-        let mut r = Reader(bytes);
+        let mut r = Reader(crate::ByteReader(bytes));
         let version = r.u8()?;
         if version != FORMAT_VERSION {
             return Err(DecodeError::UnsupportedVersion(version));
@@ -632,18 +488,7 @@ pub struct SignedTrustSet {
 }
 
 impl SignedTrustSet {
-    /// Encodes `set` and signs it with each key in `kids`, in the
-    /// [`Domain::TrustSet`] domain.
-    ///
-    /// During a trust-key rotation, sign with both the old and the new key,
-    /// so agents on either side of the rotation accept the set.
-    ///
-    /// # Errors
-    ///
-    /// [`TrustSetError::Signer`] if signing fails (including a key whose
-    /// purpose may not sign trust sets), [`TrustSetError::SignatureCount`]
-    /// for no keys or more than [`MAX_SIGNATURES`], and
-    /// [`TrustSetError::DuplicateKey`] if a key is given twice.
+    /// Encodes `set` and signs it with each key in `kids`, in the [`Domain::TrustSet`] domain.
     pub fn sign<S: Signer + ?Sized>(
         set: &TrustSet,
         signer: &S,
@@ -668,12 +513,7 @@ impl SignedTrustSet {
         })
     }
 
-    /// Joins a payload and signatures made elsewhere, for example by an
-    /// offline root ceremony.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::decode`] would report for the joined envelope.
+    /// Joins a payload and signatures made elsewhere, for example by an offline root ceremony.
     pub fn from_parts(payload: Vec<u8>, signatures: Vec<Signature>) -> Result<Self, DecodeError> {
         let mut sigs = signatures;
         sigs.sort_by_key(Signature::kid);
@@ -714,24 +554,17 @@ impl SignedTrustSet {
         out
     }
 
-    /// Decodes envelope bytes. The payload is checked to be canonical, but
-    /// signatures are not verified: use [`TrustAnchor::accept`].
-    ///
-    /// # Errors
-    ///
-    /// [`DecodeError`] for anything but a canonical envelope around a
-    /// canonical payload.
+    /// Decodes envelope bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         Self::decode_parts(bytes).map(|(signed, _)| signed)
     }
 
-    /// Decodes envelope bytes and returns the decoded payload too, so it is
-    /// parsed once.
+    /// Decodes envelope bytes and returns the decoded payload too, so it is parsed once.
     fn decode_parts(bytes: &[u8]) -> Result<(Self, TrustSet), DecodeError> {
         if bytes.len() > MAX_ENVELOPE_LEN {
             return Err(DecodeError::TooLong);
         }
-        let mut r = Reader(bytes);
+        let mut r = Reader(crate::ByteReader(bytes));
         let version = r.u8()?;
         if version != FORMAT_VERSION {
             return Err(DecodeError::UnsupportedVersion(version));
@@ -771,8 +604,7 @@ impl SignedTrustSet {
     }
 }
 
-/// What an agent trusts: the root pinned at enrolment, and the trust set it
-/// last accepted.
+/// What an agent trusts: the root pinned at enrolment, and the trust set it last accepted.
 #[derive(Clone, Debug)]
 pub struct TrustAnchor {
     pinned_root: PublicKey,
@@ -782,11 +614,6 @@ pub struct TrustAnchor {
 
 impl TrustAnchor {
     /// An anchor with only the pinned root, as at enrolment.
-    ///
-    /// # Errors
-    ///
-    /// [`TrustSetError::Key`] unless the root is a P-384 key, the only
-    /// algorithm a `root-ca` key may use.
     pub fn new(pinned_root: PublicKey, skew: SkewTolerance) -> Result<Self, TrustSetError> {
         if pinned_root.key_type() != KeyType::P384 {
             return Err(TrustSetError::Key(KeyError::KeyTypeMismatch));
@@ -798,13 +625,7 @@ impl TrustAnchor {
         })
     }
 
-    /// An anchor restored from storage: the pinned root and the last
-    /// accepted trust set.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::new`], plus [`TrustSetError::NoTrustKeys`] if `current`
-    /// lists no trust key, which no decoded trust set can.
+    /// An anchor restored from storage: the pinned root and the last accepted trust set.
     pub fn with_current(
         pinned_root: PublicKey,
         current: TrustSet,
@@ -836,12 +657,7 @@ impl TrustAnchor {
         self.current.as_ref().map_or(0, TrustSet::trust_version)
     }
 
-    /// Checks a signed trust set against the rule in the [module
-    /// docs](self), without changing the anchor.
-    ///
-    /// # Errors
-    ///
-    /// The first [`Rejection`] that applies.
+    /// Checks a signed trust set against the rule in the [module docs](self), without changing the anchor.
     pub fn check(&self, envelope: &[u8], now: Timestamp) -> Result<TrustSet, Rejection> {
         let (signed, offered) =
             SignedTrustSet::decode_parts(envelope).map_err(Rejection::Malformed)?;
@@ -896,25 +712,12 @@ impl TrustAnchor {
     }
 
     /// Checks a signed trust set and, if it passes, makes it current.
-    /// On rejection the anchor is unchanged.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::check`].
     pub fn accept(&mut self, envelope: &[u8], now: Timestamp) -> Result<&TrustSet, Rejection> {
         let accepted = self.check(envelope, now)?;
         Ok(self.current.insert(accepted))
     }
 
-    /// The key behind `sig` if the agent knows it, with its validity window
-    /// (`None` for the pinned root, which has none). `Ok(None)` for a key
-    /// the agent does not know.
-    ///
-    /// # Errors
-    ///
-    /// [`Rejection::AlgorithmNotAccepted`] if a known key's signature names
-    /// an algorithm that is not the key's own or that the current set does
-    /// not accept.
+    /// The key behind `sig` if the agent knows it, with its validity window (`None` for the pinned root, which has none).
     fn known_signer(
         &self,
         sig: &Signature,
@@ -950,22 +753,18 @@ pub enum Rejection {
     NoTrustedSignature,
     /// A trusted key's signature does not verify.
     BadSignature(Kid),
-    /// A trusted key signed with an algorithm the current set does not
-    /// accept, or one that is not the key's own.
+    /// A trusted key signed with an algorithm the current set does not accept, or one that is not the key's own.
     AlgorithmNotAccepted(SignatureAlgorithm),
-    /// A trusted key's validity window does not contain `now`, even
-    /// allowing for skew.
+    /// A trusted key's validity window does not contain `now`, even allowing for skew.
     SignerNotValid(Kid, TimeError),
-    /// `trust_version` is not greater than the current one (rollback or
-    /// replay).
+    /// `trust_version` is not greater than the current one (rollback or replay).
     NotNewer {
         /// The agent's current version.
         current: u64,
         /// The offered version.
         offered: u64,
     },
-    /// `trust_version` is more than [`MAX_VERSION_STEP`] above the current
-    /// one (fast-forward).
+    /// `trust_version` is more than [`MAX_VERSION_STEP`] above the current one (fast-forward).
     VersionJump {
         /// The agent's current version.
         current: u64,
@@ -978,29 +777,23 @@ pub enum Rejection {
     IssuedInFuture,
 }
 
-impl fmt::Display for Rejection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Malformed(e) => write!(f, "malformed trust set: {e}"),
-            Self::NoTrustedSignature => f.write_str("no signature by a trusted key"),
-            Self::BadSignature(kid) => write!(f, "the signature by {kid} does not verify"),
-            Self::AlgorithmNotAccepted(alg) => write!(f, "{alg} is not accepted for this key"),
-            Self::SignerNotValid(kid, e) => write!(f, "signing key {kid}: {e}"),
-            Self::NotNewer { current, offered } => write!(
-                f,
-                "trust version {offered} is not newer than the current {current}"
-            ),
-            Self::VersionJump { current, offered } => write!(
-                f,
-                "trust version {offered} is more than {MAX_VERSION_STEP} above the current {current}"
-            ),
-            Self::IssuedBeforeCurrent => f.write_str("issued before the current trust set"),
-            Self::IssuedInFuture => f.write_str("issued in the future"),
-        }
-    }
-}
-
-impl std::error::Error for Rejection {}
+crate::impl_display_error!(Rejection, |s, f| match s {
+    Self::Malformed(e) => write!(f, "malformed trust set: {e}"),
+    Self::NoTrustedSignature => f.write_str("no signature by a trusted key"),
+    Self::BadSignature(kid) => write!(f, "the signature by {kid} does not verify"),
+    Self::AlgorithmNotAccepted(alg) => write!(f, "{alg} is not accepted for this key"),
+    Self::SignerNotValid(kid, e) => write!(f, "signing key {kid}: {e}"),
+    Self::NotNewer { current, offered } => write!(
+        f,
+        "trust version {offered} is not newer than the current {current}"
+    ),
+    Self::VersionJump { current, offered } => write!(
+        f,
+        "trust version {offered} is more than {MAX_VERSION_STEP} above the current {current}"
+    ),
+    Self::IssuedBeforeCurrent => f.write_str("issued before the current trust set"),
+    Self::IssuedInFuture => f.write_str("issued in the future"),
+});
 
 /// A signature check against a trust set failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1017,19 +810,13 @@ pub enum VerifyError {
     BadSignature,
 }
 
-impl fmt::Display for VerifyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownKey(kid) => write!(f, "key {kid} is not trusted for this purpose"),
-            Self::AlgorithmNotAccepted(alg) => write!(f, "{alg} is not accepted"),
-            Self::AlgorithmMismatch => f.write_str("the algorithm is not the key's"),
-            Self::Time(e) => e.fmt(f),
-            Self::BadSignature => f.write_str("the signature does not verify"),
-        }
-    }
-}
-
-impl std::error::Error for VerifyError {}
+crate::impl_display_error!(VerifyError, |s, f| match s {
+    Self::UnknownKey(kid) => write!(f, "key {kid} is not trusted for this purpose"),
+    Self::AlgorithmNotAccepted(alg) => write!(f, "{alg} is not accepted"),
+    Self::AlgorithmMismatch => f.write_str("the algorithm is not the key's"),
+    Self::Time(e) => e.fmt(f),
+    Self::BadSignature => f.write_str("the signature does not verify"),
+});
 
 /// A trust set could not be built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1065,30 +852,20 @@ pub enum TrustSetError {
     Signer(SignerError),
 }
 
-impl fmt::Display for TrustSetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ZeroVersion => f.write_str("trust version 0 is reserved"),
-            Self::NoAlgorithms => f.write_str("a trust set lists at least one algorithm"),
-            Self::NoTrustKeys => f.write_str("a trust set lists at least one trust key"),
-            Self::AlgorithmNotListed(alg) => write!(f, "{alg} is not in the algorithm list"),
-            Self::StatusNotTrusted(status) => {
-                write!(f, "a {status} key cannot be listed in a trust set")
-            }
-            Self::WrongList { list, purpose } => {
-                write!(f, "a {purpose} key does not belong in {list}")
-            }
-            Self::DuplicateKey(kid) => write!(f, "key {kid} is listed twice"),
-            Self::DuplicatePin(pin) => write!(f, "pin {pin} is listed twice"),
-            Self::TooMany(what) => write!(f, "too many {what}"),
-            Self::SignatureCount => write!(f, "a trust set has 1 to {MAX_SIGNATURES} signatures"),
-            Self::Key(e) => e.fmt(f),
-            Self::Signer(e) => e.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for TrustSetError {}
+crate::impl_display_error!(TrustSetError, |s, f| match s {
+    Self::ZeroVersion => f.write_str("trust version 0 is reserved"),
+    Self::NoAlgorithms => f.write_str("a trust set lists at least one algorithm"),
+    Self::NoTrustKeys => f.write_str("a trust set lists at least one trust key"),
+    Self::AlgorithmNotListed(alg) => write!(f, "{alg} is not in the algorithm list"),
+    Self::StatusNotTrusted(status) => write!(f, "a {status} key cannot be listed in a trust set"),
+    Self::WrongList { list, purpose } => write!(f, "a {purpose} key does not belong in {list}"),
+    Self::DuplicateKey(kid) => write!(f, "key {kid} is listed twice"),
+    Self::DuplicatePin(pin) => write!(f, "pin {pin} is listed twice"),
+    Self::TooMany(what) => write!(f, "too many {what}"),
+    Self::SignatureCount => write!(f, "a trust set has 1 to {MAX_SIGNATURES} signatures"),
+    Self::Key(e) => e.fmt(f),
+    Self::Signer(e) => e.fmt(f),
+});
 
 /// Bytes are not a canonical trust set or envelope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1101,8 +878,7 @@ pub enum DecodeError {
     UnsupportedVersion(u8),
     /// A length is over its limit.
     TooLong,
-    /// A count is over its limit (or zero where one is required); names the
-    /// list.
+    /// A count is over its limit (or zero where one is required); names the list.
     BadCount(&'static str),
     /// A list is not strictly ascending; names the list.
     NotAscending(&'static str),
@@ -1116,73 +892,50 @@ pub enum DecodeError {
     Set(TrustSetError),
 }
 
-impl fmt::Display for DecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Truncated => f.write_str("the input ends early"),
-            Self::TrailingBytes => f.write_str("bytes follow the last field"),
-            Self::UnsupportedVersion(v) => write!(f, "format version {v} is not supported"),
-            Self::TooLong => f.write_str("a length is over its limit"),
-            Self::BadCount(what) => write!(f, "the number of {what} is out of range"),
-            Self::NotAscending(what) => write!(f, "{what} are not strictly ascending"),
-            Self::UnknownCode(what) => write!(f, "unknown {what}"),
-            Self::InvalidTimestamp => f.write_str("a timestamp is out of range"),
-            Self::Time(e) => e.fmt(f),
-            Self::Set(e) => e.fmt(f),
-        }
-    }
-}
+crate::impl_display_error!(DecodeError, |s, f| match s {
+    Self::Truncated => f.write_str("the input ends early"),
+    Self::TrailingBytes => f.write_str("bytes follow the last field"),
+    Self::UnsupportedVersion(v) => write!(f, "format version {v} is not supported"),
+    Self::TooLong => f.write_str("a length is over its limit"),
+    Self::BadCount(what) => write!(f, "the number of {what} is out of range"),
+    Self::NotAscending(what) => write!(f, "{what} are not strictly ascending"),
+    Self::UnknownCode(what) => write!(f, "unknown {what}"),
+    Self::InvalidTimestamp => f.write_str("a timestamp is out of range"),
+    Self::Time(e) => e.fmt(f),
+    Self::Set(e) => e.fmt(f),
+});
 
-impl std::error::Error for DecodeError {}
-
-/// A bounds-checked reader over untrusted bytes. Every read either returns
-/// the bytes or fails; nothing indexes.
-struct Reader<'a>(&'a [u8]);
+struct Reader<'a>(crate::ByteReader<'a>);
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
-        let (head, rest) = self.0.split_at_checked(n).ok_or(DecodeError::Truncated)?;
-        self.0 = rest;
-        Ok(head)
+        self.0.take(n, DecodeError::Truncated)
     }
-
     fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
-        let mut out = [0u8; N];
-        out.copy_from_slice(self.take(N)?);
-        Ok(out)
+        self.0.array(DecodeError::Truncated)
     }
-
     fn u8(&mut self) -> Result<u8, DecodeError> {
-        Ok(u8::from_be_bytes(self.array()?))
+        self.0.u8(DecodeError::Truncated)
     }
-
     fn u32(&mut self) -> Result<u32, DecodeError> {
-        Ok(u32::from_be_bytes(self.array()?))
+        self.0.u32_be(DecodeError::Truncated)
     }
-
     fn u64(&mut self) -> Result<u64, DecodeError> {
-        Ok(u64::from_be_bytes(self.array()?))
+        self.0.u64_be(DecodeError::Truncated)
     }
-
     fn timestamp(&mut self) -> Result<Timestamp, DecodeError> {
         Timestamp::from_unix_micros(i64::from_be_bytes(self.array()?))
             .ok_or(DecodeError::InvalidTimestamp)
     }
-
-    /// A one-byte count from `min` to `max`.
     fn count(&mut self, min: usize, max: usize, what: &'static str) -> Result<usize, DecodeError> {
         let n = usize::from(self.u8()?);
         if n < min || n > max {
-            return Err(DecodeError::BadCount(what));
-        }
-        Ok(n)
-    }
-
-    fn finish(self) -> Result<(), DecodeError> {
-        if self.0.is_empty() {
-            Ok(())
+            Err(DecodeError::BadCount(what))
         } else {
-            Err(DecodeError::TrailingBytes)
+            Ok(n)
         }
+    }
+    fn finish(self) -> Result<(), DecodeError> {
+        self.0.finish(DecodeError::TrailingBytes)
     }
 }

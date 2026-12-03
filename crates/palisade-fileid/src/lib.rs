@@ -4,6 +4,25 @@
 #![warn(clippy::indexing_slicing)]
 #![cfg_attr(test, allow(clippy::indexing_slicing))]
 
+macro_rules! impl_display {
+    ($ty:ty => { $($pat:pat => $fmt:literal $(, $arg:expr)*);* $(;)? }) => {
+        impl ::std::fmt::Display for $ty {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                match self { $($pat => write!(f, $fmt $(, $arg)*)),* }
+            }
+        }
+    };
+}
+pub(crate) use impl_display;
+
+macro_rules! impl_display_error {
+    ($ty:ty => { $($pat:pat => $fmt:literal $(, $arg:expr)*);* $(;)? }) => {
+        $crate::impl_display!($ty => { $($pat => $fmt $(, $arg)*);* });
+        impl ::std::error::Error for $ty {}
+    };
+}
+pub(crate) use impl_display_error;
+
 pub mod archive;
 pub mod authenticode;
 pub mod catalog;

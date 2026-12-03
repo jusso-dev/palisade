@@ -1,19 +1,4 @@
-//! Rule actions and their options (#34).
-//!
-//! An [`Action`] says what a matching rule asks the engine to do. It is a
-//! closed set: every action is an object with a `type`, and the options of
-//! that action as optional keys. The directives that some actions carry
-//! (containment, elevation, trust source) are references and settings that
-//! the engine passes through unchanged; their meaning belongs to the
-//! epics that own them (#9, #12, #14).
-//!
-//! The directive types are typed and strict, like the rest of the model, so
-//! a misspelt option is an error rather than a silently ignored key. The
-//! owning epics add options as optional fields in a minor schema version.
-//!
-//! [`ActionKind::valid_for_object_type`] and
-//! [`ActionKind::valid_in_rule_set`] are the static validity matrix that
-//! validation applies.
+//! Rule actions, typed directives, and static validity matrix (#34).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -21,36 +6,26 @@ use serde::{Deserialize, Serialize};
 use super::{ObjectType, RuleSetKind};
 use palisade_core::Uuid7;
 
-/// Defines a reference to an object that another epic owns, by its ID.
-macro_rules! reference {
-    ($(#[$meta:meta])* $name:ident) => {
+macro_rules! references {
+    ($($(#[$meta:meta])* $name:ident),* $(,)?) => {$(
         $(#[$meta])*
-        #[derive(
-            Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-            JsonSchema,
-        )]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
         #[serde(transparent)]
         pub struct $name(pub Uuid7);
 
         impl core::fmt::Display for $name {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                self.0.fmt(f)
-            }
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { self.0.fmt(f) }
         }
-    };
+    )*};
 }
 
-reference!(
+references!(
     /// The ID of an approval request template (#11).
-    RequestTemplateRef
-);
-reference!(
+    RequestTemplateRef,
     /// The ID of a containment profile (#14, #173).
-    ContainmentProfileRef
-);
-reference!(
+    ContainmentProfileRef,
     /// The ID of an access token profile for elevation (#12, #150).
-    TokenProfileRef
+    TokenProfileRef,
 );
 
 /// Limits on action options, enforced by validation.
@@ -63,10 +38,7 @@ pub mod limits {
     pub const MAX_REASON_PROMPT_CHARS: usize = 256;
 }
 
-/// The action of a rule (#34).
-///
-/// Each action is an object with a `type`, and its options as optional
-/// keys, so options can be added later without a breaking change.
+#[doc = "The action of a rule (#34).\n\nEach action is an object with a `type`, and its options as optional\nkeys, so options can be added later without a breaking change."]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
@@ -74,22 +46,15 @@ pub enum Action {
     Allow {},
     /// Block execution.
     Deny(DenyOptions),
-    /// Record the match without changing the outcome. A non-terminal
-    /// annotation, used for detection and tagging.
+    #[doc = "Record the match without changing the outcome. A non-terminal\nannotation, used for detection and tagging."]
     Audit {},
-    /// Permit execution inside a containment profile (#14). The engine only
-    /// carries the reference.
+    #[doc = "Permit execution inside a containment profile (#14). The engine only\ncarries the reference."]
     AllowContained(ContainmentDirective),
-    /// Permit execution with an elevated token (#12). The engine only
-    /// carries the directive.
+    #[doc = "Permit execution with an elevated token (#12). The engine only\ncarries the directive."]
     AllowElevated(ElevationDirective),
-    /// Mark the matching process as a trusted installer, updater or source
-    /// (#9, #114). This does not permit the process itself to run; an allow
-    /// rule decides that. The engine returns the directive.
+    #[doc = "Mark the matching process as a trusted installer, updater or source\n(#9, #114). This does not permit the process itself to run; an allow\nrule decides that. The engine returns the directive."]
     TrustSource(TrustSourceDirective),
-    /// Skip the object entirely: no decision is logged. Only for performance
-    /// exclusions, never for executables or drivers, and validation always
-    /// warns.
+    #[doc = "Skip the object entirely: no decision is logged. Only for performance\nexclusions, never for executables or drivers, and validation always\nwarns."]
     Ignore {},
     /// No opinion. A first-match model continues with the next rule (#35).
     Defer {},
@@ -122,29 +87,19 @@ impl Action {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DenyOptions {
-    /// Terminate already-running instances that match when the policy is
-    /// applied. Not valid for drivers or libraries.
+    #[doc = "Terminate already-running instances that match when the policy is\napplied. Not valid for drivers or libraries."]
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub kill_running: bool,
-    /// The end user may raise an approval request (#11). Needs a
-    /// notification, and is not valid in a mandatory rule set.
+    #[doc = "The end user may raise an approval request (#11). Needs a\nnotification, and is not valid in a mandatory rule set."]
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub allow_request: bool,
     /// The approval request template to use. Only with `allow_request`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_template: Option<RequestTemplateRef>,
-    /// Whether the rule blocks when its match tree is `Unknown` because a
-    /// fact is missing or cannot be trusted (#32, #35). `no_match`, the
-    /// default, means an unknown fact does not block; `match` makes the
-    /// deny fail closed.
+    #[doc = "Whether the rule blocks when its match tree is `Unknown` because a\nfact is missing or cannot be trusted (#32, #35). `no_match`, the\ndefault, means an unknown fact does not block; `match` makes the\ndeny fail closed."]
     #[serde(default, skip_serializing_if = "UnknownAs::is_no_match")]
     pub unknown_as: UnknownAs,
-    /// Whether a version fact that is not a version counts towards the
-    /// rule applying (#32, #35). With `match`, each version criterion on
-    /// such a fact is taken in whichever direction makes the deny apply,
-    /// also under `not`. The rest of the tree is evaluated as usual.
-    /// `no_match`, the default, leaves the criterion `Unknown`, which
-    /// `unknown_as` then decides.
+    #[doc = "Whether a version fact that is not a version counts towards the\nrule applying (#32, #35). With `match`, each version criterion on\nsuch a fact is taken in whichever direction makes the deny apply,\nalso under `not`. The rest of the tree is evaluated as usual.\n`no_match`, the default, leaves the criterion `Unknown`, which\n`unknown_as` then decides."]
     #[serde(default, skip_serializing_if = "UnknownAs::is_no_match")]
     pub on_unparseable: UnknownAs,
 }
@@ -182,10 +137,7 @@ pub struct ElevationDirective {
     pub token_profile: TokenProfileRef,
     /// When to elevate.
     pub condition: ElevationCondition,
-    /// If set, the user must give a reason, and this is the prompt shown:
-    /// one line of 1 to 256 characters, trimmed, with no control characters
-    /// (including tab and line breaks) and no bidirectional formatting
-    /// characters, so the prompt cannot be made to read differently.
+    #[doc = "If set, the user must give a reason, and this is the prompt shown:\none line of 1 to 256 characters, trimmed, with no control characters\n(including tab and line breaks) and no bidirectional formatting\ncharacters, so the prompt cannot be made to read differently."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 256))]
     pub reason_prompt: Option<String>,
@@ -229,14 +181,10 @@ impl ElevationAuth {
 pub struct TrustSourceDirective {
     /// Which writes are trusted.
     pub mode: TrustMode,
-    /// The folders whose new content becomes trusted: 1 to 32 absolute paths
-    /// (`C:\...`, `\\server\share\...`, or a known path variable such as
-    /// `%PROGRAMFILES%\...`), each at most 1024 bytes, written with `\`, and
-    /// unique (compared as the engine compares paths).
+    #[doc = "The folders whose new content becomes trusted: 1 to 32 absolute paths\n(`C:\\...`, `\\\\server\\share\\...`, or a known path variable such as\n`%PROGRAMFILES%\\...`), each at most 1024 bytes, written with `\\`, and\nunique (compared as the engine compares paths)."]
     #[schemars(length(min = 1, max = 32), inner(length(min = 1, max = 1024)))]
     pub scope_paths: Vec<String>,
-    /// Tag the files written with a persistent trust claim, so they stay
-    /// trusted after the process exits. Off by default.
+    #[doc = "Tag the files written with a persistent trust claim, so they stay\ntrusted after the process exits. Off by default."]
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub tag_output: bool,
 }
@@ -251,56 +199,34 @@ pub enum TrustMode {
     Chained,
 }
 
-/// Which action a rule has, without its options.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionKind {
-    /// `allow`.
-    Allow,
-    /// `deny`.
-    Deny,
-    /// `audit`.
-    Audit,
-    /// `allow_contained`.
-    AllowContained,
-    /// `allow_elevated`.
-    AllowElevated,
-    /// `trust_source`.
-    TrustSource,
-    /// `ignore`.
-    Ignore,
-    /// `defer`.
-    Defer,
+macro_rules! action_kinds {
+    ($($var:ident => $name:literal),* $(,)?) => {
+        /// Which action a rule has, without its options.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum ActionKind { $(#[doc = concat!("`", $name, "`.")] $var,)* }
+
+        impl ActionKind {
+            /// Every action, in declaration order.
+            pub const ALL: [Self; 8] = [$(Self::$var,)*];
+            const NAMES: [&'static str; 8] = [$($name,)*];
+            /// The `snake_case` name, as written in a document.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str { match self { $(Self::$var => $name,)* } }
+        }
+
+        impl core::fmt::Display for ActionKind {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(self.as_str()) }
+        }
+    };
 }
 
+action_kinds!(
+    Allow => "allow", Deny => "deny", Audit => "audit", AllowContained => "allow_contained",
+    AllowElevated => "allow_elevated", TrustSource => "trust_source", Ignore => "ignore", Defer => "defer",
+);
+
 impl ActionKind {
-    /// Every action, in declaration order.
-    pub const ALL: [Self; 8] = [
-        Self::Allow,
-        Self::Deny,
-        Self::Audit,
-        Self::AllowContained,
-        Self::AllowElevated,
-        Self::TrustSource,
-        Self::Ignore,
-        Self::Defer,
-    ];
-
-    /// The `snake_case` name, as written in a document.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Allow => "allow",
-            Self::Deny => "deny",
-            Self::Audit => "audit",
-            Self::AllowContained => "allow_contained",
-            Self::AllowElevated => "allow_elevated",
-            Self::TrustSource => "trust_source",
-            Self::Ignore => "ignore",
-            Self::Defer => "defer",
-        }
-    }
-
     /// The option keys this action accepts, besides `type`.
     #[must_use]
     pub const fn option_keys(self) -> &'static [&'static str] {
@@ -320,11 +246,6 @@ impl ActionKind {
     }
 
     /// Whether a matching rule with this action decides the outcome.
-    ///
-    /// `audit` rules are collected as annotations and `defer` rules have no
-    /// opinion. A `trust_source` rule only attaches its directive: whether
-    /// the process may run is decided by another rule (#114). How the
-    /// terminal rules are combined is #35.
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         !matches!(self, Self::Audit | Self::Defer | Self::TrustSource)
@@ -339,32 +260,13 @@ impl ActionKind {
         )
     }
 
-    /// Whether a rule with this action must identify the object (the
-    /// identity-anchor and weak-hash checks, ADR 0008): every action that
-    /// lets an object run, trusts it, or excludes it. A deny, an audit or
-    /// a defer only narrows or observes, so it may match broadly.
+    /// Whether a rule with this action requires an identity anchor (ADR 0008).
     #[must_use]
     pub const fn needs_identity(self) -> bool {
         self.permits() || matches!(self, Self::TrustSource | Self::Ignore)
     }
 
-    /// Whether the action may apply to an object type. Part of the static
-    /// validity matrix.
-    ///
-    /// - `allow_elevated`: executables, installers, scripts and control
-    ///   panel applets only. Only those start a process that can be given a
-    ///   token.
-    /// - `allow_contained`: not drivers or libraries. A driver runs in the
-    ///   kernel, and a library runs inside its host process, so neither can
-    ///   be contained on its own.
-    /// - `trust_source`: executables and installers only, the processes
-    ///   that install and update software.
-    /// - `ignore`: not executables or drivers. Whether a path is
-    ///   user-writable is only known at evaluation (#54), so an exclusion
-    ///   for code that starts a process or runs in the kernel is never
-    ///   accepted.
-    /// - Every other action applies to every type. Deny's `kill_running`
-    ///   option is checked by [`kill_running_valid_for`](Self::kill_running_valid_for).
+    /// Whether the action may apply to an object type.
     #[must_use]
     pub const fn valid_for_object_type(self, object_type: ObjectType) -> bool {
         use ObjectType as T;
@@ -380,18 +282,13 @@ impl ActionKind {
         }
     }
 
-    /// Whether deny's `kill_running` option may apply to an object type. A
-    /// driver or a library is not a process of its own, so there is nothing
-    /// to terminate.
+    /// Whether deny's `kill_running` option may apply to an object type.
     #[must_use]
     pub const fn kill_running_valid_for(object_type: ObjectType) -> bool {
         !matches!(object_type, ObjectType::Driver | ObjectType::Library)
     }
 
-    /// Whether the action may appear in a rule set of this kind. Part of the
-    /// static validity matrix. `audit` and `defer` are valid everywhere;
-    /// `mixed` accepts every action. A mandatory rule set must also deny
-    /// (ADR 0004).
+    /// Whether the action may appear in a rule set of this kind.
     #[must_use]
     pub const fn valid_in_rule_set(self, kind: RuleSetKind) -> bool {
         use RuleSetKind as K;
@@ -407,31 +304,14 @@ impl ActionKind {
     }
 }
 
-impl core::fmt::Display for ActionKind {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Reads an [`Action`] key by key, as a derived struct reader does.
-///
-/// The derived reader for an internally tagged enum buffers the whole map
-/// before it looks at the keys. That accepts a sequence (`["deny"]`, read as
-/// its first item), takes the tag by variant index (`type: 1` as `deny`),
-/// and reports an unknown key only after the map is read, without that
-/// key's location. This reader checks each key as it reads it: a key that
-/// no action has, or one that the action named by an earlier `type` does
-/// not have, is reported at the key. A key that comes before `type` and
-/// turns out not to belong to the action is reported at the action.
 impl<'de> Deserialize<'de> for Action {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(de::ActionVisitor)
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_map(de::ActionVisitor)
     }
 }
 
 mod de {
     use core::fmt;
-
     use serde::Deserialize;
     use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
 
@@ -441,96 +321,71 @@ mod de {
         TrustMode, TrustSourceDirective, UnknownAs,
     };
 
-    /// Every key any action has.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Key {
-        Type,
-        KillRunning,
-        AllowRequest,
-        RequestTemplate,
-        ProfileId,
-        TokenProfile,
-        Condition,
-        ReasonPrompt,
-        Auth,
-        Mode,
-        ScopePaths,
-        TagOutput,
-        UnknownAs,
-        OnUnparseable,
+    macro_rules! action_keys {
+        ($(($var:ident, $name:literal, $field:ident : $ty:ty, $reader:ident)),* $(,)?) => {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum Key { Type, $($var,)* }
+            const KEYS: &[(&str, Key)] = &[("type", Key::Type), $(($name, Key::$var),)*];
+            const KEY_NAMES: &[&str] = &["type", $($name,)*];
+            #[derive(Default)]
+            struct Options { $($field: Option<$ty>,)* }
+            impl Options {
+                fn read_key<'de, A: MapAccess<'de>>(&mut self, key: Key, map: &mut A, kind: &mut Option<ActionKind>) -> Result<(), A::Error> {
+                    match key {
+                        Key::Type => *kind = Some(map.next_value::<Kind>()?.0),
+                        $(Key::$var => $reader(map, &mut self.$field)?,)*
+                    }
+                    Ok(())
+                }
+            }
+        };
     }
 
-    const KEYS: [(&str, Key); 14] = [
-        ("type", Key::Type),
-        ("kill_running", Key::KillRunning),
-        ("allow_request", Key::AllowRequest),
-        ("request_template", Key::RequestTemplate),
-        ("profile_id", Key::ProfileId),
-        ("token_profile", Key::TokenProfile),
-        ("condition", Key::Condition),
-        ("reason_prompt", Key::ReasonPrompt),
-        ("auth", Key::Auth),
-        ("mode", Key::Mode),
-        ("scope_paths", Key::ScopePaths),
-        ("tag_output", Key::TagOutput),
-        ("unknown_as", Key::UnknownAs),
-        ("on_unparseable", Key::OnUnparseable),
-    ];
-
-    const KEY_NAMES: [&str; 14] = [
-        "type",
-        "kill_running",
-        "allow_request",
-        "request_template",
-        "profile_id",
-        "token_profile",
-        "condition",
-        "reason_prompt",
-        "auth",
-        "mode",
-        "scope_paths",
-        "tag_output",
-        "unknown_as",
-        "on_unparseable",
-    ];
+    action_keys!(
+        (KillRunning, "kill_running", kill_running: bool, read),
+        (AllowRequest, "allow_request", allow_request: bool, read),
+        (RequestTemplate, "request_template", request_template: RequestTemplateRef, read_nullable),
+        (ProfileId, "profile_id", profile_id: ContainmentProfileRef, read),
+        (TokenProfile, "token_profile", token_profile: TokenProfileRef, read),
+        (Condition, "condition", condition: ElevationCondition, read),
+        (ReasonPrompt, "reason_prompt", reason_prompt: String, read_nullable),
+        (Auth, "auth", auth: ElevationAuth, read),
+        (Mode, "mode", mode: TrustMode, read),
+        (ScopePaths, "scope_paths", scope_paths: Vec<String>, read),
+        (TagOutput, "tag_output", tag_output: bool, read),
+        (UnknownAs, "unknown_as", unknown_as: UnknownAs, read),
+        (OnUnparseable, "on_unparseable", on_unparseable: UnknownAs, read),
+    );
 
     impl Key {
         fn name(self) -> &'static str {
             KEYS.iter()
                 .find(|(_, k)| *k == self)
-                .map_or("?", |(name, _)| name)
+                .map_or("?", |(n, _)| n)
         }
-
         fn belongs_to(self, kind: ActionKind) -> bool {
             self == Self::Type || kind.option_keys().contains(&self.name())
         }
     }
 
-    /// Reads a key, and rejects it at once if the action is already known
-    /// and does not have it.
     struct KeySeed(Option<ActionKind>);
-
     impl<'de> DeserializeSeed<'de> for KeySeed {
         type Value = Key;
-
         fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Key, D::Error> {
             d.deserialize_identifier(self)
         }
     }
-
     impl Visitor<'_> for KeySeed {
         type Value = Key;
-
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("an action key")
         }
-
         fn visit_str<E: de::Error>(self, v: &str) -> Result<Key, E> {
             let key = KEYS
                 .iter()
-                .find(|(name, _)| *name == v)
+                .find(|(n, _)| *n == v)
                 .map(|(_, k)| *k)
-                .ok_or_else(|| E::unknown_field(v, &KEY_NAMES))?;
+                .ok_or_else(|| E::unknown_field(v, KEY_NAMES))?;
             match self.0 {
                 Some(kind) if !key.belongs_to(kind) => Err(unknown_for(v, kind)),
                 _ => Ok(key),
@@ -545,21 +400,18 @@ mod de {
                 "unknown field `{key}`: action `{kind}` takes no options"
             ))
         } else {
+            let expected = options
+                .iter()
+                .map(|o| format!("`{o}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
             E::custom(format_args!(
-                "unknown field `{key}` for action `{kind}`, expected one of {}",
-                options
-                    .iter()
-                    .map(|o| format!("`{o}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "unknown field `{key}` for action `{kind}`, expected one of {expected}"
             ))
         }
     }
 
-    /// The action name. Read only from a string: serde's derived
-    /// identifiers also accept an integer as a variant index.
     struct Kind(ActionKind);
-
     impl<'de> Deserialize<'de> for Kind {
         fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
             struct Name;
@@ -569,106 +421,51 @@ mod de {
                     f.write_str("the name of an action")
                 }
                 fn visit_str<E: de::Error>(self, v: &str) -> Result<Kind, E> {
-                    const NAMES: [&str; 8] = [
-                        "allow",
-                        "deny",
-                        "audit",
-                        "allow_contained",
-                        "allow_elevated",
-                        "trust_source",
-                        "ignore",
-                        "defer",
-                    ];
                     ActionKind::ALL
                         .into_iter()
                         .find(|k| k.as_str() == v)
                         .map(Kind)
-                        .ok_or_else(|| E::unknown_variant(v, &NAMES))
+                        .ok_or_else(|| E::unknown_variant(v, &ActionKind::NAMES))
                 }
             }
             d.deserialize_str(Name)
         }
     }
 
-    /// Every option read so far.
-    #[derive(Default)]
-    struct Options {
-        kill_running: Option<bool>,
-        allow_request: Option<bool>,
-        request_template: Option<RequestTemplateRef>,
-        profile_id: Option<ContainmentProfileRef>,
-        token_profile: Option<TokenProfileRef>,
-        condition: Option<ElevationCondition>,
-        reason_prompt: Option<String>,
-        auth: Option<ElevationAuth>,
-        mode: Option<TrustMode>,
-        scope_paths: Option<Vec<String>>,
-        tag_output: Option<bool>,
-        unknown_as: Option<UnknownAs>,
-        on_unparseable: Option<UnknownAs>,
-    }
-
-    /// Reads the value of a key that has no default into its slot.
     fn read<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
-        map: &mut A,
+        m: &mut A,
         slot: &mut Option<T>,
     ) -> Result<(), A::Error> {
-        *slot = Some(map.next_value()?);
+        *slot = Some(m.next_value()?);
         Ok(())
     }
-
-    /// Reads the value of an optional key, where `null` means unset, as it
-    /// does for the derived readers and in the schema.
     fn read_nullable<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
-        map: &mut A,
+        m: &mut A,
         slot: &mut Option<T>,
     ) -> Result<(), A::Error> {
-        *slot = map.next_value()?;
+        *slot = m.next_value()?;
         Ok(())
     }
-
     fn required<T, E: de::Error>(value: Option<T>, key: &'static str) -> Result<T, E> {
         value.ok_or_else(|| E::missing_field(key))
     }
 
     pub(super) struct ActionVisitor;
-
     impl<'de> Visitor<'de> for ActionVisitor {
         type Value = Action;
-
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("a map with a `type` key naming the action")
         }
-
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Action, A::Error> {
-            let mut kind: Option<ActionKind> = None;
-            let mut seen: Vec<Key> = Vec::new();
-            let mut o = Options::default();
+            let (mut kind, mut seen, mut o) = (None, Vec::new(), Options::default());
             while let Some(key) = map.next_key_seed(KeySeed(kind))? {
                 if seen.contains(&key) {
                     return Err(de::Error::duplicate_field(key.name()));
                 }
                 seen.push(key);
-                let m = &mut map;
-                match key {
-                    Key::Type => kind = Some(m.next_value::<Kind>()?.0),
-                    Key::KillRunning => read(m, &mut o.kill_running)?,
-                    Key::AllowRequest => read(m, &mut o.allow_request)?,
-                    Key::RequestTemplate => read_nullable(m, &mut o.request_template)?,
-                    Key::ProfileId => read(m, &mut o.profile_id)?,
-                    Key::TokenProfile => read(m, &mut o.token_profile)?,
-                    Key::Condition => read(m, &mut o.condition)?,
-                    Key::ReasonPrompt => read_nullable(m, &mut o.reason_prompt)?,
-                    Key::Auth => read(m, &mut o.auth)?,
-                    Key::Mode => read(m, &mut o.mode)?,
-                    Key::ScopePaths => read(m, &mut o.scope_paths)?,
-                    Key::TagOutput => read(m, &mut o.tag_output)?,
-                    Key::UnknownAs => read(m, &mut o.unknown_as)?,
-                    Key::OnUnparseable => read(m, &mut o.on_unparseable)?,
-                }
+                o.read_key(key, &mut map, &mut kind)?;
             }
             let kind = kind.ok_or_else(|| de::Error::missing_field("type"))?;
-            // Keys read before `type` could not be checked as they came.
             if let Some(key) = seen.iter().find(|k| !k.belongs_to(kind)) {
                 return Err(unknown_for(key.name(), kind));
             }

@@ -1,104 +1,56 @@
-//! Evaluating a whole match tree (#33).
+//! Match tree compilation and Kleene three-valued evaluation (#33).
 //!
-//! A [`Match`] is compiled once, when the policy is loaded, into a
-//! [`CompiledMatch`]: an arena of nodes with every criterion compiled
-//! ([`CompiledCriterion`]). Compiling checks the limits that validation
-//! checks ([`crate::model::limits`]), so a compiled tree is always within
-//! them, and evaluation needs no recursion limit of its own.
-//!
-//! # Three-valued logic
-//!
-//! A tree evaluates to a [`Tri`] with Kleene logic:
-//!
-//! - `all` is `NoMatch` if any child is `NoMatch`, else `Unknown` if any
-//!   child is `Unknown`, else `Match`.
-//! - `any` is `Match` if any child is `Match`, else `Unknown` if any child
-//!   is `Unknown`, else `NoMatch`.
-//! - `not` swaps `Match` and `NoMatch`, and keeps `Unknown`.
-//!
-//! `all` stops at the first `NoMatch` and `any` at the first `Match`. Both
-//! operations are commutative, so the order of children never changes the
-//! result, and a later version may reorder them by cost (#42). The notes of
-//! an evaluation only come from the criteria that were evaluated, so they
-//! can depend on the order.
-//!
-//! # Rule level
-//!
-//! [`TreeEvaluation::matches`] decides whether the rule matches: only
-//! `Match` does. `Unknown` counts as no match for every action. For an allow
-//! rule that fails closed: an unknown fact never allows. For a deny rule it
-//! means the rule does not apply, so an unknown fact does not block either;
-//! that is the default (`no_match`) that #32 sets for deny rules.
-//!
-//! A deny rule can change both halves (#35). `unknown_as: match` makes it
-//! apply on `Unknown` as well, which the pipeline in [`crate::evaluate`]
-//! checks. `on_unparseable: match` is applied here, by
-//! [`CompiledMatch::eval_with`] and [`Unparseable::FavourMatch`]: a
-//! criterion that is `Unknown` only because its version fact is not a
-//! version becomes `Match` where the tree would match with it, and
-//! `NoMatch` under an odd number of `not` nodes. So it always counts
-//! towards the deny applying, and the rest of the tree is evaluated as
-//! usual.
-//!
-//! A criterion marked `safety_critical` in a mandatory blocklist works the
-//! same way for any unknown fact ([`CompiledMatch::eval_mandatory`]), so the
-//! shipped blocklists block an object whose facts are missing rather than
-//! let it through (#32, #87).
+//! [`CompiledMatch`] flattens a [`Match`] into a bounded node arena so evaluation requires no
+//! recursion limit. `all` short-circuits on `NoMatch`, `any` on `Match`, and `not` swaps them
+//! while preserving `Unknown`. Deny rules may enable [`Unparseable::FavourMatch`] and mandatory
+//! denies fail closed on `safety_critical` criteria via [`CompiledMatch::eval_mandatory`].
+
+use std::collections::BTreeMap;
 
 use crate::facts::ObjectFacts;
-use crate::model::Match;
 use crate::model::limits::{MAX_CRITERIA_PER_RULE, MAX_TREE_DEPTH};
+use crate::model::{CaseSensitivityFamily, Match};
 use crate::ops::{CompileError, CompiledCriterion, EvalContext, Note, Notes, Tri};
+use crate::scope::ScopeLibrary;
 
-/// A match tree ready to be evaluated. Build one with
-/// [`CompiledMatch::compile`].
+/// Compiled arena representation of a [`Match`] tree.
 #[derive(Clone, Debug)]
 pub struct CompiledMatch {
-    /// Every node; the root is the last.
     nodes: Vec<Node>,
-    /// The children of `all` and `any` nodes, as indices into `nodes`.
     children: Vec<u32>,
-    /// The compiled criteria, in document order.
     leaves: Vec<CompiledCriterion>,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Node {
-    /// `children[start..start + len]`.
     All { start: u32, len: u32 },
-    /// `children[start..start + len]`.
     Any { start: u32, len: u32 },
-    /// The node at this index.
     Not(u32),
-    /// The leaf at this index.
     Leaf(u32),
 }
 
-/// Why a tree could not be compiled.
+/// Error produced when compiling a [`Match`] tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TreeError {
-    /// The tree is nested more deeply than [`MAX_TREE_DEPTH`].
+    /// Tree depth exceeds [`MAX_TREE_DEPTH`].
     TooDeep,
-    /// The tree holds more than [`MAX_CRITERIA_PER_RULE`] criteria.
+    /// Criterion count exceeds [`MAX_CRITERIA_PER_RULE`].
     TooManyCriteria,
-    /// An `all` or `any` node has no children. `pointer` is relative to the
-    /// tree's root, such as `/all/1/any`.
+    /// An `all` or `any` group has no children.
     EmptyGroup {
-        /// Where the group is, relative to the root.
+        /// JSON Pointer relative to the tree root.
         pointer: String,
     },
-    /// The tree still holds a library reference, which the hierarchy
-    /// resolves before evaluation (#37). `pointer` is relative to the root.
+    /// Tree still contains an unresolved library reference (#37).
     UnresolvedRef {
-        /// Where the reference is, relative to the root.
+        /// JSON Pointer relative to the tree root.
         pointer: String,
     },
-    /// A criterion did not compile. `pointer` is relative to the tree's
-    /// root, such as `/all/0/criterion`.
+    /// One criterion failed to compile.
     Criterion {
-        /// Where the criterion is, relative to the root.
+        /// JSON Pointer relative to the tree root.
         pointer: String,
-        /// What is wrong with it.
+        /// Criterion compilation errors.
         errors: Vec<CompileError>,
     },
 }
@@ -138,31 +90,27 @@ impl core::fmt::Display for TreeError {
 
 impl std::error::Error for TreeError {}
 
-/// How a criterion whose version fact is not a version is read (#32, #35).
+/// How criteria with unparseable version facts are interpreted (#32, #35).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Unparseable {
-    /// It is `Unknown`, like any other fact that cannot be trusted. The
-    /// default, and the only choice for a rule that is not a deny.
+    /// Treat unparseable versions as `Unknown` (default).
     #[default]
     Unknown,
-    /// It counts towards the tree matching: `Match`, or `NoMatch` under an
-    /// odd number of `not` nodes. A deny rule's `on_unparseable: match`.
+    /// Favour matching (`Match`, or `NoMatch` under odd `not` depth) for deny `on_unparseable: match`.
     FavourMatch,
 }
 
-/// The result of evaluating a tree.
+/// Result and diagnostic notes of evaluating a [`CompiledMatch`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TreeEvaluation {
-    /// The three-valued result.
+    /// Three-valued evaluation result.
     pub result: Tri,
-    /// What the evaluated criteria noticed.
+    /// Diagnostic notes collected from evaluated criteria.
     pub notes: Notes,
 }
 
 impl TreeEvaluation {
-    /// Whether the rule matches: only `Match` does. `Unknown` is no match
-    /// for every action, so an allow rule does not allow and a deny rule
-    /// does not block (see the module docs).
+    /// Returns `true` iff `self.result == Tri::Match`.
     #[must_use]
     pub fn matches(&self) -> bool {
         self.result == Tri::Match
@@ -170,26 +118,23 @@ impl TreeEvaluation {
 }
 
 impl CompiledMatch {
-    /// Compiles a tree. Validation compiles every rule's tree, so the tree
-    /// of a validated policy always compiles.
+    /// Compiles `tree` with default case-sensitivity settings.
     ///
     /// # Errors
     ///
-    /// Returns every problem: the limits first, and if the tree is within
-    /// them, each empty group and each criterion that does not compile.
+    /// Returns limit violations, empty groups, unresolved refs, or criterion compile errors.
     pub fn compile(tree: &Match) -> Result<Self, Vec<TreeError>> {
-        Self::compile_with_case_defaults(tree, &std::collections::BTreeMap::new())
+        Self::compile_with_case_defaults(tree, &BTreeMap::new())
     }
 
-    /// Compiles a tree using `defaults` for any criterion whose own
-    /// `case_sensitive` is unset (#328).
+    /// Compiles `tree` applying `defaults` when criterion `case_sensitive` is unset (#328).
     ///
     /// # Errors
     ///
     /// As [`compile`](Self::compile).
     pub fn compile_with_case_defaults(
         tree: &Match,
-        defaults: &std::collections::BTreeMap<crate::model::CaseSensitivityFamily, bool>,
+        defaults: &BTreeMap<CaseSensitivityFamily, bool>,
     ) -> Result<Self, Vec<TreeError>> {
         let mut errors = Vec::new();
         if tree.depth() > MAX_TREE_DEPTH {
@@ -206,7 +151,6 @@ impl CompiledMatch {
             children: Vec::new(),
             leaves: Vec::new(),
         };
-        // The depth was checked, so this recursion is bounded.
         out.add(tree, String::new(), defaults, &mut errors);
         if errors.is_empty() {
             Ok(out)
@@ -215,26 +159,18 @@ impl CompiledMatch {
         }
     }
 
-    /// Adds `node` and everything below it, and returns its index.
     fn add(
         &mut self,
         node: &Match,
         pointer: String,
-        defaults: &std::collections::BTreeMap<crate::model::CaseSensitivityFamily, bool>,
+        defaults: &BTreeMap<CaseSensitivityFamily, bool>,
         errors: &mut Vec<TreeError>,
     ) -> u32 {
         let entry = match node {
             Match::All(items) | Match::Any(items) => {
-                let key = if matches!(node, Match::All(_)) {
-                    "all"
-                } else {
-                    "any"
-                };
-                // An empty `all` at the root matches every object: the match
-                // of a `catch_all` rule. Validation rejects it on any other
-                // rule (#329); below the root it is always an error.
-                let catch_all_root = pointer.is_empty() && matches!(node, Match::All(_));
-                if items.is_empty() && !catch_all_root {
+                let is_all = matches!(node, Match::All(_));
+                let key = if is_all { "all" } else { "any" };
+                if items.is_empty() && !(pointer.is_empty() && is_all) {
                     errors.push(TreeError::EmptyGroup {
                         pointer: format!("{pointer}/{key}"),
                     });
@@ -242,22 +178,17 @@ impl CompiledMatch {
                 let ids: Vec<u32> = items
                     .iter()
                     .enumerate()
-                    .map(|(i, child)| {
-                        self.add(child, format!("{pointer}/{key}/{i}"), defaults, errors)
-                    })
+                    .map(|(i, c)| self.add(c, format!("{pointer}/{key}/{i}"), defaults, errors))
                     .collect();
-                let start = index(self.children.len());
-                let len = index(ids.len());
+                let (start, len) = (index(self.children.len()), index(ids.len()));
                 self.children.extend(ids);
-                if matches!(node, Match::All(_)) {
+                if is_all {
                     Node::All { start, len }
                 } else {
                     Node::Any { start, len }
                 }
             }
-            Match::Not(child) => {
-                Node::Not(self.add(child, format!("{pointer}/not"), defaults, errors))
-            }
+            Match::Not(c) => Node::Not(self.add(c, format!("{pointer}/not"), defaults, errors)),
             Match::Ref(_) => {
                 errors.push(TreeError::UnresolvedRef {
                     pointer: format!("{pointer}/ref"),
@@ -282,55 +213,50 @@ impl CompiledMatch {
         index(self.nodes.len() - 1)
     }
 
-    /// The compiled criteria, in document order.
+    /// Returns compiled criteria in document order.
     #[must_use]
     pub fn criteria(&self) -> &[CompiledCriterion] {
         &self.leaves
     }
 
-    /// Compiles `tree` and binds its library hash sets (#368) from `sets`.
+    /// Compiles `tree` and binds library hash sets from `sets` (#368).
     ///
     /// # Errors
     ///
     /// As [`compile`](Self::compile).
-    pub fn compile_with(
-        tree: &Match,
-        sets: &dyn crate::scope::ScopeLibrary,
-    ) -> Result<Self, Vec<TreeError>> {
-        Self::compile_with_defaults(tree, sets, &std::collections::BTreeMap::new())
+    pub fn compile_with(tree: &Match, sets: &dyn ScopeLibrary) -> Result<Self, Vec<TreeError>> {
+        Self::compile_with_defaults(tree, sets, &BTreeMap::new())
     }
 
-    /// Compiles `tree` with `defaults` and binds its library hash sets (#368, #328).
+    /// Compiles `tree` with `defaults` and binds library hash sets from `sets` (#368, #328).
     ///
     /// # Errors
     ///
     /// As [`compile`](Self::compile).
     pub fn compile_with_defaults(
         tree: &Match,
-        sets: &dyn crate::scope::ScopeLibrary,
-        defaults: &std::collections::BTreeMap<crate::model::CaseSensitivityFamily, bool>,
+        sets: &dyn ScopeLibrary,
+        defaults: &BTreeMap<CaseSensitivityFamily, bool>,
     ) -> Result<Self, Vec<TreeError>> {
         let mut out = Self::compile_with_case_defaults(tree, defaults)?;
         out.bind_sets(sets);
         Ok(out)
     }
 
-    /// Binds every library hash set criterion (#368) from `sets`.
-    pub fn bind_sets(&mut self, sets: &dyn crate::scope::ScopeLibrary) {
+    /// Binds every library hash-set criterion from `sets` (#368).
+    pub fn bind_sets(&mut self, sets: &dyn ScopeLibrary) {
         for leaf in &mut self.leaves {
             leaf.bind_set(sets);
         }
     }
 
-    /// Evaluates the tree against one object's facts and the context.
+    /// Evaluates the tree against `facts` and `ctx`.
     #[must_use]
     pub fn eval(&self, facts: &ObjectFacts, ctx: &EvalContext<'_>) -> TreeEvaluation {
         self.eval_with(facts, ctx, Unparseable::Unknown)
     }
 
-    /// Evaluates the tree, reading criteria on unparseable versions as
-    /// `unparseable` says. With [`Unparseable::Unknown`] this is
-    /// [`eval`](Self::eval).
+    /// Evaluates the tree using `unparseable` for unparseable version facts.
     #[must_use]
     pub fn eval_with(
         &self,
@@ -341,10 +267,7 @@ impl CompiledMatch {
         self.eval_full(facts, ctx, unparseable, false)
     }
 
-    /// Evaluates the tree of a mandatory deny: as [`eval_with`](Self::eval_with),
-    /// and each `safety_critical` criterion that is `Unknown` counts towards
-    /// the deny applying (`Match`, or `NoMatch` under an odd number of `not`
-    /// nodes), so the shipped blocklists fail closed (#32, #87).
+    /// Evaluates a mandatory-deny tree, failing closed on unknown `safety_critical` criteria (#32, #87).
     #[must_use]
     pub fn eval_mandatory(
         &self,
@@ -369,16 +292,13 @@ impl CompiledMatch {
             safety_critical,
             notes: Notes::default(),
         };
-        let root = index(self.nodes.len() - 1);
-        let result = self.eval_node(root, false, &mut eval);
+        let result = self.eval_node(index(self.nodes.len() - 1), false, &mut eval);
         TreeEvaluation {
             result,
             notes: eval.notes,
         }
     }
 
-    /// Evaluates one node. `negated` is whether an odd number of `not`
-    /// nodes are above it.
     fn eval_node(&self, id: u32, negated: bool, eval: &mut Eval<'_, '_>) -> Tri {
         match self.nodes[id as usize] {
             Node::All { start, len } => {
@@ -404,25 +324,16 @@ impl CompiledMatch {
             Node::Not(child) => self.eval_node(child, !negated, eval).not(),
             Node::Leaf(leaf) => {
                 let criterion = &self.leaves[leaf as usize];
-                let evaluation = criterion.eval_under(eval.facts, eval.ctx, negated);
-                eval.notes.extend(evaluation.notes);
-                if evaluation.result == Tri::Unknown
-                    && eval.safety_critical
-                    && criterion.safety_critical()
-                {
-                    // A safety-critical criterion of a mandatory deny fails
-                    // closed: whatever made it unknown, it counts towards
-                    // the deny applying.
-                    Tri::from_bool(!negated)
-                } else if evaluation.result == Tri::Unknown
-                    && eval.unparseable == Unparseable::FavourMatch
-                    && evaluation.notes.contains(Note::VersionUnparseable)
-                {
-                    // Each criterion tests one fact, so this `Unknown` comes
-                    // from the unparseable version and nothing else.
+                let e = criterion.eval_under(eval.facts, eval.ctx, negated);
+                eval.notes.extend(e.notes);
+                let favour = e.result == Tri::Unknown
+                    && ((eval.safety_critical && criterion.safety_critical())
+                        || (eval.unparseable == Unparseable::FavourMatch
+                            && e.notes.contains(Note::VersionUnparseable)));
+                if favour {
                     Tri::from_bool(!negated)
                 } else {
-                    evaluation.result
+                    e.result
                 }
             }
         }
@@ -433,21 +344,16 @@ impl CompiledMatch {
     }
 }
 
-/// The inputs of one evaluation, and the notes gathered so far.
 struct Eval<'f, 'c> {
     facts: &'f ObjectFacts,
     ctx: &'f EvalContext<'c>,
     unparseable: Unparseable,
-    /// Whether `safety_critical` criteria fail closed: only in a mandatory
-    /// deny.
     safety_critical: bool,
     notes: Notes,
 }
 
-/// The number of criteria in a tree, counted without recursion.
 fn leaf_count(tree: &Match) -> usize {
-    let mut count = 0usize;
-    let mut stack = vec![tree];
+    let (mut count, mut stack) = (0usize, vec![tree]);
     while let Some(node) = stack.pop() {
         if matches!(node, Match::Criterion(_)) {
             count += 1;
@@ -457,7 +363,6 @@ fn leaf_count(tree: &Match) -> usize {
     count
 }
 
-/// An arena index. The limits keep every tree far below `u32::MAX` nodes.
 fn index(i: usize) -> u32 {
     u32::try_from(i).unwrap_or(u32::MAX)
 }

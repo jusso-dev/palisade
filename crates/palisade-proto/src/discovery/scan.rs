@@ -1,31 +1,4 @@
-//! Offline baseline import (#73): the inventory an offline scan of an
-//! air-gapped machine produces.
-//!
-//! `pal scan` writes the inventory as JSON or as a signed and compressed
-//! [archive] containing that same `palisade.offline-scan.v1` document:
-//!
-//! ```json
-//! {
-//!   "schema": "palisade.offline-scan.v1",
-//!   "scanned_at": "2026-11-24T03:15:22Z",
-//!   "device": { "name": "LAB-07", "os": "...", "os_build": "26100.2314" },
-//!   "entries": [
-//!     { "path": "C:\\Program Files\\Example\\app.exe",
-//!       "sha256": "<64 hex>",
-//!       "identity": { "schema": "fileid.v1", ... } }
-//!   ]
-//! }
-//! ```
-//!
-//! `identity` is optional: the content part of the file's `fileid.v1`
-//! record, as the file repository stores it (#64), and must name the same
-//! SHA-256 as the entry. An entry without `path` or `sha256` is rejected
-//! and the rest are read; unknown members refuse the file.
-//!
-//! An archive signature verifies the transferred bytes. File identities are
-//! still reported observations, even when an operator pins the scan key. The
-//! server never takes a signer from them (see `palisade_server::discovery`).
-//! Every entry is [`Action::Observed`]: a scan sees files, not runs.
+//! Offline baseline import (#73): the inventory an offline scan of an air-gapped machine produces.
 
 pub mod archive;
 
@@ -40,8 +13,6 @@ use crate::events::{Sha256Hex, Timestamp};
 
 /// The `schema` of an offline scan.
 pub const SCAN_SCHEMA: &str = "palisade.offline-scan.v1";
-
-/// Maximum roles listed on a scanned device.
 const MAX_DEVICE_ROLES: usize = 64;
 
 /// A user-writable directory discovered by an offline scan (#54, #73).
@@ -70,7 +41,7 @@ pub struct ScanDevice {
     /// Server or workstation roles recorded for the device.
     #[serde(default)]
     pub roles: Vec<String>,
-    /// The CPU architecture, when recorded (for example `x64` or `arm64`).
+    /// The CPU architecture, when recorded.
     #[serde(default)]
     pub arch: Option<String>,
 }
@@ -78,8 +49,6 @@ pub struct ScanDevice {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
-    // Optional here so that an entry without one is a rejected entry, not
-    // a refused file.
     #[serde(default)]
     path: Option<String>,
     #[serde(default)]
@@ -154,20 +123,11 @@ fn entry(e: Entry, device: &str, at: Timestamp) -> Result<DiscoveryItem, String>
 }
 
 /// Imports an offline scan.
-///
-/// # Errors
-///
-/// [`ImportError`] when the upload is too large, is not this format, or
-/// names no device or time.
 pub fn import(data: &[u8], limits: Limits) -> Result<Scan, ImportError> {
     import_with_key(data, limits, None)
 }
 
 /// Imports either form, requiring a signed archive when a public-key pin is supplied.
-///
-/// # Errors
-///
-/// Refuses a mismatched pin, invalid signature, malformed input or oversized upload.
 pub fn import_with_key(
     data: &[u8],
     limits: Limits,
@@ -227,39 +187,35 @@ pub fn import_with_key(
             Err(e) => out.reject(&limits, at, e),
         }
     }
+    let opt_bound =
+        |field, s: Option<&str>, max| s.and_then(|v| bounded(field, v, max).ok().flatten());
     for program in f.programs.into_iter().take(limits.max_items) {
         let Ok(Some(prog_name)) = bounded("program.name", &program.name, MAX_NAME_CHARS) else {
             continue;
         };
-        let device_name = program
-            .device_name
-            .as_deref()
-            .and_then(|d| {
-                bounded("program.device_name", d, MAX_NAME_CHARS)
-                    .ok()
-                    .flatten()
-            })
-            .or_else(|| Some(name.clone()));
-        let version = program
-            .version
-            .as_deref()
-            .and_then(|v| bounded("program.version", v, MAX_NAME_CHARS).ok().flatten());
-        let publisher = program.publisher.as_deref().and_then(|p| {
-            bounded("program.publisher", p, MAX_NAME_CHARS)
-                .ok()
-                .flatten()
-        });
-        let install_location = program.install_location.as_deref().and_then(|l| {
-            bounded("program.install_location", l, MAX_PATH_CHARS)
-                .ok()
-                .flatten()
-        });
         out.programs.push(InstalledProgram {
-            device_name,
+            device_name: opt_bound(
+                "program.device_name",
+                program.device_name.as_deref(),
+                MAX_NAME_CHARS,
+            )
+            .or_else(|| Some(name.clone())),
             name: prog_name,
-            version,
-            publisher,
-            install_location,
+            version: opt_bound(
+                "program.version",
+                program.version.as_deref(),
+                MAX_NAME_CHARS,
+            ),
+            publisher: opt_bound(
+                "program.publisher",
+                program.publisher.as_deref(),
+                MAX_NAME_CHARS,
+            ),
+            install_location: opt_bound(
+                "program.install_location",
+                program.install_location.as_deref(),
+                MAX_PATH_CHARS,
+            ),
         });
     }
     let mut writable_paths = Vec::with_capacity(f.writable_paths.len().min(limits.max_items));
@@ -289,13 +245,11 @@ pub fn import_with_key(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::indexing_slicing)]
-
     use super::*;
 
     fn sha(c: char) -> String {
         c.to_string().repeat(64)
     }
-
     fn scan(entries: &str) -> String {
         format!(
             r#"{{"schema":"{SCAN_SCHEMA}","scanned_at":"2026-11-24T03:15:22Z","device":{{"name":"LAB-07","os_build":"26100"}},"entries":[{entries}]}}"#
@@ -303,58 +257,71 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_imports_as_observed_items() {
+    fn imports_valid_and_rejects_bad_entries_and_files() {
         let s = scan(&format!(
-            r#"{{"path":"C:\\a.exe","sha256":"{a}","identity":{{"schema":"fileid.v1","content_sha256":"{a}"}}}},
-               {{"path":"C:\\b.exe","sha256":"{b}"}}"#,
+            r#"{{"path":"C:\\a.exe","sha256":"{a}","identity":{{"schema":"fileid.v1","content_sha256":"{a}"}}}},{{"path":"C:\\b.exe","sha256":"{b}"}}"#,
             a = sha('a'),
             b = sha('B'),
         ));
         let r = import(s.as_bytes(), Limits::DEFAULT).unwrap();
-        assert_eq!(r.device.name, "LAB-07");
-        assert_eq!(r.device.os_build.as_deref(), Some("26100"));
-        let o = &r.outcome;
-        assert!(o.rejected.is_empty(), "{:?}", o.rejected);
-        assert_eq!(o.items.len(), 2);
-        assert_eq!(o.items[0].source, DiscoverySource::OfflineScan);
-        assert_eq!(o.items[0].action, Action::Observed);
-        assert!(o.items[0].identity.is_some());
-        assert_eq!(o.items[1].sha256.unwrap().to_string(), "b".repeat(64));
-        assert!(o.items.iter().all(|i| i.identity_partial));
-    }
+        assert_eq!(
+            (r.device.name.as_str(), r.device.os_build.as_deref()),
+            ("LAB-07", Some("26100"))
+        );
+        assert!(
+            r.outcome.rejected.is_empty()
+                && r.outcome.items.len() == 2
+                && r.outcome.items.iter().all(|i| i.identity_partial)
+        );
+        assert_eq!(
+            (
+                r.outcome.items[0].source,
+                r.outcome.items[0].action,
+                r.outcome.items[0].identity.is_some()
+            ),
+            (DiscoverySource::OfflineScan, Action::Observed, true)
+        );
+        assert_eq!(
+            r.outcome.items[1].sha256.unwrap().to_string(),
+            "b".repeat(64)
+        );
 
-    #[test]
-    fn bad_entries_are_rejected() {
-        let s = scan(&format!(
-            r#"{{"path":"","sha256":"{a}"}},
-               {{"path":"C:\\a.exe","sha256":"x"}},
+        let bad_entries = scan(&format!(
+            r#"{{"path":"","sha256":"{a}"}},{{"path":"C:\\a.exe","sha256":"x"}},
                {{"path":"C:\\a.exe","sha256":"{a}","identity":{{"schema":"other"}}}},
                {{"path":"C:\\a.exe","sha256":"{a}","identity":{{"schema":"fileid.v1","content_sha256":"{b}"}}}},
-               {{"sha256":"{a}"}},
-               {{"path":"C:\\c.exe"}},
-               {{"path":"C:\\d.exe","sha256":"{a}"}}"#,
+               {{"sha256":"{a}"}},{{"path":"C:\\c.exe"}},{{"path":"C:\\d.exe","sha256":"{a}"}}"#,
             a = sha('a'),
             b = sha('b'),
         ));
-        let o = import(s.as_bytes(), Limits::DEFAULT).unwrap().outcome;
-        let r: Vec<&str> = o.rejected.iter().map(|r| r.reason.as_str()).collect();
-        assert_eq!(r.len(), 6, "{r:?}");
-        assert!(r[0].contains("path"));
-        assert!(r[1].contains("sha256"));
-        assert!(r[2].contains("fileid.v1"));
-        assert!(r[3].contains("another"));
-        assert_eq!(r[4], "path is missing");
-        assert_eq!(r[5], "sha256 is missing");
-        assert_eq!(o.rejected[5].at, 6);
-        // The entries after them are still read.
-        assert_eq!(o.items.len(), 1);
-        assert_eq!(o.items[0].path.as_deref(), Some("C:\\d.exe"));
-    }
+        let o = import(bad_entries.as_bytes(), Limits::DEFAULT)
+            .unwrap()
+            .outcome;
+        assert_eq!(
+            (
+                o.rejected.len(),
+                o.rejected[5].at,
+                o.items.len(),
+                o.items[0].path.as_deref()
+            ),
+            (6, 6, 1, Some("C:\\d.exe"))
+        );
+        for (i, needle) in [
+            "path",
+            "sha256",
+            "fileid.v1",
+            "another",
+            "path is missing",
+            "sha256 is missing",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(o.rejected[i].reason.contains(needle), "{:?}", o.rejected[i]);
+        }
 
-    #[test]
-    fn bad_files_are_refused() {
-        for (s, what) in [
-            ("{}".to_owned(), "not an offline scan"),
+        for (doc, what) in [
+            ("{}".into(), "not an offline scan"),
             (scan("").replace(SCAN_SCHEMA, "x"), "schema"),
             (
                 scan("").replace("2026-11-24T03:15:22Z", "now"),
@@ -366,34 +333,34 @@ mod tests {
                 "unknown field",
             ),
         ] {
-            let e = import(s.as_bytes(), Limits::DEFAULT).unwrap_err();
+            let e = import(doc.as_bytes(), Limits::DEFAULT).unwrap_err();
             assert!(e.to_string().contains(what), "{e}");
         }
-    }
 
-    #[test]
-    fn scan_reads_roles_programs_and_writable_paths() {
-        let doc = format!(
-            r#"{{
-                "schema": "{SCAN_SCHEMA}",
-                "scanned_at": "2026-11-24T03:15:22Z",
-                "device": {{"name": "AIRGAP-02", "os": "Windows Server", "os_build": "26100", "roles": ["workstation", "build"]}},
-                "entries": [{{"path": "C:\\Apps\\tool.exe", "sha256": "{a}"}}],
-                "programs": [{{"name": "Example Suite", "version": "2.1.0", "publisher": "Example Org", "install_location": "C:\\Program Files\\Example"}}],
-                "writable_paths": [{{"path": "C:\\Apps\\writable", "unreadable": false}}]
-            }}"#,
-            a = sha('a')
+        let full = format!(
+            r#"{{"schema":"{SCAN_SCHEMA}","scanned_at":"2026-11-24T03:15:22Z","device":{{"name":"AIRGAP-02","os":"Windows Server","os_build":"26100","roles":["workstation","build"]}},
+                "entries":[{{"path":"C:\\Apps\\tool.exe","sha256":"{}"}}],
+                "programs":[{{"name":"Example Suite","version":"2.1.0","publisher":"Example Org","install_location":"C:\\Program Files\\Example"}}],
+                "writable_paths":[{{"path":"C:\\Apps\\writable","unreadable":false}}]}}"#,
+            sha('a')
         );
-        let parsed = import(doc.as_bytes(), Limits::DEFAULT).unwrap();
-        assert_eq!(parsed.device.roles, ["workstation", "build"]);
-        assert_eq!(parsed.outcome.programs.len(), 1);
-        assert_eq!(parsed.outcome.programs[0].name, "Example Suite");
+        let p = import(full.as_bytes(), Limits::DEFAULT).unwrap();
+        assert_eq!(p.device.roles, ["workstation", "build"]);
         assert_eq!(
-            parsed.outcome.programs[0].device_name.as_deref(),
-            Some("AIRGAP-02")
+            (
+                p.outcome.programs.len(),
+                p.outcome.programs[0].name.as_str(),
+                p.outcome.programs[0].device_name.as_deref()
+            ),
+            (1, "Example Suite", Some("AIRGAP-02"))
         );
-        assert_eq!(parsed.writable_paths.len(), 1);
-        assert_eq!(parsed.writable_paths[0].path, r"C:\Apps\writable");
-        assert!(!parsed.writable_paths[0].unreadable);
+        assert_eq!(
+            (
+                p.writable_paths.len(),
+                p.writable_paths[0].path.as_str(),
+                p.writable_paths[0].unreadable
+            ),
+            (1, r"C:\Apps\writable", false)
+        );
     }
 }

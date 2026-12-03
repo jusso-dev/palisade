@@ -1,18 +1,4 @@
-//! Text, scripts, HTML applications and registry files.
-//!
-//! The head is decoded (byte order marks for UTF-8, UTF-16 and UTF-32, and
-//! UTF-16 without one), then checked in order of certainty:
-//!
-//! 1. definite markers: a shebang line, a registry file header, the
-//!    `<HTA:APPLICATION` element, `<?php`, script component and script file
-//!    elements, and so on ([`Confidence::High`]);
-//! 2. a script signature block marker near the end of the file (#52), which
-//!    names its language;
-//! 3. keyword counts per language ([`Confidence::Low`] or
-//!    [`Confidence::Medium`]). These never override what the extension
-//!    claims (see `apply_name_hints`).
-//!
-//! Content that does not look like text is [`FileKind::Unknown`].
+//! Text encoding detection and marker/keyword classification for scripts, HTA, and `.reg` files.
 
 #![forbid(unsafe_code)]
 
@@ -24,15 +10,13 @@ use super::{
     Classification, Confidence, ExtensionKind, FileKind, ParseError, ScriptKind, TextEncoding,
 };
 
-/// How much of the end of the file is searched for a signature block
-/// marker, when the file is longer than the head.
 const TAIL_LEN: usize = 64 * 1024;
-
-/// The shortest printable start, in characters, taken as a script's text
-/// when binary data follows it.
 const MIN_PRINTABLE_PREFIX: usize = 8;
+const STRAY_RATIO: usize = 20;
+const MAX_SHEBANG_LINE: usize = 512;
+const LOW_HITS: usize = 2;
+const MEDIUM_HITS: usize = 4;
 
-/// Classifies text content.
 pub(super) fn classify<R: Read + Seek + ?Sized>(
     src: &mut Source<'_, R>,
     name: &NameInfo,
@@ -41,9 +25,6 @@ pub(super) fn classify<R: Read + Seek + ?Sized>(
     classify_within(src, name, out, HEAD_LEN);
 }
 
-/// Classifies text content from only the first `limit` bytes of the head.
-/// Used for a disc image's system area that holds a script, so the volume
-/// descriptors after it are not read as part of the script.
 pub(super) fn classify_within<R: Read + Seek + ?Sized>(
     src: &mut Source<'_, R>,
     name: &NameInfo,
@@ -55,16 +36,9 @@ pub(super) fn classify_within<R: Read + Seek + ?Sized>(
     let Some((encoding, bom_len)) = detect_encoding(head) else {
         return;
     };
-    // A copy, so the tail can be read below. The head is at most 64 KiB.
     let body = head.get(bom_len..).unwrap_or_default().to_vec();
     let body = body.as_slice();
     let text = decode(body, encoding);
-    // Two views of the same bytes: decoded in the detected encoding, and as
-    // eight-bit text with zero bytes dropped. UTF-16 without a byte order
-    // mark is a guess from zero bytes, and eight-bit text padded with zeros
-    // can pass for it and decode to unrelated characters; the eight-bit
-    // view still shows its markers. For genuine text both views agree on
-    // the ASCII markers looked for.
     let view = eight_bit_view(body);
     let guessed = matches!(
         encoding,
@@ -73,17 +47,9 @@ pub(super) fn classify_within<R: Read + Seek + ?Sized>(
     let is_text = looks_like_text(body, &text, encoding);
     let whole_head = limit >= HEAD_LEN;
 
-    // 1. Definite markers, in either view, whether or not the whole head is
-    //    text: binary data before or after a script's text (a
-    //    self-extracting script, or bytes added to dodge detection) does
-    //    not hide them, and neither does a keyword guess.
     if let Some(found) = best_definite(&text, &view, name) {
         apply(out, encoding, &found);
-        if out.flags.script_signature_block {
-            return;
-        }
-        // A signature block may still be at the end of a long file.
-        if is_text && whole_head {
+        if !out.flags.script_signature_block && is_text && whole_head {
             match tail_signature(src, encoding, bom_len, guessed) {
                 Ok(Some(_)) => out.flags.script_signature_block = true,
                 Ok(None) => {}
@@ -94,9 +60,6 @@ pub(super) fn classify_within<R: Read + Seek + ?Sized>(
     }
 
     if !is_text {
-        // 2. Not text: a script recognised by keywords in its printable
-        //    start, or in its content with zeros and a few stray control
-        //    bytes removed.
         if let Some(found) = script_prefix(&text)
             .or_else(|| script_prefix(&view))
             .or_else(|| lenient_script(body))
@@ -106,15 +69,9 @@ pub(super) fn classify_within<R: Read + Seek + ?Sized>(
         return;
     }
 
-    // 3. Text: a signature block at the end of a long file settles the
-    //    language, then keywords decide, in either view.
     out.text_encoding = Some(encoding);
     out.content_kind = FileKind::Text;
     out.confidence = Confidence::High;
-    // Only for the whole head: a disc image's system area is classified
-    // alone, without the image's contents.
-    // A tail that could not be read is reported: a signature block there
-    // would have named the language, so the result is not established.
     let tail = if whole_head {
         tail_signature(src, encoding, bom_len, guessed).unwrap_or_else(|e| {
             out.parse_error = Some(e);
@@ -128,8 +85,7 @@ pub(super) fn classify_within<R: Read + Seek + ?Sized>(
         out.content_kind = FileKind::Script(kind);
         return;
     }
-    let lower = text.to_ascii_lowercase();
-    let guess = keywords(&lower).or_else(|| {
+    let guess = keywords(&text.to_ascii_lowercase()).or_else(|| {
         guessed
             .then(|| keywords(&view.to_ascii_lowercase()))
             .flatten()
@@ -141,9 +97,6 @@ pub(super) fn classify_within<R: Read + Seek + ?Sized>(
     }
 }
 
-/// A signature block marker in the last [`TAIL_LEN`] bytes of a file longer
-/// than the head, in the detected encoding or, after a UTF-16 guess, in the
-/// eight-bit view. An error if the tail could not be read.
 fn tail_signature<R: Read + Seek + ?Sized>(
     src: &mut Source<'_, R>,
     encoding: TextEncoding,
@@ -161,8 +114,6 @@ fn tail_signature<R: Read + Seek + ?Sized>(
     }))
 }
 
-/// Records what [`definite_in_binary`], [`script_prefix`] or
-/// [`lenient_script`] found.
 fn apply(out: &mut Classification, encoding: TextEncoding, found: &BinaryFind) {
     out.text_encoding = Some(encoding);
     out.content_kind = found.kind;
@@ -173,17 +124,6 @@ fn apply(out: &mut Classification, encoding: TextEncoding, found: &BinaryFind) {
     out.flags.encoded_script |= found.encoded;
 }
 
-/// The bytes as eight-bit text with every zero byte removed, each byte
-/// taken as the character of the same value, so legacy code page bytes
-/// stay single characters. For genuine UTF-16 text in the ASCII range this
-/// is the same text; for eight-bit text padded to look like UTF-16 it is
-/// the eight-bit text.
-///
-/// A zero byte at the very start is kept as U+FFFD, so markers that must
-/// start the file (a shebang line, a registry header) are not found after
-/// it: the system would not read them there either. Genuine BOM-less
-/// UTF-16 big-endian text starts with a zero too, and is read through its
-/// decoded view instead.
 fn eight_bit_view(raw: &[u8]) -> String {
     let lead = (raw.first() == Some(&0)).then_some(char::REPLACEMENT_CHARACTER);
     lead.into_iter()
@@ -191,21 +131,11 @@ fn eight_bit_view(raw: &[u8]) -> String {
         .collect()
 }
 
-/// Whether a byte is a control byte that text does not use.
 fn is_binary_byte(b: u8) -> bool {
     let c = char::from(b);
     (c.is_ascii_control() && !is_text_control(c)) || b == 0x7f
 }
 
-/// [`lenient_script`] removes at most one stray control byte (other than
-/// zeros) in this many. Binary formats have far more: fonts, images and
-/// compressed data run at about one in three, and their bytes can spell
-/// short keywords by chance.
-const STRAY_RATIO: usize = 20;
-
-/// A script recognised by keywords once zeros and stray control bytes (at
-/// most one in [`STRAY_RATIO`] of the rest) are removed: padding, or bytes
-/// scattered through a script to dodge detection.
 fn lenient_script(raw: &[u8]) -> Option<BinaryFind> {
     let kept: Vec<u8> = raw.iter().copied().filter(|b| *b != 0).collect();
     let stray = kept.iter().filter(|b| is_binary_byte(**b)).count();
@@ -218,19 +148,9 @@ fn lenient_script(raw: &[u8]) -> Option<BinaryFind> {
         .map(|b| char::from(*b))
         .collect();
     let (kind, confidence) = keywords(&view.to_ascii_lowercase())?;
-    Some(BinaryFind {
-        kind: FileKind::Script(kind),
-        confidence,
-        extension_assisted: false,
-        heuristic: true,
-        signature_block: false,
-        encoded: false,
-    })
+    Some(BinaryFind::heuristic_script(kind, confidence))
 }
 
-/// The printable start of decoded content: everything before the first
-/// NUL or ASCII control character that text does not use. Legacy code page
-/// bytes (read as U+0080 to U+00FF, or as U+FFFD) do not end it.
 fn printable_prefix(text: &str) -> &str {
     let end = text
         .char_indices()
@@ -239,29 +159,15 @@ fn printable_prefix(text: &str) -> &str {
     text.get(..end).unwrap_or_default()
 }
 
-/// A script recognised by keywords in the printable start of content that
-/// is followed by binary data, as in a self-extracting script or a script
-/// padded with zeros.
 fn script_prefix(text: &str) -> Option<BinaryFind> {
     let prefix = printable_prefix(text);
     if prefix.trim().chars().count() < MIN_PRINTABLE_PREFIX {
         return None;
     }
     let (kind, confidence) = keywords(&prefix.to_ascii_lowercase())?;
-    Some(BinaryFind {
-        kind: FileKind::Script(kind),
-        confidence,
-        extension_assisted: false,
-        heuristic: true,
-        signature_block: false,
-        encoded: false,
-    })
+    Some(BinaryFind::heuristic_script(kind, confidence))
 }
 
-/// The more confident of the definite markers in the decoded and the
-/// eight-bit views, preferring the decoded view on a tie, so a weak marker
-/// in one view (such as the encoded script marker) cannot shadow a strong
-/// one in the other.
 fn best_definite(text: &str, view: &str, name: &NameInfo) -> Option<BinaryFind> {
     match (
         definite_in_binary(text, name),
@@ -273,7 +179,6 @@ fn best_definite(text: &str, view: &str, name: &NameInfo) -> Option<BinaryFind> 
     }
 }
 
-/// What [`definite_in_binary`] found.
 struct BinaryFind {
     kind: FileKind,
     confidence: Confidence,
@@ -283,11 +188,19 @@ struct BinaryFind {
     encoded: bool,
 }
 
-/// A marker in content that is not text as a whole. The same markers as
-/// for text are searched across the whole decoded head, so NUL or control
-/// bytes before or after them do not hide them; those that must start the
-/// file (a shebang line, a registry header) are still anchored there.
-/// Signature block markers and the encoded script marker are searched too.
+impl BinaryFind {
+    fn heuristic_script(kind: ScriptKind, confidence: Confidence) -> Self {
+        Self {
+            kind: FileKind::Script(kind),
+            confidence,
+            extension_assisted: false,
+            heuristic: true,
+            signature_block: false,
+            encoded: false,
+        }
+    }
+}
+
 fn definite_in_binary(text: &str, name: &NameInfo) -> Option<BinaryFind> {
     let lower = text.to_ascii_lowercase();
     let signed = signature_marker(text);
@@ -301,7 +214,6 @@ fn definite_in_binary(text: &str, name: &NameInfo) -> Option<BinaryFind> {
         encoded,
     };
     if let Some((kind, confidence)) = markers(text, &lower, name) {
-        // HTML is an HTML application only because of its `.hta` name.
         let assisted = kind == FileKind::Hta && confidence < Confidence::High;
         return Some(found(kind, confidence, assisted, false));
     }
@@ -322,14 +234,6 @@ fn definite_in_binary(text: &str, name: &NameInfo) -> Option<BinaryFind> {
     })
 }
 
-/// Whether the system area in front of a disc image's volume descriptors
-/// holds a script rather than boot code or zeros. The system area is
-/// free-form, so a script can carry a planted descriptor; such a file
-/// stays a script. It does when the file is named as a script or HTML
-/// application (the host runs it whatever else is in it), or when the
-/// system area is text, has a definite marker in either view, or is a
-/// script by keywords as for binary content. A real image's system area is
-/// zeros or boot code.
 pub(super) fn system_area_is_script(area: &[u8], name: &NameInfo) -> bool {
     if matches!(
         name.extension_kind(),
@@ -342,23 +246,15 @@ pub(super) fn system_area_is_script(area: &[u8], name: &NameInfo) -> bool {
     };
     let body = area.get(bom_len..).unwrap_or_default();
     let text = decode(body, encoding);
+    let view = eight_bit_view(body);
     looks_like_text(body, &text, encoding)
         || definite_in_binary(&text, name).is_some()
-        || definite_in_binary(&eight_bit_view(body), name).is_some()
+        || definite_in_binary(&view, name).is_some()
         || script_prefix(&text).is_some()
-        || script_prefix(&eight_bit_view(body)).is_some()
+        || script_prefix(&view).is_some()
         || lenient_script(body).is_some()
 }
 
-/// The longest shebang line looked past for a ZIP local file header.
-const MAX_SHEBANG_LINE: usize = 512;
-
-/// The script kind a `#!` line names, when that line is followed directly
-/// by a ZIP local file header. This one byte-level test decides the case:
-/// such a file is a zip application or the script the line names, and
-/// never depends on how the rest decodes as text (where `markers` takes
-/// `#![` for a Rust attribute). A Rust source file has no ZIP header on
-/// its second line.
 pub(super) fn shebang_zip(head: &[u8]) -> Option<ScriptKind> {
     let nl = head
         .iter()
@@ -370,40 +266,31 @@ pub(super) fn shebang_zip(head: &[u8]) -> Option<ScriptKind> {
         .then(|| shebang(&String::from_utf8_lossy(interpreter)))
 }
 
-/// The encoding, and the length of its byte order mark. `None` if the head
-/// is empty.
 fn detect_encoding(head: &[u8]) -> Option<(TextEncoding, usize)> {
     if head.is_empty() {
         return None;
     }
-    // UTF-32 first: its little-endian mark starts with UTF-16's.
-    let boms: [(&[u8], TextEncoding); 5] = [
+    const BOMS: [(&[u8], TextEncoding); 5] = [
         (&[0xff, 0xfe, 0, 0], TextEncoding::Utf32Le),
         (&[0, 0, 0xfe, 0xff], TextEncoding::Utf32Be),
         (&[0xef, 0xbb, 0xbf], TextEncoding::Utf8Bom),
         (&[0xff, 0xfe], TextEncoding::Utf16Le),
         (&[0xfe, 0xff], TextEncoding::Utf16Be),
     ];
-    if let Some((bom, enc)) = boms.iter().find(|(bom, _)| head.starts_with(bom)) {
+    if let Some((bom, enc)) = BOMS.iter().find(|(bom, _)| head.starts_with(bom)) {
         return Some((*enc, bom.len()));
     }
-    // The whole head is sampled, so a short run of zero-padded bytes at the
-    // start cannot decide the encoding for the rest.
-    let sample = head;
-    let pairs = sample.len() / 2;
+    let pairs = head.len() / 2;
     if pairs >= 4 {
-        let zeros = |parity: usize| {
-            sample
-                .iter()
-                .skip(parity)
+        let zeros = |p: usize| {
+            head.iter()
+                .skip(p)
                 .step_by(2)
                 .take(pairs)
                 .filter(|b| **b == 0)
                 .count()
         };
         let (even, odd) = (zeros(0), zeros(1));
-        // Mostly-ASCII UTF-16: nearly every high byte is zero, and almost
-        // no low byte is.
         if odd * 10 >= pairs * 9 && even * 10 <= pairs {
             return Some((TextEncoding::Utf16LeNoBom, 0));
         }
@@ -414,59 +301,44 @@ fn detect_encoding(head: &[u8]) -> Option<(TextEncoding, usize)> {
     Some((TextEncoding::EightBit, 0))
 }
 
-/// Decodes bytes in `encoding`, replacing anything invalid with U+FFFD. A
-/// trailing partial code unit is dropped.
 fn decode(data: &[u8], encoding: TextEncoding) -> String {
+    let u16s = |f: fn([u8; 2]) -> u16| -> String {
+        char::decode_utf16(data.as_chunks::<2>().0.iter().map(|c| f(*c)))
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    };
+    let u32s = |f: fn([u8; 4]) -> u32| -> String {
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| char::from_u32(f(*c)).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    };
     match encoding {
         TextEncoding::EightBit | TextEncoding::Utf8Bom => {
             String::from_utf8_lossy(data).into_owned()
         }
-        TextEncoding::Utf16Le | TextEncoding::Utf16LeNoBom => utf16(data, u16::from_le_bytes),
-        TextEncoding::Utf16Be | TextEncoding::Utf16BeNoBom => utf16(data, u16::from_be_bytes),
-        TextEncoding::Utf32Le => utf32(data, u32::from_le_bytes),
-        TextEncoding::Utf32Be => utf32(data, u32::from_be_bytes),
+        TextEncoding::Utf16Le | TextEncoding::Utf16LeNoBom => u16s(u16::from_le_bytes),
+        TextEncoding::Utf16Be | TextEncoding::Utf16BeNoBom => u16s(u16::from_be_bytes),
+        TextEncoding::Utf32Le => u32s(u32::from_le_bytes),
+        TextEncoding::Utf32Be => u32s(u32::from_be_bytes),
     }
 }
 
-fn utf16(data: &[u8], unit: fn([u8; 2]) -> u16) -> String {
-    let units = data.as_chunks::<2>().0.iter().map(|c| unit(*c));
-    char::decode_utf16(units)
-        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
-}
-
-fn utf32(data: &[u8], unit: fn([u8; 4]) -> u32) -> String {
-    data.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| char::from_u32(unit(*c)).unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
-}
-
-/// Whether content is text. Eight-bit content is judged on its bytes, so
-/// legacy code pages pass and binary data does not: no NUL, and at most one
-/// control byte in a hundred. Wider encodings are judged on the decoded
-/// characters, counting invalid code units as control characters.
 fn looks_like_text(raw: &[u8], text: &str, encoding: TextEncoding) -> bool {
-    let allowed = is_text_control;
     let (total, control) = if matches!(encoding, TextEncoding::EightBit | TextEncoding::Utf8Bom) {
         if raw.contains(&0) {
             return false;
         }
-        let control = raw
-            .iter()
-            .filter(|b| {
-                let c = char::from(**b);
-                (c.is_ascii_control() && !allowed(c)) || **b == 0x7f
-            })
-            .count();
-        (raw.len(), control)
+        (
+            raw.len(),
+            raw.iter().filter(|b| is_binary_byte(**b)).count(),
+        )
     } else {
-        let mut total = 0_usize;
-        let mut control = 0_usize;
+        let (mut total, mut control) = (0_usize, 0_usize);
         for c in text.chars() {
             total += 1;
-            if (c.is_control() && !allowed(c)) || c == char::REPLACEMENT_CHARACTER {
+            if (c.is_control() && !is_text_control(c)) || c == char::REPLACEMENT_CHARACTER {
                 control += 1;
             }
         }
@@ -475,13 +347,10 @@ fn looks_like_text(raw: &[u8], text: &str, encoding: TextEncoding) -> bool {
     total > 0 && control * 100 <= total
 }
 
-/// Control characters that are normal in text: tab, line feed, form feed,
-/// carriage return, escape and the DOS end-of-file mark.
 const fn is_text_control(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\x0c' | '\r' | '\x1b' | '\x1a')
 }
 
-/// Reads the last [`TAIL_LEN`] bytes, aligned to the encoding's code unit.
 fn read_tail<R: Read + Seek + ?Sized>(
     src: &mut Source<'_, R>,
     encoding: TextEncoding,
@@ -492,16 +361,13 @@ fn read_tail<R: Read + Seek + ?Sized>(
         TextEncoding::Utf32Le | TextEncoding::Utf32Be => 4,
         _ => 2,
     };
-    // Both fit in a `u64` on every supported target.
     let bom = u64::try_from(bom_len).unwrap_or(u64::MAX);
     let tail = u64::try_from(TAIL_LEN).unwrap_or(u64::MAX);
     let start = src.len().saturating_sub(tail).max(bom);
-    // Align to a code unit boundary counted from the end of the mark.
     let start = start + (unit - (start - bom) % unit) % unit;
     Ok(src.read_at(start, TAIL_LEN)?)
 }
 
-/// Script signature block markers, and the language each one is for.
 const SIGNATURE_MARKERS: [(&str, ScriptKind); 4] = [
     ("# SIG # Begin signature block", ScriptKind::PowerShell),
     ("'' SIG '' Begin signature block", ScriptKind::VbScript),
@@ -512,11 +378,10 @@ const SIGNATURE_MARKERS: [(&str, ScriptKind); 4] = [
 fn signature_marker(text: &str) -> Option<ScriptKind> {
     SIGNATURE_MARKERS
         .iter()
-        .find(|(marker, _)| text.contains(marker))
-        .map(|(_, kind)| *kind)
+        .find(|(m, _)| text.contains(m))
+        .map(|(_, k)| *k)
 }
 
-/// Definite markers: shebang lines, file headers and defining elements.
 fn markers(text: &str, lower: &str, name: &NameInfo) -> Option<(FileKind, Confidence)> {
     let high = |kind| Some((kind, Confidence::High));
     let first_line = text
@@ -524,10 +389,6 @@ fn markers(text: &str, lower: &str, name: &NameInfo) -> Option<(FileKind, Confid
         .next()
         .unwrap_or_default()
         .trim_start_matches('\u{feff}');
-    // `#![` starts a Rust inner attribute, which the Rust reference does
-    // not take as a shebang line. As a shebang it would name a relative
-    // interpreter path starting with `[`, which no real script does. Such
-    // a file still goes through the keyword and name rules below.
     if let Some(interpreter) = first_line.strip_prefix("#!")
         && !interpreter.trim_start().starts_with('[')
     {
@@ -548,8 +409,6 @@ fn markers(text: &str, lower: &str, name: &NameInfo) -> Option<(FileKind, Confid
     {
         return high(FileKind::Script(ScriptKind::Wsc));
     }
-    // The `language` attribute is optional (it defaults to VBScript), as is
-    // inline code (`<script src="..."/>`).
     if lower.contains("<job") && lower.contains("<script") {
         return high(FileKind::Script(ScriptKind::Wsf));
     }
@@ -565,9 +424,7 @@ fn markers(text: &str, lower: &str, name: &NameInfo) -> Option<(FileKind, Confid
     {
         return high(FileKind::Script(ScriptKind::Inf));
     }
-    // Last: HTML is an HTML application only because of its `.hta` name,
-    // so every marker above, which the content defines, comes first.
-    let html = [
+    const HTML_TAGS: [&str; 10] = [
         "<html",
         "<!doctype html",
         "<head",
@@ -578,19 +435,15 @@ fn markers(text: &str, lower: &str, name: &NameInfo) -> Option<(FileKind, Confid
         "<object",
         "<embed",
         "<img",
-    ]
-    .iter()
-    .any(|tag| lower.contains(tag));
-    (html && name.is_ext(&["hta"])).then_some((FileKind::Hta, Confidence::Medium))
+    ];
+    (HTML_TAGS.iter().any(|tag| lower.contains(tag)) && name.is_ext(&["hta"]))
+        .then_some((FileKind::Hta, Confidence::Medium))
 }
 
-/// The script kind a shebang line's interpreter names. The interpreter is
-/// the program's file name, or the first argument of `env` (after any `-S`
-/// or other options), with version suffixes ignored.
 fn shebang(line: &str) -> ScriptKind {
     let mut words = line.split_whitespace();
     let program = words.next().unwrap_or_default();
-    let file = |path: &'_ str| -> String {
+    let file = |path: &str| -> String {
         let base = path
             .rsplit(['/', '\\'])
             .next()
@@ -602,8 +455,7 @@ fn shebang(line: &str) -> ScriptKind {
     if base == "env" {
         base = file(env_command(words).unwrap_or_default());
     }
-    let stem = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    match stem {
+    match base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.') {
         "python" | "pypy" => ScriptKind::Python,
         "pwsh" | "powershell" => ScriptKind::PowerShell,
         "perl" => ScriptKind::Perl,
@@ -614,13 +466,6 @@ fn shebang(line: &str) -> ScriptKind {
     }
 }
 
-/// The command `env` runs, given its arguments: the first word that is not
-/// an option, an option's operand or a `NAME=VALUE` assignment. `-u`, `-C`,
-/// `-P` and `-a` (and `--unset`, `--chdir` and `--argv0`) take an operand,
-/// in the same word or the next. `-S` takes the rest of the line, already
-/// split into words here, so the command follows it as for any option; a
-/// command written in the same word (`-Spython3`, `--split-string=python3`)
-/// is that command.
 fn env_command<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     const SHORT_WITH_OPERAND: [char; 4] = ['u', 'C', 'P', 'a'];
     const LONG_WITH_OPERAND: [&str; 3] = ["unset", "chdir", "argv0"];
@@ -644,7 +489,6 @@ fn env_command<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<&'a str> 
                     return Some(rest);
                 }
                 if SHORT_WITH_OPERAND.contains(&c) {
-                    // The operand is the rest of this word, or the next.
                     if rest.is_empty() {
                         words.next();
                     }
@@ -660,138 +504,54 @@ fn env_command<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<&'a str> 
     None
 }
 
-/// Keywords per language. Each counts once however often it appears.
-const KEYWORDS: &[(ScriptKind, &[&str])] = &[
+const KEYWORDS: &[(ScriptKind, &str)] = &[
     (
         ScriptKind::PowerShell,
-        &[
-            "param(",
-            "[cmdletbinding(",
-            "write-host",
-            "write-output",
-            "get-childitem",
-            "get-item",
-            "set-item",
-            "new-object",
-            "invoke-",
-            "$psscriptroot",
-            "$env:",
-            "-erroraction",
-            "foreach-object",
-            "where-object",
-            "[string]$",
-            "$true",
-            "$false",
-            "$null",
-        ],
+        "param(\0[cmdletbinding(\0write-host\0write-output\0get-childitem\0get-item\0set-item\0new-object\0invoke-\0$psscriptroot\0$env:\0-erroraction\0foreach-object\0where-object\0[string]$\0$true\0$false\0$null",
     ),
     (
         ScriptKind::Batch,
-        &[
-            "@echo off",
-            "setlocal",
-            "endlocal",
-            "%~dp0",
-            "%errorlevel%",
-            "if errorlevel",
-            "goto :",
-            "goto end",
-            "call :",
-            "set /a",
-            "set /p",
-            "rem ",
-            "exit /b",
-        ],
+        "@echo off\0setlocal\0endlocal\0%~dp0\0%errorlevel%\0if errorlevel\0goto :\0goto end\0call :\0set /a\0set /p\0rem \0exit /b",
     ),
     (
         ScriptKind::VbScript,
-        &[
-            "dim ",
-            "end sub",
-            "end function",
-            "on error resume next",
-            "createobject(",
-            "wscript.echo",
-            "wscript.shell",
-            "msgbox",
-            "end if",
-            "set obj",
-        ],
+        "dim \0end sub\0end function\0on error resume next\0createobject(\0wscript.echo\0wscript.shell\0msgbox\0end if\0set obj",
     ),
     (
         ScriptKind::JScript,
-        &[
-            "var ",
-            "new activexobject(",
-            "function(",
-            "function (",
-            "===",
-            "!==",
-            "console.log(",
-            "require(",
-            "=> {",
-            "wscript.createobject(",
-        ],
+        "var \0new activexobject(\0function(\0function (\0===\0!==\0console.log(\0require(\0=> {\0wscript.createobject(",
     ),
     (
         ScriptKind::Python,
-        &[
-            "import os",
-            "import sys",
-            "if __name__ == '__main__'",
-            "if __name__ == \"__main__\"",
-            "def __init__(self",
-            "elif ",
-            "print(",
-            "self.",
-            "except exception",
-        ],
+        "import os\0import sys\0if __name__ == '__main__'\0if __name__ == \"__main__\"\0def __init__(self\0elif \0print(\0self.\0except exception",
     ),
     (
         ScriptKind::Perl,
-        &[
-            "use strict;",
-            "use warnings;",
-            "my $",
-            "my @",
-            "my %",
-            "sub {",
-            "$_",
-        ],
+        "use strict;\0use warnings;\0my $\0my @\0my %\0sub {\0$_",
     ),
     (
         ScriptKind::Ruby,
-        &[
-            "require '",
-            "puts ",
-            ".each do |",
-            "attr_accessor",
-            "end\n",
-            "def initialize",
-        ],
+        "require '\0puts \0.each do |\0attr_accessor\0end\n\0def initialize",
     ),
     (
         ScriptKind::Shell,
-        &[
-            "\nfi\n", "esac", "then\n", "export ", "echo \"$", "${", "$(", "; do",
-        ],
+        "\nfi\n\0esac\0then\n\0export \0echo \"$\0${\0$(\0; do",
     ),
 ];
 
-/// Hits needed for a low-confidence guess, and for a medium one.
-const LOW_HITS: usize = 2;
-const MEDIUM_HITS: usize = 4;
-
-/// The best keyword match, if one language clearly leads.
 fn keywords(lower: &str) -> Option<(ScriptKind, Confidence)> {
     let mut scores: Vec<(ScriptKind, usize)> = KEYWORDS
         .iter()
-        .map(|(kind, words)| (*kind, words.iter().filter(|w| lower.contains(*w)).count()))
+        .map(|(kind, words)| {
+            (
+                *kind,
+                words.split('\0').filter(|w| lower.contains(w)).count(),
+            )
+        })
         .collect();
     scores.sort_by_key(|s| std::cmp::Reverse(s.1));
     let (kind, best) = *scores.first()?;
     let runner_up = scores.get(1).map_or(0, |s| s.1);
-    // A tie is no answer.
     if best < LOW_HITS || best == runner_up {
         return None;
     }
@@ -808,59 +568,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shebangs() {
-        assert_eq!(shebang("/usr/bin/env python3"), ScriptKind::Python);
-        assert_eq!(shebang("/usr/bin/python3.12 -u"), ScriptKind::Python);
-        assert_eq!(
-            shebang("/usr/bin/env -S pwsh -NoProfile"),
-            ScriptKind::PowerShell
-        );
-        assert_eq!(shebang("/usr/bin/env LANG=C perl"), ScriptKind::Perl);
-        assert_eq!(shebang("/bin/sh"), ScriptKind::Shell);
-        assert_eq!(shebang(" /usr/local/bin/node"), ScriptKind::JScript);
-        assert_eq!(shebang(""), ScriptKind::Shell);
-        assert_eq!(shebang("/usr/bin/env"), ScriptKind::Shell);
-        assert_eq!(shebang(r"C:\Python312\python.exe"), ScriptKind::Python);
-        assert_eq!(shebang(r"C:\tools\PWSH.EXE -File"), ScriptKind::PowerShell);
+    fn shebangs_and_env_options() {
+        for (line, want) in [
+            ("/usr/bin/env python3", ScriptKind::Python),
+            ("/usr/bin/python3.12 -u", ScriptKind::Python),
+            ("/usr/bin/env -S pwsh -NoProfile", ScriptKind::PowerShell),
+            ("/usr/bin/env LANG=C perl", ScriptKind::Perl),
+            ("/bin/sh", ScriptKind::Shell),
+            (" /usr/local/bin/node", ScriptKind::JScript),
+            ("", ScriptKind::Shell),
+            ("/usr/bin/env", ScriptKind::Shell),
+            (r"C:\Python312\python.exe", ScriptKind::Python),
+            (r"C:\tools\PWSH.EXE -File", ScriptKind::PowerShell),
+            ("/usr/bin/env -S -u PYTHONPATH python3", ScriptKind::Python),
+            ("/usr/bin/env -uPYTHONPATH python3", ScriptKind::Python),
+            ("/usr/bin/env -iu X perl", ScriptKind::Perl),
+            ("/usr/bin/env -C /tmp ruby", ScriptKind::Ruby),
+            ("/usr/bin/env -P /opt/bin node", ScriptKind::JScript),
+            ("/usr/bin/env --unset PERL5LIB perl", ScriptKind::Perl),
+            ("/usr/bin/env --unset=PERL5LIB perl", ScriptKind::Perl),
+            ("/usr/bin/env -Spython3 -u", ScriptKind::Python),
+            (
+                "/usr/bin/env --split-string=pwsh -NoProfile",
+                ScriptKind::PowerShell,
+            ),
+            ("/usr/bin/env -i -- A=1 php", ScriptKind::Php),
+            ("/usr/bin/env -S python3", ScriptKind::Python),
+            ("/usr/bin/env -u", ScriptKind::Shell),
+        ] {
+            assert_eq!(shebang(line), want, "{line}");
+        }
     }
 
     #[test]
-    fn env_option_operands_are_skipped() {
-        // Review round 15: the operand of `-u` was taken for the command.
-        assert_eq!(
-            shebang("/usr/bin/env -S -u PYTHONPATH python3"),
-            ScriptKind::Python
-        );
-        assert_eq!(
-            shebang("/usr/bin/env -uPYTHONPATH python3"),
-            ScriptKind::Python
-        );
-        assert_eq!(shebang("/usr/bin/env -iu X perl"), ScriptKind::Perl);
-        assert_eq!(shebang("/usr/bin/env -C /tmp ruby"), ScriptKind::Ruby);
-        assert_eq!(
-            shebang("/usr/bin/env -P /opt/bin node"),
-            ScriptKind::JScript
-        );
-        assert_eq!(
-            shebang("/usr/bin/env --unset PERL5LIB perl"),
-            ScriptKind::Perl
-        );
-        assert_eq!(
-            shebang("/usr/bin/env --unset=PERL5LIB perl"),
-            ScriptKind::Perl
-        );
-        assert_eq!(shebang("/usr/bin/env -Spython3 -u"), ScriptKind::Python);
-        assert_eq!(
-            shebang("/usr/bin/env --split-string=pwsh -NoProfile"),
-            ScriptKind::PowerShell
-        );
-        assert_eq!(shebang("/usr/bin/env -i -- A=1 php"), ScriptKind::Php);
-        assert_eq!(shebang("/usr/bin/env -S python3"), ScriptKind::Python);
-        assert_eq!(shebang("/usr/bin/env -u"), ScriptKind::Shell);
-    }
-
-    #[test]
-    fn encodings() {
+    fn encodings_text_and_keywords() {
         assert_eq!(detect_encoding(b""), None);
         assert_eq!(
             detect_encoding(&[0xff, 0xfe, 0, 0, b'a', 0, 0, 0]),
@@ -874,11 +615,11 @@ mod tests {
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
-        assert_eq!(detect_encoding(&le), Some((TextEncoding::Utf16LeNoBom, 0)));
         let be: Vec<u8> = "hello world"
             .encode_utf16()
             .flat_map(u16::to_be_bytes)
             .collect();
+        assert_eq!(detect_encoding(&le), Some((TextEncoding::Utf16LeNoBom, 0)));
         assert_eq!(detect_encoding(&be), Some((TextEncoding::Utf16BeNoBom, 0)));
         assert_eq!(decode(&le, TextEncoding::Utf16LeNoBom), "hello world");
         assert_eq!(decode(&[0, 0, 0, b'x', 0, 0], TextEncoding::Utf32Be), "x");
@@ -886,41 +627,38 @@ mod tests {
             decode(&[0xff, 0xff, 0xff, 0x7f], TextEncoding::Utf32Le),
             "\u{fffd}"
         );
-    }
 
-    #[test]
-    fn binary_is_not_text() {
         let eight = |s: &str| looks_like_text(s.as_bytes(), s, TextEncoding::EightBit);
-        assert!(!eight("ab\0cd"));
         let noisy: String = (0..100)
             .map(|i| if i % 10 == 0 { '\x01' } else { 'a' })
             .collect();
-        assert!(!eight(&noisy));
-        assert!(eight("line one\r\nline two\t\x1a"));
-        assert!(!eight(""));
-        // A legacy code page byte is fine.
+        assert!(
+            !eight("ab\0cd") && !eight(&noisy) && !eight("") && eight("line one\r\nline two\t\x1a")
+        );
         assert!(looks_like_text(
             b"caf\xe9",
             "caf\u{fffd}",
             TextEncoding::EightBit
         ));
-        // Invalid UTF-16 is not.
-        let bad: String = std::iter::repeat_n('\u{fffd}', 10).collect();
-        assert!(!looks_like_text(&[], &bad, TextEncoding::Utf16Le));
-    }
+        assert!(!looks_like_text(
+            &[],
+            &"\u{fffd}".repeat(10),
+            TextEncoding::Utf16Le
+        ));
 
-    #[test]
-    fn keyword_guesses() {
-        assert_eq!(
-            keywords("@echo off\nsetlocal\nset /a x=1\ngoto :eof\nexit /b 0"),
-            Some((ScriptKind::Batch, Confidence::Medium))
-        );
-        assert_eq!(
-            keywords("dim x\nmsgbox x"),
-            Some((ScriptKind::VbScript, Confidence::Low))
-        );
-        assert_eq!(keywords("hello world"), None);
-        // One hit is not enough.
-        assert_eq!(keywords("print(1)"), None);
+        for (src, want) in [
+            (
+                "@echo off\nsetlocal\nset /a x=1\ngoto :eof\nexit /b 0",
+                Some((ScriptKind::Batch, Confidence::Medium)),
+            ),
+            (
+                "dim x\nmsgbox x",
+                Some((ScriptKind::VbScript, Confidence::Low)),
+            ),
+            ("hello world", None),
+            ("print(1)", None),
+        ] {
+            assert_eq!(keywords(src), want, "{src}");
+        }
     }
 }

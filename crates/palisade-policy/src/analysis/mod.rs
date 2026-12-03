@@ -36,9 +36,11 @@
 pub mod identity;
 pub mod subsume;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
 
 use serde::Serialize;
+use smallvec::SmallVec;
 
 use crate::lifecycle::{Activity, RuleClock, activity, is_exception, needs_review, review_by};
 use crate::model::lifecycle::limits::MAX_EXCEPTION_DAYS;
@@ -49,143 +51,82 @@ use crate::model::{
 use crate::ops::REGEX_SIZE_LIMIT;
 use crate::precedence::Verdict;
 use identity::{Guaranteed, weakest_identity};
+#[cfg(test)]
 use subsume::covers;
 
-/// The stable code of a finding. The `snake_case` name is part of the API.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum FindingCode {
-    /// An allow on a weak identity: a file name, metadata, an extension,
-    /// SHA-1 or MD5 only, or a path whose ACL safety is not proven (#31).
-    WeakIdentity,
-    /// A path allow on a location the writable-path scanner flagged.
-    UserWritablePathAllow,
-    /// A publisher-only allow for a restricted publisher (#31).
-    RestrictedPublisherBroad,
-    /// A very broad wildcard or regular expression.
-    BroadWildcard,
-    /// A rule that never decides, because another always outranks it.
-    Shadowed,
-    /// An allow and a deny that both match some objects.
-    Contradiction,
-    /// An allow that a mandatory deny always blocks first.
-    IneffectiveVsMandatory,
-    /// Two rules with the same normalised match, action and scope.
-    DuplicateRule,
-    /// A principal in both the positive and the negative test of a rule,
-    /// or repeated in one test.
-    DuplicatePrincipal,
-    /// An expired rule still in the policy.
-    ExpiredRulePresent,
-    /// A rule that expires soon.
-    ExpiringSoon,
-    /// A rule whose review date has passed.
-    ReviewOverdue,
-    /// A rule with no hits for `stale_after_days` while devices in scope
-    /// were online.
-    StaleRule,
-    /// A publisher or thumbprint rule whose certificate is revoked or
-    /// expired.
-    RevokedOrExpiredSigner,
-    /// An allow covering a version range that a mandatory or curated
-    /// blocklist marks vulnerable.
-    VulnerableVersionAllowed,
-    /// A rule that needs a justification has none (governance mode).
-    MissingJustification,
-    /// An exception without an expiry, approver or risk rating, or with an
-    /// expiry more than a year away (governance mode).
-    ExceptionWithoutExpiry,
-    /// More inline hash values than the engine keeps in a list (#42).
-    TooManyHashRules,
-    /// A regular expression near the size limit.
-    RegexCost,
-    /// `approved_at`, `created_at` or `last_reviewed_at` is in the future.
-    FutureDatedMetadata,
-    /// A rule that requires a strong file hash also requires another
-    /// identity criterion (#31, #328). The hash already names one file;
-    /// the rest only narrows, and stops the rule matching that file if the
-    /// other fact changes or is unknown.
-    HashWithOtherCriteria,
+macro_rules! finding_codes {
+    ($count:expr; $( $(#[$meta:meta])* $var:ident => $name:literal ($sev:ident) ),+ $(,)?) => {
+        /// The stable code of a finding. The `snake_case` name is part of the API.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum FindingCode {
+            $( $(#[$meta])* $var ),+
+        }
+        impl FindingCode {
+            /// Every code.
+            pub const ALL: [Self; $count] = [ $(Self::$var),+ ];
+            /// The stable `snake_case` name.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$var => $name),+ }
+            }
+            /// The default severity. A policy may raise it, but not lower it.
+            #[must_use]
+            pub const fn default_severity(self) -> FindingSeverity {
+                match self { $(Self::$var => FindingSeverity::$sev),+ }
+            }
+            /// The code with this name.
+            #[must_use]
+            pub fn from_name(name: &str) -> Option<Self> {
+                Self::ALL.into_iter().find(|c| c.as_str() == name)
+            }
+        }
+    };
 }
 
-impl FindingCode {
-    /// Every code.
-    pub const ALL: [Self; 21] = [
-        Self::WeakIdentity,
-        Self::UserWritablePathAllow,
-        Self::RestrictedPublisherBroad,
-        Self::BroadWildcard,
-        Self::Shadowed,
-        Self::Contradiction,
-        Self::IneffectiveVsMandatory,
-        Self::DuplicateRule,
-        Self::DuplicatePrincipal,
-        Self::ExpiredRulePresent,
-        Self::ExpiringSoon,
-        Self::ReviewOverdue,
-        Self::StaleRule,
-        Self::RevokedOrExpiredSigner,
-        Self::VulnerableVersionAllowed,
-        Self::MissingJustification,
-        Self::ExceptionWithoutExpiry,
-        Self::TooManyHashRules,
-        Self::RegexCost,
-        Self::FutureDatedMetadata,
-        Self::HashWithOtherCriteria,
-    ];
-
-    /// The stable `snake_case` name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::WeakIdentity => "weak_identity",
-            Self::UserWritablePathAllow => "user_writable_path_allow",
-            Self::RestrictedPublisherBroad => "restricted_publisher_broad",
-            Self::BroadWildcard => "broad_wildcard",
-            Self::Shadowed => "shadowed",
-            Self::Contradiction => "contradiction",
-            Self::IneffectiveVsMandatory => "ineffective_vs_mandatory",
-            Self::DuplicateRule => "duplicate_rule",
-            Self::DuplicatePrincipal => "duplicate_principal",
-            Self::ExpiredRulePresent => "expired_rule_present",
-            Self::ExpiringSoon => "expiring_soon",
-            Self::ReviewOverdue => "review_overdue",
-            Self::StaleRule => "stale_rule",
-            Self::RevokedOrExpiredSigner => "revoked_or_expired_signer",
-            Self::VulnerableVersionAllowed => "vulnerable_version_allowed",
-            Self::MissingJustification => "missing_justification",
-            Self::ExceptionWithoutExpiry => "exception_without_expiry",
-            Self::TooManyHashRules => "too_many_hash_rules",
-            Self::RegexCost => "regex_cost",
-            Self::FutureDatedMetadata => "future_dated_metadata",
-            Self::HashWithOtherCriteria => "hash_with_other_criteria",
-        }
-    }
-
-    /// The default severity. A policy may raise it, but not lower it.
-    #[must_use]
-    pub const fn default_severity(self) -> FindingSeverity {
-        match self {
-            Self::IneffectiveVsMandatory
-            | Self::RestrictedPublisherBroad
-            | Self::RevokedOrExpiredSigner
-            | Self::VulnerableVersionAllowed
-            | Self::MissingJustification
-            | Self::ExceptionWithoutExpiry => FindingSeverity::Error,
-            Self::ExpiringSoon | Self::TooManyHashRules | Self::HashWithOtherCriteria => {
-                FindingSeverity::Info
-            }
-            _ => FindingSeverity::Warning,
-        }
-    }
-
-    /// The code with this name.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|c| c.as_str() == name)
-    }
+finding_codes! { 21;
+    /// An allow on a weak identity (file name, metadata, extension, weak hash, or unproven path).
+    WeakIdentity => "weak_identity" (Warning),
+    /// A path allow on a location the writable-path scanner flagged.
+    UserWritablePathAllow => "user_writable_path_allow" (Warning),
+    /// A publisher-only allow for a restricted publisher.
+    RestrictedPublisherBroad => "restricted_publisher_broad" (Error),
+    /// A very broad wildcard or regular expression.
+    BroadWildcard => "broad_wildcard" (Warning),
+    /// A rule that never decides, because another always outranks it.
+    Shadowed => "shadowed" (Warning),
+    /// An allow and a deny that both match some objects.
+    Contradiction => "contradiction" (Warning),
+    /// An allow that a mandatory deny always blocks first.
+    IneffectiveVsMandatory => "ineffective_vs_mandatory" (Error),
+    /// Two rules with the same normalised match, action and scope.
+    DuplicateRule => "duplicate_rule" (Warning),
+    /// A principal in both positive and negative tests, or repeated in one test.
+    DuplicatePrincipal => "duplicate_principal" (Warning),
+    /// An expired rule still in the policy.
+    ExpiredRulePresent => "expired_rule_present" (Warning),
+    /// A rule that expires soon.
+    ExpiringSoon => "expiring_soon" (Info),
+    /// A rule whose review date has passed.
+    ReviewOverdue => "review_overdue" (Warning),
+    /// A rule with no hits for `stale_after_days` while devices were online.
+    StaleRule => "stale_rule" (Warning),
+    /// A publisher or thumbprint rule whose certificate is revoked or expired.
+    RevokedOrExpiredSigner => "revoked_or_expired_signer" (Error),
+    /// An allow covering a version range a mandatory or curated blocklist marks vulnerable.
+    VulnerableVersionAllowed => "vulnerable_version_allowed" (Error),
+    /// A rule that needs a justification has none (governance mode).
+    MissingJustification => "missing_justification" (Error),
+    /// An exception missing expiry, approver, risk rating, or exceeding 365 days.
+    ExceptionWithoutExpiry => "exception_without_expiry" (Error),
+    /// More inline hash values than the engine keeps in a list.
+    TooManyHashRules => "too_many_hash_rules" (Info),
+    /// A regular expression near the size limit.
+    RegexCost => "regex_cost" (Warning),
+    /// `approved_at`, `created_at` or `last_reviewed_at` is in the future.
+    FutureDatedMetadata => "future_dated_metadata" (Warning),
+    /// A rule requiring a strong file hash also requires another identity criterion.
+    HashWithOtherCriteria => "hash_with_other_criteria" (Info),
 }
 
 impl core::fmt::Display for FindingCode {
@@ -944,76 +885,88 @@ impl Analyser<'_> {
     /// removing the reported rules changes no decision.
     fn duplicates(&mut self, entries: &[Entry<'_>]) {
         let model = self.doc.policy.precedence_model;
-        let mut groups: BTreeMap<String, Vec<&Entry<'_>>> = BTreeMap::new();
-        for e in entries {
-            let Ok(key) = serde_json::to_string(&(
-                normalized(&e.rule.match_),
-                &e.rule.action,
-                sorted_types(e.rule),
-                e.rule.enforcement_override,
-                e.set.mandatory,
-                e.set.mode_override,
-                (e.rule.activates_at, e.rule.expires_at, e.rule.on_expire),
-                // Under the ordered models, position matters too.
-                match model {
-                    PrecedenceModel::FirstMatch => (e.rule.order.map(i64::from), e.set.read_only),
-                    PrecedenceModel::Priority => (e.rule.priority.map(i64::from), false),
-                    _ => (None, false),
-                },
-                e.scopes(self.doc),
-            )) else {
-                continue;
-            };
-            groups.entry(key).or_default().push(e);
+        let mut buckets: HashMap<u64, SmallVec<[usize; 2]>> = HashMap::with_capacity(entries.len());
+        for (idx, e) in entries.iter().enumerate() {
+            let fp = duplicate_fingerprint(self.doc, model, e);
+            buckets.entry(fp).or_default().push(idx);
         }
-        for group in groups.values_mut().filter(|g| g.len() > 1) {
-            group.sort_by_key(|e| e.r());
-            let keep = group[0].r();
-            for e in &group[1..] {
-                self.push(
-                    FindingCode::DuplicateRule,
-                    vec![e.r(), keep],
-                    "this rule has the same match, action, scope and timing as another".to_owned(),
-                    Some(Fix::RemoveRule),
-                );
+        // Only run canonical JSON serialization on hash collisions / real duplicates.
+        for bucket in buckets.values().filter(|b| b.len() > 1) {
+            let mut groups: BTreeMap<String, Vec<&Entry<'_>>> = BTreeMap::new();
+            for &idx in bucket {
+                let e = &entries[idx];
+                let Ok(key) = serde_json::to_string(&(
+                    normalized(&e.rule.match_),
+                    &e.rule.action,
+                    sorted_types(e.rule),
+                    e.rule.enforcement_override,
+                    e.set.mandatory,
+                    e.set.mode_override,
+                    (e.rule.activates_at, e.rule.expires_at, e.rule.on_expire),
+                    // Under the ordered models, position matters too.
+                    match model {
+                        PrecedenceModel::FirstMatch => {
+                            (e.rule.order.map(i64::from), e.set.read_only)
+                        }
+                        PrecedenceModel::Priority => (e.rule.priority.map(i64::from), false),
+                        _ => (None, false),
+                    },
+                    e.scopes(self.doc),
+                )) else {
+                    continue;
+                };
+                groups.entry(key).or_default().push(e);
+            }
+            for group in groups.values_mut().filter(|g| g.len() > 1) {
+                group.sort_by_key(|e| e.r());
+                let keep = group[0].r();
+                for e in &group[1..] {
+                    self.push(
+                        FindingCode::DuplicateRule,
+                        vec![e.r(), keep],
+                        "this rule has the same match, action, scope and timing as another"
+                            .to_owned(),
+                        Some(Fix::RemoveRule),
+                    );
+                }
             }
         }
     }
 
     /// `shadowed`, `contradiction` and `ineffective_vs_mandatory`.
     fn conflicts(&mut self, entries: &[Entry<'_>]) {
-        // Only pairs that can be proven are compared. If `cover` covers
-        // `victim`, then every criterion `cover` requires (one that every
-        // match of `cover` must satisfy) is implied by a criterion of
-        // `victim` on the same field, with a value among the required
-        // criterion's values ([`subsume::criterion_covers`]). So each rule
-        // is filed as a cover under the keys of one required criterion,
-        // and looked up as a victim by the keys of all its criteria. A
-        // rule that requires no criterion is compared with every rule.
-        let mut covers_by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut covers_by_key: HashMap<CoverKey, SmallVec<[usize; 2]>> =
+            HashMap::with_capacity(entries.len());
         let mut broad: Vec<usize> = Vec::new();
+        let mut key_buf: SmallVec<[CoverKey; 4]> = SmallVec::new();
         for (j, e) in entries.iter().enumerate() {
             match identity::best_required(&e.rule.match_) {
                 Some(c) => {
-                    for k in cover_keys(c) {
+                    key_buf.clear();
+                    push_cover_keys(c, &mut key_buf);
+                    for &k in &key_buf {
                         covers_by_key.entry(k).or_default().push(j);
                     }
                 }
                 None => broad.push(j),
             }
         }
-        // Pairs are checked as they are found, never collected, and each
-        // victim is compared with at most `MAX_CANDIDATES` covers, most
-        // selective keys first: a check that gives up only misses findings,
-        // which the conservative design allows.
-        let mut reported: BTreeSet<(FindingCode, usize)> = BTreeSet::new();
+        let mut reported: HashSet<(FindingCode, usize)> = HashSet::new();
         let mut budget = self.options.max_pair_checks;
+        let mut cand_buf: Vec<usize> = Vec::new();
+        let mut vkeys: SmallVec<[CoverKey; 8]> = SmallVec::new();
         for (i, e) in entries.iter().enumerate() {
-            let Some(others) = candidates(&e.rule.match_, &covers_by_key, &broad, &mut budget)
-            else {
+            if !fill_candidates(
+                &e.rule.match_,
+                &covers_by_key,
+                &broad,
+                &mut budget,
+                &mut vkeys,
+                &mut cand_buf,
+            ) {
                 return;
-            };
-            for j in others {
+            }
+            for &j in &cand_buf {
                 if j == i {
                     continue;
                 }
@@ -1031,7 +984,7 @@ impl Analyser<'_> {
     fn conflict(
         &mut self,
         entries: &[Entry<'_>],
-        reported: &mut BTreeSet<(FindingCode, usize)>,
+        reported: &mut HashSet<(FindingCode, usize)>,
         i: usize,
         j: usize,
     ) {
@@ -1051,7 +1004,7 @@ impl Analyser<'_> {
             if cover.rule.catch_all && !victim.rule.catch_all {
                 return;
             }
-            if !always_matches(cover, victim) {
+            if !always_matches(self.doc, cover, victim) {
                 return;
             }
             // A deny that matches on unknown facts is not a plain match.
@@ -1230,14 +1183,281 @@ const MAX_CANDIDATES: usize = 512;
 /// as soon as the cap is reached, so a huge bucket (one publisher shared
 /// by thousands of rules) is never copied. Each index entry looked at
 /// costs one unit of `budget`; `None` once it runs out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum CoverKey {
+    FieldAny(Field),
+    FieldVal(Field, u64),
+}
+
+fn fill_candidates(
+    tree: &Match,
+    covers_by_key: &HashMap<CoverKey, SmallVec<[usize; 2]>>,
+    broad: &[usize],
+    budget: &mut usize,
+    vkeys: &mut SmallVec<[CoverKey; 8]>,
+    out: &mut Vec<usize>,
+) -> bool {
+    vkeys.clear();
+    push_victim_keys(tree, vkeys);
+    vkeys.sort_unstable();
+    vkeys.dedup();
+    out.clear();
+    for bucket in vkeys
+        .iter()
+        .filter_map(|k| covers_by_key.get(k).map(SmallVec::as_slice))
+        .chain(core::iter::once(broad))
+    {
+        for &j in bucket {
+            if out.len() >= MAX_CANDIDATES {
+                out.sort_unstable();
+                return true;
+            }
+            let Some(next) = budget.checked_sub(1) else {
+                return false;
+            };
+            *budget = next;
+            if !out.contains(&j) {
+                out.push(j);
+            }
+        }
+    }
+    out.sort_unstable();
+    true
+}
+
+#[inline]
+fn fnv1a_init() -> u64 {
+    0xcbf2_9ce4_8422_2325
+}
+
+#[inline]
+fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+}
+
+#[inline]
+fn fnv1a_u64(mut h: u64, v: u64) -> u64 {
+    for b in v.to_le_bytes() {
+        h = fnv1a_byte(h, b);
+    }
+    h
+}
+
+#[inline]
+fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h = fnv1a_byte(h, b);
+    }
+    h
+}
+
+/// Zero-allocation canonical hash for a criterion value in `conflicts()`.
+fn hash_cover_val(field: Field, v: &str) -> u64 {
+    let mut h = fnv1a_init();
+    match field.class() {
+        FieldClass::Hash { .. } => {
+            if v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                for b in v.bytes() {
+                    h = fnv1a_byte(h, b.to_ascii_lowercase());
+                }
+                return h;
+            }
+            let norm = crate::ops::normalize_hex(v);
+            fnv1a_bytes(h, norm.as_deref().unwrap_or(v).as_bytes())
+        }
+        _ if v.is_ascii() => {
+            for b in v.bytes() {
+                let c = if b == b'/' { b'\\' } else { b };
+                h = fnv1a_byte(h, c.to_ascii_uppercase());
+            }
+            h
+        }
+        _ if crate::ops::is_path_name(field) => {
+            let norm = crate::ops::fold_path_value(&v.replace('/', "\\"), false);
+            fnv1a_bytes(h, norm.as_bytes())
+        }
+        _ => {
+            let norm = crate::ops::fold(&v.replace('/', "\\"), false);
+            fnv1a_bytes(h, norm.as_bytes())
+        }
+    }
+}
+
+fn push_cover_keys(c: &Criterion, out: &mut SmallVec<[CoverKey; 4]>) {
+    if value_compared(c) {
+        for v in &c.values {
+            out.push(CoverKey::FieldVal(c.field, hash_cover_val(c.field, v)));
+        }
+    } else {
+        out.push(CoverKey::FieldAny(c.field));
+    }
+}
+
+fn push_victim_keys(tree: &Match, out: &mut SmallVec<[CoverKey; 8]>) {
+    match tree {
+        Match::All(children) | Match::Any(children) => {
+            for ch in children {
+                push_victim_keys(ch, out);
+            }
+        }
+        Match::Not(ch) => push_victim_keys(ch, out),
+        Match::Ref(_) => {}
+        Match::Criterion(c) => {
+            out.push(CoverKey::FieldAny(c.field));
+            for v in &c.values {
+                out.push(CoverKey::FieldVal(c.field, hash_cover_val(c.field, v)));
+            }
+        }
+    }
+}
+
+/// Fast order-independent structural fingerprint matching `duplicates()` keys,
+/// guaranteeing equal normalized rules always produce the same `u64` hash.
+fn match_fingerprint(tree: &Match) -> u64 {
+    match tree {
+        Match::All(children) | Match::Any(children) => {
+            let tag: u64 = if matches!(tree, Match::All(_)) { 1 } else { 2 };
+            let mut sum: u64 = 0;
+            let mut xor: u64 = 0;
+            for ch in children {
+                let fh = match_fingerprint(ch);
+                sum = sum.wrapping_add(fh);
+                xor ^= fh.rotate_left(17);
+            }
+            let h = fnv1a_u64(fnv1a_u64(fnv1a_init(), tag), children.len() as u64);
+            fnv1a_u64(fnv1a_u64(h, sum), xor)
+        }
+        Match::Not(ch) => fnv1a_u64(fnv1a_u64(fnv1a_init(), 3), match_fingerprint(ch)),
+        Match::Ref(r) => {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            4u8.hash(&mut hasher);
+            r.hash(&mut hasher);
+            hasher.finish()
+        }
+        Match::Criterion(c) => {
+            let sensitive = c.case_sensitive.unwrap_or(false);
+            let mut h = fnv1a_u64(fnv1a_init(), 5);
+            h = fnv1a_u64(h, c.field as u64);
+            h = fnv1a_u64(h, c.operator as u64);
+            h = fnv1a_byte(h, u8::from(sensitive));
+            h = fnv1a_byte(h, u8::from(c.safety_critical));
+            if let Some(a) = c.anchored {
+                h = fnv1a_byte(h, 1 + u8::from(a));
+            }
+            if let Some(m) = c.match_ads {
+                h = fnv1a_byte(h, 3 + u8::from(m));
+            }
+            if let Some(o) = c.include_sub_ous {
+                h = fnv1a_byte(h, 5 + u8::from(o));
+            }
+            if let Some(s) = &c.set {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                s.hash(&mut hasher);
+                h = fnv1a_u64(h, hasher.finish());
+            }
+            let hash_val = |v: &str| -> u64 {
+                match c.field.class() {
+                    FieldClass::Hash { .. } => {
+                        if v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            let mut vh = fnv1a_init();
+                            for b in v.bytes() {
+                                vh = fnv1a_byte(vh, b.to_ascii_lowercase());
+                            }
+                            vh
+                        } else {
+                            let norm = crate::ops::normalize_hex(v);
+                            fnv1a_bytes(fnv1a_init(), norm.as_deref().unwrap_or(v).as_bytes())
+                        }
+                    }
+                    _ if matches!(c.operator, Operator::Regex | Operator::NotRegex) => {
+                        fnv1a_bytes(fnv1a_init(), v.as_bytes())
+                    }
+                    class if class.has_case() && !sensitive => {
+                        if v.is_ascii() {
+                            let mut vh = fnv1a_init();
+                            for b in v.bytes() {
+                                vh = fnv1a_byte(vh, b.to_ascii_uppercase());
+                            }
+                            vh
+                        } else {
+                            let folded = crate::ops::fold(v, false);
+                            fnv1a_bytes(fnv1a_init(), folded.as_bytes())
+                        }
+                    }
+                    _ => fnv1a_bytes(fnv1a_init(), v.as_bytes()),
+                }
+            };
+            if c.operator.value_count() == (2, 2) {
+                for v in &c.values {
+                    h = fnv1a_u64(h, hash_val(v));
+                }
+            } else {
+                // Set semantics: dedup hashes so repeated equivalent values match.
+                let mut vhashes: SmallVec<[u64; 8]> =
+                    c.values.iter().map(|v| hash_val(v)).collect();
+                vhashes.sort_unstable();
+                vhashes.dedup();
+                for vh in vhashes {
+                    h = fnv1a_u64(h, vh);
+                }
+            }
+            h
+        }
+    }
+}
+
+fn duplicate_fingerprint(doc: &PolicyDocument, model: PrecedenceModel, e: &Entry<'_>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match_fingerprint(&e.rule.match_).hash(&mut hasher);
+    e.rule.action.kind().hash(&mut hasher);
+    let mut type_xor: u64 = 0;
+    let mut type_sum: u64 = 0;
+    for t in &e.rule.object_types {
+        let mut th = std::collections::hash_map::DefaultHasher::new();
+        t.hash(&mut th);
+        let tv = th.finish();
+        type_xor ^= tv;
+        type_sum = type_sum.wrapping_add(tv);
+    }
+    type_xor.hash(&mut hasher);
+    type_sum.hash(&mut hasher);
+    e.set.mandatory.hash(&mut hasher);
+    core::mem::discriminant(&e.rule.enforcement_override).hash(&mut hasher);
+    e.set.mode_override.hash(&mut hasher);
+    e.rule.activates_at.hash(&mut hasher);
+    e.rule.expires_at.hash(&mut hasher);
+    e.rule.on_expire.hash(&mut hasher);
+    match model {
+        PrecedenceModel::FirstMatch => {
+            e.rule.order.hash(&mut hasher);
+            e.set.read_only.hash(&mut hasher);
+        }
+        PrecedenceModel::Priority => {
+            e.rule.priority.hash(&mut hasher);
+        }
+        _ => {}
+    }
+    let scope_count = usize::from(doc.policy.scope.is_some()) + usize::from(e.rule.scope.is_some());
+    scope_count.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(test)]
 fn candidates(
     tree: &Match,
     covers_by_key: &BTreeMap<String, Vec<usize>>,
     broad: &[usize],
     budget: &mut usize,
 ) -> Option<BTreeSet<usize>> {
+    let mut vkeys = Vec::new();
+    for c in identity::criteria(tree) {
+        vkeys.push(format!("{:?}:*", c.field));
+        vkeys.extend(c.values.iter().map(|v| key(c.field, v)));
+    }
+    vkeys.sort();
+    vkeys.dedup();
     let mut others: BTreeSet<usize> = BTreeSet::new();
-    for bucket in victim_keys(tree)
+    for bucket in vkeys
         .iter()
         .filter_map(|k| covers_by_key.get(k).map(Vec::as_slice))
         .chain(core::iter::once(broad))
@@ -1278,7 +1498,7 @@ fn model_name(model: PrecedenceModel) -> &'static str {
 ///   needs an identity;
 /// - and `cover`'s tree is `Match` whenever `victim`'s is
 ///   ([`subsume::covers`]).
-fn always_matches(cover: &Entry<'_>, victim: &Entry<'_>) -> bool {
+fn always_matches(doc: &PolicyDocument, cover: &Entry<'_>, victim: &Entry<'_>) -> bool {
     if !cover.applies_to_all_types_of(victim) {
         return false;
     }
@@ -1310,13 +1530,18 @@ fn always_matches(cover: &Entry<'_>, victim: &Entry<'_>) -> bool {
     }
     let path_acl = c.action.kind().needs_identity() && !v.action.kind().needs_identity();
     if path_acl
-        && identity::criteria(&c.match_)
-            .iter()
-            .any(|x| matches!(x.field.class(), FieldClass::Path | FieldClass::FileName))
+        && identity::criteria(&c.match_).iter().any(|x| {
+            matches!(x.field.class(), FieldClass::Path | FieldClass::FileName)
+                || x.field == Field::PathShare
+        })
     {
         return false;
     }
-    covers(&c.match_, &v.match_)
+    subsume::covers_with_defaults(
+        &c.match_,
+        &v.match_,
+        &doc.policy.settings.case_sensitivity_defaults,
+    )
 }
 
 /// Whether `a` comes before `b` under `first_match`, whatever matches.
@@ -1324,6 +1549,7 @@ fn first_match_before(doc: &PolicyDocument, a: &Entry<'_>, b: &Entry<'_>) -> boo
     let curated_first = doc.policy.precedence_options.curated_first;
     let key = |e: &Entry<'_>| {
         (
+            e.set.band,
             curated_first && !e.set.read_only,
             e.rule.order.is_none(),
             e.rule.order,
@@ -1339,28 +1565,6 @@ fn first_match_before(doc: &PolicyDocument, a: &Entry<'_>, b: &Entry<'_>) -> boo
     (floor(a), key(a)) < (floor(b), key(b))
 }
 
-/// The index keys a required criterion of a cover is filed under: one per
-/// value for an operator compared by value, or the field alone.
-fn cover_keys(c: &Criterion) -> Vec<String> {
-    match value_compared(c) {
-        true => c.values.iter().map(|v| key(c.field, v)).collect(),
-        false => vec![format!("{:?}:*", c.field)],
-    }
-}
-
-/// The index keys a victim is looked up by: each criterion's field, and
-/// each of its values.
-fn victim_keys(tree: &Match) -> Vec<String> {
-    let mut out = Vec::new();
-    for c in identity::criteria(tree) {
-        out.push(format!("{:?}:*", c.field));
-        out.extend(c.values.iter().map(|v| key(c.field, v)));
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
 /// Whether [`subsume::criterion_covers`] compares the criterion's values
 /// one by one: every positive operator except version ranges and
 /// yes-or-no tests.
@@ -1370,12 +1574,10 @@ fn value_compared(c: &Criterion) -> bool {
         && !matches!(c.operator, Operator::IsTrue | Operator::IsFalse)
 }
 
-/// A value's index key: folded more broadly than any comparison, so equal
-/// values always share a key.
+/// A value's index key for vulnerable-version overlap matching.
 fn key(field: Field, v: &str) -> String {
     let v = match field.class() {
         FieldClass::Hash { .. } => crate::ops::normalize_hex(v).unwrap_or_else(|| v.to_owned()),
-        // Names in a path compare with the path fold (#399).
         _ if crate::ops::is_path_name(field) => {
             crate::ops::fold_path_value(&v.replace('/', "\\"), false)
         }

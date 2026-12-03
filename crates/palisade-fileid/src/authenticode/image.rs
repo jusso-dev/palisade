@@ -1,35 +1,11 @@
-//! Every digest of a file in one sequential read (#46, #47).
-//!
-//! [`hash_image_file`] and [`hash_image_reader`] read a file once, front to
-//! back, and compute from the same buffers:
-//!
-//! - the flat hashes ([`crate::hash`]);
-//! - for a PE image, the Authenticode digests and the page hash tables
-//!   ([`super::hash`], [`super::page`]).
-//!
-//! The PE headers are parsed from the first bytes read ([`pe::parse_prefix`],
-//! at most [`HEADER_PREFIX_LEN`]), before the rest of the file arrives, so
-//! nothing is read twice. Memory use does not grow with the file: one
-//! prefix buffer, the read buffers in flight, and the page tables (under 1%
-//! of the section data).
-//!
-//! # Parallel hashing
-//!
-//! With [`ImageHashOptions::parallel`] each digest runs on its own thread,
-//! fed the same read buffers. The read is still a single sequential pass.
-//! On a multi-core machine the wall time is then close to that of the
-//! slowest single digest, instead of their sum. Every thread reads the same
-//! shared buffers, and each holds at most two queued, so at most four read
-//! buffers are alive at once. It is off by default: the caller owns the CPU
-//! budget (#65) and decides how many hashes run at once (#46).
+//! Single-pass flat, Authenticode, and page hashing for files (#46, #47).
 
 #![forbid(unsafe_code)]
 
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use super::hash::{AuthenticodeHashes, HashRanges, RangeHasher};
 use super::page::{PageHashError, PageHashTables, PageHasher, PageLayout};
@@ -39,31 +15,24 @@ use crate::hash::{
 };
 use crate::pe::{self, MAX_E_LFANEW, MAX_SECTIONS, PeInfo};
 
-/// The most bytes the headers of a PE image the parser accepts can span:
-/// `e_lfanew` at its limit, the PE signature, the COFF header, the largest
-/// optional header and [`MAX_SECTIONS`] section headers. The prefix read
-/// before hashing starts is at most this long (about 1.1 MiB).
+/// Maximum byte span of PE headers accepted by the parser (about 1.1 MiB).
 pub const HEADER_PREFIX_LEN: usize =
     MAX_E_LFANEW as usize + 4 + 20 + u16::MAX as usize + MAX_SECTIONS * 40;
 
-/// Read buffers in flight per worker thread in parallel mode.
 const QUEUE_DEPTH: usize = 2;
 
 /// Options for [`hash_image_reader`] and [`hash_image_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageHashOptions {
-    /// The flat hashes, read buffer size and size limit.
+    /// Flat hashes, read buffer size, and size limit.
     pub hash: HashOptions,
-    /// Extra Authenticode digest algorithms, beyond SHA-256 and SHA-1, which
-    /// are always computed for a PE image.
+    /// Extra Authenticode digest algorithms beyond SHA-256 and SHA-1.
     pub authenticode_extra: AlgorithmSet,
-    /// Run each digest on its own thread. Off by default.
+    /// Run each digest on its own thread (off by default).
     pub parallel: bool,
 }
 
 impl Default for ImageHashOptions {
-    /// The default flat hashes, SHA-256 and SHA-1 Authenticode digests, one
-    /// thread.
     fn default() -> Self {
         Self {
             hash: HashOptions::default(),
@@ -76,29 +45,25 @@ impl Default for ImageHashOptions {
 /// Every digest of one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageHashes {
-    /// The flat hashes of the whole file.
+    /// Flat hashes of the whole file.
     pub flat: FlatHashes,
-    /// The Authenticode digests and page hash tables, if the file is a PE
-    /// image (its headers parse). Check
-    /// [`AuthenticodeHashes::status`] before treating them as authoritative.
+    /// Authenticode digests and page hash tables, if the file is a PE image.
     pub authenticode: Option<AuthenticodeHashes>,
 }
 
-/// The outcome of [`hash_image_reader`] or [`hash_image_file`].
+/// Outcome of [`hash_image_reader`] or [`hash_image_file`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ImageHashStatus {
     /// Every digest was computed.
     Complete(ImageHashes),
-    /// The file is larger than [`HashOptions::max_hash_size`], so nothing
-    /// was hashed.
+    /// File exceeds [`HashOptions::max_hash_size`], so nothing was hashed.
     TooLarge {
-        /// The configured limit, in bytes.
+        /// Configured limit in bytes.
         limit: u64,
     },
 }
 
-/// One consumer of the read buffers.
 enum Sink {
     Flat(MultiHasher),
     Image(RangeHasher),
@@ -115,7 +80,6 @@ impl Sink {
     }
 }
 
-/// What the sinks produced, merged.
 #[derive(Default)]
 struct Results {
     flat: Vec<FlatHashes>,
@@ -124,15 +88,7 @@ struct Results {
     page_error: Option<PageHashError>,
 }
 
-/// Hashes everything `reader` yields: the flat hashes, and the Authenticode
-/// digests and page hash tables if it is a PE image. `file_len` is the
-/// length of the file, from its metadata.
-///
-/// The reader must yield exactly `file_len` bytes. A file that grows or
-/// shrinks while it is read fails with [`HashError::SizeChanged`], because
-/// its digests would describe no single version of it. A `file_len` over
-/// [`HashOptions::max_hash_size`] returns [`ImageHashStatus::TooLarge`]
-/// without reading anything.
+/// Hashes `reader` of expected `file_len` into flat and (for PE) Authenticode digests.
 pub fn hash_image_reader<R: Read>(
     mut reader: R,
     file_len: u64,
@@ -145,8 +101,6 @@ pub fn hash_image_reader<R: Read>(
         });
     }
 
-    // The headers come first. They are parsed before anything is hashed, so
-    // every digest is computed in the same pass.
     let prefix_len = usize::try_from(file_len)
         .unwrap_or(usize::MAX)
         .min(HEADER_PREFIX_LEN);
@@ -158,7 +112,7 @@ pub fn hash_image_reader<R: Read>(
             actual: to_u64(got),
         });
     }
-    let info = pe::parse_prefix(&prefix, file_len).ok();
+    let info = pe::parse_headers_only(&prefix, file_len).ok();
     let (sinks, no_pages) = make_sinks(info.as_ref(), options);
     let policy_header = info
         .as_ref()
@@ -176,12 +130,37 @@ pub fn hash_image_reader<R: Read>(
     Ok(ImageHashStatus::Complete(hashes))
 }
 
-/// Hashes the file at `path` (its default data stream), as
-/// [`hash_image_reader`] does, in one sequential read.
-///
-/// The file is opened as [`crate::hash::hash_file`] opens it: anything that
-/// is not a regular file is [`HashError::NotAFile`], and the opened handle
-/// is what is checked and read.
+pub(crate) fn hash_image_bytes(
+    bytes: &[u8],
+    options: &ImageHashOptions,
+) -> Result<ImageHashStatus, HashError> {
+    options.hash.validate()?;
+    let file_len = to_u64(bytes.len());
+    if file_len > options.hash.max_hash_size {
+        return Ok(ImageHashStatus::TooLarge {
+            limit: options.hash.max_hash_size,
+        });
+    }
+    let prefix = bytes
+        .get(..bytes.len().min(HEADER_PREFIX_LEN))
+        .unwrap_or(bytes);
+    let info = pe::parse_headers_only(prefix, file_len).ok();
+    let (mut sinks, no_pages) = make_sinks(info.as_ref(), options);
+    let policy_header = info
+        .as_ref()
+        .and_then(|pe| super::page::large_header_digests(pe, prefix, no_pages.as_ref()));
+    for sink in &mut sinks {
+        sink.update(bytes);
+    }
+    let results = finalize_sinks(sinks)?;
+    let mut hashes = finish(results, info.is_some(), no_pages);
+    if let Some(image) = &mut hashes.authenticode {
+        image.policy_header = policy_header;
+    }
+    Ok(ImageHashStatus::Complete(hashes))
+}
+
+/// Hashes the regular file at `path` in one sequential read.
 pub fn hash_image_file(
     path: &Path,
     options: &ImageHashOptions,
@@ -198,8 +177,6 @@ pub fn hash_image_file(
     hash_image_reader(file, metadata.len(), options)
 }
 
-/// The sinks for one file, and why it has no page hash table if it is a PE
-/// image without one.
 fn make_sinks(
     info: Option<&PeInfo>,
     options: &ImageHashOptions,
@@ -208,7 +185,6 @@ fn make_sinks(
     let image = options.authenticode_extra | AlgorithmSet::SHA256 | AlgorithmSet::SHA1;
     let pages = AlgorithmSet::SHA1 | AlgorithmSet::SHA256;
     let mut sinks = Vec::new();
-    // In parallel mode every algorithm gets its own sink, so its own thread.
     let split = |set: AlgorithmSet| -> Vec<AlgorithmSet> {
         if options.parallel {
             set.iter().map(AlgorithmSet::from).collect()
@@ -249,8 +225,20 @@ fn run_serial<R: Read>(
     for sink in &mut sinks {
         sink.update(prefix);
     }
-    let mut buffer = vec![0_u8; options.hash.buffer_size];
     let mut read = to_u64(prefix.len());
+    if read == file_len {
+        let mut extra = [0_u8; 1];
+        let n = read_some(reader, &mut extra)?;
+        if n > 0 {
+            check_len(read, n, file_len)?;
+        }
+        return finalize_sinks(sinks);
+    }
+    let buf_len = usize::try_from(file_len - read)
+        .unwrap_or(options.hash.buffer_size)
+        .min(options.hash.buffer_size)
+        .max(1);
+    let mut buffer = vec![0_u8; buf_len];
     loop {
         let n = read_some(reader, &mut buffer)?;
         if n == 0 {
@@ -294,8 +282,6 @@ fn run_parallel<R: Read>(
         }
         let send = |chunk: Arc<[u8]>| {
             for tx in &senders {
-                // A worker only stops when its sender is dropped, so a send
-                // cannot fail while the senders are alive.
                 let _ = tx.send(Arc::clone(&chunk));
             }
         };
@@ -318,8 +304,6 @@ fn run_parallel<R: Read>(
         drop(senders);
         let mut sinks = Vec::with_capacity(workers.len());
         for worker in workers {
-            // Hashing cannot panic; if it somehow did, fail rather than
-            // return a result with a digest missing.
             sinks.push(
                 worker
                     .join()
@@ -402,8 +386,6 @@ fn alg_rank(alg: HashAlgorithm) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// Fills `buf` from `reader`, retrying interrupted reads. Returns how many
-/// bytes were read: fewer than `buf.len()` only at the end of the input.
 fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, HashError> {
     let mut filled = 0;
     while let Some(rest) = buf.get_mut(filled..).filter(|r| !r.is_empty()) {
@@ -416,8 +398,6 @@ fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, HashError
     Ok(filled)
 }
 
-/// One read, retrying interrupted ones. A reader that claims to have read
-/// more than the buffer holds is an error.
 fn read_some<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, HashError> {
     loop {
         match reader.read(buf) {
@@ -431,8 +411,6 @@ fn read_some<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, HashError
     }
 }
 
-/// Adds `n` to the bytes read so far, failing as soon as the file is longer
-/// than its metadata said.
 fn check_len(read: u64, n: usize, file_len: u64) -> Result<u64, HashError> {
     match read.checked_add(to_u64(n)) {
         Some(total) if total <= file_len => Ok(total),

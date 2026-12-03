@@ -1,15 +1,11 @@
-//! Lossless JSON and YAML round trips of library and hierarchy objects
-//! (#30, #330). Policy documents have their own 10,000-case tests in
-//! `tests.rs` and `dsl/tests.rs`.
-//!
-//! The strategies here build any value of each type that serde can write;
-//! they are not checked against validation, because what is tested is the
-//! serialised form, not the semantics.
+//! Lossless JSON and YAML round trips of library and hierarchy objects (#30, #330).
 
 use std::collections::BTreeMap;
 
-use proptest::collection::vec;
+use proptest::collection::{btree_map, vec};
+use proptest::option::of as opt;
 use proptest::prelude::*;
+use proptest::sample::select;
 
 use crate::dsl::{self, Limits};
 use crate::hierarchy::{
@@ -24,25 +20,28 @@ use crate::model::{Field, Mode, Operator, PolicyId, PrecedenceModel, RuleId};
 use crate::schema::CURRENT;
 
 fn cases(default: u32) -> ProptestConfig {
-    let cases = std::env::var("PROPTEST_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default);
-    ProptestConfig::with_cases(cases)
+    ProptestConfig::with_cases(
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default),
+    )
 }
-
 fn short_text() -> impl Strategy<Value = String> {
     "[ -~\u{e9}\u{4e2d}]{1,40}"
 }
-
 fn opt_text() -> impl Strategy<Value = Option<String>> {
-    proptest::option::of(short_text())
+    opt(short_text())
 }
-
 fn node_id() -> impl Strategy<Value = NodeId> {
     uuid7().prop_map(NodeId)
 }
-
+fn strings() -> impl Strategy<Value = Vec<String>> {
+    vec(short_text(), 0..4)
+}
+fn realm() -> impl Strategy<Value = Realm> {
+    prop_oneof![Just(Realm::Global), node_id().prop_map(Realm::Tenant)]
+}
 fn library_ref() -> impl Strategy<Value = LibraryRef> {
     (
         uuid7(),
@@ -54,22 +53,14 @@ fn library_ref() -> impl Strategy<Value = LibraryRef> {
         })
 }
 
-fn realm() -> impl Strategy<Value = Realm> {
-    prop_oneof![Just(Realm::Global), node_id().prop_map(Realm::Tenant)]
-}
-
-fn strings() -> impl Strategy<Value = Vec<String>> {
-    vec(short_text(), 0..4)
-}
-
 fn content() -> impl Strategy<Value = LibraryContent> {
-    let field = proptest::sample::select(vec![
+    let field = select(vec![
         Field::HashSha256,
         Field::PathFull,
         Field::PathDirectory,
         Field::SignerPublisher,
     ]);
-    let source = proptest::sample::select(vec![
+    let source = select(vec![
         ApplicationSource::Manual,
         ApplicationSource::Learned,
         ApplicationSource::Catalogue,
@@ -77,7 +68,6 @@ fn content() -> impl Strategy<Value = LibraryContent> {
         ApplicationSource::Api,
         ApplicationSource::Recommendation,
     ]);
-    // A rule set from a generated document, so every rule shape is covered.
     let rule_set =
         arbitrary::document().prop_filter_map("has a rule set", |d| d.rule_sets.into_iter().next());
     prop_oneof![
@@ -85,7 +75,7 @@ fn content() -> impl Strategy<Value = LibraryContent> {
         (
             (opt_text(), opt_text(), opt_text(), opt_text()),
             source,
-            vec(arbitrary::tree(), 0..3),
+            vec(arbitrary::tree(), 0..3)
         )
             .prop_map(
                 |((vendor, product, min_version, max_version), source, matches)| {
@@ -105,7 +95,7 @@ fn content() -> impl Strategy<Value = LibraryContent> {
         strings().prop_map(|publishers| LibraryContent::PublisherSet { publishers }),
         (
             field,
-            proptest::sample::select(vec![Operator::Equals, Operator::StartsWith]),
+            select(vec![Operator::Equals, Operator::StartsWith]),
             strings()
         )
             .prop_map(|(field, operator, paths)| LibraryContent::PathSet {
@@ -126,7 +116,7 @@ fn library() -> impl Strategy<Value = Library> {
         (uuid7(), 1u32.., name(), opt_text(), realm(), any::<bool>()),
         (
             opt_text(),
-            proptest::option::of((uuid7(), 1u32..)),
+            opt((uuid7(), 1u32..)),
             content(),
             arbitrary::document_with_lifecycle(),
         ),
@@ -146,7 +136,6 @@ fn library() -> impl Strategy<Value = Library> {
                         version,
                     }),
                     content,
-                    // Governance metadata from a generated policy.
                     metadata: doc.policy.metadata,
                 }
             },
@@ -157,12 +146,12 @@ fn setting_value() -> impl Strategy<Value = serde_json::Value> {
     prop_oneof![
         any::<bool>().prop_map(serde_json::Value::from),
         any::<i64>().prop_map(serde_json::Value::from),
-        short_text().prop_map(serde_json::Value::from),
+        short_text().prop_map(serde_json::Value::from)
     ]
 }
 
 fn node() -> impl Strategy<Value = Node> {
-    let kind = proptest::sample::select(vec![
+    let kind = select(vec![
         NodeKind::Global,
         NodeKind::Tenant,
         NodeKind::Group,
@@ -170,12 +159,12 @@ fn node() -> impl Strategy<Value = Node> {
         NodeKind::DynamicGroup,
         NodeKind::Template,
     ]);
-    let builtin = proptest::sample::select(vec![
+    let builtin = select(vec![
         Builtin::Unassigned,
         Builtin::Unmanaged,
         Builtin::Staging,
     ]);
-    let model = proptest::sample::select(vec![
+    let model = select(vec![
         PrecedenceModel::DenyWins,
         PrecedenceModel::AllowWins,
         PrecedenceModel::Specificity,
@@ -183,48 +172,49 @@ fn node() -> impl Strategy<Value = Node> {
         PrecedenceModel::Priority,
     ]);
     let tenant_options = (
-        proptest::option::of(proptest::sample::select(vec![
+        opt(select(vec![
             LevelOrder::TopDown,
             LevelOrder::BottomUp,
             LevelOrder::Flat,
         ])),
-        proptest::option::of(proptest::sample::select(vec![
-            ModeMerge::Closest,
-            ModeMerge::Strictest,
-        ])),
-        proptest::option::of(any::<bool>()),
-        proptest::option::of(any::<bool>()),
+        opt(select(vec![ModeMerge::Closest, ModeMerge::Strictest])),
+        opt(any::<bool>()),
+        opt(any::<bool>()),
     )
-        .prop_map(|(level_order, mode_merge, group, user)| TenantOptions {
-            level_order,
-            mode_merge,
-            allow_group_precedence: group,
-            place_on_user_change: user,
-        });
+        .prop_map(
+            |(level_order, mode_merge, allow_group_precedence, place_on_user_change)| {
+                TenantOptions {
+                    level_order,
+                    mode_merge,
+                    allow_group_precedence,
+                    place_on_user_change,
+                }
+            },
+        );
     (
         (
             node_id(),
             name(),
             kind,
-            proptest::option::of(node_id()),
-            proptest::option::of(builtin),
-            proptest::option::of(node_id()),
+            opt(node_id()),
+            opt(builtin),
+            opt(node_id()),
             vec((uuid7(), any::<u32>()), 0..3),
             vec(library_ref(), 0..3),
         ),
         (
             vec("[A-Za-z]{1,10}(/[A-Za-z]{1,10})?", 0..3),
             vec(uuid7(), 0..3),
-            proptest::collection::btree_map("[a-z][a-z0-9_.]{0,15}", setting_value(), 0..4),
+            btree_map("[a-z][a-z0-9_.]{0,15}", setting_value(), 0..4),
             vec("[a-z][a-z0-9_.]{0,15}", 0..3),
-            proptest::option::of(arbitrary::enabled_mode()),
+            opt(arbitrary::enabled_mode()),
             any::<bool>(),
         ),
         (
-            proptest::option::of((model, arbitrary::precedence_options())),
-            proptest::option::of(tenant_options),
-            proptest::option::of(any::<u32>()),
-            proptest::option::of(any::<bool>()),
+            opt((model, arbitrary::precedence_options())),
+            opt(tenant_options),
+            opt(any::<u32>()),
+            opt(any::<bool>()),
         ),
     )
         .prop_map(
@@ -277,21 +267,25 @@ fn placement() -> impl Strategy<Value = PlacementRule> {
         ),
     )
         .prop_map(
-            |(id, tenant, order, target, (ou, groups, hostname, networks, tags, os))| {
-                PlacementRule {
-                    id,
-                    tenant,
-                    order,
-                    target,
-                    conditions: PlacementConditions {
-                        directory_ou: ou,
-                        directory_groups: groups,
-                        hostname,
-                        networks,
-                        tags,
-                        os,
-                    },
-                }
+            |(
+                id,
+                tenant,
+                order,
+                target,
+                (directory_ou, directory_groups, hostname, networks, tags, os),
+            )| PlacementRule {
+                id,
+                tenant,
+                order,
+                target,
+                conditions: PlacementConditions {
+                    directory_ou,
+                    directory_groups,
+                    hostname,
+                    networks,
+                    tags,
+                    os,
+                },
             },
         )
 }
@@ -320,8 +314,6 @@ fn hierarchy() -> impl Strategy<Value = HierarchyDocument> {
         )
 }
 
-/// Reads YAML (or JSON) with the strict reader of [`crate::dsl`], with
-/// room for what was just written.
 fn from_yaml<T: serde::de::DeserializeOwned>(text: &str) -> T {
     let room = Limits {
         max_bytes: text.len().max(Limits::DEFAULT.max_bytes),
@@ -332,39 +324,28 @@ fn from_yaml<T: serde::de::DeserializeOwned>(text: &str) -> T {
 }
 
 proptest! {
-    // The acceptance criterion in #330: the 10,000-case JSON and YAML round
-    // trips cover library and hierarchy objects too.
     #![proptest_config(cases(10_000))]
-
     #[test]
     fn libraries_round_trip_through_json_and_yaml(lib in library()) {
         let json = serde_json::to_string_pretty(&lib).unwrap();
         let back: Library = serde_json::from_str(&json).unwrap();
-        prop_assert_eq!(&back, &lib);
-        prop_assert_eq!(serde_json::to_string_pretty(&back).unwrap(), json.clone());
-        // The strict reader reads the JSON text the same way.
+        prop_assert_eq!((&back, serde_json::to_string_pretty(&back).unwrap()), (&lib, json.clone()));
         prop_assert_eq!(&from_yaml::<Library>(&json), &lib);
         let yaml = dsl::emit::to_string(&lib, "").unwrap();
         let back: Library = from_yaml(&yaml);
-        prop_assert_eq!(&back, &lib);
-        prop_assert_eq!(dsl::emit::to_string(&back, "").unwrap(), yaml);
+        prop_assert_eq!((&back, dsl::emit::to_string(&back, "").unwrap()), (&lib, yaml));
     }
 }
 
 proptest! {
-    // Each case holds several policies and libraries, so fewer cases cover
-    // as many objects as the library test does.
     #![proptest_config(cases(1_000))]
-
     #[test]
     fn hierarchies_round_trip_through_json_and_yaml(h in hierarchy()) {
         let json = serde_json::to_string_pretty(&h).unwrap();
         let back = HierarchyDocument::from_json(&json).unwrap();
-        prop_assert_eq!(&back, &h);
-        prop_assert_eq!(serde_json::to_string_pretty(&back).unwrap(), json);
+        prop_assert_eq!((&back, serde_json::to_string_pretty(&back).unwrap()), (&h, json));
         let yaml = dsl::emit::to_string(&h, "").unwrap();
         let back: HierarchyDocument = from_yaml(&yaml);
-        prop_assert_eq!(&back, &h);
-        prop_assert_eq!(dsl::emit::to_string(&back, "").unwrap(), yaml);
+        prop_assert_eq!((&back, dsl::emit::to_string(&back, "").unwrap()), (&h, yaml));
     }
 }

@@ -1,12 +1,4 @@
 //! Staleness (#225, ADR 0018 "Policy stale or past `expires_at`").
-//!
-//! A policy is stale when no new bundle was received within
-//! `policy.stale_after` (7 days by default), or when `now` is past the
-//! bundle's `expires_at`. Staleness is only reported: the agent keeps
-//! enforcing the bundle it runs. This module returns a report and nothing
-//! that could change what loads, so it cannot relax enforcement.
-//!
-//! `now` must be trusted time on the agent (#220), never the raw wall clock.
 
 use std::time::Duration;
 
@@ -22,8 +14,7 @@ impl StaleAfter {
     /// 7 days, the default.
     pub const DEFAULT: Self = Self(7 * MICROS_PER_DAY);
 
-    /// A window of `duration`, truncated to whole microseconds. Durations
-    /// too large for a timestamp are capped, which only delays the report.
+    /// A window of `duration`, truncated to whole microseconds.
     #[must_use]
     pub fn new(duration: Duration) -> Self {
         Self(i64::try_from(duration.as_micros()).unwrap_or(i64::MAX))
@@ -70,12 +61,6 @@ impl Staleness {
 }
 
 /// Whether the policy in force is stale at `now`.
-///
-/// `last_received` is when the agent last received a verified bundle (or
-/// confirmed that its bundle is current), and `expires_at` is the running
-/// bundle's optional expiry. Both bounds are exclusive: a bundle becomes
-/// stale strictly after `last_received + stale_after`, and strictly after
-/// `expires_at`.
 #[must_use]
 pub fn check(
     now: Timestamp,

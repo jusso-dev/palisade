@@ -1,36 +1,27 @@
-//! Identifiers that Windows itself defines and requires byte for byte.
-//!
-//! Package manifests, bundle manifests and block maps are only recognised
-//! in fixed XML namespaces, and those namespace URIs contain the operating
-//! system vendor's name, which `docs/NAMING.md` otherwise keeps out of the
-//! repository. Like `xtask/src/dist/os_ids.rs`, this is the only file in
-//! the crate that holds them, so the banned-terms check can allow exactly
-//! one path. Everything else, tests included, uses these constants.
+//! Windows-defined XML namespace URIs and OS path identifiers required byte-for-byte.
 
-/// The foundation namespace (the default in every package manifest).
+/// Foundation namespace (default in Windows 10+ package manifests).
 pub const FOUNDATION: &str = "http://schemas.microsoft.com/appx/manifest/foundation/windows10";
-/// The 2010 package namespace, used by older packages.
+/// 2010 package manifest namespace.
 pub const APPX_2010: &str = "http://schemas.microsoft.com/appx/2010/manifest";
-/// The 2013 package namespace (Windows 8.1 packages).
+/// 2013 package manifest extension namespace.
 pub const APPX_2013: &str = "http://schemas.microsoft.com/appx/2013/manifest";
-/// The universal application platform namespace.
+/// Universal Application Platform namespace.
 pub const UAP: &str = "http://schemas.microsoft.com/appx/manifest/uap/windows10";
-/// The universal application platform namespace, version 3 (app
-/// execution aliases).
+/// UAP v3 namespace (app execution aliases).
 pub const UAP3: &str = "http://schemas.microsoft.com/appx/manifest/uap/windows10/3";
-/// Restricted capabilities.
+/// Restricted capabilities namespace.
 pub const RESCAP: &str =
     "http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities";
-/// Desktop extensions.
+/// Desktop extensions namespace.
 pub const DESKTOP: &str = "http://schemas.microsoft.com/appx/manifest/desktop/windows10";
-/// Bundle manifests (2013).
+/// Bundle manifest 2013 namespace.
 pub const BUNDLE_2013: &str = "http://schemas.microsoft.com/appx/2013/bundle";
-/// Bundle manifests (2016 extensions).
+/// Bundle manifest 2016 extension namespace.
 pub const BUNDLE_2016: &str = "http://schemas.microsoft.com/appx/2016/bundle";
-/// The block map namespace.
+/// Block map namespace.
 pub const BLOCK_MAP: &str = "http://schemas.microsoft.com/appx/2010/blockmap";
 
-/// The folder under `%LOCALAPPDATA%` that holds a user's app execution
-/// alias reparse points, as path components.
+/// Path components under `%LOCALAPPDATA%` holding app execution aliases.
 #[cfg(all(windows, feature = "os-trust", test))]
 pub const ALIAS_DIR: [&str; 2] = ["Microsoft", "WindowsApps"];

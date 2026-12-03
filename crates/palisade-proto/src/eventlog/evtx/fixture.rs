@@ -1,10 +1,9 @@
 //! Writes small exported event-log files, for tests and fuzz seeds.
-//!
-//! Each record is written the way the OS writes one: a template instance
-//! whose definition is stored inline, with typed substitution values, so
-//! the reader's template, substitution, name and value paths are all
-//! exercised. The XML each record renders to is the event schema's
-//! `System` block and `EventData`, as [`super::super::decode`] reads it.
+
+#![allow(
+    clippy::indexing_slicing,
+    reason = "test fixture builder writes fixed-layout buffers"
+)]
 
 use super::{CHUNK_HEADER_SIZE, CHUNK_SIZE, HEADER_SIZE, crc32};
 use crate::eventlog::os_ids::EVENT_NS;
@@ -82,29 +81,20 @@ pub fn nt_sid(subs: &[u32]) -> Vec<u8> {
     b
 }
 
-/// The bytes of a GUID written as text (`a244370e-44c9-...`), in text
-/// order.
+/// The bytes of a GUID written as text (`a244370e-44c9-...`), in text order.
 #[must_use]
 pub fn guid_bytes(text: &str) -> [u8; 16] {
-    let hex: Vec<u8> = text
-        .bytes()
-        .filter(u8::is_ascii_hexdigit)
-        .collect::<Vec<_>>()
-        .chunks(2)
-        .map(|p| {
-            let s = std::str::from_utf8(p).unwrap_or("0");
-            u8::from_str_radix(s, 16).unwrap_or(0)
-        })
-        .collect();
+    let hex: Vec<u8> = text.bytes().filter(u8::is_ascii_hexdigit).collect();
     let mut t = [0_u8; 16];
-    for (d, s) in t.iter_mut().zip(&hex) {
-        *d = *s;
+    for (d, p) in t.iter_mut().zip(hex.chunks(2)) {
+        *d = std::str::from_utf8(p)
+            .ok()
+            .and_then(|s| u8::from_str_radix(s, 16).ok())
+            .unwrap_or(0);
     }
     t
 }
 
-/// A GUID's text-order bytes in the order the file stores them: the first
-/// three groups little-endian.
 #[allow(clippy::indexing_slicing, reason = "a fixed 16-byte array")]
 const fn guid_disk(t: [u8; 16]) -> [u8; 16] {
     [
@@ -113,58 +103,43 @@ const fn guid_disk(t: [u8; 16]) -> [u8; 16] {
     ]
 }
 
-/// A BinXML writer that knows its offset in the chunk.
 struct W {
     buf: Vec<u8>,
     base: usize,
 }
 
 impl W {
-    fn pos(&self) -> usize {
-        self.base + self.buf.len()
-    }
-
     fn u8(&mut self, v: u8) {
         self.buf.push(v);
     }
-
     fn u16(&mut self, v: u16) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
-
     fn u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
-
-    fn off(&mut self) -> u32 {
-        u32::try_from(self.pos()).unwrap_or(u32::MAX)
+    fn off(&self) -> u32 {
+        u32::try_from(self.base + self.buf.len()).unwrap_or(u32::MAX)
     }
-
     fn utf16(&mut self, s: &str) {
         for u in s.encode_utf16() {
             self.u16(u);
         }
     }
 
-    /// A name stored inline after its reference.
     fn name(&mut self, name: &str) {
         let at = self.off() + 4;
         self.u32(at);
-        self.u32(0); // next link
-        self.u16(0); // hash, unchecked
+        self.u32(0);
+        self.u16(0);
         self.u16(u16::try_from(name.encode_utf16().count()).unwrap_or(0));
         self.utf16(name);
         self.u16(0);
     }
 
-    fn open(&mut self, name: &str, attrs: bool) {
-        self.open_dep(name, attrs, 0xffff);
-    }
-
-    /// An element start that is left out when value `dependency` is null.
-    fn open_dep(&mut self, name: &str, attrs: bool, dependency: u16) {
+    fn open_dep(&mut self, name: &str, attrs: bool, dep: u16) {
         self.u8(if attrs { 0x41 } else { 0x01 });
-        self.u16(dependency);
+        self.u16(dep);
         self.u32(0);
         self.name(name);
         if attrs {
@@ -184,25 +159,23 @@ impl W {
         self.utf16(s);
     }
 
-    fn sub(&mut self, index: u16, kind: u8) {
+    fn sub(&mut self, idx: u16, kind: u8) {
         self.u8(0x0e);
-        self.u16(index);
+        self.u16(idx);
         self.u8(kind);
     }
 
-    /// `<name attr=%sub/>`.
-    fn empty_with_sub(&mut self, name: &str, attr: &str, index: u16, kind: u8) {
-        self.open(name, true);
+    fn empty_with_sub(&mut self, name: &str, attr: &str, idx: u16, kind: u8) {
+        self.open_dep(name, true, 0xffff);
         self.attr(attr);
-        self.sub(index, kind);
+        self.sub(idx, kind);
         self.u8(0x03);
     }
 
-    /// `<name>%sub</name>`.
-    fn element_sub(&mut self, name: &str, index: u16, kind: u8) {
-        self.open(name, false);
+    fn element_sub(&mut self, name: &str, idx: u16, kind: u8) {
+        self.open_dep(name, false, 0xffff);
         self.u8(0x02);
-        self.sub(index, kind);
+        self.sub(idx, kind);
         self.u8(0x04);
     }
 }
@@ -221,7 +194,6 @@ fn encode(v: &Value) -> (u8, Vec<u8>) {
     }
 }
 
-/// The record's BinXML, written at chunk offset `base`.
 fn binxml(r: &Record, base: usize) -> Vec<u8> {
     let mut values: Vec<(u8, Vec<u8>)> = vec![
         encode(&Value::Str(r.provider.clone())),
@@ -238,24 +210,21 @@ fn binxml(r: &Record, base: usize) -> Vec<u8> {
         buf: Vec::new(),
         base,
     };
-    w.buf.extend_from_slice(&[0x0f, 1, 1, 0]);
-    w.u8(0x0c);
-    w.u8(0x01);
-    w.u32(1); // template ID
+    w.buf.extend_from_slice(&[0x0f, 1, 1, 0, 0x0c, 0x01]);
+    w.u32(1);
     let def = w.off() + 4;
     w.u32(def);
-    // The definition, inline.
     let header_at = w.buf.len();
     w.u32(0);
     w.buf.extend_from_slice(&[0x5a; 16]);
-    w.u32(0); // size, patched below
+    w.u32(0);
     let body_from = w.buf.len();
     w.buf.extend_from_slice(&[0x0f, 1, 1, 0]);
-    w.open("Event", true);
+    w.open_dep("Event", true, 0xffff);
     w.attr("xmlns");
     w.text(EVENT_NS);
     w.u8(0x02);
-    w.open("System", false);
+    w.open_dep("System", false, 0xffff);
     w.u8(0x02);
     w.empty_with_sub("Provider", "Name", 0, 0x01);
     w.element_sub("EventID", 1, 0x06);
@@ -267,24 +236,20 @@ fn binxml(r: &Record, base: usize) -> Vec<u8> {
     w.element_sub("Computer", 7, 0x01);
     w.empty_with_sub("Security", "UserID", 8, 0x13);
     w.u8(0x04);
-    w.open("EventData", false);
+    w.open_dep("EventData", false, 0xffff);
     w.u8(0x02);
     for (name, v) in &r.data {
-        let index = u16::try_from(values.len()).unwrap_or(u16::MAX);
+        let idx = u16::try_from(values.len()).unwrap_or(u16::MAX);
         let (kind, bytes) = encode(v);
         values.push((kind, bytes));
-        // A null value leaves its `Data` element out, as the OS's
-        // templates do.
-        w.open_dep("Data", true, index);
+        w.open_dep("Data", true, idx);
         w.attr("Name");
         w.text(name);
         w.u8(0x02);
-        w.sub(index, kind);
+        w.sub(idx, kind);
         w.u8(0x04);
     }
-    w.u8(0x04);
-    w.u8(0x04);
-    w.u8(0x00);
+    w.buf.extend_from_slice(&[0x04, 0x04, 0x00]);
     let size = u32::try_from(w.buf.len() - body_from).unwrap_or(0);
     if let Some(s) = w.buf.get_mut(header_at + 20..header_at + 24) {
         s.copy_from_slice(&size.to_le_bytes());
@@ -292,8 +257,7 @@ fn binxml(r: &Record, base: usize) -> Vec<u8> {
     w.u32(u32::try_from(values.len()).unwrap_or(0));
     for (kind, bytes) in &values {
         w.u16(u16::try_from(bytes.len()).unwrap_or(0));
-        w.u8(*kind);
-        w.u8(0);
+        w.buf.extend_from_slice(&[*kind, 0]);
     }
     for (_, bytes) in &values {
         w.buf.extend_from_slice(bytes);
@@ -308,50 +272,44 @@ fn binxml(r: &Record, base: usize) -> Vec<u8> {
 )]
 fn finish_chunk(chunk: &mut [u8], free: usize, first: u64, last: u64, last_at: usize) {
     chunk[..8].copy_from_slice(b"ElfChnk\0");
-    chunk[8..16].copy_from_slice(&first.to_le_bytes());
-    chunk[16..24].copy_from_slice(&last.to_le_bytes());
-    chunk[24..32].copy_from_slice(&first.to_le_bytes());
-    chunk[32..40].copy_from_slice(&last.to_le_bytes());
-    chunk[40..44].copy_from_slice(&128_u32.to_le_bytes());
-    chunk[44..48].copy_from_slice(&u32::try_from(last_at).unwrap_or(0).to_le_bytes());
-    chunk[48..52].copy_from_slice(&u32::try_from(free).unwrap_or(0).to_le_bytes());
-    let data_crc = crc32(&chunk[CHUNK_HEADER_SIZE..free]);
-    chunk[52..56].copy_from_slice(&data_crc.to_le_bytes());
+    for (at, v) in [(8, first), (16, last), (24, first), (32, last)] {
+        chunk[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (at, v) in [
+        (40, 128_u32),
+        (44, u32::try_from(last_at).unwrap_or(0)),
+        (48, u32::try_from(free).unwrap_or(0)),
+    ] {
+        chunk[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let data_crc = crc32(&chunk[CHUNK_HEADER_SIZE..free]).to_le_bytes();
+    chunk[52..56].copy_from_slice(&data_crc);
     let mut c = super::Crc32::new();
     c.update(&chunk[..120]);
     c.update(&chunk[128..CHUNK_HEADER_SIZE]);
-    let header_crc = c.finish();
-    chunk[124..128].copy_from_slice(&header_crc.to_le_bytes());
+    chunk[124..128].copy_from_slice(&c.finish().to_le_bytes());
 }
 
-/// An exported event-log file holding `records`, as many chunks as they
-/// need.
-///
-/// # Panics
-///
-/// If one record is larger than a chunk (a test fixture defect).
+/// An exported event-log file holding `records`, as many chunks as they need.
 #[must_use]
 #[allow(
     clippy::indexing_slicing,
     reason = "fixed offsets in buffers of known size"
 )]
 pub fn file(records: &[Record]) -> Vec<u8> {
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
-    let mut chunk = vec![0_u8; CHUNK_SIZE];
-    let mut at = CHUNK_HEADER_SIZE;
-    let mut first = None;
-    let mut last = 0;
-    let mut last_at = 0;
+    let mut chunks = Vec::new();
+    let (mut chunk, mut at, mut first, mut last, mut last_at) =
+        (vec![0_u8; CHUNK_SIZE], CHUNK_HEADER_SIZE, None, 0, 0);
     for r in records {
         let mut body = binxml(r, at + 24);
-        let mut size = 24 + body.len() + 4;
+        let mut size = 28 + body.len();
         if at + size > CHUNK_SIZE {
             finish_chunk(&mut chunk, at, first.unwrap_or(0), last, last_at);
             chunks.push(std::mem::replace(&mut chunk, vec![0_u8; CHUNK_SIZE]));
             at = CHUNK_HEADER_SIZE;
             first = None;
             body = binxml(r, at + 24);
-            size = 24 + body.len() + 4;
+            size = 28 + body.len();
             assert!(at + size <= CHUNK_SIZE, "a record larger than a chunk");
         }
         let size32 = u32::try_from(size).unwrap_or(0);
@@ -375,31 +333,33 @@ pub fn file(records: &[Record]) -> Vec<u8> {
     out[16..24].copy_from_slice(&n.saturating_sub(1).to_le_bytes());
     out[24..32].copy_from_slice(&(last + 1).to_le_bytes());
     out[32..36].copy_from_slice(&128_u32.to_le_bytes());
-    out[36..38].copy_from_slice(&1_u16.to_le_bytes());
-    out[38..40].copy_from_slice(&3_u16.to_le_bytes());
-    out[40..42].copy_from_slice(&4096_u16.to_le_bytes());
-    out[42..44].copy_from_slice(&u16::try_from(chunks.len()).unwrap_or(0).to_le_bytes());
-    let crc = crc32(&out[..120]);
-    out[124..128].copy_from_slice(&crc.to_le_bytes());
+    for (at, v) in [
+        (36, 1_u16),
+        (38, 3),
+        (40, 4096),
+        (42, u16::try_from(chunks.len()).unwrap_or(0)),
+    ] {
+        out[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    let hdr_crc = crc32(&out[..120]).to_le_bytes();
+    out[124..128].copy_from_slice(&hdr_crc);
     for c in chunks {
         out.extend_from_slice(&c);
     }
     out
 }
 
-/// A code integrity audit record (3076) and its one signature record
-/// (3089), with the same activity ID: what an audit-mode policy writes for
-/// a signed program. For tests and seeds.
+/// A code integrity audit record (3076) and its one signature record (3089), with the same activity ID.
 #[must_use]
 pub fn audit_pair(record_id: u64, unix_secs: u64, sha256: [u8; 32], path: &str) -> [Record; 2] {
     let activity = guid_bytes("a244370e-44c9-4c06-b551-f6016e563076");
-    let base = |event_id: u16, record_id: u64, data: Vec<(String, Value)>| Record {
+    let base = |event_id, record_id, data| Record {
         event_id,
         filetime: filetime(unix_secs),
         record_id,
-        provider: "X-Windows-CodeIntegrity".to_owned(),
-        channel: "X-Windows-CodeIntegrity/Operational".to_owned(),
-        computer: "host-1.example.test".to_owned(),
+        provider: "X-Windows-CodeIntegrity".into(),
+        channel: "X-Windows-CodeIntegrity/Operational".into(),
+        computer: "host-1.example.test".into(),
         activity: Some(activity),
         pid: 4,
         user_sid: Some(nt_sid(&[21, 1, 2, 3, 1001])),
@@ -411,10 +371,10 @@ pub fn audit_pair(record_id: u64, unix_secs: u64, sha256: [u8; 32], path: &str) 
             3076,
             record_id,
             vec![
-                s("File Name", Value::Str(path.to_owned())),
+                s("File Name", Value::Str(path.into())),
                 s(
                     "Process Name",
-                    Value::Str("C:\\Windows\\explorer.exe".to_owned()),
+                    Value::Str("C:\\Windows\\explorer.exe".into()),
                 ),
                 s("Requested Signing Level", Value::U32(8)),
                 s("Validated Signing Level", Value::U32(4)),
@@ -424,14 +384,14 @@ pub fn audit_pair(record_id: u64, unix_secs: u64, sha256: [u8; 32], path: &str) 
                 s("SHA1 Flat Hash", Value::Bin(vec![0x33; 20])),
                 s("SHA256 Flat Hash", Value::Bin(sha256.to_vec())),
                 s("SI Signing Scenario", Value::U32(1)),
-                s("PolicyName", Value::Str("Audit base".to_owned())),
+                s("PolicyName", Value::Str("Audit base".into())),
                 s(
                     "PolicyID",
-                    Value::Str("{11111111-2222-3333-4444-555555555555}".to_owned()),
+                    Value::Str("{11111111-2222-3333-4444-555555555555}".into()),
                 ),
-                s("OriginalFileName", Value::Str("tool.exe".to_owned())),
-                s("ProductName", Value::Str("Example Tool".to_owned())),
-                s("FileVersion", Value::Str("1.2.3.4".to_owned())),
+                s("OriginalFileName", Value::Str("tool.exe".into())),
+                s("ProductName", Value::Str("Example Tool".into())),
+                s("FileVersion", Value::Str("1.2.3.4".into())),
                 s("UserWriteable", Value::Bool(false)),
                 s("TotalSignatureCount", Value::U32(1)),
             ],
@@ -442,8 +402,8 @@ pub fn audit_pair(record_id: u64, unix_secs: u64, sha256: [u8; 32], path: &str) 
             vec![
                 s("TotalSignatureCount", Value::U32(1)),
                 s("Signature", Value::U32(0)),
-                s("PublisherName", Value::Str("Example Publisher".to_owned())),
-                s("IssuerName", Value::Str("Example Issuing CA".to_owned())),
+                s("PublisherName", Value::Str("Example Publisher".into())),
+                s("IssuerName", Value::Str("Example Issuing CA".into())),
                 s("PublisherTBSHash", Value::Bin(vec![0x44; 32])),
                 s("IssuerTBSHash", Value::Bin(vec![0x55; 32])),
                 s("SignatureType", Value::U32(1)),

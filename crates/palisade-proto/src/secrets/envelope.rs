@@ -1,30 +1,4 @@
 //! Row-level envelope encryption for sensitive server columns (#227).
-//!
-//! Each encrypted value uses a freshly generated 256-bit data encryption key
-//! (DEK) with AES-256-GCM (ADR 0017). The DEK seals exactly one row value and
-//! is wrapped by a key encryption key (KEK) behind [`KekProvider`]:
-//!
-//! - **Value AAD**: `"palisade-row-val-v1\0"` plus the tenant ID and
-//!   length-prefixed `table`, `column` and `row_id`. A ciphertext cannot be
-//!   moved across tenants, tables, columns or rows.
-//! - **Wrap AAD**: `"palisade-row-dek-v1\0"` plus the same row context and
-//!   `kek_id`, so a wrapped DEK cannot be transplanted either.
-//! - **Rotation by re-wrap**: [`EncryptedField::rewrap`] unwraps the DEK
-//!   under its current KEK and wraps it under the provider's active KEK
-//!   without re-encrypting the row payload.
-//! - **ADR 0017 nonce bound**: every DEK seals once, and
-//!   [`SoftwareKekProvider`] enforces the 2^32 seal limit per KEK.
-//!
-//! # Binary format (`PLEF`)
-//!
-//! All integers are big-endian.
-//!
-//! ```text
-//! "PLEF" version:u8 (= 1)
-//! kek_id_len:u8 kek_id:[u8; kek_id_len]
-//! wrapped_dek_len:u16 wrapped_dek:[u8; wrapped_dek_len]
-//! ciphertext:[u8; ..]   (nonce:12 || payload || tag:16)
-//! ```
 
 #![forbid(unsafe_code)]
 
@@ -75,26 +49,18 @@ pub enum EnvelopeError {
     Crypto(&'static str),
 }
 
-impl fmt::Display for EnvelopeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidKekId => f.write_str("KEK ID must be 1..=64 ASCII [A-Za-z0-9._-] bytes"),
-            Self::InvalidContext(what) => write!(f, "invalid envelope row context: {what}"),
-            Self::UnknownKek(id) => write!(f, "unknown KEK `{id}`"),
-            Self::SealLimitReached(id) => {
-                write!(f, "KEK `{id}` reached its ADR 0017 seal limit; rotate it")
-            }
-            Self::Malformed(reason) => write!(f, "malformed encrypted field: {reason}"),
-            Self::Authentication => {
-                f.write_str("encrypted field did not authenticate for this row context")
-            }
-            Self::Backend(msg) => write!(f, "KEK backend error: {msg}"),
-            Self::Crypto(msg) => write!(f, "cryptographic failure: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for EnvelopeError {}
+crate::impl_display_error!(EnvelopeError, |s, f| match s {
+    Self::InvalidKekId => f.write_str("KEK ID must be 1..=64 ASCII [A-Za-z0-9._-] bytes"),
+    Self::InvalidContext(what) => write!(f, "invalid envelope row context: {what}"),
+    Self::UnknownKek(id) => write!(f, "unknown KEK `{id}`"),
+    Self::SealLimitReached(id) =>
+        write!(f, "KEK `{id}` reached its ADR 0017 seal limit; rotate it"),
+    Self::Malformed(reason) => write!(f, "malformed encrypted field: {reason}"),
+    Self::Authentication =>
+        f.write_str("encrypted field did not authenticate for this row context"),
+    Self::Backend(msg) => write!(f, "KEK backend error: {msg}"),
+    Self::Crypto(msg) => write!(f, "cryptographic failure: {msg}"),
+});
 
 /// Identifier for a key encryption key (KEK) version.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -102,10 +68,6 @@ pub struct KekId(String);
 
 impl KekId {
     /// Validates and wraps a KEK identifier (`1..=64` ASCII `[A-Za-z0-9._-]`).
-    ///
-    /// # Errors
-    ///
-    /// [`EnvelopeError::InvalidKekId`] on invalid characters or length.
     pub fn new(id: impl Into<String>) -> Result<Self, EnvelopeError> {
         let id = id.into();
         if id.is_empty()
@@ -126,14 +88,9 @@ impl KekId {
     }
 }
 
-impl fmt::Display for KekId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+crate::impl_display!(KekId, |s, f| f.write_str(&s.0));
 
-/// The row coordinates authenticated as AAD for both the wrapped DEK and the
-/// row ciphertext.
+/// The row coordinates authenticated as AAD for both the wrapped DEK and the row ciphertext.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowContext<'a> {
     /// Owning tenant.
@@ -147,7 +104,7 @@ pub struct RowContext<'a> {
 }
 
 impl RowContext<'_> {
-    fn validate(&self) -> Result<(), EnvelopeError> {
+    fn aad(&self, domain: &[u8], extra: Option<&[u8]>) -> Result<Vec<u8>, EnvelopeError> {
         for (name, part) in [
             ("table", self.table),
             ("column", self.column),
@@ -157,40 +114,35 @@ impl RowContext<'_> {
                 return Err(EnvelopeError::InvalidContext(name));
             }
         }
-        Ok(())
-    }
-
-    fn value_aad(&self) -> Result<Vec<u8>, EnvelopeError> {
-        self.validate()?;
         let mut out = Vec::with_capacity(
-            VALUE_DOMAIN.len() + 16 + 12 + self.table.len() + self.column.len() + self.row_id.len(),
-        );
-        out.extend_from_slice(VALUE_DOMAIN);
-        out.extend_from_slice(self.tenant_id.0.as_bytes());
-        push_len_prefixed(&mut out, self.table.as_bytes());
-        push_len_prefixed(&mut out, self.column.as_bytes());
-        push_len_prefixed(&mut out, self.row_id.as_bytes());
-        Ok(out)
-    }
-
-    fn wrap_aad(&self, kek_id: &KekId) -> Result<Vec<u8>, EnvelopeError> {
-        self.validate()?;
-        let mut out = Vec::with_capacity(
-            WRAP_DOMAIN.len()
-                + 16
-                + 16
+            domain.len()
+                + 32
                 + self.table.len()
                 + self.column.len()
                 + self.row_id.len()
-                + kek_id.as_str().len(),
+                + extra.map_or(0, <[u8]>::len),
         );
-        out.extend_from_slice(WRAP_DOMAIN);
+        out.extend_from_slice(domain);
         out.extend_from_slice(self.tenant_id.0.as_bytes());
-        push_len_prefixed(&mut out, self.table.as_bytes());
-        push_len_prefixed(&mut out, self.column.as_bytes());
-        push_len_prefixed(&mut out, self.row_id.as_bytes());
-        push_len_prefixed(&mut out, kek_id.as_str().as_bytes());
+        for part in [
+            self.table.as_bytes(),
+            self.column.as_bytes(),
+            self.row_id.as_bytes(),
+        ] {
+            push_len_prefixed(&mut out, part);
+        }
+        if let Some(bytes) = extra {
+            push_len_prefixed(&mut out, bytes);
+        }
         Ok(out)
+    }
+
+    fn value_aad(&self) -> Result<Vec<u8>, EnvelopeError> {
+        self.aad(VALUE_DOMAIN, None)
+    }
+
+    fn wrap_aad(&self, kek_id: &KekId) -> Result<Vec<u8>, EnvelopeError> {
+        self.aad(WRAP_DOMAIN, Some(kek_id.as_str().as_bytes()))
     }
 }
 
@@ -201,18 +153,11 @@ fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// Key-encryption-key backend for wrapping and unwrapping per-row DEKs.
-///
-/// Implementations may be an in-process software keyring
-/// ([`SoftwareKekProvider`]), an HSM or a cloud KMS.
 pub trait KekProvider: Send + Sync {
     /// The KEK ID used for newly encrypted or re-wrapped rows.
     fn active_kek_id(&self) -> KekId;
 
     /// Wraps a 32-byte DEK under `kek_id` authenticating `aad`.
-    ///
-    /// # Errors
-    ///
-    /// [`EnvelopeError`] if the KEK is missing, exhausted or the backend fails.
     fn wrap_dek(
         &self,
         kek_id: &KekId,
@@ -221,11 +166,6 @@ pub trait KekProvider: Send + Sync {
     ) -> Result<Vec<u8>, EnvelopeError>;
 
     /// Unwraps a previously wrapped DEK under `kek_id` verifying `aad`.
-    ///
-    /// # Errors
-    ///
-    /// [`EnvelopeError`] if the KEK is missing, authentication fails or the
-    /// unwrapped length is not 32 bytes.
     fn unwrap_dek(
         &self,
         kek_id: &KekId,
@@ -241,12 +181,7 @@ struct KekSlot {
     limit: u64,
 }
 
-/// An in-memory AES-256-GCM [`KekProvider`] supporting multi-version KEKs,
-/// rotation and ADR 0017 seal counting within one process lifetime.
-///
-/// For production deployments where a KEK survives restarts, wrap a durable
-/// HSM, KMS or persisted seal-count store behind [`KekProvider`]. `Debug`
-/// never prints key bytes.
+/// An in-memory AES-256-GCM [`KekProvider`] supporting multi-version KEKs, rotation and ADR 0017 seal counting within one process lifetime.
 pub struct SoftwareKekProvider {
     active: KekId,
     keys: BTreeMap<KekId, KekSlot>,
@@ -257,10 +192,6 @@ impl SoftwareKekProvider {
     pub const SEAL_LIMIT: u64 = 1 << 32;
 
     /// Creates a provider with one active KEK from raw 32-byte key material.
-    ///
-    /// # Errors
-    ///
-    /// [`EnvelopeError::Crypto`] if the key cannot be initialised.
     pub fn new(kek_id: KekId, raw_key: &[u8; 32]) -> Result<Self, EnvelopeError> {
         let mut keys = BTreeMap::new();
         keys.insert(
@@ -279,26 +210,13 @@ impl SoftwareKekProvider {
     }
 
     /// Generates a fresh random active KEK with `kek_id`.
-    ///
-    /// # Errors
-    ///
-    /// [`EnvelopeError::Crypto`] if the CSPRNG fails.
     pub fn generate(kek_id: KekId) -> Result<Self, EnvelopeError> {
         let mut raw = Zeroizing::new([0u8; 32]);
         crypto::random(&mut *raw).map_err(|e| EnvelopeError::Crypto(e.0))?;
         Self::new(kek_id, &raw)
     }
 
-    /// Adds a new KEK and makes it active while retaining older KEKs so
-    /// existing rows can still be opened and re-wrapped.
-    ///
-    /// Refuses reusing key material already present under another `KekId`,
-    /// so rotating cannot reset a key's ADR 0017 seal count.
-    ///
-    /// # Errors
-    ///
-    /// [`EnvelopeError::Backend`] if `kek_id` already exists or `raw_key`
-    /// duplicates an existing KEK.
+    /// Adds a new KEK and makes it active while retaining older KEKs so existing rows can still be opened and re-wrapped.
     pub fn rotate(&mut self, kek_id: KekId, raw_key: &[u8; 32]) -> Result<(), EnvelopeError> {
         if self.keys.contains_key(&kek_id) {
             return Err(EnvelopeError::Backend(format!(
@@ -329,10 +247,6 @@ impl SoftwareKekProvider {
     }
 
     /// Removes a non-active KEK after all rows have been re-wrapped.
-    ///
-    /// # Errors
-    ///
-    /// [`EnvelopeError::Backend`] if attempting to retire the active KEK.
     pub fn retire(&mut self, kek_id: &KekId) -> Result<bool, EnvelopeError> {
         if &self.active == kek_id {
             return Err(EnvelopeError::Backend(
@@ -432,13 +346,7 @@ pub struct EncryptedField {
 }
 
 impl EncryptedField {
-    /// Generates a fresh per-row DEK, seals `plaintext` under `ctx` and wraps
-    /// the DEK with `provider`'s active KEK.
-    ///
-    /// # Errors
-    ///
-    /// [`EnvelopeError`] if the row context is invalid, the KEK is exhausted
-    /// or sealing fails.
+    /// Generates a fresh per-row DEK, seals `plaintext` under `ctx` and wraps the DEK with `provider`'s active KEK.
     pub fn seal(
         ctx: &RowContext<'_>,
         plaintext: &[u8],
@@ -485,12 +393,7 @@ impl EncryptedField {
         Ok(field)
     }
 
-    /// Unwraps the DEK and decrypts the row value, verifying `ctx` against
-    /// both the wrapped DEK and the ciphertext.
-    ///
-    /// # Errors
-    ///
-    /// [`EnvelopeError`] if the KEK is unknown or authentication fails.
+    /// Unwraps the DEK and decrypts the row value, verifying `ctx` against both the wrapped DEK and the ciphertext.
     pub fn open(
         &self,
         ctx: &RowContext<'_>,
@@ -506,14 +409,7 @@ impl EncryptedField {
         Ok(Zeroizing::new(plaintext))
     }
 
-    /// Re-wraps the DEK under `provider`'s active KEK without re-encrypting
-    /// the row ciphertext. Returns a clone unchanged if already wrapped under
-    /// the active KEK.
-    ///
-    /// # Errors
-    ///
-    /// [`EnvelopeError`] if unwrapping under the old KEK or wrapping under
-    /// the new KEK fails.
+    /// Re-wraps the DEK under `provider`'s active KEK without re-encrypting the row ciphertext.
     pub fn rewrap(
         &self,
         ctx: &RowContext<'_>,
@@ -568,66 +464,38 @@ impl EncryptedField {
     }
 
     /// Decodes a `PLEF` v1 binary blob.
-    ///
-    /// # Errors
-    ///
-    /// [`EnvelopeError::Malformed`] or [`EnvelopeError::InvalidKekId`].
     pub fn decode(bytes: &[u8]) -> Result<Self, EnvelopeError> {
         if bytes.len() > MAX_FIELD_LEN {
             return Err(EnvelopeError::Malformed("exceeds maximum size"));
         }
-        let magic = bytes
-            .get(..4)
-            .ok_or(EnvelopeError::Malformed("too short"))?;
-        if magic != MAGIC {
+        let mut r = crate::ByteReader(bytes);
+        if r.array::<4, _>(EnvelopeError::Malformed("too short"))? != MAGIC {
             return Err(EnvelopeError::Malformed("wrong magic"));
         }
-        let version = *bytes
-            .get(4)
-            .ok_or(EnvelopeError::Malformed("missing version"))?;
-        if version != FORMAT_VERSION {
+        if r.u8(EnvelopeError::Malformed("missing version"))? != FORMAT_VERSION {
             return Err(EnvelopeError::Malformed("unsupported version"));
         }
-        let kek_len = usize::from(
-            *bytes
-                .get(5)
-                .ok_or(EnvelopeError::Malformed("missing kek_id length"))?,
-        );
-        let kek_end = 6usize
-            .checked_add(kek_len)
-            .ok_or(EnvelopeError::Malformed("kek_id overflow"))?;
-        let kek_bytes = bytes
-            .get(6..kek_end)
-            .ok_or(EnvelopeError::Malformed("truncated kek_id"))?;
-        let kek_str = std::str::from_utf8(kek_bytes).map_err(|_| EnvelopeError::InvalidKekId)?;
+        let kek_len = usize::from(r.u8(EnvelopeError::Malformed("missing kek_id length"))?);
+        let kek_str =
+            std::str::from_utf8(r.take(kek_len, EnvelopeError::Malformed("truncated kek_id"))?)
+                .map_err(|_| EnvelopeError::InvalidKekId)?;
         let kek_id = KekId::new(kek_str)?;
-
-        let dek_len_bytes: [u8; 2] = bytes
-            .get(kek_end..kek_end + 2)
-            .and_then(|s| s.try_into().ok())
-            .ok_or(EnvelopeError::Malformed("truncated wrapped DEK length"))?;
-        let dek_len = usize::from(u16::from_be_bytes(dek_len_bytes));
+        let dek_len = usize::from(u16::from_be_bytes(
+            r.array(EnvelopeError::Malformed("truncated wrapped DEK length"))?,
+        ));
         if dek_len == 0 || dek_len > MAX_WRAPPED_DEK_LEN {
             return Err(EnvelopeError::Malformed("invalid wrapped DEK length"));
         }
-        let dek_start = kek_end + 2;
-        let dek_end = dek_start
-            .checked_add(dek_len)
-            .ok_or(EnvelopeError::Malformed("wrapped DEK overflow"))?;
-        let wrapped_dek = bytes
-            .get(dek_start..dek_end)
-            .ok_or(EnvelopeError::Malformed("truncated wrapped DEK"))?
+        let wrapped_dek = r
+            .take(dek_len, EnvelopeError::Malformed("truncated wrapped DEK"))?
             .to_vec();
-        let ciphertext = bytes
-            .get(dek_end..)
-            .ok_or(EnvelopeError::Malformed("missing ciphertext"))?;
-        if ciphertext.len() < NONCE_LEN + TAG_LEN {
+        if r.0.len() < NONCE_LEN + TAG_LEN {
             return Err(EnvelopeError::Malformed("truncated ciphertext"));
         }
         Ok(Self {
             kek_id,
             wrapped_dek,
-            ciphertext: ciphertext.to_vec(),
+            ciphertext: r.0.to_vec(),
         })
     }
 }
@@ -648,8 +516,7 @@ mod tests {
 
     fn ctx<'a>(tenant: u8, row_id: &'a str) -> RowContext<'a> {
         let mut b = [tenant; 16];
-        b[6] = 0x70 | (tenant & 0x0f);
-        b[8] = 0x80 | (tenant & 0x3f);
+        (b[6], b[8]) = (0x70 | (tenant & 0x0f), 0x80 | (tenant & 0x3f));
         RowContext {
             tenant_id: TenantId(crate::events::Uuid7::from_bytes(b).unwrap()),
             table: "webhook_endpoint",
@@ -659,75 +526,56 @@ mod tests {
     }
 
     #[test]
-    fn seal_encode_decode_open_round_trip() {
+    fn seal_round_trip_aad_binding_and_debug_redaction() {
         let kek1 = KekId::new("kek-2026-11").unwrap();
         let provider = SoftwareKekProvider::generate(kek1.clone()).unwrap();
         let row = ctx(1, "row-001");
         let secret = b"whsec_canary_secret_payload";
-
         let sealed = EncryptedField::seal(&row, secret, &provider).unwrap();
         assert_eq!(sealed.kek_id(), &kek1);
-        let bytes = sealed.encode();
-        let decoded = EncryptedField::decode(&bytes).unwrap();
-        assert_eq!(decoded, sealed);
-
-        let opened = decoded.open(&row, &provider).unwrap();
-        assert_eq!(&opened[..], secret);
-    }
-
-    #[test]
-    fn aad_blocks_cross_tenant_table_column_and_row_transplant() {
-        let provider = SoftwareKekProvider::generate(KekId::new("kek-1").unwrap()).unwrap();
-        let row = ctx(1, "row-a");
-        let sealed = EncryptedField::seal(&row, b"secret", &provider).unwrap();
-
-        let other_tenant = ctx(2, "row-a");
+        let decoded = EncryptedField::decode(&sealed.encode()).unwrap();
         assert_eq!(
-            sealed.open(&other_tenant, &provider).unwrap_err(),
-            EnvelopeError::Authentication
+            (&decoded, &decoded.open(&row, &provider).unwrap()[..]),
+            (&sealed, secret.as_slice())
         );
-        let other_row = ctx(1, "row-b");
-        assert_eq!(
-            sealed.open(&other_row, &provider).unwrap_err(),
-            EnvelopeError::Authentication
-        );
-        let other_col = RowContext {
-            column: "other_secret",
-            ..row
-        };
-        assert_eq!(
-            sealed.open(&other_col, &provider).unwrap_err(),
-            EnvelopeError::Authentication
-        );
-        let other_table = RowContext {
-            table: "sso_client",
-            ..row
-        };
-        assert_eq!(
-            sealed.open(&other_table, &provider).unwrap_err(),
-            EnvelopeError::Authentication
+        for wrong in [
+            ctx(2, "row-001"),
+            ctx(1, "row-b"),
+            RowContext {
+                column: "other_secret",
+                ..row
+            },
+            RowContext {
+                table: "sso_client",
+                ..row
+            },
+        ] {
+            assert_eq!(
+                sealed.open(&wrong, &provider).unwrap_err(),
+                EnvelopeError::Authentication
+            );
+        }
+        let (dbg_p, dbg_s) = (format!("{provider:?}"), format!("{sealed:?}"));
+        assert!(
+            !dbg_p.contains("canary")
+                && !dbg_s.contains("canary")
+                && dbg_p.contains("kek-2026-11")
+                && dbg_s.contains("kek-2026-11")
         );
     }
 
     #[test]
-    fn kek_rotation_rewraps_without_reencrypting_payload() {
-        let kek1 = KekId::new("kek-v1").unwrap();
-        let kek2 = KekId::new("kek-v2").unwrap();
+    fn kek_rotation_rewrap_seal_limit_and_fresh_key_checks() {
+        let (kek1, kek2) = (KekId::new("kek-v1").unwrap(), KekId::new("kek-v2").unwrap());
         let mut provider = SoftwareKekProvider::generate(kek1.clone()).unwrap();
         let row = ctx(9, "row-42");
-
         let v1 = EncryptedField::seal(&row, b"my-integration-key", &provider).unwrap();
-        let original_ciphertext = v1.ciphertext.clone();
-
+        let orig_ct = v1.ciphertext.clone();
         let mut next_key = [0u8; 32];
         crypto::random(&mut next_key).unwrap();
         provider.rotate(kek2.clone(), &next_key).unwrap();
-
         let v2 = v1.rewrap(&row, &provider).unwrap();
-        assert_eq!(v2.kek_id(), &kek2);
-        assert_eq!(v2.ciphertext, original_ciphertext);
-
-        // Retiring the old KEK still allows v2 to open, while v1 fails cleanly.
+        assert_eq!((v2.kek_id(), &v2.ciphertext), (&kek2, &orig_ct));
         assert!(provider.retire(&kek1).unwrap());
         assert_eq!(
             &v2.open(&row, &provider).unwrap()[..],
@@ -737,50 +585,28 @@ mod tests {
             v1.open(&row, &provider),
             Err(EnvelopeError::UnknownKek(_))
         ));
-    }
 
-    #[test]
-    fn enforces_adr_0017_kek_seal_limit() {
-        let kek1 = KekId::new("kek-limited").unwrap();
-        let mut provider = SoftwareKekProvider::generate(kek1.clone()).unwrap();
-        provider.set_limit_for_test(&kek1, 2);
-        let row = ctx(1, "r1");
-
-        // Oversized plaintext fails before consuming a KEK seal.
-        let huge = vec![0u8; MAX_FIELD_LEN];
+        let lim_kek = KekId::new("kek-limited").unwrap();
+        let mut lim = SoftwareKekProvider::generate(lim_kek.clone()).unwrap();
+        lim.set_limit_for_test(&lim_kek, 2);
         assert!(matches!(
-            EncryptedField::seal(&row, &huge, &provider),
+            EncryptedField::seal(&row, &vec![0u8; MAX_FIELD_LEN], &lim),
             Err(EnvelopeError::Malformed(_))
         ));
-
-        assert!(EncryptedField::seal(&row, b"a", &provider).is_ok());
-        assert!(EncryptedField::seal(&row, b"b", &provider).is_ok());
+        assert!(
+            EncryptedField::seal(&row, b"a", &lim).is_ok()
+                && EncryptedField::seal(&row, b"b", &lim).is_ok()
+        );
         assert_eq!(
-            EncryptedField::seal(&row, b"c", &provider).unwrap_err(),
+            EncryptedField::seal(&row, b"c", &lim).unwrap_err(),
             EnvelopeError::SealLimitReached("kek-limited".to_owned())
         );
-    }
 
-    #[test]
-    fn rotate_rejects_reused_key_material() {
         let key = [0x42u8; 32];
-        let mut provider = SoftwareKekProvider::new(KekId::new("kek-a").unwrap(), &key).unwrap();
+        let mut reused = SoftwareKekProvider::new(KekId::new("kek-a").unwrap(), &key).unwrap();
         assert!(matches!(
-            provider.rotate(KekId::new("kek-b").unwrap(), &key),
+            reused.rotate(KekId::new("kek-b").unwrap(), &key),
             Err(EnvelopeError::Backend(_))
         ));
-    }
-
-    #[test]
-    fn debug_never_leaks_key_or_plaintext() {
-        let provider = SoftwareKekProvider::generate(KekId::new("kek-dbg").unwrap()).unwrap();
-        let row = ctx(1, "r1");
-        let sealed = EncryptedField::seal(&row, b"canary-plaintext-999", &provider).unwrap();
-        let dbg_p = format!("{provider:?}");
-        let dbg_s = format!("{sealed:?}");
-        assert!(!dbg_p.contains("canary"));
-        assert!(!dbg_s.contains("canary"));
-        assert!(dbg_p.contains("kek-dbg"));
-        assert!(dbg_s.contains("kek-dbg"));
     }
 }

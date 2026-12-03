@@ -1,166 +1,56 @@
-//! Script signature blocks (#52): the embedded Authenticode signatures of
-//! PowerShell, VBScript, JScript and Windows Script Files, and the signed
-//! metadata attributes that give such files version-like identity.
-//!
-//! A signed script carries its PKCS#7 SignedData as base64 in comment lines
-//! at the end of the text (for a Windows Script File, in a `<signature>`
-//! element before the last `</job>`). The SignedData is the same
-//! Authenticode structure a PE file carries, except that its indirect data
-//! is `SPC_SIPINFO` (1.3.6.1.4.1.311.2.1.30), naming the subject interface
-//! package (SIP) that hashed the text, and its digest is that package's
-//! digest of the script.
-//!
-//! - [`verify_script`] finds and checks the block, computes the digest the
-//!   way the OS package does, and verifies the signature with the same
-//!   machinery as PE signatures (#48): the strict DER reader, the
-//!   SignedData decoder, the signer certificate lookup, the `messageDigest`
-//!   check and the signature over the authenticated attributes. The result
-//!   is a [`ScriptReport`], whose [`ScriptReport::signatures`] holds at most
-//!   one [`SignatureKind::Script`] signature that
-//!   [`crate::authenticode::evaluate_trust`] and
-//!   [`crate::authenticode::evaluate_validity`] take like any other.
-//! - [`evaluate_script_trust`] decides trust under a
-//!   [`ScriptAnchorPolicy`]: the OS requires a script's root to be in the
-//!   machine root store, unlike a PE file's.
-//! - [`crate::authenticode::SignedMetadata`] holds the signed metadata
-//!   attributes (1.3.6.1.4.1.311.2.7.1 to .10). They are read from every
-//!   signature, PE ones included, into
-//!   [`crate::authenticode::SignerAttributes::signed_metadata`].
-//!
-//! # The digest
-//!
-//! Both kinds of package hash the script as UTF-16LE text, without the
-//! signature block and the line break before it:
-//!
-//! | Package | Formats | Byte order mark | Appended |
-//! |---|---|---|---|
-//! | PowerShell | `.ps1 .psm1 .psd1`, `.ps1xml .psc1 .cdxml`, `.mof` | hashed, as U+FEFF | nothing |
-//! | Windows Script Host | `.vbs`, `.js`, `.wsf` | not hashed | the block's position, in UTF-16 units of the hashed text, as a 32-bit little-endian integer |
-//!
-//! For `.wsf`, the text after the block (the closing `</job>`) is hashed
-//! too. The text is decoded by its byte order mark: UTF-8, UTF-16LE or
-//! UTF-16BE (the PowerShell package does not sign UTF-16BE). Line endings
-//! (CRLF, LF or a lone CR) are hashed as they are: an LF file and a CRLF
-//! file have different digests. These rules are checked against scripts
-//! signed by OS tooling in every format, encoding and line-ending
-//! combination, against signed scripts the OS ships, and on Windows CI
-//! against the OS's own verdict on every fixture (`tests/script.rs`).
-//!
-//! One case has no defined digest: UTF-8 text with a character outside
-//! ASCII in a script host format. The OS's own signer signs it, and the
-//! OS's own verifier then reports a hash mismatch, so no rule both agree
-//! on exists. Such text is [`TextIssue::NonAsciiUtf8`], never valid. UTF-8
-//! text that is all ASCII, and UTF-16 text, are read as above.
-//!
-//! # Failing conservative
-//!
-//! A script's signature is untrusted input, and interpreters read text in
-//! more ways than one. So anything ambiguous, truncated or lossy fails the
-//! check, and never makes a file look signed:
-//!
-//! - **Text without a byte order mark** is decoded by the OS from a guess,
-//!   falling back to the machine's code page, so its digest depends on the
-//!   machine. It is read only when it is ASCII without NUL, which every
-//!   candidate decodes the same way; otherwise [`TextIssue`].
-//! - Invalid UTF-8 after a UTF-8 byte order mark, unpaired surrogates or an
-//!   odd length in UTF-16 text, a UTF-32 byte order mark, UTF-16BE
-//!   PowerShell text, and non-ASCII UTF-8 script host text are
-//!   [`TextIssue`]s too.
-//! - The block must be exactly as signers write it: one begin line and one
-//!   end line, each a whole line; a CRLF before the begin line; every line
-//!   ending in CRLF; every data line the format's comment prefix, strict
-//!   base64 and the comment suffix; and nothing after the end line except,
-//!   for `.wsf`, the rest of the file, which must hold a `</job>` (the
-//!   block sits inside a job). Anything else is a [`BlockError`].
-//!   The exact marker text anywhere else in the file, even inside a string,
-//!   is one too ([`BlockError::MultipleBlocks`]), because another reader
-//!   could take it for the block. Marker text that differs from the
-//!   format's in case or spacing is not marker text, so such a file is
-//!   unsigned.
-//! - The base64 must decode to exactly one DER SignedData whose `SpcSipInfo`
-//!   names the format's package. Nested signatures are checked as DER but
-//!   not verified ([`ScriptWarning::NestedSignaturesIgnored`]).
-//! - Encoded scripts (`.vbe`, `.jse`) are not read at all: they are
-//!   unsigned, with [`ScriptWarning::UnsupportedEncoding`].
-//! - Script components (`.wsc`, `.sct`) are not read either: unsigned,
-//!   with [`ScriptWarning::UnsupportedFormat`], even with a `<signature>`
-//!   block. How the OS signs them is not established; #95 verifies them.
-//! - Files over [`ScriptOptions::max_size`] are not read:
-//!   [`ScriptSigningState::TooLargeForSignatureCheck`].
-//!
-//! # Not done here yet
-//!
-//! - Reading the OS machine root store, and the OS trust-verification
-//!   cross-check, need the Windows API (`os-trust`, #48 and #95). The
-//!   caller supplies the root store as a [`TrustConfig`].
-//! - Feeding the signed metadata into the unified file identity record is
-//!   #55; interpreter enforcement is #92 to #95.
-//! - Verifying script component (`.wsc`, `.sct`) signatures: #95.
+//! Embedded Authenticode signature verification for PowerShell, VBScript, JScript, and WSF scripts.
 
 #![forbid(unsafe_code)]
 
 mod text;
 
-use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
 use serde::Serialize;
 
-use crate::authenticode::asn1;
-use crate::authenticode::pkcs7;
 use crate::authenticode::verify::{Expected, check};
 use crate::authenticode::{
     AuthenticodeHashes, AuthenticodeStatus, InvalidReason, ReportWarning, SignatureError,
     SignatureInfo, SignatureKind, SignatureReport, SignatureStatus, SignedMetadata, SigningState,
-    TrustConfig, TrustReport, VerifyOptions, evaluate_trust,
+    TrustConfig, TrustReport, VerifyOptions, asn1, evaluate_trust, pkcs7,
 };
 use crate::catalog::FileDigests;
 use crate::hash::{AlgorithmSet, Digest, FlatHashes, HashAlgorithm};
 
 pub use text::MAX_SIGNATURE_SIZE;
+pub(crate) use text::decode_base64;
 
-/// The default largest script whose signature is checked: 32 MiB.
+/// Default maximum script size whose signature is checked (32 MiB).
 pub const DEFAULT_MAX_SCRIPT_SIZE: u64 = 32 * 1024 * 1024;
 
-/// A script format, by the subject interface package that signs it.
+/// A script format, classified by the subject interface package (SIP) that signs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ScriptKind {
-    /// PowerShell scripts, modules and data files (`.ps1`, `.psm1`,
-    /// `.psd1`): `# SIG # Begin signature block` comment lines.
+    /// PowerShell scripts, modules, and data files (`.ps1`, `.psm1`, `.psd1`).
     PowerShell,
-    /// PowerShell XML files (`.ps1xml`, `.psc1`, `.cdxml`):
-    /// `<!-- SIG # Begin signature block -->` comment lines.
+    /// PowerShell XML files (`.ps1xml`, `.psc1`, `.cdxml`).
     PowerShellXml,
-    /// Managed object format files (`.mof`), signed by the PowerShell
-    /// package: `/* SIG # Begin signature block */` comment lines.
+    /// Managed object format files (`.mof`), signed by the PowerShell SIP.
     Mof,
-    /// VBScript (`.vbs`): `'' SIG '' Begin signature block` lines.
+    /// VBScript (`.vbs`).
     VbScript,
-    /// JScript (`.js`): `// SIG // Begin signature block` lines.
+    /// JScript (`.js`).
     JScript,
-    /// Windows Script Files (`.wsf`): a `<signature>` element of
-    /// `** SIG **` lines.
+    /// Windows Script Files (`.wsf`).
     WindowsScriptFile,
-    /// Encoded VBScript (`.vbe`). Not read: always unsigned, with
-    /// [`ScriptWarning::UnsupportedEncoding`].
+    /// Encoded VBScript (`.vbe`); never read, always reported unsigned.
     EncodedVbScript,
-    /// Encoded JScript (`.jse`). Not read: always unsigned, with
-    /// [`ScriptWarning::UnsupportedEncoding`].
+    /// Encoded JScript (`.jse`); never read, always reported unsigned.
     EncodedJScript,
-    /// Windows Script Components (`.wsc`, and scriptlets, `.sct`). Not
-    /// read: always unsigned, with [`ScriptWarning::UnsupportedFormat`].
-    /// Whether and how the OS signs these is not established, so no
-    /// signature in one is verified here, even a `<signature>` block like a
-    /// `.wsf` one. A signed component reads as unsigned, never as valid.
-    /// Verification is #95's.
+    /// Windows Script Components (`.wsc`, `.sct`); never read, always reported unsigned.
     ScriptComponent,
 }
 
 impl ScriptKind {
-    /// The kind a file extension (without the dot, any case) names.
+    /// Returns the kind matching a file extension (without the dot, case-insensitive).
     #[must_use]
     pub fn from_extension(ext: &str) -> Option<Self> {
         Some(match ext.to_ascii_lowercase().as_str() {
@@ -177,7 +67,7 @@ impl ScriptKind {
         })
     }
 
-    /// The kind `path`'s extension names.
+    /// Returns the kind matching `path`'s extension.
     #[must_use]
     pub fn from_path(path: &Path) -> Option<Self> {
         Self::from_extension(path.extension()?.to_str()?)
@@ -189,15 +79,12 @@ impl ScriptKind {
         matches!(self, Self::EncodedVbScript | Self::EncodedJScript)
     }
 
-    /// Whether a signature in this format is checked at all. `false` for
-    /// encoded scripts and script components: they are never read and
-    /// always reported unsigned, with a warning.
+    /// Whether signatures in this format are verified.
     #[must_use]
     pub const fn signature_supported(self) -> bool {
         self.style().is_some()
     }
 
-    /// Why a format whose signature is not checked is reported unsigned.
     const fn unsupported_warning(self) -> Option<ScriptWarning> {
         match self {
             Self::EncodedVbScript | Self::EncodedJScript => {
@@ -208,7 +95,6 @@ impl ScriptKind {
         }
     }
 
-    /// The block format, or `None` for a format that is not read.
     const fn style(self) -> Option<&'static Style> {
         match self {
             Self::PowerShell => Some(&POWERSHELL),
@@ -222,41 +108,34 @@ impl ScriptKind {
     }
 }
 
-/// How one format writes its block, and how its package hashes the text.
 #[derive(Debug)]
 pub(crate) struct Style {
-    /// The begin line.
     begin: &'static str,
-    /// The end line.
     end: &'static str,
-    /// Before the base64 on each data line.
     prefix: &'static str,
-    /// After the base64 on each data line.
     suffix: &'static str,
-    /// Whether a byte order mark is hashed (as U+FEFF).
-    hashes_bom: bool,
-    /// Whether the block's position is appended to the hashed text.
-    hashes_position: bool,
-    /// Whether text may follow the block (and is then hashed).
+    powershell: bool,
     allows_text_after: bool,
-    /// Whether the package signs UTF-16BE text.
-    allows_utf16be: bool,
-    /// Whether UTF-8 text with characters outside ASCII has a digest the
-    /// OS agrees on. The script host packages' own signer and verifier
-    /// disagree on it, so for them it does not.
-    allows_non_ascii_utf8: bool,
-    /// `SpcSipInfo.dwSIPversion`.
-    sip_version: u32,
-    /// `SpcSipInfo.gSIPguid`, as encoded.
     sip_guid: [u8; 16],
 }
 
-/// The PowerShell package's GUID, as encoded.
+impl Style {
+    pub(crate) const fn hashes_bom(&self) -> bool {
+        self.powershell
+    }
+    pub(crate) const fn hashes_position(&self) -> bool {
+        !self.powershell
+    }
+    const fn sip_version(&self) -> u32 {
+        if self.powershell { 0x0001_0000 } else { 1 }
+    }
+}
+
 const POWERSHELL_SIP: [u8; 16] = [
     0x1f, 0xcc, 0x3b, 0x60, 0x59, 0x4b, 0x08, 0x4e, 0xb7, 0x24, 0xd2, 0xc6, 0x29, 0x7e, 0xf3, 0x51,
 ];
 
-const fn powershell(
+const fn ps(
     begin: &'static str,
     end: &'static str,
     prefix: &'static str,
@@ -267,17 +146,13 @@ const fn powershell(
         end,
         prefix,
         suffix,
-        hashes_bom: true,
-        hashes_position: false,
+        powershell: true,
         allows_text_after: false,
-        allows_utf16be: false,
-        allows_non_ascii_utf8: true,
-        sip_version: 0x0001_0000,
         sip_guid: POWERSHELL_SIP,
     }
 }
 
-const fn script_host(
+const fn wsh(
     begin: &'static str,
     end: &'static str,
     prefix: &'static str,
@@ -289,35 +164,31 @@ const fn script_host(
         end,
         prefix,
         suffix: "",
-        hashes_bom: false,
-        hashes_position: true,
+        powershell: false,
         allows_text_after,
-        allows_utf16be: true,
-        allows_non_ascii_utf8: false,
-        sip_version: 1,
         sip_guid,
     }
 }
 
-const POWERSHELL: Style = powershell(
+const POWERSHELL: Style = ps(
     "# SIG # Begin signature block",
     "# SIG # End signature block",
     "# ",
     "",
 );
-const POWERSHELL_XML: Style = powershell(
+const POWERSHELL_XML: Style = ps(
     "<!-- SIG # Begin signature block -->",
     "<!-- SIG # End signature block -->",
     "<!-- ",
     " -->",
 );
-const MOF: Style = powershell(
+const MOF: Style = ps(
     "/* SIG # Begin signature block */",
     "/* SIG # End signature block */",
     "/* ",
     " */",
 );
-const VBSCRIPT: Style = script_host(
+const VBSCRIPT: Style = wsh(
     "'' SIG '' Begin signature block",
     "'' SIG '' End signature block",
     "'' SIG '' ",
@@ -327,7 +198,7 @@ const VBSCRIPT: Style = script_host(
         0xab,
     ],
 );
-const JSCRIPT: Style = script_host(
+const JSCRIPT: Style = wsh(
     "// SIG // Begin signature block",
     "// SIG // End signature block",
     "// SIG // ",
@@ -337,7 +208,7 @@ const JSCRIPT: Style = script_host(
         0x90,
     ],
 );
-const WSF: Style = script_host(
+const WSF: Style = wsh(
     "<signature>",
     "</signature>",
     "** SIG ** ",
@@ -348,7 +219,7 @@ const WSF: Style = script_host(
     ],
 );
 
-/// How a script's text is encoded, by its byte order mark.
+/// How a script's text is encoded, determined by its byte order mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -357,177 +228,151 @@ pub enum TextEncoding {
     NoBom,
     /// UTF-8 with a byte order mark.
     Utf8Bom,
-    /// UTF-16LE (with its byte order mark).
+    /// UTF-16LE with a byte order mark.
     Utf16Le,
-    /// UTF-16BE (with its byte order mark).
+    /// UTF-16BE with a byte order mark.
     Utf16Be,
 }
 
-/// Why a script's text cannot be decoded without ambiguity. A script with
-/// one of these can be unsigned, but never validly signed.
+/// Reason a script's text cannot be decoded or digested without ambiguity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TextIssue {
-    /// Text without a byte order mark has a byte outside ASCII. The OS
-    /// decodes it by a guess, or by the machine's code page, so its digest
-    /// depends on the machine.
+    /// BOM-less text contains a non-ASCII byte.
     NonAsciiWithoutBom,
-    /// Text without a byte order mark has a NUL byte, so it could be taken
-    /// for UTF-16.
+    /// BOM-less text contains a NUL byte.
     NulWithoutBom,
-    /// Text after a UTF-8 byte order mark is not valid UTF-8.
+    /// UTF-8 BOM text contains invalid UTF-8.
     InvalidUtf8,
-    /// UTF-16 text has an odd number of bytes.
+    /// UTF-16 text has an odd byte length.
     OddUtf16Length,
-    /// UTF-16 text has an unpaired surrogate.
+    /// UTF-16 text contains an unpaired surrogate.
     UnpairedSurrogate,
-    /// The file starts with a UTF-32LE byte order mark.
+    /// File begins with a UTF-32LE byte order mark.
     Utf32Bom,
-    /// UTF-16BE text, which the PowerShell package does not sign.
+    /// UTF-16BE text in a PowerShell format that does not sign UTF-16BE.
     Utf16BeNotSigned,
-    /// UTF-8 text (after its byte order mark) with a character outside
-    /// ASCII, in a format the script host packages sign (`.vbs`, `.js`,
-    /// `.wsf`). The OS's own verifier reports a hash mismatch for such
-    /// text even when the OS's own signer signed it, so its package digest
-    /// is not defined and no signature over it is valid. Unlike the other
-    /// issues the text decodes, so it still has a
-    /// [`ScriptReport::normalised_hash`]; [`ScriptReport::sip_digests`] is
-    /// `None`.
+    /// Non-ASCII UTF-8 BOM text in a Windows Script Host format with no defined OS digest.
     NonAsciiUtf8,
 }
 
-/// Why a signature block is not well formed.
+/// Reason a signature block is malformed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum BlockError {
-    /// The begin or end marker text occurs more than once anywhere in the
-    /// file, not only as a whole line.
+    /// Begin or end marker appears more than once anywhere in the file.
     MultipleBlocks,
-    /// An end line, but no begin line.
+    /// End marker present without a begin marker.
     MissingBegin,
-    /// A begin line, but no end line.
+    /// Begin marker present without an end marker.
     MissingEnd,
-    /// The begin line is not preceded by a CRLF (it starts the file, or
-    /// follows a bare LF).
+    /// Begin line is not preceded by CRLF.
     NoLineBreakBefore,
-    /// A line of the block (0 is the begin line) does not end in CRLF.
+    /// Block line (0 is the begin line) does not end in CRLF.
     BadLineEnding {
-        /// The line, counted from the begin line.
+        /// Line offset from the begin line.
         line: usize,
     },
-    /// The end line has no line break after it.
+    /// End line lacks a trailing line break.
     Unterminated,
-    /// A data line is not the format's prefix, base64 and suffix.
+    /// Data line does not match the format's prefix, base64, and suffix.
     BadLine {
-        /// The line, counted from the begin line.
+        /// Line offset from the begin line.
         line: usize,
     },
-    /// The block has no data lines.
+    /// Signature block contains no data lines.
     Empty,
-    /// Text follows the end line, in a format where the block must end the
-    /// file.
+    /// Trailing text follows the end line where none is allowed.
     NotAtEnd,
-    /// The base64 would decode to more than [`MAX_SIGNATURE_SIZE`] bytes.
+    /// Decoded signature exceeds [`MAX_SIGNATURE_SIZE`].
     TooLarge,
-    /// The joined base64 is not strict base64.
+    /// Joined payload is not strict base64.
     Base64,
-    /// Bytes follow the SignedData in the decoded block.
+    /// Trailing bytes follow the DER SignedData.
     TrailingData,
-    /// In a Windows Script File, no `</job>` follows the block, so it is
-    /// not inside a job.
+    /// WSF signature block is not followed by `</job>`.
     OutsideJob,
 }
 
-impl fmt::Display for BlockError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MultipleBlocks => f.write_str("more than one signature block"),
-            Self::MissingBegin => f.write_str("a signature block end with no beginning"),
-            Self::MissingEnd => f.write_str("a signature block with no end"),
-            Self::NoLineBreakBefore => f.write_str("the signature block is not preceded by a CRLF"),
-            Self::BadLineEnding { line } => write!(f, "block line {line} does not end in CRLF"),
-            Self::Unterminated => f.write_str("the block's end line has no line break"),
-            Self::BadLine { line } => write!(f, "block line {line} is not a signature line"),
-            Self::Empty => f.write_str("the signature block is empty"),
-            Self::NotAtEnd => f.write_str("text follows the signature block"),
-            Self::TooLarge => write!(f, "the signature exceeds {MAX_SIGNATURE_SIZE} bytes"),
-            Self::Base64 => f.write_str("the signature block is not valid base64"),
-            Self::TrailingData => f.write_str("bytes follow the signature in the block"),
-            Self::OutsideJob => f.write_str("no </job> follows the signature block"),
-        }
-    }
-}
+crate::impl_display!(BlockError => {
+    Self::MultipleBlocks => "more than one signature block";
+    Self::MissingBegin => "a signature block end with no beginning";
+    Self::MissingEnd => "a signature block with no end";
+    Self::NoLineBreakBefore => "the signature block is not preceded by a CRLF";
+    Self::BadLineEnding { line } => "block line {line} does not end in CRLF";
+    Self::Unterminated => "the block's end line has no line break";
+    Self::BadLine { line } => "block line {line} is not a signature line";
+    Self::Empty => "the signature block is empty";
+    Self::NotAtEnd => "text follows the signature block";
+    Self::TooLarge => "the signature exceeds {MAX_SIGNATURE_SIZE} bytes";
+    Self::Base64 => "the signature block is not valid base64";
+    Self::TrailingData => "bytes follow the signature in the block";
+    Self::OutsideJob => "no </job> follows the signature block";
+});
 
-/// Why a signed script is not validly signed.
+/// Reason a signed script is not validly signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ScriptInvalidReason {
-    /// The text cannot be decoded without ambiguity.
+    /// Script text cannot be decoded unambiguously.
     Text(TextIssue),
-    /// The signature block is not well formed.
+    /// Signature block is malformed.
     Block(BlockError),
-    /// The signature is not valid; its status. A changed script is
-    /// [`ScriptSigningState::DigestMismatch`] instead.
+    /// Decoded signature failed verification.
     Signature(SignatureStatus),
 }
 
-/// A script's signing state.
+/// Overall signing state of a script.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ScriptSigningState {
-    /// No signature block (or an encoded script, which is not read).
+    /// No signature block (or an unread unsupported format).
     Unsigned,
-    /// The signature is valid. Trust is [`evaluate_script_trust`].
+    /// Signature is cryptographically valid.
     Valid,
-    /// The signature is valid, but the script changed after signing.
+    /// Signature is valid but the script content changed after signing.
     DigestMismatch,
-    /// The script carries a signature, or something like one, that is not
-    /// valid.
+    /// Script carries an invalid or malformed signature block.
     Invalid(ScriptInvalidReason),
-    /// The file is larger than [`ScriptOptions::max_size`], so it was not
-    /// read.
+    /// File exceeds [`ScriptOptions::max_size`] and was not read.
     TooLargeForSignatureCheck {
-        /// The file's size.
+        /// File size in bytes.
         size: u64,
-        /// The limit.
+        /// Configured limit in bytes.
         limit: u64,
     },
 }
 
-/// Something unusual about a script that does not change its state.
+/// Non-fatal warning recorded during script inspection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ScriptWarning {
-    /// An encoded script, which is not read: it is reported unsigned.
+    /// Encoded script format (`.vbe`, `.jse`) is not read.
     UnsupportedEncoding,
-    /// A format whose signatures are not checked (a script component),
-    /// which is not read: it is reported unsigned, whatever it holds.
+    /// Unsupported script format (`.wsc`, `.sct`) is not read.
     UnsupportedFormat,
-    /// The signer carries this many nested signatures (counted up to the
-    /// collection limit). They are checked as DER, but not verified: only
-    /// the outer signature counts.
+    /// Nested signatures were checked as DER but not verified.
     NestedSignaturesIgnored(usize),
 }
 
-/// Where the signature block is: the CRLF before its begin line through
-/// the line break after its end line.
+/// Byte span of a well-formed signature block, including its leading CRLF and trailing line break.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct BlockLocation {
-    /// Its file offset.
+    /// File offset in bytes.
     pub offset: u64,
-    /// Its length in bytes.
+    /// Block length in bytes.
     pub len: u64,
 }
 
-/// Options for [`verify_script`].
+/// Options for [`verify_script`] and [`verify_script_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScriptOptions {
-    /// The largest file read. Default [`DEFAULT_MAX_SCRIPT_SIZE`].
+    /// Maximum file size to read; defaults to [`DEFAULT_MAX_SCRIPT_SIZE`].
     pub max_size: u64,
-    /// As for PE signatures.
+    /// Signature verification options.
     pub verify: VerifyOptions,
 }
 
@@ -540,67 +385,41 @@ impl Default for ScriptOptions {
     }
 }
 
-/// A script's signature, checked.
+/// Verification report for a script's embedded signature and digests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptReport {
-    /// The format it was read as.
+    /// Script format used for parsing.
     pub kind: ScriptKind,
-    /// The file's size in bytes.
+    /// File size in bytes.
     pub size: u64,
-    /// The text encoding. `None` when the file was not read.
+    /// Detected text encoding, or `None` if not read.
     pub encoding: Option<TextEncoding>,
-    /// Why the text cannot be decoded without ambiguity, if it cannot. The
-    /// digests are then `None` (for [`TextIssue::NonAsciiUtf8`], only the
-    /// package digests).
+    /// Text decoding or digest ambiguity issue, if any.
     pub text_issue: Option<TextIssue>,
-    /// The signing state.
+    /// Overall signing state.
     pub signing_state: ScriptSigningState,
-    /// The signature block, when it is well formed.
+    /// Location of the signature block when well-formed.
     pub block: Option<BlockLocation>,
-    /// At most one [`SignatureKind::Script`] signature, present when the
-    /// block decodes; for [`crate::authenticode::evaluate_trust`] and
-    /// [`crate::authenticode::evaluate_validity`]. It has no
-    /// `WIN_CERTIFICATE` entries, and its `image_status` is always
-    /// conformant.
+    /// Authenticode signature report containing at most one [`SignatureKind::Script`] entry.
     pub signatures: SignatureReport,
-    /// The package's digests of the text without the block (SHA-256,
-    /// SHA-1 and the signature's own algorithm): what the signature, or a
-    /// catalog, signs. `None` when the text was not read, does not decode
-    /// or has no defined package digest ([`TextIssue::NonAsciiUtf8`]); when
-    /// the signature block's own structure cannot be read (a
-    /// [`BlockError`] before [`Self::block`] is set); and for an unsigned
-    /// `.wsf`, whose block position the package would choose.
+    /// SIP digests over the script text without the block, when defined.
     pub sip_digests: Option<FlatHashes>,
-    /// Whether the script's text outside the block is empty (an empty or
-    /// BOM-only file, or one holding only a signature block). Its digests
-    /// are then well-known constants, never a file identity:
-    /// [`Self::normalised_hash`] is `None` and [`Self::catalog_digests`]
-    /// is empty. A signature over such text is still checked.
+    /// Whether the script text outside the signature block is empty.
     pub empty_text: bool,
-    /// `script_hash_normalised`: the SHA-256 of the UTF-8 text without the
-    /// block and its preceding line break, without the byte order mark,
-    /// and with every CRLF and lone CR turned into LF. A **tolerant**
-    /// identity (weak-medium), for explicit opt-in rules only: it stays the
-    /// same when a script is re-encoded, its line endings change, or it is
-    /// signed or re-signed. The flat hash stays the default identity.
-    /// `None` when the text was not read, does not decode, or is empty
-    /// ([`Self::empty_text`]), and when the signature block's own structure
-    /// cannot be read (a [`BlockError`] before [`Self::block`] is set).
+    /// SHA-256 of UTF-8 text without BOM/block and with CRLF/CR normalized to LF.
     pub normalised_hash: Option<Digest>,
-    /// Anything unusual.
+    /// Non-fatal warnings encountered during inspection.
     pub warnings: Vec<ScriptWarning>,
 }
 
 impl ScriptReport {
-    /// The script's signature, if the block decoded.
+    /// Returns the decoded script signature, if present.
     #[must_use]
     pub fn signature(&self) -> Option<&SignatureInfo> {
         self.signatures.signatures.first()
     }
 
-    /// The script package digests for SIP catalog members. The unified
-    /// identity also checks whole-file members against the exact on-disk
-    /// bytes. Empty text ([`Self::empty_text`]) has no catalog identity.
+    /// Returns the SIP digests suitable for catalog lookup (empty when [`Self::empty_text`] is true).
     #[must_use]
     pub fn catalog_digests(&self) -> FileDigests {
         if self.empty_text {
@@ -615,19 +434,6 @@ impl ScriptReport {
     }
 }
 
-fn empty_signatures() -> SignatureReport {
-    SignatureReport {
-        entries: Vec::new(),
-        signatures: Vec::new(),
-        primary: None,
-        signing_state: SigningState::Unsigned,
-        tolerate_digest_mismatch: false,
-        image_status: AuthenticodeStatus::Conformant,
-        warnings: Vec::new(),
-    }
-}
-
-/// A report for a file that was not read.
 fn not_read(kind: ScriptKind, options: &ScriptOptions) -> ScriptReport {
     ScriptReport {
         kind,
@@ -637,8 +443,13 @@ fn not_read(kind: ScriptKind, options: &ScriptOptions) -> ScriptReport {
         signing_state: ScriptSigningState::Unsigned,
         block: None,
         signatures: SignatureReport {
+            entries: Vec::new(),
+            signatures: Vec::new(),
+            primary: None,
+            signing_state: SigningState::Unsigned,
             tolerate_digest_mismatch: options.verify.tolerate_digest_mismatch,
-            ..empty_signatures()
+            image_status: AuthenticodeStatus::Conformant,
+            warnings: Vec::new(),
         },
         sip_digests: None,
         empty_text: false,
@@ -647,14 +458,13 @@ fn not_read(kind: ScriptKind, options: &ScriptOptions) -> ScriptReport {
     }
 }
 
-/// Records that `report`'s script carries a signature that could not be
-/// read, in both signing states, so neither reads as unsigned.
-fn unreadable(report: &mut ScriptReport, why: ScriptInvalidReason) {
+fn fail(mut report: ScriptReport, why: ScriptInvalidReason) -> ScriptReport {
     report.signatures.signing_state = SigningState::Invalid(InvalidReason::ScriptSignatureBlock);
     report.signing_state = ScriptSigningState::Invalid(why);
+    report
 }
 
-/// Reads the script `data` as `kind` and checks its signature block.
+/// Reads `data` as `kind` and verifies any embedded signature block.
 #[must_use]
 pub fn verify_script(data: &[u8], kind: ScriptKind, options: &ScriptOptions) -> ScriptReport {
     let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
@@ -662,8 +472,6 @@ pub fn verify_script(data: &[u8], kind: ScriptKind, options: &ScriptOptions) -> 
         size,
         ..not_read(kind, options)
     };
-    // Encoded scripts and script components are unsigned whatever their
-    // size or content, as in `verify_script_file`.
     let Some(style) = kind.style() else {
         report.warnings.extend(kind.unsupported_warning());
         return report;
@@ -677,61 +485,44 @@ pub fn verify_script(data: &[u8], kind: ScriptKind, options: &ScriptOptions) -> 
     }
 
     let (text, mut issue) = text::Text::new(data);
-    if issue.is_none() && text.encoding == TextEncoding::Utf16Be && !style.allows_utf16be {
+    if issue.is_none() && text.encoding == TextEncoding::Utf16Be && style.powershell {
         issue = Some(TextIssue::Utf16BeNotSigned);
     }
-    // Text that decodes, but whose package digest is not defined: it has
-    // a normalised hash, and no signature over it is valid.
     let digest_issue = (issue.is_none()
         && text.encoding == TextEncoding::Utf8Bom
-        && !style.allows_non_ascii_utf8
+        && !style.powershell
         && !text.is_ascii())
     .then_some(TextIssue::NonAsciiUtf8);
     report.encoding = Some(text.encoding);
     report.text_issue = issue.or(digest_issue);
 
-    // Find the block. Markers are compared as exact ASCII text, which is
-    // exact in every encoding read here.
     let block = match (text.count(style.begin), text.count(style.end)) {
         (0, 0) => None,
         (b, e) if b > 1 || e > 1 => {
-            unreadable(
-                &mut report,
+            return fail(
+                report,
                 ScriptInvalidReason::Block(BlockError::MultipleBlocks),
             );
-            return report;
         }
-        (0, _) => {
-            unreadable(
-                &mut report,
-                ScriptInvalidReason::Block(BlockError::MissingBegin),
-            );
-            return report;
-        }
+        (0, _) => return fail(report, ScriptInvalidReason::Block(BlockError::MissingBegin)),
         _ => {
             if let Some(issue) = issue {
-                unreadable(&mut report, ScriptInvalidReason::Text(issue));
-                return report;
+                return fail(report, ScriptInvalidReason::Text(issue));
             }
             let parsed = text
                 .find(style.begin)
                 .ok_or(BlockError::MissingEnd)
-                .and_then(|at| text.parse_block(at, style));
-            // A Windows Script File's block sits inside its job: a `</job>`
-            // must follow it.
-            let parsed = parsed.and_then(|block| {
-                if style.allows_text_after && !text.contains_from(block.end, "</job>") {
-                    Err(BlockError::OutsideJob)
-                } else {
-                    Ok(block)
-                }
-            });
+                .and_then(|at| text.parse_block(at, style))
+                .and_then(|block| {
+                    if style.allows_text_after && !text.contains_from(block.end, "</job>") {
+                        Err(BlockError::OutsideJob)
+                    } else {
+                        Ok(block)
+                    }
+                });
             match parsed {
                 Ok(block) => Some(block),
-                Err(e) => {
-                    unreadable(&mut report, ScriptInvalidReason::Block(e));
-                    return report;
-                }
+                Err(e) => return fail(report, ScriptInvalidReason::Block(e)),
             }
         }
     };
@@ -739,29 +530,8 @@ pub fn verify_script(data: &[u8], kind: ScriptKind, options: &ScriptOptions) -> 
         return report;
     }
 
-    let Some(block) = block else {
-        // Unsigned: the digests a catalog would list it under. A `.wsf`
-        // has no defined block position until a signer places one.
-        let digests = text.digests(None, style, AlgorithmSet::SHA256 | AlgorithmSet::SHA1);
-        if !style.allows_text_after && digest_issue.is_none() {
-            report.sip_digests = digests.sip;
-        }
-        report.empty_text = digests.empty;
-        if !digests.empty {
-            report.normalised_hash = digests.normalised;
-        }
-        return report;
-    };
-    report.block = Some(BlockLocation {
-        offset: text.byte_offset(block.start),
-        len: text
-            .byte_offset(block.end)
-            .saturating_sub(text.byte_offset(block.start)),
-    });
-    // The text's identity does not depend on the signature: compute it
-    // before the signature is decoded, so a broken signature leaves it.
     let mut digests = text.digests(
-        Some(&block),
+        block.as_ref(),
         style,
         AlgorithmSet::SHA256 | AlgorithmSet::SHA1,
     );
@@ -769,52 +539,47 @@ pub fn verify_script(data: &[u8], kind: ScriptKind, options: &ScriptOptions) -> 
     if !digests.empty {
         report.normalised_hash = digests.normalised.clone();
     }
+    let Some(block) = block else {
+        if !style.allows_text_after && digest_issue.is_none() {
+            report.sip_digests = digests.sip;
+        }
+        return report;
+    };
+    let start_off = text.byte_offset(block.start);
+    report.block = Some(BlockLocation {
+        offset: start_off,
+        len: text.byte_offset(block.end).saturating_sub(start_off),
+    });
     if digest_issue.is_none() {
         report.sip_digests = digests.sip.clone();
     }
     if let Some(issue) = digest_issue {
-        unreadable(&mut report, ScriptInvalidReason::Text(issue));
-        return report;
+        return fail(report, ScriptInvalidReason::Text(issue));
     }
 
     let der = match text::decode_base64(&block.payload) {
         Some(der) if der.len() <= MAX_SIGNATURE_SIZE => der,
-        Some(_) => {
-            unreadable(
-                &mut report,
-                ScriptInvalidReason::Block(BlockError::TooLarge),
-            );
-            return report;
-        }
-        None => {
-            unreadable(&mut report, ScriptInvalidReason::Block(BlockError::Base64));
-            return report;
-        }
+        Some(_) => return fail(report, ScriptInvalidReason::Block(BlockError::TooLarge)),
+        None => return fail(report, ScriptInvalidReason::Block(BlockError::Base64)),
     };
     let signed = match parse_signature(&der, style) {
         Ok(signed) => signed,
-        Err(Parse::Block(e)) => {
-            unreadable(&mut report, ScriptInvalidReason::Block(e));
-            return report;
-        }
+        Err(Parse::Block(e)) => return fail(report, ScriptInvalidReason::Block(e)),
         Err(Parse::Signature(e)) => {
-            let info = SignatureInfo {
+            let status = SignatureStatus::Malformed(e);
+            report.signatures.signing_state =
+                SigningState::Invalid(InvalidReason::Signature(status.clone()));
+            report.signatures.signatures.push(SignatureInfo {
                 kind: SignatureKind::Script,
                 total: 1,
-                ..crate::authenticode::verify::blank(SignatureStatus::Malformed(e.clone()))
-            };
-            report.signatures.signing_state = SigningState::Invalid(InvalidReason::Signature(
-                SignatureStatus::Malformed(e.clone()),
-            ));
-            report.signatures.signatures.push(info);
-            report.signing_state = ScriptSigningState::Invalid(ScriptInvalidReason::Signature(
-                SignatureStatus::Malformed(e),
-            ));
+                ..crate::authenticode::verify::blank(status.clone())
+            });
+            report.signing_state =
+                ScriptSigningState::Invalid(ScriptInvalidReason::Signature(status));
             return report;
         }
     };
 
-    // The signature's own algorithm, if it is not one already computed.
     if let Some(alg) = signed
         .indirect
         .digest_alg
@@ -876,38 +641,29 @@ pub fn verify_script(data: &[u8], kind: ScriptKind, options: &ScriptOptions) -> 
     report
 }
 
-/// Why a decoded block is not a script signature.
 enum Parse {
     Block(BlockError),
     Signature(SignatureError),
 }
 
-/// Decodes the block's DER: exactly one SignedData, DER throughout
-/// (nested signatures included), signing indirect data whose `SpcSipInfo`
-/// names `style`'s package.
 fn parse_signature<'a>(der: &'a [u8], style: &Style) -> Result<pkcs7::SignedData<'a>, Parse> {
     let (signed, sip, trailing) =
         pkcs7::parse_sip_content_info(der, 0).map_err(Parse::Signature)?;
     if !trailing.is_empty() {
         return Err(Parse::Block(BlockError::TrailingData));
     }
-    // Nested signatures are not decoded; they must still be DER, with
-    // valid primitives, as for catalogs.
     let mut whole = asn1::Reader::new(der, 0);
     whole
         .read(asn1::tag::SEQUENCE)
         .and_then(|tlv| asn1::validate_strict(&tlv))
         .map_err(|e| Parse::Signature(e.into()))?;
-    if sip.guid != style.sip_guid || sip.version != style.sip_version {
+    if sip.guid != style.sip_guid || sip.version != style.sip_version() {
         return Err(Parse::Signature(SignatureError::SipMismatch));
     }
     Ok(signed)
 }
 
-/// Reads the script at `path` as `kind`, within [`ScriptOptions::max_size`]
-/// (a larger file is not read), and checks its signature block. Fails with
-/// [`std::io::ErrorKind::InvalidInput`] for anything but a regular file,
-/// without blocking on a FIFO. An encoded script is not read at all.
+/// Reads the regular file at `path` as `kind` within [`ScriptOptions::max_size`] and checks its signature.
 pub fn verify_script_file(
     path: &Path,
     kind: ScriptKind,
@@ -916,17 +672,12 @@ pub fn verify_script_file(
     verify_script_file_with(path, kind, options, || {})
 }
 
-/// [`verify_script_file`], calling `after_path_check` between the path
-/// check and the open (for tests of a path replaced in between).
 fn verify_script_file_with(
     path: &Path,
     kind: ScriptKind,
     options: &ScriptOptions,
     after_path_check: impl FnOnce(),
 ) -> std::io::Result<ScriptReport> {
-    // As `crate::hash::hash_file`: pipes and devices have no stable
-    // content. The path is checked first; it can be replaced after that,
-    // so the open must not block on a FIFO, and the opened handle decides.
     let not_a_file = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file");
     if !std::fs::metadata(path)?.is_file() {
         return Err(not_a_file());
@@ -939,7 +690,6 @@ fn verify_script_file_with(
     }
     let size = metadata.len();
     if !kind.signature_supported() {
-        // Encoded scripts and script components are never read.
         return Ok(ScriptReport {
             size,
             ..verify_script(&[], kind, options)
@@ -955,80 +705,61 @@ fn verify_script_file_with(
             ..not_read(kind, options)
         });
     }
-    // The file can grow after the size check: read at most one byte more
-    // than the limit, so growth is reported rather than read.
     let mut data = Vec::new();
     file.take(options.max_size.saturating_add(1))
         .read_to_end(&mut data)?;
     Ok(verify_script(&data, kind, options))
 }
 
-/// Which trust anchors a script's chain may end in.
+/// Which trust anchor sets a script signature chain may terminate in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScriptAnchorPolicy {
-    /// The machine root store only, as the OS requires for scripts.
+    /// Machine root store only, matching OS script verification.
     OsRootStore,
-    /// The policy's trust bundle only.
+    /// Policy trust bundle only.
     PolicyAnchors,
-    /// Either; the policy's bundle is tried first.
+    /// Either anchor set; policy anchors are tried first.
     #[default]
     Either,
 }
 
-/// The anchor sets a script's chain can be built against.
+/// Candidate trust anchor sets for [`evaluate_script_trust`].
 #[derive(Debug, Clone, Copy)]
 pub struct ScriptTrustAnchors<'a> {
-    /// The policy's trust bundle.
+    /// Policy trust bundle.
     pub policy: &'a TrustConfig,
-    /// The machine root store, as a [`TrustConfig`] the caller reads from
-    /// the OS (reading it is `os-trust`, #48). `None` when it is not
-    /// available: [`ScriptAnchorPolicy::OsRootStore`] then trusts nothing.
+    /// Machine root store, if available.
     pub os_root_store: Option<&'a TrustConfig>,
 }
 
-/// The anchor set a trusted script chain ended in.
+/// Anchor set in which a trusted script chain terminated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ScriptAnchorSource {
-    /// The machine root store.
+    /// Machine root store.
     OsRootStore,
-    /// The policy's trust bundle.
+    /// Policy trust bundle.
     PolicyAnchors,
 }
 
-/// The trust verdict on a script's signature.
+/// Trust evaluation verdict for a script signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptTrust {
-    /// The policy applied.
+    /// Anchor policy applied.
     pub policy: ScriptAnchorPolicy,
-    /// The anchor set the trusted chain ended in; `None` when the signer is
-    /// not trusted under the policy.
+    /// Anchor set that trusted the signer, or `None` if untrusted.
     pub anchor: Option<ScriptAnchorSource>,
-    /// The trust report under that anchor set (when no set trusts the
-    /// signer, under the first set tried, for diagnostics). Its
-    /// `identity` has no product name: scripts have no version resource.
+    /// Underlying trust report from the winning (or first tried) anchor set.
     pub trust: TrustReport,
-    /// The signed metadata of the trusted signature: the version and name
-    /// fields of a script's identity, whose source is the signed metadata.
-    /// `None` when the signer is not trusted.
+    /// Signed metadata attributes from the trusted signer, if trusted.
     pub signed_metadata: Option<SignedMetadata>,
-    /// `(publisher name, signed product)`, both present and the signer
-    /// trusted: for publisher plus product rules (ISM-1471) on scripts.
+    /// `(publisher, product)` pair when both are present and the signer is trusted.
     pub publisher_product: Option<(String, String)>,
 }
 
-/// Builds the chain of `report`'s signature against the anchor sets
-/// `policy` allows, and decides whether its signer is trusted. Only a
-/// [`ScriptSigningState::Valid`] script is ever trusted; check
-/// [`ScriptReport::signing_state`] for why another is not, since its
-/// [`ScriptReport::signatures`] holds no signature when the block itself
-/// could not be read (its state is then
-/// [`crate::authenticode::InvalidReason::ScriptSignatureBlock`]). Expiry,
-/// timestamps and revocation are
-/// [`crate::authenticode::evaluate_validity`], with
-/// [`ScriptReport::signatures`] and [`ScriptTrust::trust`].
+/// Evaluates trust of `report`'s signature against `anchors` under `policy`.
 #[must_use]
 pub fn evaluate_script_trust(
     report: &ScriptReport,
@@ -1051,8 +782,6 @@ pub fn evaluate_script_trust(
     let mut first = None;
     for (source, config) in candidates {
         let trust = evaluate_trust(&report.signatures, config.unwrap_or(&empty), None);
-        // Only a valid script signature can be trusted; `evaluate_trust`
-        // already ignores invalid ones, and this keeps it so.
         let signed_metadata = trust
             .primary
             .filter(|_| report.signing_state == ScriptSigningState::Valid)
@@ -1060,9 +789,6 @@ pub fn evaluate_script_trust(
             .and_then(|s| s.signer.as_ref())
             .map(|a| a.signed_metadata.clone());
         if let Some(signed_metadata) = signed_metadata {
-            // As for a version resource's product name: a blank or
-            // control-bearing product never makes a publisher plus
-            // product identity.
             let product = signed_metadata
                 .product
                 .as_ref()
@@ -1092,15 +818,11 @@ pub fn evaluate_script_trust(
     }
 }
 
-// FIFOs are a Unix concern: opening a named pipe on Windows does not wait.
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
-    /// A regular file that passes the path check and is then replaced by a
-    /// FIFO before the open: the open must not wait for a writer, and the
-    /// handle check must refuse it.
     #[test]
     fn a_fifo_swapped_in_after_the_path_check_is_refused_without_blocking() {
         let dir = std::env::temp_dir().join(format!("palisade-script-swap-{}", std::process::id()));
@@ -1112,11 +834,13 @@ mod tests {
         std::thread::spawn(move || {
             let swap = || {
                 std::fs::remove_file(&worker).unwrap();
-                let made = std::process::Command::new("mkfifo")
-                    .arg(&worker)
-                    .status()
-                    .unwrap();
-                assert!(made.success());
+                assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(&worker)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
             };
             let _ = tx.send(verify_script_file_with(
                 &worker,

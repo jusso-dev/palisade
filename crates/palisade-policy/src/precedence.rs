@@ -1,105 +1,34 @@
-//! Precedence models: choosing one rule from the rules that match (#35,
-//! ADR 0004).
+//! Precedence models: choosing one rule from matching stage-4 candidates (#35, ADR 0004).
 //!
-//! A policy names one [`PrecedenceModel`] and its [`PrecedenceOptions`].
-//! The model only decides among the ordinary rules of stage 4 of the
-//! pipeline in [`crate::evaluate`]: the rules that `allow`, `allow_contained`,
-//! `allow_elevated` or `deny` outside a mandatory rule set. The mandatory
-//! deny tier and exclusions are decided before it, under every model, and
-//! the implicit deny after it.
-//!
-//! Each model is a [`Precedence`] implementation: a pure function from a
-//! [`MatchSet`] to a [`Resolution`]. It reads nothing but the candidates'
-//! metadata, so it is deterministic. Every key ends with the rule ID, which
-//! is unique, so no two candidates ever compare equal, and the winner never
-//! depends on the order of the match set. The rule-order models
-//! (`first_match`, `priority`) depend on `order` and `priority` by design,
-//! but not on where a rule or rule set sits in a list.
-//!
-//! # The models
-//!
-//! - **`deny_wins`** (the default): if any candidate denies, a deny decides;
-//!   otherwise an allow does.
-//! - **`allow_wins`**: if any candidate allows, an allow decides; otherwise
-//!   a deny does. With `granularity_tiebreak`, the candidates of each rule
-//!   set are first narrowed to that set's most specific ones, so a denied
-//!   file inside an allowed folder of the same set stays denied. Validation
-//!   warns that `allow_wins` is not recommended for Essential Eight.
-//! - **`specificity`**: the candidate with the most specific identity
-//!   ([`Spec`]) decides. Between equally specific candidates, a deny beats
-//!   an allow unless `same_tier_tiebreak: allow`.
-//! - **`first_match`**: candidates are sorted by `order`, lowest first. Ties
-//!   go to the newer rule, which is the higher rule ID because rule IDs are
-//!   UUIDv7, whose leading bits are the creation time; IDs created in the
-//!   same millisecond fall back to the rest of the ID. With `curated_first`
-//!   (the default), rules of read-only (curated) rule sets come before
-//!   every custom rule. In an effective policy built from a hierarchy
-//!   (#37), each rule set carries the band of the level that assigned it,
-//!   and a lower band comes before everything else, so the levels are
-//!   evaluated in their configured order. `defer`, `audit` and `trust_source` rules are never
-//!   candidates, so a matching `defer` falls through to the next rule.
-//! - **`priority`**: the lowest `priority` number decides
-//!   (`priority_direction: higher_wins` reverses this). Between equal
-//!   priorities: `deny`, then `allow_contained`, `allow`, `allow_elevated`
-//!   with `condition: always`, and `allow_elevated` with `if_required`
-//!   last.
-//!
-//! A rule the model needs a position or priority for, but that has none,
-//! sorts after every rule that has one. Validation rejects such rules
-//! (`order_required`, `priority_required`).
-//!
-//! # Ties between candidates of the same kind
-//!
-//! In `deny_wins`, `allow_wins` and `specificity`, several allows can
-//! qualify. `allow_tiebreak` picks among them: `most_restrictive` (the
-//! default) prefers `allow_contained`, then `allow`, then `allow_elevated`
-//! with `always`, then with `if_required`; `most_permissive` is the
-//! reverse. Several denies, or allows of the same kind, are then ranked by
-//! specificity, and finally by the lowest rule ID, the oldest rule. That
-//! decides which rule's directives and effects (notification, severity,
-//! `kill_running`) the decision carries; every other candidate is listed as
-//! overridden.
+//! Supports `deny_wins`, `allow_wins`, `specificity`, `first_match`, and `priority`.
+//! Every tiebreak ends with the unique rule ID so resolution is deterministic.
 
 use core::cmp::Reverse;
 
 use crate::decision::RuleRef;
 use crate::facts::PathVariable;
 use crate::model::{
-    Action, ActionKind, AllowTiebreak, ElevationCondition, Field, Match, Operator, PrecedenceModel,
-    PrecedenceOptions, PriorityDirection, RuleId, RuleSetId, TierTiebreak,
+    Action, ActionKind, AllowTiebreak, Criterion, ElevationCondition, Field, Match, Operator,
+    PrecedenceModel, PrecedenceOptions, PriorityDirection, RuleId, RuleSetId, TbsPosition,
+    TierTiebreak,
 };
 
-/// How specifically a rule identifies an object, for the `specificity`
-/// model and for ranking equal candidates in the others. Declared from the
-/// most specific to the least, so the smaller tier is the more specific.
+/// Rule identity specificity tier, declared from most specific (1) to least (7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
-    /// 1: a file hash (`hash.*`), including the compatibility hashes
-    /// (SHA-1, MD5, the page hashes). They are not ranked lower (#329):
-    /// validation already rejects a rule that lets an object run on one
-    /// alone (`weak_hash_only_allow`, ADR 0008), so in this tier they only
-    /// strengthen a deny, and ranking them lower would let a publisher or
-    /// path allow beat a deny of a known-bad SHA-1, which fails open.
+    /// 1: a file hash (`hash.*`), including compatibility hashes (#329).
     Hash,
     /// 2: a signer with a file name and a version, tested together.
     SignerFileVersion,
     /// 3: a signer with a product name, tested together.
     SignerProduct,
-    /// 4: a signer alone: its publisher, its leaf certificate's
-    /// thumbprint, or its leaf certificate's TBS hash (`position: leaf`).
+    /// 4: a signer alone (publisher, leaf thumbprint, or leaf TBS/SPKI hash).
     Signer,
     /// 5: one file by its full path (`path.full` with `equals`).
     PathFile,
-    /// 6: a directory: `path.directory`, or `path.full` with
-    /// `starts_with`, `wildcard` or `regex`. Deeper directories are more
-    /// specific. `contains` and `ends_with` on a path fix no directory and
-    /// are in tier 7.
+    /// 6: a directory (`path.directory`, or `path.full` with prefix/wildcard/regex).
     PathDirectory,
-    /// 7: version-resource metadata, a file name, an extension, a
-    /// certificate authority (the issuer, the PCA, the root thumbprints,
-    /// the EKUs, or a TBS hash whose `position` is not `leaf`, each of
-    /// which vouches for every file the CA signs), or no guaranteed
-    /// identity at all.
+    /// 7: metadata, file name, extension, CA-wide criteria, or no identity.
     Metadata,
 }
 
@@ -119,15 +48,12 @@ impl Tier {
     }
 }
 
-/// A rule's specificity: its tier and, in tier 6, the depth of its
-/// directory. Ordered from the most specific to the least: a lower tier
-/// first, then a deeper directory.
+/// Rule specificity: tier and, in tier 6, fixed directory depth (most specific sorts smallest).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Spec {
     /// The tier.
     pub tier: Tier,
-    /// The number of directory components below the root that the rule
-    /// fixes, in tier 6. Zero in the other tiers.
+    /// Fixed directory components below the root in tier 6 (zero otherwise).
     pub depth: u16,
 }
 
@@ -154,25 +80,9 @@ impl Spec {
         Self { tier, depth: 0 }
     }
 
-    /// The specificity of a match tree, from its strongest identity that
-    /// every match must satisfy, like the identity analysis of validation:
-    ///
-    /// - A positive criterion has the tier of its field. A negated one,
-    ///   and a context criterion, identify nothing.
-    /// - `all` takes its most specific child. Its criteria together can
-    ///   also reach tier 2 (a signer, a file name and a version) or tier 3
-    ///   (a signer and a product name), counting criteria in nested `all`
-    ///   nodes too.
-    /// - `any` takes its least specific child, because the object may
-    ///   match through that one.
-    /// - `not` identifies nothing.
-    ///
-    /// A tree that identifies nothing on some path is in tier 7, and so is
-    /// a tree deeper than validation allows.
+    /// Specificity of a match tree from the strongest identity every match must satisfy.
     #[must_use]
     pub fn of(tree: &Match) -> Self {
-        // Validated trees are within the limit; a deeper tree built in code
-        // is not walked recursively.
         if tree.depth() > crate::model::limits::MAX_TREE_DEPTH {
             return Self::LEAST;
         }
@@ -180,7 +90,6 @@ impl Spec {
     }
 }
 
-/// Which facts an `all` node's criteria fix, for tiers 2 and 3.
 #[derive(Clone, Copy, Default)]
 struct Features {
     signer: bool,
@@ -190,12 +99,12 @@ struct Features {
 }
 
 impl Features {
-    fn union(self, other: Self) -> Self {
+    fn union(self, o: Self) -> Self {
         Self {
-            signer: self.signer || other.signer,
-            file: self.file || other.file,
-            version: self.version || other.version,
-            product: self.product || other.product,
+            signer: self.signer || o.signer,
+            file: self.file || o.file,
+            version: self.version || o.version,
+            product: self.product || o.product,
         }
     }
 
@@ -210,16 +119,11 @@ impl Features {
     }
 }
 
-/// `None` when some path through the tree identifies nothing.
 fn spec_of(node: &Match) -> Option<Spec> {
     match node {
         Match::Criterion(c) => criterion_spec(c),
-        // A reference is resolved before evaluation; one left over
-        // identifies nothing.
         Match::Not(_) | Match::Ref(_) => None,
         Match::Any(children) => {
-            // The least specific child; `None` if any child identifies
-            // nothing.
             let mut least: Option<Spec> = None;
             for child in children {
                 let s = spec_of(child)?;
@@ -227,33 +131,25 @@ fn spec_of(node: &Match) -> Option<Spec> {
             }
             least
         }
-        Match::All(children) => {
-            let most = children.iter().filter_map(spec_of).min();
-            let combined = features(node).spec();
-            match (most, combined) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            }
-        }
+        Match::All(children) => children
+            .iter()
+            .filter_map(spec_of)
+            .chain(features(node).spec())
+            .min(),
     }
 }
 
-/// The features of the criteria that an `all` node and the `all` nodes
-/// nested directly in it fix.
 fn features(node: &Match) -> Features {
     match node {
-        Match::Criterion(c) if c.operator.is_positive() => {
-            let f = c.field;
-            Features {
-                signer: is_signer_identity(c),
-                file: matches!(
-                    f,
-                    Field::PathFileName | Field::MetaOriginalFilename | Field::MetaInternalName
-                ),
-                version: matches!(f, Field::MetaFileVersion | Field::MetaProductVersion),
-                product: f == Field::MetaProductName,
-            }
-        }
+        Match::Criterion(c) if c.operator.is_positive() => Features {
+            signer: is_signer_identity(c),
+            file: matches!(
+                c.field,
+                Field::PathFileName | Field::MetaOriginalFilename | Field::MetaInternalName
+            ),
+            version: matches!(c.field, Field::MetaFileVersion | Field::MetaProductVersion),
+            product: c.field == Field::MetaProductName,
+        },
         Match::All(children) => children
             .iter()
             .map(features)
@@ -262,26 +158,19 @@ fn features(node: &Match) -> Features {
     }
 }
 
-/// Whether a signer criterion names the signer itself (tiers 2 to 4): the
-/// publisher, a leaf thumbprint, or the TBS or key hash of the leaf
-/// certificate (`position: leaf`). One at any other position may name a CA
-/// certificate, and the issuer, the PCA, the root and the EKUs name a
-/// certificate authority. Those vouch for every file the CA signs, so they
-/// are tier 7: ranking a CA-wide allow with the publisher would let it beat
-/// a deny of one publisher the CA also signs for.
-fn is_signer_identity(c: &crate::model::Criterion) -> bool {
+fn is_signer_identity(c: &Criterion) -> bool {
     match c.field {
         Field::SignerPublisher | Field::SignerLeafThumbprint | Field::SignerLeafThumbprintSha1 => {
             true
         }
         Field::SignerTbsHash | Field::SignerSpkiSha256 => {
-            c.signer.as_deref().and_then(|o| o.position) == Some(crate::model::TbsPosition::Leaf)
+            c.signer.as_deref().and_then(|o| o.position) == Some(TbsPosition::Leaf)
         }
         _ => false,
     }
 }
 
-fn criterion_spec(c: &crate::model::Criterion) -> Option<Spec> {
+fn criterion_spec(c: &Criterion) -> Option<Spec> {
     if !c.operator.is_positive() || c.field.is_context() {
         return None;
     }
@@ -320,24 +209,7 @@ fn criterion_spec(c: &crate::model::Criterion) -> Option<Spec> {
     Some(Spec::tier(tier))
 }
 
-/// The number of fixed directory components below the root in a path
-/// value, read the way matching reads it ([`crate::ops`]):
-///
-/// - A value without a path variable is normalised first
-///   ([`palisade_core::path::normalize`]), so `.` and `..` components,
-///   repeated separators and the `\??\` and `\\?\UNC\` prefixes count as
-///   the path they stand for. A value that does not normalise to a drive or
-///   UNC path fixes nothing.
-/// - A leading path variable counts as the depth of its default location
-///   (`%PROGRAMFILES%` is `C:\Program Files`, depth 1; `%TEMP%` is
-///   `C:\Users\name\AppData\Local\Temp`, depth 5), plus the components after
-///   it.
-/// - With `wildcard`, counting stops at the first component with `*`, `?`
-///   or `[`, and a wildcard in the root (a drive such as `*:\`, or a UNC
-///   server or share such as `\\*\share` or `\\**\dir`) fixes nothing. With
-///   `equals` and `starts_with` every character is literal.
-/// - A regular expression fixes nothing.
-/// - A stream name is not a directory component.
+/// Fixed directory components below the root in a path value, matching [`crate::ops`] semantics.
 pub(crate) fn path_depth(value: &str, operator: Operator) -> u16 {
     let wildcard = match operator {
         Operator::Regex => return 0,
@@ -345,8 +217,8 @@ pub(crate) fn path_depth(value: &str, operator: Operator) -> u16 {
         _ => false,
     };
     let (base, path) = match variable_prefix(value) {
-        Some((variable, rest)) => (
-            variable_depth(variable),
+        Some((v, rest)) => (
+            variable_depth(v),
             palisade_core::path::normalize(&format!("C:\\{rest}")),
         ),
         None => {
@@ -357,8 +229,6 @@ pub(crate) fn path_depth(value: &str, operator: Operator) -> u16 {
             (0, palisade_core::path::normalize(value))
         }
     };
-    // A wildcard in the root (`\\*\share`, `\\server\*`, `\\**\dir`)
-    // matches many roots, so nothing below it is fixed.
     if !path.is_resolved() || (wildcard && path.root().contains(['*', '?', '['])) {
         return 0;
     }
@@ -374,14 +244,11 @@ pub(crate) fn path_depth(value: &str, operator: Operator) -> u16 {
     base.saturating_add(u16::try_from(fixed).unwrap_or(u16::MAX))
 }
 
-/// A leading `%NAME%` that names a known path variable, and the text after
-/// it.
 fn variable_prefix(value: &str) -> Option<(PathVariable, &str)> {
     let (name, rest) = value.strip_prefix('%')?.split_once('%')?;
     Some((PathVariable::from_name(name)?, rest))
 }
 
-/// The depth of a path variable's default location below the root.
 const fn variable_depth(variable: PathVariable) -> u16 {
     match variable {
         PathVariable::OsDrive | PathVariable::Removable | PathVariable::Hot => 0,
@@ -406,9 +273,7 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    /// The verdict of an action, or `None` for an action that is not
-    /// decided by the precedence model (`audit`, `trust_source`, `ignore`,
-    /// `defer`).
+    /// The verdict of a stage-4 action, or `None` for non-precedence actions.
     #[must_use]
     pub const fn of(action: &Action) -> Option<Self> {
         Some(match action {
@@ -439,8 +304,6 @@ impl Verdict {
         !matches!(self, Self::Deny)
     }
 
-    /// The rank of an allow under `allow_tiebreak`, lowest preferred. A
-    /// deny ranks 0: it is never compared with allows here.
     const fn allow_rank(self, tiebreak: AllowTiebreak) -> u8 {
         let restrictive = match self {
             Self::Deny | Self::AllowContained => 0,
@@ -454,7 +317,6 @@ impl Verdict {
         }
     }
 
-    /// The fixed rank between equal priorities, lowest preferred.
     const fn priority_rank(self) -> u8 {
         match self {
             Self::Deny => 0,
@@ -481,8 +343,7 @@ pub struct Candidate {
     pub priority: Option<i32>,
     /// Whether its rule set is curated (read-only), for `curated_first`.
     pub curated: bool,
-    /// The hierarchy band of its rule set, for `first_match` (#37): a
-    /// lower band comes first. 0 outside a hierarchy.
+    /// Hierarchy band of its rule set, for `first_match` (0 outside a hierarchy, #37).
     pub band: u8,
 }
 
@@ -490,7 +351,6 @@ impl Candidate {
     const fn id(&self) -> RuleId {
         self.rule.rule_id
     }
-
     const fn set(&self) -> RuleSetId {
         self.rule.rule_set_id
     }
@@ -506,13 +366,11 @@ pub struct MatchSet {
 /// What a model chose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resolution {
-    /// The index of the deciding candidate in the match set, or `None` if
-    /// the set is empty. Every other candidate is overridden.
+    /// Index of the deciding candidate in the match set, or `None` if empty.
     pub winner: Option<usize>,
 }
 
-/// A precedence model. `resolve` must be a pure function of the match set's
-/// candidates, and its winner must not depend on their order.
+/// Order-independent precedence model over matching stage-4 candidates.
 pub trait Precedence {
     /// Chooses the deciding candidate.
     fn resolve(&self, matches: &MatchSet) -> Resolution {
@@ -521,15 +379,10 @@ pub trait Precedence {
         }
     }
 
-    /// The index of the deciding candidate in `candidates`, or `None` if
-    /// it is empty. The same choice as [`Self::resolve`], on a slice, so
-    /// the decision path need not build a [`MatchSet`] (#42).
+    /// Index of the deciding candidate in `candidates`, or `None` if empty (#42).
     fn pick(&self, candidates: &[Candidate]) -> Option<usize>;
 }
 
-/// The index of the candidate with the smallest key, among those `keep`
-/// accepts. Keys end with the unique rule ID, so the result does not depend
-/// on the order of the candidates.
 fn best<K: Ord>(
     matches: &[Candidate],
     keep: impl Fn(&Candidate) -> bool,
@@ -552,12 +405,12 @@ pub struct DenyWins {
 
 impl Precedence for DenyWins {
     fn pick(&self, matches: &[Candidate]) -> Option<usize> {
-        let tiebreak = self.allow_tiebreak;
+        let tb = self.allow_tiebreak;
         best(matches, |c| !c.verdict.allows(), |c| (c.spec, c.id())).or_else(|| {
             best(
                 matches,
                 |c| c.verdict.allows(),
-                |c| (c.verdict.allow_rank(tiebreak), c.spec, c.id()),
+                |c| (c.verdict.allow_rank(tb), c.spec, c.id()),
             )
         })
     }
@@ -574,10 +427,7 @@ pub struct AllowWins {
 
 impl Precedence for AllowWins {
     fn pick(&self, matches: &[Candidate]) -> Option<usize> {
-        let tiebreak = self.allow_tiebreak;
-        // With `granularity_tiebreak`, a candidate takes part only if no
-        // candidate of its rule set is more specific. The matching rules
-        // are few, so comparing pairs is cheaper than building a map.
+        let tb = self.allow_tiebreak;
         let survives = |c: &Candidate| {
             !self.granularity_tiebreak
                 || !matches
@@ -587,7 +437,7 @@ impl Precedence for AllowWins {
         best(
             matches,
             |c| c.verdict.allows() && survives(c),
-            |c| (c.verdict.allow_rank(tiebreak), c.spec, c.id()),
+            |c| (c.verdict.allow_rank(tb), c.spec, c.id()),
         )
         .or_else(|| {
             best(
@@ -647,7 +497,6 @@ impl Precedence for FirstMatch {
                     self.curated_first && !c.curated,
                     c.order.is_none(),
                     c.order,
-                    // The newer rule first.
                     Reverse(c.id()),
                 )
             },
@@ -694,8 +543,7 @@ pub enum Resolver {
 }
 
 impl Resolver {
-    /// The resolver for a model and its options. Options the model does not
-    /// use are ignored.
+    /// The resolver for a model and its options (unused options are ignored).
     #[must_use]
     pub const fn new(model: PrecedenceModel, o: &PrecedenceOptions) -> Self {
         match model {
@@ -732,9 +580,7 @@ impl Precedence for Resolver {
     }
 }
 
-/// The candidate with the most specific identity, then the lowest rule ID:
-/// how the pipeline picks among several mandatory denies, or several
-/// exclusions, where every candidate has the same verdict.
+/// Most specific candidate, breaking ties by lowest rule ID (used for stages 1 and 2).
 pub(crate) fn most_specific(matches: &[Candidate]) -> Option<usize> {
     best(matches, |_| true, |c| (c.spec, c.id()))
 }

@@ -1,26 +1,4 @@
-//! Full per-device file inventory upload (#480): initial snapshot and
-//! incremental deltas with removal tombstones, batched and resumable.
-//!
-//! ```text
-//! agent                                              server
-//!   | POST /v1/inventory  InventoryBatch {           stores snapshot batches
-//!   |   generation, seq, kind: Snapshot{final_batch}, under `generation`;
-//!   |   entries <= 1,000 }  ---------------------->   on `final_batch`, flips
-//!   |   <------ InventoryReply { generation,          active snapshot and
-//!   |                            acked_seq,           marks complete = true
-//!   |                            complete,
-//!   |                            resync_required }
-//!   | POST /v1/inventory  InventoryBatch {           upserts Present entries
-//!   |   generation, seq, kind: Delta,                 and tombstones Removed
-//!   |   entries <= 1,000 }  ---------------------->   paths
-//! ```
-//!
-//! Each entry carries the file's path, content SHA-256 (for present files),
-//! optional Authenticode SHA-256 and size, and location trust facts
-//! (`fixed_volume`, `user_writable`) so baseline drift (#77) can compute
-//! complete `missing`/`added`/`changed` results (`partial: false`) and
-//! baseline-derived path proposals can supply fixed-volume and writability
-//! facts to guardrails (#75).
+//! Full per-device file inventory upload (#480): initial snapshot and incremental deltas with removal tombstones, batched and resumable.
 
 #![forbid(unsafe_code)]
 
@@ -31,8 +9,7 @@ use crate::events::{BoundedVec, Sha256Hex, Text, Timestamp};
 
 /// Full per-device file inventory upload endpoint (POST, mTLS).
 pub const PATH_INVENTORY: &str = "/v1/inventory";
-/// An enrolled clone may use this mTLS endpoint to initialise its inventory
-/// from the identical, complete inventory of its linked template.
+/// An enrolled clone may use this mTLS endpoint to initialise its inventory from the identical, complete inventory of its linked template.
 pub const PATH_TEMPLATE_INVENTORY: &str = "/v1/inventory/template";
 /// Periodic Merkle-style directory summary reconciliation endpoint (POST, mTLS, #60).
 pub const PATH_INVENTORY_RECONCILE: &str = "/v1/inventory/reconcile";
@@ -43,9 +20,7 @@ pub const MAX_MERKLE_DIRS: usize = 65_536;
 /// Largest [`DirectoryMerkleSummary`] request or [`ReconcileReply`] response body, in bytes.
 pub const MAX_RECONCILE_BODY: usize = 4 * 1024 * 1024;
 
-/// Starts one inventory generation by proving possession of the exact
-/// template file set. The device certificate and its recorded template link
-/// select the inventories on the server.
+/// Starts one inventory generation by proving possession of the exact template file set.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateInventory {
@@ -56,8 +31,6 @@ pub struct TemplateInventory {
 }
 
 /// Computes a stable, order-independent digest of live inventory facts.
-/// Each length-delimited path and all nullable fields contribute, including
-/// writability and volume type. Observation timestamps belong to each device.
 pub fn template_fingerprint<'a>(
     files: impl Iterator<
         Item = (
@@ -102,9 +75,7 @@ pub fn template_fingerprint<'a>(
     bytes.copy_from_slice(root.finish().as_ref());
     Sha256Hex::from_bytes(bytes)
 }
-/// Fixed-size 32-byte SHA-256 digest of a normalised inventory path key, used
-/// by database indexes so paths up to `MAX_PATH` never exceed B-tree key size
-/// limits (#480).
+/// Fixed-size 32-byte SHA-256 digest of a normalised inventory path key, used by database indexes so paths up to `MAX_PATH` never exceed B-tree key size limits (#480).
 #[must_use]
 pub fn path_key_hash(normalised_path_key: &str) -> [u8; 32] {
     crate::pki::crypto::sha256(normalised_path_key.as_bytes())
@@ -122,15 +93,12 @@ pub const MAX_INVENTORY_REPLY: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BatchKind {
-    /// One page of a full inventory snapshot for `generation`. When
-    /// `final_batch` is `true`, the server commits `generation` atomically
-    /// as the device's complete inventory (`complete = true`).
+    /// One page of a full inventory snapshot for `generation`.
     Snapshot {
         /// Whether this is the final batch of the snapshot.
         final_batch: bool,
     },
-    /// Incremental additions, modifications and removal tombstones applied
-    /// on top of the active snapshot for `generation`.
+    /// Incremental additions, modifications and removal tombstones applied on top of the active snapshot for `generation`.
     Delta,
 }
 
@@ -152,8 +120,7 @@ pub struct InventoryDelta {
     pub op: DeltaOp,
     /// The file's on-disk path on the device.
     pub path: Text<MAX_PATH>,
-    /// Flat SHA-256 of the file's content. Required for [`DeltaOp::Present`];
-    /// optional for [`DeltaOp::Removed`].
+    /// Flat SHA-256 of the file's content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<Sha256Hex>,
     /// Conformant Authenticode SHA-256, when computed.
@@ -166,7 +133,6 @@ pub struct InventoryDelta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_volume: Option<bool>,
     /// Whether a non-administrator can write the file or a parent folder.
-    /// `None` if not assessed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_writable: Option<bool>,
     /// When the agent observed this state.
@@ -189,12 +155,6 @@ pub struct InventoryBatch {
 
 impl InventoryBatch {
     /// Checks invariants that serde alone cannot enforce.
-    ///
-    /// # Errors
-    ///
-    /// Returns a static error reason if `generation == 0`, `seq == 0`, an
-    /// unexpected empty batch is sent, or a [`DeltaOp::Present`] entry omits
-    /// `sha256`.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.generation == 0 {
             return Err("inventory generation must be >= 1");
@@ -237,14 +197,11 @@ impl InventoryBatch {
 pub struct InventoryReply {
     /// The generation the server currently tracks for this device.
     pub generation: u64,
-    /// Highest contiguous `seq` applied within `generation`. The agent
-    /// resumes from `acked_seq + 1`.
+    /// Highest contiguous `seq` applied within `generation`.
     pub acked_seq: u64,
-    /// Whether the server holds a complete inventory snapshot for this device
-    /// (`partial == false` in baseline drift).
+    /// Whether the server holds a complete inventory snapshot for this device (`partial == false` in baseline drift).
     pub complete: bool,
-    /// `true` when the server needs the agent to start a fresh snapshot
-    /// (for example, after a delta arrived for an unknown generation).
+    /// `true` when the server needs the agent to start a fresh snapshot (for example, after a delta arrived for an unknown generation).
     pub resync_required: bool,
 }
 
@@ -252,8 +209,7 @@ pub struct InventoryReply {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirDigest {
-    /// Normalised, case-folded directory key (without trailing separator except
-    /// volume root, e.g. `c:\windows\system32` or `c:\`).
+    /// Normalised, case-folded directory key (without trailing separator except volume root, e.g. `c:\windows\system32` or `c:\`).
     pub directory: Text<MAX_PATH>,
     /// Number of live files directly inside this directory.
     pub file_count: u64,
@@ -261,8 +217,7 @@ pub struct DirDigest {
     pub hash: Sha256Hex,
 }
 
-/// Merkle-style directory summary sent by the agent during `full_sync_days`
-/// reconciliation so the server can detect and request only subtrees that differ (#60).
+/// Merkle-style directory summary sent by the agent during `full_sync_days` reconciliation so the server can detect and request only subtrees that differ (#60).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectoryMerkleSummary {
@@ -274,8 +229,7 @@ pub struct DirectoryMerkleSummary {
     pub directories: BoundedVec<DirDigest, MAX_MERKLE_DIRS>,
 }
 
-/// Server reply to a [`DirectoryMerkleSummary`]: lists only the directories that
-/// differ so the agent can repair missed deltas without a full re-upload (#60).
+/// Server reply to a [`DirectoryMerkleSummary`]: lists only the directories that differ so the agent can repair missed deltas without a full re-upload (#60).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReconcileReply {
@@ -283,20 +237,16 @@ pub struct ReconcileReply {
     pub generation: u64,
     /// `true` when `root_hash` matches and no repair is needed.
     pub in_sync: bool,
-    /// `true` when the server has no complete inventory or generation mismatched,
-    /// requiring a fresh snapshot.
+    /// `true` when the server has no complete inventory or generation mismatched, requiring a fresh snapshot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resync_required: bool,
-    /// Directories present on the agent whose digest differs from (or is absent
-    /// on) the server; the agent should re-send `Present` entries for these.
+    /// Directories present on the agent whose digest differs from (or is absent on) the server; the agent should re-send `Present` entries for these.
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub differing_directories: BoundedVec<Text<MAX_PATH>, MAX_MERKLE_DIRS>,
     /// Directories present on the server that the agent no longer reports.
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub missing_on_agent: BoundedVec<Text<MAX_PATH>, MAX_MERKLE_DIRS>,
-    /// Server-known paths inside differing or agent-missing directories so the
-    /// agent can emit targeted [`DeltaOp::Removed`] tombstones for any path no
-    /// longer present locally, without a full snapshot re-upload.
+    /// Server-known paths inside differing or agent-missing directories so the agent can emit targeted [`DeltaOp::Removed`] tombstones for any path no longer present locally, without a full snapshot re-upload.
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub server_paths: BoundedVec<Text<MAX_PATH>, MAX_INVENTORY_BATCH>,
 }
@@ -319,9 +269,6 @@ impl MerkleDiff {
 }
 
 /// Extracts the normalised, case-folded parent directory key of a file path.
-///
-/// Both agent and server use this function so Merkle directory keys match
-/// byte for byte regardless of path case or separator style.
 #[must_use]
 pub fn normalize_directory_key(path: &str) -> String {
     let key = palisade_core::path::normalize(path.trim())
@@ -342,13 +289,7 @@ pub fn normalize_directory_key(path: &str) -> String {
     }
 }
 
-/// Computes a deterministic, order-independent [`DirectoryMerkleSummary`] over
-/// a set of live inventory file facts.
-///
-/// # Errors
-///
-/// Returns an error if the directory count exceeds [`MAX_MERKLE_DIRS`] or a
-/// directory path exceeds [`MAX_PATH`].
+/// Computes a deterministic, order-independent [`DirectoryMerkleSummary`] over a set of live inventory file facts.
 pub fn directory_merkle_summary<'a>(
     generation: u64,
     files: impl Iterator<
@@ -484,9 +425,14 @@ mod tests {
     fn ts() -> Timestamp {
         Timestamp::from_unix_micros(1_700_000_000_000_000).unwrap()
     }
-
     fn hash(b: u8) -> Sha256Hex {
         Sha256Hex::from_bytes([b; 32])
+    }
+    fn rt<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(v: &T) {
+        assert_eq!(
+            &serde_json::from_slice::<T>(&serde_json::to_vec(v).unwrap()).unwrap(),
+            v
+        );
     }
 
     #[test]
@@ -518,20 +464,13 @@ mod tests {
             entries: BoundedVec::new(vec![present, removed]).unwrap(),
         };
         assert!(batch.validate().is_ok());
-
-        let json = serde_json::to_vec(&batch).unwrap();
-        let back: InventoryBatch = serde_json::from_slice(&json).unwrap();
-        assert_eq!(back, batch);
-
-        let reply = InventoryReply {
+        rt(&batch);
+        rt(&InventoryReply {
             generation: 1,
             acked_seq: 1,
             complete: true,
             resync_required: false,
-        };
-        let rjson = serde_json::to_vec(&reply).unwrap();
-        let rback: InventoryReply = serde_json::from_slice(&rjson).unwrap();
-        assert_eq!(rback, reply);
+        });
     }
 
     #[test]
@@ -546,14 +485,16 @@ mod tests {
             user_writable: Some(false),
             observed_at: ts(),
         };
-        let batch = InventoryBatch {
-            generation: 1,
-            seq: 1,
-            kind: BatchKind::Delta,
-            entries: BoundedVec::new(vec![missing_hash]).unwrap(),
-        };
-        assert!(batch.validate().is_err());
-
+        assert!(
+            InventoryBatch {
+                generation: 1,
+                seq: 1,
+                kind: BatchKind::Delta,
+                entries: BoundedVec::new(vec![missing_hash]).unwrap()
+            }
+            .validate()
+            .is_err()
+        );
         let empty_final = InventoryBatch {
             generation: 1,
             seq: 1,
@@ -561,47 +502,31 @@ mod tests {
             entries: BoundedVec::default(),
         };
         assert!(empty_final.validate().is_ok());
-
-        let zero_gen = InventoryBatch {
-            generation: 0,
-            ..empty_final.clone()
-        };
-        assert!(zero_gen.validate().is_err());
-
-        let zero_seq = InventoryBatch {
-            seq: 0,
-            ..empty_final
-        };
-        assert!(zero_seq.validate().is_err());
+        assert!(
+            InventoryBatch {
+                generation: 0,
+                ..empty_final.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            InventoryBatch {
+                seq: 0,
+                ..empty_final
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
     fn merkle_summary_is_order_independent_and_pinpoints_differing_subtrees() {
+        let row = |p, h, sz, uw| (p, hash(h), None, Some(sz), Some(true), Some(uw));
         let a = vec![
-            (
-                r"C:\Program Files\App\app.exe",
-                hash(1),
-                None,
-                Some(100),
-                Some(true),
-                Some(false),
-            ),
-            (
-                r"C:\Program Files\App\lib.dll",
-                hash(2),
-                None,
-                Some(200),
-                Some(true),
-                Some(false),
-            ),
-            (
-                r"C:\Tools\tool.exe",
-                hash(3),
-                None,
-                Some(300),
-                Some(true),
-                Some(true),
-            ),
+            row(r"C:\Program Files\App\app.exe", 1, 100, false),
+            row(r"C:\Program Files\App\lib.dll", 2, 200, false),
+            row(r"C:\Tools\tool.exe", 3, 300, true),
         ];
         let mut a_rev = a.clone();
         a_rev.reverse();
@@ -610,61 +535,30 @@ mod tests {
         assert_eq!(s1, s2);
         assert!(diff_merkle_summaries(&s1, &s2).is_empty());
 
-        // Change one file in C:\Tools and remove C:\Old on agent (still on server).
-        let server_files = vec![
-            (
-                r"C:\Program Files\App\app.exe",
-                hash(1),
-                None,
-                Some(100),
-                Some(true),
-                Some(false),
-            ),
-            (
-                r"C:\Program Files\App\lib.dll",
-                hash(2),
-                None,
-                Some(200),
-                Some(true),
-                Some(false),
-            ),
-            (
-                r"C:\Tools\tool.exe",
-                hash(99),
-                None,
-                Some(300),
-                Some(true),
-                Some(true),
-            ),
-            (
-                r"C:\Old\gone.exe",
-                hash(4),
-                None,
-                Some(400),
-                Some(true),
-                Some(true),
-            ),
-        ];
-        let server = directory_merkle_summary(1, server_files.into_iter()).unwrap();
+        let server = directory_merkle_summary(
+            1,
+            [
+                row(r"C:\Program Files\App\app.exe", 1, 100, false),
+                row(r"C:\Program Files\App\lib.dll", 2, 200, false),
+                row(r"C:\Tools\tool.exe", 99, 300, true),
+                row(r"C:\Old\gone.exe", 4, 400, true),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
         let diff = diff_merkle_summaries(&s1, &server);
-        assert_eq!(diff.differing_directories, vec![r"c:\tools"]);
-        assert_eq!(diff.missing_on_agent, vec![r"c:\old"]);
-
-        // Wire round-trip.
-        let json = serde_json::to_vec(&s1).unwrap();
-        let back: DirectoryMerkleSummary = serde_json::from_slice(&json).unwrap();
-        assert_eq!(back, s1);
-
-        let reply = ReconcileReply {
+        assert_eq!(
+            (diff.differing_directories, diff.missing_on_agent),
+            (vec![r"c:\tools".to_owned()], vec![r"c:\old".to_owned()])
+        );
+        rt(&s1);
+        rt(&ReconcileReply {
             generation: 1,
             in_sync: false,
             resync_required: false,
             differing_directories: BoundedVec::new(vec![Text::new(r"c:\tools").unwrap()]).unwrap(),
             missing_on_agent: BoundedVec::new(vec![Text::new(r"c:\old").unwrap()]).unwrap(),
             server_paths: BoundedVec::new(vec![Text::new(r"C:\Old\gone.exe").unwrap()]).unwrap(),
-        };
-        let rjson = serde_json::to_vec(&reply).unwrap();
-        let rback: ReconcileReply = serde_json::from_slice(&rjson).unwrap();
-        assert_eq!(rback, reply);
+        });
     }
 }

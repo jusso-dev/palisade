@@ -17,20 +17,37 @@
 //! `not` is only covered by an identical `not`. The order of these rules
 //! matters only for how much is proven, never for soundness.
 
-use crate::model::{Criterion, Field, FieldClass, Match, Operator};
-use crate::ops::{Version, fold};
+use std::collections::BTreeMap;
 
-/// Whether `a` is `Match` whenever `b` is.
+use crate::model::{CaseSensitivityFamily, Criterion, Field, FieldClass, Match, Operator};
+use crate::ops::{Version, effective_case_sensitive, fold};
+
+/// Whether `a` is `Match` whenever `b` is, using the default case sensitivity.
 #[must_use]
 pub fn covers(a: &Match, b: &Match) -> bool {
-    covers_depth(a, b, 0)
+    covers_depth(a, b, 0, &BTreeMap::new())
+}
+
+/// Whether `a` is `Match` whenever `b` is, under policy `case_defaults`.
+#[must_use]
+pub(crate) fn covers_with_defaults(
+    a: &Match,
+    b: &Match,
+    case_defaults: &BTreeMap<CaseSensitivityFamily, bool>,
+) -> bool {
+    covers_depth(a, b, 0, case_defaults)
 }
 
 /// The search is bounded: trees are at most 8 deep (#33), and the bound
 /// keeps a hand-built deeper tree from recursing without limit.
 const MAX_DEPTH: usize = 32;
 
-fn covers_depth(a: &Match, b: &Match, depth: usize) -> bool {
+fn covers_depth(
+    a: &Match,
+    b: &Match,
+    depth: usize,
+    case_defaults: &BTreeMap<CaseSensitivityFamily, bool>,
+) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
@@ -44,23 +61,25 @@ fn covers_depth(a: &Match, b: &Match, depth: usize) -> bool {
         return true;
     }
     if let Match::Any(bs) = b {
-        return !bs.is_empty() && bs.iter().all(|bc| covers_depth(a, bc, d));
+        return !bs.is_empty() && bs.iter().all(|bc| covers_depth(a, bc, d, case_defaults));
     }
     if let Match::All(as_) = a {
-        return !as_.is_empty() && as_.iter().all(|ac| covers_depth(ac, b, d));
+        return !as_.is_empty() && as_.iter().all(|ac| covers_depth(ac, b, d, case_defaults));
     }
     if let Match::Any(as_) = a
-        && as_.iter().any(|ac| covers_depth(ac, b, d))
+        && as_.iter().any(|ac| covers_depth(ac, b, d, case_defaults))
     {
         return true;
     }
     if let Match::All(bs) = b
-        && bs.iter().any(|bc| covers_depth(a, bc, d))
+        && bs.iter().any(|bc| covers_depth(a, bc, d, case_defaults))
     {
         return true;
     }
     match (a, b) {
-        (Match::Criterion(ca), Match::Criterion(cb)) => criterion_covers(ca, cb),
+        (Match::Criterion(ca), Match::Criterion(cb)) => {
+            criterion_covers_with_defaults(ca, cb, case_defaults)
+        }
         _ => false,
     }
 }
@@ -91,12 +110,22 @@ fn contains_ref(tree: &Match) -> bool {
 /// be set on `a`. Anything else is not proven.
 #[must_use]
 pub fn criterion_covers(a: &Criterion, b: &Criterion) -> bool {
+    criterion_covers_with_defaults(a, b, &BTreeMap::new())
+}
+
+/// Whether `a` is `Match` whenever `b` is, under policy `case_defaults`.
+#[must_use]
+pub(crate) fn criterion_covers_with_defaults(
+    a: &Criterion,
+    b: &Criterion,
+    case_defaults: &BTreeMap<CaseSensitivityFamily, bool>,
+) -> bool {
     if a.field != b.field {
         return false;
     }
     // `a` insensitive and `b` sensitive is fine; the reverse is not.
-    let a_sensitive = a.case_sensitive.unwrap_or(false);
-    let b_sensitive = b.case_sensitive.unwrap_or(false);
+    let a_sensitive = effective_case_sensitive(a, case_defaults);
+    let b_sensitive = effective_case_sensitive(b, case_defaults);
     if a_sensitive && !b_sensitive {
         return false;
     }

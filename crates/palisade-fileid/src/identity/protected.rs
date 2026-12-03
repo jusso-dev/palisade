@@ -1,51 +1,29 @@
-//! The protected-binary and protected-vendor lists the masquerade
-//! assessment checks against.
-//!
-//! Both are policy content: the server ships them in the signed, versioned
-//! policy bundle (#43, #225), and the agent passes them in through
-//! [`super::IdentityContext`]. [`ProtectedList::defaults`] is the built-in
-//! list, used until a bundle provides one. It covers the interpreters and
-//! proxy-execution binaries of the recommended user-mode blocklist, with
-//! their expected locations and signer.
-//!
-//! An expected signer is never a name in the code. [`ExpectedSigner::OsVendor`]
-//! means "a trusted signer whose chain ends at a root in the policy's
-//! well-known OS root table" ([`crate::authenticode::TrustConfig`]), so the
-//! defaults name no vendor. The protected-vendor list is empty by default
-//! for the same reason; an organisation adds the vendors it relies on.
+//! Protected-binary and protected-vendor lists checked by masquerade assessment.
 
 #![forbid(unsafe_code)]
 
 use serde::Serialize;
 
+use super::record::TrustedSigner;
 use crate::fsctx::{PathVariable, fold_case};
 
-use super::record::TrustedSigner;
-
-/// The version of [`ProtectedList::defaults`]. Raised whenever the
-/// built-in list changes.
+/// Version of [`ProtectedList::defaults`].
 pub const DEFAULT_LIST_VERSION: u32 = 1;
 
 /// Who must have signed a protected binary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ExpectedSigner {
-    /// A trusted signer whose chain ends at a well-known OS root (the
-    /// policy's well-known root table).
+    /// Trusted signer whose chain ends at a well-known OS root.
     OsVendor,
-    /// A trusted signer whose chain reaches the trust anchor with this
-    /// label.
+    /// Trusted signer whose chain reaches the trust anchor with this label.
     Anchor(String),
-    /// A trusted signer with this publisher name, compared
-    /// case-insensitively.
+    /// Trusted signer with this publisher name (case-insensitive).
     Publisher(String),
 }
 
 impl ExpectedSigner {
-    /// Whether `trust` holds what [`Self::matches`] needs: the well-known
-    /// root table for [`Self::OsVendor`], the named anchor for
-    /// [`Self::Anchor`]. Without it, a trusted signer cannot be told apart
-    /// from the expected one.
+    /// Whether `trust` holds what [`Self::matches`] needs to distinguish this signer.
     #[must_use]
     pub fn checkable(&self, trust: &crate::authenticode::TrustConfig) -> bool {
         match self {
@@ -55,7 +33,7 @@ impl ExpectedSigner {
         }
     }
 
-    /// Whether `signer`, a trusted signer of the file, is this one.
+    /// Whether `signer` matches this expected signer.
     #[must_use]
     pub fn matches(&self, signer: &TrustedSigner) -> bool {
         match self {
@@ -69,14 +47,13 @@ impl ExpectedSigner {
     }
 }
 
-/// A folder a protected binary is expected in: a path variable and the
-/// components below it.
+/// Expected folder for a protected binary: a path variable and sub-components.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExpectedDir {
-    /// The known folder, serialised as its token (`%SYSTEM32%`).
+    /// Known folder, serialised as its token (`%SYSTEM32%`).
     #[serde(serialize_with = "serialize_variable")]
     pub variable: PathVariable,
-    /// The folders below it, in order (empty for the folder itself).
+    /// Subfolders below it in order (empty for the folder itself).
     pub below: Vec<String>,
 }
 
@@ -96,37 +73,33 @@ impl ExpectedDir {
 /// One protected binary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProtectedBinary {
-    /// The `OriginalFilename` values it carries, compared
-    /// case-insensitively, with any `.mui` suffix dropped.
+    /// `OriginalFilename` values (case-insensitive, `.mui` suffix dropped).
     pub original_names: Vec<String>,
-    /// The on-disk names it is installed under. Any other name is a
-    /// rename.
+    /// Expected on-disk names; any other name is a rename.
     pub file_names: Vec<String>,
-    /// The folders it is installed in. Empty means its location is not
-    /// checked.
+    /// Expected installation folders (empty skips location checks).
     pub expected_dirs: Vec<ExpectedDir>,
-    /// Who signs it.
+    /// Expected signer.
     pub signer: ExpectedSigner,
 }
 
-/// A vendor whose name in a version resource must be backed by its
-/// signature.
+/// A vendor whose version-resource name must be backed by its signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProtectedVendor {
-    /// The names it appears under in `CompanyName` and `ProductName`.
+    /// Vendor names in `CompanyName` and `ProductName`.
     pub names: Vec<String>,
-    /// Who signs its files.
+    /// Expected signer.
     pub signer: ExpectedSigner,
 }
 
 /// The protected-binary and protected-vendor lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProtectedList {
-    /// The list's version, from the policy bundle.
+    /// List version from the policy bundle.
     pub version: u32,
-    /// The protected binaries.
+    /// Protected binaries.
     pub binaries: Vec<ProtectedBinary>,
-    /// The protected vendors.
+    /// Protected vendors.
     pub vendors: Vec<ProtectedVendor>,
 }
 
@@ -147,54 +120,54 @@ impl ProtectedList {
         }
     }
 
-    /// The built-in list (version [`DEFAULT_LIST_VERSION`]).
-    ///
-    /// Every binary here is an OS component signed by the OS vendor. The
-    /// .NET Framework tools (`msbuild`, `installutil`, `regasm`,
-    /// `regsvcs`) are installed under versioned folders, so only their
-    /// names are checked; policy content can add their folders.
+    /// Built-in OS interpreter and proxy-execution list (version [`DEFAULT_LIST_VERSION`]).
     #[must_use]
     pub fn defaults() -> Self {
         use PathVariable::{ProgramFiles, System32, WinDir};
-        let os = |names: &[&str], dirs: Vec<ExpectedDir>| {
-            let file_names: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
+        let os = |name: &str, dirs: Vec<ExpectedDir>| {
+            let names = vec![name.to_owned()];
             ProtectedBinary {
-                original_names: file_names.clone(),
-                file_names,
+                original_names: names.clone(),
+                file_names: names,
                 expected_dirs: dirs,
                 signer: ExpectedSigner::OsVendor,
             }
         };
-        let sys32 = || vec![ExpectedDir::new(System32, &[])];
         let mut binaries = vec![
             os(
-                &["powershell.exe"],
+                "powershell.exe",
                 vec![ExpectedDir::new(System32, &["WindowsPowerShell", "v1.0"])],
             ),
             os(
-                &["powershell_ise.exe"],
+                "powershell_ise.exe",
                 vec![ExpectedDir::new(System32, &["WindowsPowerShell", "v1.0"])],
             ),
-            os(&["cmd.exe"], sys32()),
-            os(&["cscript.exe"], sys32()),
-            os(&["wscript.exe"], sys32()),
-            os(&["mshta.exe"], sys32()),
-            os(&["rundll32.exe"], sys32()),
-            os(&["regsvr32.exe"], sys32()),
-            os(&["certutil.exe"], sys32()),
-            os(&["bitsadmin.exe"], sys32()),
-            os(&["cmstp.exe"], sys32()),
-            os(&["odbcconf.exe"], sys32()),
-            os(&["forfiles.exe"], sys32()),
-            os(&["wmic.exe"], vec![ExpectedDir::new(System32, &["wbem"])]),
-            os(&["hh.exe"], vec![ExpectedDir::new(WinDir, &[])]),
-            os(&["msbuild.exe"], Vec::new()),
-            os(&["installutil.exe"], Vec::new()),
-            os(&["regasm.exe"], Vec::new()),
-            os(&["regsvcs.exe"], Vec::new()),
         ];
-        // PowerShell 7 is installed separately; its `OriginalFilename` is
-        // that of the managed entry point.
+        for name in [
+            "cmd.exe",
+            "cscript.exe",
+            "wscript.exe",
+            "mshta.exe",
+            "rundll32.exe",
+            "regsvr32.exe",
+            "certutil.exe",
+            "bitsadmin.exe",
+            "cmstp.exe",
+            "odbcconf.exe",
+            "forfiles.exe",
+        ] {
+            binaries.push(os(name, vec![ExpectedDir::new(System32, &[])]));
+        }
+        binaries.push(os("wmic.exe", vec![ExpectedDir::new(System32, &["wbem"])]));
+        binaries.push(os("hh.exe", vec![ExpectedDir::new(WinDir, &[])]));
+        for name in [
+            "msbuild.exe",
+            "installutil.exe",
+            "regasm.exe",
+            "regsvcs.exe",
+        ] {
+            binaries.push(os(name, Vec::new()));
+        }
         binaries.push(ProtectedBinary {
             original_names: vec!["pwsh.dll".to_owned(), "pwsh.exe".to_owned()],
             file_names: vec!["pwsh.exe".to_owned()],
@@ -208,8 +181,7 @@ impl ProtectedList {
         }
     }
 
-    /// The protected binaries whose original names include `original`
-    /// (compared case-insensitively, with a `.mui` suffix dropped).
+    /// Protected binaries matching `original` (case-insensitive, `.mui` stripped).
     pub fn binaries_named<'a>(
         &'a self,
         original: &str,
@@ -221,8 +193,6 @@ impl ProtectedList {
     }
 }
 
-/// An `OriginalFilename` for comparison: trimmed, case-folded, with a
-/// trailing `.mui` (the resource-only satellite's name) dropped.
 pub(crate) fn original_name_key(name: &str) -> String {
     let folded = fold_case(name.trim());
     folded

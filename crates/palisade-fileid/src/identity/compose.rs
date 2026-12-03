@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -13,7 +14,7 @@ use crate::authenticode::{
     RevocationFailure, RevocationSet, SignatureKind, SignatureReport, SignatureStatus,
     SigningState as EmbeddedSigning, TrustConfig, TrustReport, ValidityContext, ValidityPolicy,
     ValidityReport, VerificationError, VerifyOptions, evaluate_trust, evaluate_validity,
-    hash_image_reader, verify_certificate_table,
+    hash_image_bytes, hash_image_reader, verify_certificate_table,
 };
 use crate::catalog::{CatalogSource, CatalogStore, DigestKind, FileDigests};
 use crate::filetype::{Classification, ContentFlags, FileKind, classify, classify_bytes};
@@ -42,66 +43,53 @@ use super::record::{
 use super::strength;
 use super::tier::{Tier, Tiers};
 
-/// The default [`IdentityContext::max_in_memory`]: 512 MiB.
+/// Default [`IdentityContext::max_in_memory`]: 512 MiB.
 pub const MAX_IN_MEMORY: u64 = 512 * 1024 * 1024;
 
-/// Everything [`identify`] needs besides the file: trust anchors, the
-/// catalog index, revocation data, the protected-binary list, the clock
-/// and options. The library keeps no state of its own.
+/// Policy, trust, catalog, revocation and runtime inputs for [`identify`].
 #[derive(Debug, Clone)]
 pub struct IdentityContext<'a> {
     /// Anchors for code signers.
     pub code_trust: &'a TrustConfig,
     /// Anchors for timestamping authorities.
     pub tsa_trust: &'a TrustConfig,
-    /// The catalogs to look the file up in. `None` skips the lookup.
+    /// Catalogs to look the file up in; `None` skips catalog lookup.
     pub catalogs: Option<&'a CatalogStore>,
     /// Revocation data.
     pub revocation: &'a RevocationSet,
-    /// The validity settings.
+    /// Validity settings.
     pub validity: &'a ValidityPolicy,
-    /// The current time, in seconds since the Unix epoch.
+    /// Current time in seconds since the Unix epoch.
     pub now: i64,
-    /// A lower bound on real time (see [`ValidityContext::clock_floor`]).
+    /// Lower bound on real time (see [`ValidityContext::clock_floor`]).
     pub clock_floor: Option<i64>,
-    /// The protected-binary and protected-vendor lists.
+    /// Protected-binary and protected-vendor lists.
     pub protected: &'a ProtectedList,
-    /// The machine's known folders, for path variables and the protected
-    /// binaries' expected locations. `None` leaves those unassessed.
+    /// Machine known folders for path variables and relocation checks.
     pub known_folders: Option<&'a KnownFolders>,
-    /// Which flat hashes to compute. SHA-256 is always added.
+    /// Flat hashes to compute (SHA-256 is always included).
     pub flat_algorithms: AlgorithmSet,
     /// Hashing limits.
     pub hash_options: HashOptions,
-    /// Files larger than this are not read into memory, so their PE
-    /// metadata and signatures are not read; their hashes are still
-    /// streamed. Default [`MAX_IN_MEMORY`].
+    /// In-memory byte cap above which only streaming hashes run (default [`MAX_IN_MEMORY`]).
     pub max_in_memory: u64,
-    /// The content tagging rules the deep tier scans with (#44): the
-    /// built-in set, plus the organisation's from policy. `None` leaves
-    /// the tags unavailable. The field exists whatever the features, so a
-    /// context built field by field compiles however a dependency graph
-    /// unifies them; without `content-rules` it can only be `None`.
+    /// Content tagging rules scanned in the deep tier (`None` without `content-rules`).
     pub content_rules: Option<&'a ContentRules>,
-    /// Administrator SIDs treated as non-user principals by path-ACL
-    /// writability checks (#328). `None` uses [`crate::fsctx::AdminSids::default`].
+    /// Administrator SIDs treated as non-user principals by path-ACL checks.
     pub admin_sids: Option<&'a crate::fsctx::AdminSids>,
 }
 
-/// The compiled content tagging rules (#44).
+/// Compiled content tagging rules.
 #[cfg(feature = "content-rules")]
 pub use crate::tags::ContentRules;
 
-/// Stands in for the content tagging rules when the `content-rules`
-/// feature is off. It has no values, so a context can only hold `None`.
+/// Placeholder for content tagging rules when the `content-rules` feature is disabled.
 #[cfg(not(feature = "content-rules"))]
 #[derive(Debug)]
 pub enum ContentRules {}
 
 impl IdentityContext<'_> {
-    /// A context that trusts nothing, looks nothing up and uses the built-in
-    /// protected list, at time `now`. For tools and tests; the agent builds
-    /// its context from policy.
+    /// Context that trusts nothing, skips catalogs and uses default protected lists at time `now`.
     #[must_use]
     pub fn untrusted(now: i64) -> IdentityContext<'static> {
         static EMPTY_TRUST: std::sync::OnceLock<TrustConfig> = std::sync::OnceLock::new();
@@ -128,7 +116,6 @@ impl IdentityContext<'_> {
     }
 }
 
-/// The built-in content tagging rules, compiled once.
 #[cfg(feature = "content-rules")]
 fn builtin_content_rules() -> Option<&'static ContentRules> {
     static RULES: std::sync::OnceLock<ContentRules> = std::sync::OnceLock::new();
@@ -146,39 +133,25 @@ const fn builtin_content_rules() -> Option<&'static ContentRules> {
     None
 }
 
-/// Why identification produced no record. A completed record carries its
-/// per-tier failures in [`FileIdentity::errors`].
+/// Why identification produced no record.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum IdentifyError {
-    /// The file could not be opened or its metadata read.
+    /// File could not be opened or its metadata read.
     Open(io::Error),
-    /// The path is not a regular file.
+    /// Path is not a regular file.
     NotAFile,
-    /// The background scheduler refused a content read. No partial identity is returned.
+    /// Background scheduler refused a content read.
     ReadPaused,
 }
 
-impl std::fmt::Display for IdentifyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Open(e) => write!(f, "cannot open the file: {e}"),
-            Self::NotAFile => f.write_str("not a regular file"),
-            Self::ReadPaused => f.write_str("background read paused"),
-        }
-    }
-}
+crate::impl_display_error!(IdentifyError => {
+    Self::Open(e) => "cannot open the file: {e}";
+    Self::NotAFile => "not a regular file";
+    Self::ReadPaused => "background read paused";
+});
 
-impl std::error::Error for IdentifyError {}
-
-/// Computes the identity of the file at `path`, for the requested tiers.
-///
-/// The file is opened once, without following it as a FIFO, and every
-/// tier reads that one handle, so all attributes describe the same file.
-/// The trust tier needs the hash tier's digests and computes them too.
-/// Failures within a tier are recorded in [`FileIdentity::errors`] and
-/// leave that tier's fields [`Field::Unavailable`]; nothing in the record
-/// is ever guessed.
+/// Computes the identity of the file at `path` for the requested tiers.
 pub fn identify(
     path: &Path,
     tiers: Tiers,
@@ -187,13 +160,7 @@ pub fn identify(
     identify_path(path, tiers, ctx, false)
 }
 
-/// Identifies one foreground file, allowing independent digest workers for
-/// large inputs on multicore machines. The resulting fields and trust checks
-/// are the same as for [`identify`].
-///
-/// # Errors
-///
-/// Returns the same open and file-type errors as [`identify`].
+/// Identifies one foreground file, allowing parallel digest workers on large inputs.
 pub fn identify_with_parallel_hashes(
     path: &Path,
     tiers: Tiers,
@@ -218,12 +185,7 @@ fn identify_path(
     identify_open_with_hash_workers(path, &mut file, tiers, ctx, parallel_hashes)
 }
 
-/// Identifies the open regular file, using `path` as its observed name. All
-/// content and file-stamp checks can share the caller's open object.
-///
-/// # Errors
-///
-/// Returns an open/read error or rejects a handle that is not a regular file.
+/// Identifies an already-open regular file, using `path` as its observed name.
 pub fn identify_open(
     path: &Path,
     file: &mut std::fs::File,
@@ -233,13 +195,7 @@ pub fn identify_open(
     identify_open_with_hash_workers(path, file, tiers, ctx, false)
 }
 
-/// Identifies the same opened file used for catalog discovery. Set
-/// `parallel_hashes` for foreground inspections to permit independent digest
-/// workers on large inputs. Bulk scans can keep one worker per file.
-///
-/// # Errors
-///
-/// Returns the same metadata, seek and file-type errors as [`identify_open`].
+/// Identifies an already-open regular file, optionally permitting parallel digest workers.
 pub fn identify_open_with_hash_workers(
     path: &Path,
     file: &mut std::fs::File,
@@ -260,14 +216,7 @@ pub fn identify_open_with_hash_workers(
     })
 }
 
-/// Computes the usual serial identity from an open file, consulting the
-/// background scheduler for every content read. Hashes computed in memory do
-/// not incur another disk charge.
-///
-/// # Errors
-///
-/// Returns [`IdentifyError::ReadPaused`] when the budget interrupts a read.
-/// All other failures follow [`identify_open`].
+/// Computes serial identity from an open file under a [`ContentReadBudget`].
 pub fn identify_open_with_read_budget(
     path: &Path,
     file: &mut std::fs::File,
@@ -312,7 +261,7 @@ fn identify_open_using(
         &mut std::fs::File,
         u64,
         &mut FileIdentity,
-    ) -> Result<Content, IdentifyError>,
+    ) -> Result<Content<'static>, IdentifyError>,
 ) -> Result<FileIdentity, IdentifyError> {
     let meta = file.metadata().map_err(IdentifyError::Open)?;
     if !meta.is_file() {
@@ -323,12 +272,8 @@ fn identify_open_using(
     let mut id = FileIdentity::empty(Some(text.clone()), None, tiers);
     let len = meta.len();
 
-    // T0 always runs: it costs one stat, and every other tier needs the
-    // size.
     id.size = Field::Computed(len);
     id.timestamps = Field::Computed(timestamps(&meta));
-    // The final path is the open handle's, so it describes the file whose
-    // content is read below even if the path is replaced meanwhile.
     id.fs.path = Field::Computed(path_info(&text, false, Some(file)));
     id.computed_tiers.insert(Tier::Stat);
 
@@ -342,9 +287,7 @@ fn identify_open_using(
     Ok(id)
 }
 
-/// Computes the identity of an uploaded file held in memory. `name_hint`
-/// is the name the uploader gave, which is untrusted: it is used for the
-/// name checks only, never as a location. There is no file system context.
+/// Computes the identity of an in-memory buffer with an untrusted `name_hint`.
 #[must_use]
 pub fn identify_bytes(
     bytes: &[u8],
@@ -360,19 +303,9 @@ pub fn identify_bytes(
         Field::Computed(path_info(n, true, None))
     });
     id.computed_tiers.insert(Tier::Stat);
-    let mut cursor = io::Cursor::new(bytes);
-    let content = Content::read(
-        &mut cursor,
-        len,
-        tiers,
-        ctx,
-        &mut id,
-        false,
-        |_, bytes, len, options| Some(hash_image_reader(bytes, len, options)),
-    );
+    let content = Content::from_bytes(bytes, tiers, ctx, &mut id);
     let _ = compose(&mut id, content, tiers, ctx);
     if tiers.contains(Tier::Trust) {
-        // The OS verifies files on disk, not uploads.
         id.os_cross_check = Field::NotApplicable;
     }
     if tiers.contains(Tier::Context) {
@@ -382,25 +315,90 @@ pub fn identify_bytes(
     id
 }
 
-/// What was read from the file's content.
-struct Content {
-    /// The whole file, when a tier needs it and it fits
-    /// [`IdentityContext::max_in_memory`].
-    bytes: Option<Vec<u8>>,
-    /// The hashes, from one streaming pass.
+struct Content<'a> {
+    bytes: Option<Cow<'a, [u8]>>,
     hashes: Option<ImageHashes>,
-    /// The content classification (#44). It reads only the head of the
-    /// file and a few bounded targeted reads, so it runs on large files
-    /// too.
     kind: Option<Classification>,
 }
 
-impl Content {
-    /// Reads the content once. When a tier needs the bytes and the file
-    /// fits [`IdentityContext::max_in_memory`], it is read into memory and hashed from
-    /// there, so the PE metadata, the digests and the signatures all
-    /// describe exactly the same bytes. A larger file is only streamed
-    /// through the hashes.
+impl<'a> Content<'a> {
+    fn from_bytes(
+        bytes: &'a [u8],
+        tiers: Tiers,
+        ctx: &IdentityContext<'_>,
+        id: &mut FileIdentity,
+    ) -> Self {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let need_bytes = tiers.contains(Tier::Classify)
+            || tiers.contains(Tier::Trust)
+            || tiers.contains(Tier::Deep);
+        let need_hashes = tiers.contains(Tier::Hash) || tiers.contains(Tier::Trust);
+        let mut out = Self {
+            bytes: None,
+            hashes: None,
+            kind: None,
+        };
+        if need_bytes {
+            if len > ctx.max_in_memory {
+                let msg = format!(
+                    "{len} bytes is over the in-memory limit of {}",
+                    ctx.max_in_memory
+                );
+                for tier in [Tier::Classify, Tier::Trust, Tier::Deep] {
+                    if tiers.contains(tier) {
+                        id.error(tier, "too_large", msg.clone());
+                    }
+                }
+            } else {
+                out.bytes = Some(Cow::Borrowed(bytes));
+            }
+        }
+        if need_bytes {
+            let name = id.name.file_name.as_deref().map(OsStr::new);
+            out.kind = Some(classify_bytes(bytes, name));
+        }
+        if need_hashes {
+            let revoked_algs = ctx
+                .revocation
+                .file_hashes()
+                .iter()
+                .fold(AlgorithmSet::EMPTY, |set, d| {
+                    set | AlgorithmSet::from(d.algorithm())
+                });
+            let options = ImageHashOptions {
+                hash: HashOptions {
+                    algorithms: ctx.flat_algorithms | AlgorithmSet::SHA256 | revoked_algs,
+                    ..ctx.hash_options
+                },
+                authenticode_extra: revoked_algs,
+                parallel: false,
+            };
+            match hash_image_bytes(bytes, &options) {
+                Ok(ImageHashStatus::Complete(h)) => {
+                    if let Some(d) = h.flat.get(HashAlgorithm::Sha256) {
+                        id.content_sha256 = Some(d.to_string());
+                    }
+                    out.hashes = Some(h);
+                }
+                Ok(ImageHashStatus::TooLarge { limit }) => {
+                    let msg = format!("{len} bytes is over the hash limit of {limit}");
+                    id.hashes = Field::Unavailable(msg.clone());
+                    id.error(Tier::Hash, "too_large", msg);
+                }
+                Err(e) => {
+                    id.hashes = Field::Unavailable(e.to_string());
+                    id.error(Tier::Hash, "hash_failed", e.to_string());
+                }
+            }
+        }
+        if id.content_sha256.is_none() {
+            id.content_sha256 = out.bytes.as_deref().map(sha256_hex);
+        }
+        out
+    }
+}
+
+impl Content<'static> {
     fn read<R: Read + Seek>(
         r: &mut R,
         len: u64,
@@ -442,7 +440,7 @@ impl Content {
                     .and_then(|_| r.take(len.saturating_add(1)).read_to_end(&mut buf));
                 let failure = match read {
                     Ok(_) if u64::try_from(buf.len()).ok() == Some(len) => {
-                        out.bytes = Some(buf);
+                        out.bytes = Some(Cow::Owned(buf));
                         None
                     }
                     Ok(_) => Some((
@@ -452,9 +450,6 @@ impl Content {
                     Err(e) => Some(("read_failed", e.to_string())),
                 };
                 if let Some((code, msg)) = failure {
-                    // Charged to every requested tier that needed the
-                    // bytes or would have hashed them; nothing describes a
-                    // file that changed under the read.
                     for tier in [Tier::Classify, Tier::Hash, Tier::Trust, Tier::Deep] {
                         if tiers.contains(tier) {
                             id.error(tier, code, msg.clone());
@@ -467,8 +462,6 @@ impl Content {
                 }
             }
         }
-        // The trust and deep tiers need the content kind too: which
-        // signature reader runs depends on it.
         if tiers.contains(Tier::Classify)
             || tiers.contains(Tier::Trust)
             || tiers.contains(Tier::Deep)
@@ -486,9 +479,6 @@ impl Content {
             };
         }
         if need_hashes {
-            // Every algorithm a revoked file hash is listed in, so a hash
-            // revoked by, say, its SHA-384 is found whatever the caller
-            // asked to compute; both the flat and the Authenticode digests.
             let revoked_algs = ctx
                 .revocation
                 .file_hashes()
@@ -536,8 +526,6 @@ impl Content {
                 }
             }
         }
-        // A completed hash pass already supplied the binding digest. Other
-        // tiers still need it when hashing was skipped, deferred or failed.
         if id.content_sha256.is_none() {
             id.content_sha256 = out.bytes.as_deref().map(sha256_hex);
         }
@@ -545,7 +533,6 @@ impl Content {
     }
 }
 
-/// The SHA-256 of `bytes`, lowercase hex.
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = MultiHasher::new(AlgorithmSet::SHA256);
     h.update(bytes);
@@ -555,12 +542,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .unwrap_or_default()
 }
 
-/// The classify, hash and trust tiers.
-/// Returns the PE image's signature report, when the trust tier read one,
-/// for the OS cross-check.
 fn compose(
     id: &mut FileIdentity,
-    content: Content,
+    content: Content<'_>,
     tiers: Tiers,
     ctx: &IdentityContext<'_>,
 ) -> Option<SignatureReport> {
@@ -569,10 +553,6 @@ fn compose(
         Some(Ok(p)) => Some(p),
         _ => None,
     };
-    // PE content, by the parse when the bytes were read, otherwise by the
-    // classifier's look at the headers (a large file, or the hash tier
-    // alone), so a missing Authenticode digest of a PE is `unavailable`,
-    // not `not_applicable`.
     let is_pe = match &info {
         Some(r) => r.is_ok(),
         None => match &content.kind {
@@ -583,9 +563,6 @@ fn compose(
                 .is_some_and(|h| h.authenticode.is_some()),
         },
     };
-    // Scripts, installer packages and app packages, chosen by the content
-    // the classifier saw, never by the name alone: a PE named `.ps1` is
-    // judged as a PE, so no script or package signature can vouch for it.
     let non_pe = if is_pe || !(tiers.contains(Tier::Trust) || tiers.contains(Tier::Deep)) {
         None
     } else {
@@ -612,13 +589,8 @@ fn compose(
         }
     }
 
-    // The trust tier computes the digests too; they are reported whenever
-    // they exist.
     if let Some(h) = &content.hashes {
         let mut summary = hashes(h, is_pe);
-        // The normalised hashes need the content parsed, which the hash
-        // tier alone does not read: they are filled in where the reader
-        // ran, and are not applicable to other kinds.
         let kind = content.kind.as_ref().map(|k| k.content_kind);
         summary.msi_normalised_sha256 = match (&non_pe, kind) {
             (Some(NonPe::Installer(Ok(i))), _) => Field::Computed(i.normalised_sha256.to_string()),
@@ -626,8 +598,6 @@ fn compose(
             (_, Some(k)) if is_installer_kind(k) => Field::Unavailable(
                 "the installer was not read (request the trust or deep tier)".to_owned(),
             ),
-            // The content kind was not determined (the hash tier alone):
-            // it may be an installer, unless it is a PE image.
             (_, None) if !is_pe => Field::Unavailable(
                 "the file type was not determined (request the classify, trust or deep tier)"
                     .to_owned(),
@@ -664,45 +634,32 @@ fn compose(
     pe_report
 }
 
-/// A non-PE format this crate reads signatures and identity from.
 enum NonPe {
-    /// A script whose format has a signature package (#52).
     Script(Box<ScriptReport>),
-    /// A Windows Installer package (#53), or why it could not be read.
     Installer(Result<Box<InstallerIdentity>, Unread>),
-    /// An app package or bundle (#53), or why it could not be read.
     Package(Result<Box<PackageIdentity>, Unread>),
 }
 
-/// Why a container could not be read at all.
 #[derive(Debug, Clone)]
 struct Unread {
-    /// It is over the reader's size limit: not read, so not judged.
     too_large: bool,
-    /// What went wrong, for reading.
     message: String,
 }
 
 impl NonPe {
-    /// Reads `bytes` as the format `kind` names. `None` for any other
-    /// content, and when the bytes were not read (a reason is recorded:
-    /// the format's signatures are then not checked).
     fn read(kind: &Classification, bytes: Option<&[u8]>) -> Option<Self> {
         let content = kind.content_kind;
         let script = match content {
-            FileKind::Script(s) => script_kind_of(s).map(|k| {
-                // `.vbe`/`.jse` and components share their content kind
-                // with a plain script; the extension tells them apart, and
-                // the script reader reports those unread.
-                match (k, kind.extension.as_deref()) {
+            FileKind::Script(s) => {
+                script_kind_of(s).map(|k| match (k, kind.extension.as_deref()) {
                     (ScriptKind::VbScript, Some("vbe")) => ScriptKind::EncodedVbScript,
                     (ScriptKind::JScript, Some("jse")) => ScriptKind::EncodedJScript,
                     (ScriptKind::PowerShell, Some("ps1xml" | "psc1" | "cdxml")) => {
                         ScriptKind::PowerShellXml
                     }
                     (k, _) => k,
-                }
-            }),
+                })
+            }
             _ => None,
         };
         let wanted = script.is_some()
@@ -714,7 +671,6 @@ impl NonPe {
         if !wanted {
             return None;
         }
-        // Not read into memory (too large): the trust tier records why.
         let bytes = bytes?;
         Some(if let Some(k) = script {
             Self::Script(Box::new(verify_script(bytes, k, &ScriptOptions::default())))
@@ -739,8 +695,6 @@ const fn is_installer_kind(k: FileKind) -> bool {
     )
 }
 
-/// The script signature format of a classified script kind, for the kinds
-/// that have one.
 const fn script_kind_of(k: crate::filetype::ScriptKind) -> Option<ScriptKind> {
     use crate::filetype::ScriptKind as F;
     match k {
@@ -788,9 +742,6 @@ fn trust_tier(
     let version = pe_info.and_then(|p| p.version_info.as_ref());
 
     let mut digests = file_digests(hashes);
-    // A script or installer is also revoked, and catalog-listed, by the
-    // digest its signature signs: the script package's digest of the text,
-    // or the installer's content hash.
     match non_pe {
         Some(NonPe::Script(r)) => {
             if let Some(sip) = &r.sip_digests {
@@ -800,12 +751,9 @@ fn trust_tier(
         Some(NonPe::Installer(Ok(i))) => digests.push(i.content_sha256.clone()),
         _ => {}
     }
-    // Embedded signatures (#48), chains (#49) and validity (#50).
     let mut embedded = EmbeddedState::NotChecked;
     let mut embedded_invalid_reason = None;
     let mut sigs: Option<(SignatureReport, TrustReport, ValidityReport)> = None;
-    // A PE image whose Authenticode digests could not be computed has its
-    // signatures left unchecked, so its state stays unverified.
     if let (Some(info), Some(bytes), Some(image)) = (pe_info, &content.bytes, &hashes.authenticode)
     {
         {
@@ -832,10 +780,6 @@ fn trust_tier(
             sigs = Some((report, trust, validity));
         }
     }
-    // Script, installer and package signatures (#52, #53): the same trust
-    // and validity evaluation as a PE file's, over the format's own report.
-    // A format that is not read, a file over its size limit, and a package
-    // the strict reader refuses never read as unsigned.
     let mut package_publisher = None;
     if let Some(non_pe) = non_pe {
         let report = match non_pe {
@@ -853,10 +797,6 @@ fn trust_tier(
             },
             NonPe::Installer(Ok(i)) => {
                 let mut report = i.signature.clone().unwrap_or_else(unsigned_report);
-                // Bytes after the compound file's last sector are outside
-                // the content hash: a signed package with data appended
-                // (a second file glued on, the CVE-2020-1464 pattern) is
-                // not what its signer signed, so no signature is valid.
                 if installer_trailing_bytes(i).is_some() && i.signature.is_some() {
                     demote_unsigned_tail(&mut report);
                 }
@@ -872,7 +812,6 @@ fn trust_tier(
             NonPe::Installer(Err(e)) | NonPe::Package(Err(e)) => Some(Err(e.clone())),
         };
         match report {
-            // Not read: the state stays unverified.
             None => {}
             Some(Err(Unread {
                 too_large: true,
@@ -881,8 +820,6 @@ fn trust_tier(
                 id.error(Tier::Trust, "signatures_unread", message);
             }
             Some(Err(Unread { message, .. })) => {
-                // Any container the strict reader refuses is an error,
-                // never an unsigned file.
                 embedded = EmbeddedState::Invalid;
                 embedded_invalid_reason = Some(format!("unreadable: {message}"));
             }
@@ -911,8 +848,6 @@ fn trust_tier(
                     version: None,
                 };
                 let mut validity = evaluate_validity(&report, &trust, &vctx);
-                // A packaged app's display name, only once its manifest's
-                // publisher is shown to be the signer (#53).
                 if let (Some(p), Some(identity)) = (package_publisher, validity.identity.as_mut()) {
                     if let Some(name) = p.publisher_display_name.as_deref() {
                         let _ = identity.attach_package_publisher(&p.publisher_dn, name);
@@ -949,9 +884,6 @@ fn trust_tier(
         }
     }
 
-    // The generic catalog member signs the exact script bytes. A SIP member
-    // signs the script package's digest of its text. Never use one form of
-    // digest to claim the other kind of membership.
     let file_digests = FileDigests::from_hashes(hashes.authenticode.as_ref(), Some(&hashes.flat));
     let miss_proves_nothing = matches!(non_pe, Some(NonPe::Script(_) | NonPe::Installer(Ok(_))));
     let found = ctx.catalogs.map(|store| match non_pe {
@@ -959,6 +891,9 @@ fn trust_tier(
             store.lookup_script(&file_digests, &r.catalog_digests())
         }
         Some(NonPe::Script(_)) => store.lookup(&FileDigests::default()),
+        Some(NonPe::Installer(Ok(i))) if installer_trailing_bytes(i).is_some() => {
+            store.lookup(&FileDigests::default())
+        }
         Some(NonPe::Installer(Ok(i))) => store.lookup(&FileDigests {
             flat_sha256: Some(i.content_sha256.clone()),
             ..FileDigests::default()
@@ -966,13 +901,9 @@ fn trust_tier(
         _ => store.lookup(&file_digests),
     });
     let file_revoked = ctx.revocation.file_revoked(&digests).is_some();
-    // The time revocation is judged at: the later of the clock and the
-    // floor, as for embedded signatures (ADR 0012).
     let effective_now = ctx.clock_floor.map_or(ctx.now, |f| f.max(ctx.now));
-    // One budget of CRL signature checks for every catalog signer.
     let mut checker = ctx.revocation.checker();
     let mut matches = Vec::new();
-    // Which matches a revoked catalog signer disqualifies.
     let mut usable = Vec::new();
     let mut signer_issue = None;
     let catalog = match (ctx.catalogs, &found) {
@@ -981,15 +912,24 @@ fn trust_tier(
                 let chain = m.signer.and_then(|s| s.trust.chain.as_ref());
                 let signer_revoked =
                     chain.is_some_and(|c| chain_revoked(c, ctx, &mut checker, effective_now));
-                // A catalog vouches only when its signer is trusted and its
-                // signature's validity (expiry, revocation of its own hash,
-                // key sizes, timestamps) was judged and passed: a catalog
-                // whose validity was never judged does not vouch (#50).
-                let validity_ok = m.usable();
-                if !m.relies_on_sha1()
-                    && let Some(v) = &m.record.validity
+                let mut validity_ok = m.usable();
+                let mut effective_signer_issue =
+                    m.record.validity.as_ref().and_then(|v| v.signer_issue);
+                if validity_ok
+                    && let (Some(c), Some(v)) = (chain, &m.record.validity)
+                    && !catalog_chain_time_valid_now(c, v, ctx.validity, effective_now)
                 {
-                    signer_issue = signer_issue.max(v.signer_issue);
+                    validity_ok = false;
+                    if c.full_chain_certs()
+                        .next()
+                        .is_some_and(|leaf| effective_now > leaf.not_after)
+                    {
+                        effective_signer_issue = effective_signer_issue
+                            .max(Some(crate::authenticode::SignerIssue::ExpiredLeaf));
+                    }
+                }
+                if !m.relies_on_sha1() {
+                    signer_issue = signer_issue.max(effective_signer_issue);
                 }
                 usable.push(validity_ok && !m.relies_on_sha1() && !signer_revoked && !file_revoked);
                 matches.push(CatalogMatchSummary {
@@ -1028,8 +968,6 @@ fn trust_tier(
                     "more catalogs list the file than are reported",
                 );
             }
-            // A store whose index was cut short cannot show that a file is
-            // not listed.
             let index_truncated = store.records().iter().any(|r| r.index_truncated);
             if usable.iter().any(|u| *u) {
                 CatalogState::ListedTrusted
@@ -1055,9 +993,6 @@ fn trust_tier(
         _ => CatalogState::NotChecked,
     };
 
-    // The signer that vouches for the file: a fully valid embedded
-    // signature first, then the best trusted catalog that does not rely on
-    // SHA-1.
     let mut signer = None;
     let mut embedded_sha1_only = false;
     let mut summaries = Vec::new();
@@ -1101,8 +1036,6 @@ fn trust_tier(
                 more_info_url: sig.signer.as_ref().and_then(|s| s.more_info_url.clone()),
                 claimed_signing_time: sig.signer.as_ref().and_then(|s| s.signing_time),
                 has_page_hashes: sig.page_hashes.is_some(),
-                // The signature and, when a chain was built, every
-                // certificate on it (#49).
                 os_ci_compatible: t.map_or_else(|| sig.os_ci_compatible(), |t| t.os_ci_compatible),
                 trusted: t.is_some_and(|t| t.trusted),
                 untrusted: t.map(|t| t.untrusted.clone()).unwrap_or_default(),
@@ -1116,10 +1049,6 @@ fn trust_tier(
                 chain: t.and_then(|t| t.chain.as_ref()).map(chain_summary),
             });
         }
-        // A primary signature that rests on SHA-1 (its content digest or
-        // its signer digest) is valid, but no allow decision may rest on it
-        // (ADR 0008, ADR 0017): it is not a trusted signer, as a catalog
-        // match that relies on SHA-1 is not.
         let sha2_primary = validity
             .primary
             .and_then(|p| report.signatures.get(p))
@@ -1157,10 +1086,6 @@ fn trust_tier(
             });
         }
     }
-    // The product of a non-PE file comes from what its signature covers:
-    // a script's signed metadata, an installer's `ProductName` (the
-    // signature covers every stream). A package has none: its family name
-    // is its product identity.
     if let Some(s) = signer.as_mut() {
         let product = match non_pe {
             Some(NonPe::Script(r)) => r
@@ -1210,9 +1135,6 @@ fn trust_tier(
         }
     }
 
-    // A valid embedded signature whose signer was revoked (a certificate in
-    // its chain, or its own hash) is no weaker evidence of tampering than a
-    // broken one: it is invalid, never merely untrusted.
     let revoked = matches!(
         verification_error,
         VerificationError::Revoked | VerificationError::RevokedByHash
@@ -1246,9 +1168,6 @@ fn trust_tier(
         id.signatures = Field::Unavailable(why.to_owned());
         id.error(Tier::Trust, "signatures_unread", why);
     } else {
-        // A format with no signature reader here (a cabinet, a Java
-        // archive, an encoded script): its signatures, if it has any, are
-        // not read, so it stays unverified.
         id.signatures = Field::Unavailable("this file type's signatures are not read".to_owned());
     }
     id.catalog_matches = match ctx.catalogs {
@@ -1262,10 +1181,6 @@ fn trust_tier(
         .map(|(report, _, _)| report)
 }
 
-/// Whether a catalog signer's chain is revoked, or its revocation state is
-/// unknown where policy says that fails. Catalog signatures carry no
-/// trusted signing time here (catalog timestamps are #50), so every entry
-/// counts, whatever its date.
 fn chain_revoked(
     chain: &ChainReport,
     ctx: &IdentityContext<'_>,
@@ -1276,13 +1191,37 @@ fn chain_revoked(
     (0..certs.len()).any(|i| match checker.state_of(&certs, i, now) {
         CertRevocation::Good => false,
         CertRevocation::Unknown => ctx.revocation.failure == RevocationFailure::FailClosed,
-        // Revoked, or a CRL that was not checked: both fail closed.
         _ => true,
     })
 }
 
-/// The context tier: mark-of-the-web and path variables. Owner,
-/// writability, streams and reparse points are #54.
+fn catalog_chain_time_valid_now(
+    chain: &ChainReport,
+    validity: &crate::catalog::CatalogValidity,
+    policy: &ValidityPolicy,
+    effective_now: i64,
+) -> bool {
+    use crate::authenticode::{ExpiryPolicy, IgnoreFlag, eku};
+    if matches!(policy.expiry_policy, ExpiryPolicy::Ignore)
+        || validity
+            .relaxed
+            .iter()
+            .any(|r| r.flag == IgnoreFlag::IgnoreExpiry)
+    {
+        return true;
+    }
+    let lifetime_signing = chain.leaf_has_eku(&eku::LIFETIME_SIGNING.id());
+    let must_be_valid_now = validity.signing_time.is_none()
+        || lifetime_signing
+        || matches!(policy.expiry_policy, ExpiryPolicy::Strict);
+    if !must_be_valid_now {
+        return true;
+    }
+    chain
+        .full_chain_certs()
+        .all(|c| c.not_before <= effective_now && effective_now <= c.not_after)
+}
+
 fn context_tier(
     id: &mut FileIdentity,
     file: &std::fs::File,
@@ -1292,15 +1231,8 @@ fn context_tier(
     if !tiers.contains(Tier::Context) {
         return;
     }
-    // The Palisade provenance tag has no reader yet (#54).
     id.fs.provenance = Field::pending(&[54]);
     let opened_volume = read_fs_details(id, file, ctx);
-    // The stream is read for the opened file itself: by the handle's final
-    // path, and kept only if that path still names the same file, so the
-    // record never pairs this file's content with another file's mark.
-    // A named stream has no mark of its own: `Zone.Identifier` is a stream
-    // of the host file, and the host's mark would credit the stream with a
-    // download origin it may not share.
     id.fs.motw = if id.name.stream.is_some() {
         Field::NotApplicable
     } else {
@@ -1319,8 +1251,6 @@ fn context_tier(
         }
         (Some(_), None) => Field::Unavailable("no path".to_owned()),
     };
-    // The tier counts as computed only when it computed something: with
-    // every field pending or unavailable it did not.
     let fs = &id.fs;
     if fs.motw.is_computed()
         || fs.path_variables.is_computed()
@@ -1343,8 +1273,6 @@ fn context_path_variables(
     let Some(path) = info.rule_path() else {
         return Field::Unavailable("no usable Windows path for rule matching".to_owned());
     };
-    // The handle's volume describes its final path. The lexical name may reach
-    // it through a junction on another volume, and an upload may supply a hint.
     let volume = opened_volume.filter(|_| !info.claimed && info.final_path.is_some());
     match path_variables_matched(&path, folders, volume) {
         Ok(vars) => Field::Computed(vars.iter().map(|v| v.token().to_owned()).collect()),
@@ -1354,8 +1282,6 @@ fn context_path_variables(
 
 #[cfg(all(windows, feature = "os-trust"))]
 fn read_motw(file: &std::fs::File) -> Field<Option<MotwSummary>> {
-    // The handle may name a stream though the path given did not (a link
-    // to one): its own final path decides.
     if crate::win::links::final_path_of(file).is_ok_and(|p| p.stream().is_some()) {
         return Field::NotApplicable;
     }
@@ -1374,10 +1300,6 @@ fn read_motw(_file: &std::fs::File) -> Field<Option<MotwSummary>> {
     }
 }
 
-/// The file ID, volume, owner, writability, streams and reparse point of
-/// the opened file, from the OS (#54). Every read is of the open handle, or
-/// of the path the handle's own final path names, so nothing describes
-/// another file. A read that fails leaves its field unavailable.
 #[cfg(all(windows, feature = "os-trust"))]
 fn read_fs_details(
     id: &mut FileIdentity,
@@ -1388,8 +1310,6 @@ fn read_fs_details(
     use crate::win::{access, links, security::NameCache, volume};
     let unavailable = |e: &io::Error| e.to_string();
 
-    // The real path of the opened file: every path-based read below uses
-    // it, never the path as given (a link could lead elsewhere).
     let final_path = links::final_path_of(file).map(|p| p.to_win32_string());
 
     id.fs.file_id = match links::read_meta(file) {
@@ -1437,9 +1357,6 @@ fn read_fs_details(
         Err(e) => Field::Unavailable(unavailable(&e)),
     };
 
-    // The access check reads the target's descriptor through the open
-    // handle, and its folders from the handle's own final path, so the
-    // verdict is about this file even if its path is swapped meanwhile.
     let eval_options = crate::fsctx::EvaluationOptions {
         admins: ctx.admin_sids.cloned().unwrap_or_default(),
         ..crate::fsctx::EvaluationOptions::default()
@@ -1481,8 +1398,6 @@ fn read_fs_details(
         Err(e) => Field::Unavailable(unavailable(&e)),
     };
 
-    // The reparse point of the path as given: the opened handle followed
-    // it, so the link itself is opened without following.
     id.fs.reparse = match id.path.as_deref() {
         Some(p) => {
             match links::open_link_itself(Path::new(p)).and_then(|f| links::read_reparse(&f)) {
@@ -1493,8 +1408,6 @@ fn read_fs_details(
         None => Field::NotApplicable,
     };
 
-    // Every field that could not be read is an error of the tier, as the
-    // `Field::Unavailable` contract says.
     let failures: Vec<(&'static str, String)> = [
         ("file_id_unreadable", unavailable_reason(&id.fs.file_id)),
         ("owner_unreadable", unavailable_reason(&id.fs.owner)),
@@ -1514,7 +1427,6 @@ fn read_fs_details(
     Some(vol)
 }
 
-/// The reason of an unavailable field.
 #[cfg(all(windows, feature = "os-trust"))]
 fn unavailable_reason<T>(f: &Field<T>) -> Option<String> {
     match f {
@@ -1610,7 +1522,6 @@ impl FsInfo {
     }
 }
 
-/// Derived attributes, the masquerade assessment and strengths.
 fn finish(id: &mut FileIdentity, ctx: &IdentityContext<'_>) {
     id.derived = derived_for(id);
     id.masquerade = masquerade::assess(id, ctx.protected, ctx.code_trust, ctx.known_folders);
@@ -1661,9 +1572,6 @@ pub(super) fn derived_for(id: &FileIdentity) -> Derived {
         requires_elevation: pe.map(|p| p.requires_elevation.value),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Field builders.
 
 fn timestamps(meta: &std::fs::Metadata) -> Timestamps {
     let secs = |t: io::Result<SystemTime>| {
@@ -1791,7 +1699,6 @@ fn pe_summary(p: &PeInfo, file_name: Option<&str>) -> PeSummary {
     }
 }
 
-/// `CamelCase` to `snake_case`, for the `Debug` names of #44's enums.
 fn snake(debug: &str) -> String {
     let mut out = String::with_capacity(debug.len() + 4);
     for (i, c) in debug.chars().enumerate() {
@@ -1946,7 +1853,6 @@ fn authenticode_summary(a: &AuthenticodeHashes) -> AuthenticodeSummary {
     }
 }
 
-/// Every digest of the file, for revoked-hash entries.
 fn file_digests(h: &ImageHashes) -> Vec<Digest> {
     let mut out: Vec<Digest> = h.flat.digests.clone();
     if let Some(a) = &h.authenticode {
@@ -1955,7 +1861,6 @@ fn file_digests(h: &ImageHashes) -> Vec<Digest> {
     out
 }
 
-/// How many bytes follow an installer package's last sector, if any.
 fn installer_trailing_bytes(i: &InstallerIdentity) -> Option<u64> {
     i.warnings.iter().find_map(|w| match w {
         crate::installer::InstallerWarning::TrailingData(n) if *n > 0 => Some(*n),
@@ -1963,8 +1868,6 @@ fn installer_trailing_bytes(i: &InstallerIdentity) -> Option<u64> {
     })
 }
 
-/// Marks every signature of `report` as not covering the file, with no
-/// primary: the file holds bytes no signature signs.
 fn demote_unsigned_tail(report: &mut SignatureReport) {
     for sig in &mut report.signatures {
         if sig.status.is_valid() {
@@ -1978,7 +1881,6 @@ fn demote_unsigned_tail(report: &mut SignatureReport) {
         EmbeddedSigning::Invalid(InvalidReason::Signature(SignatureStatus::DigestMismatch));
 }
 
-/// The report of a format's file with no signature.
 fn unsigned_report() -> SignatureReport {
     SignatureReport {
         entries: Vec::new(),
@@ -2022,7 +1924,6 @@ fn package_issue_name(issue: &PackageSignatureIssue) -> String {
     }
 }
 
-/// The deep tier: the installer, package and script records (#52, #53).
 fn deep_tier(
     id: &mut FileIdentity,
     content: &Content,
@@ -2042,8 +1943,6 @@ fn deep_tier(
         id.error(Tier::Deep, "content_tags_unavailable", why);
     }
     if content.bytes.is_none() {
-        // Too large to read, or a read that failed: what it is may still
-        // be one of these, so nothing is "not applicable".
         let kind = content.kind.as_ref().map(|k| k.content_kind);
         match kind {
             Some(k) if is_installer_kind(k) => id.installer = Field::Unavailable(NOT_READ.into()),
@@ -2062,8 +1961,6 @@ fn deep_tier(
         }
         return;
     }
-    // A PE image has no installer, package or script record; its deep
-    // tier is its content tags.
     if is_pe {
         if id.content_tags.is_computed() {
             id.computed_tiers.insert(Tier::Deep);
@@ -2093,10 +1990,6 @@ fn deep_tier(
     }
 }
 
-/// The OS trust-verification API's verdict on the opened file's embedded
-/// signatures, compared with this library's (#48). Diagnostic only (ADR
-/// 0018): it is recorded and never read to decide. Only a PE image's
-/// signatures are compared.
 #[cfg(all(windows, feature = "os-trust"))]
 fn os_cross_check(
     file: &std::fs::File,
@@ -2129,8 +2022,6 @@ fn os_cross_check(
     }
 }
 
-/// The record's form of a cross-check. Kept apart from the OS call so it is
-/// tested on every OS.
 #[cfg_attr(not(all(windows, feature = "os-trust")), allow(dead_code))]
 fn cross_check_summary(c: &crate::authenticode::CrossCheck) -> super::record::OsCrossCheckSummary {
     use crate::authenticode::Outcome;
@@ -2157,8 +2048,6 @@ fn cross_check_summary(c: &crate::authenticode::CrossCheck) -> super::record::Os
     }
 }
 
-/// The content tags of `bytes` (#44). A file too large to be held in memory
-/// is not tagged here: the scan would need another read of the file.
 #[cfg(feature = "content-rules")]
 fn content_tags(bytes: Option<&[u8]>, ctx: &IdentityContext<'_>) -> Field<ContentTagsSummary> {
     let Some(rules) = ctx.content_rules else {
@@ -2345,12 +2234,10 @@ fn cert_brief(c: &CertSummary) -> CertBrief {
     }
 }
 
-/// The last certificate of the full chain.
 fn full_root(c: &ChainReport) -> Option<&CertSummary> {
     c.full_chain.certs.last().and_then(|i| c.cert(*i))
 }
 
-/// Every certificate of the full chain, leaf first.
 fn chain_briefs(c: &ChainReport) -> Vec<CertBrief> {
     c.full_chain_certs().map(cert_brief).collect()
 }
@@ -2370,9 +2257,6 @@ fn chain_summary(c: &ChainReport) -> ChainSummary {
     }
 }
 
-/// Whether an RFC 3161 timestamp of a signature verifies: `Some(true)` if
-/// one does; `Some(false)` if every RFC 3161 token was checked (or there is
-/// none) and none verified; `None` if one was left unchecked.
 fn rfc3161_verified(timestamps: &[crate::authenticode::TimestampInfo]) -> Option<bool> {
     use crate::authenticode::{TimestampKind, TimestampStatus};
     let tokens = timestamps
@@ -2388,9 +2272,6 @@ fn rfc3161_verified(timestamps: &[crate::authenticode::TimestampInfo]) -> Option
     (!unchecked).then_some(false)
 }
 
-/// Whether a certificate of `chain` whose validity period counts had
-/// expired at `now`: the full chain, without a configured anchor at its
-/// top, as #50 judges expiry.
 fn chain_expired_at(chain: &ChainReport, now: i64) -> bool {
     let certs: Vec<&CertSummary> = chain.full_chain_certs().collect();
     let take = if chain.full_chain.anchored && certs.len() > 1 {
@@ -2401,15 +2282,6 @@ fn chain_expired_at(chain: &ChainReport, now: i64) -> bool {
     certs.iter().take(take).any(|c| now > c.not_after)
 }
 
-/// The signing verdict from its evidence. `revoked` is a revoked file hash,
-/// or a revoked signer behind a valid embedded signature. `trusted_signer`
-/// is whether a
-/// trusted signer vouches for the file: a valid embedded signature that
-/// passed every check, or a catalog match counted usable (trusted, and not
-/// relying on SHA-1). "Unsigned" needs both halves of the evidence: no
-/// embedded signature, and a catalog lookup that found nothing. Without the
-/// lookup (no store, or an index cut short) the file may be catalog-signed,
-/// so it is unverified.
 fn signing_state_kind(
     trusted_signer: bool,
     revoked: bool,
@@ -2419,9 +2291,6 @@ fn signing_state_kind(
     if trusted_signer {
         SigningStateKind::Trusted
     } else if revoked || embedded == EmbeddedState::Invalid {
-        // A broken embedded signature, or a revoked file or signer, is
-        // invalid whatever a catalog says: an untrusted catalog listing
-        // does not make it merely "untrusted".
         SigningStateKind::Invalid
     } else if embedded == EmbeddedState::NotChecked
         || (embedded == EmbeddedState::Unsigned && catalog == CatalogState::NotChecked)
@@ -2453,8 +2322,6 @@ mod tests {
         };
         let mut info = path_info(r"C:\Alias\tool.exe", false, None);
         let labels = |p: &PathInfo| context_path_variables(p, &folders, Some(&volume));
-        // An opened Windows file needs a verified final name. Portable
-        // previews can use the lexical name, but it carries no media facts.
         if cfg!(all(windows, feature = "os-trust")) {
             assert!(matches!(labels(&info), Field::Unavailable(_)));
         } else {
@@ -2475,24 +2342,9 @@ mod tests {
         assert_eq!(labels(&info), Field::Computed(vec![]));
     }
 
-    /// The OS cross-check is a diagnostic (ADR 0018): the record's summary
-    /// keeps an OS rejection of a signature this library accepts, as a
-    /// disagreement, for reading only.
     #[test]
     fn os_cross_check_summary_keeps_disagreements() {
-        use crate::authenticode::{
-            AuthenticodeStatus, CrossCheck, OsSignatureResult, OsTrustResult, Outcome, code,
-            cross_check,
-        };
-        let report = SignatureReport {
-            entries: Vec::new(),
-            signatures: Vec::new(),
-            primary: None,
-            signing_state: EmbeddedSigning::Unsigned,
-            tolerate_digest_mismatch: false,
-            image_status: AuthenticodeStatus::Conformant,
-            warnings: Vec::new(),
-        };
+        use crate::authenticode::{OsSignatureResult, OsTrustResult, Outcome, code, cross_check};
         let os = OsTrustResult {
             signatures: vec![OsSignatureResult {
                 index: 0,
@@ -2501,7 +2353,7 @@ mod tests {
             secondary_count: 0,
             truncated: false,
         };
-        let check: CrossCheck = cross_check(&report, &os);
+        let check = cross_check(&unsigned_report(), &os);
         assert_eq!(check.comparisons[0].outcome, Outcome::OnlyOs);
         let summary = cross_check_summary(&check);
         assert!(!summary.agrees);
@@ -2516,9 +2368,6 @@ mod tests {
     fn signing_state_never_trusts_without_a_usable_signer() {
         use CatalogState as C;
         use EmbeddedState as E;
-        // A catalog match that relies on SHA-1 is never trust, and never
-        // "unsigned"; a catalog index cut short is "not checked", so an
-        // unsigned file is unverified, never unsigned.
         for embedded in [E::Unsigned, E::Valid, E::Invalid, E::NotChecked] {
             for catalog in [
                 C::NotChecked,
@@ -2527,8 +2376,11 @@ mod tests {
                 C::ListedTrustedSha1Only,
                 C::ListedTrusted,
             ] {
-                let k = signing_state_kind(false, false, embedded, catalog);
-                assert_ne!(k, SigningStateKind::Trusted, "{embedded:?} {catalog:?}");
+                assert_ne!(
+                    signing_state_kind(false, false, embedded, catalog),
+                    SigningStateKind::Trusted,
+                    "{embedded:?} {catalog:?}"
+                );
             }
             assert_ne!(
                 signing_state_kind(false, false, embedded, C::ListedTrustedSha1Only),
@@ -2536,32 +2388,58 @@ mod tests {
                 "{embedded:?}"
             );
         }
-        assert_eq!(
-            signing_state_kind(false, false, E::Unsigned, C::NotChecked),
-            SigningStateKind::Unverified
-        );
-        assert_eq!(
-            signing_state_kind(false, false, E::Unsigned, C::NotListed),
-            SigningStateKind::Unsigned
-        );
-        // A broken embedded signature is invalid even when an untrusted
-        // catalog lists the file.
-        for catalog in [C::ListedUntrusted, C::ListedTrustedSha1Only, C::NotListed] {
-            assert_eq!(
-                signing_state_kind(false, false, E::Invalid, catalog),
+        for (trusted, revoked, emb, cat, expected) in [
+            (
+                false,
+                false,
+                E::Unsigned,
+                C::NotChecked,
+                SigningStateKind::Unverified,
+            ),
+            (
+                false,
+                false,
+                E::Unsigned,
+                C::NotListed,
+                SigningStateKind::Unsigned,
+            ),
+            (
+                false,
+                false,
+                E::Invalid,
+                C::ListedUntrusted,
                 SigningStateKind::Invalid,
-                "{catalog:?}"
-            );
+            ),
+            (
+                false,
+                false,
+                E::Invalid,
+                C::ListedTrustedSha1Only,
+                SigningStateKind::Invalid,
+            ),
+            (
+                false,
+                false,
+                E::Invalid,
+                C::NotListed,
+                SigningStateKind::Invalid,
+            ),
+            (
+                false,
+                true,
+                E::Valid,
+                C::ListedTrusted,
+                SigningStateKind::Invalid,
+            ),
+            (
+                true,
+                false,
+                E::Valid,
+                C::NotListed,
+                SigningStateKind::Trusted,
+            ),
+        ] {
+            assert_eq!(signing_state_kind(trusted, revoked, emb, cat), expected);
         }
-        // A revoked hash is invalid whatever else is listed, and a trusted
-        // signer is the only way to `Trusted`.
-        assert_eq!(
-            signing_state_kind(false, true, E::Valid, C::ListedTrusted),
-            SigningStateKind::Invalid
-        );
-        assert_eq!(
-            signing_state_kind(true, false, E::Valid, C::NotListed),
-            SigningStateKind::Trusted
-        );
     }
 }

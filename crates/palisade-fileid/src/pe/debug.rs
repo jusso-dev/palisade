@@ -7,15 +7,13 @@ use super::{DataDirectory, DataDirectoryKind, Layout, WarningKind, Warnings};
 
 /// At most this many debug directory entries are read.
 pub const MAX_DEBUG_ENTRIES: usize = 64;
-
 /// PDB paths longer than this many bytes are cut off.
 pub const MAX_PDB_PATH: usize = 4096;
 
 const DEBUG_ENTRY_SIZE: usize = 28;
-const RSDS_SIGNATURE: u32 = 0x5344_5352; // "RSDS"
-/// The older CodeView format. Valid, but its metadata is not extracted.
-const NB10_SIGNATURE: u32 = 0x3031_424e; // "NB10"
-const RSDS_FIXED: usize = 24; // signature + GUID + age
+const RSDS_SIGNATURE: u32 = 0x5344_5352;
+const NB10_SIGNATURE: u32 = 0x3031_424e;
+const RSDS_FIXED: usize = 24;
 
 /// The `Type` of a debug directory entry (`IMAGE_DEBUG_TYPE_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,7 +25,7 @@ pub enum DebugType {
     VcFeature,
     /// `13`: profile-guided optimisation (POGO) data.
     Pogo,
-    /// `16`: reproducible build. The COFF timestamp is then a hash.
+    /// `16`: reproducible build.
     Repro,
     /// `20`: extended DLL characteristics (`EX_DLLCHARACTERISTICS`).
     ExDllCharacteristics,
@@ -70,7 +68,7 @@ pub struct DebugEntry {
 pub struct CodeViewPdb {
     /// File offset of the record.
     pub offset: u64,
-    /// The PDB GUID as stored (the first three fields little-endian).
+    /// The PDB GUID as stored (first three fields little-endian).
     pub guid: [u8; 16],
     /// The PDB age.
     pub age: u32,
@@ -79,41 +77,13 @@ pub struct CodeViewPdb {
 }
 
 impl CodeViewPdb {
-    /// The GUID in registry format, such as
-    /// `"{01234567-89AB-CDEF-0123-456789ABCDEF}"`.
+    /// The GUID in registry format, e.g. `"{01234567-89AB-CDEF-0123-456789ABCDEF}"`.
     #[must_use]
     pub fn guid_string(&self) -> String {
-        let g = &self.guid;
-        let mut out = String::with_capacity(38);
-        out.push('{');
-        for i in [3, 2, 1, 0] {
-            push_hex(&mut out, g, i);
-        }
-        out.push('-');
-        for i in [5, 4] {
-            push_hex(&mut out, g, i);
-        }
-        out.push('-');
-        for i in [7, 6] {
-            push_hex(&mut out, g, i);
-        }
-        out.push('-');
-        for i in 8..10 {
-            push_hex(&mut out, g, i);
-        }
-        out.push('-');
-        for i in 10..16 {
-            push_hex(&mut out, g, i);
-        }
-        out.push('}');
-        out
-    }
-}
-
-fn push_hex(out: &mut String, bytes: &[u8; 16], index: usize) {
-    use std::fmt::Write as _;
-    if let Some(b) = bytes.get(index) {
-        let _ = write!(out, "{b:02X}");
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = self.guid;
+        format!(
+            "{{{d:02X}{c:02X}{b:02X}{a:02X}-{f:02X}{e:02X}-{h:02X}{g:02X}-{i:02X}{j:02X}-{k:02X}{l:02X}{m:02X}{n:02X}{o:02X}{p:02X}}}"
+        )
     }
 }
 
@@ -124,7 +94,7 @@ pub struct DebugInfo {
     pub entries: Vec<DebugEntry>,
     /// The first CodeView RSDS record, if any.
     pub codeview: Option<CodeViewPdb>,
-    /// A `REPRO` entry is present, so the COFF timestamp is not a time.
+    /// A `REPRO` entry is present.
     pub has_repro: bool,
     /// A POGO entry is present.
     pub has_pogo: bool,
@@ -137,12 +107,10 @@ pub(super) fn parse(
     warnings: &mut Warnings,
 ) -> DebugInfo {
     let mut info = DebugInfo::default();
-    // RVA 0 is the null address: the loader treats the directory as absent
-    // whatever its size, so it must not map to the DOS header.
-    let mapped = (dir.virtual_address != 0)
+    let Some(start) = (dir.virtual_address != 0)
         .then(|| layout.rva_to_offset(dir.virtual_address, dir.size))
-        .flatten();
-    let Some(start) = mapped else {
+        .flatten()
+    else {
         warnings.push(
             usize::try_from(dir.entry_offset).unwrap_or(usize::MAX),
             WarningKind::DirectoryNotMapped(DataDirectoryKind::Debug),
@@ -166,14 +134,14 @@ pub(super) fn parse(
         .take(MAX_DEBUG_ENTRIES)
         .enumerate()
     {
-        let field = |at| u32_at(raw, at).unwrap_or(0);
+        let f = |at| u32_at(raw, at).unwrap_or(0);
         let entry = DebugEntry {
             entry_offset: to_u64(start.saturating_add(i.saturating_mul(DEBUG_ENTRY_SIZE))),
-            debug_type: DebugType::from_raw(field(12)),
-            time_date_stamp: field(4),
-            size_of_data: field(16),
-            address_of_raw_data: field(20),
-            pointer_to_raw_data: field(24),
+            debug_type: DebugType::from_raw(f(12)),
+            time_date_stamp: f(4),
+            size_of_data: f(16),
+            address_of_raw_data: f(20),
+            pointer_to_raw_data: f(24),
         };
         match entry.debug_type {
             DebugType::Repro => info.has_repro = true,
@@ -181,8 +149,6 @@ pub(super) fn parse(
             DebugType::CodeView if info.codeview.is_none() => {
                 match parse_rsds(data, layout, &entry) {
                     CodeView::Rsds(pdb) => info.codeview = Some(pdb),
-                    // A recognised older format: skipped, not malformed. A later
-                    // RSDS entry can still be used.
                     CodeView::Unsupported => {}
                     CodeView::Malformed => warnings.push(
                         usize::try_from(entry.entry_offset).unwrap_or(usize::MAX),
@@ -197,24 +163,13 @@ pub(super) fn parse(
     info
 }
 
-/// What a CodeView debug entry holds.
 #[derive(Debug, PartialEq, Eq)]
 enum CodeView {
-    /// A valid RSDS record.
     Rsds(CodeViewPdb),
-    /// A recognised format whose metadata is not extracted (NB10).
     Unsupported,
-    /// Unreadable, out of bounds, unknown, or an RSDS record whose path has
-    /// no NUL terminator.
     Malformed,
 }
 
-/// Reads a CodeView record. The record is found by its file offset
-/// (`PointerToRawData`), or by its RVA when the file offset is zero.
-///
-/// An RSDS path must end with a NUL inside the record, as PDB readers
-/// require. A path is cut at [`MAX_PDB_PATH`] bytes without failing when
-/// the record continues past that point.
 fn parse_rsds(data: &[u8], layout: Layout<'_>, entry: &DebugEntry) -> CodeView {
     read_codeview(data, layout, entry).unwrap_or(CodeView::Malformed)
 }
@@ -227,8 +182,7 @@ fn read_codeview(data: &[u8], layout: Layout<'_>, entry: &DebugEntry) -> Option<
     } else {
         return None;
     };
-    let len = to_usize(entry.size_of_data)?;
-    let record = bytes(data, offset, len)?;
+    let record = bytes(data, offset, to_usize(entry.size_of_data)?)?;
     match u32_at(record, 0)? {
         RSDS_SIGNATURE => {}
         NB10_SIGNATURE => return Some(CodeView::Unsupported),
@@ -239,11 +193,9 @@ fn read_codeview(data: &[u8], layout: Layout<'_>, entry: &DebugEntry) -> Option<
     let age = u32_at(record, 20)?;
     let path_area = record.get(RSDS_FIXED..)?;
     let scanned = path_area.get(..path_area.len().min(MAX_PDB_PATH))?;
-    let path_len = match scanned.iter().position(|b| *b == 0) {
+    let path_len = match scanned.iter().position(|&b| b == 0) {
         Some(nul) => nul,
-        // The scan reached the record's end without a NUL: unterminated.
         None if scanned.len() == path_area.len() => return None,
-        // The scan stopped at the cap with more record left: truncate.
         None => scanned.len(),
     };
     let path = String::from_utf8_lossy(scanned.get(..path_len)?).into_owned();
@@ -259,20 +211,6 @@ fn read_codeview(data: &[u8], layout: Layout<'_>, entry: &DebugEntry) -> Option<
 mod tests {
     use super::*;
 
-    #[test]
-    fn guid_formatting() {
-        let pdb = CodeViewPdb {
-            offset: 0,
-            guid: [
-                0x67, 0x45, 0x23, 0x01, 0xab, 0x89, 0xef, 0xcd, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
-                0xcd, 0xef,
-            ],
-            age: 1,
-            path: String::new(),
-        };
-        assert_eq!(pdb.guid_string(), "{01234567-89AB-CDEF-0123-456789ABCDEF}");
-    }
-
     const NO_SECTIONS: Layout<'static> = Layout {
         sections: &[],
         size_of_headers: 0,
@@ -282,7 +220,6 @@ mod tests {
     };
 
     fn record() -> Vec<u8> {
-        // Eight bytes of padding so the record is at a non-zero file offset.
         let mut data = vec![0_u8; 8];
         data.extend_from_slice(b"RSDS");
         data.extend_from_slice(&[0xaa; 16]);
@@ -302,91 +239,91 @@ mod tests {
         }
     }
 
-    fn rsds(data: &[u8], entry: &DebugEntry) -> CodeViewPdb {
-        match parse_rsds(data, NO_SECTIONS, entry) {
+    fn rsds(data: &[u8], e: &DebugEntry) -> CodeViewPdb {
+        match parse_rsds(data, NO_SECTIONS, e) {
             CodeView::Rsds(pdb) => pdb,
             other => panic!("expected RSDS, got {other:?}"),
         }
     }
 
     #[test]
-    fn rsds_needs_signature_and_bounds() {
+    fn guid_and_debug_types() {
+        let guid = [
+            0x67, 0x45, 0x23, 0x01, 0xab, 0x89, 0xef, 0xcd, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ];
+        let pdb = CodeViewPdb {
+            offset: 0,
+            guid,
+            age: 1,
+            path: String::new(),
+        };
+        assert_eq!(pdb.guid_string(), "{01234567-89AB-CDEF-0123-456789ABCDEF}");
+        assert_eq!(DebugType::from_raw(12), DebugType::VcFeature);
+        assert_eq!(DebugType::from_raw(20), DebugType::ExDllCharacteristics);
+        assert_eq!(DebugType::from_raw(99), DebugType::Other(99));
+    }
+
+    #[test]
+    fn codeview_parsing_and_bounds() {
         let data = record();
-        let entry = entry(&data);
-        let pdb = rsds(&data, &entry);
+        let base = entry(&data);
+        let pdb = rsds(&data, &base);
         assert_eq!(
             (pdb.age, pdb.path.as_str(), pdb.offset),
             (7, "C:\\build\\app.pdb", 8)
         );
 
-        let malformed = |data: &[u8], entry: &DebugEntry| {
-            parse_rsds(data, NO_SECTIONS, entry) == CodeView::Malformed
-        };
-        let short = DebugEntry {
-            size_of_data: 10,
-            ..entry.clone()
-        };
-        assert!(malformed(&data, &short));
-        let past_end = DebugEntry {
-            size_of_data: u32::MAX,
-            ..entry.clone()
-        };
-        assert!(malformed(&data, &past_end));
-        let nowhere = DebugEntry {
-            pointer_to_raw_data: 0,
-            ..entry.clone()
-        };
-        assert!(malformed(&data, &nowhere));
-        let mut bad = data.clone();
-        bad[8] = b'X';
-        assert!(malformed(&bad, &entry));
-    }
-
-    #[test]
-    fn nb10_is_unsupported_not_malformed() {
-        let mut data = record();
-        data[8..12].copy_from_slice(b"NB10");
+        for bad in [
+            DebugEntry {
+                size_of_data: 10,
+                ..base.clone()
+            },
+            DebugEntry {
+                size_of_data: u32::MAX,
+                ..base.clone()
+            },
+            DebugEntry {
+                pointer_to_raw_data: 0,
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(parse_rsds(&data, NO_SECTIONS, &bad), CodeView::Malformed);
+        }
+        let mut bad_sig = data.clone();
+        bad_sig[8] = b'X';
         assert_eq!(
-            parse_rsds(&data, NO_SECTIONS, &entry(&data)),
-            CodeView::Unsupported
-        );
-    }
-
-    #[test]
-    fn rsds_path_must_be_terminated() {
-        // The record ends inside the path, before any NUL.
-        let mut data = record();
-        data.truncate(8 + RSDS_FIXED + 5);
-        assert_eq!(
-            parse_rsds(&data, NO_SECTIONS, &entry(&data)),
+            parse_rsds(&bad_sig, NO_SECTIONS, &base),
             CodeView::Malformed
         );
-        // A NUL as the very last byte is fine.
-        data.push(0);
-        assert_eq!(rsds(&data, &entry(&data)).path, "C:\\bu");
+
+        let mut nb10 = data.clone();
+        nb10[8..12].copy_from_slice(b"NB10");
+        assert_eq!(
+            parse_rsds(&nb10, NO_SECTIONS, &entry(&nb10)),
+            CodeView::Unsupported
+        );
+
+        let mut cut = data.clone();
+        cut.truncate(8 + RSDS_FIXED + 5);
+        assert_eq!(
+            parse_rsds(&cut, NO_SECTIONS, &entry(&cut)),
+            CodeView::Malformed
+        );
+        cut.push(0);
+        assert_eq!(rsds(&cut, &entry(&cut)).path, "C:\\bu");
     }
 
     #[test]
     fn rsds_path_scan_is_capped() {
-        // More record bytes remain past the cap, so the path is truncated
-        // rather than rejected.
-        let mut data = record();
-        data.truncate(8 + RSDS_FIXED);
-        data.extend(std::iter::repeat_n(b'a', MAX_PDB_PATH * 4));
-        assert_eq!(rsds(&data, &entry(&data)).path.len(), MAX_PDB_PATH);
-        // A path exactly MAX_PDB_PATH long with no NUL and nothing after it
-        // is unterminated.
-        data.truncate(8 + RSDS_FIXED + MAX_PDB_PATH);
+        let mut long = record();
+        long.truncate(8 + RSDS_FIXED);
+        long.extend(std::iter::repeat_n(b'a', MAX_PDB_PATH * 4));
+        assert_eq!(rsds(&long, &entry(&long)).path.len(), MAX_PDB_PATH);
+        long.truncate(8 + RSDS_FIXED + MAX_PDB_PATH);
         assert_eq!(
-            parse_rsds(&data, NO_SECTIONS, &entry(&data)),
+            parse_rsds(&long, NO_SECTIONS, &entry(&long)),
             CodeView::Malformed
         );
-    }
-
-    #[test]
-    fn debug_type_codes() {
-        assert_eq!(DebugType::from_raw(12), DebugType::VcFeature);
-        assert_eq!(DebugType::from_raw(20), DebugType::ExDllCharacteristics);
-        assert_eq!(DebugType::from_raw(99), DebugType::Other(99));
     }
 }

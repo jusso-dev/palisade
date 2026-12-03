@@ -1,70 +1,4 @@
 //! Agent-server messages (#223, #62): enrolment, check-in and policy fetch.
-//!
-//! The enrolled device uses gRPC over HTTP/2 for check-in, full and delta
-//! policy fetch, event and inventory upload, and push notifications (ADR 0015).
-//! The `grpc` feature provides the generated AgentService bindings and validates
-//! protobuf field numbers before decoding. The HTTPS fallback and the other
-//! enrolment and repository endpoints use the bounded JSON messages below.
-//!
-//! Every request and response type rejects unknown fields and bounds every
-//! string and list, because the server parses requests from the network
-//! and the agent parses responses from it. Binary values (DER, envelopes,
-//! signatures) are standard base64 with padding.
-//!
-//! # Enrolment
-//!
-//! ```text
-//! agent                                              server
-//!   | POST /v1/enrol  (TLS, server pinned, no client certificate)
-//!   |   EnrolRequest { payload, signature }   ------>  checks the code, the
-//!   |     payload = JSON EnrolPayload                   source, the rate,
-//!   |     signature = device key over                   and the proof of
-//!   |       "palisade-enrol-v1\0" ‖ payload             possession
-//!   |   <------ EnrolResponse { device cert chain, device ID, tenant,
-//!   |                           root key, signed trust set, check-in URL }
-//!   | then every request over mTLS with the device certificate
-//! ```
-//!
-//! The payload is signed as the exact bytes sent, so there is no canonical
-//! JSON to agree on: the server verifies the signature over the bytes it
-//! received, then parses them. The payload carries a fresh nonce and its
-//! creation time, so a captured request cannot be replayed once the server
-//! has seen its nonce or after [`ENROL_MAX_AGE`].
-//!
-//! # The CA pin
-//!
-//! The agent is installed with one pin: the SHA-256 of the root CA's
-//! `SubjectPublicKeyInfo` (`PALISADE_CA_PIN=sha256/<hex>`). The server's TLS
-//! chain ends in that root, so the agent authenticates the server against
-//! the pin before it sends the registration code; there is no trust on
-//! first use. The same root key signs the trust sets the agent accepts
-//! afterwards, whose server pins then take over for TLS.
-//!
-//! The enrolment endpoint is on the server's admin listener, which asks for
-//! no client certificate. The agent listener stays mTLS only, and the reply
-//! names its URL in `checkin_url`.
-//!
-//! # Check-in
-//!
-//! `POST /v1/checkin` over mTLS. The device is identified by its
-//! certificate only (ADR 0016: the scope comes from the authenticated
-//! principal, never from the body). The reply names the desired policy
-//! version and trust version, the server time for skew detection, and the
-//! next interval. When the agent is behind, it fetches the signed bundle
-//! envelope with `GET /v1/policy` and the signed trust set with
-//! `GET /v1/trust`, and checks both itself: neither is trusted because of
-//! the transport (ADR 0015).
-//!
-//! # Event upload
-//!
-//! `POST /v1/events` over mTLS carries a batch of canonical events, and the
-//! reply names the highest sequence number the server handled
-//! ([`ingest`]).
-//! # File repository
-//!
-//! [`repo`]: identities uploaded once per content hash, and file contents
-//! the server asks for with a [`repo::Command`] in the check-in reply
-//! (#64).
 
 pub mod code;
 pub mod commands;
@@ -122,11 +56,9 @@ use crate::events::{
 
 /// The enrolment endpoint (POST, TLS without a client certificate).
 pub const PATH_ENROL: &str = "/v1/enrol";
-/// Single-use P-384 ECDH escrow public key endpoint for device-generated
-/// offline daily-code secrets (GET, TLS without a client certificate) (#222, #223).
+/// Single-use P-384 ECDH escrow public key endpoint for device-generated offline daily-code secrets (GET, TLS without a client certificate) (#222, #223).
 pub const PATH_ESCROW_KEY: &str = "/v1/enrol/escrow-key";
-/// Expired-certificate grace-period re-enrolment endpoint (POST, TLS without
-/// a client certificate; gated by `enrol.allow_reenrol_on_expiry`) (#223).
+/// Expired-certificate grace-period re-enrolment endpoint (POST, TLS without a client certificate; gated by `enrol.allow_reenrol_on_expiry`) (#223).
 pub const PATH_REENROL: &str = "/v1/reenrol";
 /// The certificate renewal endpoint (POST, mTLS) (#223, #224).
 pub const PATH_RENEW: &str = "/v1/renew";
@@ -137,8 +69,7 @@ pub const PATH_DEREGISTER: &str = "/v1/deregister";
 /// Revocation list endpoint for relays and mTLS peers (GET, mTLS) (#223).
 pub const PATH_REVOCATIONS: &str = "/v1/revocations";
 
-/// Optional image provenance on an authenticated check-in. Legacy servers
-/// ignore the header and receive the same strict v1 JSON body.
+/// Optional image provenance on an authenticated check-in.
 pub const IMAGE_ORIGIN_HEADER: &str = "palisade-image-origin";
 
 /// A clone's self-reported template. It grants no access to the template.
@@ -173,11 +104,9 @@ impl ImageOrigin {
         }
     }
 }
-/// The policy endpoint (GET, mTLS): the device's current signed bundle
-/// envelope, as `application/octet-stream`.
+/// The policy endpoint (GET, mTLS): the device's current signed bundle envelope, as `application/octet-stream`.
 pub const PATH_POLICY: &str = "/v1/policy";
-/// The trust-set endpoint (GET, mTLS): the current signed trust set, as
-/// `application/octet-stream`.
+/// The trust-set endpoint (GET, mTLS): the current signed trust set, as `application/octet-stream`.
 pub const PATH_TRUST: &str = "/v1/trust";
 /// The per-rule hit-count report endpoint (POST, mTLS) (#63, #40).
 pub const PATH_HITS: &str = "/v1/hits";
@@ -187,8 +116,7 @@ pub const MAX_HITS_BODY: usize = 2 << 20;
 /// Most unlock-token revocation nonces carried in one check-in exchange (#222).
 pub const MAX_UNLOCK_REVOCATIONS: usize = 64;
 
-/// The longest an enrolment payload may have been created before the server
-/// receives it, in seconds. Also how far in the future it may be dated.
+/// The longest an enrolment payload may have been created before the server receives it, in seconds.
 pub const ENROL_MAX_AGE: i64 = 5 * 60;
 /// The largest enrolment request body the server reads, in bytes.
 pub const MAX_ENROL_BODY: usize = 16 * 1024;
@@ -196,8 +124,7 @@ pub const MAX_ENROL_BODY: usize = 16 * 1024;
 pub const MAX_CHECKIN_BODY: usize = 64 * 1024;
 /// The largest deregister request or response body, in bytes.
 pub const MAX_DEREGISTER_BODY: usize = 4 * 1024;
-/// The largest enrolment response body the agent reads, in bytes: a short
-/// chain plus a full trust set.
+/// The largest enrolment response body the agent reads, in bytes: a short chain plus a full trust set.
 pub const MAX_ENROL_RESPONSE: usize = 256 * 1024;
 /// The default check-in interval, in seconds (#62).
 pub const DEFAULT_CHECKIN_INTERVAL_S: u32 = 60;
@@ -272,17 +199,12 @@ impl fmt::Display for ServerRole {
     }
 }
 
-/// Bytes carried as standard base64 with padding, at most `MAX` bytes once
-/// decoded.
+/// Bytes carried as standard base64 with padding, at most `MAX` bytes once decoded.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Base64<const MAX: usize>(Vec<u8>);
 
 impl<const MAX: usize> Base64<MAX> {
     /// Wraps bytes.
-    ///
-    /// # Errors
-    ///
-    /// [`WireError::TooLarge`] above `MAX` bytes.
     pub fn new(bytes: Vec<u8>) -> Result<Self, WireError> {
         if bytes.len() > MAX {
             return Err(WireError::TooLarge);
@@ -341,13 +263,11 @@ impl<'de, const MAX: usize> Deserialize<'de> for Base64<MAX> {
 pub enum KeyProtection {
     /// A non-exportable key in the TPM-backed key storage provider (#220).
     Hardware,
-    /// A software key, protected at rest by the OS (machine-scope DPAPI on
-    /// Windows), or a development key.
+    /// A software key, protected at rest by the OS (machine-scope DPAPI on Windows), or a development key.
     Software,
 }
 
-/// What a device reports about itself at enrolment (#223). Every field but
-/// the hostname, OS and agent version is optional.
+/// What a device reports about itself at enrolment (#223).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceFacts {
@@ -383,8 +303,7 @@ pub struct DeviceFacts {
     pub server_roles: BoundedVec<ServerRole, MAX_SERVER_ROLES>,
 }
 
-/// Single-use P-384 ECDH escrow offer returned by `GET /v1/enrol/escrow-key`
-/// (#222, #223).
+/// Single-use P-384 ECDH escrow offer returned by `GET /v1/enrol/escrow-key` (#222, #223).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EscrowKeyResponse {
@@ -396,8 +315,7 @@ pub struct EscrowKeyResponse {
     pub expires_at: Timestamp,
 }
 
-/// Device-generated 256-bit offline daily-code secret sealed to the server's
-/// escrow key (#222 Mechanism C, #223).
+/// Device-generated 256-bit offline daily-code secret sealed to the server's escrow key (#222 Mechanism C, #223).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EscrowedSecret {
@@ -409,15 +327,13 @@ pub struct EscrowedSecret {
     pub ciphertext: Base64<{ crate::pki::escrow::CIPHERTEXT_LEN }>,
 }
 
-/// The signed part of an enrolment request. It travels as the exact JSON
-/// bytes the device key signed ([`EnrolRequest::payload`]).
+/// The signed part of an enrolment request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrolPayload {
     /// The registration code, as typed or as installed ([`code`]).
     pub code: Text<64>,
-    /// The device key's DER `SubjectPublicKeyInfo`. The certificate the
-    /// server issues certifies exactly this key.
+    /// The device key's DER `SubjectPublicKeyInfo`.
     pub public_key: Base64<{ crate::pki::key::MAX_SPKI_LEN }>,
     /// How the key is protected.
     pub key_protection: KeyProtection,
@@ -427,8 +343,7 @@ pub struct EnrolPayload {
     pub created_at: Timestamp,
     /// What the device reports about itself.
     pub facts: DeviceFacts,
-    /// Optional device-generated 256-bit offline daily-code secret sealed to
-    /// the server's escrow key (#222 Mechanism C, #223).
+    /// Optional device-generated 256-bit offline daily-code secret sealed to the server's escrow key (#222 Mechanism C, #223).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escrowed_secret: Option<EscrowedSecret>,
 }
@@ -439,19 +354,12 @@ pub struct EnrolPayload {
 pub struct EnrolRequest {
     /// The JSON of an [`EnrolPayload`], exactly as signed.
     pub payload: Base64<8192>,
-    /// The device key's proof of possession: its `r ‖ s` ECDSA P-384
-    /// signature over `palisade-enrol-v1\0` followed by `payload`.
+    /// The device key's proof of possession: its `r ‖ s` ECDSA P-384 signature over `palisade-enrol-v1\0` followed by `payload`.
     pub signature: Base64<96>,
 }
 
 impl EnrolRequest {
-    /// Builds a request: encodes `payload` as JSON and signs those bytes
-    /// with `key`.
-    ///
-    /// # Errors
-    ///
-    /// [`WireError::TooLarge`] if the payload is too long, and
-    /// [`WireError::Sign`] if signing fails.
+    /// Builds a request: encodes `payload` as JSON and signs those bytes with `key`.
     pub fn sign<K: crate::pki::leaf_key::DeviceSigner + ?Sized>(
         payload: &EnrolPayload,
         key: &K,
@@ -464,15 +372,7 @@ impl EnrolRequest {
         })
     }
 
-    /// Checks the proof of possession, then parses the payload. The
-    /// signature is checked over the bytes received, before they are
-    /// parsed.
-    ///
-    /// # Errors
-    ///
-    /// [`WireError::Malformed`] if the payload is not an [`EnrolPayload`] or
-    /// its key is not a P-384 key in the accepted encoding, and
-    /// [`WireError::BadProof`] if the signature does not verify.
+    /// Checks the proof of possession, then parses the payload.
     pub fn open(&self) -> Result<(EnrolPayload, crate::pki::PublicKey), WireError> {
         // The key has to come out of the payload before the signature can
         // be checked, so the payload is parsed first, but nothing in it is
@@ -514,8 +414,7 @@ pub struct EnrolResponse {
     /// Present only for clients that request the current group policy reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_head: Option<PolicyHead>,
-    /// The ID the server assigned to this device: the certificate's common
-    /// name.
+    /// The ID the server assigned to this device: the certificate's common name.
     pub device_id: HostId,
     /// The tenant the code enrolled it into.
     pub tenant_id: TenantId,
@@ -523,26 +422,19 @@ pub struct EnrolResponse {
     pub group_id: Uuid7,
     /// The device certificate first, then the issuing CA, DER.
     pub chain: BoundedVec<Base64<MAX_CERT_DER>, MAX_CHAIN>,
-    /// The root CA's DER `SubjectPublicKeyInfo`. The agent checks that its
-    /// SHA-256 is the CA pin it was installed with, then pins it as the key
-    /// that signs trust sets ([`crate::pki::TrustAnchor`]). A key whose hash
-    /// does not match is refused, so the server cannot choose the root.
+    /// The root CA's DER `SubjectPublicKeyInfo`.
     pub root_key: Base64<{ crate::pki::key::MAX_SPKI_LEN }>,
     /// The current signed trust set ([`crate::pki::SignedTrustSet`]).
     pub trust_set: Base64<{ crate::pki::trust_set::MAX_ENVELOPE_LEN }>,
     /// Where to check in, if not the URL enrolment used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkin_url: Option<Text<2048>>,
-    /// Per-device 256-bit offline daily-code secret (#222 Mechanism C), when
-    /// provisioned by the server at enrolment. The agent seals it in protected
-    /// storage and never logs it.
+    /// Per-device 256-bit offline daily-code secret (#222 Mechanism C), when provisioned by the server at enrolment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_code_secret: Option<Base64<32>>,
 }
 
-/// The signed part of a certificate renewal request (`POST /v1/renew`,
-/// #223, #224). Travels as the exact JSON bytes signed by the new device key
-/// ([`RenewRequest::payload`]).
+/// The signed part of a certificate renewal request (`POST /v1/renew`, #223, #224).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenewPayload {
@@ -562,20 +454,12 @@ pub struct RenewPayload {
 pub struct RenewRequest {
     /// The JSON of a [`RenewPayload`], exactly as signed.
     pub payload: Base64<4096>,
-    /// The new device key's proof of possession: its `r ‖ s` ECDSA P-384
-    /// signature over `palisade-renew-v1\0` followed by `payload`.
+    /// The new device key's proof of possession: its `r ‖ s` ECDSA P-384 signature over `palisade-renew-v1\0` followed by `payload`.
     pub signature: Base64<96>,
 }
 
 impl RenewRequest {
-    /// Builds a renewal request: encodes `payload` as JSON and signs those
-    /// bytes with `key`.
-    ///
-    /// # Errors
-    ///
-    /// [`WireError::TooLarge`] if the payload exceeds 4 KiB,
-    /// [`WireError::Encode`] if JSON serialisation fails, and
-    /// [`WireError::Sign`] if signing fails.
+    /// Builds a renewal request: encodes `payload` as JSON and signs those bytes with `key`.
     pub fn sign<K: crate::pki::leaf_key::DeviceSigner + ?Sized>(
         payload: &RenewPayload,
         key: &K,
@@ -588,14 +472,7 @@ impl RenewRequest {
         })
     }
 
-    /// Checks the proof of possession over the received payload bytes, then
-    /// returns the parsed payload and new public key.
-    ///
-    /// # Errors
-    ///
-    /// [`WireError::Malformed`] if the payload is not a [`RenewPayload`] or
-    /// its key is not an accepted P-384 key, and [`WireError::BadProof`] if
-    /// the signature does not verify.
+    /// Checks the proof of possession over the received payload bytes, then returns the parsed payload and new public key.
     pub fn open(&self) -> Result<(RenewPayload, crate::pki::PublicKey), WireError> {
         let payload: RenewPayload =
             serde_json::from_slice(self.payload.as_bytes()).map_err(|_| WireError::Malformed)?;
@@ -625,8 +502,7 @@ pub struct RenewResponse {
     pub trust_set: Option<Base64<{ crate::pki::trust_set::MAX_ENVELOPE_LEN }>>,
 }
 
-/// The signed part of an expired-certificate grace re-enrolment request
-/// (`POST /v1/reenrol`, #223 `enrol.allow_reenrol_on_expiry`).
+/// The signed part of an expired-certificate grace re-enrolment request (`POST /v1/reenrol`, #223 `enrol.allow_reenrol_on_expiry`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReenrolPayload {
@@ -647,9 +523,6 @@ pub struct ReenrolPayload {
 }
 
 /// `POST /v1/reenrol`: expired-certificate grace-period re-enrolment (#223).
-///
-/// Proves possession of both the replacement key (`signature`) and the expired
-/// device key (`previous_signature`) over the exact payload bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReenrolRequest {
@@ -663,10 +536,6 @@ pub struct ReenrolRequest {
 
 impl ReenrolRequest {
     /// Builds and dual-signs a grace-period re-enrolment request.
-    ///
-    /// # Errors
-    ///
-    /// [`WireError::TooLarge`], [`WireError::Encode`] or [`WireError::Sign`].
     pub fn sign<
         K1: crate::pki::leaf_key::DeviceSigner + ?Sized,
         K2: crate::pki::leaf_key::DeviceSigner + ?Sized,
@@ -687,12 +556,7 @@ impl ReenrolRequest {
         })
     }
 
-    /// Verifies both proofs of possession over the exact received payload
-    /// bytes, returning `(payload, new_public_key, previous_public_key)`.
-    ///
-    /// # Errors
-    ///
-    /// [`WireError::Malformed`] or [`WireError::BadProof`].
+    /// Verifies both proofs of possession over the exact received payload bytes, returning `(payload, new_public_key, previous_public_key)`.
     pub fn open(
         &self,
     ) -> Result<(ReenrolPayload, crate::pki::PublicKey, crate::pki::PublicKey), WireError> {
@@ -740,8 +604,7 @@ pub const MAX_REVOCATION_ENTRIES: usize = 4096;
 /// Maximum DER CRL size carried in a revocation sync response (256 KiB).
 pub const MAX_CRL_DER: usize = 256 * 1024;
 
-/// `GET /v1/revocations`: revocation list snapshot pushed/synced to relays
-/// every check-in (#223).
+/// `GET /v1/revocations`: revocation list snapshot pushed/synced to relays every check-in (#223).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevocationListResponse {
@@ -830,44 +693,28 @@ pub struct CheckIn {
     /// The device's IP addresses.
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub ips: BoundedVec<IpAddress, MAX_ADDRESSES>,
-    /// The enforcement mode the device applies (#69). An older agent
-    /// leaves it out, and the server accepts that. A server built before
-    /// this field refuses a check-in that has it (`deny_unknown_fields`),
-    /// so, as for events, the server is upgraded before the agents.
+    /// The enforcement mode the device applies (#69).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModeReport>,
-    /// How many more [`repo::Command::RequestIdentity`] commands the agent
-    /// can hold now. The server sends no more than this and keeps the rest
-    /// queued, so a request it has taken off its queue is never dropped by
-    /// a full agent. `None` sets no limit.
+    /// How many more [`repo::Command::RequestIdentity`] commands the agent can hold now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_room: Option<u32>,
-    /// The health report behind [`Self::health`] (#67). Optional, so a
-    /// check-in without it reads as before.
+    /// The health report behind [`Self::health`] (#67).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<health::HealthDetail>,
-    /// Monotonic version of [`Self::detail`] when sending a full health
-    /// snapshot, anchoring subsequent [`Self::health_delta`] updates (#67).
+    /// Monotonic version of [`Self::detail`] when sending a full health snapshot, anchoring subsequent [`Self::health_delta`] updates (#67).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_version: Option<u64>,
-    /// Compact delta-only health update sent instead of [`Self::detail`] after
-    /// the first full check-in (#67).
+    /// Compact delta-only health update sent instead of [`Self::detail`] after the first full check-in (#67).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_delta: Option<health::HealthDelta>,
-    /// 16-byte unlock token nonces whose revocation this device has recorded
-    /// in its protected tamper state and is confirming back to the server
-    /// (#222). Left out when empty.
+    /// 16-byte unlock token nonces whose revocation this device has recorded in its protected tamper state and is confirming back to the server (#222).
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub confirmed_unlock_revocations: BoundedVec<Base64<16>, MAX_UNLOCK_REVOCATIONS>,
-    /// CPU architecture of the checking-in agent, used to match staged update
-    /// rollouts (#66). Set only by agents capable of handling
-    /// [`CheckInResponse::update_offer`] and reporting [`Self::update_report`];
-    /// leaving it `None` prevents the server from reserving rollout capacity for
-    /// devices that cannot act on an offer.
+    /// CPU architecture of the checking-in agent, used to match staged update rollouts (#66).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<crate::update::Arch>,
-    /// Agent self-update progress or completion report (#66). Left out when
-    /// no update status is being reported.
+    /// Agent self-update progress or completion report (#66).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_report: Option<crate::update::UpdateReport>,
     /// Current SMBIOS system UUID, used for clone/duplicate detection (#223).
@@ -876,12 +723,10 @@ pub struct CheckIn {
     /// Current MAC addresses, used for clone/duplicate detection (#223).
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub macs: BoundedVec<Text<17>, MAX_ADDRESSES>,
-    /// Confirmation of a remote CLI lockout reset command applied locally (#222
-    /// mechanism D). Left out when none is being confirmed.
+    /// Confirmation of a remote CLI lockout reset command applied locally (#222 mechanism D).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed_cli_lockout_reset: Option<Uuid7>,
-    /// 16-byte nonce of a signed device-release command verified and persisted
-    /// locally (#222 unmanaged uninstall). Left out when none is being confirmed.
+    /// 16-byte nonce of a signed device-release command verified and persisted locally (#222 unmanaged uninstall).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed_release_nonce: Option<Base64<16>>,
     /// Detected Windows Server roles (#68). Left out when empty.
@@ -919,23 +764,18 @@ pub struct ClassDefaults {
     pub modes: BoundedVec<ClassMode, { palisade_core::ObjectType::ALL.len() }>,
 }
 
-/// The enforcement mode a device reports at check-in (#69), so device
-/// lists, health and evidence show Audit and Learning hosts as not
-/// effective.
+/// The enforcement mode a device reports at check-in (#69), so device lists, health and evidence show Audit and Learning hosts as not effective.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModeReport {
-    /// The device's base mode now: the policy's `mode`, or its time box's
-    /// mode while the box is in force.
+    /// The device's base mode now: the policy's `mode`, or its time box's mode while the box is in force.
     pub mode: crate::events::Mode,
-    /// The protection status, which accounts for per-type modes, override
-    /// sessions and lockdown.
+    /// The protection status, which accounts for per-type modes, override sessions and lockdown.
     pub status: palisade_policy::mode::ProtectionStatus,
     /// When the time box in force ends, if one is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<Timestamp>,
-    /// The policy has a time box that is not in force because the agent
-    /// has no trusted time yet, so it applies the policy's stricter mode.
+    /// The policy has a time box that is not in force because the agent has no trusted time yet, so it applies the policy's stricter mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub time_box_held: bool,
     /// Device-wide evaluation defaults for the installed bundle, when negotiated.
@@ -947,53 +787,40 @@ pub struct ModeReport {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckInResponse {
-    /// The server's time, for clock-skew detection (#62: a skew over five
-    /// minutes raises a health alert).
+    /// The server's time, for clock-skew detection (#62: a skew over five minutes raises a health alert).
     pub server_time: Timestamp,
-    /// The policy version the device should run. `None` while no bundle is
-    /// published for it.
+    /// The policy version the device should run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<u64>,
-    /// The SHA-256 of that bundle, so the agent can tell a re-signed bundle
-    /// from the one it runs.
+    /// The SHA-256 of that bundle, so the agent can tell a re-signed bundle from the one it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_hash: Option<Sha256Hex>,
     /// The current trust version.
     pub trust_version: u64,
-    /// Seconds until the next check-in, clamped by the agent to
-    /// [`MIN_CHECKIN_INTERVAL_S`]..=[`MAX_CHECKIN_INTERVAL_S`].
+    /// Seconds until the next check-in, clamped by the agent to [`MIN_CHECKIN_INTERVAL_S`]..=[`MAX_CHECKIN_INTERVAL_S`].
     pub next_checkin_s: u32,
-    /// Commands for the device (#64). Left out when there are none, so an
-    /// agent that predates commands still reads every reply without one.
+    /// Commands for the device (#64).
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub commands: BoundedVec<repo::Command, { repo::MAX_COMMANDS }>,
-    /// 16-byte unlock token nonces revoked on the server awaiting check-in
-    /// confirmation by this device (#222). Left out when empty.
+    /// 16-byte unlock token nonces revoked on the server awaiting check-in confirmation by this device (#222).
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub revoked_unlock_nonces: BoundedVec<Base64<16>, MAX_UNLOCK_REVOCATIONS>,
     /// Staged agent update offer when a rollout targets this device (#66).
-    /// Left out when no update is offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_offer: Option<crate::update::UpdateOffer>,
     /// Monotonic certificate revocation list version for relay sync (#223).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub revocation_version: u64,
-    /// Whether this device is currently quarantined and receiving lockdown
-    /// policy only (#223).
+    /// Whether this device is currently quarantined and receiving lockdown policy only (#223).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quarantined: bool,
-    /// Remote administrator command clearing local CLI password lockout (#222
-    /// mechanism D). Left out when no reset is pending.
+    /// Remote administrator command clearing local CLI password lockout (#222 mechanism D).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_lockout_reset_id: Option<Uuid7>,
-    /// Server-signed binary [`crate::pki::unlock::ReleaseCommand`] releasing
-    /// this device from management (#222 `uninstall.allow_without_token_when_unmanaged`).
-    /// The agent verifies the signature against its trust set before accepting.
+    /// Server-signed binary [`crate::pki::unlock::ReleaseCommand`] releasing this device from management (#222 `uninstall.allow_without_token_when_unmanaged`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_command: Option<Base64<{ crate::pki::unlock::MAX_RELEASE_LEN }>>,
-    /// When `true`, the server asks the agent to send a full [`CheckIn::detail`]
-    /// on the next check-in rather than a delta (for example after a server
-    /// restart or delta version mismatch, #67).
+    /// When `true`, the server asks the agent to send a full [`CheckIn::detail`] on the next check-in rather than a delta (for example after a server restart or delta version mismatch, #67).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resync_health: bool,
 }
@@ -1031,31 +858,23 @@ pub struct DeregisterResponse {
     pub already_revoked: bool,
 }
 
-/// Why the server refused a request, in the problem document's `code`
-/// member. The agent acts on these; it never relies on the free text.
+/// Why the server refused a request, in the problem document's `code` member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
-    /// The code is unknown, revoked, expired or used up
-    /// (`enrol.rejected.code`). The agent stops retrying until it is given
-    /// a new code.
+    /// The code is unknown, revoked, expired or used up (`enrol.rejected.code`).
     CodeRejected,
-    /// The source address is outside the register restrictions
-    /// (`enrol.rejected.source`).
+    /// The source address is outside the register restrictions (`enrol.rejected.source`).
     SourceRejected,
-    /// Too many requests (`enrol.rejected.ratelimit`). Retry after the
-    /// `Retry-After` delay.
+    /// Too many requests (`enrol.rejected.ratelimit`).
     RateLimited,
     /// The policy requires a hardware key (`enrol.rejected.hardware_key`).
     HardwareKeyRequired,
-    /// The request is malformed, its proof of possession does not verify,
-    /// it was replayed, or it is too old.
+    /// The request is malformed, its proof of possession does not verify, it was replayed, or it is too old.
     BadRequest,
-    /// The device certificate is unknown, revoked or does not match the
-    /// device record. The agent must re-enrol.
+    /// The device certificate is unknown, revoked or does not match the device record.
     DeviceRejected,
-    /// Expired-certificate re-enrolment is disabled by server policy
-    /// (`enrol.allow_reenrol_on_expiry = false`) or the grace period elapsed.
+    /// Expired-certificate re-enrolment is disabled by server policy (`enrol.allow_reenrol_on_expiry = false`) or the grace period elapsed.
     ReenrolDisabled,
     /// Nothing is published for this device yet.
     NotFound,
@@ -1076,16 +895,10 @@ pub enum WireError {
     Sign(crate::pki::SignerError),
 }
 
-impl fmt::Display for WireError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooLarge => f.write_str("a value is longer than its bound"),
-            Self::Encode => f.write_str("the message could not be encoded"),
-            Self::Malformed => f.write_str("the message is malformed"),
-            Self::BadProof => f.write_str("the proof of possession does not verify"),
-            Self::Sign(e) => write!(f, "the device key could not sign: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for WireError {}
+crate::impl_display_error!(WireError {
+    Self::TooLarge => "a value is longer than its bound",
+    Self::Encode => "the message could not be encoded",
+    Self::Malformed => "the message is malformed",
+    Self::BadProof => "the proof of possession does not verify",
+    Self::Sign(e) => "the device key could not sign: {e}",
+});

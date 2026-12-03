@@ -1,37 +1,4 @@
-//! The policy model through serde, as canonical CBOR values (#43).
-//!
-//! [`to_value`] writes any `Serialize` model type as a [`Value`], and
-//! [`from_value`] reads it back with the type's own `Deserialize`, so the
-//! bundle reuses the model's strict readers (unknown fields, duplicate
-//! keys, `null` handling) rather than a second copy of them.
-//!
-//! The mapping:
-//!
-//! - a struct is a map whose keys are the [registry](super::keys) IDs of
-//!   its field names. A field name that is not registered cannot be
-//!   written ([`Error::UnregisteredKey`]), so a field added to the model
-//!   without a key fails loudly instead of being dropped;
-//! - a unit variant is its registered ID; a newtype, tuple or struct
-//!   variant is a one-entry map from its ID to its content. Internally
-//!   tagged enums (an action's `type`) keep their tag as text, as serde
-//!   writes it;
-//! - strings are written in Unicode Normalization Form C. Matching already
-//!   compares text after NFC ([`crate::ops`]), so this changes no
-//!   decision;
-//! - floating point is refused ([`Error::Float`]); the model has none;
-//! - governance metadata is refused by type ([`Error::ServerOnly`]), as
-//!   well as having no keys;
-//! - maps of data (such as `mode_by_type`) keep their own keys.
-//!
-//! An internally tagged or untagged enum is buffered by serde before it is
-//! read, and a unit variant inside the buffer arrives as an integer that
-//! serde cannot match to a name. Such enums may hold only fields that are
-//! not enums; `Action`, the one internally tagged enum in a policy
-//! document, has its own reader and is not buffered.
-//!
-//! When reading a struct, a key whose ID is not registered is skipped if
-//! it is ignorable (negative) and refused if it is critical
-//! ([`Error::UnknownCriticalKey`]).
+//! Serde serializer/deserializer between the policy model and canonical CBOR [`Value`]s (#43).
 
 use core::fmt;
 
@@ -57,8 +24,7 @@ pub enum Error {
     Encode(EncodeError),
     /// What the type's `Serialize` or `Deserialize` reported.
     Message(String),
-    /// A type that holds server-only data, such as governance metadata,
-    /// which never goes into a bundle.
+    /// A server-only type (such as governance metadata) that never goes into a bundle.
     ServerOnly(&'static str),
 }
 
@@ -78,22 +44,15 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-impl ser::Error for Error {
-    fn custom<T: fmt::Display>(msg: T) -> Self {
-        Self::Message(msg.to_string())
-    }
+macro_rules! impl_serde_error {
+    ($($path:path),*) => {
+        $(impl $path for Error {
+            fn custom<T: fmt::Display>(msg: T) -> Self { Self::Message(msg.to_string()) }
+        })*
+    };
 }
+impl_serde_error!(ser::Error, de::Error);
 
-impl de::Error for Error {
-    fn custom<T: fmt::Display>(msg: T) -> Self {
-        Self::Message(msg.to_string())
-    }
-}
-
-/// Structs that hold server-only data. The model leaves an empty one out,
-/// so any that reaches the serializer holds something. Refused by type, not
-/// only by field name, because their field names are not all unique to
-/// them.
 const SERVER_ONLY: &[&str] = &["Metadata"];
 
 fn key(name: &str) -> Result<Value, Error> {
@@ -103,21 +62,11 @@ fn key(name: &str) -> Result<Value, Error> {
 }
 
 /// Writes `value` as a canonical CBOR value.
-///
-/// # Errors
-///
-/// [`Error`] if a field or variant name is not registered, a number is
-/// floating point, or the type's `Serialize` fails.
 pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<Value, Error> {
     value.serialize(Serializer)
 }
 
 /// Reads a `T` from a value written by [`to_value`].
-///
-/// # Errors
-///
-/// [`Error`] if the value does not have the shape of a `T`, holds an
-/// unknown critical key or variant, or the type's `Deserialize` refuses it.
 pub fn from_value<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
     T::deserialize(Deserializer(value))
 }
@@ -164,11 +113,18 @@ impl Entries {
             pending: None,
         }
     }
-
     fn finish(self) -> Result<Value, Error> {
-        let map = Map::new(self.entries).map_err(Error::Encode)?;
-        wrap(self.variant, Value::Map(map))
+        wrap(
+            self.variant,
+            Value::Map(Map::new(self.entries).map_err(Error::Encode)?),
+        )
     }
+}
+
+macro_rules! ser_prim {
+    ($($fn:ident($v:ident: $ty:ty) => $body:expr),* $(,)?) => {
+        $(fn $fn(self, $v: $ty) -> Result<Value, Error> { $body })*
+    };
 }
 
 impl ser::Serializer for Serializer {
@@ -182,21 +138,23 @@ impl ser::Serializer for Serializer {
     type SerializeStruct = Entries;
     type SerializeStructVariant = Entries;
 
-    fn serialize_bool(self, v: bool) -> Result<Value, Error> {
-        Ok(Value::Bool(v))
-    }
-    fn serialize_i8(self, v: i8) -> Result<Value, Error> {
-        Ok(Value::int(v.into()))
-    }
-    fn serialize_i16(self, v: i16) -> Result<Value, Error> {
-        Ok(Value::int(v.into()))
-    }
-    fn serialize_i32(self, v: i32) -> Result<Value, Error> {
-        Ok(Value::int(v.into()))
-    }
-    fn serialize_i64(self, v: i64) -> Result<Value, Error> {
-        Ok(Value::int(v))
-    }
+    ser_prim!(
+        serialize_bool(v: bool) => Ok(Value::Bool(v)),
+        serialize_i8(v: i8) => Ok(Value::int(v.into())),
+        serialize_i16(v: i16) => Ok(Value::int(v.into())),
+        serialize_i32(v: i32) => Ok(Value::int(v.into())),
+        serialize_i64(v: i64) => Ok(Value::int(v)),
+        serialize_u8(v: u8) => Ok(Value::Uint(v.into())),
+        serialize_u16(v: u16) => Ok(Value::Uint(v.into())),
+        serialize_u32(v: u32) => Ok(Value::Uint(v.into())),
+        serialize_u64(v: u64) => Ok(Value::Uint(v)),
+        serialize_f32(_v: f32) => Err(Error::Float),
+        serialize_f64(_v: f64) => Err(Error::Float),
+        serialize_char(v: char) => Ok(Value::Text(v.to_string())),
+        serialize_str(v: &str) => Ok(Value::Text(v.nfc().collect())),
+        serialize_bytes(v: &[u8]) => Ok(Value::Bytes(v.to_vec())),
+    );
+
     fn serialize_i128(self, v: i128) -> Result<Value, Error> {
         if let Ok(n) = u64::try_from(v) {
             Ok(Value::Uint(n))
@@ -206,37 +164,10 @@ impl ser::Serializer for Serializer {
             Err(Error::Message(format!("{v} does not fit in 64 bits")))
         }
     }
-    fn serialize_u8(self, v: u8) -> Result<Value, Error> {
-        Ok(Value::Uint(v.into()))
-    }
-    fn serialize_u16(self, v: u16) -> Result<Value, Error> {
-        Ok(Value::Uint(v.into()))
-    }
-    fn serialize_u32(self, v: u32) -> Result<Value, Error> {
-        Ok(Value::Uint(v.into()))
-    }
-    fn serialize_u64(self, v: u64) -> Result<Value, Error> {
-        Ok(Value::Uint(v))
-    }
     fn serialize_u128(self, v: u128) -> Result<Value, Error> {
         u64::try_from(v)
             .map(Value::Uint)
             .map_err(|_| Error::Message(format!("{v} does not fit in 64 bits")))
-    }
-    fn serialize_f32(self, _: f32) -> Result<Value, Error> {
-        Err(Error::Float)
-    }
-    fn serialize_f64(self, _: f64) -> Result<Value, Error> {
-        Err(Error::Float)
-    }
-    fn serialize_char(self, v: char) -> Result<Value, Error> {
-        Ok(Value::Text(v.to_string()))
-    }
-    fn serialize_str(self, v: &str) -> Result<Value, Error> {
-        Ok(Value::Text(v.nfc().collect()))
-    }
-    fn serialize_bytes(self, v: &[u8]) -> Result<Value, Error> {
-        Ok(Value::Bytes(v.to_vec()))
     }
     fn serialize_none(self) -> Result<Value, Error> {
         Ok(Value::Null)
@@ -318,50 +249,25 @@ impl ser::Serializer for Serializer {
     }
 }
 
-impl ser::SerializeSeq for Seq {
-    type Ok = Value;
-    type Error = Error;
-    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
-        self.items.push(to_value(value)?);
-        Ok(())
-    }
-    fn end(self) -> Result<Value, Error> {
-        self.finish()
-    }
+macro_rules! impl_seq_ser {
+    ($($tr:ident :: $method:ident),* $(,)?) => {
+        $(impl ser::$tr for Seq {
+            type Ok = Value;
+            type Error = Error;
+            fn $method<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+                self.items.push(to_value(value)?);
+                Ok(())
+            }
+            fn end(self) -> Result<Value, Error> { self.finish() }
+        })*
+    };
 }
-
-impl ser::SerializeTuple for Seq {
-    type Ok = Value;
-    type Error = Error;
-    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
-        ser::SerializeSeq::serialize_element(self, value)
-    }
-    fn end(self) -> Result<Value, Error> {
-        self.finish()
-    }
-}
-
-impl ser::SerializeTupleStruct for Seq {
-    type Ok = Value;
-    type Error = Error;
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
-        ser::SerializeSeq::serialize_element(self, value)
-    }
-    fn end(self) -> Result<Value, Error> {
-        self.finish()
-    }
-}
-
-impl ser::SerializeTupleVariant for Seq {
-    type Ok = Value;
-    type Error = Error;
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
-        ser::SerializeSeq::serialize_element(self, value)
-    }
-    fn end(self) -> Result<Value, Error> {
-        self.finish()
-    }
-}
+impl_seq_ser!(
+    SerializeSeq::serialize_element,
+    SerializeTuple::serialize_element,
+    SerializeTupleStruct::serialize_field,
+    SerializeTupleVariant::serialize_field,
+);
 
 impl ser::SerializeMap for Entries {
     type Ok = Value;
@@ -383,83 +289,45 @@ impl ser::SerializeMap for Entries {
     }
 }
 
-impl ser::SerializeStruct for Entries {
-    type Ok = Value;
-    type Error = Error;
-    fn serialize_field<T: Serialize + ?Sized>(
-        &mut self,
-        name: &'static str,
-        value: &T,
-    ) -> Result<(), Error> {
-        self.entries.push((key(name)?, to_value(value)?));
-        Ok(())
-    }
-    fn end(self) -> Result<Value, Error> {
-        self.finish()
-    }
+macro_rules! impl_struct_ser {
+    ($($tr:ident),* $(,)?) => {
+        $(impl ser::$tr for Entries {
+            type Ok = Value;
+            type Error = Error;
+            fn serialize_field<T: Serialize + ?Sized>(&mut self, name: &'static str, value: &T) -> Result<(), Error> {
+                self.entries.push((key(name)?, to_value(value)?));
+                Ok(())
+            }
+            fn end(self) -> Result<Value, Error> { self.finish() }
+        })*
+    };
 }
-
-impl ser::SerializeStructVariant for Entries {
-    type Ok = Value;
-    type Error = Error;
-    fn serialize_field<T: Serialize + ?Sized>(
-        &mut self,
-        name: &'static str,
-        value: &T,
-    ) -> Result<(), Error> {
-        ser::SerializeStruct::serialize_field(self, name, value)
-    }
-    fn end(self) -> Result<Value, Error> {
-        self.finish()
-    }
-}
+impl_struct_ser!(SerializeStruct, SerializeStructVariant);
 
 /// The deserializer behind [`from_value`].
 #[derive(Debug)]
 pub struct Deserializer(pub Value);
 
-/// How the keys of a map are read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Keys {
-    /// A struct with these fields. Every key is an integer ID, read as its
-    /// name. An unknown critical key is refused. An ignorable key that is
-    /// not one of the fields is skipped, even if it is registered, so a
-    /// newer writer may add an ignorable field to any struct.
     Struct(&'static [&'static str]),
-    /// A map read without a type, which serde buffers (untagged and
-    /// internally tagged enums): integer keys are registered IDs, given to
-    /// serde as their names. The struct is not known here, so an unknown
-    /// critical key is refused and an unknown ignorable one skipped.
     Named,
-    /// A map of data, such as `mode_by_type`, or a struct read by a
-    /// hand-written reader: registered and non-integer keys are kept as
-    /// they are, and the key's own type reads them.
     Data,
 }
 
-/// The entries of a map, read as `keys_are` says.
 fn entries(map: Map, keys_are: Keys) -> Result<Vec<(Value, Value)>, Error> {
     let mut out = Vec::with_capacity(map.len());
     for (k, v) in map.into_entries() {
         if keys_are == Keys::Data {
-            // Integer keys in the model's data maps are always registered
-            // variants (`script_control_by_kind`), and a hand-written reader
-            // such as an action's reads a struct through here too. So an
-            // unregistered integer key is a field from a newer writer:
-            // skipped if ignorable, refused if critical.
             match k.as_i64() {
                 Some(id) if keys::name(id).is_none() && id < 0 => {}
-                Some(id) if keys::name(id).is_none() => {
-                    return Err(Error::UnknownCriticalKey(id));
-                }
+                Some(id) if keys::name(id).is_none() => return Err(Error::UnknownCriticalKey(id)),
                 _ => out.push((k, v)),
             }
             continue;
         }
         let Some(id) = k.as_i64() else {
             if keys_are == Keys::Named && matches!(k, Value::Text(_)) {
-                // An internally tagged enum's tag value is text; its key
-                // is an ID like any other, so text here is data.
                 out.push((k, v));
                 continue;
             }
@@ -539,7 +407,6 @@ impl<'de> de::SeqAccess<'de> for SeqAccess {
     }
 }
 
-/// An enum variant: its name, and its content if it has one.
 struct EnumAccess {
     name: &'static str,
     content: Option<Value>,
@@ -617,22 +484,18 @@ impl<'de> de::Deserializer<'de> for Deserializer {
             Value::Null => visitor.visit_unit(),
         }
     }
-
     fn deserialize_f32<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Error> {
         Err(Error::Float)
     }
-
     fn deserialize_f64<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Error> {
         Err(Error::Float)
     }
-
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         match self.0 {
             Value::Null => visitor.visit_none(),
             v => visitor.visit_some(Self(v)),
         }
     }
-
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
         _: &'static str,
@@ -640,14 +503,12 @@ impl<'de> de::Deserializer<'de> for Deserializer {
     ) -> Result<V::Value, Error> {
         visitor.visit_newtype_struct(self)
     }
-
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         match self.0 {
             Value::Map(m) => visitor.visit_map(MapAccess::new(m, Keys::Data)?),
             other => Self(other).deserialize_any(visitor),
         }
     }
-
     fn deserialize_struct<V: Visitor<'de>>(
         self,
         _: &'static str,
@@ -659,7 +520,6 @@ impl<'de> de::Deserializer<'de> for Deserializer {
             other => Self(other).deserialize_any(visitor),
         }
     }
-
     fn deserialize_enum<V: Visitor<'de>>(
         self,
         _: &'static str,
@@ -672,8 +532,7 @@ impl<'de> de::Deserializer<'de> for Deserializer {
                 content: None,
             }),
             Value::Map(m) if m.len() == 1 => {
-                let mut entries = m.into_entries();
-                let (id, content) = entries.remove(0);
+                let (id, content) = m.into_entries().remove(0);
                 visitor.visit_enum(EnumAccess {
                     name: variant(&id)?,
                     content: Some(content),
@@ -684,14 +543,12 @@ impl<'de> de::Deserializer<'de> for Deserializer {
             )),
         }
     }
-
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         match &self.0 {
             Value::Uint(_) | Value::Nint(_) => visitor.visit_str(variant(&self.0)?),
             _ => self.deserialize_any(visitor),
         }
     }
-
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         visitor.visit_unit()
     }

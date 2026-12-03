@@ -257,107 +257,74 @@ pub struct TimeContext {
     pub date: Option<Date>,
 }
 
-/// The integrity level of a process token, from lowest to highest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum IntegrityLevel {
-    /// Untrusted.
-    Untrusted,
-    /// Low, as for a sandboxed process.
-    Low,
-    /// Medium: a standard user.
-    Medium,
-    /// Medium plus.
-    MediumPlus,
-    /// High: an elevated administrator.
-    High,
-    /// System.
-    System,
-    /// Protected process.
-    Protected,
-}
-
-impl IntegrityLevel {
-    /// Every level, from lowest to highest.
-    pub const ALL: [Self; 7] = [
-        Self::Untrusted,
-        Self::Low,
-        Self::Medium,
-        Self::MediumPlus,
-        Self::High,
-        Self::System,
-        Self::Protected,
-    ];
-
-    /// The name a criterion value uses.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Untrusted => "untrusted",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::MediumPlus => "medium_plus",
-            Self::High => "high",
-            Self::System => "system",
-            Self::Protected => "protected",
+/// Macro generating an enum with `ALL`, `as_str`, and `from_name`.
+macro_rules! named_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident ($count:expr) {
+            $( $(#[$vmeta:meta])* $var:ident => $str:literal ),+ $(,)?
         }
-    }
-
-    /// The level with this name, exactly as [`Self::as_str`] writes it.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|l| l.as_str() == name)
-    }
-}
-
-/// A day of the week.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Weekday {
-    /// Monday.
-    Mon,
-    /// Tuesday.
-    Tue,
-    /// Wednesday.
-    Wed,
-    /// Thursday.
-    Thu,
-    /// Friday.
-    Fri,
-    /// Saturday.
-    Sat,
-    /// Sunday.
-    Sun,
-}
-
-impl Weekday {
-    /// Every day, from Monday.
-    pub const ALL: [Self; 7] = [
-        Self::Mon,
-        Self::Tue,
-        Self::Wed,
-        Self::Thu,
-        Self::Fri,
-        Self::Sat,
-        Self::Sun,
-    ];
-
-    /// The name a criterion value uses: `mon` to `sun`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Mon => "mon",
-            Self::Tue => "tue",
-            Self::Wed => "wed",
-            Self::Thu => "thu",
-            Self::Fri => "fri",
-            Self::Sat => "sat",
-            Self::Sun => "sun",
+    ) => {
+        $(#[$meta])*
+        pub enum $name {
+            $( $(#[$vmeta])* $var ),+
         }
-    }
+        impl $name {
+            /// Every variant in declaration order.
+            pub const ALL: [Self; $count] = [ $(Self::$var),+ ];
+            /// The canonical criterion value name.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$var => $str),+ }
+            }
+            /// Looks up the variant matching [`Self::as_str`].
+            #[must_use]
+            pub fn from_name(name: &str) -> Option<Self> {
+                Self::ALL.into_iter().find(|v| v.as_str() == name)
+            }
+        }
+    };
+}
 
-    /// The day with this name, exactly as [`Self::as_str`] writes it.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|d| d.as_str() == name)
+named_enum! {
+    /// The integrity level of a process token, from lowest to highest.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum IntegrityLevel(7) {
+        /// Untrusted.
+        Untrusted => "untrusted",
+        /// Low, as for a sandboxed process.
+        Low => "low",
+        /// Medium: a standard user.
+        Medium => "medium",
+        /// Medium plus.
+        MediumPlus => "medium_plus",
+        /// High: an elevated administrator.
+        High => "high",
+        /// System.
+        System => "system",
+        /// Protected process.
+        Protected => "protected",
+    }
+}
+
+named_enum! {
+    /// A day of the week.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Weekday(7) {
+        /// Monday.
+        Mon => "mon",
+        /// Tuesday.
+        Tue => "tue",
+        /// Wednesday.
+        Wed => "wed",
+        /// Thursday.
+        Thu => "thu",
+        /// Friday.
+        Fri => "fri",
+        /// Saturday.
+        Sat => "sat",
+        /// Sunday.
+        Sun => "sun",
     }
 }
 
@@ -376,15 +343,7 @@ impl Date {
         if year == 0 || year > 9999 || month == 0 || month > 12 || day == 0 {
             return None;
         }
-        let leap =
-            year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-        let days = match month {
-            2 if leap => 29,
-            2 => 28,
-            4 | 6 | 9 | 11 => 30,
-            _ => 31,
-        };
-        if day > days {
+        if day > palisade_core::time::days_in_month(year as i64, month) {
             None
         } else {
             Some(Self { year, month, day })
@@ -400,15 +359,16 @@ impl Date {
         }
         let digits = |r: core::ops::Range<usize>| -> Option<u16> {
             let part = &s[r];
-            if !part.bytes().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            part.parse().ok()
+            part.bytes()
+                .all(|c| c.is_ascii_digit())
+                .then(|| part.parse().ok())
+                .flatten()
         };
-        let year = digits(0..4)?;
-        let month = u8::try_from(digits(5..7)?).ok()?;
-        let day = u8::try_from(digits(8..10)?).ok()?;
-        Self::new(year, month, day)
+        Self::new(
+            digits(0..4)?,
+            u8::try_from(digits(5..7)?).ok()?,
+            u8::try_from(digits(8..10)?).ok()?,
+        )
     }
 }
 
@@ -418,8 +378,7 @@ impl core::fmt::Display for Date {
     }
 }
 
-/// Reads a time of day, `HH:MM` with a 24-hour clock, as minutes since
-/// midnight.
+/// Reads a time of day, `HH:MM` with a 24-hour clock, as minutes since midnight.
 #[must_use]
 pub fn parse_time_of_day(s: &str) -> Option<u16> {
     let b = s.as_bytes();
@@ -431,52 +390,23 @@ pub fn parse_time_of_day(s: &str) -> Option<u16> {
     (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
 }
 
-/// How a session was started.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionType {
-    /// The physical console.
-    Console,
-    /// A remote desktop session.
-    Rdp,
-    /// A remote shell, such as a remote PowerShell session.
-    RemoteShell,
-    /// A service.
-    Service,
-    /// A batch job, such as a scheduled task.
-    Batch,
-    /// A network logon.
-    Network,
-}
-
-impl SessionType {
-    /// Every session type.
-    pub const ALL: [Self; 6] = [
-        Self::Console,
-        Self::Rdp,
-        Self::RemoteShell,
-        Self::Service,
-        Self::Batch,
-        Self::Network,
-    ];
-
-    /// The name a criterion value uses.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Console => "console",
-            Self::Rdp => "rdp",
-            Self::RemoteShell => "remote_shell",
-            Self::Service => "service",
-            Self::Batch => "batch",
-            Self::Network => "network",
-        }
-    }
-
-    /// The session type with this name, exactly as [`Self::as_str`] writes it.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|t| t.as_str() == name)
+named_enum! {
+    /// How a session was started.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SessionType(6) {
+        /// The physical console.
+        Console => "console",
+        /// A remote desktop session.
+        Rdp => "rdp",
+        /// A remote shell, such as a remote PowerShell session.
+        RemoteShell => "remote_shell",
+        /// A service.
+        Service => "service",
+        /// A batch job, such as a scheduled task.
+        Batch => "batch",
+        /// A network logon.
+        Network => "network",
     }
 }
 
@@ -751,23 +681,71 @@ fn decimal(s: &str) -> Option<u64> {
 /// `8-4-4-4-12` hex form, lowercase. `None` if `s` is not one.
 #[must_use]
 pub fn normalize_object_id(s: &str) -> Option<String> {
-    if s.len() != 36 {
-        return None;
-    }
-    let groups: Vec<&str> = s.split('-').collect();
-    let lengths = [8, 4, 4, 4, 12];
-    let ok = groups.len() == lengths.len()
-        && groups
-            .iter()
-            .zip(lengths)
-            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()));
-    ok.then(|| s.to_ascii_lowercase())
+    is_object_id(s).then(|| s.to_ascii_lowercase())
 }
 
 /// The canonical form of a member of a principal set: a SID or an object ID.
 #[must_use]
 pub fn normalize_principal(s: &str) -> Option<String> {
     normalize_sid(s).or_else(|| normalize_object_id(s))
+}
+
+/// Fast zero-copy check: returns `true` iff `s` is already in canonical SID or
+/// canonical lowercase object-ID form, avoiding buffer writes on the hot path.
+pub(crate) fn is_canonical_principal(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.starts_with(b"S-1-") {
+        return is_canonical_sid_tail(&b[4..]);
+    }
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, &c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_digit() || matches!(c, b'a'..=b'f')
+            }
+        })
+}
+
+fn is_canonical_u32_decimal(part: &[u8]) -> bool {
+    match part.len() {
+        0 => false,
+        1 => part[0].is_ascii_digit(),
+        2..=9 => part[0] != b'0' && part.iter().all(u8::is_ascii_digit),
+        10 => {
+            part[0] != b'0'
+                && part.iter().all(u8::is_ascii_digit)
+                && part <= b"4294967295".as_slice()
+        }
+        _ => false,
+    }
+}
+
+fn is_canonical_sid_tail(tail: &[u8]) -> bool {
+    let mut parts = tail.split(|&c| c == b'-');
+    let Some(auth) = parts.next() else {
+        return false;
+    };
+    let auth_ok = if let Some(hex) = auth.strip_prefix(b"0x") {
+        hex.len() == 12
+            && hex
+                .iter()
+                .all(|&c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+            && hex[..4] != *b"0000"
+    } else {
+        is_canonical_u32_decimal(auth)
+    };
+    if !auth_ok {
+        return false;
+    }
+    let mut count = 0usize;
+    for part in parts {
+        count += 1;
+        if count > 15 || !is_canonical_u32_decimal(part) {
+            return false;
+        }
+    }
+    count > 0
 }
 
 /// Writes the canonical form of the principal `s` to `out`, after clearing
@@ -779,7 +757,8 @@ pub(crate) fn normalize_principal_into(s: &str, out: &mut String) -> bool {
     }
     out.clear();
     if is_object_id(s) {
-        out.extend(s.chars().map(|c| c.to_ascii_lowercase()));
+        out.push_str(s);
+        out.make_ascii_lowercase();
         true
     } else {
         false

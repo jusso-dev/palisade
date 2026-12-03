@@ -1,8 +1,4 @@
-//! The one place the hash cache calls a MAC library.
-//!
-//! ADR 0008 picks HMAC-SHA-256 for MACs, provided by `ring`, behind a thin
-//! module so the provider can be swapped in one place. Signature
-//! verification has its own such module (`authenticode/crypto.rs`).
+//! HMAC-SHA-256 wrapper for hash cache record authentication (ADR 0008).
 
 #![forbid(unsafe_code)]
 
@@ -10,22 +6,17 @@ use std::fmt;
 
 use ring::hmac;
 
-/// Length of a hash cache record MAC: an HMAC-SHA-256 tag.
+/// Length of an HMAC-SHA-256 record tag in bytes.
 pub const MAC_LEN: usize = 32;
-
-/// The shortest key accepted, in bytes. HMAC-SHA-256 keys shorter than the
-/// output length weaken the MAC.
+/// Minimum accepted MAC key length in bytes.
 pub const MIN_KEY_LEN: usize = 32;
 
-/// The key that authenticates hash cache records.
-///
-/// It is held by the agent and never written next to the cache (#18 owns
-/// its lifecycle). `Debug` does not print it.
+/// Key authenticating persisted hash cache records (`Debug` redacts it).
 #[derive(Clone)]
 pub struct MacKey(hmac::Key);
 
 impl MacKey {
-    /// A key from raw bytes, at least [`MIN_KEY_LEN`] long.
+    /// Builds a key from raw bytes of at least [`MIN_KEY_LEN`] bytes.
     pub fn new(bytes: &[u8]) -> Result<Self, MacKeyTooShort> {
         if bytes.len() < MIN_KEY_LEN {
             return Err(MacKeyTooShort { len: bytes.len() });
@@ -40,7 +31,6 @@ impl MacKey {
         out
     }
 
-    /// Checks `tag` over `data`, in constant time.
     pub(crate) fn verify(&self, data: &[u8], tag: &[u8]) -> bool {
         hmac::verify(&self.0, data, tag).is_ok()
     }
@@ -52,21 +42,13 @@ impl fmt::Debug for MacKey {
     }
 }
 
-/// A MAC key shorter than [`MIN_KEY_LEN`] was given.
+/// Error returned when a MAC key is shorter than [`MIN_KEY_LEN`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacKeyTooShort {
-    /// The length given.
+    /// Supplied key length in bytes.
     pub len: usize,
 }
 
-impl fmt::Display for MacKeyTooShort {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "a hash cache MAC key must be at least {MIN_KEY_LEN} bytes, got {}",
-            self.len
-        )
-    }
-}
-
-impl std::error::Error for MacKeyTooShort {}
+crate::impl_display_error!(MacKeyTooShort => {
+    Self { len } => "a hash cache MAC key must be at least {MIN_KEY_LEN} bytes, got {len}";
+});

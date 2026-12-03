@@ -1,31 +1,5 @@
-//! The engine the agent decides through (#42): a policy snapshot that is
-//! swapped atomically, the decision cache, the lazy fact protocol and the
-//! per-decision watchdog.
-//!
-//! An [`Engine`] holds the current [`Snapshot`]: one validated policy with
-//! its compiled [`Evaluator`]. [`Engine::load`] builds a new snapshot off
-//! the hot path and swaps it in with one atomic store (`arc-swap`). A
-//! decision that started on the old snapshot keeps it until it finishes;
-//! the next one sees the new policy. Reading the snapshot takes no lock.
-//!
-//! [`Engine::evaluate`] decides one object:
-//!
-//! 1. A cache hit returns the cached decision ([`cache`]).
-//! 2. Otherwise the evaluator decides with the facts computed so far, or
-//!    returns [`NeedFacts`] with what to compute next
-//!    ([`crate::evaluate::index`]).
-//! 3. A watchdog bounds the time spent. Mandatory denies are evaluated
-//!    first; the budget is checked after each match tree, and once it is
-//!    spent no further tree is evaluated. A mandatory deny that already
-//!    matched then decides, as always (ADR 0004). If the mandatory tier
-//!    was not finished, the object is blocked. Otherwise the decision
-//!    falls back to [`TimeoutAction`]: `block` (the default when the
-//!    object's type is enforced), or `allow_audit`. The result names the
-//!    slow rule for the `policy.eval_timeout` health event
-//!    ([`EvalTimeout`]).
-//!
-//! The engine is `Send + Sync`. Time comes from the caller ([`Clock`]), so
-//! the engine stays pure and tests can drive time.
+//! Agent decision engine (#42): atomically swapped policy [`Snapshot`], sharded
+//! [`DecisionCache`], lazy fact protocol, and per-decision watchdog.
 
 pub mod cache;
 
@@ -34,12 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 
+use crate::bundle::LoadedPolicy;
 use crate::decision::{Decision, RuleRef, TraceId};
 use crate::demand::FactSet;
 use crate::evaluate::index::Stop;
-use crate::evaluate::{BuildError, Evaluator, NeedFacts, Subject};
-use crate::mode::DeviceState;
+use crate::evaluate::{BuildError, Evaluator, NeedFacts, RequiredFacts, Subject};
+use crate::mode::{Connectivity, DeviceState, SessionKind};
 use crate::model::Mode;
+use crate::scope::{NoLibrary, ScopeLibrary};
 use crate::validate::ValidatedPolicy;
 
 pub use cache::{
@@ -47,19 +23,15 @@ pub use cache::{
 };
 
 self_cell::self_cell!(
-    /// A validated policy and the evaluator compiled from it, owned
-    /// together so a snapshot can be shared between threads and outlive
-    /// the code that loaded it.
     struct Compiled {
         owner: ValidatedPolicy,
         #[covariant]
         dependent: Evaluator,
     }
-
     impl {Debug}
 );
 
-/// One loaded policy, ready to decide.
+/// One loaded policy snapshot, ready to decide.
 #[derive(Debug)]
 pub struct Snapshot {
     compiled: Compiled,
@@ -68,43 +40,34 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Compiles a validated policy.
+    /// Compiles `policy` with no scope library.
     ///
     /// # Errors
     ///
-    /// [`BuildError`] if a match tree does not compile, which validation
-    /// rules out.
+    /// Returns [`BuildError`] if a match tree fails to compile.
     pub fn new(policy: ValidatedPolicy, generation: u64) -> Result<Self, BuildError> {
-        Self::with_library(policy, &crate::scope::NoLibrary, generation)
+        Self::with_library(policy, &NoLibrary, generation)
     }
 
-    /// Compiles a validated policy, resolving the library sets its scopes
-    /// read through `library` (#37), such as a bundle's inlined sets
-    /// ([`crate::bundle::BundleSets`]). The sets are read only while the
-    /// evaluator is built.
+    /// Compiles `policy`, resolving scope library references through `library` (#37).
     ///
     /// # Errors
     ///
-    /// [`BuildError`] if a match tree does not compile, which validation
-    /// rules out.
+    /// Returns [`BuildError`] if a match tree fails to compile.
     pub fn with_library(
         policy: ValidatedPolicy,
-        library: &dyn crate::scope::ScopeLibrary,
+        library: &dyn ScopeLibrary,
         generation: u64,
     ) -> Result<Self, BuildError> {
         let compiled = Compiled::try_new(policy, |p| Evaluator::with_library(p, library))?;
-        // Only the rules the evaluator uses: enabled rules of the rule sets
-        // the policy references.
-        let plan = {
-            let doc = compiled.borrow_owner().document();
-            KeyPlan::of(
-                doc.rule_sets
-                    .iter()
-                    .filter(|s| doc.policy.rule_sets.contains(&s.id))
-                    .flat_map(|s| &s.rules)
-                    .filter(|r| r.enabled),
-            )
-        };
+        let doc = compiled.borrow_owner().document();
+        let plan = KeyPlan::of(
+            doc.rule_sets
+                .iter()
+                .filter(|s| doc.policy.rule_sets.contains(&s.id))
+                .flat_map(|s| &s.rules)
+                .filter(|r| r.enabled),
+        );
         Ok(Self {
             compiled,
             generation,
@@ -112,41 +75,36 @@ impl Snapshot {
         })
     }
 
-    /// The evaluator.
+    /// Returns the compiled evaluator.
     #[must_use]
     pub fn evaluator(&self) -> &Evaluator<'_> {
         self.compiled.borrow_dependent()
     }
 
-    /// The validated policy.
+    /// Returns the validated policy.
     #[must_use]
     pub fn policy(&self) -> &ValidatedPolicy {
         self.compiled.borrow_owner()
     }
 
-    /// The generation: different for every snapshot an engine loads.
+    /// Returns the unique generation number assigned to this snapshot.
     #[must_use]
     pub const fn generation(&self) -> u64 {
         self.generation
     }
 }
 
-/// What a decision does when its watchdog budget runs out (#42):
-/// `on_eval_timeout`.
+/// Fallback action when a decision exhausts its watchdog budget (#42).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TimeoutAction {
-    /// Block, with the reason `eval_timeout`.
+    /// Block with reason `eval_timeout`.
     Block,
-    /// Let the object run, reported as `allowed_audit` with
-    /// `would_have_been: blocked` and the reason `eval_timeout`.
+    /// Allow as `allowed_audit` with `would_have_been: blocked` and reason `eval_timeout`.
     AllowAudit,
 }
 
 impl TimeoutAction {
-    /// The default when the object's type is decided in `mode`, before any
-    /// override session: `block` when it enforces, `allow_audit` otherwise,
-    /// since a mode that does not enforce would not have blocked either.
-    /// Whichever it is, a mandatory deny always blocks (ADR 0004).
+    /// Default timeout action for `mode`: `Block` when enforcing, `AllowAudit` otherwise.
     #[must_use]
     pub const fn default_for(mode: Mode) -> Self {
         match mode {
@@ -156,21 +114,20 @@ impl TimeoutAction {
     }
 }
 
-/// How the engine is tuned for the kind of machine it runs on (#42). Only
-/// sizes and heuristics change; decisions never do.
+/// Machine tuning profile for the engine (#42); only sizes and heuristics vary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PerfProfile {
-    /// A single-user workstation: the default.
+    /// Single-user workstation (default).
     #[default]
     Workstation,
-    /// A server: a smaller cache, and no eager hashing.
+    /// Server: smaller cache, no eager hashing.
     Server,
-    /// A multi-session host: a larger cache, shared by every session.
+    /// Multi-session host: larger, more heavily sharded cache.
     MultiSession,
 }
 
 impl PerfProfile {
-    /// The cache configuration of the profile.
+    /// Returns the default cache configuration for this profile.
     #[must_use]
     pub const fn cache(self) -> CacheConfig {
         match self {
@@ -189,10 +146,9 @@ impl PerfProfile {
         }
     }
 
-    /// Whether the agent should hash every executable when it is created,
-    /// rather than wait for the engine to ask, given the policy's needs.
+    /// Returns whether the agent should eagerly hash newly created executables.
     #[must_use]
-    pub const fn hash_eagerly(self, required: crate::evaluate::RequiredFacts) -> bool {
+    pub const fn hash_eagerly(self, required: RequiredFacts) -> bool {
         match self {
             Self::Server => false,
             Self::Workstation | Self::MultiSession => required.hash_eagerly(),
@@ -200,19 +156,16 @@ impl PerfProfile {
     }
 }
 
-/// The engine's settings.
+/// Configuration for an [`Engine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineConfig {
-    /// The tuning profile.
+    /// Tuning profile.
     pub profile: PerfProfile,
-    /// The decision cache. Defaults to the profile's.
+    /// Decision cache configuration.
     pub cache: CacheConfig,
-    /// The most time one decision may take, in microseconds. Default
-    /// 50,000 (50 ms).
+    /// Maximum time per decision in microseconds (default 50,000).
     pub budget_micros: u64,
-    /// What happens when it is exceeded. `None` means
-    /// [`TimeoutAction::default_for`] the mode the object's type is decided
-    /// in.
+    /// Override timeout action, or `None` for [`TimeoutAction::default_for`].
     pub on_timeout: Option<TimeoutAction>,
 }
 
@@ -223,7 +176,7 @@ impl Default for EngineConfig {
 }
 
 impl EngineConfig {
-    /// The defaults for a profile.
+    /// Returns the default configuration for `profile`.
     #[must_use]
     pub const fn for_profile(profile: PerfProfile) -> Self {
         Self {
@@ -235,27 +188,24 @@ impl EngineConfig {
     }
 }
 
-/// The agent's clocks, as the engine reads them.
+/// Monotonic and wall-clock trust source read by [`Engine`].
 pub trait Clock {
-    /// Monotonic microseconds since an arbitrary origin, for the watchdog
-    /// and cache expiry.
+    /// Monotonic microseconds since an arbitrary origin.
     fn monotonic_micros(&self) -> u64;
-    /// Whether wall-clock time can be trusted (#220). While it cannot,
-    /// nothing is cached, because cached schedule-dependent decisions
-    /// would rest on it.
+    /// Whether wall-clock time is trusted (#220); untrusted clocks disable caching.
     fn trusted(&self) -> bool {
         true
     }
 }
 
-/// The monotonic clock of the process.
+/// Process monotonic clock backed by `std::time::Instant`.
 #[derive(Clone, Copy, Debug)]
 pub struct SystemClock {
     origin: std::time::Instant,
 }
 
 impl SystemClock {
-    /// A clock whose origin is now.
+    /// Creates a clock anchored at the current instant.
     #[must_use]
     #[expect(
         clippy::disallowed_methods,
@@ -280,60 +230,49 @@ impl Clock for SystemClock {
     }
 }
 
-/// A decision request: the object, what has been computed, and how the
-/// result may be cached.
+/// Inputs and caching hints for one [`Engine::evaluate`] call.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
-    /// The object and its context.
+    /// Object and evaluation context.
     pub subject: Subject<'a>,
-    /// The fact classes computed so far, besides the cheap ones.
+    /// Expensive fact classes already computed by the caller.
     pub computed: FactSet,
-    /// The device's state.
+    /// Current device state.
     pub state: &'a DeviceState,
-    /// The trace ID.
+    /// Trace identifier for a fresh decision.
     pub trace_id: TraceId,
-    /// The file's identity, for the cache. `None` skips the cache.
+    /// File identity for cache lookup/storage, or `None` to bypass the cache.
     pub file: Option<FileIdentity>,
-    /// The logon session, for per-session invalidation on logoff.
+    /// Logon session ID for logoff invalidation.
     pub session: Option<u32>,
-    /// A monotonic time, in microseconds, after which a cached decision
-    /// must not be used: for example the next boundary of a schedule the
-    /// policy uses (#38).
+    /// Optional monotonic microsecond deadline after which a cached entry expires.
     pub expires_before: Option<u64>,
 }
 
-/// The name of the health event a timed-out decision raises.
+/// Health event name emitted on evaluation timeout.
 pub const EVAL_TIMEOUT_EVENT: &str = "policy.eval_timeout";
 
-/// A decision that ran out of time (#42): the payload of the
-/// [`EVAL_TIMEOUT_EVENT`] health event. Raised whenever the budget is
-/// spent, including when a mandatory deny then decides.
+/// Payload of an [`EVAL_TIMEOUT_EVENT`] health event (#42).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EvalTimeout {
-    /// The rule whose match tree was evaluated last, when the budget was
-    /// found spent: the slow one, or the last of the slow ones.
+    /// Last rule evaluated when the watchdog budget expired.
     pub slow_rule: RuleRef,
-    /// How long the decision had taken, in microseconds.
+    /// Elapsed evaluation time in microseconds.
     pub elapsed_micros: u64,
 }
 
-/// A decision, made now or shared from the cache.
+/// A decision produced now or served from the cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
-// A fresh decision is returned by value, so the decision path does not
-// allocate a box for it.
 #[allow(clippy::large_enum_variant)]
 pub enum Decided {
-    /// Made by this evaluation.
+    /// Freshly evaluated decision (returned by value to avoid boxing on the hot path).
     Fresh(Decision),
-    /// From the cache. It is the decision of the evaluation that cached
-    /// it, including that evaluation's trace ID, so an event about this
-    /// launch can link back to the full trace (#41).
+    /// Shared decision retrieved from the cache.
     Cached(Arc<Decision>),
 }
 
 impl core::ops::Deref for Decided {
     type Target = Decision;
-
     fn deref(&self) -> &Decision {
         match self {
             Self::Fresh(d) => d,
@@ -342,130 +281,118 @@ impl core::ops::Deref for Decided {
     }
 }
 
-/// The result of one [`Engine::evaluate`].
+/// Result of one [`Engine::evaluate`] call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Decided. `None` when the device is disabled.
+    /// Decision produced, or `None` when the device is disabled.
     Decided(Option<Decided>),
-    /// More facts are needed.
+    /// Additional fact classes must be computed before deciding.
     NeedFacts(NeedFacts),
-    /// The budget ran out; `decision` is the fallback.
+    /// Watchdog budget expired; carries the fallback decision and health event.
     TimedOut {
-        /// The fallback decision.
+        /// Fallback decision.
         decision: Decision,
-        /// The health event to raise.
+        /// Health event payload.
         event: EvalTimeout,
     },
 }
 
-/// The engine.
+/// Thread-safe decision engine holding the active policy snapshot and decision cache.
 #[derive(Debug)]
 pub struct Engine {
     current: ArcSwap<Snapshot>,
     cache: DecisionCache,
     config: EngineConfig,
     next_generation: AtomicU64,
-    /// The key of the subject, context and object key hashes, chosen when
-    /// the engine starts.
-    seed: cache::KeySeed,
+    seed: KeySeed,
 }
 
 impl Engine {
-    /// An engine that decides with `policy`.
-    ///
-    /// # Errors
-    ///
-    /// [`BuildError`] if a match tree does not compile, which validation
-    /// rules out.
-    pub fn new(policy: ValidatedPolicy, config: EngineConfig) -> Result<Self, BuildError> {
-        let snapshot = Snapshot::new(policy, 1)?;
-        let seed = cache::KeySeed::new();
-        Ok(Self {
-            current: ArcSwap::from_pointee(snapshot),
-            cache: DecisionCache::new(config.cache),
-            config,
-            next_generation: AtomicU64::new(2),
-            seed,
-        })
-    }
-
-    /// Compiles `policy` and makes it current. Decisions already running
-    /// finish on the old snapshot; the cache is purged, and its keys name
-    /// the generation, so no decision of the old policy is ever returned
-    /// for the new one.
-    ///
-    /// # Errors
-    ///
-    /// [`BuildError`] if a match tree does not compile; the current policy
-    /// stays.
-    pub fn load(&self, policy: ValidatedPolicy) -> Result<(), BuildError> {
-        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let snapshot = Snapshot::new(policy, generation)?;
-        self.current.store(Arc::new(snapshot));
-        self.cache.retain_generation(generation);
-        Ok(())
-    }
-
-    /// Makes a policy loaded from a bundle ([`crate::bundle::load()`])
-    /// current, as [`load`](Self::load) does: its indexes are already
-    /// built, so this only swaps it in and purges the cache.
-    pub fn install(&self, loaded: crate::bundle::LoadedPolicy) {
-        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let mut snapshot = loaded.into_snapshot();
-        snapshot.generation = generation;
-        self.current.store(Arc::new(snapshot));
-        self.cache.retain_generation(generation);
-    }
-
-    /// An engine that decides with a policy loaded from a bundle.
-    #[must_use]
-    pub fn from_loaded(loaded: crate::bundle::LoadedPolicy, config: EngineConfig) -> Self {
-        let mut snapshot = loaded.into_snapshot();
-        snapshot.generation = 1;
+    fn from_snapshot(snapshot: Snapshot, config: EngineConfig) -> Self {
         Self {
             current: ArcSwap::from_pointee(snapshot),
             cache: DecisionCache::new(config.cache),
             config,
             next_generation: AtomicU64::new(2),
-            seed: cache::KeySeed::new(),
+            seed: KeySeed::new(),
         }
     }
 
-    /// The current snapshot. Holding it keeps that policy alive.
+    fn swap(&self, snapshot: Snapshot) {
+        let generation = snapshot.generation;
+        self.current.store(Arc::new(snapshot));
+        self.cache.retain_generation(generation);
+    }
+
+    /// Creates an engine evaluating `policy` with `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError`] if a match tree fails to compile.
+    pub fn new(policy: ValidatedPolicy, config: EngineConfig) -> Result<Self, BuildError> {
+        Ok(Self::from_snapshot(Snapshot::new(policy, 1)?, config))
+    }
+
+    /// Compiles `policy`, swaps it in atomically, and purges stale cache entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError`] if a match tree fails to compile, leaving the current policy active.
+    pub fn load(&self, policy: ValidatedPolicy) -> Result<(), BuildError> {
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        self.swap(Snapshot::new(policy, generation)?);
+        Ok(())
+    }
+
+    /// Swaps in a precompiled bundle policy and purges stale cache entries.
+    pub fn install(&self, loaded: LoadedPolicy) {
+        let mut snapshot = loaded.into_snapshot();
+        snapshot.generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        self.swap(snapshot);
+    }
+
+    /// Creates an engine from a precompiled bundle policy.
+    #[must_use]
+    pub fn from_loaded(loaded: LoadedPolicy, config: EngineConfig) -> Self {
+        let mut snapshot = loaded.into_snapshot();
+        snapshot.generation = 1;
+        Self::from_snapshot(snapshot, config)
+    }
+
+    /// Returns a strong handle to the active policy snapshot.
     #[must_use]
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.current.load_full()
     }
 
-    /// The cache's counters.
+    /// Returns current cache statistics.
     #[must_use]
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
     }
 
-    /// The engine's settings.
+    /// Returns the engine configuration.
     #[must_use]
     pub const fn config(&self) -> &EngineConfig {
         &self.config
     }
 
-    /// Forgets every cached decision about a file that was written,
-    /// renamed or deleted.
+    /// Invalidates all cached decisions for `(volume_serial, file_id)`.
     pub fn invalidate_file(&self, volume_serial: u64, file_id: u128) {
         self.cache.invalidate_file(volume_serial, file_id);
     }
 
-    /// Forgets every cached decision made in a logon session that ended.
+    /// Invalidates all cached decisions made in logon `session`.
     pub fn invalidate_session(&self, session: u32) {
         self.cache.invalidate_session(session);
     }
 
-    /// Forgets every cached decision.
+    /// Removes all entries from the decision cache.
     pub fn purge_cache(&self) {
         self.cache.purge();
     }
 
-    /// Decides one object. See the module documentation.
+    /// Evaluates `request` using the active snapshot, decision cache, and watchdog.
     pub fn evaluate(&self, request: &Request<'_>, clock: &dyn Clock) -> Outcome {
         let start = clock.monotonic_micros();
         let guard = self.current.load();
@@ -483,7 +410,7 @@ impl Engine {
                 .plan
                 .context_key(request.subject.context, &self.seed)
                 ^ state_key(request.state),
-            object: cache::object_key(request.subject.facts, request.subject.variables, &self.seed),
+            object: object_key(request.subject.facts, request.subject.variables, &self.seed),
             policy: snapshot.generation,
         });
         let ttl = u64::from(policy.settings.decision_cache_ttl_secs);
@@ -512,11 +439,7 @@ impl Engine {
                     if let Some(deadline) = request.expires_before {
                         expires = expires.min(deadline);
                     }
-                    // A deadline that has already passed: nothing to keep.
                     if expires > clock.monotonic_micros() {
-                        // The caller gets the decision as made now: only a
-                        // later hit is `Cached` (#41 records the trace of a
-                        // fresh decision, and links hits back to it).
                         self.cache.insert(
                             key,
                             Arc::new(decision.clone()),
@@ -529,9 +452,7 @@ impl Engine {
             }
             Err(Stop::Need(need)) => Outcome::NeedFacts(need),
             Err(Stop::Timeout(timeout)) => {
-                let elapsed = clock.monotonic_micros().saturating_sub(start);
-                // The mode the object's type is decided in, before any
-                // override session.
+                let elapsed_micros = clock.monotonic_micros().saturating_sub(start);
                 let mode = crate::mode::object_mode(
                     policy,
                     &DeviceState {
@@ -554,7 +475,7 @@ impl Engine {
                     decision,
                     event: EvalTimeout {
                         slow_rule: timeout.slow_rule,
-                        elapsed_micros: elapsed,
+                        elapsed_micros,
                     },
                 }
             }
@@ -562,8 +483,6 @@ impl Engine {
     }
 }
 
-/// A key for the device state, folded into the context key: a decision is
-/// only reused in the state it was made in.
 fn state_key(state: &DeviceState) -> u64 {
     let mode = match state.mode {
         Mode::Disabled => 0u64,
@@ -573,13 +492,13 @@ fn state_key(state: &DeviceState) -> u64 {
         Mode::Enforce => 4,
     };
     let connected = match state.connectivity {
-        crate::mode::Connectivity::Connected => 0u64,
-        crate::mode::Connectivity::Disconnected => 1,
+        Connectivity::Connected => 0u64,
+        Connectivity::Disconnected => 1,
     };
     let session = match state.session {
         None => 0u64,
-        Some(crate::mode::SessionKind::Audit) => 1,
-        Some(crate::mode::SessionKind::FullBypass) => 2,
+        Some(SessionKind::Audit) => 1,
+        Some(SessionKind::FullBypass) => 2,
     };
     (mode | connected << 3 | session << 4 | u64::from(state.lockdown) << 6)
         .wrapping_mul(0x9e37_79b9_7f4a_7c15)

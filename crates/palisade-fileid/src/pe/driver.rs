@@ -1,15 +1,4 @@
 //! Kernel driver detection (#45).
-//!
-//! No single field marks a kernel-mode driver, so [`classify`] combines the
-//! signals the loader and driver tooling leave. An image is a kernel
-//! driver when its subsystem is `NATIVE` **and** it has a kernel signal:
-//! it imports a kernel-mode module, it has an `INIT` section, or it sets
-//! `IMAGE_FILE_SYSTEM`. Native user-mode programs (session and boot-time
-//! tools) are also `NATIVE`, but they import only `ntdll.dll`, so the
-//! subsystem alone is not enough. A non-native image is never classed as
-//! a driver, whatever it imports.
-//!
-//! The reasons are returned too, so a report can say why.
 
 #![forbid(unsafe_code)]
 
@@ -17,8 +6,7 @@ use super::Section;
 use super::imports::ImportInfo;
 use super::types::{FileCharacteristics, Subsystem};
 
-/// Modules only kernel-mode code imports. Compared ASCII
-/// case-insensitively.
+/// Kernel-mode modules compared ASCII case-insensitively.
 pub const KERNEL_MODULES: [&str; 7] = [
     "ntoskrnl.exe",
     "hal.dll",
@@ -37,7 +25,7 @@ pub enum DriverSignal {
     NativeSubsystem,
     /// It imports this kernel-mode module (lowercase).
     ImportsKernelModule(String),
-    /// It has an `INIT` section (discarded after driver initialisation).
+    /// It has an `INIT` section.
     InitSection,
     /// `IMAGE_FILE_SYSTEM` is set.
     SystemFile,
@@ -52,8 +40,7 @@ pub struct DriverClass {
     pub signals: Vec<DriverSignal>,
 }
 
-/// Classifies an image from its subsystem, characteristics, sections and
-/// imports. `imports` is `None` when the image has no import table.
+/// Classifies an image from its subsystem, characteristics, sections and imports.
 #[must_use]
 pub fn classify(
     subsystem: Subsystem,

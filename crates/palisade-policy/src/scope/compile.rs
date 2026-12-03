@@ -21,28 +21,18 @@ use super::{
     Dimension, ScopeEvaluation, ScopeFailure, ScopeLevel, ScopeLibrary, ScopeNote, ScopeNotes,
 };
 
-/// How a rule reads facts that have a safer and a less safe reading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bias {
-    /// The rule lets an object run, trusts it or excludes it: read facts so
-    /// that it applies less.
     Permissive,
-    /// The rule denies or audits: read facts so that it applies more.
     Restrictive,
 }
 
-/// What compiling a scope needs from the policy.
 #[derive(Clone, Copy)]
 pub(crate) struct Env<'a> {
     pub(crate) library: &'a dyn ScopeLibrary,
     pub(crate) basis: TimeZoneBasis,
 }
 
-/// A scope ready to evaluate.
-///
-/// Compiling never fails: an entry that does not compile, which validation
-/// rules out, and a library set that cannot be resolved evaluate to
-/// `Unknown`, so they never let a rule allow.
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledScope {
     dims: Vec<Dim>,
@@ -62,7 +52,6 @@ enum Dim {
         types: Vec<SessionType>,
         client: Option<Client>,
     },
-    /// `None` when the schedule set could not be resolved.
     Schedule(Option<CompiledSchedule>),
 }
 
@@ -91,21 +80,16 @@ impl<T> Lists<T> {
             exclude: list.exclude.iter().map(&f).collect(),
         }
     }
-
-    /// `include AND NOT exclude`, where an empty `include` is `Match`.
     fn eval(&self, mut test: impl FnMut(&T) -> Tri) -> Tri {
         let include = if self.include.is_empty() {
             Tri::Match
         } else {
             any(self.include.iter().map(&mut test))
         };
-        let exclude = any(self.exclude.iter().map(&mut test));
-        include.and(exclude.not())
+        include.and(any(self.exclude.iter().map(&mut test)).not())
     }
 }
 
-/// Kleene OR over every item, without stopping early, so every note is
-/// gathered.
 fn any(items: impl Iterator<Item = Tri>) -> Tri {
     items.fold(Tri::NoMatch, Tri::or)
 }
@@ -154,15 +138,12 @@ enum Net {
 
 #[derive(Clone, Debug)]
 struct Client {
-    /// `None` for a pattern that did not compile, which is unknown.
     hostname: Vec<Option<Wildcard>>,
     ip: Vec<Option<IpRange>>,
     sets: Vec<LibraryId>,
 }
 
 impl CompiledScope {
-    /// Compiles a scope. `group_cache_max_age_secs` is the policy's
-    /// staleness limit for cached group memberships.
     pub(crate) fn compile(scope: &Scope, env: Env<'_>, group_cache_max_age_secs: u32) -> Self {
         let mut dims = Vec::new();
         if let Some(p) = &scope.principals {
@@ -201,8 +182,6 @@ impl CompiledScope {
         }
     }
 
-    /// A scope that matches when every network test matches: a location
-    /// profile.
     pub(crate) fn all_of_network(tests: &[NetworkRef], env: Env<'_>) -> Self {
         Self {
             dims: tests
@@ -237,8 +216,6 @@ impl CompiledScope {
         })
     }
 
-    /// Evaluates the scope on its own, and names the dimension that failed
-    /// when one decided alone. See [`eval_chain`].
     pub(crate) fn eval(
         &self,
         ctx: &EvaluationContext,
@@ -250,25 +227,19 @@ impl CompiledScope {
         (e.result, e.failure.and_then(|f| f.dimension))
     }
 
-    /// Whether the scope tests principals against a token that holds a
-    /// deny-only group, which has two readings.
     fn reads_deny_only(&self, ctx: &EvaluationContext) -> bool {
         self.dims.iter().any(|d| matches!(d, Dim::Principals(_)))
             && self.token(ctx).is_some_and(Token::has_deny_only)
     }
 
-    /// The token `principals` tests.
     fn token<'c>(&self, ctx: &'c EvaluationContext) -> Option<&'c Token> {
-        let facts = &ctx.scope;
         match self.subject {
-            ScopeSubject::ProcessUser => facts.process_token.as_ref(),
-            ScopeSubject::SessionUser => facts.session_token.as_ref(),
-            ScopeSubject::ParentProcessUser => facts.parent_token.as_ref(),
+            ScopeSubject::ProcessUser => ctx.scope.process_token.as_ref(),
+            ScopeSubject::SessionUser => ctx.scope.session_token.as_ref(),
+            ScopeSubject::ParentProcessUser => ctx.scope.parent_token.as_ref(),
         }
     }
 
-    /// Evaluates the scope with deny-only groups read as membership
-    /// (`member`) or not.
     fn eval_as(
         &self,
         ctx: &EvaluationContext,
@@ -302,9 +273,6 @@ impl CompiledScope {
         (result, if named { failed } else { None })
     }
 
-    /// The schedule whose closing ends the scope's match: only a scope
-    /// with `combine: all` and no `negate`, where the rule applies only
-    /// while the schedule is active.
     pub(crate) fn closing_schedule(&self) -> Option<&CompiledSchedule> {
         if self.combine == Combine::All && !self.negate {
             self.schedule()
@@ -325,11 +293,9 @@ impl CompiledScope {
         match dim {
             Dim::Principals(lists) => {
                 let token = self.token(ctx);
-                lists.eval(|p| {
-                    let Some(token) = token else {
-                        return missing(notes);
-                    };
-                    self.principal(p, token, ctx, member, notes)
+                lists.eval(|p| match token {
+                    Some(token) => self.principal(p, token, ctx, member, notes),
+                    None => missing(notes),
                 })
             }
             Dim::Devices(lists) => lists.eval(|d| self.device_eval(d, ctx, notes)),
@@ -338,15 +304,13 @@ impl CompiledScope {
                 let types = if types.is_empty() {
                     Tri::Match
                 } else {
-                    match ctx.session.session_type {
-                        Some(t) => Tri::from_bool(types.contains(&t)),
-                        None => missing(notes),
-                    }
+                    check_opt(ctx.session.session_type, notes, |t| types.contains(&t))
                 };
-                let client = client
-                    .as_ref()
-                    .map_or(Tri::Match, |c| client_eval(c, ctx, notes));
-                types.and(client)
+                types.and(
+                    client
+                        .as_ref()
+                        .map_or(Tri::Match, |c| client_eval(c, ctx, notes)),
+                )
             }
             Dim::Schedule(Some(schedule)) => {
                 let (r, n) = schedule.eval(&ctx.scope, positive, bias);
@@ -372,8 +336,6 @@ impl CompiledScope {
             Ok(Held::Yes) => Tri::Match,
             Ok(Held::No) => Tri::NoMatch,
             Ok(Held::DenyOnly) => {
-                // Read one way for the whole chain in this pass; the chain
-                // is evaluated both ways ([`eval_chain`]).
                 notes.insert(ScopeNote::DenyOnlyGroup);
                 Tri::from_bool(member)
             }
@@ -390,25 +352,19 @@ impl CompiledScope {
             ),
             Principal::LocalGroup(name) => match &ctx.scope.local_groups {
                 None => missing(notes),
-                Some(groups) => {
-                    let mut result = Tri::NoMatch;
-                    for g in groups.iter().filter(|g| text::group_name(&g.name) == *name) {
-                        result = result.or(match normalize_sid(&g.sid) {
-                            Some(sid) => held(token.holds(&sid), notes),
-                            None => malformed(notes),
-                        });
-                    }
-                    result
-                }
+                Some(groups) => any(groups
+                    .iter()
+                    .filter(|g| text::group_name(&g.name) == *name)
+                    .map(|g| match normalize_sid(&g.sid) {
+                        Some(sid) => held(token.holds(&sid), notes),
+                        None => malformed(notes),
+                    })),
             },
             Principal::Cloud { .. } if ctx.scope.offline_user_groups_absent => Tri::NoMatch,
             Principal::Cloud { tenant, object } => {
                 self.cached(token.cloud_groups(), Some(tenant), object, ctx, notes)
             }
-            Principal::Pattern(w) => match token.account_name() {
-                Some(name) => Tri::from_bool(w.matches(name)),
-                None => missing(notes),
-            },
+            Principal::Pattern(w) => check_opt(token.account_name(), notes, |name| w.matches(name)),
             Principal::Set { sids, objects } => {
                 let by_sid = if sids.is_empty() {
                     Tri::NoMatch
@@ -422,10 +378,9 @@ impl CompiledScope {
                     return by_sid;
                 }
                 let by_object = match self.fresh(token.cloud_groups(), ctx, notes) {
-                    Ok(cache) => match cache.contains_any(objects) {
-                        Some(found) => Tri::from_bool(found),
-                        None => malformed(notes),
-                    },
+                    Ok(cache) => cache
+                        .contains_any(objects)
+                        .map_or_else(|| malformed(notes), Tri::from_bool),
                     Err(t) => t,
                 };
                 by_sid.or(by_object)
@@ -438,8 +393,6 @@ impl CompiledScope {
         }
     }
 
-    /// Cached cloud-directory membership: `Unknown` when the cache is
-    /// missing, stale, from the future, or the clock is not trusted.
     fn cached(
         &self,
         cache: Option<&CachedGroups>,
@@ -449,15 +402,13 @@ impl CompiledScope {
         notes: &mut ScopeNotes,
     ) -> Tri {
         match self.fresh(cache, ctx, notes) {
-            Ok(cache) => match cache.contains(tenant, object) {
-                Some(found) => Tri::from_bool(found),
-                None => malformed(notes),
-            },
+            Ok(cache) => cache
+                .contains(tenant, object)
+                .map_or_else(|| malformed(notes), Tri::from_bool),
             Err(t) => t,
         }
     }
 
-    /// The cache, if it is present and fresh; otherwise the result to use.
     fn fresh<'c>(
         &self,
         cache: Option<&'c CachedGroups>,
@@ -479,18 +430,65 @@ impl CompiledScope {
         }
         Ok(cache)
     }
+
+    fn device_eval(&self, d: &Device, ctx: &EvaluationContext, notes: &mut ScopeNotes) -> Tri {
+        let dev = &ctx.device;
+        match d {
+            Device::Id(id) => check_opt(ctx.scope.device_id, notes, |own| own == *id),
+            Device::Hostname(w) => {
+                let names = [dev.hostname.as_deref(), dev.fqdn.as_deref()];
+                if names.iter().all(Option::is_none) {
+                    return missing(notes);
+                }
+                let r = any(names
+                    .iter()
+                    .map(|n| n.map_or(Tri::Unknown, |n| Tri::from_bool(w.matches(n)))));
+                if r == Tri::Unknown {
+                    notes.insert(ScopeNote::FactMissing);
+                }
+                r
+            }
+            Device::Set(id) => check_opt(ctx.scope.device_sets.as_ref(), notes, |s| s.contains(id)),
+            Device::Group(g) => match &dev.groups {
+                Some(groups) => {
+                    let mut malformed_seen = false;
+                    for fact in groups {
+                        match normalize_principal(fact) {
+                            Some(f) if f == *g => return Tri::Match,
+                            Some(_) => {}
+                            None => malformed_seen = true,
+                        }
+                    }
+                    if malformed_seen {
+                        malformed(notes)
+                    } else {
+                        Tri::NoMatch
+                    }
+                }
+                None => missing(notes),
+            },
+            Device::Cloud { tenant, object } => self.cached(
+                ctx.scope.device_cloud_groups.as_ref(),
+                Some(tenant),
+                object,
+                ctx,
+                notes,
+            ),
+            Device::Ou { dn, sub } => match dev.dn.as_deref() {
+                Some(fact) => text::dn(fact).map_or_else(
+                    || malformed(notes),
+                    |o| Tri::from_bool(text::in_ou(&o, dn, *sub)),
+                ),
+                None => missing(notes),
+            },
+            Device::Tag(t) => check_opt(dev.tags.as_ref(), notes, |tags| {
+                tags.iter().any(|x| text::group_name(x) == *t)
+            }),
+            Device::Invalid => malformed(notes),
+        }
+    }
 }
 
-/// Evaluates the scopes on the way to one rule: their `AND`, the notes
-/// they gathered, and the first one that did not match.
-///
-/// A deny-only group of a filtered token has two readings: as membership
-/// and as none. When a scope on the chain tests one, the chain is
-/// evaluated both ways and the reading that makes the rule apply less is
-/// taken for a permitting rule, and the one that makes it apply more for a
-/// restricting rule. Each reading is a consistent set of facts, so every
-/// property of one reading (an `exclude` that holds the `include` never
-/// matches; a scope only narrows) holds for the result.
 pub(crate) fn eval_chain(
     chain: &[(ScopeLevel, Arc<CompiledScope>)],
     ctx: &EvaluationContext,
@@ -506,9 +504,7 @@ fn eval_scopes(
     bias: Bias,
 ) -> ScopeEvaluation {
     let pass = |member: bool| {
-        let mut notes = ScopeNotes::default();
-        let mut result = Tri::Match;
-        let mut failure = None;
+        let (mut notes, mut result, mut failure) = (ScopeNotes::default(), Tri::Match, None);
         for (level, scope) in chain {
             let (r, dimension) = scope.eval_as(ctx, bias, member, &mut notes);
             if r == Tri::NoMatch && failure.is_none() {
@@ -536,34 +532,35 @@ fn eval_scopes(
     let member = pass(true);
     let mut notes = absent.notes;
     notes.extend(member.notes);
-    let member_lower = super::rank(member.result) < super::rank(absent.result);
-    let mut chosen = match (bias, member_lower) {
-        (Bias::Permissive, true) | (Bias::Restrictive, false) => member,
-        (Bias::Permissive, false) | (Bias::Restrictive, true) => absent,
+    let mut chosen = if member.result != absent.result
+        && (super::rank(member.result) < super::rank(absent.result)) == (bias == Bias::Permissive)
+    {
+        member
+    } else {
+        absent
     };
-    // Equal results: either reading, deterministically.
-    if member.result == absent.result {
-        chosen = absent;
-    }
     chosen.notes = notes;
     chosen
 }
 
+fn check_opt<T>(opt: Option<T>, notes: &mut ScopeNotes, f: impl FnOnce(T) -> bool) -> Tri {
+    match opt {
+        Some(v) => Tri::from_bool(f(v)),
+        None => missing(notes),
+    }
+}
 fn missing(notes: &mut ScopeNotes) -> Tri {
     notes.insert(ScopeNote::FactMissing);
     Tri::Unknown
 }
-
 fn malformed(notes: &mut ScopeNotes) -> Tri {
     notes.insert(ScopeNote::FactMalformed);
     Tri::Unknown
 }
 
-/// Whether a canonical SID is a domain's Domain Controllers group:
-/// `S-1-5-21-a-b-c-516`.
 fn is_domain_controllers(sid: &str) -> bool {
-    let parts: Vec<&str> = sid.split('-').collect();
-    parts.len() == 8 && parts[..4] == ["S", "1", "5", "21"] && parts[7] == "516"
+    sid.strip_prefix("S-1-5-21-")
+        .is_some_and(|rest| rest.ends_with("-516") && rest.matches('-').count() == 3)
 }
 
 fn principal(r: &PrincipalRef, env: Env<'_>) -> Principal {
@@ -574,31 +571,26 @@ fn principal(r: &PrincipalRef, env: Env<'_>) -> Principal {
         PrincipalRef::WellKnown(w) => Principal::Sid(w.sid().to_owned()),
         PrincipalRef::LocalGroup(name) => Principal::LocalGroup(text::group_name(name)),
         PrincipalRef::DirectoryGroup(g) => sid(&g.sid),
-        PrincipalRef::CloudGroup(c) => {
-            match (
-                normalize_object_id(&c.tenant_id),
-                normalize_object_id(&c.object_id),
-            ) {
-                (Some(tenant), Some(object)) => Principal::Cloud { tenant, object },
-                _ => Principal::Invalid,
-            }
-        }
+        PrincipalRef::CloudGroup(c) => match (
+            normalize_object_id(&c.tenant_id),
+            normalize_object_id(&c.object_id),
+        ) {
+            (Some(tenant), Some(object)) => Principal::Cloud { tenant, object },
+            _ => Principal::Invalid,
+        },
         PrincipalRef::UserPattern(p) => {
             Wildcard::new(p, false).map_or(Principal::Invalid, Principal::Pattern)
         }
         PrincipalRef::PrincipalSet(set) => match env.library.principal_set(set) {
             None => Principal::Unresolved,
             Some(members) => {
-                let mut sids = Vec::new();
-                let mut objects = Vec::new();
+                let (mut sids, mut objects) = (Vec::new(), Vec::new());
                 for m in &members {
                     if let Some(s) = normalize_sid(m) {
                         sids.push(s);
                     } else if let Some(o) = normalize_object_id(m) {
                         objects.push(o);
                     } else {
-                        // A member that is neither can never be matched,
-                        // so the set cannot say who is not in it.
                         return Principal::Invalid;
                     }
                 }
@@ -622,15 +614,13 @@ fn device(r: &DeviceRef) -> Device {
         DeviceRef::DirectoryComputerGroup(s) => {
             normalize_sid(s).map_or(Device::Invalid, Device::Group)
         }
-        DeviceRef::CloudDeviceGroup(c) => {
-            match (
-                normalize_object_id(&c.tenant_id),
-                normalize_object_id(&c.object_id),
-            ) {
-                (Some(tenant), Some(object)) => Device::Cloud { tenant, object },
-                _ => Device::Invalid,
-            }
-        }
+        DeviceRef::CloudDeviceGroup(c) => match (
+            normalize_object_id(&c.tenant_id),
+            normalize_object_id(&c.object_id),
+        ) {
+            (Some(tenant), Some(object)) => Device::Cloud { tenant, object },
+            _ => Device::Invalid,
+        },
         DeviceRef::Ou(ou) => match text::plain(&ou.dn).ok().and_then(|()| text::dn(&ou.dn)) {
             Some(dn) => Device::Ou {
                 dn,
@@ -638,76 +628,8 @@ fn device(r: &DeviceRef) -> Device {
             },
             None => Device::Invalid,
         },
-        DeviceRef::Tag(t) => match text::plain(t) {
-            Ok(()) => Device::Tag(text::group_name(t)),
-            Err(_) => Device::Invalid,
-        },
-    }
-}
-
-impl CompiledScope {
-    fn device_eval(&self, d: &Device, ctx: &EvaluationContext, notes: &mut ScopeNotes) -> Tri {
-        let dev = &ctx.device;
-        match d {
-            Device::Id(id) => match ctx.scope.device_id {
-                Some(own) => Tri::from_bool(own == *id),
-                None => missing(notes),
-            },
-            Device::Hostname(w) => {
-                let names = [dev.hostname.as_deref(), dev.fqdn.as_deref()];
-                if names.iter().all(Option::is_none) {
-                    return missing(notes);
-                }
-                let r = any(names.iter().map(|n| match n {
-                    Some(n) => Tri::from_bool(w.matches(n)),
-                    None => Tri::Unknown,
-                }));
-                if r == Tri::Unknown {
-                    notes.insert(ScopeNote::FactMissing);
-                }
-                r
-            }
-            Device::Set(id) => match &ctx.scope.device_sets {
-                Some(sets) => Tri::from_bool(sets.contains(id)),
-                None => missing(notes),
-            },
-            Device::Group(g) => match &dev.groups {
-                Some(groups) => {
-                    let mut malformed_seen = false;
-                    for fact in groups {
-                        match normalize_principal(fact) {
-                            Some(f) if f == *g => return Tri::Match,
-                            Some(_) => {}
-                            None => malformed_seen = true,
-                        }
-                    }
-                    if malformed_seen {
-                        malformed(notes)
-                    } else {
-                        Tri::NoMatch
-                    }
-                }
-                None => missing(notes),
-            },
-            Device::Cloud { tenant, object } => self.cached(
-                ctx.scope.device_cloud_groups.as_ref(),
-                Some(tenant),
-                object,
-                ctx,
-                notes,
-            ),
-            Device::Ou { dn, sub } => match dev.dn.as_deref() {
-                Some(fact) => match text::dn(fact) {
-                    Some(object) => Tri::from_bool(text::in_ou(&object, dn, *sub)),
-                    None => malformed(notes),
-                },
-                None => missing(notes),
-            },
-            Device::Tag(t) => match &dev.tags {
-                Some(tags) => Tri::from_bool(tags.iter().any(|x| text::group_name(x) == *t)),
-                None => missing(notes),
-            },
-            Device::Invalid => malformed(notes),
+        DeviceRef::Tag(t) => {
+            text::plain(t).map_or(Device::Invalid, |()| Device::Tag(text::group_name(t)))
         }
     }
 }
@@ -727,7 +649,6 @@ fn net(r: &NetworkRef, env: Env<'_>) -> Net {
     }
 }
 
-/// A network set entry: an address block or range, or a DNS suffix.
 fn set_entry(entry: &str) -> Net {
     if let Ok(r) = IpRange::block_or_range(entry) {
         Net::Range(r)
@@ -741,26 +662,17 @@ fn set_entry(entry: &str) -> Net {
 fn net_eval(n: &Net, ctx: &EvaluationContext, notes: &mut ScopeNotes) -> Tri {
     let net = &ctx.network;
     match n {
-        Net::Range(r) => match &net.addresses {
-            Some(a) => Tri::from_bool(a.iter().any(|ip| r.contains(*ip))),
-            None => missing(notes),
-        },
-        Net::Suffix(s) => match &net.dns_suffixes {
-            Some(d) => Tri::from_bool(d.iter().any(|x| text::dns_within(x, s))),
-            None => missing(notes),
-        },
-        Net::Mac(m) => match &net.gateway_macs {
-            Some(g) => Tri::from_bool(g.contains(m)),
-            None => missing(notes),
-        },
-        Net::Reachable(b) => match net.server_reachable {
-            Some(r) => Tri::from_bool(r == *b),
-            None => missing(notes),
-        },
-        Net::Location(name) => match &net.locations {
-            Some(l) => Tri::from_bool(l.iter().any(|x| text::group_name(x) == *name)),
-            None => missing(notes),
-        },
+        Net::Range(r) => check_opt(net.addresses.as_ref(), notes, |a| {
+            a.iter().any(|ip| r.contains(*ip))
+        }),
+        Net::Suffix(s) => check_opt(net.dns_suffixes.as_ref(), notes, |d| {
+            d.iter().any(|x| text::dns_within(x, s))
+        }),
+        Net::Mac(m) => check_opt(net.gateway_macs.as_ref(), notes, |g| g.contains(m)),
+        Net::Reachable(b) => check_opt(net.server_reachable, notes, |r| r == *b),
+        Net::Location(name) => check_opt(net.locations.as_ref(), notes, |l| {
+            l.iter().any(|x| text::group_name(x) == *name)
+        }),
         Net::Set(entries) => any(entries.iter().map(|e| net_eval(e, ctx, notes))),
         Net::Unresolved => {
             notes.insert(ScopeNote::SetUnresolved);
@@ -786,33 +698,36 @@ fn client(c: &ClientFilter) -> Client {
     }
 }
 
-/// Every list that is set must match; each matches when any entry does.
+fn check_any_opt<T, P>(
+    patterns: &[Option<P>],
+    fact: Option<T>,
+    notes: &mut ScopeNotes,
+    mut pred: impl FnMut(&P, &T) -> bool,
+) -> Tri {
+    if patterns.is_empty() {
+        return Tri::Match;
+    }
+    match fact {
+        Some(v) => any(patterns.iter().map(|p| match p {
+            Some(p) => Tri::from_bool(pred(p, &v)),
+            None => malformed(notes),
+        })),
+        None => missing(notes),
+    }
+}
+
 fn client_eval(c: &Client, ctx: &EvaluationContext, notes: &mut ScopeNotes) -> Tri {
     let s = &ctx.session;
-    let mut result = Tri::Match;
-    if !c.hostname.is_empty() {
-        result = result.and(match s.client_hostname.as_deref() {
-            Some(h) => any(c.hostname.iter().map(|w| match w {
-                Some(w) => Tri::from_bool(w.matches(h)),
-                None => malformed(notes),
-            })),
-            None => missing(notes),
-        });
-    }
-    if !c.ip.is_empty() {
-        result = result.and(match s.client_ip {
-            Some(ip) => any(c.ip.iter().map(|r| match r {
-                Some(r) => Tri::from_bool(r.contains(ip)),
-                None => malformed(notes),
-            })),
-            None => missing(notes),
-        });
-    }
-    if !c.sets.is_empty() {
-        result = result.and(match &ctx.scope.client_device_sets {
-            Some(sets) => Tri::from_bool(c.sets.iter().any(|x| sets.contains(x))),
-            None => missing(notes),
-        });
-    }
-    result
+    let host = check_any_opt(&c.hostname, s.client_hostname.as_deref(), notes, |w, h| {
+        w.matches(h)
+    });
+    let ip = check_any_opt(&c.ip, s.client_ip, notes, |r, ip| r.contains(*ip));
+    let sets = if c.sets.is_empty() {
+        Tri::Match
+    } else {
+        check_opt(ctx.scope.client_device_sets.as_ref(), notes, |sets| {
+            c.sets.iter().any(|x| sets.contains(x))
+        })
+    };
+    host.and(ip).and(sets)
 }

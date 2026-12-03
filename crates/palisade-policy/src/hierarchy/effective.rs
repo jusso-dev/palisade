@@ -1,7 +1,6 @@
-//! Computing the effective policy of a device (#37). The semantics are in
-//! the [module documentation](super).
+//! Computing the effective policy of a device (#37). See the [module documentation](super).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -12,14 +11,16 @@ use super::{
     Builtin, HierarchyCode, HierarchyError, LevelOrder, Membership, ModeMerge, NodeId, NodeKind,
     herr,
 };
-use crate::library::{LibraryContent, LibraryId, Version};
+use crate::library::{LibraryContent, LibraryId, Pin, Version};
 use crate::mode::strictness;
 use crate::model::{
-    Action, ControlLevel, EnforcementOverride, Metadata, Mode, ModeOptions, ObjectType, Policy,
-    PolicyDocument, PolicyId, PolicySettings, PrecedenceModel, PrecedenceOptions, RuleId, RuleSet,
-    RuleSetId, RuleSetKind,
+    Action, ControlLevel, EnforcementOverride, GovernanceSettings, ImplicitBaselineOnEnforce,
+    Metadata, Mode, ModeOptions, ObjectType, PerfExclusions, PerfSettings, Policy, PolicyDocument,
+    PolicyId, PolicySettings, PrecedenceModel, PrecedenceOptions, RuleId, RuleSet, RuleSetId,
+    RuleSetKind, UnknownPolicy,
 };
 use crate::schema;
+use crate::scope::{LocationProfile, NetworkRef, OnWindowClose, RuleSetScope, Scope};
 use crate::validate::{Severity, ValidatedPolicy};
 
 /// Whether the device is managed.
@@ -28,9 +29,7 @@ use crate::validate::{Severity, ValidatedPolicy};
 pub enum Management {
     /// It has an effective policy.
     Managed,
-    /// Its primary group is the built-in `unmanaged` group: it has no
-    /// policy, and the agent goes to `disabled` with tamper protection
-    /// released (#69, #220).
+    /// Primary group is built-in `unmanaged`: no policy, agent disabled (#69, #220).
     Unmanaged,
 }
 
@@ -68,8 +67,7 @@ pub enum Via {
 /// One node's part in a rule set or a setting.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct Contribution {
-    /// The node whose layer contributed: a template's ID for a template
-    /// layer.
+    /// The contributing node (or template ID for a template layer).
     pub node: NodeId,
     /// For a template layer, the node that links to the template.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,14 +84,12 @@ pub enum RuleStatus {
     Active,
     /// Its rule set has it disabled.
     Disabled,
-    /// A node suppressed it (`suppress_inherited`): it is in the effective
-    /// policy, disabled.
+    /// Suppressed via `suppress_inherited` (present in the effective policy, disabled).
     Suppressed {
         /// The node.
         by: NodeId,
     },
-    /// A node suppressed it, but that node or a nearer layer also
-    /// contributes its rule set, so it stays active.
+    /// Suppressed, but that node or a nearer layer also contributes its rule set.
     Reasserted {
         /// The node whose suppression did not apply.
         suppressed_by: NodeId,
@@ -107,8 +103,7 @@ pub struct RuleProvenance {
     pub rule_id: RuleId,
     /// Its rule set.
     pub rule_set_id: RuleSetId,
-    /// Every contribution of its rule set, from the outermost layer to the
-    /// nearest. The first is where it is `inherited_from`.
+    /// Contributions of its rule set, outermost to nearest (first is `inherited_from`).
     pub contributions: Vec<Contribution>,
     /// Whether it can decide.
     #[serde(flatten)]
@@ -129,8 +124,7 @@ impl RuleProvenance {
 pub enum StepOutcome {
     /// It is the effective value.
     Applied,
-    /// A nearer layer, the node's own settings or a lower slot set
-    /// another.
+    /// A nearer layer, the node's own settings, or a lower slot set another.
     Overridden,
     /// A node above locked the setting.
     BlockedByLock {
@@ -161,10 +155,7 @@ pub struct SettingProvenance {
     pub source: Option<NodeId>,
     /// The node that locked it, if any.
     pub locked_at: Option<NodeId>,
-    /// Whether the merge changed the value after the layers offered it: a
-    /// `lock_mode` floor raised a control level or a type mode, or a
-    /// `mode_disconnected` weaker than the effective mode was dropped. The
-    /// change is in [`ModeProvenance::adjustments`].
+    /// Whether the merge raised or dropped the value via a `lock_mode` floor or effective mode.
     pub raised_by_floor: bool,
     /// Every value offered, from the outermost layer to the nearest.
     pub steps: Vec<SettingStep>,
@@ -186,8 +177,7 @@ pub struct ModeAdjustment {
 pub struct ModeProvenance {
     /// The effective base mode.
     pub mode: Mode,
-    /// The node whose mode it is before any floor, or `None` for the
-    /// default `audit`.
+    /// The node whose mode it is before any floor, or `None` for default `audit`.
     pub source: Option<NodeId>,
     /// How modes were merged.
     pub merge: ModeMerge,
@@ -209,8 +199,7 @@ pub enum PrecedenceSource {
     Default,
 }
 
-/// The effective policy of one device (or, for a dry run, of a device in
-/// one node), with its provenance and a content hash.
+/// The effective policy of one device (or dry-run node), with provenance and content hash.
 #[derive(Clone, Debug)]
 pub struct EffectivePolicy {
     node: NodeId,
@@ -231,83 +220,62 @@ impl EffectivePolicy {
     pub const fn node(&self) -> NodeId {
         self.node
     }
-
     /// Whether the device is managed.
     #[must_use]
     pub const fn management(&self) -> Management {
         self.management
     }
-
-    /// The flattened, validated policy, ready for the evaluator. Its ID is
-    /// the node's ID and its revision the snapshot's. `None` for an
-    /// unmanaged device.
+    /// The flattened, validated policy, or `None` for an unmanaged device.
     #[must_use]
     pub const fn policy(&self) -> Option<&ValidatedPolicy> {
         self.policy.as_ref()
     }
-
     /// Where a rule came from, and whether it can decide.
     #[must_use]
     pub fn rule(&self, id: RuleId) -> Option<&RuleProvenance> {
         self.rules.get(&id)
     }
-
     /// Every rule, by ID.
     #[must_use]
     pub const fn rules(&self) -> &BTreeMap<RuleId, RuleProvenance> {
         &self.rules
     }
-
     /// Who contributed a rule set.
     #[must_use]
     pub fn rule_set(&self, id: RuleSetId) -> Option<&[Contribution]> {
         self.rule_sets.get(&id).map(Vec::as_slice)
     }
-
-    /// Where a setting came from: a key of the policy `settings`, or
-    /// `mode_options.mode_disconnected`, `mode_options.disconnected_after_secs`
-    /// or `mode_options.mode_by_type.<type>`.
+    /// Where a setting (or `mode_options.*` key) came from.
     #[must_use]
     pub fn setting(&self, key: &str) -> Option<&SettingProvenance> {
         self.settings.get(key)
     }
-
     /// Every setting.
     #[must_use]
     pub const fn settings(&self) -> &BTreeMap<String, SettingProvenance> {
         &self.settings
     }
-
     /// Where the mode came from. `None` for an unmanaged device.
     #[must_use]
     pub const fn mode(&self) -> Option<&ModeProvenance> {
         self.mode.as_ref()
     }
-
     /// Who chose the precedence model. `None` for an unmanaged device.
     #[must_use]
     pub const fn precedence(&self) -> Option<PrecedenceSource> {
         self.precedence
     }
-
-    /// Every library version used: rule sets, and the fragments and sets
-    /// that trees referred to. A bundle records these (#43).
+    /// Every library version used: rule sets, fragments, and sets (#43).
     #[must_use]
     pub const fn libraries(&self) -> &BTreeSet<Version> {
         &self.libraries
     }
-
-    /// The SHA-256 of [`canonical_json`](Self::canonical_json), in
-    /// lowercase hex.
+    /// The SHA-256 of [`canonical_json`](Self::canonical_json), in lowercase hex.
     #[must_use]
     pub fn content_hash(&self) -> &str {
         &self.content_hash
     }
-
-    /// The hashed form: the effective policy as JSON with sorted keys and
-    /// its revision set to 0, the resolved library versions and the
-    /// management state. The revision is left out so that a snapshot change
-    /// that does not change this device keeps the hash.
+    /// Canonical JSON (sorted keys, revision zeroed) with library versions and management state.
     #[must_use]
     pub fn canonical_json(&self) -> String {
         canonical(
@@ -318,6 +286,33 @@ impl EffectivePolicy {
     }
 }
 
+fn to_json<T: Serialize>(value: &T) -> serde_json::Value {
+    serde_json::to_value(value).unwrap_or_default()
+}
+
+fn empty_prov(value: serde_json::Value) -> SettingProvenance {
+    SettingProvenance {
+        value,
+        source: None,
+        locked_at: None,
+        raised_by_floor: false,
+        steps: Vec::new(),
+    }
+}
+
+fn push_adj(
+    adj: &mut Vec<ModeAdjustment>,
+    path: impl Into<String>,
+    from: serde_json::Value,
+    to: serde_json::Value,
+) {
+    adj.push(ModeAdjustment {
+        path: path.into(),
+        from,
+        to,
+    });
+}
+
 fn canonical(
     management: Management,
     doc: Option<&PolicyDocument>,
@@ -326,31 +321,25 @@ fn canonical(
     let document = doc.map(|d| {
         let mut d = d.clone();
         d.policy.revision = 0;
-        schema::sort_keys(serde_json::to_value(&d).unwrap_or_default())
+        schema::sort_keys(to_json(&d))
     });
     let libraries: Vec<(String, u32)> = libraries
         .iter()
         .map(|(id, v)| (id.to_string(), *v))
         .collect();
-    let value = schema::sort_keys(serde_json::json!({
-        "document": document,
-        "libraries": libraries,
-        "management": management,
-    }));
-    value.to_string()
+    schema::sort_keys(serde_json::json!({ "document": document, "libraries": libraries, "management": management }))
+        .to_string()
 }
 
 fn sha256_hex(text: &str) -> String {
     use core::fmt::Write as _;
-    let digest = Sha256::digest(text.as_bytes());
     let mut out = String::with_capacity(64);
-    for b in digest {
+    for b in Sha256::digest(text.as_bytes()) {
         let _ = write!(out, "{b:02x}");
     }
     out
 }
 
-/// One layer: a node's configuration applied at one position.
 #[derive(Clone, Copy)]
 struct Layer<'h> {
     info: &'h NodeInfo,
@@ -368,7 +357,6 @@ impl Layer<'_> {
     }
 }
 
-/// The band of each level, top down.
 const BAND_GLOBAL: u8 = 0;
 const BAND_TENANT: u8 = 1;
 const BAND_DYNAMIC: u8 = 10;
@@ -376,12 +364,6 @@ const BAND_DEVICE: u8 = 11;
 
 impl ValidatedHierarchy {
     /// The effective policy of `device`, given its dynamic groups.
-    ///
-    /// # Errors
-    ///
-    /// `unknown_node` if `device` is not a device, `invalid_membership` if
-    /// a dynamic group is not one of its tenant's, and every finding of
-    /// the computation (see [`effective_policy_as`](Self::effective_policy_as)).
     pub fn effective_policy(
         &self,
         device: NodeId,
@@ -399,16 +381,7 @@ impl ValidatedHierarchy {
         }
     }
 
-    /// The effective policy a device would have at `node`: a device, or
-    /// for a dry run a group (including `staging`), a tenant or the global
-    /// node.
-    ///
-    /// # Errors
-    ///
-    /// Every finding: an unknown node or bad membership; a suppression of a
-    /// rule that is not inherited or not suppressible; a precedence
-    /// conflict; two different rule sets with one ID; and every error of
-    /// validating the effective policy, under `/effective`.
+    /// The effective policy a device would have at `node` (device, group, tenant, or global).
     pub fn effective_policy_as(
         &self,
         node: NodeId,
@@ -464,10 +437,7 @@ impl ValidatedHierarchy {
         Builder::new(self, &layers, merge).build(node, true)
     }
 
-    /// Checks the effective policy a device would have at `node`, as
-    /// [`effective_policy_as`](Self::effective_policy_as) does, without
-    /// hashing it. Validation runs this for every configured structural
-    /// node.
+    /// Checks the effective policy a device would have at `node`, without hashing.
     pub(crate) fn check_effective_at(&self, node: NodeId) -> Result<(), Vec<HierarchyError>> {
         let Some(target) = self.nodes.get(&node) else {
             return Ok(());
@@ -479,8 +449,6 @@ impl ValidatedHierarchy {
             .map(|_| ())
     }
 
-    /// The dynamic groups of a device at `target`, checked, sorted from the
-    /// outermost (highest rank) to the nearest (lowest rank).
     fn dynamic_groups(
         &self,
         target: &NodeInfo,
@@ -497,8 +465,7 @@ impl ValidatedHierarchy {
                 ),
             )]);
         }
-        let mut out = Vec::new();
-        let mut errors = Vec::new();
+        let (mut out, mut errors) = (Vec::new(), Vec::new());
         for id in ids {
             match self.nodes.get(&id) {
                 Some(g)
@@ -506,7 +473,7 @@ impl ValidatedHierarchy {
                         && target.tenant.is_some()
                         && g.tenant == target.tenant =>
                 {
-                    out.push(g);
+                    out.push(g)
                 }
                 _ => errors.push(herr(
                     HierarchyCode::InvalidMembership,
@@ -518,24 +485,17 @@ impl ValidatedHierarchy {
         if !errors.is_empty() {
             return Err(errors);
         }
-        // The highest rank first, so the lowest rank is nearest; equal ranks
-        // by ID, so the order never depends on the input.
-        out.sort_by(|a, b| {
-            (b.node.rank.unwrap_or(0), b.node.id).cmp(&(a.node.rank.unwrap_or(0), a.node.id))
-        });
+        out.sort_by_key(|a| core::cmp::Reverse((a.node.rank.unwrap_or(0), a.node.id)));
         Ok(out)
     }
 
-    /// The layers of a device at `target`, from the outermost to the
-    /// nearest, with each linked template just before its node.
     fn layers<'h>(
         &'h self,
         target: &'h NodeInfo,
         dynamic: &[&'h NodeInfo],
         order: LevelOrder,
     ) -> Vec<Layer<'h>> {
-        let mut chain: Vec<&NodeInfo> = Vec::new();
-        let mut at = Some(target);
+        let (mut chain, mut at) = (Vec::new(), Some(target));
         while let Some(info) = at {
             chain.push(info);
             at = info.node.parent.and_then(|p| self.nodes.get(&p));
@@ -544,8 +504,7 @@ impl ValidatedHierarchy {
         let device = (target.node.kind == NodeKind::Device)
             .then(|| chain.pop())
             .flatten();
-        let mut nodes: Vec<(&NodeInfo, u8)> = Vec::new();
-        let mut depth = 0u8;
+        let (mut nodes, mut depth) = (Vec::new(), 0u8);
         for info in chain {
             let band = match info.node.kind {
                 NodeKind::Global => BAND_GLOBAL,
@@ -585,14 +544,9 @@ impl ValidatedHierarchy {
     }
 }
 
-/// A rule set in the making.
 struct SetEntry {
     set: RuleSet,
-    /// The scopes it is assigned with (#38): the contributing policy's
-    /// `scope`, then that policy's `rule_set_scopes` for the set. Empty for
-    /// a rule set library a node assigns.
-    scopes: Vec<crate::scope::Scope>,
-    /// `(layer position, contribution)`, in layer order.
+    scopes: Vec<Scope>,
     contributions: Vec<(usize, Contribution)>,
     band: u8,
 }
@@ -603,7 +557,6 @@ struct Builder<'a, 'h> {
     merge: ModeMerge,
     errors: Vec<HierarchyError>,
     sets: BTreeMap<RuleSetId, SetEntry>,
-    /// Library ID -> the version used and where, for version conflicts.
     library_versions: BTreeMap<LibraryId, (u32, String)>,
     libraries: BTreeSet<Version>,
 }
@@ -621,9 +574,8 @@ impl<'a, 'h> Builder<'a, 'h> {
         }
     }
 
-    /// The policies of a layer, by slot.
     fn policies(&self, layer: &Layer<'h>) -> Vec<(u32, &'h PolicyDocument)> {
-        let mut out: Vec<(u32, &PolicyDocument)> = layer
+        let mut out: Vec<_> = layer
             .info
             .node
             .assignments
@@ -639,19 +591,21 @@ impl<'a, 'h> Builder<'a, 'h> {
         out
     }
 
-    /// Builds the effective policy. With `hash` false (a validation check)
-    /// the content hash is left empty.
+    fn nearest_policy<T>(&self, f: impl Fn(&PolicyDocument) -> Option<T>) -> Option<T> {
+        self.layers
+            .iter()
+            .rev()
+            .find_map(|l| self.policies(l).into_iter().find_map(|(_, d)| f(d)))
+    }
+
     fn build(mut self, node: NodeId, hash: bool) -> Result<EffectivePolicy, Vec<HierarchyError>> {
         self.collect_rule_sets();
         let rules = self.suppressions();
         let precedence = self.precedence();
         let (mut settings, mut settings_prov) = self.settings();
-        let (mut mode_options, mode_prov) = self.mode_options();
+        let (mut mode_options, mut mode_prov) = self.mode_options();
         let mut mode = self.mode();
         let location_profiles = self.location_profiles();
-        // Every catch-all that lets objects run was confirmed by the policy
-        // that holds it, which validated on its own (#329), so the
-        // effective policy carries the confirmation if any policy gave it.
         let confirm_permit_all = self
             .layers
             .iter()
@@ -664,15 +618,14 @@ impl<'a, 'h> Builder<'a, 'h> {
         let Some((model, options, source)) = precedence else {
             return Err(self.errors);
         };
-        // The floor.
-        let mut adjustments = Vec::new();
-        let mut sets: BTreeMap<RuleSetId, RuleSet> = BTreeMap::new();
+        let (mut adjustments, mut sets) = (Vec::new(), BTreeMap::new());
         for (id, entry) in &self.sets {
             let mut set = entry.set.clone();
             set.band = entry.band;
             for rule in &mut set.rules {
-                if let Some(p) = rules.get(&rule.id)
-                    && matches!(p.status, RuleStatus::Suppressed { .. })
+                if rules
+                    .get(&rule.id)
+                    .is_some_and(|p| matches!(p.status, RuleStatus::Suppressed { .. }))
                 {
                     rule.enabled = false;
                 }
@@ -690,63 +643,55 @@ impl<'a, 'h> Builder<'a, 'h> {
                 &mut settings_prov,
             );
         }
-        // A time box only ever relaxes the effective mode for a while: one
-        // that a floor forbids, or that is not weaker than the effective
-        // mode, is dropped (#69).
         if let Some(b) = &mode_options.time_box {
             let floor_forbids = mode
                 .floor
                 .is_some_and(|(f, _)| strictness(b.mode) < strictness(f));
             let not_weaker = b.mode == mode.mode || strictness(b.mode) > strictness(mode.mode);
             if floor_forbids || not_weaker {
-                adjustments.push(ModeAdjustment {
-                    path: "/policy/mode_options/time_box".to_owned(),
-                    from: serde_json::to_value(b).unwrap_or_default(),
-                    to: serde_json::Value::Null,
-                });
+                push_adj(
+                    &mut adjustments,
+                    "/policy/mode_options/time_box",
+                    to_json(b),
+                    serde_json::Value::Null,
+                );
                 mode_options.time_box = None;
             }
         }
-        // Initial learning (#69) also weakens a newly enrolled device to
-        // `learning`; a stricter mode floor disables it.
         if mode_options.initial_learning_hours > 0
             && mode
                 .floor
                 .is_some_and(|(f, _)| strictness(Mode::Learning) < strictness(f))
         {
-            adjustments.push(ModeAdjustment {
-                path: "/policy/mode_options/initial_learning_hours".to_owned(),
-                from: serde_json::Value::from(mode_options.initial_learning_hours),
-                to: serde_json::Value::from(0u32),
-            });
+            push_adj(
+                &mut adjustments,
+                "/policy/mode_options/initial_learning_hours",
+                serde_json::Value::from(mode_options.initial_learning_hours),
+                serde_json::Value::from(0u32),
+            );
             mode_options.initial_learning_hours = 0;
         }
-        // Unset `mode_disconnected` means the effective mode itself, so a
-        // merged one that is not at least as strict is dropped.
         if let Some(offline) = mode_options.mode_disconnected
             && offline != mode.mode
             && strictness(offline) <= strictness(mode.mode)
         {
-            adjustments.push(ModeAdjustment {
-                path: "/policy/mode_options/mode_disconnected".to_owned(),
-                from: serde_json::to_value(offline).unwrap_or_default(),
-                to: serde_json::Value::Null,
-            });
+            push_adj(
+                &mut adjustments,
+                "/policy/mode_options/mode_disconnected",
+                to_json(&offline),
+                serde_json::Value::Null,
+            );
             mode_options.mode_disconnected = None;
         }
         mode.adjustments = adjustments;
-        // The provenance of the mode options shows their final values.
-        let mut mode_prov = mode_prov;
         for (key, p) in &mut mode_prov {
             let now = if let Some(t) = key.strip_prefix("mode_options.mode_by_type.") {
                 t.parse::<ObjectType>()
                     .ok()
                     .and_then(|t| mode_options.mode_by_type.get(&t))
-                    .map(|m| serde_json::to_value(m).unwrap_or_default())
+                    .map(to_json)
             } else if key == "mode_options.mode_disconnected" {
-                mode_options
-                    .mode_disconnected
-                    .map(|m| serde_json::to_value(m).unwrap_or_default())
+                mode_options.mode_disconnected.map(|m| to_json(&m))
             } else {
                 mode_options.disconnected_after_secs.map(Into::into)
             }
@@ -758,17 +703,16 @@ impl<'a, 'h> Builder<'a, 'h> {
         }
         settings_prov.extend(mode_prov);
 
-        let target = self.h.nodes.get(&node);
-        let name = target.map_or_else(|| node.to_string(), |t| t.node.name.clone());
-        // Each contributing policy's scopes now sit on its rule sets, so the
-        // effective policy has no scope of its own (#38). Location profiles
-        // are the union of the contributing policies'; two with one name
-        // and different tests cannot both hold.
+        let name = self
+            .h
+            .nodes
+            .get(&node)
+            .map_or_else(|| node.to_string(), |t| t.node.name.clone());
         let rule_set_scopes = self
             .sets
             .iter()
             .filter(|(_, e)| !e.scopes.is_empty())
-            .map(|(id, e)| crate::scope::RuleSetScope {
+            .map(|(id, e)| RuleSetScope {
                 rule_set: *id,
                 scopes: e.scopes.clone(),
             })
@@ -798,16 +742,16 @@ impl<'a, 'h> Builder<'a, 'h> {
             },
             rule_sets: sets.into_values().collect(),
         };
-        // Every rule is a copy of one in a validated policy or rule set
-        // library, so its criteria are not compiled again.
         let validated = doc.validate_assembled().map_err(|findings| {
             findings
                 .into_iter()
                 .filter(|f| f.severity == Severity::Error)
-                .map(|f| HierarchyError {
-                    code: HierarchyCode::Policy(f.code),
-                    path: format!("/effective{}", f.path),
-                    message: f.message,
+                .map(|f| {
+                    herr(
+                        HierarchyCode::Policy(f.code),
+                        format!("/effective{}", f.path),
+                        f.message,
+                    )
                 })
                 .collect::<Vec<_>>()
         })?;
@@ -844,13 +788,9 @@ impl<'a, 'h> Builder<'a, 'h> {
         })
     }
 
-    /// One version of each library set the scopes and location profiles
-    /// use (#38), as of each rule set library and policy: two pins of one set would leave a
-    /// device-set membership fact, which names the set only, ambiguous.
     fn scope_set_versions(&mut self) {
-        let mut seen: BTreeMap<LibraryId, (crate::library::Pin, String)> = BTreeMap::new();
+        let mut seen: BTreeMap<LibraryId, (Pin, String)> = BTreeMap::new();
         let mut found = Vec::new();
-        // The policies' scopes also limit their unknown settings (#39).
         for layer in self.layers {
             for (_, doc) in self.policies(layer) {
                 let u = &doc.policy.unknown;
@@ -867,10 +807,9 @@ impl<'a, 'h> Builder<'a, 'h> {
                         ));
                     }
                 }
-                // Location profiles read network sets too (#324).
                 for p in &doc.policy.location_profiles {
                     for t in &p.all {
-                        if let crate::scope::NetworkRef::NetworkSet(r) = t {
+                        if let NetworkRef::NetworkSet(r) = t {
                             found.push((
                                 *r,
                                 format!("/effective/policy/location_profiles ({})", doc.policy.id),
@@ -881,11 +820,11 @@ impl<'a, 'h> Builder<'a, 'h> {
             }
         }
         for (id, e) in &self.sets {
-            let scopes = e
+            for scope in e
                 .scopes
                 .iter()
-                .chain(e.set.rules.iter().filter_map(|r| r.scope.as_deref()));
-            for scope in scopes {
+                .chain(e.set.rules.iter().filter_map(|r| r.scope.as_deref()))
+            {
                 for (_, r, _) in crate::scope::set_refs(scope) {
                     found.push((r, format!("/effective/rule_sets/{id}")));
                 }
@@ -896,25 +835,17 @@ impl<'a, 'h> Builder<'a, 'h> {
                 Some((pin, first)) if *pin != r.pin => self.errors.push(herr(
                     HierarchyCode::LibraryVersionConflict,
                     at,
-                    format!(
-                        "library set {} is used at version {} and at version {pin} ({first}); one device uses one version of each set",
-                        r.id, r.pin
-                    ),
+                    format!("library set {} is used at version {} and at version {pin} ({first}); one device uses one version of each set", r.id, r.pin),
                 )),
                 Some(_) => {}
-                None => {
-                    seen.insert(r.id, (r.pin, at));
-                }
+                None => { seen.insert(r.id, (r.pin, at)); }
             }
         }
     }
 
-    /// The location profiles of every contributing policy (#38), by name.
-    /// Two with one name and different tests are a `conflicting_scope`.
-    fn location_profiles(&mut self) -> Vec<crate::scope::LocationProfile> {
-        let mut out: BTreeMap<String, (crate::scope::LocationProfile, String)> = BTreeMap::new();
-        let layers = self.layers;
-        for layer in layers {
+    fn location_profiles(&mut self) -> Vec<LocationProfile> {
+        let mut out: BTreeMap<String, (LocationProfile, String)> = BTreeMap::new();
+        for layer in self.layers {
             let base = layer.info.path();
             for (_, doc) in self.policies(layer) {
                 for (i, p) in doc.policy.location_profiles.iter().enumerate() {
@@ -929,18 +860,13 @@ impl<'a, 'h> Builder<'a, 'h> {
                         },
                     );
                     match out.get(&key) {
-                        Some((q, first)) if q.all != p.all => {
-                            let message = format!(
-                                "location profile `{}` is defined differently by two policies ({first}); give one of them another name",
-                                p.name
-                            );
-                            self.errors
-                                .push(herr(HierarchyCode::ConflictingScope, at, message));
-                        }
+                        Some((q, first)) if q.all != p.all => self.errors.push(herr(
+                            HierarchyCode::ConflictingScope,
+                            at,
+                            format!("location profile `{}` is defined differently by two policies ({first}); give one of them another name", p.name),
+                        )),
                         Some(_) => {}
-                        None => {
-                            out.insert(key, (p.clone(), at));
-                        }
+                        None => { out.insert(key, (p.clone(), at)); }
                     }
                 }
             }
@@ -948,13 +874,12 @@ impl<'a, 'h> Builder<'a, 'h> {
         out.into_values().map(|(p, _)| p).collect()
     }
 
-    /// Adds one rule set from layer `pos`.
     fn add_set(
         &mut self,
         pos: usize,
         set: &RuleSet,
         library: Option<Version>,
-        scopes: Vec<crate::scope::Scope>,
+        scopes: Vec<Scope>,
         contribution: Contribution,
         at: &str,
     ) {
@@ -965,9 +890,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     self.errors.push(herr(
                         HierarchyCode::LibraryVersionConflict,
                         at,
-                        format!(
-                            "rule set library {id} would apply at version {version} and at version {v} ({first}); one device uses one version of each rule set"
-                        ),
+                        format!("rule set library {id} would apply at version {version} and at version {v} ({first}); one device uses one version of each rule set"),
                     ));
                     return;
                 }
@@ -978,18 +901,14 @@ impl<'a, 'h> Builder<'a, 'h> {
         }
         match self.sets.get_mut(&set.id) {
             Some(entry) => {
-                let mut a = entry.set.clone();
-                let mut b = set.clone();
+                let (mut a, mut b) = (entry.set.clone(), set.clone());
                 a.band = 0;
                 b.band = 0;
                 if a == b && entry.scopes != scopes {
                     self.errors.push(herr(
                         HierarchyCode::ConflictingScope,
                         at,
-                        format!(
-                            "rule set {} (`{}`) is also contributed with a different scope; give it one scope, or contribute it once",
-                            set.id, set.name
-                        ),
+                        format!("rule set {} (`{}`) is also contributed with a different scope; give it one scope, or contribute it once", set.id, set.name),
                     ));
                     return;
                 }
@@ -997,10 +916,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     self.errors.push(herr(
                         HierarchyCode::RuleSetConflict,
                         at,
-                        format!(
-                            "rule set {} (`{}`) is also contributed with different content; a rule set ID names one rule set",
-                            set.id, set.name
-                        ),
+                        format!("rule set {} (`{}`) is also contributed with different content; a rule set ID names one rule set", set.id, set.name),
                     ));
                     return;
                 }
@@ -1021,15 +937,39 @@ impl<'a, 'h> Builder<'a, 'h> {
         }
     }
 
+    fn add_library_set(
+        &mut self,
+        pos: usize,
+        layer: &Layer<'h>,
+        version: Version,
+        via: Via,
+        at: &str,
+    ) {
+        let h = self.h;
+        let Some(entry) = h.rule_sets.get(&version) else {
+            return;
+        };
+        self.libraries.insert(version);
+        self.libraries.extend(entry.used.iter().copied());
+        self.add_set(
+            pos,
+            &entry.rule_set,
+            Some(version),
+            Vec::new(),
+            layer.contribution(via),
+            at,
+        );
+    }
+
     fn collect_rule_sets(&mut self) {
-        let layers = self.layers;
+        let (h, layers) = (self.h, self.layers);
         for (pos, layer) in layers.iter().enumerate() {
             let info = layer.info;
             let base = info.path();
             for (slot, doc) in self.policies(layer) {
                 let by_id: BTreeMap<RuleSetId, &RuleSet> =
                     doc.rule_sets.iter().map(|s| (s.id, s)).collect();
-                if let Some(p) = self.h.policies.get(&doc.policy.id) {
+                if let Some(p) = h.policies.get(&doc.policy.id) {
                     self.libraries.extend(p.used.iter().copied());
                 }
                 for id in &doc.policy.rule_sets {
@@ -1038,9 +978,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                             policy: doc.policy.id,
                             slot_order: slot,
                         };
-                        // The policy's scope covers its rule sets, so it
-                        // moves onto each of them (#38).
-                        let scopes: Vec<crate::scope::Scope> = doc
+                        let scopes: Vec<Scope> = doc
                             .policy
                             .scope
                             .iter()
@@ -1065,52 +1003,36 @@ impl<'a, 'h> Builder<'a, 'h> {
                 }
             }
             for (i, r) in info.node.rule_sets.iter().enumerate() {
-                let Ok(lib) = self.h.catalogue.resolve(r, info.visibility()) else {
+                let Ok(lib) = h.catalogue.resolve(r, info.visibility()) else {
                     continue;
                 };
-                let version = (lib.id, lib.version);
-                let Some(entry) = self.h.rule_sets.get(&version) else {
-                    continue;
-                };
-                self.libraries.insert(version);
-                self.libraries.extend(entry.used.iter().copied());
                 let via = Via::Library {
                     library: lib.id,
                     version: lib.version,
                 };
-                let set = entry.rule_set.clone();
-                self.add_set(
+                self.add_library_set(
                     pos,
-                    &set,
-                    Some(version),
-                    Vec::new(),
-                    layer.contribution(via),
+                    layer,
+                    (lib.id, lib.version),
+                    via,
                     &format!("{base}/rule_sets/{i}"),
                 );
             }
             for (i, category) in info.node.categories.iter().enumerate() {
-                for lib in self.h.catalogue.in_category(category, info.visibility()) {
-                    let version = (lib.id, lib.version);
-                    let Some(entry) = self.h.rule_sets.get(&version) else {
-                        continue;
-                    };
+                for lib in h.catalogue.in_category(category, info.visibility()) {
                     if !matches!(lib.content, LibraryContent::RuleSet { .. }) {
                         continue;
                     }
-                    self.libraries.insert(version);
-                    self.libraries.extend(entry.used.iter().copied());
                     let via = Via::Category {
                         category: category.clone(),
                         library: lib.id,
                         version: lib.version,
                     };
-                    let set = entry.rule_set.clone();
-                    self.add_set(
+                    self.add_library_set(
                         pos,
-                        &set,
-                        Some(version),
-                        Vec::new(),
-                        layer.contribution(via),
+                        layer,
+                        (lib.id, lib.version),
+                        via,
                         &format!("{base}/categories/{i}"),
                     );
                 }
@@ -1118,7 +1040,6 @@ impl<'a, 'h> Builder<'a, 'h> {
         }
     }
 
-    /// Every rule's provenance, after the suppressions.
     fn suppressions(&mut self) -> BTreeMap<RuleId, RuleProvenance> {
         let mut out = BTreeMap::new();
         for (set_id, entry) in &self.sets {
@@ -1135,7 +1056,6 @@ impl<'a, 'h> Builder<'a, 'h> {
                 });
             }
         }
-        // The nearest suppression of each rule decides.
         let mut nearest: BTreeMap<RuleId, (usize, NodeId)> = BTreeMap::new();
         for (pos, layer) in self.layers.iter().enumerate() {
             let info = layer.info;
@@ -1159,10 +1079,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     self.errors.push(herr(
                         HierarchyCode::SuppressUnknownRule,
                         path,
-                        format!(
-                            "rule {id} is not inherited by `{}`: its rule set `{}` is contributed only here or below; remove it instead",
-                            info.node.name, entry.set.name
-                        ),
+                        format!("rule {id} is not inherited by `{}`: its rule set `{}` is contributed only here or below; remove it instead", info.node.name, entry.set.name),
                     ));
                     continue;
                 }
@@ -1173,7 +1090,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                         format!(
                             "its rule set `{}` does not allow it (`allow_child_suppress`, which is false by default for a `{}`)",
                             entry.set.name,
-                            kind_name(entry.set.kind)
+                            name_of(&entry.set.kind)
                         )
                     };
                     self.errors.push(herr(
@@ -1191,13 +1108,10 @@ impl<'a, 'h> Builder<'a, 'h> {
             let Some(entry) = self.sets.get(&p.rule_set_id) else {
                 continue;
             };
-            // A rule its rule set disables stays disabled: a suppression
-            // can neither enable it nor make it look active.
             if p.status == RuleStatus::Disabled {
                 continue;
             }
-            let inherited_only = entry.contributions.iter().all(|(at, _)| *at < pos);
-            p.status = if inherited_only {
+            p.status = if entry.contributions.iter().all(|(at, _)| *at < pos) {
                 RuleStatus::Suppressed { by }
             } else {
                 RuleStatus::Reasserted { suppressed_by: by }
@@ -1206,14 +1120,13 @@ impl<'a, 'h> Builder<'a, 'h> {
         out
     }
 
-    /// The model, its options and who chose them. `None` after an error.
     fn precedence(&mut self) -> Option<(PrecedenceModel, PrecedenceOptions, PrecedenceSource)> {
         let chosen = self
             .layers
             .iter()
             .rev()
             .find_map(|l| l.info.node.precedence.map(|p| (p, l.info.node.id)));
-        let mut ranked: Vec<(usize, u32, &PolicyDocument, &NodeInfo)> = Vec::new();
+        let mut ranked = Vec::new();
         for (pos, layer) in self.layers.iter().enumerate() {
             for (slot, doc) in self.policies(layer) {
                 ranked.push((pos, slot, doc, layer.info));
@@ -1237,8 +1150,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 ),
             },
         };
-        let mut ok = true;
-        let mut seen = BTreeSet::new();
+        let (mut ok, mut seen) = (true, BTreeSet::new());
         for (_, _, doc, info) in &ranked {
             let differs =
                 doc.policy.precedence_model != model || doc.policy.precedence_options != options;
@@ -1249,55 +1161,26 @@ impl<'a, 'h> Builder<'a, 'h> {
                 } else {
                     format!("`{}`", name_of(&doc.policy.precedence_model))
                 };
+                let chosen_by = match source {
+                    PrecedenceSource::Node(n) => format!("chosen by node {n}"),
+                    PrecedenceSource::Policy(p) => {
+                        format!("the model of the highest-ranked policy, {p}")
+                    }
+                    PrecedenceSource::Default => "the default".to_owned(),
+                };
                 self.errors.push(herr(
                     HierarchyCode::PrecedenceConflict,
                     format!("{}/assignments", info.path()),
-                    format!(
-                        "policy `{}` uses {what}, but the effective policy uses `{}` ({}); one effective policy uses one model with one set of options",
-                        doc.policy.name,
-                        name_of(&model),
-                        match source {
-                            PrecedenceSource::Node(n) => format!("chosen by node {n}"),
-                            PrecedenceSource::Policy(p) => format!("the model of the highest-ranked policy, {p}"),
-                            PrecedenceSource::Default => "the default".to_owned(),
-                        }
-                    ),
+                    format!("policy `{}` uses {what}, but the effective policy uses `{}` ({chosen_by}); one effective policy uses one model with one set of options", doc.policy.name, name_of(&model)),
                 ));
             }
         }
         ok.then_some((model, options, source))
     }
 
-    /// The unknown-application policy (#39): the strictest combination of
-    /// every assigned policy's ([`UnknownPolicy::stricter`](crate::model::UnknownPolicy::stricter)),
-    /// so no layer can make unknown objects run more freely than another
-    /// layer allows. Policies are folded from the outermost layer in, and
-    /// within a layer from the highest `slot_order` down, so where a value
-    /// cannot be compared the nearest layer's lowest slot gives it, as for
-    /// every other merge here. With no policy, the default (block).
-    ///
-    /// A policy's `scope` and its `unknown.scopes` limit where its unknown
-    /// settings apply (#38): `scope` and any of `scopes`. The effective
-    /// policy has no scope of its own, so that limit moves, unexpanded, into
-    /// one entry of `unknown.scope_limits`
-    /// ([`UnknownPolicy::scope_limit_of`](crate::model::UnknownPolicy::scope_limit_of)):
-    /// at most one entry per contributing policy.
-    /// The merged settings apply to a subject in at least one contributing
-    /// policy's limit (everyone if one has none), exactly where that
-    /// policy's own evaluation would apply its settings, and the built-in
-    /// implicit deny decides for any other. Where several limits overlap,
-    /// the merged settings are at least as strict as each policy's.
-    ///
-    /// The fold is linear in the contributing policies. Levels and settings
-    /// merge pairwise ([`UnknownPolicy::stricter_settings`](crate::model::UnknownPolicy::stricter_settings)),
-    /// which costs nothing that grows with the limits, and the limits are
-    /// collected in one pass, de-duplicated by a canonical form, so no limit
-    /// is cloned or compared more than once.
-    fn unknown(&self) -> crate::model::UnknownPolicy {
-        let mut acc: Option<crate::model::UnknownPolicy> = None;
-        let mut limits: Vec<crate::model::ScopeLimit> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut everywhere = false;
+    fn unknown(&self) -> UnknownPolicy {
+        let mut acc: Option<UnknownPolicy> = None;
+        let (mut limits, mut seen, mut everywhere) = (Vec::new(), HashSet::new(), false);
         for layer in self.layers {
             for (_, d) in self.policies(layer).into_iter().rev() {
                 match d
@@ -1305,14 +1188,8 @@ impl<'a, 'h> Builder<'a, 'h> {
                     .unknown
                     .scope_limit_of(d.policy.scope.as_ref(), stage_six_scope)
                 {
-                    // A policy with no limit applies everywhere, which
-                    // absorbs every other limit.
                     None => everywhere = true,
-                    Some(l) if !everywhere => {
-                        if seen.insert(l.canonical()) {
-                            limits.push(l);
-                        }
-                    }
+                    Some(l) if !everywhere && seen.insert(l.canonical()) => limits.push(l),
                     Some(_) => {}
                 }
                 acc = Some(match acc {
@@ -1327,16 +1204,10 @@ impl<'a, 'h> Builder<'a, 'h> {
         u
     }
 
-    /// The governance settings (#40): the stricter combination of every
-    /// assigned policy's, each with its governance mode resolved against
-    /// its own preset, from the outermost layer in
-    /// ([`GovernanceSettings::stricter`](crate::model::GovernanceSettings::stricter)).
-    fn governance(&self) -> crate::model::GovernanceSettings {
-        let mut acc: Option<crate::model::GovernanceSettings> = None;
+    fn governance(&self) -> GovernanceSettings {
+        let mut acc: Option<GovernanceSettings> = None;
         for layer in self.layers {
             for (_, d) in self.policies(layer) {
-                // Each layer's mode as it gets it, so a preset's mode is
-                // not lost to a nearer layer's explicit `false`.
                 let own = d
                     .policy
                     .governance
@@ -1350,39 +1221,23 @@ impl<'a, 'h> Builder<'a, 'h> {
         acc.unwrap_or_default()
     }
 
-    /// The performance budget overrides (#446): the nearest layer that sets
-    /// any applies whole, so partial overrides from different layers cannot
-    /// combine into an inconsistent budget.
-    fn perf(&self) -> crate::model::PerfSettings {
-        self.layers
-            .iter()
-            .rev()
-            .find_map(|layer| {
-                self.policies(layer)
-                    .into_iter()
-                    .find_map(|(_, d)| (!d.policy.perf.is_default()).then(|| d.policy.perf.clone()))
-            })
+    fn perf(&self) -> PerfSettings {
+        self.nearest_policy(|d| (!d.policy.perf.is_default()).then(|| d.policy.perf.clone()))
             .unwrap_or_default()
     }
 
-    /// The performance exclusions (#446): the nearest layer that sets any
-    /// applies whole.
-    fn exclusions(&self) -> crate::model::PerfExclusions {
-        self.layers
-            .iter()
-            .rev()
-            .find_map(|layer| {
-                self.policies(layer).into_iter().find_map(|(_, d)| {
-                    (!d.policy.exclusions.is_default()).then(|| d.policy.exclusions.clone())
-                })
-            })
-            .unwrap_or_default()
+    fn exclusions(&self) -> PerfExclusions {
+        self.nearest_policy(|d| {
+            (!d.policy.exclusions.is_default()).then(|| d.policy.exclusions.clone())
+        })
+        .unwrap_or_default()
     }
 
-    /// The merged settings and their provenance.
     fn settings(&mut self) -> (PolicySettings, BTreeMap<String, SettingProvenance>) {
-        let default = super::validate::default_settings();
-        let keys = super::validate::setting_keys();
+        let (default, keys) = (
+            super::validate::default_settings(),
+            super::validate::setting_keys(),
+        );
         let mut current: BTreeMap<String, Option<serde_json::Value>> = keys
             .iter()
             .map(|k| (k.clone(), default.get(k).cloned()))
@@ -1392,37 +1247,23 @@ impl<'a, 'h> Builder<'a, 'h> {
             .map(|k| {
                 (
                     k.clone(),
-                    SettingProvenance {
-                        value: default.get(k).cloned().unwrap_or(serde_json::Value::Null),
-                        source: None,
-                        locked_at: None,
-                        raised_by_floor: false,
-                        steps: Vec::new(),
-                    },
+                    empty_prov(default.get(k).cloned().unwrap_or(serde_json::Value::Null)),
                 )
             })
             .collect();
         let mut locks: BTreeMap<String, NodeId> = BTreeMap::new();
         for layer in self.layers {
-            let policies: Vec<(u32, serde_json::Value, PolicyId)> = self
+            let policies: Vec<_> = self
                 .policies(layer)
                 .into_iter()
-                .map(|(slot, d)| {
-                    (
-                        slot,
-                        serde_json::to_value(&d.policy.settings).unwrap_or_default(),
-                        d.policy.id,
-                    )
-                })
+                .map(|(slot, d)| (slot, to_json(&d.policy.settings), d.policy.id))
                 .collect();
             for key in keys {
-                let mut offers: Vec<(Contribution, serde_json::Value)> = Vec::new();
+                let mut offers = Vec::new();
                 if let Some(v) = layer.info.node.settings.get(key) {
                     offers.push((layer.contribution(Via::Node), v.clone()));
                 }
                 for (slot, value, policy) in &policies {
-                    // A field left at its default is not written, so a
-                    // missing key is the default too.
                     let v = value.get(key).or_else(|| default.get(key));
                     if v != default.get(key) {
                         offers.push((
@@ -1436,8 +1277,6 @@ impl<'a, 'h> Builder<'a, 'h> {
                 }
                 let Some(p) = prov.get_mut(key) else { continue };
                 for (i, (from, value)) in offers.into_iter().enumerate() {
-                    // A lock above blocks every offer of the layer; without
-                    // one, the first offer applies and the rest lose to it.
                     let outcome = if let Some(&locked_at) = locks.get(key) {
                         StepOutcome::BlockedByLock { locked_at }
                     } else if i > 0 {
@@ -1479,31 +1318,23 @@ impl<'a, 'h> Builder<'a, 'h> {
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| (k, v)))
             .collect();
-        let settings =
-            match serde_json::from_value::<PolicySettings>(serde_json::Value::Object(map)) {
-                Ok(s) => s,
-                Err(e) => {
-                    self.errors.push(herr(
-                        HierarchyCode::InvalidSetting,
-                        "/effective/policy/settings",
-                        format!("the merged settings are not valid: {e}"),
-                    ));
-                    PolicySettings::default()
-                }
-            };
+        let settings = match serde_json::from_value(serde_json::Value::Object(map)) {
+            Ok(s) => s,
+            Err(e) => {
+                self.errors.push(herr(
+                    HierarchyCode::InvalidSetting,
+                    "/effective/policy/settings",
+                    format!("the merged settings are not valid: {e}"),
+                ));
+                PolicySettings::default()
+            }
+        };
         (settings, prov)
     }
 
-    /// The merged mode options, nearest layer and lowest slot first.
-    ///
-    /// A key in a node's `locked_settings` (`mode_options.mode_disconnected`,
-    /// `mode_options.disconnected_after_secs` or `mode_options.mode_by_type`,
-    /// which locks every type) keeps the value it has after that node's
-    /// layer; later offers are `blocked_by_lock`.
     fn mode_options(&self) -> (ModeOptions, BTreeMap<String, SettingProvenance>) {
-        let mut out = ModeOptions::default();
-        let mut prov: BTreeMap<String, SettingProvenance> = BTreeMap::new();
-        let mut locks: BTreeMap<String, NodeId> = BTreeMap::new();
+        let (mut out, mut prov, mut locks) =
+            (ModeOptions::default(), BTreeMap::new(), BTreeMap::new());
         let lock_of = |locks: &BTreeMap<String, NodeId>, key: &str| {
             locks.get(key).copied().or_else(|| {
                 key.starts_with("mode_options.mode_by_type.")
@@ -1516,21 +1347,16 @@ impl<'a, 'h> Builder<'a, 'h> {
                          from: Contribution,
                          value: serde_json::Value| {
             let locked_at = lock_of(locks, &key);
-            let p = prov.entry(key).or_insert_with(|| SettingProvenance {
-                value: serde_json::Value::Null,
-                source: None,
-                locked_at: None,
-                raised_by_floor: false,
-                steps: Vec::new(),
-            });
+            let p = prov
+                .entry(key)
+                .or_insert_with(|| empty_prov(serde_json::Value::Null));
             p.locked_at = p.locked_at.or(locked_at);
             p.steps.push(SettingStep {
                 from,
                 value,
-                outcome: match locked_at {
-                    Some(locked_at) => StepOutcome::BlockedByLock { locked_at },
-                    None => StepOutcome::Overridden,
-                },
+                outcome: locked_at.map_or(StepOutcome::Overridden, |locked_at| {
+                    StepOutcome::BlockedByLock { locked_at }
+                }),
             });
         };
         for layer in self.layers {
@@ -1545,7 +1371,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                         &locks,
                         format!("mode_options.mode_by_type.{t}"),
                         from.clone(),
-                        serde_json::to_value(m).unwrap_or_default(),
+                        to_json(m),
                     );
                 }
                 if let Some(m) = o.mode_disconnected {
@@ -1553,7 +1379,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                         &locks,
                         "mode_options.mode_disconnected".to_owned(),
                         from.clone(),
-                        serde_json::to_value(m).unwrap_or_default(),
+                        to_json(&m),
                     );
                 }
                 if let Some(s) = o.disconnected_after_secs {
@@ -1571,24 +1397,12 @@ impl<'a, 'h> Builder<'a, 'h> {
                 }
             }
         }
-        // A locked key is reported even if no layer offered it (it is then
-        // locked at unset); a lock on `mode_by_type` covers every type
-        // offered anywhere.
         for key in locks.keys() {
             if key != "mode_options.mode_by_type" {
                 prov.entry(key.clone())
-                    .or_insert_with(|| SettingProvenance {
-                        value: serde_json::Value::Null,
-                        source: None,
-                        locked_at: None,
-                        raised_by_floor: false,
-                        steps: Vec::new(),
-                    });
+                    .or_insert_with(|| empty_prov(serde_json::Value::Null));
             }
         }
-        // Within a layer the lowest slot wins, across layers the nearest:
-        // the winner is the first offer of the last layer that offered and
-        // was not blocked by a lock.
         for (key, p) in &mut prov {
             p.locked_at = lock_of(&locks, key);
             let open = |s: &SettingStep| !matches!(s.outcome, StepOutcome::BlockedByLock { .. });
@@ -1613,10 +1427,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             p.value = p.steps[win].value.clone();
             let value = p.value.clone();
             if let Some(t) = key.strip_prefix("mode_options.mode_by_type.") {
-                if let (Ok(t), Ok(m)) = (
-                    t.parse::<ObjectType>(),
-                    serde_json::from_value::<Mode>(value),
-                ) {
+                if let (Ok(t), Ok(m)) = (t.parse::<ObjectType>(), serde_json::from_value(value)) {
                     out.mode_by_type.insert(t, m);
                 }
             } else if key == "mode_options.mode_disconnected" {
@@ -1625,62 +1436,30 @@ impl<'a, 'h> Builder<'a, 'h> {
                 out.disconnected_after_secs = serde_json::from_value(value).ok();
             }
         }
-        // A time box (#69) is not merged: the nearest layer that has one
-        // decides, and within a layer the lowest slot.
-        out.time_box = self.layers.iter().rev().find_map(|layer| {
-            self.policies(layer)
-                .into_iter()
-                .find_map(|(_, d)| d.policy.mode_options.time_box.clone())
-        });
-        // So is a learning scope (#70): the nearest layer's applies whole,
-        // since mixing the filters of two layers could widen either.
-        out.learning = self.layers.iter().rev().find_map(|layer| {
-            self.policies(layer)
-                .into_iter()
-                .find_map(|(_, d)| d.policy.mode_options.learning.clone())
-        });
-        // Group-level initial learning & implicit baseline settings (#69):
-        // nearest layer that configures them wins.
+        out.time_box = self.nearest_policy(|d| d.policy.mode_options.time_box.clone());
+        out.learning = self.nearest_policy(|d| d.policy.mode_options.learning.clone());
         out.initial_learning_hours = self
-            .layers
-            .iter()
-            .rev()
-            .find_map(|layer| {
-                self.policies(layer).into_iter().find_map(|(_, d)| {
-                    (d.policy.mode_options.initial_learning_hours > 0)
-                        .then_some(d.policy.mode_options.initial_learning_hours)
-                })
+            .nearest_policy(|d| {
+                (d.policy.mode_options.initial_learning_hours > 0)
+                    .then_some(d.policy.mode_options.initial_learning_hours)
             })
             .unwrap_or(0);
         out.wait_for_baseline = self
-            .layers
-            .iter()
-            .rev()
-            .find_map(|layer| {
-                self.policies(layer)
-                    .into_iter()
-                    .find_map(|(_, d)| (!d.policy.mode_options.wait_for_baseline).then_some(false))
-            })
+            .nearest_policy(|d| (!d.policy.mode_options.wait_for_baseline).then_some(false))
             .unwrap_or(true);
         out.implicit_baseline_on_enforce = self
-            .layers
-            .iter()
-            .rev()
-            .find_map(|layer| {
-                self.policies(layer).into_iter().find_map(|(_, d)| {
-                    (d.policy.mode_options.implicit_baseline_on_enforce
-                        != crate::model::ImplicitBaselineOnEnforce::None)
-                        .then_some(d.policy.mode_options.implicit_baseline_on_enforce)
-                })
+            .nearest_policy(|d| {
+                (d.policy.mode_options.implicit_baseline_on_enforce
+                    != ImplicitBaselineOnEnforce::None)
+                    .then_some(d.policy.mode_options.implicit_baseline_on_enforce)
             })
             .unwrap_or_default();
         (out, prov)
     }
 
-    /// Each layer's mode, merged, and the strictest floor.
     fn mode(&self) -> ModeProvenance {
-        let mut current: Option<(Mode, NodeId)> = None;
-        let mut floor: Option<(Mode, NodeId)> = None;
+        type ModeAt = Option<(Mode, NodeId)>;
+        let (mut current, mut floor): (ModeAt, ModeAt) = (None, None);
         for layer in self.layers {
             let info = layer.info;
             let own = info.node.mode.or_else(|| {
@@ -1691,7 +1470,6 @@ impl<'a, 'h> Builder<'a, 'h> {
                     .collect();
                 match self.merge {
                     ModeMerge::Closest => modes.first().copied(),
-                    // The first of the strictest, by slot.
                     ModeMerge::Strictest => modes
                         .iter()
                         .copied()
@@ -1724,19 +1502,15 @@ impl<'a, 'h> Builder<'a, 'h> {
     }
 }
 
-/// A policy's `scope` as it limits stage 6 (#39): without the options that
-/// only act on a deciding rule (an instance limit, what happens when a
-/// window closes), which stage 6 has no use for.
-fn stage_six_scope(mut s: crate::scope::Scope) -> crate::scope::Scope {
+fn stage_six_scope(mut s: Scope) -> Scope {
     s.max_instances_per_session = 0;
     if let Some(schedule) = &mut s.schedule {
-        schedule.on_window_close = crate::scope::OnWindowClose::None;
+        schedule.on_window_close = OnWindowClose::None;
         schedule.grace_secs = None;
     }
     s
 }
 
-/// Raises everything below `floor` to it. See the module documentation.
 fn apply_floor(
     floor: Mode,
     mode: &mut ModeProvenance,
@@ -1746,30 +1520,30 @@ fn apply_floor(
     adjustments: &mut Vec<ModeAdjustment>,
     settings_prov: &mut BTreeMap<String, SettingProvenance>,
 ) {
-    let json = |v: &dyn erased::Ser| v.to_json();
     let f = strictness(floor);
     if strictness(mode.mode) < f {
-        adjustments.push(ModeAdjustment {
-            path: "/policy/mode".to_owned(),
-            from: json(&mode.mode),
-            to: json(&floor),
-        });
+        push_adj(
+            adjustments,
+            "/policy/mode",
+            to_json(&mode.mode),
+            to_json(&floor),
+        );
         mode.mode = floor;
     }
     for (t, m) in &mut options.mode_by_type {
         if strictness(*m) < f {
-            adjustments.push(ModeAdjustment {
-                path: format!(
+            push_adj(
+                adjustments,
+                format!(
                     "/policy/mode_options/mode_by_type/{}",
                     pointer_escape(&t.to_string())
                 ),
-                from: json(m),
-                to: json(&floor),
-            });
+                to_json(m),
+                to_json(&floor),
+            );
             *m = floor;
         }
     }
-    // Control levels cap the mode: `audit` at audit, `off` at monitor.
     let needed = if f >= strictness(Mode::Enforce) {
         Some(ControlLevel::Enforce)
     } else if f >= strictness(Mode::Audit) {
@@ -1785,11 +1559,7 @@ fn apply_floor(
         };
         let mut raise = |key: &str, path: String, level: &mut ControlLevel| {
             if rank(*level) < rank(needed) {
-                adjustments.push(ModeAdjustment {
-                    path,
-                    from: json(level),
-                    to: json(&needed),
-                });
+                push_adj(adjustments, path, to_json(level), to_json(&needed));
                 *level = needed;
                 if let Some(p) = settings_prov.get_mut(key) {
                     p.raised_by_floor = true;
@@ -1818,17 +1588,16 @@ fn apply_floor(
                 level,
             );
         }
-        for key in [
-            "script_control",
-            "dll_control",
-            "driver_control",
-            "script_control_by_kind",
-        ] {
-            if let (Some(p), Ok(Some(v))) = (
-                settings_prov.get_mut(key),
-                serde_json::to_value(&*settings).map(|s| s.get(key).cloned()),
-            ) {
-                p.value = v;
+        if let Ok(val) = serde_json::to_value(&*settings) {
+            for key in [
+                "script_control",
+                "dll_control",
+                "driver_control",
+                "script_control_by_kind",
+            ] {
+                if let (Some(p), Some(v)) = (settings_prov.get_mut(key), val.get(key).cloned()) {
+                    p.value = v;
+                }
             }
         }
     }
@@ -1836,11 +1605,12 @@ fn apply_floor(
         if let Some(m) = set.mode_override
             && strictness(m) < f
         {
-            adjustments.push(ModeAdjustment {
-                path: format!("/rule_sets/{i}/mode_override"),
-                from: json(&m),
-                to: json(&floor),
-            });
+            push_adj(
+                adjustments,
+                format!("/rule_sets/{i}/mode_override"),
+                to_json(&m),
+                to_json(&floor),
+            );
             set.mode_override = Some(floor);
         }
         if floor == Mode::Enforce {
@@ -1848,11 +1618,12 @@ fn apply_floor(
                 if rule.enforcement_override == EnforcementOverride::NeverEnforce
                     && matches!(rule.action, Action::Deny(_))
                 {
-                    adjustments.push(ModeAdjustment {
-                        path: format!("/rule_sets/{i}/rules/{j}/enforcement_override"),
-                        from: json(&rule.enforcement_override),
-                        to: json(&EnforcementOverride::Inherit),
-                    });
+                    push_adj(
+                        adjustments,
+                        format!("/rule_sets/{i}/rules/{j}/enforcement_override"),
+                        to_json(&rule.enforcement_override),
+                        to_json(&EnforcementOverride::Inherit),
+                    );
                     rule.enforcement_override = EnforcementOverride::Inherit;
                 }
             }
@@ -1860,36 +1631,14 @@ fn apply_floor(
     }
 }
 
-/// Serialising a value for an adjustment record, without generics in the
-/// closure.
-mod erased {
-    pub(super) trait Ser {
-        fn to_json(&self) -> serde_json::Value;
-    }
-    impl<T: serde::Serialize> Ser for T {
-        fn to_json(&self) -> serde_json::Value {
-            serde_json::to_value(self).unwrap_or_default()
-        }
-    }
-}
-
-/// Whether a rule set's rules may be suppressed below where it is
-/// assigned: never for a mandatory rule set; otherwise
-/// `allow_child_suppress`, which defaults to `true` for allowlists and
-/// baselines and `false` for every other kind.
+/// Whether a rule set's rules may be suppressed below where it is assigned.
 #[must_use]
 pub fn suppressible(set: &RuleSet) -> bool {
-    if set.mandatory {
-        return false;
-    }
-    set.allow_child_suppress.unwrap_or(matches!(
-        set.kind,
-        RuleSetKind::Allowlist | RuleSetKind::Baseline
-    ))
-}
-
-fn kind_name(kind: RuleSetKind) -> String {
-    name_of(&kind)
+    !set.mandatory
+        && set.allow_child_suppress.unwrap_or(matches!(
+            set.kind,
+            RuleSetKind::Allowlist | RuleSetKind::Baseline
+        ))
 }
 
 fn name_of<T: Serialize>(value: &T) -> String {

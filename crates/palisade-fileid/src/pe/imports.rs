@@ -1,28 +1,9 @@
-//! The import and export tables (#45).
-//!
-//! Both are read the way the OS loader reads them. The import descriptor
-//! table ends at the first descriptor with no name or no import address
-//! table, whatever the directory size says, and an export is looked up by
-//! binary search over the name table, as `GetProcAddress` does. Tables and
-//! names are read from mapped memory: they may run on into the next
-//! section when the two are adjacent, a section's zero-filled tail past
-//! its raw data reads as zeros, and unmapped memory, the end of a
-//! truncated file, or a read spread over more than [`MAX_READ_EXTENTS`]
-//! extents ends the read as unreadable. No name read looks at more
-//! than a name's cap, so the work stays linear in the number of entries.
-//! The lists kept here are capped
-//! ([`MAX_IMPORT_MODULES`], [`MAX_IMPORTED_FUNCTIONS`], [`MAX_EXPORTS`]).
-//! Questions that must not be dodged by padding a table (which modules are
-//! imported at all, does an export exist) are answered over the whole
-//! table, within [`MAX_IMPORT_DESCRIPTORS`], not over the capped lists.
-//!
-//! Whenever a read is ambiguous, cut or unreadable, the result is marked
-//! (`truncated`, and a warning for a malformed table) rather than read as
-//! an absence, so it never makes a file look more benign than it is.
+//! PE import and export table parsing (#45).
 
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use super::read::{bytes, to_usize, u16_at, u32_at};
@@ -32,33 +13,19 @@ use super::{DataDirectory, DataDirectoryKind, Extent, Layout, PeFormat, WarningK
 pub const MAX_IMPORT_MODULES: usize = 4096;
 /// At most this many imported functions are listed, across all modules.
 pub const MAX_IMPORTED_FUNCTIONS: usize = 10_000;
-/// At most this many import descriptors are read. Module names past the
-/// listed ones still count for [`ImportInfo::imports_module`].
+/// At most this many import descriptors are read.
 pub const MAX_IMPORT_DESCRIPTORS: usize = 65_536;
 /// At most this many exports are listed.
 pub const MAX_EXPORTS: usize = 10_000;
-/// At most this many export address table slots are scanned for unnamed
-/// exports. Export ordinals are 16-bit, so real tables are smaller.
+/// At most this many export address table slots are scanned for unnamed exports.
 pub const MAX_EXPORT_SLOTS: u32 = 65_536;
-/// At most this many ordinal table entries are scanned to learn which
-/// export slots have a name. With more names than this, which slots are
-/// unnamed is unknown, so none is listed as unnamed and the result is
-/// [`ExportInfo::truncated`].
+/// At most this many ordinal table entries are scanned to find named export slots.
 pub const MAX_ORDINAL_SCAN: u32 = 131_072;
-/// Module, function and forwarder names are kept up to this many bytes;
-/// longer ones are cut (and reported as cut). Comparisons, such as the
-/// export lookup, always use the whole name.
+/// Module, function and forwarder names are kept up to this many bytes.
 pub const MAX_NAME_LEN: usize = 512;
-/// At most this many bytes of module names are kept in
-/// [`ImportInfo::all_module_names`]. Kernel modules are always recorded,
-/// in [`ImportInfo::kernel_modules`], however many names come first.
+/// At most this many bytes of module names are kept in [`ImportInfo::all_module_names`].
 pub const MAX_MODULE_NAME_BYTES: usize = 1024 * 1024;
-
-/// A single read of a name, descriptor or thunk crosses at most this many
-/// mapped extents (runs of file-backed bytes or zero fill), so each read
-/// costs at most this many section lookups. Real images need two (into a
-/// section's zero fill, or into the next section). A read that needs more
-/// is unreadable, and is reported as such, never taken as complete.
+/// Maximum mapped extents a single name, descriptor or thunk read may cross.
 pub const MAX_READ_EXTENTS: usize = 4;
 
 const DESCRIPTOR_SIZE: usize = 20;
@@ -71,7 +38,7 @@ pub enum ImportedFunction {
     Name {
         /// The function name.
         name: String,
-        /// The hint (an index into the exporter's name table).
+        /// The hint (index into the exporter's name table).
         hint: u16,
     },
     /// Imported by ordinal.
@@ -83,20 +50,13 @@ pub enum ImportedFunction {
 pub struct ImportedModule {
     /// The module name as written (`KERNEL32.dll`).
     pub name: String,
-    /// The name was longer than [`MAX_NAME_LEN`], so [`Self::name`] is only
-    /// its start. A cut name never matches in [`ImportInfo::imports_module`].
+    /// The name exceeded [`MAX_NAME_LEN`] and was truncated.
     pub name_cut: bool,
-    /// The name is not valid UTF-8, so [`Self::name`] is a lossy rendering
-    /// for display (with U+FFFD in place of bad bytes). Which module the
-    /// loader resolves it to depends on the system code page, so a lossy
-    /// name never matches in [`ImportInfo::imports_module`] and sets
-    /// [`ImportInfo::truncated`].
+    /// The name was not valid UTF-8 and was lossily decoded.
     pub name_lossy: bool,
     /// The functions imported from it that were listed.
     pub functions: Vec<ImportedFunction>,
-    /// How many functions were counted for it. Once the table-wide
-    /// [`MAX_IMPORTED_FUNCTIONS`] is reached nothing more is read, so this
-    /// is then a lower bound ([`ImportInfo::truncated`]).
+    /// Number of functions counted for this module.
     pub function_count: usize,
 }
 
@@ -105,35 +65,18 @@ pub struct ImportedModule {
 pub struct ImportInfo {
     /// The listed modules, in table order.
     pub modules: Vec<ImportedModule>,
-    /// Every complete module name in the table (within
-    /// [`MAX_IMPORT_DESCRIPTORS`] and [`MAX_MODULE_NAME_BYTES`]),
-    /// ASCII-lowercased, in table order with duplicates kept once. A name cut
-    /// at [`MAX_NAME_LEN`], or not valid UTF-8, is not kept. Past either
-    /// limit [`Self::truncated`] is set.
+    /// Complete ASCII-lowercased module names in table order, deduplicated.
     pub all_module_names: Vec<String>,
-    /// The [`super::KERNEL_MODULES`] imported anywhere in the table (within
-    /// [`MAX_IMPORT_DESCRIPTORS`]), lowercase, in that list's order. This is
-    /// never cut short by the caps, so padding a table cannot hide a kernel
-    /// import.
+    /// Imported [`super::KERNEL_MODULES`], lowercase, in that list's order.
     pub kernel_modules: Vec<&'static str>,
     /// Imported functions across all listed modules.
     pub function_count: usize,
-    /// A limit was reached, or part of the table was unreadable, so the
-    /// lists are incomplete.
+    /// A limit was reached, or part of the table was unreadable.
     pub truncated: bool,
 }
 
 impl ImportInfo {
-    /// Whether an import descriptor names `module` (ASCII case-insensitive,
-    /// as the loader compares module names), matching whole names only.
-    /// A kernel module is found anywhere in the table. Any other module is
-    /// found among the listed modules and the names kept in
-    /// [`Self::all_module_names`], so `false` for one is reliable only when
-    /// [`Self::truncated`] is not set: past [`MAX_IMPORT_DESCRIPTORS`], the
-    /// [`MAX_MODULE_NAME_BYTES`] budget, for a name cut at
-    /// [`MAX_NAME_LEN`], for a name that is not valid UTF-8, or for a table
-    /// that could not be read to its end, a module can be imported and
-    /// still not be found.
+    /// Whether an import descriptor names `module` (ASCII case-insensitive, whole name).
     #[must_use]
     pub fn imports_module(&self, module: &str) -> bool {
         let wanted = module.to_ascii_lowercase();
@@ -151,8 +94,7 @@ impl ImportInfo {
 pub enum ExportTarget {
     /// Code or data in this image, at this RVA.
     Rva(u32),
-    /// A forwarder: another module's export, as `MODULE.Function` or
-    /// `MODULE.#ordinal`.
+    /// A forwarder: `MODULE.Function` or `MODULE.#ordinal`.
     Forwarder(String),
 }
 
@@ -161,9 +103,7 @@ pub enum ExportTarget {
 pub struct Export {
     /// The name, if exported by name.
     pub name: Option<String>,
-    /// The ordinal (the export directory's `Base` plus the index). An
-    /// export whose ordinal does not fit in 32 bits is not listed, and the
-    /// table is malformed.
+    /// The ordinal (`Base` plus index).
     pub ordinal: u32,
     /// Where it leads.
     pub target: ExportTarget,
@@ -191,15 +131,9 @@ pub struct ExportInfo {
     pub number_of_functions: u32,
     /// `NumberOfNames`.
     pub number_of_names: u32,
-    /// The exports listed: named ones in name-table order, then unnamed
-    /// ones, at most [`MAX_EXPORTS`].
+    /// Listed exports (named, then unnamed), at most [`MAX_EXPORTS`].
     pub exports: Vec<Export>,
-    /// Which well-known exports exist, found by the loader's binary search
-    /// over the whole name table, so padding the table cannot hide them.
-    /// If the search meets a name or entry it cannot read, the answer for
-    /// that export is unknown: it reads `false`, but [`Self::truncated`] is
-    /// set and the table is reported malformed, so `false` is reliable
-    /// only when [`Self::truncated`] is not set.
+    /// Well-known exports found by loader-style binary search.
     pub notable: NotableExports,
     /// A limit was reached, or part of the table was unreadable.
     pub truncated: bool,
@@ -216,10 +150,12 @@ impl ExportInfo {
     }
 }
 
-/// A NUL-terminated name at `rva`, as the loader reads it. The text kept is
-/// at most [`MAX_NAME_LEN`] bytes; a longer name is marked cut, and no more
-/// of it is read. `None` if the RVA is zero or unmapped, or the name runs
-/// into unmapped memory or the end of the file. An empty name is valid.
+struct Name {
+    text: String,
+    cut: bool,
+    lossy: bool,
+}
+
 fn name_at(data: &[u8], layout: Layout<'_>, rva: u32) -> Option<Name> {
     let (raw, terminated) = c_string(data, layout, rva, MAX_NAME_LEN)?;
     let (text, lossy) = match String::from_utf8_lossy(&raw) {
@@ -233,15 +169,6 @@ fn name_at(data: &[u8], layout: Layout<'_>, rva: u32) -> Option<Name> {
     })
 }
 
-/// Up to `max` bytes of the NUL-terminated string at `rva`, and whether its
-/// NUL was found within them. At most `max + 1` bytes are looked at. The
-/// string is read from mapped memory: past the end of one section's
-/// file-backed bytes it goes on into the next section if that is mapped
-/// right after, and a section's zero-filled tail (mapped, but past its
-/// declared raw data) reads as NUL, as it does in memory, including at the
-/// start (an empty string). `None` if the RVA is zero or unmapped, or the
-/// string runs into unmapped memory, or into the end of the input inside
-/// the declared raw data (a truncated file), before `max` bytes or a NUL.
 fn c_string<'a>(
     data: &'a [u8],
     layout: Layout<'_>,
@@ -254,17 +181,15 @@ fn c_string<'a>(
     let limit = max.saturating_add(1);
     let mut out: Cow<'a, [u8]> = Cow::Borrowed(&[]);
     let mut at = rva;
-    // Each pass reads at least one byte, and at most `limit` in all, over
-    // at most `MAX_READ_EXTENTS` extents.
     for _ in 0..MAX_READ_EXTENTS {
         let (offset, available) = match layout.extent(at) {
-            Extent::Backed(offset, available) => (offset, available),
+            Extent::Backed(o, n) => (o, n),
             Extent::Zero(_) => return Some((out, true)),
             Extent::Unmapped => return None,
         };
         let len = to_usize(available)?.min(limit.saturating_sub(out.len()));
         let raw = bytes(data, offset, len)?;
-        let end = raw.iter().position(|b| *b == 0);
+        let end = raw.iter().position(|&b| b == 0);
         let piece = raw.get(..end.unwrap_or(raw.len()))?;
         if out.is_empty() {
             out = Cow::Borrowed(piece);
@@ -286,20 +211,9 @@ fn c_string<'a>(
         }
         at = at.checked_add(u32::try_from(len).ok()?)?;
     }
-    // Spread over more extents than a real image uses: unreadable.
     None
 }
 
-/// A name read by [`name_at`].
-struct Name {
-    text: String,
-    /// Longer than [`MAX_NAME_LEN`]; [`Self::text`] is its start.
-    cut: bool,
-    /// Not valid UTF-8; [`Self::text`] is a lossy rendering.
-    lossy: bool,
-}
-
-/// One warning per table, however many entries are bad.
 struct Once {
     at: usize,
     kind: WarningKind,
@@ -314,23 +228,20 @@ impl Once {
             done: false,
         }
     }
-
     fn report(&mut self, warnings: &mut Warnings) {
         if !self.done {
             self.done = true;
             warnings.push(self.at, self.kind.clone());
         }
     }
+    fn fail(&mut self, truncated: &mut bool, warnings: &mut Warnings) {
+        *truncated = true;
+        self.report(warnings);
+    }
 }
 
-/// `N` bytes of mapped memory at `rva`, as the loader lays it out:
-/// file-backed bytes, and zeros where they are in a section's zero-filled
-/// tail. `None` if any byte is unmapped, or past the end of a truncated
-/// input inside the declared raw data (which is never taken for zero fill),
-/// or if the bytes are spread over more than [`MAX_READ_EXTENTS`] extents.
 fn mapped<const N: usize>(data: &[u8], layout: Layout<'_>, rva: u32) -> Option<[u8; N]> {
-    let mut out = [0_u8; N];
-    let mut done = 0;
+    let (mut out, mut done) = ([0_u8; N], 0);
     for _ in 0..MAX_READ_EXTENTS {
         if done >= N {
             break;
@@ -343,7 +254,6 @@ fn mapped<const N: usize>(data: &[u8], layout: Layout<'_>, rva: u32) -> Option<[
                     .copy_from_slice(bytes(data, offset, n)?);
                 done += n;
             }
-            // `out` is already zero there.
             Extent::Zero(len) => done += to_usize(len)?.min(N - done),
             Extent::Unmapped => return None,
         }
@@ -351,13 +261,15 @@ fn mapped<const N: usize>(data: &[u8], layout: Layout<'_>, rva: u32) -> Option<[
     (done >= N).then_some(out)
 }
 
-/// `len` file-backed bytes at `rva`.
 fn at_rva<'a>(data: &'a [u8], layout: Layout<'_>, rva: u32, len: usize) -> Option<&'a [u8]> {
     if rva == 0 {
         return None;
     }
-    let offset = layout.rva_to_offset(rva, u32::try_from(len).ok()?)?;
-    bytes(data, offset, len)
+    bytes(
+        data,
+        layout.rva_to_offset(rva, u32::try_from(len).ok()?)?,
+        len,
+    )
 }
 
 pub(super) fn parse_imports(
@@ -380,42 +292,29 @@ pub(super) fn parse_imports(
     };
     let mut info = ImportInfo::default();
     let mut bad = Once::new(start, WarningKind::ImportTableMalformed);
-    let mut seen = BTreeSet::new();
-    let mut name_bytes = 0_usize;
+    let (mut seen, mut name_bytes, mut terminated) = (BTreeSet::new(), 0_usize, false);
     let mut kernel = [false; super::KERNEL_MODULES.len()];
     let thunk_size = if format == PeFormat::Pe32Plus { 8 } else { 4 };
-    let mut terminated = false;
     for i in 0..MAX_IMPORT_DESCRIPTORS {
-        // The table is read from mapped memory, as the loader reads it: it
-        // may go on into an adjacent section, and a section's zero-filled
-        // tail reads as zeros, so a terminator there ends the table. An
-        // unmapped descriptor, or the end of a truncated input, ends the
-        // read without a terminator.
-        let d = u32::try_from(i.saturating_mul(DESCRIPTOR_SIZE))
+        let Some(d) = u32::try_from(i.saturating_mul(DESCRIPTOR_SIZE))
             .ok()
             .and_then(|at| dir.virtual_address.checked_add(at))
-            .and_then(|rva| mapped::<DESCRIPTOR_SIZE>(data, layout, rva));
-        let Some(d) = d else {
+            .and_then(|rva| mapped::<DESCRIPTOR_SIZE>(data, layout, rva))
+        else {
             break;
         };
-        let field = |o| u32_at(&d, o).unwrap_or(0);
-        // The loader stops at a descriptor with no name or no import
-        // address table.
-        if field(12) == 0 || field(16) == 0 {
+        let f = |o| u32_at(&d, o).unwrap_or(0);
+        if f(12) == 0 || f(16) == 0 {
             terminated = true;
             break;
         }
-        let Some(name) = name_at(data, layout, field(12)) else {
-            bad.report(warnings);
-            info.truncated = true;
+        let Some(name) = name_at(data, layout, f(12)) else {
+            bad.fail(&mut info.truncated, warnings);
             continue;
         };
         if name.cut {
-            bad.report(warnings);
-            info.truncated = true;
+            bad.fail(&mut info.truncated, warnings);
         }
-        // A lossy name is kept for display only: the module it names is
-        // not known exactly.
         if name.lossy {
             info.truncated = true;
         }
@@ -424,7 +323,6 @@ pub(super) fn parse_imports(
         for (found, module) in kernel.iter_mut().zip(super::KERNEL_MODULES) {
             *found |= exact && lower == module;
         }
-        // A cut name is only a prefix: kept for display, never matched.
         if exact && !seen.contains(&lower) {
             if name_bytes.saturating_add(lower.len()) > MAX_MODULE_NAME_BYTES {
                 info.truncated = true;
@@ -438,10 +336,7 @@ pub(super) fn parse_imports(
             info.truncated = true;
             continue;
         }
-        let thunks = match field(0) {
-            0 => field(16),
-            rva => rva,
-        };
+        let thunks = if f(0) != 0 { f(0) } else { f(16) };
         let mut module = ImportedModule {
             name: name.text,
             name_cut: name.cut,
@@ -466,8 +361,6 @@ pub(super) fn parse_imports(
     Some(info)
 }
 
-/// Reads one module's thunk array. Returns `false` when part of it was
-/// malformed (as opposed to merely over the cap).
 fn read_thunks(
     data: &[u8],
     layout: Layout<'_>,
@@ -480,20 +373,15 @@ fn read_thunks(
         info.truncated = true;
         return false;
     }
-    // The array is read from mapped memory, as the loader reads it: it may
-    // go on into an adjacent section, and a section's zero-filled tail
-    // reads as a null thunk. An unmapped slot, or the end of a truncated
-    // input, ends it without one. Every slot read either ends the list or
-    // counts towards [`MAX_IMPORTED_FUNCTIONS`], so the loop is bounded.
     for i in 0_usize.. {
         let at = u32::try_from(i.saturating_mul(thunk_size))
             .ok()
-            .and_then(|at| rva.checked_add(at));
+            .and_then(|o| rva.checked_add(o));
         let raw = if thunk_size == 8 {
-            at.and_then(|at| mapped::<8>(data, layout, at))
+            at.and_then(|a| mapped::<8>(data, layout, a))
                 .map(u64::from_le_bytes)
         } else {
-            at.and_then(|at| mapped::<4>(data, layout, at))
+            at.and_then(|a| mapped::<4>(data, layout, a))
                 .map(|b| u64::from(u32::from_le_bytes(b)))
         };
         let Some(v) = raw else {
@@ -507,7 +395,6 @@ fn read_thunks(
         if value == 0 && !by_ordinal {
             return true;
         }
-        // Checked after the terminator, so exactly the cap is not "over".
         if info.function_count >= MAX_IMPORTED_FUNCTIONS {
             info.truncated = true;
             return true;
@@ -515,9 +402,6 @@ fn read_thunks(
         let function = if by_ordinal {
             ImportedFunction::Ordinal(u16::try_from(value & 0xffff).unwrap_or(0))
         } else {
-            // An unreadable entry ends the module's list: continuing past
-            // it would let a crafted table make every entry cost a read
-            // without ever counting towards the cap.
             let hint = u32::try_from(value)
                 .ok()
                 .and_then(|r| Some((r, u16_at(at_rva(data, layout, r, 2)?, 0)?)));
@@ -544,7 +428,6 @@ fn read_thunks(
         module.function_count = module.function_count.saturating_add(1);
         info.function_count = info.function_count.saturating_add(1);
     }
-    // No terminator within the mapped data.
     info.truncated = true;
     false
 }
@@ -563,17 +446,14 @@ pub(super) fn parse_exports(
         );
         return None;
     };
-    let field = |o| u32_at(header, o).unwrap_or(0);
-    let base = field(16);
+    let f = |o| u32_at(header, o).unwrap_or(0);
+    let (base, num_fns, num_names) = (f(16), f(20), f(24));
+    let (functions, names, ordinals) = (f(28), f(32), f(36));
     let mut info = ExportInfo {
-        dll_name: None,
-        number_of_functions: field(20),
-        number_of_names: field(24),
+        number_of_functions: num_fns,
+        number_of_names: num_names,
         ..ExportInfo::default()
     };
-    let functions = field(28);
-    let names = field(32);
-    let ordinals = field(36);
     let dir_start = u64::from(dir.virtual_address);
     let dir_end = dir_start.saturating_add(u64::from(dir.size));
     let mut bad = Once::new(
@@ -582,8 +462,7 @@ pub(super) fn parse_exports(
             .unwrap_or(entry_offset),
         WarningKind::ExportTableMalformed,
     );
-    let number_of_functions = info.number_of_functions;
-    match (field(12), name_at(data, layout, field(12))) {
+    match (f(12), name_at(data, layout, f(12))) {
         (0, _) => {}
         (_, Some(name)) => {
             if name.cut {
@@ -591,63 +470,13 @@ pub(super) fn parse_exports(
             }
             info.dll_name = Some(name.text);
         }
-        (_, None) => {
-            bad.report(warnings);
-            info.truncated = true;
-        }
+        (_, None) => bad.fail(&mut info.truncated, warnings),
     }
 
-    // Like the loader, an index past `NumberOfFunctions`, or a slot holding
-    // RVA 0, is not an export.
-    // A table at RVA 0 is absent: adding an index to it would read the
-    // headers as the table.
-    let slot_at = |index: u32| -> Slot {
-        if index >= number_of_functions || functions == 0 {
-            return Slot::Bad;
-        }
-        let Some(rva) = index
-            .checked_mul(4)
-            .and_then(|o| functions.checked_add(o))
-            .and_then(|at| at_rva(data, layout, at, 4))
-            .and_then(|b| u32_at(b, 0))
-        else {
-            return Slot::Bad;
-        };
-        if rva == 0 {
-            Slot::Unused
-        } else if (dir_start..dir_end).contains(&u64::from(rva)) {
-            // The loader takes any RVA inside the directory as a forwarder
-            // and reads its string wherever it ends, so one whose string
-            // runs past the directory is still a forwarder, but the table
-            // is malformed.
-            let inside = dir_end.saturating_sub(u64::from(rva));
-            match c_string(data, layout, rva, MAX_NAME_LEN) {
-                Some((raw, terminated)) => {
-                    // The string and its NUL, which comes after at least
-                    // the bytes kept (and one more if it was cut).
-                    let needed = u64::try_from(raw.len())
-                        .unwrap_or(u64::MAX)
-                        .saturating_add(if terminated { 1 } else { 2 });
-                    let flaw = if needed > inside {
-                        Flaw::PastDirectory
-                    } else if terminated {
-                        Flaw::None
-                    } else {
-                        Flaw::Cut
-                    };
-                    let text = String::from_utf8_lossy(&raw).into_owned();
-                    Slot::Export(ExportTarget::Forwarder(text), flaw)
-                }
-                None => Slot::Bad,
-            }
-        } else {
-            Slot::Export(ExportTarget::Rva(rva), Flaw::None)
-        }
-    };
-    let name_rva_at = |i: u32| -> Option<u32> {
-        let names = (names != 0).then_some(names)?;
+    let u32_at_idx = |base_rva: u32, i: u32| -> Option<u32> {
+        let base_rva = (base_rva != 0).then_some(base_rva)?;
         u32_at(
-            at_rva(data, layout, names.checked_add(i.checked_mul(4)?)?, 4)?,
+            at_rva(data, layout, base_rva.checked_add(i.checked_mul(4)?)?, 4)?,
             0,
         )
     };
@@ -658,21 +487,46 @@ pub(super) fn parse_exports(
             0,
         )
     };
+    let slot_at = |index: u32| -> Slot {
+        let Some(rva) = (index < num_fns)
+            .then(|| u32_at_idx(functions, index))
+            .flatten()
+        else {
+            return Slot::Bad;
+        };
+        if rva == 0 {
+            Slot::Unused
+        } else if (dir_start..dir_end).contains(&u64::from(rva)) {
+            let inside = dir_end.saturating_sub(u64::from(rva));
+            match c_string(data, layout, rva, MAX_NAME_LEN) {
+                Some((raw, terminated)) => {
+                    let needed = u64::try_from(raw.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(if terminated { 1 } else { 2 });
+                    let flaw = if needed > inside {
+                        Flaw::PastDirectory
+                    } else if terminated {
+                        Flaw::None
+                    } else {
+                        Flaw::Cut
+                    };
+                    Slot::Export(
+                        ExportTarget::Forwarder(String::from_utf8_lossy(&raw).into_owned()),
+                        flaw,
+                    )
+                }
+                None => Slot::Bad,
+            }
+        } else {
+            Slot::Export(ExportTarget::Rva(rva), Flaw::None)
+        }
+    };
 
-    // Named exports, in name-table order.
-    // Not more slots than the export address table has file-backed bytes for.
     let backed_slots = (functions != 0)
         .then(|| layout.backed_extent(functions))
         .flatten()
         .map_or(0, |(_, n)| n / 4);
-    let slots = info
-        .number_of_functions
-        .min(MAX_EXPORT_SLOTS)
-        .min(backed_slots);
-    // A table the file does not hold in full is malformed, whether or not
-    // any entry points into the missing part, and however far past the
-    // scan caps it runs: the export address table (4 bytes per function),
-    // and the name pointer and ordinal tables (4 and 2 bytes per name).
+    let slots = num_fns.min(MAX_EXPORT_SLOTS).min(backed_slots);
     let backed = |rva: u32, count: u32, size: u32| {
         count == 0
             || (rva != 0
@@ -680,70 +534,49 @@ pub(super) fn parse_exports(
                     .backed_extent(rva)
                     .is_some_and(|(_, n)| u64::from(n) >= u64::from(count) * u64::from(size)))
     };
-    if !backed(functions, info.number_of_functions, 4)
-        || !backed(names, info.number_of_names, 4)
-        || !backed(ordinals, info.number_of_names, 2)
+    if !backed(functions, num_fns, 4)
+        || !backed(names, num_names, 4)
+        || !backed(ordinals, num_names, 2)
     {
-        bad.report(warnings);
-        info.truncated = true;
+        bad.fail(&mut info.truncated, warnings);
     }
-    // Which slots some name points to, from the whole ordinal table, not
-    // only the listed names: a slot named past the listing cap, or by a
-    // name that cannot be read, is not an unnamed export. If the file does
-    // not hold the whole ordinal table, which slots are unnamed is unknown,
-    // so none are listed as unnamed.
     let mut named = vec![false; to_usize(slots).unwrap_or(0)];
     let ordinal_table = (ordinals != 0)
         .then(|| layout.backed_extent(ordinals))
         .flatten();
-    let known_names = ordinal_table
-        .map_or(0, |(_, n)| n / 2)
-        .min(info.number_of_names);
-    // The scan is bounded: with more names than [`MAX_ORDINAL_SCAN`], which
-    // slots are unnamed is not worked out, so none is listed as unnamed and
-    // the listing is marked incomplete.
-    let list_unnamed = known_names == info.number_of_names && known_names <= MAX_ORDINAL_SCAN;
+    let known_names = ordinal_table.map_or(0, |(_, n)| n / 2).min(num_names);
+    let list_unnamed = known_names == num_names && known_names <= MAX_ORDINAL_SCAN;
     if known_names > MAX_ORDINAL_SCAN {
         info.truncated = true;
     }
-    // Only needed when the unnamed slots are listed at all.
     if let Some((offset, _)) = ordinal_table.filter(|_| list_unnamed) {
         for i in 0..known_names {
-            let index = to_usize(i)
+            let idx = to_usize(i)
                 .and_then(|i| offset.checked_add(i.checked_mul(2)?))
                 .and_then(|at| u16_at(data, at));
-            if let Some(slot) = index.and_then(|index| named.get_mut(usize::from(index))) {
+            if let Some(slot) = idx.and_then(|idx| named.get_mut(usize::from(idx))) {
                 *slot = true;
             }
         }
     }
-    let listed_names = info
-        .number_of_names
-        .min(u32::try_from(MAX_EXPORTS).unwrap_or(u32::MAX));
+    let listed_names = num_names.min(u32::try_from(MAX_EXPORTS).unwrap_or(u32::MAX));
     for i in 0..listed_names {
-        // A bad entry is skipped, not the end of the listing: one crafted
-        // name must not hide the rest.
         let (Some(name), Some(index)) = (
-            name_rva_at(i).and_then(|r| name_at(data, layout, r)),
+            u32_at_idx(names, i).and_then(|r| name_at(data, layout, r)),
             ordinal_at(i),
         ) else {
-            bad.report(warnings);
-            info.truncated = true;
+            bad.fail(&mut info.truncated, warnings);
             continue;
         };
         if name.cut {
             info.truncated = true;
         }
         let Slot::Export(target, flaw) = slot_at(u32::from(index)) else {
-            bad.report(warnings);
-            info.truncated = true;
+            bad.fail(&mut info.truncated, warnings);
             continue;
         };
-        // `Base + index` must fit: a wrapped ordinal would name another
-        // export.
         let Some(ordinal) = base.checked_add(u32::from(index)) else {
-            bad.report(warnings);
-            info.truncated = true;
+            bad.fail(&mut info.truncated, warnings);
             continue;
         };
         flaw.record(&mut info.truncated, &mut bad, warnings);
@@ -753,15 +586,10 @@ pub(super) fn parse_exports(
             target,
         });
     }
-    if info.number_of_names > listed_names {
+    if num_names > listed_names || num_fns > slots {
         info.truncated = true;
     }
-    if info.number_of_functions > slots {
-        info.truncated = true;
-    }
-    // Unnamed exports, by ordinal.
-    let unnamed_slots = if list_unnamed { slots } else { 0 };
-    for index in 0..unnamed_slots {
+    for index in 0..if list_unnamed { slots } else { 0 } {
         if to_usize(index)
             .and_then(|i| named.get(i))
             .copied()
@@ -772,15 +600,12 @@ pub(super) fn parse_exports(
         match slot_at(index) {
             Slot::Unused => {}
             Slot::Export(target, flaw) => {
-                // Checked only when there is one to add, so exactly the cap
-                // is not "over".
                 if info.exports.len() >= MAX_EXPORTS {
                     info.truncated = true;
                     break;
                 }
                 let Some(ordinal) = base.checked_add(index) else {
-                    bad.report(warnings);
-                    info.truncated = true;
+                    bad.fail(&mut info.truncated, warnings);
                     continue;
                 };
                 flaw.record(&mut info.truncated, &mut bad, warnings);
@@ -790,50 +615,36 @@ pub(super) fn parse_exports(
                     target,
                 });
             }
-            // One bad slot does not hide the rest.
-            Slot::Bad => {
-                bad.report(warnings);
-                info.truncated = true;
-            }
+            Slot::Bad => bad.fail(&mut info.truncated, warnings),
         }
     }
 
-    let number_of_names = info.number_of_names;
     let find = |wanted: &str| -> Lookup {
-        // The loader's binary search over the whole name table: inclusive
-        // bounds and midpoint `(low + high) / 2`, comparing whole
-        // NUL-terminated names byte by byte (`strcmp`). The name found must
-        // also map to a real export.
-        let Some(mut high) = number_of_names.checked_sub(1) else {
+        let Some(mut high) = num_names.checked_sub(1) else {
             return Lookup::Absent;
         };
         let mut low = 0_u32;
         while low <= high {
             let mid = low + (high - low) / 2;
-            // `strcmp` against `wanted` is decided within `wanted.len() + 1`
-            // bytes, so no more are read. A name that cannot be read leaves
-            // the answer unknown, never "absent".
             let Some((name, terminated)) =
-                name_rva_at(mid).and_then(|r| c_string(data, layout, r, wanted.len()))
+                u32_at_idx(names, mid).and_then(|r| c_string(data, layout, r, wanted.len()))
             else {
                 return Lookup::Unknown;
             };
-            // Unterminated within `wanted.len()` bytes means the name is
-            // longer: equal so far, so it sorts after `wanted`.
             let order = match name.as_ref().cmp(wanted.as_bytes()) {
-                std::cmp::Ordering::Equal if !terminated => std::cmp::Ordering::Greater,
+                Ordering::Equal if !terminated => Ordering::Greater,
                 other => other,
             };
             match order {
-                std::cmp::Ordering::Equal => {
+                Ordering::Equal => {
                     return match ordinal_at(mid).map(|i| slot_at(u32::from(i))) {
                         Some(Slot::Export(_, flaw)) => Lookup::Found(flaw),
                         Some(Slot::Unused) => Lookup::Absent,
                         Some(Slot::Bad) | None => Lookup::Unknown,
                     };
                 }
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => match mid.checked_sub(1) {
+                Ordering::Less => low = mid + 1,
+                Ordering::Greater => match mid.checked_sub(1) {
                     Some(h) => high = h,
                     None => return Lookup::Absent,
                 },
@@ -842,20 +653,16 @@ pub(super) fn parse_exports(
         Lookup::Absent
     };
     let lookups = [
-        find("CPlApplet"),
-        find("DllRegisterServer"),
-        find("DllGetClassObject"),
-        find("ServiceMain"),
-    ];
-    // A flaw met by the search is reported as the listing reports it, even
-    // when the export is past the listing cap.
+        "CPlApplet",
+        "DllRegisterServer",
+        "DllGetClassObject",
+        "ServiceMain",
+    ]
+    .map(find);
     for lookup in lookups {
         match lookup {
             Lookup::Found(flaw) => flaw.record(&mut info.truncated, &mut bad, warnings),
-            Lookup::Unknown => {
-                bad.report(warnings);
-                info.truncated = true;
-            }
+            Lookup::Unknown => bad.fail(&mut info.truncated, warnings),
             Lookup::Absent => {}
         }
     }
@@ -874,37 +681,21 @@ pub(super) fn parse_exports(
     Some(info)
 }
 
-/// What the notable-export search found.
 #[derive(Clone, Copy)]
 enum Lookup {
-    /// The name maps to an export, with this forwarder flaw.
     Found(Flaw),
-    /// The name is not in the table, or its slot holds RVA 0.
     Absent,
-    /// A name or entry on the search path cannot be read, so whether the
-    /// export exists is not known.
     Unknown,
 }
-
-/// One slot of the export address table.
 enum Slot {
-    /// RVA 0: no export at this ordinal.
     Unused,
-    /// An export, and what is wrong with its forwarder string, if anything.
     Export(ExportTarget, Flaw),
-    /// Past the table (or a table at RVA 0), unreadable, or a forwarder
-    /// that cannot be read.
     Bad,
 }
-
-/// What is wrong with an export's forwarder string.
 #[derive(Clone, Copy)]
 enum Flaw {
     None,
-    /// Longer than [`MAX_NAME_LEN`]; the text kept is its start.
     Cut,
-    /// It ends past the export directory, where the format says it must
-    /// not.
     PastDirectory,
 }
 
@@ -913,10 +704,7 @@ impl Flaw {
         match self {
             Self::None => {}
             Self::Cut => *truncated = true,
-            Self::PastDirectory => {
-                *truncated = true;
-                bad.report(warnings);
-            }
+            Self::PastDirectory => bad.fail(truncated, warnings),
         }
     }
 }

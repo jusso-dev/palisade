@@ -1,22 +1,4 @@
 //! Golden tests for the shipped mapping files.
-//!
-//! Each fixture in `tests/fixtures/mappings/<name>.json` is a synthetic,
-//! anonymised source record (with any correlated signature records), and
-//! `<name>.expected.json` is the canonical event it must produce. Regenerate
-//! the expected files after an intended change with:
-//!
-//! ```sh
-//! PALISADE_BLESS=1 cargo test -p palisade-proto --test mappings
-//! ```
-//!
-//! Every expected event must also pass the committed JSON Schema and the
-//! ISM-0585 field checklist, and every entry (every source event ID and
-//! each canonical type it can map to) must have a fixture.
-//!
-//! The OS log fixtures run against [`MappingSet::builtin`]. Each generic
-//! third-party format has its own directory, `tests/fixtures/third_party/`
-//! with files named `<format>_*.json`, and runs against
-//! [`MappingSet::third_party`].
 
 #![allow(clippy::unwrap_used)]
 
@@ -37,10 +19,8 @@ struct Fixture {
     record: RecordDoc,
     #[serde(default)]
     signatures: Vec<RecordDoc>,
-    /// Source fields the mapping must report as dropped.
     #[serde(default)]
     dropped: Vec<String>,
-    /// The `(received, announced)` signature counts, when records are missing.
     #[serde(default)]
     signatures_incomplete: Option<(usize, u64)>,
 }
@@ -73,14 +53,10 @@ impl RecordDoc {
 }
 
 fn envelope() -> Envelope {
-    let id = "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f".parse().unwrap();
-    let host = serde_json::from_value::<Host>(serde_json::json!({
-        "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60",
-        "name": "WS-0001",
-        "os": "Windows 11 Enterprise",
-        "os_build": "26100.2314",
-        "arch": "x86_64",
-        "agent_version": "0.1.0"
+    let host: Host = serde_json::from_value(serde_json::json!({
+        "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60", "name": "WS-0001",
+        "os": "Windows 11 Enterprise", "os_build": "26100.2314",
+        "arch": "x86_64", "agent_version": "0.1.0"
     }))
     .unwrap();
     assert_eq!(
@@ -88,7 +64,7 @@ fn envelope() -> Envelope {
         HostId("01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60".parse().unwrap())
     );
     Envelope {
-        event_id: id,
+        event_id: "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f".parse().unwrap(),
         tenant_id: TenantId("01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e61".parse().unwrap()),
         host,
         seq: 41,
@@ -100,12 +76,10 @@ fn envelope() -> Envelope {
     }
 }
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mappings")
-}
-
-fn third_party_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/third_party")
+fn dir(sub: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(sub)
 }
 
 fn fixtures_in(dir: &Path, prefix: &str) -> Vec<PathBuf> {
@@ -113,8 +87,8 @@ fn fixtures_in(dir: &Path, prefix: &str) -> Vec<PathBuf> {
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| {
-            let name = p.file_name().unwrap().to_string_lossy();
-            name.starts_with(prefix) && name.ends_with(".json") && !name.ends_with(".expected.json")
+            let n = p.file_name().unwrap().to_string_lossy();
+            n.starts_with(prefix) && n.ends_with(".json") && !n.ends_with(".expected.json")
         })
         .collect();
     paths.sort();
@@ -126,7 +100,7 @@ fn fixtures_in(dir: &Path, prefix: &str) -> Vec<PathBuf> {
     paths
 }
 
-fn compiled_schema() -> (boon::Schemas, boon::SchemaIndex) {
+fn run_golden(set: &MappingSet, paths: &[PathBuf]) -> BTreeSet<(SourceKind, u32, EventType)> {
     let mut schemas = boon::Schemas::new();
     let mut compiler = boon::Compiler::new();
     compiler.enable_format_assertions();
@@ -134,39 +108,30 @@ fn compiled_schema() -> (boon::Schemas, boon::SchemaIndex) {
         .add_resource(schema::SCHEMA_ID, schema::generate())
         .unwrap();
     let index = compiler.compile(schema::SCHEMA_ID, &mut schemas).unwrap();
-    (schemas, index)
-}
-
-/// Maps every fixture with `set`, checks each result, and returns the
-/// `(source, event ID, type)` combinations covered.
-fn run_golden(set: &MappingSet, paths: &[PathBuf]) -> BTreeSet<(SourceKind, u32, EventType)> {
-    let (schemas, index) = compiled_schema();
     let bless = std::env::var_os("PALISADE_BLESS").is_some();
     let mut covered = BTreeSet::new();
     for path in paths {
         let name = path.display().to_string();
-        let fixture: Fixture = serde_json::from_str(&fs::read_to_string(path).unwrap())
+        let f: Fixture = serde_json::from_str(&fs::read_to_string(path).unwrap())
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let record = fixture.record.into_record();
-        let signatures: Vec<Record> = fixture
+        let record = f.record.into_record();
+        let sigs: Vec<Record> = f
             .signatures
             .into_iter()
             .map(RecordDoc::into_record)
             .collect();
         let mapped = set
-            .map(fixture.source, &record, &signatures, &envelope())
+            .map(f.source, &record, &sigs, &envelope())
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let dropped: Vec<&str> = mapped.dropped.iter().map(|d| d.field.as_str()).collect();
-        assert_eq!(dropped, fixture.dropped, "{name}: dropped fields");
+        assert_eq!(dropped, f.dropped, "{name}: dropped fields");
         assert_eq!(
-            mapped.signatures_incomplete, fixture.signatures_incomplete,
+            mapped.signatures_incomplete, f.signatures_incomplete,
             "{name}: signature counts"
         );
-        covered.insert((fixture.source, record.event_id, mapped.event.event_type));
-
+        covered.insert((f.source, record.event_id, mapped.event.event_type));
         let event = &mapped.event;
-        let value = serde_json::to_value(event).unwrap();
-        if let Err(e) = schemas.validate(&value, index) {
+        if let Err(e) = schemas.validate(&serde_json::to_value(event).unwrap(), index) {
             panic!("{name}: the mapped event fails the JSON Schema: {e:#}");
         }
         if event.event_type.as_str().ends_with(".decision") {
@@ -176,15 +141,9 @@ fn run_golden(set: &MappingSet, paths: &[PathBuf]) -> BTreeSet<(SourceKind, u32,
                 event.ism_0585_gaps()
             );
         }
-        // Mapped events are labelled with the version this crate writes.
         assert_eq!(event.schema_version, CURRENT, "{name}");
-
         let expected_path = path.with_extension("expected.json");
-        // Serialise the event itself, not the `Value`, so the text is in
-        // schema field order whether or not `serde_json`'s `preserve_order`
-        // feature is enabled elsewhere in the build.
-        let mut text = serde_json::to_string_pretty(event).unwrap();
-        text.push('\n');
+        let text = format!("{}\n", serde_json::to_string_pretty(event).unwrap());
         if bless {
             fs::write(&expected_path, &text).unwrap();
             continue;
@@ -194,7 +153,7 @@ fn run_golden(set: &MappingSet, paths: &[PathBuf]) -> BTreeSet<(SourceKind, u32,
             .replace("\r\n", "\n");
         assert!(
             expected == text,
-            "{name}: the mapped event differs from {}.\nGot:\n{text}",
+            "{name}: differs from {}.\nGot:\n{text}",
             expected_path.display()
         );
     }
@@ -225,7 +184,7 @@ fn assert_covered(
 #[test]
 fn golden_fixtures_map_to_expected_events() {
     let set = MappingSet::builtin().unwrap();
-    let covered = run_golden(&set, &fixtures_in(&fixture_dir(), ""));
+    let covered = run_golden(&set, &fixtures_in(&dir("mappings"), ""));
     assert_covered(
         &set,
         &covered,
@@ -245,7 +204,7 @@ fn third_party_fixtures_map_to_expected_events() {
         let set = MappingSet::third_party(format).unwrap().unwrap();
         let covered = run_golden(
             &set,
-            &fixtures_in(&third_party_dir(), &format!("{format}_")),
+            &fixtures_in(&dir("third_party"), &format!("{format}_")),
         );
         assert_covered(&set, &covered, &[SourceKind::ThirdParty]);
     }
@@ -253,8 +212,6 @@ fn third_party_fixtures_map_to_expected_events() {
 
 #[test]
 fn shipped_files_name_no_products() {
-    // The mapping files describe OS logs and a neutral import format only.
-    // A coarse check for vendor-style names; docs/NAMING.md has the rules.
     let builtin = palisade_proto::mapping::BUILTIN
         .iter()
         .map(|(n, t)| (*n, *t));
@@ -276,9 +233,6 @@ fn shipped_files_name_no_products() {
     }
 }
 
-/// The two acceptance cases of #196: an enforced block from the code
-/// integrity log, and a script block from the rule-collection log, both with
-/// file name, hashes, signer, user, host and time.
 #[test]
 fn acceptance_enforced_block_and_script_block() {
     use palisade_proto::eventlog::correlate::{
@@ -293,50 +247,46 @@ fn acceptance_enforced_block_and_script_block() {
             SCRIPT_HOSTS,
         ),
     ] {
-        let fixture: Fixture =
-            serde_json::from_str(&fs::read_to_string(fixture_dir().join(file)).unwrap()).unwrap();
-        let mut correlation = Correlator::new(pairing, DEFAULT_WAIT);
+        let f: Fixture =
+            serde_json::from_slice(&fs::read(dir("mappings").join(file)).unwrap()).unwrap();
+        let mut corr = Correlator::new(pairing, DEFAULT_WAIT);
         let mut groups = Vec::new();
-        for (i, record) in std::iter::once(fixture.record)
-            .chain(fixture.signatures)
-            .enumerate()
-        {
-            groups.extend(correlation.push(record.into_record(), u64::try_from(i).unwrap()));
+        for (i, rec) in std::iter::once(f.record).chain(f.signatures).enumerate() {
+            groups.extend(corr.push(rec.into_record(), u64::try_from(i).unwrap()));
         }
         let [group] = groups.as_slice() else {
             panic!("expected one completed decision for {file}");
         };
-        assert!(!group.incomplete);
-        assert_eq!(correlation.pending(), 0);
+        assert!(!group.incomplete && corr.pending() == 0);
         let event = set
-            .map(
-                fixture.source,
-                &group.record,
-                &group.signatures,
-                &envelope(),
-            )
+            .map(f.source, &group.record, &group.signatures, &envelope())
             .unwrap()
             .event;
-        assert_eq!(event.event_type, ty, "{file}");
-        assert_eq!(event.outcome, Outcome::Blocked, "{file}");
-        let f = event.file.as_ref().unwrap();
-        assert!(f.path.is_some(), "{file}: file name");
+        assert_eq!(
+            (event.event_type, event.outcome),
+            (ty, Outcome::Blocked),
+            "{file}"
+        );
+        let file_info = event.file.as_ref().unwrap();
+        assert!(file_info.path.is_some(), "{file}: file name");
         assert!(
-            f.hashes.sha256.is_some() || f.hashes.authenticode_sha256.is_some(),
+            file_info.hashes.sha256.is_some() || file_info.hashes.authenticode_sha256.is_some(),
             "{file}: hashes"
         );
-        assert!(!f.signers.is_empty(), "{file}: signer");
         assert!(
-            f.signers.as_slice()[0].publisher.is_some(),
-            "{file}: signer publisher"
+            !file_info.signers.is_empty() && file_info.signers.as_slice()[0].publisher.is_some(),
+            "{file}: signer"
         );
         assert!(
             event.user.as_ref().and_then(|u| u.sid.as_ref()).is_some(),
             "{file}: user"
         );
-        assert!(event.host.name.is_some(), "{file}: host");
-        assert_eq!(event.ts.to_string().len(), 27, "{file}: time");
-        assert!(event.ism_0585_gaps().is_empty(), "{file}");
+        assert!(
+            event.host.name.is_some()
+                && event.ts.to_string().len() == 27
+                && event.ism_0585_gaps().is_empty(),
+            "{file}"
+        );
     }
 }
 
@@ -348,40 +298,31 @@ fn rendered_rule_collection_field_names_preserve_fixture_decisions() {
         "rc_8006_msi.json",
         "rc_8025_packaged.json",
     ] {
-        let fixture: Fixture =
-            serde_json::from_slice(&fs::read(fixture_dir().join(name)).unwrap()).unwrap();
-        let mut record = fixture.record.into_record();
-        let original = set
-            .map(fixture.source, &record, &[], &envelope())
-            .unwrap()
-            .event;
-        record.fields = record
+        let f: Fixture =
+            serde_json::from_slice(&fs::read(dir("mappings").join(name)).unwrap()).unwrap();
+        let mut rec = f.record.into_record();
+        let original = set.map(f.source, &rec, &[], &envelope()).unwrap().event;
+        rec.fields = rec
             .fields
             .into_iter()
-            .map(|(name, value)| {
-                let rendered = name.strip_suffix("Buffer").unwrap_or(&name).to_owned();
-                (rendered, value)
-            })
+            .map(|(k, v)| (k.strip_suffix("Buffer").unwrap_or(&k).to_owned(), v))
             .collect();
-        let actual = set
-            .map(fixture.source, &record, &[], &envelope())
-            .unwrap()
-            .event;
-        assert_eq!(actual, original, "{name}");
+        assert_eq!(
+            set.map(f.source, &rec, &[], &envelope()).unwrap().event,
+            original,
+            "{name}"
+        );
     }
 }
 
 #[test]
 fn malformed_fixture_values_do_not_stop_the_event() {
-    // A record whose hash field is garbage still maps, without the hash.
     let set = MappingSet::builtin().unwrap();
-    let mut fields = BTreeMap::new();
-    fields.insert(
-        "FileName".to_owned(),
-        "\\Device\\HarddiskVolume3\\x.exe".to_owned(),
-    );
-    fields.insert("SHA256FlatHash".to_owned(), "not hex".to_owned());
-    fields.insert("System.UserID".to_owned(), "S-1-5-18".to_owned());
+    let fields = BTreeMap::from([
+        ("FileName".into(), "\\Device\\HarddiskVolume3\\x.exe".into()),
+        ("SHA256FlatHash".into(), "not hex".into()),
+        ("System.UserID".into(), "S-1-5-18".into()),
+    ]);
     let record = Record {
         event_id: 3077,
         time_created: Timestamp::parse_utc("2026-11-24T03:15:22Z").unwrap(),
@@ -400,25 +341,23 @@ fn malformed_fixture_values_do_not_stop_the_event() {
 #[test]
 fn origin_reputation_flags_preserve_false_and_missing_values() {
     use palisade_proto::eventlog::os_ids::{PASSES_REPUTATION, REPUTATION_ENABLED};
-    let fixture: Fixture =
+    let f: Fixture =
         serde_json::from_slice(include_bytes!("fixtures/mappings/ci_3088_origin.json")).unwrap();
-    let mut record = fixture.record.into_record();
+    let mut rec = f.record.into_record();
     let set = MappingSet::builtin().unwrap();
-    let map = |record: &Record| {
-        set.map(fixture.source, record, &[], &envelope())
+    let map = |r: &Record| {
+        set.map(f.source, r, &[], &envelope())
             .unwrap()
             .event
             .native
             .unwrap()
     };
-    assert!(map(&record).diagnostics.is_none());
-    record
-        .fields
-        .insert(REPUTATION_ENABLED.into(), "false".into());
-    record
-        .fields
-        .insert(PASSES_REPUTATION.into(), "true".into());
-    let observed = map(&record).diagnostics.unwrap();
-    assert_eq!(observed.reputation_enabled, Some(false));
-    assert_eq!(observed.passes_reputation, Some(true));
+    assert!(map(&rec).diagnostics.is_none());
+    rec.fields.insert(REPUTATION_ENABLED.into(), "false".into());
+    rec.fields.insert(PASSES_REPUTATION.into(), "true".into());
+    let obs = map(&rec).diagnostics.unwrap();
+    assert_eq!(
+        (obs.reputation_enabled, obs.passes_reputation),
+        (Some(false), Some(true))
+    );
 }

@@ -1,51 +1,8 @@
-//! The persistent catalog index (#51).
-//!
-//! A [`CatalogStore`] is built by reading and verifying every catalog,
-//! which can take minutes on a real system. [`CatalogIndex`] keeps what a
-//! lookup needs, so the agent can save it and answer lookups at once after a
-//! restart:
-//!
-//! - one [`IndexedCatalog`] per catalog: its ID (SHA-256), path, source,
-//!   status, member count, OS attribute, effective date, the signer's
-//!   publisher name and thumbprint, whether it is trusted, and whether its
-//!   signature passed validity (#50) when that was judged;
-//! - the member digests, as two sorted tables (44 bytes per SHA-256 member
-//!   and 32 per SHA-1 member, as in the store).
-//!
-//! # On disk
-//!
-//! [`CatalogIndex::encode`] writes a versioned record: a magic, the format
-//! version [`INDEX_FORMAT`], the library version that built it, the state,
-//! the catalogs and the tables, then an HMAC-SHA-256 tag (ADR 0008) under
-//! an agent-held [`MacKey`] (#18). [`CatalogIndex::decode`] checks the tag
-//! over every byte first, so unauthenticated bytes are never parsed, then
-//! rejects an index from another format or library version
-//! ([`IndexError::Rebuild`]): a full rebuild follows. A tampered index is
-//! [`IndexError::BadMac`], a tamper event; the agent rebuilds from the
-//! catalog files, so a changed index can never make a file look
-//! catalog-signed. Every count is checked against the bytes left and
-//! [`MAX_INDEX_SIZE`] before anything is allocated.
-//!
-//! # Updates
-//!
-//! The change feed (#60) reports catalogs added, changed and removed. For a
-//! removed or changed catalog, [`CatalogIndex::remove_path`] drops its
-//! records and members; for an added or changed one, the agent loads it into
-//! a new store and [`CatalogIndex::merge`]s that in. A catalog already in
-//! the index (same SHA-256 and source) is not added twice.
-//!
-//! # While building
-//!
-//! A fresh agent builds the index for the first time at low priority (#65).
-//! Until [`CatalogIndex::finish_build`] marks it [`IndexState::Ready`],
-//! [`CatalogIndex::lookup_with`] answers a miss with
-//! [`CatalogLookup::Indeterminate`], so the policy engine treats "no
-//! catalog found yet" as unknown, never as "not catalog-signed".
+//! Persistent HMAC-authenticated catalog index (#51) for fast startup and incremental updates.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::path::{Path, PathBuf};
 
 use super::settings::{CatalogLookup, CatalogSettings};
@@ -55,72 +12,66 @@ use crate::hash::MAC_LEN;
 use crate::hash::cache::FILEID_LIB_VERSION;
 use crate::hash::{Digest, HashAlgorithm, MacKey};
 
-/// The index record format. Raised when the encoding changes: an index in
-/// another format is rebuilt.
+/// Persistent index wire format version; mismatched formats trigger a rebuild.
 pub const INDEX_FORMAT: u8 = 1;
-/// The largest encoded index read or written: 512 MiB.
+/// Maximum encoded index size read or written (512 MiB).
 pub const MAX_INDEX_SIZE: usize = 512 * 1024 * 1024;
-/// The most catalogs and members an index holds.
 const MAX_INDEX_CATALOGS: usize = 1 << 20;
 const MAX_INDEX_MEMBERS: usize = 1 << 24;
-/// The longest path or name kept, in bytes.
 const MAX_INDEX_TEXT: usize = 32_767 * 3;
 const MAGIC: &[u8; 4] = b"PCI1";
 
-/// Whether the index is complete.
+/// Build completion state of a [`CatalogIndex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IndexState {
-    /// The first build is still running: a miss is indeterminate.
+    /// Initial build is in progress; lookup misses return [`CatalogLookup::Indeterminate`].
     Building,
-    /// Every configured catalog directory has been read.
+    /// Initial build completed; lookup misses are authoritative.
     Ready,
 }
 
-/// A catalog's status, as indexed.
+/// Persisted verification status of an indexed catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IndexedStatus {
-    /// Its signature is valid; its members are indexed.
+    /// Signature is valid and members are indexed.
     Valid,
-    /// Its signature is not valid; nothing is indexed.
+    /// Signature failed verification; no members indexed.
     InvalidSignature,
-    /// It could not be decoded; nothing is indexed.
+    /// Catalog could not be decoded; no members indexed.
     Unreadable,
 }
 
-/// One catalog, as indexed.
+/// Persisted metadata for one catalog in a [`CatalogIndex`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedCatalog {
-    /// The SHA-256 of the catalog file. `None` only for a file too large to
-    /// read.
+    /// SHA-256 of the catalog file (`None` only if too large to read).
     pub id: Option<Digest>,
-    /// Where it was read from.
+    /// Source file path, if loaded from disk.
     pub path: Option<PathBuf>,
-    /// Its namespace.
+    /// Catalog namespace.
     pub source: CatalogSource,
-    /// Its status.
+    /// Verification status.
     pub status: IndexedStatus,
-    /// Whether its signer is trusted.
+    /// Whether the signer chain is trusted.
     pub trusted: bool,
-    /// Whether its signature's validity was judged, and passed (#50): see
-    /// [`super::CatalogRecord::usable`].
+    /// Whether signature validity was checked and passed ([`super::CatalogRecord::usable`]).
     pub usable: bool,
-    /// The trusted signer's publisher name (leaf CN or O).
+    /// Trusted signer publisher name (leaf CN or O).
     pub publisher: Option<String>,
-    /// The signer certificate's SHA-256 thumbprint.
+    /// Signer leaf certificate SHA-256 thumbprint.
     pub signer_thumbprint: Option<String>,
-    /// How many members the catalog lists.
+    /// Number of members listed in the catalog.
     pub member_count: usize,
-    /// The catalog-wide OS attribute.
+    /// Catalog-wide OS attribute.
     pub os_attr: Option<String>,
-    /// `ctlThisUpdate`.
+    /// `ctlThisUpdate` in Unix seconds (UTC).
     pub this_update: Option<i64>,
-    /// Whether members were left out of the index.
+    /// Whether any members were omitted from indexing.
     pub index_truncated: bool,
-    /// Whether the catalog's own signature is SHA-2.
+    /// Whether the catalog's own signature uses SHA-2.
     pub signature_sha2: bool,
 }
 
-/// One index entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Entry<const N: usize> {
     digest: [u8; N],
@@ -129,72 +80,58 @@ struct Entry<const N: usize> {
     pe_image: bool,
 }
 
-/// A match in the index.
+/// A catalog match returned from [`CatalogIndex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexMatch<'a> {
-    /// The catalog: an index into [`CatalogIndex::catalogs`].
+    /// Index into [`CatalogIndex::catalogs`].
     pub catalog: usize,
-    /// Its record.
+    /// Matching catalog metadata.
     pub record: &'a IndexedCatalog,
-    /// The member's position in the catalog's trust list.
+    /// Member index within the catalog's CTL.
     pub member: usize,
-    /// Which digest matched.
+    /// Digest kind that matched.
     pub matched_by: DigestKind,
 }
 
 impl IndexMatch<'_> {
-    /// Whether the match rests on SHA-1 anywhere (member digest or catalog
-    /// signature): never enough for an allow decision alone (ADR 0008).
+    /// Whether the match depends on SHA-1 in either the member digest or catalog signature.
     #[must_use]
     pub const fn relies_on_sha1(&self) -> bool {
         self.matched_by.is_sha1() || !self.record.signature_sha2
     }
 }
 
-/// Why an index could not be read.
+/// Why a persisted [`CatalogIndex`] could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IndexError {
-    /// The tag does not verify: the index was changed, or made with
-    /// another key. A tamper event; rebuild from the catalog files.
+    /// HMAC-SHA-256 tag verification failed (tampered or wrong key).
     BadMac,
-    /// The index is from another format or library version: rebuild.
+    /// Index format or library version differs from this build; rebuild required.
     Rebuild {
-        /// Its format.
+        /// Format version stored in the index.
         format: u8,
-        /// The library version that wrote it.
+        /// Library version string stored in the index.
         library: String,
     },
-    /// The tag verifies but the content does not decode (a bug, or a
-    /// format this version does not know): rebuild.
+    /// Authenticated payload is structurally malformed.
     Malformed,
-    /// Larger than [`MAX_INDEX_SIZE`].
+    /// Input exceeds [`MAX_INDEX_SIZE`].
     TooLarge(usize),
 }
 
-impl fmt::Display for IndexError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::BadMac => f.write_str("catalog index failed its MAC check"),
-            Self::Rebuild { format, library } => write!(
-                f,
-                "catalog index format {format} from library {library} needs a rebuild"
-            ),
-            Self::Malformed => f.write_str("catalog index is malformed"),
-            Self::TooLarge(n) => write!(f, "catalog index of {n} bytes is too large"),
-        }
-    }
-}
+crate::impl_display_error!(IndexError => {
+    Self::BadMac => "catalog index failed its MAC check";
+    Self::Rebuild { format, library } => "catalog index format {format} from library {library} needs a rebuild";
+    Self::Malformed => "catalog index is malformed";
+    Self::TooLarge(n) => "catalog index of {n} bytes is too large";
+});
 
-impl std::error::Error for IndexError {}
-
-/// The persistent catalog index. See the module docs.
+/// Persistent, incrementally updatable digest index of verified catalogs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogIndex {
     state: IndexState,
     catalogs: Vec<IndexedCatalog>,
-    /// Catalog slots dropped by [`Self::remove_path`]: kept, so entry
-    /// numbers stay stable, but never matched.
     removed: Vec<bool>,
     seen: BTreeSet<(CatalogSource, [u8; 32])>,
     sha256: Vec<Entry<32>>,
@@ -208,7 +145,7 @@ impl Default for CatalogIndex {
 }
 
 impl CatalogIndex {
-    /// An empty index, [`IndexState::Building`].
+    /// Creates an empty index in [`IndexState::Building`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -221,7 +158,7 @@ impl CatalogIndex {
         }
     }
 
-    /// The index of `store`, still [`IndexState::Building`].
+    /// Creates an index populated from `store` in [`IndexState::Building`].
     #[must_use]
     pub fn from_store(store: &CatalogStore) -> Self {
         let mut index = Self::new();
@@ -229,31 +166,27 @@ impl CatalogIndex {
         index
     }
 
-    /// Whether the first build is complete.
+    /// Returns whether the initial build is complete.
     #[must_use]
     pub const fn state(&self) -> IndexState {
         self.state
     }
-
-    /// Marks the first build complete: from now on a miss is a miss.
+    /// Transitions the index to [`IndexState::Ready`].
     pub fn finish_build(&mut self) {
         self.state = IndexState::Ready;
     }
-
-    /// Every catalog slot, in insertion order (removed ones included; see
-    /// [`Self::is_removed`]).
+    /// Returns all catalog slots in insertion order, including removed slots.
     #[must_use]
     pub fn catalogs(&self) -> &[IndexedCatalog] {
         &self.catalogs
     }
-
-    /// Whether the catalog at `index` was removed.
+    /// Returns whether the catalog slot at `index` was removed.
     #[must_use]
     pub fn is_removed(&self, index: usize) -> bool {
         self.removed.get(index).copied().unwrap_or(true)
     }
 
-    /// How many members are indexed, removed catalogs' excluded.
+    /// Returns the number of live indexed member entries.
     #[must_use]
     pub fn indexed_members(&self) -> usize {
         let live = |c: u32| !self.is_removed(usize::try_from(c).unwrap_or(usize::MAX));
@@ -261,13 +194,9 @@ impl CatalogIndex {
             + self.sha1.iter().filter(|e| live(e.catalog)).count()
     }
 
-    /// Adds every catalog of `store` not already indexed (same SHA-256 and
-    /// source). Returns how many were added. Past the index's own limits,
-    /// further catalogs and members are left out (and those catalogs are
-    /// marked truncated): a lookup fails closed.
+    /// Merges unseen catalogs from `store` within index limits, returning how many were added.
     pub fn merge(&mut self, store: &CatalogStore) -> usize {
         let mut added = 0;
-        // Store catalog index -> index catalog index, for its entries.
         let mut map: Vec<Option<u32>> = Vec::with_capacity(store.records().len());
         for record in store.records() {
             let key = record
@@ -318,38 +247,21 @@ impl CatalogIndex {
             map.push(Some(slot));
             added += 1;
         }
-        let room = |n: usize| n < MAX_INDEX_MEMBERS;
-        let mut truncated: BTreeSet<u32> = BTreeSet::new();
-        for e in store.entries_sha256() {
-            let Some(Some(slot)) = map.get(e.0 as usize) else {
-                continue;
-            };
-            if room(self.sha256.len() + self.sha1.len()) {
-                self.sha256.push(Entry {
-                    digest: e.2,
-                    catalog: *slot,
-                    member: e.1,
-                    pe_image: e.3,
-                });
-            } else {
-                truncated.insert(*slot);
-            }
-        }
-        for e in store.entries_sha1() {
-            let Some(Some(slot)) = map.get(e.0 as usize) else {
-                continue;
-            };
-            if room(self.sha256.len() + self.sha1.len()) {
-                self.sha1.push(Entry {
-                    digest: e.2,
-                    catalog: *slot,
-                    member: e.1,
-                    pe_image: e.3,
-                });
-            } else {
-                truncated.insert(*slot);
-            }
-        }
+        let mut truncated = BTreeSet::new();
+        push_entries(
+            &mut self.sha256,
+            self.sha1.len(),
+            store.entries_sha256(),
+            &map,
+            &mut truncated,
+        );
+        push_entries(
+            &mut self.sha1,
+            self.sha256.len(),
+            store.entries_sha1(),
+            &map,
+            &mut truncated,
+        );
         for slot in truncated {
             if let Some(c) = self.catalogs.get_mut(slot as usize) {
                 c.index_truncated = true;
@@ -360,9 +272,7 @@ impl CatalogIndex {
         added
     }
 
-    /// Drops every catalog read from `path` (a removed or changed catalog,
-    /// from the change feed): its members no longer match, and it may be
-    /// added again. Returns how many were dropped.
+    /// Removes all live catalogs loaded from `path` and their indexed members, returning the count removed.
     pub fn remove_path(&mut self, path: &Path) -> usize {
         let mut dropped = 0;
         for (i, c) in self.catalogs.iter().enumerate() {
@@ -388,19 +298,13 @@ impl CatalogIndex {
         dropped
     }
 
-    /// The catalogs, from any source, that list a file with `digests`, in
-    /// the same order as [`CatalogStore::lookup`]: usable first, then
-    /// trusted, then by [`DigestKind`], then SHA-2-signed first, then
-    /// insertion order. At most [`super::MAX_MATCHES`].
+    /// Looks up `digests` across all sources, returning up to [`super::MAX_MATCHES`] ordered matches.
     #[must_use]
     pub fn lookup(&self, digests: &FileDigests) -> Vec<IndexMatch<'_>> {
         self.lookup_in(digests, super::CatalogScope::All.sources())
     }
 
-    /// [`Self::lookup`] under `settings` (see
-    /// [`CatalogStore::lookup_with`]). While the index is
-    /// [`IndexState::Building`], a lookup that finds nothing is
-    /// [`CatalogLookup::Indeterminate`].
+    /// Looks up `digests` under `settings`, returning [`CatalogLookup::Indeterminate`] on misses while building.
     #[must_use]
     pub fn lookup_with(
         &self,
@@ -419,49 +323,21 @@ impl CatalogIndex {
     }
 
     fn lookup_in(&self, digests: &FileDigests, sources: &[CatalogSource]) -> Vec<IndexMatch<'_>> {
-        let mut found: Vec<IndexMatch<'_>> = Vec::new();
-        let mut seen = BTreeSet::new();
-        let fields = [
-            (
-                DigestKind::AuthenticodeSha256,
-                digests.authenticode_sha256.as_ref(),
-            ),
-            (
-                DigestKind::AuthenticodeSha1,
-                digests.authenticode_sha1.as_ref(),
-            ),
-            (DigestKind::FlatSha256, digests.flat_sha256.as_ref()),
-            (DigestKind::FlatSha1, digests.flat_sha1.as_ref()),
-        ];
-        for (kind, digest) in fields {
+        let (mut found, mut seen) = (Vec::new(), BTreeSet::new());
+        for (kind, digest) in digests.in_order() {
             let Some(digest) = digest else { continue };
-            let authenticode = matches!(
-                kind,
-                DigestKind::AuthenticodeSha256 | DigestKind::AuthenticodeSha1
-            );
-            let hits: Vec<(u32, u32, bool)> = match (kind.is_sha1(), digest.algorithm()) {
-                (false, HashAlgorithm::Sha256) => find(&self.sha256, digest.as_bytes())
-                    .iter()
-                    .map(|e| (e.catalog, e.member, e.pe_image))
-                    .collect(),
-                (true, HashAlgorithm::Sha1) => find(&self.sha1, digest.as_bytes())
-                    .iter()
-                    .map(|e| (e.catalog, e.member, e.pe_image))
-                    .collect(),
-                _ => continue,
-            };
-            for (catalog, member, pe_image) in hits {
-                if pe_image != authenticode {
-                    continue;
+            let mut visit = |catalog: u32, member: u32, pe_image: bool| {
+                if pe_image != kind.is_authenticode() {
+                    return;
                 }
                 let catalog = catalog as usize;
                 let Some(record) = self.catalogs.get(catalog) else {
-                    continue;
+                    return;
                 };
-                if self.is_removed(catalog) || !sources.contains(&record.source) {
-                    continue;
-                }
-                if seen.insert(catalog) {
+                if !self.is_removed(catalog)
+                    && sources.contains(&record.source)
+                    && seen.insert(catalog)
+                {
                     found.push(IndexMatch {
                         catalog,
                         record,
@@ -469,6 +345,19 @@ impl CatalogIndex {
                         matched_by: kind,
                     });
                 }
+            };
+            match (kind.algorithm(), digest.algorithm()) {
+                (HashAlgorithm::Sha256, HashAlgorithm::Sha256) => {
+                    for e in find(&self.sha256, digest.as_bytes()) {
+                        visit(e.catalog, e.member, e.pe_image);
+                    }
+                }
+                (HashAlgorithm::Sha1, HashAlgorithm::Sha1) => {
+                    for e in find(&self.sha1, digest.as_bytes()) {
+                        visit(e.catalog, e.member, e.pe_image);
+                    }
+                }
+                _ => {}
             }
         }
         found.sort_by_key(|m| {
@@ -484,55 +373,36 @@ impl CatalogIndex {
         found
     }
 
-    /// The index as bytes, with an HMAC-SHA-256 tag under `key`.
+    /// Serialises the live index and appends an HMAC-SHA-256 tag under `key`.
     #[must_use]
     pub fn encode(&self, key: &MacKey) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
         out.push(INDEX_FORMAT);
         put_str(&mut out, FILEID_LIB_VERSION);
-        out.push(match self.state {
-            IndexState::Building => 0,
-            IndexState::Ready => 1,
-        });
-        // Only live catalogs are written; entries are renumbered to match.
+        out.push(u8::from(self.state == IndexState::Ready));
         let live: Vec<usize> = (0..self.catalogs.len())
             .filter(|i| !self.is_removed(*i))
             .collect();
         let mut renumber = vec![u32::MAX; self.catalogs.len()];
-        for (new, old) in live.iter().enumerate() {
-            if let Some(slot) = renumber.get_mut(*old) {
+        for (new, &old) in live.iter().enumerate() {
+            if let Some(slot) = renumber.get_mut(old) {
                 *slot = u32::try_from(new).unwrap_or(u32::MAX);
             }
         }
         put_u32(&mut out, live.len());
-        for i in &live {
-            if let Some(c) = self.catalogs.get(*i) {
+        for &i in &live {
+            if let Some(c) = self.catalogs.get(i) {
                 put_catalog(&mut out, c);
             }
         }
-        let renum = |c: u32| renumber.get(c as usize).copied().unwrap_or(u32::MAX);
-        put_u32(&mut out, self.sha256.len());
-        for e in &self.sha256 {
-            out.extend_from_slice(&e.digest);
-            out.extend_from_slice(&renum(e.catalog).to_le_bytes());
-            out.extend_from_slice(&e.member.to_le_bytes());
-            out.push(u8::from(e.pe_image));
-        }
-        put_u32(&mut out, self.sha1.len());
-        for e in &self.sha1 {
-            out.extend_from_slice(&e.digest);
-            out.extend_from_slice(&renum(e.catalog).to_le_bytes());
-            out.extend_from_slice(&e.member.to_le_bytes());
-            out.push(u8::from(e.pe_image));
-        }
-        let tag = key.tag(&out);
-        out.extend_from_slice(&tag);
+        put_entries(&mut out, &self.sha256, &renumber);
+        put_entries(&mut out, &self.sha1, &renumber);
+        out.extend_from_slice(&key.tag(&out));
         out
     }
 
-    /// Reads an index written by [`Self::encode`] under `key`. The tag is
-    /// checked first, over every byte.
+    /// Verifies the HMAC-SHA-256 tag under `key` and decodes a persisted index.
     pub fn decode(bytes: &[u8], key: &MacKey) -> Result<Self, IndexError> {
         if bytes.len() > MAX_INDEX_SIZE {
             return Err(IndexError::TooLarge(bytes.len()));
@@ -555,7 +425,44 @@ impl CatalogIndex {
     }
 }
 
-/// The entries with `digest`, from a sorted table.
+fn push_entries<const N: usize>(
+    dst: &mut Vec<Entry<N>>,
+    other_len: usize,
+    src: impl Iterator<Item = (u32, u32, [u8; N], bool)>,
+    map: &[Option<u32>],
+    truncated: &mut BTreeSet<u32>,
+) {
+    for (cat, member, digest, pe_image) in src {
+        let Some(Some(catalog)) = map.get(cat as usize).copied() else {
+            continue;
+        };
+        if dst.len() + other_len < MAX_INDEX_MEMBERS {
+            dst.push(Entry {
+                digest,
+                catalog,
+                member,
+                pe_image,
+            });
+        } else {
+            truncated.insert(catalog);
+        }
+    }
+}
+
+fn put_entries<const N: usize>(out: &mut Vec<u8>, entries: &[Entry<N>], renumber: &[u32]) {
+    put_u32(out, entries.len());
+    for e in entries {
+        let cat = renumber
+            .get(e.catalog as usize)
+            .copied()
+            .unwrap_or(u32::MAX);
+        out.extend_from_slice(&e.digest);
+        out.extend_from_slice(&cat.to_le_bytes());
+        out.extend_from_slice(&e.member.to_le_bytes());
+        out.push(u8::from(e.pe_image));
+    }
+}
+
 fn find<'a, const N: usize>(table: &'a [Entry<N>], digest: &[u8]) -> &'a [Entry<N>] {
     let Ok(key) = <[u8; N]>::try_from(digest) else {
         return &[];
@@ -573,29 +480,25 @@ fn find<'a, const N: usize>(table: &'a [Entry<N>], digest: &[u8]) -> &'a [Entry<
 fn put_u32(out: &mut Vec<u8>, n: usize) {
     out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
 }
-
 fn put_str(out: &mut Vec<u8>, s: &str) {
     put_u32(out, s.len());
     out.extend_from_slice(s.as_bytes());
 }
-
 fn put_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
-    match s {
-        Some(s) => {
-            out.push(1);
-            put_str(out, s);
-        }
-        None => out.push(0),
+    if let Some(s) = s {
+        out.push(1);
+        put_str(out, s);
+    } else {
+        out.push(0);
     }
 }
 
 fn put_catalog(out: &mut Vec<u8>, c: &IndexedCatalog) {
-    match &c.id {
-        Some(d) => {
-            out.push(1);
-            out.extend_from_slice(d.as_bytes());
-        }
-        None => out.push(0),
+    if let Some(d) = &c.id {
+        out.push(1);
+        out.extend_from_slice(d.as_bytes());
+    } else {
+        out.push(0);
     }
     put_opt_str(out, c.path.as_deref().and_then(Path::to_str));
     out.push(match c.source {
@@ -608,49 +511,41 @@ fn put_catalog(out: &mut Vec<u8>, c: &IndexedCatalog) {
         IndexedStatus::InvalidSignature => 1,
         IndexedStatus::Unreadable => 2,
     });
-    let flags = u8::from(c.trusted)
-        | (u8::from(c.usable) << 1)
-        | (u8::from(c.index_truncated) << 2)
-        | (u8::from(c.signature_sha2) << 3);
-    out.push(flags);
+    out.push(
+        u8::from(c.trusted)
+            | (u8::from(c.usable) << 1)
+            | (u8::from(c.index_truncated) << 2)
+            | (u8::from(c.signature_sha2) << 3),
+    );
     put_opt_str(out, c.publisher.as_deref());
     put_opt_str(out, c.signer_thumbprint.as_deref());
     put_u32(out, c.member_count);
     put_opt_str(out, c.os_attr.as_deref());
-    match c.this_update {
-        Some(t) => {
-            out.push(1);
-            out.extend_from_slice(&t.to_le_bytes());
-        }
-        None => out.push(0),
+    if let Some(t) = c.this_update {
+        out.push(1);
+        out.extend_from_slice(&t.to_le_bytes());
+    } else {
+        out.push(0);
     }
 }
 
-/// A cursor that never reads past its slice.
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        if n > self.0.len() {
-            return None;
-        }
-        let (head, rest) = self.0.split_at(n);
+        let (head, rest) = self.0.split_at_checked(n)?;
         self.0 = rest;
         Some(head)
     }
-
     fn u8(&mut self) -> Option<u8> {
         self.take(1)?.first().copied()
     }
-
     fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
-
     fn i64(&mut self) -> Option<i64> {
         Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
-
     fn flag(&mut self) -> Option<bool> {
         match self.u8()? {
             0 => Some(false),
@@ -658,15 +553,10 @@ impl<'a> Reader<'a> {
             _ => None,
         }
     }
-
-    /// A count of items of at least `item` bytes each, checked against the
-    /// bytes left and `max`, so it never sizes an allocation it cannot
-    /// fill.
     fn count(&mut self, item: usize, max: usize) -> Option<usize> {
         let n = usize::try_from(self.u32()?).ok()?;
         (n <= max && n.checked_mul(item)? <= self.0.len()).then_some(n)
     }
-
     fn string(&mut self, max: usize) -> Option<String> {
         let len = usize::try_from(self.u32()?).ok()?;
         if len > max {
@@ -674,7 +564,6 @@ impl<'a> Reader<'a> {
         }
         String::from_utf8(self.take(len)?.to_vec()).ok()
     }
-
     fn opt_string(&mut self, max: usize) -> Option<Option<String>> {
         if self.flag()? {
             Some(Some(self.string(max)?))
@@ -690,10 +579,8 @@ fn decode_rest(r: &mut Reader<'_>) -> Option<CatalogIndex> {
         1 => IndexState::Ready,
         _ => return None,
     };
-    // Each catalog takes at least 13 bytes.
     let n = r.count(13, MAX_INDEX_CATALOGS)?;
-    let mut catalogs = Vec::with_capacity(n);
-    let mut seen = BTreeSet::new();
+    let (mut catalogs, mut seen) = (Vec::with_capacity(n), BTreeSet::new());
     for _ in 0..n {
         let id = if r.flag()? {
             let bytes: [u8; 32] = r.take(32)?.try_into().ok()?;
@@ -723,11 +610,10 @@ fn decode_rest(r: &mut Reader<'_>) -> Option<CatalogIndex> {
         let member_count = usize::try_from(r.u32()?).ok()?;
         let os_attr = r.opt_string(MAX_INDEX_TEXT)?;
         let this_update = if r.flag()? { Some(r.i64()?) } else { None };
-        if let Some(d) = &id {
-            let k: [u8; 32] = d.as_bytes().try_into().ok()?;
-            if !seen.insert((source, k)) {
-                return None;
-            }
+        if let Some(d) = &id
+            && !seen.insert((source, <[u8; 32]>::try_from(d.as_bytes()).ok()?))
+        {
+            return None;
         }
         catalogs.push(IndexedCatalog {
             id,
@@ -745,12 +631,13 @@ fn decode_rest(r: &mut Reader<'_>) -> Option<CatalogIndex> {
             this_update,
         });
     }
-    let sha256 = entries::<32>(r, catalogs.len())?;
-    let sha1 = entries::<20>(r, catalogs.len())?;
+    let (sha256, sha1) = (
+        entries::<32>(r, catalogs.len())?,
+        entries::<20>(r, catalogs.len())?,
+    );
     if !r.0.is_empty() || sha256.len() + sha1.len() > MAX_INDEX_MEMBERS {
         return None;
     }
-    // Members of a catalog that is not valid can never have been indexed.
     let valid = |c: u32| {
         catalogs
             .get(c as usize)
@@ -770,15 +657,16 @@ fn decode_rest(r: &mut Reader<'_>) -> Option<CatalogIndex> {
     })
 }
 
-/// A sorted table of `N`-byte digests.
 fn entries<const N: usize>(r: &mut Reader<'_>, catalogs: usize) -> Option<Vec<Entry<N>>> {
     let n = r.count(N + 9, MAX_INDEX_MEMBERS)?;
     let mut out: Vec<Entry<N>> = Vec::with_capacity(n);
     for _ in 0..n {
-        let digest: [u8; N] = r.take(N)?.try_into().ok()?;
-        let catalog = r.u32()?;
-        let member = r.u32()?;
-        let pe_image = r.flag()?;
+        let (digest, catalog, member, pe_image) = (
+            <[u8; N]>::try_from(r.take(N)?).ok()?,
+            r.u32()?,
+            r.u32()?,
+            r.flag()?,
+        );
         if catalog as usize >= catalogs {
             return None;
         }
@@ -788,7 +676,6 @@ fn entries<const N: usize>(r: &mut Reader<'_>, catalogs: usize) -> Option<Vec<En
             member,
             pe_image,
         };
-        // Sorted, as written: lookups binary-search the table.
         if out.last().is_some_and(|last| *last > e) {
             return None;
         }

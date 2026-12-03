@@ -1,54 +1,4 @@
-//! Agent self-update: the signed update manifest, the update root that says
-//! who may sign it, and the messages that carry them (#66, #226).
-//!
-//! # Chain of trust
-//!
-//! ```text
-//! pinned root ──signs──▶ trust set ──update_root pointer (version, SHA-256)──▶
-//!     update root { version, threshold, update-signing keys }
-//!         ──threshold of signatures, domain palisade-update-v1──▶ manifest
-//!             ──sha256, size──▶ package (the signed MSI)
-//! ```
-//!
-//! The trust set already carries an [`UpdateRootPointer`]. The agent accepts
-//! update-root bytes only if their SHA-256 and version are the pointer's
-//! ([`UpdateRoot::open`]), so the update root is as trustworthy as the trust
-//! set, and the server can serve it but not choose it. Manifests are signed
-//! by `update-signing` keys, which are held by the release pipeline and
-//! never by the server (threat AC-08, T-update-01): a compromised server can
-//! withhold an update, never push one.
-//!
-//! A manifest is accepted ([`SignedManifest::verify`]) only when:
-//!
-//! 1. the envelope and payload parse strictly (unknown fields refused);
-//! 2. at least `threshold` distinct keys listed in the update root made a
-//!    valid signature over `palisade-update-v1\0 ‖ payload` with their own
-//!    algorithm; a listed key whose signature does not verify is tampering
-//!    and fails the manifest; unknown keys are ignored (rotation);
-//! 3. `now` is inside `[issued_at - skew, expires_at + skew]`, so old
-//!    metadata cannot be replayed forever (T-update-02) and withheld
-//!    metadata shows up as expiry (T-update-03);
-//! 4. `manifest_version` is not below the last one the agent accepted
-//!    ([`Accepted`]), and a manifest at the same `manifest_version` is the
-//!    same bytes: an older manifest is a rollback, a different one at an
-//!    accepted version is equivocation (T-update-02).
-//!
-//! [`SignedManifest::decode`] refuses an envelope over
-//! [`MAX_MANIFEST_BYTES`] before parsing anything, and every wire type
-//! refuses unknown and duplicate fields.
-//!
-//! A downloaded package is accepted only if its length, SHA-256 and
-//! SHA-512 are all the manifest's ([`UpdateManifest::check_package`]).
-//!
-//! What to do with an accepted manifest (downgrade, upgrade path, ring) is
-//! decided by the agent ([`decide`]).
-//!
-//! # Formats
-//!
-//! The update root and manifest payload are JSON, signed as the exact bytes
-//! sent (as enrolment requests are), so there is no canonical form to agree
-//! on. The update-root format is provisional: #226 owns the release
-//! metadata, and its `format` member lets a later version replace it.
+//! Agent self-update: signed update manifest, update root, and messages (#66, #226).
 
 #![forbid(unsafe_code)]
 
@@ -56,7 +6,6 @@ pub mod publisher;
 pub mod tuf;
 
 use std::cmp::Ordering;
-use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -73,10 +22,8 @@ use crate::pki::{
 pub const PATH_UPDATE_ROOT: &str = "/v1/update/root";
 /// The signed manifest of the offered update (GET, mTLS).
 pub const PATH_UPDATE_MANIFEST: &str = "/v1/update/manifest";
-/// The package, a piece at a time: `GET /v1/update/package?offset=N`
-/// returns up to [`PACKAGE_CHUNK`] bytes from `N`.
+/// The package, a piece at a time (`GET /v1/update/package?offset=N`).
 pub const PATH_UPDATE_PACKAGE: &str = "/v1/update/package";
-
 /// The update-root format this module reads.
 pub const ROOT_FORMAT: u8 = 1;
 /// The largest update-root document, in bytes.
@@ -95,8 +42,7 @@ pub const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 /// A SHA-512 digest.
 pub type Sha512Hex = Hex<64>;
 
-/// An agent version, `major.minor.patch`. Pre-release and build labels are
-/// not accepted: an update target is a release.
+/// An agent version, `major.minor.patch`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AgentVersion {
     /// Major.
@@ -132,18 +78,19 @@ impl FromStr for AgentVersion {
             minor: next()?,
             patch: next()?,
         };
-        if parts.next().is_some() {
-            return Err(UpdateError::Malformed);
-        }
-        Ok(v)
+        parts
+            .next()
+            .is_none()
+            .then_some(v)
+            .ok_or(UpdateError::Malformed)
     }
 }
 
-impl fmt::Display for AgentVersion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
-    }
-}
+crate::impl_display!(AgentVersion, |v, f| write!(
+    f,
+    "{}.{}.{}",
+    v.major, v.minor, v.patch
+));
 
 impl Serialize for AgentVersion {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -154,8 +101,8 @@ impl Serialize for AgentVersion {
 impl<'de> Deserialize<'de> for AgentVersion {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error as _;
-        let text = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
-        text.parse()
+        <std::borrow::Cow<'de, str>>::deserialize(deserializer)?
+            .parse()
             .map_err(|_| D::Error::custom("a major.minor.patch release version expected"))
     }
 }
@@ -194,8 +141,7 @@ impl Arch {
     }
 }
 
-/// The update root: which `update-signing` keys sign manifests, and how
-/// many must agree.
+/// The update root: which `update-signing` keys sign manifests, and how many must agree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateRoot {
     version: u64,
@@ -214,12 +160,6 @@ struct RootWire {
 
 impl UpdateRoot {
     /// A root listing `keys`, of which `threshold` must sign.
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateError::BadRoot`] if there are no keys, too many, duplicates,
-    /// a key that is not a P-384 key, or a threshold of 0 or more than the
-    /// number of keys.
     pub fn new(version: u64, threshold: u8, keys: Vec<PublicKey>) -> Result<Self, UpdateError> {
         let mut kids: Vec<Kid> = keys.iter().map(PublicKey::kid).collect();
         kids.sort_unstable();
@@ -229,7 +169,6 @@ impl UpdateRoot {
             || kids.len() != keys.len()
             || threshold == 0
             || usize::from(threshold) > keys.len()
-            // `update-signing` keys are ECDSA P-384 only (ADR 0008).
             || keys
                 .iter()
                 .any(|k| !KeyPurpose::UpdateSigning.allows(alg_of(k).key_algorithm()))
@@ -243,12 +182,7 @@ impl UpdateRoot {
         })
     }
 
-    /// The JSON document, as published. Its SHA-256 goes in the trust
-    /// set's update-root pointer.
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateError::BadRoot`] if a key is too long to encode.
+    /// The JSON document, as published.
     pub fn encode(&self) -> Result<Vec<u8>, UpdateError> {
         let keys = self
             .keys
@@ -266,10 +200,6 @@ impl UpdateRoot {
     }
 
     /// The pointer a trust set carries for this root.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::encode`].
     pub fn pointer(&self) -> Result<UpdateRootPointer, UpdateError> {
         Ok(UpdateRootPointer {
             version: self.version,
@@ -277,14 +207,7 @@ impl UpdateRoot {
         })
     }
 
-    /// Opens update-root bytes the server served, checking them against the
-    /// trust set's `pointer` before parsing anything.
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateError::NoRoot`] without a pointer, [`UpdateError::RootMismatch`]
-    /// if the bytes are not the ones the pointer names, and
-    /// [`UpdateError::BadRoot`] if they do not parse.
+    /// Opens update-root bytes, checking them against `pointer` before parsing.
     pub fn open(bytes: &[u8], pointer: Option<UpdateRootPointer>) -> Result<Self, UpdateError> {
         let pointer = pointer.ok_or(UpdateError::NoRoot)?;
         if bytes.len() > MAX_ROOT_BYTES || sha256(bytes) != pointer.sha256 {
@@ -308,7 +231,6 @@ impl UpdateRoot {
     pub const fn version(&self) -> u64 {
         self.version
     }
-
     fn key(&self, kid: &Kid) -> Option<&PublicKey> {
         self.keys.iter().find(|k| k.kid() == *kid)
     }
@@ -348,14 +270,11 @@ fn alg_of(key: &PublicKey) -> SignatureAlgorithm {
     }
 }
 
-/// What a release says about one of its packages (#66 update package
-/// manifest). A release has one per architecture.
+/// What a release says about one of its packages (#66 update package manifest).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateManifest {
-    /// Rises with every manifest published, re-signings included. An agent
-    /// never accepts a lower one than it last accepted, nor a different
-    /// manifest at the same one ([`Accepted`]).
+    /// Rises with every manifest published, re-signings included.
     pub manifest_version: u64,
     /// The version the package installs.
     pub version: AgentVersion,
@@ -378,31 +297,22 @@ pub struct UpdateManifest {
     pub release_notes_url: Option<Text<2048>>,
     /// When the release metadata was signed.
     pub issued_at: Timestamp,
-    /// When it stops being valid; re-signed before then while current.
+    /// When it stops being valid.
     pub expires_at: Timestamp,
 }
 
 impl UpdateManifest {
-    /// Checks a package against this manifest: its length, then both
-    /// digests.
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateError::PackageMismatch`] if any of them differs.
+    /// Checks a package against this manifest: its length, then both digests.
     pub fn check_package(&self, package: &PackageDigests) -> Result<(), UpdateError> {
-        if package.size != self.size
-            || package.sha256 != self.sha256
-            || package.sha512 != self.sha512
-        {
-            return Err(UpdateError::PackageMismatch);
-        }
-        Ok(())
+        (package.size == self.size
+            && package.sha256 == self.sha256
+            && package.sha512 == self.sha512)
+            .then_some(())
+            .ok_or(UpdateError::PackageMismatch)
     }
 }
 
-/// What the agent keeps of the last manifest it accepted, for rollback and
-/// replay protection: its `manifest_version` and the SHA-256 of its exact
-/// payload.
+/// What the agent keeps of the last manifest it accepted, for rollback and replay protection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Accepted {
     /// Its `manifest_version`.
@@ -434,13 +344,7 @@ pub struct SignedManifest {
 }
 
 impl SignedManifest {
-    /// Reads a served envelope, refusing one over [`MAX_MANIFEST_BYTES`]
-    /// before parsing anything (endless-data protection).
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateError::Malformed`] if it is too large or does not parse
-    /// strictly.
+    /// Reads a served envelope, refusing one over [`MAX_MANIFEST_BYTES`] before parsing.
     pub fn decode(bytes: &[u8]) -> Result<Self, UpdateError> {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(UpdateError::Malformed);
@@ -449,16 +353,11 @@ impl SignedManifest {
     }
 
     /// The envelope as published.
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateError::Malformed`] if it does not encode.
     pub fn encode(&self) -> Result<Vec<u8>, UpdateError> {
         serde_json::to_vec(self).map_err(|_| UpdateError::Malformed)
     }
 
-    /// What to remember once `manifest`, verified from this envelope, is
-    /// acted on.
+    /// What to remember once `manifest`, verified from this envelope, is acted on.
     #[must_use]
     pub fn accepted(&self, manifest: &UpdateManifest) -> Accepted {
         Accepted {
@@ -468,11 +367,6 @@ impl SignedManifest {
     }
 
     /// Signs `manifest` with each of `kids` (release tooling; #226).
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateError::Sign`] if a key cannot sign for updates, and
-    /// [`UpdateError::Malformed`] if the result is too large.
     pub fn sign<S: Signer + ?Sized>(
         manifest: &UpdateManifest,
         signer: &S,
@@ -496,17 +390,7 @@ impl SignedManifest {
         })
     }
 
-    /// Verifies the signatures against `root`, then parses the payload,
-    /// checks its validity window at trusted time `now`, and checks it
-    /// against `previous`, the last manifest accepted, if any.
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateError`]: a bad or mislabelled signature from a listed key,
-    /// too few valid signatures, a malformed payload, a manifest outside
-    /// its window, an older manifest than `previous`
-    /// ([`UpdateError::Rollback`]), or a different manifest at its
-    /// version ([`UpdateError::Equivocation`]).
+    /// Verifies the signatures against `root`, parses the payload, and checks validity and rollback.
     pub fn verify(
         &self,
         root: &UpdateRoot,
@@ -520,11 +404,7 @@ impl SignedManifest {
             let Ok(kid) = s.kid.as_str().parse::<Kid>() else {
                 continue;
             };
-            let Some(key) = root.key(&kid) else {
-                // Not a key this root lists: ignored, so a manifest can be
-                // signed for agents on both sides of a rotation.
-                continue;
-            };
+            let Some(key) = root.key(&kid) else { continue };
             let alg = alg_of(key);
             let sig = Signature::new(kid, alg, s.sig.as_bytes().to_vec())
                 .map_err(|_| UpdateError::BadSignature)?;
@@ -573,26 +453,20 @@ impl SignedManifest {
 pub struct UpdateOffer {
     /// The version the device should run.
     pub version: AgentVersion,
-    /// The rollout this offer belongs to; with the device ID it picks the
-    /// device's place in the percentage rollout.
+    /// The rollout this offer belongs to.
     pub rollout: Uuid7,
-    /// The share of devices, 0 to 100, that take it now. The server raises
-    /// it ring by ring (`canary`, `early`, `broad`) as health gates pass.
+    /// The share of devices, 0 to 100, that take it now.
     pub percent: u8,
 }
 
-/// Whether `device` is inside the first `percent` of `rollout`: a stable
-/// bucket from the SHA-256 of both IDs, so the same devices go first every
-/// time and a raised percentage only adds devices.
+/// Whether `device` is inside the first `percent` of `rollout`.
 #[must_use]
 pub fn in_rollout(device: HostId, rollout: Uuid7, percent: u8) -> bool {
     let mut input = Vec::with_capacity(32);
     input.extend_from_slice(device.0.as_bytes());
     input.extend_from_slice(rollout.as_bytes());
-    let h = sha256(&input);
-    let [a, b, ..] = *h.as_bytes();
-    let n = u16::from_be_bytes([a, b]);
-    (n % 100) < u16::from(percent.min(100))
+    let [a, b, ..] = *sha256(&input).as_bytes();
+    (u16::from_be_bytes([a, b]) % 100) < u16::from(percent.min(100))
 }
 
 /// What the agent reports about an update with check-in.
@@ -639,10 +513,7 @@ pub enum Decision {
     Refuse(UpdateError),
 }
 
-/// Decides on a verified `manifest` for an agent running `running` on
-/// `arch`, which the server offered as `offered`. A downgrade is refused
-/// unless `downgrade_authorised`, which only a verified #222 downgrade
-/// token may set.
+/// Decides on a verified `manifest` for an agent running `running` on `arch`, offered as `offered`.
 #[must_use]
 pub fn decide(
     manifest: &UpdateManifest,
@@ -672,7 +543,7 @@ pub fn decide(
 pub enum UpdateError {
     /// A value does not parse.
     Malformed,
-    /// The trust set names no update root (no signed releases yet, #226).
+    /// The trust set names no update root.
     NoRoot,
     /// The update-root bytes are not the ones the trust set names.
     RootMismatch,
@@ -704,30 +575,24 @@ pub enum UpdateError {
     Sign(SignerError),
 }
 
-impl fmt::Display for UpdateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Malformed => "the update metadata is malformed",
-            Self::NoRoot => "the trust set names no update root",
-            Self::RootMismatch => "the update root is not the one the trust set names",
-            Self::BadRoot => "the update root is not valid",
-            Self::BadSignature => "a manifest signature from a listed key is bad",
-            Self::NotEnoughSignatures => "the manifest has too few valid signatures",
-            Self::NotYetValid => "the manifest is not valid yet",
-            Self::Expired => "the manifest has expired",
-            Self::NotOffered => "the manifest is not the version offered",
-            Self::WrongArch => "the package is for another architecture",
-            Self::Downgrade => "a downgrade needs an authorised downgrade token",
-            Self::UpgradePath => "this version cannot upgrade to it directly",
-            Self::Rollback => "the manifest is older than the last one accepted",
-            Self::Equivocation => "a different manifest was accepted at the same manifest version",
-            Self::PackageMismatch => "the package's length or digest does not match the manifest",
-            Self::Sign(_) => "the manifest could not be signed",
-        })
-    }
-}
-
-impl std::error::Error for UpdateError {}
+crate::impl_display_error!(UpdateError {
+    Self::Malformed => "the update metadata is malformed",
+    Self::NoRoot => "the trust set names no update root",
+    Self::RootMismatch => "the update root is not the one the trust set names",
+    Self::BadRoot => "the update root is not valid",
+    Self::BadSignature => "a manifest signature from a listed key is bad",
+    Self::NotEnoughSignatures => "the manifest has too few valid signatures",
+    Self::NotYetValid => "the manifest is not valid yet",
+    Self::Expired => "the manifest has expired",
+    Self::NotOffered => "the manifest is not the version offered",
+    Self::WrongArch => "the package is for another architecture",
+    Self::Downgrade => "a downgrade needs an authorised downgrade token",
+    Self::UpgradePath => "this version cannot upgrade to it directly",
+    Self::Rollback => "the manifest is older than the last one accepted",
+    Self::Equivocation => "a different manifest was accepted at the same manifest version",
+    Self::PackageMismatch => "the package's length or digest does not match the manifest",
+    Self::Sign(_) => "the manifest could not be signed",
+});
 
 #[cfg(test)]
 mod tests;

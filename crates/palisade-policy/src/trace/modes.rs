@@ -1,9 +1,4 @@
-//! The mode resolution steps of one decision (#36), for the trace.
-//!
-//! [`crate::mode::resolve`] gives the effective mode. These steps restate
-//! its order, one step per rule it applies, so a reader can see which
-//! setting set the mode. The last step is the result of `resolve` itself,
-//! and the tests check that the steps lead to it.
+//! Step-by-step mode resolution trace (#36), mirroring [`crate::mode::resolve`].
 
 use serde::Serialize;
 
@@ -12,52 +7,50 @@ use crate::decision::{Decision, Outcome, ReasonCode};
 use crate::evaluate::Subject;
 use crate::mode::{self, Connectivity, DeviceState, SessionKind};
 use crate::model::{
-    Action, ControlLevel, DriverBootPolicy, EnforcementOverride, Mode, ObjectType, Policy, Rule,
-    RuleSet,
+    Action, ControlLevel, DriverBootPolicy, EnforcementOverride, Mode, ObjectType, Policy,
+    PolicyDocument, Rule, RuleSet,
 };
 
-/// What one resolution step looked at.
+/// Source evaluated at one mode-resolution step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModeStepKind {
     /// Emergency lockdown forces `enforce`.
     Lockdown,
-    /// The device's base mode.
+    /// Device base mode.
     DeviceMode,
-    /// A mandatory deny always enforces.
+    /// Mandatory deny always enforces.
     MandatoryDeny,
-    /// `mode_disconnected` while the device is disconnected.
+    /// `mode_disconnected` while disconnected.
     Disconnected,
-    /// `mode_by_type` for the object's type.
+    /// `mode_by_type` override for the object type.
     ObjectType,
-    /// The class's control level caps the mode.
+    /// Control-level cap for the object class.
     ControlLevel,
-    /// The deciding rule set's `mode_override`.
+    /// Deciding rule set's `mode_override`.
     RuleSetOverride,
-    /// The deciding rule's `enforcement_override`.
+    /// Deciding rule's `enforcement_override`.
     RuleOverride,
-    /// An active override session.
+    /// Active override session.
     Session,
-    /// A driver loaded during early boot, decided by the unknown-application
-    /// policy, follows `driver_boot_policy` (#39).
+    /// Early-boot driver `driver_boot_policy` (#39).
     BootPhase,
-    /// The effective mode.
+    /// Final resolved effective mode.
     Effective,
-    /// What the mode did to the outcome.
+    /// Effect of the mode on the enforce-mode outcome.
     Applied,
 }
 
-/// One step of mode resolution.
+/// One step recorded during mode resolution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ModeStep {
-    /// The step.
+    /// Step category.
     pub kind: ModeStepKind,
-    /// Whether it changed the mode (or, for `lockdown`, `mandatory_deny`
-    /// and `effective`, fixed it).
+    /// Whether this step changed or fixed the mode.
     pub applied: bool,
-    /// The mode after the step.
+    /// Mode after this step.
     pub mode: Mode,
-    /// What the step read, such as `script.powershell: audit`.
+    /// Human-readable description of what the step evaluated.
     pub detail: String,
 }
 
@@ -70,7 +63,7 @@ fn step(kind: ModeStepKind, applied: bool, mode: Mode, detail: impl Into<String>
     }
 }
 
-fn name(m: Mode) -> &'static str {
+const fn name(m: Mode) -> &'static str {
     match m {
         Mode::Disabled => "disabled",
         Mode::Monitor => "monitor",
@@ -80,7 +73,6 @@ fn name(m: Mode) -> &'static str {
     }
 }
 
-/// The steps for a disabled device, which decides nothing.
 pub(crate) fn disabled_steps(state: &DeviceState) -> Vec<ModeStep> {
     vec![
         step(
@@ -98,11 +90,6 @@ pub(crate) fn disabled_steps(state: &DeviceState) -> Vec<ModeStep> {
     ]
 }
 
-/// The steps that led to `decision`'s mode, for an object of type `t`
-/// decided by `rule` (or the implicit deny). Each step's mode is the mode
-/// after it, computed with the functions of [`crate::mode`]; the
-/// `effective` step is [`mode::resolve`] itself, and the tests check that
-/// the step before it agrees.
 pub(crate) fn steps(
     policy: &Policy,
     subject: &Subject<'_>,
@@ -110,11 +97,9 @@ pub(crate) fn steps(
     state: &DeviceState,
     decision: &Decision,
 ) -> Vec<ModeStep> {
-    let t: ObjectType = subject.object_type;
+    let t = subject.object_type;
     let mut out = Vec::new();
     let mut effective = mode::resolve(policy, t, rule, state);
-    // As the evaluator does: an early-boot driver decided at stage 6 under
-    // `driver_boot_policy: audit` is only reported, except in lockdown.
     let boot_audit = decision.unhandled()
         && t == ObjectType::Driver
         && subject.context.device.boot_phase == Some(BootPhase::Early)
@@ -149,14 +134,15 @@ pub(crate) fn steps(
         ));
         let device = mode::device_mode(policy, state);
         if state.connectivity == Connectivity::Disconnected {
+            let detail = match policy.mode_options.mode_disconnected {
+                Some(m) => format!("disconnected; mode_disconnected {}", name(m)),
+                None => "disconnected; no mode_disconnected".to_owned(),
+            };
             out.push(step(
                 ModeStepKind::Disconnected,
                 device != state.mode,
                 device,
-                match policy.mode_options.mode_disconnected {
-                    Some(m) => format!("disconnected; mode_disconnected {}", name(m)),
-                    None => "disconnected; no mode_disconnected".to_owned(),
-                },
+                detail,
             ));
         }
         let object = mode::object_mode(policy, state, t);
@@ -172,22 +158,16 @@ pub(crate) fn steps(
                 ControlLevel::Audit => detail.push("control level audit".to_owned()),
                 ControlLevel::Off => detail.push("control level off".to_owned()),
             }
-            out.push(step(
-                if by_type.is_some() {
-                    ModeStepKind::ObjectType
-                } else {
-                    ModeStepKind::ControlLevel
-                },
-                object != device,
-                object,
-                detail.join("; "),
-            ));
+            let kind = if by_type.is_some() {
+                ModeStepKind::ObjectType
+            } else {
+                ModeStepKind::ControlLevel
+            };
+            out.push(step(kind, object != device, object, detail.join("; ")));
         }
-        let mut current = object;
-        let mut always = false;
+        let (mut current, mut always) = (object, false);
         if let Some((set, r)) = rule {
             if let Some(o) = set.mode_override {
-                // `disabled` below a device is read as `monitor`.
                 let m = if o == Mode::Disabled {
                     Mode::Monitor
                 } else {
@@ -259,15 +239,16 @@ pub(crate) fn steps(
         effective.mode = m;
         effective.by_session = false;
     }
+    let eff_detail = if effective.by_session {
+        "lowered by the override session"
+    } else {
+        ""
+    };
     out.push(step(
         ModeStepKind::Effective,
         true,
         effective.mode,
-        if effective.by_session {
-            "lowered by the override session"
-        } else {
-            ""
-        },
+        eff_detail,
     ));
     out.push(step(
         ModeStepKind::Applied,
@@ -279,24 +260,18 @@ pub(crate) fn steps(
 }
 
 fn applied_detail(d: &Decision) -> &'static str {
-    let enforce = match d.would_have_been() {
-        Outcome::PendingUser => "would have asked the user",
-        _ => "would have blocked",
-    };
     match (d.would_have_been(), d.outcome(), d.reason_code()) {
-        (Outcome::Blocked | Outcome::PendingUser, Outcome::AllowedAudit, _) => {
-            if enforce == "would have asked the user" {
-                "would have asked the user; runs because the mode does not enforce"
-            } else {
-                "would have blocked; runs because the mode does not enforce"
-            }
+        (Outcome::PendingUser, Outcome::AllowedAudit, _) => {
+            "would have asked the user; runs because the mode does not enforce"
         }
-        (Outcome::Blocked | Outcome::PendingUser, Outcome::AllowedOverride, _) => {
-            if enforce == "would have asked the user" {
-                "would have asked the user; runs because of the override session"
-            } else {
-                "would have blocked; runs because of the override session"
-            }
+        (Outcome::Blocked, Outcome::AllowedAudit, _) => {
+            "would have blocked; runs because the mode does not enforce"
+        }
+        (Outcome::PendingUser, Outcome::AllowedOverride, _) => {
+            "would have asked the user; runs because of the override session"
+        }
+        (Outcome::Blocked, Outcome::AllowedOverride, _) => {
+            "would have blocked; runs because of the override session"
         }
         (Outcome::Blocked, Outcome::Blocked, ReasonCode::MandatoryDeny) => {
             "blocked; a mandatory deny is never relaxed"
@@ -315,13 +290,10 @@ fn applied_detail(d: &Decision) -> &'static str {
     }
 }
 
-/// The `snake_case` source that determined the effective enforcement mode for a
-/// decision (`lockdown`, `mandatory_deny`, `boot_phase`, `override_session`,
-/// `rule_override`, `rule_set_override`, `object_type`, `control_level`,
-/// `disconnected`, `device_mode`, or `policy_mode`).
+/// Returns the `snake_case` source that determined the effective mode for `decision`.
 #[must_use]
 pub fn mode_source(
-    doc: &crate::model::PolicyDocument,
+    doc: &PolicyDocument,
     object_type: ObjectType,
     decision: Option<&Decision>,
     state: &DeviceState,
@@ -353,27 +325,21 @@ pub fn mode_source(
         return "mandatory_deny";
     }
     let policy = &doc.policy;
-    let effective = mode::resolve(policy, object_type, deciding, state);
-    if effective.by_session {
+    if mode::resolve(policy, object_type, deciding, state).by_session {
         return "override_session";
     }
     let device = mode::device_mode(policy, state);
     let object = mode::object_mode(policy, state, object_type);
-    let mut current = object;
-    let mut source = base_source;
+    let (mut current, mut source) = (object, base_source);
     if state.connectivity == Connectivity::Disconnected && device != state.mode {
         source = "disconnected";
     }
-    let by_type = policy.mode_options.mode_by_type.get(&object_type).copied();
-    let level = mode::control_level(policy, object_type);
     if object != device {
-        source = if by_type.is_some() {
-            "object_type"
-        } else if level != ControlLevel::Enforce {
-            "control_level"
-        } else {
-            source
-        };
+        if policy.mode_options.mode_by_type.contains_key(&object_type) {
+            source = "object_type";
+        } else if mode::control_level(policy, object_type) != ControlLevel::Enforce {
+            source = "control_level";
+        }
     }
     if let Some((set, r)) = deciding {
         if let Some(o) = set.mode_override {
@@ -389,18 +355,17 @@ pub fn mode_source(
         }
         if matches!(r.action, Action::Deny(_)) {
             match r.enforcement_override {
-                EnforcementOverride::Inherit => {}
-                EnforcementOverride::AlwaysEnforce => {
-                    if current != Mode::Enforce {
-                        source = "rule_override";
-                    }
+                EnforcementOverride::AlwaysEnforce if current != Mode::Enforce => {
+                    source = "rule_override"
                 }
-                EnforcementOverride::NeverEnforce => {
-                    let m = mode::capped(current, Mode::Audit);
-                    if m != current {
-                        source = "rule_override";
-                    }
+                EnforcementOverride::NeverEnforce
+                    if mode::capped(current, Mode::Audit) != current =>
+                {
+                    source = "rule_override"
                 }
+                EnforcementOverride::Inherit
+                | EnforcementOverride::AlwaysEnforce
+                | EnforcementOverride::NeverEnforce => {}
             }
         }
     }

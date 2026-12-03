@@ -1,29 +1,4 @@
 //! Which bundle the agent runs, and whether a new bundle is accepted.
-//!
-//! [`startup`] picks what to load from the cache files and the record
-//! copies, following the failure table of ADR 0018 (which supersedes ADR
-//! 0012) and the startup steps of ADR 0007 (still `proposed`):
-//!
-//! | State | [`Load`] | Events |
-//! |---|---|---|
-//! | `active` passes and is at or above the floor | `Active` | none, or `policy.signature.invalid` if loaded unsigned under `audit`/`warn` |
-//! | `active` fails; `previous` verifies and is the recorded fallback, or at or above the floor | `Previous` | the rejection of `active`, `policy.lkg_loaded` |
-//! | both fail, after a policy was ever accepted | `Emergency` | each rejection, `policy.emergency_loaded`, and `tamper.policy.rollback_suspected` if the floor rejected a bundle |
-//! | no policy was ever accepted | `FirstInstall` | none |
-//!
-//! Record copies that are missing, corrupt or disagree raise
-//! `tamper.policy.rollback_suspected`, except for the disagreement an
-//! interrupted activation leaves ([`RecordCopies::interrupted_activation`]).
-//! Staleness never changes what loads ([`super::stale`]).
-//!
-//! [`pending`] decides whether a downloaded bundle is activated, and
-//! returns the record values to write before and after the rename (ADR 0007
-//! activation steps 1 to 5).
-//!
-//! "A policy was ever accepted" (ADR 0018) is: the floor is above zero, an
-//! `active` or `previous` file exists, or a record copy exists but does not
-//! unseal. The last is stricter than the ADR: a corrupt copy is evidence
-//! that a record was written, so it never opens the first-install path.
 
 use super::record::{CopyState, Record, RecordCopies};
 use super::{BundleMeta, EffectiveMode, Examined, Passed, Rejection, Target, check};
@@ -43,8 +18,7 @@ pub enum CacheFile {
 /// What the agent runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Load {
-    /// The `active` bundle. `signed` is false only when the signature mode
-    /// tolerated an invalid signature.
+    /// The `active` bundle.
     Active {
         /// The bundle.
         bundle: BundleMeta,
@@ -55,13 +29,11 @@ pub enum Load {
     Previous(BundleMeta),
     /// The built-in emergency policy, in enforce mode (#225, ADR 0018).
     Emergency,
-    /// No policy was ever accepted: the built-in first-install defaults
-    /// (audit mode, mandatory blocklists enforced).
+    /// No policy was ever accepted: the built-in first-install defaults (audit mode, mandatory blocklists enforced).
     FirstInstall,
 }
 
-/// Why the anti-rollback record is suspect. Several may hold at once; they
-/// are reported as one `tamper.policy.rollback_suspected` event.
+/// Why the anti-rollback record is suspect.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Suspicion {
     /// A copy is missing although a policy was accepted.
@@ -90,8 +62,7 @@ pub enum Finding {
         /// Why.
         reason: Rejection,
     },
-    /// A bundle with an invalid signature was loaded because the mode is
-    /// `audit` or `warn`.
+    /// A bundle with an invalid signature was loaded because the mode is `audit` or `warn`.
     LoadedUnsigned,
     /// `previous` was loaded because `active` failed.
     LkgLoaded,
@@ -122,8 +93,7 @@ pub struct Startup<'a> {
     pub target: Target,
     /// Every copy of the anti-rollback record.
     pub record: &'a RecordCopies,
-    /// The `active` file. Delete any leftover `pending` before startup: it
-    /// was never activated.
+    /// The `active` file.
     pub active: Option<Examined>,
     /// The `previous` file.
     pub previous: Option<Examined>,
@@ -136,11 +106,9 @@ pub struct Startup<'a> {
 pub struct Selection {
     /// What to run.
     pub load: Load,
-    /// The record every copy should hold now. Its floor is never below the
-    /// highest floor read.
+    /// The record every copy should hold now.
     pub record: Record,
-    /// Whether any copy differs from [`Self::record`] and should be
-    /// rewritten.
+    /// Whether any copy differs from [`Self::record`] and should be rewritten.
     pub rewrite_record: bool,
     /// What to report, in order.
     pub findings: Vec<Finding>,
@@ -259,11 +227,7 @@ pub fn startup(input: &Startup<'_>) -> Selection {
 }
 
 impl Selection {
-    /// The `active` bundle as [`pending`] needs it: `Some` only when the
-    /// agent runs `active` with a verified signature. `None` while running
-    /// `previous`, the emergency policy, the first-install defaults or an
-    /// unsigned bundle, so a re-fetched copy of the failed version is
-    /// accepted (ADR 0007, step 1).
+    /// The `active` bundle as [`pending`] needs it: `Some` only when the agent runs `active` with a verified signature.
     #[must_use]
     pub const fn loadable_active(&self) -> Option<BundleMeta> {
         match self.load {
@@ -281,14 +245,11 @@ impl Selection {
 pub struct Activation {
     /// The bundle to activate.
     pub bundle: BundleMeta,
-    /// Whether its signature verified. An unsigned bundle (tolerated by
-    /// `audit` or `warn`) never raises the floor or becomes a fallback.
+    /// Whether its signature verified.
     pub signed: bool,
     /// Step 2: copy the current `active` to `previous` first.
     pub copy_active_to_previous: bool,
-    /// Step 3: write this to every copy before the rename (the fallback
-    /// cleared). Write it even on the first activation, so that every copy
-    /// exists before an `active` file does.
+    /// Step 3: write this to every copy before the rename (the fallback cleared).
     pub record_before_rename: Record,
     /// Step 5: write this to every copy after the rename is durable.
     pub record_after_rename: Record,
@@ -303,15 +264,7 @@ pub enum PendingOutcome {
     AlreadyCurrent,
 }
 
-/// Decides whether a pending bundle is activated (#225 check order, ADR
-/// 0007 step 1). `record` is the record in force and `active` is
-/// [`Selection::loadable_active`], updated after each activation. On `Err`,
-/// keep what is loaded and report the rejection's event (ADR 0018, "new
-/// bundle fails verification").
-///
-/// # Errors
-///
-/// The [`Rejection`] that refused the bundle.
+/// Decides whether a pending bundle is activated (#225 check order, ADR 0007 step 1).
 pub fn pending(
     examined: Examined,
     target: Target,

@@ -1,35 +1,4 @@
 //! The anti-rollback record and its copies.
-//!
-//! The record holds, for this device's target (ADR 0007, which is still
-//! `proposed`):
-//!
-//! - the **floor**: the highest `policy_version` the agent has made
-//!   `active`. It never exceeds the version of the bundle in `active`;
-//! - the **fallback**: the version of the `previous` bundle that the current
-//!   `active` directly replaced, or none. Only that bundle may load under the
-//!   one-step N-1 exception, and it is always below the floor.
-//!
-//! The agent keeps several copies (#225: a DPAPI-protected file and a
-//! registry mirror, later a TPM-sealed blob). Each copy is sealed on its own
-//! with HMAC-SHA-256 under a device key that the agent holds in protected
-//! storage (#220), so a copy cannot be edited without the key. A copy can
-//! still be deleted or replaced by an older sealed copy, which is why
-//! [`RecordCopies`] compares them.
-//!
-//! # Encoding
-//!
-//! ```text
-//! copy     = format:u8 (= 1)
-//!            tenant:[u8;16] scope:u8 (1 group | 2 device) scope_id:[u8;16]
-//!            floor:u64
-//!            has_fallback:u8 (0 | 1) [fallback:u64]   if has_fallback = 1
-//!            tag:[u8;32]
-//! tag      = HMAC-SHA-256(key, "palisade-policy-record-v1\0" ‖ every byte before the tag)
-//! ```
-//!
-//! Integers are big-endian, IDs are UUIDv7 bytes. The tag is checked before
-//! any field is read, and a copy for another target is refused, so a sealed
-//! copy cannot be moved between targets.
 
 use std::fmt;
 
@@ -41,10 +10,7 @@ use crate::pki::crypto::MacKey;
 
 /// The record format version this module reads and writes.
 pub const FORMAT_VERSION: u8 = 1;
-
-/// The MAC domain-separation prefix, including its NUL.
 const MAC_DOMAIN: &[u8] = b"palisade-policy-record-v1\0";
-
 const TAG_LEN: usize = 32;
 const BODY_LEN: usize = 1 + 16 + 1 + 16 + 8 + 1;
 /// Length of a sealed copy with no fallback.
@@ -52,8 +18,7 @@ pub const SEALED_LEN: usize = BODY_LEN + TAG_LEN;
 /// Length of a sealed copy with a fallback.
 pub const SEALED_LEN_WITH_FALLBACK: usize = BODY_LEN + 8 + TAG_LEN;
 
-/// The device's record key: 32 bytes that the agent keeps in protected
-/// storage (#220). `Debug` never prints it.
+/// The device's record key: 32 bytes that the agent keeps in protected storage (#220).
 pub struct RecordKey(MacKey);
 
 impl RecordKey {
@@ -90,11 +55,6 @@ impl Record {
     }
 
     /// A record.
-    ///
-    /// # Errors
-    ///
-    /// [`RecordError::InvalidFallback`] unless the fallback, if any, is
-    /// from 1 to below the floor.
     pub const fn new(
         target: Target,
         floor: u64,
@@ -117,19 +77,16 @@ impl Record {
     pub const fn target(&self) -> Target {
         self.target
     }
-
     /// The highest version made `active`.
     #[must_use]
     pub const fn floor(&self) -> u64 {
         self.floor
     }
-
     /// The `previous` version the current `active` directly replaced.
     #[must_use]
     pub const fn fallback(&self) -> Option<u64> {
         self.fallback
     }
-
     /// The same record without its fallback.
     #[must_use]
     pub const fn without_fallback(self) -> Self {
@@ -159,18 +116,11 @@ impl Record {
                 out.extend_from_slice(&f.to_be_bytes());
             }
         }
-        let tag = key.0.tag(&mac_input(&out));
-        out.extend_from_slice(&tag);
+        out.extend_from_slice(&key.0.tag(&mac_input(&out)));
         out
     }
 
     /// Reads one sealed copy, checking its tag first.
-    ///
-    /// # Errors
-    ///
-    /// [`RecordError::Malformed`] for a wrong length or layout,
-    /// [`RecordError::BadTag`] if the tag does not verify, and
-    /// [`RecordError::WrongTarget`] for a copy sealed for another target.
     pub fn unseal(bytes: &[u8], key: &RecordKey, expected: Target) -> Result<Self, RecordError> {
         if bytes.len() != SEALED_LEN && bytes.len() != SEALED_LEN_WITH_FALLBACK {
             return Err(RecordError::Malformed);
@@ -182,10 +132,9 @@ impl Record {
             return Err(RecordError::BadTag);
         }
         let record = decode(body)?;
-        if record.target != expected {
-            return Err(RecordError::WrongTarget);
-        }
-        Ok(record)
+        (record.target == expected)
+            .then_some(record)
+            .ok_or(RecordError::WrongTarget)
     }
 }
 
@@ -198,39 +147,26 @@ fn mac_input(body: &[u8]) -> Vec<u8> {
 
 fn decode(body: &[u8]) -> Result<Record, RecordError> {
     const M: RecordError = RecordError::Malformed;
-    let (&format, rest) = body.split_first().ok_or(M)?;
-    if format != FORMAT_VERSION {
+    let mut r = crate::ByteReader(body);
+    if r.u8(M)? != FORMAT_VERSION {
         return Err(M);
     }
-    let (tenant, rest) = rest.split_first_chunk::<16>().ok_or(M)?;
-    let (&scope, rest) = rest.split_first().ok_or(M)?;
-    let (scope_id, rest) = rest.split_first_chunk::<16>().ok_or(M)?;
-    let (floor, rest) = rest.split_first_chunk::<8>().ok_or(M)?;
-    let (&has_fallback, rest) = rest.split_first().ok_or(M)?;
-    let (fallback, rest) = match has_fallback {
-        0 => (None, rest),
-        1 => {
-            let (f, rest) = rest.split_first_chunk::<8>().ok_or(M)?;
-            (Some(u64::from_be_bytes(*f)), rest)
-        }
+    let tenant = TenantId(Uuid7::from_bytes(r.array::<16, _>(M)?).ok_or(M)?);
+    let scope_code = r.u8(M)?;
+    let id = Uuid7::from_bytes(r.array::<16, _>(M)?).ok_or(M)?;
+    let floor = r.u64_be(M)?;
+    let fallback = match r.u8(M)? {
+        0 => None,
+        1 => Some(r.u64_be(M)?),
         _ => return Err(M),
     };
-    if !rest.is_empty() {
-        return Err(M);
-    }
-    let tenant = TenantId(Uuid7::from_bytes(*tenant).ok_or(M)?);
-    let id = Uuid7::from_bytes(*scope_id).ok_or(M)?;
-    let scope = match scope {
+    r.finish(M)?;
+    let scope = match scope_code {
         1 => Scope::Group(id),
         2 => Scope::Device(HostId(id)),
         _ => return Err(M),
     };
-    Record::new(
-        Target { tenant, scope },
-        u64::from_be_bytes(*floor),
-        fallback,
-    )
-    .map_err(|_| M)
+    Record::new(Target { tenant, scope }, floor, fallback).map_err(|_| M)
 }
 
 /// The state of one copy as read from storage.
@@ -259,10 +195,8 @@ impl RecordCopies {
             .iter()
             .map(|c| match c {
                 None => CopyState::Missing,
-                Some(bytes) => match Record::unseal(bytes, key, target) {
-                    Ok(r) => CopyState::Intact(r),
-                    Err(e) => CopyState::Corrupt(e),
-                },
+                Some(b) => Record::unseal(b, key, target)
+                    .map_or_else(CopyState::Corrupt, CopyState::Intact),
             })
             .collect();
         Self { target, copies }
@@ -273,7 +207,6 @@ impl RecordCopies {
     pub const fn target(&self) -> Target {
         self.target
     }
-
     /// Each copy's state, in the order given.
     #[must_use]
     pub fn states(&self) -> &[CopyState] {
@@ -307,8 +240,6 @@ impl RecordCopies {
     /// The record as read: [`Self::floor`] and [`Self::fallback`].
     #[must_use]
     pub fn record(&self) -> Record {
-        // The fallback agrees across copies, so it is below that copy's
-        // floor and so below the highest floor.
         Record::new(self.target, self.floor(), self.fallback())
             .unwrap_or_else(|_| Record::empty(self.target))
     }
@@ -318,7 +249,6 @@ impl RecordCopies {
     pub fn any_missing(&self) -> bool {
         self.copies.iter().any(|c| matches!(c, CopyState::Missing))
     }
-
     /// Whether any copy exists but does not unseal.
     #[must_use]
     pub fn any_corrupt(&self) -> bool {
@@ -336,20 +266,7 @@ impl RecordCopies {
             .is_some_and(|first| intact.any(|r| r != first))
     }
 
-    /// Whether a disagreement is exactly what an interrupted activation
-    /// leaves (ADR 0007): every copy intact, the highest floor equal to the
-    /// version of the verified `active` bundle that loaded, and exactly two
-    /// distinct values, `older` and `newer`, where `older` has no fallback
-    /// and either
-    ///
-    /// - step 3 was interrupted: the same floor, and only `newer` (the
-    ///   value before step 3) has a fallback; or
-    /// - step 5 was interrupted: `older` has the lower floor, and `newer`'s
-    ///   fallback is none or `older`'s floor (the bundle step 2 copied).
-    ///
-    /// The second condition is stricter than ADR 0007's wording, so that an
-    /// old sealed copy restored into one store does not pass as an
-    /// interrupted activation.
+    /// Whether a disagreement is exactly what an interrupted activation leaves (ADR 0007).
     #[must_use]
     pub fn interrupted_activation(&self, active_version: Option<u64>) -> bool {
         if self.any_missing() || self.any_corrupt() || active_version != Some(self.floor()) {
@@ -387,15 +304,9 @@ pub enum RecordError {
     WrongTarget,
 }
 
-impl fmt::Display for RecordError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::InvalidFallback => "the fallback must be from 1 to below the floor",
-            Self::Malformed => "the record copy is malformed",
-            Self::BadTag => "the record copy's MAC does not verify",
-            Self::WrongTarget => "the record copy is for another target",
-        })
-    }
-}
-
-impl std::error::Error for RecordError {}
+crate::impl_display_error!(RecordError {
+    Self::InvalidFallback => "the fallback must be from 1 to below the floor",
+    Self::Malformed => "the record copy is malformed",
+    Self::BadTag => "the record copy's MAC does not verify",
+    Self::WrongTarget => "the record copy is for another target",
+});

@@ -1,19 +1,4 @@
-//! Compiling a bundle from a policy (#43).
-//!
-//! [`compile`] takes a [`ValidatedPolicy`], usually the flattened policy of
-//! an [`EffectivePolicy`] (inheritance
-//! already merged, match-tree references already expanded, scope set
-//! references pinned to versions), and the library catalogue those pins
-//! name. It inlines every library set a scope or location profile reads,
-//! pins every reference to the version inlined, records the sources, builds
-//! the canonical body, and reads the result back as an agent would. Nothing
-//! platform-specific is
-//! precompiled: the agent builds its indexes when it loads the bundle
-//! (#42).
-//!
-//! [`BundleSets`] is the inlined sets as a
-//! [`ScopeLibrary`], so a loaded bundle
-//! evaluates with exactly the sets the server compiled in.
+//! Compiling a canonical bundle from a validated policy (#43).
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,8 +9,8 @@ use super::format::{
 use super::serial;
 use crate::analysis::{self, Facts, Finding, Gate, Override};
 use crate::hierarchy::EffectivePolicy;
-use crate::library::{Catalogue, LibraryId, Pin, Visibility};
-use crate::model::Timestamp;
+use crate::library::{Catalogue, LibraryId, LibraryRef, Pin, Visibility};
+use crate::model::{Mode, PolicyDocument, Timestamp};
 use crate::scope::{Schedule, ScopeLibrary, SetRef};
 use crate::validate::{Severity, ValidatedPolicy};
 
@@ -38,21 +23,16 @@ pub struct Source<'a> {
     pub catalogue: &'a Catalogue,
     /// Whose libraries the policy may use.
     pub from: Visibility,
-    /// The source policies and library versions, for the evidence record
-    /// (ISM-1582). An effective policy gives its own ([`Source::effective`]).
+    /// The source policies and library versions, for the evidence record (ISM-1582).
     pub sources: SourceRevisions,
-    /// What the policy assistant (#40) knows beyond the policy, for the
-    /// analysis [`compile`] runs.
+    /// External facts for the policy assistant (#40) static analysis.
     pub facts: Facts,
-    /// A tenant administrator's override of the analysis's `error`
-    /// findings, if any. Without one, an `error` finding stops compilation.
+    /// Optional tenant administrator override for analysis `error` findings.
     pub admin: Option<Override>,
 }
 
 impl<'a> Source<'a> {
-    /// The source for a device's effective policy: its flattened policy,
-    /// and its library versions as the sources. `None` for an unmanaged
-    /// device, which has no policy and so no bundle.
+    /// Builds a source from a device's effective policy (`None` if unmanaged).
     #[must_use]
     pub fn effective(
         effective: &'a EffectivePolicy,
@@ -75,27 +55,19 @@ impl<'a> Source<'a> {
     }
 }
 
-/// Why a bundle could not be compiled. The server keeps the last good
-/// bundle of the target and retries (#43), so each is reported, never
-/// fatal to the agent.
+/// Why a bundle could not be compiled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompileError {
-    /// The policy has an `error` finding, the header and policy disagree on
-    /// the schema version, or the bundle as an agent would read it is not
-    /// readable within the agents' limits or not valid.
+    /// Policy error, schema mismatch, or agent decode/validation failure.
     Invalid(String),
-    /// A scope references a library set that is not in the catalogue at a
-    /// pinned version, or is not a set a scope can read; or a criterion
-    /// names a hash set (#368) that is not in the catalogue at its pinned
-    /// version as a SHA-256 hash set.
+    /// A scope or hash-set criterion references an unresolvable or incompatible library set.
     UnresolvedSet {
         /// The library.
         id: LibraryId,
         /// The pin.
         pin: Pin,
     },
-    /// The policy assistant (#40) found `error` findings and no
-    /// administrator overrode them.
+    /// Policy assistant (#40) reported `error` findings without an administrator override.
     Blocked(Vec<Finding>),
     /// The bundle does not encode.
     Encode(serial::Error),
@@ -138,36 +110,7 @@ impl fmt::Display for CompileError {
 
 impl std::error::Error for CompileError {}
 
-/// Compiles `source` into a bundle with `header`.
-///
-/// Every library set a scope or a location profile reads is inlined, at
-/// the version its reference resolves to, and each reference is rewritten
-/// to pin that version: a bundle never says `latest`, so it means the same
-/// on every agent whatever else it holds.
-///
-/// The bundle is then read back as an agent reads it: decoded within
-/// `limits` (the agents' size and item limits) and validated. A bundle an
-/// agent would refuse fails here instead, so the server keeps its last good
-/// bundle. This also catches a policy that writing text in NFC makes
-/// invalid (two tags that differ only in normal form, or a name that grows
-/// past its limit in NFC).
-///
-/// Before anything is built, the policy assistant's static analysis
-/// (#40) runs on the policy, as of the header's `generated_at`. An `error`
-/// finding stops compilation ([`CompileError::Blocked`]) unless
-/// `source.admin` overrides it with a reason; the override and the
-/// findings it covers are returned in [`Compiled::gate`] for the caller to
-/// record.
-///
-/// The same inputs always give the same bytes, on every platform: the body
-/// is canonical ([`Body::new`]) and the encoding deterministic.
-///
-/// # Errors
-///
-/// [`CompileError`] if the analysis has `error` findings that are not
-/// overridden, a set does not resolve, the header and the policy disagree
-/// on the schema version, the bundle is over `limits`, or the bundle an
-/// agent would read is not valid.
+/// Compiles `source` into a canonical bundle with `header`, running analysis, inlining sets, and verifying agent round-trip.
 pub fn compile(
     source: &Source<'_>,
     header: Header,
@@ -177,10 +120,8 @@ pub fn compile(
     let gate = analyse(source.policy, &source.facts, source.admin.as_ref(), &header)?;
     let mut doc = source.policy.document().clone();
     check_document(&doc, &header)?;
+
     let mut libraries = Vec::new();
-    // Each distinct set version is copied into the bundle once, however
-    // many references name it: a large set referenced from many scopes
-    // must not be cloned per reference before `Body::new` deduplicates.
     let mut inlined: BTreeSet<(LibraryId, u32)> = BTreeSet::new();
     let mut failed = None;
     crate::scope::for_each_document_set_ref(&mut doc, |r| {
@@ -217,49 +158,35 @@ pub fn compile(
     if let Some(e) = failed {
         return Err(e);
     }
-    // Every hash set a criterion names (#368), at its pinned version.
-    // Validation already refused an unpinned one.
+
+    let unresolved = |r: &LibraryRef| CompileError::UnresolvedSet {
+        id: r.id,
+        pin: r.pin,
+    };
     for r in criterion_sets(&doc) {
         let Pin::Version(v) = r.pin else {
-            return Err(CompileError::UnresolvedSet {
-                id: r.id,
-                pin: r.pin,
-            });
+            return Err(unresolved(&r));
         };
-        // Already inlined (by an earlier criterion or by a scope that names
-        // the same set): keep one copy, but only if it is a hash set. A
-        // network set with the same ID and version can never bind a hash
-        // criterion, so it is refused here as it would be on its own.
         if inlined.contains(&(r.id, v)) {
-            let is_hash_set = libraries
+            let is_hash = libraries
                 .iter()
                 .find(|l| l.id == r.id && l.resolved_version == v)
                 .is_some_and(|l| matches!(l.content, SetContent::HashSet { .. }));
-            if !is_hash_set {
-                return Err(CompileError::UnresolvedSet {
-                    id: r.id,
-                    pin: r.pin,
-                });
+            if !is_hash {
+                return Err(unresolved(&r));
             }
             continue;
         }
-        let lib = source
+        let Some((lib, content)) = source
             .catalogue
             .resolve(&r, source.from)
             .ok()
-            .filter(|l| l.version == v);
-        let Some((lib, content)) = lib.and_then(|l| Some((l, SetContent::of(&l.content)?))) else {
-            return Err(CompileError::UnresolvedSet {
-                id: r.id,
-                pin: r.pin,
-            });
+            .filter(|l| l.version == v)
+            .and_then(|l| Some((l, SetContent::of(&l.content)?)))
+            .filter(|(_, c)| matches!(c, SetContent::HashSet { .. }))
+        else {
+            return Err(unresolved(&r));
         };
-        if !matches!(content, SetContent::HashSet { .. }) {
-            return Err(CompileError::UnresolvedSet {
-                id: r.id,
-                pin: r.pin,
-            });
-        }
         inlined.insert((lib.id, lib.version));
         libraries.push(InlineLibrary {
             id: lib.id,
@@ -267,33 +194,28 @@ pub fn compile(
             content,
         });
     }
-    // The evidence record names every set version the bundle carries.
+
     let mut sources = source.sources.clone();
     sources
         .libraries
         .extend(libraries.iter().map(|l| (l.id, l.resolved_version)));
-    let body = Body::new(doc, libraries, sources).map_err(CompileError::Encode)?;
-    finish(header, body, limits, gate)
+    finish(
+        header,
+        Body::new(doc, libraries, sources).map_err(CompileError::Encode)?,
+        limits,
+        gate,
+    )
 }
 
-/// Compiles a mode-only Enforce draft against the exact, already verified group bundle.
-/// The authored metadata, pinned libraries and all other settings must reproduce
-/// the base. Promotion cannot override a policy-assistant error.
-///
-/// # Errors
-///
-/// Refuses a mismatched draft or any ordinary compiler validation or publication error.
+/// Compiles a mode-only Enforce draft against the verified base group bundle.
 pub fn compile_enforce_draft(
     base: &PolicyBundle,
     draft: &ValidatedPolicy,
     generated_at: i64,
     limits: &BundleLimits,
 ) -> Result<Compiled, CompileError> {
-    let old = &base.body.document().policy;
-    let proposed = &draft.document().policy;
-    if proposed.mode != crate::model::Mode::Enforce
-        || old.revision.checked_add(1) != Some(proposed.revision)
-    {
+    let (old, proposed) = (&base.body.document().policy, &draft.document().policy);
+    if proposed.mode != Mode::Enforce || old.revision.checked_add(1) != Some(proposed.revision) {
         return Err(CompileError::Invalid(
             "expected an Enforce draft at the next revision".into(),
         ));
@@ -321,20 +243,13 @@ pub fn compile_enforce_draft(
     finish(header, body, limits, gate)
 }
 
-/// Closes the active signed Learning time box, restoring its existing base mode.
-/// The signed metadata digest and all pinned libraries carry forward.
-///
-/// # Errors
-///
-/// Refuses inactive windows, ambiguous policy provenance, exhausted versions
-/// and ordinary compiler validation or publication errors.
+/// Closes an active signed Learning time box, restoring its base mode while preserving metadata digest and pinned libraries.
 pub fn compile_learning_end(
     base: &PolicyBundle,
     generated_at: i64,
     limits: &BundleLimits,
 ) -> Result<Compiled, CompileError> {
     use crate::mode::time_box::{BoxState, base_mode};
-    use crate::model::Mode;
 
     let mut doc = base
         .validate()
@@ -387,7 +302,7 @@ fn next_header(mut header: Header, generated_at: i64) -> Result<Header, CompileE
     Ok(header)
 }
 
-fn check_document(doc: &crate::model::PolicyDocument, header: &Header) -> Result<(), CompileError> {
+fn check_document(doc: &PolicyDocument, header: &Header) -> Result<(), CompileError> {
     if doc
         .rule_sets
         .iter()
@@ -447,8 +362,7 @@ fn finish(
     })
 }
 
-/// Every library hash set a criterion of `doc` names (#368), each once.
-fn criterion_sets(doc: &crate::model::PolicyDocument) -> BTreeSet<crate::library::LibraryRef> {
+fn criterion_sets(doc: &PolicyDocument) -> BTreeSet<LibraryRef> {
     let mut out = BTreeSet::new();
     for rule in doc.rule_sets.iter().flat_map(|s| &s.rules) {
         let mut stack = vec![&rule.match_];
@@ -471,23 +385,16 @@ pub struct Compiled {
     pub bundle: PolicyBundle,
     /// Its canonical bytes.
     pub bytes: Vec<u8>,
-    /// The outcome of the policy assistant's gate: [`Gate::Pass`], or
-    /// [`Gate::Overridden`] with who overrode which `error` findings and
-    /// why, for the audit record. Never [`Gate::Blocked`].
+    /// Policy assistant gate outcome ([`Gate::Pass`] or [`Gate::Overridden`]; never [`Gate::Blocked`]).
     pub gate: Gate,
 }
 
-/// Runs the policy assistant (#40) on the source policy as of the header's
-/// `generated_at`, and applies the publish gate.
 fn analyse(
     policy: &ValidatedPolicy,
     facts: &Facts,
     admin: Option<&Override>,
     header: &Header,
 ) -> Result<Gate, CompileError> {
-    // `generated_at` is in microseconds, the assistant's clock in seconds.
-    // A time it cannot represent fails rather than skipping the
-    // time-dependent checks.
     let now = Timestamp::checked(header.generated_at.div_euclid(1_000_000)).ok_or_else(|| {
         CompileError::Invalid(format!(
             "the header's generated_at ({}) is not a time the policy assistant can check against",
@@ -501,19 +408,14 @@ fn analyse(
     }
 }
 
-/// The library sets inlined in a bundle, as a scope library. [`compile`]
-/// pins every reference, so a reference resolves only at a version the
-/// bundle holds; a `latest` reference, which a compiled bundle never has,
-/// resolves only when the bundle holds exactly one version. Anything else
-/// is unresolved, so a scope that needs it is unknown, as with a missing
-/// set.
+/// The library sets inlined in a bundle, exposed as a [`ScopeLibrary`].
 #[derive(Clone, Debug, Default)]
 pub struct BundleSets {
     sets: BTreeMap<LibraryId, Vec<(u32, SetContent)>>,
 }
 
 impl BundleSets {
-    /// The sets of `bundle`.
+    /// Builds a scope library view over `bundle`'s inlined sets.
     #[must_use]
     pub fn new(bundle: &PolicyBundle) -> Self {
         let mut sets: BTreeMap<LibraryId, Vec<(u32, SetContent)>> = BTreeMap::new();
@@ -542,28 +444,23 @@ impl ScopeLibrary for BundleSets {
             _ => None,
         }
     }
-
     fn network_set(&self, set: &SetRef) -> Option<Vec<String>> {
         match self.get(set)? {
             SetContent::NetworkSet(e) => Some(e.clone()),
             _ => None,
         }
     }
-
     fn schedule_set(&self, set: &SetRef) -> Option<Schedule> {
         match self.get(set)? {
-            // A validated set holds exactly one schedule, as JSON.
             SetContent::ScheduleSet(e) if e.len() == 1 => serde_json::from_str(&e[0]).ok(),
             _ => None,
         }
     }
-
     fn hash_set(
         &self,
         set: &SetRef,
         field: crate::model::Field,
     ) -> Option<crate::hashset::Digests> {
-        // Only the exact version a criterion pins (#368).
         if set.pin == Pin::Latest {
             return None;
         }

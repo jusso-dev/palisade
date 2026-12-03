@@ -481,15 +481,22 @@ pub(crate) fn readable(
 ///
 /// The first problem found.
 pub fn check_snapshots(snapshots: &[FactsSnapshot]) -> Result<(), SnapshotError> {
+    check_snapshot_ids(snapshots)?;
+    for s in snapshots {
+        s.inputs()?;
+    }
+    Ok(())
+}
+
+fn check_snapshot_ids(snapshots: &[FactsSnapshot]) -> Result<(), SnapshotError> {
     if snapshots.len() > MAX_SNAPSHOTS {
         return Err(SnapshotError::TooMany(snapshots.len()));
     }
-    let mut seen = BTreeSet::new();
+    let mut seen = std::collections::HashSet::with_capacity(snapshots.len());
     for s in snapshots {
         if !seen.insert(s.event_id.as_str()) {
             return Err(SnapshotError::DuplicateEvent(s.event_id.clone()));
         }
-        s.inputs()?;
     }
     Ok(())
 }
@@ -1146,11 +1153,14 @@ impl<'p> Simulator<'p> {
         &self,
         snapshots: &[FactsSnapshot],
     ) -> Result<Vec<Option<Decision>>, SnapshotError> {
-        check_snapshots(snapshots)?;
+        check_snapshot_ids(snapshots)?;
         let mode = self.current.document().policy.mode;
-        Ok(parallel(snapshots, self.threads, |s| {
-            decide(&self.evaluator, s, mode)
-        }))
+        parallel(snapshots, self.threads, |s| {
+            let inp = s.inputs()?;
+            Ok(decide_inputs(&self.evaluator, s, mode, &inp))
+        })
+        .into_iter()
+        .collect()
     }
 
     /// Replay one page in input order. The caller deduplicates event IDs across
@@ -1226,7 +1236,7 @@ impl<'p> Simulator<'p> {
         snapshots: &[FactsSnapshot],
         candidate: Option<&Candidate>,
     ) -> Result<(Option<u64>, Vec<EventResult>), SimError> {
-        check_snapshots(snapshots).map_err(SimError::Snapshot)?;
+        check_snapshot_ids(snapshots).map_err(SimError::Snapshot)?;
         let resolved = candidate
             .map(|c| c.resolve(self.current))
             .transpose()
@@ -1238,14 +1248,22 @@ impl<'p> Simulator<'p> {
             .map_err(|e| SimError::Candidate(CandidateError::Build(e)))?;
         let cur_mode = self.current.document().policy.mode;
         let cand_mode = resolved.as_ref().map(|r| r.document().policy.mode);
-        let mut results = parallel(snapshots, self.threads, |s| {
-            let cur = decide(&self.evaluator, s, cur_mode);
+        let mut results: Vec<EventResult> = parallel(snapshots, self.threads, |s| {
+            let inp = s.inputs()?;
+            let cur = decide_inputs(&self.evaluator, s, cur_mode, &inp);
             let cand = cand_eval
                 .as_ref()
                 .zip(cand_mode)
-                .map(|(e, m)| decide(e, s, m));
-            event_result(s, cur.as_ref(), cand.as_ref().map(Option::as_ref))
-        });
+                .map(|(e, m)| decide_inputs(e, s, m, &inp));
+            Ok(event_result(
+                s,
+                cur.as_ref(),
+                cand.as_ref().map(Option::as_ref),
+            ))
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>, SnapshotError>>()
+        .map_err(SimError::Snapshot)?;
         results.sort_by(|a, b| a.event_id.cmp(&b.event_id));
         Ok((
             resolved.as_ref().map(|r| r.document().policy.revision),
@@ -1318,13 +1336,6 @@ pub fn trace_id(event_id: &str) -> TraceId {
     let mut id = [0u8; 16];
     id.copy_from_slice(&digest[..16]);
     TraceId(id)
-}
-
-/// One snapshot's decision. Every caller checks the snapshots first
-/// (`check_snapshots`), so `inputs` cannot fail here.
-fn decide(e: &Evaluator<'_>, s: &FactsSnapshot, policy_mode: Mode) -> Option<Decision> {
-    let inputs = s.inputs().ok()?;
-    decide_inputs(e, s, policy_mode, &inputs)
 }
 
 fn decide_inputs(

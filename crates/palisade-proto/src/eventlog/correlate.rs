@@ -1,28 +1,4 @@
 //! Grouping decision records with their per-signature records (#58).
-//!
-//! The OS code integrity log writes a block or audit decision (3076, 3077)
-//! followed by one signature record (3089) per signature, all with the
-//! same correlation activity ID. The signature record carries the count
-//! (`TotalSignatureCount`) and zero-based index. An unsigned file produces
-//! one companion with count zero. Script hosts do the same in the
-//! rule-collection log (8028, 8029, then 8038 per signature). The
-//! [`Correlator`] holds each decision until all its signatures have
-//! arrived, or until [`DEFAULT_WAIT`] (2 s) has passed, and then releases
-//! the group for mapping. Every other record passes straight through.
-//!
-//! Signature records that arrive before their decision are held too, for
-//! the same window, so the order in which the subscription delivers them
-//! does not matter.
-//!
-//! Limits, all counted, never silent: at most [`MAX_PENDING`] groups wait
-//! at once (the oldest is released early, incomplete, when it is full); a
-//! group holds at most 64 signatures, the schema's limit; and orphan
-//! signature records that never meet their decision are dropped when their
-//! window ends.
-//!
-//! Before correlation, a token bucket ([`RateLimiter`]) bounds the rate
-//! (2,000 records a second by default), so an audit storm cannot exhaust
-//! memory. Records over the rate are dropped and counted.
 
 #![forbid(unsafe_code)]
 
@@ -56,8 +32,7 @@ pub const CODE_INTEGRITY: Pairing = Pairing {
     count_field: "TotalSignatureCount",
 };
 
-/// The script host pairing in the rule-collection log: 8028 and 8029 with
-/// 8038.
+/// The script host pairing in the rule-collection log: 8028 and 8029 with 8038.
 pub const SCRIPT_HOSTS: Pairing = Pairing {
     decisions: &[8028, 8029],
     signature: 8038,
@@ -71,8 +46,7 @@ pub struct Group {
     pub record: Record,
     /// Its signature records, ordered by signature index.
     pub signatures: Vec<Record>,
-    /// Whether the group was released before every announced signature
-    /// arrived (time out, or the pending table was full).
+    /// Whether the group was released before every announced signature arrived (time out, or the pending table was full).
     pub incomplete: bool,
 }
 
@@ -154,8 +128,7 @@ impl Correlator {
         self.pending.len()
     }
 
-    /// Takes one record, at monotonic time `now` (microseconds), and
-    /// returns the groups it releases.
+    /// Takes one record, at monotonic time `now` (microseconds), and returns the groups it releases.
     pub fn push(&mut self, record: Record, now: u64) -> Vec<Group> {
         let mut out = self.expire(now);
         let is_decision = self.pairing.decisions.contains(&record.event_id);
@@ -330,8 +303,7 @@ fn signature_position(
     None
 }
 
-/// A token bucket: at most `rate` records a second, with bursts of up to
-/// one second's worth.
+/// A token bucket: at most `rate` records a second, with bursts of up to one second's worth.
 #[derive(Clone, Debug)]
 pub struct RateLimiter {
     rate: u64,
@@ -354,7 +326,6 @@ impl RateLimiter {
     }
 
     /// Whether a record at monotonic time `now` (microseconds) may pass.
-    /// A refused record is counted in [`RateLimiter::dropped`].
     pub fn allow(&mut self, now: u64) -> bool {
         let cap = self.rate * 1_000_000;
         let elapsed = now.saturating_sub(self.last);
@@ -413,7 +384,6 @@ mod tests {
     fn decision(activity: u8, count: &str) -> Record {
         rec(3076, Some(activity), &[("TotalSignatureCount", count)])
     }
-
     fn sig(activity: u8, index: &str, count: &str) -> Record {
         rec(
             3089,
@@ -421,7 +391,6 @@ mod tests {
             &[("Signature", index), ("TotalSignatureCount", count)],
         )
     }
-
     fn c() -> Correlator {
         Correlator::new(CODE_INTEGRITY, DEFAULT_WAIT)
     }
@@ -429,13 +398,14 @@ mod tests {
     #[test]
     fn a_decision_waits_for_every_signature() {
         let mut c = c();
-        assert!(c.push(decision(1, "2"), 0).is_empty());
-        assert!(c.push(sig(1, "0", "2"), 10).is_empty());
+        assert!(c.push(decision(1, "2"), 0).is_empty() && c.push(sig(1, "0", "2"), 10).is_empty());
         let out = c.push(sig(1, "1", "2"), 20);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].signatures.len(), 2);
-        assert!(!out[0].incomplete);
-        assert_eq!(c.pending(), 0);
+        assert!(
+            out.len() == 1
+                && out[0].signatures.len() == 2
+                && !out[0].incomplete
+                && c.pending() == 0
+        );
         assert!(format!("{c:?}").contains("Correlator"));
     }
 
@@ -444,8 +414,7 @@ mod tests {
         let mut c = c();
         assert!(c.push(sig(1, "0", "1"), 0).is_empty());
         let out = c.push(decision(1, "1"), 5);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].signatures.len(), 1);
+        assert!(out.len() == 1 && out[0].signatures.len() == 1);
     }
 
     #[test]
@@ -455,38 +424,28 @@ mod tests {
         c.push(sig(1, "0", "3"), 1);
         assert!(c.expire(DEFAULT_WAIT - 1).is_empty());
         let out = c.expire(DEFAULT_WAIT);
-        assert_eq!(out.len(), 1);
-        assert!(out[0].incomplete);
-        assert_eq!(c.stats().timed_out, 1);
-        // Expiry also runs on push.
+        assert!(out.len() == 1 && out[0].incomplete && c.stats().timed_out == 1);
         c.push(decision(2, "1"), 10 * DEFAULT_WAIT);
-        let out = c.push(rec(3001, None, &[]), 20 * DEFAULT_WAIT);
-        assert_eq!(out.len(), 2);
+        assert_eq!(c.push(rec(3001, None, &[]), 20 * DEFAULT_WAIT).len(), 2);
     }
 
     #[test]
     fn orphans_and_unpaired_records_are_handled() {
         let mut c = c();
-        // Other records pass through at once.
         let out = c.push(rec(3099, None, &[]), 0);
-        assert_eq!(out.len(), 1);
-        assert!(!out[0].incomplete);
-        // A decision without an activity ID cannot be paired.
-        let out = c.push(rec(3077, None, &[("TotalSignatureCount", "1")]), 0);
-        assert_eq!(out.len(), 1);
-        // An explicit decision count remains supported. An unreadable count
-        // waits for the companion and, if absent, counts as incomplete.
+        assert!(out.len() == 1 && !out[0].incomplete);
+        assert_eq!(
+            c.push(rec(3077, None, &[("TotalSignatureCount", "1")]), 0)
+                .len(),
+            1
+        );
         let out = c.push(decision(5, "0"), 0);
-        assert_eq!(out.len(), 1);
-        assert!(!out[0].incomplete);
-        assert!(c.push(decision(5, "x"), 0).is_empty());
-        assert!(c.flush()[0].incomplete);
-        // A signature with no activity ID, or whose decision never comes.
+        assert!(out.len() == 1 && !out[0].incomplete);
+        assert!(c.push(decision(5, "x"), 0).is_empty() && c.flush()[0].incomplete);
         assert!(c.push(rec(3089, None, &[]), 0).is_empty());
         c.push(sig(7, "0", "2"), 0);
         c.push(sig(7, "1", "2"), 0);
-        assert!(c.expire(DEFAULT_WAIT).is_empty());
-        assert_eq!(c.stats().orphan_signatures, 3);
+        assert!(c.expire(DEFAULT_WAIT).is_empty() && c.stats().orphan_signatures == 3);
     }
 
     #[test]
@@ -494,74 +453,72 @@ mod tests {
         let mut c = c();
         c.push(decision(1, "1"), 0);
         let out = c.push(decision(1, "1"), 1);
-        assert_eq!(out.len(), 1);
-        assert!(out[0].incomplete);
-        let out = c.push(sig(1, "0", "1"), 2);
-        assert_eq!(out.len(), 1);
+        assert!(out.len() == 1 && out[0].incomplete && c.push(sig(1, "0", "1"), 2).len() == 1);
     }
 
     #[test]
     fn limits_are_counted() {
         let mut c = c();
         c.push(decision(1, "999"), 0);
-        assert!(c.push(sig(1, "0", "999"), 1).is_empty());
-        assert_eq!(c.stats().excess_signatures, 1);
-        assert!(c.expire(DEFAULT_WAIT)[0].incomplete);
+        assert!(
+            c.push(sig(1, "0", "999"), 1).is_empty()
+                && c.stats().excess_signatures == 1
+                && c.expire(DEFAULT_WAIT)[0].incomplete
+        );
         let mut c = Correlator::new(CODE_INTEGRITY, DEFAULT_WAIT);
         for i in 0..MAX_PENDING {
-            let n = u8::try_from(i % 200).unwrap();
-            let mut d = decision(n, "1");
+            let mut d = decision(u8::try_from(i % 200).unwrap(), "1");
             d.activity_id = Some(format!("a244370e-44c9-4c06-b551-{i:012x}").parse().unwrap());
             c.push(d, 0);
         }
         assert_eq!(c.pending(), MAX_PENDING);
         let out = c.push(decision(255, "1"), 1);
-        assert_eq!(out.len(), 1);
-        assert!(out[0].incomplete);
-        assert_eq!(c.stats().evicted, 1);
-        assert_eq!(c.flush().len(), MAX_PENDING);
-        assert_eq!(c.pending(), 0);
+        assert!(out.len() == 1 && out[0].incomplete && c.stats().evicted == 1);
+        assert!(c.flush().len() == MAX_PENDING && c.pending() == 0);
     }
 
     #[test]
     fn bad_and_replayed_companions_do_not_complete_or_lose_the_decision() {
         let mut c = c();
-        assert!(c.push(sig(2, "0", "bad"), 0).is_empty());
-        assert_eq!(c.pending(), 0);
+        assert!(c.push(sig(2, "0", "bad"), 0).is_empty() && c.pending() == 0);
         assert!(c.push(rec(3076, Some(1), &[]), 0).is_empty());
         for (index, count) in [("0", "2"), ("0", "2"), ("2", "2"), ("1", "3"), ("1", "bad")] {
             assert!(c.push(sig(1, index, count), 0).is_empty());
         }
-        assert_eq!(c.stats().duplicate_signatures, 1);
-        assert_eq!(c.stats().invalid_signatures, 4);
+        assert_eq!(
+            (c.stats().duplicate_signatures, c.stats().invalid_signatures),
+            (1, 4)
+        );
         let out = c.push(sig(1, "1", "2"), 10);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].signatures.len(), 2);
-        assert!(!out[0].incomplete);
-        assert!(c.order.is_empty());
+        assert!(
+            out.len() == 1
+                && out[0].signatures.len() == 2
+                && !out[0].incomplete
+                && c.order.is_empty()
+        );
     }
 
     #[test]
     fn an_unsigned_companion_without_an_index_completes_either_arrival_order() {
         for first in [true, false] {
             let mut c = c();
-            let decision = rec(3076, Some(1), &[]);
-            let unsigned = rec(
-                3089,
-                Some(1),
-                &[("TotalSignatureCount", "0"), ("Hash", "01")],
+            let (d, u) = (
+                rec(3076, Some(1), &[]),
+                rec(
+                    3089,
+                    Some(1),
+                    &[("TotalSignatureCount", "0"), ("Hash", "01")],
+                ),
             );
-            let (a, b) = if first {
-                (decision, unsigned)
-            } else {
-                (unsigned, decision)
-            };
+            let (a, b) = if first { (d, u) } else { (u, d) };
             assert!(c.push(a, 0).is_empty());
             let out = c.push(b, 9);
-            assert_eq!(out.len(), 1);
-            assert_eq!(out[0].signatures[0].fields["Hash"], "01");
-            assert!(!out[0].incomplete);
-            assert!(c.flush().is_empty());
+            assert!(
+                out.len() == 1
+                    && out[0].signatures[0].fields["Hash"] == "01"
+                    && !out[0].incomplete
+                    && c.flush().is_empty()
+            );
         }
     }
 
@@ -577,25 +534,19 @@ mod tests {
             ),
             1,
         );
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].record.event_id, 8028);
+        assert!(out.len() == 1 && out[0].record.event_id == 8028);
     }
 
     #[test]
     fn the_rate_limiter_bounds_bursts_and_refills() {
         let mut r = RateLimiter::new(10);
-        let allowed = (0..20).filter(|_| r.allow(0)).count();
-        assert_eq!(allowed, 10);
-        assert_eq!(r.dropped(), 10);
-        // A tenth of a second refills one record.
-        assert!(r.allow(100_000));
-        assert!(!r.allow(100_000));
-        // A clock that goes backwards refills nothing.
-        assert!(!r.allow(50_000));
-        // A long pause refills only up to the burst.
+        assert_eq!(
+            ((0..20).filter(|_| r.allow(0)).count(), r.dropped()),
+            (10, 10)
+        );
+        assert!(r.allow(100_000) && !r.allow(100_000) && !r.allow(50_000));
         assert_eq!((0..30).filter(|_| r.allow(100_000_000)).count(), 10);
         let mut z = RateLimiter::new(0);
-        assert!(z.allow(0));
-        assert!(!z.allow(0));
+        assert!(z.allow(0) && !z.allow(0));
     }
 }

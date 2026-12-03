@@ -1,27 +1,16 @@
-//! The typed output of an evaluation (#34).
+//! Typed output of an evaluation (#34), with stable JSON field order (`tests/snapshots/decision/`).
 //!
-//! Every consumer gets the same [`Decision`]: the agent acts on it, the
-//! decision trace explains it (#41), and events embed it (#16). Its JSON
-//! form is stable: fields are always present, in declaration order, with
-//! `null` for an absent value, and the snapshot tests in
-//! `tests/snapshots/decision/` fail on any change to it.
-//!
-//! This module builds the decision of one terminal rule
-//! ([`Decision::from_rule`]) and the implicit deny for an object no rule
-//! decides ([`Decision::implicit_deny`]), both as enforce mode sees them.
-//! The pipeline in [`crate::evaluate`] combines the matching rules (#35):
-//! it adds the `audit` annotations, the rules the deciding rule overrode,
-//! and the trust-source grants. It then applies the effective mode (#36,
-//! [`crate::mode`]), which can change [`Decision::outcome`] and keeps the
-//! enforce-mode result in [`Decision::would_have_been`].
+//! Builds enforce-mode decisions ([`Decision::from_rule`], [`Decision::implicit_deny`]);
+//! [`crate::evaluate`] attaches annotations, overridden rules, and trust grants, and
+//! [`crate::mode`] relaxes enforcing outcomes while preserving [`Decision::would_have_been`].
 
 use core::fmt;
 
 use serde::{Serialize, Serializer};
 
 use crate::model::{
-    Action, ActionKind, ContainmentDirective, ContainmentProfileRef, ElevationAuth,
-    ElevationCondition, ElevationDirective, Mode, Policy, PolicyId, RequestTemplateRef,
+    Action, ActionKind, ContainmentDirective, ContainmentProfileRef, Effects, ElevationAuth,
+    ElevationCondition, ElevationDirective, Mode, Notify, Policy, PolicyId, RequestTemplateRef,
     ResolvedEffects, Rule, RuleId, RuleSet, RuleSetId, TokenProfileRef, TrustMode,
     TrustSourceDirective,
 };
@@ -37,21 +26,16 @@ pub enum Outcome {
     Blocked,
     /// It runs, but would have been blocked in enforce mode.
     AllowedAudit,
-    /// It runs, because an override session allows what would have been
-    /// blocked (#9).
+    /// It runs because an override session relaxes a block (#9).
     AllowedOverride,
-    /// It was excluded by an `ignore` rule: no decision is logged.
+    /// Excluded by an `ignore` rule; no decision is logged.
     Ignored,
-    /// It waits for the user to answer a prompt (#39, #11). The agent shows
-    /// [`Directives::prompt`] and applies its fallback when the prompt times
-    /// out or cannot be shown. It does not run until then.
+    /// Waiting for the user to answer [`Directives::prompt`] (#39, #11).
     PendingUser,
 }
 
 impl Outcome {
-    /// Whether the object does not run, at least for now: `blocked` or
-    /// `pending_user`. Only these are relaxed by a mode that does not
-    /// enforce.
+    /// Whether the object does not run (`blocked` or `pending_user`).
     #[must_use]
     pub const fn stops(self) -> bool {
         matches!(self, Self::Blocked | Self::PendingUser)
@@ -76,35 +60,33 @@ pub enum ReasonCode {
     OverrideSession,
     /// An `ignore` rule excluded the object.
     Exclusion,
-    /// The deciding allow's per-session instance limit was reached, or
-    /// the instance count was unknown (#38).
+    /// The deciding allow's per-session instance limit was reached or unknown (#38).
     InstanceLimit,
-    /// No rule decided, and the unknown-application policy runs the object
-    /// inside its containment profile (`restrict`, #39).
+    /// Unknown-application policy runs the object contained (`restrict`, #39).
     UnknownRestricted,
-    /// No rule decided, and the unknown-application policy asks the user
-    /// (`prompt`, #39).
+    /// Unknown-application policy prompts the user (`prompt`, #39).
     UnknownPrompt,
-    /// No rule decided, and the unknown-application policy lets the object
-    /// run, reported as unhandled (`detect`, #39).
+    /// Unknown-application policy allows and reports as unhandled (`detect`, #39).
     UnknownDetected,
-    /// No rule decided, and the unknown-application policy lets the object
-    /// run (`allow`, #39).
+    /// Unknown-application policy lets the object run (`allow`, #39).
     UnknownAllowed,
-    /// No rule decided, the unknown-application policy says `restrict`, and
-    /// the containment component is not installed, so the object is blocked
-    /// (#39).
+    /// Unknown policy requested `restrict` but containment is unavailable (#39).
     RestrictUnavailable,
-    /// The object is one of Palisade's own pinned images, which tenant rules
-    /// cannot block (#39).
+    /// One of Palisade's own pinned images, which tenant rules cannot block (#39).
     SelfAllow,
-    /// Evaluation ran out of its time budget, and the fallback decided
-    /// (#42).
+    /// Evaluation exceeded its time budget and fell back (#42).
     EvalTimeout,
 }
 
-/// A rule's human short ID, `R-` and 6 to 12 digits, kept as a number and
-/// its digit count so that [`RuleRef`] stays `Copy`.
+macro_rules! impl_serialize_display {
+    ($($t:ty),+ $(,)?) => {$(
+        impl Serialize for $t {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { s.collect_str(self) }
+        }
+    )+};
+}
+
+/// A rule's human short ID (`R-` + 6 to 12 digits), kept compact so [`RuleRef`] stays `Copy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DisplayId {
     number: u64,
@@ -112,8 +94,7 @@ pub struct DisplayId {
 }
 
 impl DisplayId {
-    /// Parses `R-` followed by 6 to 12 ASCII digits, the form validation
-    /// accepts.
+    /// Parses `R-` followed by 6 to 12 ASCII digits.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let digits = text.strip_prefix("R-")?;
@@ -138,14 +119,7 @@ impl fmt::Display for DisplayId {
     }
 }
 
-impl Serialize for DisplayId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-/// Which rule, in which revision of which policy. Small and `Copy`, so it
-/// can be kept for every match.
+/// Which rule, in which revision of which policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct RuleRef {
     /// The rule's stable ID.
@@ -161,8 +135,7 @@ pub struct RuleRef {
 }
 
 impl RuleRef {
-    /// Refers to `rule`, held by `set`, in `policy`. A `display_id` that is
-    /// not well formed is left out; a validated document has none.
+    /// Refers to `rule` in `set` under `policy`, omitting any malformed `display_id`.
     #[must_use]
     pub fn new(policy: &Policy, set: &RuleSet, rule: &Rule) -> Self {
         Self {
@@ -175,9 +148,7 @@ impl RuleRef {
     }
 }
 
-/// A trace ID for one evaluation: 16 bytes, written as 32 lowercase
-/// hexadecimal digits. The caller supplies it, because evaluation is pure
-/// and has no random source.
+/// Caller-supplied 16-byte evaluation trace ID, formatted as 32 lowercase hex digits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TraceId(pub [u8; 16]);
 
@@ -187,11 +158,7 @@ impl fmt::Display for TraceId {
     }
 }
 
-impl Serialize for TraceId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
+impl_serialize_display!(DisplayId, TraceId);
 
 /// An approval request the user may raise against a block (#11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -215,8 +182,7 @@ impl From<&ContainmentDirective> for Containment {
     }
 }
 
-/// Run with an elevated token (#12), as a decision carries it: every field
-/// is present, `null` when absent.
+/// Run with an elevated token (#12), as a decision carries it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct Elevation {
     /// The access token profile.
@@ -240,8 +206,7 @@ impl From<&ElevationDirective> for Elevation {
     }
 }
 
-/// A trust-source designation that applies to the object, and the rule it
-/// came from (#9), as a decision carries it: every field is present.
+/// A trust-source designation that applies to the object (#9).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct TrustGrant {
     /// The `trust_source` rule.
@@ -267,43 +232,33 @@ impl TrustGrant {
     }
 }
 
-/// The directives a decision carries for the components that act on it.
-/// The engine passes them through; their meaning belongs to the owning
-/// epics. These are separate from the model's directive types, which leave
-/// defaults out when written, so that a decision's JSON always has every
-/// field.
+/// Directives a decision carries for acting components, with every JSON field present.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Directives {
     /// Run inside this containment profile (#14).
     pub containment: Option<Containment>,
     /// Run with this elevation (#12).
     pub elevation: Option<Elevation>,
-    /// Treat the process as a trusted source (#9): the grant of every
-    /// matching `trust_source` rule, by rule ID. Only an allowed object
-    /// gets grants (#35).
+    /// Matching `trust_source` grants by rule ID, only for allowed objects (#9, #35).
     pub trust_sources: Vec<TrustGrant>,
     /// Terminate running instances that match.
     pub kill_running: bool,
     /// The user may ask for approval.
     pub request: Option<RequestDirective>,
-    /// What to do with the running process when the deciding allow's
-    /// schedule closes (#38). Only an allowed object gets one.
+    /// Action when the deciding allow's schedule closes (#38).
     pub window_close: Option<WindowClose>,
-    /// The prompt to show, for a `pending_user` decision (#39).
+    /// The prompt to show for a `pending_user` decision (#39).
     pub prompt: Option<crate::unknown::PromptDirective>,
 }
 
-/// What the agent and the tray do when the schedule of the allow that let
-/// a process run closes (#38, #4, #11), as a decision carries it.
+/// Action taken when the deciding allow's schedule closes (#38, #4, #11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct WindowClose {
     /// Warn, or warn and then terminate.
     pub action: OnWindowClose,
     /// Seconds between the warning and termination.
     pub grace_secs: u32,
-    /// When the schedule closes, in seconds since 1970-01-01T00:00:00Z, or
-    /// `null` if it is not known yet. The agent re-evaluates on every
-    /// heartbeat.
+    /// Schedule close time in seconds since Unix epoch, or `null` if not yet known.
     pub closes_at: Option<i64>,
 }
 
@@ -331,18 +286,13 @@ impl Directives {
     }
 }
 
-/// A list of rules in a decision, kept inline: up to eight without a heap
-/// allocation (#42). It serialises as a plain JSON array.
+/// Inline rule-reference list (up to [`RULE_REFS_INLINE`] without heap allocation, #42).
 pub(crate) type RuleRefs = smallvec::SmallVec<[RuleRef; RULE_REFS_INLINE]>;
 
-/// How many rules a decision's lists hold without a heap allocation.
+/// How many rules a decision's lists hold inline.
 pub(crate) const RULE_REFS_INLINE: usize = 8;
 
-/// The typed result of evaluating one object.
-///
-/// The fields are read through accessors, so a decision is always one of
-/// the forms its constructors build. Serialising it gives the stable JSON
-/// form described in the module documentation.
+/// The typed result of evaluating one object, with stable JSON field order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Decision {
     outcome: Outcome,
@@ -359,21 +309,39 @@ pub struct Decision {
     scope_notes: Vec<ScopeNote>,
     unknown: Option<crate::unknown::UnknownHandling>,
     trace_id: TraceId,
-    /// The directives of an allow that its instance limit blocked (#38),
-    /// for a mode that relaxes the block: the object then runs with them.
-    /// Not part of the JSON form.
     #[serde(skip)]
     withheld: Option<Box<Directives>>,
 }
 
 impl Decision {
-    /// The decision of `rule`, held by `set`, which `policy` references, as
-    /// enforce mode sees it. The caller has already found that the rule
-    /// matches and wins (#35).
-    ///
-    /// Returns `None` for a disabled rule, which never decides, and for an
-    /// action that does not decide by itself (`audit`, `defer`,
-    /// `trust_source`; see [`ActionKind::is_terminal`]).
+    fn new_base(
+        outcome: Outcome,
+        action: ActionKind,
+        directives: Directives,
+        effects: ResolvedEffects,
+        reason_code: ReasonCode,
+        trace_id: TraceId,
+    ) -> Self {
+        Self {
+            outcome,
+            would_have_been: outcome,
+            action,
+            matched_rule: None,
+            overridden: RuleRefs::new(),
+            annotations: RuleRefs::new(),
+            mode: Mode::Enforce,
+            learning_candidate: false,
+            directives,
+            effects,
+            reason_code,
+            scope_notes: Vec::new(),
+            unknown: None,
+            trace_id,
+            withheld: None,
+        }
+    }
+
+    /// Enforce-mode decision for a winning terminal rule, or `None` if disabled or non-terminal.
     #[must_use]
     pub fn from_rule(
         policy: &Policy,
@@ -394,51 +362,32 @@ impl Decision {
             ActionKind::Ignore => (Outcome::Ignored, ReasonCode::Exclusion),
             ActionKind::Audit | ActionKind::Defer | ActionKind::TrustSource => return None,
         };
-        Some(Self {
+        let mut d = Self::new_base(
             outcome,
-            would_have_been: outcome,
-            action: kind,
-            matched_rule: Some(RuleRef::new(policy, set, rule)),
-            overridden: RuleRefs::new(),
-            annotations: RuleRefs::new(),
-            mode: Mode::Enforce,
-            learning_candidate: false,
-            directives: Directives::of(&rule.action),
-            effects: rule.effects.resolve(kind),
+            kind,
+            Directives::of(&rule.action),
+            rule.effects.resolve(kind),
             reason_code,
-            scope_notes: Vec::new(),
-            unknown: None,
             trace_id,
-            withheld: None,
-        })
+        );
+        d.matched_rule = Some(RuleRef::new(policy, set, rule));
+        Some(d)
     }
 
-    /// The implicit deny for an object that no rule decides, as enforce
-    /// mode sees it (#39). It has the effects of a `deny` with default
-    /// effect flags.
+    /// Enforce-mode implicit deny when no rule decides (#39).
     #[must_use]
     pub fn implicit_deny(trace_id: TraceId) -> Self {
-        Self {
-            outcome: Outcome::Blocked,
-            would_have_been: Outcome::Blocked,
-            action: ActionKind::Deny,
-            matched_rule: None,
-            overridden: RuleRefs::new(),
-            annotations: RuleRefs::new(),
-            mode: Mode::Enforce,
-            learning_candidate: false,
-            directives: Directives::default(),
-            effects: crate::model::Effects::default().resolve(ActionKind::Deny),
-            reason_code: ReasonCode::ImplicitDenyUnknown,
-            scope_notes: Vec::new(),
-            unknown: None,
+        Self::new_base(
+            Outcome::Blocked,
+            ActionKind::Deny,
+            Directives::default(),
+            Effects::default().resolve(ActionKind::Deny),
+            ReasonCode::ImplicitDenyUnknown,
             trace_id,
-            withheld: None,
-        }
+        )
     }
 
-    /// A decision of stage 6, the unknown-application policy (#39), as
-    /// enforce mode sees it. [`crate::unknown`] chooses every part.
+    /// Enforce-mode decision built by stage 6 ([`crate::unknown`], #39).
     pub(crate) fn unknown_handling(
         outcome: Outcome,
         action: ActionKind,
@@ -448,45 +397,21 @@ impl Decision {
         handling: crate::unknown::UnknownHandling,
         trace_id: TraceId,
     ) -> Self {
-        Self {
-            outcome,
-            would_have_been: outcome,
-            action,
-            matched_rule: None,
-            overridden: RuleRefs::new(),
-            annotations: RuleRefs::new(),
-            mode: Mode::Enforce,
-            learning_candidate: false,
-            directives,
-            effects,
-            reason_code,
-            scope_notes: Vec::new(),
-            unknown: Some(handling),
-            trace_id,
-            withheld: None,
-        }
+        let mut d = Self::new_base(outcome, action, directives, effects, reason_code, trace_id);
+        d.unknown = Some(handling);
+        d
     }
 
-    /// The decision for one of Palisade's own pinned images (#39): allowed,
-    /// whatever the ordinary rules say.
+    /// Enforce-mode allow for one of Palisade's own pinned images (#39).
     pub(crate) fn self_allow(trace_id: TraceId) -> Self {
-        Self {
-            outcome: Outcome::Allowed,
-            would_have_been: Outcome::Allowed,
-            action: ActionKind::Allow,
-            matched_rule: None,
-            overridden: RuleRefs::new(),
-            annotations: RuleRefs::new(),
-            mode: Mode::Enforce,
-            learning_candidate: false,
-            directives: Directives::default(),
-            effects: crate::model::Effects::default().resolve(ActionKind::Allow),
-            reason_code: ReasonCode::SelfAllow,
-            scope_notes: Vec::new(),
-            unknown: None,
+        Self::new_base(
+            Outcome::Allowed,
+            ActionKind::Allow,
+            Directives::default(),
+            Effects::default().resolve(ActionKind::Allow),
+            ReasonCode::SelfAllow,
             trace_id,
-            withheld: None,
-        }
+        )
     }
 
     /// What happened to the object, in the effective mode.
@@ -495,203 +420,34 @@ impl Decision {
         self.outcome
     }
 
-    /// The outcome in enforce mode. Equal to [`outcome`](Self::outcome) in
-    /// enforce mode; in the others, the simulated result that readiness
-    /// reports use (#41, #5). Always set.
+    /// The outcome in enforce mode, used by readiness reports (#41, #5).
     #[must_use]
     pub const fn would_have_been(&self) -> Outcome {
         self.would_have_been
     }
 
-    /// The action that decided. `deny` for the implicit deny.
+    /// The action that decided (`deny` for the implicit deny).
     #[must_use]
     pub const fn action(&self) -> ActionKind {
         self.action
     }
 
-    /// The rule that decided, or `None` when no rule did: stage 6 (the
-    /// unknown-application policy) or a pinned Palisade image.
+    /// The deciding rule, or `None` for stage 6 or a pinned Palisade image.
     #[must_use]
     pub const fn matched_rule(&self) -> Option<&RuleRef> {
         self.matched_rule.as_ref()
     }
 
-    /// The rules that matched and would have decided or attached a
-    /// grant, but lost to [`matched_rule`](Self::matched_rule), by rule
-    /// ID (#35). Empty when one rule matched alone.
+    /// Matching rules that lost to [`matched_rule`](Self::matched_rule), sorted by rule ID (#35).
     #[must_use]
     pub fn overridden(&self) -> &[RuleRef] {
         &self.overridden
     }
 
-    /// The `audit` rules that also matched, by rule ID.
+    /// Matching `audit` rules, sorted by rule ID.
     #[must_use]
     pub fn annotations(&self) -> &[RuleRef] {
         &self.annotations
-    }
-
-    /// Adds what the pipeline gathered besides the deciding rule (#35).
-    /// Each list is sorted by rule ID, so the decision does not depend on
-    /// the order in which rules were evaluated.
-    pub(crate) fn with_context(
-        mut self,
-        mut overridden: RuleRefs,
-        mut annotations: RuleRefs,
-        mut trust_sources: Vec<TrustGrant>,
-    ) -> Self {
-        overridden.sort_by_key(|r| r.rule_id);
-        annotations.sort_by_key(|r| r.rule_id);
-        trust_sources.sort_by_key(|g| g.rule.rule_id);
-        self.overridden = overridden;
-        self.annotations = annotations;
-        self.directives.trust_sources = trust_sources;
-        self
-    }
-
-    /// Adds rules to [`overridden`](Self::overridden), keeping it sorted.
-    pub(crate) fn with_overridden(mut self, more: impl IntoIterator<Item = RuleRef>) -> Self {
-        let before = self.overridden.len();
-        self.overridden.extend(more);
-        if self.overridden.len() == before {
-            return self;
-        }
-        self.overridden.sort_by_key(|r| r.rule_id);
-        self
-    }
-
-    /// Adds rules to [`annotations`](Self::annotations), keeping it sorted
-    /// and unique.
-    pub(crate) fn with_annotations(mut self, more: impl IntoIterator<Item = RuleRef>) -> Self {
-        for r in more {
-            if !self.annotations.contains(&r) {
-                self.annotations.push(r);
-            }
-        }
-        self.annotations.sort_by_key(|r| r.rule_id);
-        self
-    }
-
-    /// Adds scope notes (#38), keeping the list sorted and unique.
-    pub(crate) fn with_scope_notes(mut self, notes: ScopeNotes) -> Self {
-        let mut all = ScopeNotes::default();
-        for n in &self.scope_notes {
-            all.insert(*n);
-        }
-        all.extend(notes);
-        self.scope_notes = all.iter().collect();
-        self
-    }
-
-    /// The window-close directive of an allowed object (#38).
-    pub(crate) fn with_window_close(mut self, close: WindowClose) -> Self {
-        self.directives.window_close = Some(close);
-        self
-    }
-
-    /// An allow's decision turned into a block by its per-session instance
-    /// limit (#38): blocked, naming the allow. The block takes a deny's
-    /// default effects, so it is logged and sent at once and the user is
-    /// told, and keeps the allow's tags. Nothing runs, so it carries no
-    /// directives, and the trust sources are listed as overridden. If a
-    /// mode relaxes the block, the object runs with the allow's directives
-    /// ([`relaxed`](Self::relaxed)).
-    pub(crate) fn instance_limit(mut self) -> Self {
-        self.outcome = Outcome::Blocked;
-        self.would_have_been = Outcome::Blocked;
-        self.reason_code = ReasonCode::InstanceLimit;
-        let tags = core::mem::take(&mut self.effects.tags);
-        self.effects = crate::model::Effects::default().resolve(ActionKind::Deny);
-        self.effects.tags = tags;
-        if let Some(rule) = self.matched_rule {
-            self.overridden.extend(
-                self.directives
-                    .trust_sources
-                    .iter()
-                    .map(|g| g.rule)
-                    .filter(|r| *r != rule),
-            );
-            self.overridden.sort_by_key(|r| r.rule_id);
-        }
-        self.withheld = Some(Box::new(core::mem::take(&mut self.directives)));
-        self
-    }
-
-    /// The directives an object gets if a mode lets it run: those of the
-    /// allow that decided, if it did, including one its instance limit
-    /// blocked; otherwise none.
-    pub(crate) fn runnable_directives(&self) -> Directives {
-        match (&self.withheld, self.outcome) {
-            (Some(d), _) => (**d).clone(),
-            (None, Outcome::Allowed) => self.directives.clone(),
-            (None, _) => Directives::default(),
-        }
-    }
-
-    /// The same decision, made in `mode`, with its outcome unchanged.
-    pub(crate) fn in_mode(mut self, mode: Mode) -> Self {
-        self.mode = mode;
-        self
-    }
-
-    /// The same decision, marked as a learning candidate or not.
-    pub(crate) const fn with_learning(mut self, learning: bool) -> Self {
-        self.learning_candidate = learning;
-        self
-    }
-
-    /// A block that the effective mode does not enforce (#36): the object
-    /// runs, as `allowed_audit`, or `allowed_override` if an override
-    /// session relaxed an enforcing mode, with `directives`.
-    /// `would_have_been` keeps the enforce outcome (`blocked`, or
-    /// `pending_user` for a prompt), and the deciding rule and effects
-    /// stay, so the would-block event is still logged and sent, but
-    /// nothing was blocked, so the user is not notified.
-    pub(crate) fn relaxed(
-        mut self,
-        mode: crate::mode::EffectiveMode,
-        directives: Directives,
-        learning: bool,
-    ) -> Self {
-        let (outcome, reason_code) = if mode.by_session {
-            (Outcome::AllowedOverride, ReasonCode::OverrideSession)
-        } else {
-            (Outcome::AllowedAudit, ReasonCode::AuditModeWouldBlock)
-        };
-        self.outcome = outcome;
-        self.reason_code = reason_code;
-        self.mode = mode.mode;
-        self.learning_candidate = learning;
-        // A trust source whose grant the object now carries did not lose.
-        self.overridden
-            .retain(|r| !directives.trust_sources.iter().any(|g| g.rule == *r));
-        self.directives = directives;
-        self.withheld = None;
-        self.effects.notify = crate::model::Notify::None;
-        self.effects.notification_text = None;
-        self.effects.help_url = None;
-        self
-    }
-
-    /// The same decision, with another reason code.
-    #[must_use]
-    pub(crate) const fn with_reason(mut self, reason_code: ReasonCode) -> Self {
-        self.reason_code = reason_code;
-        self
-    }
-
-    /// The fallback block of a decision that ran out of time, relaxed to
-    /// `allowed_audit` (#42, `on_eval_timeout: allow_audit`): it runs, and
-    /// `would_have_been` stays `blocked`.
-    #[must_use]
-    pub(crate) fn timed_out_audit(self) -> Self {
-        self.relaxed(
-            crate::mode::EffectiveMode {
-                mode: Mode::Audit,
-                by_session: false,
-            },
-            Directives::default(),
-            false,
-        )
     }
 
     /// The effective mode the decision was made in (#36).
@@ -700,10 +456,7 @@ impl Decision {
         self.mode
     }
 
-    /// Whether the object is a learning candidate (#36, #5): the effective
-    /// mode is `learning`, and no rule decided it, so the unknown-application
-    /// policy did (stage 6, #39), whatever its level. An object that a deny
-    /// rule would block is never learned (#69).
+    /// Whether the object is a learning candidate in `learning` mode (#36, #5, #69).
     #[must_use]
     pub const fn learning_candidate(&self) -> bool {
         self.learning_candidate
@@ -727,23 +480,19 @@ impl Decision {
         self.reason_code
     }
 
-    /// What the scope evaluations noticed (#38), such as `scope_stale` or
-    /// `clock_untrusted`: the notes of every rule whose tree was not
-    /// `NoMatch`, including one its scopes took out, sorted.
+    /// Sorted scope notes observed during evaluation (#38).
     #[must_use]
     pub fn scope_notes(&self) -> &[ScopeNote] {
         &self.scope_notes
     }
 
-    /// How the unknown-application policy handled the object, when no rule
-    /// decided it (stage 6, #39). `None` when a rule decided.
+    /// Stage-6 handling details when no rule decided (#39), else `None`.
     #[must_use]
     pub const fn unknown(&self) -> Option<&crate::unknown::UnknownHandling> {
         self.unknown.as_ref()
     }
 
-    /// Whether no rule decided the object, so it is unhandled: the
-    /// unknown-application policy decided it (#39).
+    /// Whether no rule decided the object (handled by stage 6, #39).
     #[must_use]
     pub const fn unhandled(&self) -> bool {
         self.unknown.is_some()
@@ -754,13 +503,139 @@ impl Decision {
     pub const fn trace_id(&self) -> TraceId {
         self.trace_id
     }
-}
 
-// For the decision trace (#41), which bounds its size.
-impl Decision {
-    /// The same decision with `overridden`, `annotations` and
-    /// `directives.trust_sources` cut to their first `n` entries, and the
-    /// number cut from each.
+    pub(crate) fn with_context(
+        mut self,
+        mut overridden: RuleRefs,
+        mut annotations: RuleRefs,
+        mut trust_sources: Vec<TrustGrant>,
+    ) -> Self {
+        overridden.sort_by_key(|r| r.rule_id);
+        annotations.sort_by_key(|r| r.rule_id);
+        trust_sources.sort_by_key(|g| g.rule.rule_id);
+        self.overridden = overridden;
+        self.annotations = annotations;
+        self.directives.trust_sources = trust_sources;
+        self
+    }
+
+    pub(crate) fn with_overridden(mut self, more: impl IntoIterator<Item = RuleRef>) -> Self {
+        let before = self.overridden.len();
+        self.overridden.extend(more);
+        if self.overridden.len() != before {
+            self.overridden.sort_by_key(|r| r.rule_id);
+        }
+        self
+    }
+
+    pub(crate) fn with_annotations(mut self, more: impl IntoIterator<Item = RuleRef>) -> Self {
+        for r in more {
+            if !self.annotations.contains(&r) {
+                self.annotations.push(r);
+            }
+        }
+        self.annotations.sort_by_key(|r| r.rule_id);
+        self
+    }
+
+    pub(crate) fn with_scope_notes(mut self, notes: ScopeNotes) -> Self {
+        let mut all = ScopeNotes::default();
+        for n in &self.scope_notes {
+            all.insert(*n);
+        }
+        all.extend(notes);
+        self.scope_notes = all.iter().collect();
+        self
+    }
+
+    pub(crate) fn with_window_close(mut self, close: WindowClose) -> Self {
+        self.directives.window_close = Some(close);
+        self
+    }
+
+    /// Converts an allow into a block due to its per-session instance limit (#38).
+    pub(crate) fn instance_limit(mut self) -> Self {
+        self.outcome = Outcome::Blocked;
+        self.would_have_been = Outcome::Blocked;
+        self.reason_code = ReasonCode::InstanceLimit;
+        let tags = core::mem::take(&mut self.effects.tags);
+        self.effects = Effects::default().resolve(ActionKind::Deny);
+        self.effects.tags = tags;
+        if let Some(rule) = self.matched_rule {
+            self.overridden.extend(
+                self.directives
+                    .trust_sources
+                    .iter()
+                    .map(|g| g.rule)
+                    .filter(|r| *r != rule),
+            );
+            self.overridden.sort_by_key(|r| r.rule_id);
+        }
+        self.withheld = Some(Box::new(core::mem::take(&mut self.directives)));
+        self
+    }
+
+    pub(crate) fn runnable_directives(&self) -> Directives {
+        match (&self.withheld, self.outcome) {
+            (Some(d), _) => (**d).clone(),
+            (None, Outcome::Allowed) => self.directives.clone(),
+            (None, _) => Directives::default(),
+        }
+    }
+
+    pub(crate) fn in_mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
+    }
+    pub(crate) const fn with_learning(mut self, learning: bool) -> Self {
+        self.learning_candidate = learning;
+        self
+    }
+    #[must_use]
+    pub(crate) const fn with_reason(mut self, reason_code: ReasonCode) -> Self {
+        self.reason_code = reason_code;
+        self
+    }
+
+    /// Relaxes a block under a non-enforcing mode or override session (#36).
+    pub(crate) fn relaxed(
+        mut self,
+        mode: crate::mode::EffectiveMode,
+        directives: Directives,
+        learning: bool,
+    ) -> Self {
+        let (outcome, reason_code) = if mode.by_session {
+            (Outcome::AllowedOverride, ReasonCode::OverrideSession)
+        } else {
+            (Outcome::AllowedAudit, ReasonCode::AuditModeWouldBlock)
+        };
+        self.outcome = outcome;
+        self.reason_code = reason_code;
+        self.mode = mode.mode;
+        self.learning_candidate = learning;
+        self.overridden
+            .retain(|r| !directives.trust_sources.iter().any(|g| g.rule == *r));
+        self.directives = directives;
+        self.withheld = None;
+        self.effects.notify = Notify::None;
+        self.effects.notification_text = None;
+        self.effects.help_url = None;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn timed_out_audit(self) -> Self {
+        self.relaxed(
+            crate::mode::EffectiveMode {
+                mode: Mode::Audit,
+                by_session: false,
+            },
+            Directives::default(),
+            false,
+        )
+    }
+
+    /// Clones with `overridden`, `annotations`, and `trust_sources` truncated to `n`, returning cut counts.
     pub(crate) fn with_lists_cut(&self, n: usize) -> (Self, [usize; 3]) {
         let mut d = self.clone();
         let cut = [
