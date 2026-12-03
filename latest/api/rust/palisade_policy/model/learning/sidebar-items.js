@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["GenerationStyle","LearningTrigger"],"mod":["limits"],"struct":["LearningScope","ProcessScope"]};
+window.SIDEBAR_ITEMS = {"enum":["AutoPromote","GenerationStyle","LearningTrigger"],"mod":["limits"],"struct":["LearningScope","ProcessScope"]};

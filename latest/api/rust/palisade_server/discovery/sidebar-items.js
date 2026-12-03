@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["AGENT_CONFIDENCE","MAX_LABEL_CHARS"],"fn":["confidence","files","kind_from_path","label","merge","run","virtual_device"],"mod":["routes","store"],"struct":["DiscoveredFile","Import","ImportSummary","Labelled","Provenance","Upload"]};
+window.SIDEBAR_ITEMS = {"constant":["AGENT_CONFIDENCE","MAX_LABEL_CHARS"],"fn":["confidence","files","forwarded_items_from_events","kind_from_path","label","merge","run","virtual_device"],"mod":["routes","store"],"struct":["DiscoveredFile","Import","ImportSummary","Labelled","Provenance","Upload"]};

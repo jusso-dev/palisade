@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-5120532b.js"></script>
+        <script src="../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -220,6 +220,7 @@ the pinned toolchain and needs no other tools.</p>
 <tr><td><code>coverage-gate --base &lt;commit&gt;</code></td><td>Measures <code>palisade-policy</code> line coverage at <code>&lt;commit&gt;</code> (in a temporary worktree) and at the working tree, and fails if it decreased. Needs cargo-llvm-cov and cargo-nextest. Code: <code>src/coverage_gate.rs</code>.</td></tr>
 <tr><td><code>bench-compare --base &lt;commit&gt;</code></td><td>Runs every criterion bench at <code>&lt;commit&gt;</code> and at the working tree (twice each, alternating, keeping the faster), writes a comparison table to the job summary, and fails if a median is more than 10% slower with non-overlapping confidence intervals. Code: <code>src/bench_compare.rs</code>.</td></tr>
 <tr><td><code>fuzz [--seconds N] [--target NAME | --shard I/N]</code></td><td>Builds every cargo-fuzz target, seeds its corpus from the test fixtures, runs it for <code>N</code> seconds (default 60) and writes the results, with a base64 reproducer for each finding, to the job summary. Needs the pinned nightly and cargo-fuzz. Its tests keep the target list in step with each fuzz <code>Cargo.toml</code> and <code>fuzz.yml</code>. Code: <code>src/fuzz.rs</code>; see <code>docs/testing.md</code>.</td></tr>
+<tr><td><code>vm &lt;scenarios|hosted|image|test|matrix&gt;</code></td><td>Windows integration test harness (#26): lists scenarios, runs the hosted runner suite, builds/lists/deletes disposable Windows VM base images (<code>image build|list|delete</code>), runs YAML scenarios across parallel overlays (<code>test</code>), and evaluates the Essential Eight 16 file-type by location matrix (<code>matrix</code>). Code: <code>src/vm/</code> and <code>crates/palisade-vmtest</code>.</td></tr>
 </tbody>
 </table>
 </div>
@@ -247,8 +248,7 @@ probe for each case: present, missing and at another version. The workspace rule
 <a href="../docs/workspace.html"><code>docs/workspace.md</code></a>.</p>
 <p>More commands are planned in #29; <code>sbom</code> is filled in by #226.</p>
 <h2 id="allowed-dependencies"><a class="header" href="#allowed-dependencies">Allowed dependencies</a></h2>
-<p>No workspace crates: no product crate may depend on <code>xtask</code>, and <code>xtask</code>
-reads the workspace through <code>cargo metadata</code> instead of linking it. Third-party:
+<p>No shipped product crate may depend on <code>xtask</code>, and <code>xtask</code> reads product crates through <code>cargo metadata</code> instead of linking them. It links the dev-only <code>palisade-vmtest</code> crate to drive <code>cargo xtask vm</code>. Third-party:
 <code>clap</code>, for the command line (the workspace's version, as <code>pal</code> and the
 server use); <code>serde_json</code>, <code>toml</code> and <code>yaml-rust2</code>, to read <code>cargo metadata</code> output,
 manifests, workflow files and JSON Schemas; <code>proc-macro2</code>, to tokenise Rust
@@ -267,7 +267,7 @@ source; and <code>sha2</code>, for the term digests in <code>check-workflows</co
 
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
-                            <a rel="prev" href="../crates/palisade-driver/index.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                            <a rel="prev" href="../crates/palisade-vmtest/index.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
@@ -281,7 +281,7 @@ source; and <code>sha2</code>, for the term digests in <code>check-workflows</co
             </div>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
-                    <a rel="prev" href="../crates/palisade-driver/index.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                    <a rel="prev" href="../crates/palisade-vmtest/index.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 

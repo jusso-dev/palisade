@@ -303,215 +303,224 @@
 <a href=#303 id=303 data-nosnippet>303</a>    (<span class="string">"/native/diagnostics/from_mode"</span>, U8),
 <a href=#304 id=304 data-nosnippet>304</a>    (<span class="string">"/native/diagnostics/to_mode"</span>, U8),
 <a href=#305 id=305 data-nosnippet>305</a>    (<span class="string">"/native/diagnostics/hvci_audit_failures"</span>, U32),
-<a href=#306 id=306 data-nosnippet>306</a>    <span class="comment">// Since 1.1.
-<a href=#307 id=307 data-nosnippet>307</a>    </span>(<span class="string">"/network/direction"</span>, Kind::Enum(enums::DIRECTION)),
-<a href=#308 id=308 data-nosnippet>308</a>    (<span class="string">"/network/protocol"</span>, U8),
-<a href=#309 id=309 data-nosnippet>309</a>    (<span class="string">"/network/local_ip"</span>, Kind::Ip),
-<a href=#310 id=310 data-nosnippet>310</a>    (<span class="string">"/network/local_port"</span>, U16),
-<a href=#311 id=311 data-nosnippet>311</a>    (<span class="string">"/network/remote_ip"</span>, Kind::Ip),
-<a href=#312 id=312 data-nosnippet>312</a>    (<span class="string">"/network/remote_port"</span>, U16),
-<a href=#313 id=313 data-nosnippet>313</a>    (<span class="string">"/network/remote_hostname"</span>, Kind::Dns),
-<a href=#314 id=314 data-nosnippet>314</a>    (<span class="string">"/network/resolution"</span>, Kind::Enum(enums::RESOLUTION)),
-<a href=#315 id=315 data-nosnippet>315</a>    (<span class="string">"/network/url"</span>, LONG),
-<a href=#316 id=316 data-nosnippet>316</a>    (<span class="string">"/network/unc"</span>, LONG),
-<a href=#317 id=317 data-nosnippet>317</a>    (<span class="string">"/device/interface"</span>, Kind::Enum(enums::DEVICE_INTERFACE)),
-<a href=#318 id=318 data-nosnippet>318</a>    (<span class="string">"/device/class"</span>, Kind::Enum(enums::DEVICE_CLASS)),
-<a href=#319 id=319 data-nosnippet>319</a>    (<span class="string">"/device/vendor_id"</span>, U16),
-<a href=#320 id=320 data-nosnippet>320</a>    (<span class="string">"/device/product_id"</span>, U16),
-<a href=#321 id=321 data-nosnippet>321</a>    (<span class="string">"/device/serial"</span>, NAME),
-<a href=#322 id=322 data-nosnippet>322</a>    (<span class="string">"/device/friendly_name"</span>, NAME),
-<a href=#323 id=323 data-nosnippet>323</a>    (<span class="string">"/device/instance_id"</span>, NAME),
-<a href=#324 id=324 data-nosnippet>324</a>    (<span class="string">"/device/encryption"</span>, Kind::Enum(enums::ENCRYPTION_STATE)),
-<a href=#325 id=325 data-nosnippet>325</a>    (<span class="string">"/registry/key"</span>, Kind::RegistryKey),
-<a href=#326 id=326 data-nosnippet>326</a>    (<span class="string">"/registry/value_name"</span>, Kind::Text(<span class="number">16_383</span>)),
-<a href=#327 id=327 data-nosnippet>327</a>    (<span class="string">"/registry/default_value"</span>, Kind::Flag),
-<a href=#328 id=328 data-nosnippet>328</a>    (<span class="string">"/registry/operation"</span>, Kind::Enum(enums::REGISTRY_OPERATION)),
-<a href=#329 id=329 data-nosnippet>329</a>    (
-<a href=#330 id=330 data-nosnippet>330</a>        <span class="string">"/registry/old/value_type"</span>,
-<a href=#331 id=331 data-nosnippet>331</a>        Kind::Enum(enums::REGISTRY_VALUE_TYPE),
-<a href=#332 id=332 data-nosnippet>332</a>    ),
-<a href=#333 id=333 data-nosnippet>333</a>    (<span class="string">"/registry/old/size"</span>, U32),
-<a href=#334 id=334 data-nosnippet>334</a>    (<span class="string">"/registry/old/sha256"</span>, Kind::Sha256),
-<a href=#335 id=335 data-nosnippet>335</a>    (
-<a href=#336 id=336 data-nosnippet>336</a>        <span class="string">"/registry/new/value_type"</span>,
-<a href=#337 id=337 data-nosnippet>337</a>        Kind::Enum(enums::REGISTRY_VALUE_TYPE),
-<a href=#338 id=338 data-nosnippet>338</a>    ),
-<a href=#339 id=339 data-nosnippet>339</a>    (<span class="string">"/registry/new/size"</span>, U32),
-<a href=#340 id=340 data-nosnippet>340</a>    (<span class="string">"/registry/new/sha256"</span>, Kind::Sha256),
-<a href=#341 id=341 data-nosnippet>341</a>    (<span class="string">"/elevation/method"</span>, Kind::Enum(enums::ELEVATION_METHOD)),
-<a href=#342 id=342 data-nosnippet>342</a>    (<span class="string">"/elevation/token_profile"</span>, NAME),
-<a href=#343 id=343 data-nosnippet>343</a>    (<span class="string">"/elevation/justification"</span>, REMARK),
-<a href=#344 id=344 data-nosnippet>344</a>    (<span class="string">"/elevation/duration_seconds"</span>, U64),
-<a href=#345 id=345 data-nosnippet>345</a>    (<span class="string">"/identity/authentication_package"</span>, NAME),
-<a href=#346 id=346 data-nosnippet>346</a>    (<span class="string">"/identity/logon_process"</span>, NAME),
-<a href=#347 id=347 data-nosnippet>347</a>    (<span class="string">"/identity/workstation"</span>, NAME),
-<a href=#348 id=348 data-nosnippet>348</a>    (<span class="string">"/identity/status_code"</span>, U32),
-<a href=#349 id=349 data-nosnippet>349</a>    (<span class="string">"/identity/sub_status_code"</span>, U32),
-<a href=#350 id=350 data-nosnippet>350</a>    (<span class="string">"/identity/group/sid"</span>, Kind::Sid),
-<a href=#351 id=351 data-nosnippet>351</a>    (<span class="string">"/identity/group/name"</span>, NAME),
-<a href=#352 id=352 data-nosnippet>352</a>    (<span class="string">"/identity/group/domain"</span>, NAME),
-<a href=#353 id=353 data-nosnippet>353</a>    (<span class="string">"/identity/group/distinguished_name"</span>, LONG),
-<a href=#354 id=354 data-nosnippet>354</a>    (<span class="string">"/identity/group_scope"</span>, Kind::Enum(enums::GROUP_SCOPE)),
-<a href=#355 id=355 data-nosnippet>355</a>    (<span class="string">"/identity/member/sid"</span>, Kind::Sid),
-<a href=#356 id=356 data-nosnippet>356</a>    (<span class="string">"/identity/member/name"</span>, NAME),
-<a href=#357 id=357 data-nosnippet>357</a>    (<span class="string">"/identity/member/domain"</span>, NAME),
-<a href=#358 id=358 data-nosnippet>358</a>    (<span class="string">"/identity/member/distinguished_name"</span>, LONG),
-<a href=#359 id=359 data-nosnippet>359</a>    (<span class="string">"/audit_policy/category"</span>, Kind::Enum(enums::AUDIT_CATEGORY)),
-<a href=#360 id=360 data-nosnippet>360</a>    (<span class="string">"/audit_policy/subcategory_guid"</span>, Kind::Guid),
-<a href=#361 id=361 data-nosnippet>361</a>    (
-<a href=#362 id=362 data-nosnippet>362</a>        <span class="string">"/audit_policy/changes"</span>,
-<a href=#363 id=363 data-nosnippet>363</a>        Kind::EnumSet(enums::AUDIT_POLICY_CHANGE),
-<a href=#364 id=364 data-nosnippet>364</a>    ),
-<a href=#365 id=365 data-nosnippet>365</a>    (
-<a href=#366 id=366 data-nosnippet>366</a>        <span class="string">"/restriction/language_mode"</span>,
-<a href=#367 id=367 data-nosnippet>367</a>        Kind::Enum(enums::LANGUAGE_MODE),
-<a href=#368 id=368 data-nosnippet>368</a>    ),
-<a href=#369 id=369 data-nosnippet>369</a>    (<span class="string">"/restriction/title"</span>, NAME),
-<a href=#370 id=370 data-nosnippet>370</a>    (<span class="string">"/restriction/message"</span>, LONG),
-<a href=#371 id=371 data-nosnippet>371</a>    (<span class="string">"/restriction/error_id"</span>, NAME),
-<a href=#372 id=372 data-nosnippet>372</a>    (<span class="string">"/fim/change"</span>, Kind::Enum(enums::FIM_CHANGE)),
-<a href=#373 id=373 data-nosnippet>373</a>    (<span class="string">"/fim/old_path"</span>, LONG),
-<a href=#374 id=374 data-nosnippet>374</a>    (<span class="string">"/fim/old_sha256"</span>, Kind::Sha256),
-<a href=#375 id=375 data-nosnippet>375</a>    (<span class="string">"/fim/old_size"</span>, U64),
-<a href=#376 id=376 data-nosnippet>376</a>    (<span class="string">"/fim/watch"</span>, NAME),
-<a href=#377 id=377 data-nosnippet>377</a>];
-<a href=#378 id=378 data-nosnippet>378</a>
-<a href=#379 id=379 data-nosnippet>379</a><span class="doccomment">/// Writable leaves of one signer, relative to the signer object.
-<a href=#380 id=380 data-nosnippet>380</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">const </span>SIGNER_TARGETS: <span class="kw-2">&amp;</span>[(<span class="kw-2">&amp;</span>str, Kind)] = <span class="kw-2">&amp;</span>[
-<a href=#381 id=381 data-nosnippet>381</a>    (<span class="string">"publisher"</span>, NAME),
-<a href=#382 id=382 data-nosnippet>382</a>    (<span class="string">"issuer"</span>, NAME),
-<a href=#383 id=383 data-nosnippet>383</a>    (<span class="string">"leaf_thumbprint"</span>, Kind::HexBytes),
-<a href=#384 id=384 data-nosnippet>384</a>    (<span class="string">"tbs_hash"</span>, Kind::HexBytes),
-<a href=#385 id=385 data-nosnippet>385</a>    (<span class="string">"issuer_tbs_hash"</span>, Kind::HexBytes),
-<a href=#386 id=386 data-nosnippet>386</a>    (<span class="string">"signature_type"</span>, U8),
-<a href=#387 id=387 data-nosnippet>387</a>    (<span class="string">"signing_level"</span>, U8),
-<a href=#388 id=388 data-nosnippet>388</a>    (<span class="string">"verification_error"</span>, U8),
-<a href=#389 id=389 data-nosnippet>389</a>];
-<a href=#390 id=390 data-nosnippet>390</a>
-<a href=#391 id=391 data-nosnippet>391</a><span class="doccomment">/// Where a mapping entry with `signatures` puts its signers.
-<a href=#392 id=392 data-nosnippet>392</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">const </span>SIGNERS_POINTER: <span class="kw-2">&amp;</span>str = <span class="string">"/file/signers"</span>;
-<a href=#393 id=393 data-nosnippet>393</a>
-<a href=#394 id=394 data-nosnippet>394</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>event_target(pointer: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Kind&gt; {
-<a href=#395 id=395 data-nosnippet>395</a>    EVENT_TARGETS
-<a href=#396 id=396 data-nosnippet>396</a>        .iter()
-<a href=#397 id=397 data-nosnippet>397</a>        .find(|(p, <span class="kw">_</span>)| <span class="kw-2">*</span>p == pointer)
-<a href=#398 id=398 data-nosnippet>398</a>        .map(|(<span class="kw">_</span>, k)| <span class="kw-2">*</span>k)
-<a href=#399 id=399 data-nosnippet>399</a>}
-<a href=#400 id=400 data-nosnippet>400</a>
-<a href=#401 id=401 data-nosnippet>401</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>signer_target(name: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Kind&gt; {
-<a href=#402 id=402 data-nosnippet>402</a>    SIGNER_TARGETS
-<a href=#403 id=403 data-nosnippet>403</a>        .iter()
-<a href=#404 id=404 data-nosnippet>404</a>        .find(|(p, <span class="kw">_</span>)| <span class="kw-2">*</span>p == name)
-<a href=#405 id=405 data-nosnippet>405</a>        .map(|(<span class="kw">_</span>, k)| <span class="kw-2">*</span>k)
-<a href=#406 id=406 data-nosnippet>406</a>}
-<a href=#407 id=407 data-nosnippet>407</a>
-<a href=#408 id=408 data-nosnippet>408</a><span class="doccomment">/// Lowercases hex and drops a `0x` prefix.
-<a href=#409 id=409 data-nosnippet>409</a></span><span class="kw">fn </span>normalise_hex(raw: <span class="kw-2">&amp;</span>str) -&gt; String {
-<a href=#410 id=410 data-nosnippet>410</a>    raw.strip_prefix(<span class="string">"0x"</span>)
-<a href=#411 id=411 data-nosnippet>411</a>        .or_else(|| raw.strip_prefix(<span class="string">"0X"</span>))
-<a href=#412 id=412 data-nosnippet>412</a>        .unwrap_or(raw)
-<a href=#413 id=413 data-nosnippet>413</a>        .to_ascii_lowercase()
-<a href=#414 id=414 data-nosnippet>414</a>}
-<a href=#415 id=415 data-nosnippet>415</a>
-<a href=#416 id=416 data-nosnippet>416</a><span class="kw">fn </span>parse_unsigned(raw: <span class="kw-2">&amp;</span>str, max: u64) -&gt; <span class="prelude-ty">Option</span>&lt;u64&gt; {
-<a href=#417 id=417 data-nosnippet>417</a>    <span class="kw">let </span>value = <span class="kw">match </span>raw.strip_prefix(<span class="string">"0x"</span>).or_else(|| raw.strip_prefix(<span class="string">"0X"</span>)) {
-<a href=#418 id=418 data-nosnippet>418</a>        <span class="prelude-val">Some</span>(hex) <span class="kw">if </span>!hex.is_empty() &amp;&amp; hex.bytes().all(|b| b.is_ascii_hexdigit()) =&gt; {
-<a href=#419 id=419 data-nosnippet>419</a>            u64::from_str_radix(hex, <span class="number">16</span>).ok()<span class="question-mark">?
-<a href=#420 id=420 data-nosnippet>420</a>        </span>}
-<a href=#421 id=421 data-nosnippet>421</a>        <span class="prelude-val">Some</span>(<span class="kw">_</span>) =&gt; <span class="kw">return </span><span class="prelude-val">None</span>,
-<a href=#422 id=422 data-nosnippet>422</a>        <span class="prelude-val">None </span><span class="kw">if </span>!raw.is_empty() &amp;&amp; raw.bytes().all(|b| b.is_ascii_digit()) =&gt; raw.parse().ok()<span class="question-mark">?</span>,
-<a href=#423 id=423 data-nosnippet>423</a>        <span class="prelude-val">None </span>=&gt; <span class="kw">return </span><span class="prelude-val">None</span>,
-<a href=#424 id=424 data-nosnippet>424</a>    };
-<a href=#425 id=425 data-nosnippet>425</a>    (value &lt;= max).then_some(value)
-<a href=#426 id=426 data-nosnippet>426</a>}
-<a href=#427 id=427 data-nosnippet>427</a>
-<a href=#428 id=428 data-nosnippet>428</a><span class="kw">fn </span>canonical&lt;T: FromStr + ToString&gt;(text: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Value&gt; {
-<a href=#429 id=429 data-nosnippet>429</a>    text.parse::&lt;T&gt;().ok().map(|v| Value::String(v.to_string()))
-<a href=#430 id=430 data-nosnippet>430</a>}
-<a href=#431 id=431 data-nosnippet>431</a>
-<a href=#432 id=432 data-nosnippet>432</a><span class="kw">impl </span>Kind {
-<a href=#433 id=433 data-nosnippet>433</a>    <span class="doccomment">/// Reads one source value. `Ok(None)` for an empty value (treated as
-<a href=#434 id=434 data-nosnippet>434</a>    /// absent) and for an unset [`Kind::Flag`]. `Err` with the reason for a
-<a href=#435 id=435 data-nosnippet>435</a>    /// value that does not fit.
-<a href=#436 id=436 data-nosnippet>436</a>    ///
-<a href=#437 id=437 data-nosnippet>437</a>    /// A [`Kind::EnumSet`] reads one member here; the engine collects the
-<a href=#438 id=438 data-nosnippet>438</a>    /// members of a split field into the set.
-<a href=#439 id=439 data-nosnippet>439</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>read(<span class="self">self</span>, raw: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;Value&gt;, <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str&gt; {
-<a href=#440 id=440 data-nosnippet>440</a>        <span class="kw">if </span>raw.is_empty() {
-<a href=#441 id=441 data-nosnippet>441</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
-<a href=#442 id=442 data-nosnippet>442</a>        }
-<a href=#443 id=443 data-nosnippet>443</a>        <span class="kw">let </span>value = <span class="kw">match </span><span class="self">self </span>{
-<a href=#444 id=444 data-nosnippet>444</a>            <span class="self">Self</span>::Text(max) =&gt; {
-<a href=#445 id=445 data-nosnippet>445</a>                <span class="kw">if </span>raw.chars().count() &gt; max {
-<a href=#446 id=446 data-nosnippet>446</a>                    <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"text is too long for the target field"</span>);
-<a href=#447 id=447 data-nosnippet>447</a>                }
-<a href=#448 id=448 data-nosnippet>448</a>                <span class="prelude-val">Some</span>(Value::String(raw.to_owned()))
-<a href=#449 id=449 data-nosnippet>449</a>            }
-<a href=#450 id=450 data-nosnippet>450</a>            <span class="self">Self</span>::Sid =&gt; Sid::normalise(raw)
-<a href=#451 id=451 data-nosnippet>451</a>                .ok()
-<a href=#452 id=452 data-nosnippet>452</a>                .map(|v| Value::String(v.to_string())),
-<a href=#453 id=453 data-nosnippet>453</a>            <span class="self">Self</span>::Guid =&gt; {
-<a href=#454 id=454 data-nosnippet>454</a>                <span class="kw">let </span>inner = raw
-<a href=#455 id=455 data-nosnippet>455</a>                    .strip_prefix(<span class="string">'{'</span>)
-<a href=#456 id=456 data-nosnippet>456</a>                    .and_then(|s| s.strip_suffix(<span class="string">'}'</span>))
-<a href=#457 id=457 data-nosnippet>457</a>                    .unwrap_or(raw);
-<a href=#458 id=458 data-nosnippet>458</a>                canonical::&lt;Guid&gt;(<span class="kw-2">&amp;</span>inner.to_ascii_lowercase())
-<a href=#459 id=459 data-nosnippet>459</a>            }
-<a href=#460 id=460 data-nosnippet>460</a>            <span class="self">Self</span>::Sha256 =&gt; canonical::&lt;Sha256Hex&gt;(<span class="kw-2">&amp;</span>normalise_hex(raw)),
-<a href=#461 id=461 data-nosnippet>461</a>            <span class="self">Self</span>::Sha1 =&gt; canonical::&lt;Sha1Hex&gt;(<span class="kw-2">&amp;</span>normalise_hex(raw)),
-<a href=#462 id=462 data-nosnippet>462</a>            <span class="self">Self</span>::Md5 =&gt; canonical::&lt;Md5Hex&gt;(<span class="kw-2">&amp;</span>normalise_hex(raw)),
-<a href=#463 id=463 data-nosnippet>463</a>            <span class="self">Self</span>::HexBytes =&gt; canonical::&lt;HexBytes&gt;(<span class="kw-2">&amp;</span>normalise_hex(raw)),
-<a href=#464 id=464 data-nosnippet>464</a>            <span class="self">Self</span>::Unsigned(max) =&gt; parse_unsigned(raw, max).map(Value::from),
-<a href=#465 id=465 data-nosnippet>465</a>            <span class="self">Self</span>::Bool =&gt; <span class="kw">match </span>raw.to_ascii_lowercase().as_str() {
-<a href=#466 id=466 data-nosnippet>466</a>                <span class="string">"true" </span>| <span class="string">"1" </span>=&gt; <span class="prelude-val">Some</span>(Value::Bool(<span class="bool-val">true</span>)),
-<a href=#467 id=467 data-nosnippet>467</a>                <span class="string">"false" </span>| <span class="string">"0" </span>=&gt; <span class="prelude-val">Some</span>(Value::Bool(<span class="bool-val">false</span>)),
-<a href=#468 id=468 data-nosnippet>468</a>                <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#469 id=469 data-nosnippet>469</a>            },
-<a href=#470 id=470 data-nosnippet>470</a>            <span class="self">Self</span>::Flag =&gt; <span class="kw">match </span>raw.to_ascii_lowercase().as_str() {
-<a href=#471 id=471 data-nosnippet>471</a>                <span class="string">"true" </span>| <span class="string">"1" </span>=&gt; <span class="prelude-val">Some</span>(Value::Bool(<span class="bool-val">true</span>)),
-<a href=#472 id=472 data-nosnippet>472</a>                <span class="string">"false" </span>| <span class="string">"0" </span>=&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>),
-<a href=#473 id=473 data-nosnippet>473</a>                <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#474 id=474 data-nosnippet>474</a>            },
-<a href=#475 id=475 data-nosnippet>475</a>            <span class="self">Self</span>::Timestamp =&gt; Timestamp::parse_utc(raw)
-<a href=#476 id=476 data-nosnippet>476</a>                .ok()
-<a href=#477 id=477 data-nosnippet>477</a>                .map(|t| Value::String(t.to_string())),
-<a href=#478 id=478 data-nosnippet>478</a>            <span class="self">Self</span>::Ip =&gt; raw
-<a href=#479 id=479 data-nosnippet>479</a>                .parse::&lt;std::net::IpAddr&gt;()
-<a href=#480 id=480 data-nosnippet>480</a>                .ok()
-<a href=#481 id=481 data-nosnippet>481</a>                .map(|a| Value::String(IpAddress(a).to_string())),
-<a href=#482 id=482 data-nosnippet>482</a>            <span class="self">Self</span>::Dns =&gt; DnsName::normalise(raw)
-<a href=#483 id=483 data-nosnippet>483</a>                .ok()
-<a href=#484 id=484 data-nosnippet>484</a>                .map(|n| Value::String(n.to_string())),
-<a href=#485 id=485 data-nosnippet>485</a>            <span class="self">Self</span>::RegistryKey =&gt; RegistryKey::normalise(raw)
-<a href=#486 id=486 data-nosnippet>486</a>                .ok()
-<a href=#487 id=487 data-nosnippet>487</a>                .map(|k| Value::String(k.to_string())),
-<a href=#488 id=488 data-nosnippet>488</a>            <span class="self">Self</span>::Enum(values) | <span class="self">Self</span>::EnumSet(values) =&gt; {
-<a href=#489 id=489 data-nosnippet>489</a>                values.contains(<span class="kw-2">&amp;</span>raw).then(|| Value::String(raw.to_owned()))
-<a href=#490 id=490 data-nosnippet>490</a>            }
-<a href=#491 id=491 data-nosnippet>491</a>        };
-<a href=#492 id=492 data-nosnippet>492</a>        value.map(<span class="prelude-val">Some</span>).ok_or(<span class="kw">match </span><span class="self">self </span>{
-<a href=#493 id=493 data-nosnippet>493</a>            <span class="self">Self</span>::Text(<span class="kw">_</span>) =&gt; <span class="string">"not text"</span>,
-<a href=#494 id=494 data-nosnippet>494</a>            <span class="self">Self</span>::Sid =&gt; <span class="string">"not a security identifier"</span>,
-<a href=#495 id=495 data-nosnippet>495</a>            <span class="self">Self</span>::Guid =&gt; <span class="string">"not a GUID"</span>,
-<a href=#496 id=496 data-nosnippet>496</a>            <span class="self">Self</span>::Sha256 | <span class="self">Self</span>::Sha1 | <span class="self">Self</span>::Md5 | <span class="self">Self</span>::HexBytes =&gt; {
-<a href=#497 id=497 data-nosnippet>497</a>                <span class="string">"not hexadecimal of the right length"
-<a href=#498 id=498 data-nosnippet>498</a>            </span>}
-<a href=#499 id=499 data-nosnippet>499</a>            <span class="self">Self</span>::Unsigned(<span class="kw">_</span>) =&gt; <span class="string">"not an unsigned integer in range"</span>,
-<a href=#500 id=500 data-nosnippet>500</a>            <span class="self">Self</span>::Bool | <span class="self">Self</span>::Flag =&gt; <span class="string">"not a boolean"</span>,
-<a href=#501 id=501 data-nosnippet>501</a>            <span class="self">Self</span>::Timestamp =&gt; <span class="string">"not an RFC 3339 UTC timestamp"</span>,
-<a href=#502 id=502 data-nosnippet>502</a>            <span class="self">Self</span>::Ip =&gt; <span class="string">"not an IP address"</span>,
-<a href=#503 id=503 data-nosnippet>503</a>            <span class="self">Self</span>::Dns =&gt; <span class="string">"not a DNS name"</span>,
-<a href=#504 id=504 data-nosnippet>504</a>            <span class="self">Self</span>::RegistryKey =&gt; <span class="string">"not a registry key"</span>,
-<a href=#505 id=505 data-nosnippet>505</a>            <span class="self">Self</span>::Enum(<span class="kw">_</span>) | <span class="self">Self</span>::EnumSet(<span class="kw">_</span>) =&gt; <span class="string">"not one of the field's values"</span>,
-<a href=#506 id=506 data-nosnippet>506</a>        })
-<a href=#507 id=507 data-nosnippet>507</a>    }
-<a href=#508 id=508 data-nosnippet>508</a>
-<a href=#509 id=509 data-nosnippet>509</a>    <span class="doccomment">/// For an enum set, the position of a member in schema order.
-<a href=#510 id=510 data-nosnippet>510</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>set_rank(<span class="self">self</span>, member: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;usize&gt; {
-<a href=#511 id=511 data-nosnippet>511</a>        <span class="kw">match </span><span class="self">self </span>{
-<a href=#512 id=512 data-nosnippet>512</a>            <span class="self">Self</span>::EnumSet(values) =&gt; values.iter().position(|v| <span class="kw-2">*</span>v == member),
-<a href=#513 id=513 data-nosnippet>513</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#514 id=514 data-nosnippet>514</a>        }
-<a href=#515 id=515 data-nosnippet>515</a>    }
-<a href=#516 id=516 data-nosnippet>516</a>}
+<a href=#306 id=306 data-nosnippet>306</a>    <span class="comment">// Since 1.9.
+<a href=#307 id=307 data-nosnippet>307</a>    </span>(<span class="string">"/native/diagnostics/service_name"</span>, NAME),
+<a href=#308 id=308 data-nosnippet>308</a>    (<span class="string">"/native/diagnostics/service_type"</span>, NAME),
+<a href=#309 id=309 data-nosnippet>309</a>    (<span class="string">"/native/diagnostics/start_type"</span>, NAME),
+<a href=#310 id=310 data-nosnippet>310</a>    (<span class="string">"/native/diagnostics/previous_start_type"</span>, NAME),
+<a href=#311 id=311 data-nosnippet>311</a>    (<span class="string">"/native/diagnostics/context_info"</span>, LONG),
+<a href=#312 id=312 data-nosnippet>312</a>    (<span class="string">"/native/diagnostics/cleared_channel"</span>, NAME),
+<a href=#313 id=313 data-nosnippet>313</a>    (<span class="string">"/native/diagnostics/exit_status"</span>, U32),
+<a href=#314 id=314 data-nosnippet>314</a>    <span class="comment">// Since 1.1.
+<a href=#315 id=315 data-nosnippet>315</a>    </span>(<span class="string">"/network/direction"</span>, Kind::Enum(enums::DIRECTION)),
+<a href=#316 id=316 data-nosnippet>316</a>    (<span class="string">"/network/protocol"</span>, U8),
+<a href=#317 id=317 data-nosnippet>317</a>    (<span class="string">"/network/local_ip"</span>, Kind::Ip),
+<a href=#318 id=318 data-nosnippet>318</a>    (<span class="string">"/network/local_port"</span>, U16),
+<a href=#319 id=319 data-nosnippet>319</a>    (<span class="string">"/network/remote_ip"</span>, Kind::Ip),
+<a href=#320 id=320 data-nosnippet>320</a>    (<span class="string">"/network/remote_port"</span>, U16),
+<a href=#321 id=321 data-nosnippet>321</a>    (<span class="string">"/network/remote_hostname"</span>, Kind::Dns),
+<a href=#322 id=322 data-nosnippet>322</a>    (<span class="string">"/network/resolution"</span>, Kind::Enum(enums::RESOLUTION)),
+<a href=#323 id=323 data-nosnippet>323</a>    (<span class="string">"/network/url"</span>, LONG),
+<a href=#324 id=324 data-nosnippet>324</a>    (<span class="string">"/network/unc"</span>, LONG),
+<a href=#325 id=325 data-nosnippet>325</a>    (<span class="string">"/device/interface"</span>, Kind::Enum(enums::DEVICE_INTERFACE)),
+<a href=#326 id=326 data-nosnippet>326</a>    (<span class="string">"/device/class"</span>, Kind::Enum(enums::DEVICE_CLASS)),
+<a href=#327 id=327 data-nosnippet>327</a>    (<span class="string">"/device/vendor_id"</span>, U16),
+<a href=#328 id=328 data-nosnippet>328</a>    (<span class="string">"/device/product_id"</span>, U16),
+<a href=#329 id=329 data-nosnippet>329</a>    (<span class="string">"/device/serial"</span>, NAME),
+<a href=#330 id=330 data-nosnippet>330</a>    (<span class="string">"/device/friendly_name"</span>, NAME),
+<a href=#331 id=331 data-nosnippet>331</a>    (<span class="string">"/device/instance_id"</span>, NAME),
+<a href=#332 id=332 data-nosnippet>332</a>    (<span class="string">"/device/encryption"</span>, Kind::Enum(enums::ENCRYPTION_STATE)),
+<a href=#333 id=333 data-nosnippet>333</a>    (<span class="string">"/registry/key"</span>, Kind::RegistryKey),
+<a href=#334 id=334 data-nosnippet>334</a>    (<span class="string">"/registry/value_name"</span>, Kind::Text(<span class="number">16_383</span>)),
+<a href=#335 id=335 data-nosnippet>335</a>    (<span class="string">"/registry/default_value"</span>, Kind::Flag),
+<a href=#336 id=336 data-nosnippet>336</a>    (<span class="string">"/registry/operation"</span>, Kind::Enum(enums::REGISTRY_OPERATION)),
+<a href=#337 id=337 data-nosnippet>337</a>    (
+<a href=#338 id=338 data-nosnippet>338</a>        <span class="string">"/registry/old/value_type"</span>,
+<a href=#339 id=339 data-nosnippet>339</a>        Kind::Enum(enums::REGISTRY_VALUE_TYPE),
+<a href=#340 id=340 data-nosnippet>340</a>    ),
+<a href=#341 id=341 data-nosnippet>341</a>    (<span class="string">"/registry/old/size"</span>, U32),
+<a href=#342 id=342 data-nosnippet>342</a>    (<span class="string">"/registry/old/sha256"</span>, Kind::Sha256),
+<a href=#343 id=343 data-nosnippet>343</a>    (
+<a href=#344 id=344 data-nosnippet>344</a>        <span class="string">"/registry/new/value_type"</span>,
+<a href=#345 id=345 data-nosnippet>345</a>        Kind::Enum(enums::REGISTRY_VALUE_TYPE),
+<a href=#346 id=346 data-nosnippet>346</a>    ),
+<a href=#347 id=347 data-nosnippet>347</a>    (<span class="string">"/registry/new/size"</span>, U32),
+<a href=#348 id=348 data-nosnippet>348</a>    (<span class="string">"/registry/new/sha256"</span>, Kind::Sha256),
+<a href=#349 id=349 data-nosnippet>349</a>    (<span class="string">"/elevation/method"</span>, Kind::Enum(enums::ELEVATION_METHOD)),
+<a href=#350 id=350 data-nosnippet>350</a>    (<span class="string">"/elevation/token_profile"</span>, NAME),
+<a href=#351 id=351 data-nosnippet>351</a>    (<span class="string">"/elevation/justification"</span>, REMARK),
+<a href=#352 id=352 data-nosnippet>352</a>    (<span class="string">"/elevation/duration_seconds"</span>, U64),
+<a href=#353 id=353 data-nosnippet>353</a>    (<span class="string">"/identity/authentication_package"</span>, NAME),
+<a href=#354 id=354 data-nosnippet>354</a>    (<span class="string">"/identity/logon_process"</span>, NAME),
+<a href=#355 id=355 data-nosnippet>355</a>    (<span class="string">"/identity/workstation"</span>, NAME),
+<a href=#356 id=356 data-nosnippet>356</a>    (<span class="string">"/identity/status_code"</span>, U32),
+<a href=#357 id=357 data-nosnippet>357</a>    (<span class="string">"/identity/sub_status_code"</span>, U32),
+<a href=#358 id=358 data-nosnippet>358</a>    (<span class="string">"/identity/group/sid"</span>, Kind::Sid),
+<a href=#359 id=359 data-nosnippet>359</a>    (<span class="string">"/identity/group/name"</span>, NAME),
+<a href=#360 id=360 data-nosnippet>360</a>    (<span class="string">"/identity/group/domain"</span>, NAME),
+<a href=#361 id=361 data-nosnippet>361</a>    (<span class="string">"/identity/group/distinguished_name"</span>, LONG),
+<a href=#362 id=362 data-nosnippet>362</a>    (<span class="string">"/identity/group_scope"</span>, Kind::Enum(enums::GROUP_SCOPE)),
+<a href=#363 id=363 data-nosnippet>363</a>    (<span class="string">"/identity/member/sid"</span>, Kind::Sid),
+<a href=#364 id=364 data-nosnippet>364</a>    (<span class="string">"/identity/member/name"</span>, NAME),
+<a href=#365 id=365 data-nosnippet>365</a>    (<span class="string">"/identity/member/domain"</span>, NAME),
+<a href=#366 id=366 data-nosnippet>366</a>    (<span class="string">"/identity/member/distinguished_name"</span>, LONG),
+<a href=#367 id=367 data-nosnippet>367</a>    (<span class="string">"/identity/privileges"</span>, LONG),
+<a href=#368 id=368 data-nosnippet>368</a>    (<span class="string">"/audit_policy/category"</span>, Kind::Enum(enums::AUDIT_CATEGORY)),
+<a href=#369 id=369 data-nosnippet>369</a>    (<span class="string">"/audit_policy/subcategory_guid"</span>, Kind::Guid),
+<a href=#370 id=370 data-nosnippet>370</a>    (
+<a href=#371 id=371 data-nosnippet>371</a>        <span class="string">"/audit_policy/changes"</span>,
+<a href=#372 id=372 data-nosnippet>372</a>        Kind::EnumSet(enums::AUDIT_POLICY_CHANGE),
+<a href=#373 id=373 data-nosnippet>373</a>    ),
+<a href=#374 id=374 data-nosnippet>374</a>    (
+<a href=#375 id=375 data-nosnippet>375</a>        <span class="string">"/restriction/language_mode"</span>,
+<a href=#376 id=376 data-nosnippet>376</a>        Kind::Enum(enums::LANGUAGE_MODE),
+<a href=#377 id=377 data-nosnippet>377</a>    ),
+<a href=#378 id=378 data-nosnippet>378</a>    (<span class="string">"/restriction/title"</span>, NAME),
+<a href=#379 id=379 data-nosnippet>379</a>    (<span class="string">"/restriction/message"</span>, LONG),
+<a href=#380 id=380 data-nosnippet>380</a>    (<span class="string">"/restriction/error_id"</span>, NAME),
+<a href=#381 id=381 data-nosnippet>381</a>    (<span class="string">"/fim/change"</span>, Kind::Enum(enums::FIM_CHANGE)),
+<a href=#382 id=382 data-nosnippet>382</a>    (<span class="string">"/fim/old_path"</span>, LONG),
+<a href=#383 id=383 data-nosnippet>383</a>    (<span class="string">"/fim/old_sha256"</span>, Kind::Sha256),
+<a href=#384 id=384 data-nosnippet>384</a>    (<span class="string">"/fim/old_size"</span>, U64),
+<a href=#385 id=385 data-nosnippet>385</a>    (<span class="string">"/fim/watch"</span>, NAME),
+<a href=#386 id=386 data-nosnippet>386</a>];
+<a href=#387 id=387 data-nosnippet>387</a>
+<a href=#388 id=388 data-nosnippet>388</a><span class="doccomment">/// Writable leaves of one signer, relative to the signer object.
+<a href=#389 id=389 data-nosnippet>389</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">const </span>SIGNER_TARGETS: <span class="kw-2">&amp;</span>[(<span class="kw-2">&amp;</span>str, Kind)] = <span class="kw-2">&amp;</span>[
+<a href=#390 id=390 data-nosnippet>390</a>    (<span class="string">"publisher"</span>, NAME),
+<a href=#391 id=391 data-nosnippet>391</a>    (<span class="string">"issuer"</span>, NAME),
+<a href=#392 id=392 data-nosnippet>392</a>    (<span class="string">"leaf_thumbprint"</span>, Kind::HexBytes),
+<a href=#393 id=393 data-nosnippet>393</a>    (<span class="string">"tbs_hash"</span>, Kind::HexBytes),
+<a href=#394 id=394 data-nosnippet>394</a>    (<span class="string">"issuer_tbs_hash"</span>, Kind::HexBytes),
+<a href=#395 id=395 data-nosnippet>395</a>    (<span class="string">"signature_type"</span>, U8),
+<a href=#396 id=396 data-nosnippet>396</a>    (<span class="string">"signing_level"</span>, U8),
+<a href=#397 id=397 data-nosnippet>397</a>    (<span class="string">"verification_error"</span>, U8),
+<a href=#398 id=398 data-nosnippet>398</a>];
+<a href=#399 id=399 data-nosnippet>399</a>
+<a href=#400 id=400 data-nosnippet>400</a><span class="doccomment">/// Where a mapping entry with `signatures` puts its signers.
+<a href=#401 id=401 data-nosnippet>401</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">const </span>SIGNERS_POINTER: <span class="kw-2">&amp;</span>str = <span class="string">"/file/signers"</span>;
+<a href=#402 id=402 data-nosnippet>402</a>
+<a href=#403 id=403 data-nosnippet>403</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>event_target(pointer: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Kind&gt; {
+<a href=#404 id=404 data-nosnippet>404</a>    EVENT_TARGETS
+<a href=#405 id=405 data-nosnippet>405</a>        .iter()
+<a href=#406 id=406 data-nosnippet>406</a>        .find(|(p, <span class="kw">_</span>)| <span class="kw-2">*</span>p == pointer)
+<a href=#407 id=407 data-nosnippet>407</a>        .map(|(<span class="kw">_</span>, k)| <span class="kw-2">*</span>k)
+<a href=#408 id=408 data-nosnippet>408</a>}
+<a href=#409 id=409 data-nosnippet>409</a>
+<a href=#410 id=410 data-nosnippet>410</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>signer_target(name: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Kind&gt; {
+<a href=#411 id=411 data-nosnippet>411</a>    SIGNER_TARGETS
+<a href=#412 id=412 data-nosnippet>412</a>        .iter()
+<a href=#413 id=413 data-nosnippet>413</a>        .find(|(p, <span class="kw">_</span>)| <span class="kw-2">*</span>p == name)
+<a href=#414 id=414 data-nosnippet>414</a>        .map(|(<span class="kw">_</span>, k)| <span class="kw-2">*</span>k)
+<a href=#415 id=415 data-nosnippet>415</a>}
+<a href=#416 id=416 data-nosnippet>416</a>
+<a href=#417 id=417 data-nosnippet>417</a><span class="doccomment">/// Lowercases hex and drops a `0x` prefix.
+<a href=#418 id=418 data-nosnippet>418</a></span><span class="kw">fn </span>normalise_hex(raw: <span class="kw-2">&amp;</span>str) -&gt; String {
+<a href=#419 id=419 data-nosnippet>419</a>    raw.strip_prefix(<span class="string">"0x"</span>)
+<a href=#420 id=420 data-nosnippet>420</a>        .or_else(|| raw.strip_prefix(<span class="string">"0X"</span>))
+<a href=#421 id=421 data-nosnippet>421</a>        .unwrap_or(raw)
+<a href=#422 id=422 data-nosnippet>422</a>        .to_ascii_lowercase()
+<a href=#423 id=423 data-nosnippet>423</a>}
+<a href=#424 id=424 data-nosnippet>424</a>
+<a href=#425 id=425 data-nosnippet>425</a><span class="kw">fn </span>parse_unsigned(raw: <span class="kw-2">&amp;</span>str, max: u64) -&gt; <span class="prelude-ty">Option</span>&lt;u64&gt; {
+<a href=#426 id=426 data-nosnippet>426</a>    <span class="kw">let </span>value = <span class="kw">match </span>raw.strip_prefix(<span class="string">"0x"</span>).or_else(|| raw.strip_prefix(<span class="string">"0X"</span>)) {
+<a href=#427 id=427 data-nosnippet>427</a>        <span class="prelude-val">Some</span>(hex) <span class="kw">if </span>!hex.is_empty() &amp;&amp; hex.bytes().all(|b| b.is_ascii_hexdigit()) =&gt; {
+<a href=#428 id=428 data-nosnippet>428</a>            u64::from_str_radix(hex, <span class="number">16</span>).ok()<span class="question-mark">?
+<a href=#429 id=429 data-nosnippet>429</a>        </span>}
+<a href=#430 id=430 data-nosnippet>430</a>        <span class="prelude-val">Some</span>(<span class="kw">_</span>) =&gt; <span class="kw">return </span><span class="prelude-val">None</span>,
+<a href=#431 id=431 data-nosnippet>431</a>        <span class="prelude-val">None </span><span class="kw">if </span>!raw.is_empty() &amp;&amp; raw.bytes().all(|b| b.is_ascii_digit()) =&gt; raw.parse().ok()<span class="question-mark">?</span>,
+<a href=#432 id=432 data-nosnippet>432</a>        <span class="prelude-val">None </span>=&gt; <span class="kw">return </span><span class="prelude-val">None</span>,
+<a href=#433 id=433 data-nosnippet>433</a>    };
+<a href=#434 id=434 data-nosnippet>434</a>    (value &lt;= max).then_some(value)
+<a href=#435 id=435 data-nosnippet>435</a>}
+<a href=#436 id=436 data-nosnippet>436</a>
+<a href=#437 id=437 data-nosnippet>437</a><span class="kw">fn </span>canonical&lt;T: FromStr + ToString&gt;(text: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Value&gt; {
+<a href=#438 id=438 data-nosnippet>438</a>    text.parse::&lt;T&gt;().ok().map(|v| Value::String(v.to_string()))
+<a href=#439 id=439 data-nosnippet>439</a>}
+<a href=#440 id=440 data-nosnippet>440</a>
+<a href=#441 id=441 data-nosnippet>441</a><span class="kw">impl </span>Kind {
+<a href=#442 id=442 data-nosnippet>442</a>    <span class="doccomment">/// Reads one source value. `Ok(None)` for an empty value (treated as
+<a href=#443 id=443 data-nosnippet>443</a>    /// absent) and for an unset [`Kind::Flag`]. `Err` with the reason for a
+<a href=#444 id=444 data-nosnippet>444</a>    /// value that does not fit.
+<a href=#445 id=445 data-nosnippet>445</a>    ///
+<a href=#446 id=446 data-nosnippet>446</a>    /// A [`Kind::EnumSet`] reads one member here; the engine collects the
+<a href=#447 id=447 data-nosnippet>447</a>    /// members of a split field into the set.
+<a href=#448 id=448 data-nosnippet>448</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>read(<span class="self">self</span>, raw: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;Value&gt;, <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str&gt; {
+<a href=#449 id=449 data-nosnippet>449</a>        <span class="kw">if </span>raw.is_empty() {
+<a href=#450 id=450 data-nosnippet>450</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
+<a href=#451 id=451 data-nosnippet>451</a>        }
+<a href=#452 id=452 data-nosnippet>452</a>        <span class="kw">let </span>value = <span class="kw">match </span><span class="self">self </span>{
+<a href=#453 id=453 data-nosnippet>453</a>            <span class="self">Self</span>::Text(max) =&gt; {
+<a href=#454 id=454 data-nosnippet>454</a>                <span class="kw">if </span>raw.chars().count() &gt; max {
+<a href=#455 id=455 data-nosnippet>455</a>                    <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"text is too long for the target field"</span>);
+<a href=#456 id=456 data-nosnippet>456</a>                }
+<a href=#457 id=457 data-nosnippet>457</a>                <span class="prelude-val">Some</span>(Value::String(raw.to_owned()))
+<a href=#458 id=458 data-nosnippet>458</a>            }
+<a href=#459 id=459 data-nosnippet>459</a>            <span class="self">Self</span>::Sid =&gt; Sid::normalise(raw)
+<a href=#460 id=460 data-nosnippet>460</a>                .ok()
+<a href=#461 id=461 data-nosnippet>461</a>                .map(|v| Value::String(v.to_string())),
+<a href=#462 id=462 data-nosnippet>462</a>            <span class="self">Self</span>::Guid =&gt; {
+<a href=#463 id=463 data-nosnippet>463</a>                <span class="kw">let </span>inner = raw
+<a href=#464 id=464 data-nosnippet>464</a>                    .strip_prefix(<span class="string">'{'</span>)
+<a href=#465 id=465 data-nosnippet>465</a>                    .and_then(|s| s.strip_suffix(<span class="string">'}'</span>))
+<a href=#466 id=466 data-nosnippet>466</a>                    .unwrap_or(raw);
+<a href=#467 id=467 data-nosnippet>467</a>                canonical::&lt;Guid&gt;(<span class="kw-2">&amp;</span>inner.to_ascii_lowercase())
+<a href=#468 id=468 data-nosnippet>468</a>            }
+<a href=#469 id=469 data-nosnippet>469</a>            <span class="self">Self</span>::Sha256 =&gt; canonical::&lt;Sha256Hex&gt;(<span class="kw-2">&amp;</span>normalise_hex(raw)),
+<a href=#470 id=470 data-nosnippet>470</a>            <span class="self">Self</span>::Sha1 =&gt; canonical::&lt;Sha1Hex&gt;(<span class="kw-2">&amp;</span>normalise_hex(raw)),
+<a href=#471 id=471 data-nosnippet>471</a>            <span class="self">Self</span>::Md5 =&gt; canonical::&lt;Md5Hex&gt;(<span class="kw-2">&amp;</span>normalise_hex(raw)),
+<a href=#472 id=472 data-nosnippet>472</a>            <span class="self">Self</span>::HexBytes =&gt; canonical::&lt;HexBytes&gt;(<span class="kw-2">&amp;</span>normalise_hex(raw)),
+<a href=#473 id=473 data-nosnippet>473</a>            <span class="self">Self</span>::Unsigned(max) =&gt; parse_unsigned(raw, max).map(Value::from),
+<a href=#474 id=474 data-nosnippet>474</a>            <span class="self">Self</span>::Bool =&gt; <span class="kw">match </span>raw.to_ascii_lowercase().as_str() {
+<a href=#475 id=475 data-nosnippet>475</a>                <span class="string">"true" </span>| <span class="string">"1" </span>=&gt; <span class="prelude-val">Some</span>(Value::Bool(<span class="bool-val">true</span>)),
+<a href=#476 id=476 data-nosnippet>476</a>                <span class="string">"false" </span>| <span class="string">"0" </span>=&gt; <span class="prelude-val">Some</span>(Value::Bool(<span class="bool-val">false</span>)),
+<a href=#477 id=477 data-nosnippet>477</a>                <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#478 id=478 data-nosnippet>478</a>            },
+<a href=#479 id=479 data-nosnippet>479</a>            <span class="self">Self</span>::Flag =&gt; <span class="kw">match </span>raw.to_ascii_lowercase().as_str() {
+<a href=#480 id=480 data-nosnippet>480</a>                <span class="string">"true" </span>| <span class="string">"1" </span>=&gt; <span class="prelude-val">Some</span>(Value::Bool(<span class="bool-val">true</span>)),
+<a href=#481 id=481 data-nosnippet>481</a>                <span class="string">"false" </span>| <span class="string">"0" </span>=&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>),
+<a href=#482 id=482 data-nosnippet>482</a>                <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#483 id=483 data-nosnippet>483</a>            },
+<a href=#484 id=484 data-nosnippet>484</a>            <span class="self">Self</span>::Timestamp =&gt; Timestamp::parse_utc(raw)
+<a href=#485 id=485 data-nosnippet>485</a>                .ok()
+<a href=#486 id=486 data-nosnippet>486</a>                .map(|t| Value::String(t.to_string())),
+<a href=#487 id=487 data-nosnippet>487</a>            <span class="self">Self</span>::Ip =&gt; raw
+<a href=#488 id=488 data-nosnippet>488</a>                .parse::&lt;std::net::IpAddr&gt;()
+<a href=#489 id=489 data-nosnippet>489</a>                .ok()
+<a href=#490 id=490 data-nosnippet>490</a>                .map(|a| Value::String(IpAddress(a).to_string())),
+<a href=#491 id=491 data-nosnippet>491</a>            <span class="self">Self</span>::Dns =&gt; DnsName::normalise(raw)
+<a href=#492 id=492 data-nosnippet>492</a>                .ok()
+<a href=#493 id=493 data-nosnippet>493</a>                .map(|n| Value::String(n.to_string())),
+<a href=#494 id=494 data-nosnippet>494</a>            <span class="self">Self</span>::RegistryKey =&gt; RegistryKey::normalise(raw)
+<a href=#495 id=495 data-nosnippet>495</a>                .ok()
+<a href=#496 id=496 data-nosnippet>496</a>                .map(|k| Value::String(k.to_string())),
+<a href=#497 id=497 data-nosnippet>497</a>            <span class="self">Self</span>::Enum(values) | <span class="self">Self</span>::EnumSet(values) =&gt; {
+<a href=#498 id=498 data-nosnippet>498</a>                values.contains(<span class="kw-2">&amp;</span>raw).then(|| Value::String(raw.to_owned()))
+<a href=#499 id=499 data-nosnippet>499</a>            }
+<a href=#500 id=500 data-nosnippet>500</a>        };
+<a href=#501 id=501 data-nosnippet>501</a>        value.map(<span class="prelude-val">Some</span>).ok_or(<span class="kw">match </span><span class="self">self </span>{
+<a href=#502 id=502 data-nosnippet>502</a>            <span class="self">Self</span>::Text(<span class="kw">_</span>) =&gt; <span class="string">"not text"</span>,
+<a href=#503 id=503 data-nosnippet>503</a>            <span class="self">Self</span>::Sid =&gt; <span class="string">"not a security identifier"</span>,
+<a href=#504 id=504 data-nosnippet>504</a>            <span class="self">Self</span>::Guid =&gt; <span class="string">"not a GUID"</span>,
+<a href=#505 id=505 data-nosnippet>505</a>            <span class="self">Self</span>::Sha256 | <span class="self">Self</span>::Sha1 | <span class="self">Self</span>::Md5 | <span class="self">Self</span>::HexBytes =&gt; {
+<a href=#506 id=506 data-nosnippet>506</a>                <span class="string">"not hexadecimal of the right length"
+<a href=#507 id=507 data-nosnippet>507</a>            </span>}
+<a href=#508 id=508 data-nosnippet>508</a>            <span class="self">Self</span>::Unsigned(<span class="kw">_</span>) =&gt; <span class="string">"not an unsigned integer in range"</span>,
+<a href=#509 id=509 data-nosnippet>509</a>            <span class="self">Self</span>::Bool | <span class="self">Self</span>::Flag =&gt; <span class="string">"not a boolean"</span>,
+<a href=#510 id=510 data-nosnippet>510</a>            <span class="self">Self</span>::Timestamp =&gt; <span class="string">"not an RFC 3339 UTC timestamp"</span>,
+<a href=#511 id=511 data-nosnippet>511</a>            <span class="self">Self</span>::Ip =&gt; <span class="string">"not an IP address"</span>,
+<a href=#512 id=512 data-nosnippet>512</a>            <span class="self">Self</span>::Dns =&gt; <span class="string">"not a DNS name"</span>,
+<a href=#513 id=513 data-nosnippet>513</a>            <span class="self">Self</span>::RegistryKey =&gt; <span class="string">"not a registry key"</span>,
+<a href=#514 id=514 data-nosnippet>514</a>            <span class="self">Self</span>::Enum(<span class="kw">_</span>) | <span class="self">Self</span>::EnumSet(<span class="kw">_</span>) =&gt; <span class="string">"not one of the field's values"</span>,
+<a href=#515 id=515 data-nosnippet>515</a>        })
+<a href=#516 id=516 data-nosnippet>516</a>    }
+<a href=#517 id=517 data-nosnippet>517</a>
+<a href=#518 id=518 data-nosnippet>518</a>    <span class="doccomment">/// For an enum set, the position of a member in schema order.
+<a href=#519 id=519 data-nosnippet>519</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>set_rank(<span class="self">self</span>, member: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;usize&gt; {
+<a href=#520 id=520 data-nosnippet>520</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#521 id=521 data-nosnippet>521</a>            <span class="self">Self</span>::EnumSet(values) =&gt; values.iter().position(|v| <span class="kw-2">*</span>v == member),
+<a href=#522 id=522 data-nosnippet>522</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#523 id=523 data-nosnippet>523</a>        }
+<a href=#524 id=524 data-nosnippet>524</a>    }
+<a href=#525 id=525 data-nosnippet>525</a>}
 </code></pre></div></section></main></body></html>

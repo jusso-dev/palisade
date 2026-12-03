@@ -314,4 +314,96 @@
 <a href=#314 id=314 data-nosnippet>314</a>        <span class="kw">_ </span>=&gt; <span class="string">"the outcome is the enforce-mode outcome"</span>,
 <a href=#315 id=315 data-nosnippet>315</a>    }
 <a href=#316 id=316 data-nosnippet>316</a>}
+<a href=#317 id=317 data-nosnippet>317</a>
+<a href=#318 id=318 data-nosnippet>318</a><span class="doccomment">/// The `snake_case` source that determined the effective enforcement mode for a
+<a href=#319 id=319 data-nosnippet>319</a>/// decision (`lockdown`, `mandatory_deny`, `boot_phase`, `override_session`,
+<a href=#320 id=320 data-nosnippet>320</a>/// `rule_override`, `rule_set_override`, `object_type`, `control_level`,
+<a href=#321 id=321 data-nosnippet>321</a>/// `disconnected`, `device_mode`, or `policy_mode`).
+<a href=#322 id=322 data-nosnippet>322</a></span><span class="attr">#[must_use]
+<a href=#323 id=323 data-nosnippet>323</a></span><span class="kw">pub fn </span>mode_source(
+<a href=#324 id=324 data-nosnippet>324</a>    doc: <span class="kw-2">&amp;</span><span class="kw">crate</span>::model::PolicyDocument,
+<a href=#325 id=325 data-nosnippet>325</a>    object_type: ObjectType,
+<a href=#326 id=326 data-nosnippet>326</a>    decision: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Decision&gt;,
+<a href=#327 id=327 data-nosnippet>327</a>    state: <span class="kw-2">&amp;</span>DeviceState,
+<a href=#328 id=328 data-nosnippet>328</a>    device_mode_explicit: bool,
+<a href=#329 id=329 data-nosnippet>329</a>) -&gt; <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str {
+<a href=#330 id=330 data-nosnippet>330</a>    <span class="kw">let </span>base_source = <span class="kw">if </span>device_mode_explicit {
+<a href=#331 id=331 data-nosnippet>331</a>        <span class="string">"device_mode"
+<a href=#332 id=332 data-nosnippet>332</a>    </span>} <span class="kw">else </span>{
+<a href=#333 id=333 data-nosnippet>333</a>        <span class="string">"policy_mode"
+<a href=#334 id=334 data-nosnippet>334</a>    </span>};
+<a href=#335 id=335 data-nosnippet>335</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(decision) = decision <span class="kw">else </span>{
+<a href=#336 id=336 data-nosnippet>336</a>        <span class="kw">return </span>base_source;
+<a href=#337 id=337 data-nosnippet>337</a>    };
+<a href=#338 id=338 data-nosnippet>338</a>    <span class="kw">if </span>state.lockdown {
+<a href=#339 id=339 data-nosnippet>339</a>        <span class="kw">return </span><span class="string">"lockdown"</span>;
+<a href=#340 id=340 data-nosnippet>340</a>    }
+<a href=#341 id=341 data-nosnippet>341</a>    <span class="kw">let </span>deciding = decision.matched_rule().and_then(|r| {
+<a href=#342 id=342 data-nosnippet>342</a>        doc.rule_sets
+<a href=#343 id=343 data-nosnippet>343</a>            .iter()
+<a href=#344 id=344 data-nosnippet>344</a>            .find(|set| set.id == r.rule_set_id)
+<a href=#345 id=345 data-nosnippet>345</a>            .and_then(|set| {
+<a href=#346 id=346 data-nosnippet>346</a>                set.rules
+<a href=#347 id=347 data-nosnippet>347</a>                    .iter()
+<a href=#348 id=348 data-nosnippet>348</a>                    .find(|rule| rule.id == r.rule_id)
+<a href=#349 id=349 data-nosnippet>349</a>                    .map(|rule| (set, rule))
+<a href=#350 id=350 data-nosnippet>350</a>            })
+<a href=#351 id=351 data-nosnippet>351</a>    });
+<a href=#352 id=352 data-nosnippet>352</a>    <span class="kw">if </span>deciding.is_some_and(|(set, <span class="kw">_</span>)| set.mandatory) {
+<a href=#353 id=353 data-nosnippet>353</a>        <span class="kw">return </span><span class="string">"mandatory_deny"</span>;
+<a href=#354 id=354 data-nosnippet>354</a>    }
+<a href=#355 id=355 data-nosnippet>355</a>    <span class="kw">let </span>policy = <span class="kw-2">&amp;</span>doc.policy;
+<a href=#356 id=356 data-nosnippet>356</a>    <span class="kw">let </span>effective = mode::resolve(policy, object_type, deciding, state);
+<a href=#357 id=357 data-nosnippet>357</a>    <span class="kw">if </span>effective.by_session {
+<a href=#358 id=358 data-nosnippet>358</a>        <span class="kw">return </span><span class="string">"override_session"</span>;
+<a href=#359 id=359 data-nosnippet>359</a>    }
+<a href=#360 id=360 data-nosnippet>360</a>    <span class="kw">let </span>device = mode::device_mode(policy, state);
+<a href=#361 id=361 data-nosnippet>361</a>    <span class="kw">let </span>object = mode::object_mode(policy, state, object_type);
+<a href=#362 id=362 data-nosnippet>362</a>    <span class="kw">let </span><span class="kw-2">mut </span>current = object;
+<a href=#363 id=363 data-nosnippet>363</a>    <span class="kw">let </span><span class="kw-2">mut </span>source = base_source;
+<a href=#364 id=364 data-nosnippet>364</a>    <span class="kw">if </span>state.connectivity == Connectivity::Disconnected &amp;&amp; device != state.mode {
+<a href=#365 id=365 data-nosnippet>365</a>        source = <span class="string">"disconnected"</span>;
+<a href=#366 id=366 data-nosnippet>366</a>    }
+<a href=#367 id=367 data-nosnippet>367</a>    <span class="kw">let </span>by_type = policy.mode_options.mode_by_type.get(<span class="kw-2">&amp;</span>object_type).copied();
+<a href=#368 id=368 data-nosnippet>368</a>    <span class="kw">let </span>level = mode::control_level(policy, object_type);
+<a href=#369 id=369 data-nosnippet>369</a>    <span class="kw">if </span>object != device {
+<a href=#370 id=370 data-nosnippet>370</a>        source = <span class="kw">if </span>by_type.is_some() {
+<a href=#371 id=371 data-nosnippet>371</a>            <span class="string">"object_type"
+<a href=#372 id=372 data-nosnippet>372</a>        </span>} <span class="kw">else if </span>level != ControlLevel::Enforce {
+<a href=#373 id=373 data-nosnippet>373</a>            <span class="string">"control_level"
+<a href=#374 id=374 data-nosnippet>374</a>        </span>} <span class="kw">else </span>{
+<a href=#375 id=375 data-nosnippet>375</a>            source
+<a href=#376 id=376 data-nosnippet>376</a>        };
+<a href=#377 id=377 data-nosnippet>377</a>    }
+<a href=#378 id=378 data-nosnippet>378</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>((set, r)) = deciding {
+<a href=#379 id=379 data-nosnippet>379</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(o) = set.mode_override {
+<a href=#380 id=380 data-nosnippet>380</a>            <span class="kw">let </span>m = <span class="kw">if </span>o == Mode::Disabled {
+<a href=#381 id=381 data-nosnippet>381</a>                Mode::Monitor
+<a href=#382 id=382 data-nosnippet>382</a>            } <span class="kw">else </span>{
+<a href=#383 id=383 data-nosnippet>383</a>                o
+<a href=#384 id=384 data-nosnippet>384</a>            };
+<a href=#385 id=385 data-nosnippet>385</a>            <span class="kw">if </span>m != current {
+<a href=#386 id=386 data-nosnippet>386</a>                source = <span class="string">"rule_set_override"</span>;
+<a href=#387 id=387 data-nosnippet>387</a>            }
+<a href=#388 id=388 data-nosnippet>388</a>            current = m;
+<a href=#389 id=389 data-nosnippet>389</a>        }
+<a href=#390 id=390 data-nosnippet>390</a>        <span class="kw">if </span><span class="macro">matches!</span>(r.action, Action::Deny(<span class="kw">_</span>)) {
+<a href=#391 id=391 data-nosnippet>391</a>            <span class="kw">match </span>r.enforcement_override {
+<a href=#392 id=392 data-nosnippet>392</a>                EnforcementOverride::Inherit =&gt; {}
+<a href=#393 id=393 data-nosnippet>393</a>                EnforcementOverride::AlwaysEnforce =&gt; {
+<a href=#394 id=394 data-nosnippet>394</a>                    <span class="kw">if </span>current != Mode::Enforce {
+<a href=#395 id=395 data-nosnippet>395</a>                        source = <span class="string">"rule_override"</span>;
+<a href=#396 id=396 data-nosnippet>396</a>                    }
+<a href=#397 id=397 data-nosnippet>397</a>                }
+<a href=#398 id=398 data-nosnippet>398</a>                EnforcementOverride::NeverEnforce =&gt; {
+<a href=#399 id=399 data-nosnippet>399</a>                    <span class="kw">let </span>m = mode::capped(current, Mode::Audit);
+<a href=#400 id=400 data-nosnippet>400</a>                    <span class="kw">if </span>m != current {
+<a href=#401 id=401 data-nosnippet>401</a>                        source = <span class="string">"rule_override"</span>;
+<a href=#402 id=402 data-nosnippet>402</a>                    }
+<a href=#403 id=403 data-nosnippet>403</a>                }
+<a href=#404 id=404 data-nosnippet>404</a>            }
+<a href=#405 id=405 data-nosnippet>405</a>        }
+<a href=#406 id=406 data-nosnippet>406</a>    }
+<a href=#407 id=407 data-nosnippet>407</a>    source
+<a href=#408 id=408 data-nosnippet>408</a>}
 </code></pre></div></section></main></body></html>

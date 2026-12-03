@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-5120532b.js"></script>
+        <script src="../../../../../../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -196,16 +196,23 @@
 <tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
 </thead>
 <tbody>
+<tr><td><code>cleared_channel</code></td><td>string</td><td>no</td><td></td><td>1 to 256 characters</td><td>1.9.0</td><td>Event log channel cleared by System 104. Since 1.9.</td></tr>
 <tr><td><code>com_approved</code></td><td>boolean</td><td>no</td><td></td><td></td><td>1.8.0</td><td>Whether the OS marked the COM class approved.</td></tr>
+<tr><td><code>context_info</code></td><td>string</td><td>no</td><td></td><td>1 to 32767 characters</td><td>1.9.0</td><td>Script host or module execution context details (PowerShell 4103, 40961, 40962, 53504). Since 1.9.</td></tr>
 <tr><td><code>elapsed_time</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.8.0</td><td>Validation duration in provider counter units.</td></tr>
 <tr><td><code>exemption</code></td><td>integer</td><td>no</td><td></td><td>0 to 255; format <code>uint8</code></td><td>1.8.0</td><td>Native driver certification exemption code.</td></tr>
+<tr><td><code>exit_status</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint32</code></td><td>1.9.0</td><td>Process exit status code (Security 4689). Since 1.9.</td></tr>
 <tr><td><code>from_mode</code></td><td>integer</td><td>no</td><td></td><td>0 to 255; format <code>uint8</code></td><td>1.8.0</td><td>OS mode before the requested transition.</td></tr>
 <tr><td><code>hvci_audit_failures</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint32</code></td><td>1.8.0</td><td>Hypervisor-protected code integrity audit failure bits.</td></tr>
 <tr><td><code>passes_reputation</code></td><td>boolean</td><td>no</td><td></td><td></td><td>1.8.0</td><td>Whether this evaluation saw a reputation claim.</td></tr>
 <tr><td><code>percentage_time</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint32</code></td><td>1.8.0</td><td>Percentage of validation time spent in policy checking.</td></tr>
 <tr><td><code>policy_elapsed_time</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.8.0</td><td>Policy validation duration in provider counter units.</td></tr>
+<tr><td><code>previous_start_type</code></td><td>string</td><td>no</td><td></td><td>1 to 256 characters</td><td>1.9.0</td><td>Previous OS service start type before a change (System 7040). Since 1.9.</td></tr>
 <tr><td><code>reputation_enabled</code></td><td>boolean</td><td>no</td><td></td><td></td><td>1.8.0</td><td>Whether policy enables reputation claims.</td></tr>
+<tr><td><code>service_name</code></td><td>string</td><td>no</td><td></td><td>1 to 256 characters</td><td>1.9.0</td><td>OS service name (System 7045, 7040). Since 1.9.</td></tr>
+<tr><td><code>service_type</code></td><td>string</td><td>no</td><td></td><td>1 to 256 characters</td><td>1.9.0</td><td>OS service type (System 7045). Since 1.9.</td></tr>
 <tr><td><code>settings</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint32</code></td><td>1.8.0</td><td>Driver certification enforcement settings reported for this boot.</td></tr>
+<tr><td><code>start_type</code></td><td>string</td><td>no</td><td></td><td>1 to 256 characters</td><td>1.9.0</td><td>OS service start type (System 7045, 7040). Since 1.9.</td></tr>
 <tr><td><code>to_mode</code></td><td>integer</td><td>no</td><td></td><td>0 to 255; format <code>uint8</code></td><td>1.8.0</td><td>OS mode requested in the transition.</td></tr>
 </tbody>
 </table>

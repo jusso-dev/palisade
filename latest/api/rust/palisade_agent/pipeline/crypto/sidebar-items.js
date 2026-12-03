@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SPOOL_KEYRING_FILE","SPOOL_KEYRING_PURPOSE"],"struct":["SpoolCipher"]};

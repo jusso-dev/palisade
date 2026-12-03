@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["comms","discovery","eventlog","events","mapping","pki","policy_bundle","secrets","sntp","syslog","update"]};
+window.SIDEBAR_ITEMS = {"mod":["comms","discovery","eventlog","events","local","mapping","pki","policy_bundle","secrets","sntp","support_bundle","syslog","update"]};

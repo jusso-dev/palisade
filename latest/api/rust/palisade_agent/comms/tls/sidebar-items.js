@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["PIN_MISMATCH"],"fn":["client_config","client_config_with_shared_identity","provider"],"struct":["DeviceSigningKey","PinnedVerifier","SharedClientIdentity"]};
+window.SIDEBAR_ITEMS = {"constant":["PIN_MISMATCH"],"enum":["CryptoProfile","TrustMode"],"fn":["client_config","client_config_with_options","client_config_with_shared_identity","provider","provider_for"],"struct":["DeviceSigningKey","PinnedVerifier","SharedClientIdentity","TlsOptions"]};

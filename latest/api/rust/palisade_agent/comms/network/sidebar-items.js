@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["NetworkLocation"],"fn":["classify_network_location"],"struct":["MockNetworkMonitor","NetworkSubscription","PlatformNetworkMonitor"],"trait":["NetworkMonitor"]};

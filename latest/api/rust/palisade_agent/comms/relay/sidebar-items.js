@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_CACHE_MAX_BYTES","DEFAULT_CACHE_MAX_ENTRIES","DEFAULT_CACHE_TTL","DEFAULT_CONNECT_TIMEOUT","DEFAULT_MAX_CONNECTIONS"],"enum":["SignedArtefactKind"],"struct":["RelayConfig","RelayHandle","RelayMetrics","RelayServer","SignedArtefactCache","UpstreamTarget"]};

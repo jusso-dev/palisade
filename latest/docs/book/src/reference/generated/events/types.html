@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-5120532b.js"></script>
+        <script src="../../../../../../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -496,7 +496,7 @@ agent can be in. <code>EventMode::from_policy_mode</code> converts.</p>
 </div>
 <h2 id="eventtype"><a class="header" href="#eventtype">EventType</a></h2>
 <p>A registered event type (<code>crates/palisade-proto/events/registry.yaml</code>).</p>
-<p>Values: <code>exec.decision</code>, <code>library.decision</code>, <code>driver.decision</code>, <code>script.decision</code>, <code>installer.decision</code>, <code>packaged_app.decision</code>, <code>com.decision</code>, <code>exec.origin_check</code>, <code>policy.applied</code>, <code>policy.failed</code>, <code>policy.activated</code>, <code>agent.started</code>, <code>agent.stopped</code>, <code>agent.health</code>, <code>agent.tamper</code>, <code>agent.throttled</code>, <code>agent.dropped</code>, <code>agent.clock_unsynced</code>, <code>process.created</code>, <code>script.block_logged</code>, <code>script.language_audit</code>, <code>containment.decision</code>, <code>device.attached</code>, <code>device.detached</code>, <code>storage.decision</code>, <code>network.app.decision</code>, <code>network.host.decision</code>, <code>web.decision</code>, <code>elevation.requested</code>, <code>elevation.decision</code>, <code>elevation.ended</code>, <code>approval.requested</code>, <code>approval.decided</code>, <code>exception.created</code>, <code>exception.changed</code>, <code>exception.removed</code>, <code>exception.expired</code>, <code>otp.session.started</code>, <code>otp.session.ended</code>, <code>admin.action</code>, <code>admin.login</code>, <code>admin.login_failed</code>, <code>identity.logon</code>, <code>identity.logon_failed</code>, <code>identity.local_group.changed</code>, <code>identity.group.changed</code>, <code>detection.log_cleared</code>, <code>detection.audit_policy_changed</code>, <code>integrity.fim.changed</code>, <code>compliance.probe.result</code>, <code>policy.signature.invalid</code>, <code>policy.rollback_rejected</code>, <code>policy.target_mismatch</code>, <code>policy.stale</code>, <code>policy.lkg_loaded</code>, <code>policy.emergency_loaded</code>, <code>policy.schema_unsupported</code>, <code>tamper.policy.rollback_suspected</code>, <code>learning.item</code>, <code>policy.mode_changed</code>, <code>policy.native_diagnostic</code>.</p>
+<p>Values: <code>exec.decision</code>, <code>library.decision</code>, <code>driver.decision</code>, <code>script.decision</code>, <code>installer.decision</code>, <code>packaged_app.decision</code>, <code>com.decision</code>, <code>exec.origin_check</code>, <code>policy.applied</code>, <code>policy.failed</code>, <code>policy.activated</code>, <code>agent.started</code>, <code>agent.stopped</code>, <code>agent.health</code>, <code>agent.tamper</code>, <code>agent.throttled</code>, <code>agent.dropped</code>, <code>agent.clock_unsynced</code>, <code>process.created</code>, <code>script.block_logged</code>, <code>script.language_audit</code>, <code>containment.decision</code>, <code>device.attached</code>, <code>device.detached</code>, <code>storage.decision</code>, <code>network.app.decision</code>, <code>network.host.decision</code>, <code>web.decision</code>, <code>elevation.requested</code>, <code>elevation.decision</code>, <code>elevation.ended</code>, <code>approval.requested</code>, <code>approval.decided</code>, <code>exception.created</code>, <code>exception.changed</code>, <code>exception.removed</code>, <code>exception.expired</code>, <code>otp.session.started</code>, <code>otp.session.ended</code>, <code>admin.action</code>, <code>admin.login</code>, <code>admin.login_failed</code>, <code>identity.logon</code>, <code>identity.logon_failed</code>, <code>identity.local_group.changed</code>, <code>identity.group.changed</code>, <code>detection.log_cleared</code>, <code>detection.audit_policy_changed</code>, <code>integrity.fim.changed</code>, <code>compliance.probe.result</code>, <code>policy.signature.invalid</code>, <code>policy.rollback_rejected</code>, <code>policy.target_mismatch</code>, <code>policy.stale</code>, <code>policy.lkg_loaded</code>, <code>policy.emergency_loaded</code>, <code>policy.schema_unsupported</code>, <code>tamper.policy.rollback_suspected</code>, <code>learning.item</code>, <code>policy.mode_changed</code>, <code>policy.native_diagnostic</code>, <code>agent.chain_reset</code>, <code>agent.ingest.lagging</code>, <code>process.exited</code>, <code>identity.privilege.assigned</code>, <code>identity.account.changed</code>, <code>detection.service.changed</code>, <code>script.host.activity</code>.</p>
 <h2 id="fimchange"><a class="header" href="#fimchange">FimChange</a></h2>
 <p>What happened to a monitored file.</p>
 <div class="table-wrapper">
@@ -881,6 +881,7 @@ ordering.</p>
 <tr><td><code>os_security</code></td><td>The OS Security log.</td></tr>
 <tr><td><code>os_powershell</code></td><td>The PowerShell logs.</td></tr>
 <tr><td><code>third_party</code></td><td>Events imported from another product, in a generic format named by <code>source.format</code>. Since 1.1.</td></tr>
+<tr><td><code>os_system</code></td><td>The OS System log (service installation, start-type changes, log clear; #207). Since 1.9.</td></tr>
 </tbody>
 </table>
 </div>
@@ -898,6 +899,19 @@ ordering.</p>
 <tr><td><code>console</code></td><td>Physical console.</td></tr>
 <tr><td><code>remote_desktop</code></td><td>Remote Desktop Protocol.</td></tr>
 <tr><td><code>services</code></td><td>Isolated service session zero.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="timesource"><a class="header" href="#timesource">TimeSource</a></h2>
+<p>Where an event's timestamp (<code>ts</code>) came from (#63). Since 1.9.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>system</code></td><td>The device's local wall clock (the default when omitted).</td></tr>
+<tr><td><code>server_corrected</code></td><td>Server-corrected UTC timestamp; <code>local_ts</code> preserves the original unadjusted local wall-clock reading.</td></tr>
 </tbody>
 </table>
 </div>

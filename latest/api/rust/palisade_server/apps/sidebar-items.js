@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["regroup"],"mod":["capture","edit","evidence","grouping","model","store"]};
+window.SIDEBAR_ITEMS = {"fn":["regroup","regroup_incremental","regroup_with_catalogue"],"mod":["capture","edit","evidence","folder","grouping","model","routes","session","store"]};

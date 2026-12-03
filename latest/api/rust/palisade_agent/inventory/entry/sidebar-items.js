@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MAX_PATH_HISTORY"],"enum":["Discovery","EntryState"],"struct":["EntryKey","IdentitySummary","InvEntry"]};
+window.SIDEBAR_ITEMS = {"constant":["EXEC_WINDOW_7D_MICROS","MAX_PATH_HISTORY"],"enum":["Discovery","EntryState"],"struct":["EntryKey","IdentitySummary","InvEntry","StreamSummary","WriterProcess"]};

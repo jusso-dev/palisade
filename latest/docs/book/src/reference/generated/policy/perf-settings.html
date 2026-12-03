@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-5120532b.js"></script>
+        <script src="../../../../../../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -202,6 +202,7 @@ the device's class.</p>
 <tr><td><code>by_device_class</code></td><td>map of <a href="perf-budgets.html"><code>PerfBudgets</code></a></td><td>no</td><td></td><td>keys: one of <code>workstation</code>, <code>server</code>, <code>multi_session</code></td><td>1.0.0</td><td>Per-device-class overrides, applied on top of the policy-wide fields above.</td></tr>
 <tr><td><code>cpu_avg_pct</code></td><td><a href="types.html#cpupercent"><code>CpuPercent</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Steady-state average CPU target over 5 minutes, in percent (<code>0.01</code> to <code>100</code>).</td></tr>
 <tr><td><code>cpu_burst_pct</code></td><td><a href="types.html#cpupercent"><code>CpuPercent</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Maximum CPU share background work may use while running, in percent (<code>0.01</code> to <code>100</code>, at least <code>cpu_avg_pct</code>).</td></tr>
+<tr><td><code>cpu_hard_cap_pct</code></td><td><a href="types.html#cpupercent"><code>CpuPercent</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Optional OS-enforced hard CPU ceiling for the agent process tree (Windows Job Object <code>JOB_OBJECT_CPU_RATE_CONTROL</code>), in percent (<code>0.01</code> to <code>100</code>, at least <code>cpu_avg_pct</code>). Acts as a coarse backstop alongside cooperative pacing; unset disables the hard ceiling.</td></tr>
 <tr><td><code>disk_space_min_free_mb</code></td><td>integer</td><td>no</td><td></td><td>0 to 1048576; format <code>uint32</code></td><td>1.0.0</td><td>Minimum free space on the agent's data volume before background work pauses, in MB (<code>0</code> to <code>1048576</code>).</td></tr>
 <tr><td><code>io_read_mbps_background</code></td><td>integer</td><td>no</td><td></td><td>1 to 10000; format <code>uint32</code></td><td>1.0.0</td><td>Maximum background read rate for inventory and consistency scans, in MB/s (<code>1</code> to <code>10000</code>).</td></tr>
 <tr><td><code>memory_hard_mb</code></td><td>integer</td><td>no</td><td></td><td>at least 17; format <code>uint32</code></td><td>1.0.0</td><td>Resident memory threshold above which background work pauses and an alert is raised, in MB (above <code>memory_soft_mb</code>).</td></tr>
@@ -222,7 +223,7 @@ the device's class.</p>
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/policy/policy-settings.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/policy/policy-apply-window.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -236,7 +237,7 @@ the device's class.</p>
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/policy/policy-settings.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/policy/policy-apply-window.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

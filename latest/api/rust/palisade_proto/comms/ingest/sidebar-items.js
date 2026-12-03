@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MAX_ACK_BODY","MAX_BATCH_EVENTS","MAX_EVENTS_BODY","PATH_EVENTS"],"enum":["Item","RejectReason"],"fn":["read_batch","write_batch"],"struct":["EventAck","Rejected"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_ACK_BODY","MAX_BATCH_EVENTS","MAX_EVENTS_BODY","PATH_EVENTS"],"enum":["Item","RejectReason"],"fn":["read_batch","write_batch"],"mod":["summary_chain"],"struct":["EventAck","Rejected"]};

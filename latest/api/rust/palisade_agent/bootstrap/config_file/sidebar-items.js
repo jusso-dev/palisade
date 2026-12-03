@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FORMAT_VERSION","MAX_SIGNED_CONFIG_BYTES"],"enum":["BootstrapConfigError"],"fn":["import_signed_config"],"struct":["BootstrapConfigPayload","BootstrapSection","ImportReport","SignedBootstrapConfig","VerifiedBootstrapConfig"]};

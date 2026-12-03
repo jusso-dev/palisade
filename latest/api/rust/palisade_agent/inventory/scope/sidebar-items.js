@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Candidate","ScanPriority","VolumeScope"],"struct":["InventoryScope"]};
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_AGE_OUT_DAYS","DEFAULT_CONSISTENCY_CHECK_DAYS","DEFAULT_FULL_SYNC_DAYS","PE_FIRST_FOLDER_THRESHOLD"],"enum":["Candidate","ScanPriority","VolumeScope"],"fn":["is_cluster_shared_volume_fs","is_cluster_shared_volume_path","location_class_for_path","should_scan_volume"],"struct":["InventoryScope"]};

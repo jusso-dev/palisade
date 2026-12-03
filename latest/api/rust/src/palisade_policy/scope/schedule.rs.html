@@ -39,7 +39,7 @@
 <a href=#39 id=39 data-nosnippet>39</a>
 <a href=#40 id=40 data-nosnippet>40</a></span><span class="kw">use </span>jiff::Timestamp;
 <a href=#41 id=41 data-nosnippet>41</a><span class="kw">use </span>jiff::civil::{Date, DateTime, Time};
-<a href=#42 id=42 data-nosnippet>42</a><span class="kw">use </span>jiff::tz::TimeZone;
+<a href=#42 id=42 data-nosnippet>42</a><span class="kw">use </span>jiff::tz::{TimeZone, TimeZoneDatabase};
 <a href=#43 id=43 data-nosnippet>43</a>
 <a href=#44 id=44 data-nosnippet>44</a><span class="kw">use </span><span class="kw">crate</span>::model::TimeZoneBasis;
 <a href=#45 id=45 data-nosnippet>45</a><span class="kw">use </span><span class="kw">crate</span>::ops::Tri;
@@ -172,7 +172,7 @@
 <a href=#172 id=172 data-nosnippet>172</a>                }
 <a href=#173 id=173 data-nosnippet>173</a>            },
 <a href=#174 id=174 data-nosnippet>174</a>        };
-<a href=#175 id=175 data-nosnippet>175</a>        <span class="kw">match </span>name.map(TimeZone::get) {
+<a href=#175 id=175 data-nosnippet>175</a>        <span class="kw">match </span>name.map(|name| TimeZoneDatabase::bundled().get(name)) {
 <a href=#176 id=176 data-nosnippet>176</a>            <span class="prelude-val">Some</span>(<span class="prelude-val">Ok</span>(tz)) =&gt; <span class="prelude-val">Ok</span>((tz, notes)),
 <a href=#177 id=177 data-nosnippet>177</a>            <span class="prelude-val">Some</span>(<span class="prelude-val">Err</span>(<span class="kw">_</span>)) =&gt; {
 <a href=#178 id=178 data-nosnippet>178</a>                notes.insert(ScopeNote::FactMalformed);

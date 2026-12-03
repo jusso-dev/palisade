@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-5120532b.js"></script>
+        <script src="../../../../../../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -197,8 +197,11 @@
 </thead>
 <tbody>
 <tr><td><code>cache</code></td><td><a href="cache-stats.html"><code>CacheStats</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Identity cache counters.</td></tr>
+<tr><td><code>chain_reset</code></td><td><a href="chain-reset.html"><code>ChainReset</code></a></td><td>no</td><td></td><td></td><td>1.9.0</td><td>Signed attestation that the device's event hash chain was initialised or reset (for example after an agent reinstall) (#63, #220). Since 1.9.</td></tr>
 <tr><td><code>dropped_count</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>Events dropped since the last report. Drops are always counted, never silent.</td></tr>
 <tr><td><code>health</code></td><td><a href="types.html#healthstatus"><code>HealthStatus</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The overall health.</td></tr>
+<tr><td><code>ingest_lag_records</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.9.0</td><td>Number of event-log records behind the latest bookmark when lagging (#207). Since 1.9.</td></tr>
+<tr><td><code>ingest_queue_depth</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.9.0</td><td>Pending event-log ingest queue depth when lagging (#207). Since 1.9.</td></tr>
 <tr><td><code>losses</code></td><td>array of <a href="loss.html"><code>Loss</code></a></td><td>no</td><td></td><td>at most 16 items</td><td>1.4.0</td><td>What was lost since the last report, by class and reason, at most 16 entries. Every loss the agent knows of is listed, so a gap in <code>seq</code> is never unexplained. Since 1.4.</td></tr>
 <tr><td><code>tamper_attempts</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>Tamper attempts since the last report.</td></tr>
 <tr><td><code>throttled_count</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.0.0</td><td>Events throttled since the last report.</td></tr>

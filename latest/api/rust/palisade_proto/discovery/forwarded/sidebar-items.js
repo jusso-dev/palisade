@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["import","item_from_event","item_from_syslog_message"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["capture_local_folder"],"struct":["LocalFolderCapture"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DAILY_INTERVAL_MICROS"],"enum":["PromotionOutcome","PromotionTrigger"],"fn":["auto_promote_learned","policy_auto_promote","should_auto_promote"],"struct":["EvaluatedPromotion","PromotionRequest"]};

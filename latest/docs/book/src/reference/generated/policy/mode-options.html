@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-5120532b.js"></script>
+        <script src="../../../../../../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -197,10 +197,13 @@
 </thead>
 <tbody>
 <tr><td><code>disconnected_after_secs</code></td><td>integer</td><td>no</td><td></td><td>60 to 2592000; format <code>uint32</code></td><td>1.0.0</td><td>How long after its last successful check-in a device counts as disconnected, in seconds: 60 to 2592000, and at least the check-in interval. Unset means three check-in intervals.</td></tr>
+<tr><td><code>implicit_baseline_on_enforce</code></td><td><a href="types.html#implicitbaselineonenforce"><code>ImplicitBaselineOnEnforce</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>Whether files present at install or seen during learning become visible, time-bounded device-local allows when transitioning to <code>enforce</code> (#69). Default <code>none</code>.</td></tr>
+<tr><td><code>initial_learning_hours</code></td><td>integer</td><td>no</td><td></td><td>0 to 2160; format <code>uint32</code></td><td>1.0.0</td><td>Hours a newly enrolled device stays in <code>learning</code> before entering the policy's base <code>mode</code> (#69): <code>0</code> (the default) disables initial learning; at most 2160 (90 days).</td></tr>
 <tr><td><code>learning</code></td><td><a href="learning-scope.html"><code>LearningScope</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>What learning mode learns from (#70): paths, process trees, users, object types and triggers. Unset means every learning candidate, with the built-in location rules (<code>crate::learning</code>).</td></tr>
 <tr><td><code>mode_by_type</code></td><td>object</td><td>no</td><td></td><td>keys: one of <code>executable</code>, <code>library</code>, <code>driver</code>, <code>script.powershell</code>, <code>script.batch</code>, <code>script.cmd</code>, <code>script.vbscript</code>, <code>script.jscript</code>, <code>script.wsf</code>, <code>script.wsc</code>, <code>script.python</code>, <code>script.java</code>, <code>script.reg</code>, <code>script.other</code>, <code>installer</code>, <code>compiled_html</code>, <code>html_application</code>, <code>control_panel_applet</code>, <code>packaged_app</code>, <code>command</code>, <code>com_object</code></td><td>1.0.0</td><td>The mode per object type, replacing the base mode for that type: for example <code>script.powershell: audit</code> while everything else is enforced. <code>disabled</code> is not allowed here: only a whole device can be disabled.</td></tr>
 <tr><td><code>mode_disconnected</code></td><td><a href="types.html#mode"><code>Mode</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>The base mode while the device is disconnected: <code>mode</code> itself or a stricter mode, so losing the server never relaxes a device. It also raises a weaker <code>mode_by_type</code>. Unset means the same as <code>mode</code>.</td></tr>
 <tr><td><code>time_box</code></td><td><a href="mode-time-box.html"><code>ModeTimeBox</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>A weaker base mode for a limited time (#69): <code>learning</code> or <code>audit</code> from <code>from</code> until <code>until</code>, after which the device returns to <code>mode</code> by itself, offline too. Unset means none.</td></tr>
+<tr><td><code>wait_for_baseline</code></td><td>boolean</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Whether leaving initial learning waits for the device's initial baseline inventory scan (#60) to finish. Default <code>true</code>.</td></tr>
 </tbody>
 </table>
 </div>

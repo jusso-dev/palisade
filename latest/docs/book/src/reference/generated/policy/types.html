@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-5120532b.js"></script>
+        <script src="../../../../../../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -204,6 +204,23 @@
 </tbody>
 </table>
 </div>
+<h2 id="allowedeventsmode"><a class="header" href="#allowedeventsmode">AllowedEventsMode</a></h2>
+<p>How allowed execution decisions are reported by the agent event pipeline
+(#63, #197).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>complete</code></td><td>Upload every allowed decision in full.</td></tr>
+<tr><td><code>first_seen</code></td><td>Upload the first occurrence per tuple per window in full, then count repeats.</td></tr>
+<tr><td><code>summary</code></td><td>Aggregate allowed decisions into periodic summaries (default).</td></tr>
+<tr><td><code>per_rule</code></td><td>Upload full allowed events only for rules with <code>effects.log = always</code>; other allowed decisions are summarised.</td></tr>
+<tr><td><code>off</code></td><td>Suppress allowed execution events (only for explicitly configured exceptions).</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="approvalscope"><a class="header" href="#approvalscope">ApprovalScope</a></h2>
 <p>Who a device-local approval applies to.</p>
 <div class="table-wrapper">
@@ -214,6 +231,21 @@
 <tbody>
 <tr><td><code>user</code></td><td>Only the user who approved it. The default.</td></tr>
 <tr><td><code>device</code></td><td>Every user of the device.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="autopromote"><a class="header" href="#autopromote">AutoPromote</a></h2>
+<p>When learned items are automatically materialised into allow rules
+through the recommendation guardrails (#69, #75).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>never</code></td><td>Learned items enter the review queue only; never auto-promoted (the default).</td></tr>
+<tr><td><code>daily</code></td><td>Eligible learned items that pass every <code>#75</code> guardrail are promoted once per day.</td></tr>
+<tr><td><code>on_window_end</code></td><td>Eligible learned items that pass every <code>#75</code> guardrail are promoted when the learning window ends.</td></tr>
 </tbody>
 </table>
 </div>
@@ -369,6 +401,21 @@ has fully started (<code>boot_phase: early</code>).</p>
 </tbody>
 </table>
 </div>
+<h2 id="eventfilterop"><a class="header" href="#eventfilterop">EventFilterOp</a></h2>
+<p>Comparison operator for a field predicate in <code>EventFilterExpr</code> (#63, #197).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>equals</code></td><td>Exact match (case-insensitive for paths and names).</td></tr>
+<tr><td><code>starts_with</code></td><td>Prefix match (case-insensitive for paths and names).</td></tr>
+<tr><td><code>ends_with</code></td><td>Suffix match (case-insensitive for paths and names).</td></tr>
+<tr><td><code>contains</code></td><td>Substring match (case-insensitive for paths and names).</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="eventseverity"><a class="header" href="#eventseverity">EventSeverity</a></h2>
 <p>How serious an event is (#16).</p>
 <div class="table-wrapper">
@@ -498,6 +545,14 @@ matcher.</p>
 <tr><td><code>fs.folder</code></td><td>Context (#329): whether the folder <code>target</code> exists. User-controlled, as <code>fs.file</code>.</td></tr>
 <tr><td><code>process.command_line</code></td><td>Context (#329): the command line the process was started with, as the agent captured it at creation. Attacker-controlled: whoever starts a process chooses its arguments, so it can only narrow a rule.</td></tr>
 <tr><td><code>process.argv</code></td><td>Context (#329): the process's arguments, split as <code>CommandLineToArgvW</code> splits them. With <code>arg_index</code>, the argument at that position (0 is the program name, -1 the last); without it, any argument after the program name. Attacker-controlled, as <code>process.command_line</code>.</td></tr>
+<tr><td><code>parent.path</code></td><td>Context (#74, #75): the immediate parent process's normalised image path.</td></tr>
+<tr><td><code>parent.file_name</code></td><td>Context (#74, #75): the immediate parent process's image file name.</td></tr>
+<tr><td><code>parent.hash_sha256</code></td><td>Context (#74, #75): the immediate parent process image's SHA-256 hash.</td></tr>
+<tr><td><code>parent.publisher</code></td><td>Context (#74, #75): the immediate parent process image's trusted signer publisher.</td></tr>
+<tr><td><code>grandparent.path</code></td><td>Context (#74, #75): the grandparent process's normalised image path.</td></tr>
+<tr><td><code>grandparent.file_name</code></td><td>Context (#74, #75): the grandparent process's image file name.</td></tr>
+<tr><td><code>grandparent.hash_sha256</code></td><td>Context (#74, #75): the grandparent process image's SHA-256 hash.</td></tr>
+<tr><td><code>grandparent.publisher</code></td><td>Context (#74, #75): the grandparent process image's trusted signer publisher.</td></tr>
 </tbody>
 </table>
 </div>
@@ -538,6 +593,21 @@ matcher.</p>
 <tbody>
 <tr><td><code>use_cache</code></td><td>Use cached memberships within the policy freshness window.</td></tr>
 <tr><td><code>treat_as_not_member</code></td><td>The user is treated as outside cloud directory groups while disconnected.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="implicitbaselineonenforce"><a class="header" href="#implicitbaselineonenforce">ImplicitBaselineOnEnforce</a></h2>
+<p>Whether files on a device become visible, time-bounded device-local allows
+when the device transitions into <code>enforce</code> mode (#69).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>none</code></td><td>No implicit device-local allows are created (the default).</td></tr>
+<tr><td><code>existing_at_install</code></td><td>Files present at the initial inventory scan (#60) and unchanged since become visible, time-bounded device-local allows.</td></tr>
+<tr><td><code>seen_during_learning</code></td><td>Files observed and learned during the learning window become visible, time-bounded device-local allows.</td></tr>
 </tbody>
 </table>
 </div>
@@ -862,6 +932,20 @@ weakest to the strongest.</p>
 </tbody>
 </table>
 </div>
+<h2 id="scanpriority"><a class="header" href="#scanpriority">ScanPriority</a></h2>
+<p>Cooperative scheduling of initial inventory pages within the resource budgets.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>low</code></td><td>Yield for at least 20 ms before each listing page.</td></tr>
+<tr><td><code>normal</code></td><td>Yield for at least 2 ms before each listing page.</td></tr>
+<tr><td><code>high</code></td><td>Start the next page as soon as the resource governor permits.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="schemaversion"><a class="header" href="#schemaversion">SchemaVersion</a></h2>
 <p>A semantic version MAJOR.MINOR.PATCH, without pre-release or build suffixes.</p>
 <p>Type: string; matches <code>^(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$</code>.</p>
@@ -944,6 +1028,21 @@ compares (#31).</p>
 </tbody>
 </table>
 </div>
+<h2 id="tamperlevel"><a class="header" href="#tamperlevel">TamperLevel</a></h2>
+<p>Tamper protection enforcement level delivered by policy (#220).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>off</code></td><td>Tamper protection disabled (requires break-glass or server-side RBAC change).</td></tr>
+<tr><td><code>minimal</code></td><td>File and registry ACL hardening plus mutual watchdog monitoring only.</td></tr>
+<tr><td><code>moderate</code></td><td>Adds IPC caller verification, process mitigation policies, and driver-backed handle and registry protection when the driver is present. Default for servers and workstations (#220).</td></tr>
+<tr><td><code>strong</code></td><td>Adds strict image signature policy, call-stack/caller-image IPC checks, and denial of debugger attach even for local administrators.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="tbsposition"><a class="header" href="#tbsposition">TbsPosition</a></h2>
 <p>Where the certificate of a <code>signer.tbs_hash</code> or <code>signer.spki_sha256</code>
 test must be (#31, #318).</p>
@@ -1022,6 +1121,34 @@ test must be (#31, #318).</p>
 </tbody>
 </table>
 </div>
+<h2 id="updatemode"><a class="header" href="#updatemode">UpdateMode</a></h2>
+<p>How the agent applies software updates (<code>update.mode</code>, #66).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>off</code></td><td>Never self-update.</td></tr>
+<tr><td><code>manual</code></td><td>Only install when an administrator explicitly requests an update for this device.</td></tr>
+<tr><td><code>auto</code></td><td>Follow staged rollouts automatically.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="updaterestartpolicy"><a class="header" href="#updaterestartpolicy">UpdateRestartPolicy</a></h2>
+<p>How an update that requires a reboot handles restarts (<code>update.restart_policy</code>, #66).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>never</code></td><td>Never trigger a reboot automatically.</td></tr>
+<tr><td><code>prompt_user</code></td><td>Prompt the signed-in user to reboot.</td></tr>
+<tr><td><code>force_in_window</code></td><td>Force a reboot inside the configured maintenance window.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="upload"><a class="header" href="#upload">Upload</a></h2>
 <p>When an event is sent to the server.</p>
 <div class="table-wrapper">
@@ -1042,6 +1169,20 @@ test must be (#31, #318).</p>
 <h2 id="uuid7"><a class="header" href="#uuid7">Uuid7</a></h2>
 <p>A UUID version 7 in canonical lowercase form.</p>
 <p>Type: string; matches <code>^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$</code>.</p>
+<h2 id="vdiidentitymode"><a class="header" href="#vdiidentitymode">VdiIdentityMode</a></h2>
+<p>How the server manages device records for VDI clones (#68).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>per_clone</code></td><td>Each clone boot enrols as a new device; offline clones are cleaned up after <code>stale_after_hours</code>.</td></tr>
+<tr><td><code>reuse_by_hostname</code></td><td>Clones with the same hostname reuse the existing server device record, matching pooled-desktop naming.</td></tr>
+<tr><td><code>reuse_by_persistent_id</code></td><td>Clones reuse the server device record keyed by a platform-supplied persistent identifier (registry key or environment variable).</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="weekday"><a class="header" href="#weekday">Weekday</a></h2>
 <p>A day of the week.</p>
 <div class="table-wrapper">
@@ -1088,11 +1229,11 @@ test must be (#31, #318).</p>
 
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
-                            <a rel="prev" href="../../../../../../docs/book/src/reference/generated/policy/signer-options.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                            <a rel="prev" href="../../../../../../docs/book/src/reference/generated/policy/tamper-settings.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/policy/unknown-policy.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/policy/ui-settings.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -1102,11 +1243,11 @@ test must be (#31, #318).</p>
             </div>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
-                    <a rel="prev" href="../../../../../../docs/book/src/reference/generated/policy/signer-options.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                    <a rel="prev" href="../../../../../../docs/book/src/reference/generated/policy/tamper-settings.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/policy/unknown-policy.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="../../../../../../docs/book/src/reference/generated/policy/ui-settings.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

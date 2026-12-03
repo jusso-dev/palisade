@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["EndReason","Object","TamperEventKind"],"struct":["BoundedTamperSink","TamperEvent"],"trait":["TamperSink"]};
+window.SIDEBAR_ITEMS = {"enum":["EndReason","IntegrityFailureReason","Object","RestoreKind","RevivalReason","RevivedService","TamperEventKind"],"struct":["BoundedTamperSink","TamperEvent"],"trait":["TamperSink"]};

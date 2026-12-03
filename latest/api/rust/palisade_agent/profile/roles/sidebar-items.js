@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ServerRole"],"fn":["detect_roles_from_registry"],"struct":["PlatformServerRoleDetector","RegistryServerRoleDetector","StaticServerRoleDetector"],"trait":["ServerRoleDetector"]};

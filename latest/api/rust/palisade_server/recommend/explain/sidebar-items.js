@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["apply_explanation"],"struct":["ExplanationMetadata","GeneratedExplanation"],"trait":["ExplanationProvider"]};

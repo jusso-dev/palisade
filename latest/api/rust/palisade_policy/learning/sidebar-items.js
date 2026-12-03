@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Assessment","Denied","LearnAs","Location","NotLearnedReason","TriggerEvent"],"fn":["location"],"struct":["Candidate","CompiledScope","ScopeError","TriggerState"]};
+window.SIDEBAR_ITEMS = {"constant":["MASQUERADE_THRESHOLD"],"enum":["Assessment","Denied","DeniedLocationException","LearnAs","Location","NotLearnedReason","TriggerEvent"],"fn":["location"],"struct":["Candidate","CompiledScope","DeniedLocationExceptions","ScopeError","TriggerState"]};

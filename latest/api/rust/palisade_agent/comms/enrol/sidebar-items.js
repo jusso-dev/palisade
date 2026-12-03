@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["EnrolError"],"fn":["enrol","parse_pin"],"struct":["EnrolConfig"]};
+window.SIDEBAR_ITEMS = {"enum":["EnrolError"],"fn":["enrol","enrol_with_provider","parse_pin","reenrol_expired"],"struct":["EnrolConfig"]};

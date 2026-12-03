@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-5120532b.js"></script>
+        <script src="../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -280,6 +280,40 @@ and verifies them.</p>
 </div>
 <p>There is no publicly trusted code-signing certificate yet. That is the one step only the
 maintainer can do; everything else is in place.</p>
+<h3 id="hardware-token-vs-cloud-hsm-code-signing"><a class="header" href="#hardware-token-vs-cloud-hsm-code-signing">Hardware-token vs cloud-HSM code signing</a></h3>
+<p>Publicly trusted code-signing certificate authorities require private keys to be generated and
+kept inside FIPS-compliant hardware rather than exportable software files. Organisations choosing
+a signing backend typically compare two models:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Option</th><th>Operational model</th><th>Pros</th><th>Cons</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Hardware security token (USB HSM / smart card)</strong></td><td>Private key generated on a physical token held by the maintainer; signing runs on an operator-attended machine or offline ceremony</td><td>One-time hardware purchase, no recurring HSM hosting fee, physical possession required for every signature</td><td>Cannot run unattended on GitHub-hosted runners; requires manual signing or shipping artefacts to a maintainer workstation</td></tr>
+<tr><td><strong>Remote signing service / cloud HSM</strong></td><td>Private key generated inside a managed HSM; CI invokes the signing client through <code>PALISADE_SIGN_COMMAND</code> (<code>--signer cloud-hsm</code>) after environment approval</td><td>Works directly from GitHub-hosted runners with audit logs, role-based access control, and no private key material on the runner</td><td>Recurring monthly HSM and certificate-subscription fees plus cloud identity configuration</td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>Educational cost note:</strong> Palisade is a personal, educational project (ADR 0014). Both publicly
+trusted code-signing certificates on hardware tokens and managed cloud-HSM signing services carry
+ongoing commercial identity-verification and hosting costs (typically hundreds of dollars per year
+and up) that are out of scope for an unfunded educational repository. The release pipeline therefore
+keeps the signing interface pluggable (<code>test-ca</code> in CI dry runs, <code>pfx</code> for internal enterprise CAs,
+and <code>cloud-hsm</code> for managed HSMs) without bundling or requiring a paid subscription.</p>
+<h3 id="enterprise-and-kernel-mode-driver-signing"><a class="header" href="#enterprise-and-kernel-mode-driver-signing">Enterprise and kernel-mode driver signing</a></h3>
+<p>The optional kernel-mode driver (<code>palisade-driver</code>) is governed by stricter OS loader rules than
+user-mode executables and MSI packages:</p>
+<ul>
+<li><strong>Publicly distributed kernel drivers</strong> require an Extended Validation (EV) / hardware-backed
+code-signing identity enrolled in the OS hardware developer portal so the driver package can be
+countersigned via OS kernel-mode attestation signing or formal hardware certification testing.</li>
+<li><strong>Internal enterprise deployments</strong> can sign drivers with an internal enterprise CA whose root
+and code-signing policy are deployed to managed endpoints through OS code-integrity policy
+(SIPolicy), avoiding external submission for private fleets.</li>
+<li><strong>Development and CI testing</strong> uses isolated disposable VMs with test-signing enabled and a
+throwaway per-run test CA (<code>test-ca</code>), never installing test roots on production hosts.</li>
+</ul>
 <h3 id="what-the-maintainer-sets-up"><a class="header" href="#what-the-maintainer-sets-up">What the maintainer sets up</a></h3>
 <ol>
 <li>
@@ -468,9 +502,127 @@ job warns. After it is done, a missing key fails the release.</p>
 <p>This checks the signature and expiry, and the package the manifest names if it is in the same
 folder. Add <code>--require-all</code> to fail if the package is missing. With several <code>--key</code> files,
 <code>--threshold</code> sets how many must have signed.</p>
-<p>The full TUF-style chain (offline root with a 2-of-3 threshold, targets, snapshot and a
-scheduled timestamp role), root rotation, publishing the update root and its pointer in trust
-sets, and pinning the Authenticode publisher in the agent are later #226 work.</p>
+<h3 id="tuf-update-metadata-chain-and-air-gapped-bundles"><a class="header" href="#tuf-update-metadata-chain-and-air-gapped-bundles">TUF update metadata chain and air-gapped bundles</a></h3>
+<p>In addition to the single-file release manifests above, <code>palisade_proto::update::tuf</code> and
+<code>palisade-cli</code> implement the full four-role TUF-style update metadata chain
+(<a href="adr/0020-tuf-update-metadata-and-release-signing.html">ADR 0020</a>, #226):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Role</th><th>Signing model</th><th>Lifetime</th><th>What it protects</th></tr>
+</thead>
+<tbody>
+<tr><td><code>root</code></td><td>Offline threshold (default 2-of-3 maintainer keys, ECDSA P-384 or Ed25519)</td><td>Long-lived (e.g. 1 year)</td><td>Delegates keys/thresholds for all four roles and carries optional Authenticode publisher SPKI pins; rotates consecutively (<code>v1 -&gt; v2 -&gt; ...</code>) requiring both old and new root thresholds</td></tr>
+<tr><td><code>targets</code></td><td>Release targets key(s)</td><td>Medium (e.g. 30 days)</td><td>Lists artefact name, exact length, SHA-256, SHA-512, version, platform (<code>windows-x64</code>, <code>windows-arm64</code>), channel (<code>stable</code>, <code>beta</code>, <code>canary</code>), <code>min_from_version</code>, and optional <code>allow_downgrade</code></td></tr>
+<tr><td><code>snapshot</code></td><td>Snapshot key(s)</td><td>Short/medium (e.g. 14 days)</td><td>Pins exact <code>targets</code> version, length, and SHA-256 (mix-and-match protection)</td></tr>
+<tr><td><code>timestamp</code></td><td>Online timestamp key</td><td>Short-lived (default 7 days)</td><td>Pins exact <code>snapshot</code> version, length, and SHA-256 (freeze protection); expiry refuses updates while enforcement continues and raises <code>update.metadata_stale</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>Every role enforces a strict per-role byte cap before JSON parsing (endless-data protection),
+monotonic version numbers and equivocation checks across all four roles (rollback protection), and
+role-separated signing prefixes under <code>Domain::Update</code>. Downgrades require <strong>both</strong>
+<code>allow_downgrade: true</code> in the signed <code>targets</code> entry and a verified <code>#222</code> unlock token carrying
+<code>Operation::Downgrade</code>.</p>
+<p>To initialize, refresh, verify, or export an air-gapped TUF bundle for an untrusted mirror or
+relay:</p>
+<pre><code class="language-sh"># Generate keys (ECDSA P-384 default, or --algorithm ed25519)
+pal update keygen --private root-1.b64 --public root-1.pem
+
+# Initialize a TUF repository with 2-of-3 root keys and an Authenticode publisher SPKI pin
+pal update tuf-init --out tuf-repo --packages-dir dist --version 0.2.0 \
+  --root-threshold 2 --root-key root-1.b64 --root-key root-2.b64 --root-key root-3.b64 \
+  --targets-key targets.b64 --snapshot-key snapshot.b64 --timestamp-key timestamp.b64 \
+  --publisher-spki &lt;64-hex-spki-sha256&gt;
+
+# Refresh the short-lived 7-day timestamp role (reads PALISADE_TUF_TIMESTAMP_KEY from env)
+pal update tuf-refresh tuf-repo --expires-days 7
+
+# Verify the repository chain and target artefacts against an independently trusted root
+pal update tuf-verify tuf-repo --trusted-root 1.root.json --require-all
+
+# Export a verified bundle for an untrusted air-gapped mirror or relay
+pal update bundle export --repo tuf-repo --trusted-root 1.root.json \
+  --out airgap-bundle --channel stable --require-all
+</code></pre>
+<p><code>.github/workflows/update-metadata.yml</code> runs daily on <code>ubuntu-latest</code> to re-verify the latest
+published release's SLSA provenance and CycloneDX SBOM attestations, and optionally refreshes the
+short-lived TUF <code>timestamp.json</code> role when <code>TUF_TIMESTAMP_REFRESH_ENABLED=true</code> is configured in
+the <code>release-signing</code> environment.</p>
+<h3 id="stage-releases-on-the-development-server"><a class="header" href="#stage-releases-on-the-development-server">Stage releases on the development server</a></h3>
+<p>Run <code>palisade-server dev-server DIR --update-source updates.toml</code> to exercise
+rollout creation and mTLS downloads with signed release files. Keep the TOML
+under operator control. Set the root version and digest from the trusted update
+root pointer and the manifest digest from verified release checksums. Paths
+resolve relative to the TOML file.</p>
+<pre><code class="language-toml">root = "update-root.json"
+root_version = 1
+root_sha256 = "&lt;64 hex digits&gt;"
+
+[[release]]
+manifest = "palisade-0.2.0-x64-update.json"
+manifest_sha256 = "&lt;64 hex digits&gt;"
+package = "Palisade-0.2.0-x64.msi"
+</code></pre>
+<p>Add one <code>[[release]]</code> per staged package, including the last known-good release.
+At startup the server verifies the root and publishes its pointer in the signed
+development trust set. An invalid root stops startup. Each release must pass
+its manifest pin, signature threshold, validity window and package digests.
+A rejected entry logs <code>update.release_rejected</code>; the other verified releases
+remain available. Correct the files and restart to retry.</p>
+<p>Create a rollout with <code>POST /dev/v1/updates/rollouts</code>. Update-capable check-ins
+evaluate promotion for their tenant and architecture. After the soak, meeting
+the success threshold and resolving outstanding offers allows one ring to
+advance. Widening the eligible cohort requires fresh successes for the next
+promotion. A rollback report can halt the rollout during that same check-in.
+Restart with the same <code>DIR</code> to recover rollout decisions, soak start times,
+health counts, outstanding reservations, hourly quotas and device report
+history from <code>rollouts.sqlite3</code>. Each check-in commits its report and offer
+together. The server revalidates release files on startup. An existing rollout
+can issue offers only for its original signed manifest.</p>
+<p>Development enrolments and the development CA still have process lifetime.
+Re-enrolling assigns a new device ID. History and reservations keep their
+original device IDs. A reservation with reported progress needs a terminal
+report from that identity to release its slot. The stock agent needs
+the Windows updater helper before it can advertise update capability.</p>
+<h3 id="verify-candidate-package-refusal"><a class="header" href="#verify-candidate-package-refusal">Verify candidate package refusal</a></h3>
+<p>With an update source configured, the agent sends a pending failure on its
+next authenticated check-in. Look for the server's JSON event
+<code>agent.update_report</code> with <code>state=Failed</code>. Its fields identify the enrolled
+tenant and device, target version, matched rollout and scrubbed failure reason.
+On the development admin listener, <code>GET /dev/v1/updates/devices/{id}/history</code>
+returns the device's recorded reason and time. That history survives a server
+restart with the same rollout database.</p>
+<p>Run the portable trial on macOS or Linux with the disposable signed installer fixtures.</p>
+<pre><code class="language-sh">cargo build --locked -p palisade-server --bin palisade-server --example vm_update_source
+cargo test --locked -p palisade-agent --lib enrolled_candidate_verification_failure_reaches_operator -- --ignored
+</code></pre>
+<p>The first trial signs the release manifest over an MSI with a changed cabinet
+stream. Package hashes match and the agent reports
+<code>update MSI Authenticode signature invalid: no valid primary signature</code>.
+The second resumes an intact release from a changed partial download and
+reports <code>downloaded package failed digest verification</code>. Both trials check
+staging cleanup and zero installer calls. Each reopens the enrolled client,
+replays the pending failure with a competing rollout present, then verifies
+that a fresh attempt on that rollout records its own failure. The native
+Windows trust and installer paths require a Windows guest.</p>
+<h3 id="deliver-approved-recovery-grants-in-production"><a class="header" href="#deliver-approved-recovery-grants-in-production">Deliver approved recovery grants in production</a></h3>
+<p>For <code>palisade-server serve</code>, apply PostgreSQL migration 0026 and configure the
+production enrolment CA, operator credentials, unlock signing key and stable
+32-byte <code>enrol.escrow_kek_file</code>. Set both paths below in the existing
+<code>[enrol]</code> section.</p>
+<pre><code class="language-toml">update_source_file = "/srv/palisade/updates/updates.toml"
+rollout_state_file = "/var/lib/palisade/rollouts.sqlite3"
+</code></pre>
+<p>The source uses the release format above. Its root must match the update root
+in the ceremony-signed trust set. Supply the rollout database containing the
+device's assignment and keep both approved releases available. Production
+rollout provisioning is separate from grant delivery.</p>
+<p>Retain the PostgreSQL data, rollout database, enrolment identities and escrow
+key across restarts. A retry with the same enrolled device certificate returns
+the original signed grant until expiry, revocation or recorded use. Revocation
+and recorded use remove its encrypted delivery copy. Previously issued
+memory-only approvals cannot be imported after their server process exits.</p>
 <h2 id="release-checklist"><a class="header" href="#release-checklist">Release checklist</a></h2>
 <h3 id="pre-flight"><a class="header" href="#pre-flight">Pre-flight</a></h3>
 <ol>
@@ -595,15 +747,43 @@ the <code>v0.2.0</code> tag on a GitHub-hosted runner, and prints the commit it 
 SBOM attestation the same way with <code>--predicate-type https://cyclonedx.org/bom</code>. Offline,
 download the bundle once with <code>gh attestation download</code> and pass <code>--bundle</code> and
 <code>--custom-trusted-root</code> (from <code>gh attestation trusted-root</code>).</p>
-<p>These checks are in addition to the checksum signature (<a href="#checksum-signing-key">above</a>) and the
-Authenticode signature. <code>pal verify</code>, which will run all of them, is later work in #226.</p>
+<h4 id="offline-verification-of-a-release-msi"><a class="header" href="#offline-verification-of-a-release-msi">Offline verification of a release MSI</a></h4>
+<p>On a connected machine, download the MSI's attestations with
+<code>gh attestation download Palisade-0.2.0-x64.msi --repo jusso-dev/palisade</code>. Keep both
+predicate types in the resulting JSONL file. Obtain the update-signing public key from a
+trusted source and obtain the Sigstore trust roots independently with
+<code>gh attestation trusted-root &gt; trusted-root.jsonl</code>. Trusting a root supplied by the
+package distributor alone would let that distributor choose the signer.</p>
+<p>On the offline machine, put the MSI, <code>palisade-0.2.0-x64-update.json</code> and
+<code>palisade-0.2.0-x64.cdx.json</code> together under their original release names. With a
+local GitHub CLI supporting the offline flags above, run:</p>
+<pre><code class="language-sh">pal verify Palisade-0.2.0-x64.msi --key update-signing.pem \
+  --publisher-spki &lt;64-hex-spki-sha256&gt; \
+  --bundle package.jsonl --trusted-root trusted-root.jsonl
+</code></pre>
+<p>Alternatively, verify against a local TUF repository or air-gapped bundle instead of <code>--key</code>:</p>
+<pre><code class="language-sh">pal verify Palisade-0.2.0-x64.msi --tuf-repo airgap-bundle --tuf-root 1.root.json \
+  --bundle package.jsonl --trusted-root trusted-root.jsonl
+</code></pre>
+<p>Here <code>package.jsonl</code> is the downloaded attestation file. Repeat <code>--key</code> and set
+<code>--threshold N</code> for multiple trusted update signers, or pass <code>--tuf-repo</code> and <code>--tuf-root</code> to
+verify the full four-role TUF chain (including chained root rotations). Repeat <code>--publisher-spki</code>
+to pin the expected Authenticode leaf or intermediate certificate SPKI SHA-256 (pins declared in
+verified TUF root or target metadata are also enforced automatically). The command checks the
+signed metadata's time window against the local clock, package name, size, SHA-256, SHA-512, and
+(when pins are supplied) the Authenticode signature and verified leaf/intermediate certificate
+SPKI. It requires signed SLSA provenance covering the exact MSI and SBOM bytes, and compares the
+local SBOM with the signed CycloneDX predicate for that MSI. Both attestations must come from this
+repository's release workflow on the version tag and a GitHub-hosted runner. A missing file or
+failed check exits non-zero. Add <code>--json</code> for machine-readable results.</p>
+<p>Verify OS trust-store revocation and RFC 3161 timestamps on Windows as part of host verification,
+and verify the detached checksum signature as described under
+<a href="#checksum-signing-key">Checksum signing key</a>.</p>
 <h2 id="not-covered-here"><a class="header" href="#not-covered-here">Not covered here</a></h2>
 <ul>
-<li>The full TUF role chain for update metadata, <code>pal verify</code>, publisher pinning in the agent,
-and a nightly re-check of the last release's attestations: #226.</li>
 <li>Signing the server's container image: #18.</li>
 <li>Installing a release on clean VMs as part of the release: #26.</li>
-<li>Driver catalog signing: #8.</li>
+<li>Driver catalog signing automation: #8.</li>
 </ul>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/releasing.md"><code>docs/releasing.md</code></a> on GitHub.</small></p>

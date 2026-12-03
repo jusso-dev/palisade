@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SOFTWARE_REFRESH_INTERVAL"],"fn":["collect_from_registry","unpack_msi_guid"],"struct":["RegistrySoftwareReader","SoftwareInventory"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["limits"],"struct":["ModeOptions","ModeTimeBox"]};
+window.SIDEBAR_ITEMS = {"enum":["ImplicitBaselineOnEnforce"],"mod":["limits"],"struct":["ModeOptions","ModeTimeBox"]};

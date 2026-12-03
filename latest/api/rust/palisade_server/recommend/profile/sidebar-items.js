@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ScheduleCadence","VersionFloorPolicy","WildcardPreference"],"struct":["GroupProfile","PrevalenceHint","Schedule","ScoringWeights"]};

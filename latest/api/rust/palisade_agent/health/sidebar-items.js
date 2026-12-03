@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["SNAPSHOT_FILE"],"fn":["agent_status","check_status","data_dir","detail","policy_facts","protection","read_snapshot","write_snapshot"],"mod":["subsystem"],"struct":["PolicyFacts","Snapshot"],"type":["HealthSource"]};
+window.SIDEBAR_ITEMS = {"constant":["SNAPSHOT_FILE"],"fn":["agent_status","check_status","data_dir","detail","policy_facts","protection","read_snapshot","write_snapshot"],"mod":["selftest","subsystem"],"struct":["PolicyFacts","Snapshot"],"type":["HealthSource"]};

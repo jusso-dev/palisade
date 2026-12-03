@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-5120532b.js"></script>
+        <script src="../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -297,18 +297,24 @@ fc /b a\palisade-0.1.0-x64\pal.exe b\palisade-0.1.0-x64\pal.exe
 package is a stretch goal.</p>
 <h2 id="installer-package"><a class="header" href="#installer-package">Installer package</a></h2>
 <p>The package is built from <code>packaging/wix/</code> with WiX and uses only standard Windows Installer 5
-tables: no WiX extension and no custom action code. The custom actions set properties, and the
-others run programs: the operating system's service-control tool, <code>sc.exe</code>, to set each service's
-recovery actions and failure-actions flag (the installer's own failure-actions table opens the
-service without the right a restart action needs and fails with access denied), and the
-installed agent, to store the enrolment token (<a href="#enrolment-token">Enrolment token</a>). They run
-deferred, as SYSTEM.</p>
+tables. Upgrades and repairs use the Windows JScript engine to filter the old service
+environment before MSI removes it. MSI writes the six supported transport and store settings
+to the protected agent registry key during the install transaction. For a custom store,
+the installer gives the installed agent that directory when redeeming the signed upgrade
+or downgrade grant.</p>
+<p>Deferred actions run <code>sc.exe</code> as SYSTEM to set service recovery actions and the failure-actions
+flag. The installer's failure-actions table opens the service without the right required for a
+restart action. The installer also runs the installed agent as SYSTEM to protect the enrolment
+token. <a href="#enrolment-token">Enrolment token</a></p>
 <ul>
-<li><strong>Per machine only.</strong> Files go to <code>%ProgramFiles%\Palisade\</code>.</li>
+<li><strong>Per machine only.</strong> Files go to <code>%ProgramFiles%\Palisade\</code> unless <code>ALLOWCUSTOMDIR=1</code> and
+<code>INSTALLDIR</code> are passed (in which case the installer applies the same hardened SYSTEM and
+Administrators ACL to the custom directory).</li>
 <li><strong>Upgrades.</strong> One upgrade code per architecture (<code>xtask/src/dist/msi.rs</code>) and a new product
 code every build. Installing a newer package replaces the older one in place, inside the same
-transaction, so a failed upgrade rolls back to the old version; installing an older one is
-refused with a message. Packages of the same version replace each other, so
+transaction, so a failed upgrade rolls back to the old version. Operator downgrades require
+<code>ALLOWDOWNGRADE=1</code> and a verified signed downgrade <code>UNLOCK_TOKEN</code>. The detached
+updater uses a signed grant scoped to the device, transaction, and both packages. Packages of the same version replace each other, so
 snapshot builds of <code>main</code> can be installed in turn. The service is stopped before files change
 and started again afterwards.</li>
 <li><strong>Service.</strong> <code>PalisadeAgent</code> ("Palisade Agent"), started automatically, without a delayed
@@ -327,7 +333,8 @@ and Administrators have full control and nobody else has access, even if a user 
 the folders before the install (CI tests that case).
 Hardening is extended in #18. The agent's own files there are not the package's, so upgrades,
 repairs and removal leave them alone.</li>
-<li><strong>Settings.</strong> The properties below, except the two hidden ones, are written to
+<li><strong>Settings.</strong> The properties below, except the five hidden ones (<code>ENROLL_TOKEN</code>, <code>PROXYUSER</code>,
+<code>PROXYPASS</code>, <code>UNLOCK_TOKEN</code>, <code>ALLOW_UNINSTALL</code>), are written to
 <code>HKLM\SOFTWARE\Palisade\Agent</code>, readable by SYSTEM and Administrators only, for the agent's
 enrolment bootstrap (#57). An upgrade or repair keeps their earlier values unless they are given
 again. The earlier values are read in the elevated part of the install only: the user-interface
@@ -341,16 +348,22 @@ each stored setting) are re-evaluated on a repair or reinstall, so
 <li><strong>CLI.</strong> <code>pal.exe</code> is installed next to the agent. <code>ADD_TO_PATH=1</code> adds the folder to the
 system <code>PATH</code>.</li>
 <li><strong>Logging.</strong> Windows Installer records every install, upgrade and removal in the Windows
-Application log (source <code>MsiInstaller</code>). <code>msiexec /l*v &lt;file&gt;</code> writes a full log.</li>
+Application log (source <code>MsiInstaller</code>), and the package enables automatic verbose logging via
+<code>MsiLogging=voicewarmup</code> (without the extra-debug <code>x</code> flag so hidden properties stay masked)
+when <code>/l*v</code> is omitted. Deployment scripts and enterprise rollouts should pass
+<code>/l*v "%WINDIR%\Temp\PalisadeAgentInstall.log"</code> for a predictable per-machine log path (see
+<a href="deployment.html">deployment.md</a>).</li>
 <li><strong>Licence dialog.</strong> An interactive first install shows the educational-project notice and the
 licence; a silent install (<code>/qn</code>) shows nothing. The dialogs are written out in
 <code>packaging/wix/UI.wxs</code> instead of using a WiX UI extension, whose print button needs a native
 custom action.</li>
 </ul>
 <h3 id="properties"><a class="header" href="#properties">Properties</a></h3>
-<p>All are optional. <code>SERVER_URL</code> must start with <code>https://</code>, and <code>MODE</code> must be one of the values
-below; otherwise the install, or a repair or reinstall that passes them, is refused before
-anything changes. Removal never checks them, so a damaged stored value cannot block it.</p>
+<p>All are optional. <code>SERVER_URL</code> must start with <code>https://</code>, <code>MODE</code> / <code>INITIALMODE</code> /
+<code>TELEMETRYLEVEL</code> / <code>LOGLEVEL</code> must match their accepted values, and <code>INSTALLDIR</code> is refused unless
+<code>ALLOWCUSTOMDIR=1</code> is also given; otherwise the install, or a repair or reinstall that passes them,
+is refused before anything changes. Removal never checks them, so a damaged stored value cannot
+block it.</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -358,26 +371,42 @@ anything changes. Removal never checks them, so a damaged stored value cannot bl
 </thead>
 <tbody>
 <tr><td><code>SERVER_URL</code></td><td>HTTPS base URL of the management server</td></tr>
-<tr><td><code>ENROLL_TOKEN</code></td><td>Enrolment token. Hidden: never written to installer logs or the registry; stored protected for the agent (<a href="#enrolment-token">Enrolment token</a>)</td></tr>
+<tr><td><code>ENROLL_TOKEN</code></td><td>Enrolment token. Hidden: never written to installer logs or the registry; stored DPAPI-protected for the agent (<a href="#enrolment-token">Enrolment token</a>)</td></tr>
 <tr><td><code>GROUP_KEY</code></td><td>Policy group to join at enrolment</td></tr>
-<tr><td><code>PROXY</code></td><td>Proxy for agent traffic</td></tr>
+<tr><td><code>PROXY</code></td><td>Proxy for agent traffic (<code>none</code>, <code>system</code>, <code>pac:&lt;url&gt;</code>, or <code>http://host:port</code>)</td></tr>
+<tr><td><code>PROXYUSER</code></td><td>Proxy username. Hidden: never written to installer logs or the registry; stored DPAPI-protected with <code>PROXYPASS</code> in <code>proxy.auth.dpapi</code></td></tr>
+<tr><td><code>PROXYPASS</code></td><td>Proxy password. Hidden: never written to installer logs or the registry; stored DPAPI-protected in <code>proxy.auth.dpapi</code></td></tr>
 <tr><td><code>MODE</code></td><td>Initial mode: <code>audit</code> (default), <code>monitor</code>, <code>learning</code>, <code>enforce</code> or <code>disabled</code></td></tr>
+<tr><td><code>INITIALMODE</code></td><td>Initial enrolment mode behaviour: <code>audit</code> (default) or <code>inherit</code></td></tr>
 <tr><td><code>NO_TRAY</code></td><td><code>1</code>: do not start the notifier at sign-in</td></tr>
 <tr><td><code>SKIP_ENROLL</code></td><td><code>1</code>: offline install, no server</td></tr>
-<tr><td><code>UNLOCK_TOKEN</code></td><td>Break-glass unlock token from the server, needed to upgrade, repair or remove an enrolled agent (<a href="#stop-and-uninstall-protection">Stop and uninstall protection</a>). Hidden like the enrolment token</td></tr>
+<tr><td><code>GOLDENIMAGE</code></td><td><code>1</code>: prepare a golden-image template without enrolling (<code>--seal-image</code> runs at install time; clones enrol with distinct identities on first boot)</td></tr>
+<tr><td><code>KEEPDATA</code></td><td><code>1</code>: preserve <code>%ProgramData%\Palisade</code> on uninstall for diagnostics; otherwise authorised removal purges <code>%ProgramData%\Palisade</code> contents</td></tr>
+<tr><td><code>ALLOWDOWNGRADE</code></td><td>Operator downgrades require <code>1</code> and a signed downgrade <code>UNLOCK_TOKEN</code>. Installed automatic recovery requires the transaction-scoped approval and the verified cached package.</td></tr>
+<tr><td><code>CONFIGFILE</code></td><td>Path to a signature-verified bootstrap <code>agent.toml</code> envelope (<code>Domain::BootstrapConfig</code>); secrets are stripped into DPAPI files and any bundled offline policy is activated before service startup</td></tr>
+<tr><td><code>POLICY_BUNDLE</code></td><td>Path to a signed offline policy bundle activated into the local policy cache before service startup (for air-gapped immediate enforcement)</td></tr>
+<tr><td><code>TAGS</code></td><td>Comma-separated <code>key=value</code> device tags</td></tr>
+<tr><td><code>RELAYS</code></td><td>Ordered comma-separated list of <code>https://</code> relay URLs</td></tr>
+<tr><td><code>TELEMETRYLEVEL</code></td><td>Telemetry upload level beyond policy requirements: <code>full</code>, <code>standard</code> (default) or <code>minimal</code></td></tr>
+<tr><td><code>LOGLEVEL</code></td><td>Initial log level: <code>error</code>, <code>warn</code>, <code>info</code>, <code>debug</code> or <code>trace</code></td></tr>
+<tr><td><code>ALLOWCUSTOMDIR</code></td><td><code>1</code>: allow overriding the install directory with <code>INSTALLDIR</code> (hardened SYSTEM/Administrators ACL is enforced on the custom directory)</td></tr>
+<tr><td><code>INSTALLDIR</code></td><td>Custom installation directory; refused unless <code>ALLOWCUSTOMDIR=1</code></td></tr>
+<tr><td><code>UNLOCK_TOKEN</code></td><td>Break-glass unlock token from the server, needed to upgrade, downgrade, repair or remove an enrolled agent (<a href="#stop-and-uninstall-protection">Stop and uninstall protection</a>). Hidden like the enrolment token</td></tr>
 <tr><td><code>ALLOW_UNINSTALL</code></td><td>Another name for <code>UNLOCK_TOKEN</code>. Hidden</td></tr>
 <tr><td><code>ADD_TO_PATH</code></td><td><code>1</code>: add the install folder (and <code>pal.exe</code>) to the system <code>PATH</code></td></tr>
 </tbody>
 </table>
 </div>
-<pre><code class="language-bat">msiexec /i Palisade-0.1.0-arm64.msi /qn SERVER_URL=https://palisade.example ENROLL_TOKEN=... GROUP_KEY=lab
-msiexec /i Palisade-0.1.0-x64.msi /qn SKIP_ENROLL=1 MODE=audit
-msiexec /x Palisade-0.1.0-x64.msi /qn
+<pre><code class="language-bat">msiexec /i Palisade-0.1.0-arm64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" SERVER_URL=https://palisade.example ENROLL_TOKEN=... GROUP_KEY=lab
+msiexec /i Palisade-0.1.0-x64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" SKIP_ENROLL=1 CONFIGFILE=C:\deploy\agent.signed.toml POLICY_BUNDLE=C:\deploy\baseline.bundle
+msiexec /x Palisade-0.1.0-x64.msi /qn /norestart /l*v "%WINDIR%\Temp\PalisadeAgentInstall.log" UNLOCK_TOKEN=... KEEPDATA=1
 </code></pre>
-<p><code>ENROLL_TOKEN</code>, <code>UNLOCK_TOKEN</code> and <code>ALLOW_UNINSTALL</code> are hidden properties (<code>MsiHiddenProperties</code>), so the
-installer does not log their values. One exception is outside the package's control: when the
-machine's installer logging policy is set to its most verbose debug level, Windows Installer writes
-command-line properties to the log regardless.</p>
+<p><code>ENROLL_TOKEN</code>, <code>PROXYUSER</code>, <code>PROXYPASS</code>, <code>UNLOCK_TOKEN</code> and <code>ALLOW_UNINSTALL</code> are hidden
+properties (<code>MsiHiddenProperties</code>), so the installer does not log their values. One exception is
+outside the package's control: when the machine's installer logging policy is set to its most
+verbose debug level (<code>x</code>), Windows Installer writes command-line properties to the log regardless.</p>
+<p>For Group Policy transforms (MST), MDM line-of-business deployment, detection scripts, and
+post-install verification scripts, see <a href="deployment.html">deployment.md</a>.</p>
 <h3 id="stop-and-uninstall-protection"><a class="header" href="#stop-and-uninstall-protection">Stop and uninstall protection</a></h3>
 <p>Once the device has enrolled, the agent stops offering <code>STOP</code> to the service control manager
 (#220, #222). Neither an administrator (<code>sc stop</code>, the Services console) nor the installer can stop
@@ -436,10 +465,11 @@ logged; the token itself is never logged.</p>
 Set-Content -NoNewline -Encoding ascii "$env:ProgramData\Palisade\enroll.token" $token
 Restart-Service PalisadeAgent
 </code></pre>
-<p>An upgrade or repair keeps a stored token not used yet. Removal leaves it in the SYSTEM-only data
-folder with the agent's other state; removing data on uninstall belongs to #222. CI checks that a
-random token is in none of the verbose logs, is stored, opens with the machine's data protection to
-the same value, and has the folder's ACL.</p>
+<p>An upgrade or repair keeps a stored token not used yet. During an authorised removal, the installer
+runs <code>palisade-agent --deregister-uninstall</code> (best-effort authenticated deregistration notice to the
+server when online, never blocking offline removal) and purges <code>%ProgramData%\Palisade</code> contents
+unless <code>KEEPDATA=1</code> is passed. CI checks that a random token is in none of the verbose logs, is
+stored, opens with the machine's data protection to the same value, and has the folder's ACL.</p>
 <h2 id="platforms"><a class="header" href="#platforms">Platforms</a></h2>
 <p>How the agent and the package behave on each kind of Windows (#68). The agent reads its platform
 profile at every start (<code>palisade_agent::profile</code>) and logs it; enforcement is never relaxed by it.</p>
@@ -460,6 +490,136 @@ profile at every start (<code>palisade_agent::profile</code>) and logs it; enfor
 </div>
 <p>A fact that cannot be read is logged and never switches a feature off: an unknown product type is a
 <code>Workstation</code> with a desktop.</p>
+<h3 id="server-role-detection"><a class="header" href="#server-role-detection">Server role detection</a></h3>
+<p>On Windows Server hosts, the agent detects installed server roles through <code>ServerRoleDetector</code>
+(<code>palisade_agent::profile::roles</code>) using read-only registry and service queries and reports them in
+enrolment <code>DeviceFacts.server_roles</code> and check-in <code>CheckIn.server_roles</code> so administrators can
+target role-specific policies and performance exclusions:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Role</th><th>Wire value</th><th>Detected from (<code>HKLM</code>)</th></tr>
+</thead>
+<tbody>
+<tr><td>IIS</td><td><code>iis</code></td><td><code>W3SVC</code> service enabled or <code>InetStp</code> installed</td></tr>
+<tr><td>SQL Server</td><td><code>sql_server</code></td><td><code>MSSQLSERVER</code> service enabled or <code>SQL Server\Instance Names\SQL</code> key present</td></tr>
+<tr><td>Hyper-V</td><td><code>hyper_v</code></td><td><code>vmms</code> service enabled</td></tr>
+<tr><td>File Server</td><td><code>file_server</code></td><td><code>LanmanServer</code> service enabled on Server editions (or <code>SRMSVC</code> / <code>DFSR</code>)</td></tr>
+<tr><td>Remote Desktop Services</td><td><code>rds</code></td><td><code>TermServLicensing</code>, <code>Tssdis</code>, or <code>TSAppCompat = 1</code></td></tr>
+<tr><td>DNS Server</td><td><code>dns</code></td><td><code>DNS</code> service enabled</td></tr>
+<tr><td>DHCP Server</td><td><code>dhcp</code></td><td><code>DHCPServer</code> service enabled</td></tr>
+<tr><td>Domain Controller</td><td><code>domain_controller</code></td><td><code>ProductType = LanmanNT</code> or <code>NTDS</code> service enabled</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="domain-controllers-sysvol-netlogon-and-default-exclusions"><a class="header" href="#domain-controllers-sysvol-netlogon-and-default-exclusions">Domain controllers (SYSVOL, NETLOGON and default exclusions)</a></h3>
+<p>Domain Controllers require special care for both Active Directory performance and script security:</p>
+<ul>
+<li><strong>SYSVOL and NETLOGON logon scripts.</strong> Never blanket-allow <code>SYSVOL</code> or <code>NETLOGON</code> by local or
+UNC path, and never add execution exclusions for them. Run the Domain Controller in learning mode
+(E05) to inventory legitimate logon scripts, then pin those scripts by content hash (<code>hash.sha256</code>)
+or internal code-signing certificate (<code>signer.publisher</code> / <code>signer.spki_sha256</code>).</li>
+<li><strong>Default performance exclusions.</strong> <code>palisade_policy::model::preset::domain_controller_exclusions</code>
+provides a validated <code>PerfExclusions</code> preset for the Active Directory database directory
+(<code>NTDS</code>), <code>ntds.dit</code>, and the DFSR <code>SYSVOL\staging</code> directory. Place <code>NTDS</code> and <code>SYSVOL</code> staging
+on a dedicated data volume (for example <code>D:\AD\NTDS</code> and <code>D:\AD\SYSVOL\staging</code>) rather than
+under <code>%SystemRoot%</code>, because Palisade rejects performance exclusions that target <code>%SystemRoot%</code>.
+Performance exclusions suppress file-access hashing churn and static inventory walks only; they
+never bypass execution control.</li>
+</ul>
+<pre><code class="language-yaml"># yaml-language-server: $schema=https://raw.githubusercontent.com/jusso-dev/palisade/main/schemas/policy/v1.json
+#
+# Domain Controller baseline (#68): recommended performance exclusions for
+# dedicated Active Directory database and SYSVOL staging paths, plus
+# hash/signer-pinned logon scripts. Never blanket path-allow SYSVOL or
+# NETLOGON, and never exclude them from execution control.
+schema_version: "1.0.0"
+policy:
+  id: 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e90
+  name: Domain controller baseline
+  description: Application control baseline and performance exclusions for Active Directory Domain Controllers.
+  revision: 1
+  precedence_model: deny_wins
+  mode: enforce
+  settings:
+    script_control: enforce
+    dll_control: enforce
+    driver_control: enforce
+    inventory:
+      scan_cluster_shared_volumes: false
+  # Place NTDS and SYSVOL staging on a dedicated data volume rather than
+  # under %SystemRoot%; Palisade rejects exclusions targeting %SystemRoot%.
+  # These exclusions reduce background I/O scanning only and never bypass
+  # execution control.
+  exclusions:
+    inventory_exclusions:
+      - pattern: 'D:\AD\NTDS'
+        owner: ad-ops@example.com
+        reason: Skip static inventory walks over live NTDS database files (dedicated data volume)
+        created_at: "2026-01-01T00:00:00Z"
+        expires_at: "2027-01-01T00:00:00Z"
+      - pattern: 'D:\AD\SYSVOL\staging'
+        owner: ad-ops@example.com
+        reason: Skip transient DFSR staging churn during inventory scans (dedicated data volume)
+        created_at: "2026-01-01T00:00:00Z"
+        expires_at: "2027-01-01T00:00:00Z"
+    hash_skip_paths:
+      - pattern: 'D:\AD\NTDS'
+        owner: ad-ops@example.com
+        reason: Active Directory database files (non-executable data only; executables remain hashed)
+        created_at: "2026-01-01T00:00:00Z"
+        expires_at: "2027-01-01T00:00:00Z"
+  rule_sets:
+    - 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e91
+  metadata:
+    justification: Domain controller baseline with pinned logon scripts and NTDS/SYSVOL staging I/O exclusions.
+    ticket_ref: CHG-DC-001
+    tags: [e8, server, domain-controller]
+
+rule_sets:
+  - id: 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e91
+    name: Pinned Domain Controller logon scripts
+    kind: allowlist
+    rules:
+      # Discover SYSVOL/NETLOGON logon scripts in learning mode (E05) and pin
+      # them by content hash or code-signing publisher rather than by UNC path.
+      - id: 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e92
+        display_id: R-000101
+        name: Approved logon script by hash
+        object_types: [script.powershell]
+        match:
+          criterion:
+            field: hash.sha256
+            operator: equals
+            values:
+              - 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+        action: {type: allow}
+        metadata:
+          justification: Corporate logon script learned during E05 baseline and pinned by SHA-256 hash.
+          ticket_ref: CHG-DC-001
+      - id: 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e93
+        display_id: R-000102
+        name: Approved signed logon scripts
+        object_types: [script.powershell]
+        match:
+          criterion:
+            field: signer.publisher
+            operator: equals
+            values: [Example Enterprise IT]
+        action: {type: allow}
+        metadata:
+          justification: Internally code-signed corporate logon scripts pinned by signing certificate.
+          ticket_ref: CHG-DC-001
+</code></pre>
+<h3 id="hyper-v-cluster-shared-volumes"><a class="header" href="#hyper-v-cluster-shared-volumes">Hyper-V Cluster Shared Volumes</a></h3>
+<p>Cluster Shared Volumes (<code>CSVFS</code> volumes and <code>\ClusterStorage\...</code> mount points) are classified as
+<code>OtherFixed</code> even when mounted under <code>C:\ClusterStorage</code>. To avoid walking multi-terabyte virtual
+machine disk images, inventory scans exclude Cluster Shared Volumes by default. Hosts that store
+deployable software on a Cluster Shared Volume can opt in through either policy
+(<code>settings.inventory.scan_cluster_shared_volumes: true</code>) or local configuration:</p>
+<pre><code class="language-toml">[inventory]
+scan_cluster_shared_volumes = true
+</code></pre>
 <h3 id="golden-images-vdi-and-clones"><a class="header" href="#golden-images-vdi-and-clones">Golden images, VDI and clones</a></h3>
 <p>A device identity must never be shared by two machines. Before an image is generalised and
 captured:</p>
@@ -480,11 +640,36 @@ machine GUID. For an enrolled template, <code>image.template</code> retains its 
 Clones report that ID on their authenticated check-ins. The server records <code>vdi_clone</code> and links
 <code>template_id</code> only when both devices belong to the same tenant and group. Images sealed before
 enrolment report an unregistered template. Older servers ignore the optional header.</p>
-<p>At first boot the clone reads the inventory inherited on disk before local journal processing.
+<p>If first-boot provisioning runs <code>--enrol</code> before service startup, the registered clone retains
+<code>image.inventory-pending</code> after claiming its new identity. At service startup the clone reads
+the inventory inherited on disk before local journal processing.
 Its first authenticated inventory request supplies a SHA-256 digest of the baseline, including
 file paths, hashes and location facts. If the linked template has that complete inventory, the
 server copies it into the clone's new generation and the agent uploads only local differences.
 If either side lacks an exact baseline, the agent sends a fresh full inventory.</p>
+<p>On fresh enrolment, a clone of a registered template requests the current group policy
+with the <code>Palisade-Enrol-Policy: 1</code> header. The pinned TLS reply carries the version and
+SHA-256 of the canonical payload published for the tenant and group assigned by the
+registration code. Older clients receive their original response shape.</p>
+<p>The clone checks the image's signed <code>active</code> bundle against that reference, the issued
+identity's tenant and group, and the policy-signing keys in its verified trust set. If the
+image holds a superseded or encrypted bundle, the clone requests the full policy over mTLS
+with its own device certificate. A publication change between enrolment and retrieval can
+leave neither candidate matching. A missing reference, including a reply from an older
+server, also leaves the new cache empty. In both cases the clone uses emergency policy
+until authenticated check-in delivers a usable policy.</p>
+<p>A matching bundle enters the normal activation path before enrolment finishes. Standalone
+<code>--enrol</code>, service startup and offline policy inspection use the clone's encrypted cache
+under <code>data/policy/devices/&lt;issued-device-id&gt;/</code>. Its record key, keyring and rollback
+records belong to that clone. Windows mirrors its rollback record in the <code>PolicyRecord-&lt;issued-device-id&gt;</code>
+registry value. Restart uses the existing records. Later check-ins can advance the floor.
+An already enrolled device keeps the cache selected by its stored identity.</p>
+<p>While online startup waits to attach the registered clone's cache, layered enforcement uses
+emergency policy. With <code>native_only</code>, the installed native policy enforces during that interval.</p>
+<p>Native qualification still requires five Windows guests generalised with Sysprep. Capture each
+guest's first pre-check-in allow and block, first reported group policy version and digest, and
+a restart that refuses an older signed version. Include a level-2 template and verify independent
+machine-scope DPAPI keys, the per-device HKLM mirror and the effective native enforcement mode.</p>
 <p>At every start the agent decides its identity state (<code>image::identity_state</code>):</p>
 <div class="table-wrapper">
 <table>
@@ -500,11 +685,46 @@ If either side lacks an exact baseline, the agent sends a fresh full inventory.<
 </tbody>
 </table>
 </div>
-<p>A non-persistent desktop that resets to the sealed image at every sign-out is a first-boot clone
-each time, and gets a new identity at each boot; stale-record clean-up and reuse by host name are
-the server's (#10, #223). The policy-driven VDI identity modes, logoff flush settings and
-further clone signals (SMBIOS UUID, machine SID) come with
-enrolment and the event pipeline.</p>
+<p>A non-persistent desktop that resets to the sealed image at every sign-out is detected via
+multi-signal clone detection (<code>palisade_agent::image::vdi::assess_clone</code>), which evaluates four
+independent signals and requires at least two before classifying a host as a clone (preventing
+false clones on single-signal hardware or domain changes while catching VDI platforms that preserve
+hostnames or machine SIDs):</p>
+<ol>
+<li>SMBIOS system UUID changed (<code>SmbiosUuidChanged</code>).</li>
+<li>Local machine domain SID changed (<code>MachineSidChanged</code>).</li>
+<li>Active Directory computer object GUID changed (<code>AdComputerGuidChanged</code>).</li>
+<li>Golden-image seal marker (<code>image.sealed</code>) is present (<code>SealFlagPresent</code>).</li>
+</ol>
+<p>Policy controls non-persistent VDI behaviour under <code>settings.vdi</code>:</p>
+<ul>
+<li><code>vdi.non_persistent</code>: marks the pool as non-persistent (also auto-detected from local OS VDI
+hints such as <code>MiniNT</code>, <code>VhdBoot</code>, or <code>RDVGuestAgent</code>).</li>
+<li><code>vdi.identity_mode</code>: selects server-side device-record handling — <code>per_clone</code> (default; each
+clone enrols a fresh record and stale records expire after <code>vdi.stale_after_hours</code>),
+<code>reuse_by_hostname</code>, or <code>reuse_by_persistent_id</code> (read from <code>HKLM\SOFTWARE\Palisade\Agent\VdiPersistentId</code>
+or <code>PALISADE_VDI_PERSISTENT_ID</code>).</li>
+<li><code>vdi.logoff_flush_timeout_secs</code>: bounds the flush-on-logoff deadline (<code>1..=10</code> seconds, default
+<code>10</code>). When Windows delivers a session logoff or terminate notification to a non-persistent VDI
+host, <code>EventPipeline</code> drains queued events, syncs the spool, and pumps uploads immediately up to
+this bound so audit records reach the server before VM teardown without stalling shutdown.</li>
+</ul>
+<h3 id="multi-session-hosts-and-logon-grace"><a class="header" href="#multi-session-hosts-and-logon-grace">Multi-session hosts and logon grace</a></h3>
+<p>On multi-session hosts (Remote Desktop Session Host and multi-session client editions), one agent
+service monitors every user session. Process and decision events carry each session's ID, user SID,
+<code>TerminalSessionKind</code>, and available <code>WTSClient*</code> client hostname, address, and build.</p>
+<p>To accommodate complex logon-script storms during initial multi-session rollouts, policy provides
+an optional <code>settings.logon_grace</code> block (disabled by default; policy validation emits a
+<code>LogonGraceEnabled</code> security warning whenever it is enabled):</p>
+<ul>
+<li><code>logon_grace.enabled</code>: defaults to <code>false</code>.</li>
+<li><code>logon_grace.max_duration_secs</code>: bounded grace window (<code>1..=300</code> seconds, default <code>60</code>).</li>
+<li><code>logon_grace.end_on_shell_start</code>: defaults to <code>true</code>, terminating the session's grace window as
+soon as <code>explorer.exe</code> launches in that session.</li>
+</ul>
+<p><code>logon_grace</code> applies strictly to the individual session that logged on, never affects concurrent
+sessions on the same host, only relaxes standard <code>enforce</code> decisions to <code>audit</code>, and <strong>never</strong>
+relaxes lockdown mode, mandatory rule sets, or <code>always_enforce</code> deny rules.</p>
 <h3 id="what-is-verified-where"><a class="header" href="#what-is-verified-where">What is verified where</a></h3>
 <div class="table-wrapper">
 <table>
@@ -514,7 +734,10 @@ enrolment and the event pipeline.</p>
 <tbody>
 <tr><td>Package install, upgrade, repair, removal, service, ACLs, token hand-over</td><td>CI <code>package</code> job, Windows x64 (<code>windows-latest</code>, a Server edition with a desktop) and Windows 11 ARM64 (<code>windows-11-arm</code>), natively</td></tr>
 <tr><td>Server Core 2022</td><td>The x64 package job runs the agent test executables, package smoke test and installed-agent harness in a process-isolated Server Core image. The package check verifies the guest build and absence of the notifier file and sign-in entry. If the container layer cannot establish a trusted volume for its file ACLs, the smoke test requires the MSI to roll back the filesystem token handoff and the installed agent to report the permission error. The installed-service harness then enrols through the service’s protected registry environment and verifies check-in and identity after upgrade.</td></tr>
-<tr><td>Profile detection, device class, seal and clone states</td><td>The mTLS suite enrols five simulated clones with distinct keys and device IDs. Each verifies the inherited signed group policy, allows and denies a test hash before its first check-in, and uploads two changes using under 1% of the 800-file template's HTTP inventory request bytes.</td></tr>
+<tr><td>Server role detection, DC presets, Hyper-V CSV (<code>OtherFixed</code>), multi-signal VDI clone detection, bounded flush-on-logoff, <code>logon_grace</code></td><td>Cross-platform unit and integration tests in <code>palisade-policy</code>, <code>palisade-proto</code>, and <code>palisade-agent</code> (<code>cargo test</code>).</td></tr>
+<tr><td>Multi-session RDS throughput and attribution</td><td><code>crates/palisade-agent/tests/multi_session_throughput.rs</code> replays 2,500 encoded process starts across 50 synthetic sessions at ≥500 starts/s. It checks emitted user and client fields against independently labelled processes, including classic ETW records with an unreadable token, and verifies policy outcomes and zero drops. Live WTS capture and the RDS CPU budget require a separate host run.</td></tr>
+<tr><td>Registered image, portable agent replay</td><td>Five simulated machine GUIDs enrol with distinct keys and device IDs. Each reopens a copy of the sealed SQLite inventory. With a shared test policy-record key, each allows and blocks the expected hashes under the signed group policy before its first HTTPS check-in. The template offer and two changes total less than 1% of the 800-file reference inventory body. With independent machine protectors, the installed cache setup refuses the inherited record key before check-in.</td></tr>
+<tr><td>Registered image, enrolled server transports</td><td>Five mTLS clients check in over gRPC, seed from the same registered template over HTTPS, and upload a modification and deletion per clone over gRPC. The listener measures the seed and delta bodies against a zstd-compressed reference built from 547 x64 corpus entries. Each stays below 1%. The server checks every final inventory against its own expected files.</td></tr>
 <tr><td>Install, enrolment with a server, check-in, upgrade keeping the identity, service and program-folder protection, removal</td><td>CI <code>package</code> job, after the smoke test: <code>cargo xtask vm hosted</code> (<a href="testing.html#windows-integration-harness">testing.md</a>)</td></tr>
 <tr><td>Domain controller, RDS and generalised VDI guests</td><td>The VM scenarios in #26 require Windows hosts for a 50-session RDS CPU measurement, sysprep and differencing VHD boot, and cache-key portability under machine-scope data protection.</td></tr>
 </tbody>
@@ -526,7 +749,7 @@ package twice, the second time with <code>--bump-patch</code>, and runs <code>pa
 the runner, which:</p>
 <ul>
 <li>checks the package tables: shared upgrade code, distinct product codes, both hidden
-properties, no PDBs, exactly the shipped executables, no custom action code, that the only
+properties, no PDBs, exactly the shipped executables, the service settings script, and that the remaining
 custom actions set properties, stop with an error, run <code>sc.exe</code> on the two services, or hand
 the token to the agent (deferred, as SYSTEM, hidden target), that the unelevated
 user-interface sequence never reads the settings key or defaults <code>MODE</code>, and that the old
@@ -596,8 +819,9 @@ hosted image and installing it exceeds job limits, and no other runner type is e
 <li>Testing on clean x64 and ARM64 virtual machines, including the notifier in a real user
 session: the VM harness (#26).</li>
 <li>Image signing, uninstall protection and further ACL hardening: #18.</li>
-<li>Enrolment itself: #223. The remaining installer properties of #57 (<code>CONFIGFILE</code>, tags, relays,
-golden-image mode and the others), and the group-specific bundles: #57.</li>
+<li>Enterprise deployment guide, Group Policy transforms (MST), MDM line-of-business packages,
+detection snippets, and verification scripts: <a href="deployment.html">deployment.md</a>.</li>
+<li>Server-generated group installer ZIP/EXE bootstrapper downloads: #10 / #57 follow-up.</li>
 </ul>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/packaging.md"><code>docs/packaging.md</code></a> on GitHub.</small></p>

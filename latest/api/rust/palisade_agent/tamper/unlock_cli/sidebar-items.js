@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MAX_TOKEN_TEXT"],"enum":["Outcome","UnlockError"],"fn":["enrolled_device","unlock"],"struct":["TokenText"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_TOKEN_TEXT"],"enum":["Outcome","UnlockError"],"fn":["enrolled_device","enrolled_device_with_secret","has_authorized_session","unlock","unlock_with_mechanism"],"struct":["TokenText"]};

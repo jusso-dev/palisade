@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CERT_WARN_LEAD_SECS","DAILY_SELFTEST_INTERVAL","EXIT_FAIL","EXIT_OK","EXIT_WARN"],"fn":["check_certificate_der","evaluate_policy_vectors","run"],"struct":["CheckOutcome","LocalSelftestProbe","SelftestEntry","SelftestReport"],"trait":["SelftestProbe"],"type":["LiveCheckHook"]};

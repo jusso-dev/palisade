@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MAX_ETW_SESSIONS","DEFAULT_WARN_HEADROOM"],"enum":["EtwInteropStatus"],"fn":["platform_etw_probe"],"struct":["EtwSessionSnapshot","NoEtwSessionProbe"],"trait":["EtwSessionProbe"]};

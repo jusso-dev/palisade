@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["TICK_INTERVAL"],"enum":["ModeCause"],"struct":["LogModeSink","ModeController","ModeEvent","ModeSubsystem","TrustedTime"],"trait":["ModeEventSink"]};
+window.SIDEBAR_ITEMS = {"constant":["TICK_INTERVAL"],"enum":["ModeCause"],"struct":["LogModeSink","ModeController","ModeEvent","ModeSubsystem","TrustedTime"],"trait":["ModeEventSink"],"type":["BaselineCandidateSource"]};

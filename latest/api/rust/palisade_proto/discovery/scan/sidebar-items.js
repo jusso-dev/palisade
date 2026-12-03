@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["SCAN_SCHEMA"],"fn":["import"],"struct":["Scan","ScanDevice"]};
+window.SIDEBAR_ITEMS = {"constant":["SCAN_SCHEMA"],"fn":["import","import_with_key"],"mod":["archive"],"struct":["Scan","ScanDevice","ScanWritablePath"]};

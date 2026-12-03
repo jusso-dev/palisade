@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["LOCK_FILE","MAX_NOTICES","MAX_REDEEMED","STATE_FILE","STATE_PURPOSE"],"enum":["NoticeKind","StateError"],"struct":["Notice","OpenSession","Redeemed","State","StateStore"]};
+window.SIDEBAR_ITEMS = {"constant":["LOCK_FILE","MAX_LOCKOUT_FAILURES","MAX_NOTICES","MAX_PENDING_ACKS","MAX_REDEEMED","STATE_FILE","STATE_PURPOSE"],"enum":["NoticeKind","RecoveryRedemption","StateError"],"struct":["DailyUse","DeviceRelease","JournalRecovery","Notice","OpenSession","PersistedLockout","Redeemed","State","StateStore"]};

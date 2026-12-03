@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../../../../../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../toc-5120532b.js"></script>
+        <script src="../../../../../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -194,15 +194,18 @@
 Usage: palisade-server [OPTIONS] &lt;COMMAND&gt;
 
 Commands:
-  serve          Run the server until SIGTERM or Ctrl-C
-  check-config   Validate the configuration, the TLS files and the certificate names, then print the effective configuration (secrets redacted)
-  version        Print the version
-  catalogue      Compile or validate an offline catalogue source with the server's importer
-  inventory-top  Show the most prevalent files in completed inventories using the configured runtime database login
-  migrate        Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
-  dev-server     Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334)
-  dev-unlock     Development only: print a single-use break-glass unlock token (#222) for DEVICE, valid for an hour, signed with the unlock key a `dev-server` wrote to DIR. Its trust set lists that key
-  help           Print this message or the help of the given subcommand(s)
+  serve            Run the server until SIGTERM or Ctrl-C
+  check-config     Validate the configuration, the TLS files and the certificate names, then print the effective configuration (secrets redacted)
+  capture-folder   Build an offline application report from a folder in a signed pal scan
+  capture-install  Attribute files in signed packaging scans to an observed installer instance
+  version          Print the version
+  baseline         Transfer signed baseline JSON using the configured runtime database login
+  catalogue        Compile or validate an offline catalogue source with the server's importer
+  inventory-top    Show the most prevalent files in completed inventories using the configured runtime database login
+  migrate          Manage the database schema. Uses the `[database.migration]` login (the schema owner) for `up`, and either login for the others
+  dev-server       Development only: generate a throwaway CA and TLS files in DIR, then serve enrolment (admin listener), check-in and event upload (agent listener) on loopback with an in-memory store. Prints the registration code and the CA pin for the agent, and appends uploaded events to DIR/events.jsonl. Enrolments are ephemeral (#223, #334)
+  dev-unlock       Development only: print a single-use break-glass unlock token (#222) for DEVICE, valid for an hour, signed with the unlock key a `dev-server` wrote to DIR. Its trust set lists that key
+  help             Print this message or the help of the given subcommand(s)
 
 Options:
   -c, --config &lt;PATH&gt;  Path to the TOML configuration file [env: PALISADE_CONFIG=]
@@ -226,6 +229,72 @@ Usage: palisade-server check-config [OPTIONS]
 Options:
   -c, --config &lt;PATH&gt;  Path to the TOML configuration file [env: PALISADE_CONFIG=]
   -h, --help           Print help
+</code></pre>
+<h2 id="palisade-server-capture-folder"><a class="header" href="#palisade-server-capture-folder"><code>palisade-server capture-folder</code></a></h2>
+<pre><code class="language-text">Build an offline application report from a folder in a signed pal scan
+
+Usage: palisade-server capture-folder [OPTIONS] --key-sha256 &lt;KEY_SHA256&gt; --root &lt;ROOT&gt; --name &lt;NAME&gt; &lt;SCAN&gt;
+
+Arguments:
+  &lt;SCAN&gt;  Signed .palscan made with absolute scan paths
+
+Options:
+  -c, --config &lt;PATH&gt;
+          Path to the TOML configuration file [env: PALISADE_CONFIG=]
+      --key-sha256 &lt;KEY_SHA256&gt;
+          Scan key SHA-256 printed by pal for this archive
+      --root &lt;ROOT&gt;
+          Absolute application folder as it appeared on the scanning machine
+      --name &lt;NAME&gt;
+          Name for the application definition
+      --flat
+          Only capture files directly in the folder
+      --before &lt;BEFORE&gt;
+          Previous scan of the same folder and device, for a path-by-path comparison
+      --before-key-sha256 &lt;BEFORE_KEY_SHA256&gt;
+          Scan key SHA-256 printed by pal for the previous archive
+      --csv
+          Write just the change list as CSV
+  -h, --help
+          Print help
+</code></pre>
+<h2 id="palisade-server-capture-install"><a class="header" href="#palisade-server-capture-install"><code>palisade-server capture-install</code></a></h2>
+<pre><code class="language-text">Attribute files in signed packaging scans to an observed installer instance
+
+Usage: palisade-server capture-install [OPTIONS] --key-sha256 &lt;KEY_SHA256&gt; --before &lt;BEFORE&gt; --before-key-sha256 &lt;BEFORE_KEY_SHA256&gt; --root &lt;ROOT&gt; --name &lt;NAME&gt; --events &lt;EVENTS&gt; --host-id &lt;HOST_ID&gt; --root-process &lt;ROOT_PROCESS&gt; --until &lt;UNTIL&gt; &lt;SCAN&gt;
+
+Arguments:
+  &lt;SCAN&gt;  Signed inventory taken after the session, using absolute paths
+
+Options:
+  -c, --config &lt;PATH&gt;
+          Path to the TOML configuration file [env: PALISADE_CONFIG=]
+      --key-sha256 &lt;KEY_SHA256&gt;
+          Scan key SHA-256 printed by pal for the post-install archive
+      --before &lt;BEFORE&gt;
+          Signed inventory of the same folder, completed before starting the installer
+      --before-key-sha256 &lt;BEFORE_KEY_SHA256&gt;
+          Scan key SHA-256 printed by pal for the pre-install archive
+      --root &lt;ROOT&gt;
+          Absolute installation folder covered by both inventories
+      --name &lt;NAME&gt;
+          Name of the captured application
+      --events &lt;EVENTS&gt;
+          Trusted canonical event export (JSON Lines, at most 32 MiB and 50000 records)
+      --host-id &lt;HOST_ID&gt;
+          Enrolled host ID of the packaging machine
+      --root-process &lt;ROOT_PROCESS&gt;
+          Installer instance from process.created, PID-creation_microseconds
+      --until &lt;UNTIL&gt;
+          Exclusive session end in UTC, before the final scan
+      --catalog-os-attr &lt;OSATTR&gt;
+          Include an unsigned catalog definition for the captured members with this Windows OSAttr
+      --rescan &lt;RESCAN&gt;
+          Later signed inventory of the same folder, for a member-by-member rescan
+      --rescan-key-sha256 &lt;RESCAN_KEY_SHA256&gt;
+          Pinned SHA-256 of the later scan key
+  -h, --help
+          Print help
 </code></pre>
 <h2 id="palisade-server-version"><a class="header" href="#palisade-server-version"><code>palisade-server version</code></a></h2>
 <pre><code class="language-text">Print the version
@@ -292,14 +361,19 @@ Options:
 </code></pre>
 <h2 id="palisade-agent"><a class="header" href="#palisade-agent"><code>palisade-agent</code></a></h2>
 <pre><code class="language-text">Usage: palisade-agent (--console | --service) [--config &lt;path&gt;]
+       palisade-agent --enrol --server &lt;url&gt; --code-file &lt;path|-&gt; [--ca-pin &lt;pin&gt;] [--trust &lt;mode&gt;] [--crypto-profile &lt;profile&gt;] [--data-dir &lt;path&gt;] [--config &lt;path&gt;] [--json]
        palisade-agent --simulate [--scenario &lt;path&gt;]
        palisade-agent --stash-enroll-token=&lt;token&gt;
+       palisade-agent --stash-proxy-auth=&lt;user&gt;:&lt;pass&gt;
+       palisade-agent --import-config &lt;path&gt;
        palisade-agent --seal-image
-       palisade-agent --unlock-stop=&lt;token&gt; | --unlock-uninstall=&lt;token&gt;
-       palisade-agent --status [--json] | --show-config [--config &lt;path&gt;]
+       palisade-agent --unlock-stop=&lt;token&gt; | --unlock-uninstall=&lt;token&gt; | --unlock-downgrade=&lt;token&gt;
+       palisade-agent --deregister-uninstall | --purge-data
+       palisade-agent --status [--json] | --show-config [--json] [--config &lt;path&gt;]
+       palisade-agent --selftest [--json] [--config &lt;path&gt;]
        palisade-agent --explain &lt;file|pid&gt; [--user &lt;sid&gt;] [--json] [--config &lt;path&gt;]
        palisade-agent --policy-import &lt;bundle&gt; [--config &lt;path&gt;]
-       palisade-agent --support-bundle &lt;dir&gt; [--config &lt;path&gt;]
+       palisade-agent --support-bundle &lt;path&gt; [--encrypt-key &lt;path&gt; | --password-file &lt;path&gt;] [--etl] [--duration &lt;secs&gt;] [--include-policy] [--no-redact-pii] [--config &lt;path&gt;]
        palisade-agent --help | --version
 
 Modes:
@@ -316,35 +390,53 @@ Modes:
                      Run by the installer, as SYSTEM: protect the
                      enrolment token for this machine and store it for
                      the agent's first enrolment. Windows only.
+  --stash-proxy-auth=&lt;user&gt;:&lt;pass&gt;
+                     Run by the installer, as SYSTEM: protect proxy
+                     credentials for this machine with DPAPI and store
+                     them for agent comms. Windows only.
+  --import-config &lt;path&gt;
+                     Run by the installer, as SYSTEM: verify a signed
+                     bootstrap agent.toml (CONFIGFILE), persist settings
+                     and stashed secrets, and stage any bundled offline
+                     policy into the local cache. Windows only.
   --seal-image       Windows, as an administrator with the service
                      stopped: remove this device's identity before the
                      image is generalised and captured, so every clone
                      gets its own on first boot.
-  --unlock-stop=&lt;token&gt;, --unlock-uninstall=&lt;token&gt;
+  --unlock-stop=&lt;token&gt;, --unlock-uninstall=&lt;token&gt;, --unlock-downgrade=&lt;token&gt;
                      Windows, as an administrator: redeem a break-glass
-                     unlock token (#222) so the service may be stopped
-                     (or the product removed). The installer runs these
-                     with its UNLOCK_TOKEN property. Without enrolment,
-                     tamper protection is off and no token is needed.
+                     unlock token (#222, #57) so the service may be
+                     stopped, removed, or downgraded. Downgrades always
+                     require a verified signed downgrade token.
+  --deregister-uninstall
+                     Run by the installer, as SYSTEM, after an authorised
+                     uninstall unlock: send a best-effort authenticated
+                     deregistration notice to the server. Never blocks
+                     offline uninstalls. Windows only.
+  --purge-data       Run by the installer, as SYSTEM, on uninstall when
+                     KEEPDATA=1 is not set: remove %ProgramData%\Palisade
+                     contents without traversing symlinks. Windows only.
   --status           Print the agent's health from its last check (every
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
+  --selftest         Run agent self-tests (ETW, Code Integrity, policy vectors,
+                     spool R/W, store integrity, server reachability, cert).
   --explain &lt;file|pid&gt;
                      Explain a file or a running Windows process. A bare
                      decimal selects a PID. Use a path for a numeric filename.
   --policy-import &lt;bundle&gt;
                      Verify and activate an offline signed policy bundle (#61).
-  --support-bundle &lt;dir&gt;
-                     Write a support bundle into the new directory &lt;dir&gt;:
-                     versions, redacted configuration, health, redacted
-                     traces and redacted logs. Never secrets, tokens or keys.
+  --support-bundle &lt;path&gt;
+                     Write an encrypted, redacted support bundle. Prompts for a
+                     passphrase (at least 12 characters) unless --encrypt-key
+                     or --password-file is supplied.
 
 Options:
   --config &lt;path&gt;    Configuration file. Without it, the agent reads
                      %ProgramData%\Palisade\agent.toml on Windows if it
                      exists, and uses built-in defaults otherwise.
-  --json             Format --status or --explain output as JSON.
+  --json             Format --status, --show-config or --explain output as JSON.
   --user &lt;sid&gt;       Evaluate --explain with this user SID. Token groups,
                      elevation and other session facts remain unknown.
   --scenario &lt;path&gt;  The scenario for --simulate. Without it, the built-in
@@ -358,40 +450,143 @@ Options:
 Usage: pal &lt;COMMAND&gt;
 
 Commands:
-  fileid   Inspect file identities: hashes, signatures, version information and the masquerade assessment
-  scan     Scan local files or directories and emit a `palisade.offline-scan.v1` offline inventory document for air-gapped discovery (#73)
-  explain  Explain the active policy decision for a file and record its redacted trace
-  agent    Read diagnostics from the installed endpoint agent
-  policy   Manage the installed agent's local policy
-  inbox    List, inspect and triage applications on the admin listener
-  update   Sign and verify the signed update manifest of a release
-  help     Print this message or the help of the given subcommand(s)
+  fileid     Inspect file identities: hashes, signatures, version information and the masquerade assessment
+  discover   Import offline discovery artefacts such as exported EVTX logs
+  capture    Capture a running process or folder/share into a `palisade.capture.v1` file
+  scan       Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
+  explain    Explain the active policy decision for a file and record its redacted trace
+  agent      Inspect and administer the installed endpoint agent (#67)
+  policy     Manage or test policies
+  inbox      List, inspect and triage applications on the admin listener
+  recommend  Run, list, inspect, accept and dismiss rule recommendations on the admin listener
+  verify     Verify a release MSI against signed update metadata, provenance and its SBOM offline
+  update     Sign and verify the signed update manifest of a release
+  unlock     Offline break-glass unlock utilities (QR code rendering and secret hashing)
+  pki        Run offline PKI root ceremonies, key generation and emergency key rotation
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
   -V, --version  Print version
 </code></pre>
 <h2 id="pal-agent"><a class="header" href="#pal-agent"><code>pal agent</code></a></h2>
-<pre><code class="language-text">Read diagnostics from the installed endpoint agent
+<pre><code class="language-text">Inspect and administer the installed endpoint agent (#67)
 
 Usage: pal agent &lt;COMMAND&gt;
 
 Commands:
-  explain  Explain the installed policy's decision for a file
-  health   Show the latest redacted health snapshot and return its health exit code
-  help     Print this message or the help of the given subcommand(s)
+  enrol       Enrol the installed agent with a management server using a registration code file or stdin
+  explain     Explain the installed policy's decision for a file
+  status      Read the coarse live service state from the local Windows diagnostic pipe
+  subsystems  Read live subsystem checks with the installed signed CLI as an elevated administrator
+  health      Show the latest redacted health snapshot and return its health exit code (0 healthy, 1 degraded, 3 unhealthy/unprotected, 4 unknown)
+  version     Show agent, event schema, OS and architecture versions
+  selftest    Run the 7-check agent self-test suite (exit 0 ok, 1 warn, 3 fail)
+  config      Inspect effective agent configuration (respects tamper.config_read_level)
+  policy      Inspect, import or roll back the agent's local policy
+  inventory   Query or rescan the agent's local file inventory
+  identity    Inspect a file's identity through the agent's cache (offline fallback uses local fileid)
+  events      Inspect recent agent events
+  processes   List processes currently tracked by the agent
+  comms       Inspect server communication status
+  update      Inspect agent self-update status
+  rules       Inspect per-rule evaluation counters
+  checkin     Trigger an immediate server check-in (mutating; audited)
+  cache       Manage local agent caches (mutating; audited)
+  loglevel    Temporarily adjust agent log verbosity with bounded auto-expiry (mutating; audited)
+  diag        Collect redacted and encrypted diagnostics support bundles (mutating; audited)
+  service     Control the local agent service (mutating; audited)
+  groups      Manage cached AD/local group memberships (mutating; audited)
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
 </code></pre>
+<h2 id="pal-agent-enrol"><a class="header" href="#pal-agent-enrol"><code>pal agent enrol</code></a></h2>
+<pre><code class="language-text">Enrol the installed agent with a management server using a registration code file or stdin
+
+Usage: pal agent enrol [OPTIONS] --server &lt;URL&gt; --code-file &lt;PATH&gt;
+
+Options:
+      --server &lt;URL&gt;              Management server HTTPS URL (for example `https://palisade.example.com:8443`)
+      --code-file &lt;PATH&gt;          Path to a file holding the registration code, or `-` to read from standard input
+      --ca-pin &lt;PIN&gt;              Root CA pin (`sha256/&lt;64 lowercase hex digits&gt;`). Falls back to `PALISADE_CA_PIN`
+      --trust &lt;MODE&gt;              Server certificate trust mode (`pinned` or `pinned+os`) [possible values: pinned, pinned+os]
+      --crypto-profile &lt;PROFILE&gt;  TLS cryptographic profile (`default` or `asd-strict`) [possible values: default, asd-strict]
+      --config &lt;PATH&gt;             Agent install-time configuration file
+      --data-dir &lt;PATH&gt;           Override the agent data directory where the sealed identity is written
+      --json                      Print the enrolment summary as JSON
+  -h, --help                      Print help
+</code></pre>
 <h2 id="pal-agent-health"><a class="header" href="#pal-agent-health"><code>pal agent health</code></a></h2>
-<pre><code class="language-text">Show the latest redacted health snapshot and return its health exit code
+<pre><code class="language-text">Show the latest redacted health snapshot and return its health exit code (0 healthy, 1 degraded, 3 unhealthy/unprotected, 4 unknown)
 
 Usage: pal agent health [OPTIONS]
 
 Options:
       --json  Print the exit code and snapshot as JSON
   -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-status"><a class="header" href="#pal-agent-status"><code>pal agent status</code></a></h2>
+<pre><code class="language-text">Read the coarse live service state from the local Windows diagnostic pipe
+
+Usage: pal agent status [OPTIONS]
+
+Options:
+      --json  Print the state as JSON
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-subsystems"><a class="header" href="#pal-agent-subsystems"><code>pal agent subsystems</code></a></h2>
+<pre><code class="language-text">Read live subsystem checks with the installed signed CLI as an elevated administrator
+
+Usage: pal agent subsystems [OPTIONS]
+
+Options:
+      --json  Print state, check status and restart counts as JSON
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-version"><a class="header" href="#pal-agent-version"><code>pal agent version</code></a></h2>
+<pre><code class="language-text">Show agent, event schema, OS and architecture versions
+
+Usage: pal agent version [OPTIONS]
+
+Options:
+      --json  Print versions as JSON
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-selftest"><a class="header" href="#pal-agent-selftest"><code>pal agent selftest</code></a></h2>
+<pre><code class="language-text">Run the 7-check agent self-test suite (exit 0 ok, 1 warn, 3 fail)
+
+Usage: pal agent selftest [OPTIONS]
+
+Options:
+      --json             Print self-test results as JSON
+      --config &lt;CONFIG&gt;  Agent install-time configuration file for offline execution
+      --live             Query the live Windows service over the versioned local IPC pipe
+  -h, --help             Print help
+</code></pre>
+<h2 id="pal-agent-config"><a class="header" href="#pal-agent-config"><code>pal agent config</code></a></h2>
+<pre><code class="language-text">Inspect effective agent configuration (respects tamper.config_read_level)
+
+Usage: pal agent config &lt;COMMAND&gt;
+
+Commands:
+  show  Print the effective agent configuration with secrets redacted
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-config-show"><a class="header" href="#pal-agent-config-show"><code>pal agent config show</code></a></h2>
+<pre><code class="language-text">Print the effective agent configuration with secrets redacted
+
+Usage: pal agent config show [OPTIONS]
+
+Options:
+      --json             Print the configuration as JSON
+      --config &lt;CONFIG&gt;  Read from a specific install-time configuration file instead of the live service
+      --live             Query the live Windows service over the versioned local IPC pipe
+  -h, --help             Print help
 </code></pre>
 <h2 id="pal-agent-explain"><a class="header" href="#pal-agent-explain"><code>pal agent explain</code></a></h2>
 <pre><code class="language-text">Explain the installed policy's decision for a file
@@ -406,6 +601,423 @@ Options:
       --json             Print a structured trace
       --config &lt;CONFIG&gt;  Agent install-time configuration
   -h, --help             Print help
+</code></pre>
+<h2 id="pal-discover"><a class="header" href="#pal-discover"><code>pal discover</code></a></h2>
+<pre><code class="language-text">Import offline discovery artefacts such as exported EVTX logs
+
+Usage: pal discover &lt;COMMAND&gt;
+
+Commands:
+  import-evtx  Parse one or more exported `.evtx` files with the pure-Rust EVTX reader and shared event decoders, emitting a structured discovery bundle or uploading them to `palisade-server`
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-discover-import-evtx"><a class="header" href="#pal-discover-import-evtx"><code>pal discover import-evtx</code></a></h2>
+<pre><code class="language-text">Parse one or more exported `.evtx` files with the pure-Rust EVTX reader and shared event decoders, emitting a structured discovery bundle or uploading them to `palisade-server`
+
+Usage: pal discover import-evtx [OPTIONS] &lt;EVTX_FILE&gt;...
+
+Arguments:
+  &lt;EVTX_FILE&gt;...  One or more `.evtx` files to import
+
+Options:
+      --out &lt;PATH&gt;             Write the structured discovery bundle JSON to this path instead of stdout
+      --device &lt;NAME&gt;          Fallback device name for records that do not carry a computer name
+      --max-bytes &lt;BYTES&gt;      Maximum size in bytes accepted for a single input file (default: 2 GiB) [default: 2147483648]
+      --max-items &lt;COUNT&gt;      Maximum number of discovery items accepted per input file [default: 1000000]
+      --server &lt;HTTPS_ORIGIN&gt;  Upload each validated `.evtx` file to this `palisade-server` HTTPS origin instead of writing a local discovery bundle
+      --group &lt;UUID&gt;           Target device group UUID on the server (`/api/v1/groups/{group}/discovery/imports`). Requires `--server` and `--token-file`
+      --token-file &lt;PATH&gt;      Private file containing the operator bearer token for `--server`
+      --ca &lt;PEM&gt;               PEM CA certificate for a private HTTPS server listener
+      --uploader &lt;NAME&gt;        Optional uploader label sent on `X-Palisade-Uploader` when using the development discovery route (without `--group`)
+  -h, --help                   Print help
+</code></pre>
+<h2 id="pal-capture"><a class="header" href="#pal-capture"><code>pal capture</code></a></h2>
+<pre><code class="language-text">Capture a running process or folder/share into a `palisade.capture.v1` file
+
+Usage: pal capture &lt;COMMAND&gt;
+
+Commands:
+  process  Snapshot a running process and every module loaded into it into a `palisade.capture.v1` capture file
+  folder   Scan a local folder or network share into a `palisade.capture.v1` capture file, optionally extracting nested archives with `--deep-crawl`
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-capture-process"><a class="header" href="#pal-capture-process"><code>pal capture process</code></a></h2>
+<pre><code class="language-text">Snapshot a running process and every module loaded into it into a `palisade.capture.v1` capture file
+
+Usage: pal capture process [OPTIONS] &lt;PID&gt;
+
+Arguments:
+  &lt;PID&gt;  Decimal process ID (PID) of the running process to snapshot
+
+Options:
+      --name &lt;NAME&gt;  Application name recorded in the capture file (defaults to the image name)
+      --out &lt;OUT&gt;    Write the capture JSON to this file instead of standard output
+  -h, --help         Print help
+</code></pre>
+<h2 id="pal-capture-folder"><a class="header" href="#pal-capture-folder"><code>pal capture folder</code></a></h2>
+<pre><code class="language-text">Scan a local folder or network share into a `palisade.capture.v1` capture file, optionally extracting nested archives with `--deep-crawl`
+
+Usage: pal capture folder [OPTIONS] &lt;PATH&gt;
+
+Arguments:
+  &lt;PATH&gt;  Local directory or network share to scan (symbolic links are skipped)
+
+Options:
+      --name &lt;NAME&gt;
+          Application name recorded in the capture file (defaults to the folder name)
+      --out &lt;OUT&gt;
+          Write the capture JSON to this file instead of standard output
+      --flat
+          Scan only files directly in PATH without descending into subdirectories
+      --deep-crawl
+          Extract and identify executables inside nested ZIP, MSI, CAB, ISO and WIM archives
+      --max-extract-bytes &lt;MAX_EXTRACT_BYTES&gt;
+          Maximum total extracted bytes across all archives during `--deep-crawl` (default 2 GiB) [default: 2147483648]
+      --max-depth &lt;MAX_DEPTH&gt;
+          Maximum archive nesting depth during `--deep-crawl` [default: 8]
+  -h, --help
+          Print help
+</code></pre>
+<h2 id="pal-agent-policy"><a class="header" href="#pal-agent-policy"><code>pal agent policy</code></a></h2>
+<pre><code class="language-text">Inspect, import or roll back the agent's local policy
+
+Usage: pal agent policy &lt;COMMAND&gt;
+
+Commands:
+  show      Show the active policy metadata (and optionally rule summaries)
+  history   Show local policy activation and rollback history
+  import    Verify and activate a signed offline policy bundle
+  rollback  Roll back to the previous last-known-good policy bundle (mutating; audited)
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-policy-show"><a class="header" href="#pal-agent-policy-show"><code>pal agent policy show</code></a></h2>
+<pre><code class="language-text">Show the active policy metadata (and optionally rule summaries)
+
+Usage: pal agent policy show [OPTIONS]
+
+Options:
+      --rules    Include redacted rule summaries
+      --version  Print policy version metadata only
+      --json     Print as JSON
+  -h, --help     Print help
+</code></pre>
+<h2 id="pal-agent-policy-history"><a class="header" href="#pal-agent-policy-history"><code>pal agent policy history</code></a></h2>
+<pre><code class="language-text">Show local policy activation and rollback history
+
+Usage: pal agent policy history [OPTIONS]
+
+Options:
+      --json  Print as JSON
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-policy-import"><a class="header" href="#pal-agent-policy-import"><code>pal agent policy import</code></a></h2>
+<pre><code class="language-text">Verify and activate a signed offline policy bundle
+
+Usage: pal agent policy import [OPTIONS] &lt;BUNDLE&gt;
+
+Arguments:
+  &lt;BUNDLE&gt;  Signed policy envelope
+
+Options:
+      --config &lt;CONFIG&gt;  Agent install-time configuration
+  -h, --help             Print help
+</code></pre>
+<h2 id="pal-agent-policy-rollback"><a class="header" href="#pal-agent-policy-rollback"><code>pal agent policy rollback</code></a></h2>
+<pre><code class="language-text">Roll back to the previous last-known-good policy bundle (mutating; audited)
+
+Usage: pal agent policy rollback [OPTIONS]
+
+Options:
+      --auth-code-file &lt;PATH&gt;  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
+</code></pre>
+<h2 id="pal-agent-inventory"><a class="header" href="#pal-agent-inventory"><code>pal agent inventory</code></a></h2>
+<pre><code class="language-text">Query or rescan the agent's local file inventory
+
+Usage: pal agent inventory &lt;COMMAND&gt;
+
+Commands:
+  find    Search the local file inventory by name, hash or path substring
+  stats   Show local inventory scan state and store statistics
+  rescan  Trigger an inventory rescan at level 0-3 (mutating; audited)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-inventory-find"><a class="header" href="#pal-agent-inventory-find"><code>pal agent inventory find</code></a></h2>
+<pre><code class="language-text">Search the local file inventory by name, hash or path substring
+
+Usage: pal agent inventory find [OPTIONS] &lt;QUERY&gt;
+
+Arguments:
+  &lt;QUERY&gt;  File name, SHA-256 hash or path substring
+
+Options:
+      --json  Print matches as JSON
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-inventory-stats"><a class="header" href="#pal-agent-inventory-stats"><code>pal agent inventory stats</code></a></h2>
+<pre><code class="language-text">Show local inventory scan state and store statistics
+
+Usage: pal agent inventory stats [OPTIONS]
+
+Options:
+      --json  Print statistics as JSON
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-inventory-rescan"><a class="header" href="#pal-agent-inventory-rescan"><code>pal agent inventory rescan</code></a></h2>
+<pre><code class="language-text">Trigger an inventory rescan at level 0-3 (mutating; audited)
+
+Usage: pal agent inventory rescan [OPTIONS]
+
+Options:
+      --level &lt;LEVEL&gt;          Scan depth level (0-3) [default: 1]
+      --auth-code-file &lt;PATH&gt;  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
+</code></pre>
+<h2 id="pal-agent-identity"><a class="header" href="#pal-agent-identity"><code>pal agent identity</code></a></h2>
+<pre><code class="language-text">Inspect a file's identity through the agent's cache (offline fallback uses local fileid)
+
+Usage: pal agent identity [OPTIONS] &lt;PATH&gt;
+
+Arguments:
+  &lt;PATH&gt;  Target file path
+
+Options:
+      --json  Print identity as JSON
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-events"><a class="header" href="#pal-agent-events"><code>pal agent events</code></a></h2>
+<pre><code class="language-text">Inspect recent agent events
+
+Usage: pal agent events &lt;COMMAND&gt;
+
+Commands:
+  tail  Show recent agent events, optionally filtered by type
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-events-tail"><a class="header" href="#pal-agent-events-tail"><code>pal agent events tail</code></a></h2>
+<pre><code class="language-text">Show recent agent events, optionally filtered by type
+
+Usage: pal agent events tail [OPTIONS]
+
+Options:
+      --type &lt;TYPE&gt;    Filter by event type name
+      --limit &lt;LIMIT&gt;  Maximum number of events to return (1-1000) [default: 20]
+      --json           Print events as JSON
+  -h, --help           Print help
+</code></pre>
+<h2 id="pal-agent-processes"><a class="header" href="#pal-agent-processes"><code>pal agent processes</code></a></h2>
+<pre><code class="language-text">List processes currently tracked by the agent
+
+Usage: pal agent processes [OPTIONS]
+
+Options:
+      --tree  Display parent-child hierarchy
+      --json  Print process list as JSON
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-comms"><a class="header" href="#pal-agent-comms"><code>pal agent comms</code></a></h2>
+<pre><code class="language-text">Inspect server communication status
+
+Usage: pal agent comms &lt;COMMAND&gt;
+
+Commands:
+  status  Show server endpoint, last check-in and push channel status
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-comms-status"><a class="header" href="#pal-agent-comms-status"><code>pal agent comms status</code></a></h2>
+<pre><code class="language-text">Show server endpoint, last check-in and push channel status
+
+Usage: pal agent comms status [OPTIONS]
+
+Options:
+      --json  Print comms status as JSON
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-update"><a class="header" href="#pal-agent-update"><code>pal agent update</code></a></h2>
+<pre><code class="language-text">Inspect agent self-update status
+
+Usage: pal agent update &lt;COMMAND&gt;
+
+Commands:
+  status  Show self-update status and staged rollout state
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-update-status"><a class="header" href="#pal-agent-update-status"><code>pal agent update status</code></a></h2>
+<pre><code class="language-text">Show self-update status and staged rollout state
+
+Usage: pal agent update status [OPTIONS]
+
+Options:
+      --json  Print update status as JSON
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-rules"><a class="header" href="#pal-agent-rules"><code>pal agent rules</code></a></h2>
+<pre><code class="language-text">Inspect per-rule evaluation counters
+
+Usage: pal agent rules &lt;COMMAND&gt;
+
+Commands:
+  counters  Show per-rule evaluation match counters
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-rules-counters"><a class="header" href="#pal-agent-rules-counters"><code>pal agent rules counters</code></a></h2>
+<pre><code class="language-text">Show per-rule evaluation match counters
+
+Usage: pal agent rules counters [OPTIONS]
+
+Options:
+      --json  Print counters as JSON
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-checkin"><a class="header" href="#pal-agent-checkin"><code>pal agent checkin</code></a></h2>
+<pre><code class="language-text">Trigger an immediate server check-in (mutating; audited)
+
+Usage: pal agent checkin [OPTIONS]
+
+Options:
+      --rapid                  Request rapid check-in cadence
+      --auth-code-file &lt;PATH&gt;  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
+</code></pre>
+<h2 id="pal-agent-cache"><a class="header" href="#pal-agent-cache"><code>pal agent cache</code></a></h2>
+<pre><code class="language-text">Manage local agent caches (mutating; audited)
+
+Usage: pal agent cache &lt;COMMAND&gt;
+
+Commands:
+  flush  Flush hash and/or catalog caches (mutating; audited)
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-cache-flush"><a class="header" href="#pal-agent-cache-flush"><code>pal agent cache flush</code></a></h2>
+<pre><code class="language-text">Flush hash and/or catalog caches (mutating; audited)
+
+Usage: pal agent cache flush [OPTIONS]
+
+Options:
+      --hash                   Flush the file hash cache
+      --catalog                Flush the catalog index cache
+      --auth-code-file &lt;PATH&gt;  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
+</code></pre>
+<h2 id="pal-agent-loglevel"><a class="header" href="#pal-agent-loglevel"><code>pal agent loglevel</code></a></h2>
+<pre><code class="language-text">Temporarily adjust agent log verbosity with bounded auto-expiry (mutating; audited)
+
+Usage: pal agent loglevel [OPTIONS] &lt;LEVEL&gt;
+
+Arguments:
+  &lt;LEVEL&gt;  Target log level [possible values: error, warn, info, debug, trace]
+
+Options:
+      --subsystem &lt;SUBSYSTEM&gt;  Optional subsystem scope (omit for global)
+      --duration &lt;DURATION&gt;    Override duration in seconds (default 3600 = 1 h, maximum 86400 = 24 h) [default: 3600]
+      --auth-code-file &lt;PATH&gt;  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
+</code></pre>
+<h2 id="pal-agent-diag"><a class="header" href="#pal-agent-diag"><code>pal agent diag</code></a></h2>
+<pre><code class="language-text">Collect redacted and encrypted diagnostics support bundles (mutating; audited)
+
+Usage: pal agent diag &lt;COMMAND&gt;
+
+Commands:
+  collect  Collect diagnostics. Local output prompts for a passphrase unless an encryption option is supplied
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-diag-collect"><a class="header" href="#pal-agent-diag-collect"><code>pal agent diag collect</code></a></h2>
+<pre><code class="language-text">Collect diagnostics. Local output prompts for a passphrase unless an encryption option is supplied
+
+Usage: pal agent diag collect [OPTIONS]
+
+Options:
+      --out &lt;PATH&gt;             Write an encrypted support bundle to this file
+      --etl                    Capture a short ETL trace of the agent's own provider
+      --duration &lt;DURATION&gt;    ETL capture duration in seconds (default 60, maximum 600 = 10 min) [default: 60]
+      --encrypt-key &lt;PATH&gt;     Path to the tenant X25519 support public key file
+      --password-file &lt;PATH&gt;   Path to a passphrase file (&gt;= 12 chars) or `-` to read from stdin (never pass secrets inline)
+      --include-policy         Include policy rule bodies in addition to version metadata
+      --no-redact-pii          Disable PII pseudonymisation (secrets are still always redacted)
+      --auth-code-file &lt;PATH&gt;  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --config &lt;CONFIG&gt;        Agent install-time configuration file for local collection
+      --json                   Print result as JSON
+  -h, --help                   Print help
+</code></pre>
+<h2 id="pal-agent-service"><a class="header" href="#pal-agent-service"><code>pal agent service</code></a></h2>
+<pre><code class="language-text">Control the local agent service (mutating; audited)
+
+Usage: pal agent service &lt;COMMAND&gt;
+
+Commands:
+  restart  Request an audited restart of the endpoint agent service (mutating; audited)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-service-restart"><a class="header" href="#pal-agent-service-restart"><code>pal agent service restart</code></a></h2>
+<pre><code class="language-text">Request an audited restart of the endpoint agent service (mutating; audited)
+
+Usage: pal agent service restart [OPTIONS]
+
+Options:
+      --auth-code-file &lt;PATH&gt;  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
+</code></pre>
+<h2 id="pal-agent-groups"><a class="header" href="#pal-agent-groups"><code>pal agent groups</code></a></h2>
+<pre><code class="language-text">Manage cached AD/local group memberships (mutating; audited)
+
+Usage: pal agent groups &lt;COMMAND&gt;
+
+Commands:
+  refresh  Refresh cached AD and local group memberships (mutating; audited)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-agent-groups-refresh"><a class="header" href="#pal-agent-groups-refresh"><code>pal agent groups refresh</code></a></h2>
+<pre><code class="language-text">Refresh cached AD and local group memberships (mutating; audited)
+
+Usage: pal agent groups refresh [OPTIONS]
+
+Options:
+      --auth-code-file &lt;PATH&gt;  File containing the local admin code or #222 break-glass token, or `-` for stdin
+      --json                   Print result as JSON
+  -h, --help                   Print help
 </code></pre>
 <h2 id="pal-explain"><a class="header" href="#pal-explain"><code>pal explain</code></a></h2>
 <pre><code class="language-text">Explain the active policy decision for a file and record its redacted trace
@@ -422,12 +1034,13 @@ Options:
   -h, --help             Print help
 </code></pre>
 <h2 id="pal-policy"><a class="header" href="#pal-policy"><code>pal policy</code></a></h2>
-<pre><code class="language-text">Manage the installed agent's local policy
+<pre><code class="language-text">Manage or test policies
 
 Usage: pal policy &lt;COMMAND&gt;
 
 Commands:
   import  Verify and activate a signed policy bundle on the enrolled device
+  test    Evaluate events, file hashes, or paths against a policy with full decision traces
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -444,6 +1057,616 @@ Arguments:
 Options:
       --config &lt;CONFIG&gt;  Agent install-time configuration
   -h, --help             Print help
+</code></pre>
+<h2 id="pal-policy-test"><a class="header" href="#pal-policy-test"><code>pal policy test</code></a></h2>
+<pre><code class="language-text">Evaluate events, file hashes, or paths against a policy with full decision traces
+
+Usage: pal policy test [OPTIONS]
+
+Options:
+      --policy &lt;PATH&gt;              Policy file (YAML, JSON, canonical CBOR bundle, or signed envelope). Required for local evaluation; optional draft override with `--server`
+      --candidate &lt;PATH&gt;           Optional candidate/draft policy file to compare decisions against
+      --server &lt;URL&gt;               Server origin for remote evaluation (`POST /dev/v1/policy/test`), such as `https://localhost:8443`
+      --group &lt;UUID&gt;               Target device group UUIDv7 when evaluating against `--server`
+      --policy-version &lt;REVISION&gt;  Expected policy revision to verify against the target policy
+      --ca &lt;PATH&gt;                  PEM CA certificate for `--server` HTTPS connections
+      --token-file &lt;PATH&gt;          Private file containing an optional bearer token for `--server`
+      --events &lt;PATH&gt;              Events input file (JSON event, JSON array, NDJSON/JSONL, or FactsSnapshot YAML/JSON; `-` reads stdin). Repeatable
+      --event-id &lt;UUID&gt;            Recorded event UUIDv7 to evaluate on `--server` (repeatable)
+      --hash &lt;SHA256&gt;              File SHA-256 hex digest to test (repeatable)
+      --path &lt;FILE_PATH&gt;           File path to test (repeatable)
+      --object-type &lt;TYPE&gt;         Object class for `--hash` and `--path` inputs (for example `executable`, `library`, `driver`, `installer`, `script.powershell`) [default: executable]
+      --mode &lt;MODE&gt;                Override device enforcement mode for `--hash` and `--path` inputs (`enforce`, `audit`, `monitor`, `learning`, `disabled`)
+      --user-sid &lt;SID&gt;             User SID context for `--hash` and `--path` inputs
+      --user-writable &lt;BOOL&gt;       Whether `--path` inputs are user-writable (`true` or `false`) [possible values: true, false]
+      --volume &lt;VOLUME&gt;            Volume kind for `--path` inputs (`fixed`, `removable`, `optical`, `network`)
+      --var &lt;NAME=VALUE&gt;           Path variable binding as `NAME=VALUE` (repeatable, for example `--var PROGRAMFILES=C:\Program Files`)
+      --json                       Print structured JSON with per-item decisions, full decision traces, and `unsimulatable` rule warnings
+  -h, --help                       Print help
+</code></pre>
+<h2 id="pal-scan"><a class="header" href="#pal-scan"><code>pal scan</code></a></h2>
+<pre><code class="language-text">Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
+
+Usage: pal scan [OPTIONS] [PATH]...
+
+Arguments:
+  [PATH]...
+          Files or directories to scan recursively (symbolic links are skipped)
+
+Options:
+      --paths &lt;PATH&gt;
+          Additional files or directories to scan (repeatable)
+
+      --omit &lt;PATTERN&gt;
+          Exclude matching paths, directory names, or globs (`*`, `?`, `**`). Repeatable
+
+      --kinds &lt;KINDS&gt;
+          Comma-separated file kinds to include (defaults to all files)
+
+          Possible values:
+          - all:        Include every file kind (the default)
+          - executable: Any file with executable content (`PE`, scripts, installers, packages, JAR, ELF, Mach-O)
+          - exe:        Executable binaries (`PE` exe/scr/efi, legacy executables, ELF, Mach-O)
+          - dll:        Dynamic-link libraries (`PE` dll/cpl/ocx/resource-only)
+          - driver:     Kernel-mode drivers (`PE` driver)
+          - script:     Scripts, registry imports, shell links, HTA and CHM files
+          - installer:  Installer packages (`MSI`, `MSP`, `MST`, `MSM`, `CAB`)
+          - package:    App packages and bundles (`MSIX`, `APPX`, bundles)
+          - jar:        Java archives (`JAR`)
+          - other:      Non-executable content (text, generic archives, unknown)
+
+      --catroot &lt;DIR&gt;
+          Directory of `.cat` catalog files used to resolve catalog-signed binaries
+
+      --tiers &lt;TIERS&gt;
+          Identity tiers to compute: `all`, a maximum tier (`t0`..`t5`, expanding to `t0..=tN`), or an explicit tier spec such as `t0..t3` or `t0,t2`. `t2` (hashing) is always included
+          
+          [default: all]
+
+      --include-ads
+          Enumerate and identify non-benign NTFS alternate data streams when supported
+
+      --max-file-size &lt;BYTES&gt;
+          Skip files larger than this many bytes (marks the scan partial if any file is skipped)
+
+      --threads &lt;N&gt;
+          Number of worker threads for file identification (1..=64)
+
+      --low-priority
+          Reduce host impact (defaults to 1 thread and yields between files)
+
+      --root &lt;MOUNT&gt;
+          Mounted offline image root directory; remaps recorded paths to `&lt;DRIVE&gt;:\...`
+
+      --drive-letter &lt;LETTER&gt;
+          Drive letter used when remapping `--root` paths (default: `C`)
+          
+          [default: C]
+
+      --device &lt;DEVICE&gt;
+          Device name recorded in the scan file (defaults to `COMPUTERNAME` / `HOSTNAME`)
+
+      --os &lt;OS&gt;
+          Operating system description recorded in `device.os`
+
+      --os-build &lt;OS_BUILD&gt;
+          Operating system build recorded in `device.os_build`
+
+      --role &lt;ROLE&gt;
+          Device role tag recorded in `device.roles` (repeatable)
+
+      --writable-paths
+          Enumerate user-writable directories under scanned roots into `writable_paths`
+
+      --no-software
+          Skip collecting installed-software inventory records on supported hosts
+
+      --software-file &lt;JSON&gt;
+          Attach pre-exported installed-software inventory JSON records (`programs`)
+
+      --arch &lt;ARCH&gt;
+          CPU architecture recorded in `device.arch` (for example `x64` or `arm64`)
+
+      --out &lt;OUT&gt;
+          Write a signed, compressed archive for .palscan paths, or JSON for other paths
+
+      --max-entries &lt;MAX_ENTRIES&gt;
+          Stop after scanning this many files (clamped to server import limits)
+          
+          [default: 1000000]
+
+      --no-identity
+          Omit embedded `fileid.v1` identity records and emit only `path` and `sha256`
+
+  -h, --help
+          Print help (see a summary with '-h')
+</code></pre>
+<h2 id="pal-pki"><a class="header" href="#pal-pki"><code>pal pki</code></a></h2>
+<pre><code class="language-text">Run offline PKI root ceremonies, key generation and emergency key rotation
+
+Usage: pal pki &lt;COMMAND&gt;
+
+Commands:
+  root              Offline root CA ceremony commands (run on an air-gapped machine)
+  keygen            Generate a sealed signing key pair for policy, unlock, trust-set or issuing-CA use
+  emergency-rotate  Execute an emergency key rotation (`--scope issuing,policy,unlock`): revokes the compromised issuing CA, generates replacement keys, and publishes a root-signed trust set excluding compromised keys
+  help              Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-pki-root"><a class="header" href="#pal-pki-root"><code>pal pki root</code></a></h2>
+<pre><code class="language-text">Offline root CA ceremony commands (run on an air-gapped machine)
+
+Usage: pal pki root &lt;COMMAND&gt;
+
+Commands:
+  init               Generate an offline root CA key (sealed with PBKDF2 + AES-256-GCM) and self-signed root certificate
+  sign-intermediate  Sign an issuing CA (intermediate) certificate from the offline root CA
+  sign-trustset      Build and sign a canonical SignedTrustSet manifest with chained endorsement
+  help               Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-pki-root-init"><a class="header" href="#pal-pki-root-init"><code>pal pki root init</code></a></h2>
+<pre><code class="language-text">Generate an offline root CA key (sealed with PBKDF2 + AES-256-GCM) and self-signed root certificate
+
+Usage: pal pki root init [OPTIONS] --out-dir &lt;OUT_DIR&gt; --passphrase-file &lt;PASSPHRASE_FILE&gt;
+
+Options:
+      --out-dir &lt;OUT_DIR&gt;
+          Output directory for `root-ca.key.plsk`, `root-ca.crt.der`, `root-ca.crt.pem` and `root-ca.pub.pem`
+      --name &lt;NAME&gt;
+          Common name written into the root CA certificate [default: "Palisade Root CA"]
+      --valid-days &lt;VALID_DAYS&gt;
+          Root certificate validity lifetime in days [default: 3650]
+      --passphrase-file &lt;PASSPHRASE_FILE&gt;
+          File holding the sealing passphrase, or `-` to read from stdin
+      --now &lt;NOW&gt;
+          Optional RFC 3339 UTC timestamp override (defaults to system clock)
+  -h, --help
+          Print help
+</code></pre>
+<h2 id="pal-pki-root-sign-intermediate"><a class="header" href="#pal-pki-root-sign-intermediate"><code>pal pki root sign-intermediate</code></a></h2>
+<pre><code class="language-text">Sign an issuing CA (intermediate) certificate from the offline root CA
+
+Usage: pal pki root sign-intermediate [OPTIONS] --root-key &lt;ROOT_KEY&gt; --root-cert &lt;ROOT_CERT&gt; --root-passphrase-file &lt;ROOT_PASSPHRASE_FILE&gt; --out-dir &lt;OUT_DIR&gt;
+
+Options:
+      --root-key &lt;ROOT_KEY&gt;
+          Sealed offline root CA private key (`root-ca.key.plsk`)
+      --root-cert &lt;ROOT_CERT&gt;
+          Offline root CA certificate (DER or PEM)
+      --root-passphrase-file &lt;ROOT_PASSPHRASE_FILE&gt;
+          File holding the root key passphrase or token PIN, or `-` to read from stdin
+      --out-dir &lt;OUT_DIR&gt;
+          Output directory for the signed issuing CA artefacts
+      --name &lt;NAME&gt;
+          Common name written into the issuing CA certificate [default: "Palisade Issuing CA"]
+      --valid-days &lt;VALID_DAYS&gt;
+          Issuing CA certificate validity lifetime in days [default: 1825]
+      --subject-public-key &lt;SUBJECT_PUBLIC_KEY&gt;
+          Existing issuing CA public key (DER or PEM SubjectPublicKeyInfo), for example exported from an HSM or cloud KMS. Mutually exclusive with `--issuing-passphrase-file`
+      --issuing-passphrase-file &lt;ISSUING_PASSPHRASE_FILE&gt;
+          Generate a fresh issuing CA key and seal it to `issuing-ca.key.plsk` using the passphrase in this file (or `-` if `--root-passphrase-file` is not `-`). Mutually exclusive with `--subject-public-key`
+      --now &lt;NOW&gt;
+          Optional RFC 3339 UTC timestamp override (defaults to system clock)
+  -h, --help
+          Print help
+</code></pre>
+<h2 id="pal-pki-root-sign-trustset"><a class="header" href="#pal-pki-root-sign-trustset"><code>pal pki root sign-trustset</code></a></h2>
+<pre><code class="language-text">Build and sign a canonical SignedTrustSet manifest with chained endorsement
+
+Usage: pal pki root sign-trustset [OPTIONS] --signer-key &lt;SIGNER_KEYS&gt; --passphrase-file &lt;PASSPHRASE_FILES&gt; --trust-version &lt;TRUST_VERSION&gt; --out &lt;OUT&gt;
+
+Options:
+      --signer-key &lt;SIGNER_KEYS&gt;
+          Sealed `root-ca` or `trust-set` signing key (`.plsk`). Repeat to dual-sign during a trust-key rotation
+      --passphrase-file &lt;PASSPHRASE_FILES&gt;
+          Passphrase file (or `-` for stdin) for `--signer-key`. Supply once to reuse across all signer keys, or once per `--signer-key`
+      --trust-version &lt;TRUST_VERSION&gt;
+          Monotonic trust set version (&gt;= 1)
+      --root-key-pub &lt;ROOT_KEYS&gt;
+          Additional `root-ca` public key or certificate (DER/PEM) to list as a trusted trust-set verifier
+      --trust-set-key &lt;TRUST_SET_KEYS&gt;
+          Additional `trust-set` public key (DER/PEM SPKI) to endorse in the set
+      --server-pin &lt;SERVER_PINS&gt;
+          Server CA SPKI SHA-256 pin (64 lowercase hex digits) or path to a DER/PEM CA certificate or SPKI file. Repeatable
+      --policy-key &lt;POLICY_KEYS&gt;
+          Active `policy-signing` public key (DER/PEM SPKI). Repeatable
+      --retiring-policy-key &lt;RETIRING_POLICY_KEYS&gt;
+          Retiring `policy-signing` public key (DER/PEM SPKI) kept during dual-signed rotation overlap. Repeatable
+      --unlock-key &lt;UNLOCK_KEYS&gt;
+          Active `unlock-token` public key (DER/PEM SPKI). Repeatable
+      --retiring-unlock-key &lt;RETIRING_UNLOCK_KEYS&gt;
+          Retiring `unlock-token` public key (DER/PEM SPKI) kept during overlap
+      --update-root-version &lt;UPDATE_ROOT_VERSION&gt;
+          Optional update-signing root metadata version (#226)
+      --update-root-sha256 &lt;UPDATE_ROOT_SHA256&gt;
+          Optional update-signing root metadata SHA-256 (64 lowercase hex digits)
+      --key-valid-days &lt;KEY_VALID_DAYS&gt;
+          Validity lifetime in days assigned to listed keys [default: 365]
+      --out &lt;OUT&gt;
+          Output path for the canonical signed trust-set envelope
+      --now &lt;NOW&gt;
+          Optional RFC 3339 UTC timestamp override (defaults to system clock)
+  -h, --help
+          Print help
+</code></pre>
+<h2 id="pal-pki-keygen"><a class="header" href="#pal-pki-keygen"><code>pal pki keygen</code></a></h2>
+<pre><code class="language-text">Generate a sealed signing key pair for policy, unlock, trust-set or issuing-CA use
+
+Usage: pal pki keygen [OPTIONS] --purpose &lt;PURPOSE&gt; --passphrase-file &lt;PASSPHRASE_FILE&gt; --out-key &lt;OUT_KEY&gt; --out-public &lt;OUT_PUBLIC&gt;
+
+Options:
+      --purpose &lt;PURPOSE&gt;
+          Signing purpose bound into the sealed key header
+
+          Possible values:
+          - issuing-ca:     Online issuing CA key (P-384 only)
+          - trust-set:      Online trust-set signing key (P-384 only)
+          - policy-signing: Policy bundle signing key (P-384 or Ed25519)
+          - unlock-token:   Break-glass unlock token signing key (P-384 or Ed25519)
+
+      --algorithm &lt;ALGORITHM&gt;
+          Signature algorithm
+
+          Possible values:
+          - ecdsa-p384-sha384: ECDSA over P-384 with SHA-384 (default)
+          - ed25519:           Pure Ed25519 (allowed for `policy-signing` and `unlock-token` only)
+          
+          [default: ecdsa-p384-sha384]
+
+      --passphrase-file &lt;PASSPHRASE_FILE&gt;
+          File holding the sealing passphrase, or `-` to read from stdin
+
+      --out-key &lt;OUT_KEY&gt;
+          Output path for the sealed private key file (`.plsk`); refuses to overwrite an existing file
+
+      --out-public &lt;OUT_PUBLIC&gt;
+          Output path for the PEM public key; refuses to overwrite an existing file
+
+  -h, --help
+          Print help (see a summary with '-h')
+</code></pre>
+<h2 id="pal-pki-emergency-rotate"><a class="header" href="#pal-pki-emergency-rotate"><code>pal pki emergency-rotate</code></a></h2>
+<pre><code class="language-text">Execute an emergency key rotation (`--scope issuing,policy,unlock`): revokes the compromised issuing CA, generates replacement keys, and publishes a root-signed trust set excluding compromised keys
+
+Usage: pal pki emergency-rotate [OPTIONS] --scope &lt;SCOPE&gt; --root-key &lt;ROOT_KEY&gt; --root-cert &lt;ROOT_CERT&gt; --root-passphrase-file &lt;ROOT_PASSPHRASE_FILE&gt; --out-dir &lt;OUT_DIR&gt;
+
+Options:
+      --scope &lt;SCOPE&gt;
+          Comma-separated scopes to rotate: any non-empty subset of `issuing,policy,unlock`
+      --root-key &lt;ROOT_KEY&gt;
+          Sealed offline root CA private key (`root-ca.key.plsk`)
+      --root-cert &lt;ROOT_CERT&gt;
+          Offline root CA certificate (DER or PEM)
+      --root-passphrase-file &lt;ROOT_PASSPHRASE_FILE&gt;
+          File holding the root key passphrase, or `-` to read from stdin
+      --new-passphrase-file &lt;NEW_PASSPHRASE_FILE&gt;
+          File holding the passphrase used to seal newly generated replacement keys. Defaults to `--root-passphrase-file` when it is not `-`
+      --previous-trust-set &lt;PREVIOUS_TRUST_SET&gt;
+          Previous canonical `SignedTrustSet` envelope. Unaffected keys, server pins and the update-root pointer are carried forward, and `trust_version` defaults to `previous + 1`
+      --trust-version &lt;TRUST_VERSION&gt;
+          Explicit monotonic `trust_version` for the replacement trust set
+      --compromised-issuing-cert &lt;COMPROMISED_ISSUING_CERT&gt;
+          Compromised issuing CA certificate (DER or PEM) to revoke in a fresh root-signed CRL with reason `CaCompromise`
+      --crl-number &lt;CRL_NUMBER&gt;
+          Monotonic CRL number written into `revocation-list.crl.der` [default: 1]
+      --crl-valid-days &lt;CRL_VALID_DAYS&gt;
+          CRL validity window in days [default: 7]
+      --issuing-name &lt;ISSUING_NAME&gt;
+          Common name for the replacement issuing CA certificate [default: "Palisade Issuing CA (Emergency Rotated)"]
+      --issuing-valid-days &lt;ISSUING_VALID_DAYS&gt;
+          Replacement issuing CA validity in days [default: 1825]
+      --key-valid-days &lt;KEY_VALID_DAYS&gt;
+          Validity in days for newly generated signing keys in the trust set [default: 365]
+      --out-dir &lt;OUT_DIR&gt;
+          Output directory for replacement keys, certificates, CRL, trust set and JSON rotation report
+      --now &lt;NOW&gt;
+          Optional RFC 3339 UTC timestamp override (defaults to system clock)
+  -h, --help
+          Print help
+</code></pre>
+<h2 id="pal-verify"><a class="header" href="#pal-verify"><code>pal verify</code></a></h2>
+<pre><code class="language-text">Verify a release MSI against signed update metadata, provenance and its SBOM offline
+
+Usage: pal verify [OPTIONS] --bundle &lt;BUNDLE&gt; --trusted-root &lt;TRUSTED_ROOT&gt; &lt;ARTIFACT&gt;
+
+Arguments:
+  &lt;ARTIFACT&gt;  `Palisade-&lt;version&gt;-&lt;arch&gt;.msi`, beside its release update manifest and .cdx.json
+
+Options:
+      --key &lt;KEYS&gt;
+          Independently trusted update-signing public key (PEM or DER). Repeat for a threshold
+      --threshold &lt;THRESHOLD&gt;
+          Number of trusted update keys required to sign (legacy manifest mode) [default: 1]
+      --tuf-repo &lt;TUF_REPO&gt;
+          Local TUF repository or exported bundle directory (`metadata/` + `targets/`)
+      --tuf-root &lt;TUF_ROOT&gt;
+          Independently trusted pinned TUF `root.json` (used with `--tuf-repo`)
+      --publisher-spki &lt;PUBLISHER_SPKI&gt;
+          Pinned Authenticode publisher SPKI SHA-256 (leaf or intermediate cert). Repeat for multiple pins
+      --bundle &lt;BUNDLE&gt;
+          Local JSONL from gh attestation download for this MSI (both predicate types)
+      --trusted-root &lt;TRUSTED_ROOT&gt;
+          Independently trusted local Sigstore roots from gh attestation trusted-root
+      --json
+          Print the result as JSON, including verification failures
+  -h, --help
+          Print help
+</code></pre>
+<h2 id="pal-update"><a class="header" href="#pal-update"><code>pal update</code></a></h2>
+<pre><code class="language-text">Sign and verify the signed update manifest of a release
+
+Usage: pal update &lt;COMMAND&gt;
+
+Commands:
+  sign         Write a manifest for each package in a directory and sign it with the key in the PALISADE_UPDATE_SIGNING_KEY environment variable
+  verify       Verify manifests' signatures and dates, and the package each names if it is in the same directory. Exits non-zero on any failure
+  keygen       Write a new update-signing key pair: the private key as base64 PKCS#8 (the value of PALISADE_UPDATE_SIGNING_KEY) and the public key as PEM. For the one-time setup; see docs/releasing.md
+  tuf-init     Initialize a 4-role TUF update repository (`root`, `targets`, `snapshot`, `timestamp`)
+  tuf-refresh  Refresh the short-lived TUF `timestamp.json` role in a repository
+  tuf-verify   Verify a TUF repository chain (`root` rotation -&gt; `timestamp` -&gt; `snapshot` -&gt; `targets`)
+  bundle       Manage air-gapped TUF update bundles for untrusted mirrors and relays
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-update-sign"><a class="header" href="#pal-update-sign"><code>pal update sign</code></a></h2>
+<pre><code class="language-text">Write a manifest for each package in a directory and sign it with the key in the PALISADE_UPDATE_SIGNING_KEY environment variable
+
+Usage: pal update sign [OPTIONS] --version &lt;VERSION&gt; --manifest-version &lt;MANIFEST_VERSION&gt; &lt;DIR&gt;
+
+Arguments:
+  &lt;DIR&gt;
+          The directory with `Palisade-&lt;version&gt;-&lt;arch&gt;.msi` for x64 and arm64. Each manifest is written there as `palisade-&lt;version&gt;-&lt;arch&gt;-update.json`
+
+Options:
+      --version &lt;VERSION&gt;
+          The release version (`major.minor.patch`; the agent updates to releases only)
+
+      --manifest-version &lt;MANIFEST_VERSION&gt;
+          The manifest version: higher than every manifest published before, re-signings included (for example the signing time in seconds)
+
+      --expires-days &lt;EXPIRES_DAYS&gt;
+          Days until the manifests expire
+          
+          [default: 7]
+
+      --channel &lt;CHANNEL&gt;
+          The release channel
+
+          Possible values:
+          - stable:  The default channel
+          - lts:     Long-term support
+          - preview: Early builds
+          
+          [default: stable]
+
+      --min-from-version &lt;MIN_FROM_VERSION&gt;
+          The oldest installed version that may upgrade straight to this one. The default lets every version upgrade
+          
+          [default: 0.0.0]
+
+      --requires-reboot
+          Whether installing the packages needs a restart
+
+      --release-notes-url &lt;RELEASE_NOTES_URL&gt;
+          The release notes URL (https)
+
+  -h, --help
+          Print help (see a summary with '-h')
+</code></pre>
+<h2 id="pal-update-verify"><a class="header" href="#pal-update-verify"><code>pal update verify</code></a></h2>
+<pre><code class="language-text">Verify manifests' signatures and dates, and the package each names if it is in the same directory. Exits non-zero on any failure
+
+Usage: pal update verify [OPTIONS] --key &lt;KEYS&gt; &lt;MANIFESTS&gt;...
+
+Arguments:
+  &lt;MANIFESTS&gt;...  The manifest files
+
+Options:
+      --key &lt;KEYS&gt;             An update-signing public key (DER or PEM SubjectPublicKeyInfo). Repeat it to trust several keys
+      --threshold &lt;THRESHOLD&gt;  How many of the keys must have signed [default: 1]
+      --require-all            Fail if a package a manifest names is missing
+  -h, --help                   Print help
+</code></pre>
+<h2 id="pal-update-keygen"><a class="header" href="#pal-update-keygen"><code>pal update keygen</code></a></h2>
+<pre><code class="language-text">Write a new update-signing key pair: the private key as base64 PKCS#8 (the value of PALISADE_UPDATE_SIGNING_KEY) and the public key as PEM. For the one-time setup; see docs/releasing.md
+
+Usage: pal update keygen [OPTIONS] --private &lt;PRIVATE&gt; --public &lt;PUBLIC&gt;
+
+Options:
+      --private &lt;PRIVATE&gt;
+          The private key file to write; it must not exist
+
+      --public &lt;PUBLIC&gt;
+          The public key file to write; it must not exist
+
+      --algorithm &lt;ALGORITHM&gt;
+          Key algorithm (`p384` default per ADR 0017, or `ed25519` for TUF roles)
+
+          Possible values:
+          - p384:    ECDSA P-384 with SHA-384 (default, ADR 0017)
+          - ed25519: Pure Ed25519 (RFC 8032)
+          
+          [default: p384]
+
+  -h, --help
+          Print help (see a summary with '-h')
+</code></pre>
+<h2 id="pal-update-tuf-init"><a class="header" href="#pal-update-tuf-init"><code>pal update tuf-init</code></a></h2>
+<pre><code class="language-text">Initialize a 4-role TUF update repository (`root`, `targets`, `snapshot`, `timestamp`)
+
+Usage: pal update tuf-init [OPTIONS] --out &lt;OUT&gt; --packages-dir &lt;PACKAGES_DIR&gt; --version &lt;VERSION&gt; --root-key &lt;ROOT_KEYS&gt; --targets-key &lt;TARGETS_KEYS&gt; --snapshot-key &lt;SNAPSHOT_KEYS&gt; --timestamp-key &lt;TIMESTAMP_KEYS&gt;
+
+Options:
+      --out &lt;OUT&gt;
+          Output directory for the TUF repository (`metadata/` + `targets/`)
+
+      --packages-dir &lt;PACKAGES_DIR&gt;
+          Directory containing release packages (`Palisade-&lt;version&gt;-&lt;arch&gt;.msi`)
+
+      --version &lt;VERSION&gt;
+          Release version (`major.minor.patch`)
+
+      --channel &lt;CHANNEL&gt;
+          Release channel
+
+          Possible values:
+          - stable: Production stable release channel
+          - beta:   Pre-release beta channel
+          - canary: Early canary channel
+          
+          [default: stable]
+
+      --min-from-version &lt;MIN_FROM_VERSION&gt;
+          Oldest installed version that may upgrade directly
+          
+          [default: 0.0.0]
+
+      --allow-downgrade
+          Mark targets as eligible for downgrade (still requires a #222 unlock token)
+
+      --requires-reboot
+          Whether installing the package requires a reboot
+
+      --root-threshold &lt;ROOT_THRESHOLD&gt;
+          Offline root signing threshold (default 2-of-3)
+          
+          [default: 2]
+
+      --root-expires-days &lt;ROOT_EXPIRES_DAYS&gt;
+          Root metadata lifetime in days
+          
+          [default: 365]
+
+      --targets-expires-days &lt;TARGETS_EXPIRES_DAYS&gt;
+          Targets metadata lifetime in days
+          
+          [default: 30]
+
+      --snapshot-expires-days &lt;SNAPSHOT_EXPIRES_DAYS&gt;
+          Snapshot metadata lifetime in days
+          
+          [default: 14]
+
+      --timestamp-expires-days &lt;TIMESTAMP_EXPIRES_DAYS&gt;
+          Timestamp metadata lifetime in days (default 7)
+          
+          [default: 7]
+
+      --publisher-spki &lt;PUBLISHER_SPKI&gt;
+          Authenticode publisher SPKI SHA-256 pin (leaf or intermediate). Repeat for multiple pins
+
+      --root-key &lt;ROOT_KEYS&gt;
+          Base64 PKCS#8 private key files for the `root` role. Repeat for threshold signing
+
+      --targets-key &lt;TARGETS_KEYS&gt;
+          Base64 PKCS#8 private key files for the `targets` role
+
+      --snapshot-key &lt;SNAPSHOT_KEYS&gt;
+          Base64 PKCS#8 private key files for the `snapshot` role
+
+      --timestamp-key &lt;TIMESTAMP_KEYS&gt;
+          Base64 PKCS#8 private key files for the `timestamp` role
+
+  -h, --help
+          Print help (see a summary with '-h')
+</code></pre>
+<h2 id="pal-update-tuf-refresh"><a class="header" href="#pal-update-tuf-refresh"><code>pal update tuf-refresh</code></a></h2>
+<pre><code class="language-text">Refresh the short-lived TUF `timestamp.json` role in a repository
+
+Usage: pal update tuf-refresh [OPTIONS] &lt;REPO&gt;
+
+Arguments:
+  &lt;REPO&gt;  TUF repository directory (containing `metadata/` or top-level role JSON files)
+
+Options:
+      --trusted-root &lt;TRUSTED_ROOT&gt;    Independently trusted pinned `root.json` (defaults to `&lt;repo&gt;/metadata/root.json`)
+      --expires-days &lt;EXPIRES_DAYS&gt;    New timestamp lifetime in days (default 7) [default: 7]
+      --timestamp-key &lt;TIMESTAMP_KEY&gt;  Base64 PKCS#8 timestamp private key file (falls back to PALISADE_TUF_TIMESTAMP_KEY)
+  -h, --help                           Print help
+</code></pre>
+<h2 id="pal-update-tuf-verify"><a class="header" href="#pal-update-tuf-verify"><code>pal update tuf-verify</code></a></h2>
+<pre><code class="language-text">Verify a TUF repository chain (`root` rotation -&gt; `timestamp` -&gt; `snapshot` -&gt; `targets`)
+
+Usage: pal update tuf-verify [OPTIONS] --trusted-root &lt;TRUSTED_ROOT&gt; &lt;REPO&gt;
+
+Arguments:
+  &lt;REPO&gt;  TUF repository directory (or exported bundle directory)
+
+Options:
+      --trusted-root &lt;TRUSTED_ROOT&gt;
+          Independently trusted pinned `root.json` (e.g. `1.root.json`)
+      --publisher-spki &lt;PUBLISHER_SPKI&gt;
+          Additional Authenticode publisher SPKI SHA-256 pins (leaf or intermediate)
+      --require-all
+          Fail if any target listed in `targets.json` is missing from `targets/`
+      --json
+          Print verification results as JSON
+  -h, --help
+          Print help
+</code></pre>
+<h2 id="pal-update-bundle"><a class="header" href="#pal-update-bundle"><code>pal update bundle</code></a></h2>
+<pre><code class="language-text">Manage air-gapped TUF update bundles for untrusted mirrors and relays
+
+Usage: pal update bundle &lt;COMMAND&gt;
+
+Commands:
+  export  Export a verified TUF metadata and artefact bundle for air-gapped mirrors or relays
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+</code></pre>
+<h2 id="pal-update-bundle-export"><a class="header" href="#pal-update-bundle-export"><code>pal update bundle export</code></a></h2>
+<pre><code class="language-text">Export a verified TUF metadata and artefact bundle for air-gapped mirrors or relays
+
+Usage: pal update bundle export [OPTIONS] --repo &lt;REPO&gt; --trusted-root &lt;TRUSTED_ROOT&gt; --out &lt;OUT&gt;
+
+Options:
+      --repo &lt;REPO&gt;
+          Source TUF repository directory
+
+      --trusted-root &lt;TRUSTED_ROOT&gt;
+          Independently trusted pinned `root.json` to verify the repository before export
+
+      --out &lt;OUT&gt;
+          Destination directory for the air-gapped mirror bundle (created if absent)
+
+      --channel &lt;CHANNEL&gt;
+          Export only targets matching this release channel
+
+          Possible values:
+          - stable: Production stable release channel
+          - beta:   Pre-release beta channel
+          - canary: Early canary channel
+
+      --platform &lt;PLATFORM&gt;
+          Export only targets matching this platform (`windows-x64` or `windows-arm64`)
+
+          Possible values:
+          - windows-x64:   64-bit x86 Windows (`windows-x64`)
+          - windows-arm64: 64-bit Arm Windows (`windows-arm64`)
+
+      --version &lt;VERSION&gt;
+          Export only targets matching this release version (`major.minor.patch`)
+
+      --publisher-spki &lt;PUBLISHER_SPKI&gt;
+          Additional Authenticode publisher SPKI SHA-256 pins to enforce before export
+
+      --require-all
+          Fail if a matching target file is missing from the source repository
+
+      --json
+          Print the export summary as JSON
+
+  -h, --help
+          Print help (see a summary with '-h')
 </code></pre>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/reference/generated/cli.md"><code>docs/book/src/reference/generated/cli.md</code></a> on GitHub.</small></p>

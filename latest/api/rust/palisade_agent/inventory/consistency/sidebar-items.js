@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_LEVEL1_SAMPLE_SIZE"],"enum":["ConsistencyLevel"],"fn":["age_entries","run_consistency_check"],"struct":["ConsistencyOptions","ConsistencyReport","ConsistencySchedule"]};

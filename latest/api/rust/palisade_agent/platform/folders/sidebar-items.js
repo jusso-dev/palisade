@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["apply_user_folders"],"struct":["RegistryUserFolderResolver"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MAX_CLOCK_SKEW_MS"],"fn":["new_event"],"struct":["ClockState","EventIds","EventOwner","Identity","Pipeline","PipelineSettings","PipelineStats"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_CLOCK_SKEW_MS","OS_TIME_DRIFT_THRESHOLD_MS","SERVER_CORRECTED_SKEW_MS"],"fn":["new_event"],"struct":["ClockState","EventIds","EventOwner","Identity","Pipeline","PipelineSettings","PipelineStats"]};

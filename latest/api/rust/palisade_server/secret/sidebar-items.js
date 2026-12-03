@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["REDACTED"],"enum":["SecretError","SecretSlot"],"fn":["read_secret_file","resolve_secret","resolve_secret_string"],"struct":["DualSecret","Secret","SecretSpec"],"trait":["SecretProvider"]};
+window.SIDEBAR_ITEMS = {"constant":["REDACTED"],"enum":["SecretError","SecretSlot"],"fn":["create_secret_file","read_secret_file","resolve_secret","resolve_secret_string"],"struct":["DualSecret","Secret","SecretSpec"],"trait":["SecretProvider"]};

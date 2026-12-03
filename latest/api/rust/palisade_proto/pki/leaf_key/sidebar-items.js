@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["ALGORITHM"],"fn":["generate_pkcs8","verify_enrolment","verify_renewal"],"struct":["LeafKey","Pkcs8"]};
+window.SIDEBAR_ITEMS = {"constant":["ALGORITHM"],"fn":["fixed_ecdsa_to_der","generate_pkcs8","verify_chain_reset","verify_enrolment","verify_renewal"],"struct":["LeafKey","Pkcs8"],"trait":["DeviceSigner"]};

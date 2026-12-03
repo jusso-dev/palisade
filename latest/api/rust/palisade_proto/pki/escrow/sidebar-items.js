@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CIPHERTEXT_LEN","FORMAT_VERSION","KEY_ID_LEN"],"enum":["EscrowError"],"fn":["seal_device_secret"],"struct":["EscrowOffer","EscrowSealed","EscrowSession"]};

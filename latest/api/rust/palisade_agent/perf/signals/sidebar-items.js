@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["UserNotificationState"],"struct":["AdaptiveSignalProbes","BatteryState","CompositeProbe","NoBatteryProbe","NoPresentationProbe","NoUserIdleProbe"],"trait":["BatteryProbe","PresentationProbe","UserIdleProbe"]};

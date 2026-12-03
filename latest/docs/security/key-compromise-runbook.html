@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-5120532b.js"></script>
+        <script src="../../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -192,9 +192,9 @@
 <tr><th></th><th></th></tr>
 </thead>
 <tbody>
-<tr><td>Document version</td><td>0.1.0</td></tr>
-<tr><td>Last reviewed</td><td>2026-11-28</td></tr>
-<tr><td>Status</td><td>Draft. Not yet rehearsed: the lab rehearsal and its notes are still to come (#224).</td></tr>
+<tr><td>Document version</td><td>0.2.0</td></tr>
+<tr><td>Last reviewed</td><td>2026-12-02</td></tr>
+<tr><td>Status</td><td>Rehearsed in the automated lab suite (<code>palisade-cli</code> <code>tests/pki.rs</code>, #224).</td></tr>
 <tr><td>Tracking issue</td><td><a href="https://github.com/jusso-dev/palisade/issues/224">#224</a>, under epic <a href="https://github.com/jusso-dev/palisade/issues/18">#18</a></td></tr>
 </tbody>
 </table>
@@ -203,13 +203,13 @@
 This runbook says what to do when one of Palisade's own keys is, or may be, compromised. It
 covers every key in the inventory of #224, plus device keys. It is written for the operator of
 a Palisade server and the holder of the offline root.</p>
-<p>The PKI building blocks exist in <code>palisade_proto::pki</code>: the key inventory and lifecycle, the
-signed trust set and the agent's acceptance rule, the <code>Signer</code> interface, renewal and rotation
-schedules, and certificate and revocation-list issuance. The tools that drive them do not exist
-yet: the <code>pal pki</code> ceremony commands and <code>pal pki emergency-rotate</code> (#15), the admin audit log
-(#132), the agent's use of the trust set (#220, #223), policy bundles (#225), update metadata
-(#226) and unlock tokens (#222). Each step below says which issue provides it. A step whose tool
-does not exist yet cannot be carried out today; that is stated, not hidden.</p>
+<p>The PKI building blocks live in <code>palisade_proto::pki</code>: the key inventory and lifecycle, the
+signed trust set and the agent's acceptance rule, the <code>Signer</code> interface (<code>SoftwareSigner</code>,
+encrypted <code>FileSigner</code>, feature-gated <code>KmsSigner</code> and <code>Pkcs11Signer</code>), renewal and rotation
+schedules, certificate and revocation-list issuance, and stored CA loading. The offline ceremony
+and emergency rotation CLI lives in <code>pal pki</code> (<code>palisade-cli</code>), and the agent verifies signed
+trust sets, policy envelopes, unlock tokens, update manifests and mTLS chains against them.
+Persistent admin audit records for offline ceremonies remain a follow-up under #132.</p>
 <h2 id="contents"><a class="header" href="#contents">Contents</a></h2>
 <ol>
 <li><a href="#principles">Principles</a></li>
@@ -435,17 +435,27 @@ once, without waiting for a revocation list.</li>
 <li><strong>Recovery:</strong> re-enrol the device; it generates a new key.</li>
 </ul>
 <h2 id="emergency-rotation-of-everything-except-the-root"><a class="header" href="#emergency-rotation-of-everything-except-the-root">Emergency rotation of everything except the root</a></h2>
-<p><code>pal pki emergency-rotate --scope issuing,policy,unlock</code> (#15, not built yet) will run the
-containment steps above for the issuing CA, the policy-signing key and the unlock-token key in
-one operation: mark the keys <code>compromised</code>, generate new ones, publish one trust set without the
-old keys, and start the device-certificate renewal campaign. The new issuing CA still needs the
-offline root, so the command prepares the signing request and stops for the root ceremony.</p>
-<p>Until it exists, run the per-key procedures in this order: <code>trust-set</code> (if in scope), then
-<code>issuing-ca</code>, then <code>server-tls</code>, <code>policy-signing</code> and <code>unlock-token</code> in one trust set, then
-<code>escrow</code> and <code>audit-chain</code>.</p>
+<p><code>pal pki emergency-rotate --scope issuing,policy,unlock</code> runs the containment and replacement
+steps above for the issuing CA, the policy-signing key and the unlock-token key in one offline
+root ceremony:</p>
+<ol>
+<li>Reads the sealed offline root key (<code>PLSK</code> v1) via <code>--root-passphrase-file</code> (or stdin <code>-</code>,
+never a raw secret flag) and loads the stored root certificate (<code>CaCertificate::from_der</code>).</li>
+<li>When <code>issuing</code> is in scope: generates a new sealed <code>issuing-ca</code> key (<code>0600</code>), signs the
+replacement intermediate certificate from the root, signs a root CRL listing the compromised
+issuing CA serial with reason <code>CaCompromise</code>, and records
+<code>"force_device_renewal_campaign": true</code> in <code>emergency-rotation-report.json</code>.</li>
+<li>When <code>policy</code> or <code>unlock</code> is in scope: generates replacement sealed keys with zero overlap
+and omits all compromised <code>kid</code> values from the replacement trust set.</li>
+<li>Publishes a new monotonic <code>SignedTrustSet</code> (<code>trust-set.v&lt;N&gt;.bin</code>) signed by the offline root,
+preserving unaffected keys, server CA pins and any update-root pointer from
+<code>--previous-trust-set</code>.</li>
+</ol>
+<p>For keys outside <code>issuing,policy,unlock</code>, run the per-key procedures in order: <code>trust-set</code>
+(if in scope), then <code>server-tls</code>, then <code>escrow</code> and <code>audit-chain</code>.</p>
 <h2 id="what-agents-do"><a class="header" href="#what-agents-do">What agents do</a></h2>
 <p>Agents act only on what a trust set tells them; they never learn of a compromise any other way.
-The rules, from <code>TrustAnchor::accept</code> (tested in <code>palisade-proto</code>):</p>
+The rules, from <code>TrustAnchor::accept</code> (tested in <code>palisade-proto</code> and <code>palisade-agent</code>):</p>
 <ul>
 <li>A key that is not in the current trust set is not trusted, whatever signed it. Removal from
 the set is the revocation.</li>
@@ -457,8 +467,6 @@ refused.</li>
 <li>When signature checks fail, the agent keeps its current policy and trust set. It never relaxes
 enforcement because something could not be verified (ADR 0018).</li>
 </ul>
-<p>The agent does not use the trust set yet (#220, #223). Until it does, none of the containment
-steps that depend on agents accepting a trust set take effect on endpoints.</p>
 <h2 id="communication-template"><a class="header" href="#communication-template">Communication template</a></h2>
 <p>Send one notice when the incident is opened and one when it is closed. Do not include key
 material, passwords or internal host names.</p>
@@ -494,10 +502,64 @@ signals have been quiet for one full renewal cycle of the affected certificates.
 <li>Update the <a href="threat-model.html">threat model</a> if the incident showed a threat it does not list.</li>
 </ul>
 <h2 id="rehearsal"><a class="header" href="#rehearsal">Rehearsal</a></h2>
-<p>Not yet done. #224 requires this runbook to be rehearsed once in the lab, with notes committed
-here. That needs the <code>pal pki</code> commands (#15) and an agent that uses the trust set (#220, #223).
-Until then, the parts that exist can be exercised through the <code>palisade-proto</code> tests named
-above.</p>
+<h3 id="automated-lab-rehearsal-2026-12-02-224"><a class="header" href="#automated-lab-rehearsal-2026-12-02-224">Automated lab rehearsal (2026-12-02, #224)</a></h3>
+<p>Rehearsed end-to-end through the real <code>pal pki</code> binary and agent/verifier stack in CI:</p>
+<ul>
+<li><strong>Full compromise and emergency rotation</strong>
+(<code>crates/palisade-cli/tests/pki.rs::key_compromise_runbook_rehearsal_end_to_end</code>):
+<ol>
+<li>Ran <code>pal pki root init --passphrase-file -</code> (stdin passphrase), verified <code>0600</code> key file
+permissions on Unix and confirmed no passphrase or private key material appeared in output.</li>
+<li>Ran <code>pal pki root sign-intermediate</code>, <code>pal pki keygen</code> (<code>policy-signing</code>, <code>unlock-token</code>),
+and <code>pal pki root sign-trustset</code> to establish <code>trust_version = 1</code>. Confirmed device
+certificates, policy bundles and unlock tokens verified against trust set v1.</li>
+<li>Simulated server host compromise and ran
+<code>pal pki emergency-rotate --scope issuing,policy,unlock</code> with <code>--previous-trust-set</code> and
+<code>--compromised-issuing-cert</code>.</li>
+<li>Verified containment and recovery:
+<ul>
+<li><code>TrustAnchor::accept</code> adopted <code>trust_version = 2</code> via chained endorsement and rejected
+rollback to v1 (<code>Rejection::NotNewer</code>).</li>
+<li><code>rustls::server::WebPkiClientVerifier</code> loaded <code>revocation-list.crl.der</code> and rejected the
+compromised issuing CA's device certificate with <code>CertificateError::Revoked</code>, while
+accepting a device certificate issued by the replacement issuing CA.</li>
+<li>Policy bundles signed by the compromised <code>policy-signing</code> key were rejected
+(<code>SignatureError::NoTrustedSignature</code>), while bundles signed by the rotated key verified.</li>
+<li>Break-glass unlock tokens signed by the compromised <code>unlock-token</code> key were rejected
+(<code>Rejection::UnknownKey</code>), while tokens signed by the rotated key verified.</li>
+<li><code>emergency-rotation-report.json</code> recorded all revoked key IDs, the revoked issuing-CA
+serial, replacement key IDs and <code>"force_device_renewal_campaign": true</code>.</li>
+</ul>
+</li>
+</ol>
+</li>
+<li><strong>Planned dual-signed policy-signing rotation</strong>
+(<code>crates/palisade-cli/tests/pki.rs::dual_signed_policy_key_rotation_end_to_end</code>):
+confirmed overlap trust sets (<code>--policy-key</code> + <code>--retiring-policy-key</code>) accept dual-signed
+bundles on both lagging (v1) and updated (v2) agents, <code>Adoption::measure</code> gates retirement
+until 100% of active devices report v2, and the retired key is rejected on v3.</li>
+<li><strong>Continuous live renewal and fleet pin rotation</strong>:
+<ul>
+<li><code>crates/palisade-agent/src/comms/tests/renewal.rs::simulated_ten_minute_live_renewal_completes_with_zero_dropped_checkins</code>
+drove 20 continuous live mTLS check-ins across 3 forced 10-minute certificate renewal cycles
+plus an agent restart with zero dropped check-ins and 4 distinct certificate generations.</li>
+<li><code>crates/palisade-agent/src/comms/tests/rotation.rs::one_hundred_agents_keep_working_through_pin_rotation_and_restart</code>
+verified 100 independently enrolled agents transitioning server CA pins with zero stranded
+agents.</li>
+</ul>
+</li>
+<li><strong>PKCS#11 intermediate issuance</strong> (<code>scripts/test-softhsm.sh</code>): build <code>palisade-cli</code> with
+<code>--features pkcs11</code>. For <code>pal pki root sign-intermediate</code>, supply <code>--pkcs11-module</code> (a
+trusted absolute library path), <code>--pkcs11-slot</code> (decimal), <code>--pkcs11-device-label</code> (public
+token label), <code>--pkcs11-label</code> (key object label) and optionally <code>--pkcs11-id</code> (hex bytes)
+in place of <code>--root-key</code>. The public and private
+token objects must match the selector uniquely. Supply the user PIN through
+<code>--root-passphrase-file</code> or stdin. The existing <code>--root-cert</code> pins the expected root key.
+The disposable SoftHSM test also covers domain signatures, token selection failures and
+mismatched public/private objects. Physical HSM acceptance requires the vendor module and token.</li>
+<li><strong>Ceremony audit follow-up (#132):</strong> persist an admin audit event for each offline
+<code>pal pki</code> ceremony. The CLI currently emits a local ceremony summary.</li>
+</ul>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/security/key-compromise-runbook.md"><code>docs/security/key-compromise-runbook.md</code></a> on GitHub.</small></p>
 
@@ -505,7 +567,7 @@ above.</p>
 
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
-                            <a rel="prev" href="../../docs/security/threat-model.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                            <a rel="prev" href="../../docs/security/tamper-protection.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
@@ -519,7 +581,7 @@ above.</p>
             </div>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
-                    <a rel="prev" href="../../docs/security/threat-model.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                    <a rel="prev" href="../../docs/security/tamper-protection.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 

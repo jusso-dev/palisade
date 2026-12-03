@@ -261,11 +261,15 @@
 <a href=#261 id=261 data-nosnippet>261</a>        .iter()
 <a href=#262 id=262 data-nosnippet>262</a>        .filter(|(id, <span class="kw">_</span>)| members.contains_key(id))
 <a href=#263 id=263 data-nosnippet>263</a>        .flat_map(|(<span class="kw">_</span>, d)| d.paths.values());
-<a href=#264 id=264 data-nosnippet>264</a>    <span class="kw">match </span>decide_sightings(<span class="prelude-val">Some</span>(eval), facts, paths) {
-<a href=#265 id=265 data-nosnippet>265</a>        FileDecision::Denied { .. } =&gt; <span class="prelude-val">Some</span>(<span class="bool-val">true</span>),
-<a href=#266 id=266 data-nosnippet>266</a>        FileDecision::Allowed { .. } =&gt; <span class="prelude-val">None</span>,
-<a href=#267 id=267 data-nosnippet>267</a>        <span class="kw">_ if </span><span class="macro">matches!</span>(eval.policy().mode, Mode::Audit | Mode::Learning) =&gt; <span class="prelude-val">Some</span>(<span class="bool-val">false</span>),
-<a href=#268 id=268 data-nosnippet>268</a>        <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#269 id=269 data-nosnippet>269</a>    }
-<a href=#270 id=270 data-nosnippet>270</a>}
+<a href=#264 id=264 data-nosnippet>264</a>    classification(eval, decide_sightings(<span class="prelude-val">Some</span>(eval), facts, paths))
+<a href=#265 id=265 data-nosnippet>265</a>}
+<a href=#266 id=266 data-nosnippet>266</a>
+<a href=#267 id=267 data-nosnippet>267</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>classification(eval: <span class="kw-2">&amp;</span>Evaluator&lt;<span class="lifetime">'_</span>&gt;, decision: FileDecision) -&gt; <span class="prelude-ty">Option</span>&lt;bool&gt; {
+<a href=#268 id=268 data-nosnippet>268</a>    <span class="kw">match </span>decision {
+<a href=#269 id=269 data-nosnippet>269</a>        FileDecision::Denied { .. } =&gt; <span class="prelude-val">Some</span>(<span class="bool-val">true</span>),
+<a href=#270 id=270 data-nosnippet>270</a>        FileDecision::Allowed { .. } =&gt; <span class="prelude-val">None</span>,
+<a href=#271 id=271 data-nosnippet>271</a>        <span class="kw">_ if </span><span class="macro">matches!</span>(eval.policy().mode, Mode::Audit | Mode::Learning) =&gt; <span class="prelude-val">Some</span>(<span class="bool-val">false</span>),
+<a href=#272 id=272 data-nosnippet>272</a>        <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#273 id=273 data-nosnippet>273</a>    }
+<a href=#274 id=274 data-nosnippet>274</a>}
 </code></pre></div></section></main></body></html>

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_LOCAL_ALLOW_REVIEW_DAYS","MAX_LOCAL_ALLOW_TTL_SECS","MIN_LOCAL_ALLOW_TTL_SECS"],"enum":["LocalAllowOrigin"],"struct":["BaselineCandidate","DeviceLocalAllow","DeviceLocalAllowStore","ExceptionRegisterEntry"]};

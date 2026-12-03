@@ -396,328 +396,408 @@
 <a href=#396 id=396 data-nosnippet>396</a>    }
 <a href=#397 id=397 data-nosnippet>397</a>}
 <a href=#398 id=398 data-nosnippet>398</a>
-<a href=#399 id=399 data-nosnippet>399</a><span class="doccomment">/// Something the server asks the agent to do, delivered with check-in.
-<a href=#400 id=400 data-nosnippet>400</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#401 id=401 data-nosnippet>401</a>#[serde(tag = <span class="string">"type"</span>, rename_all = <span class="string">"snake_case"</span>, deny_unknown_fields)]
-<a href=#402 id=402 data-nosnippet>402</a></span><span class="kw">pub enum </span>Command {
-<a href=#403 id=403 data-nosnippet>403</a>    <span class="doccomment">/// Upload the identity of this content, recomputing it first when
-<a href=#404 id=404 data-nosnippet>404</a>    /// `recompute` is set (a newer library, or changed trust inputs).
-<a href=#405 id=405 data-nosnippet>405</a>    </span>RequestIdentity {
-<a href=#406 id=406 data-nosnippet>406</a>        <span class="doccomment">/// The command's ID.
-<a href=#407 id=407 data-nosnippet>407</a>        </span>id: Uuid7,
-<a href=#408 id=408 data-nosnippet>408</a>        <span class="doccomment">/// The content hash.
-<a href=#409 id=409 data-nosnippet>409</a>        </span>sha256: Sha256Hex,
-<a href=#410 id=410 data-nosnippet>410</a>        <span class="doccomment">/// Compute it again rather than sending a cached record.
-<a href=#411 id=411 data-nosnippet>411</a>        </span><span class="attr">#[serde(default)]
-<a href=#412 id=412 data-nosnippet>412</a>        </span>recompute: bool,
-<a href=#413 id=413 data-nosnippet>413</a>    },
-<a href=#414 id=414 data-nosnippet>414</a>    <span class="doccomment">/// Upload this file's contents, if policy allows.
-<a href=#415 id=415 data-nosnippet>415</a>    </span>UploadFile(FileRequest),
-<a href=#416 id=416 data-nosnippet>416</a>    <span class="doccomment">/// Forget which identities were uploaded, so the next ones negotiate
-<a href=#417 id=417 data-nosnippet>417</a>    /// again (the server's repository was reset).
-<a href=#418 id=418 data-nosnippet>418</a>    </span>ResetUploaded {
-<a href=#419 id=419 data-nosnippet>419</a>        <span class="doccomment">/// The command's ID.
-<a href=#420 id=420 data-nosnippet>420</a>        </span>id: Uuid7,
-<a href=#421 id=421 data-nosnippet>421</a>    },
-<a href=#422 id=422 data-nosnippet>422</a>}
-<a href=#423 id=423 data-nosnippet>423</a>
-<a href=#424 id=424 data-nosnippet>424</a><span class="kw">impl </span>Command {
-<a href=#425 id=425 data-nosnippet>425</a>    <span class="doccomment">/// The command's ID.
-<a href=#426 id=426 data-nosnippet>426</a>    </span><span class="attr">#[must_use]
-<a href=#427 id=427 data-nosnippet>427</a>    </span><span class="kw">pub fn </span>id(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Uuid7 {
-<a href=#428 id=428 data-nosnippet>428</a>        <span class="kw">match </span><span class="self">self </span>{
-<a href=#429 id=429 data-nosnippet>429</a>            <span class="self">Self</span>::RequestIdentity { id, .. } | <span class="self">Self</span>::ResetUploaded { id } =&gt; <span class="kw-2">*</span>id,
-<a href=#430 id=430 data-nosnippet>430</a>            <span class="self">Self</span>::UploadFile(r) =&gt; r.id,
-<a href=#431 id=431 data-nosnippet>431</a>        }
-<a href=#432 id=432 data-nosnippet>432</a>    }
-<a href=#433 id=433 data-nosnippet>433</a>}
-<a href=#434 id=434 data-nosnippet>434</a>
-<a href=#435 id=435 data-nosnippet>435</a><span class="doccomment">/// `POST /v1/repo/file`: one piece of a requested file.
-<a href=#436 id=436 data-nosnippet>436</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#437 id=437 data-nosnippet>437</a>#[serde(deny_unknown_fields)]
-<a href=#438 id=438 data-nosnippet>438</a></span><span class="kw">pub struct </span>FileChunk {
-<a href=#439 id=439 data-nosnippet>439</a>    <span class="doccomment">/// The request this answers.
-<a href=#440 id=440 data-nosnippet>440</a>    </span><span class="kw">pub </span>request_id: Uuid7,
-<a href=#441 id=441 data-nosnippet>441</a>    <span class="doccomment">/// The content's SHA-256, as the agent checked it.
-<a href=#442 id=442 data-nosnippet>442</a>    </span><span class="kw">pub </span>sha256: Sha256Hex,
-<a href=#443 id=443 data-nosnippet>443</a>    <span class="doccomment">/// The file's whole size, in bytes.
-<a href=#444 id=444 data-nosnippet>444</a>    </span><span class="kw">pub </span>total_size: u64,
-<a href=#445 id=445 data-nosnippet>445</a>    <span class="doccomment">/// Where `data` starts.
-<a href=#446 id=446 data-nosnippet>446</a>    </span><span class="kw">pub </span>offset: u64,
-<a href=#447 id=447 data-nosnippet>447</a>    <span class="doccomment">/// The bytes. Empty to ask where to resume.
-<a href=#448 id=448 data-nosnippet>448</a>    </span><span class="kw">pub </span>data: Base64&lt;CHUNK_LEN&gt;,
-<a href=#449 id=449 data-nosnippet>449</a>}
+<a href=#399 id=399 data-nosnippet>399</a><span class="doccomment">/// Default ETL capture duration in seconds for [`DiagnosticsRequest`].
+<a href=#400 id=400 data-nosnippet>400</a></span><span class="kw">pub const </span>DEFAULT_DIAG_ETL_DURATION_S: u32 = <span class="number">60</span>;
+<a href=#401 id=401 data-nosnippet>401</a><span class="doccomment">/// Maximum ETL capture duration in seconds for [`DiagnosticsRequest`] (10 minutes, #67).
+<a href=#402 id=402 data-nosnippet>402</a></span><span class="kw">pub const </span>MAX_DIAG_ETL_DURATION_S: u32 = <span class="number">600</span>;
+<a href=#403 id=403 data-nosnippet>403</a><span class="doccomment">/// Maximum support bundle upload size in bytes (200 MB decimal, #67).
+<a href=#404 id=404 data-nosnippet>404</a></span><span class="kw">pub const </span>MAX_DIAG_BUNDLE_BYTES: u64 = <span class="number">200_000_000</span>;
+<a href=#405 id=405 data-nosnippet>405</a>
+<a href=#406 id=406 data-nosnippet>406</a><span class="kw">const fn </span>default_true() -&gt; bool {
+<a href=#407 id=407 data-nosnippet>407</a>    <span class="bool-val">true
+<a href=#408 id=408 data-nosnippet>408</a></span>}
+<a href=#409 id=409 data-nosnippet>409</a>
+<a href=#410 id=410 data-nosnippet>410</a><span class="kw">const fn </span>default_diag_etl_duration_s() -&gt; u32 {
+<a href=#411 id=411 data-nosnippet>411</a>    DEFAULT_DIAG_ETL_DURATION_S
+<a href=#412 id=412 data-nosnippet>412</a>}
+<a href=#413 id=413 data-nosnippet>413</a>
+<a href=#414 id=414 data-nosnippet>414</a><span class="doccomment">/// A server request to collect a redacted (and optionally encrypted) support
+<a href=#415 id=415 data-nosnippet>415</a>/// bundle and upload it through the `#64` chunked upload seam (#67).
+<a href=#416 id=416 data-nosnippet>416</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#417 id=417 data-nosnippet>417</a>#[serde(deny_unknown_fields)]
+<a href=#418 id=418 data-nosnippet>418</a></span><span class="kw">pub struct </span>DiagnosticsRequest {
+<a href=#419 id=419 data-nosnippet>419</a>    <span class="doccomment">/// The request's ID, which every uploaded chunk and refusal names.
+<a href=#420 id=420 data-nosnippet>420</a>    </span><span class="kw">pub </span>id: Uuid7,
+<a href=#421 id=421 data-nosnippet>421</a>    <span class="doccomment">/// Include policy rule bodies in addition to policy version metadata.
+<a href=#422 id=422 data-nosnippet>422</a>    </span><span class="attr">#[serde(default)]
+<a href=#423 id=423 data-nosnippet>423</a>    </span><span class="kw">pub </span>include_policy: bool,
+<a href=#424 id=424 data-nosnippet>424</a>    <span class="doccomment">/// Pseudonymise user names and command lines (defaults to `true`).
+<a href=#425 id=425 data-nosnippet>425</a>    </span><span class="attr">#[serde(default = <span class="string">"default_true"</span>)]
+<a href=#426 id=426 data-nosnippet>426</a>    </span><span class="kw">pub </span>redact_pii: bool,
+<a href=#427 id=427 data-nosnippet>427</a>    <span class="doccomment">/// Include an ETL trace capture of the agent's own provider.
+<a href=#428 id=428 data-nosnippet>428</a>    </span><span class="attr">#[serde(default)]
+<a href=#429 id=429 data-nosnippet>429</a>    </span><span class="kw">pub </span>include_etl: bool,
+<a href=#430 id=430 data-nosnippet>430</a>    <span class="doccomment">/// ETL capture duration in seconds (default 60, capped at 600).
+<a href=#431 id=431 data-nosnippet>431</a>    </span><span class="attr">#[serde(default = <span class="string">"default_diag_etl_duration_s"</span>)]
+<a href=#432 id=432 data-nosnippet>432</a>    </span><span class="kw">pub </span>etl_duration_s: u32,
+<a href=#433 id=433 data-nosnippet>433</a>    <span class="doccomment">/// Tenant's 32-byte X25519 support public key to encrypt the bundle to.
+<a href=#434 id=434 data-nosnippet>434</a>    </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#435 id=435 data-nosnippet>435</a>    </span><span class="kw">pub </span>support_public_key: <span class="prelude-ty">Option</span>&lt;Base64&lt;<span class="number">32</span>&gt;&gt;,
+<a href=#436 id=436 data-nosnippet>436</a>    <span class="doccomment">/// Maximum bundle size in bytes, capped at [`MAX_DIAG_BUNDLE_BYTES`].
+<a href=#437 id=437 data-nosnippet>437</a>    </span><span class="kw">pub </span>max_size: u64,
+<a href=#438 id=438 data-nosnippet>438</a>    <span class="doccomment">/// Why diagnostics were requested, for audit records.
+<a href=#439 id=439 data-nosnippet>439</a>    </span><span class="kw">pub </span>reason: Text&lt;<span class="number">256</span>&gt;,
+<a href=#440 id=440 data-nosnippet>440</a>    <span class="doccomment">/// The administrator who asked, for audit records.
+<a href=#441 id=441 data-nosnippet>441</a>    </span><span class="kw">pub </span>requested_by: Text&lt;<span class="number">256</span>&gt;,
+<a href=#442 id=442 data-nosnippet>442</a>}
+<a href=#443 id=443 data-nosnippet>443</a>
+<a href=#444 id=444 data-nosnippet>444</a><span class="kw">impl </span>DiagnosticsRequest {
+<a href=#445 id=445 data-nosnippet>445</a>    <span class="doccomment">/// [`Self::max_size`] clamped to [`MAX_DIAG_BUNDLE_BYTES`].
+<a href=#446 id=446 data-nosnippet>446</a>    </span><span class="attr">#[must_use]
+<a href=#447 id=447 data-nosnippet>447</a>    </span><span class="kw">pub fn </span>size_limit(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; u64 {
+<a href=#448 id=448 data-nosnippet>448</a>        <span class="self">self</span>.max_size.min(MAX_DIAG_BUNDLE_BYTES)
+<a href=#449 id=449 data-nosnippet>449</a>    }
 <a href=#450 id=450 data-nosnippet>450</a>
-<a href=#451 id=451 data-nosnippet>451</a><span class="doccomment">/// Where an upload stands on the server.
-<a href=#452 id=452 data-nosnippet>452</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-<a href=#453 id=453 data-nosnippet>453</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
-<a href=#454 id=454 data-nosnippet>454</a></span><span class="kw">pub enum </span>UploadState {
-<a href=#455 id=455 data-nosnippet>455</a>    <span class="doccomment">/// More bytes are wanted, from `next_offset`.
-<a href=#456 id=456 data-nosnippet>456</a>    </span>Partial,
-<a href=#457 id=457 data-nosnippet>457</a>    <span class="doccomment">/// Every byte arrived and the server's SHA-256 matches.
-<a href=#458 id=458 data-nosnippet>458</a>    </span>Verified,
-<a href=#459 id=459 data-nosnippet>459</a>    <span class="doccomment">/// Every byte arrived but the digest differs: the server discarded the
-<a href=#460 id=460 data-nosnippet>460</a>    /// bytes, and the request is closed.
-<a href=#461 id=461 data-nosnippet>461</a>    </span>HashMismatch,
-<a href=#462 id=462 data-nosnippet>462</a>}
-<a href=#463 id=463 data-nosnippet>463</a>
-<a href=#464 id=464 data-nosnippet>464</a><span class="doccomment">/// The reply to a [`FileChunk`].
-<a href=#465 id=465 data-nosnippet>465</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#466 id=466 data-nosnippet>466</a>#[serde(deny_unknown_fields)]
-<a href=#467 id=467 data-nosnippet>467</a></span><span class="kw">pub struct </span>ChunkReply {
-<a href=#468 id=468 data-nosnippet>468</a>    <span class="doccomment">/// How many bytes the server holds: the next chunk starts here.
-<a href=#469 id=469 data-nosnippet>469</a>    </span><span class="kw">pub </span>next_offset: u64,
-<a href=#470 id=470 data-nosnippet>470</a>    <span class="doccomment">/// Where the upload stands.
-<a href=#471 id=471 data-nosnippet>471</a>    </span><span class="kw">pub </span>state: UploadState,
-<a href=#472 id=472 data-nosnippet>472</a>}
-<a href=#473 id=473 data-nosnippet>473</a>
-<a href=#474 id=474 data-nosnippet>474</a><span class="doccomment">/// Why the agent will not send a requested file.
-<a href=#475 id=475 data-nosnippet>475</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-<a href=#476 id=476 data-nosnippet>476</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
-<a href=#477 id=477 data-nosnippet>477</a></span><span class="kw">pub enum </span>RefusalReason {
-<a href=#478 id=478 data-nosnippet>478</a>    <span class="doccomment">/// No file on the device has this content.
-<a href=#479 id=479 data-nosnippet>479</a>    </span>NotFound,
-<a href=#480 id=480 data-nosnippet>480</a>    <span class="doccomment">/// The file found has another SHA-256 now.
-<a href=#481 id=481 data-nosnippet>481</a>    </span>HashMismatch,
-<a href=#482 id=482 data-nosnippet>482</a>    <span class="doccomment">/// It is larger than the request's or the policy's limit.
-<a href=#483 id=483 data-nosnippet>483</a>    </span>TooLarge,
-<a href=#484 id=484 data-nosnippet>484</a>    <span class="doccomment">/// It is under a location policy excludes from upload.
-<a href=#485 id=485 data-nosnippet>485</a>    </span>Excluded,
-<a href=#486 id=486 data-nosnippet>486</a>    <span class="doccomment">/// Policy does not allow uploading this kind of file.
-<a href=#487 id=487 data-nosnippet>487</a>    </span>NotAllowed,
-<a href=#488 id=488 data-nosnippet>488</a>    <span class="doccomment">/// Policy requires a user notice and the agent could not deliver it.
-<a href=#489 id=489 data-nosnippet>489</a>    </span>NoticeUnavailable,
-<a href=#490 id=490 data-nosnippet>490</a>    <span class="doccomment">/// The agent's upload rate limit is reached.
-<a href=#491 id=491 data-nosnippet>491</a>    </span>RateLimited,
-<a href=#492 id=492 data-nosnippet>492</a>    <span class="doccomment">/// The file could not be read.
-<a href=#493 id=493 data-nosnippet>493</a>    </span>Unreadable,
-<a href=#494 id=494 data-nosnippet>494</a>}
-<a href=#495 id=495 data-nosnippet>495</a>
-<a href=#496 id=496 data-nosnippet>496</a><span class="doccomment">/// `POST /v1/repo/file/refused`.
-<a href=#497 id=497 data-nosnippet>497</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#498 id=498 data-nosnippet>498</a>#[serde(deny_unknown_fields)]
-<a href=#499 id=499 data-nosnippet>499</a></span><span class="kw">pub struct </span>FileRefused {
-<a href=#500 id=500 data-nosnippet>500</a>    <span class="doccomment">/// The request.
-<a href=#501 id=501 data-nosnippet>501</a>    </span><span class="kw">pub </span>request_id: Uuid7,
-<a href=#502 id=502 data-nosnippet>502</a>    <span class="doccomment">/// Why.
-<a href=#503 id=503 data-nosnippet>503</a>    </span><span class="kw">pub </span>reason: RefusalReason,
-<a href=#504 id=504 data-nosnippet>504</a>}
-<a href=#505 id=505 data-nosnippet>505</a>
-<a href=#506 id=506 data-nosnippet>506</a><span class="doccomment">/// `POST /v1/repo/identities/unavailable`: the agent gave up computing a
-<a href=#507 id=507 data-nosnippet>507</a>/// requested identity after retrying, so the server may retire any
-<a href=#508 id=508 data-nosnippet>508</a>/// outstanding recomputation authorisation for it.
-<a href=#509 id=509 data-nosnippet>509</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-<a href=#510 id=510 data-nosnippet>510</a>#[serde(deny_unknown_fields)]
-<a href=#511 id=511 data-nosnippet>511</a></span><span class="kw">pub struct </span>IdentityUnavailable {
-<a href=#512 id=512 data-nosnippet>512</a>    <span class="doccomment">/// The content hash the device could not compute an identity for.
-<a href=#513 id=513 data-nosnippet>513</a>    </span><span class="kw">pub </span>sha256: Sha256Hex,
-<a href=#514 id=514 data-nosnippet>514</a>}
-<a href=#515 id=515 data-nosnippet>515</a>
-<a href=#516 id=516 data-nosnippet>516</a><span class="attr">#[cfg(test)]
-<a href=#517 id=517 data-nosnippet>517</a></span><span class="kw">mod </span>tests {
-<a href=#518 id=518 data-nosnippet>518</a>    <span class="attr">#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-<a href=#519 id=519 data-nosnippet>519</a>
-<a href=#520 id=520 data-nosnippet>520</a>    </span><span class="kw">use </span>std::str::FromStr;
-<a href=#521 id=521 data-nosnippet>521</a>
-<a href=#522 id=522 data-nosnippet>522</a>    <span class="kw">use </span>serde_json::json;
-<a href=#523 id=523 data-nosnippet>523</a>
-<a href=#524 id=524 data-nosnippet>524</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#525 id=525 data-nosnippet>525</a>
-<a href=#526 id=526 data-nosnippet>526</a>    <span class="kw">const </span>SHA: <span class="kw-2">&amp;</span>str = <span class="string">"aa00000000000000000000000000000000000000000000000000000000000001"</span>;
-<a href=#527 id=527 data-nosnippet>527</a>
-<a href=#528 id=528 data-nosnippet>528</a>    <span class="kw">fn </span>record() -&gt; serde_json::Value {
-<a href=#529 id=529 data-nosnippet>529</a>        <span class="macro">json!</span>({
-<a href=#530 id=530 data-nosnippet>530</a>            <span class="string">"schema"</span>: <span class="string">"fileid.v1"</span>,
-<a href=#531 id=531 data-nosnippet>531</a>            <span class="string">"library_version"</span>: <span class="string">"0.1.0"</span>,
-<a href=#532 id=532 data-nosnippet>532</a>            <span class="string">"path"</span>: <span class="string">"C:\\Users\\a\\x.exe"</span>,
-<a href=#533 id=533 data-nosnippet>533</a>            <span class="string">"name_hint"</span>: null,
-<a href=#534 id=534 data-nosnippet>534</a>            <span class="string">"name"</span>: {<span class="string">"file_name"</span>: <span class="string">"x.exe"</span>},
-<a href=#535 id=535 data-nosnippet>535</a>            <span class="string">"timestamps"</span>: {<span class="string">"status"</span>: <span class="string">"computed"</span>, <span class="string">"value"</span>: {}},
-<a href=#536 id=536 data-nosnippet>536</a>            <span class="string">"fs"</span>: {<span class="string">"path"</span>: {<span class="string">"status"</span>: <span class="string">"not_requested"</span>}},
-<a href=#537 id=537 data-nosnippet>537</a>            <span class="string">"content_sha256"</span>: SHA,
-<a href=#538 id=538 data-nosnippet>538</a>            <span class="string">"hashes"</span>: {<span class="string">"status"</span>: <span class="string">"computed"</span>, <span class="string">"value"</span>: {<span class="string">"sha256"</span>: SHA}},
-<a href=#539 id=539 data-nosnippet>539</a>        })
-<a href=#540 id=540 data-nosnippet>540</a>    }
-<a href=#541 id=541 data-nosnippet>541</a>
-<a href=#542 id=542 data-nosnippet>542</a>    <span class="attr">#[test]
-<a href=#543 id=543 data-nosnippet>543</a>    </span><span class="kw">fn </span>content_drops_per_device_members_and_names_its_hash() {
-<a href=#544 id=544 data-nosnippet>544</a>        <span class="kw">let </span>c = IdentityContent::from_record(record()).unwrap();
-<a href=#545 id=545 data-nosnippet>545</a>        <span class="kw">for </span>k <span class="kw">in </span>PER_DEVICE_KEYS {
-<a href=#546 id=546 data-nosnippet>546</a>            <span class="macro">assert!</span>(!c.as_map().contains_key(<span class="kw-2">*</span>k), <span class="string">"{k}"</span>);
-<a href=#547 id=547 data-nosnippet>547</a>        }
-<a href=#548 id=548 data-nosnippet>548</a>        <span class="macro">assert_eq!</span>(c.sha256().unwrap().to_string(), SHA);
-<a href=#549 id=549 data-nosnippet>549</a>        <span class="macro">assert_eq!</span>(c.lib_version().unwrap().as_str(), <span class="string">"0.1.0"</span>);
-<a href=#550 id=550 data-nosnippet>550</a>
-<a href=#551 id=551 data-nosnippet>551</a>        <span class="comment">// Only the computed flat hash.
-<a href=#552 id=552 data-nosnippet>552</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>r = record();
-<a href=#553 id=553 data-nosnippet>553</a>        r.as_object_mut().unwrap().remove(<span class="string">"content_sha256"</span>);
-<a href=#554 id=554 data-nosnippet>554</a>        <span class="kw">let </span>c = IdentityContent::from_record(r).unwrap();
-<a href=#555 id=555 data-nosnippet>555</a>        <span class="macro">assert_eq!</span>(c.sha256().unwrap().to_string(), SHA);
-<a href=#556 id=556 data-nosnippet>556</a>        <span class="comment">// Neither, or a hash not computed.
-<a href=#557 id=557 data-nosnippet>557</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>r = record();
-<a href=#558 id=558 data-nosnippet>558</a>        r.as_object_mut().unwrap().remove(<span class="string">"content_sha256"</span>);
-<a href=#559 id=559 data-nosnippet>559</a>        r[<span class="string">"hashes"</span>] = <span class="macro">json!</span>({<span class="string">"status"</span>: <span class="string">"not_requested"</span>});
-<a href=#560 id=560 data-nosnippet>560</a>        <span class="macro">assert_eq!</span>(IdentityContent::from_record(r).unwrap().sha256(), <span class="prelude-val">None</span>);
-<a href=#561 id=561 data-nosnippet>561</a>    }
-<a href=#562 id=562 data-nosnippet>562</a>
-<a href=#563 id=563 data-nosnippet>563</a>    <span class="attr">#[test]
-<a href=#564 id=564 data-nosnippet>564</a>    </span><span class="kw">fn </span>content_refuses_other_schemas_device_members_and_oversize() {
-<a href=#565 id=565 data-nosnippet>565</a>        <span class="macro">assert_eq!</span>(
-<a href=#566 id=566 data-nosnippet>566</a>            IdentityContent::from_record(<span class="macro">json!</span>([<span class="number">1</span>])).unwrap_err(),
-<a href=#567 id=567 data-nosnippet>567</a>            <span class="kw">crate</span>::comms::WireError::Malformed
-<a href=#568 id=568 data-nosnippet>568</a>        );
-<a href=#569 id=569 data-nosnippet>569</a>        <span class="kw">let </span><span class="kw-2">mut </span>r = record();
-<a href=#570 id=570 data-nosnippet>570</a>        r[<span class="string">"schema"</span>] = <span class="macro">json!</span>(<span class="string">"fileid.v2"</span>);
-<a href=#571 id=571 data-nosnippet>571</a>        <span class="macro">assert!</span>(IdentityContent::from_record(r).is_err());
-<a href=#572 id=572 data-nosnippet>572</a>        <span class="comment">// Over the wire, a per-device member is refused, not dropped.
-<a href=#573 id=573 data-nosnippet>573</a>        </span><span class="kw">let </span>wire = <span class="macro">json!</span>({<span class="string">"schema"</span>: <span class="string">"fileid.v1"</span>, <span class="string">"path"</span>: <span class="string">"C:\\a"</span>});
-<a href=#574 id=574 data-nosnippet>574</a>        <span class="macro">assert!</span>(serde_json::from_value::&lt;IdentityContent&gt;(wire).is_err());
-<a href=#575 id=575 data-nosnippet>575</a>        <span class="kw">let </span>ok = <span class="macro">json!</span>({<span class="string">"schema"</span>: <span class="string">"fileid.v1"</span>, <span class="string">"x"</span>: <span class="number">1</span>});
-<a href=#576 id=576 data-nosnippet>576</a>        <span class="kw">let </span>c: IdentityContent = serde_json::from_value(ok.clone()).unwrap();
-<a href=#577 id=577 data-nosnippet>577</a>        <span class="macro">assert_eq!</span>(serde_json::to_value(<span class="kw-2">&amp;</span>c).unwrap(), ok);
-<a href=#578 id=578 data-nosnippet>578</a>        <span class="kw">let </span><span class="kw-2">mut </span>big = record();
-<a href=#579 id=579 data-nosnippet>579</a>        big[<span class="string">"blob"</span>] = <span class="macro">json!</span>(<span class="string">"a"</span>.repeat(MAX_IDENTITY_BYTES));
-<a href=#580 id=580 data-nosnippet>580</a>        <span class="macro">assert_eq!</span>(
-<a href=#581 id=581 data-nosnippet>581</a>            IdentityContent::from_record(big).unwrap_err(),
-<a href=#582 id=582 data-nosnippet>582</a>            <span class="kw">crate</span>::comms::WireError::TooLarge
-<a href=#583 id=583 data-nosnippet>583</a>        );
-<a href=#584 id=584 data-nosnippet>584</a>        <span class="comment">// A bad library version is not a version.
-<a href=#585 id=585 data-nosnippet>585</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>r = record();
-<a href=#586 id=586 data-nosnippet>586</a>        r[<span class="string">"library_version"</span>] = <span class="macro">json!</span>(<span class="string">"one"</span>);
-<a href=#587 id=587 data-nosnippet>587</a>        <span class="macro">assert_eq!</span>(IdentityContent::from_record(r).unwrap().lib_version(), <span class="prelude-val">None</span>);
-<a href=#588 id=588 data-nosnippet>588</a>    }
-<a href=#589 id=589 data-nosnippet>589</a>
-<a href=#590 id=590 data-nosnippet>590</a>    <span class="attr">#[test]
-<a href=#591 id=591 data-nosnippet>591</a>    </span><span class="kw">fn </span>lib_versions_parse_and_compare_by_number() {
-<a href=#592 id=592 data-nosnippet>592</a>        <span class="kw">let </span>v = |s: <span class="kw-2">&amp;</span>str| LibVersion::new(s).unwrap();
-<a href=#593 id=593 data-nosnippet>593</a>        <span class="macro">assert_eq!</span>(v(<span class="string">"0.10.0"</span>).cmp_numbers(<span class="kw-2">&amp;</span>v(<span class="string">"0.9.9"</span>)), Ordering::Greater);
-<a href=#594 id=594 data-nosnippet>594</a>        <span class="macro">assert_eq!</span>(v(<span class="string">"1.2.3-rc.1"</span>).cmp_numbers(<span class="kw-2">&amp;</span>v(<span class="string">"1.2.3"</span>)), Ordering::Equal);
-<a href=#595 id=595 data-nosnippet>595</a>        <span class="macro">assert_eq!</span>(v(<span class="string">"1.0.0"</span>).cmp_numbers(<span class="kw-2">&amp;</span>v(<span class="string">"1.0.1"</span>)), Ordering::Less);
-<a href=#596 id=596 data-nosnippet>596</a>        <span class="kw">for </span>bad <span class="kw">in </span>[
-<a href=#597 id=597 data-nosnippet>597</a>            <span class="string">""</span>, <span class="string">"1"</span>, <span class="string">"1.2"</span>, <span class="string">"1.2.3.4"</span>, <span class="string">"a.b.c"</span>, <span class="string">"1..2"</span>, <span class="string">"1.2.x"</span>, <span class="string">"+1.2.3"</span>,
-<a href=#598 id=598 data-nosnippet>598</a>        ] {
-<a href=#599 id=599 data-nosnippet>599</a>            <span class="macro">assert!</span>(LibVersion::new(bad).is_err(), <span class="string">"{bad}"</span>);
-<a href=#600 id=600 data-nosnippet>600</a>        }
-<a href=#601 id=601 data-nosnippet>601</a>        <span class="macro">assert!</span>(serde_json::from_str::&lt;LibVersion&gt;(<span class="string">r#""1.2""#</span>).is_err());
-<a href=#602 id=602 data-nosnippet>602</a>        <span class="macro">assert_eq!</span>(
-<a href=#603 id=603 data-nosnippet>603</a>            serde_json::from_str::&lt;LibVersion&gt;(<span class="string">r#""1.2.3""#</span>).unwrap(),
-<a href=#604 id=604 data-nosnippet>604</a>            v(<span class="string">"1.2.3"</span>)
-<a href=#605 id=605 data-nosnippet>605</a>        );
-<a href=#606 id=606 data-nosnippet>606</a>    }
-<a href=#607 id=607 data-nosnippet>607</a>
-<a href=#608 id=608 data-nosnippet>608</a>    <span class="attr">#[test]
-<a href=#609 id=609 data-nosnippet>609</a>    </span><span class="kw">fn </span>messages_round_trip_strictly() {
-<a href=#610 id=610 data-nosnippet>610</a>        <span class="kw">let </span>sha = Sha256Hex::from_str(SHA).unwrap();
-<a href=#611 id=611 data-nosnippet>611</a>        <span class="kw">let </span>id = Uuid7::from_str(<span class="string">"019a0000-0000-7000-8000-000000000001"</span>).unwrap();
-<a href=#612 id=612 data-nosnippet>612</a>        <span class="kw">let </span>have = HaveIdentities {
-<a href=#613 id=613 data-nosnippet>613</a>            lib_version: LibVersion::new(<span class="string">"0.1.0"</span>).unwrap(),
-<a href=#614 id=614 data-nosnippet>614</a>            hashes: BoundedVec::new(<span class="macro">vec!</span>[sha]).unwrap(),
-<a href=#615 id=615 data-nosnippet>615</a>        };
-<a href=#616 id=616 data-nosnippet>616</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>have).unwrap();
-<a href=#617 id=617 data-nosnippet>617</a>        <span class="macro">assert_eq!</span>(serde_json::from_str::&lt;HaveIdentities&gt;(<span class="kw-2">&amp;</span>text).unwrap(), have);
-<a href=#618 id=618 data-nosnippet>618</a>        <span class="macro">assert!</span>(
-<a href=#619 id=619 data-nosnippet>619</a>            serde_json::from_str::&lt;HaveIdentities&gt;(
-<a href=#620 id=620 data-nosnippet>620</a>                <span class="string">r#"{"lib_version":"0.1.0","hashes":[],"extra":1}"#
-<a href=#621 id=621 data-nosnippet>621</a>            </span>)
-<a href=#622 id=622 data-nosnippet>622</a>            .is_err()
-<a href=#623 id=623 data-nosnippet>623</a>        );
-<a href=#624 id=624 data-nosnippet>624</a>        <span class="kw">let </span>too_many = <span class="macro">json!</span>({<span class="string">"lib_version"</span>: <span class="string">"0.1.0"</span>, <span class="string">"hashes"</span>: <span class="macro">vec!</span>[SHA; MAX_HAVE + <span class="number">1</span>]});
-<a href=#625 id=625 data-nosnippet>625</a>        <span class="macro">assert!</span>(serde_json::from_value::&lt;HaveIdentities&gt;(too_many).is_err());
-<a href=#626 id=626 data-nosnippet>626</a>
-<a href=#627 id=627 data-nosnippet>627</a>        <span class="kw">let </span>upload = UploadIdentities {
-<a href=#628 id=628 data-nosnippet>628</a>            identities: BoundedVec::new(<span class="macro">vec!</span>[IdentityUpload {
-<a href=#629 id=629 data-nosnippet>629</a>                sha256: sha,
-<a href=#630 id=630 data-nosnippet>630</a>                trigger: Trigger::Inventory,
-<a href=#631 id=631 data-nosnippet>631</a>                content: IdentityContent::from_record(record()).unwrap(),
-<a href=#632 id=632 data-nosnippet>632</a>                observation: <span class="prelude-val">Some</span>(Observation {
-<a href=#633 id=633 data-nosnippet>633</a>                    path: <span class="prelude-val">Some</span>(Text::new(<span class="string">"C:\\x.exe"</span>).unwrap()),
-<a href=#634 id=634 data-nosnippet>634</a>                    ..Observation::default()
-<a href=#635 id=635 data-nosnippet>635</a>                }),
-<a href=#636 id=636 data-nosnippet>636</a>                refresh: <span class="bool-val">true</span>,
-<a href=#637 id=637 data-nosnippet>637</a>            }])
-<a href=#638 id=638 data-nosnippet>638</a>            .unwrap(),
-<a href=#639 id=639 data-nosnippet>639</a>        };
-<a href=#640 id=640 data-nosnippet>640</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>upload).unwrap();
-<a href=#641 id=641 data-nosnippet>641</a>        <span class="macro">assert_eq!</span>(
-<a href=#642 id=642 data-nosnippet>642</a>            serde_json::from_str::&lt;UploadIdentities&gt;(<span class="kw-2">&amp;</span>text).unwrap(),
-<a href=#643 id=643 data-nosnippet>643</a>            upload
-<a href=#644 id=644 data-nosnippet>644</a>        );
-<a href=#645 id=645 data-nosnippet>645</a>        <span class="comment">// An ordinary upload leaves the marker out, and reads back without it.
-<a href=#646 id=646 data-nosnippet>646</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>plain = upload.identities.as_slice()[<span class="number">0</span>].clone();
-<a href=#647 id=647 data-nosnippet>647</a>        plain.refresh = <span class="bool-val">false</span>;
-<a href=#648 id=648 data-nosnippet>648</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>plain).unwrap();
-<a href=#649 id=649 data-nosnippet>649</a>        <span class="macro">assert!</span>(!text.contains(<span class="string">"refresh"</span>));
-<a href=#650 id=650 data-nosnippet>650</a>        <span class="macro">assert_eq!</span>(
-<a href=#651 id=651 data-nosnippet>651</a>            serde_json::from_str::&lt;IdentityUpload&gt;(<span class="kw-2">&amp;</span>text).unwrap(),
-<a href=#652 id=652 data-nosnippet>652</a>            plain
-<a href=#653 id=653 data-nosnippet>653</a>        );
-<a href=#654 id=654 data-nosnippet>654</a>
-<a href=#655 id=655 data-nosnippet>655</a>        <span class="kw">let </span>commands = <span class="macro">vec!</span>[
-<a href=#656 id=656 data-nosnippet>656</a>            Command::RequestIdentity {
-<a href=#657 id=657 data-nosnippet>657</a>                id,
-<a href=#658 id=658 data-nosnippet>658</a>                sha256: sha,
-<a href=#659 id=659 data-nosnippet>659</a>                recompute: <span class="bool-val">true</span>,
-<a href=#660 id=660 data-nosnippet>660</a>            },
-<a href=#661 id=661 data-nosnippet>661</a>            Command::UploadFile(FileRequest {
-<a href=#662 id=662 data-nosnippet>662</a>                id,
-<a href=#663 id=663 data-nosnippet>663</a>                sha256: sha,
-<a href=#664 id=664 data-nosnippet>664</a>                path_hint: <span class="prelude-val">None</span>,
-<a href=#665 id=665 data-nosnippet>665</a>                reason: Text::new(<span class="string">"triage"</span>).unwrap(),
-<a href=#666 id=666 data-nosnippet>666</a>                max_size: u64::MAX,
-<a href=#667 id=667 data-nosnippet>667</a>                requested_by: Text::new(<span class="string">"admin@example"</span>).unwrap(),
-<a href=#668 id=668 data-nosnippet>668</a>            }),
-<a href=#669 id=669 data-nosnippet>669</a>            Command::ResetUploaded { id },
-<a href=#670 id=670 data-nosnippet>670</a>        ];
-<a href=#671 id=671 data-nosnippet>671</a>        <span class="kw">for </span>c <span class="kw">in </span><span class="kw-2">&amp;</span>commands {
-<a href=#672 id=672 data-nosnippet>672</a>            <span class="kw">let </span>text = serde_json::to_string(c).unwrap();
-<a href=#673 id=673 data-nosnippet>673</a>            <span class="macro">assert_eq!</span>(<span class="kw-2">&amp;</span>serde_json::from_str::&lt;Command&gt;(<span class="kw-2">&amp;</span>text).unwrap(), c);
-<a href=#674 id=674 data-nosnippet>674</a>            <span class="macro">assert_eq!</span>(c.id(), id);
-<a href=#675 id=675 data-nosnippet>675</a>        }
-<a href=#676 id=676 data-nosnippet>676</a>        <span class="kw">let </span>Command::UploadFile(r) = <span class="kw-2">&amp;</span>commands[<span class="number">1</span>] <span class="kw">else </span>{
-<a href=#677 id=677 data-nosnippet>677</a>            <span class="macro">unreachable!</span>()
-<a href=#678 id=678 data-nosnippet>678</a>        };
-<a href=#679 id=679 data-nosnippet>679</a>        <span class="macro">assert_eq!</span>(r.size_limit(), MAX_FILE);
-<a href=#680 id=680 data-nosnippet>680</a>        <span class="macro">assert!</span>(
-<a href=#681 id=681 data-nosnippet>681</a>            serde_json::from_value::&lt;Command&gt;(
-<a href=#682 id=682 data-nosnippet>682</a>                <span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"reset_uploaded"</span>, <span class="string">"id"</span>: id.to_string(), <span class="string">"x"</span>: <span class="number">1</span>})
-<a href=#683 id=683 data-nosnippet>683</a>            )
-<a href=#684 id=684 data-nosnippet>684</a>            .is_err()
-<a href=#685 id=685 data-nosnippet>685</a>        );
-<a href=#686 id=686 data-nosnippet>686</a>        <span class="macro">assert!</span>(serde_json::from_value::&lt;Command&gt;(<span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"format_disk"</span>})).is_err());
-<a href=#687 id=687 data-nosnippet>687</a>
-<a href=#688 id=688 data-nosnippet>688</a>        <span class="kw">let </span>chunk = FileChunk {
-<a href=#689 id=689 data-nosnippet>689</a>            request_id: id,
-<a href=#690 id=690 data-nosnippet>690</a>            sha256: sha,
-<a href=#691 id=691 data-nosnippet>691</a>            total_size: <span class="number">3</span>,
-<a href=#692 id=692 data-nosnippet>692</a>            offset: <span class="number">0</span>,
-<a href=#693 id=693 data-nosnippet>693</a>            data: Base64::new(<span class="macro">vec!</span>[<span class="number">1</span>, <span class="number">2</span>, <span class="number">3</span>]).unwrap(),
-<a href=#694 id=694 data-nosnippet>694</a>        };
-<a href=#695 id=695 data-nosnippet>695</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>chunk).unwrap();
-<a href=#696 id=696 data-nosnippet>696</a>        <span class="macro">assert_eq!</span>(serde_json::from_str::&lt;FileChunk&gt;(<span class="kw-2">&amp;</span>text).unwrap(), chunk);
-<a href=#697 id=697 data-nosnippet>697</a>        <span class="macro">assert!</span>(Base64::&lt;CHUNK_LEN&gt;::new(<span class="macro">vec!</span>[<span class="number">0</span>; CHUNK_LEN + <span class="number">1</span>]).is_err());
-<a href=#698 id=698 data-nosnippet>698</a>        <span class="kw">let </span>reply = ChunkReply {
-<a href=#699 id=699 data-nosnippet>699</a>            next_offset: <span class="number">3</span>,
-<a href=#700 id=700 data-nosnippet>700</a>            state: UploadState::Verified,
-<a href=#701 id=701 data-nosnippet>701</a>        };
-<a href=#702 id=702 data-nosnippet>702</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>reply).unwrap();
-<a href=#703 id=703 data-nosnippet>703</a>        <span class="macro">assert_eq!</span>(serde_json::from_str::&lt;ChunkReply&gt;(<span class="kw-2">&amp;</span>text).unwrap(), reply);
-<a href=#704 id=704 data-nosnippet>704</a>        <span class="kw">let </span>refused = FileRefused {
-<a href=#705 id=705 data-nosnippet>705</a>            request_id: id,
-<a href=#706 id=706 data-nosnippet>706</a>            reason: RefusalReason::NoticeUnavailable,
-<a href=#707 id=707 data-nosnippet>707</a>        };
-<a href=#708 id=708 data-nosnippet>708</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>refused).unwrap();
-<a href=#709 id=709 data-nosnippet>709</a>        <span class="macro">assert!</span>(text.contains(<span class="string">"notice_unavailable"</span>));
-<a href=#710 id=710 data-nosnippet>710</a>        <span class="macro">assert_eq!</span>(serde_json::from_str::&lt;FileRefused&gt;(<span class="kw-2">&amp;</span>text).unwrap(), refused);
-<a href=#711 id=711 data-nosnippet>711</a>        <span class="kw">let </span>unavailable = IdentityUnavailable { sha256: sha };
-<a href=#712 id=712 data-nosnippet>712</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>unavailable).unwrap();
+<a href=#451 id=451 data-nosnippet>451</a>    <span class="doccomment">/// [`Self::etl_duration_s`] clamped to `1..=MAX_DIAG_ETL_DURATION_S`.
+<a href=#452 id=452 data-nosnippet>452</a>    </span><span class="attr">#[must_use]
+<a href=#453 id=453 data-nosnippet>453</a>    </span><span class="kw">pub fn </span>etl_duration_secs(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; u32 {
+<a href=#454 id=454 data-nosnippet>454</a>        <span class="self">self</span>.etl_duration_s.clamp(<span class="number">1</span>, MAX_DIAG_ETL_DURATION_S)
+<a href=#455 id=455 data-nosnippet>455</a>    }
+<a href=#456 id=456 data-nosnippet>456</a>}
+<a href=#457 id=457 data-nosnippet>457</a>
+<a href=#458 id=458 data-nosnippet>458</a><span class="doccomment">/// Something the server asks the agent to do, delivered with check-in.
+<a href=#459 id=459 data-nosnippet>459</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#460 id=460 data-nosnippet>460</a>#[serde(tag = <span class="string">"type"</span>, rename_all = <span class="string">"snake_case"</span>, deny_unknown_fields)]
+<a href=#461 id=461 data-nosnippet>461</a></span><span class="kw">pub enum </span>Command {
+<a href=#462 id=462 data-nosnippet>462</a>    <span class="doccomment">/// Upload the identity of this content, recomputing it first when
+<a href=#463 id=463 data-nosnippet>463</a>    /// `recompute` is set (a newer library, or changed trust inputs).
+<a href=#464 id=464 data-nosnippet>464</a>    </span>RequestIdentity {
+<a href=#465 id=465 data-nosnippet>465</a>        <span class="doccomment">/// The command's ID.
+<a href=#466 id=466 data-nosnippet>466</a>        </span>id: Uuid7,
+<a href=#467 id=467 data-nosnippet>467</a>        <span class="doccomment">/// The content hash.
+<a href=#468 id=468 data-nosnippet>468</a>        </span>sha256: Sha256Hex,
+<a href=#469 id=469 data-nosnippet>469</a>        <span class="doccomment">/// Compute it again rather than sending a cached record.
+<a href=#470 id=470 data-nosnippet>470</a>        </span><span class="attr">#[serde(default)]
+<a href=#471 id=471 data-nosnippet>471</a>        </span>recompute: bool,
+<a href=#472 id=472 data-nosnippet>472</a>    },
+<a href=#473 id=473 data-nosnippet>473</a>    <span class="doccomment">/// Upload this file's contents, if policy allows.
+<a href=#474 id=474 data-nosnippet>474</a>    </span>UploadFile(FileRequest),
+<a href=#475 id=475 data-nosnippet>475</a>    <span class="doccomment">/// Forget which identities were uploaded, so the next ones negotiate
+<a href=#476 id=476 data-nosnippet>476</a>    /// again (the server's repository was reset).
+<a href=#477 id=477 data-nosnippet>477</a>    </span>ResetUploaded {
+<a href=#478 id=478 data-nosnippet>478</a>        <span class="doccomment">/// The command's ID.
+<a href=#479 id=479 data-nosnippet>479</a>        </span>id: Uuid7,
+<a href=#480 id=480 data-nosnippet>480</a>    },
+<a href=#481 id=481 data-nosnippet>481</a>    <span class="doccomment">/// Pull the complete inventory, or a filtered path-prefix subset, on demand (#60).
+<a href=#482 id=482 data-nosnippet>482</a>    </span>PullInventory {
+<a href=#483 id=483 data-nosnippet>483</a>        <span class="doccomment">/// The command's ID.
+<a href=#484 id=484 data-nosnippet>484</a>        </span>id: Uuid7,
+<a href=#485 id=485 data-nosnippet>485</a>        <span class="doccomment">/// Optional path prefix filter. When `None`, pulls the full inventory.
+<a href=#486 id=486 data-nosnippet>486</a>        </span><span class="attr">#[serde(default, skip_serializing_if = <span class="string">"Option::is_none"</span>)]
+<a href=#487 id=487 data-nosnippet>487</a>        </span>path_prefix: <span class="prelude-ty">Option</span>&lt;Text&lt;MAX_PATH&gt;&gt;,
+<a href=#488 id=488 data-nosnippet>488</a>    },
+<a href=#489 id=489 data-nosnippet>489</a>    <span class="doccomment">/// Collect a redacted support bundle and upload it via chunked upload (#67).
+<a href=#490 id=490 data-nosnippet>490</a>    </span>CollectDiagnostics(DiagnosticsRequest),
+<a href=#491 id=491 data-nosnippet>491</a>}
+<a href=#492 id=492 data-nosnippet>492</a>
+<a href=#493 id=493 data-nosnippet>493</a><span class="kw">impl </span>Command {
+<a href=#494 id=494 data-nosnippet>494</a>    <span class="doccomment">/// The command's ID.
+<a href=#495 id=495 data-nosnippet>495</a>    </span><span class="attr">#[must_use]
+<a href=#496 id=496 data-nosnippet>496</a>    </span><span class="kw">pub fn </span>id(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Uuid7 {
+<a href=#497 id=497 data-nosnippet>497</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#498 id=498 data-nosnippet>498</a>            <span class="self">Self</span>::RequestIdentity { id, .. }
+<a href=#499 id=499 data-nosnippet>499</a>            | <span class="self">Self</span>::ResetUploaded { id }
+<a href=#500 id=500 data-nosnippet>500</a>            | <span class="self">Self</span>::PullInventory { id, .. } =&gt; <span class="kw-2">*</span>id,
+<a href=#501 id=501 data-nosnippet>501</a>            <span class="self">Self</span>::UploadFile(r) =&gt; r.id,
+<a href=#502 id=502 data-nosnippet>502</a>            <span class="self">Self</span>::CollectDiagnostics(r) =&gt; r.id,
+<a href=#503 id=503 data-nosnippet>503</a>        }
+<a href=#504 id=504 data-nosnippet>504</a>    }
+<a href=#505 id=505 data-nosnippet>505</a>}
+<a href=#506 id=506 data-nosnippet>506</a>
+<a href=#507 id=507 data-nosnippet>507</a><span class="doccomment">/// `POST /v1/repo/file`: one piece of a requested file.
+<a href=#508 id=508 data-nosnippet>508</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#509 id=509 data-nosnippet>509</a>#[serde(deny_unknown_fields)]
+<a href=#510 id=510 data-nosnippet>510</a></span><span class="kw">pub struct </span>FileChunk {
+<a href=#511 id=511 data-nosnippet>511</a>    <span class="doccomment">/// The request this answers.
+<a href=#512 id=512 data-nosnippet>512</a>    </span><span class="kw">pub </span>request_id: Uuid7,
+<a href=#513 id=513 data-nosnippet>513</a>    <span class="doccomment">/// The content's SHA-256, as the agent checked it.
+<a href=#514 id=514 data-nosnippet>514</a>    </span><span class="kw">pub </span>sha256: Sha256Hex,
+<a href=#515 id=515 data-nosnippet>515</a>    <span class="doccomment">/// The file's whole size, in bytes.
+<a href=#516 id=516 data-nosnippet>516</a>    </span><span class="kw">pub </span>total_size: u64,
+<a href=#517 id=517 data-nosnippet>517</a>    <span class="doccomment">/// Where `data` starts.
+<a href=#518 id=518 data-nosnippet>518</a>    </span><span class="kw">pub </span>offset: u64,
+<a href=#519 id=519 data-nosnippet>519</a>    <span class="doccomment">/// The bytes. Empty to ask where to resume.
+<a href=#520 id=520 data-nosnippet>520</a>    </span><span class="kw">pub </span>data: Base64&lt;CHUNK_LEN&gt;,
+<a href=#521 id=521 data-nosnippet>521</a>}
+<a href=#522 id=522 data-nosnippet>522</a>
+<a href=#523 id=523 data-nosnippet>523</a><span class="doccomment">/// Where an upload stands on the server.
+<a href=#524 id=524 data-nosnippet>524</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+<a href=#525 id=525 data-nosnippet>525</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
+<a href=#526 id=526 data-nosnippet>526</a></span><span class="kw">pub enum </span>UploadState {
+<a href=#527 id=527 data-nosnippet>527</a>    <span class="doccomment">/// More bytes are wanted, from `next_offset`.
+<a href=#528 id=528 data-nosnippet>528</a>    </span>Partial,
+<a href=#529 id=529 data-nosnippet>529</a>    <span class="doccomment">/// Every byte arrived and the server's SHA-256 matches.
+<a href=#530 id=530 data-nosnippet>530</a>    </span>Verified,
+<a href=#531 id=531 data-nosnippet>531</a>    <span class="doccomment">/// Every byte arrived but the digest differs: the server discarded the
+<a href=#532 id=532 data-nosnippet>532</a>    /// bytes, and the request is closed.
+<a href=#533 id=533 data-nosnippet>533</a>    </span>HashMismatch,
+<a href=#534 id=534 data-nosnippet>534</a>}
+<a href=#535 id=535 data-nosnippet>535</a>
+<a href=#536 id=536 data-nosnippet>536</a><span class="doccomment">/// The reply to a [`FileChunk`].
+<a href=#537 id=537 data-nosnippet>537</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#538 id=538 data-nosnippet>538</a>#[serde(deny_unknown_fields)]
+<a href=#539 id=539 data-nosnippet>539</a></span><span class="kw">pub struct </span>ChunkReply {
+<a href=#540 id=540 data-nosnippet>540</a>    <span class="doccomment">/// How many bytes the server holds: the next chunk starts here.
+<a href=#541 id=541 data-nosnippet>541</a>    </span><span class="kw">pub </span>next_offset: u64,
+<a href=#542 id=542 data-nosnippet>542</a>    <span class="doccomment">/// Where the upload stands.
+<a href=#543 id=543 data-nosnippet>543</a>    </span><span class="kw">pub </span>state: UploadState,
+<a href=#544 id=544 data-nosnippet>544</a>}
+<a href=#545 id=545 data-nosnippet>545</a>
+<a href=#546 id=546 data-nosnippet>546</a><span class="doccomment">/// Why the agent will not send a requested file.
+<a href=#547 id=547 data-nosnippet>547</a></span><span class="attr">#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+<a href=#548 id=548 data-nosnippet>548</a>#[serde(rename_all = <span class="string">"snake_case"</span>)]
+<a href=#549 id=549 data-nosnippet>549</a></span><span class="kw">pub enum </span>RefusalReason {
+<a href=#550 id=550 data-nosnippet>550</a>    <span class="doccomment">/// No file on the device has this content.
+<a href=#551 id=551 data-nosnippet>551</a>    </span>NotFound,
+<a href=#552 id=552 data-nosnippet>552</a>    <span class="doccomment">/// The file found has another SHA-256 now.
+<a href=#553 id=553 data-nosnippet>553</a>    </span>HashMismatch,
+<a href=#554 id=554 data-nosnippet>554</a>    <span class="doccomment">/// It is larger than the request's or the policy's limit.
+<a href=#555 id=555 data-nosnippet>555</a>    </span>TooLarge,
+<a href=#556 id=556 data-nosnippet>556</a>    <span class="doccomment">/// It is under a location policy excludes from upload.
+<a href=#557 id=557 data-nosnippet>557</a>    </span>Excluded,
+<a href=#558 id=558 data-nosnippet>558</a>    <span class="doccomment">/// Policy does not allow uploading this kind of file.
+<a href=#559 id=559 data-nosnippet>559</a>    </span>NotAllowed,
+<a href=#560 id=560 data-nosnippet>560</a>    <span class="doccomment">/// Policy requires a user notice and the agent could not deliver it.
+<a href=#561 id=561 data-nosnippet>561</a>    </span>NoticeUnavailable,
+<a href=#562 id=562 data-nosnippet>562</a>    <span class="doccomment">/// The agent's upload rate limit is reached.
+<a href=#563 id=563 data-nosnippet>563</a>    </span>RateLimited,
+<a href=#564 id=564 data-nosnippet>564</a>    <span class="doccomment">/// The file could not be read.
+<a href=#565 id=565 data-nosnippet>565</a>    </span>Unreadable,
+<a href=#566 id=566 data-nosnippet>566</a>}
+<a href=#567 id=567 data-nosnippet>567</a>
+<a href=#568 id=568 data-nosnippet>568</a><span class="doccomment">/// `POST /v1/repo/file/refused`.
+<a href=#569 id=569 data-nosnippet>569</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#570 id=570 data-nosnippet>570</a>#[serde(deny_unknown_fields)]
+<a href=#571 id=571 data-nosnippet>571</a></span><span class="kw">pub struct </span>FileRefused {
+<a href=#572 id=572 data-nosnippet>572</a>    <span class="doccomment">/// The request.
+<a href=#573 id=573 data-nosnippet>573</a>    </span><span class="kw">pub </span>request_id: Uuid7,
+<a href=#574 id=574 data-nosnippet>574</a>    <span class="doccomment">/// Why.
+<a href=#575 id=575 data-nosnippet>575</a>    </span><span class="kw">pub </span>reason: RefusalReason,
+<a href=#576 id=576 data-nosnippet>576</a>}
+<a href=#577 id=577 data-nosnippet>577</a>
+<a href=#578 id=578 data-nosnippet>578</a><span class="doccomment">/// `POST /v1/repo/identities/unavailable`: the agent gave up computing a
+<a href=#579 id=579 data-nosnippet>579</a>/// requested identity after retrying, so the server may retire any
+<a href=#580 id=580 data-nosnippet>580</a>/// outstanding recomputation authorisation for it.
+<a href=#581 id=581 data-nosnippet>581</a></span><span class="attr">#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+<a href=#582 id=582 data-nosnippet>582</a>#[serde(deny_unknown_fields)]
+<a href=#583 id=583 data-nosnippet>583</a></span><span class="kw">pub struct </span>IdentityUnavailable {
+<a href=#584 id=584 data-nosnippet>584</a>    <span class="doccomment">/// The content hash the device could not compute an identity for.
+<a href=#585 id=585 data-nosnippet>585</a>    </span><span class="kw">pub </span>sha256: Sha256Hex,
+<a href=#586 id=586 data-nosnippet>586</a>}
+<a href=#587 id=587 data-nosnippet>587</a>
+<a href=#588 id=588 data-nosnippet>588</a><span class="attr">#[cfg(test)]
+<a href=#589 id=589 data-nosnippet>589</a></span><span class="kw">mod </span>tests {
+<a href=#590 id=590 data-nosnippet>590</a>    <span class="attr">#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+<a href=#591 id=591 data-nosnippet>591</a>
+<a href=#592 id=592 data-nosnippet>592</a>    </span><span class="kw">use </span>std::str::FromStr;
+<a href=#593 id=593 data-nosnippet>593</a>
+<a href=#594 id=594 data-nosnippet>594</a>    <span class="kw">use </span>serde_json::json;
+<a href=#595 id=595 data-nosnippet>595</a>
+<a href=#596 id=596 data-nosnippet>596</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#597 id=597 data-nosnippet>597</a>
+<a href=#598 id=598 data-nosnippet>598</a>    <span class="kw">const </span>SHA: <span class="kw-2">&amp;</span>str = <span class="string">"aa00000000000000000000000000000000000000000000000000000000000001"</span>;
+<a href=#599 id=599 data-nosnippet>599</a>
+<a href=#600 id=600 data-nosnippet>600</a>    <span class="kw">fn </span>record() -&gt; serde_json::Value {
+<a href=#601 id=601 data-nosnippet>601</a>        <span class="macro">json!</span>({
+<a href=#602 id=602 data-nosnippet>602</a>            <span class="string">"schema"</span>: <span class="string">"fileid.v1"</span>,
+<a href=#603 id=603 data-nosnippet>603</a>            <span class="string">"library_version"</span>: <span class="string">"0.1.0"</span>,
+<a href=#604 id=604 data-nosnippet>604</a>            <span class="string">"path"</span>: <span class="string">"C:\\Users\\a\\x.exe"</span>,
+<a href=#605 id=605 data-nosnippet>605</a>            <span class="string">"name_hint"</span>: null,
+<a href=#606 id=606 data-nosnippet>606</a>            <span class="string">"name"</span>: {<span class="string">"file_name"</span>: <span class="string">"x.exe"</span>},
+<a href=#607 id=607 data-nosnippet>607</a>            <span class="string">"timestamps"</span>: {<span class="string">"status"</span>: <span class="string">"computed"</span>, <span class="string">"value"</span>: {}},
+<a href=#608 id=608 data-nosnippet>608</a>            <span class="string">"fs"</span>: {<span class="string">"path"</span>: {<span class="string">"status"</span>: <span class="string">"not_requested"</span>}},
+<a href=#609 id=609 data-nosnippet>609</a>            <span class="string">"content_sha256"</span>: SHA,
+<a href=#610 id=610 data-nosnippet>610</a>            <span class="string">"hashes"</span>: {<span class="string">"status"</span>: <span class="string">"computed"</span>, <span class="string">"value"</span>: {<span class="string">"sha256"</span>: SHA}},
+<a href=#611 id=611 data-nosnippet>611</a>        })
+<a href=#612 id=612 data-nosnippet>612</a>    }
+<a href=#613 id=613 data-nosnippet>613</a>
+<a href=#614 id=614 data-nosnippet>614</a>    <span class="attr">#[test]
+<a href=#615 id=615 data-nosnippet>615</a>    </span><span class="kw">fn </span>content_drops_per_device_members_and_names_its_hash() {
+<a href=#616 id=616 data-nosnippet>616</a>        <span class="kw">let </span>c = IdentityContent::from_record(record()).unwrap();
+<a href=#617 id=617 data-nosnippet>617</a>        <span class="kw">for </span>k <span class="kw">in </span>PER_DEVICE_KEYS {
+<a href=#618 id=618 data-nosnippet>618</a>            <span class="macro">assert!</span>(!c.as_map().contains_key(<span class="kw-2">*</span>k), <span class="string">"{k}"</span>);
+<a href=#619 id=619 data-nosnippet>619</a>        }
+<a href=#620 id=620 data-nosnippet>620</a>        <span class="macro">assert_eq!</span>(c.sha256().unwrap().to_string(), SHA);
+<a href=#621 id=621 data-nosnippet>621</a>        <span class="macro">assert_eq!</span>(c.lib_version().unwrap().as_str(), <span class="string">"0.1.0"</span>);
+<a href=#622 id=622 data-nosnippet>622</a>
+<a href=#623 id=623 data-nosnippet>623</a>        <span class="comment">// Only the computed flat hash.
+<a href=#624 id=624 data-nosnippet>624</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>r = record();
+<a href=#625 id=625 data-nosnippet>625</a>        r.as_object_mut().unwrap().remove(<span class="string">"content_sha256"</span>);
+<a href=#626 id=626 data-nosnippet>626</a>        <span class="kw">let </span>c = IdentityContent::from_record(r).unwrap();
+<a href=#627 id=627 data-nosnippet>627</a>        <span class="macro">assert_eq!</span>(c.sha256().unwrap().to_string(), SHA);
+<a href=#628 id=628 data-nosnippet>628</a>        <span class="comment">// Neither, or a hash not computed.
+<a href=#629 id=629 data-nosnippet>629</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>r = record();
+<a href=#630 id=630 data-nosnippet>630</a>        r.as_object_mut().unwrap().remove(<span class="string">"content_sha256"</span>);
+<a href=#631 id=631 data-nosnippet>631</a>        r[<span class="string">"hashes"</span>] = <span class="macro">json!</span>({<span class="string">"status"</span>: <span class="string">"not_requested"</span>});
+<a href=#632 id=632 data-nosnippet>632</a>        <span class="macro">assert_eq!</span>(IdentityContent::from_record(r).unwrap().sha256(), <span class="prelude-val">None</span>);
+<a href=#633 id=633 data-nosnippet>633</a>    }
+<a href=#634 id=634 data-nosnippet>634</a>
+<a href=#635 id=635 data-nosnippet>635</a>    <span class="attr">#[test]
+<a href=#636 id=636 data-nosnippet>636</a>    </span><span class="kw">fn </span>content_refuses_other_schemas_device_members_and_oversize() {
+<a href=#637 id=637 data-nosnippet>637</a>        <span class="macro">assert_eq!</span>(
+<a href=#638 id=638 data-nosnippet>638</a>            IdentityContent::from_record(<span class="macro">json!</span>([<span class="number">1</span>])).unwrap_err(),
+<a href=#639 id=639 data-nosnippet>639</a>            <span class="kw">crate</span>::comms::WireError::Malformed
+<a href=#640 id=640 data-nosnippet>640</a>        );
+<a href=#641 id=641 data-nosnippet>641</a>        <span class="kw">let </span><span class="kw-2">mut </span>r = record();
+<a href=#642 id=642 data-nosnippet>642</a>        r[<span class="string">"schema"</span>] = <span class="macro">json!</span>(<span class="string">"fileid.v2"</span>);
+<a href=#643 id=643 data-nosnippet>643</a>        <span class="macro">assert!</span>(IdentityContent::from_record(r).is_err());
+<a href=#644 id=644 data-nosnippet>644</a>        <span class="comment">// Over the wire, a per-device member is refused, not dropped.
+<a href=#645 id=645 data-nosnippet>645</a>        </span><span class="kw">let </span>wire = <span class="macro">json!</span>({<span class="string">"schema"</span>: <span class="string">"fileid.v1"</span>, <span class="string">"path"</span>: <span class="string">"C:\\a"</span>});
+<a href=#646 id=646 data-nosnippet>646</a>        <span class="macro">assert!</span>(serde_json::from_value::&lt;IdentityContent&gt;(wire).is_err());
+<a href=#647 id=647 data-nosnippet>647</a>        <span class="kw">let </span>ok = <span class="macro">json!</span>({<span class="string">"schema"</span>: <span class="string">"fileid.v1"</span>, <span class="string">"x"</span>: <span class="number">1</span>});
+<a href=#648 id=648 data-nosnippet>648</a>        <span class="kw">let </span>c: IdentityContent = serde_json::from_value(ok.clone()).unwrap();
+<a href=#649 id=649 data-nosnippet>649</a>        <span class="macro">assert_eq!</span>(serde_json::to_value(<span class="kw-2">&amp;</span>c).unwrap(), ok);
+<a href=#650 id=650 data-nosnippet>650</a>        <span class="kw">let </span><span class="kw-2">mut </span>big = record();
+<a href=#651 id=651 data-nosnippet>651</a>        big[<span class="string">"blob"</span>] = <span class="macro">json!</span>(<span class="string">"a"</span>.repeat(MAX_IDENTITY_BYTES));
+<a href=#652 id=652 data-nosnippet>652</a>        <span class="macro">assert_eq!</span>(
+<a href=#653 id=653 data-nosnippet>653</a>            IdentityContent::from_record(big).unwrap_err(),
+<a href=#654 id=654 data-nosnippet>654</a>            <span class="kw">crate</span>::comms::WireError::TooLarge
+<a href=#655 id=655 data-nosnippet>655</a>        );
+<a href=#656 id=656 data-nosnippet>656</a>        <span class="comment">// A bad library version is not a version.
+<a href=#657 id=657 data-nosnippet>657</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>r = record();
+<a href=#658 id=658 data-nosnippet>658</a>        r[<span class="string">"library_version"</span>] = <span class="macro">json!</span>(<span class="string">"one"</span>);
+<a href=#659 id=659 data-nosnippet>659</a>        <span class="macro">assert_eq!</span>(IdentityContent::from_record(r).unwrap().lib_version(), <span class="prelude-val">None</span>);
+<a href=#660 id=660 data-nosnippet>660</a>    }
+<a href=#661 id=661 data-nosnippet>661</a>
+<a href=#662 id=662 data-nosnippet>662</a>    <span class="attr">#[test]
+<a href=#663 id=663 data-nosnippet>663</a>    </span><span class="kw">fn </span>lib_versions_parse_and_compare_by_number() {
+<a href=#664 id=664 data-nosnippet>664</a>        <span class="kw">let </span>v = |s: <span class="kw-2">&amp;</span>str| LibVersion::new(s).unwrap();
+<a href=#665 id=665 data-nosnippet>665</a>        <span class="macro">assert_eq!</span>(v(<span class="string">"0.10.0"</span>).cmp_numbers(<span class="kw-2">&amp;</span>v(<span class="string">"0.9.9"</span>)), Ordering::Greater);
+<a href=#666 id=666 data-nosnippet>666</a>        <span class="macro">assert_eq!</span>(v(<span class="string">"1.2.3-rc.1"</span>).cmp_numbers(<span class="kw-2">&amp;</span>v(<span class="string">"1.2.3"</span>)), Ordering::Equal);
+<a href=#667 id=667 data-nosnippet>667</a>        <span class="macro">assert_eq!</span>(v(<span class="string">"1.0.0"</span>).cmp_numbers(<span class="kw-2">&amp;</span>v(<span class="string">"1.0.1"</span>)), Ordering::Less);
+<a href=#668 id=668 data-nosnippet>668</a>        <span class="kw">for </span>bad <span class="kw">in </span>[
+<a href=#669 id=669 data-nosnippet>669</a>            <span class="string">""</span>, <span class="string">"1"</span>, <span class="string">"1.2"</span>, <span class="string">"1.2.3.4"</span>, <span class="string">"a.b.c"</span>, <span class="string">"1..2"</span>, <span class="string">"1.2.x"</span>, <span class="string">"+1.2.3"</span>,
+<a href=#670 id=670 data-nosnippet>670</a>        ] {
+<a href=#671 id=671 data-nosnippet>671</a>            <span class="macro">assert!</span>(LibVersion::new(bad).is_err(), <span class="string">"{bad}"</span>);
+<a href=#672 id=672 data-nosnippet>672</a>        }
+<a href=#673 id=673 data-nosnippet>673</a>        <span class="macro">assert!</span>(serde_json::from_str::&lt;LibVersion&gt;(<span class="string">r#""1.2""#</span>).is_err());
+<a href=#674 id=674 data-nosnippet>674</a>        <span class="macro">assert_eq!</span>(
+<a href=#675 id=675 data-nosnippet>675</a>            serde_json::from_str::&lt;LibVersion&gt;(<span class="string">r#""1.2.3""#</span>).unwrap(),
+<a href=#676 id=676 data-nosnippet>676</a>            v(<span class="string">"1.2.3"</span>)
+<a href=#677 id=677 data-nosnippet>677</a>        );
+<a href=#678 id=678 data-nosnippet>678</a>    }
+<a href=#679 id=679 data-nosnippet>679</a>
+<a href=#680 id=680 data-nosnippet>680</a>    <span class="attr">#[test]
+<a href=#681 id=681 data-nosnippet>681</a>    </span><span class="kw">fn </span>messages_round_trip_strictly() {
+<a href=#682 id=682 data-nosnippet>682</a>        <span class="kw">let </span>sha = Sha256Hex::from_str(SHA).unwrap();
+<a href=#683 id=683 data-nosnippet>683</a>        <span class="kw">let </span>id = Uuid7::from_str(<span class="string">"019a0000-0000-7000-8000-000000000001"</span>).unwrap();
+<a href=#684 id=684 data-nosnippet>684</a>        <span class="kw">let </span>have = HaveIdentities {
+<a href=#685 id=685 data-nosnippet>685</a>            lib_version: LibVersion::new(<span class="string">"0.1.0"</span>).unwrap(),
+<a href=#686 id=686 data-nosnippet>686</a>            hashes: BoundedVec::new(<span class="macro">vec!</span>[sha]).unwrap(),
+<a href=#687 id=687 data-nosnippet>687</a>        };
+<a href=#688 id=688 data-nosnippet>688</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>have).unwrap();
+<a href=#689 id=689 data-nosnippet>689</a>        <span class="macro">assert_eq!</span>(serde_json::from_str::&lt;HaveIdentities&gt;(<span class="kw-2">&amp;</span>text).unwrap(), have);
+<a href=#690 id=690 data-nosnippet>690</a>        <span class="macro">assert!</span>(
+<a href=#691 id=691 data-nosnippet>691</a>            serde_json::from_str::&lt;HaveIdentities&gt;(
+<a href=#692 id=692 data-nosnippet>692</a>                <span class="string">r#"{"lib_version":"0.1.0","hashes":[],"extra":1}"#
+<a href=#693 id=693 data-nosnippet>693</a>            </span>)
+<a href=#694 id=694 data-nosnippet>694</a>            .is_err()
+<a href=#695 id=695 data-nosnippet>695</a>        );
+<a href=#696 id=696 data-nosnippet>696</a>        <span class="kw">let </span>too_many = <span class="macro">json!</span>({<span class="string">"lib_version"</span>: <span class="string">"0.1.0"</span>, <span class="string">"hashes"</span>: <span class="macro">vec!</span>[SHA; MAX_HAVE + <span class="number">1</span>]});
+<a href=#697 id=697 data-nosnippet>697</a>        <span class="macro">assert!</span>(serde_json::from_value::&lt;HaveIdentities&gt;(too_many).is_err());
+<a href=#698 id=698 data-nosnippet>698</a>
+<a href=#699 id=699 data-nosnippet>699</a>        <span class="kw">let </span>upload = UploadIdentities {
+<a href=#700 id=700 data-nosnippet>700</a>            identities: BoundedVec::new(<span class="macro">vec!</span>[IdentityUpload {
+<a href=#701 id=701 data-nosnippet>701</a>                sha256: sha,
+<a href=#702 id=702 data-nosnippet>702</a>                trigger: Trigger::Inventory,
+<a href=#703 id=703 data-nosnippet>703</a>                content: IdentityContent::from_record(record()).unwrap(),
+<a href=#704 id=704 data-nosnippet>704</a>                observation: <span class="prelude-val">Some</span>(Observation {
+<a href=#705 id=705 data-nosnippet>705</a>                    path: <span class="prelude-val">Some</span>(Text::new(<span class="string">"C:\\x.exe"</span>).unwrap()),
+<a href=#706 id=706 data-nosnippet>706</a>                    ..Observation::default()
+<a href=#707 id=707 data-nosnippet>707</a>                }),
+<a href=#708 id=708 data-nosnippet>708</a>                refresh: <span class="bool-val">true</span>,
+<a href=#709 id=709 data-nosnippet>709</a>            }])
+<a href=#710 id=710 data-nosnippet>710</a>            .unwrap(),
+<a href=#711 id=711 data-nosnippet>711</a>        };
+<a href=#712 id=712 data-nosnippet>712</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>upload).unwrap();
 <a href=#713 id=713 data-nosnippet>713</a>        <span class="macro">assert_eq!</span>(
-<a href=#714 id=714 data-nosnippet>714</a>            serde_json::from_str::&lt;IdentityUnavailable&gt;(<span class="kw-2">&amp;</span>text).unwrap(),
-<a href=#715 id=715 data-nosnippet>715</a>            unavailable
+<a href=#714 id=714 data-nosnippet>714</a>            serde_json::from_str::&lt;UploadIdentities&gt;(<span class="kw-2">&amp;</span>text).unwrap(),
+<a href=#715 id=715 data-nosnippet>715</a>            upload
 <a href=#716 id=716 data-nosnippet>716</a>        );
-<a href=#717 id=717 data-nosnippet>717</a>        <span class="macro">assert!</span>(
-<a href=#718 id=718 data-nosnippet>718</a>            serde_json::from_value::&lt;IdentityUnavailable&gt;(<span class="macro">json!</span>({<span class="string">"sha256"</span>: SHA, <span class="string">"extra"</span>: <span class="number">1</span>}))
-<a href=#719 id=719 data-nosnippet>719</a>                .is_err()
-<a href=#720 id=720 data-nosnippet>720</a>        );
-<a href=#721 id=721 data-nosnippet>721</a>    }
-<a href=#722 id=722 data-nosnippet>722</a>}
+<a href=#717 id=717 data-nosnippet>717</a>        <span class="comment">// An ordinary upload leaves the marker out, and reads back without it.
+<a href=#718 id=718 data-nosnippet>718</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>plain = upload.identities.as_slice()[<span class="number">0</span>].clone();
+<a href=#719 id=719 data-nosnippet>719</a>        plain.refresh = <span class="bool-val">false</span>;
+<a href=#720 id=720 data-nosnippet>720</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>plain).unwrap();
+<a href=#721 id=721 data-nosnippet>721</a>        <span class="macro">assert!</span>(!text.contains(<span class="string">"refresh"</span>));
+<a href=#722 id=722 data-nosnippet>722</a>        <span class="macro">assert_eq!</span>(
+<a href=#723 id=723 data-nosnippet>723</a>            serde_json::from_str::&lt;IdentityUpload&gt;(<span class="kw-2">&amp;</span>text).unwrap(),
+<a href=#724 id=724 data-nosnippet>724</a>            plain
+<a href=#725 id=725 data-nosnippet>725</a>        );
+<a href=#726 id=726 data-nosnippet>726</a>
+<a href=#727 id=727 data-nosnippet>727</a>        <span class="kw">let </span>commands = <span class="macro">vec!</span>[
+<a href=#728 id=728 data-nosnippet>728</a>            Command::RequestIdentity {
+<a href=#729 id=729 data-nosnippet>729</a>                id,
+<a href=#730 id=730 data-nosnippet>730</a>                sha256: sha,
+<a href=#731 id=731 data-nosnippet>731</a>                recompute: <span class="bool-val">true</span>,
+<a href=#732 id=732 data-nosnippet>732</a>            },
+<a href=#733 id=733 data-nosnippet>733</a>            Command::UploadFile(FileRequest {
+<a href=#734 id=734 data-nosnippet>734</a>                id,
+<a href=#735 id=735 data-nosnippet>735</a>                sha256: sha,
+<a href=#736 id=736 data-nosnippet>736</a>                path_hint: <span class="prelude-val">None</span>,
+<a href=#737 id=737 data-nosnippet>737</a>                reason: Text::new(<span class="string">"triage"</span>).unwrap(),
+<a href=#738 id=738 data-nosnippet>738</a>                max_size: u64::MAX,
+<a href=#739 id=739 data-nosnippet>739</a>                requested_by: Text::new(<span class="string">"admin@example"</span>).unwrap(),
+<a href=#740 id=740 data-nosnippet>740</a>            }),
+<a href=#741 id=741 data-nosnippet>741</a>            Command::ResetUploaded { id },
+<a href=#742 id=742 data-nosnippet>742</a>            Command::PullInventory {
+<a href=#743 id=743 data-nosnippet>743</a>                id,
+<a href=#744 id=744 data-nosnippet>744</a>                path_prefix: <span class="prelude-val">None</span>,
+<a href=#745 id=745 data-nosnippet>745</a>            },
+<a href=#746 id=746 data-nosnippet>746</a>            Command::PullInventory {
+<a href=#747 id=747 data-nosnippet>747</a>                id,
+<a href=#748 id=748 data-nosnippet>748</a>                path_prefix: <span class="prelude-val">Some</span>(Text::new(<span class="string">r"C:\Program Files"</span>).unwrap()),
+<a href=#749 id=749 data-nosnippet>749</a>            },
+<a href=#750 id=750 data-nosnippet>750</a>        ];
+<a href=#751 id=751 data-nosnippet>751</a>        <span class="kw">for </span>c <span class="kw">in </span><span class="kw-2">&amp;</span>commands {
+<a href=#752 id=752 data-nosnippet>752</a>            <span class="kw">let </span>text = serde_json::to_string(c).unwrap();
+<a href=#753 id=753 data-nosnippet>753</a>            <span class="macro">assert_eq!</span>(<span class="kw-2">&amp;</span>serde_json::from_str::&lt;Command&gt;(<span class="kw-2">&amp;</span>text).unwrap(), c);
+<a href=#754 id=754 data-nosnippet>754</a>            <span class="macro">assert_eq!</span>(c.id(), id);
+<a href=#755 id=755 data-nosnippet>755</a>        }
+<a href=#756 id=756 data-nosnippet>756</a>        <span class="kw">let </span>Command::UploadFile(r) = <span class="kw-2">&amp;</span>commands[<span class="number">1</span>] <span class="kw">else </span>{
+<a href=#757 id=757 data-nosnippet>757</a>            <span class="macro">unreachable!</span>()
+<a href=#758 id=758 data-nosnippet>758</a>        };
+<a href=#759 id=759 data-nosnippet>759</a>        <span class="macro">assert_eq!</span>(r.size_limit(), MAX_FILE);
+<a href=#760 id=760 data-nosnippet>760</a>        <span class="macro">assert!</span>(
+<a href=#761 id=761 data-nosnippet>761</a>            serde_json::from_value::&lt;Command&gt;(
+<a href=#762 id=762 data-nosnippet>762</a>                <span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"reset_uploaded"</span>, <span class="string">"id"</span>: id.to_string(), <span class="string">"x"</span>: <span class="number">1</span>})
+<a href=#763 id=763 data-nosnippet>763</a>            )
+<a href=#764 id=764 data-nosnippet>764</a>            .is_err()
+<a href=#765 id=765 data-nosnippet>765</a>        );
+<a href=#766 id=766 data-nosnippet>766</a>        <span class="macro">assert!</span>(serde_json::from_value::&lt;Command&gt;(<span class="macro">json!</span>({<span class="string">"type"</span>: <span class="string">"format_disk"</span>})).is_err());
+<a href=#767 id=767 data-nosnippet>767</a>
+<a href=#768 id=768 data-nosnippet>768</a>        <span class="kw">let </span>chunk = FileChunk {
+<a href=#769 id=769 data-nosnippet>769</a>            request_id: id,
+<a href=#770 id=770 data-nosnippet>770</a>            sha256: sha,
+<a href=#771 id=771 data-nosnippet>771</a>            total_size: <span class="number">3</span>,
+<a href=#772 id=772 data-nosnippet>772</a>            offset: <span class="number">0</span>,
+<a href=#773 id=773 data-nosnippet>773</a>            data: Base64::new(<span class="macro">vec!</span>[<span class="number">1</span>, <span class="number">2</span>, <span class="number">3</span>]).unwrap(),
+<a href=#774 id=774 data-nosnippet>774</a>        };
+<a href=#775 id=775 data-nosnippet>775</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>chunk).unwrap();
+<a href=#776 id=776 data-nosnippet>776</a>        <span class="macro">assert_eq!</span>(serde_json::from_str::&lt;FileChunk&gt;(<span class="kw-2">&amp;</span>text).unwrap(), chunk);
+<a href=#777 id=777 data-nosnippet>777</a>        <span class="macro">assert!</span>(Base64::&lt;CHUNK_LEN&gt;::new(<span class="macro">vec!</span>[<span class="number">0</span>; CHUNK_LEN + <span class="number">1</span>]).is_err());
+<a href=#778 id=778 data-nosnippet>778</a>        <span class="kw">let </span>reply = ChunkReply {
+<a href=#779 id=779 data-nosnippet>779</a>            next_offset: <span class="number">3</span>,
+<a href=#780 id=780 data-nosnippet>780</a>            state: UploadState::Verified,
+<a href=#781 id=781 data-nosnippet>781</a>        };
+<a href=#782 id=782 data-nosnippet>782</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>reply).unwrap();
+<a href=#783 id=783 data-nosnippet>783</a>        <span class="macro">assert_eq!</span>(serde_json::from_str::&lt;ChunkReply&gt;(<span class="kw-2">&amp;</span>text).unwrap(), reply);
+<a href=#784 id=784 data-nosnippet>784</a>        <span class="kw">let </span>refused = FileRefused {
+<a href=#785 id=785 data-nosnippet>785</a>            request_id: id,
+<a href=#786 id=786 data-nosnippet>786</a>            reason: RefusalReason::NoticeUnavailable,
+<a href=#787 id=787 data-nosnippet>787</a>        };
+<a href=#788 id=788 data-nosnippet>788</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>refused).unwrap();
+<a href=#789 id=789 data-nosnippet>789</a>        <span class="macro">assert!</span>(text.contains(<span class="string">"notice_unavailable"</span>));
+<a href=#790 id=790 data-nosnippet>790</a>        <span class="macro">assert_eq!</span>(serde_json::from_str::&lt;FileRefused&gt;(<span class="kw-2">&amp;</span>text).unwrap(), refused);
+<a href=#791 id=791 data-nosnippet>791</a>        <span class="kw">let </span>unavailable = IdentityUnavailable { sha256: sha };
+<a href=#792 id=792 data-nosnippet>792</a>        <span class="kw">let </span>text = serde_json::to_string(<span class="kw-2">&amp;</span>unavailable).unwrap();
+<a href=#793 id=793 data-nosnippet>793</a>        <span class="macro">assert_eq!</span>(
+<a href=#794 id=794 data-nosnippet>794</a>            serde_json::from_str::&lt;IdentityUnavailable&gt;(<span class="kw-2">&amp;</span>text).unwrap(),
+<a href=#795 id=795 data-nosnippet>795</a>            unavailable
+<a href=#796 id=796 data-nosnippet>796</a>        );
+<a href=#797 id=797 data-nosnippet>797</a>        <span class="macro">assert!</span>(
+<a href=#798 id=798 data-nosnippet>798</a>            serde_json::from_value::&lt;IdentityUnavailable&gt;(<span class="macro">json!</span>({<span class="string">"sha256"</span>: SHA, <span class="string">"extra"</span>: <span class="number">1</span>}))
+<a href=#799 id=799 data-nosnippet>799</a>                .is_err()
+<a href=#800 id=800 data-nosnippet>800</a>        );
+<a href=#801 id=801 data-nosnippet>801</a>    }
+<a href=#802 id=802 data-nosnippet>802</a>}
 </code></pre></div></section></main></body></html>

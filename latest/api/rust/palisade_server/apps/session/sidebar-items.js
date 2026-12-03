@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_SESSION_SECS"],"enum":["CaptureScope","CaptureTarget","SessionError","SessionStatus"],"struct":["CompletedSession","InstallCaptureSession","LearningWindowConfig","MemoryCaptureSessions","StartSessionParams"]};

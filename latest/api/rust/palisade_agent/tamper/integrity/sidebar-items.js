@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_BINARY_BYTES"],"fn":["sha256_file","verify_or_restore_protected_file"],"struct":["BinaryCheckOutcome","BinaryRecord","IntegrityChecker","IntegrityReport"],"trait":["SignatureVerifier"]};

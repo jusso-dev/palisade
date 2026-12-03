@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["DebuggerStatus","MitigationPolicySet","MitigationReport","NoopProcessHardening"],"trait":["ProcessHardening"]};

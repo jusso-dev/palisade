@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_CPU_CAP_BP","MIN_CPU_CAP_BP"],"fn":["platform_backend","validate_cpu_cap_bp"],"struct":["CpuCapError","NoopCpuCapBackend"],"trait":["CpuCapBackend"]};

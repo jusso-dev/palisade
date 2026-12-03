@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["RedeemError"],"fn":["redeem"],"struct":["Device"]};
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_LOCAL_SESSION_MICROS"],"enum":["BreakGlassCredential","RedeemError"],"fn":["apply_release","redeem","redeem_with_mechanism"],"struct":["BreakGlassPolicy","Device"]};

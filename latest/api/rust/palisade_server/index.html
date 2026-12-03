@@ -1,4 +1,4 @@
-<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="palisade-server"><title>palisade_server - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../" data-static-root-path="../static.files/" data-current-crate="palisade_server" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0 (0ef1bc386 2026-11-09)" data-channel="1.100.0" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../static.files/storage-41dd4d93.js"></script><script defer src="../crates.js"></script><script defer src="../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../static.files/favicon-044be391.svg"></head><body class="rustdoc mod crate"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Crate palisade_server</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../palisade_server/index.html">palisade_<wbr>server</a><span class="version">0.1.0</span></h2></div><div class="sidebar-elems"><ul class="block"><li><a id="all-types" href="all.html">All Items</a></li></ul><section id="rustdoc-toc"><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#palisade-server" title="palisade-server">palisade-server</a><ul><li><a href="#commands" title="Commands">Commands</a></li><li><a href="#configuration" title="Configuration">Configuration</a></li><li><a href="#tls" title="TLS">TLS</a></li><li><a href="#listeners-and-binding" title="Listeners and binding">Listeners and binding</a></li><li><a href="#http-stack" title="HTTP stack">HTTP stack</a></li><li><a href="#probes" title="Probes">Probes</a></li><li><a href="#database" title="Database">Database</a></li><li><a href="#overlay-deployments" title="Overlay deployments">Overlay deployments</a></li><li><a href="#logs" title="Logs">Logs</a></li><li><a href="#shutdown" title="Shutdown">Shutdown</a></li><li><a href="#not-here-yet" title="Not here yet">Not here yet</a></li><li><a href="#applications" title="Applications">Applications</a></li><li><a href="#rule-recommendations" title="Rule recommendations">Rule recommendations</a></li><li><a href="#known-application-catalogue" title="Known-application catalogue">Known-application catalogue</a></li><li><a href="#prevalence-metering-and-rule-hygiene" title="Prevalence, metering and rule hygiene">Prevalence, metering and rule hygiene</a></li><li><a href="#imported-and-offline-discovery-sources" title="Imported and offline discovery sources">Imported and offline discovery sources</a></li><li><a href="#application-inbox-and-policy-coverage" title="Application inbox and policy coverage">Application inbox and policy coverage</a></li><li><a href="#baselines-and-drift-reports" title="Baselines and drift reports">Baselines and drift reports</a></li><li><a href="#allowed-dependencies" title="Allowed dependencies">Allowed dependencies</a></li><li><a href="#platform-support" title="Platform support">Platform support</a></li><li><a href="#feature-flags" title="Feature flags">Feature flags</a></li><li><a href="#stability" title="Stability">Stability</a></li><li><a href="#enrolment-and-check-in" title="Enrolment and check-in">Enrolment and check-in</a></li><li><a href="#lookback-and-enforcement-readiness" title="Lookback and enforcement readiness">Lookback and enforcement readiness</a></li></ul></li></ul><h3><a href="#modules">Crate Items</a></h3><ul class="block"><li><a href="#modules" title="Modules">Modules</a></li></ul></section><div id="rustdoc-modnav"></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1>Crate <span>palisade_<wbr>server</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../src/palisade_server/lib.rs.html#1-29">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><h2 id="palisade-server"><a class="doc-anchor" href="#palisade-server">§</a>palisade-server</h2>
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="palisade-server"><title>palisade_server - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../" data-static-root-path="../static.files/" data-current-crate="palisade_server" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0 (0ef1bc386 2026-11-09)" data-channel="1.100.0" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../static.files/storage-41dd4d93.js"></script><script defer src="../crates.js"></script><script defer src="../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../static.files/favicon-044be391.svg"></head><body class="rustdoc mod crate"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Crate palisade_server</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../palisade_server/index.html">palisade_<wbr>server</a><span class="version">0.1.0</span></h2></div><div class="sidebar-elems"><ul class="block"><li><a id="all-types" href="all.html">All Items</a></li></ul><section id="rustdoc-toc"><h3><a href="#">Sections</a></h3><ul class="block top-toc"><li><a href="#palisade-server" title="palisade-server">palisade-server</a><ul><li><a href="#commands" title="Commands">Commands</a></li><li><a href="#offline-application-folder-capture" title="Offline application folder capture">Offline application folder capture</a></li><li><a href="#capture-an-installer-process-tree-offline" title="Capture an installer process tree offline">Capture an installer process tree offline</a></li><li><a href="#configuration" title="Configuration">Configuration</a></li><li><a href="#tls" title="TLS">TLS</a></li><li><a href="#listeners-and-binding" title="Listeners and binding">Listeners and binding</a></li><li><a href="#http-stack" title="HTTP stack">HTTP stack</a></li><li><a href="#probes" title="Probes">Probes</a></li><li><a href="#database" title="Database">Database</a></li><li><a href="#overlay-deployments" title="Overlay deployments">Overlay deployments</a></li><li><a href="#logs" title="Logs">Logs</a></li><li><a href="#shutdown" title="Shutdown">Shutdown</a></li><li><a href="#not-here-yet" title="Not here yet">Not here yet</a></li><li><a href="#applications" title="Applications">Applications</a></li><li><a href="#rule-recommendations" title="Rule recommendations">Rule recommendations</a></li><li><a href="#known-application-catalogue" title="Known-application catalogue">Known-application catalogue</a></li><li><a href="#prevalence-metering-and-rule-hygiene" title="Prevalence, metering and rule hygiene">Prevalence, metering and rule hygiene</a></li><li><a href="#imported-and-offline-discovery-sources" title="Imported and offline discovery sources">Imported and offline discovery sources</a></li><li><a href="#application-inbox-and-policy-coverage" title="Application inbox and policy coverage">Application inbox and policy coverage</a></li><li><a href="#baselines-and-drift-reports" title="Baselines and drift reports">Baselines and drift reports</a></li><li><a href="#allowed-dependencies" title="Allowed dependencies">Allowed dependencies</a></li><li><a href="#platform-support" title="Platform support">Platform support</a></li><li><a href="#feature-flags" title="Feature flags">Feature flags</a></li><li><a href="#stability" title="Stability">Stability</a></li><li><a href="#enrolment-and-check-in" title="Enrolment and check-in">Enrolment and check-in</a></li><li><a href="#lookback-and-enforcement-readiness" title="Lookback and enforcement readiness">Lookback and enforcement readiness</a></li></ul></li></ul><h3><a href="#modules">Crate Items</a></h3><ul class="block"><li><a href="#modules" title="Modules">Modules</a></li></ul></section><div id="rustdoc-modnav"></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1>Crate <span>palisade_<wbr>server</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../src/palisade_server/lib.rs.html#1-30">Source</a> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><h2 id="palisade-server"><a class="doc-anchor" href="#palisade-server">§</a>palisade-server</h2>
 <p>The central management server: policy distribution, approvals, inventory and event storage.</p>
 <p><strong>Status:</strong> process skeleton with a database foundation. The binary starts, loads and validates
 its configuration, serves TLS on separate admin, agent and metrics listeners, answers liveness and
@@ -27,6 +27,83 @@ policy, the database password files and CA file, the refused <code>PG*</code> va
 certificate. It reports every problem at once, prints placement warnings (see
 <a href="#overlay-deployments">Overlay deployments</a>), and prints the effective configuration as JSON
 with secret files shown by path only.</p>
+<h3 id="offline-application-folder-capture"><a class="doc-anchor" href="#offline-application-folder-capture">§</a>Offline application folder capture</h3>
+<p>Scan the same absolute directory on the packaging device before and after a
+change. It may contain several applications. Each invocation prints its own
+scan-key SHA-256. Keep those fingerprints with the corresponding archives.</p>
+<div class="example-wrap"><pre class="language-text"><code>pal scan &quot;C:\Apps&quot; --device PACKAGER --out before.palscan
+pal scan &quot;C:\Apps&quot; --device PACKAGER --out after.palscan
+palisade-server capture-folder after.palscan --key-sha256 &lt;after-pin&gt; --root &quot;C:\Apps\Billing&quot; --name Billing --before before.palscan --before-key-sha256 &lt;before-pin&gt;</code></pre></div>
+<p>The offline command writes JSON containing the application, its
+<code>palisade.capture.v1</code> definition, duplicate file paths and the rescan.
+Omit both <code>--before</code> options for a single capture. Add <code>--csv</code> to export
+the comparison, or <code>--flat</code> to include only immediate children. An
+absolute UNC share path works when the scanner can read the share.</p>
+<p>Membership covers identified programs, DLLs, drivers, scripts, Windows
+installers and app packages under the selected root. Background changes
+outside it are excluded. Every qualifying file inside it is in scope,
+regardless of which process wrote it. The command compares observations
+by relative path. Scan the entire selected folder in both runs because
+scan archives carry file entries and a partial flag, without a list
+of scan roots. A missing row means the later archive did not observe that
+path. Importing the resulting definition or changing policy is a separate
+administrative operation.</p>
+<p>To reproduce the EXE/DLL install and patch check with MinGW-w64 installed:</p>
+<div class="example-wrap"><pre class="language-sh"><code>cargo build --locked -p palisade-cli -p palisade-server
+python3 .github/scripts/folder-capture-roundtrip.py --pal target/debug/pal --server target/debug/palisade-server</code></pre></div><h3 id="capture-an-installer-process-tree-offline"><a class="doc-anchor" href="#capture-an-installer-process-tree-offline">§</a>Capture an installer process tree offline</h3>
+<p>Finish a signed baseline scan of the packaging folder. Run the installer,
+record the UTC session end, then scan the same folder again. Keep the two
+scan key fingerprints. Export canonical Palisade events for that device and
+time window from a trusted event store, for example the development server’s
+<code>events.jsonl</code>. Supply the enrolled host ID and the installer’s
+<code>process.process_key</code> from its <code>process.created</code> record.</p>
+<div class="example-wrap"><pre class="language-text"><code>palisade-server capture-install after.palscan --key-sha256 &lt;after-pin&gt; --before before.palscan --before-key-sha256 &lt;before-pin&gt; --root &quot;C:\Apps\Billing&quot; --name Billing --events events.jsonl --host-id &lt;host-uuid&gt; --root-process &lt;pid&gt;-&lt;unix-microseconds&gt; --until &lt;utc-timestamp&gt; --catalog-os-attr 2:10.0</code></pre></div>
+<p>The session includes the root creation time and ends immediately before
+<code>--until</code>. Both signed inventories must cover the whole selected root.
+The root event must name the scanned device. The event export supplies
+the tenant and enrolled host identity. The scan signatures authenticate
+the inventories only. Keep the trusted export with the archives for replay.</p>
+<p>The report lists the installer, descendants and supporting event IDs.
+Upgrade event readers before rolling out agents that emit schema 1.9.
+These agents carry the creator’s process key from the kernel process tracker. An older start without that field cannot establish a descendant.
+A file enters the application when an individual event for a scoped process
+names the same path and SHA-256 as the final scan. File integrity events
+with a creator or modifier as actor establish writes. Process starts and
+allowed or audited execution, module, installer and script observations
+establish runtime use. Loaded OS files under the Windows directory are
+filtered. Changes without a matching writer appear in <code>unresolved</code>.
+This includes writes seen only through inventory deltas. The standard
+process monitor supplies starts and image observations. Writer coverage
+requires a source of attributed <code>integrity.fim.changed</code> events.</p>
+<p>The JSON includes the existing application and capture formats. Requesting
+<code>--catalog-os-attr</code> also returns an unsigned DER catalog definition in
+<code>unsigned_catalog.der_base64</code> with PE image hashes and flat hashes for
+the other captured files. <code>inventory_changes</code> covers the whole selected
+folder. To check a patch, repeat the command with the original evidence
+and add <code>--rescan patched.palscan --rescan-key-sha256 &lt;patch-pin&gt;</code>.
+<code>rescan.member_changes</code> compares previously attributed paths. Newly
+appearing paths remain candidates in <code>rescan.unattributed_new_paths</code>.</p>
+<h4 id="reproduce-the-bounded-installation-fixture"><a class="doc-anchor" href="#reproduce-the-bounded-installation-fixture">§</a>Reproduce the bounded installation fixture</h4><div class="example-wrap"><pre class="language-sh"><code>cargo build --locked -p palisade-cli -p palisade-server
+python3 .github/scripts/install-capture-roundtrip.py --pal target/debug/pal --server target/debug/palisade-server</code></pre></div>
+<p>The POSIX fixture requires Python 3, <code>ps</code> and MinGW-w64. A local Python
+installer and its child copy a locally built unsigned Windows EXE, a DLL
+and two scripts. An unrelated process writes a fifth file in the same
+directory. The harness records actual process IDs, creation times and
+content hashes at copy completion, then wraps those receipts as canonical
+test events. It replays the same inputs in reverse order and checks
+byte-identical output.</p>
+<div class="table"><table><thead><tr><th>Replay</th><th style="text-align: right">Known application files</th><th style="text-align: right">Captured</th><th style="text-align: right">Unrelated files included</th></tr></thead><tbody>
+<tr><td>All writer receipts</td><td style="text-align: right">4</td><td style="text-align: right">4</td><td style="text-align: right">0</td></tr>
+<tr><td>One child write receipt withheld</td><td style="text-align: right">4</td><td style="text-align: right">3</td><td style="text-align: right">0</td></tr>
+</tbody></table>
+</div>
+<p>The complete catalog contains the four expected digests. Withholding
+the receipt leaves <code>unseen.cmd</code> unresolved. The patch rescan finds one
+changed member, one missing member, two unchanged members and one new
+candidate. These measurements cover one instrumented installation.
+Native Windows packaging with independently observed writer telemetry,
+and the labelled 20-device, roughly 150-application grouping pilot with
+a 90% correct-grouping target, still need qualification.</p>
 <h3 id="configuration"><a class="doc-anchor" href="#configuration">§</a>Configuration</h3>
 <p>A TOML file; <a href="config/server.example.toml"><code>config/server.example.toml</code></a> documents every key.
 Unknown keys are errors. Relative paths resolve against the directory of the file.</p>
@@ -79,8 +156,18 @@ access to the group or others (<code>chmod 600</code> or stricter); otherwise th
 The database password files (<code>database.password_file</code>, <code>database.migration.password_file</code>) follow
 the same rules, with a limit of 4 KiB; a trailing newline is not part of the password.
 Its contents are held in zeroising buffers while loading, and error messages name the path and
-the problem, never any content. Windows ACL checks, a redaction layer for log fields, and other
-secret kinds are part of <a href="https://github.com/jusso-dev/palisade/issues/227">#227</a>.</p>
+the problem, never any content.</p>
+<p>On Windows, provision each secret on a local volume with persistent ACLs, such as NTFS (SMB/network shares are not supported).
+Use a directory where only the service account, SYSTEM and built-in Administrators can
+create, replace or delete files. Before writing secret bytes, set the file owner to one of
+those three identities and grant the account running the server Read access. Use ordinary
+allow/deny entries. Remove any access grants to other accounts or groups, including
+inherited grants to Users, Authenticated Users or Everyone. Disable inheritance if needed.
+For example, an Administrators-owned file can grant the service account Read and
+SYSTEM and Administrators Full Control. Use the same ACL when staging a replacement.
+Inspect the owner with PowerShell <code>(Get-Acl -LiteralPath $path).Owner</code> and grants with
+<code>icacls $path</code>. Run <code>check-config</code> as the service account to verify its access.
+Development PKI creates both private keys with a protected DACL from the start.</p>
 <h3 id="tls"><a class="doc-anchor" href="#tls">§</a>TLS</h3>
 <p>Every listener is TLS only; there is no plaintext listener and no option to add one. TLS is
 provided by <code>rustls</code> with the <code>ring</code> provider
@@ -375,6 +462,7 @@ are set and again when they are read.</p>
 <div class="table"><table><thead><tr><th>ID</th><th>Guardrail</th><th>Default</th><th>Floor</th></tr></thead><tbody>
 <tr><td>G001</td><td>Path rule where users can write, or the ACL is not proven</td><td>block</td><td>block</td></tr>
 <tr><td>G002</td><td>Wildcard or prefix near the root, a share no administrator vouched for, or off a fixed disk</td><td>block</td><td>hold</td></tr>
+<tr><td>G003</td><td>Trust in a parent or grandparent process that matches a blocked launcher or whose identity is too broad to check</td><td>block</td><td>block</td></tr>
 <tr><td>G004</td><td>Identity is only a name or version-resource text</td><td>block</td><td>block</td></tr>
 <tr><td>G005</td><td>Publisher without product</td><td>hold</td><td>hold</td></tr>
 <tr><td>G005b</td><td>Publisher without product, for a restricted publisher</td><td>block</td><td>block</td></tr>
@@ -388,16 +476,16 @@ are set and again when they are read.</p>
 <tr><td>G013</td><td>Under 2 devices or 2 days of evidence, unless captured</td><td>hold</td><td>warn</td></tr>
 <tr><td>G014</td><td>Files in build output folders</td><td>warn</td><td>warn</td></tr>
 <tr><td>G015</td><td>Replayed events show the change allowing more than its own files, or blocking anything</td><td>block</td><td>block</td></tr>
-<tr><td>G016</td><td>No recorded events could be replayed</td><td>hold</td><td>hold</td></tr>
+<tr><td>G016</td><td>Replay missing, empty or incomplete</td><td>hold</td><td>hold</td></tr>
 <tr><td>G017</td><td>Catalogue: priority-review category, end of life, below the supported version, or combined rating 8 or more</td><td>hold</td><td>hold</td></tr>
 <tr><td>G018</td><td>Catalogue: a known malicious tool</td><td>block</td><td>block</td></tr>
 <tr><td>G019</td><td>Evidence comes only from imported or offline sources (no agent evidence)</td><td>hold</td><td>hold</td></tr>
 </tbody></table>
 </div>
 <p>Unknown facts count against the rule: an unproven ACL is user-writable, an unknown volume is
-removable, and a change that was not replayed is held. G003 (shell or interpreter parents) waits
-for parent criteria in the policy model; G006 reads only the masquerade score until advisory
-reputation (E16) exists.</p>
+removable, and a change that was not replayed is held. Approval rechecks G003 against the
+destination group’s current settings. G006 uses the masquerade score until advisory reputation
+(E16) is available.</p>
 <p><code>recommend::change</code> turns accepted rules into a <strong>draft</strong>: a copy of the published policy at the
 next revision with the rules in a tagged “Recommended rules” allowlist, validated, to go through
 the normal publish path. A published policy is never edited in place. <code>revert</code> is the forward
@@ -414,6 +502,29 @@ runs and dismissal followed by restoration. Editing an item clears its approvals
 returns an attributed history entry carrying the guardrail and replay summary at the time.
 <code>apply</code> puts approved items into one draft, with <code>approved_by</code>, <code>approved_at</code> and a justification
 on each rule; <code>revert</code> undoes a recorded change with a forward draft.</p>
+<p>On a PostgreSQL-backed production server, read a pending rule with
+<code>GET /api/v1/groups/{group}/recommendations/{item}/rules/{rule}</code>. To propose an edit,
+POST to the same URL with the returned item revision in <code>base_revision</code> and a replacement
+inline <code>match</code>. Use a token with <code>recommend:group_write:{group}</code> for that group or
+<code>recommend:write</code> for the tenant. Both grants allow reading. Read-only callers can use
+<code>recommend:group_read:{group}</code> or <code>recommend:read</code>. Global destinations require a tenant grant.</p>
+<p>The response includes the new revision and audit entry. An HTTP 409 can indicate a stale
+revision. Read the current rule before retrying. Editing clears earlier approvals and replay.</p>
+<p>To review the edit, use <code>GET</code> on the same rule URL with <code>/replay?revision=N</code> appended,
+where <code>N</code> is the revision returned by the edit. The replay checks the current signed group
+policy and the group’s recorded evidence. Inspect <code>guardrails</code> and <code>missing_evidence</code>
+for a blocked result. A <code>manual_review</code> result leaves the stored approvals and audit history
+untouched. An HTTP 409 requires checking the revision and current group policy.</p>
+<p>Inspect the edited rule at <code>GET .../rules/{rule}/replay?revision=N</code>. A human reviewer
+with a destination write grant can POST the returned <code>revision</code> and <code>evaluation_hash</code>
+to <code>.../rules/{rule}/approve</code>, with an optional <code>reason</code>. Each reviewer must use their
+own token. The server checks the stored proposal against the current signed group
+policy, settings, membership and evidence before saving the actor and replay receipt.
+An author cannot approve the item. A manual hold or configured dual-review finding
+requires two distinct reviewers of the same evaluation. After the first approval, read
+the replay at the returned revision. Its <code>current_approvals</code> lists the signoffs that
+still count. HTTP 409 requires inspecting the current item before retrying. Approval
+records a review decision. Publication is a separate operation.</p>
 <p>Auto-apply is <strong>off by default</strong> (<code>Mode::Disabled</code>) and opt-in per group (<code>Mode::AutoApply</code>). It
 picks only items that:</p>
 <ul>
@@ -515,15 +626,317 @@ hash by the number of enrolled, unrevoked devices that have it in their active i
 Multiple paths for one hash on a device count once. Completed snapshots,
 including linked template copies, contribute inventory presence. Execution counts are available
 through the separate metering report.</p>
-<p>For the same ranking over HTTPS, start <code>dev-server</code> with <code>--inventory-db-config PATH</code>.
-Use a migrated development database containing the development tenant and completed
-inventories. The development admin listener serves <code>GET /api/v1/analytics/inventory/top</code>.
-The bearer token in the development directory’s <code>inventory-admin.token</code> grants
-<code>inventory:tenant_read</code> for that tenant. Pass <code>?limit=1</code> for the first file or
+<p>With <code>[enrol]</code> and <code>[database]</code> configured, production <code>serve</code> accepts snapshot
+batches and deltas at <code>POST /v1/inventory</code> on the agent listener. The enrolled
+certificate selects the device and tenant. The previous snapshot stays visible
+until the final batch commits, including across server restarts.</p>
+<p>The admin listener serves <code>GET /api/v1/analytics/inventory/top</code>. Give the
+bootstrap operator token the <code>inventory:tenant_read</code> scope for its tenant.
+Pass <code>?limit=1</code> for the first file or
 <code>?group=UUID&amp;limit=20</code> for a group. A token carrying only <code>inventory:group_read:UUID</code>
 requires that exact group. The JSON array contains <code>sha256</code> and <code>devices_present</code>.
-Development agent check-ins continue to write inventory in memory. Production <code>serve</code>
-requires an operator token provider before it can mount this endpoint.</p>
+For development, start <code>dev-server</code> with <code>--inventory-db-config PATH</code>. The
+development directory’s <code>inventory-admin.token</code> grants tenant read access to
+completed inventories in that database. Development agent uploads use memory.</p>
+<p>Production inventory uploads also record <code>PropagatingFile</code> alerts. Read the newest
+alerts with <code>GET /api/v1/analytics/inventory/propagation/alerts</code>. This endpoint
+accepts the same inventory read scopes, group filter and limit as the ranking.
+Each alert includes its group, SHA-256, emission time, blocked flag and ordered
+device timeline. The default threshold is five devices or 2% of active group
+members (rounded up), whichever is lower, within 24 hours.</p>
+<p>Only directly reported copies in committed inventories count toward a crossing.
+The server evaluates the current signed group policy and typed file identity.
+If identity arrives later, the original cohort must still qualify. Template
+copies need direct confirmation from the clone. Migration preserves known
+non-clone copies with unknown first-seen times. Those copies become eligible
+for a new crossing after removal and reappearance. Legacy clone rows
+require fresh direct observations because their provenance was not recorded.</p>
+<h4 id="production-per-file-prevalence"><a class="doc-anchor" href="#production-per-file-prevalence">§</a>Production per-file prevalence</h4>
+<p>The management HTTPS listener serves one SHA-256 at
+<code>GET /api/v1/analytics/files/{sha256}</code> for <code>analytics:tenant_read</code>.
+Use <code>GET /api/v1/groups/{group}/analytics/files/{sha256}</code> with either that
+tenant grant or <code>analytics:group_read:UUID</code>. A hash without evidence in the
+requested scope returns 404. Both routes read one PostgreSQL snapshot. The
+counts and dates describe evidence observed by the service.</p>
+<ul>
+<li><code>device_count_present</code> and <code>groups_present</code> use distinct unrevoked devices
+with a copy in their completed inventory, including template copies. The
+last 30 days of enrolment or check-in determine <code>active_devices</code>.
+<code>prevalence_pct</code> is 100 times <code>device_count_present / active_devices</code>.
+It can exceed 100 when stale devices retain copies. An empty denominator
+returns null. <code>active_devices_present</code> counts copies within the active cohort.
+Tenant-wide rarity uses the current copy count (at most two devices for <code>rare</code>, exactly one for <code>singleton</code>).</li>
+<li><code>approval_by_group</code> contains one entry per group in <code>groups_present</code>. It
+evaluates the signed policy published for that tenant and group at <code>as_of</code>.
+An explicit rule returns its ID in <code>rule</code> and its decision in <code>by</code>
+(<code>allowed</code>, <code>denied</code>, or <code>other</code>). When every applicable deciding rule can
+be evaluated and none matches, the
+entry is <code>{"by":"unhandled"}</code>. Missing or unverifiable policy, insufficient
+file or runtime facts, or copies with different deciding rules yield <code>null</code>.
+A file with only historical evidence has an empty map.
+The evaluator uses the repository’s content-based file kind and metadata.
+Where a rule needs copy-specific evidence, it uses the enrolled device ID
+and hostname, inventory size and Authenticode hash, and resolved fixed-volume
+paths with their reported writability. Path rules must agree under both
+directory case modes. Ambiguous invocation types return unknown. Signer rules
+can use a confirmed unsigned identity or a complete set of trusted embedded
+signatures with no catalog matches. A preferred publisher alone cannot
+establish the full signer list.
+These decisions describe explicit policy coverage. Device enforcement mode,
+execution outcomes and recommendation review status are separate.</li>
+<li><code>device_count_executed_{1d,7d,30d,all}</code>, <code>execution_count_{7d,30d}</code> and
+<code>user_count</code> use successful execution and module-load decisions from
+authenticated event uploads. User counts cover distinct reported SIDs.
+Summary and Repeat counts fall at their last reported observation, in
+<code>(as_of - window, as_of]</code>. A summary crossing a cutoff has no exact
+individual launch times. Simulated, forwarded and future-dated observations
+are excluded. A blocked decision supplies dated evidence only.</li>
+<li><code>first_seen_device</code>, <code>first_seen</code> and <code>last_seen</code> use dated decisions,
+committed direct inventory and explicit repository observations. Historical
+dates survive file removal. Staging, template seeding and a repository
+insertion time supply no sighting date. Legacy mutable inventory can establish
+a last sighting while its first remains unknown. An unknown first has a null
+scalar and no entry in the per-device map.</li>
+<li>Tenant history spans membership changes. The group route includes current,
+unrevoked members’ evidence attributable to their current membership period.
+A decision window crossing a reassignment remains tenant-only. Group reports
+return null for tenant-wide <code>first_seen_tenant</code>, <code>rare</code> and <code>singleton</code>.</li>
+</ul>
+<p>A newly inserted decision updates its device, distinct-user membership and UTC
+day in the journal transaction. A rolling cutoff inside a day’s observations
+uses indexed journal rows for that hash and device. If raw retention removes
+evidence needed to split a day, that window returns null. Whole-day aggregates
+and sequence receipts survive pruning. Counts saturate at the wire limit of
+an unsigned 64-bit integer. The existing inventory top-N and development
+prevalence routes keep their response formats.</p>
+<h4 id="production-publisher-product-and-application-prevalence"><a class="doc-anchor" href="#production-publisher-product-and-application-prevalence">§</a>Production publisher, product and application prevalence</h4>
+<p>On the management HTTPS listener, send a JSON target to
+<code>POST /api/v1/analytics/prevalence</code> or
+<code>POST /api/v1/groups/{group}/analytics/prevalence</code>. The grants, observation
+windows, inventory semantics and tenant-only fields match the per-file report.</p>
+<div class="table"><table><thead><tr><th>Target</th><th>JSON fields</th></tr></thead><tbody>
+<tr><td>Publisher</td><td><code>"by":"publisher"</code>, <code>"certificate":"leaf"</code> or <code>"pca"</code>, <code>"tbs_sha256":"&lt;64 hex digits&gt;"</code></td></tr>
+<tr><td>Publisher and product</td><td>The publisher fields plus <code>"product":"&lt;exact product name&gt;"</code></td></tr>
+<tr><td>Application</td><td><code>"by":"application"</code>, <code>"id":"&lt;application UUID&gt;"</code></td></tr>
+<tr><td>File</td><td><code>"by":"file"</code>, <code>"sha256":"&lt;64 hex digits&gt;"</code></td></tr>
+</tbody></table>
+</div>
+<p>The certificate key is the SHA-256 of the leaf or PCA to-be-signed certificate
+from a computed, trusted repository signing state. Matching uses the requested
+certificate role. Display names, unsigned records and incomplete certificate
+keys supply no publisher attribution. A wire record containing text PostgreSQL
+cannot represent in JSONB (such as an escaped NUL) retains its raw identity
+with unknown report dimensions. Product uses the signer’s product name
+with a fallback to the computed PE product name. Current repository identities
+and current #72 application membership classify historical observations. In a
+group report, each included hash must have a current copy or attributable
+history in that group. An empty match returns 404.</p>
+<p>Each host and reported SID counts once across matched hashes. Execution totals
+sum occurrences, and a partial day with insufficient evidence makes the whole
+window null. <code>device_count_executed_30d</code> reports hosts that used the target in
+30 days. <code>active_devices_present</code> counts hosts in the active fleet with a
+current copy.</p>
+<p><code>distinct_files</code> counts matched hashes and <code>distinct_versions</code> counts their
+known versions. Publisher reports use the computed PE file version. Application
+reports use the stored member version, falling back to computed product version
+and then file version. <code>versions</code> maps each known version to distinct hosts
+with a current copy. A host with two versions counts once in each.
+<code>files_without_version</code> counts matched files lacking a version.
+<code>devices_without_version</code> counts hosts currently carrying any such file.
+Repository insertion supplies no sighting time, and a device’s past execution
+supplies no current copy.</p>
+<p>For the most prevalent targets, append <code>/top</code> to either prevalence route
+and POST one of these bodies with the same analytics grant.</p>
+<div class="table"><table><thead><tr><th>Ranking</th><th>Example body</th></tr></thead><tbody>
+<tr><td>Publisher</td><td><code>{"by":"publisher","certificate":"leaf","limit":20}</code></td></tr>
+<tr><td>Publisher and product</td><td><code>{"by":"publisher","certificate":"pca","group_by_product":true}</code></td></tr>
+<tr><td>Application</td><td><code>{"by":"application","limit":10}</code></td></tr>
+</tbody></table>
+</div>
+<p>Each array entry contains a detail-report <code>target</code> and <code>device_count_present</code>.
+The default limit is 20, with 1–100 accepted. Results include attributed targets
+with at least one current copy in scope. Missing or untrusted certificate roles,
+unknown products and unassigned hashes contribute no vote to the corresponding
+ranking. Each device votes once per target across paths and hashes. Counts sort
+descending, then by certificate digest or application UUID and exact product
+name in ascending byte order. An empty scope returns <code>[]</code>.</p>
+<p>PostgreSQL updates the tenant and group counts in the same transaction as a
+completed inventory change, group move, revocation, identity refresh or
+application membership edit. Rank reads use these stored counts.</p>
+<h5 id="execution-prevalence-scale-qualification"><a class="doc-anchor" href="#execution-prevalence-scale-qualification">§</a>Execution prevalence scale qualification</h5>
+<p>Point <code>PALISADE_TEST_DATABASE_ADMIN_URL</code> at a disposable local PostgreSQL 16+
+cluster with database and role creation privileges. Run this command from the
+workspace root.</p>
+<div class="example-wrap"><pre class="language-sh"><code>cargo test --locked -p palisade-server --test tls_compliance production_execution_prevalence_at_scale -- --ignored --nocapture</code></pre></div>
+<p>The fixture enrols 1,000 software-key devices across two groups of 500, plus
+one foreign-tenant control. For every device, it obtains a registration code
+with <code>POST /api/v1/enrol/codes</code>, submits a signed <code>POST /v1/enrol</code> and uses
+the issued client certificate for <code>POST /v1/events</code> over mTLS. The test clock
+advances one minute per ten enrolments. The fixture simulates the agents,
+launches and Summary construction. The fixture
+seeds tenants, groups and application memberships directly in PostgreSQL.
+Trusted signing metadata for 2,000 hashes enters through the authenticated
+repository route <code>POST /v1/repo/identities</code>. The fixture issues operator
+grants through the token store. Inventory uploads and check-ins are omitted.</p>
+<p>The independent ledger contains 303,004 launches over 100,000 distinct hashes,
+including 176,727 launches in the 7-day window and 252,491 in the 30-day
+window. Each fleet device sends its newer half-batch first, delivers older
+sequences late, then resends the complete chain. All 101,004 original Summary records receive
+stored acknowledgements and all 101,004 replays receive duplicate
+acknowledgements. The foreign device uploads another 97 launches for the
+shared file. After restarting both listeners and reconnecting to PostgreSQL,
+the fixture replays one device again. On Apple Silicon, the trial passed all
+comparisons in 109.95 seconds on PostgreSQL 16.16 and 103.11 seconds on
+PostgreSQL 17.12. Both timings exclude compilation.</p>
+<ul>
+<li>Every daily counter across 101,000 file/device/UTC-day rows. All 100,999
+file/device pairs also have matching first observation, last observation,
+last execution and distinct user count.</li>
+<li>Authenticated reports for all 100 applications in tenant and both group
+scopes, 12 individual files, two leaf certificates, their common PCA and
+both PCA/product combinations. The checks cover distinct executing devices
+over 1/7/30 days and ever, distinct users, 7/30-day execution totals and
+per-device first sightings. The shared file exercises all 1,000 fleet
+devices and the foreign tenant with different expected totals.</li>
+<li>UTC midnight and the exact rolling cutoffs, including adjacent
+microseconds, same-day buckets split by a cutoff, and group-token denial
+for sibling and tenant-wide reads.</li>
+</ul>
+<p>This fixture covers sequential loopback HTTP uploads and simultaneous
+launches within each Summary. Windows collection and spooling, launches
+spread through a single Summary across a cutoff, concurrent upload capacity
+and a 10,000-device execution fleet remain outside its measured scope.
+The smaller <code>production_file_metrics_follow_commits_and_observation_time</code>
+test covers a Summary spanning a cutoff, membership changes and raw retention.</p>
+<h4 id="production-software-metering"><a class="doc-anchor" href="#production-software-metering">§</a>Production software metering</h4>
+<p>With PostgreSQL and enrolment configured, the management HTTPS listener accepts
+<code>POST /api/v1/groups/{group}/analytics/meter</code>. Grant the operator token
+<code>analytics:group_read:UUID</code> for that group or <code>analytics:tenant_read</code> for its tenant.
+Supply a target and an explicit half-open UTC window.</p>
+<div class="example-wrap"><pre class="language-json"><code>{
+  &quot;target&quot;: {&quot;by&quot;: &quot;hash&quot;, &quot;sha256&quot;: &quot;abababababababababababababababababababababababababababababababab&quot;},
+  &quot;from&quot;: &quot;2026-11-24T00:00:00.000000Z&quot;,
+  &quot;until&quot;: &quot;2026-11-25T00:00:00.000000Z&quot;
+}</code></pre></div>
+<p>Supported target objects include:</p>
+<ul>
+<li><code>{"by":"hash","sha256":"..."}</code> for one SHA-256 digest.</li>
+<li><code>{"by":"product","publisher":"Example Ltd","product":"Editor"}</code> for an exact trusted publisher and product from the tenant’s stored file identity.</li>
+<li><code>{"by":"file_name","name":"editor.exe","directory":"C:\\Apps"}</code> counts decisions whose reported path matches the name and optional directory, case-insensitively. Identical files launched from other directories are counted separately when a directory filter is set. Completed process intervals match their own start path.</li>
+<li><code>{"by":"application","id":"..."}</code> for the tenant’s stored application member hashes.</li>
+</ul>
+<p>Product and application lookups use the current database snapshot and only hashes
+in scoped decisions or completed process intervals overlapping the window.
+Missing attribution contributes no matching files. JSON is the default response.
+Use <code>?format=csv</code> for day, user, device and group counts or <code>?format=summary_csv</code>
+for one row with totals and concurrency coverage.</p>
+<p>The JSON report counts executions from enrolled <code>/v1/events</code> uploads by UTC day,
+device, group and tenant-salted user pseudonym. Only events recorded for the
+requested group on its current unrevoked devices contribute. An exact upload
+retry counts once. A Summary contributes its count on its last observed day.
+<code>boundary_occurrences</code> counts occurrences in aggregates overlapping a window
+edge, including aggregates whose last observation falls outside the window.
+The launch total includes the aggregate only if its last observation is inside.
+Paired process observations can establish a lower bound on peak concurrent users.
+Without an attributable overlapping pair, the peak is null and coverage is <code>unknown</code>.</p>
+<p>This read scans the group’s retained journal because aggregate observation times
+and process endpoints can straddle the requested window. It returns HTTP 422
+if scoped envelopes and attribution records together exceed 64 MiB.</p>
+<h4 id="production-rule-hygiene"><a class="doc-anchor" href="#production-rule-hygiene">§</a>Production rule hygiene</h4>
+<p>With PostgreSQL and enrolment configured, the admin listener serves
+<code>GET /api/v1/groups/{group}/analytics/hygiene</code>. Grant the operator token
+<code>analytics:group_read:UUID</code> for that group or <code>analytics:tenant_read</code> for its tenant.
+The report verifies the signed group publication and reads its enabled rules,
+current unrevoked membership and counter history in one database snapshot.
+It returns the publication hash, version, policy revision and per-rule evidence.</p>
+<p>Agents upload counters over mTLS at <code>POST /v1/hits</code>. The server records the group
+at ingestion and deduplicates retries. Moving or reactivating a device starts a
+new membership period. Counters spanning that boundary can establish a dated
+match within the new group. Their deltas and observation window cannot establish
+group totals or inactivity. Existing enrollments begin a known membership period
+when migration 0033 runs. A rule qualifies as unused after 90 days
+of continuous observations on every current group device at the published policy
+revision. Missing, legacy, stale or conflicting evidence leaves activity unknown
+unless a recent match establishes use.</p>
+<p>Each rule returns <code>review_due</code>, its effective UTC review date, or null when
+unknown. A date before the report day adds <code>stale</code>. Allow and trust rules can
+derive the date from authored creation time plus 365 days. Enforce promotion
+retains these dates with the exact publication hash after verifying the draft
+against the signed base and governance digest. Closing its Learning window
+preserves them. Legacy and envelope-only publications usually carry only the
+digest. The report lists <code>stale</code> in <code>unassessed_flags</code> whenever any reported
+rule lacks a date.</p>
+<p>For <code>risky_coverage</code>, the report checks version advisories in the tenant’s
+accepted catalogue, including its enabled overrides. It reads live files from
+the active inventory generations of current group members, resolves their
+tenant-scoped identities, and checks each enabled permit rule against files
+whose observed product versions fall in an advisory’s affected range. The
+response identifies this source as <code>catalogue_version_advisories</code>.</p>
+<p>A rule can have a confirmed hit while <code>unassessed_flags</code> still includes
+<code>risky_coverage</code>. This happens when other evidence is incomplete, for example
+when a member lacks inventory, a file lacks a unique catalogue match or a
+parseable version, or an unflagged rule needs missing execution facts. An
+absent or disabled advisory source also leaves the flag unassessed. A complete
+result covers the accepted version advisories only.</p>
+<h5 id="draft-a-bulk-retirement"><a class="doc-anchor" href="#draft-a-bulk-retirement">§</a>Draft a bulk retirement</h5>
+<p>On the admin listener, POST to <code>/api/v1/groups/{group}/analytics/hygiene/retire</code>
+with the <code>policy:group_draft:UUID</code> or <code>policy:tenant_draft</code> grant. Supply
+<code>change_id</code> (a new UUIDv7), the hygiene report’s <code>policy_hash</code> as <code>base_hash</code>, the full authored
+policy under <code>source</code>, the selected rule IDs under <code>rules</code>, and a <code>reason</code>.
+For a policy with empty governance metadata, <code>source</code> can be omitted.
+The source must reproduce the signed single-policy group body, including its
+governance digest. An envelope alone cannot recover missing governance metadata.</p>
+<p>The server rechecks every selected rule under the same transaction that saves
+the draft. Each current member must report continuous coverage for the exact
+bundle hash over the 90-day window. An agent with zero hits sends an empty
+report. Older reports without a hash still contribute to hygiene and can
+establish use. They cannot authorize retirement. A new match, insufficient
+coverage, a protected rule or a changed publication prevents the whole edit.</p>
+<p>The receipt contains one validated next-revision document, the authenticated
+actor and token ID, the reason, each rule edit, the signed base and the usage
+evidence. Retrying with the same token, change ID and request returns the saved
+receipt. GET <code>/api/v1/groups/{group}/analytics/hygiene/retire/{change_id}</code> with
+<code>policy:group_read:UUID</code> or <code>policy:tenant_read</code> to review it later. Publication
+requires a separate manual decision.</p>
+<h4 id="mode-on-the-device-list"><a class="doc-anchor" href="#mode-on-the-device-list">§</a>Mode on the device list</h4>
+<p><code>GET /api/v1/devices</code> requires <code>devices:read</code> and lists the caller’s tenant.
+Each device row includes two nullable fields.</p>
+<ul>
+<li><strong><code>last_reported_mode</code></strong> comes from the latest stored, authenticated check-in.
+It includes the device’s base <code>mode</code>, protection <code>status</code>, any reported time-box
+details, and the server receipt time <code>received_at</code>. Read access requires
+<code>health:tenant_read</code> or <code>health:group_read:UUID</code> for the current group. A device
+awaiting its first report or whose latest check-in omitted mode shows null.
+<code>stale</code> becomes true after three configured check-in intervals, when the
+reported window expires, when a reported class-default change is due, when
+a later device contact supersedes the receipt,
+or when the device is marked stale. A receipt ahead of server time is also stale.</li>
+<li><strong><code>desired_policy_mode</code></strong> requires <code>policy:read</code>. It gives the verified signed
+bundle’s <code>base_mode</code>, explicit <code>mode_by_type</code> overrides, <code>policy_version</code> and
+<code>bundle_hash</code>. The source is <code>group</code> for a group publication or <code>quarantine</code>
+for a signed lockdown bundle already cached for delivery. It stays null until a
+signed bundle matches the device’s tenant, group and publication metadata.</li>
+</ul>
+<p>Both fields are null on revoked devices. A missing read grant leaves its field
+null. For example, <code>last_reported_mode.mode = learning</code> alongside
+<code>desired_policy_mode.base_mode = enforce</code> means the device last reported Learning.</p>
+<p>An agent with an installed bundle can also supply <code>last_reported_mode.class_defaults</code>.
+Its <code>policy_version</code> and <code>bundle_hash</code> identify the agent’s running bundle.
+An optional <code>next_change_at</code> gives the next scheduled base-mode change. Each
+entry in <code>modes</code> gives an <code>object_type</code> (including the script kind) and the mode
+the evaluator resolves for that class, sampled at check-in before matching rules
+or applying object-specific facts. This includes the current base mode, per-type
+overrides, control-level caps and the device state used by the evaluator. For
+example, <code>dll_control: off</code> yields <code>library: monitor</code> if a library is evaluated.
+A mandatory deny, early-boot driver policy or logon grace can change an individual
+decision. Use event and native-control evidence to establish what happened to a launch.</p>
+<p>The first check-in uses the release format. An authenticated check-in response
+advertises <code>palisade-class-modes: 1</code> in HTTP headers or gRPC metadata for the
+next round. An absent field or absent class means unknown, including reports
+from older agents and built-in policies. A newer receipt supersedes older class
+evidence even when it contains aggregate mode alone. Migration 0029 stores
+class defaults alongside the aggregate, tied to the same receipt. Apply it
+before starting the updated server.</p>
 <h4 id="device-health"><a class="doc-anchor" href="#device-health">§</a>Device health</h4>
 <p>The admin listener serves <code>GET /api/v1/devices/{device}/health</code>. A bearer
 token needs <code>health:tenant_read</code> or <code>health:group_read:UUID</code> for the
@@ -531,7 +944,10 @@ device’s current group. The endpoint resolves the tenant from the token and
 returns HTTP 404 for unknown devices, revoked devices, devices outside the
 granted group or tenant, and devices awaiting their first check-in.</p>
 <p>The JSON response contains the latest coarse <code>summary</code> and its server
-receipt time <code>received_at</code>. The <code>detail</code> and <code>detail_at</code> fields refer to
+receipt time <code>received_at</code>. The <code>mode</code> field contains the base mode, protection
+status, any time-box details and optional class defaults from that same check-in.
+<code>mode_stale</code> uses the device list’s freshness calculation. A missing mode report
+leaves both <code>mode</code> and <code>mode_stale</code> null. The <code>detail</code> and <code>detail_at</code> fields refer to
 the latest check-in that included bounded diagnostics. Older agents can
 send just the summary. Both detail fields are null until the first detailed
 report arrives. The server scrubs diagnostic credentials before storage.</p>
@@ -582,20 +998,47 @@ the published policy and surviving copies. Inventory evidence records no executi
 These live alerts use the development ingest path and process-local history.</li>
 <li><strong>Software meters</strong> by hash, publisher and product, application, or file name (optionally under
 a directory). Reports include executions by day, user, device and enrolled group, unique
-users, peak daily users and CSV export. Allowed summaries and repeats carry their reported
-counts. A batch belongs to its last observation, and <code>boundary_occurrences</code> identifies counts
-in batches crossing the requested interval. Enforced blocks, module loads and simulated
-decisions contribute zero runs.</li>
+users and peak daily users. The JSON field <code>peak_concurrent_users</code> counts distinct SIDs
+whose observed process lifetimes overlap inside <code>[from, until)</code>. Each SID counts once
+across processes and devices. The meter pairs synchronised <code>process.created</code> and
+<code>process.exited</code> events by tenant, device and process instance (PID plus creation time).
+A start supplies the user and target image or path. Native Kernel-Process stops carry
+the instance key. PID-only OS audit or classic kernel stops cannot close an interval.
+The numeric peak has <code>concurrency_coverage: observed_lower_bound</code> because collection
+can miss processes. With no matching, completed intervals the peak is <code>null</code> and
+coverage is <code>unknown</code>. This includes summary-only, start-only and inventory-only evidence.
+Use <code>?format=summary_csv</code> for a row of totals with both peaks and coverage. An empty peak
+cell means unknown. The existing <code>?format=csv</code> exports execution counts by dimension.
+Allowed summaries and repeats carry their reported
+counts. The agent groups allowed Summary-mode decisions by UTC day. Meters assign each
+batch to its last observation and report counts crossing the requested interval in
+<code>boundary_occurrences</code>. Enforced blocks, module loads and simulated
+decisions contribute zero runs. Run <code>cargo xtask analytics-fleet</code> for the replayed
+Summary-mode meter and the 1,000- and 10,000-device in-memory file counts.</li>
 <li><strong>Rule hygiene</strong>:
 <ul>
 <li>hits in the last 7, 30 and 90 days, devices hit and last hit, merged across hit reports
 (snapshots are skipped);</li>
-<li>flags: <code>unused</code> (no hit for 90 days; a rule with no report at all is unused), <code>stale</code> (past
-<code>review_by</code>), <code>over_broad</code> and <code>redundant</code> (from the policy assistant), <code>exception_ageing</code>
-(an enabled allow past expiry) and <code>risky_coverage</code> (covers a flagged file or an affected
-catalogue version).</li>
-<li>Hygiene <strong>only flags</strong>: retiring, deleting or extending is a person’s bulk action through the
-policy lifecycle, recorded as one change.</li>
+<li>Each rule has an <code>activity</code> of <code>matched</code>, <code>unused</code> or <code>unknown</code>. The default
+lookback is 90 days. To qualify as unused, the published revision needs
+continuous counter coverage on every currently enrolled, unrevoked group
+device. The window ends at the earliest of their latest reports. Each must
+be within the policy’s reporting interval. A match exactly at the cutoff
+qualifies as old. Missing history, including legacy reports without
+<code>observed_since</code>, cannot establish inactivity. A counter reset or restart
+begins a new observation window.</li>
+<li>Other flags include <code>stale</code>, <code>over_broad</code>, <code>redundant</code>, <code>exception_ageing</code>
+and <code>risky_coverage</code>.</li>
+<li>To review a retirement, POST <code>/dev/v1/analytics/hygiene/retire</code> with
+<code>policy_id</code>, <code>base_revision</code>, selected rule IDs in <code>rules</code>, <code>actor</code> and
+<code>reason</code>. Both hygiene routes accept <code>unused_days</code> from 1 through 3650.
+The server checks every selection against current evidence and returns
+<code>document</code> at the next revision plus one <code>change</code> with actor, time, reason
+and before/after values. The server logs the receipt as one structured
+<code>dev.policy.retirement_drafted</code> event per successful draft request. Submit
+the reviewed document through the usual policy publication path to apply it.
+Drafting uses the JSON authoring document retained by the development server.
+An imported agent bundle omits governance metadata and cannot supply that source.</li>
 </ul>
 </li>
 </ul>
@@ -644,6 +1087,12 @@ unhandled when only the default does (the unknown-application policy or the impl
 Files roll up into one item per application (#72), falling back to the trusted publisher and
 product, then to the file. A path rule counts only when every place the file was seen is a
 fixed disk users cannot write. Without a policy, nothing is handled.</li>
+<li><strong>Signing evidence.</strong> <code>dimensions.signatures</code> lists the distinct observations across scoped
+member files, including decided files. <code>signed=true</code> requires every member to be signed.
+An embedded signature or signing catalog listing counts regardless of trust. <code>signed=false</code>
+requires at least one confirmed unsigned member. Omit the filter to include rows with only
+signed and unknown evidence, only unknown evidence, or legacy rows without observations.
+The score’s <code>unsigned</code> weight still applies when a member lacks a trusted publisher.</li>
 <li><strong>Priority.</strong> A documented integer formula (<code>inbox::score</code>) of devices, executions and
 would-blocks (from the evidence and a lookback report, #71), plus risk signals: unsigned,
 user-writable location, masquerade, a reported server OS, propagation (#76) and the catalogue’s rating, review
@@ -688,6 +1137,32 @@ bearer token. Group reads require <code>inbox:read</code>, and refresh and actio
 <code>GET /api/v1/inbox/tenant-coverage</code> requires <code>inbox:tenant_read</code>.
 Action history records the operator associated with the verified token. The development
 server writes a private <code>inbox-admin.token</code> in its state directory for the <code>pal inbox</code> CLI.</p>
+<p>On the PostgreSQL-backed production admin listener, send an empty
+<code>POST /api/v1/groups/{group}/inbox/refresh</code> with <code>inbox:group_write:{group}</code>
+or <code>inbox:tenant_write</code>. The response includes current group coverage and the
+number of items opened and resolved. The server checks the signed policy,
+active membership, completed device inventories and file identities in one
+database snapshot and commits item revisions and audit history together.
+Incomplete evidence returns 409. Group readiness uses the same projection
+when saving its immutable report. <a href="../../docs/testing.md#production-group-triage-coverage-79-71">Production coverage fixture</a>.</p>
+<p>Submit <code>{"items":["&lt;item-id&gt;"],"action":{"type":"open_ticket"},"reason":"Investigate installation"}</code>
+to <code>POST /api/v1/inbox/actions</code> with an <code>inbox:write</code> bearer. Add <code>"preview":true</code>
+to inspect the request before saving. Each accepted item returns status 202 and
+<code>item.ticket_request</code> with the original operator, time, reason and <code>delivery: "unavailable"</code>.
+The inbox item ID identifies the local request across retries. Ticket requests preserve
+the item’s triage status. E16 needs an ITSM connector before external ticket creation can be confirmed.
+With <code>dev-server --inbox-db-config PATH</code>, requests and audit history survive restarts.
+Use a migrated development database containing the configured development tenant and group.
+The default inbox is in memory.</p>
+<p>Upload discovery evidence for the configured group with
+<code>POST /api/v1/groups/{group}/discovery/imports?source=osquery&amp;file_name=rows.json</code>.
+Use the same file formats and options as the development discovery endpoint. The route
+requires <code>inbox:write</code> and records the verified operator. Refresh the inbox, then use
+<code>GET /api/v1/inbox?kind=imported_discovery</code> to list both imported-only and mixed rows.
+Each row’s <code>dimensions.imported</code> maps file hashes to formats and their confidence percentages.
+Reported device names do not establish group membership, count as enrolled hosts, or
+authorize file retrieval. Imported-only recommendations enter manual review. Legacy and
+development uploads have no group. Re-upload them through the scoped route to include them.</p>
 <h3 id="baselines-and-drift-reports"><a class="doc-anchor" href="#baselines-and-drift-reports">§</a>Baselines and drift reports</h3>
 <p>The <code>baseline</code> module (<a href="https://github.com/jusso-dev/palisade/issues/77">#77</a>) keeps named,
 versioned, immutable snapshots of file identities, and reports how far devices have drifted from
@@ -713,7 +1188,9 @@ user-writable, masquerade, executed). Matching is by content, by location, or by
 cover kind, executed only, removals, change type, signed state and paths. Two baselines can be
 diffed to see what an image update changes; files outside the newer capture’s filter are never
 reported missing. Results can be viewed by device, by file or by
-application (#72), or exported as CSV.</li>
+application (#72). For the latest stored run, request
+<code>GET /dev/v1/drift/reports/{id}/latest?view=csv</code> or <code>?view=pdf</code>. PDF includes device
+metrics, findings, execution mismatches and alerts. Empty runs still produce a report.</li>
 <li><strong>Reports</strong>: a saved definition has a target, a reference, filters, a schedule (every N hours)
 and per-device or total thresholds. Every capture stores two daily presets: drift against the
 baseline, and new executables (added and executed, of a kind that runs). <code>drift::due</code> is the scheduling hook for the
@@ -730,8 +1207,10 @@ never auto-approvable and always get a <code>hold</code> guardrail result.</li>
 the development server, POST <code>{"target_arch":"x64"}</code> as JSON to
 <code>/dev/v1/baselines/{id}/trust-source</code>. A complete capture of matching architecture returns
 validated publisher-and-product rules, SHA-256 rules for the remaining files, counts of both,
-skipped entries and a warning above 10,000 distinct remainder hashes. The response is a preview.
-An administrator still chooses which rules to put in a policy draft.</li>
+skipped entries and a warning above 10,000 distinct remainder hashes. The
+<code>isolated_rule_simulation</code> replays the executable entries against these rules in enforce
+mode. Counts include the deciding signer and hash rules. Non-executable entries have no
+decision. Use the group preview below to include the group’s policy and recorded context.</li>
 <li><strong>Inventory completeness.</strong> A committed full upload can support a trust-source preview and
 missing-file drift. With only repository observations or events, the server marks the capture
 partial and reports <code>missing_unknown: true</code>. Partial captures and offline imports remain
@@ -742,18 +1221,87 @@ in <code>baseline</code>, <code>baseline_entry</code>, <code>drift_report</code>
 security). Baselines and runs are never updated, and an entry cannot be added to a stored baseline;
 reading one checks its entries against the recorded count and digest. The development server serves <code>/dev/v1/baselines</code>
 and <code>/dev/v1/drift</code> (unauthenticated, loopback only, like the other dev routes).</p>
+<p>The <code>palisade-server baseline</code> CLI exports a stored capture as signed JSON and verifies it on
+import into a named tenant. <a href="../../docs/book/src/concepts/reference-baselines.md#signed-baseline-transfer">Signed baseline transfer</a></p>
+<h4 id="assign-a-capture-to-a-group"><a class="doc-anchor" href="#assign-a-capture-to-a-group">§</a>Assign a capture to a group</h4>
+<p>Start <code>dev-server</code> with <code>--baseline-db-config PATH</code> pointing to a migrated development
+database containing the development tenant and target computer group. Captures, imports,
+drift reports and assignments then share PostgreSQL. Authenticate assignment requests with
+the bearer from <code>DIR/baseline-admin.token</code>.</p>
+<p>Use <code>PUT /api/v1/groups/{group}/baseline</code> with the immutable capture ID and the group’s
+operator-declared CPU architecture, for example:</p>
+<div class="example-wrap"><pre class="language-json"><code>{&quot;baseline_id&quot;:&quot;019a0000-0000-7000-8000-000000000001&quot;,&quot;target_arch&quot;:&quot;amd64&quot;}</code></pre></div>
+<p>Omitting <code>mode</code> selects <code>reference_only</code>. To record a <code>trust_source</code> assignment, supply
+that mode explicitly with a recognized x64, arm64 or x86 target. The server runs the
+trust-source preview compiler before saving it.
+Both modes require the capture’s recorded architecture to match the declared target.
+At assignment time, a conflicting CPU architecture from any non-revoked member’s signed
+enrolment facts returns 422 and preserves the previous pin and schedule. Members without
+a recorded architecture contribute no constraint. Aliases such as <code>amd64</code> and <code>x86_64</code>
+match <code>x64</code>. Recapture historical baselines missing
+architecture before assigning them. Assignment records operator intent. Policy publication
+and recommendation review are separate operations.</p>
+<p><code>GET</code> reads the current assignment and authenticated creator. <code>DELETE</code> clears it.
+Successful writes return 204. Reading an unassigned group returns 404. Capturing a newer
+version under the same name leaves the assignment pinned. Grant <code>baseline:group_read:UUID</code>
+or <code>baseline:group_write:UUID</code> for one group and <code>baseline:tenant_read</code> or
+<code>baseline:tenant_write</code> for all groups within the token’s tenant.</p>
+<p>Production <code>serve</code> mounts the assignment resource when PostgreSQL and enrolment are configured.
+To poll a tenant’s scheduled reports, include its UUID in <code>[enrol].drift_scheduler_tenants</code>
+on each worker node. The default is an empty list. Each worker checks its configured tenants
+at startup and every minute using the runtime database role.</p>
+<p>To schedule a group comparison, PUT a reference-only assignment with the desired cadence and
+optional per-device or total thresholds. This example runs daily and records an alert for any drift.</p>
+<div class="example-wrap"><pre class="language-json"><code>{&quot;baseline_id&quot;:&quot;019a0000-0000-7000-8000-000000000001&quot;,&quot;target_arch&quot;:&quot;x64&quot;,&quot;schedule&quot;:{&quot;every_hours&quot;:24},&quot;thresholds&quot;:{&quot;total&quot;:{&quot;drift&quot;:0}}}</code></pre></div>
+<p>GET the assignment to read its <code>scheduled_report</code> definition. GET
+<code>/api/v1/groups/{group}/baseline/scheduled/latest</code> with the same read scope for the latest run
+(404 until the first commit). The run covers the group’s unrevoked devices, using their last
+committed inventory generation. Devices still awaiting a complete upload have partial results.
+Threshold crossings appear in the run and server log. Repeating the PUT preserves the report
+and its cadence. Changing its baseline, cadence or thresholds starts a fresh report. Omit
+<code>schedule</code> and <code>thresholds</code> on PUT, or DELETE the assignment, to stop scheduling. The database
+retains prior report definitions, runs and audit records.</p>
+<p>On the development server, <code>GET /api/v1/groups/{group}/baseline/drift/{device}</code> uses the same read scope to compare
+one active group member with the group’s current <code>reference_only</code> capture. The response
+includes the group ID, the pinned baseline summary and the device’s drift findings.
+The development server uses its live enrolment, inventory, file observations and events.
+A complete upload supports missing-file findings. A partial inventory sets
+<code>drift.missing_unknown</code> to true. A missing reference or a device outside the active
+membership of that tenant and group returns 404. Append <code>?view=pdf</code> to download the same
+authorized comparison as a PDF. Both PDF routes embed the report font, wrap long paths,
+and preserve searchable Unicode. Characters outside the font render as <code>&lt;U+XXXX&gt;</code>;
+control characters are escaped in both displayed and copied text.</p>
+<h4 id="preview-a-trustsource-policy-draft"><a class="doc-anchor" href="#preview-a-trustsource-policy-draft">§</a>Preview a TrustSource policy draft</h4>
+<p>POST a versioned simulator facts file to <code>/api/v1/groups/{group}/baseline/trust-source</code> on
+the admin listener. The bearer needs baseline read access to this group and <code>policy:read</code>
+to see the authoring document. The service resolves the immutable TrustSource assignment and
+adds its validated rules to a draft of the group’s published authoring document. A group
+without that source document gets HTTP 409.</p>
+<p>For example, a decision snapshot can contain only a digest and object type.</p>
+<div class="example-wrap"><pre class="language-json"><code>{&quot;facts_schema_version&quot;:&quot;1.0.0&quot;,&quot;snapshots&quot;:[{&quot;event_id&quot;:&quot;file-1&quot;,&quot;object_type&quot;:&quot;executable&quot;,&quot;facts&quot;:{&quot;values&quot;:{&quot;hash.sha256&quot;:&quot;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&quot;}}}]}</code></pre></div>
+<p>Use independently recorded publisher, product, path, user and device facts where available.
+<code>draft_simulation.evaluated</code> counts submitted snapshots. <code>outcomes</code> counts the simulator’s
+actual decisions, <code>would_block</code> counts enforce-mode block decisions, and
+<code>signer_rule_allows</code> and <code>hash_rule_allows</code> count allows attributed to the proposed rules.
+Other rules, including mandatory denies, participate in the simulation. These counts describe
+the supplied sample. Missing facts and device modes affect the results.</p>
+<p>Preview leaves the published policy and assignment untouched. Review the returned
+<code>baseline.id</code> and <code>draft.base_revision</code> against the current assignment and publication
+before submitting <code>draft.document</code> to the normal publisher. Re-run preview if either changed.
+The local acceptance test signs the reviewed draft with the development authority and replays
+the decoded bundle. <a href="../../testdata/os-corpus/README.md#trustsource-replay">Windows observations and scope</a></p>
 <h3 id="allowed-dependencies"><a class="doc-anchor" href="#allowed-dependencies">§</a>Allowed dependencies</h3>
 <p><code>palisade-core</code>, <code>palisade-fileid</code>, <code>palisade-policy</code>, <code>palisade-proto</code>. The rules are enforced by
 <code>cargo xtask check-deps</code>.</p>
 <h3 id="platform-support"><a class="doc-anchor" href="#platform-support">§</a>Platform support</h3>
-<p>All platforms. Secret-file permission checks apply on Unix; SIGTERM handling is Unix-only, with
-the console events above on Windows.</p>
+<p>Secret-file permissions are checked on Unix and Windows. Unix handles SIGTERM. Windows uses
+the console events above.</p>
 <h3 id="feature-flags"><a class="doc-anchor" href="#feature-flags">§</a>Feature flags</h3>
 <p>None yet.</p>
 <h3 id="stability"><a class="doc-anchor" href="#stability">§</a>Stability</h3>
 <p>Unstable and not published. Anything may change.</p>
 <h3 id="enrolment-and-check-in"><a class="doc-anchor" href="#enrolment-and-check-in">§</a>Enrolment and check-in</h3>
-<p>Devices enrol and check in through the routes in <code>src/enrol</code> (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>, <a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>), with the messages in <code>palisade_proto::comms</code> in their JSON encoding (ADR 0015’s fallback; gRPC is still to come).</p>
+<p>Devices enrol and check in through the routes in <code>src/enrol</code> (<a href="https://github.com/jusso-dev/palisade/issues/223">#223</a>, <a href="https://github.com/jusso-dev/palisade/issues/62">#62</a>), with the messages in <code>palisade_proto::comms</code> in their JSON encoding (ADR 0015).</p>
 <ul>
 <li>
 <p><code>POST /v1/enrol</code>, on the <strong>admin</strong> listener (no client certificate). The order of checks is: the per-source rate limit (10 a minute), the device key’s proof of possession over the bytes received, the request’s age (5 minutes) and nonce (replay), the per-code rate limit (100 an hour), and then the registration code. The code must be known by its peppered hash, not revoked, not expired, have uses left, come from an allowed source network, and use a hardware key if the code requires one. A device ID (UUIDv7) is assigned only after every check passes. The device certificate is then issued for the request’s key: 30 days, <code>clientAuth</code> only, with the device and tenant URNs. Refusals are logged as <code>enrol.rejected.{code,source,ratelimit,hardware_key,replay}</code> and answered with a problem document whose <code>code</code> member the agent acts on. The registration code is never echoed or logged.</p>
@@ -762,17 +1310,114 @@ the console events above on Windows.</p>
 <p><code>POST /v1/checkin</code>, <code>GET /v1/policy</code> and <code>GET /v1/trust</code>, on the <strong>agent</strong> listener (mTLS). The handshake checks the chain to the issuing CA. Each request’s certificate serial and key hash must also be the current certificate of an enrolled device that is not revoked, so a revocation takes effect at the next request with no CRL delay. The tenant and group come from the device record, never from the request (ADR 0016). Policy and trust sets are served as the signed envelopes the agent verifies itself.</p>
 </li>
 <li>
-<p><code>POST /v1/events</code>, on the <strong>agent</strong> listener under the same device check: a batch of canonical events (<code>palisade_proto::comms::ingest</code>), when an <code>EventStore</code> is configured (<code>EnrolService::set_events</code>; otherwise <code>not_found</code>). Each event is read and validated on its own (<code>Event::from_json</code>, then <code>Event::validate</code>) and must name the authenticated device and tenant. The reply acknowledges the longest prefix whose sequence numbers rise: each event in it is stored, a duplicate (de-duplicated by tenant, device and <code>seq</code>), or rejected as <code>invalid</code> or <code>wrong_device</code>. Rejections are acknowledged, so a bad event cannot block the queue, and logged as <code>events.rejected</code>. The production ingest (database, chain verification, throttling) is #126 and #202.</p>
+<p><code>POST /v1/events</code> and gRPC <code>UploadEvents</code> use the same agent certificate and schema checks. Each event must name the authenticated device and tenant. The acknowledgement covers the longest prefix with readable, strictly increasing sequence numbers. Each entry is stored, a duplicate, or rejected as <code>invalid</code> or <code>wrong_device</code>. A PostgreSQL deployment commits the prefix before replying and records each accepted envelope under the device’s current group. Retries match by tenant, device and sequence. A mismatched link to a stored neighbor logs <code>events.chain_break</code> and preserves both envelopes. Local services can attach an <code>EventStore</code> with <code>EnrolService::set_events</code>.</p>
 </li>
 <li>
 <p>The file repository (<a href="https://github.com/jusso-dev/palisade/issues/64">#64</a>, <code>src/enrol/repo.rs</code>), on the <strong>agent</strong> listener with the same per-request device check. <code>POST /v1/repo/have</code> answers which of up to 1,000 content hashes the tenant lacks, or holds only from an older <code>palisade-fileid</code> library. <code>POST /v1/repo/identities</code> stores up to 100 identities: each must name the hash it is stored under, the content-derived record is kept once per tenant and hash, and each device’s path, owner and writability apart from it. The server asks a device for a file with an <code>upload_file</code> command in the check-in reply. <code>POST /v1/repo/file</code> takes 1 MiB chunks of a requested file only from the device asked, only at the next offset (so a dropped upload resumes where the reply says), and never past the request’s size limit; when the last byte arrives the server hashes the file itself and keeps it only if the SHA-256 matches. <code>POST /v1/repo/file/refused</code> closes a request the device declined, with its reason. Requests, verified files, mismatches and refusals are logged as <code>repo.file.{requested,verified,hash_mismatch,refused}</code> with the request ID and who asked. State is behind the <code>FileRepository</code> trait; <code>MemoryRepository</code> is the development store.</p>
 </li>
 </ul>
-<p>State is behind the <code>EnrolStore</code> trait. Today the only store is <code>MemoryStore</code>, which keeps everything in memory. The Postgres tables (<code>registration_code</code>, <code>device</code>, <code>device_certificate</code> with RLS) are still to come under <a href="https://github.com/jusso-dev/palisade/issues/127">#127</a>, as is loading a production issuing CA from the ceremony (#15, #224). So <code>serve</code> does not mount these routes yet.</p>
+<p><code>serve</code> mounts enrolment when configured with the ceremony CA artifacts. With PostgreSQL configured it reads device membership and current credentials from tenant-scoped tables. Development uses <code>MemoryStore</code>.</p>
 <p><code>dev-server</code> is the development path for the fake agent (<a href="https://github.com/jusso-dev/palisade/issues/334">#334</a>). It generates a throwaway CA, writes the TLS files and a <code>server.toml</code> into <code>&lt;DIR&gt;</code>, and serves enrolment, check-in and event upload on loopback. It prints a registration code and the CA pin (<code>sha256/&lt;hex&gt;</code> of the root key) to give the agent. The root certificate is written to <code>&lt;DIR&gt;/root.crt</code>. Uploaded events are kept in memory and appended to <code>&lt;DIR&gt;/events.jsonl</code>, one canonical event per line. <code>cargo xtask e2e</code> runs it with the fake agent (<a href="../../docs/dev/unix.md#the-fake-agent-and-a-development-server">docs/dev/unix.md</a>). Its admin listener also has unauthenticated, loopback-only development routes for the file repository: <code>POST /dev/v1/devices/{device}/commands</code> queues a command (for example <code>{"type":"upload_file","id":"&lt;uuidv7&gt;","sha256":"&lt;hex&gt;","reason":"triage","max_size":1048576,"requested_by":"me"}</code>), and <code>GET /dev/v1/repo/identities/{sha256}</code> and <code>GET /dev/v1/repo/files/{sha256}</code> return what arrived. The real admin API, with access control and audit, is #229.</p>
 <p>The development trust set also lists an <code>unlock-token</code> key, written to <code>&lt;DIR&gt;/unlock-token.key</code> (mode 0600 on Unix). <code>dev-unlock &lt;DIR&gt; --device &lt;ID&gt; --op stop,uninstall</code> prints a single-use break-glass unlock token (<a href="https://github.com/jusso-dev/palisade/issues/222">#222</a>) for that enrolled device, valid for an hour, which the agent accepts as <code>UNLOCK_TOKEN=</code> or <code>--unlock-stop=</code>. <code>cargo xtask vm hosted</code> uses it to stop and remove an enrolled agent. Production servers have no unlock key and no such command; issuance through the admin API is later work.</p>
 <h3 id="lookback-and-enforcement-readiness"><a class="doc-anchor" href="#lookback-and-enforcement-readiness">§</a>Lookback and enforcement readiness</h3>
-<p>A report over the current group’s published policy includes live inbox coverage and
+<p>To end an active signed group Learning window early on a PostgreSQL-backed server,
+send <code>POST /api/v1/groups/{group}/policy/learning/end</code> with the current group bundle’s
+<code>base_hash</code>, a nonblank <code>reason</code>, and an optional <code>ticket</code>. The operator needs
+<code>policy:group_publish:{group}</code> or <code>policy:tenant_publish</code>. The server restores the
+window’s signed Audit or Enforce base and returns the new bundle hash and version.
+Retrying the same request with the same credential returns the original receipt.
+Confirm adoption at the next authenticated check-in by comparing the reported
+bundle hash to the receipt. A fresh Audit-to-Enforce promotion uses the readiness gate.</p>
+<p>When <code>mode_options.learning.auto_promote</code> is <code>on_window_end</code>, operator closure
+queues eligible learned items for review and returns their IDs in <code>review_items</code>.
+The default is <code>never</code>. At normal expiry, each device restores its base mode
+locally. On reconnect, authenticated event ingest pairs that device’s signed
+bundle digest and expiry transition with its dated learning items. Proposals
+enter the same review queue as each member’s evidence arrives.
+<a href="../../docs/testing.md#learned-candidates-at-group-window-end">Candidate attribution and the production test</a></p>
+<p>For <code>daily</code>, list the tenant UUID in <code>[enrol].learning_scheduler_tenants</code> on
+a PostgreSQL-backed server. Each listed tenant is checked at startup and once
+per minute. One worker per group queues reviewed proposals at most once per
+24 hours. The next pass includes delayed observations under retained signed
+policies. Publishing an allow still requires the normal review and publication
+steps. <a href="../../docs/testing.md#daily-learning-review">Daily qualification and evidence limits</a></p>
+<p><code>GET /api/v1/groups/{group}/policy/mode-history</code> on the PostgreSQL-backed admin
+listener lists committed Enforce promotions and early Learning closures. Grant
+<code>policy:group_read:{group}</code> for one group or <code>policy:tenant_read</code> for the caller’s tenant.
+An existing group with no receipts returns an empty <code>transitions</code> array.
+An unknown group or a group outside the caller’s tenant returns HTTP 404 to an
+otherwise authorized reader.</p>
+<p>The response contains <code>group_id</code> and up to 100 <code>transitions</code>, newest signed version first.
+Each entry has a ledger <code>version</code>, an <code>action</code> of <code>enforce</code> or <code>learning_end</code>,
+and the original <code>receipt</code>. For older entries, request <code>?before_version=N</code> with
+the last returned version. The receipt carries <code>old_mode</code>, <code>new_mode</code>, <code>actor</code>,
+<code>published_at</code>, <code>reason</code> and <code>ticket</code> when recorded. A missing field means the
+historical receipt did not record it. An explicit JSON null remains null.</p>
+<p>Device-local expiry, initial learning, overrides and adoption are separate from
+group publication. Device check-ins and <code>policy.mode_changed</code> events describe
+observed device state. Readiness-setting edits have their own audit ledger.
+Direct bundle provisioning can leave gaps between versions in this history.</p>
+<p>The production admin HTTPS listener serves <code>GET /api/v1/groups/{group}/readiness/replay</code>.
+Grant <code>readiness:group_read:{group}</code> for one group or <code>readiness:tenant_read</code> for a tenant.
+Replay covers the 14 days before the exclusive <code>until</code> Unix second (default server time).
+With an explicit <code>until</code>, the result describes historical decisions. Historical inbox
+and triage evidence is unknown.</p>
+<p>Without <code>until</code>, the server also projects the current group inbox. One PostgreSQL
+snapshot supplies the signed policy, active members, their completed inventory generations,
+group-at-ingest events, application membership, group imports, inbox decisions and reviews.
+The inbox scanner evaluates the group’s observed hashes using uploaded tenant file identities.
+It includes executions from its 30-day window. Current readiness uses the default replay
+thresholds and requires zero unresolved items per device. The projection leaves inbox items
+and review history untouched.</p>
+<p><code>POST /api/v1/groups/{group}/readiness/reports</code> saves the current observation and returns
+the immutable report with HTTP 201. It takes an empty body and requires
+<code>readiness:group_write:{group}</code> or <code>readiness:tenant_write</code>. Complete observations carry the
+signed policy hash, membership hash and live coverage used by the publication gate.
+Incomplete observations supersede earlier reports and cannot authorize publication.</p>
+<p>When readiness is required for group Enforce promotion, append <code>?purpose=enforce</code> to the report POST.
+PostgreSQL supplies <code>enforce_period_days</code> (default 7, range 7–90) and
+<code>enforce_max_would_blocks_per_device_per_day</code> (default 2) from the selected
+<code>computer_group</code> row. Readiness uses each device’s average per observed day,
+requires at least seven observed days, allows at most two distinct new items
+per observed day and requires zero unresolved triage items. An ordinary report
+POST continues to use 14 days. Publication checks the saved window and thresholds
+against the current group settings and records those settings in its receipt.</p>
+<p>Every existing and newly created group starts with <code>require_readiness_for_enforce</code>
+set to true. A failed qualifying report still requires <code>readiness_ack: true</code> and a
+nonblank reason. To change the requirement for one group on the admin HTTPS
+listener, grant <code>policy:group_configure:{group}</code> or <code>policy:tenant_configure</code>.
+Publication and report-writing grants alone cannot change this setting.</p>
+<ol>
+<li><code>GET /api/v1/groups/{group}/policy/readiness-gate</code> returns the flag and gate
+revision (initially 0). Use the same settings grant for the read and write.</li>
+<li><code>PUT</code> that URL with the observed revision and a reason, for example
+<code>{"expected_revision":0,"require_readiness_for_enforce":false,"reason":"Approved pilot rollout","ticket":"CHG-69"}</code>.
+The ticket is optional. A stale revision returns 409. Read the current
+state before deciding whether to retry. A change records its old and new
+values, revision, verified token creator and ID, database timestamp, reason
+and ticket in the tenant-scoped <code>palisade.group_readiness_change</code> table.</li>
+<li>While disabled, a publisher can send the usual signed-base hash and mode-only
+draft to <code>POST /api/v1/groups/{group}/policy/enforce</code>. Omit <code>report_id</code> and
+<code>readiness_ack</code>. The receipt identifies the disabled gate revision and has
+null report and threshold fields. The same credential and request retrieve
+the original receipt, including after re-enabling the gate.</li>
+<li>To require evidence again, PUT <code>true</code> with the current revision and a reason.
+Changes apply to future promotions of that group only. Child groups retain
+their own settings. Published mode and stored reports survive either change.</li>
+</ol>
+<p>The switch governs publication on the PostgreSQL-backed operator route. General
+#71 reporting and promotion observations remain available while disabled. The
+settings endpoint changes only the boolean. Inspect historical changes in the
+database by tenant, group and revision. Older report-backed receipts keep their
+original shape and retry identity.</p>
+<p>A missing inventory generation or file identity leaves coverage and triage unknown.
+The response names the gap in <code>missing_evidence</code> and uses JSON null for unknown triage
+counts. An observed zero is numeric. Production stores authenticated file identities in
+PostgreSQL by tenant and SHA-256. A readiness report can use those identities immediately
+after a restart. Missing identities, hashless decisions, multi-execution aggregates and
+files the inbox cannot classify leave live coverage unknown. Live inventory and event collection has a 64 MiB input budget per request.
+Historical decision replay retains its separate streamed implementation.</p>
+<p>A development report over the current group’s published policy includes live inbox coverage and
 per-device unresolved triage counts. It uses the same enrolled, unrevoked devices and
 published policy bundle as the group inbox. New and newly covered applications are
 reflected even before the next inbox refresh. A historical report or explicit simulation
@@ -798,8 +1443,16 @@ memory for development, and in the tenant-scoped <code>palisade.readiness_report
 <code>/dev/v1</code> routes: <code>POST /dev/v1/readiness</code> runs an analysis over the ingested events and stores
 the report (optional JSON body: <code>policy</code>, <code>candidate</code>, <code>devices</code>, <code>until</code>, <code>params</code>),
 <code>GET /dev/v1/readiness</code> lists reports, <code>GET /dev/v1/readiness/{id}</code> returns one, and
-<code>GET /dev/v1/readiness/{id}/items?simulated=true|false|any</code> returns its top items. The
-authenticated API is #229.</p>
+<code>GET /dev/v1/readiness/{id}/items?simulated=true|false|any</code> returns its top items.</p>
+<p>Download a saved report with <code>GET /api/v1/readiness/{id}/export.csv</code> on the
+development admin listener. Use the inbox admin bearer with <code>inbox:tenant_read</code>
+for the report’s tenant. Each CSV row gives a section, its key (such as device ID
+or file identity), a field and its value. Report rows include the window, policy,
+thresholds, group totals and any draft comparison counts. Candidate rows identify
+each listed newly blocked or newly allowed item. Device rows include readiness
+and its reasons, including devices without observed events. List cells contain
+JSON arrays. Unknown publisher and rule values have empty cells. Downloading
+reads the saved snapshot, so later changes to policies or devices do not affect it.</p>
 </div></details><h2 id="modules" class="section-header">Modules<a href="#modules" class="anchor">§</a></h2><dl class="item-table"><dt><a class="mod" href="analytics/index.html" title="mod palisade_server::analytics">analytics</a></dt><dd>Prevalence, propagation, software metering and rule hygiene (#76).</dd><dt><a class="mod" href="apps/index.html" title="mod palisade_server::apps">apps</a></dt><dd>Applications (#72): files grouped into the applications administrators
 approve, version and report on, and application capture.</dd><dt><a class="mod" href="baseline/index.html" title="mod palisade_server::baseline">baseline</a></dt><dd>Golden-image and reference baselines, and drift reports (#77).</dd><dt><a class="mod" href="catalogue/index.html" title="mod palisade_server::catalogue">catalogue</a></dt><dd>The curated known-application catalogue (#78): its data model and
 import format, its risk model, matching entries to grouped applications
@@ -807,7 +1460,8 @@ import format, its risk model, matching entries to grouped applications
 schema-version check and the per-transaction tenant scope.</dd><dt><a class="mod" href="discovery/index.html" title="mod palisade_server::discovery">discovery</a></dt><dd>Imported and offline discovery sources (#73): EVTX, CSV, osquery and
 offline-scan uploads, fed into the same grouping (#72) and
 recommendation (#74) pipeline as agent evidence.</dd><dt><a class="mod" href="enrol/index.html" title="mod palisade_server::enrol">enrol</a></dt><dd>Device enrolment and check-in (#223, #62): the server side.</dd><dt><a class="mod" href="health/index.html" title="mod palisade_server::health">health</a></dt><dd>Process health, as reported by the liveness and readiness probes.</dd><dt><a class="mod" href="http/index.html" title="mod palisade_server::http">http</a></dt><dd>The axum router and the tower middleware stack for one listener.</dd><dt><a class="mod" href="inbox/index.html" title="mod palisade_server::inbox">inbox</a></dt><dd>The application inbox and policy coverage (#79): every application no
-rule handles yet, ranked, triaged and driven to an explicit decision.</dd><dt><a class="mod" href="ingest/index.html" title="mod palisade_server::ingest">ingest</a></dt><dd>Server-side third-party event ingestion (#207).</dd><dt><a class="mod" href="lookback/index.html" title="mod palisade_server::lookback">lookback</a></dt><dd>Lookback analysis, the simulated-deny view and the enforcement
+rule handles yet, ranked, triaged and driven to an explicit decision.</dd><dt><a class="mod" href="ingest/index.html" title="mod palisade_server::ingest">ingest</a></dt><dd>Server-side third-party event ingestion (#207).</dd><dt><a class="mod" href="learning/index.html" title="mod palisade_server::learning">learning</a></dt><dd>Server-side scoped learning windows, audit re-evaluation, and end-of-window
+learning reports (#70, #74, #78).</dd><dt><a class="mod" href="lookback/index.html" title="mod palisade_server::lookback">lookback</a></dt><dd>Lookback analysis, the simulated-deny view and the enforcement
 readiness report (#71): what enforce mode would have blocked, replayed
 from recorded events.</dd><dt><a class="mod" href="net/index.html" title="mod palisade_server::net">net</a></dt><dd>Bind address resolution and network placement checks.</dd><dt><a class="mod" href="problem/index.html" title="mod palisade_server::problem">problem</a></dt><dd>RFC 9457 problem details (<code>application/problem+json</code>).</dd><dt><a class="mod" href="recommend/index.html" title="mod palisade_server::recommend">recommend</a></dt><dd>Rule recommendations (#74): from grouped applications (#72) and observed
 executions, the allow rules that would cover what legitimately runs.</dd><dt><a class="mod" href="redact/index.html" title="mod palisade_server::redact">redact</a></dt><dd>Log redaction (#227): a second line of defence behind “never pass a

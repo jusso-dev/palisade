@@ -6,8 +6,8 @@
 <a href=#6 id=6 data-nosnippet>6</a></span><span class="kw">use </span>palisade_core::RuleId;
 <a href=#7 id=7 data-nosnippet>7</a>
 <a href=#8 id=8 data-nosnippet>8</a><span class="kw">use super</span>::{
-<a href=#9 id=9 data-nosnippet>9</a>    Action, Criterion, Effects, EnforcementOverride, Field, Match, OnExpire, Operator, Rule,
-<a href=#10 id=10 data-nosnippet>10</a>    RuleMetadata,
+<a href=#9 id=9 data-nosnippet>9</a>    Action, Criterion, Effects, EnforcementOverride, Field, Match, OnExpire, Operator,
+<a href=#10 id=10 data-nosnippet>10</a>    PerfExclusion, PerfExclusions, Rule, RuleMetadata, Timestamp,
 <a href=#11 id=11 data-nosnippet>11</a>};
 <a href=#12 id=12 data-nosnippet>12</a>
 <a href=#13 id=13 data-nosnippet>13</a><span class="doccomment">/// The publisher rule `publisher_product` (#31, ISM-1471): a signer's
@@ -279,4 +279,76 @@
 <a href=#279 id=279 data-nosnippet>279</a>        metadata: RuleMetadata::default(),
 <a href=#280 id=280 data-nosnippet>280</a>    })
 <a href=#281 id=281 data-nosnippet>281</a>}
+<a href=#282 id=282 data-nosnippet>282</a>
+<a href=#283 id=283 data-nosnippet>283</a><span class="doccomment">/// Guidance note for Domain Controller SYSVOL and NETLOGON logon scripts (#68).
+<a href=#284 id=284 data-nosnippet>284</a>///
+<a href=#285 id=285 data-nosnippet>285</a>/// E05 learning captures scripts executing from `SYSVOL` and `NETLOGON` shares
+<a href=#286 id=286 data-nosnippet>286</a>/// so administrators can review and pin them by hash or Authenticode signer
+<a href=#287 id=287 data-nosnippet>287</a>/// rather than blanket-allowing the share path.
+<a href=#288 id=288 data-nosnippet>288</a></span><span class="kw">pub const </span>DOMAIN_CONTROLLER_SYSVOL_NETLOGON_NOTE: <span class="kw-2">&amp;</span>str = <span class="string">"Domain Controller SYSVOL and NETLOGON \
+<a href=#289 id=289 data-nosnippet>289</a>    logon scripts must be reviewed through learning mode and pinned by SHA-256 hash or trusted \
+<a href=#290 id=290 data-nosnippet>290</a>    signer; never add blanket path allows or enforcement exclusions for SYSVOL or NETLOGON."</span>;
+<a href=#291 id=291 data-nosnippet>291</a>
+<a href=#292 id=292 data-nosnippet>292</a><span class="doccomment">/// Recommended background performance exclusions for a Windows Domain
+<a href=#293 id=293 data-nosnippet>293</a>/// Controller whose Active Directory database (`NTDS`), transaction logs, and
+<a href=#294 id=294 data-nosnippet>294</a>/// `SYSVOL` DFSR staging reside on a dedicated non-`%SystemRoot%` data volume
+<a href=#295 id=295 data-nosnippet>295</a>/// (such as `D:\AD\NTDS` and `D:\AD\SYSVOL\staging`) (#68, #65).
+<a href=#296 id=296 data-nosnippet>296</a>///
+<a href=#297 id=297 data-nosnippet>297</a>/// These exclusions only narrow background inventory scanning and non-executable
+<a href=#298 id=298 data-nosnippet>298</a>/// content hashing (`inventory_exclusions` and `hash_skip_paths`). They never
+<a href=#299 id=299 data-nosnippet>299</a>/// bypass execution decisions, and executable files are still hashed on
+<a href=#300 id=300 data-nosnippet>300</a>/// execution. Paths under `C:\Windows` (such as the default `C:\Windows\NTDS`)
+<a href=#301 id=301 data-nosnippet>301</a>/// are protected OS locations and are intentionally refused by validation; move
+<a href=#302 id=302 data-nosnippet>302</a>/// high-churn directory databases onto a dedicated data folder before excluding
+<a href=#303 id=303 data-nosnippet>303</a>/// them.
+<a href=#304 id=304 data-nosnippet>304</a></span><span class="attr">#[must_use]
+<a href=#305 id=305 data-nosnippet>305</a></span><span class="kw">pub fn </span>domain_controller_exclusions(
+<a href=#306 id=306 data-nosnippet>306</a>    ntds_dir: <span class="kw">impl </span>Into&lt;String&gt;,
+<a href=#307 id=307 data-nosnippet>307</a>    sysvol_staging_dir: <span class="prelude-ty">Option</span>&lt;<span class="kw">impl </span>Into&lt;String&gt;&gt;,
+<a href=#308 id=308 data-nosnippet>308</a>    owner: <span class="kw">impl </span>Into&lt;String&gt;,
+<a href=#309 id=309 data-nosnippet>309</a>    created_at: Timestamp,
+<a href=#310 id=310 data-nosnippet>310</a>    expires_at: Timestamp,
+<a href=#311 id=311 data-nosnippet>311</a>) -&gt; PerfExclusions {
+<a href=#312 id=312 data-nosnippet>312</a>    <span class="kw">let </span>owner = owner.into();
+<a href=#313 id=313 data-nosnippet>313</a>    <span class="kw">let </span>ntds = ntds_dir.into();
+<a href=#314 id=314 data-nosnippet>314</a>    <span class="kw">let </span><span class="kw-2">mut </span>hash_skip_paths = <span class="macro">vec!</span>[PerfExclusion {
+<a href=#315 id=315 data-nosnippet>315</a>        pattern: ntds.clone(),
+<a href=#316 id=316 data-nosnippet>316</a>        owner: owner.clone(),
+<a href=#317 id=317 data-nosnippet>317</a>        reason: <span class="string">"Active Directory NTDS database and transaction logs (non-executable churn)"
+<a href=#318 id=318 data-nosnippet>318</a>            </span>.to_owned(),
+<a href=#319 id=319 data-nosnippet>319</a>        created_at: <span class="prelude-val">Some</span>(created_at),
+<a href=#320 id=320 data-nosnippet>320</a>        expires_at,
+<a href=#321 id=321 data-nosnippet>321</a>    }];
+<a href=#322 id=322 data-nosnippet>322</a>    <span class="kw">let </span><span class="kw-2">mut </span>inventory_exclusions = <span class="macro">vec!</span>[PerfExclusion {
+<a href=#323 id=323 data-nosnippet>323</a>        pattern: ntds,
+<a href=#324 id=324 data-nosnippet>324</a>        owner: owner.clone(),
+<a href=#325 id=325 data-nosnippet>325</a>        reason: <span class="string">"Active Directory NTDS database directory (no executable binaries expected)"
+<a href=#326 id=326 data-nosnippet>326</a>            </span>.to_owned(),
+<a href=#327 id=327 data-nosnippet>327</a>        created_at: <span class="prelude-val">Some</span>(created_at),
+<a href=#328 id=328 data-nosnippet>328</a>        expires_at,
+<a href=#329 id=329 data-nosnippet>329</a>    }];
+<a href=#330 id=330 data-nosnippet>330</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(staging) = sysvol_staging_dir {
+<a href=#331 id=331 data-nosnippet>331</a>        <span class="kw">let </span>staging = staging.into();
+<a href=#332 id=332 data-nosnippet>332</a>        hash_skip_paths.push(PerfExclusion {
+<a href=#333 id=333 data-nosnippet>333</a>            pattern: staging.clone(),
+<a href=#334 id=334 data-nosnippet>334</a>            owner: owner.clone(),
+<a href=#335 id=335 data-nosnippet>335</a>            reason: <span class="string">"DFSR SYSVOL replication staging area (compressed staging churn)"</span>.to_owned(),
+<a href=#336 id=336 data-nosnippet>336</a>            created_at: <span class="prelude-val">Some</span>(created_at),
+<a href=#337 id=337 data-nosnippet>337</a>            expires_at,
+<a href=#338 id=338 data-nosnippet>338</a>        });
+<a href=#339 id=339 data-nosnippet>339</a>        inventory_exclusions.push(PerfExclusion {
+<a href=#340 id=340 data-nosnippet>340</a>            pattern: staging,
+<a href=#341 id=341 data-nosnippet>341</a>            owner,
+<a href=#342 id=342 data-nosnippet>342</a>            reason: <span class="string">"DFSR SYSVOL replication staging area (excluded from background walk)"
+<a href=#343 id=343 data-nosnippet>343</a>                </span>.to_owned(),
+<a href=#344 id=344 data-nosnippet>344</a>            created_at: <span class="prelude-val">Some</span>(created_at),
+<a href=#345 id=345 data-nosnippet>345</a>            expires_at,
+<a href=#346 id=346 data-nosnippet>346</a>        });
+<a href=#347 id=347 data-nosnippet>347</a>    }
+<a href=#348 id=348 data-nosnippet>348</a>    PerfExclusions {
+<a href=#349 id=349 data-nosnippet>349</a>        inventory_exclusions,
+<a href=#350 id=350 data-nosnippet>350</a>        hash_skip_paths,
+<a href=#351 id=351 data-nosnippet>351</a>        monitoring_exclusions: Vec::new(),
+<a href=#352 id=352 data-nosnippet>352</a>    }
+<a href=#353 id=353 data-nosnippet>353</a>}
 </code></pre></div></section></main></body></html>

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["DEFAULT_PATTERNS","LOG_PATTERNS"],"fn":["health_redactor","redact_health_detail","redactor"]};
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_PATTERNS","LOG_PATTERNS"],"fn":["health_redactor","redact_health_delta","redact_health_detail","redactor"]};

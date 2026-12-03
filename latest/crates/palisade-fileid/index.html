@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-5120532b.js"></script>
+        <script src="../../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -1321,7 +1321,8 @@ generator (<code>tests/corpus/</code>): throwaway RSA test-CA keys from a seeded
 and their signatures. They are never in a shipped build.</p>
 <h2 id="platform-support"><a class="header" href="#platform-support">Platform support</a></h2>
 <p>Portable parsing, hashing, signature verification and file-system context
-logic on all platforms. OS-backed reads live in the <code>win</code> module, compiled
+logic on all platforms. The server can opt into Windows descriptor operations with
+<code>file-security</code>. The full OS backends live in the <code>win</code> module, compiled
 only on Windows with the <code>os-trust</code> feature
 (<a href="../../docs/adr/0003-crate-boundaries-and-dependency-direction.html">ADR 0003</a>).
 It holds the file-system context reads and the OS trust-verification
@@ -1336,10 +1337,16 @@ content tagger, and adds the <code>aho-corasick</code> dependency. The scan runs
 the calling thread with a cooperative time limit that cannot interrupt a
 blocking read; running it in a worker off the identity hot path is the
 caller's job, and the agent's worker is still to come (#4, #59, #60).</li>
+<li><code>file-security</code> (off by default) exposes handle-based Windows security descriptors
+through <code>palisade_fileid::file_security</code>. The server uses it to verify secret-file
+ownership and ACLs and to create protected private keys.</li>
 <li><code>os-trust</code> (off by default): builds <code>palisade_fileid::win</code> on Windows. It
 adds OS-backed reads and never changes what the portable code reports. It
 has no effect on other targets. The agent enables it on Windows (account
 names for its identity backend, #29); the CLI may, for local diagnostics.</li>
+<li><code>pipe-client</code> (off by default): enables the authenticated Windows named-pipe
+client helpers (<code>palisade_fileid::win::pipe</code>) used by the local CLI to verify
+the running agent service process and signed image before reading diagnostics (#67, #220).</li>
 </ul>
 <h2 id="stability"><a class="header" href="#stability">Stability</a></h2>
 <p>Unstable and not published. Anything may change.</p>

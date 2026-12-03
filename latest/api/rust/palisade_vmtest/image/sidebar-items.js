@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["GuestOs"],"fn":["redact_secrets","render_autounattend_xml","sha256_bytes","sha256_file"],"struct":["GuestCredentials","ImageBuildConfig","ImageManifest","ImageStore"]};

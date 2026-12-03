@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["OFFLINE_TRUST_FILE","OFFLINE_TRUST_PURPOSE"],"struct":["OfflineTrust","OfflineTrustStore"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CI_OPERATIONAL_SUFFIX","CI_VERBOSE_SUFFIX"],"struct":["ChannelApplyReport","ChannelChangeRecord","ChannelConfig","ChannelManager","ChannelRestoreReport","ChannelStateStore"],"trait":["ChannelConfigBackend"]};

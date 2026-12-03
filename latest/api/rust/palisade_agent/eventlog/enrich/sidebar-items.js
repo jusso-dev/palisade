@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_CACHE_CAPACITY","DEFAULT_QUEUE_CAPACITY"],"enum":["MergeOutcome","SubmitOutcome"],"fn":["decision_file_path","is_ci_decision","merge_file_identity"],"struct":["AsyncCiEnricher","EnrichStats","FileIdEnricher"],"trait":["FileIdentityEnricher"]};

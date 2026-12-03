@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["REQUEST_TIMEOUT"],"enum":["TransportError"],"fn":["bypasses"],"struct":["Client","Endpoint","Proxy","Response"]};
+window.SIDEBAR_ITEMS = {"constant":["REQUEST_TIMEOUT"],"enum":["TransportError","TransportMode"],"fn":["bypasses"],"struct":["Client","Endpoint","Proxy","Response","RouteStatus"]};

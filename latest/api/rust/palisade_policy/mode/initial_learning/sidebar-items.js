@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["InitialLearningState"],"fn":["effective_base_mode","next_change","state"]};

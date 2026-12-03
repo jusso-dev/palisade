@@ -730,145 +730,147 @@
 <a href=#730 id=730 data-nosnippet>730</a>            BulkOp::Extend(t) =&gt; rule.expires_at = <span class="prelude-val">Some</span>(<span class="kw-2">*</span>t),
 <a href=#731 id=731 data-nosnippet>731</a>            BulkOp::Retire =&gt; {
 <a href=#732 id=732 data-nosnippet>732</a>                rule.enabled = <span class="bool-val">false</span>;
-<a href=#733 id=733 data-nosnippet>733</a>                <span class="comment">// Kept within the text limit; the full reason is in the
-<a href=#734 id=734 data-nosnippet>734</a>                // change set.
-<a href=#735 id=735 data-nosnippet>735</a>                </span><span class="kw">let </span>note = <span class="macro">format!</span>(<span class="string">"retired: {}"</span>, reason.trim());
-<a href=#736 id=736 data-nosnippet>736</a>                <span class="kw">let </span>text = <span class="kw">match </span><span class="kw-2">&amp;</span>rule.metadata.comment {
-<a href=#737 id=737 data-nosnippet>737</a>                    <span class="prelude-val">Some</span>(c) =&gt; <span class="macro">format!</span>(<span class="string">"{c}\n{note}"</span>),
-<a href=#738 id=738 data-nosnippet>738</a>                    <span class="prelude-val">None </span>=&gt; note,
-<a href=#739 id=739 data-nosnippet>739</a>                };
-<a href=#740 id=740 data-nosnippet>740</a>                rule.metadata.comment = <span class="prelude-val">Some</span>(
-<a href=#741 id=741 data-nosnippet>741</a>                    text.chars()
-<a href=#742 id=742 data-nosnippet>742</a>                        .take(<span class="kw">crate</span>::model::limits::MAX_TEXT_CHARS)
-<a href=#743 id=743 data-nosnippet>743</a>                        .collect(),
-<a href=#744 id=744 data-nosnippet>744</a>                );
-<a href=#745 id=745 data-nosnippet>745</a>            }
-<a href=#746 id=746 data-nosnippet>746</a>        }
-<a href=#747 id=747 data-nosnippet>747</a>        rule.metadata.updated_by = <span class="prelude-val">Some</span>(actor.to_owned());
-<a href=#748 id=748 data-nosnippet>748</a>        rule.metadata.updated_at = <span class="prelude-val">Some</span>(at);
-<a href=#749 id=749 data-nosnippet>749</a>        changes.push(RuleChange {
-<a href=#750 id=750 data-nosnippet>750</a>            rule: loc,
-<a href=#751 id=751 data-nosnippet>751</a>            enabled: (before.<span class="number">0</span>, rule.enabled),
-<a href=#752 id=752 data-nosnippet>752</a>            expires_at: (before.<span class="number">1</span>, rule.expires_at),
-<a href=#753 id=753 data-nosnippet>753</a>            comment: (before.<span class="number">2</span>, rule.metadata.comment.clone()),
-<a href=#754 id=754 data-nosnippet>754</a>        });
-<a href=#755 id=755 data-nosnippet>755</a>    }
-<a href=#756 id=756 data-nosnippet>756</a>    <span class="prelude-val">Ok</span>(ChangeSet {
-<a href=#757 id=757 data-nosnippet>757</a>        actor: actor.to_owned(),
-<a href=#758 id=758 data-nosnippet>758</a>        at,
-<a href=#759 id=759 data-nosnippet>759</a>        reason: reason.trim().to_owned(),
-<a href=#760 id=760 data-nosnippet>760</a>        changes,
-<a href=#761 id=761 data-nosnippet>761</a>    })
-<a href=#762 id=762 data-nosnippet>762</a>}
-<a href=#763 id=763 data-nosnippet>763</a>
-<a href=#764 id=764 data-nosnippet>764</a><span class="doccomment">/// The rules that would have matched `subject` but are inactive at
-<a href=#765 id=765 data-nosnippet>765</a>/// `clock`, with why, sorted by rule ID: what the decision trace (#41)
-<a href=#766 id=766 data-nosnippet>766</a>/// reports as "would have matched disabled rule R" or "expired rule R".
-<a href=#767 id=767 data-nosnippet>767</a>/// Not for the hot path: it compiles each inactive rule's tree.
-<a href=#768 id=768 data-nosnippet>768</a></span><span class="attr">#[must_use]
-<a href=#769 id=769 data-nosnippet>769</a></span><span class="kw">pub fn </span>inactive_matches(
-<a href=#770 id=770 data-nosnippet>770</a>    validated: <span class="kw-2">&amp;</span><span class="kw">crate</span>::validate::ValidatedPolicy,
-<a href=#771 id=771 data-nosnippet>771</a>    subject: <span class="kw-2">&amp;</span><span class="kw">crate</span>::evaluate::Subject&lt;<span class="lifetime">'_</span>&gt;,
-<a href=#772 id=772 data-nosnippet>772</a>    clock: <span class="kw-2">&amp;</span>RuleClock,
-<a href=#773 id=773 data-nosnippet>773</a>) -&gt; Vec&lt;(RuleRef, Activity)&gt; {
-<a href=#774 id=774 data-nosnippet>774</a>    <span class="kw">let </span>doc = validated.document();
-<a href=#775 id=775 data-nosnippet>775</a>    <span class="kw">let </span><span class="kw-2">mut </span>out: Vec&lt;(RuleRef, Activity)&gt; = referenced(doc)
-<a href=#776 id=776 data-nosnippet>776</a>        .flat_map(|set| set.rules.iter().map(<span class="kw">move </span>|r| (set, r)))
-<a href=#777 id=777 data-nosnippet>777</a>        .filter_map(|(set, rule)| {
-<a href=#778 id=778 data-nosnippet>778</a>            <span class="kw">let </span>why = activity(rule, clock);
-<a href=#779 id=779 data-nosnippet>779</a>            <span class="kw">if </span>why.is_active() {
-<a href=#780 id=780 data-nosnippet>780</a>                <span class="kw">return </span><span class="prelude-val">None</span>;
-<a href=#781 id=781 data-nosnippet>781</a>            }
-<a href=#782 id=782 data-nosnippet>782</a>            <span class="comment">// `defer` is never evaluated, active or not.
-<a href=#783 id=783 data-nosnippet>783</a>            </span><span class="kw">if </span><span class="macro">matches!</span>(rule.action, Action::Defer {})
-<a href=#784 id=784 data-nosnippet>784</a>                || (!rule.object_types.is_empty()
-<a href=#785 id=785 data-nosnippet>785</a>                    &amp;&amp; !rule.object_types.contains(<span class="kw-2">&amp;</span>subject.object_type))
-<a href=#786 id=786 data-nosnippet>786</a>            {
-<a href=#787 id=787 data-nosnippet>787</a>                <span class="kw">return </span><span class="prelude-val">None</span>;
-<a href=#788 id=788 data-nosnippet>788</a>            }
-<a href=#789 id=789 data-nosnippet>789</a>            <span class="kw">let </span>tree = <span class="kw">crate</span>::condition::CompiledMatch::compile(<span class="kw-2">&amp;</span>rule.match_).ok()<span class="question-mark">?</span>;
-<a href=#790 id=790 data-nosnippet>790</a>            <span class="kw">let </span>ctx = <span class="kw">crate</span>::ops::EvalContext {
-<a href=#791 id=791 data-nosnippet>791</a>                action: rule.action.kind(),
-<a href=#792 id=792 data-nosnippet>792</a>                variables: subject.variables,
-<a href=#793 id=793 data-nosnippet>793</a>                context: subject.context,
-<a href=#794 id=794 data-nosnippet>794</a>            };
-<a href=#795 id=795 data-nosnippet>795</a>            <span class="comment">// As the evaluator applies it: a deny's unknown handling counts.
-<a href=#796 id=796 data-nosnippet>796</a>            </span><span class="kw">let </span>(unknown_as, unparseable) = <span class="kw">match </span><span class="kw-2">&amp;</span>rule.action {
-<a href=#797 id=797 data-nosnippet>797</a>                Action::Deny(o) =&gt; (
-<a href=#798 id=798 data-nosnippet>798</a>                    o.unknown_as,
-<a href=#799 id=799 data-nosnippet>799</a>                    <span class="kw">match </span>o.on_unparseable {
-<a href=#800 id=800 data-nosnippet>800</a>                        <span class="kw">crate</span>::model::UnknownAs::Match =&gt; {
-<a href=#801 id=801 data-nosnippet>801</a>                            <span class="kw">crate</span>::condition::Unparseable::FavourMatch
-<a href=#802 id=802 data-nosnippet>802</a>                        }
-<a href=#803 id=803 data-nosnippet>803</a>                        <span class="kw">crate</span>::model::UnknownAs::NoMatch =&gt; <span class="kw">crate</span>::condition::Unparseable::Unknown,
-<a href=#804 id=804 data-nosnippet>804</a>                    },
-<a href=#805 id=805 data-nosnippet>805</a>                ),
-<a href=#806 id=806 data-nosnippet>806</a>                <span class="kw">_ </span>=&gt; (
-<a href=#807 id=807 data-nosnippet>807</a>                    <span class="kw">crate</span>::model::UnknownAs::NoMatch,
-<a href=#808 id=808 data-nosnippet>808</a>                    <span class="kw">crate</span>::condition::Unparseable::Unknown,
-<a href=#809 id=809 data-nosnippet>809</a>                ),
-<a href=#810 id=810 data-nosnippet>810</a>            };
-<a href=#811 id=811 data-nosnippet>811</a>            <span class="kw">let </span>matched = <span class="kw">match </span>tree.eval_with(subject.facts, <span class="kw-2">&amp;</span>ctx, unparseable).result {
-<a href=#812 id=812 data-nosnippet>812</a>                <span class="kw">crate</span>::ops::Tri::Match =&gt; <span class="bool-val">true</span>,
-<a href=#813 id=813 data-nosnippet>813</a>                <span class="kw">crate</span>::ops::Tri::Unknown =&gt; unknown_as == <span class="kw">crate</span>::model::UnknownAs::Match,
-<a href=#814 id=814 data-nosnippet>814</a>                <span class="kw">crate</span>::ops::Tri::NoMatch =&gt; <span class="bool-val">false</span>,
-<a href=#815 id=815 data-nosnippet>815</a>            };
-<a href=#816 id=816 data-nosnippet>816</a>            matched.then(|| (RuleRef::new(<span class="kw-2">&amp;</span>doc.policy, set, rule), why))
-<a href=#817 id=817 data-nosnippet>817</a>        })
-<a href=#818 id=818 data-nosnippet>818</a>        .collect();
-<a href=#819 id=819 data-nosnippet>819</a>    out.sort_by_key(|(r, <span class="kw">_</span>)| r.rule_id);
-<a href=#820 id=820 data-nosnippet>820</a>    out
-<a href=#821 id=821 data-nosnippet>821</a>}
-<a href=#822 id=822 data-nosnippet>822</a>
-<a href=#823 id=823 data-nosnippet>823</a><span class="kw">impl </span>PolicyDocument {
-<a href=#824 id=824 data-nosnippet>824</a>    <span class="doccomment">/// The document without its governance metadata: what decides (#40,
-<a href=#825 id=825 data-nosnippet>825</a>    /// #43). Metadata never changes a decision, so a bundle's
-<a href=#826 id=826 data-nosnippet>826</a>    /// decision-relevant hash is taken over this form, and editing a
-<a href=#827 id=827 data-nosnippet>827</a>    /// justification or a review date does not make agents re-verify
-<a href=#828 id=828 data-nosnippet>828</a>    /// their decision caches. The full content hash still covers it.
-<a href=#829 id=829 data-nosnippet>829</a>    </span><span class="attr">#[must_use]
-<a href=#830 id=830 data-nosnippet>830</a>    </span><span class="kw">pub fn </span>decision_relevant(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="self">Self </span>{
-<a href=#831 id=831 data-nosnippet>831</a>        <span class="kw">let </span><span class="kw-2">mut </span>doc = <span class="self">self</span>.clone();
-<a href=#832 id=832 data-nosnippet>832</a>        doc.policy.metadata = Metadata::default();
-<a href=#833 id=833 data-nosnippet>833</a>        doc.policy.governance = <span class="kw">crate</span>::model::GovernanceSettings::default();
-<a href=#834 id=834 data-nosnippet>834</a>        <span class="kw">for </span>set <span class="kw">in </span><span class="kw-2">&amp;mut </span>doc.rule_sets {
-<a href=#835 id=835 data-nosnippet>835</a>            set.metadata = Metadata::default();
-<a href=#836 id=836 data-nosnippet>836</a>            <span class="kw">for </span>rule <span class="kw">in </span><span class="kw-2">&amp;mut </span>set.rules {
-<a href=#837 id=837 data-nosnippet>837</a>                rule.metadata = <span class="kw">crate</span>::model::RuleMetadata::default();
-<a href=#838 id=838 data-nosnippet>838</a>            }
-<a href=#839 id=839 data-nosnippet>839</a>        }
-<a href=#840 id=840 data-nosnippet>840</a>        doc
-<a href=#841 id=841 data-nosnippet>841</a>    }
-<a href=#842 id=842 data-nosnippet>842</a>}
-<a href=#843 id=843 data-nosnippet>843</a>
-<a href=#844 id=844 data-nosnippet>844</a><span class="doccomment">/// The managed `system_baseline` rule set, if the document holds it. Only
-<a href=#845 id=845 data-nosnippet>845</a>/// the engine adds it, after validation
-<a href=#846 id=846 data-nosnippet>846</a>/// ([`crate::validate::ValidatedPolicy::with_system_baseline`]); an
-<a href=#847 id=847 data-nosnippet>847</a>/// authored document that uses its ID is rejected, so this is never a set
-<a href=#848 id=848 data-nosnippet>848</a>/// a policy author wrote. It is the only rule set exempt from review
-<a href=#849 id=849 data-nosnippet>849</a>/// campaigns and the assistant's governance checks; `read_only` alone
-<a href=#850 id=850 data-nosnippet>850</a>/// exempts nothing.
-<a href=#851 id=851 data-nosnippet>851</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>managed_baseline(doc: <span class="kw-2">&amp;</span>PolicyDocument) -&gt; <span class="prelude-ty">Option</span>&lt;RuleSetId&gt; {
-<a href=#852 id=852 data-nosnippet>852</a>    doc.rule_sets
-<a href=#853 id=853 data-nosnippet>853</a>        .iter()
-<a href=#854 id=854 data-nosnippet>854</a>        .find(|s| <span class="kw">crate</span>::unknown::baseline::is_system_baseline(s))
-<a href=#855 id=855 data-nosnippet>855</a>        .map(|s| s.id)
-<a href=#856 id=856 data-nosnippet>856</a>}
-<a href=#857 id=857 data-nosnippet>857</a>
-<a href=#858 id=858 data-nosnippet>858</a><span class="doccomment">/// The rule sets the policy references, in its order.
-<a href=#859 id=859 data-nosnippet>859</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>referenced(doc: <span class="kw-2">&amp;</span>PolicyDocument) -&gt; <span class="kw">impl </span>Iterator&lt;Item = <span class="kw-2">&amp;</span>RuleSet&gt; {
-<a href=#860 id=860 data-nosnippet>860</a>    doc.policy
-<a href=#861 id=861 data-nosnippet>861</a>        .rule_sets
-<a href=#862 id=862 data-nosnippet>862</a>        .iter()
-<a href=#863 id=863 data-nosnippet>863</a>        .filter_map(|id| doc.rule_sets.iter().find(|s| s.id == <span class="kw-2">*</span>id))
-<a href=#864 id=864 data-nosnippet>864</a>}
-<a href=#865 id=865 data-nosnippet>865</a>
-<a href=#866 id=866 data-nosnippet>866</a><span class="doccomment">/// The reference a decision uses for `rule`.
-<a href=#867 id=867 data-nosnippet>867</a></span><span class="attr">#[must_use]
-<a href=#868 id=868 data-nosnippet>868</a></span><span class="kw">pub fn </span>rule_ref(policy: <span class="kw-2">&amp;</span>Policy, set: <span class="kw-2">&amp;</span>RuleSet, rule: <span class="kw-2">&amp;</span>Rule) -&gt; RuleRef {
-<a href=#869 id=869 data-nosnippet>869</a>    RuleRef::new(policy, set, rule)
-<a href=#870 id=870 data-nosnippet>870</a>}
-<a href=#871 id=871 data-nosnippet>871</a>
-<a href=#872 id=872 data-nosnippet>872</a><span class="attr">#[cfg(test)]
-<a href=#873 id=873 data-nosnippet>873</a></span><span class="kw">mod </span>tests;
+<a href=#733 id=733 data-nosnippet>733</a>                rule.metadata.last_reviewed_at = <span class="prelude-val">Some</span>(at);
+<a href=#734 id=734 data-nosnippet>734</a>                rule.metadata.last_reviewed_by = <span class="prelude-val">Some</span>(actor.to_owned());
+<a href=#735 id=735 data-nosnippet>735</a>                <span class="comment">// Kept within the text limit; the full reason is in the
+<a href=#736 id=736 data-nosnippet>736</a>                // change set.
+<a href=#737 id=737 data-nosnippet>737</a>                </span><span class="kw">let </span>note = <span class="macro">format!</span>(<span class="string">"retired: {}"</span>, reason.trim());
+<a href=#738 id=738 data-nosnippet>738</a>                <span class="kw">let </span>text = <span class="kw">match </span><span class="kw-2">&amp;</span>rule.metadata.comment {
+<a href=#739 id=739 data-nosnippet>739</a>                    <span class="prelude-val">Some</span>(c) =&gt; <span class="macro">format!</span>(<span class="string">"{c}\n{note}"</span>),
+<a href=#740 id=740 data-nosnippet>740</a>                    <span class="prelude-val">None </span>=&gt; note,
+<a href=#741 id=741 data-nosnippet>741</a>                };
+<a href=#742 id=742 data-nosnippet>742</a>                rule.metadata.comment = <span class="prelude-val">Some</span>(
+<a href=#743 id=743 data-nosnippet>743</a>                    text.chars()
+<a href=#744 id=744 data-nosnippet>744</a>                        .take(<span class="kw">crate</span>::model::limits::MAX_TEXT_CHARS)
+<a href=#745 id=745 data-nosnippet>745</a>                        .collect(),
+<a href=#746 id=746 data-nosnippet>746</a>                );
+<a href=#747 id=747 data-nosnippet>747</a>            }
+<a href=#748 id=748 data-nosnippet>748</a>        }
+<a href=#749 id=749 data-nosnippet>749</a>        rule.metadata.updated_by = <span class="prelude-val">Some</span>(actor.to_owned());
+<a href=#750 id=750 data-nosnippet>750</a>        rule.metadata.updated_at = <span class="prelude-val">Some</span>(at);
+<a href=#751 id=751 data-nosnippet>751</a>        changes.push(RuleChange {
+<a href=#752 id=752 data-nosnippet>752</a>            rule: loc,
+<a href=#753 id=753 data-nosnippet>753</a>            enabled: (before.<span class="number">0</span>, rule.enabled),
+<a href=#754 id=754 data-nosnippet>754</a>            expires_at: (before.<span class="number">1</span>, rule.expires_at),
+<a href=#755 id=755 data-nosnippet>755</a>            comment: (before.<span class="number">2</span>, rule.metadata.comment.clone()),
+<a href=#756 id=756 data-nosnippet>756</a>        });
+<a href=#757 id=757 data-nosnippet>757</a>    }
+<a href=#758 id=758 data-nosnippet>758</a>    <span class="prelude-val">Ok</span>(ChangeSet {
+<a href=#759 id=759 data-nosnippet>759</a>        actor: actor.to_owned(),
+<a href=#760 id=760 data-nosnippet>760</a>        at,
+<a href=#761 id=761 data-nosnippet>761</a>        reason: reason.trim().to_owned(),
+<a href=#762 id=762 data-nosnippet>762</a>        changes,
+<a href=#763 id=763 data-nosnippet>763</a>    })
+<a href=#764 id=764 data-nosnippet>764</a>}
+<a href=#765 id=765 data-nosnippet>765</a>
+<a href=#766 id=766 data-nosnippet>766</a><span class="doccomment">/// The rules that would have matched `subject` but are inactive at
+<a href=#767 id=767 data-nosnippet>767</a>/// `clock`, with why, sorted by rule ID: what the decision trace (#41)
+<a href=#768 id=768 data-nosnippet>768</a>/// reports as "would have matched disabled rule R" or "expired rule R".
+<a href=#769 id=769 data-nosnippet>769</a>/// Not for the hot path: it compiles each inactive rule's tree.
+<a href=#770 id=770 data-nosnippet>770</a></span><span class="attr">#[must_use]
+<a href=#771 id=771 data-nosnippet>771</a></span><span class="kw">pub fn </span>inactive_matches(
+<a href=#772 id=772 data-nosnippet>772</a>    validated: <span class="kw-2">&amp;</span><span class="kw">crate</span>::validate::ValidatedPolicy,
+<a href=#773 id=773 data-nosnippet>773</a>    subject: <span class="kw-2">&amp;</span><span class="kw">crate</span>::evaluate::Subject&lt;<span class="lifetime">'_</span>&gt;,
+<a href=#774 id=774 data-nosnippet>774</a>    clock: <span class="kw-2">&amp;</span>RuleClock,
+<a href=#775 id=775 data-nosnippet>775</a>) -&gt; Vec&lt;(RuleRef, Activity)&gt; {
+<a href=#776 id=776 data-nosnippet>776</a>    <span class="kw">let </span>doc = validated.document();
+<a href=#777 id=777 data-nosnippet>777</a>    <span class="kw">let </span><span class="kw-2">mut </span>out: Vec&lt;(RuleRef, Activity)&gt; = referenced(doc)
+<a href=#778 id=778 data-nosnippet>778</a>        .flat_map(|set| set.rules.iter().map(<span class="kw">move </span>|r| (set, r)))
+<a href=#779 id=779 data-nosnippet>779</a>        .filter_map(|(set, rule)| {
+<a href=#780 id=780 data-nosnippet>780</a>            <span class="kw">let </span>why = activity(rule, clock);
+<a href=#781 id=781 data-nosnippet>781</a>            <span class="kw">if </span>why.is_active() {
+<a href=#782 id=782 data-nosnippet>782</a>                <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#783 id=783 data-nosnippet>783</a>            }
+<a href=#784 id=784 data-nosnippet>784</a>            <span class="comment">// `defer` is never evaluated, active or not.
+<a href=#785 id=785 data-nosnippet>785</a>            </span><span class="kw">if </span><span class="macro">matches!</span>(rule.action, Action::Defer {})
+<a href=#786 id=786 data-nosnippet>786</a>                || (!rule.object_types.is_empty()
+<a href=#787 id=787 data-nosnippet>787</a>                    &amp;&amp; !rule.object_types.contains(<span class="kw-2">&amp;</span>subject.object_type))
+<a href=#788 id=788 data-nosnippet>788</a>            {
+<a href=#789 id=789 data-nosnippet>789</a>                <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#790 id=790 data-nosnippet>790</a>            }
+<a href=#791 id=791 data-nosnippet>791</a>            <span class="kw">let </span>tree = <span class="kw">crate</span>::condition::CompiledMatch::compile(<span class="kw-2">&amp;</span>rule.match_).ok()<span class="question-mark">?</span>;
+<a href=#792 id=792 data-nosnippet>792</a>            <span class="kw">let </span>ctx = <span class="kw">crate</span>::ops::EvalContext {
+<a href=#793 id=793 data-nosnippet>793</a>                action: rule.action.kind(),
+<a href=#794 id=794 data-nosnippet>794</a>                variables: subject.variables,
+<a href=#795 id=795 data-nosnippet>795</a>                context: subject.context,
+<a href=#796 id=796 data-nosnippet>796</a>            };
+<a href=#797 id=797 data-nosnippet>797</a>            <span class="comment">// As the evaluator applies it: a deny's unknown handling counts.
+<a href=#798 id=798 data-nosnippet>798</a>            </span><span class="kw">let </span>(unknown_as, unparseable) = <span class="kw">match </span><span class="kw-2">&amp;</span>rule.action {
+<a href=#799 id=799 data-nosnippet>799</a>                Action::Deny(o) =&gt; (
+<a href=#800 id=800 data-nosnippet>800</a>                    o.unknown_as,
+<a href=#801 id=801 data-nosnippet>801</a>                    <span class="kw">match </span>o.on_unparseable {
+<a href=#802 id=802 data-nosnippet>802</a>                        <span class="kw">crate</span>::model::UnknownAs::Match =&gt; {
+<a href=#803 id=803 data-nosnippet>803</a>                            <span class="kw">crate</span>::condition::Unparseable::FavourMatch
+<a href=#804 id=804 data-nosnippet>804</a>                        }
+<a href=#805 id=805 data-nosnippet>805</a>                        <span class="kw">crate</span>::model::UnknownAs::NoMatch =&gt; <span class="kw">crate</span>::condition::Unparseable::Unknown,
+<a href=#806 id=806 data-nosnippet>806</a>                    },
+<a href=#807 id=807 data-nosnippet>807</a>                ),
+<a href=#808 id=808 data-nosnippet>808</a>                <span class="kw">_ </span>=&gt; (
+<a href=#809 id=809 data-nosnippet>809</a>                    <span class="kw">crate</span>::model::UnknownAs::NoMatch,
+<a href=#810 id=810 data-nosnippet>810</a>                    <span class="kw">crate</span>::condition::Unparseable::Unknown,
+<a href=#811 id=811 data-nosnippet>811</a>                ),
+<a href=#812 id=812 data-nosnippet>812</a>            };
+<a href=#813 id=813 data-nosnippet>813</a>            <span class="kw">let </span>matched = <span class="kw">match </span>tree.eval_with(subject.facts, <span class="kw-2">&amp;</span>ctx, unparseable).result {
+<a href=#814 id=814 data-nosnippet>814</a>                <span class="kw">crate</span>::ops::Tri::Match =&gt; <span class="bool-val">true</span>,
+<a href=#815 id=815 data-nosnippet>815</a>                <span class="kw">crate</span>::ops::Tri::Unknown =&gt; unknown_as == <span class="kw">crate</span>::model::UnknownAs::Match,
+<a href=#816 id=816 data-nosnippet>816</a>                <span class="kw">crate</span>::ops::Tri::NoMatch =&gt; <span class="bool-val">false</span>,
+<a href=#817 id=817 data-nosnippet>817</a>            };
+<a href=#818 id=818 data-nosnippet>818</a>            matched.then(|| (RuleRef::new(<span class="kw-2">&amp;</span>doc.policy, set, rule), why))
+<a href=#819 id=819 data-nosnippet>819</a>        })
+<a href=#820 id=820 data-nosnippet>820</a>        .collect();
+<a href=#821 id=821 data-nosnippet>821</a>    out.sort_by_key(|(r, <span class="kw">_</span>)| r.rule_id);
+<a href=#822 id=822 data-nosnippet>822</a>    out
+<a href=#823 id=823 data-nosnippet>823</a>}
+<a href=#824 id=824 data-nosnippet>824</a>
+<a href=#825 id=825 data-nosnippet>825</a><span class="kw">impl </span>PolicyDocument {
+<a href=#826 id=826 data-nosnippet>826</a>    <span class="doccomment">/// The document without its governance metadata: what decides (#40,
+<a href=#827 id=827 data-nosnippet>827</a>    /// #43). Metadata never changes a decision, so a bundle's
+<a href=#828 id=828 data-nosnippet>828</a>    /// decision-relevant hash is taken over this form, and editing a
+<a href=#829 id=829 data-nosnippet>829</a>    /// justification or a review date does not make agents re-verify
+<a href=#830 id=830 data-nosnippet>830</a>    /// their decision caches. The full content hash still covers it.
+<a href=#831 id=831 data-nosnippet>831</a>    </span><span class="attr">#[must_use]
+<a href=#832 id=832 data-nosnippet>832</a>    </span><span class="kw">pub fn </span>decision_relevant(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="self">Self </span>{
+<a href=#833 id=833 data-nosnippet>833</a>        <span class="kw">let </span><span class="kw-2">mut </span>doc = <span class="self">self</span>.clone();
+<a href=#834 id=834 data-nosnippet>834</a>        doc.policy.metadata = Metadata::default();
+<a href=#835 id=835 data-nosnippet>835</a>        doc.policy.governance = <span class="kw">crate</span>::model::GovernanceSettings::default();
+<a href=#836 id=836 data-nosnippet>836</a>        <span class="kw">for </span>set <span class="kw">in </span><span class="kw-2">&amp;mut </span>doc.rule_sets {
+<a href=#837 id=837 data-nosnippet>837</a>            set.metadata = Metadata::default();
+<a href=#838 id=838 data-nosnippet>838</a>            <span class="kw">for </span>rule <span class="kw">in </span><span class="kw-2">&amp;mut </span>set.rules {
+<a href=#839 id=839 data-nosnippet>839</a>                rule.metadata = <span class="kw">crate</span>::model::RuleMetadata::default();
+<a href=#840 id=840 data-nosnippet>840</a>            }
+<a href=#841 id=841 data-nosnippet>841</a>        }
+<a href=#842 id=842 data-nosnippet>842</a>        doc
+<a href=#843 id=843 data-nosnippet>843</a>    }
+<a href=#844 id=844 data-nosnippet>844</a>}
+<a href=#845 id=845 data-nosnippet>845</a>
+<a href=#846 id=846 data-nosnippet>846</a><span class="doccomment">/// The managed `system_baseline` rule set, if the document holds it. Only
+<a href=#847 id=847 data-nosnippet>847</a>/// the engine adds it, after validation
+<a href=#848 id=848 data-nosnippet>848</a>/// ([`crate::validate::ValidatedPolicy::with_system_baseline`]); an
+<a href=#849 id=849 data-nosnippet>849</a>/// authored document that uses its ID is rejected, so this is never a set
+<a href=#850 id=850 data-nosnippet>850</a>/// a policy author wrote. It is the only rule set exempt from review
+<a href=#851 id=851 data-nosnippet>851</a>/// campaigns and the assistant's governance checks; `read_only` alone
+<a href=#852 id=852 data-nosnippet>852</a>/// exempts nothing.
+<a href=#853 id=853 data-nosnippet>853</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>managed_baseline(doc: <span class="kw-2">&amp;</span>PolicyDocument) -&gt; <span class="prelude-ty">Option</span>&lt;RuleSetId&gt; {
+<a href=#854 id=854 data-nosnippet>854</a>    doc.rule_sets
+<a href=#855 id=855 data-nosnippet>855</a>        .iter()
+<a href=#856 id=856 data-nosnippet>856</a>        .find(|s| <span class="kw">crate</span>::unknown::baseline::is_system_baseline(s))
+<a href=#857 id=857 data-nosnippet>857</a>        .map(|s| s.id)
+<a href=#858 id=858 data-nosnippet>858</a>}
+<a href=#859 id=859 data-nosnippet>859</a>
+<a href=#860 id=860 data-nosnippet>860</a><span class="doccomment">/// The rule sets the policy references, in its order.
+<a href=#861 id=861 data-nosnippet>861</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>referenced(doc: <span class="kw-2">&amp;</span>PolicyDocument) -&gt; <span class="kw">impl </span>Iterator&lt;Item = <span class="kw-2">&amp;</span>RuleSet&gt; {
+<a href=#862 id=862 data-nosnippet>862</a>    doc.policy
+<a href=#863 id=863 data-nosnippet>863</a>        .rule_sets
+<a href=#864 id=864 data-nosnippet>864</a>        .iter()
+<a href=#865 id=865 data-nosnippet>865</a>        .filter_map(|id| doc.rule_sets.iter().find(|s| s.id == <span class="kw-2">*</span>id))
+<a href=#866 id=866 data-nosnippet>866</a>}
+<a href=#867 id=867 data-nosnippet>867</a>
+<a href=#868 id=868 data-nosnippet>868</a><span class="doccomment">/// The reference a decision uses for `rule`.
+<a href=#869 id=869 data-nosnippet>869</a></span><span class="attr">#[must_use]
+<a href=#870 id=870 data-nosnippet>870</a></span><span class="kw">pub fn </span>rule_ref(policy: <span class="kw-2">&amp;</span>Policy, set: <span class="kw-2">&amp;</span>RuleSet, rule: <span class="kw-2">&amp;</span>Rule) -&gt; RuleRef {
+<a href=#871 id=871 data-nosnippet>871</a>    RuleRef::new(policy, set, rule)
+<a href=#872 id=872 data-nosnippet>872</a>}
+<a href=#873 id=873 data-nosnippet>873</a>
+<a href=#874 id=874 data-nosnippet>874</a><span class="attr">#[cfg(test)]
+<a href=#875 id=875 data-nosnippet>875</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>

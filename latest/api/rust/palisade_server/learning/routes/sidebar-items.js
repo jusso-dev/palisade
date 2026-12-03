@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["TENANT_READ","TENANT_WRITE","USER_END"],"fn":["group_read_scope","group_write_scope"],"struct":["LearningRoutes"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["file_digests"],"struct":["CachedPackage","RollbackCache","SnapshotFile","StoreSnapshot"]};

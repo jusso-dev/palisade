@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CONTINUITY_MARKER_FILE"],"enum":["HookOutcome"],"struct":["EnforcementContinuityHook","HookChain","HookContext","HookError"],"trait":["UpdateHook"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FALLBACK_KERNEL_FLAGS","KERNEL_FLAG_IMAGE_LOAD","KERNEL_FLAG_PROCESS","NT_KERNEL_LOGGER_NAME","SYSTEM_TRACE_CONTROL_GUID"],"enum":["ProviderEnableError","SessionMode"],"struct":["ActiveSession","TraceBuffers","TraceStats"],"trait":["TraceBackend","TraceSession"]};

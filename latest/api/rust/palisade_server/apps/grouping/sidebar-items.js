@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["LOAD_RATIO_PERCENT","SHARED_MIN_HOSTS"],"fn":["describe","group"],"struct":["Grouping","Suggestion"]};
+window.SIDEBAR_ITEMS = {"constant":["LOAD_RATIO_PERCENT","SHARED_MIN_HOSTS"],"fn":["apply_catalogue_categories","describe","group","group_incremental","group_with_catalogue"],"struct":["Grouping","IncrementalGrouping","Suggestion"]};

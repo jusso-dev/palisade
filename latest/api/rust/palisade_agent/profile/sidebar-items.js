@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["DeviceClass","ProductType"],"mod":["os_ids"],"struct":["Profile"]};
+window.SIDEBAR_ITEMS = {"enum":["DeviceClass","ProductType","ServerRole"],"mod":["os_ids","roles"],"struct":["Profile"]};

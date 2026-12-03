@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MAX_DEVICE_FILES"],"fn":["device_path_key"],"struct":["DeviceInventoryEntry","DeviceInventorySnapshot","MemoryDeviceInventory","PgDeviceInventory"],"trait":["DeviceInventoryStore"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_DEVICE_FILES"],"fn":["device_path_key","reconcile_merkle"],"struct":["DeviceInventoryEntry","DeviceInventorySnapshot","InventoryUpdate","MemoryDeviceInventory","PgDeviceInventory"],"trait":["DeviceInventoryStore"]};

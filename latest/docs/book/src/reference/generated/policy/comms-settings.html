@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-5120532b.js"></script>
+        <script src="../../../../../../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -208,6 +208,7 @@ using the check-in interval advertised by the server.</p>
 <tr><td><code>max_upload_kbps</code></td><td>integer</td><td>no</td><td><code>0</code></td><td>at least 0; format <code>uint32</code></td><td>1.0.0</td><td>Per-device upload bandwidth in decimal kilobits per second, zero for unlimited.</td></tr>
 <tr><td><code>on_metered</code></td><td><a href="types.html#meteredpolicy"><code>MeteredPolicy</code></a></td><td>no</td><td><code>"normal"</code></td><td></td><td>1.0.0</td><td>What to do when the platform reports a metered connection.</td></tr>
 <tr><td><code>pac_url</code></td><td>string</td><td>no</td><td></td><td>at most 2048 characters</td><td>1.0.0</td><td>Optional HTTPS PAC script resolved by the Windows machine proxy service for each destination.</td></tr>
+<tr><td><code>policy_apply_window</code></td><td><a href="policy-apply-window.html"><code>PolicyApplyWindow</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>When non-emergency policy updates activate after verification (#62).</td></tr>
 <tr><td><code>push_enabled</code></td><td>boolean</td><td>no</td><td><code>true</code></td><td></td><td>1.0.0</td><td>Maintain a certificate-authenticated nudge stream when supported by the server.</td></tr>
 </tbody>
 </table>

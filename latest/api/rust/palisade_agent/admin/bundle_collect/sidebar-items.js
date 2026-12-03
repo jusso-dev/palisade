@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BundleEncryption"],"fn":["collect_encrypted_bundle","prompt_passphrase"],"struct":["AgentDiagnosticsCollector","CollectedBundle","EncryptedBundleOptions","EvtxSummaryEntry","LocalPlatformCollector","PerfCounters","PolicyBundleSection","StoreStats","SystemDiagnostics"],"trait":["PlatformCollector"]};

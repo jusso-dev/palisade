@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["TPM_KSP_PROVIDER"],"enum":["PersistedKeyMaterial"],"struct":["HardwareDeviceKey","HardwareKeyHandle","PlatformKeyProvider","ProvisionedKey","SoftwareKeyProvider"],"trait":["DeviceKey","DeviceKeyProvider"]};

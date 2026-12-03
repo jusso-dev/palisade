@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_LOCAL_HISTORY"],"enum":["UpdateEvent","UpdateSource"],"fn":["check_external_update_allowed","clip_reason"],"struct":["ExternalUpdateBlocked","ExternalUpdateEvent","LocalUpdateRecord","PersistedUpdateState","UpdateHistoryStore","UpdateTimings"]};

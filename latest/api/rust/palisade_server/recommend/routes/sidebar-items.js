@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["DevRecommendations"]};
+window.SIDEBAR_ITEMS = {"struct":["DevRecommendations","ScheduledRunOutcome"]};

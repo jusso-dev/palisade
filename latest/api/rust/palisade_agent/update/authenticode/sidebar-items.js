@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PackageSignatureError"],"struct":["FileidMsiVerifier","PublisherPin","RecoveryMsi","VerifiedPackage"],"trait":["PackageVerifier"]};

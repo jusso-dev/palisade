@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["filetime","image_load","process_start","process_stop"]};
+window.SIDEBAR_ITEMS = {"fn":["file_event","filetime","image_load","nt_image","nt_process","process_start","process_stop"]};

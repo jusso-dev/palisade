@@ -284,9 +284,9 @@
 <a href=#284 id=284 data-nosnippet>284</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
 <a href=#285 id=285 data-nosnippet>285</a>    <span class="kw">use </span>serde_json::json;
 <a href=#286 id=286 data-nosnippet>286</a>
-<a href=#287 id=287 data-nosnippet>287</a>    <span class="kw">const </span>TOKEN: <span class="kw-2">&amp;</span>str = <span class="string">"pal_prod_AbCd1234_Q9w8E7r6T5y4U3i2O1p0AsDfGhJkL"</span>;
+<a href=#287 id=287 data-nosnippet>287</a>    <span class="kw">const </span>TOKEN: <span class="kw-2">&amp;</span>str = <span class="string">"pal_prod_AbCd1234_Q9w8E7r6T5y4U3i2O1p0AsDfGhJkL"</span>; <span class="comment">// gitleaks:allow
 <a href=#288 id=288 data-nosnippet>288</a>
-<a href=#289 id=289 data-nosnippet>289</a>    <span class="attr">#[test]
+<a href=#289 id=289 data-nosnippet>289</a>    </span><span class="attr">#[test]
 <a href=#290 id=290 data-nosnippet>290</a>    </span><span class="kw">fn </span>sensitive_names() {
 <a href=#291 id=291 data-nosnippet>291</a>        <span class="kw">for </span>name <span class="kw">in </span>[
 <a href=#292 id=292 data-nosnippet>292</a>            <span class="string">"password"</span>,
@@ -374,13 +374,13 @@
 <a href=#374 id=374 data-nosnippet>374</a>
 <a href=#375 id=375 data-nosnippet>375</a>    <span class="attr">#[test]
 <a href=#376 id=376 data-nosnippet>376</a>    </span><span class="kw">fn </span>pem_private_keys_lose_their_body() {
-<a href=#377 id=377 data-nosnippet>377</a>        <span class="kw">let </span>pem = <span class="string">"a -----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMG\n-----END PRIVATE KEY----- b"</span>;
-<a href=#378 id=378 data-nosnippet>378</a>        <span class="macro">assert_eq!</span>(
+<a href=#377 id=377 data-nosnippet>377</a>        <span class="kw">let </span>pem = <span class="string">"a -----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMG\n-----END PRIVATE KEY----- b"</span>; <span class="comment">// gitleaks:allow
+<a href=#378 id=378 data-nosnippet>378</a>        </span><span class="macro">assert_eq!</span>(
 <a href=#379 id=379 data-nosnippet>379</a>            redact_text(pem),
 <a href=#380 id=380 data-nosnippet>380</a>            <span class="string">"a -----BEGIN PRIVATE KEY-----[REDACTED]-----END PRIVATE KEY----- b"
 <a href=#381 id=381 data-nosnippet>381</a>        </span>);
-<a href=#382 id=382 data-nosnippet>382</a>        <span class="kw">let </span>ec = <span class="string">"-----BEGIN EC PRIVATE KEY-----MHcCAQEE"</span>;
-<a href=#383 id=383 data-nosnippet>383</a>        <span class="macro">assert_eq!</span>(redact_text(ec), <span class="string">"-----BEGIN EC PRIVATE KEY-----[REDACTED]"</span>);
+<a href=#382 id=382 data-nosnippet>382</a>        <span class="kw">let </span>ec = <span class="string">"-----BEGIN EC PRIVATE KEY-----MHcCAQEE"</span>; <span class="comment">// gitleaks:allow
+<a href=#383 id=383 data-nosnippet>383</a>        </span><span class="macro">assert_eq!</span>(redact_text(ec), <span class="string">"-----BEGIN EC PRIVATE KEY-----[REDACTED]"</span>);
 <a href=#384 id=384 data-nosnippet>384</a>        <span class="kw">let </span>cert = <span class="string">"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"</span>;
 <a href=#385 id=385 data-nosnippet>385</a>        <span class="macro">assert_eq!</span>(redact_text(cert), cert);
 <a href=#386 id=386 data-nosnippet>386</a>        <span class="macro">assert_eq!</span>(redact_text(<span class="string">"-----BEGIN "</span>), <span class="string">"-----BEGIN "</span>);

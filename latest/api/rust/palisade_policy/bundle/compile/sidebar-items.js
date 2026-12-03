@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["CompileError"],"fn":["compile"],"struct":["BundleSets","Compiled","Source"]};
+window.SIDEBAR_ITEMS = {"enum":["CompileError"],"fn":["compile","compile_enforce_draft","compile_learning_end"],"struct":["BundleSets","Compiled","Source"]};

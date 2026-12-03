@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MAX_DEPTH","DEFAULT_MAX_ENTRIES","MAX_SINGLE_ENTRY_BYTES","MAX_TOTAL_EXTRACTED_BYTES"],"enum":["ArchiveKind","CrawlError"],"fn":["crawl_archive"],"struct":["CrawlBudget","CrawlLimits","CrawlOutput","CrawlWarning","ExtractedEntry"]};

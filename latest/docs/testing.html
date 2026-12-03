@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-5120532b.js"></script>
+        <script src="../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -249,6 +249,34 @@ locale, or the system clock's time zone. Temporary files go in a fresh directory
 <code>std::env::temp_dir()</code> or the target directory, and are removed afterwards.</li>
 <li>Randomness comes only from proptest, which reports a seed for every failure.</li>
 </ul>
+<h3 id="signed-offline-discovery-round-trip"><a class="header" href="#signed-offline-discovery-round-trip">Signed offline discovery round trip</a></h3>
+<p>Start <code>palisade-server dev-server</code> in an empty temporary directory. With its admin
+listener running, exercise the installed scanner (Windows x64 or ARM64, or a local build):</p>
+<pre><code class="language-sh">python .github/scripts/offline-scan-roundtrip.py --pal &lt;path-to-pal&gt; --admin-url https://localhost:&lt;admin-port&gt; --root-ca &lt;server-directory&gt;/root.crt
+</code></pre>
+<p>The scanner reads three local files with a fresh signing key. The script pins its public
+key when importing the archive as a baseline, checks the hash-only recommendations and
+manual-review guardrails, and evaluates the proposed rules against the inventoried files.
+Both native package jobs run this check on their connected Windows hosts. The x64
+job also runs the upgraded scanner in a fresh, process-isolated Server Core 2022
+container on the same disposable engine. The engine starts it with networking
+disabled. The guest checks for active non-loopback interfaces before scanning.
+After exit the host checks the reported network mode and copies out the archive.
+It compares the archive digest with the scanner console and passes the console's
+public key fingerprint to the importing server. Verified archives are saved by
+digest in <code>target/vm-results/hosted/offline-scans</code>. The JSON output records the
+image digest and both SHA-256 fingerprints.</p>
+<p>To run the container scenario on a disposable Windows engine with a compatible
+image already present, add <code>--docker-context &lt;context&gt; --server-core-image-file &lt;file&gt; --evidence-dir &lt;directory&gt;</code> to the command above. The image file contains
+one Windows Server Core image reference ending in <code>@sha256:&lt;digest&gt;</code>.
+The capture uses the Docker control connection for console output and file
+transfer. A disconnected, fully booted Windows VM still needs a separate run.</p>
+<p>On macOS with <code>sandbox-exec</code>, the script can also verify a scan with socket access
+denied to the scanner process. Point <code>--pal</code> at an executable wrapper like this,
+with the absolute path to your scanner. The Python importer stays outside the sandbox.</p>
+<pre><code class="language-sh">#!/bin/sh
+exec /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)' /absolute/path/to/pal "$@"
+</code></pre>
 <h3 id="platforms"><a class="header" href="#platforms">Platforms</a></h3>
 <ul>
 <li>Code and tests that only work on Windows are gated with <code>#[cfg(windows)]</code>, so the workspace
@@ -357,17 +385,39 @@ cargo xtask vm hosted --current target/dist/current --next target/dist/next --di
 <tr><td><code>install</code></td><td>The package installs silently (<code>NO_TRAY=1 MODE=audit</code>), and the service is running</td></tr>
 <tr><td><code>enrol</code></td><td>Pointed at the dev server, the service enrols: the server logs <code>enrol.succeeded</code>, and <code>%ProgramData%\Palisade\data\identity.bin</code> exists</td></tr>
 <tr><td><code>check-in</code></td><td>The server logs an <code>agent.checkin</code> from the service</td></tr>
-<tr><td><code>policy-delivery</code></td><td>Skipped for now: the dev server cannot publish a bundle from outside its process yet (#451)</td></tr>
+<tr><td><code>policy-delivery</code></td><td>The loopback dev server signs an audit policy. The installed service reports the activated revision at check-in.</td></tr>
 <tr><td><code>upgrade</code></td><td>The <code>--bump-patch</code> package upgrades it; the service runs and <code>pal.exe</code>'s version resource (<code>VersionInfo.FileVersion</code>) is the new version. <code>--bump-patch</code> changes the resource, not the crate version <code>pal --version</code> prints</td></tr>
 <tr><td><code>check-in-after-upgrade</code></td><td>The upgraded service checks in again without enrolling again, so its identity was kept. Only check-ins after the upgrade's installer returned count, when the old service had stopped</td></tr>
+<tr><td><code>offline-scan-roundtrip</code></td><td>Both Windows package jobs pass <code>--offline-scan-script .github/scripts/offline-scan-roundtrip.py</code>. The upgraded <code>pal.exe</code> signs a scan and the harness verifies its import, held recommendations and simulation over loopback TLS. Other callers can omit the option to skip the check.</td></tr>
 <tr><td><code>uninstall-protection</code></td><td>No allow entry gives standard users (<code>BU</code>, <code>IU</code>, <code>AU</code>, <code>WD</code>) the right to start, stop, pause, reconfigure, delete, re-ACL or take ownership of the service, in any form (<code>RP</code>, generic <code>GX</code> or <code>GA</code>, or a numeric mask), and they cannot write to the program folder or to any installed executable</td></tr>
 <tr><td><code>uninstall-needs-token</code></td><td>On the enrolled device, <code>msiexec /x</code> without an unlock token fails, its log shows <code>UnlockForUninstall</code> refusing it (not some other failure, such as 1618), and the service and program files stay: stop and uninstall protection (#220, #222) holds</td></tr>
 <tr><td><code>corpus-check</code></td><td>The OS-file corpus hook for #331 (below), against the upgraded package, so selecting it adds <code>upgrade</code>; skipped without <code>--corpus-command</code></td></tr>
+<tr><td><code>installer-learning</code></td><td>Opt-in x64 check of scoped installer writes (#70), described below</td></tr>
 <tr><td><code>uninstall</code></td><td>The package is removed, along with the service and the program files. It is always attempted once <code>install</code> was attempted, but removal is not guaranteed: issuing the unlock token or <code>msiexec /x</code> can fail and leave the package installed. A hosted runner is discarded after the job; on your own machine, remove it by hand as an administrator (below) or discard the VM. If neither package is installed (an install that rolled back), it passes when no service or program file is left</td></tr>
 </tbody>
 </table>
 </div>
-<p>Run 46645682585 passed all ten hosted scenarios on both architectures. Each
+<p>For <code>installer-learning</code>, select <code>--scenario installer-learning</code> on the disposable x64
+Windows harness command above. On non-draft PRs labelled <code>etw-pilot</code>, the x64 package
+job installs the candidate again with a fresh ETW session after the corpus run.
+The loopback dev server signs a 20-minute learning window.
+After the enrolled service reports the published hash, signature enforcement and Learning mode,
+a sample MSI installs one harmless executable under Program Files. A current-user
+PowerShell installer copies another under <code>%LOCALAPPDATA%\Programs</code>. Python copies
+a third executable into the same per-user directory as an unrelated writer. All three
+payloads stay unexecuted.</p>
+<p>The script hashes the source and installed files and reads the server's authenticated
+event journal for three minutes after the writes. The job log and
+<code>&lt;out&gt;/installer-learning.json</code> contain the expected identities, observed learning
+items and discrepancies. The report also counts authenticated process starts for each
+writer image during its install and how many carried the active learning policy.
+The PowerShell writer stays alive during observation so delayed token enrichment can
+read its SID. Its start counts use the launched PID and report missing or mismatched SIDs.
+Both payloads require matching paths, hashes, writers, device,
+window revision and in-window timestamps. The per-user item also requires the installing
+user's SID and hash-or-publisher treatment. Missing items, unverified identities and
+unexpected captures fail the scenario.</p>
+<p>Run 46645682585 passed the ten hosted scenarios then available on both architectures. Each
 package job compared 552 paths in <code>corpus-check</code> and recorded twelve
 local-only skips with reasons. The separate native agent unit jobs also
 exercised writer termination around rename, corrupt-generation fallback and
@@ -382,21 +432,18 @@ builds and starts nothing and needs no packages.</p>
 <code>harness-setup</code> failure and a skip for each planned scenario. The harness replaces
 the previous JUnit and Markdown reports in the output directory.</p>
 <p>A scenario whose prerequisite did not pass is skipped with that reason; it is never run on a
-broken machine. The service reads its server settings from its environment until the installer
-writes them to the agent configuration (#57). The harness sets them in the service's
-<code>Environment</code> registry value, which only SYSTEM and Administrators can read, then restarts the
-service: the service control manager hands a service its environment only when it starts it. A
-major upgrade removes and recreates the service, and the value with it, so the harness writes it
-again after the upgrade. It passes the values to PowerShell through the environment, never on a
-command line, and removes them before uninstalling.</p>
+broken machine. The harness supplies the bootstrap server, CA pin and registration code in the
+service's <code>Environment</code> registry value and restarts the service for enrolment. It passes the
+values to PowerShell through the process environment. A major upgrade recreates the service key.
+The upgraded service resumes from its machine-sealed device identity and signed trust set in
+ProgramData. The harness waits for a new check-in and compares the enrolment count with the count
+taken before launching MSI.</p>
 <p>Once the device has enrolled, the agent refuses <code>STOP</code> and the installer refuses to remove it
 without a break-glass unlock token (#220, #222). The dev server's trust set lists an
 <code>unlock-token</code> key, and <code>palisade-server dev-unlock &lt;dir&gt; --device &lt;id&gt; --op stop,uninstall</code>
-(development only) prints a single-use token signed with it, valid for an hour. The harness asks
-for one each time it needs one: a <code>stop</code> token, redeemed with
-<code>palisade-agent --unlock-stop=&lt;token&gt;</code>, before it restarts the upgraded service, and
-<code>UNLOCK_TOKEN=&lt;token&gt;</code> for the upgrade and the final removal. The tokens are redacted like the
-registration code. When an <code>msiexec</code> run fails, the job log shows its verbose log around the
+(development only) prints a single-use token signed with it, valid for an hour. The harness passes
+a fresh <code>UNLOCK_TOKEN</code> to MSI for the upgrade and the final removal. The tokens are redacted
+like the registration code. When an <code>msiexec</code> run fails, the job log shows its verbose log around the
 failed action (redacted the same way). It restarts the service with <code>sc.exe stop</code> and <code>sc.exe start</code>, because
 <code>Restart-Service</code> first lists dependent services, a right the hardened service DACL does not give
 Administrators. It runs Windows PowerShell 5.1 without
@@ -414,15 +461,17 @@ failure message for every failed one;</li>
 <li><code>logs/</code>: the installer logs, the agent's own logs, the dev server's log and events, the System
 and Application event logs (<code>.evtx</code>) with their Palisade entries as text
 (<code>System-palisade.txt</code>, <code>Application-palisade.txt</code>), the program folder's ACL, and the
-service's configuration, state (<code>service-queryex-at-failure.txt</code> is saved at the first
-failure, before <code>uninstall</code> removes the service) and security descriptor. The registration code is redacted
-from every text file collected.</li>
+agent service's configuration and security descriptor. At the first failure,
+<code>service-queryex-at-failure.txt</code> records both the agent and watchdog states, and
+<code>agent-at-failure.txt</code> records subsystem shutdown outcomes and the agent log tail.
+If uninstall later fails, the harness captures both again with the suffix
+<code>-at-uninstall-failure.txt</code>. The registration code is redacted from collected text.</li>
 </ul>
 <p>No artefact action is on the CI allowlist (<a href="ci.html#runner-and-action-policy">ci.md</a>), so CI shows
 the report in the job summary (<code>cargo xtask test-summary</code>) rather than uploading the logs. When a
-scenario fails, the harness also prints the end of the agent's log, the dev server's log, the
-newest Palisade event-log entries (whole entries) and the service state at the first failure
-and now into the job log, in collapsible groups, with the
+scenario fails, the harness also prints the captured snapshots, the dev server's log, the
+newest Palisade event-log entries (whole entries) and the final agent service state
+into the job log, in collapsible groups, with the
 registration code redacted. An <code>enrol</code> or check-in failure message carries the agent's last log
 lines too. Run it on a disposable VM to keep the full files.</p>
 <p>If <code>uninstall</code> fails on your own machine, remove the package by hand from an elevated prompt,
@@ -431,11 +480,69 @@ line): <code>palisade-server dev-unlock &lt;out&gt;/server --device &lt;id&gt; -
 <code>msiexec /x &lt;package&gt;.msi UNLOCK_TOKEN=&lt;token&gt;</code>. Check that <code>sc.exe query PalisadeAgent</code> reports
 error 1060 and that <code>%ProgramFiles%\Palisade</code> is gone. If the dev server's directory is gone too,
 no token can be issued: discard the VM.</p>
+<h3 id="installed-file-inventory-changes-60"><a class="header" href="#installed-file-inventory-changes-60">Installed file inventory changes (#60)</a></h3>
+<p>On a clean, disposable Windows guest, run from an elevated prompt with Python 3 and
+the packaged agent. Use a local NTFS user profile with an active USN journal. The
+hosted harness installs the MSI, enrols the service with its loopback dev server and
+uninstalls it after the trial. Select this scenario explicitly.</p>
+<pre><code class="language-powershell">cargo xtask vm hosted --current target/dist/current --next target/dist/next --scenario inventory-delta --out target/inventory-trial --disposable
+</code></pre>
+<p>Once the server commits the baseline, the trial creates a copy of <code>System32/where.exe</code>
+in the user's profile, appends bytes, renames it and deletes it. Each mutation waits
+for the previous upload. For each step, the observer has five seconds from the start
+of the filesystem operation to read the expected committed SQLite row. It checks the
+independently calculated flat SHA-256, stable volume and file ID, rename history and
+deletion timestamp. It also checks the volume's journal cursor.</p>
+<p>Creation must appear in the first committed delta after the snapshot. All four changes
+must arrive for the enrolled device in sequence, before a second check-in after the
+corresponding mutation. Rename requires a removal at the original path and a present
+entry at the new path. Both removals must carry the last known hash. The dev server
+records the fixture entries only. <code>target/inventory-trial/inventory-delta.json</code> records
+local and server observation times separately and retains completed steps on failure.</p>
+<p>The observer passed a macOS replay using scripted SQLite changes, a benign PE and
+four uploads through an enrolled gRPC client. Windows service latency and live USN
+delivery still require a native run.</p>
+<h3 id="controlled-device-auditenforce-parity-71"><a class="header" href="#controlled-device-auditenforce-parity-71">Controlled-device Audit/Enforce parity (#71)</a></h3>
+<p>The Windows pilot archives contain 986 x64 development records, 1,209 ARM64 development
+records and 1,387 held-out Windows Server 2022 records. These cover installation inventory
+and file identity. The hosted ETW fixture exercises 1,000 real process starts under one
+Audit evaluator. Neither source supplies a paired Enforce run. The native match percentage
+remains unmeasured. <a href="https://github.com/jusso-dev/palisade-catalogue/tree/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native">Pinned pilot archives</a>,
+<a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-agent/src/telemetry/windows/tests.rs">hosted ETW fixture</a>.</p>
+<p>For CI, apply <code>audit-enforce-pilot</code> before marking the PR ready or pushing its
+next revision. Adding the label alone does not start CI. The x64 APPX test job
+builds one MSI on a guest with no previous agent installation. The pilot enrols
+once and switches the signed policy on that installation. The job summary shows each fixture's prediction,
+observed outcome, unknowns and both directions of mismatch. Detailed JSON
+stays on the disposable runner. A missing report or failed trial fails the job.</p>
+<p>On a clean disposable Windows guest with Python 3 and the hosted harness packages, run</p>
+<pre><code class="language-powershell">cargo xtask vm hosted --current target/dist/current --next target/dist/next --disposable --scenario audit-enforce-parity
+</code></pre>
+<p>The trial copies the installed <code>pal.exe</code> and <code>palisade-agent.exe</code> to a fresh directory.
+Both print their versions. One exact path and SHA-256 rule denies the CLI copy. A
+hash rule allows the agent copy, and a catch-all permits unrelated activity. The enrolled
+service must report each signed bundle and its corresponding device mode together
+at check-in before the launches. Only the mode and revision change between phases.
+Each invocation uses the same paths, hashes, command, account and guest.</p>
+<p><code>&lt;out&gt;/audit-enforce-parity.json</code> records the policy documents and receipts, two
+planned pairs, launch results, matching journal event IDs and reasons. A completed
+version command proves execution. A qualifying block needs a Windows policy error at
+process creation and a blocked Enforce event from the enrolled device matching the
+launch window, path, hash, signed policy revision, bundle hash and rule ID. An ETW
+would-block for a fixture that ran in Enforce counts as a missed block if Audit
+predicted a deny. Missing or ambiguous evidence leaves the pair unknown.</p>
+<p>For complete pairs, the numerator is the number of fixtures both predicted and
+actually blocked. The denominator is the number in either blocked set. The allow
+control cannot inflate the percentage. An empty union or any unknown pair leaves
+the percentage unset. Passing requires at least 99% and both controls behaving as
+expected. A complete passing run would establish 1/1 on this two-executable workload.</p>
 <h3 id="corpus-hook-331"><a class="header" href="#corpus-hook-331">Corpus hook (#331)</a></h3>
 <p><code>--corpus-command &lt;powershell&gt;</code> runs that command after the upgrade, on the runner, as
 <code>corpus-check</code>. It gets two environment variables: <code>PALISADE_PAL</code>, the installed <code>pal.exe</code>, and
 <code>PALISADE_CORPUS_OUT</code>, a folder inside <code>--out</code> for its output. A non-zero exit fails the
-scenario. CI's <code>package</code> job passes <code>cargo xtask gen-fileid-fixtures --require-osquery</code>.</p>
+scenario. CI's <code>package</code> job runs <code>./target/debug/xtask.exe gen-fileid-fixtures --require-osquery</code>
+directly. Invoking Cargo inside the hook can trigger a rebuild while Windows has the harness
+executable open.</p>
 <h3 id="os-file-identity-corpus-331"><a class="header" href="#os-file-identity-corpus-331">OS-file identity corpus (#331)</a></h3>
 <p><code>cargo xtask gen-fileid-fixtures</code> checks <code>palisade-fileid</code>, through the installed <code>pal.exe</code>,
 against the OS's own answers for 500+ OS files on the runner it runs on (Windows only):</p>
@@ -449,7 +556,7 @@ order; categories the image lacks are made up from System32 DLLs.</li>
 with the machine's trusted roots exported to a folder for <code>--anchor-dir</code> and <code>System32\CatRoot</code> as <code>--catroot</code>. If pal
 rejects some OS catalogs (it refuses a store it cannot fully verify), the run finds and reports
 them and leaves them out.</li>
-<li><strong>The OS</strong> (<code>xtask/src/os_corpus/os-reference.ps1</code>): <code>Get-FileHash</code> (SHA-256, SHA-1),
+<li><strong>The OS</strong> (<code>xtask/src/os_corpus/os-reference.ps1</code>): <code>Get-FileHash</code> for all five flat digests,
 <code>Get-AuthenticodeSignature</code> (status, catalog or embedded, signer thumbprint),
 <code>[System.Diagnostics.FileVersionInfo]</code> (fixed version quads and the version strings),
 <code>signtool verify /pa /a /all</code> when the SDK is installed, the Windows Installer <code>Property</code> table
@@ -490,12 +597,17 @@ to <code>--out</code>. The committed <code>testdata/os-corpus/windows-&lt;arch&g
 field only, for regression tracking: each run prints how its counts moved, and <code>--update</code> rewrites
 it after a successful run. The adjacent <code>windows-&lt;arch&gt;.jsonl</code> records the expected
 values for each distinct flat SHA-256. The generator checks the pinned native values
-for recurring content and writes the current records to <code>--out/expected.jsonl</code>.
+for recurring content and fails if a recorded byte-derived value disappears. Native
+fixed-version presence distinguishes absent resources from a literal zero version. A
+satellite string difference needs an independent <code>FileVersionInfo</code> match on an
+isolated copy of the same bytes. The generator writes the current records to <code>--out/expected.jsonl</code>. Missing per-path CLI, OS or required osquery answers fail the run.
 The OS reference for each picked path is in
 <code>--out/os-reference.jsonl</code>. Each hosted package job also records these rows with the
 <code>os-reference: </code> prefix for retrieval from the job log.</p>
-<p>The editor in System32 is always in the corpus. Its Authenticode SHA-1 and SHA-256
-and its verified signer must agree with the OS. A catalog signer must come from a
+<p>The editor in System32 is always in the corpus. A second invocation runs the literal
+<code>pal fileid inspect &lt;editor&gt; --json</code>. Both invocations check its original name,
+version, Authenticode hashes and OS-selected signer. The explicit anchor set is
+required to report a trusted signer. An OS-selected catalog signer must come from a
 matching catalog. The policy cmdlets emit one hash rule for identical copies. The
 collector joins that rule back to each original by the full SHA-256 of the scanned bytes.
 Page hashes are compared wherever the policy cmdlets emit them.
@@ -508,9 +620,179 @@ requires both the OS and fileid to verify the signature. To include a package on
 local Windows VM, set that variable to the absolute path of a signed framework APPX.
 Fixture updates require a verified APPX row with its package family name. Diagnostic
 runs can omit the package.</p>
-<h3 id="what-still-needs-real-vms"><a class="header" href="#what-still-needs-real-vms">What still needs real VMs</a></h3>
-<p>These scenarios are listed and always skipped on hosted runners, with the reason. They need the
-hypervisor back ends, image builds and scenario DSL that the rest of #26 describes:</p>
+<h3 id="installed-self-update-health-and-rollback-66"><a class="header" href="#installed-self-update-health-and-rollback-66">Installed self-update health and rollback (#66)</a></h3>
+<p>For a grouped CI run, apply <code>installed-update-pilot</code> before marking the draft
+PR ready for review or pushing the next revision to a ready PR. Adding the
+label alone does not start CI. The selected run adds two fresh GitHub-hosted
+x64 Windows guests to the <code>installed-package</code> matrix. Each has a 120-minute
+limit. Both trials count toward <code>ci-ok</code>. Their job summaries record prerequisite
+and trial outcomes, terminal update state and rollout ring. The full results
+tree stays on the disposable guest.</p>
+<p>Run each command from a committed Git checkout in an elevated PowerShell 7.4+
+session on its own clean, disposable Windows guest. Install the pinned Rust
+toolchain, MSVC, Windows SDK SignTool, the .NET runtime and Python 3
+(<code>python.exe</code>). The packaging command fetches and checksum-verifies its pinned WiX.
+Each command builds two packages, installs a service and temporarily trusts a
+guest-only Authenticode certificate. Under <code>-Out</code> it keeps trial evidence and
+JUnit scenario outcomes. On rollback failure it checks the Windows Installer
+log before uninstall and records only recognized failed actions, recovery
+refusal stages and numeric installer policy settings. The certificate,
+private guest results and temporary build tree are removed on exit.</p>
+<pre><code class="language-powershell">./packaging/wix/test-installed-update.ps1 -Trial commit -Disposable -Out C:\trial-results\commit
+./packaging/wix/test-installed-update.ps1 -Trial rollback -Disposable -Out C:\trial-results\rollback
+</code></pre>
+<p>The script builds N and N+1 with distinct Cargo versions and signs every inner
+binary and both MSIs. The rollback fixture changes the ETW monitor's health report
+in its isolated N+1 source to report <code>EtwSessionLost</code>. It keeps collecting events.
+The hosted harness verifies the packages, stages both releases under an ephemeral
+update-signing root, enrols N, and publishes a signed audit policy pinned to N+1.
+A rollout on the loopback development server starts the trial with an empty
+rollback cache. Before handing off N+1, the enrolled agent fetches N's signed
+manifest and MSI over mTLS, checks N's version, architecture, length, both hashes
+and Authenticode publisher pin, and caches the verified MSI. The detached helper
+checks the installed version, cached bytes and pin before running update hooks
+or stopping services. The trial compares its rollback plan with the original N MSI.</p>
+<p><code>installed-update.json</code> records the rollout ID, target digest, last observed
+transaction phase and outcome. A pass requires a protected copy of the installed
+helper, the signed 180-second timeout, a fresh N+1 check-in and evidence from
+the candidate health snapshot. Success requires ETW, policy and spool self-tests
+and automatic progression to broad. Rollback requires seeing the candidate ETW
+fault, a health timeout, restored N and an automatically halted canary. Both
+trials require the enrolled device to report the same signed policy after the
+transition, unchanged active policy bytes, and running agent and watchdog services.</p>
+<p><strong>Evidence at base <code>2a0381e3d</code>.</strong> The x64 and ARM64 package runs linked above
+demonstrate an external MSI upgrade and subsequent check-in. The portable updater
+tests exercise the commit watchdog, rollback and journal recovery using simulated
+services and MSI execution. The new one-guest trials still need Windows execution.</p>
+<p>During candidate verification the service now checks its live ETW session,
+active policy engine and event spool. The helper requires a fresh check-in and
+passing evidence for the installed candidate within the signed window. Retry
+and restart retain the journaled deadline. If MSI completes before the helper
+records its completion time, recovery counts elapsed time from the durable
+transaction start. A candidate recovered after that budget expires rolls back.
+The ETW probe queries the current session and checks both processing threads.
+New OS loss, queue drops, decode failures or sink drops fail the check immediately.
+Recovery requires a full five-second interval with successful decoding and no
+new losses. On a quiet guest the probe can start the installed agent with
+<code>--version</code> to generate traffic. The pilot records cumulative delivery, decode
+and loss counts, allocated and free buffers, and the last rejected event type
+and version. Compare successive samples to identify ongoing loss.
+Portable tests cover these checks. The installed Windows trial remains outstanding.</p>
+<p>The installed trials open the ordinary signed STOP window before rollout.
+The rollback trial requests another STOP window after the candidate checks
+in. Each service restart closes its previous window.
+The external scenario now requires the enrolled service to reconnect on its own. Native
+verification of this path is pending.</p>
+<p><strong>Signed recovery approvals (#66).</strong> A management listener with both the unlock
+issuer and verified update store attached exposes
+<code>POST /api/v1/devices/{id}/recovery-approvals</code>. Supply a per-update UUIDv7
+<code>transaction</code>, <code>arch</code> (<code>x86_64</code> or <code>aarch64</code>), <code>source_version</code> (failed N+1),
+<code>destination_version</code> (previous N), <code>reason</code>, and optionally <code>ticket</code> and
+<code>lifetime_secs</code>. For a staged rollout, supply its <code>rollout</code> ID instead of <code>transaction</code>.
+The server checks the tenant, target version and architecture, and derives the
+same device-specific transaction as the agent. The destination must be older. The issuer takes SHA-256 and
+SHA-512 for each package from the store, which checks both hashes and length
+against the signed release manifest at publication.</p>
+<p>Issuance uses the authenticated tenant, device path, <code>agent.unlock.issue</code> and
+the configured downgrade ticket, lifetime and second-admin policies. HTTP 201
+returns the signed approval once in <code>token</code>. HTTP 202 returns a pending record
+with the exact releases in <code>record.recovery</code>. A distinct administrator with
+<code>agent.unlock.approve</code> can release it at
+<code>POST /api/v1/unlock-tokens/{id}/approve</code>. The existing token audit and
+revocation routes use the record ID. Receipts include the recovery scope and
+omit the credential.</p>
+<p>The v2 approval uses the unlock key under the <code>palisade-recovery-v2</code> signature
+domain. The recovery verifier requires the trusted tenant, device, transaction,
+architecture, both versions and all four digests from independent evidence.
+The installed updater can call <code>tamper::windows::redeem_recovery_approval</code>
+while holding the update journal lock. It loads the enrolled identity and trust
+set, checks time against the protected floor, and checks delivered revocations
+under the tamper lock. First redemption atomically seals the nonce, expiry and
+signed payload hash in <code>recovery-redemptions.sealed</code>. An interrupted caller
+must present the grant again. Only the same verified payload can return
+<code>Retry</code>. Store rollback preserves live receipts and tamper state, including
+revocations delivered since snapshot capture.</p>
+<p>Version-1 unlocks keep their existing semantics. Their
+verifier rejects a scoped approval and the recovery verifier rejects v1.
+Both issuance endpoints reject unknown request fields to prevent an accidental
+v1 request from silently discarding release constraints.</p>
+<pre><code class="language-sh">cargo test --locked -p palisade-server -p palisade-proto --lib recovery_
+cargo test --locked -p palisade-agent --lib tamper::tests::recovery
+</code></pre>
+<p>After verifying the offered and running release manifests, an enrolled agent
+posts the transaction, architecture and both release identities to
+<code>/v1/update/recovery-grant</code> on its mTLS listener. The server checks the
+certificate, reservation and active approval. Retrying returns the original
+signed bytes with <code>Cache-Control: no-store</code>. Pending approval blocks handoff
+until the next check-in. A revoked, expired, used or absent grant supplies no
+credential. Grants in the existing in-memory unlock store last for the server
+process lifetime. The ordinary check-in schema is unchanged.</p>
+<p>The agent verifies the v2 signature and scope before atomically saving the
+machine-protected credential in <code>update/recovery.grant</code>. Windows uses DPAPI
+in the installer's private data directory. The helper plan and transaction
+journal carry <code>recovery_scope</code> with the transaction, architecture, both
+versions and both pairs of digests. An older journal omits the field.</p>
+<p><strong>Installed rollback authorization (#66).</strong> Both releases must include the
+checked <code>AuthorizeRecoveryV2</code> MSI action. The launcher reports unsupported
+recovery before starting a detached helper for an older package. A supported
+helper verifies N's installed product and package registration before capture.
+On rollback it checks the active journal, hashes both MSIs, verifies their
+publishers, matches N+1's Windows Installer product and package codes, and
+redeems the sealed approval. The prior MSI runs as a major downgrade with
+<code>ALLOWDOWNGRADE=1</code> and a public transaction ID. Its checked action calls
+the candidate's installed verifier with Windows Installer's original database
+path. The verifier repeats the checks against the protected installed store
+while the helper owns the transaction. The MSI requires the helper's durable
+receipt. That receipt binds the signed payload to a fresh, locally generated
+journal ID, so replaying a saved plan cannot reopen a consumed approval.
+Expiry and delivered revocations apply to every retry. An interrupted downgrade keeps its journal, package and
+snapshot. After Windows registers N, recovery can resume store restoration
+without another downgrade. Ordinary operator downgrades still require their
+signed v1 token. TUF's <code>allow_downgrade</code> remains a separate release policy.</p>
+<p>The native rollback fixture requests a scoped approval through the development
+server's authenticated management endpoint and checks the sealed grant, exact
+release scope and durable receipt. Only that fixture opts into the short-lived
+development issuer credential. Windows execution remains pending.</p>
+<p>The portable signed-package fixture uses OpenSSL and osslsigncode to make
+two disposable MSIs. It exercises both authorization calls with the real
+package verifier and simulated Windows Installer registration.</p>
+<pre><code class="language-sh">cargo test --locked -p palisade-agent --lib signed_packages_recover -- --ignored
+</code></pre>
+<p>The portable store rollback fixture exercises the helper with a disposable sealed
+<code>identity.bin</code>, a committed SQLite WAL, and encrypted file-backed spools in both
+the install root and a custom data directory. It interrupts file publication and
+resumes through the recovery journal. After reopening, it checks the original
+device key, inventory entry and journal cursor, the spool chain head, and the
+exact pending event sequences and payloads.</p>
+<pre><code class="language-sh">cargo test --locked -p palisade-agent --lib update::tests::store_rollback
+</code></pre>
+<p>Cold capture stops the watchdog and agent and takes the inventory and spool
+ownership locks. Both <code>inventory/inventory.sqlite3</code> and the flat
+<code>inventory.sqlite3</code> layout are supported. The helper checkpoints a private
+copy of each database with its WAL or rollback journal and keeps the
+<code>.latest</code> and <code>.previous</code> inventory backups. SQLite rebuilds shared memory.
+The snapshot has an 8 GiB payload limit and a 16,384-file limit. Capture
+failure aborts installation.</p>
+<p>The pipeline's live segments, acknowledgement cursors and protected keyring
+carry forward. Replaying pre-update segments could redeliver acknowledged
+events or lose candidate events. The verified spool copies remain available
+for investigation. Legacy <code>queue/</code> directories, image ownership markers and
+the separate event-log journal remain under their existing owners. An older
+snapshot manifest restores only the targets its helper captured.</p>
+<p>During rollback the helper stops both services again after the MSI returns.
+A failed restoration keeps the journal, snapshot and displaced files for
+<code>palisade-updater --recover &lt;data-dir&gt;</code>. Native qualification still requires
+a Windows guest reset during publication, SCM stop and boot ordering under
+tamper protection, LocalSystem DPAPI or TPM-backed identity reuse, and an
+authenticated check-in with the same enrolled device after recovery.</p>
+<p>A one-device rollout uses zero soak and 100% eligibility in each ring. The
+ten-VM canary with a real soak, ETW session startup failure, and guest resets
+during MSI execution require separate native runs.</p>
+<h3 id="local-hypervisor-harness-scenario-dsl-and-e8-matrix"><a class="header" href="#local-hypervisor-harness-scenario-dsl-and-e8-matrix">Local hypervisor harness, scenario DSL, and E8 matrix</a></h3>
+<p>Scenarios that need things a hosted runner cannot do (reboots, Server Core, a domain controller,
+a multi-session host, sysprep, or <code>--test-signing</code> kernel driver loads) are tagged <code>local-only</code> so
+hosted runners skip them with their recorded JUnit reason while local developers run them on real
+VMs through <code>crates/palisade-vmtest</code>:</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -526,8 +808,25 @@ hypervisor back ends, image builds and scenario DSL that the rest of #26 describ
 </tbody>
 </table>
 </div>
-<p>The E8 file-type by location matrix, run-as-user execution checks, ETW traces and the
-<code>VmBackend</code> trait are also still to come in #26.</p>
+<p>The dev-only crate <a href="../crates/palisade-vmtest/index.html"><code>crates/palisade-vmtest</code></a> (never linked
+into shipped binaries) implements the <code>VmBackend</code> trait (<code>QemuKvmBackend</code>, <code>HyperVBackend</code>,
+<code>VirtualizationBackend</code>, and <code>MockVmBackend</code>), unattended base-image provisioning, the declarative
+YAML scenario DSL validated against <code>schemas/vm/scenario.v1.json</code>, the test-only
+<code>pal-guest-helper</code> execution verifier, and the Essential Eight 16 file-type by location matrix:</p>
+<pre><code class="language-sh">cargo xtask vm image build --os win11-24h2 --arch x64 --iso /path/to/win11.iso [--test-signing]
+cargo xtask vm image list
+cargo xtask vm image delete win11-24h2-x64
+cargo xtask vm test --os win11-24h2 --arch x64 [--scenario &lt;name|path&gt;] [--jobs 2] [--keep]
+cargo xtask vm matrix --profile e8-ml2 --os win11-24h2 --arch x64
+</code></pre>
+<p>Declarative scenarios live under <code>tests/vm/scenarios/</code> and validate against
+<code>schemas/vm/scenario.v1.json</code> before execution. To prevent broken launchers from being mistaken for
+policy blocks, a <code>blocked</code> outcome requires all three proofs: the execution marker file was never
+created, the guest OS returned a policy-block or access-denied error code, and a matching Palisade
+deny event was recorded. Unexpected allows in the E8 matrix fail the command with a non-zero exit
+code and are highlighted in <code>matrix.html</code>, <code>summary.md</code>, and <code>junit.xml</code>. For Linux and Unix host
+setup (QEMU/KVM, ARM64 TCG fallback, and <code>vfkit</code>), see
+<a href="dev/unix.html#the-vm-test-harness">docs/dev/unix.md</a>.</p>
 <h2 id="property-tests"><a class="header" href="#property-tests">Property tests</a></h2>
 <p>Property tests use <a href="https://docs.rs/proptest"><code>proptest</code></a>. Use them for invariants that must hold
 for every input: parsers never panic and respect their limits, serialisation round-trips, and
@@ -648,11 +947,9 @@ offline, so they cannot download anything or re-resolve the lockfile. The
 corpus and any findings go to <code>target/fuzz-smoke/&lt;target&gt;/</code>. Each target runs with a 10 s limit
 per input and a 2 GiB memory limit, so hangs and runaway allocation count as findings too.</p>
 <ul>
-<li><strong>On every PR</strong>, the <code>fuzz</code> job in <code>ci.yml</code> runs every target for 60 s, split across 6 parallel
-shards: shard <code>I</code> runs <code>cargo xtask fuzz --shard I/6</code>, the targets whose position in
-<code>PROJECTS</code> (counted from 0 across all projects) is <code>I</code> modulo 6, and builds only the projects
-those targets are in. Together the shards run every target exactly once, and <code>cargo xtask ci</code>
-runs them all in one go.</li>
+<li><strong>On every PR</strong>, eight parallel jobs run each target exactly once for 60 s.
+Use <code>cargo xtask fuzz --shard I/8</code> to run one job's contiguous slice in
+project order. <code>cargo xtask ci</code> runs all targets locally.</li>
 <li><strong>Every week</strong>, <code>fuzz.yml</code> runs each target for 30 minutes, as one job per target. If any
 fails, it opens an <code>area:security</code> issue, or comments on the open one.</li>
 </ul>
@@ -799,7 +1096,171 @@ background scans, directory walks and file lists use serial hashing.</p>
 1.100.0 recorded <strong>118.48 ms</strong> at p50 for full identification and <strong>0.75 µs</strong>
 at p50 for the in-memory lookup. Both passed with the budgets enforced.
 Windows-specific filesystem and OS trust fields require a Windows run.</p>
+<h3 id="initial-inventory-on-the-reference-workstation-60"><a class="header" href="#initial-inventory-on-the-reference-workstation-60">Initial inventory on the reference workstation (#60)</a></h3>
+<p>The acceptance targets are a full initial inventory of a Windows workstation with about
+400,000 files on C:, under 60 minutes at low priority with interactive responsiveness
+intact, and under 15 minutes at high priority. The archived foreground trial below
+observed 603 listed records at both sample boundaries. The OS corpus compared 552 selected
+paths per architecture (547 x64 and 549 ARM64 distinct SHA-256 values). Neither run
+timed a complete workstation inventory. <a href="https://github.com/jusso-dev/palisade/blob/main/testdata/os-corpus/README.md">OS corpus measurements</a></p>
+<h4 id="native-windows-trial"><a class="header" href="#native-windows-trial">Native Windows trial</a></h4>
+<p>Use an existing disposable workstation image with a single fixed NTFS volume and an active
+USN journal. Record Windows build, CPU and logical processor count, RAM, storage model,
+free space, power source, device class, effective policy, agent version and binary SHA-256.
+Use the same pre-install image for every fresh trial. Preserve the same OS and applications.
+Keep reports outside the measured volume where possible. Run native 64-bit Python 3.11+ as administrator.</p>
+<ol>
+<li>
+<p>Enumerate the image in a separate preparation run. Record regular paths, distinct
+filesystem IDs, directories, logical bytes, extension histogram, skipped reparse points
+and access errors. Resolve or quantify inaccessible trees before claiming full coverage.
+On Windows, NTFS hard links can yield multiple paths per file ID. The MFT checkpoint's
+<code>files_seen</code> also includes directory records. Its value cannot supply the regular-file count.</p>
+<pre><code class="language-powershell">python.exe -I scripts/inventory-scale.py census C:\ | Out-File -Encoding utf8 census.json
+fsutil fsinfo ntfsinfo C:
+fsutil usn queryjournal C:
+</code></pre>
+</li>
+<li>
+<p>Restore the image and record the OS file-cache condition (for example, first boot
+after restore, no content pre-read). A fresh agent database and a cold OS cache are
+independent conditions. Select stable, existing executable samples from the OS and
+installed applications. Set <code>$serial</code> to the full 16 hex digits of the <strong>NTFS Volume
+Serial Number</strong> without <code>0x</code>. Use the service's actual data directory for <code>$db</code>.</p>
+<pre><code class="language-powershell">$db = Join-Path $env:ProgramData 'Palisade/data/inventory/inventory.sqlite3'
+$samples = @('--sample', "$env:SystemRoot\System32\where.exe", '--sample', "$env:SystemRoot\System32\cmd.exe")
+$common = @('-I', 'scripts/inventory-scale.py', 'service', '--db', $db, '--volume', $serial) + $samples
+python.exe @common --await-install --cache 'first boot after restore' | Tee-Object -Variable trial
+$trial | Out-File -Encoding utf8 initial.jsonl
+</code></pre>
+<p>As soon as the collector emits <code>start</code>, install the offline MSI in a second elevated
+terminal. The clock includes installer and operator delay, so the measured duration
+is an upper bound. With an already provisioned, stopped service and a fresh data
+directory, omit <code>--await-install</code> to time the SCM start directly. The collector polls
+once per second. Completion requires an observed initial checkpoint on the selected
+volume, its replacement by a valid journal cursor, and independently matching SHA-256
+for each sample in a present, existing-at-install row. The elapsed value ends at cursor
+observation, before the row summary and sample verification. Retain the JSONL and the
+service log, including any scan errors. Report inventory file IDs, existing-at-install
+rows, rows with a flat hash, distinct hashes, content kinds and states (0 present, 1 deleted, 2 unreadable,
+3 deferred) alongside the independent census.</p>
+</li>
+<li>
+<p>For the low-priority trial use the installed workstation defaults and record periods
+of desktop activity, idle time and governor pauses. Collect Performance Monitor
+<code>Process(palisade-agent)\% Processor Time</code>, <code>Working Set</code>, <code>IO Read Bytes/sec</code> and
+<code>ID Process</code> every five seconds from service start through completion. Normalize CPU
+by logical processors and report sampled mean/peak CPU, p99 working set, interval
+and PID. Process I/O includes other subsystems and cached reads. Report the effective
+background content-read allowance separately (workstation default 20,000,000 B/s,
+CPU average 1%, burst 25%). Use the interactive document-launch trial below on the
+same restored image for the paired p50/p95 check. Keep input pauses in scan wall time.</p>
+</li>
+<li>
+<p>For the reboot trial, restore once more. Repeat step 2 with
+<code>--mark-after N</code>, saving its JSONL as <code>interrupted.jsonl</code>. Choose N near half the
+independent file-ID plus directory count and record the actual saved position. The
+collector records the committed position and exits when it sees the threshold. Reboot
+promptly while the scan is still active. Run the observer again while the automatically
+restarted service is scanning.</p>
+<pre><code class="language-powershell">python.exe @common --resume-from interrupted.jsonl --cache 'after reboot' | Out-File -Encoding utf8 resumed.jsonl
+</code></pre>
+<p>Recreate the shell variables from step 2 after reboot. The observer checks that
+the boot timestamp changed, the checkpoint still uses the same initial journal ID and high USN,
+the saved file reference and record count never regress, and a later checkpoint
+advances both before completion. Compare the final sample digests, counts, state and
+kind distributions with the uninterrupted run. Account for actual OS churn. Missing
+the checkpoint after reboot leaves recovery unverified. Keep both timed legs and
+reboot downtime separate from fresh-scan timing.</p>
+</li>
+<li>
+<p>Repeat the fresh, uninterrupted service trial with a signed policy containing
+<code>policy.settings.inventory.scan_priority: high</code>. The accepted values are
+<code>low</code> (default), <code>normal</code> and <code>high</code>. They request minimum waits of 20, 2 and 0 ms
+before each initial listing page. Every level uses Windows background thread mode,
+the same foreground pauses and the configured CPU and I/O caps. A binding cap can
+make all three levels take the same time.</p>
+<p>Stage the policy through the normal provisioning path on the restored image before
+timing. Retain the service's <code>initial scan priority applied</code> records for the measured
+volume, including priority, policy version and page wait. A live policy update takes
+effect at the next page admission. If the run starts at low and later switches to
+high, report mixed-priority timing and repeat for a full high-priority result.
+Keep the image, file-cache condition, budgets and foreground workload matched.</p>
+</li>
+</ol>
+<p>The platform-independent regression test signs and activates four policies during one
+running baseline. Its synthetic volume times nine page admissions per setting with a
+monotonic clock. Directory-only pages isolate scheduling from hashing and disk latency.
+Reproduce the measurement with:</p>
+<pre><code class="language-sh">cargo test --locked -p palisade-agent --lib signed_priority_changes_page_admission -- --nocapture
+</code></pre>
+<h4 id="portable-measurement"><a class="header" href="#portable-measurement">Portable measurement</a></h4>
+<p>Use existing disjoint roots. The portable CLI walks ordinary files, classifies content
+and emits one row per selected path. Keep full runs out of CI. Put the JSON output
+outside the roots. For example, in Bash set <code>roots[0]</code> to the absolute path of
+<code>crates/palisade-fileid/tests/fixtures</code> and append the other absolute roots:</p>
+<pre><code class="language-sh">python3 -I scripts/inventory-scale.py census "${roots[@]}" &gt; census.json
+time pal scan "${roots[@]}" --kinds executable --tiers t3 --no-software --low-priority --out scan.json
+python3 -I scripts/inventory-scale.py scan-report scan.json --sample "${roots[0]}/installer/product-sha256.msi"
+</code></pre>
+<p>The verifier rejects partial output, duplicate paths and missing requested samples. It reopens every returned file
+and checks its flat SHA-256. It reports content kinds and distinct digests separately
+and fingerprints the sorted path/digest/kind triples for repeated runs at the same paths.
+The timer wraps the CLI process only. The CLI's low-priority
+setting uses one worker and yields between files. Its parallel worker count measures
+portable throughput only. Native MFT enumeration, the service governor, trust store,
+interactive desktop and reboot recovery require separate evidence.</p>
+<p>On 3 December 2026, the macOS 27.2.1 arm64 run used an 18-core M5 Max, 128 GiB RAM
+and the release CLI built from <code>73b55b806</code> with Rust 1.100.0 (LTO off, 16 codegen units).
+Its binary SHA-256 was <code>d0a93a2e3f6e4c6915be93e3fbf9c69a0c9758e65fbc7884fc53bff178300422</code>.
+The six read-only roots were the committed fileid fixtures, Homebrew .NET 11.0.100,
+the local crates.io source cache, Rust 1.99.0 HTML documentation, Xcode's Developer/Platforms
+directory and the Command Line Tools MacOSX27.2.sdk. The source cache and installed
+SDKs can change. Repeat comparisons require the same root contents.</p>
+<p>The independent census matched when repeated after both scans. It found
+<strong>402,017 regular paths, 402,017 filesystem IDs</strong>,
+70,654 directories, 17,854 links skipped, 10,557,890,415 logical file bytes and zero
+traversal errors. Source and documentation dominated the input (103,396 <code>.rs</code>, 78,155
+<code>.h</code>, 62,360 <code>.html</code>). The executable-content scan returned <strong>25,653 paths and
+17,039 distinct SHA-256 values</strong>. The classified mix was 20,575 scripts, 4,205 PE,
+773 Mach-O, 53 ZIPs retained on parse errors, 25 COM, 10 MSIX, 5 ELF, 4 MSI, 2 MSIX
+bundles and 1 CHM. An independent walk of the .NET tree found 4,188 regular DLLs with
+both MZ and PE headers. Every one appeared as PE. The fileid fixture tree contributed
+116 paths with 116 distinct digests.</p>
+<p>Both runs completed. Rehashing every returned path after timing found the same
+path/digest/kind fingerprint in both outputs,
+<code>a1d885d996093c2d1c1610fb4f0eaf0519ea9f9191efb1ac706455de8e6e5d79</code>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Portable CLI run</th><th>OS cache condition</th><th style="text-align: right">Wall time</th><th style="text-align: right">User + system CPU</th><th style="text-align: right">Peak RSS</th></tr>
+</thead>
+<tbody>
+<tr><td>One worker, <code>--low-priority</code></td><td>Uncontrolled first pass. Directory metadata and small fixtures previously accessed. Independent metadata census overlapped.</td><td style="text-align: right">883.52 s</td><td style="text-align: right">84.34 s</td><td style="text-align: right">1,757 MiB</td></tr>
+<tr><td>Eight workers, <code>--threads 8</code></td><td>Same roots immediately after first pass, OS cache retained</td><td style="text-align: right">375.15 s</td><td style="text-align: right">81.31 s</td><td style="text-align: right">1,946 MiB</td></tr>
+</tbody>
+</table>
+</div>
+<p>Timing includes enumeration, classification, identification and writing the JSON.
+Worker count, yielding and cache state all changed between runs. Peak RSS includes
+the CLI's in-memory output document. The installed service uses SQLite.</p>
+<p>The local engine checks ran separately. The eight-file SQLite reopen matched an
+uninterrupted inventory and both server check-in bodies after an offline change and
+deletion. The 4,000,000-byte pacing test interrupted the first 1 MB read allowance,
+reopened SQLite and completed the replay in 1.074 s, with four 250 ms waits and a
+largest read of 65,536 bytes. Both use real file bytes and a scripted volume. These
+measurements leave the native workstation timing, resource samples and reboot open.</p>
 <h3 id="foreground-process-launches-during-an-inventory-scan"><a class="header" href="#foreground-process-launches-during-an-inventory-scan">Foreground process launches during an inventory scan</a></h3>
+<p>The automated <code>one_inventory_page_paces_hash_reads_between_files</code> test lists 16
+files of 250,000 bytes on one inventory page. It counts bytes hashed between
+actual pacing waits at a 4 MB/s budget and verifies the SHA-256 records in
+SQLite. The companion <code>large_file_pause_replays_the_uncommitted_file_and_charges_each_read_once</code>
+test uses one 4,000,000-byte file. The production background reader at 4 MB/s
+reads at most 64 KiB at a time and waits 250 ms after each 1,000,000 bytes.
+The test interrupts the first wait and checks that SQLite retains the page's
+starting cursor. On replay it verifies the elapsed time, all four waits and
+the saved identity against ordinary inspection. Both tests use a fixture
+volume listing and real files, hashing, SQLite and pacing waits.</p>
 <p>Run the #65 workload on an idle machine with the same build profile for each comparison.</p>
 <pre><code class="language-sh">cargo test --locked -p palisade-agent --lib foreground_launches_during_an_initial_scan -- --ignored --nocapture
 </code></pre>
@@ -807,22 +1268,1551 @@ Windows-specific filesystem and OS trust fields require a Windows run.</p>
 identities in SQLite. After the first hash, it supplies a recent-input sample to the governor.
 It times 50 fresh foreground test processes during that pause and 50 each before and after the
 scan. It reports median and p95 launch time, resumes the checkpoint, and verifies all 64 hashes.
-The volume listing and input signal are fixtures. Reference acceptance also needs interactive
-Windows launches during the native baseline, an eight-hour workstation run, and a two-hour
-server run with ETW loss counters.</p>
+The volume listing and input signal are fixtures.</p>
+<p>The <strong>Benchmarks</strong> workflow accepts <code>windows_foreground_only=true</code> on a manual dispatch.
+One x64 Windows runner builds two release agents in separate target directories. The reference is
+pinned to <code>03aa186e62cf851cbcfbdc0c9f3899330a0dce32</code>, the revision from the archived native run
+below. After both builds finish, the job runs that revision's collector and document script
+first with the reference agent, then with the candidate. Each gets fresh inventory storage.
+The Linux Criterion job uses the dispatch's <code>base</code> input independently.</p>
+<p>The Windows job fails if mean normalized agent CPU, active launch p50 or p95, or p99 working
+set increases by <strong>more than 10%</strong> over the freshly measured reference. Exactly 10% passes
+this comparison. Each trial also enforces its own strict foreground limit against launches
+with the agent stopped. The job checks workload hashes, host details, sample counts and a
+common initial-scan volume. A checkpoint advancing in only one trial makes the comparison
+inconclusive and fails the job. Logs and the job summary retain both raw reports and the
+comparison when measurements complete.</p>
+<p>For the foreground reference test, use an elevated terminal on a disposable Windows
+workstation with a logged-on user and no agent running. Build the same release binary and run:</p>
+<pre><code class="language-powershell">cargo build --release --locked --bin palisade-agent
+python.exe -I .github/scripts/windows-foreground-perf.py --agent target/release/palisade-agent.exe --mode interactive --samples 40 --out target/interactive-foreground.json --disposable
+</code></pre>
+<p>Each trial opens the same generated document in a fresh Windows PowerShell process. In
+interactive mode the form refreshes its text and emits its ready timestamp. In headless
+mode the process emits the timestamp after reading the document. The parent times
+process creation to readiness using the Windows performance counter. One warm-up precedes
+20 baseline launches, 40 with the agent, and 20 after the agent stops. All three
+phases space launches at least one second apart. Interactive trials
+require input in the measuring session within the previous 30 seconds. Let the initial
+scan read candidate files, then use the desktop when the tool reports that the scan started.</p>
+<p>The agent uses fresh storage and no enrolment. Read-only queries verify that the same volume
+has an unfinished initial scan with observed files throughout the active trials. Both
+nearest-rank p50 and p95 must increase by less than 10% over the pooled baseline. The JSON
+includes each launch, the before/after percentiles, scan checkpoints, binary and workload
+digests, and the workflow commit and run IDs where available. The short-interval CPU figure
+divides the agent's user and kernel CPU time by elapsed time and logical processors. Its
+p99 working set uses OS samples at launch boundaries.</p>
+<p>On a Windows Server 2025 x64 runner (build 26100, four logical CPUs), 40 headless launches during
+an unfinished initial scan passed the 10% gate against 40 baseline launches. The p50
+increased from 165.872 to 170.335 ms (+2.69%) and p95 from 173.476 to 183.509 ms (+5.78%).
+The scan checkpoint recorded 603 files at both boundaries. Across 41 samples in 39.28 s,
+the agent averaged 1.55% normalized CPU and its p99 working set was 296.11 MiB.
+Interactive launch latency, eight-hour workstation CPU and memory, and two-hour server
+CPU and ETW loss still require reference-host runs.
+<a href="https://github.com/jusso-dev/palisade/actions/runs/46757137882/job/143035675883">Native job and raw measurements</a>.</p>
+<p>Those archived values establish provenance for the reference revision. Hosted runner hardware,
+image contents and cache state can change between jobs. The paired gate covers the short
+scripted document workload. The unchanged checkpoint in the archive shows no observed
+inventory progress during that interval. Nightly execution and a measured build/file-churn
+workload remain open alongside the reference-host trials.</p>
 <p>On Windows the governor samples every five seconds. It pauses background scans when any active
 interactive session recorded input in the past 30 seconds. The governor compares the
 <code>LastInputTime</code> and <code>CurrentTime</code> fields of <code>WTSINFO</code> and publishes one activity flag.</p>
 <h2 id="held-out-native-inventory-triage"><a class="header" href="#held-out-native-inventory-triage">Held-out native inventory triage</a></h2>
 <p>The optional inbox test reads the <a href="https://github.com/jusso-dev/palisade-catalogue/tree/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native/held-out-windows-2022">published evaluator inventory</a>.
 It verifies the uncompressed digest before using the file identities. Use a local copy of the archive.</p>
-<pre><code class="language-sh">gzip -dc evaluator-inventory.json.gz &gt; evaluator-inventory.json
+<pre><code class="language-sh">curl -fsSLo evaluator-inventory.json.gz https://raw.githubusercontent.com/jusso-dev/palisade-catalogue/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native/held-out-windows-2022/evaluator-inventory.json.gz
+gzip -dc evaluator-inventory.json.gz &gt; evaluator-inventory.json
+# Uncompressed SHA-256: 005492ecbb389f3532237f568496093d16824851d95c9878bb187c34736ea91d
 PAL_INBOX_PILOT="$PWD/evaluator-inventory.json" cargo test -p palisade-server --lib held_out_native_inventory_bulk_triage -- --ignored --nocapture
 </code></pre>
 <p>The single image has 707 native registrations. Of these, 652 have file identities (653 distinct files).
 Starting with an empty policy, grouping and triage produced 465 applications and 11 fallback subjects, including 66 multi-file subjects.
 The test selected 50 applications in the low inbox priority band, covering 106 files. This band measures triage priority. The capture supplies no catalogue risk assessment for these grouped subjects.
 Every recommendation hit the low-evidence and unavailable-simulation guardrails. After two test reviewers approved each held item, one test policy revision explicitly decided all 50 applications. The readiness report contained 50 of 476 subjects decided and 426 unmanaged. A separate test revision explicitly denied the remaining 426 subjects by hash. All 653 files and all 476 subjects then had explicit policy decisions. Readiness reported 100% application coverage and zero ready devices. The image supplied zero execution events. Every policy decision in this scenario is simulated.</p>
+<h3 id="production-group-triage-coverage-79-71"><a class="header" href="#production-group-triage-coverage-79-71">Production group triage coverage (#79, #71)</a></h3>
+<p>With <code>PALISADE_TEST_DATABASE_ADMIN_URL</code> set to disposable PostgreSQL 16 or newer, run
+<code>cargo test --locked -p palisade-server --test tls_compliance group_triage_coverage</code>.
+The fixture seeds a signed Audit policy and enrolls devices through the production TLS listeners.
+The devices upload inventory and file identities over mTLS. A scoped operator calls
+<code>POST /api/v1/groups/{group}/inbox/refresh</code> to persist triage and
+<code>POST /api/v1/groups/{group}/readiness/reports</code> to save each observation.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Fixture subject</th><th>Initial decision</th><th>Decision after inventory delta</th></tr>
+</thead>
+<tbody>
+<tr><td>Alpha, two executables in one install root</td><td>Main allowed by hash, helper unresolved</td><td>Helper allowed by explicit path rule</td></tr>
+<tr><td>Beta, one executable</td><td>Allowed by hash</td><td>Allowed</td></tr>
+<tr><td>Gamma, one executable</td><td>Denied by hash</td><td>Denied</td></tr>
+<tr><td>Delta, one standalone executable</td><td>Unresolved</td><td>Denied by explicit path rule</td></tr>
+</tbody>
+</table>
+</div>
+<p>Initially <strong>2 of 4 subjects (50%)</strong> and <strong>3 of 5 files (60%)</strong> have explicit decisions.
+The target device then reports fixed-volume, non-writable locations for the helper and Delta.
+Refresh resolves both open items and records their rule IDs. The next saved report has
+<strong>4 of 4 subjects (100%)</strong>, <strong>5 of 5 files</strong>, two denied subjects and zero unresolved items.
+The application denominator counts each grouped application and each fallback subject once.
+The separate top-level report field <code>coverage</code> measures the share of replayed events allowed
+by an explicit rule. With zero events it is 0.0 and readiness is <code>insufficient_data</code>.</p>
+<p>The test checks sibling inventory isolation, a foreign tenant's identity for the same hash,
+incomplete inventory, missing identity after full coverage, atomic audit failure and retry.
+Earlier report IDs retain their original contents. This is a constructed integration fixture
+with a seeded policy. Customer pilot coverage and operator policy-authoring outcomes remain unmeasured.</p>
+<h3 id="malicious-reputation-in-bulk-triage-79"><a class="header" href="#malicious-reputation-in-bulk-triage-79">Malicious reputation in bulk triage (#79)</a></h3>
+<p>The production group refresh fixture above stages a catalogue deny indicator for the benign
+Delta hash in two tenants. Acceptance in the foreign tenant leaves both target rows unflagged.
+After the target tenant accepts the release, refresh flags the existing Delta row. Coverage
+stays at two of four subjects decided until explicit policy rules cover the remaining files.</p>
+<p>Run the authenticated bulk fixture with
+<code>cargo test --locked -p palisade-server --test enrol file_indicators_obey_tenant_acceptance</code>.
+It submits two labelled hashes to the development server’s admin routes. After catalogue
+acceptance, a mixed inbox approval links the ordinary item to review and returns 422 for the
+indicator. Recommendation bulk approval returns 409 (G018) for its existing review. The denied
+item keeps its revision, metadata and audit history. Its sibling records the verified operator.
+Bulk results commit per item. A foreign-tenant token, read-only token and out-of-group inbox
+selection are rejected. Refresh excludes the indicator from the default selection.</p>
+<p>For existing authored proposals, submit <code>POST /api/v1/groups/{group}/recommendations/bulk/approve</code>
+with an <code>items</code> array of 1–500 entries. Each entry contains the recommendation <code>id</code>, <code>rule</code> ID
+and an <code>approval</code> object with the <code>revision</code> and <code>evaluation_hash</code> from that rule's group replay.
+The approval can also include a <code>reason</code>. A group or tenant recommendation write grant is required.
+The response lists <code>results</code> in request order. Each successful entry reports status 200, the
+new revision, review status and audit receipt. A failed entry reports its status and error.
+Each signoff commits independently. After a timeout, re-read each item to see which signoffs
+committed. Replaying a successful entry at its old revision returns 409.</p>
+<p>With disposable PostgreSQL, run
+<code>cargo test --locked -p palisade-server --test tls_compliance authored_replay</code>.
+Through the production TLS listener, the fixture submits a catalogue-flagged proposal and
+an ordinary proposal together. G018 keeps the first held. The second advances with the
+authenticated reviewer's audit. Retrying adds no audit. The fixture also exercises copied
+and stale replay receipts, group and tenant isolation, incomplete evidence and dual approval.</p>
+<p>The explicit per-item advisory confirmation criterion remains open. Current malicious
+classifications in the inbox carry a mandatory catalogue block. Tenant-scoped advisory
+verdicts are still needed to qualify a confirmable item. Bulk signoff ends at review approval.
+The separate draft operation below takes the approved revisions.
+<a href="https://github.com/jusso-dev/palisade/issues/206">Advisory reputation dependency (#206)</a>.</p>
+<h3 id="one-group-draft-from-50-approved-applications-79"><a class="header" href="#one-group-draft-from-50-approved-applications-79">One group draft from 50 approved applications (#79)</a></h3>
+<p>On the PostgreSQL-backed production admin listener, send
+<code>POST /api/v1/groups/{group}/recommendations/drafts</code> with the signed publication's
+<code>base_hash</code> and an <code>items</code> array. Copy <code>id</code>, <code>rule</code> and the <strong>approved</strong> <code>revision</code>
+from each successful signoff. Select 1–500 distinct items. The caller needs
+<code>policy:group_draft:{group}</code> or <code>policy:tenant_draft</code>. The optional <code>source</code> is the
+original single-policy authoring document. Supply it when the signed bundle carries
+a digest of stripped governance metadata. The source must reproduce the signed body.</p>
+<p>The server rechecks each item's scoped signoff against current evidence under the approval
+writer lock, adds its reviewed rules to one next-revision document and commits the
+change, item revisions and apply audits together. The response includes the draft under
+<code>change.document</code>. Retrying the same selection, source and base with the same token
+returns the saved record in any selection order. A policy reader with
+<code>policy:group_read:{group}</code> or <code>policy:tenant_read</code> can retrieve it at
+<code>GET /api/v1/groups/{group}/recommendations/drafts/{id}</code>. An applied review item
+means its rules entered this draft. Signing and deploying a rule change remain separate.</p>
+<p>With <code>PALISADE_TEST_DATABASE_ADMIN_URL</code> pointing at disposable PostgreSQL, run</p>
+<pre><code class="language-sh">cargo test --locked -p palisade-server --test tls_compliance recommendation_draft_from_fifty_approved_applications -- --nocapture
+</code></pre>
+<p>The fixture starts with a signed base, stored application groups, an accepted synthetic
+catalogue and 50 seeded proposal rows. Three enrolled test devices upload synthetic file
+identities, inventory and 300 decisions over mTLS. Each file exceeds the tenant rarity
+threshold. A production group inbox refresh finds 50 distinct applications whose publisher and product match an assessed entry with a
+combined rating of at most 3. The test checks each stored inbox application ID and file
+hash against the proposal manifest. All 50 rule edits, replays and approvals go through
+the operator listener. A separate policy editor assembles the draft. Direct database
+counts give 50 applied application clusters, one change and 50 apply audits. The saved
+document contains the 50 exact reviewed matches. Concurrent retries return the same ID.
+The test checks stale revisions, missing source metadata, changed guardrails, scope
+refusals and rollback on audit failure. The signed base remains at revision 1.</p>
+<p>This qualifies assembly from <strong>existing proposals</strong> with constructed risk assessments.
+Production inbox refresh can project application groups for triage. The fixture supplies
+durable application groups and initial proposal rows separately. The held-out Windows
+capture above has zero execution events and no catalogue assessment for its selected
+50 applications. Live pilot intake, independently assessed customer applications and
+publication of a customer rule change remain unmeasured.</p>
+<h3 id="tenant-file-rarity-in-review-and-triage-76"><a class="header" href="#tenant-file-rarity-in-review-and-triage-76">Tenant file rarity in review and triage (#76)</a></h3>
+<p>An enrolled device contributes one vote per SHA-256 in its last completed inventory.
+Path aliases and batch retries contribute no extra votes. A replacement snapshot takes
+effect when its final batch commits. Across the tenant, zero through two votes are
+rare and exactly one is a singleton. While a device lacks its first complete inventory,
+a flag stays unknown unless the observed count already rules it out.</p>
+<p>Learning closure and daily review persist G013 for rare files even when the group's
+execution thresholds pass. Authored replay binds the flags and the group's pinned
+reference capture to signoff. A complete, agent-collected reference can lower G013 to
+a warning under the default settings. Mandatory blocks retain their severity. Group
+inbox refresh adds 10 priority points if any undecided file is rare and another 5 if
+any is a singleton. Group results expose flags for locally observed hashes and keep
+device details scoped to the group.</p>
+<p>The PostgreSQL-backed TLS tests exercise enrolled inventory uploads, Learning closure,
+authored replay and group inbox refresh. The authored replay fixture seeds the pending
+review and immutable reference capture in PostgreSQL, then assigns the capture and
+changes the rule through the mounted operator routes.</p>
+<h3 id="recommendation-review-acceptance-75"><a class="header" href="#recommendation-review-acceptance-75">Recommendation review acceptance (#75)</a></h3>
+<p>The held-out inventory test above also runs opt-in auto-apply on the 50 reviewed
+recommendations. All 50 hit G013 and G016. Zero items qualify, zero auto
+approvals are recorded and no automatic draft is created. Dismissing a
+recommendation hides its stable key on regeneration. Restoring it returns
+the same review ID with its guardrail hold. Two test reviewers then approve
+each item. Reverting their draft restores the starting coverage over all 653
+files. The serialized document matches byte for byte after accounting for
+the forward revision increment.</p>
+<p>For the positive auto-apply path, the server tests use nine protocol fixture
+events across two devices and three days. The recommender produces three
+hash recommendations. The real guardrail and simulation APIs replay all
+nine events for each proposal. A limit of two creates one draft with two
+items and a pair of attributed approve/apply history entries for each.
+The test exercises the kill switch, a stale daily-budget read and a full-run
+revert. The three evaluator decisions match the starting policy. Serialized
+policy revisions are 2, 3 and 4. Comparing revisions 2 and 4 gives a
+one-field difference in <code>policy.revision</code>.</p>
+<pre><code class="language-sh">cargo test --locked -p palisade-server --lib recommend::
+cargo test --locked -p palisade-server --test enrol inbox_approval_respects_a_file_dismissal
+# With PALISADE_TEST_DATABASE_ADMIN_URL set to a disposable local Postgres 16+:
+cargo test --locked -p palisade-server --test postgres recommendation_review_is_tenant_scoped_and_append_only
+</code></pre>
+<p>The HTTP test places a file dismissal past the first 1,000 review items.
+Both bulk preview and commit refuse the overlapping live proposal until a
+reviewer restores the dismissal. The Postgres test races two automatic changes
+for the last daily slot and verifies the durable count.</p>
+<h4 id="guardrail-qualification"><a class="header" href="#guardrail-qualification">Guardrail qualification</a></h4>
+<p>The server library suite exercises the following inputs. The floor is the
+lowest severity a group can save. <code>floors_cannot_be_lowered_through_settings</code>
+checks all three settings through the setter, JSON reader and stored config
+validator. The authenticated group-profile PUT test pins the expected floor for
+each ID, saves the floors together, checks every lower value returns HTTP 422
+with that guardrail's error, and reads the saved profile back from the store.
+The profile route runs on the development admin listener with an in-memory store
+in this test.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Code</th><th>Floor</th><th>Input that raises the finding</th><th>Input that clears it</th></tr>
+</thead>
+<tbody>
+<tr><td>G001</td><td>Block</td><td>Known writable path, scanner-flagged directory or unproven sighting ACL</td><td>Separate Program Files directory with proven sightings</td></tr>
+<tr><td>G002</td><td>Hold</td><td>Drive root, shallow wildcard, untrusted share or unproven fixed volume</td><td>Deep directory wildcard or explicitly trusted share</td></tr>
+<tr><td>G003</td><td>Block</td><td>Shell or interpreter as parent or grandparent</td><td>Dedicated updater with an exact image name</td></tr>
+<tr><td>G004</td><td>Block</td><td>Filename, unsigned version text or package family alone</td><td>Publisher and product together</td></tr>
+<tr><td>G005</td><td>Hold</td><td>Bare publisher</td><td>Publisher with product, or a broad-trust exception</td></tr>
+<tr><td>G005b</td><td>Block</td><td>Restricted bare publisher, including one also on the broad-trust list</td><td>Same broad-trust publisher before restriction</td></tr>
+<tr><td>G006</td><td>Hold</td><td>Masquerade score of 50 on an additional file matched by a publisher proposal</td><td>Same proposal at 49, or exact hash excluding the flagged file</td></tr>
+<tr><td>G007</td><td>Block</td><td>Proposed hash denied by the current policy</td><td>Current deny names a different hash</td></tr>
+<tr><td>G008</td><td>Warn</td><td>Other product or more additional matches than the limit</td><td>Same product with additional matches exactly at the limit</td></tr>
+<tr><td>G009</td><td>Block</td><td>MD5 or SHA-1 alone</td><td>SHA-256</td></tr>
+<tr><td>G010</td><td>Hold</td><td>Covered file with effective signing-chain revocation or expired leaf lacking an in-period verified timestamp. A configured publisher name also triggers review.</td><td>Expired leaf with an in-period verified timestamp and no effective revocation</td></tr>
+<tr><td>G011</td><td>Block</td><td>Path rule applies to drivers, including an unrestricted object class</td><td>Same path limited to executables</td></tr>
+<tr><td>G012</td><td>Warn</td><td>Global destination with evidence on 2 of 100 devices</td><td>Same evidence on 2 of 10</td></tr>
+<tr><td>G013</td><td>Warn</td><td>Too few observed devices or days, rare file, or incomplete tenant inventory</td><td>Captured evidence, or sufficient observations and common inventory</td></tr>
+<tr><td>G014</td><td>Warn</td><td>Sighting under a build output directory</td><td>Normal Suite install directory</td></tr>
+<tr><td>G015</td><td>Block</td><td>Replay newly allows an outside file or newly blocks an execution</td><td>Exact hash replay stays within the proposal</td></tr>
+<tr><td>G016</td><td>Hold</td><td>Missing, empty or partly unreplayable event window</td><td>Completed, nonempty clean replay</td></tr>
+<tr><td>G017</td><td>Hold</td><td>Priority-review catalogue category or high risk rating</td><td>Low-risk productivity assessment</td></tr>
+<tr><td>G018</td><td>Block</td><td>Known-malicious application or covered catalogue hash</td><td>Benign productivity assessment</td></tr>
+<tr><td>G019</td><td>Hold</td><td>File supported only by imported discovery records</td><td>File with agent evidence</td></tr>
+<tr><td>G020</td><td>Hold</td><td>Imported scan or partial agent baseline</td><td>Complete agent template capture</td></tr>
+<tr><td>G900 (custom)</td><td>Warn</td><td>Matching product condition or catalogue category</td><td>Category predicate with no matching assessment</td></tr>
+</tbody>
+</table>
+</div>
+<p>Recommendation runs and inbox intake call <code>guard::check</code>. Authored rule review
+calls <code>check_rule</code> for rule text and <code>check_evidence</code> during replay. Baseline
+proposals call the shared checker and append G020 for unverified captures.
+See the <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/src/recommend/guard/tests.rs">rule and recommendation fixtures</a>,
+<a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/src/catalogue/tests.rs">G017–G018 catalogue fixtures</a>,
+<a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/src/baseline/tests.rs">G020 baseline route fixtures</a>
+and <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/src/recommend/routes/tests/guardrail_floors.rs">HTTP floor matrix</a>.</p>
+<p>The <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/tests/enrol/signer_evidence.rs">G010 HTTPS test</a>
+uses signed PE fixtures, test code-signing and timestamp roots, and signed CRLs.
+An enrolled device uploads <code>IdentityContent</code> to <code>/v1/repo/identities</code>. The server
+checks the reported content hash against the upload key and stores the record
+for the tenant. Investigation reads the computed <code>signing_state.signer_issue</code>
+for each covered hash. The message identifies the affected file. Checks also
+cover additional files matched by the selected proposal and SHA-2 catalog
+members whose catalog signature received a validity assessment.</p>
+<p>This evidence describes the agent's verification time. Fileid checks the leaf’s
+own validity period, including the accuracy bounds of verified RFC 3161 and
+legacy timestamps. A signer’s claimed signing time cannot excuse expiry.
+An effective certificate revocation takes precedence. An unavailable revocation
+check, a revoked file hash, or a missing legacy field supplies no certificate
+revocation verdict. Catalog lookup’s separate fail-closed <code>signer_revoked</code> flag
+alone cannot establish one either.</p>
+<p>For enrolled inventory discovery and requested recomputation, provision public
+DER certificates and issuer-signed DER CRLs in <code>policy.settings.file_signing</code>.
+Use unwrapped, standard padded base64 for each entry. For example, given
+public fixture files in the current directory, this prints the setting value:</p>
+<pre><code class="language-sh">python3 - &lt;&lt;'PYTHON'
+import base64, json
+from pathlib import Path
+
+def der(name):
+    return base64.b64encode(Path(name).read_bytes()).decode("ascii")
+
+print(json.dumps({"code_roots": [der("root.der")], "tsa_roots": [der("tsa-root.der")],
+                  "crls": [der("crl-leaf-before.der")]}))
+PYTHON
+</code></pre>
+<p>Compile and sign the effective policy for the enrolled tenant and target at a
+higher policy version. The development server's <code>POST /dev/v1/policy</code> accepts
+the complete JSON policy document and performs this step for its development
+group. Each purpose accepts up to eight roots of 16 KiB each, plus up to four
+CRLs of 128 KiB each across the policy. File signatures supply any needed
+intermediates. Invalid base64 or oversized material fails policy validation.
+Malformed certificates or CRLs fail activation and preserve the current policy.
+The format-2 keys are critical. Readers predating them refuse an opted-in
+bundle and keep their current policy. Omitting the setting preserves the
+legacy encoding.</p>
+<p>The <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-agent/src/comms/tests/inventory_signing.rs">enrolled uploader test</a>
+delivers policies over loopback mTLS and inspects the uploaded identity of a
+synthetic timestamped PE. Fileid checks code and TSA chains separately, verifies
+each CRL against its issuer and uses local inputs throughout. Each identity
+uses one active signed revision and must match the requested SHA-256. A new
+revision replaces all three lists. Removing the setting, loading a tolerated
+unsigned policy or recovering to the previous policy supplies no file trust.
+Pending inventory records are reassessed on retry after a trust change.
+Already stored records require a fresh, server-requested assessment.</p>
+<p>Catalog members still depend on <a href="https://github.com/jusso-dev/palisade/issues/51">policy catalog delivery and a validity-checked
+store</a>. This setting carries
+only certificates and CRLs. An unsigned file with no catalog lookup supplies
+no signer finding. The live telemetry identifier also uses empty trust and
+revocation sets.</p>
+<p>The G003 route test uses inert process metadata for both ancestor depths.
+It changes the destination or its blocked list after intake, then verifies
+single and bulk approval refuse the item. A scheduled run persists the block.
+A separate mixed-batch test verifies that an older publisher-labelled rule
+with ancestor trust stays in manual review while an eligible sibling reaches
+the draft. These tests use the in-memory tenant store.</p>
+<p>For proposed ancestor trust, G003 accepts exact names, filename wildcards
+that exclude listed images, and wildcard paths with a fixed executable name.
+Other positive image predicates require a more specific proposal. Ancestor
+hash criteria must use exact SHA-256 values.</p>
+<p>G003 can identify a hash-pinned ancestor by name when the event records its
+image path. A hash alone has no executable name. The approval endpoint checks
+the current rule and stored findings. New process observations enter the
+guardrail evaluation on the next recommendation run. Inbox intake uses the
+destination group's profile. Recommendation runs, investigations and approvals
+check the configured default group's guardrails when the destination is omitted.</p>
+<p>The review library checks authored rule replacements for G003 and clears prior
+approvals. Safe ancestor trust still requires a human approval. Moving an
+approved item reopens review and clears its destination-specific replay. An
+older ancestor proposal with an approved status and no human approval record
+cannot enter a draft. Approval on the authenticated recommendation API requires
+a reviewer identity on the verified token.</p>
+<p>With PostgreSQL configured, the production admin listener exposes
+<code>GET</code> and <code>POST /api/v1/groups/{group}/recommendations/{item}/rules/{rule}</code>.
+GET returns the stored rule and item revision. POST accepts <code>base_revision</code>
+and a replacement inline <code>match</code>. The token supplies the tenant and actor.
+Use <code>recommend:group_read:{group}</code> or <code>recommend:group_write:{group}</code> for one
+group, or <code>recommend:read</code> or <code>recommend:write</code> for the tenant. The writer
+can read before editing. Global destinations require a tenant grant.</p>
+<p>The server validates the proposed rules and runs rule-text guardrails using
+the destination profile. It clears approvals and replay and stores the old and
+proposed matches in the append-only audit under the same transaction. A stale
+revision returns 409. Generated recommendation runs preserve the pending edit.
+The PostgreSQL test <code>authored_match::propose_match_is_scoped_revision_checked_and_atomic</code>
+covers destination settings, scope checks, concurrent submissions and rollback
+when the audit insert fails.</p>
+<p>Read the stored proposal's replay with
+<code>GET /api/v1/groups/{group}/recommendations/{item}/rules/{rule}/replay?revision=N</code>.
+The response identifies the author, revision, proposal hash, signed policy hash,
+group membership, profile and observation window. Completed evaluations include
+an evidence digest, contextual findings and replay counts. PostgreSQL supplies
+these inputs from one repeatable-read snapshot. Each device must have completed
+inventory. Each enabled rule must decide recorded in-scope executions under the
+signed policy and meet the group's device and observation-day thresholds.
+Positive trust alternatives need witnesses from the same matching branch.
+An execution whose object type disagrees with its stored identity blocks review.
+Missing inputs produce a G016 block. Global proposals still need fleet-wide
+evidence. Replay reads leave the item's stored G016 and immutable audit intact.
+A writer can submit the displayed revision and evaluation hash to the sibling
+<code>/approve</code> endpoint. The server replays current inputs under a tenant transaction
+lock shared by evidence writers, then saves the item and attributed audit receipt
+atomically. Each previous signoff must match the current evidence and authored
+body. A block or stale replay leaves the item and audit untouched.</p>
+<p>With disposable PostgreSQL configured, run
+<code>cargo test --locked -p palisade-server --test tls_compliance authored_replay</code>.
+The production TLS test checks the default guardrail thresholds with two enrolled
+devices, a sibling group, simulated and forwarded events, a changed ancestor
+observation, a racing edit and a signed bundle for the wrong destination. It also
+checks approval scopes, author separation, a concurrent membership change, stale
+policy and profile receipts, duplicate retries, two independent reviewers on a
+manual hold and rollback after a failed audit insert.</p>
+<p>The production group Enforce endpoint requires a tenant or destination-group
+publish grant and readiness evidence bound to the signed base. It preserves
+reviewed rules and rejects changes to their matching criteria. The agent's
+<code>pal policy import</code> activates a bundle under its signature, target and rollback
+checks. Governance metadata travels as a digest. Neither path receives new
+rule text for scoped approval. The raw JSON/CBOR publisher is confined to
+the loopback development server. A production writer for general policy imports
+and authored rules, including library fragment resolution, remains open.</p>
+<p>The public inventory leaves positive pilot acceptance open. Measuring it needs
+recorded execution events, group and device membership, observation dates,
+file identities and the policy in force for the same pilot. At least one
+recommendation must qualify with the normal guardrails. To observe a cap,
+the pilot must also contain more eligible items than the configured budget.</p>
+<h4 id="requirement-audit"><a class="header" href="#requirement-audit">Requirement audit</a></h4>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Issue #75 requirement</th><th>Current implementation and remaining work</th></tr>
+</thead>
+<tbody>
+<tr><td>Guardrails at every rule origin</td><td>Recommendation runs, inbox proposals, baseline proposals and scoped authored edits use the server checker. Policy analysis and learning also have their own safety checks. General policy import and consistent qualification across all learning and CLI lint paths remain open.</td></tr>
+<tr><td>G001–G004</td><td>G001 checks known writable paths, supplied scanner directories and sighting ACLs. The MachineKeys directory depends on scanner input. G002 checks wildcard depth, roots, share trust and volume type. G004 checks weak name identities. G003 checks proposed parent and grandparent image names against the group’s configured launcher list and checks recorded ancestor paths at intake. Its severity floor is Block. The proposed trusted-launcher exception registry remains open.</td></tr>
+<tr><td>G005–G010</td><td>G005/G005b support tenant broad-trust and restricted publisher lists. The restricted list defaults to empty. G006 checks masquerade scores. Advisory reputation and the unsigned, single-device unknown-reputation warning remain open. G007 checks policy denies and replay overrides. G008 checks repository over-match. G009 rejects weak hashes. G010 checks verified signer evidence on covered files and reports configured publisher-list matches separately. Enrolled inventory uses the active signed policy’s file-signing roots and CRLs when configured. Catalog-only verification remains open.</td></tr>
+<tr><td>G011–G014 and custom predicates</td><td>Driver path, excessive scope, low evidence and developer artifact checks have fixtures. G013 also accepts administrative assertions. G900 evaluates tenant condition trees and catalogue categories.</td></tr>
+<tr><td>Queue and review</td><td>The development API lists by status and returns history. Inbox supports scoped views, bulk actions with combined replay, identity and allowlist selection. The recommendation queue still needs authenticated administration, group/trust/risk/application/category filters and console views.</td></tr>
+<tr><td>Review actions and history</td><td>Approval, reasoned hold/reject/dismiss, three dismissal scopes, restore and two distinct approvers for a hold have core support. Editing clears approvals. Generated rules have names and review dates. Review-time name/date editing, configured second-approval guard IDs, and policy-editor integration of review history remain open.</td></tr>
+<tr><td>Auto-apply</td><td>Group profiles default to disabled. The scheduled run checks destinations, identity, review holds, risk, replay and rate limits before creating a draft. Tests call <code>run_scheduled_if_due</code> directly. A production scheduler invoking this entry point and digest delivery remain open.</td></tr>
+<tr><td>Transparency</td><td>The server documents IDs, severities and floors and exposes rationales in code. Review history stores the evaluated findings and replay summary. Console explanations and per-rule evaluation history across all origins remain open.</td></tr>
+</tbody>
+</table>
+</div>
+<p>The <a href="https://github.com/jusso-dev/palisade/issues/75#issuecomment-7261711741">owner decision</a>
+retains the strongest identities and the separate publish step. The development
+recommendation run endpoint replays the tenant’s recorded events. The scheduled
+group run invokes opt-in auto-apply.</p>
+<h2 id="recommendation-replay-and-explanations-74"><a class="header" href="#recommendation-replay-and-explanations-74">Recommendation replay and explanations (#74)</a></h2>
+<p><code>cargo test -p palisade-server --lib recommend::routes::tests::every_recommendation</code> exercises the mounted run and investigation routes. A signed executable and an unsigned helper belong to one application. Their proposals newly allow one and two executions respectively. Each carries its own replay, review findings and deterministic explanation. On macOS the suite repeats the default server test inside a sandbox that kills the process on outbound connections. A loopback connection attempt must be killed for the control to pass.</p>
+<p>The enrolment integration suite submits an inventory-only executable over mTLS and investigates it over HTTPS. The investigation records zero replayed events and a G016 hold. A run selecting that file stores the same replay and explanation for review. If the simulator itself fails, the proposal carries the failure in <code>simulation.error</code> and G016 records the reason for manual review.</p>
+<h2 id="windows-execution-and-installer-recommendation-pilot"><a class="header" href="#windows-execution-and-installer-recommendation-pilot">Windows execution and installer recommendation pilot</a></h2>
+<p>The <a href="https://github.com/NextronSystems/evtx-baseline/releases/tag/v0.8.5">Nextron Windows 10 goodware capture</a> includes Sysmon process starts during software installation and ordinary desktop use. The pilot treats the upstream goodware designation as the workload label. It includes every Event ID 1 in the pinned log. Event ID 7 supplies an independent signature label only when the SHA-256 matches and its signature observations agree. Company names, paths and load-event signatures cannot grant Palisade repository trust. The held-out Windows Server inventory above shares zero process-image hashes with this log.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Windows 10 process-start replay</th><th style="text-align: right">Result</th></tr>
+</thead>
+<tbody>
+<tr><td>Observed starts / distinct executable hashes / devices</td><td style="text-align: right">2,215 / 286 / 1</td></tr>
+<tr><td>Starts newly allowed over an empty enforce policy</td><td style="text-align: right">1,967 / 2,215 (88.8%)</td></tr>
+<tr><td>Covered hashes</td><td style="text-align: right">84 / 286</td></tr>
+<tr><td>Starts with a valid-signature label / unsigned label / unknown</td><td style="text-align: right">1,965 / 87 / 163</td></tr>
+<tr><td>Covered starts and files with a valid-signature label</td><td style="text-align: right">1,756 / 1,965 starts and 80 / 253 files</td></tr>
+<tr><td>Publisher+product share of covered signed files</td><td style="text-align: right">0 / 80</td></tr>
+<tr><td>Bare-publisher rules / extra observed files allowed</td><td style="text-align: right">0 / 0</td></tr>
+</tbody>
+</table>
+</div>
+<p>Both the default hash-first preference and the opt-in update-tolerant preference select hashes on this evidence. The 248 missed starts span 202 hashes observed fewer than three times. The project requires a trusted file identity before proposing a publisher rule. Neither the 98% execution target nor the 70% signed-file target is met here. The simulator compares the combined proposed rules with an empty enforce policy. These numbers describe proposed coverage before review.</p>
+<p>Reproduce using Python 3.11 or newer. The projection checks the SHA-256 of the raw log. The Rust test checks the projection digest before replay. No executable from the capture is needed.</p>
+<pre><code class="language-sh">curl -fL https://github.com/NextronSystems/evtx-baseline/releases/download/v0.8.5/win10-client.tgz -o win10-client.tgz
+event_log=$(tar -tzf win10-client.tgz | grep '^Logs_Client/[^/]*-Windows-Sysmon%4Operational\.evtx$')
+tar -xOzf win10-client.tgz "$event_log" &gt; sysmon.evtx
+uv run --no-project --python 3.12 --with evtx==0.15.0 python crates/palisade-server/tests/fixtures/recommend/project_sysmon.py sysmon.evtx &gt; process.jsonl
+PAL_SYSMON_PILOT="$PWD/process.jsonl" cargo test -p palisade-server --lib observed_windows_process_start_coverage -- --ignored
+</code></pre>
+<p>The separate Windows Server inventory contains 624 MSI files among 653 files and records zero executions. Single-file review requests qualified 598 of the 624 for signer plus exact ProductCode. Each proposed rule matched zero additional files across all 653. Thirteen installers had untrusted signatures, eleven lacked a verified database signature, and two lacked installer properties. The positive overmatch test uses the committed MSI fixtures. Two independently signed variants share the same signer and ProductCode, so selecting one also allows the other. The unsigned variant stays blocked. This identity requires manual review.</p>
+<pre><code class="language-sh">PAL_INBOX_PILOT="$PWD/evaluator-inventory.json" cargo test -p palisade-server --lib held_out_native_installer_product_qualification -- --ignored
+cargo test -p palisade-server --lib signed_installer_product_uses_verified_bytes_and_requires_review
+</code></pre>
+<h3 id="paired-public-execution-measurement-74"><a class="header" href="#paired-public-execution-measurement-74">Paired public execution measurement (#74)</a></h3>
+<p>The frozen cohort contains every Event ID 1 in all seven OS-specific Sysmon
+logs from the Nextron v0.8.5 goodware release. Each capture is a separate
+scope. All starts count, including rare and unpaired images. The independent
+signed-file label requires unanimous same-hash signature observations from
+Event ID 7 and the native inventory where available. Missing or conflicting
+observations remain unknown. The three pinned native inventories come from
+the project's development x64 and ARM64 captures and held-out Server 2022
+capture. Repository trust requires a concordant same-SHA-256 fileid record.
+The projection pins source digests and keeps signing labels out of rule input.</p>
+<p>Run the mounted recommendation endpoint at the last observed time in each
+capture, first with its default request and separately with update-tolerant
+preference. Score all starts over an empty enforce policy. Count publisher
+plus product using a separate replay of rules requiring both fields. Report
+its share of distinct covered signed hashes per capture and the number of
+all independently signed hashes. Replay extra inventory executables as
+collateral controls, outside the recommendation input. This retrospective
+measurement scores proposed rules before human review. The AD log contains
+the same short host name before and after domain join and counts as one device.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Seven independent capture scopes</th><th style="text-align: right">Default</th><th style="text-align: right">Update-tolerant</th></tr>
+</thead>
+<tbody>
+<tr><td>Newly allowed benign starts</td><td style="text-align: right">13,879 / 15,092 (91.96%)</td><td style="text-align: right">13,879 / 15,092 (91.96%)</td></tr>
+<tr><td>Signed files covered by any proposal</td><td style="text-align: right">493 / 1,318</td><td style="text-align: right">493 / 1,318</td></tr>
+<tr><td>Publisher+product share of covered signed files</td><td style="text-align: right">0 / 493</td><td style="text-align: right">1 / 493 (0.20%)</td></tr>
+<tr><td>Bare-publisher rules</td><td style="text-align: right">0 / 454</td><td style="text-align: right">0 / 454</td></tr>
+<tr><td>Extra observed hashes matched outside a proposal's subject</td><td style="text-align: right">0</td><td style="text-align: right">0</td></tr>
+<tr><td>Unobserved inventory executables matched</td><td style="text-align: right">0 / 1,418</td><td style="text-align: right">1 / 1,418</td></tr>
+<tr><td>Proposals held for review</td><td style="text-align: right">454 / 454</td><td style="text-align: right">454 / 454</td></tr>
+</tbody>
+</table>
+</div>
+<p>The 98% execution and 70% signed-file targets remain open. File counts in
+the table count a hash once per capture, since each capture generated its
+own rules. The 15,092 starts span 1,259 distinct hashes globally. Five starts
+across three Server captures share one verified image, <code>TextInputHost.exe</code>
+(SHA-256 <code>2492bf020877275d0ebd0c2f3b01c956e3dbcfc739e85410ac0304c1796053c8</code>).
+The AD capture observed it three times and qualified for a publisher+product
+proposal with update-tolerant preference. The other two captures observed
+one start each. Unpaired images retain their hashes, with unknown signer
+facts in the evaluator. The signed-file labels do not estimate how many
+would qualify if the corresponding binaries had been inspected.</p>
+<p>The three archives contain 1,250 distinct inventory hashes. The 993 with
+concordant fileid records include 203 executable hashes. Each capture tests
+those executables outside its observed set, giving 202 or 203 controls.
+The one collateral match was another executable registered to
+<code>MicrosoftWindows.Client.CBS</code>, SHA-256
+<code>69a06b2c7b8de4e247546dfdfb45ed4f9b2051bc8ff842e88ccd972638c76c5a</code>.
+The replay checks the <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/tests/fixtures/recommend/paired-results.jsonl">per-capture counts and matched hashes</a>.
+The original Windows 10 replay and its digest remain independently reproducible.</p>
+<p>Reproduce from the <a href="https://github.com/NextronSystems/evtx-baseline/releases/tag/v0.8.5">upstream goodware release</a>
+and the <a href="https://github.com/jusso-dev/palisade-catalogue/tree/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native">published native observations</a>.
+Run from the repository root in Bash with Python 3.11 or later. Allow about
+8 GiB for the uncompressed event logs. The input directory contains logs and
+JSON only.</p>
+<pre><code class="language-sh">inputs=$(mktemp -d)
+assets=https://api.github.com/repos/NextronSystems/evtx-baseline/releases/assets
+native=https://raw.githubusercontent.com/jusso-dev/palisade-catalogue/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native
+while read -r name asset digest; do
+  curl -fsSL -H 'Accept: application/octet-stream' "$assets/$asset" -o "$inputs/archive.tgz" || exit 1
+  member=$(tar -tzf "$inputs/archive.tgz" | grep -i 'windows-sysmon%4operational\.evtx$')
+  tar -xOzf "$inputs/archive.tgz" "$member" &gt; "$inputs/$name.evtx" || exit 1
+done &lt; crates/palisade-server/tests/fixtures/recommend/paired-archives.tsv
+curl -fsSL "$native/held-out-windows-2022/observations.jsonl.gz" -o "$inputs/native.jsonl.gz"
+for arch in x64 arm64; do
+  curl -fsSL "$native/development/$arch/observations.jsonl.gz" -o "$inputs/$arch.jsonl.gz"
+done
+uv run --no-project --python 3.12 --with evtx==0.15.0 python crates/palisade-server/tests/fixtures/recommend/project_paired.py "$inputs" &gt; "$inputs/paired.json"
+PAL_PAIRED_PILOT="$inputs/paired.json" cargo test --locked -p palisade-server --lib independently_labelled_windows_recommendation_coverage -- --ignored --nocapture
+</code></pre>
+<h3 id="same-host-windows-recommendation-measurements-74"><a class="header" href="#same-host-windows-recommendation-measurements-74">Same-host Windows recommendation measurements (#74)</a></h3>
+<p>A retained ARM64 job recorded 1,000 <code>cmd.exe</code> starts and 1,000 Audit decisions
+with zero ETW losses. The same job timed identity inspection of <code>cmd.exe</code>,
+<code>whoami.exe</code> and <code>where.exe</code>. The log retains timing aggregates and 552 OS
+reference rows. None of those rows names <code>cmd.exe</code>. The log lacks per-start
+hashes and matching trusted fileid records for the storm. Its publisher+product
+share and execution coverage remain unmeasured.
+<a href="https://github.com/jusso-dev/palisade/actions/runs/46892152779/job/143500165696">Native package job</a></p>
+<p>The published Server 2022 inventory supports a separate file investigation.
+For each of its 55 distinct records classified as executables by fileid, the
+test calls <code>recommend_for_item</code> and simulates that file’s chosen rules against
+its independently collected Windows hash, signature and version facts. All
+55 hashes stay in scope. Windows marked 51 signatures valid. The archive
+supplies inventory observations only, so the test creates zero process events.
+<a href="https://github.com/jusso-dev/palisade-catalogue/tree/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native/held-out-windows-2022">Source archive</a></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>File investigations on Server 2022</th><th style="text-align: right">Default</th><th style="text-align: right">Update-tolerant</th></tr>
+</thead>
+<tbody>
+<tr><td>Files matched by their own proposed rules</td><td style="text-align: right">55 / 55</td><td style="text-align: right">52 / 55</td></tr>
+<tr><td>OS-valid signed files matched</td><td style="text-align: right">51 / 51</td><td style="text-align: right">48 / 51</td></tr>
+<tr><td>Publisher+product matches among those signed files</td><td style="text-align: right">0 / 51</td><td style="text-align: right">38 / 48</td></tr>
+</tbody>
+</table>
+</div>
+<p>The three update-tolerant misses each fail one criterion. All three chosen
+rules match their stored fileid facts. Reinspection with <code>pal fileid inspect</code>
+on byte-identical vendor executables reproduced their file-version quads,
+trusted embedded publishers and leaf TBS hashes. The archived collector recorded
+<code>FileVersionInfo.FileVersion</code> (display text) and the single signer selected by
+<code>Get-AuthenticodeSignature</code>. <a href="https://github.com/jusso-dev/palisade/blob/bff4340dd18228556f3eca5b5694ad00e107a8ea/.github/scripts/collect-windows-pilot.ps1#L149-L187">Pinned collector</a></p>
+<ul>
+<li><strong>Firefox</strong> (<code>4ddac0767cb3cf7196d5c3c5fad7fb0a83413453d59ff49a71168311455e1df2</code>).
+The PE fixed file version is <code>160.0.1.575</code>. Its own display string is
+<code>160.0.1</code>, exactly as Windows reported. Policy fills the omitted fourth
+component with zero, so the archived value falls below the observed floor.
+Both sources identify Mozilla Corporation and product Firefox. The file
+is <code>core/firefox.exe</code> inside the <a href="https://archive.mozilla.org/pub/firefox/releases/160.0.1/win64/en-US/Firefox%20Setup%20160.0.1.exe">Mozilla x64 en-US installer</a>.</li>
+<li><strong>SystemSettings.exe</strong> (<code>bbd69b6a26fe46cbc91d3fda18da7fcc09e7cd71b0a066648d1e27e70108031b</code>).
+The executable's fixed version and its own display string both give
+<code>10.0.20348.5622</code>. The accompanying en-US <code>SystemSettings.exe.mui</code>
+(SHA-256 <code>3873c479fb94ce0a7ed37f13120e6c42b1e088c3186d71c982d659447cd70165</code>)
+contains the archived display string <code>10.0.20348.3692 (WinBuild.160101.0800)</code>.
+Windows can combine fixed information from the executable with localized
+strings from its MUI file. Stripping the suffix still leaves revision 3692
+below the floor of 5622. The archive omits the runner's MUI hash.</li>
+<li><strong>ECApp executable</strong> (<code>9e74aca0b905fcc765f9539eb7913556ae4d99bf4d08252c716fa25f18aa107a</code>).
+Fileid selected the valid embedded signer
+(leaf TBS SHA-256 <code>35dd0185d267595760e222c9a32f5be4f650692377c5b5e6cfba8b2b5d4e8bd9</code>).
+Windows reported a valid catalog signer (leaf certificate
+thumbprint <code>667bba1e1f478221aa65de4f75187a751b03a453</code>). Product and version
+match. On the same executable, <code>osslsigncode verify</code> validated the embedded
+signature and, separately, catalog membership and signature with the archived
+leaf thumbprint required. The build 5870 server features
+catalog has SHA-256 <code>d7c56d703ede3b83189643573ead57e26d84ce1c05fac9366179eb5ee037f0d0</code>.
+With that catalog supplied, fileid reported <code>embedded: valid</code>,
+<code>catalog: listed_trusted</code> and selected the embedded signer. PowerShell
+selects the catalog signature when both are present. The archive omits
+the path of the catalog Windows used.</li>
+</ul>
+<p>The two OS samples come from the compressed layers of the Windows Server image
+for the runner’s build, 10.0.20348.5870 x64.
+The base layer contains ECApp under <code>Files/Windows/SystemApps</code> and the MUI
+under <code>Files/Windows/ImmersiveControlPanel/en-US</code>. The update layer contains
+SystemSettings under <code>Files/Windows/ImmersiveControlPanel</code> and the catalog
+under <code>Files/Windows/servicing/Packages</code>. Each executable's flat SHA-256
+matches its inventory row. The source fixture records the exact signer and package
+names, the pinned image manifest, and the Windows documentation for both lookups.
+<a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/tests/fixtures/recommend/windows-2022-sources.json">Source fixture</a></p>
+<p>All three remain misses against the frozen reference. The separate execution
+pilot retains its 15,092 starts and its open 98% execution and 70% signed-file targets.</p>
+<pre><code class="language-sh">curl -fsSLo observations.jsonl.gz https://raw.githubusercontent.com/jusso-dev/palisade-catalogue/91f8a2e9346fc598441bcd33732a12057e877289/pilot/native/held-out-windows-2022/observations.jsonl.gz
+gzip -dc observations.jsonl.gz &gt; observations.jsonl
+PAL_RECOMMEND_INVENTORY="$PWD/observations.jsonl" cargo test --locked -p palisade-server --lib archived_file_investigations_match_native_labels -- --ignored --nocapture
+</code></pre>
+<p>For new process evidence, the existing Windows package job runs the controlled
+workload on non-draft PRs carrying <code>recommend-pilot</code>. On a disposable Windows
+machine with the hosted corpus harness complete, set <code>ARCH</code> to <code>x64</code> or
+<code>arm64</code> and run <code>.github/scripts/hosted-recommend-pilot.ps1</code> from native
+64-bit PowerShell 7. The frozen plan declares 12 training starts, five held-out
+starts (one image unseen in training), and two unlaunched collateral controls.
+The collector keeps all seven files locked against writes and replacement
+across native verification, process creation and fileid inspection. Each
+receipt records the image path from the child’s process handle, PID, creation
+time and independently measured hash. A failed launch invalidates the capture.
+<a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-server/tests/fixtures/recommend/hosted-cohort.json">Frozen cohort</a></p>
+<p>Only training starts and their matching fileid records enter the mounted
+recommendation run route. The policy simulator scores the five later starts
+and both controls using Windows labels. A missing fileid leaves the start
+in the denominator. The report counts unique covered OS-valid signed hashes
+and the subset matched by publisher+product rules alone. A zero denominator
+leaves that share undefined. Proposals are measured before review.</p>
+<p>The collector replays <code>target/vm-results/hosted/recommend-capture.json</code>
+locally. A labelled hosted job also logs the replay input and its digest.
+To recover one architecture, set <code>JOB_ID</code> to its package job ID and run</p>
+<pre><code class="language-sh">gh api --allow-escape-sequences "repos/jusso-dev/palisade/actions/jobs/$JOB_ID/logs" &gt; package.log
+awk 'sub(/^[^ ]+Z recommend-capture: /, "") { sub(/\r$/, ""); print }' package.log &gt; recommend-capture.json
+awk '/^[^ ]+Z recommend-sha256: / { sub(/\r$/, ""); print $NF "  recommend-capture.json" }' package.log &gt; recommend.sha256
+shasum -a 256 -c recommend.sha256 &amp;&amp;
+  PAL_RECOMMEND_CAPTURE="$PWD/recommend-capture.json" cargo test --locked -p palisade-server --lib recommend::routes::tests::hosted::replay_hosted_capture -- --exact --ignored --nocapture
+</code></pre>
+<p>Run the portable calibration with
+<code>cargo test --locked -p palisade-server --lib synthetic_holdout_keeps_unpaired_files_and_counts_collateral -- --ignored</code>.
+Its constructed records check missing identity, unseen-file coverage and a
+collateral match through the same HTTP and policy paths.</p>
+<h3 id="mode-lifecycle-acceptance-69"><a class="header" href="#mode-lifecycle-acceptance-69">Mode lifecycle acceptance (#69)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Criterion</th><th>Reproducible evidence</th></tr>
+</thead>
+<tbody>
+<tr><td>Two-hour signed Learning window expires offline</td><td><code>signed_learning_window_expires_offline_and_reports_on_reconnect</code> enrols over TLS, downloads a device-targeted signed policy over mTLS, then advances the agent's monotonic clock without another check-in. The running mode subsystem queues a Learning-to-Enforce event at the signed deadline, with the original reason, ticket and policy version. Reconnection uploads the start, decision and expiry events and reports partial protection.</td></tr>
+<tr><td>Per-class modes in traces</td><td>The same test runs the agent's file explanation on a PowerShell script and an executable with identical contents after expiry. Both traces identify the installed bundle. The script records the object-type override and an audited outcome. The executable records the device mode and a blocked decision.</td></tr>
+<tr><td>Mandatory blocklist exclusion</td><td>During that window the execution evaluator identifies a file by its actual SHA-256, returns a mandatory deny, skips the learning recorder and emits a would-block observation. The learning set stays empty. This exercises post-launch telemetry.</td></tr>
+<tr><td>Failed readiness gate and human override</td><td><code>readiness_replays_ingested_events_against_the_published_policy</code> posts 16 decisions over mTLS. The saved report requires acknowledgement when the threshold drops to zero. <code>unresolved_triage_and_coverage_gate_enforce_transition</code> verifies that a failed report holds the state machine in Audit until the request has an actor, acknowledgement and nonblank reason. The PostgreSQL test below follows the authenticated group promotion through signature verification, publication, durable audit and device retrieval.</td></tr>
+</tbody>
+</table>
+</div>
+<p>The agent integration test uses the comms suite's certificate-issuing test peer.
+The server suite exercises its own ingest and health routes.
+<code>authenticated_device_health_is_bounded_scrubbed_and_scoped</code> reads the reported mode
+with a scoped admin token. The memory and Postgres receipt tests cover old agents
+and out-of-order check-ins. Existing controller tests cover wall-clock rollback,
+a lost time anchor and offline startup.</p>
+<p>Run the device scenario with
+<code>cargo test --locked -p palisade-agent --lib signed_learning_window_expires_offline_and_reports_on_reconnect</code>.
+Run server route coverage with <code>cargo test --locked -p palisade-server --test enrol</code>.</p>
+<h4 id="authenticated-group-promotion"><a class="header" href="#authenticated-group-promotion">Authenticated group promotion</a></h4>
+<p>With enrolment and PostgreSQL configured, the admin listener accepts
+<code>POST /api/v1/groups/{group}/policy/enforce</code>. The server records the verified token’s
+tenant, creator as actor, and credential ID. Grant <code>policy:group_publish:{group}</code> for one
+group or <code>policy:tenant_publish</code> for all groups in that tenant. The JSON body
+by default contains <code>report_id</code>, <code>base_hash</code> (SHA-256 of the observed bundle payload)
+and the authored Enforce <code>draft</code>. A failed readiness report also requires
+<code>readiness_ack: true</code> and a nonblank <code>reason</code>. The optional <code>ticket</code> is
+recorded with the transition.</p>
+<p>The draft must reproduce the signed single-policy group bundle, including
+metadata and pinned libraries, after restoring its previous mode and revision.
+Only the base mode and its next revision may change. The compiler runs the
+ordinary policy-assistant gate. PostgreSQL commits the signed envelope and
+audit receipt together. The receipt retains its referenced report. Repeating the same request with the same credential
+returns the original receipt even after a subsequent publication.</p>
+<p>With readiness required, the writer consumes an existing signed group policy
+and a stored live-group report. The latest eligible report must still match the group membership,
+policy and bundle bytes. Its observation window must overlap a lookback of the
+same length ending now. Collect a promotion observation with
+<code>POST /api/v1/groups/{group}/readiness/reports?purpose=enforce</code>. Its period and
+daily would-block limit come from the group (defaults 7 days and 2 per device).
+The stored bounds and declared period must agree. Stricter thresholds can qualify.
+Reports missing a required threshold or digest need a fresh observation.
+General-purpose reports still default to 14 days.</p>
+<p>The <code>saved_readiness_uses_scoped_live_inputs_and_durable_triage</code> test in
+<code>tls_compliance</code> collects both windows over authenticated device events,
+changes the group's settings between collection and promotion, and checks
+the gate settings recorded in the promotion receipt.</p>
+<p>Run <code>cargo test --locked -p palisade-server --test tls_compliance optional_group_readiness</code>
+with the same disposable PostgreSQL fixture. It exercises the authenticated
+settings route, migrated and new group defaults, tenant and child isolation,
+settings audit rollback, report-free publication, conflicting retries and a
+publisher queued behind a gate re-enable. The PostgreSQL publication test
+below also replays a receipt and request digest written under the old schema.</p>
+<p>Run <code>cargo test --locked -p palisade-server --test postgres scoped_group_enforcement</code>
+with <code>PALISADE_TEST_DATABASE_ADMIN_URL</code> pointing to disposable PostgreSQL.
+The fixture uses disposable signing keys, seeds a signed Audit policy, runs
+the lookback and submits promotions over HTTPS on the production operator
+route. It checks failed and ready reports, permission and membership changes, stale evidence, competing writers,
+exact retries, rollback after an audit insert fails, and retrieval of the
+committed envelope over mTLS with the device certificate. Replaying a
+mandatory blocklist match against the retrieved policy verifies the deny.
+See <a href="https://github.com/jusso-dev/palisade/issues/69">#69</a> and the
+<a href="https://github.com/jusso-dev/palisade/issues/36">#36 mode decisions</a>.</p>
+<h4 id="end-an-active-signed-learning-window"><a class="header" href="#end-an-active-signed-learning-window">End an active signed Learning window</a></h4>
+<p>On the PostgreSQL-backed admin listener, send <code>POST /api/v1/groups/{group}/policy/learning/end</code>
+with the same group or tenant publication permission as Enforce. Supply the current signed
+bundle’s <code>base_hash</code>, a nonblank <code>reason</code> and an optional <code>ticket</code>. The server removes
+the active Learning time box and signs the next version and policy revision.
+The signed Audit or Enforce base already determines the return mode, so the mode
+machine’s restoration rule requires no readiness report. A fresh promotion from
+Audit to Enforce still uses the readiness-gated route.</p>
+<p>The development learning-window API closes its capture record and builds a
+learning report. Its <code>learning:user_end</code> permission applies when that record
+permits end-user closure. Publishing a signed group version requires the policy
+publication permission.</p>
+<p>The receipt records the original window, both versions and hashes, actor, token ID,
+closure time and reason. An exact retry with the same credential returns that receipt,
+including after a later publication. Devices adopt the change when they receive the
+signed version. Offline devices retain their existing signed deadline. Group initial
+learning and its baseline wait remain independent.</p>
+<p>With <code>PALISADE_TEST_DATABASE_ADMIN_URL</code> set to disposable PostgreSQL, run
+<code>cargo test --locked -p palisade-server --test tls_compliance scoped_learning_end</code>.
+For enrolled adoption, build <code>palisade-agent</code>, set <code>PALISADE_TEST_AGENT</code> to the
+binary’s absolute path, and run
+<code>cargo test --locked -p palisade-server --test tls_compliance foreground_agent_adopts_group_learning_end -- --ignored</code>.
+The foreground host must report Learning on the original version, then Enforce on
+the receipt’s signed hash before the original deadline. The test also reads the
+host’s <code>policy.mode_changed</code> event from authenticated ingest and checks the
+successor version, <code>policy_changed</code> cause and <code>learning_ended</code> flag.</p>
+<h4 id="learned-candidates-at-group-window-end"><a class="header" href="#learned-candidates-at-group-window-end">Learned candidates at group window end</a></h4>
+<p>Operator closure uses the signed base’s <code>mode_options.learning.auto_promote</code>.
+With <code>on_window_end</code>, the server reads authenticated <code>learning.item</code> rows for
+the closing tenant and group. The device must still belong to the group and be
+active. The observation and its first sighting must fall within its current
+membership, after the bundle was generated, and within the window up to closure.
+The item must report <code>learned</code>, the same bundle version in <code>window_revision</code>,
+and the exact bundle digest in <code>policy.hash</code>. Legacy version-only events stay
+in the journal.</p>
+<p>The agent now records the observed bundle hash in <code>learning.item</code> events.
+Process starts, image loads and file writes carry <code>policy.hash</code> and <code>policy.version</code>
+from the same snapshot used for evaluation. Equal version numbers with different
+hashes start distinct recorder windows. Built-in policies have no bundle digest.
+Earlier hashless events cannot be attributed from a later check-in.</p>
+<p>The server rechecks the signed Learning filters and policy denies, then runs
+the destination recommendation guardrails and review intake. The receipt’s
+<code>review_items</code> lists new or refreshed review IDs. Dismissals and reviewer holds
+survive subsequent windows. Missing replay evidence carries its guardrail finding.
+With <code>never</code> or <code>daily</code>, operator closure produces an empty list. The signed
+successor restores the base mode with its existing rules.</p>
+<p>The <code>scoped_learning_end</code> mounted TLS/PostgreSQL test moves an enrolled
+device between groups with equally numbered, differently signed windows. It
+uploads dated, hash-bound, legacy and denied items over mTLS and checks the
+persisted files, audits and receipt. A failed receipt write rolls back the
+publication and review changes. A competing evidence writer or changed review
+revision returns 409 and allows a fresh attempt. The test races reviewer hold
+and dismissal writes against closure, then checks the retry. Concurrent
+identical closures return the same receipt and audit history.</p>
+<p>For offline expiry the stock mode controller stamps the active bundle digest
+and version on <code>policy.mode_changed</code>. Starting with migration 0038, replacing
+a group policy archives its signed envelope. The reconnecting device needs a
+journaled expiry transition, and the original signer must still verify. Ingest checks
+the original target, digest, version, deadline, restored mode, reason and ticket.
+Both the transition and its observations must belong to the same continuous
+membership. Observations start at the latest of enrolment, reassignment, window
+start, bundle generation and publication, and end strictly before the deadline.
+The server rechecks original denies and replays against the current signed head.</p>
+<p><code>learning_expiry_pairs_each_member_and_accepts_late_batches_once</code> exercises
+two enrolled mTLS clients, a replacement deny, a failed audit write and retries.
+A device's proof unlocks its earlier journal rows and later uploads. Only
+members with their own proofs contribute window candidates. The batch,
+expiry proof and resulting review changes commit together.</p>
+<p>Version-only transitions, missing historical envelopes and policies combining
+initial learning with a group window stay journal-only. Both expiry causes
+share a wire value, and observations do not identify which of two overlapping
+windows admitted a file. A conditional trigger cannot disambiguate that mode transition.
+Operator-closed windows use their existing receipt. The opt-in foreground-agent
+closure test also leaves a signed group window installed through its real deadline
+and checks the resulting authenticated expiry proof.</p>
+<h4 id="conditional-learning-observations"><a class="header" href="#conditional-learning-observations">Conditional Learning observations</a></h4>
+<p>Event schema 1.10 adds optional <code>learning.trigger</code>. Upgrade event readers before
+agents. Older journal rows retain their canonical encoding. Each witnessed
+item records the exact kernel timestamp of the first match and its zero-based
+index into the active signed bundle’s ordered trigger list. The device evaluates
+the match with its own resolved paths and user variables. A process-start or
+installer trigger requires an observed start and a verified final image path.
+A path-write trigger comes from a positive kernel write by an identified,
+tracked writer. Opens, renames and unresolved writers cannot attest a write.</p>
+<p>The recorder can vouch for the first match when this agent witnessed a signed
+activation above its previous version floor. Startup, fallback and same-version
+repair cannot establish whether a previous agent already opened the window.
+An event predating activation, an untrusted clock or a match later than the trusted
+processing second cannot supply a dated opening. Repeated matches keep the first
+deadline. Every item carries its own evidence through authenticated upload.</p>
+<p>Closure, offline expiry and Daily review require the opening and both sighting
+times to fit one device membership, the exact signed group digest and version,
+and a continuous Learning interval. A conditional item at the whole-second
+post-trigger deadline is already too late. Missing or conflicting openings,
+an out-of-range trigger index, clock-corrected or aggregated items, and
+observations after receipt stay in the journal. A peer’s trigger cannot
+qualify another device’s file. Operator closure also excludes an opening that
+could belong to initial learning or its baseline wait. Trigger evidence creates
+review proposals only.</p>
+<p>The portable evaluator tests feed process starts, Windows Installer and
+Kernel-File records through the stock evaluator. Mounted PostgreSQL tests
+exercise conditional evidence, expired and conflicting openings, missing
+proof, rollback, retry and late uploads. The foreground test exercises real
+enrolment, signed conditional policy adoption and expiry. On Windows with ETW
+access it starts the system <code>whoami.exe</code> and requires its exact digest in the
+review queue. macOS exercises the authenticated lifecycle and portable
+evaluator separately.</p>
+<h4 id="daily-learning-review"><a class="header" href="#daily-learning-review">Daily learning review</a></h4>
+<p>Migration 0039 adds the time of the last committed Daily pass to each group.
+Configure the worker's tenant list in <code>[enrol].learning_scheduler_tenants</code> (or
+<code>PALISADE_ENROL__LEARNING_SCHEDULER_TENANTS</code>, comma-separated). The worker locks
+the group, rechecks the rolling 24-hour interval and takes the review evidence
+fence. Proposals, audit entries and the group's timestamp commit together.</p>
+<p>Each observation needs a retained signed group bundle with <code>auto_promote: daily</code>.
+The worker checks both journal timestamps against continuous membership,
+publication, bundle validity and any early closure. New journal rows retain the
+authenticated batch receipt time. An observation later than receipt stays
+ineligible on subsequent passes. Older rows use migration time as their latest
+possible receipt because the earlier schema lacked that timestamp. The signed policy must grant
+Learning through the observation, from initial learning, a time box or the base
+mode. A conditional scope also requires the device’s dated trigger. Time
+spent waiting solely for baseline completion still lacks dated completion
+evidence and stays journal-only.</p>
+<p>Daily uses the same review intake as window closure. It checks the original
+policy at observation and the current destination's denies and guardrails.
+Historical observations can arrive after the window ends. Equivalent rules
+keep their IDs and earlier review dates. Reviewer holds and dismissals survive
+later passes. Publishing a rule requires the normal approval path.</p>
+<p>With <code>PALISADE_TEST_DATABASE_ADMIN_URL</code> set to disposable PostgreSQL, run
+<code>cargo test --locked -p palisade-server --test tls_compliance learning_</code>.
+The Daily test starts two mounted workers, uploads evidence over mTLS, stops a
+worker during its audit write, and restarts it against the same database. It
+checks the exact 24-hour boundary, stable proposal IDs, hold and dismissal,
+both signed deny policies, early closure and membership changes. The same
+filter runs the operator-close and device-expiry tests for OnWindowEnd and Never.</p>
+<h4 id="production-decision-replay"><a class="header" href="#production-decision-replay">Production decision replay</a></h4>
+<p>Run <code>cargo test --locked -p palisade-server --test tls_compliance production_event_window</code>
+with <code>PALISADE_TEST_DATABASE_ADMIN_URL</code> pointing to disposable PostgreSQL.
+The test sends duplicate batches concurrently, injects a database write failure,
+then restarts the server and retries over gRPC. It checks both window boundaries,
+group moves, token scope, certificate revocation, unknown signer evidence and
+visibility of completed inventories.</p>
+<h2 id="historical-policy-replay-at-10-million-events"><a class="header" href="#historical-policy-replay-at-10-million-events">Historical policy replay at 10 million events</a></h2>
+<p>Run the opt-in journal benchmark with about 10 GiB free in the temporary directory.</p>
+<pre><code class="language-sh">cargo test --release --locked -p palisade-server --lib replay_ten_million_recorded_events -- --ignored --nocapture
+</code></pre>
+<p>On an 18-core Apple M5 Max with 128 GiB of memory, the fixture wrote 10 million
+synthetic event envelopes for 64 devices in 23.61 seconds (8,051,388,897 bytes).
+Reading the journal and replaying the policies took <strong>89.217 seconds</strong>. The test
+process reached a peak memory footprint of 503.7 MiB. Replay reported 5,000,000
+blocked and 2,500,000 would-block events, with zero recorded-decision mismatches
+and zero unreplayable events. The draft newly allowed 2,500,000 and left
+7,500,000 unchanged. These timings cover journal replay on this host. Live
+readiness requests also construct inbox coverage data, whose memory use is
+outside this measurement. <a href="https://github.com/jusso-dev/palisade/issues/71">Issue #71</a></p>
+<h2 id="offline-event-replay-and-crash-qualification-63-197"><a class="header" href="#offline-event-replay-and-crash-qualification-63-197">Offline event replay and crash qualification (#63, #197)</a></h2>
+<p>The default 512 MiB spool delivered every injected block and audit after seven
+virtual days. With a larger cap, a new block reached the server with more than
+1 GiB of allowed payload waiting. Paced process-kill trials met the 250 ms
+accepted-event loss bound during stalled and retrying uploads. The workstation
+fixture exceeded the 1% Summary target.</p>
+<p>The earlier 160 KiB test uses memory storage and a recording uploader. The
+opt-in trial reopens the real segment files, enrols with a fresh loopback
+development server, replays through the agent's mTLS client, and inspects the
+server's canonical JSON-lines journal in arrival order. SQLite holds native
+Windows event records and bookmarks before handoff. The new block traverses
+that SQLite transaction, journal reopen, projection and sync into the canonical
+segment spool. The bulk workload enters through the ordinary decision pipeline.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Virtual offline period and mode</th><th style="text-align: right">Segment bytes at reconnect</th><th style="text-align: right">Allowed rows delivered</th><th style="text-align: right">Allowed occurrences evicted</th><th style="text-align: right">Block / audit rows delivered</th></tr>
+</thead>
+<tbody>
+<tr><td>Seven days, Complete, 512 MiB</td><td style="text-align: right">506,842,319</td><td style="text-align: right">199,461</td><td style="text-align: right">300,539</td><td style="text-align: right">51 / 50</td></tr>
+<tr><td>72 hours, Complete, 1.5 GiB</td><td style="text-align: right">1,269,754,756</td><td style="text-align: right">500,000</td><td style="text-align: right">0</td><td style="text-align: right">51 / 50</td></tr>
+<tr><td>72 hours, Summary, 1.5 GiB</td><td style="text-align: right">31,188,624</td><td style="text-align: right">6,920</td><td style="text-align: right">0</td><td style="text-align: right">51 / 50</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li>The 512 setting means 536,870,912 bytes with 4,194,304-byte segments. The
+95% soft limit rounds down to 510,027,366 bytes. The highest sample after an
+input was 510,027,356 bytes. The server received 182 loss reports. Their
+classes, counts and sequence ranges reconciled every missing occurrence.</li>
+<li>The larger 1,610,612,736-byte cap permits a retained backlog beyond either
+1 decimal GB or 1 binary GiB. After the first 2,000 bulk acknowledgements,
+1,236,219,829 bytes of allowed event JSON still awaited replay. The new
+SQLite-sourced block arrived before bulk replay resumed. Each class arrived
+in sequence order. The 72-hour Complete journal held 500,101 unique records.</li>
+<li>In every trial the server committed a 50-block batch before the agent
+recorded an acknowledgement. An explicit repeat returned 50 duplicates,
+then normal delivery retried the batch and drained all classes. The server
+journal contained one row per retained device sequence. The spool contained
+zero pending records and zero segment bytes after replay.</li>
+</ul>
+<h3 id="summary-volume"><a class="header" href="#summary-volume">Summary volume</a></h3>
+<p>The baseline comparisons used the same chronological inputs in Complete and Summary
+mode at commit <code>ebe094e7b</code>. The denominator includes every full allowed event,
+with collection throttling disabled and sufficient spool space to avoid eviction. Bytes are
+canonical event JSON, excluding framing, TLS, compression and journal
+newlines. Full first sightings and partial checkpoints count toward Summary.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Input</th><th style="text-align: right">Summary / Complete rows</th><th style="text-align: right">Summary / Complete bytes</th><th style="text-align: right">Row ratio</th><th style="text-align: right">Byte ratio</th></tr>
+</thead>
+<tbody>
+<tr><td>50,000 starts in one workstation day</td><td style="text-align: right">1,774 / 50,000</td><td style="text-align: right">2,018,127 / 45,305,680</td><td style="text-align: right">3.548%</td><td style="text-align: right">4.454%</td></tr>
+<tr><td>500,000 starts across 72 hours</td><td style="text-align: right">6,920 / 500,000</td><td style="text-align: right">30,717,056 / 1,241,174,496</td><td style="text-align: right">1.384%</td><td style="text-align: right">2.475%</td></tr>
+</tbody>
+</table>
+</div>
+<p>The workstation model uses six hot binaries and twenty occasional binaries.
+All 26 first sightings survived. Each partial and final rollup matched the
+count and timestamp endpoints of its tuple's consecutive Complete records.
+Both fixtures met the 95% reduction in #63 by row count and canonical
+bytes. Both exceeded the 1% ceiling in #197. Six hot tuples with a five-minute
+checkpoint can produce 1,728 rows per day before occasional binaries are counted. A 1% row budget allows 500.
+The capacity fixture deliberately repeats long command lines across eight
+binaries to produce a GiB of real payload. It measures storage and replay.
+Both input distributions are synthetic. A captured workstation day would
+provide an independent typical-workload result.</p>
+<h4 id="workstation-upload-bytes"><a class="header" href="#workstation-upload-bytes">Workstation upload bytes</a></h4>
+<p>The workstation fixture sends small batches at the default 30-second cadence.
+At <code>ebe094e7b</code>, 400 online batches carried partial and final rollups, and
+another 20 carried full first sightings. Summary now gives tuples opened
+less than 30 seconds apart common checkpoint and close deadlines, up to
+1,000 new tuples per group. Later tuples in a group can report earlier. Each
+tuple keeps its own exemplar, command-line samples, count and timestamp
+endpoints. The five-minute crash checkpoint still applies. The same day
+then needed 288 batches for rollups and 20 for first sightings.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Volume on the pinned 50,000-launch day</th><th style="text-align: right">Complete bytes</th><th style="text-align: right">Summary before</th><th style="text-align: right">Summary after</th><th style="text-align: right">After / Complete</th></tr>
+</thead>
+<tbody>
+<tr><td>Canonical event JSON</td><td style="text-align: right">45,305,680</td><td style="text-align: right">2,018,127</td><td style="text-align: right">2,018,127</td><td style="text-align: right">4.454%</td></tr>
+<tr><td>Online upload bodies, 30-second cadence</td><td style="text-align: right">5,596,886</td><td style="text-align: right">498,115</td><td style="text-align: right">387,300</td><td style="text-align: right">6.920%</td></tr>
+<tr><td>Backlog upload bodies, default replay budget</td><td style="text-align: right">3,928,239</td><td style="text-align: right">185,618</td><td style="text-align: right">180,178</td><td style="text-align: right">4.587%</td></tr>
+</tbody>
+</table>
+</div>
+<p>The fixture feeds the stored bytes through the normal delivery batcher and
+event upload encoder in both modes. It measures the representation selected
+when the receiver advertises zstd, including the clear-body fallback. At equal
+timestamps the aggregator can emit tuples in different orders, so compressed
+sizes vary slightly between runs. A separate loopback mTLS run sent these batch bodies
+through the agent HTTPS client. The receiver checked the decoded bytes and
+acknowledged every row. Including HTTP/1.1 request headers gave 442,881 /
+6,121,046 bytes online and 180,726 / 3,937,389 bytes on replay. These
+measurements exclude TLS records, handshakes and responses.</p>
+<p>The online Summary bodies spent 368,395 bytes on rollups and 18,905 on full
+first sightings. Re-encoding the same online batch boundaries without the
+process, file and user objects, optional host details and command-line samples
+saved 63,873 bytes in a diagnostic run. On replay, removing just <code>prev_hash</code>
+saved 83,694 bytes, leaving 96,484 bytes against a budget of 39,282.
+The measured production totals include all these fields.</p>
+<p><strong>The 1% criterion remains open.</strong> All 50,000 launches were accounted for in
+26 full first sightings, 1,604 partials and 144 final rollups. Encoding just
+the timestamp, sequence, event ID, type, tenant ID, host ID and previous hash
+for those rows consumed 546,977 canonical bytes. The entire 1% budget is
+453,056 bytes. Meeting that canonical target requires changing how many
+checkpoint rows are published or how they are represented. Any such design
+must still recover exact counts after a crash and retry issued sequences
+byte-for-byte.</p>
+<h4 id="negotiated-summary-batches"><a class="header" href="#negotiated-summary-batches">Negotiated Summary batches</a></h4>
+<p>The merged pipeline design publishes partials every five minutes. Each partial
+therefore keeps its issued sequence in the existing durable spool. After an
+authenticated check-in advertises <code>Palisade-Summary-Format: chain-v1</code>, agents
+can encode Summary batches with a field-presence mask and the raw JSON values.
+A chain link can be inferred only when it matches the preceding record's
+digest in that batch. The receiver reconstructs the canonical body and verifies
+its SHA-256 before ingesting any row. Legacy peers receive the ordinary batch.
+<a href="https://github.com/jusso-dev/palisade/pull/423">Pipeline design (#423)</a></p>
+<p>The same 50,000-launch fixture encoded every batch twice with the production
+body encoders at identical batch boundaries. Both columns include the 26
+full first sightings, 1,604 partials and 144 final summaries. The online
+run sent 308 requests and backlog replay sent three. The totals exclude
+headers, TLS and responses.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Upload body bytes</th><th style="text-align: right">Complete</th><th style="text-align: right">Legacy Summary</th><th style="text-align: right">Negotiated Summary</th><th style="text-align: right">Negotiated / Complete</th></tr>
+</thead>
+<tbody>
+<tr><td>Online, 30-second cadence</td><td style="text-align: right">5,596,886</td><td style="text-align: right">387,151</td><td style="text-align: right">345,401</td><td style="text-align: right">6.171%</td></tr>
+<tr><td>Backlog, default replay budget</td><td style="text-align: right">3,928,239</td><td style="text-align: right">180,173</td><td style="text-align: right">91,595</td><td style="text-align: right">2.332%</td></tr>
+</tbody>
+</table>
+</div>
+<p>Four process exits exercised a synced five-minute checkpoint, issuance before
+acknowledgement, a persisted prefix acknowledgement and retirement. Reopening
+recovered the expected pending sequences and their original canonical bytes.
+A loopback mTLS server stored eight summaries over HTTPS. A gRPC retry of
+the last five returned five duplicates, and a legacy retry of all eight returned
+eight duplicates. The journal retained the eight original events.</p>
+<p>The synthetic day still exceeds the 1% limit in #197 on both delivery paths.
+Canonical Summary volume remains 2,018,127 bytes against 45,305,680 in Complete.
+A captured workstation day remains outstanding.</p>
+<h3 id="process-kill-and-outstanding-evidence"><a class="header" href="#process-kill-and-outstanding-evidence">Process kill and outstanding evidence</a></h3>
+<p>The parent kills a disposable agent worker after a fixed number of successful
+<code>Intake::offer</code> calls, with 4 ms sleeps between offers. It reopens the spool,
+validates the events, and matches individual receipts. The state file records
+the sequence through which the writer synced the segments. A process kill can
+preserve later writes in the OS page cache, so the test also checks receipts
+beyond that checkpoint.</p>
+<p>On <code>ebe094e7b</code>, the worker waited for the transport before draining intake.
+All 125 bulk offers during the stalled upload were missing after termination.
+The oldest was already 726.7 ms old at the kill request. The writer now hands
+one synced batch to a blocking transport task and continues draining both
+intake queues. On reply, the writer acknowledges the handled prefix of that
+batch and checks priority classes again.</p>
+<p>Five repetitions on the same Mac produced the following results. The loss age
+uses process exit as its upper bound. The checkpoint age measures the oldest
+offer beyond the synced head at the kill request.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Upload</th><th style="text-align: right">Process kills</th><th style="text-align: right">Recovered / accepted bulk offers</th><th style="text-align: right">Oldest missing offer</th><th style="text-align: right">Max checkpoint age</th></tr>
+</thead>
+<tbody>
+<tr><td>Offline</td><td style="text-align: right">15</td><td style="text-align: right">1,740 / 1,740</td><td style="text-align: right">No loss</td><td style="text-align: right">191.2 ms</td></tr>
+<tr><td>Stalled</td><td style="text-align: right">5</td><td style="text-align: right">625 / 625</td><td style="text-align: right">No loss</td><td style="text-align: right">74.0 ms</td></tr>
+<tr><td>Retrying</td><td style="text-align: right">5</td><td style="text-align: right">625 / 625</td><td style="text-align: right">No loss</td><td style="text-align: right">83.9 ms</td></tr>
+</tbody>
+</table>
+</div>
+<p>All 50 priority markers survived and were covered by the synced head.
+The retry fixture verifies that the second attempt contains the original
+marker bytes. A separate loopback proxy test fills the bulk queue, witnesses
+one refusal, and admits a priority event. While the proxy withholds its
+response, the writer syncs both accepted priority events, the accepted bulk
+event and a <code>queue_full</code> report. All four replay after restart. The 250 ms
+measurement covers the paced workload on this host. The backlog trials below
+exercise input above the writer's throughput. Stalled local storage remains
+unqualified.</p>
+<p>A five-kill rerun on the combined branch recovered 596 of 598 bulk offers.
+One offline offer and one retrying offer were missing, with loss-age upper
+bounds of 3.9 ms and 5.5 ms respectively. The stalled trial recovered all
+125 offers. The oldest offer beyond the synced head was 189.8 ms old.</p>
+<p>Delivery now syncs issued records before a network call can expose a sequence.
+The regression test discards an acknowledgement and discards every unsynced
+storage byte. On the original code the head disappeared. With the fix, reopen
+returns the exact sequence, chain and bytes for retry.</p>
+<h4 id="abrupt-termination-with-an-intake-backlog"><a class="header" href="#abrupt-termination-with-an-intake-backlog">Abrupt termination with an intake backlog</a></h4>
+<p>On agent base <code>b0d3b7a70</code>, the oldest accepted event missing after a process
+kill was <strong>at least 593.5 ms old</strong>. The 250 ms acceptance criterion fails for
+offers waiting in the default in-memory intake queues. Every spool reopened.</p>
+<p>The parent runs the sustained-load fixture’s loopback mTLS peer. Each child
+enrols, opens a fresh file spool with the <strong>default 512 MiB cap</strong>, and offers
+the same numbered process and security events. The parent records a ten-bit
+acceptance mask and monotonic time interval per ten offers. It kills the writer
+at a fixed offer count. Normal delivery returns validated ACKs. The stalled
+peer validates its first request and withholds the response. Cold reopen uses
+the parent process and fresh spool handles after the writer exits.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Base trial</th><th style="text-align: right">Cut (offers)</th><th style="text-align: right">Refused</th><th style="text-align: right">Unique peer receipts</th><th style="text-align: right">Additional IDs on disk</th><th style="text-align: right">Accepted IDs missing</th><th style="text-align: right">Oldest missing, ms</th></tr>
+</thead>
+<tbody>
+<tr><td>Online, 10,000/s</td><td style="text-align: right">7,930</td><td style="text-align: right">0</td><td style="text-align: right">7,000</td><td style="text-align: right">928</td><td style="text-align: right">2</td><td style="text-align: right">0–7.9</td></tr>
+<tr><td>Online, 10,000/s</td><td style="text-align: right">14,410</td><td style="text-align: right">0</td><td style="text-align: right">14,000</td><td style="text-align: right">410</td><td style="text-align: right">0</td><td style="text-align: right">—</td></tr>
+<tr><td>Stalled, 10,000/s</td><td style="text-align: right">7,930</td><td style="text-align: right">0</td><td style="text-align: right">1</td><td style="text-align: right">7,929</td><td style="text-align: right">0</td><td style="text-align: right">—</td></tr>
+<tr><td>Stalled, 10,000/s</td><td style="text-align: right">14,410</td><td style="text-align: right">0</td><td style="text-align: right">1</td><td style="text-align: right">14,406</td><td style="text-align: right">3</td><td style="text-align: right">0–6.5</td></tr>
+<tr><td>Online, burst</td><td style="text-align: right">73,130</td><td style="text-align: right">10,600</td><td style="text-align: right">16,999</td><td style="text-align: right">1,842</td><td style="text-align: right">43,689</td><td style="text-align: right">342.9–350.4</td></tr>
+<tr><td>Online, burst</td><td style="text-align: right">75,670</td><td style="text-align: right">11,099</td><td style="text-align: right">23,998</td><td style="text-align: right">1,355</td><td style="text-align: right">39,218</td><td style="text-align: right">593.5–600.4</td></tr>
+<tr><td>Stalled, burst</td><td style="text-align: right">73,130</td><td style="text-align: right">10,542</td><td style="text-align: right">1</td><td style="text-align: right">38,841</td><td style="text-align: right">23,746</td><td style="text-align: right">329.4–335.9</td></tr>
+<tr><td>Stalled, burst</td><td style="text-align: right">75,670</td><td style="text-align: right">10,632</td><td style="text-align: right">1</td><td style="text-align: right">55,398</td><td style="text-align: right">9,639</td><td style="text-align: right">574.5–581.7</td></tr>
+</tbody>
+</table>
+</div>
+<p>Burst trials first offer 10,000 events in one second, inject 60,000 unpaced
+offers, then resume ten per millisecond. Each row reconciles all offers.
+Refused IDs come directly from the producer. Peer receipts and reopened
+records together cover every sequence from zero to the recovered head, and
+no informational spool eviction was reported. The remaining IDs had been
+accepted by intake. Neither the peer nor the reopened spool had their data.</p>
+<p>The lower age bound runs from the end of an offer group to the final witness
+on the child clock. The upper bound runs from the start of that group to
+observed child exit, conservatively including the parent-to-child start
+handshake. Printed checkpoint ages also include recovered IDs above the last
+synced head. A process kill can leave unsynced writes in the OS page cache.</p>
+<p>The 500-record sync trigger in #63 was also missing. In a separate test,
+999 informational appends with no intervening tick left zero recoverable
+records on the base when the storage model discarded every unsynced byte.
+The worker now syncs at the 500th unsynced append as well as on its existing
+timed and priority paths. The same test recovers 500 records with a valid
+chain. Queue capacities, upload settings, spool caps and timer retain their
+defaults.</p>
+<p>Two repeats after the change on the Apple M5 Max (macOS 27.2.1 arm64,
+rustc 1.100.0, optimized build) yielded these totals across both delivery
+modes. Other build activity overlapped the measurements.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Workload</th><th style="text-align: right">Kills</th><th style="text-align: right">Offers</th><th style="text-align: right">Refused</th><th style="text-align: right">Peer</th><th style="text-align: right">Additional on disk</th><th style="text-align: right">Accepted missing</th><th style="text-align: right">Largest loss-age upper bound</th></tr>
+</thead>
+<tbody>
+<tr><td>10,000/s</td><td style="text-align: right">8</td><td style="text-align: right">89,360</td><td style="text-align: right">0</td><td style="text-align: right">42,004</td><td style="text-align: right">46,906</td><td style="text-align: right">450</td><td style="text-align: right">24.7 ms</td></tr>
+<tr><td>10,000/s plus burst</td><td style="text-align: right">8</td><td style="text-align: right">595,200</td><td style="text-align: right">84,859</td><td style="text-align: right">64,000</td><td style="text-align: right">81,118</td><td style="text-align: right">365,223</td><td style="text-align: right">619.1 ms</td></tr>
+</tbody>
+</table>
+</div>
+<p>All 16 spools reopened with intact state, zero torn tails, no sequence gaps
+and at most 500 appended records beyond the saved head. The largest
+checkpoint age at 10,000/s was 48.4 ms. Every burst cut lost accepted offers
+already at least 338 ms old. The worst online cut bracketed the age at
+610.1–619.1 ms. More frequent spool sync cannot recover events still waiting
+in RAM. Covering that queue requires a durable handoff at intake that preserves
+capture ownership, filtering, redaction and optional encryption. Producers
+currently receive success as soon as the nonblocking queue accepts the event.</p>
+<p>A separate five-second run of <code>scripts/event-pipeline-load.py --seconds 5</code>
+offered and accepted 50,000 IDs. The peer had 48,999 at cutoff and all
+50,000 after 25.166 seconds of drain and stop. There were no refusals,
+evictions, duplicate receipts or pending records on reopen.</p>
+<p>These trials cover process termination and spool reopen on macOS. Physical
+power loss and native Windows SCM termination remain unmeasured. The simulated
+discard of unsynced bytes exercises the storage contract in isolation.</p>
+<p>Run all eight cuts on macOS or Linux using locked dependencies. The final
+assertion checks the age bound after printing the result of every cut.</p>
+<pre><code class="language-sh">CARGO_PROFILE_RELEASE_LTO=false cargo test --locked --offline --release -j 4 \
+  -p palisade-agent --lib process_kill_under_load -- --ignored --nocapture
+</code></pre>
+<h4 id="can-a-one-batch-intake-queue-meet-the-250-ms-budget"><a class="header" href="#can-a-one-batch-intake-queue-meet-the-250-ms-budget">Can a one-batch intake queue meet the 250 ms budget?</a></h4>
+<p>On <code>7ef7607e7</code>, a local experiment reduced <code>intake::BULK_CAPACITY</code> from
+50,000 to 500, the spool sync batch size. Both builds used the 10,000-slot
+priority queue and the release command above. Each row totals four process
+kills across online and stalled-peer runs.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Workload</th><th style="text-align: right">Bulk slots</th><th style="text-align: right">Offered</th><th style="text-align: right">Refused</th><th style="text-align: right">Unique IDs at peer or on disk</th><th style="text-align: right">Accepted IDs missing</th><th style="text-align: right">Oldest missing, upper bound</th></tr>
+</thead>
+<tbody>
+<tr><td>10,000/s</td><td style="text-align: right">50,000</td><td style="text-align: right">44,680</td><td style="text-align: right">0</td><td style="text-align: right">44,192</td><td style="text-align: right">488</td><td style="text-align: right">23.6 ms</td></tr>
+<tr><td>10,000/s</td><td style="text-align: right">500</td><td style="text-align: right">44,680</td><td style="text-align: right">97</td><td style="text-align: right">44,352</td><td style="text-align: right">231</td><td style="text-align: right">15.0 ms</td></tr>
+<tr><td>10,000/s plus burst</td><td style="text-align: right">50,000</td><td style="text-align: right">297,600</td><td style="text-align: right">41,934</td><td style="text-align: right">76,402</td><td style="text-align: right">179,264</td><td style="text-align: right">603.9 ms</td></tr>
+<tr><td>10,000/s plus burst</td><td style="text-align: right">500</td><td style="text-align: right">297,600</td><td style="text-align: right">240,434</td><td style="text-align: right">57,114</td><td style="text-align: right">52</td><td style="text-align: right">5.4 ms</td></tr>
+</tbody>
+</table>
+</div>
+<p>The smaller queue passed all eight cuts. All 32 burst priority markers were
+accepted and recovered, and persisted loss reports counted all 240,434 burst
+refusals. The smaller queue also left <strong>19,288 fewer unique burst events</strong>
+available at recovery. Both builds passed the five lightly paced offline,
+stalled and retrying cuts, recovering all 598 bulk offers and ten priority
+markers.</p>
+<p>In a separate five-second sustained trial, both producers offered 50,000
+events. The default queue delivered all 50,000. The 500-slot queue delivered
+49,665 and reported 335 refusals. Neither run had duplicates, spool errors
+or pending records on reopen. All five priority markers reached the peer in
+each run, with maximum latencies of 133 ms and 129 ms respectively.</p>
+<p>The local-write trial holds the 5,001st write to the optional JSON-lines
+mirror. The producer keeps offering ten events per millisecond. The parent
+witnesses entry to the write and kills at 10,100 offers. On <code>99e7c8747</code>,
+the spool worker called the sink before append. With default queues, intake
+accepted all 10,100.
+The first 5,000 reached the peer. The other 5,100 were missing, with the
+oldest already 509.3 ms old at the last witness. With 500 bulk slots,
+5,000 IDs survived, 4,598
+were refused and 502 accepted IDs were missing. The oldest missing offer was
+509.0–512.1 ms old. Intake accepted both priority markers. One survived. The
+worker was still in the write when killed, so its in-memory refusal counters
+had produced zero persisted loss reports.</p>
+<p>The optional mirror now writes and flushes on one worker. It accepts up to
+64 queued messages, each record limited to the spool's 1 MiB payload cap.
+Each queued write keeps its redacted canonical bytes and its original sink.
+When the queue fills, <code>PipelineStats::mirror_skipped</code> counts skipped copies.
+Sink I/O errors produce warnings. On shutdown, the worker gets 250 ms to
+drain. A blocked OS call can finish later.</p>
+<p>Two macOS arm64 release runs with the default queues repeated the same cut.
+Each accepted all 10,100 offers, recovered 9,000 IDs at the peer and 1,000
+additional IDs on disk, and missed 100 accepted IDs, including the second
+priority marker. Both spools reopened with intact state, a continuous issued
+sequence and zero torn tails. The oldest missing ID was at most 17.7 ms old
+in the first run and 19.6 ms old in the second. The corresponding upper
+bounds against the saved checkpoint were 67.8 ms and 69.2 ms. This compares
+with 5,100 missing IDs and a 509.0–517.6 ms oldest loss in a repeat on the
+original base. All three runs observed entry to the stalled write.</p>
+<pre><code class="language-sh">CARGO_PROFILE_RELEASE_LTO=false cargo test --locked --offline --release -j 4 \
+  -p palisade-agent --lib process_kill_during_local_write -- --ignored --nocapture
+</code></pre>
+<p>Production retains the 50,000-slot bulk intake queue. A stall in authoritative
+spool I/O can still consume the entire budget before an accepted event becomes
+durable. A burst can also leave accepted events in volatile intake past 250 ms.
+<code>TelemetrySink::offer</code> must return without waiting, and its boolean result
+is the producer's final disposition. A strict age guarantee needs a recoverable
+copy before success, or a source that retains the event until a later durable
+acknowledgement. Any disk handoff must preserve capture ownership, filtering,
+redaction before storage, configured encryption and idempotent replay into the
+acknowledged chain.</p>
+<h4 id="which-producer-owns-a-pending-event"><a class="header" href="#which-producer-owns-a-pending-event">Which producer owns a pending event?</a></h4>
+<p>The service wires the ETW process monitor to <code>EvaluatingSink</code>. One process
+observation can yield a process record and several decision records. Each
+record gets its own <code>Intake::offer</code> result. The monitor counts the combined
+boolean and releases the observation. Retrying the whole observation after
+a partial refusal could duplicate records already accepted. The learning
+recorder also uses queue success to mark a candidate as reported. Policy
+cache and mode transitions emit once and discard the sink result.</p>
+<p>Intake stamps the capture owner and uses separate bounded priority and bulk
+senders. Refusals increment per-class atomics. The spool worker later drains
+those counters into loss reports, applies filtering and redaction, folds or
+forwards admitted events and assigns the canonical sequence on forward.
+A kill loses events still held only in intake and refusal counts still held
+only in memory.</p>
+<p>Windows Event Log subscriptions have a different source contract. The
+native journal commits a protected observation or terminal loss together
+with its bookmark. During delivery it retains prepared canonical bytes
+until the spool handoff settles. That source has a cursor to resume after
+failure. The live ETW monitor, learning recorder and one-shot transition
+sinks have no equivalent replay cursor for the emitted records.</p>
+<p>The crash fixture witnesses every boolean before the kill. After reopening,
+it checks each ID against the peer and the pending spool rows. Outstanding
+means accepted without a peer receipt. It equals the sum of IDs recovered
+only from disk and IDs missing from both. Reopened rows can overlap peer
+receipts when the ACK is outstanding. The fixture counts reopened rows
+covered by the saved sync checkpoint separately. A unique peer receipt
+measures delivery to the test peer. Its ledger survives the writer process.</p>
+<p>The authoritative storage stall pauses the 5,001st segment append immediately
+before the file write. A child witness confirms entry. The producer continues
+to the same paced or burst cutoff. The parent kills the child with the write
+still pending. Run all enrolled crash trials serially with their original age
+and priority checks:</p>
+<pre><code class="language-sh">CARGO_PROFILE_RELEASE_LTO=false cargo test --locked --offline --release -j 4 \
+  -p palisade-agent --lib 'comms::tests::event_load::crash::process_kill_' \
+  -- --ignored --nocapture --test-threads=1
+</code></pre>
+<p>An optimized run on macOS 27.2.1 arm64 (Apple M5 Max, rustc 1.100.0,
+base <code>8a7da06fd</code>) produced the following counts. The online and withheld-ACK
+rows each total two kills. Each other row represents one kill. The paced
+producer targeted 10,000/s and the burst added 60,000 unpaced offers.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Trial</th><th style="text-align: right">Accepted</th><th style="text-align: right">Refused</th><th style="text-align: right">Delivered</th><th style="text-align: right">Outstanding</th><th style="text-align: right">Reopened</th><th style="text-align: right">Disk only</th><th style="text-align: right">Accepted missing</th></tr>
+</thead>
+<tbody>
+<tr><td>Online, paced</td><td style="text-align: right">22,340</td><td style="text-align: right">0</td><td style="text-align: right">21,000</td><td style="text-align: right">1,340</td><td style="text-align: right">1,335</td><td style="text-align: right">1,335</td><td style="text-align: right">5</td></tr>
+<tr><td>Online, burst</td><td style="text-align: right">127,830</td><td style="text-align: right">20,970</td><td style="text-align: right">33,998</td><td style="text-align: right">93,832</td><td style="text-align: right">2,000</td><td style="text-align: right">1,000</td><td style="text-align: right">92,832</td></tr>
+<tr><td>Withheld ACK, paced</td><td style="text-align: right">22,340</td><td style="text-align: right">0</td><td style="text-align: right">2</td><td style="text-align: right">22,338</td><td style="text-align: right">22,337</td><td style="text-align: right">22,335</td><td style="text-align: right">3</td></tr>
+<tr><td>Withheld ACK, burst</td><td style="text-align: right">128,226</td><td style="text-align: right">20,574</td><td style="text-align: right">2</td><td style="text-align: right">128,224</td><td style="text-align: right">49,256</td><td style="text-align: right">49,254</td><td style="text-align: right">78,970</td></tr>
+<tr><td>Stalled mirror, paced</td><td style="text-align: right">10,100</td><td style="text-align: right">0</td><td style="text-align: right">9,000</td><td style="text-align: right">1,100</td><td style="text-align: right">1,000</td><td style="text-align: right">1,000</td><td style="text-align: right">100</td></tr>
+<tr><td>Stalled append, paced</td><td style="text-align: right">10,100</td><td style="text-align: right">0</td><td style="text-align: right">5,000</td><td style="text-align: right">5,100</td><td style="text-align: right">1,000</td><td style="text-align: right">0</td><td style="text-align: right">5,100</td></tr>
+<tr><td>Stalled append, burst</td><td style="text-align: right">55,008</td><td style="text-align: right">20,662</td><td style="text-align: right">5,000</td><td style="text-align: right">50,008</td><td style="text-align: right">1,000</td><td style="text-align: right">0</td><td style="text-align: right">50,008</td></tr>
+</tbody>
+</table>
+</div>
+<p>With the append stalled, both cuts reopened 1,000 checkpointed rows, all
+already at the peer. The oldest missing offer was at least 509 ms old in
+the paced cut and 1,111 ms old in the burst. The longest individual intake
+call took 26.8 µs and 22.9 µs respectively. All priority markers were
+accepted. One of two survived the paced cut and one of eight survived the
+burst. The stalled worker recorded zero of the 20,662 refusals on disk or
+at the peer. The four bursts with a functioning spool reported all 41,544
+refusals and recovered all 32 priority markers. The oldest missing event
+was at least 599 ms old in one online burst. The mirror and the four paced
+online/withheld-ACK cuts met the 250 ms bound.</p>
+<p>For a nonblocking handoff, each source needs a recoverable per-record ID and
+payload (or a replay cursor) before it can release its copy. A pending receipt
+would keep that obligation at the source until the worker acknowledges a
+durable disposition. ETW fan-out needs a disposition for each derived record,
+and learning needs to commit its reported state consistently with that
+disposition. A process-local retry table dies with the writer. A refusal that
+must survive the same crash also needs a recoverable count.</p>
+<p>The alternative is to wait for recoverable capture before returning success
+from the producer. On the same stalled storage, that wait can last for the
+entire stall. Proceeding with nonblocking capture requires choosing who
+owns replay for the live sources during a storage outage. That owner must
+reserve priority capacity, retain the capture identity and apply the storage
+privacy policy. On replay it must settle each ID once across filtering,
+summaries and the canonical spool. The existing boolean API gives no caller
+a way to complete that protocol.</p>
+<h3 id="reproduction"><a class="header" href="#reproduction">Reproduction</a></h3>
+<p>The 2 December 2026 run used an Apple M5 Max with 128 GiB RAM, macOS 27.2.1
+arm64 and rustc 1.100.0. The three trials took 371.99 seconds excluding
+compilation. Seven-day Complete took 142.67 seconds, 72-hour Complete took
+141.97 seconds and 72-hour Summary took 87.15 seconds. Allow 4 GiB of
+temporary fixture space plus the
+Cargo target. Each trial owns its loopback server, credentials, SQLite file,
+spool and server journal and removes them on exit. Run from the workspace root
+with the locked dependencies already cached.</p>
+<pre><code class="language-sh">export CARGO_TARGET_DIR="$PWD/target"
+export CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+cargo build --locked --offline -p palisade-server
+PALISADE_QUALIFICATION_SERVER="$CARGO_TARGET_DIR/debug/palisade-server" \
+  cargo test --locked --offline -p palisade-agent --lib offline_reconnect_at_capacity -- --ignored --nocapture
+cargo test --locked --offline -p palisade-agent --lib process_kill_during_intake -- --ignored --nocapture
+cargo test --locked --offline -p palisade-agent --test event_pipeline_acceptance -- --nocapture
+cargo test --locked --offline -p palisade-agent --lib a_batch_exposed_to_the_server
+cargo clean
+</code></pre>
+<p>Offline duration and replay tokens use virtual time. The fixture advances
+Summary's 250 ms maintenance timer and coalesces Complete's periodic sync
+ticks. The subprocess trial uses real time. The tests exercise the spool limits
+through the Rust API. Physical power interruption, Windows SCM termination,
+live Windows channel capture and a multi-day wall-clock soak still need
+separate runs.</p>
+<h3 id="sustained-online-event-load-63"><a class="header" href="#sustained-online-event-load-63">Sustained online event load (#63)</a></h3>
+<p>Run <code>python3 scripts/event-pipeline-load.py</code> from the workspace checkout on
+macOS or Linux with locked dependencies cached. The runner builds an optimized
+agent library test with four build jobs and LTO disabled. It checks for
+256 MiB free on the temporary volume after compilation and removes its own
+enrolment files and spool on exit. For a shorter comparison use
+<code>python3 scripts/event-pipeline-load.py --seconds 90</code>. This changes only
+the offer window. Use <code>cargo clean</code> after testing.</p>
+<p>The producer offers ten uniquely numbered events per millisecond for 600 real
+seconds. One in every 10,000 is a synthetic <code>agent.tamper</code> priority marker.
+The rest are informational <code>process.created</code> events, forwarded in full.
+Offers use the normal nonblocking intake, disk spool and enrolled
+<code>LiveEventUploader</code>. The fixture caps segments at 128 MiB total and uses the
+default 4 MiB segment size, intake capacities, quotas and delivery settings.
+The existing in-process loopback mTLS peer validates envelopes and sender
+identity before counting a workload ID and constructing its ACK. Its receipt
+ledger has a fixed size. It retains no batch bodies during this test.</p>
+<p>“Offered” counts calls started inside the window. “Accepted” counts successful
+intake calls. Only IDs offered and accepted can count toward delivery. After
+the window, the worker has up to 150 seconds for normal online delivery,
+then stops, drains intake and syncs. The fixture reopens the spool and checks
+unique pending IDs against peer receipts. An accepted ID missing from both
+is counted as lost. A receipt proves the test peer handled the event. The peer
+has no persistent server-side journal. The receiver clock measures priority
+latency from immediately before the producer's call to the first validated
+receipt. Unreceived markers have no latency sample.</p>
+<p>CPU time and peak resident memory cover the test process from startup through
+verification, including the producer, pipeline, TLS peer and drain. CPU percent
+uses one logical CPU as 100%. Build costs are excluded. A passing test checks
+producer rate, readable spool state, unique workload receipts and agreement
+between missing IDs, the agent counter and emitted loss reports. Delivery capacity
+and loss must be read from the measured counts. Graceful recovery after this
+run does not measure a crash under sustained overload.</p>
+<p>The 2 December 2026 trial used agent base <code>b8abc47a8</code>, macOS 27.2.1 arm64,
+Apple M5 Max (18 logical CPUs, 128 GiB RAM), rustc 1.100.0, and two Tokio
+worker threads. The host had no CPU affinity or process memory limit.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Measure</th><th style="text-align: right">Observed</th></tr>
+</thead>
+<tbody>
+<tr><td>Offered / accepted / refused in 600 s</td><td style="text-align: right">6,000,000 / 6,000,000 / 0</td></tr>
+<tr><td>Unoffered / min–max offers per one-second bucket</td><td style="text-align: right">0 / 9,930–10,070</td></tr>
+<tr><td>Unique workload IDs validated at first post-window snapshot</td><td style="text-align: right">852,279</td></tr>
+<tr><td>Last published spool snapshot at cutoff, all classes</td><td style="text-align: right">214,658 pending / 125,146,911 bytes</td></tr>
+<tr><td>Online drain plus graceful stop</td><td style="text-align: right">107.687 s</td></tr>
+<tr><td>Unique workload IDs received after allowing drain</td><td style="text-align: right">1,069,209 (17.82%)</td></tr>
+<tr><td>Duplicate workload receipts / reopened pending records</td><td style="text-align: right">0 / 0</td></tr>
+<tr><td>Accepted workload IDs missing after drain</td><td style="text-align: right">4,930,791 (82.18%)</td></tr>
+<tr><td>Priority markers offered / accepted / received</td><td style="text-align: right">600 / 600 / 600</td></tr>
+<tr><td>Priority offer-to-peer p50 / p95 / p99 / maximum</td><td style="text-align: right">42.761 / 3,082.154 / 4,047.431 / 5,019.721 ms</td></tr>
+<tr><td>Whole-fixture user / system CPU, wall time</td><td style="text-align: right">219.708 / 50.471 / 707.751 s</td></tr>
+<tr><td>Mean CPU / peak RSS</td><td style="text-align: right">38.17% of one CPU / 374,620,160 bytes (357.3 MiB)</td></tr>
+</tbody>
+</table>
+</div>
+<p>Every batch exposed to the peer went through the agent's pre-upload spool
+sync. The 1,069,209 receipts therefore also establish a lower bound on
+workload IDs synced during the trial. The fixture cannot tell which missing
+events were once synced and later evicted. The agent reported zero spool
+errors and 4,957,636 losses across all classes. Its counter includes records
+evicted beyond the last <em>applied</em> ACK. With a batch in flight, the peer can
+receive one of those records. The 26,845 difference was not traced per
+sequence. End-to-end loss above uses direct workload-ID reconciliation.</p>
+<p>This run sustained 10,000 intake accepts/s. The bounded spool and default
+bulk replay budget (2,000/s) did not sustain lossless delivery of that stream.
+The maximum marker latency exceeded five seconds by 19.721 ms. This measures
+offer-to-receipt latency for synthetic security events on this host.</p>
+<h4 id="reconciling-eviction-with-a-transport-reply"><a class="header" href="#reconciling-eviction-with-a-transport-reply">Reconciling eviction with a transport reply</a></h4>
+<p>The spool deletes whole segments to enforce its byte and age limits. Before
+the fix, a segment deleted while a batch was in flight could contribute the
+same sequence to both <code>agent.dropped</code> and the peer's committed receipts.
+The original run retained no per-sequence eviction trace.</p>
+<p>The worker now defers loss reporting for evicted records in its single active
+batch until it receives the reply. The byte cap and victim order still apply
+during the request. A handled prefix settles those evictions, with terminal
+rejections counted by delivery. Evicted records beyond the handled prefix
+retain their original class, reason and sequence. Records still on disk remain
+available for retry.</p>
+<p><code>PipelineStats.lost</code> and <code>agent.dropped</code> count local losses across all classes.
+If the transport loses the reply and the only local copy has been evicted,
+the agent counts that discard once. The peer may have committed it. Exact
+end-to-end loss in that case requires peer receipts. Deferred eviction
+metadata lives in memory until the reply or graceful stop. A process kill can
+interrupt this accounting before a loss report reaches the spool.</p>
+<p>The deterministic <code>eviction_during_committed_upload_reports_only_missing_sequences</code>
+test uses a 12,000-byte spool and a SQLite receipt ledger. It loses a response
+after committing two records, retries their sequence numbers, then commits
+three of four records before applying the retry's ACK. Bulk pressure evicts
+the batch while the ACK is outstanding. The test drains the spool, verifies
+priority delivery and compares both reported losses and the local counter
+with 45 offered events minus unique committed receipts.</p>
+<p>The post-fix run on 2 December 2026 used the same host, 128 MiB cap, workload
+and default 2,000/s bulk replay budget. Other local build and test activity
+overlapped this run. Intake throughput and latency are host observations.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Measure</th><th style="text-align: right">Post-fix result</th></tr>
+</thead>
+<tbody>
+<tr><td>Offered / accepted / refused in 600 s</td><td style="text-align: right">6,000,000 / 5,606,054 / 393,946</td></tr>
+<tr><td>Min–max offers per one-second bucket</td><td style="text-align: right">9,930–10,070</td></tr>
+<tr><td>Unique peer receipts at cutoff / after drain</td><td style="text-align: right">893,219 / 1,111,873</td></tr>
+<tr><td>Last published spool snapshot at cutoff</td><td style="text-align: right">217,244 pending / 126,654,559 bytes</td></tr>
+<tr><td>Online drain plus graceful stop</td><td style="text-align: right">108.672 s</td></tr>
+<tr><td>Duplicate workload receipts / reopened pending / spool errors</td><td style="text-align: right">0 / 0 / 0</td></tr>
+<tr><td>Accepted workload IDs missing after drain</td><td style="text-align: right">4,494,181</td></tr>
+<tr><td>Reported informational events discarded as <code>spool_full</code></td><td style="text-align: right">4,494,181</td></tr>
+<tr><td>All offers missing / agent counter / total in loss reports</td><td style="text-align: right">4,888,127 / 4,888,127 / 4,888,127</td></tr>
+<tr><td>Priority markers offered / accepted / received</td><td style="text-align: right">600 / 600 / 600</td></tr>
+<tr><td>Priority offer-to-peer p50 / p95 / p99 / maximum</td><td style="text-align: right">61.797 / 3,125.587 / 4,080.231 / 5,022.132 ms</td></tr>
+<tr><td>Whole-fixture user / system CPU / wall time</td><td style="text-align: right">195.938 / 57.729 / 708.762 s</td></tr>
+<tr><td>Mean CPU / peak RSS</td><td style="text-align: right">35.79% of one CPU / 379,191,296 bytes</td></tr>
+</tbody>
+</table>
+</div>
+<p>The 393,946 intake refusals plus 4,494,181 informational spool evictions
+account for every missing offered ID. The reporting discrepancy in this run
+was zero. The capped spool still discarded bulk traffic as designed under
+overload. The maximum priority latency exceeded five seconds by 22.132 ms.</p>
+<h4 id="online-bulk-delivery-and-reconnect-replay"><a class="header" href="#online-bulk-delivery-and-reconnect-replay">Online bulk delivery and reconnect replay</a></h4>
+<p>Issue #63 assigns the default 2,000/s budget to offline backlog replay.
+Previously every ordinary bulk ACK spent replay tokens, including first
+delivery on a healthy connection. After its initial burst the limiter capped
+sustained bulk delivery at one fifth of the offered rate. A normal window
+opened every 30 seconds. Evictions could remove all records eligible in
+that window before the next opened. The documented
+six-million-offer baseline averaged 1,489 validated workload receipts/s at
+cutoff.</p>
+<p>The worker now uses the spool head at the first accepted ACK after startup,
+transport failure, server throttle or attachment change as its replay
+boundary. Older bulk records, including records appended while that ACK was
+in flight, consume replay tokens. Newer records are eligible during their
+normal upload window. An unhandled suffix stays on the spool for retry unless
+evicted under the existing cap. Priority selection, server backoff, pre-send
+sync and durable per-class acknowledgement use the same paths as before.</p>
+<p>Two 90-second trials used the shared runner at 10,000 offers/s. A used
+<code>ead1c83a0</code> delivery code. B used the replay boundary. Both accepted all
+900,000 offers and received all 90 priority markers.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Measure</th><th style="text-align: right">A</th><th style="text-align: right">B</th></tr>
+</thead>
+<tbody>
+<tr><td>Unique workload receipts at cutoff</td><td style="text-align: right">92,058</td><td style="text-align: right">428,867</td></tr>
+<tr><td>Unique receipts after drain</td><td style="text-align: right">311,679 (34.63%)</td><td style="text-align: right">648,488 (72.05%)</td></tr>
+<tr><td>Missing IDs / reported informational spool evictions</td><td style="text-align: right">588,321 / 588,321</td><td style="text-align: right">251,512 / 251,512</td></tr>
+<tr><td>Cutoff snapshot, pending / segment bytes</td><td style="text-align: right">218,544 / 126,756,855</td><td style="text-align: right">219,014 / 127,029,306</td></tr>
+<tr><td>Drain and graceful stop</td><td style="text-align: right">109.065 s</td><td style="text-align: right">11.130 s</td></tr>
+<tr><td>Priority offer-to-peer p50 / p95 / maximum</td><td style="text-align: right">62.903 / 4,023.106 / 5,023.414 ms</td><td style="text-align: right">2,015.779 / 4,042.129 / 5,023.898 ms</td></tr>
+<tr><td>Whole-fixture user / system CPU</td><td style="text-align: right">48.440 / 11.244 s</td><td style="text-align: right">17.534 / 8.000 s</td></tr>
+<tr><td>Mean CPU, one logical core = 100%</td><td style="text-align: right">29.90%</td><td style="text-align: right">25.23%</td></tr>
+<tr><td>Peak RSS</td><td style="text-align: right">362,807,296 bytes</td><td style="text-align: right">365,117,440 bytes</td></tr>
+</tbody>
+</table>
+</div>
+<p>Both short trials finished with zero duplicate receipts, reopened records or
+spool errors. Measurements cover the local macOS fixture with an in-process
+mTLS peer and in-memory receipt ledger.</p>
+<p>The subsequent 600-second trial used the same host and release runner as the
+90-second pair. The historical ten-minute baseline above had other local
+build and test activity. CPU figures in both cases include the producer, peer,
+drain and verification.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Measure</th><th style="text-align: right">Online bulk result</th></tr>
+</thead>
+<tbody>
+<tr><td>Offered / accepted / refused</td><td style="text-align: right">6,000,000 / 5,834,951 / 165,049</td></tr>
+<tr><td>Min–max offers per one-second bucket</td><td style="text-align: right">9,704–10,306</td></tr>
+<tr><td>Unique workload receipts at cutoff</td><td style="text-align: right">4,065,610 (6,776/s)</td></tr>
+<tr><td>Cutoff snapshot, pending / segment bytes</td><td style="text-align: right">217,005 / 126,515,257</td></tr>
+<tr><td>Online drain and graceful stop</td><td style="text-align: right">11.764 s</td></tr>
+<tr><td>Unique workload receipts after drain</td><td style="text-align: right">4,283,447 (71.39%)</td></tr>
+<tr><td>Accepted workload missing / reported informational spool evictions</td><td style="text-align: right">1,551,504 / 1,551,504</td></tr>
+<tr><td>Missing offers / agent loss counter / emitted loss total</td><td style="text-align: right">1,716,553 (28.61%) / 1,716,553 / 1,716,553</td></tr>
+<tr><td>Duplicate workload receipts / reopened records / spool errors</td><td style="text-align: right">0 / 0 / 0</td></tr>
+<tr><td>Priority markers offered / accepted / received</td><td style="text-align: right">600 / 600 / 600</td></tr>
+<tr><td>Priority offer-to-peer p50 / p95 / p99 / maximum</td><td style="text-align: right">1,066.975 / 4,065.043 / 4,079.477 / 5,027.882 ms</td></tr>
+<tr><td>Whole-fixture user / system CPU / wall time</td><td style="text-align: right">115.346 / 50.549 / 611.826 s</td></tr>
+<tr><td>Mean CPU / peak RSS</td><td style="text-align: right">27.11% of one logical CPU / 374,882,304 bytes</td></tr>
+</tbody>
+</table>
+</div>
+<p>The default 30-second normal window collects 300,000 offers at this rate.
+Ordinary traffic can occupy 95% of the 128 MiB segment cap. A filesystem
+sample 22 seconds after spool creation found 127,033,897 informational segment
+bytes with sequence zero still present. By 24 seconds the oldest informational
+segment started at sequence 21,867. Bulk eviction had begun before the first
+normal window opened. Intake also saturated during the run. All 165,049
+refusals and 1,551,504 accepted IDs missing after drain appear in the loss
+total. The slowest priority marker took 27.882 ms over five seconds.</p>
+<h4 id="opening-a-bulk-window-when-a-batch-accumulates"><a class="header" href="#opening-a-bulk-window-when-a-batch-accumulates">Opening a bulk window when a batch accumulates</a></h4>
+<p>At <code>e32016043</code>, the configured batch size limited request contents. Only the
+normal timer made bulk records eligible for delivery. The worker now also
+opens a window through the current spool head after <code>batch_events</code> successful
+appends since the last window. This uses the existing append counter, adds
+no timer and leaves smaller bursts on their scheduled cadence. A failed
+upload suspends early windows until an ACK confirms progress. Each window
+uses the same priority selector, replay budget, pre-send sync, single
+in-flight batch and durable ACK path.</p>
+<p>The following consecutive 90-second trials used the same instrumented runner,
+128 MiB cap, 10,000 offers/s, 30-second interval and 2,000/s reconnect budget.
+Both accepted all 900,000 offers, with 10,000 offers in each second. The
+fixture timestamps its first validated bulk workload ID at the peer. At every
+10,000th offer it reads the worker's latest published loss and segment counts.
+Peak sampled bytes include the cutoff snapshot and can miss peaks between samples.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Measure</th><th style="text-align: right">Timer only</th><th style="text-align: right">Timer or full batch</th></tr>
+</thead>
+<tbody>
+<tr><td>First bulk receipt from start of offers</td><td style="text-align: right">30.078 s</td><td style="text-align: right">0.141 s</td></tr>
+<tr><td>First sample with a nonzero loss counter</td><td style="text-align: right">23 s</td><td style="text-align: right">None</td></tr>
+<tr><td>Peak sampled segment bytes</td><td style="text-align: right">127,473,296</td><td style="text-align: right">2,852,450</td></tr>
+<tr><td>Unique workload receipts at cutoff / after drain</td><td style="text-align: right">428,867 / 648,488</td><td style="text-align: right">899,000 / 900,000</td></tr>
+<tr><td>Missing offers / reported informational spool evictions</td><td style="text-align: right">251,512 / 251,512</td><td style="text-align: right">0 / 0</td></tr>
+<tr><td>Cutoff snapshot, pending / segment bytes</td><td style="text-align: right">218,891 / 126,958,115</td><td style="text-align: right">251 / 1,171,030</td></tr>
+<tr><td>Drain and graceful stop</td><td style="text-align: right">11.774 s</td><td style="text-align: right">0.233 s</td></tr>
+<tr><td>Priority markers received / offered</td><td style="text-align: right">90 / 90</td><td style="text-align: right">90 / 90</td></tr>
+<tr><td>Priority offer-to-peer p50 / p95 / maximum</td><td style="text-align: right">2,014.620 / 4,047.344 / 5,022.732 ms</td><td style="text-align: right">44.956 / 59.282 / 123.233 ms</td></tr>
+<tr><td>Whole-fixture user / system CPU</td><td style="text-align: right">18.072 / 8.343 s</td><td style="text-align: right">20.070 / 6.984 s</td></tr>
+<tr><td>Mean CPU / peak RSS</td><td style="text-align: right">25.94% / 362,807,296 bytes</td><td style="text-align: right">29.96% / 362,184,704 bytes</td></tr>
+</tbody>
+</table>
+</div>
+<p>Both runs reconciled missing offers, agent loss counters and emitted loss
+reports exactly. Neither produced duplicate workload receipts, pending
+records on reopen or spool errors.</p>
+<p>The ten-minute repeat kept the same fixture settings. The peer received
+every accepted ID after drain. All remaining losses occurred at intake.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Measure</th><th style="text-align: right">Timer or full batch, 600 s</th></tr>
+</thead>
+<tbody>
+<tr><td>Offered / accepted / refused</td><td style="text-align: right">6,000,000 / 5,849,661 / 150,339</td></tr>
+<tr><td>Min–max offers per one-second bucket</td><td style="text-align: right">10,000–10,000</td></tr>
+<tr><td>First bulk receipt / first sample with a nonzero loss counter</td><td style="text-align: right">147 ms / 72 s</td></tr>
+<tr><td>Unique workload receipts at cutoff / after drain</td><td style="text-align: right">5,848,654 / 5,849,661</td></tr>
+<tr><td>Cutoff snapshot, pending / segment bytes</td><td style="text-align: right">1 / 2,688,223</td></tr>
+<tr><td>Peak sampled segment bytes / drain and graceful stop</td><td style="text-align: right">4,694,336 / 0.410 s</td></tr>
+<tr><td>Accepted IDs missing / reported informational spool evictions</td><td style="text-align: right">0 / 0</td></tr>
+<tr><td>Missing offers / agent counter / emitted loss total</td><td style="text-align: right">150,339 / 150,339 / 150,339</td></tr>
+<tr><td>Duplicate workload receipts / reopened records / spool errors</td><td style="text-align: right">0 / 0 / 0</td></tr>
+<tr><td>Priority markers offered / accepted / received</td><td style="text-align: right">600 / 600 / 600</td></tr>
+<tr><td>Priority offer-to-peer p50 / p95 / p99 / maximum</td><td style="text-align: right">40.266 / 110.963 / 1,588.827 / 4,285.613 ms</td></tr>
+<tr><td>Whole-fixture user / system CPU / wall time</td><td style="text-align: right">137.350 / 47.001 / 600.472 s</td></tr>
+<tr><td>Mean CPU / peak RSS</td><td style="text-align: right">30.70% of one logical CPU / 377,585,664 bytes</td></tr>
+</tbody>
+</table>
+</div>
+<p>Against the preceding six-million-offer trial, accepted IDs missing after
+drain fell from 1,551,504 to zero. Total offer loss fell from 28.61% to
+2.51%. The 128 MiB cap still applied. This measures local delivery to the
+in-process mTLS peer. The cutoff receipt count and periodically published
+spool snapshot are separate observations.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/testing.md"><code>docs/testing.md</code></a> on GitHub.</small></p>
 

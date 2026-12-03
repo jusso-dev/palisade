@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["USAGE"],"enum":["CliError","Mode"],"fn":["parse"],"struct":["Args"]};
+window.SIDEBAR_ITEMS = {"constant":["USAGE"],"enum":["CliError","Mode"],"fn":["parse"],"struct":["Args","EnrolCliArgs"]};

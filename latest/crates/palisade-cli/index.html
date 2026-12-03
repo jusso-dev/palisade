@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-5120532b.js"></script>
+        <script src="../../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -192,6 +192,17 @@
 manifests (<a href="https://github.com/jusso-dev/palisade/issues/226">#226</a>). The policy-as-code
 and administration commands are tracked in
 <a href="https://github.com/jusso-dev/palisade/issues/15">#15</a>.</p>
+<h2 id="live-agent-diagnostics"><a class="header" href="#live-agent-diagnostics">Live agent diagnostics</a></h2>
+<p>On Windows, run <code>pal agent status [--json]</code> for the live service state. An
+elevated administrator or LocalSystem can run the installed
+<code>pal agent subsystems [--json]</code> for the current subsystem names, checks and
+restart counts. A successful read returns 0, including a report of a degraded
+service. A failed or denied read returns 1 and writes its error to stderr.</p>
+<p>The client verifies the service and CLI signatures, the SCM process and the
+owner of the connected pipe before sending a request. Unsigned development
+installs and offline devices can use <code>pal agent health [--json]</code> or
+<code>palisade-agent --status [--json]</code> to read the latest saved health snapshot
+with its existing health exit code.</p>
 <h2 id="commands"><a class="header" href="#commands">Commands</a></h2>
 <pre><code class="language-text">pal fileid inspect &lt;path|dir&gt; | --paths-from &lt;list&gt;
                               [--tiers all|t0..t5] [--json|--yaml|--table] [--recursive]
@@ -205,23 +216,42 @@ pal inbox --token-file &lt;file&gt; coverage [--tenant]
 pal inbox --token-file &lt;file&gt; trend [--tenant]
 pal inbox --token-file &lt;file&gt; show &lt;item-uuid&gt;
 pal inbox --token-file &lt;file&gt; act --bulk-file &lt;actions.json&gt;
+pal verify &lt;release.msi&gt; --key &lt;update-signing.pem&gt;... [--threshold N]
+                         --bundle &lt;attestations.jsonl&gt; --trusted-root &lt;trusted-root.jsonl&gt; [--json]
 pal update keygen  --private &lt;file&gt; --public &lt;file.pem&gt;
 pal update sign    &lt;dir&gt; --version &lt;v&gt; --manifest-version &lt;n&gt; [--expires-days 7]
                          [--channel stable|lts|preview] [--min-from-version &lt;v&gt;]
                          [--requires-reboot] [--release-notes-url &lt;https url&gt;]
 pal update verify  &lt;manifest.json&gt;... --key &lt;update-signing.pem&gt;... [--threshold N] [--require-all]
+pal pki root init  --out-dir &lt;dir&gt; --passphrase-file &lt;file|-&gt; [--name &lt;cn&gt;] [--valid-days 3650]
+pal pki root sign-intermediate --root-key &lt;file.plsk&gt; --root-cert &lt;cert&gt; --root-passphrase-file &lt;file|-&gt;
+                               --out-dir &lt;dir&gt; (--subject-public-key &lt;pub&gt; | --issuing-passphrase-file &lt;file|-&gt;)
+pal pki root sign-trustset --signer-key &lt;file.plsk&gt;... --passphrase-file &lt;file|-&gt;... --trust-version &lt;n&gt;
+                           --out &lt;trust-set.bin&gt; [--server-pin &lt;pin|cert&gt;]... [--policy-key &lt;pub&gt;]...
+                           [--retiring-policy-key &lt;pub&gt;]... [--unlock-key &lt;pub&gt;]... [--retiring-unlock-key &lt;pub&gt;]...
+pal pki keygen     --purpose &lt;issuing-ca|trust-set|policy-signing|unlock-token&gt; [--algorithm ecdsa-p384-sha384|ed25519]
+                   --passphrase-file &lt;file|-&gt; --out-key &lt;file.plsk&gt; --out-public &lt;file.pem&gt;
+pal pki emergency-rotate --scope issuing,policy,unlock --root-key &lt;file.plsk&gt; --root-cert &lt;cert&gt;
+                         --root-passphrase-file &lt;file|-&gt; --out-dir &lt;dir&gt; [--previous-trust-set &lt;bin&gt;]
+                         [--compromised-issuing-cert &lt;cert&gt;]
 </code></pre>
+<p><code>pal verify</code> checks a release MSI, signed update manifest, provenance and CycloneDX SBOM
+offline. For required files and trust anchors see <a href="../../docs/releasing.html#offline-verification-of-a-release-msi">Verifying a download</a>.</p>
 <p><code>pal inbox</code> uses the admin HTTPS listener and the system <code>curl</code>. The development server
 writes <code>inbox-admin.token</code> and <code>root.crt</code> in its state directory. Use both files for a local
 session. List and show require <code>inbox:read</code>. Actions require <code>inbox:write</code>. For example,
 an assignment file contains <code>{"items":["&lt;item-uuid&gt;"],"action":{"type":"assign","to":"operator"}}</code>.
 The command prints JSON for each batch and exits with a failure if any item failed.</p>
 <p>Use <code>list --view device --filter kind=would_block --status open</code> to see which devices have open would-block items. The <code>groups</code> object maps observed values to item IDs in priority order. <code>unreported</code> contains IDs with no observed value. Application, file, publisher and user views are also available. Use <code>--save-view &lt;new.json&gt;</code> and <code>--view-file &lt;saved.json&gt;</code> to save and reuse filters.
-Supported filters are <code>group</code>, <code>kind</code>, <code>status</code>, <code>signed</code> (all files have a trusted publisher), <code>reputation</code>, <code>category</code>, <code>location</code>, <code>since</code> and <code>until</code> (UTC timestamps overlapping the observed range), <code>hash</code>, <code>publisher</code>, <code>device</code> and <code>user</code>. The <code>not_learned</code> and <code>held_recommendation</code> kind filters include related files within existing application rows. The <code>linked</code> field carries their hashes, held review IDs and related end-user request IDs. Missing reputation evidence yields <code>unknown</code>. The default bulk selection omits known-malicious items.</p>
+Supported filters are <code>group</code>, <code>kind</code>, <code>status</code>, <code>signed</code>, <code>reputation</code>, <code>category</code>, <code>location</code>, <code>since</code> and <code>until</code> (UTC timestamps overlapping the observed range), <code>hash</code>, <code>publisher</code>, <code>device</code> and <code>user</code>. The <code>not_learned</code> and <code>held_recommendation</code> kind filters include related files within existing application rows. The <code>linked</code> field carries their hashes, held review IDs and related end-user request IDs. Missing reputation evidence yields <code>unknown</code>. The default bulk selection omits known-malicious items.</p>
+<p>Use <code>--filter signed=true</code> when every observed member must carry an embedded signature or be
+listed in a signing catalog. Untrusted signatures count. Use <code>--filter signed=false</code> to find
+applications with at least one confirmed unsigned member, including mixed applications. A row
+with unknown evidence and no confirmed unsigned member appears only when you omit this filter.</p>
 <p>Set <code>"preview": true</code> in an action file to preview per-item results without saving decisions. Approve and deny previews include a combined policy replay over group events.</p>
 <p>Use <code>{"type":"request_file","max_bytes":1048576}</code> with a reason to request the single undecided file on each selected item. For multi-file items, select the <code>sha256</code>. Optionally supply an observed <code>device</code> ID. The repository command goes to an enrolled device in the group and the agent enforces its own file-collection policy. The preview shows the proposed request. Repeating an in-flight request preserves its ID and any uploaded bytes.</p>
 <p>Rows expose file sightings, decisions, learning, approval requests, held reviews and catalogue matches as their evidence supports them. Use <code>--filter source=learning</code> or <code>--filter server_device=true</code> to narrow a view.</p>
-<p>An approve action accepts an optional <code>identity</code> of <code>hash</code> or <code>publisher_product</code>. Supply an existing allowlist UUID in <code>allowlist</code> to place the proposed rules there. Preview, guardrail simulation and review use that same destination. For ignore actions, supply a reason. Omit <code>until</code> to ignore until an observed change, or also set <code>reopen_on_change: false</code> to ignore indefinitely. Ignored applications still count as unmanaged.</p>
+<p>An approve action accepts an optional <code>identity</code> of <code>hash</code>, <code>publisher_product</code>, or <code>installer_product</code>. An installer product requires a trusted signer and an exact ProductCode from its signature-verified database. Supply an existing allowlist UUID in <code>allowlist</code> to place the proposed rules there. Preview, guardrail simulation and review use that same destination. For ignore actions, supply a reason. Omit <code>until</code> to ignore until an observed change, or also set <code>reopen_on_change: false</code> to ignore indefinitely. Ignored applications still count as unmanaged.</p>
 <p><code>pal update</code> writes, signs and checks the signed update manifests of a release, one per
 architecture (<code>palisade-&lt;version&gt;-&lt;x64|arm64&gt;-update.json</code>), in the
 <code>palisade_proto::update::SignedManifest</code> format the agent's self-update reads
@@ -248,7 +278,11 @@ timestamping authorities; <code>--anchor-dir</code> adds every certificate file 
 a folder. <code>--well-known-root</code> names an OS root by its
 TBS hash; protected binaries such as interpreters are expected to chain
 to one. <code>--catroot</code> loads every <code>*.cat</code> under a directory (such as the OS
-catalog root) and looks files up in it. Revocation is not fetched
+catalog root) and looks files up in it. On Windows, <code>inspect</code> with no anchors
+or catalog directory asks the system catalog database for the opened file's
+SHA-256 and SHA-1 candidates. It checks a catalog's signature and its member
+digest before reporting the signer. Granting trust still requires an anchor.
+Revocation is not fetched
 (offline).</li>
 <li><code>inspect --paths-from &lt;list&gt;</code> inspects every file named in a text file,
 one path per line, loading the trust anchors and catalogs once; output is
@@ -290,10 +324,25 @@ that parses it back in the tests.</p>
 environment for the path variables and the protected binaries' expected
 locations. Commands that talk to a local agent will be Windows only.</p>
 <h2 id="feature-flags"><a class="header" href="#feature-flags">Feature flags</a></h2>
-<p>None yet.</p>
+<ul>
+<li><code>pkcs11</code> enables an HSM-held root key for <code>pal pki root sign-intermediate</code>.
+Select the key with <code>--pkcs11-module &lt;absolute-path&gt; --pkcs11-slot &lt;decimal-id&gt; --pkcs11-device-label &lt;token-label&gt; --pkcs11-label &lt;object-label&gt; [--pkcs11-id &lt;hex&gt;]</code>
+and supply the user PIN through <code>--root-passphrase-file &lt;file|-&gt;</code>. The root
+certificate must match the selected key. The feature is off by default.</li>
+</ul>
 <h2 id="stability"><a class="header" href="#stability">Stability</a></h2>
 <p>Unstable and not published. Anything may change. The JSON form of
 <code>inspect</code> follows the <code>fileid.v1</code> evolution rules: fields are only added.</p>
+<h2 id="offline-discovery"><a class="header" href="#offline-discovery">Offline discovery</a></h2>
+<p><code>pal scan C:\Apps --out image.palscan</code> writes a zstd-compressed inventory signed
+with a fresh Ed25519 key generated in memory. It prints the archive SHA-256 and
+the public key's SHA-256 fingerprint on standard error. Carry the fingerprint
+separately when verifying the handoff. An output path ending in <code>.json</code> or the
+default standard output writes the existing inventory JSON.</p>
+<p>Upload the archive as the body of <code>POST /dev/v1/baselines/import?name=image&amp;scan_key_sha256=&lt;pin&gt;</code>
+or <code>POST /dev/v1/discovery/imports?source=offline_scan&amp;file_name=image.palscan&amp;scan_key_sha256=&lt;pin&gt;</code>.
+Both routes reject an unsigned scan or a different key when pinned. Imported
+identities keep offline confidence and require manual review.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-cli/README.md"><code>crates/palisade-cli/README.md</code></a> on GitHub.</small></p>
 

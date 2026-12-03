@@ -36,10 +36,10 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../../../../../toc-5120532b.js"></script>
+        <script src="../../../../../../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -201,12 +201,15 @@ process that ran or loaded it <code>super::Event::process</code> and the user
 <tbody>
 <tr><td><code>ancestry</code></td><td>array of string</td><td>no</td><td></td><td>at most 8 items</td><td>1.5.0</td><td>The image paths of the processes above it, nearest first, at most 8.</td></tr>
 <tr><td><code>count</code></td><td>integer</td><td>yes</td><td></td><td>at least 1; format <code>uint64</code></td><td>1.5.0</td><td>How many times it was seen in this window, at least 1.</td></tr>
+<tr><td><code>denied_location_exception</code></td><td><a href="types.html#token"><code>Token</code></a></td><td>no</td><td></td><td></td><td>1.9.0</td><td>Non-<code>None</code> when a file in a denied location was exempted for learning strictly as hash or publisher (<code>catalogue_entry</code> or <code>trusted_publisher</code>) and flagged for review (#70, #78). Since 1.9.</td></tr>
 <tr><td><code>first_seen</code></td><td><a href="types.html#timestamp"><code>Timestamp</code></a></td><td>yes</td><td></td><td></td><td>1.5.0</td><td>When it was first seen in this window.</td></tr>
 <tr><td><code>learn_as</code></td><td><a href="types.html#token"><code>Token</code></a></td><td>no</td><td></td><td></td><td>1.5.0</td><td>How it may be allowed when learned: <code>path_publisher_or_hash</code> or <code>hash_or_publisher</code>.</td></tr>
 <tr><td><code>location</code></td><td><a href="types.html#token"><code>Token</code></a></td><td>yes</td><td></td><td></td><td>1.5.0</td><td>Where it was, for learning: <code>protected</code>, <code>protected_writable</code>, <code>per_user_programs</code>, <code>other</code>, <code>denied_*</code> or <code>unknown</code>.</td></tr>
 <tr><td><code>reason</code></td><td><a href="types.html#token"><code>Token</code></a></td><td>no</td><td></td><td></td><td>1.5.0</td><td>Why it was not learned: <code>denied_location</code>, <code>unknown_location</code>, <code>no_identity</code> or <code>over_limit</code>.</td></tr>
 <tr><td><code>status</code></td><td><a href="types.html#learningstatus"><code>LearningStatus</code></a></td><td>yes</td><td></td><td></td><td>1.5.0</td><td>Learned or not.</td></tr>
+<tr><td><code>trigger</code></td><td><a href="learning-trigger-evidence.html"><code>LearningTriggerEvidence</code></a></td><td>no</td><td></td><td></td><td>1.10.0</td><td>First witnessed trigger for this signed bundle on this device. Since 1.10.</td></tr>
 <tr><td><code>window_revision</code></td><td>integer</td><td>no</td><td></td><td>at least 0; format <code>uint64</code></td><td>1.5.0</td><td>The policy revision whose learning window it was seen in.</td></tr>
+<tr><td><code>written_by_window_process</code></td><td>constant</td><td>no</td><td></td><td>always <code>true</code></td><td>1.9.0</td><td>True when the file was captured as written by a scoped window or installer process tree rather than observed executing (#70). Since 1.9.</td></tr>
 </tbody>
 </table>
 </div>
@@ -218,7 +221,7 @@ process that ran or loaded it <code>super::Event::process</code> and the user
 
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
-                            <a rel="prev" href="../../../../../../docs/book/src/reference/generated/events/identity.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                            <a rel="prev" href="../../../../../../docs/book/src/reference/generated/events/learning-trigger-evidence.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
@@ -232,7 +235,7 @@ process that ran or loaded it <code>super::Event::process</code> and the user
             </div>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
-                    <a rel="prev" href="../../../../../../docs/book/src/reference/generated/events/identity.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                    <a rel="prev" href="../../../../../../docs/book/src/reference/generated/events/learning-trigger-evidence.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_GRANT_BYTES","PATH_RECOVERY_GRANT"],"enum":["RecoveryError"],"fn":["rollout_transaction","sign","verify","verify_grant"],"struct":["RecoveryRelease","RecoveryScope","VerifiedRecoveryGrant"]};

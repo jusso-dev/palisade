@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CONTROLLED_FILE_TYPES"],"enum":["LocationKind","MatrixCellStatus","MatrixProfile"],"fn":["default_matrix_locations","discover_writable_paths","expected_outcome_for_cell","payload_path_for_cell","run_matrix"],"struct":["ControlledFileType","MatrixCellResult","MatrixLocation","MatrixReport","MatrixRunOptions"]};

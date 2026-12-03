@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MAX_WAIT"],"struct":["BudgetThrottle","Meter","Metered","SharedDecision","ThreadSleeper"],"trait":["Sleeper"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_WAIT"],"enum":["VolumeId"],"struct":["BudgetThrottle","Meter","Metered","SharedDecision","ThreadSleeper","VolumeIoQueues","VolumeIoStats"],"trait":["Sleeper"]};

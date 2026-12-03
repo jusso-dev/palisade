@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["BatchRefusal","Stored"],"fn":["ingest"],"struct":["MemoryEvents"],"trait":["EventStore"]};
+window.SIDEBAR_ITEMS = {"enum":["BatchRefusal","ChainAnomaly","Stored"],"fn":["ingest","verify_device_chain"],"struct":["ChainReport","MemoryEvents"],"trait":["EventStore"]};

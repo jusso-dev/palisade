@@ -36,10 +36,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-390d9309.js";
+            window.path_to_searchindex_js = "../../searchindex-bc3b9f48.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-5120532b.js"></script>
+        <script src="../../toc-5ecbacf4.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -363,9 +363,66 @@ pass it in <code>palisade-core</code>'s tests, and the agent's real implementati
 <code>crates/palisade-agent/tests/platform.rs</code>, on every CI runner, Windows included. If you change a
 mock, change the contract with it, so mocks and real behaviour cannot drift apart.</p>
 <h2 id="the-vm-test-harness"><a class="header" href="#the-vm-test-harness">The VM test harness</a></h2>
-<p>End-to-end tests on real Windows run in VMs. The harness, and how to drive it from a Linux host,
-is <a href="https://github.com/jusso-dev/palisade/issues/26">#26</a> (milestone M1). It is not built yet; this
-section will describe it when it lands.</p>
+<p>End-to-end tests on real Windows run in disposable VMs managed by <code>crates/palisade-vmtest</code> and
+driven through <code>cargo xtask vm</code> (<a href="https://github.com/jusso-dev/palisade/issues/26">#26</a>, see also
+<a href="../testing.html#windows-integration-harness">testing.md</a>). From a Linux or Unix host you can run the
+full image builder, declarative scenario runner, and Essential Eight execution matrix without a
+Windows workstation.</p>
+<h3 id="prerequisites-on-linux-and-unix-hosts"><a class="header" href="#prerequisites-on-linux-and-unix-hosts">Prerequisites on Linux and Unix hosts</a></h3>
+<ul>
+<li><strong>Linux x64 / ARM64 (QEMU/KVM):</strong> install QEMU, <code>qemu-img</code>, UEFI firmware, and OpenSSH client:</li>
+</ul>
+<pre><code class="language-sh"># Debian / Ubuntu
+sudo apt install qemu-system-x86 qemu-system-arm qemu-utils ovmf qemu-efi-aarch64 openssh-client
+# Fedora
+sudo dnf install qemu-system-x86 qemu-system-aarch64 qemu-img edk2-ovmf edk2-aarch64 openssh-clients
+</code></pre>
+<p>Add your user to the <code>kvm</code> group so <code>/dev/kvm</code> is accessible without <code>sudo</code>. When running an ARM64
+guest on an x64 host (or without <code>/dev/kvm</code>), <code>QemuKvmBackend</code> falls back automatically to QEMU TCG
+software emulation and prints a slow-mode notice (expect 5x–15x slower boot and execution times).</p>
+<ul>
+<li><strong>ARM64 desktop OS hosts:</strong> <code>--backend virtualization</code> drives the native ARM64 virtualization
+framework via <code>vfkit</code> (<code>brew install vfkit</code>) with UEFI firmware, isolated host-only networking,
+and OpenSSH transport.</li>
+<li><strong>Offline / CI logic checks:</strong> <code>--backend mock</code> runs scenarios and the Essential Eight matrix
+deterministically in memory on any OS without a hypervisor or Windows ISO.</li>
+</ul>
+<p>All hypervisor backends block guest internet egress by default (<code>restrict=on</code> or an isolated
+private switch) and never mount host-writable shared folders into the guest.</p>
+<h3 id="building-a-disposable-base-image"><a class="header" href="#building-a-disposable-base-image">Building a disposable base image</a></h3>
+<p>Supply a Windows installation ISO (evaluation media works) and choose one of the supported profiles
+(<code>win11-24h2</code>, <code>win11-23h2</code>, <code>win10-22h2</code>, <code>server2022-core</code>, <code>server2022</code>, <code>server2025-core</code>,
+<code>server2025</code>):</p>
+<pre><code class="language-sh">cargo xtask vm image build --os win11-24h2 --arch x64 --iso /path/to/win11-24h2.iso
+# For kernel driver testing (#8), enable test signing (turns Secure Boot off):
+cargo xtask vm image build --os win11-24h2 --arch x64 --iso /path/to/win11-24h2.iso --test-signing
+cargo xtask vm image list
+cargo xtask vm image delete win11-24h2-x64
+</code></pre>
+<p><code>vm image build</code> generates <code>autounattend.xml</code> with per-image random passwords for <code>paladmin</code>
+(Administrators) and <code>paluser</code> (standard user), writes credentials host-side only with mode <code>0600</code>
+(never logged), enables OpenSSH and WinRM HTTPS, disables automatic Windows Update during tests,
+sets UTC with a <code>w32tm</code> time-sync check, trusts the #25 test CA, captures the <code>clean</code> snapshot, and
+writes <code>manifest.json</code> with SHA-256 digests of the ISO, answer file, and base disk.</p>
+<h3 id="running-scenarios-and-the-e8-matrix"><a class="header" href="#running-scenarios-and-the-e8-matrix">Running scenarios and the E8 matrix</a></h3>
+<pre><code class="language-sh"># Run one scenario (or omit --scenario to run all scenarios under tests/vm/scenarios/)
+cargo xtask vm test --scenario block-unsigned-exe-in-temp-standard-user --os win11-24h2 --arch x64
+
+# Run scenarios in parallel across linked copy-on-write overlays, keeping disks on failure
+cargo xtask vm test --os win11-24h2 --arch x64 --jobs 2 --keep
+
+# Run the Essential Eight 16 file-type x user-writable location matrix
+cargo xtask vm matrix --profile e8-ml2 --os win11-24h2 --arch x64
+
+# Run offline against the deterministic in-memory mock backend
+cargo xtask vm test --backend mock --os win11-24h2 --arch x64
+cargo xtask vm matrix --backend mock --profile e8-ml2 --os win11-24h2 --arch x64
+</code></pre>
+<p>Each scenario reverts to the <code>clean</code> snapshot on a per-run overlay disk and deletes the overlay
+automatically when finished unless <code>--keep</code> is passed. Reports (<code>junit.xml</code>, <code>summary.md</code>, and
+<code>matrix.html</code>) and per-scenario evidence (<code>agent.log</code>, <code>event-queue.json</code>, <code>evtx/*.evtx</code>, optional
+<code>trace.etl</code>, and failure screenshots) are written under <code>target/vm-results/&lt;run&gt;/</code> with all guest
+passwords redacted.</p>
 <h2 id="git-hooks"><a class="header" href="#git-hooks">Git hooks</a></h2>
 <p>Opt-in hooks run the quick checks before each commit: formatting, spelling and the banned-terms
 check, and the Conventional Commit format of the message. Nothing turns them on for you:</p>

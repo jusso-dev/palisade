@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MAX_ITEMS_PER_HOUR","DEFAULT_MAX_ITEMS_PER_WINDOW","MAX_ANCESTRY"],"enum":["Observed"],"struct":["LearningRecorder","Limits","Observation","PolicyView"],"trait":["LearningSink"]};
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MAX_ITEMS_PER_HOUR","DEFAULT_MAX_ITEMS_PER_WINDOW","MAX_ANCESTRY"],"enum":["CaptureScope","CaptureTarget","Observed"],"struct":["CaptureStationSession","FileWriteObservation","LearningActivation","LearningRecorder","Limits","Observation","PolicyView"],"trait":["LearningSink"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MAX_RULE_HIT_ENTRIES"],"enum":["DropField"],"struct":["EventFilter","RedactionProfile","RuleHitCounts","RuleHits"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_RULE_HIT_ENTRIES"],"enum":["DropField"],"fn":["aggregate_settings_from_policy"],"struct":["EventFilter","RedactionProfile","RuleHitCounts","RuleHits"]};

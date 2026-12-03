@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_VERSION"],"enum":["Ecc","QrError"],"struct":["QrCode"]};

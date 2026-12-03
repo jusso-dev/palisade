@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["WatchEventKind"],"fn":["events_to_changes","parse_file_notify_info","synthetic_file_id","synthetic_volume_serial"],"struct":["DirectoryVolumeSource","PathIdentifier","PollingWatcher","WatchError","WatchEvent"],"trait":["DirectoryWatcher"]};

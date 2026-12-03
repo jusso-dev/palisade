@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["TufBlocked","TufDownloadOutcome","UpdateSignal"],"fn":["download_and_verify_tuf","install_tuf","plan_tuf"],"struct":["NullSignalSink","PlannedTufUpdate","RecordingSignalSink","TufPlanInput"],"trait":["TufStaging","UpdateSignalSink"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_READINESS_WINDOW_DAYS","DEFAULT_RING_AUDIT_DAYS","PILOT_MAX_DEVICES","PILOT_MIN_AUDIT_DAYS"],"enum":["RingStage","RolloutError"],"struct":["GateEvaluation","ReadinessGateCriteria","RingSchedule","RolloutPlan","RolloutRing","RolloutTemplate","ScheduledTransition"]};

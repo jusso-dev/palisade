@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["TICK","UPLOAD_INTERVAL"],"fn":["spool_dir"],"struct":["ClockAdapter","EventPipeline"]};
+window.SIDEBAR_ITEMS = {"constant":["TICK","TIME_SYNC_INTERVAL","UPLOAD_INTERVAL"],"fn":["spool_dir"],"struct":["ClockAdapter","EventPipeline","LogoffFlushOutcome"]};
