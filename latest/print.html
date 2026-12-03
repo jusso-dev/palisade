@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-bc3b9f48.js";
+            window.path_to_searchindex_js = "searchindex-744784f9.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-5ecbacf4.js"></script>
+        <script src="toc-d860302a.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -22122,6 +22122,106 @@ in-process mTLS peer. The cutoff receipt count and periodically published
 spool snapshot are separate observations.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/testing.md"><code>docs/testing.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="core-engine-performance-report"><a class="header" href="#core-engine-performance-report">Core Engine Performance Report</a></h1>
+<p>This report documents the profiling, optimization, memory-budget analysis, and verification work carried out across Palisade's core pure-Rust crates (<code>palisade-policy</code>, <code>palisade-fileid</code>, <code>palisade-proto</code>, and shared <code>#![no_std]</code> primitives in <code>palisade-core</code>).</p>
+<p>All optimizations preserve 100% of public APIs, serde/CBOR/YAML/JSON Schema wire formats, zero heap allocations on hot evaluation paths (<code>crates/palisade-policy/tests/allocations.rs</code>), and the 160 MiB peak RSS ceiling for 1,000,000-entry hashset policies (<code>crates/palisade-policy/tests/budget.rs</code>).</p>
+<h2 id="executive-summary"><a class="header" href="#executive-summary">Executive Summary</a></h2>
+<ul>
+<li><strong>Peak speedup:</strong> <strong>139.8×</strong> on <code>trace/standard</code> (258.4 µs → 1.85 µs) and <strong>121.2×</strong> on <code>trace/full</code> (288.9 µs → 2.38 µs) via <code>TraceIndex</code> and elimination of quadratic scope lookup and redundant evaluation passes.</li>
+<li><strong>Hot criterion matching:</strong> <strong>9.6×</strong> speedup on <code>criterion_eval/groups_all_of</code> (8.49 µs → 884 ns) via single-pass <code>u64</code> bitmask matching and zero-copy canonical checks; <strong>−20%</strong> on <code>path_wildcard</code> and <strong>−10%</strong> on <code>text_equals_25_values</code>.</li>
+<li><strong>Policy loading &amp; indexing:</strong> <strong>2.58×</strong> faster 1M hashset compilation (665.0 ms → 257.4 ms) and <strong>1.89×</strong> faster reference policy loading (94.2 ms → 49.9 ms) while keeping peak RSS at 160 MiB.</li>
+<li><strong>Static policy analysis:</strong> <strong>1.85×</strong> faster <code>analyse/50k_rules</code> (55.0 ms → 29.8 ms) by replacing upfront JSON serialization with zero-allocation structural <code>u64</code> fingerprinting and indexed conflict lookup.</li>
+<li><strong>File identification &amp; protocol ingestion:</strong> <strong>~20×</strong> faster IEEE CRC-32 via <code>#![no_std]</code> slicing-by-8 (<code>palisade-core::crc32</code>), <strong>1.22×</strong> faster <code>pe/authenticode_hash</code>, <strong>1.11×</strong> faster full 1 MiB identity pipeline (<code>identity_1mib/all</code>), plus single-pass JSON event parsing and zero-DOM batch ingestion in <code>palisade-proto</code>.</li>
+<li><strong>Physical ceilings documented:</strong> Bulk 1 MiB file hashing is already hardware-bound by ARMv8 SHA-256/SHA-1 instructions in <code>sha2 0.11</code> / <code>sha1 0.11</code> (~3.06 GiB/s SHA-256 on the test host); attempts to swap digest engines regressed throughput and were rejected.</li>
+</ul>
+<h2 id="benchmark-results-before-vs-after"><a class="header" href="#benchmark-results-before-vs-after">Benchmark Results (Before vs. After)</a></h2>
+<p>All timings are Criterion medians recorded on the same workstation before and after optimization (and re-verified after codebase compaction).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Benchmark</th><th style="text-align: right">Baseline</th><th style="text-align: right">Optimized</th><th style="text-align: right">Speedup / Delta</th><th>Primary Mechanism</th></tr>
+</thead>
+<tbody>
+<tr><td><code>trace/standard</code></td><td style="text-align: right">258.44 µs</td><td style="text-align: right"><strong>1.85 µs</strong></td><td style="text-align: right"><strong>139.8× faster</strong></td><td><code>TraceIndex</code>, O(1) scope lookup, single <code>select_all</code></td></tr>
+<tr><td><code>trace/full</code></td><td style="text-align: right">288.88 µs</td><td style="text-align: right"><strong>2.38 µs</strong></td><td style="text-align: right"><strong>121.2× faster</strong></td><td><code>TraceIndex</code> + precomputed <code>static_used_by_type</code> &amp; <code>by_stage</code></td></tr>
+<tr><td><code>criterion_eval/groups_all_of</code></td><td style="text-align: right">8.49 µs</td><td style="text-align: right"><strong>884 ns</strong></td><td style="text-align: right"><strong>9.6× faster</strong></td><td>Single-pass <code>u64</code> bitmask matching for principals/tags</td></tr>
+<tr><td><code>policy_load/load_1m_hashset</code></td><td style="text-align: right">665.0 ms</td><td style="text-align: right"><strong>257.4 ms</strong></td><td style="text-align: right"><strong>2.58× faster</strong></td><td>In-place hex decode, 12-bit prefix directory, bucket-scatter sort</td></tr>
+<tr><td><code>policy_load/load_reference_policy</code></td><td style="text-align: right">94.2 ms</td><td style="text-align: right"><strong>49.9 ms</strong></td><td style="text-align: right"><strong>1.89× faster</strong></td><td>Eliminated redundant normalization/decode passes</td></tr>
+<tr><td><code>analyse/50k_rules</code></td><td style="text-align: right">55.04 ms</td><td style="text-align: right"><strong>29.83 ms</strong></td><td style="text-align: right"><strong>1.85× faster</strong></td><td>Structural <code>u64</code> fingerprinting + <code>CoverKey</code> hash map</td></tr>
+<tr><td><code>pe/authenticode_hash</code></td><td style="text-align: right">10.80 µs</td><td style="text-align: right"><strong>8.89 µs</strong></td><td style="text-align: right"><strong>1.22× faster</strong></td><td>Header-only PE parse (<code>pe::parse_headers_only</code>), zero-copy slices</td></tr>
+<tr><td><code>criterion_eval/path_wildcard</code></td><td style="text-align: right">49.9 ns</td><td style="text-align: right"><strong>39.8 ns</strong></td><td style="text-align: right"><strong>1.25× faster</strong></td><td>Zero-copy ASCII fast path + <code>make_ascii_uppercase</code></td></tr>
+<tr><td><code>simulate/decide_all_1_thread</code></td><td style="text-align: right">30.43 ms</td><td style="text-align: right"><strong>26.21 ms</strong></td><td style="text-align: right"><strong>1.16× faster</strong></td><td>Eliminated duplicate <code>s.inputs()</code>, cache-friendly streaming</td></tr>
+<tr><td><code>identity_1mib/all</code></td><td style="text-align: right">2.83 ms</td><td style="text-align: right"><strong>2.56 ms</strong></td><td style="text-align: right"><strong>1.11× faster</strong></td><td><code>Cow&lt;[u8]&gt;</code> zero-copy content, thread-local hash scratch</td></tr>
+<tr><td><code>criterion_eval/text_equals_25_values</code></td><td style="text-align: right">24.6 ns</td><td style="text-align: right"><strong>22.2 ns</strong></td><td style="text-align: right"><strong>1.11× faster</strong></td><td>ASCII fast path in <code>ops/scratch.rs</code></td></tr>
+<tr><td><code>policy_eval/*</code> (hit/wildcard/deny/10k)</td><td style="text-align: right">—</td><td style="text-align: right">—</td><td style="text-align: right"><strong>−8% to −10%</strong></td><td><code>available != FactSet::ALL</code> shortcut + L1 prefix directory</td></tr>
+<tr><td>IEEE CRC-32 (<code>palisade-core::crc32</code>)</td><td style="text-align: right">bit/1-table</td><td style="text-align: right"><strong>slicing-by-8</strong></td><td style="text-align: right"><strong>~20× faster</strong></td><td>Shared <code>#![no_std]</code> compile-time 8×256 table across ZIP/EVTX/bundles</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="optimization-deep-dive"><a class="header" href="#optimization-deep-dive">Optimization Deep Dive</a></h2>
+<h3 id="1-policy-tracing-palisade-policysrctracemodrs-srcevaluaters"><a class="header" href="#1-policy-tracing-palisade-policysrctracemodrs-srcevaluaters">1. Policy Tracing (<code>palisade-policy/src/trace/mod.rs</code>, <code>src/evaluate.rs</code>)</a></h3>
+<p><strong>Root cause:</strong> Standard and full tracing scanned all rules linearly per evaluation, called <code>scope_of</code> in an O(N²) loop over rule sets, and executed <code>select_all</code> twice (once for the decision, once for trace reconstruction).</p>
+<p><strong>Changes:</strong></p>
+<ul>
+<li>Added <code>TraceIndex</code> built alongside compiled policy state with sound cleanliness buckets, path/near-miss anchor indexes, precomputed <code>static_used_by_type</code>, and <code>by_stage</code> buckets.</li>
+<li>Replaced O(N²) <code>scope_of</code> with O(1) indexed lookup.</li>
+<li>Added <code>evaluate_in_with_matched</code> so tracing reuses the exact candidate/match set from evaluation instead of re-running <code>select_all</code>.</li>
+</ul>
+<p><strong>Result:</strong> <code>trace/standard</code> dropped from <strong>258.44 µs to 1.85 µs (139.8×)</strong> and <code>trace/full</code> dropped from <strong>288.88 µs to 2.38 µs (121.2×)</strong>, with zero changes to trace output or snapshot goldens.</p>
+<h3 id="2-hot-criterion--context-evaluation-palisade-policysrcopsrs-srcopsscratchrs-srccontextrs"><a class="header" href="#2-hot-criterion--context-evaluation-palisade-policysrcopsrs-srcopsscratchrs-srccontextrs">2. Hot Criterion &amp; Context Evaluation (<code>palisade-policy/src/ops.rs</code>, <code>src/ops/scratch.rs</code>, <code>src/context.rs</code>)</a></h3>
+<p><strong>Root cause:</strong> Set-membership criteria (<code>Values::Principals</code>, <code>Values::Tags</code>) performed nested O(N × M) string comparisons with per-element canonicalization; ASCII text/path matching paid UTF-8 case-folding overhead even on pure-ASCII inputs; GUID and object-ID normalization allocated temporary <code>String</code> buffers.</p>
+<p><strong>Changes:</strong></p>
+<ul>
+<li>Switched <code>Values::Principals</code> and <code>Values::Tags</code> (<code>AllOf</code> / <code>AnyOf</code>) to single-pass <code>u64</code> bitmask accumulation for sets up to 64 elements, paired with zero-copy <code>is_canonical_principal</code> fast checks.</li>
+<li>Added pure-ASCII fast paths with in-place <code>make_ascii_uppercase</code> in <code>ops/scratch.rs</code>.</li>
+<li>Replaced allocating <code>canonical_guid</code> and <code>normalize_object_id</code> helpers with stack-buffered zero-allocation implementations.</li>
+</ul>
+<p><strong>Result:</strong> <code>criterion_eval/groups_all_of</code> sped up <strong>9.6×</strong> (8.49 µs → 884 ns), <code>path_wildcard</code> improved <strong>20%</strong>, and <code>tests/allocations.rs</code> continues to assert <strong>0 heap allocations</strong> on hot decision paths.</p>
+<h3 id="3-policy-load--1m-hashset-indexing-palisade-policysrcvalidaters-srcopsrs-srcevaluateindexrs"><a class="header" href="#3-policy-load--1m-hashset-indexing-palisade-policysrcvalidaters-srcopsrs-srcevaluateindexrs">3. Policy Load &amp; 1M Hashset Indexing (<code>palisade-policy/src/validate.rs</code>, <code>src/ops.rs</code>, <code>src/evaluate/index.rs</code>)</a></h3>
+<p><strong>Root cause:</strong> Loading a 1,000,000-entry hashset normalized, validated, allocated, and decoded the same hex digest strings up to 5 times across validation, criterion compilation, and index insertion. <code>DigestMap::seal()</code> also sorted a large contiguous vector in place and kept overlapping buffers alive simultaneously, pressing against the 160 MiB RSS limit.</p>
+<p><strong>Changes:</strong></p>
+<ul>
+<li>Decoded 64-hex digests in place directly into <code>Values::Hash</code> and <code>DigestMap::insert_hex</code>, eliminating intermediate allocations and redundant hex passes.</li>
+<li>Replaced standard comparison sorting in <code>DigestMap::seal()</code> with a single-pass bucket-scatter radix layout backed by an L1-sized 12-bit prefix directory (<code>[u32; 4097]</code> = 16 KiB), freeing the unsorted staging buffer before allocating the final packed slice.</li>
+<li>Added an <code>available != FactSet::ALL</code> shortcut in <code>RuleIndex::select</code>.</li>
+</ul>
+<p><strong>Result:</strong> <code>policy_load/load_1m_hashset</code> dropped from <strong>665.0 ms to 257.4 ms (2.58×)</strong>, <code>policy_load/load_reference_policy</code> dropped from <strong>94.2 ms to 49.9 ms (1.89×)</strong>, hot <code>policy_eval/*</code> benches improved <strong>8–10%</strong>, and peak 1M RSS held at <strong>160 MiB</strong> (passing <code>tests/budget.rs</code>).</p>
+<h3 id="4-static-policy-analysis--simulation-palisade-policysrcanalysismodrs-srctracesimulaters"><a class="header" href="#4-static-policy-analysis--simulation-palisade-policysrcanalysismodrs-srctracesimulaters">4. Static Policy Analysis &amp; Simulation (<code>palisade-policy/src/analysis/mod.rs</code>, <code>src/trace/simulate.rs</code>)</a></h3>
+<p><strong>Root cause:</strong> <code>duplicates()</code> serialized every rule into canonical JSON eagerly even when no duplicate existed. <code>conflicts()</code> performed quadratic pair comparisons across rule sets. <code>Simulator::decide_all</code> and <code>compare</code> called <code>s.inputs()</code> twice per snapshot.</p>
+<p><strong>Changes:</strong></p>
+<ul>
+<li>Computed a zero-allocation structural <code>u64</code> fingerprint per rule in <code>duplicates()</code>, falling back to canonical JSON serialization only when fingerprint buckets have <code>len &gt; 1</code>.</li>
+<li>Indexed conflict candidates via <code>HashMap&lt;(Field, Option&lt;u64&gt;), SmallVec&gt;</code> (<code>CoverKey</code>) instead of full quadratic scans.</li>
+<li>Streamed <code>s.inputs()?</code> once per snapshot inside the parallel loop in <code>Simulator::decide_all</code> and <code>compare</code>, eliminating redundant input materialization without spilling L2/L3 cache.</li>
+</ul>
+<p><strong>Result:</strong> <code>analyse/50k_rules</code> dropped from <strong>55.04 ms to 29.83 ms (1.85×)</strong>; <code>simulate/decide_all_1_thread</code> dropped from <strong>30.43 ms to 26.21 ms (1.16×, 381.6 Kelem/s)</strong>.</p>
+<h3 id="5-file-identification--protocol-ingestion-palisade-core-palisade-fileid-palisade-proto"><a class="header" href="#5-file-identification--protocol-ingestion-palisade-core-palisade-fileid-palisade-proto">5. File Identification &amp; Protocol Ingestion (<code>palisade-core</code>, <code>palisade-fileid</code>, <code>palisade-proto</code>)</a></h3>
+<p><strong>Changes:</strong></p>
+<ul>
+<li><strong><code>palisade-core::crc32</code>:</strong> Added a <code>#![no_std]</code>, <code>#![forbid(unsafe_code)]</code> slicing-by-8 IEEE CRC-32 implementation and replaced three separate slow implementations across <code>palisade-fileid/src/package/zip.rs</code>, <code>palisade-proto/src/eventlog/evtx.rs</code>, and <code>palisade-proto/src/support_bundle.rs</code> (~20× faster CRC-32).</li>
+<li><strong><code>palisade-fileid</code> Authenticode &amp; hashing:</strong> Added <code>pe::parse_headers_only</code> so Authenticode hashing skips full section/import/resource parsing (<code>pe/authenticode_hash</code>: 10.8 µs → 8.89 µs, <strong>1.22×</strong>). Introduced zero-copy <code>Content::from_bytes</code> (<code>Cow&lt;'a, [u8]&gt;</code>), <code>hash_image_bytes</code>, thread-local scratch buffers in <code>hash_reader</code>, and skipped an unused 1 MiB allocation in <code>run_serial</code> (<code>identity_1mib/all</code>: 2.83 ms → 2.56 ms, <strong>1.11×</strong>).</li>
+<li><strong><code>palisade-proto</code> JSON &amp; ingest:</strong> Converted <code>Event::from_json</code> (<code>src/events/mod.rs</code>) to single-pass parsing and <code>comms::ingest::read_batch</code> (<code>src/comms/ingest.rs</code>) to zero-DOM streaming with strict <code>serde_json</code> fallback on malformed input.</li>
+</ul>
+<h2 id="rejected-approaches--physical-ceilings"><a class="header" href="#rejected-approaches--physical-ceilings">Rejected Approaches &amp; Physical Ceilings</a></h2>
+<p>Documenting what did <strong>not</strong> work prevents future regressions:</p>
+<ol>
+<li><strong>Replacing <code>sha2</code>/<code>sha1</code> with <code>ring::digest::Context</code> in <code>MultiHasher</code> (reverted):</strong>
+Measured <strong>+73% slower</strong> on <code>identity_1mib/hash</code> and <strong>+108% slower</strong> on <code>pe/authenticode_hash</code>. <code>sha2 0.11</code> and <code>sha1 0.11</code> already use ARMv8 hardware SHA-256/SHA-1 instructions via <code>cpufeatures</code> even with <code>default-features = false</code> (~3.06 GiB/s SHA-256), whereas <code>ring</code>'s legacy SHA-1 path lacked that hardware acceleration.</li>
+<li><strong>Eager upfront <code>Vec&lt;Inputs&gt;</code> in <code>Simulator::decide_all</code> / <code>compare</code> (reverted):</strong>
+Materializing all 10,000 <code>Inputs</code> structs before evaluation regressed <code>simulate/decide_all_1_thread</code> from 30.4 ms to 45.0 ms due to L2/L3 cache thrashing. Streaming <code>s.inputs()?</code> per snapshot inside the loop achieved 26.21 ms.</li>
+<li><strong>16-bit prefix directory (<code>[u32; 65537]</code> = 256 KiB) in <code>DigestMap</code> (reverted):</strong>
+Pushed 1M hashset peak RSS to 161 MiB, failing the 160 MiB <code>memory_is_within_budget</code> gate. Shrinking to a 12-bit prefix table (16 KiB, L1-resident) and dropping the staging vector before allocating output restored compliance at 160 MiB while preserving full lookup speed.</li>
+</ol>
+<h2 id="companion-quality-compaction--formal-verification-summary"><a class="header" href="#companion-quality-compaction--formal-verification-summary">Companion Quality, Compaction &amp; Formal Verification Summary</a></h2>
+<p>Alongside the speedups, the same change set delivered:</p>
+<ul>
+<li><strong>Codebase compaction (<code>rustfmt</code>-formatted):</strong> Removed <strong>38,944 net LOC (−13.4%)</strong> across the three core crates (<code>290,636 → 251,692 LOC</code>: <code>palisade-policy</code> 113,948 → 99,558 / −12.6%, <code>palisade-fileid</code> 113,491 → 96,894 / −14.6%, <code>palisade-proto</code> 63,197 → 55,240 / −12.6%) via shared <code>palisade-core::{crc32, time, bytes}</code> primitives, macro-driven <code>Display</code>/<code>Error</code>/table boilerplate reduction, and table-driven test consolidation — with zero public API, snapshot, <code>rustfmt</code>, or threat-coverage regressions.</li>
+<li><strong>Historical bug-fix property tests:</strong> Audited 240 non-merge commits (33 historical fixes) and added 22 <code>proptest!</code> regression suites across <code>crates/palisade-policy/tests/bug_fix_properties.rs</code>, <code>crates/palisade-fileid/tests/bug_fix_properties.rs</code>, and <code>crates/palisade-proto/tests/bug_fix_properties.rs</code>.</li>
+<li><strong>Formal invariant verification (Z3):</strong> Modeled 13 security/soundness invariants; proved 7 immediately (<code>UNSAT</code>) and discovered &amp; fixed <strong>6 real counterexample bugs</strong> (indexed evaluator skipping <code>match_ads</code> mandatory denies on ADS paths, 2-step <code>ModeMachine</code> disable-enforcement bypass, <code>criterion_covers</code> ignoring <code>case_sensitivity_defaults</code> and <code>Field::PathShare</code>, <code>first_match_before</code> omitting <code>band</code>, MSI trailing-bytes catalog bypass, and un-rechecked cached <code>CatalogStore</code> signer expiry), plus 1 bonus signer-hash indexing fix. All <strong>13/13</strong> invariants now verify <code>UNSAT</code>.</li>
+</ul>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/performance-report.md"><code>docs/performance-report.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="continuous-integration"><a class="header" href="#continuous-integration">Continuous integration</a></h1>
 <p>CI is defined in <code>.github/workflows/</code>. It runs on <strong>GitHub-hosted runners

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["civil_from_days","days_from_civil","days_in_month"]};

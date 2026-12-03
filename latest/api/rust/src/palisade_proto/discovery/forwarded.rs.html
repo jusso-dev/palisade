@@ -1,613 +1,540 @@
-<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/palisade-proto/src/discovery/forwarded.rs`."><title>forwarded.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="palisade_proto" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0 (0ef1bc386 2026-11-09)" data-channel="1.100.0" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../static.files/src-script-813739b1.js"></script><script defer src="../../../src-files.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">palisade_proto/discovery/</div>forwarded.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Forwarded discovery log import (#73): events received over syslog/CEF/LEEF
-<a href=#2 id=2 data-nosnippet>2</a>//! or HTTP from external collectors, tagged [`DiscoverySource::Forwarded`].
-<a href=#3 id=3 data-nosnippet>3</a>//!
-<a href=#4 id=4 data-nosnippet>4</a>//! Supported payloads:
-<a href=#5 id=5 data-nosnippet>5</a>//! - A JSON array or newline-delimited JSON objects representing forwarded
-<a href=#6 id=6 data-nosnippet>6</a>//!   file decisions (fields such as `sha256`, `authenticode_sha256`, `path`,
-<a href=#7 id=7 data-nosnippet>7</a>//!   `file_name`, `folder_path`, `action`, `time`/`timestamp`, `device_name`,
-<a href=#8 id=8 data-nosnippet>8</a>//!   `user`, `process_path`, `publisher`, `issuer`, `publisher_tbs`,
-<a href=#9 id=9 data-nosnippet>9</a>//!   `issuer_tbs`, `policy_id`, `policy_name`).
-<a href=#10 id=10 data-nosnippet>10</a>//! - Line-delimited RFC 5424 / RFC 3164 syslog messages carrying CEF, LEEF,
-<a href=#11 id=11 data-nosnippet>11</a>//!   or `key=value` file telemetry.
-<a href=#12 id=12 data-nosnippet>12</a>//!
-<a href=#13 id=13 data-nosnippet>13</a>//! Every item carries `source = DiscoverySource::Forwarded` and
-<a href=#14 id=14 data-nosnippet>14</a>//! `identity_partial = true`. SHA-1 values are kept as evidence only and
-<a href=#15 id=15 data-nosnippet>15</a>//! never identify a file; reported signers are never treated as trusted.
-<a href=#16 id=16 data-nosnippet>16</a>
-<a href=#17 id=17 data-nosnippet>17</a></span><span class="attr">#![forbid(unsafe_code)]
-<a href=#18 id=18 data-nosnippet>18</a>
-<a href=#19 id=19 data-nosnippet>19</a></span><span class="kw">use </span>std::collections::BTreeMap;
-<a href=#20 id=20 data-nosnippet>20</a>
-<a href=#21 id=21 data-nosnippet>21</a><span class="kw">use </span>serde_json::Value;
-<a href=#22 id=22 data-nosnippet>22</a>
-<a href=#23 id=23 data-nosnippet>23</a><span class="kw">use super</span>::{
-<a href=#24 id=24 data-nosnippet>24</a>    Action, DiscoveryItem, DiscoverySource, ImportError, Limits, MAX_NAME_CHARS, MAX_PATH_CHARS,
-<a href=#25 id=25 data-nosnippet>25</a>    Outcome, ReportedSigner, bounded, check_size, digest, join_path, tbs, text,
-<a href=#26 id=26 data-nosnippet>26</a>};
-<a href=#27 id=27 data-nosnippet>27</a><span class="kw">use </span><span class="kw">crate</span>::events::{Event, EventType, Outcome <span class="kw">as </span>EventOutcome, Timestamp};
-<a href=#28 id=28 data-nosnippet>28</a><span class="kw">use </span><span class="kw">crate</span>::syslog::{SyslogMessage, SyslogPayload, parse_syslog};
-<a href=#29 id=29 data-nosnippet>29</a>
-<a href=#30 id=30 data-nosnippet>30</a><span class="doccomment">/// Maps a forwarded action/outcome string into a discovery [`Action`].
-<a href=#31 id=31 data-nosnippet>31</a></span><span class="kw">fn </span>parse_action(raw: <span class="kw-2">&amp;</span>str) -&gt; Action {
-<a href=#32 id=32 data-nosnippet>32</a>    <span class="kw">match </span>raw.trim().to_ascii_lowercase().as_str() {
-<a href=#33 id=33 data-nosnippet>33</a>        <span class="string">"block" </span>| <span class="string">"blocked" </span>| <span class="string">"deny" </span>| <span class="string">"denied" </span>| <span class="string">"prevent" </span>| <span class="string">"prevented" </span>| <span class="string">"drop" </span>| <span class="string">"dropped"
-<a href=#34 id=34 data-nosnippet>34</a>        </span>| <span class="string">"reject" </span>| <span class="string">"rejected" </span>=&gt; Action::Blocked,
-<a href=#35 id=35 data-nosnippet>35</a>        <span class="string">"audit" </span>| <span class="string">"audited" </span>| <span class="string">"would_block" </span>| <span class="string">"wouldblock" </span>| <span class="string">"alert" </span>| <span class="string">"monitor" </span>=&gt; Action::Audited,
-<a href=#36 id=36 data-nosnippet>36</a>        <span class="string">"allow" </span>| <span class="string">"allowed" </span>| <span class="string">"permit" </span>| <span class="string">"permitted" </span>| <span class="string">"accept" </span>| <span class="string">"accepted" </span>| <span class="string">"pass" </span>=&gt; {
-<a href=#37 id=37 data-nosnippet>37</a>            Action::Allowed
-<a href=#38 id=38 data-nosnippet>38</a>        }
-<a href=#39 id=39 data-nosnippet>39</a>        <span class="kw">_ </span>=&gt; Action::Observed,
-<a href=#40 id=40 data-nosnippet>40</a>    }
-<a href=#41 id=41 data-nosnippet>41</a>}
-<a href=#42 id=42 data-nosnippet>42</a>
-<a href=#43 id=43 data-nosnippet>43</a><span class="kw">fn </span>lookup_ci&lt;<span class="lifetime">'a</span>&gt;(map: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>BTreeMap&lt;String, String&gt;, keys: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span><span class="lifetime">'a </span>str&gt; {
-<a href=#44 id=44 data-nosnippet>44</a>    <span class="kw">for </span><span class="kw-2">&amp;</span>wanted <span class="kw">in </span>keys {
-<a href=#45 id=45 data-nosnippet>45</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(val) = map.get(wanted)
-<a href=#46 id=46 data-nosnippet>46</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(t) = text(val)
-<a href=#47 id=47 data-nosnippet>47</a>            &amp;&amp; t != <span class="string">"-"
-<a href=#48 id=48 data-nosnippet>48</a>        </span>{
-<a href=#49 id=49 data-nosnippet>49</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(t);
-<a href=#50 id=50 data-nosnippet>50</a>        }
-<a href=#51 id=51 data-nosnippet>51</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>((<span class="kw">_</span>, val)) = map.iter().find(|(k, <span class="kw">_</span>)| k.eq_ignore_ascii_case(wanted))
-<a href=#52 id=52 data-nosnippet>52</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(t) = text(val)
-<a href=#53 id=53 data-nosnippet>53</a>            &amp;&amp; t != <span class="string">"-"
-<a href=#54 id=54 data-nosnippet>54</a>        </span>{
-<a href=#55 id=55 data-nosnippet>55</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(t);
-<a href=#56 id=56 data-nosnippet>56</a>        }
-<a href=#57 id=57 data-nosnippet>57</a>    }
-<a href=#58 id=58 data-nosnippet>58</a>    <span class="prelude-val">None
-<a href=#59 id=59 data-nosnippet>59</a></span>}
-<a href=#60 id=60 data-nosnippet>60</a>
-<a href=#61 id=61 data-nosnippet>61</a><span class="doccomment">/// Converts a parsed syslog/CEF/LEEF/`key=value` message into a forwarded
-<a href=#62 id=62 data-nosnippet>62</a>/// [`DiscoveryItem`] when it carries file telemetry.
-<a href=#63 id=63 data-nosnippet>63</a>///
-<a href=#64 id=64 data-nosnippet>64</a>/// Returns `Ok(None)` when the message carries no file-decision attributes
-<a href=#65 id=65 data-nosnippet>65</a>/// (for example a pure firewall network log).
-<a href=#66 id=66 data-nosnippet>66</a>///
-<a href=#67 id=67 data-nosnippet>67</a>/// # Errors
-<a href=#68 id=68 data-nosnippet>68</a>///
-<a href=#69 id=69 data-nosnippet>69</a>/// Returns an error description when the message carries file attributes that
-<a href=#70 id=70 data-nosnippet>70</a>/// fail validation (invalid digest, missing SHA-256, or invalid text).
-<a href=#71 id=71 data-nosnippet>71</a></span><span class="kw">pub fn </span>item_from_syslog_message(
-<a href=#72 id=72 data-nosnippet>72</a>    msg: <span class="kw-2">&amp;</span>SyslogMessage,
-<a href=#73 id=73 data-nosnippet>73</a>    received_at: Timestamp,
-<a href=#74 id=74 data-nosnippet>74</a>    device_override: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
-<a href=#75 id=75 data-nosnippet>75</a>) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;DiscoveryItem&gt;, String&gt; {
-<a href=#76 id=76 data-nosnippet>76</a>    <span class="kw">let </span>fields: <span class="kw-2">&amp;</span>BTreeMap&lt;String, String&gt; = <span class="kw">match </span><span class="kw-2">&amp;</span>msg.payload {
-<a href=#77 id=77 data-nosnippet>77</a>        SyslogPayload::Cef(c) =&gt; <span class="kw-2">&amp;</span>c.extensions,
-<a href=#78 id=78 data-nosnippet>78</a>        SyslogPayload::Leef(l) =&gt; <span class="kw-2">&amp;</span>l.attributes,
-<a href=#79 id=79 data-nosnippet>79</a>        SyslogPayload::KeyValue(kv) =&gt; kv,
-<a href=#80 id=80 data-nosnippet>80</a>        SyslogPayload::Text(<span class="kw">_</span>) =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>),
-<a href=#81 id=81 data-nosnippet>81</a>    };
-<a href=#82 id=82 data-nosnippet>82</a>
-<a href=#83 id=83 data-nosnippet>83</a>    <span class="kw">let </span>raw_sha256 = lookup_ci(
-<a href=#84 id=84 data-nosnippet>84</a>        fields,
-<a href=#85 id=85 data-nosnippet>85</a>        <span class="kw-2">&amp;</span>[<span class="string">"sha256"</span>, <span class="string">"fileHashSha256"</span>, <span class="string">"file_sha256"</span>, <span class="string">"fileHash"</span>],
-<a href=#86 id=86 data-nosnippet>86</a>    );
-<a href=#87 id=87 data-nosnippet>87</a>    <span class="kw">let </span>raw_auth_sha256 = lookup_ci(
-<a href=#88 id=88 data-nosnippet>88</a>        fields,
-<a href=#89 id=89 data-nosnippet>89</a>        <span class="kw-2">&amp;</span>[
-<a href=#90 id=90 data-nosnippet>90</a>            <span class="string">"authenticodeSha256"</span>,
-<a href=#91 id=91 data-nosnippet>91</a>            <span class="string">"authenticode_sha256"</span>,
-<a href=#92 id=92 data-nosnippet>92</a>            <span class="string">"authenticodeHash"</span>,
-<a href=#93 id=93 data-nosnippet>93</a>            <span class="string">"authenticode_hash"</span>,
-<a href=#94 id=94 data-nosnippet>94</a>        ],
-<a href=#95 id=95 data-nosnippet>95</a>    );
-<a href=#96 id=96 data-nosnippet>96</a>    <span class="kw">let </span>raw_sha1 = lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"sha1"</span>, <span class="string">"fileHashSha1"</span>, <span class="string">"file_sha1"</span>]);
-<a href=#97 id=97 data-nosnippet>97</a>    <span class="kw">let </span>raw_path = lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"filePath"</span>, <span class="string">"file_path"</span>, <span class="string">"path"</span>, <span class="string">"targetFilePath"</span>]);
-<a href=#98 id=98 data-nosnippet>98</a>    <span class="kw">let </span>raw_fname = lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"fname"</span>, <span class="string">"fileName"</span>, <span class="string">"file_name"</span>]);
-<a href=#99 id=99 data-nosnippet>99</a>    <span class="kw">let </span>raw_fdir = lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"fdir"</span>, <span class="string">"folderPath"</span>, <span class="string">"folder_path"</span>]);
-<a href=#100 id=100 data-nosnippet>100</a>
-<a href=#101 id=101 data-nosnippet>101</a>    <span class="comment">// Ignore pure network/non-file syslog records cleanly.
-<a href=#102 id=102 data-nosnippet>102</a>    </span><span class="kw">if </span>raw_sha256.is_none()
-<a href=#103 id=103 data-nosnippet>103</a>        &amp;&amp; raw_auth_sha256.is_none()
-<a href=#104 id=104 data-nosnippet>104</a>        &amp;&amp; raw_sha1.is_none()
-<a href=#105 id=105 data-nosnippet>105</a>        &amp;&amp; raw_path.is_none()
-<a href=#106 id=106 data-nosnippet>106</a>        &amp;&amp; raw_fname.is_none()
-<a href=#107 id=107 data-nosnippet>107</a>    {
-<a href=#108 id=108 data-nosnippet>108</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
-<a href=#109 id=109 data-nosnippet>109</a>    }
-<a href=#110 id=110 data-nosnippet>110</a>
-<a href=#111 id=111 data-nosnippet>111</a>    <span class="comment">// `fileHash` in CEF is sometimes SHA-1 (40 hex) or SHA-256 (64 hex).
-<a href=#112 id=112 data-nosnippet>112</a>    </span><span class="kw">let </span>(sha256, inferred_sha1) = <span class="kw">match </span>raw_sha256 {
-<a href=#113 id=113 data-nosnippet>113</a>        <span class="prelude-val">Some</span>(h) <span class="kw">if </span>h.len() == <span class="number">40 </span>&amp;&amp; h.bytes().all(|b| b.is_ascii_hexdigit()) =&gt; (<span class="prelude-val">None</span>, <span class="prelude-val">Some</span>(h)),
-<a href=#114 id=114 data-nosnippet>114</a>        <span class="prelude-val">Some</span>(h) =&gt; (digest::&lt;<span class="number">32</span>&gt;(<span class="string">"sha256"</span>, h)<span class="question-mark">?</span>, <span class="prelude-val">None</span>),
-<a href=#115 id=115 data-nosnippet>115</a>        <span class="prelude-val">None </span>=&gt; (<span class="prelude-val">None</span>, <span class="prelude-val">None</span>),
-<a href=#116 id=116 data-nosnippet>116</a>    };
-<a href=#117 id=117 data-nosnippet>117</a>    <span class="kw">let </span>authenticode_sha256 = <span class="kw">match </span>raw_auth_sha256 {
-<a href=#118 id=118 data-nosnippet>118</a>        <span class="prelude-val">Some</span>(h) =&gt; digest::&lt;<span class="number">32</span>&gt;(<span class="string">"authenticode_sha256"</span>, h)<span class="question-mark">?</span>,
-<a href=#119 id=119 data-nosnippet>119</a>        <span class="prelude-val">None </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#120 id=120 data-nosnippet>120</a>    };
-<a href=#121 id=121 data-nosnippet>121</a>    <span class="kw">let </span>sha1 = <span class="kw">match </span>raw_sha1.or(inferred_sha1) {
-<a href=#122 id=122 data-nosnippet>122</a>        <span class="prelude-val">Some</span>(h) =&gt; digest::&lt;<span class="number">20</span>&gt;(<span class="string">"sha1"</span>, h)<span class="question-mark">?</span>,
-<a href=#123 id=123 data-nosnippet>123</a>        <span class="prelude-val">None </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#124 id=124 data-nosnippet>124</a>    };
-<a href=#125 id=125 data-nosnippet>125</a>
-<a href=#126 id=126 data-nosnippet>126</a>    <span class="kw">if </span>sha256.is_none() &amp;&amp; authenticode_sha256.is_none() {
-<a href=#127 id=127 data-nosnippet>127</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"forwarded syslog record names no SHA-256 of the file"</span>.to_owned());
-<a href=#128 id=128 data-nosnippet>128</a>    }
-<a href=#129 id=129 data-nosnippet>129</a>
-<a href=#130 id=130 data-nosnippet>130</a>    <span class="kw">let </span>action = lookup_ci(
-<a href=#131 id=131 data-nosnippet>131</a>        fields,
-<a href=#132 id=132 data-nosnippet>132</a>        <span class="kw-2">&amp;</span>[<span class="string">"act"</span>, <span class="string">"action"</span>, <span class="string">"actionType"</span>, <span class="string">"outcome"</span>, <span class="string">"verdict"</span>],
-<a href=#133 id=133 data-nosnippet>133</a>    )
-<a href=#134 id=134 data-nosnippet>134</a>    .map_or(Action::Observed, parse_action);
-<a href=#135 id=135 data-nosnippet>135</a>    <span class="kw">let </span><span class="kw-2">mut </span>item = DiscoveryItem::new(DiscoverySource::Forwarded, action);
-<a href=#136 id=136 data-nosnippet>136</a>    item.time = <span class="prelude-val">Some</span>(msg.timestamp.unwrap_or(received_at));
-<a href=#137 id=137 data-nosnippet>137</a>
-<a href=#138 id=138 data-nosnippet>138</a>    <span class="kw">let </span>raw_device = lookup_ci(
-<a href=#139 id=139 data-nosnippet>139</a>        fields,
-<a href=#140 id=140 data-nosnippet>140</a>        <span class="kw-2">&amp;</span>[
-<a href=#141 id=141 data-nosnippet>141</a>            <span class="string">"dvchost"</span>,
-<a href=#142 id=142 data-nosnippet>142</a>            <span class="string">"shost"</span>,
-<a href=#143 id=143 data-nosnippet>143</a>            <span class="string">"dhost"</span>,
-<a href=#144 id=144 data-nosnippet>144</a>            <span class="string">"deviceName"</span>,
-<a href=#145 id=145 data-nosnippet>145</a>            <span class="string">"device_name"</span>,
-<a href=#146 id=146 data-nosnippet>146</a>            <span class="string">"hostname"</span>,
-<a href=#147 id=147 data-nosnippet>147</a>        ],
-<a href=#148 id=148 data-nosnippet>148</a>    )
-<a href=#149 id=149 data-nosnippet>149</a>    .or(msg.hostname.as_deref())
-<a href=#150 id=150 data-nosnippet>150</a>    .or(device_override);
-<a href=#151 id=151 data-nosnippet>151</a>    item.device_name = raw_device
-<a href=#152 id=152 data-nosnippet>152</a>        .map(|d| bounded(<span class="string">"device_name"</span>, d, MAX_NAME_CHARS))
-<a href=#153 id=153 data-nosnippet>153</a>        .transpose()<span class="question-mark">?
-<a href=#154 id=154 data-nosnippet>154</a>        </span>.flatten();
-<a href=#155 id=155 data-nosnippet>155</a>    item.device_id = lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"deviceExternalId"</span>, <span class="string">"deviceId"</span>, <span class="string">"device_id"</span>])
-<a href=#156 id=156 data-nosnippet>156</a>        .map(|d| bounded(<span class="string">"device_id"</span>, d, MAX_NAME_CHARS))
-<a href=#157 id=157 data-nosnippet>157</a>        .transpose()<span class="question-mark">?
-<a href=#158 id=158 data-nosnippet>158</a>        </span>.flatten();
-<a href=#159 id=159 data-nosnippet>159</a>
-<a href=#160 id=160 data-nosnippet>160</a>    <span class="kw">let </span>combined_path = <span class="kw">match </span>raw_path {
-<a href=#161 id=161 data-nosnippet>161</a>        <span class="prelude-val">Some</span>(p) =&gt; <span class="prelude-val">Some</span>(p.to_owned()),
-<a href=#162 id=162 data-nosnippet>162</a>        <span class="prelude-val">None </span>=&gt; join_path(raw_fdir, raw_fname),
-<a href=#163 id=163 data-nosnippet>163</a>    };
-<a href=#164 id=164 data-nosnippet>164</a>    item.path = combined_path
-<a href=#165 id=165 data-nosnippet>165</a>        .as_deref()
-<a href=#166 id=166 data-nosnippet>166</a>        .map(|p| bounded(<span class="string">"path"</span>, p, MAX_PATH_CHARS))
-<a href=#167 id=167 data-nosnippet>167</a>        .transpose()<span class="question-mark">?
-<a href=#168 id=168 data-nosnippet>168</a>        </span>.flatten();
-<a href=#169 id=169 data-nosnippet>169</a>    item.sha256 = sha256;
-<a href=#170 id=170 data-nosnippet>170</a>    item.authenticode_sha256 = authenticode_sha256;
-<a href=#171 id=171 data-nosnippet>171</a>    item.sha1 = sha1;
-<a href=#172 id=172 data-nosnippet>172</a>    item.signer = ReportedSigner {
-<a href=#173 id=173 data-nosnippet>173</a>        publisher: lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"publisher"</span>, <span class="string">"publisherName"</span>, <span class="string">"publisher_name"</span>])
-<a href=#174 id=174 data-nosnippet>174</a>            .map(|v| bounded(<span class="string">"publisher"</span>, v, MAX_NAME_CHARS))
-<a href=#175 id=175 data-nosnippet>175</a>            .transpose()<span class="question-mark">?
-<a href=#176 id=176 data-nosnippet>176</a>            </span>.flatten(),
-<a href=#177 id=177 data-nosnippet>177</a>        issuer: lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"issuer"</span>, <span class="string">"issuerName"</span>, <span class="string">"issuer_name"</span>])
-<a href=#178 id=178 data-nosnippet>178</a>            .map(|v| bounded(<span class="string">"issuer"</span>, v, MAX_NAME_CHARS))
-<a href=#179 id=179 data-nosnippet>179</a>            .transpose()<span class="question-mark">?
-<a href=#180 id=180 data-nosnippet>180</a>            </span>.flatten(),
-<a href=#181 id=181 data-nosnippet>181</a>        publisher_tbs: lookup_ci(
-<a href=#182 id=182 data-nosnippet>182</a>            fields,
-<a href=#183 id=183 data-nosnippet>183</a>            <span class="kw-2">&amp;</span>[<span class="string">"publisherTbs"</span>, <span class="string">"publisher_tbs"</span>, <span class="string">"publisherTBSHash"</span>],
-<a href=#184 id=184 data-nosnippet>184</a>        )
-<a href=#185 id=185 data-nosnippet>185</a>        .map(|v| tbs(<span class="string">"publisher_tbs"</span>, v))
-<a href=#186 id=186 data-nosnippet>186</a>        .transpose()<span class="question-mark">?
-<a href=#187 id=187 data-nosnippet>187</a>        </span>.flatten(),
-<a href=#188 id=188 data-nosnippet>188</a>        issuer_tbs: lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"issuerTbs"</span>, <span class="string">"issuer_tbs"</span>, <span class="string">"issuerTBSHash"</span>])
-<a href=#189 id=189 data-nosnippet>189</a>            .map(|v| tbs(<span class="string">"issuer_tbs"</span>, v))
-<a href=#190 id=190 data-nosnippet>190</a>            .transpose()<span class="question-mark">?
-<a href=#191 id=191 data-nosnippet>191</a>            </span>.flatten(),
-<a href=#192 id=192 data-nosnippet>192</a>    };
-<a href=#193 id=193 data-nosnippet>193</a>    item.policy_id = lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"policyId"</span>, <span class="string">"policy_id"</span>])
-<a href=#194 id=194 data-nosnippet>194</a>        .map(|v| bounded(<span class="string">"policy_id"</span>, v, MAX_NAME_CHARS))
-<a href=#195 id=195 data-nosnippet>195</a>        .transpose()<span class="question-mark">?
-<a href=#196 id=196 data-nosnippet>196</a>        </span>.flatten();
-<a href=#197 id=197 data-nosnippet>197</a>    item.policy_name = lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"policyName"</span>, <span class="string">"policy_name"</span>])
-<a href=#198 id=198 data-nosnippet>198</a>        .map(|v| bounded(<span class="string">"policy_name"</span>, v, MAX_NAME_CHARS))
-<a href=#199 id=199 data-nosnippet>199</a>        .transpose()<span class="question-mark">?
-<a href=#200 id=200 data-nosnippet>200</a>        </span>.flatten();
-<a href=#201 id=201 data-nosnippet>201</a>    item.user = lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"suser"</span>, <span class="string">"duser"</span>, <span class="string">"user"</span>, <span class="string">"userName"</span>, <span class="string">"user_sid"</span>])
-<a href=#202 id=202 data-nosnippet>202</a>        .map(|v| bounded(<span class="string">"user"</span>, v, MAX_NAME_CHARS))
-<a href=#203 id=203 data-nosnippet>203</a>        .transpose()<span class="question-mark">?
-<a href=#204 id=204 data-nosnippet>204</a>        </span>.flatten();
-<a href=#205 id=205 data-nosnippet>205</a>    item.process_path = lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"sproc"</span>, <span class="string">"processPath"</span>, <span class="string">"process_path"</span>])
-<a href=#206 id=206 data-nosnippet>206</a>        .map(|v| bounded(<span class="string">"process_path"</span>, v, MAX_PATH_CHARS))
-<a href=#207 id=207 data-nosnippet>207</a>        .transpose()<span class="question-mark">?
-<a href=#208 id=208 data-nosnippet>208</a>        </span>.flatten();
-<a href=#209 id=209 data-nosnippet>209</a>    item.product_name = lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"productName"</span>, <span class="string">"product_name"</span>])
-<a href=#210 id=210 data-nosnippet>210</a>        .map(|v| bounded(<span class="string">"product_name"</span>, v, MAX_NAME_CHARS))
-<a href=#211 id=211 data-nosnippet>211</a>        .transpose()<span class="question-mark">?
-<a href=#212 id=212 data-nosnippet>212</a>        </span>.flatten();
-<a href=#213 id=213 data-nosnippet>213</a>    item.file_version = lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"fileVersion"</span>, <span class="string">"file_version"</span>])
-<a href=#214 id=214 data-nosnippet>214</a>        .map(|v| bounded(<span class="string">"file_version"</span>, v, MAX_NAME_CHARS))
-<a href=#215 id=215 data-nosnippet>215</a>        .transpose()<span class="question-mark">?
-<a href=#216 id=216 data-nosnippet>216</a>        </span>.flatten();
-<a href=#217 id=217 data-nosnippet>217</a>    item.original_file_name = lookup_ci(fields, <span class="kw-2">&amp;</span>[<span class="string">"originalFileName"</span>, <span class="string">"original_file_name"</span>])
-<a href=#218 id=218 data-nosnippet>218</a>        .map(|v| bounded(<span class="string">"original_file_name"</span>, v, MAX_NAME_CHARS))
-<a href=#219 id=219 data-nosnippet>219</a>        .transpose()<span class="question-mark">?
-<a href=#220 id=220 data-nosnippet>220</a>        </span>.flatten();
-<a href=#221 id=221 data-nosnippet>221</a>
-<a href=#222 id=222 data-nosnippet>222</a>    <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(item))
-<a href=#223 id=223 data-nosnippet>223</a>}
-<a href=#224 id=224 data-nosnippet>224</a>
-<a href=#225 id=225 data-nosnippet>225</a><span class="doccomment">/// Converts a canonical forwarded [`Event`] into a [`DiscoveryItem`] tagged
-<a href=#226 id=226 data-nosnippet>226</a>/// [`DiscoverySource::Forwarded`], if it represents a file decision with a
-<a href=#227 id=227 data-nosnippet>227</a>/// SHA-256 digest.
-<a href=#228 id=228 data-nosnippet>228</a></span><span class="attr">#[must_use]
-<a href=#229 id=229 data-nosnippet>229</a></span><span class="kw">pub fn </span>item_from_event(event: <span class="kw-2">&amp;</span>Event) -&gt; <span class="prelude-ty">Option</span>&lt;DiscoveryItem&gt; {
-<a href=#230 id=230 data-nosnippet>230</a>    <span class="kw">if </span>!<span class="macro">matches!</span>(
-<a href=#231 id=231 data-nosnippet>231</a>        event.event_type,
-<a href=#232 id=232 data-nosnippet>232</a>        EventType::ExecDecision
-<a href=#233 id=233 data-nosnippet>233</a>            | EventType::LibraryDecision
-<a href=#234 id=234 data-nosnippet>234</a>            | EventType::DriverDecision
-<a href=#235 id=235 data-nosnippet>235</a>            | EventType::ScriptDecision
-<a href=#236 id=236 data-nosnippet>236</a>            | EventType::InstallerDecision
-<a href=#237 id=237 data-nosnippet>237</a>            | EventType::PackagedAppDecision
-<a href=#238 id=238 data-nosnippet>238</a>    ) {
-<a href=#239 id=239 data-nosnippet>239</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
-<a href=#240 id=240 data-nosnippet>240</a>    }
-<a href=#241 id=241 data-nosnippet>241</a>    <span class="kw">let </span>action = <span class="kw">match </span>event.outcome {
-<a href=#242 id=242 data-nosnippet>242</a>        EventOutcome::Allowed =&gt; Action::Allowed,
-<a href=#243 id=243 data-nosnippet>243</a>        EventOutcome::Audited =&gt; Action::Audited,
-<a href=#244 id=244 data-nosnippet>244</a>        EventOutcome::Blocked =&gt; Action::Blocked,
-<a href=#245 id=245 data-nosnippet>245</a>        <span class="kw">_ </span>=&gt; Action::Observed,
-<a href=#246 id=246 data-nosnippet>246</a>    };
-<a href=#247 id=247 data-nosnippet>247</a>    <span class="kw">let </span>f = event.file.as_ref()<span class="question-mark">?</span>;
-<a href=#248 id=248 data-nosnippet>248</a>    <span class="kw">let </span><span class="kw-2">mut </span>item = DiscoveryItem::new(DiscoverySource::Forwarded, action);
-<a href=#249 id=249 data-nosnippet>249</a>    item.time = <span class="prelude-val">Some</span>(event.ts);
-<a href=#250 id=250 data-nosnippet>250</a>    item.device_name = event.host.name.as_ref().map(|n| n.as_str().to_owned());
-<a href=#251 id=251 data-nosnippet>251</a>    item.device_id = <span class="prelude-val">Some</span>(event.host.id.<span class="number">0</span>.to_string());
-<a href=#252 id=252 data-nosnippet>252</a>    item.path = f.path.as_ref().map(|p| p.as_str().to_owned());
-<a href=#253 id=253 data-nosnippet>253</a>    item.sha256 = f.hashes.sha256;
-<a href=#254 id=254 data-nosnippet>254</a>    item.authenticode_sha256 = f.hashes.authenticode_sha256;
-<a href=#255 id=255 data-nosnippet>255</a>    item.sha1 = f.hashes.sha1;
-<a href=#256 id=256 data-nosnippet>256</a>    item.authenticode_sha1 = f.hashes.authenticode_sha1;
-<a href=#257 id=257 data-nosnippet>257</a>    item.key()<span class="question-mark">?</span>;
-<a href=#258 id=258 data-nosnippet>258</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(s) = f.signers.as_slice().first() {
-<a href=#259 id=259 data-nosnippet>259</a>        item.signer = ReportedSigner {
-<a href=#260 id=260 data-nosnippet>260</a>            publisher: s.publisher.as_ref().map(|n| n.as_str().to_owned()),
-<a href=#261 id=261 data-nosnippet>261</a>            issuer: s.issuer.as_ref().map(|n| n.as_str().to_owned()),
-<a href=#262 id=262 data-nosnippet>262</a>            publisher_tbs: s.tbs_hash.as_ref().map(ToString::to_string),
-<a href=#263 id=263 data-nosnippet>263</a>            issuer_tbs: s.issuer_tbs_hash.as_ref().map(ToString::to_string),
-<a href=#264 id=264 data-nosnippet>264</a>        };
-<a href=#265 id=265 data-nosnippet>265</a>    }
-<a href=#266 id=266 data-nosnippet>266</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(n) = event.native.as_ref() {
-<a href=#267 id=267 data-nosnippet>267</a>        item.policy_id = n
-<a href=#268 id=268 data-nosnippet>268</a>            .policy_id
-<a href=#269 id=269 data-nosnippet>269</a>            .as_ref()
-<a href=#270 id=270 data-nosnippet>270</a>            .map(|p| p.as_str().to_owned())
-<a href=#271 id=271 data-nosnippet>271</a>            .or_else(|| n.policy_guid.map(|g| g.to_string()));
-<a href=#272 id=272 data-nosnippet>272</a>        item.policy_name = n.policy_name.as_ref().map(|p| p.as_str().to_owned());
-<a href=#273 id=273 data-nosnippet>273</a>    }
-<a href=#274 id=274 data-nosnippet>274</a>    item.user = event
-<a href=#275 id=275 data-nosnippet>275</a>        .user
-<a href=#276 id=276 data-nosnippet>276</a>        .as_ref()
-<a href=#277 id=277 data-nosnippet>277</a>        .and_then(|u| u.sid.as_ref())
-<a href=#278 id=278 data-nosnippet>278</a>        .map(|s| s.as_str().to_owned());
-<a href=#279 id=279 data-nosnippet>279</a>    item.process_path = event
-<a href=#280 id=280 data-nosnippet>280</a>        .process
-<a href=#281 id=281 data-nosnippet>281</a>        .as_ref()
-<a href=#282 id=282 data-nosnippet>282</a>        .and_then(|p| p.image_path.as_ref())
-<a href=#283 id=283 data-nosnippet>283</a>        .map(|p| p.as_str().to_owned());
-<a href=#284 id=284 data-nosnippet>284</a>    item.product_name = f
-<a href=#285 id=285 data-nosnippet>285</a>        .version_info
-<a href=#286 id=286 data-nosnippet>286</a>        .product_name
-<a href=#287 id=287 data-nosnippet>287</a>        .as_ref()
-<a href=#288 id=288 data-nosnippet>288</a>        .map(|n| n.as_str().to_owned());
-<a href=#289 id=289 data-nosnippet>289</a>    item.file_version = f
-<a href=#290 id=290 data-nosnippet>290</a>        .version_info
-<a href=#291 id=291 data-nosnippet>291</a>        .file_version
-<a href=#292 id=292 data-nosnippet>292</a>        .as_ref()
-<a href=#293 id=293 data-nosnippet>293</a>        .map(|n| n.as_str().to_owned());
-<a href=#294 id=294 data-nosnippet>294</a>    item.original_file_name = f
-<a href=#295 id=295 data-nosnippet>295</a>        .version_info
-<a href=#296 id=296 data-nosnippet>296</a>        .original_filename
-<a href=#297 id=297 data-nosnippet>297</a>        .as_ref()
-<a href=#298 id=298 data-nosnippet>298</a>        .map(|n| n.as_str().to_owned());
-<a href=#299 id=299 data-nosnippet>299</a>    <span class="prelude-val">Some</span>(item)
-<a href=#300 id=300 data-nosnippet>300</a>}
-<a href=#301 id=301 data-nosnippet>301</a>
-<a href=#302 id=302 data-nosnippet>302</a><span class="kw">fn </span>json_str&lt;<span class="lifetime">'a</span>&gt;(obj: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>serde_json::Map&lt;String, Value&gt;, keys: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span><span class="lifetime">'a </span>str&gt; {
-<a href=#303 id=303 data-nosnippet>303</a>    <span class="kw">for </span><span class="kw-2">&amp;</span>key <span class="kw">in </span>keys {
-<a href=#304 id=304 data-nosnippet>304</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = obj.get(key).and_then(Value::as_str)
-<a href=#305 id=305 data-nosnippet>305</a>            &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(t) = text(v)
-<a href=#306 id=306 data-nosnippet>306</a>        {
-<a href=#307 id=307 data-nosnippet>307</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(t);
-<a href=#308 id=308 data-nosnippet>308</a>        }
-<a href=#309 id=309 data-nosnippet>309</a>    }
-<a href=#310 id=310 data-nosnippet>310</a>    <span class="prelude-val">None
-<a href=#311 id=311 data-nosnippet>311</a></span>}
-<a href=#312 id=312 data-nosnippet>312</a>
-<a href=#313 id=313 data-nosnippet>313</a><span class="kw">fn </span>item_from_json_object(
-<a href=#314 id=314 data-nosnippet>314</a>    obj: <span class="kw-2">&amp;</span>serde_json::Map&lt;String, Value&gt;,
-<a href=#315 id=315 data-nosnippet>315</a>    device_override: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
-<a href=#316 id=316 data-nosnippet>316</a>    received_at: Timestamp,
-<a href=#317 id=317 data-nosnippet>317</a>) -&gt; <span class="prelude-ty">Result</span>&lt;DiscoveryItem, String&gt; {
-<a href=#318 id=318 data-nosnippet>318</a>    <span class="kw">let </span>sha256 = <span class="kw">match </span>json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"sha256"</span>, <span class="string">"SHA256"</span>, <span class="string">"file_sha256"</span>]) {
-<a href=#319 id=319 data-nosnippet>319</a>        <span class="prelude-val">Some</span>(raw) =&gt; digest::&lt;<span class="number">32</span>&gt;(<span class="string">"sha256"</span>, raw)<span class="question-mark">?</span>,
-<a href=#320 id=320 data-nosnippet>320</a>        <span class="prelude-val">None </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#321 id=321 data-nosnippet>321</a>    };
-<a href=#322 id=322 data-nosnippet>322</a>    <span class="kw">let </span>authenticode_sha256 = <span class="kw">match </span>json_str(
-<a href=#323 id=323 data-nosnippet>323</a>        obj,
-<a href=#324 id=324 data-nosnippet>324</a>        <span class="kw-2">&amp;</span>[
-<a href=#325 id=325 data-nosnippet>325</a>            <span class="string">"authenticode_sha256"</span>,
-<a href=#326 id=326 data-nosnippet>326</a>            <span class="string">"authenticode_hash"</span>,
-<a href=#327 id=327 data-nosnippet>327</a>            <span class="string">"AuthenticodeHash"</span>,
-<a href=#328 id=328 data-nosnippet>328</a>        ],
-<a href=#329 id=329 data-nosnippet>329</a>    ) {
-<a href=#330 id=330 data-nosnippet>330</a>        <span class="prelude-val">Some</span>(raw) =&gt; digest::&lt;<span class="number">32</span>&gt;(<span class="string">"authenticode_sha256"</span>, raw)<span class="question-mark">?</span>,
-<a href=#331 id=331 data-nosnippet>331</a>        <span class="prelude-val">None </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#332 id=332 data-nosnippet>332</a>    };
-<a href=#333 id=333 data-nosnippet>333</a>    <span class="kw">let </span>sha1 = <span class="kw">match </span>json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"sha1"</span>, <span class="string">"SHA1"</span>]) {
-<a href=#334 id=334 data-nosnippet>334</a>        <span class="prelude-val">Some</span>(raw) =&gt; digest::&lt;<span class="number">20</span>&gt;(<span class="string">"sha1"</span>, raw)<span class="question-mark">?</span>,
-<a href=#335 id=335 data-nosnippet>335</a>        <span class="prelude-val">None </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#336 id=336 data-nosnippet>336</a>    };
-<a href=#337 id=337 data-nosnippet>337</a>    <span class="kw">let </span>authenticode_sha1 = <span class="kw">match </span>json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"authenticode_sha1"</span>]) {
-<a href=#338 id=338 data-nosnippet>338</a>        <span class="prelude-val">Some</span>(raw) =&gt; digest::&lt;<span class="number">20</span>&gt;(<span class="string">"authenticode_sha1"</span>, raw)<span class="question-mark">?</span>,
-<a href=#339 id=339 data-nosnippet>339</a>        <span class="prelude-val">None </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#340 id=340 data-nosnippet>340</a>    };
-<a href=#341 id=341 data-nosnippet>341</a>    <span class="kw">if </span>sha256.is_none() &amp;&amp; authenticode_sha256.is_none() {
-<a href=#342 id=342 data-nosnippet>342</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"forwarded JSON record names no SHA-256 of the file"</span>.to_owned());
-<a href=#343 id=343 data-nosnippet>343</a>    }
-<a href=#344 id=344 data-nosnippet>344</a>
-<a href=#345 id=345 data-nosnippet>345</a>    <span class="kw">let </span>time = <span class="kw">match </span>json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"time"</span>, <span class="string">"timestamp"</span>, <span class="string">"Timestamp"</span>, <span class="string">"ts"</span>]) {
-<a href=#346 id=346 data-nosnippet>346</a>        <span class="prelude-val">Some</span>(raw) =&gt; Timestamp::parse_utc(raw)
-<a href=#347 id=347 data-nosnippet>347</a>            .map(<span class="prelude-val">Some</span>)
-<a href=#348 id=348 data-nosnippet>348</a>            .map_err(|<span class="kw">_</span>| <span class="string">"timestamp is not RFC 3339 UTC"</span>.to_owned())<span class="question-mark">?</span>,
-<a href=#349 id=349 data-nosnippet>349</a>        <span class="prelude-val">None </span>=&gt; <span class="prelude-val">Some</span>(received_at),
-<a href=#350 id=350 data-nosnippet>350</a>    };
-<a href=#351 id=351 data-nosnippet>351</a>    <span class="kw">let </span>action = json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"action"</span>, <span class="string">"action_type"</span>, <span class="string">"ActionType"</span>, <span class="string">"outcome"</span>])
-<a href=#352 id=352 data-nosnippet>352</a>        .map_or(Action::Observed, parse_action);
-<a href=#353 id=353 data-nosnippet>353</a>
-<a href=#354 id=354 data-nosnippet>354</a>    <span class="kw">let </span><span class="kw-2">mut </span>item = DiscoveryItem::new(DiscoverySource::Forwarded, action);
-<a href=#355 id=355 data-nosnippet>355</a>    item.time = time;
-<a href=#356 id=356 data-nosnippet>356</a>    item.device_name = json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"device_name"</span>, <span class="string">"DeviceName"</span>, <span class="string">"hostname"</span>, <span class="string">"host"</span>])
-<a href=#357 id=357 data-nosnippet>357</a>        .or(device_override)
-<a href=#358 id=358 data-nosnippet>358</a>        .map(|d| bounded(<span class="string">"device_name"</span>, d, MAX_NAME_CHARS))
-<a href=#359 id=359 data-nosnippet>359</a>        .transpose()<span class="question-mark">?
-<a href=#360 id=360 data-nosnippet>360</a>        </span>.flatten();
-<a href=#361 id=361 data-nosnippet>361</a>    item.device_id = json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"device_id"</span>, <span class="string">"DeviceId"</span>])
-<a href=#362 id=362 data-nosnippet>362</a>        .map(|d| bounded(<span class="string">"device_id"</span>, d, MAX_NAME_CHARS))
-<a href=#363 id=363 data-nosnippet>363</a>        .transpose()<span class="question-mark">?
-<a href=#364 id=364 data-nosnippet>364</a>        </span>.flatten();
-<a href=#365 id=365 data-nosnippet>365</a>    <span class="kw">let </span>folder = json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"folder_path"</span>, <span class="string">"FolderPath"</span>]);
-<a href=#366 id=366 data-nosnippet>366</a>    <span class="kw">let </span>file_name = json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"file_name"</span>, <span class="string">"FileName"</span>]);
-<a href=#367 id=367 data-nosnippet>367</a>    <span class="kw">let </span>path = json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"path"</span>, <span class="string">"file_path"</span>, <span class="string">"FilePath"</span>])
-<a href=#368 id=368 data-nosnippet>368</a>        .map(str::to_owned)
-<a href=#369 id=369 data-nosnippet>369</a>        .or_else(|| join_path(folder, file_name));
-<a href=#370 id=370 data-nosnippet>370</a>    item.path = path
-<a href=#371 id=371 data-nosnippet>371</a>        .as_deref()
-<a href=#372 id=372 data-nosnippet>372</a>        .map(|p| bounded(<span class="string">"path"</span>, p, MAX_PATH_CHARS))
-<a href=#373 id=373 data-nosnippet>373</a>        .transpose()<span class="question-mark">?
-<a href=#374 id=374 data-nosnippet>374</a>        </span>.flatten();
-<a href=#375 id=375 data-nosnippet>375</a>    item.sha256 = sha256;
-<a href=#376 id=376 data-nosnippet>376</a>    item.authenticode_sha256 = authenticode_sha256;
-<a href=#377 id=377 data-nosnippet>377</a>    item.sha1 = sha1;
-<a href=#378 id=378 data-nosnippet>378</a>    item.authenticode_sha1 = authenticode_sha1;
-<a href=#379 id=379 data-nosnippet>379</a>
-<a href=#380 id=380 data-nosnippet>380</a>    <span class="kw">let </span>signer_obj = obj.get(<span class="string">"signer"</span>).and_then(Value::as_object);
-<a href=#381 id=381 data-nosnippet>381</a>    item.signer = ReportedSigner {
-<a href=#382 id=382 data-nosnippet>382</a>        publisher: signer_obj
-<a href=#383 id=383 data-nosnippet>383</a>            .and_then(|s| json_str(s, <span class="kw-2">&amp;</span>[<span class="string">"publisher"</span>, <span class="string">"publisher_name"</span>]))
-<a href=#384 id=384 data-nosnippet>384</a>            .or_else(|| json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"publisher"</span>, <span class="string">"publisher_name"</span>, <span class="string">"PublisherName"</span>]))
-<a href=#385 id=385 data-nosnippet>385</a>            .map(|v| bounded(<span class="string">"publisher"</span>, v, MAX_NAME_CHARS))
-<a href=#386 id=386 data-nosnippet>386</a>            .transpose()<span class="question-mark">?
-<a href=#387 id=387 data-nosnippet>387</a>            </span>.flatten(),
-<a href=#388 id=388 data-nosnippet>388</a>        issuer: signer_obj
-<a href=#389 id=389 data-nosnippet>389</a>            .and_then(|s| json_str(s, <span class="kw-2">&amp;</span>[<span class="string">"issuer"</span>, <span class="string">"issuer_name"</span>]))
-<a href=#390 id=390 data-nosnippet>390</a>            .or_else(|| json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"issuer"</span>, <span class="string">"issuer_name"</span>, <span class="string">"IssuerName"</span>]))
-<a href=#391 id=391 data-nosnippet>391</a>            .map(|v| bounded(<span class="string">"issuer"</span>, v, MAX_NAME_CHARS))
-<a href=#392 id=392 data-nosnippet>392</a>            .transpose()<span class="question-mark">?
-<a href=#393 id=393 data-nosnippet>393</a>            </span>.flatten(),
-<a href=#394 id=394 data-nosnippet>394</a>        publisher_tbs: signer_obj
-<a href=#395 id=395 data-nosnippet>395</a>            .and_then(|s| json_str(s, <span class="kw-2">&amp;</span>[<span class="string">"publisher_tbs"</span>]))
-<a href=#396 id=396 data-nosnippet>396</a>            .or_else(|| json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"publisher_tbs"</span>, <span class="string">"PublisherTBSHash"</span>]))
-<a href=#397 id=397 data-nosnippet>397</a>            .map(|v| tbs(<span class="string">"publisher_tbs"</span>, v))
-<a href=#398 id=398 data-nosnippet>398</a>            .transpose()<span class="question-mark">?
-<a href=#399 id=399 data-nosnippet>399</a>            </span>.flatten(),
-<a href=#400 id=400 data-nosnippet>400</a>        issuer_tbs: signer_obj
-<a href=#401 id=401 data-nosnippet>401</a>            .and_then(|s| json_str(s, <span class="kw-2">&amp;</span>[<span class="string">"issuer_tbs"</span>]))
-<a href=#402 id=402 data-nosnippet>402</a>            .or_else(|| json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"issuer_tbs"</span>, <span class="string">"IssuerTBSHash"</span>]))
-<a href=#403 id=403 data-nosnippet>403</a>            .map(|v| tbs(<span class="string">"issuer_tbs"</span>, v))
-<a href=#404 id=404 data-nosnippet>404</a>            .transpose()<span class="question-mark">?
-<a href=#405 id=405 data-nosnippet>405</a>            </span>.flatten(),
-<a href=#406 id=406 data-nosnippet>406</a>    };
-<a href=#407 id=407 data-nosnippet>407</a>    item.policy_id = json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"policy_id"</span>, <span class="string">"PolicyId"</span>])
-<a href=#408 id=408 data-nosnippet>408</a>        .map(|v| bounded(<span class="string">"policy_id"</span>, v, MAX_NAME_CHARS))
-<a href=#409 id=409 data-nosnippet>409</a>        .transpose()<span class="question-mark">?
-<a href=#410 id=410 data-nosnippet>410</a>        </span>.flatten();
-<a href=#411 id=411 data-nosnippet>411</a>    item.policy_name = json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"policy_name"</span>, <span class="string">"PolicyName"</span>])
-<a href=#412 id=412 data-nosnippet>412</a>        .map(|v| bounded(<span class="string">"policy_name"</span>, v, MAX_NAME_CHARS))
-<a href=#413 id=413 data-nosnippet>413</a>        .transpose()<span class="question-mark">?
-<a href=#414 id=414 data-nosnippet>414</a>        </span>.flatten();
-<a href=#415 id=415 data-nosnippet>415</a>    item.user = json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"user"</span>, <span class="string">"user_sid"</span>])
-<a href=#416 id=416 data-nosnippet>416</a>        .map(|v| bounded(<span class="string">"user"</span>, v, MAX_NAME_CHARS))
-<a href=#417 id=417 data-nosnippet>417</a>        .transpose()<span class="question-mark">?
-<a href=#418 id=418 data-nosnippet>418</a>        </span>.flatten();
-<a href=#419 id=419 data-nosnippet>419</a>    item.process_path = json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"process_path"</span>])
-<a href=#420 id=420 data-nosnippet>420</a>        .map(|v| bounded(<span class="string">"process_path"</span>, v, MAX_PATH_CHARS))
-<a href=#421 id=421 data-nosnippet>421</a>        .transpose()<span class="question-mark">?
-<a href=#422 id=422 data-nosnippet>422</a>        </span>.flatten();
-<a href=#423 id=423 data-nosnippet>423</a>    item.product_name = json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"product_name"</span>])
-<a href=#424 id=424 data-nosnippet>424</a>        .map(|v| bounded(<span class="string">"product_name"</span>, v, MAX_NAME_CHARS))
-<a href=#425 id=425 data-nosnippet>425</a>        .transpose()<span class="question-mark">?
-<a href=#426 id=426 data-nosnippet>426</a>        </span>.flatten();
-<a href=#427 id=427 data-nosnippet>427</a>    item.file_version = json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"file_version"</span>])
-<a href=#428 id=428 data-nosnippet>428</a>        .map(|v| bounded(<span class="string">"file_version"</span>, v, MAX_NAME_CHARS))
-<a href=#429 id=429 data-nosnippet>429</a>        .transpose()<span class="question-mark">?
-<a href=#430 id=430 data-nosnippet>430</a>        </span>.flatten();
-<a href=#431 id=431 data-nosnippet>431</a>    item.original_file_name = json_str(obj, <span class="kw-2">&amp;</span>[<span class="string">"original_file_name"</span>])
-<a href=#432 id=432 data-nosnippet>432</a>        .map(|v| bounded(<span class="string">"original_file_name"</span>, v, MAX_NAME_CHARS))
-<a href=#433 id=433 data-nosnippet>433</a>        .transpose()<span class="question-mark">?
-<a href=#434 id=434 data-nosnippet>434</a>        </span>.flatten();
-<a href=#435 id=435 data-nosnippet>435</a>    <span class="prelude-val">Ok</span>(item)
-<a href=#436 id=436 data-nosnippet>436</a>}
-<a href=#437 id=437 data-nosnippet>437</a>
-<a href=#438 id=438 data-nosnippet>438</a><span class="doccomment">/// Imports forwarded collector logs (JSON array, NDJSON, or syslog/CEF/LEEF
-<a href=#439 id=439 data-nosnippet>439</a>/// lines), tagging every produced [`DiscoveryItem`] with
-<a href=#440 id=440 data-nosnippet>440</a>/// [`DiscoverySource::Forwarded`].
-<a href=#441 id=441 data-nosnippet>441</a>///
-<a href=#442 id=442 data-nosnippet>442</a>/// # Errors
-<a href=#443 id=443 data-nosnippet>443</a>///
-<a href=#444 id=444 data-nosnippet>444</a>/// [`ImportError::TooLarge`] when `data` exceeds [`Limits::max_bytes`], or
-<a href=#445 id=445 data-nosnippet>445</a>/// [`ImportError::Format`] when `data` is not valid UTF-8 or is empty.
-<a href=#446 id=446 data-nosnippet>446</a></span><span class="kw">pub fn </span>import(
-<a href=#447 id=447 data-nosnippet>447</a>    data: <span class="kw-2">&amp;</span>[u8],
-<a href=#448 id=448 data-nosnippet>448</a>    device_name: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
-<a href=#449 id=449 data-nosnippet>449</a>    received_at: Timestamp,
-<a href=#450 id=450 data-nosnippet>450</a>    limits: Limits,
-<a href=#451 id=451 data-nosnippet>451</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Outcome, ImportError&gt; {
-<a href=#452 id=452 data-nosnippet>452</a>    check_size(data, <span class="kw-2">&amp;</span>limits)<span class="question-mark">?</span>;
-<a href=#453 id=453 data-nosnippet>453</a>    <span class="kw">let </span>raw = std::str::from_utf8(data)
-<a href=#454 id=454 data-nosnippet>454</a>        .map_err(|<span class="kw">_</span>| ImportError::Format(<span class="string">"forwarded payload is not valid UTF-8"</span>.to_owned()))<span class="question-mark">?</span>;
-<a href=#455 id=455 data-nosnippet>455</a>    <span class="kw">let </span>trimmed = raw.trim();
-<a href=#456 id=456 data-nosnippet>456</a>    <span class="kw">if </span>trimmed.is_empty() {
-<a href=#457 id=457 data-nosnippet>457</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ImportError::Format(<span class="string">"forwarded payload is empty"</span>.to_owned()));
-<a href=#458 id=458 data-nosnippet>458</a>    }
-<a href=#459 id=459 data-nosnippet>459</a>
-<a href=#460 id=460 data-nosnippet>460</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = Outcome::default();
-<a href=#461 id=461 data-nosnippet>461</a>
-<a href=#462 id=462 data-nosnippet>462</a>    <span class="comment">// JSON array of forwarded records.
-<a href=#463 id=463 data-nosnippet>463</a>    </span><span class="kw">if </span>trimmed.starts_with(<span class="string">'['</span>) {
-<a href=#464 id=464 data-nosnippet>464</a>        <span class="kw">let </span>rows: Vec&lt;Value&gt; = serde_json::from_str(trimmed)
-<a href=#465 id=465 data-nosnippet>465</a>            .map_err(|e| ImportError::Format(<span class="macro">format!</span>(<span class="string">"invalid forwarded JSON array: {e}"</span>)))<span class="question-mark">?</span>;
-<a href=#466 id=466 data-nosnippet>466</a>        <span class="kw">for </span>(idx, val) <span class="kw">in </span>rows.into_iter().enumerate() {
-<a href=#467 id=467 data-nosnippet>467</a>            <span class="kw">let </span>at = u64::try_from(idx).unwrap_or(u64::MAX).saturating_add(<span class="number">1</span>);
-<a href=#468 id=468 data-nosnippet>468</a>            <span class="kw">let </span><span class="prelude-val">Some</span>(obj) = val.as_object() <span class="kw">else </span>{
-<a href=#469 id=469 data-nosnippet>469</a>                out.reject(<span class="kw-2">&amp;</span>limits, at, <span class="string">"expected a JSON object"</span>);
-<a href=#470 id=470 data-nosnippet>470</a>                <span class="kw">continue</span>;
-<a href=#471 id=471 data-nosnippet>471</a>            };
-<a href=#472 id=472 data-nosnippet>472</a>            <span class="kw">match </span>item_from_json_object(obj, device_name, received_at) {
-<a href=#473 id=473 data-nosnippet>473</a>                <span class="prelude-val">Ok</span>(item) =&gt; {
-<a href=#474 id=474 data-nosnippet>474</a>                    <span class="kw">if </span>!out.keep(<span class="kw-2">&amp;</span>limits, item) {
-<a href=#475 id=475 data-nosnippet>475</a>                        <span class="kw">break</span>;
-<a href=#476 id=476 data-nosnippet>476</a>                    }
-<a href=#477 id=477 data-nosnippet>477</a>                }
-<a href=#478 id=478 data-nosnippet>478</a>                <span class="prelude-val">Err</span>(reason) =&gt; out.reject(<span class="kw-2">&amp;</span>limits, at, reason),
-<a href=#479 id=479 data-nosnippet>479</a>            }
-<a href=#480 id=480 data-nosnippet>480</a>        }
-<a href=#481 id=481 data-nosnippet>481</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(out);
-<a href=#482 id=482 data-nosnippet>482</a>    }
-<a href=#483 id=483 data-nosnippet>483</a>
-<a href=#484 id=484 data-nosnippet>484</a>    <span class="comment">// Line-oriented: either NDJSON objects or syslog/CEF/LEEF lines.
-<a href=#485 id=485 data-nosnippet>485</a>    </span><span class="kw">for </span>(idx, line) <span class="kw">in </span>raw.lines().enumerate() {
-<a href=#486 id=486 data-nosnippet>486</a>        <span class="kw">let </span>line = line.trim();
-<a href=#487 id=487 data-nosnippet>487</a>        <span class="kw">if </span>line.is_empty() {
-<a href=#488 id=488 data-nosnippet>488</a>            <span class="kw">continue</span>;
-<a href=#489 id=489 data-nosnippet>489</a>        }
-<a href=#490 id=490 data-nosnippet>490</a>        <span class="kw">let </span>at = u64::try_from(idx).unwrap_or(u64::MAX).saturating_add(<span class="number">1</span>);
-<a href=#491 id=491 data-nosnippet>491</a>        <span class="kw">if </span>line.starts_with(<span class="string">'{'</span>) {
-<a href=#492 id=492 data-nosnippet>492</a>            <span class="kw">match </span>serde_json::from_str::&lt;Value&gt;(line) {
-<a href=#493 id=493 data-nosnippet>493</a>                <span class="prelude-val">Ok</span>(Value::Object(obj)) =&gt; {
-<a href=#494 id=494 data-nosnippet>494</a>                    <span class="kw">match </span>item_from_json_object(<span class="kw-2">&amp;</span>obj, device_name, received_at) {
-<a href=#495 id=495 data-nosnippet>495</a>                        <span class="prelude-val">Ok</span>(item) =&gt; {
-<a href=#496 id=496 data-nosnippet>496</a>                            <span class="kw">if </span>!out.keep(<span class="kw-2">&amp;</span>limits, item) {
-<a href=#497 id=497 data-nosnippet>497</a>                                <span class="kw">break</span>;
-<a href=#498 id=498 data-nosnippet>498</a>                            }
-<a href=#499 id=499 data-nosnippet>499</a>                        }
-<a href=#500 id=500 data-nosnippet>500</a>                        <span class="prelude-val">Err</span>(reason) =&gt; out.reject(<span class="kw-2">&amp;</span>limits, at, reason),
-<a href=#501 id=501 data-nosnippet>501</a>                    }
-<a href=#502 id=502 data-nosnippet>502</a>                }
-<a href=#503 id=503 data-nosnippet>503</a>                <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; out.reject(<span class="kw-2">&amp;</span>limits, at, <span class="string">"expected a JSON object"</span>),
-<a href=#504 id=504 data-nosnippet>504</a>                <span class="prelude-val">Err</span>(e) =&gt; out.reject(<span class="kw-2">&amp;</span>limits, at, <span class="macro">format!</span>(<span class="string">"invalid JSON: {e}"</span>)),
-<a href=#505 id=505 data-nosnippet>505</a>            }
-<a href=#506 id=506 data-nosnippet>506</a>        } <span class="kw">else if </span>line.starts_with(<span class="string">'&lt;'</span>) {
-<a href=#507 id=507 data-nosnippet>507</a>            <span class="kw">match </span>parse_syslog(line.as_bytes(), received_at) {
-<a href=#508 id=508 data-nosnippet>508</a>                <span class="prelude-val">Ok</span>(msg) =&gt; <span class="kw">match </span>item_from_syslog_message(<span class="kw-2">&amp;</span>msg, received_at, device_name) {
-<a href=#509 id=509 data-nosnippet>509</a>                    <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(item)) =&gt; {
-<a href=#510 id=510 data-nosnippet>510</a>                        <span class="kw">if </span>!out.keep(<span class="kw-2">&amp;</span>limits, item) {
-<a href=#511 id=511 data-nosnippet>511</a>                            <span class="kw">break</span>;
-<a href=#512 id=512 data-nosnippet>512</a>                        }
-<a href=#513 id=513 data-nosnippet>513</a>                    }
-<a href=#514 id=514 data-nosnippet>514</a>                    <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>) =&gt; {
-<a href=#515 id=515 data-nosnippet>515</a>                        out.skipped = out.skipped.saturating_add(<span class="number">1</span>);
-<a href=#516 id=516 data-nosnippet>516</a>                    }
-<a href=#517 id=517 data-nosnippet>517</a>                    <span class="prelude-val">Err</span>(reason) =&gt; out.reject(<span class="kw-2">&amp;</span>limits, at, reason),
-<a href=#518 id=518 data-nosnippet>518</a>                },
-<a href=#519 id=519 data-nosnippet>519</a>                <span class="prelude-val">Err</span>(e) =&gt; out.reject(<span class="kw-2">&amp;</span>limits, at, <span class="macro">format!</span>(<span class="string">"invalid syslog message: {e}"</span>)),
-<a href=#520 id=520 data-nosnippet>520</a>            }
-<a href=#521 id=521 data-nosnippet>521</a>        } <span class="kw">else </span>{
-<a href=#522 id=522 data-nosnippet>522</a>            out.reject(
-<a href=#523 id=523 data-nosnippet>523</a>                <span class="kw-2">&amp;</span>limits,
-<a href=#524 id=524 data-nosnippet>524</a>                at,
-<a href=#525 id=525 data-nosnippet>525</a>                <span class="string">"unrecognised forwarded line (expected JSON object or syslog &lt;PRI&gt; frame)"</span>,
-<a href=#526 id=526 data-nosnippet>526</a>            );
-<a href=#527 id=527 data-nosnippet>527</a>        }
-<a href=#528 id=528 data-nosnippet>528</a>    }
-<a href=#529 id=529 data-nosnippet>529</a>
-<a href=#530 id=530 data-nosnippet>530</a>    <span class="prelude-val">Ok</span>(out)
-<a href=#531 id=531 data-nosnippet>531</a>}
-<a href=#532 id=532 data-nosnippet>532</a>
-<a href=#533 id=533 data-nosnippet>533</a><span class="attr">#[cfg(test)]
-<a href=#534 id=534 data-nosnippet>534</a></span><span class="kw">mod </span>tests {
-<a href=#535 id=535 data-nosnippet>535</a>    <span class="attr">#![allow(clippy::indexing_slicing)]
-<a href=#536 id=536 data-nosnippet>536</a>
-<a href=#537 id=537 data-nosnippet>537</a>    </span><span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#538 id=538 data-nosnippet>538</a>
-<a href=#539 id=539 data-nosnippet>539</a>    <span class="kw">fn </span>ts() -&gt; Timestamp {
-<a href=#540 id=540 data-nosnippet>540</a>        Timestamp::parse_utc(<span class="string">"2026-12-01T10:00:00Z"</span>).unwrap()
-<a href=#541 id=541 data-nosnippet>541</a>    }
-<a href=#542 id=542 data-nosnippet>542</a>
-<a href=#543 id=543 data-nosnippet>543</a>    <span class="kw">fn </span>sha(c: char) -&gt; String {
-<a href=#544 id=544 data-nosnippet>544</a>        c.to_string().repeat(<span class="number">64</span>)
-<a href=#545 id=545 data-nosnippet>545</a>    }
-<a href=#546 id=546 data-nosnippet>546</a>
-<a href=#547 id=547 data-nosnippet>547</a>    <span class="attr">#[test]
-<a href=#548 id=548 data-nosnippet>548</a>    </span><span class="kw">fn </span>imports_forwarded_syslog_cef_and_skips_pure_network_lines() {
-<a href=#549 id=549 data-nosnippet>549</a>        <span class="kw">let </span>hash = sha(<span class="string">'a'</span>);
-<a href=#550 id=550 data-nosnippet>550</a>        <span class="kw">let </span>cef_file = <span class="macro">format!</span>(
-<a href=#551 id=551 data-nosnippet>551</a>            <span class="string">"&lt;134&gt;1 2026-12-01T09:59:00Z edge-win-1 collector - - - \
-<a href=#552 id=552 data-nosnippet>552</a>             CEF:0|Collector|Sensor|1.0|3076|App Audit|5|\
-<a href=#553 id=553 data-nosnippet>553</a>             filePath=C:\\\\Tools\\\\run.exe fileHashSha256={hash} act=audit suser=S-1-5-21-1-2-3-1001"
-<a href=#554 id=554 data-nosnippet>554</a>        </span>);
-<a href=#555 id=555 data-nosnippet>555</a>        <span class="kw">let </span>cef_net = <span class="string">"&lt;134&gt;1 2026-12-01T09:59:01Z fw-1 edge-fw - - - \
-<a href=#556 id=556 data-nosnippet>556</a>             CEF:0|EdgeNet|Gateway|1.0|100|Block|7|src=10.0.0.1 dst=198.51.100.1 act=deny"</span>;
-<a href=#557 id=557 data-nosnippet>557</a>        <span class="kw">let </span>payload = <span class="macro">format!</span>(<span class="string">"{cef_file}\n{cef_net}\n"</span>);
-<a href=#558 id=558 data-nosnippet>558</a>        <span class="kw">let </span>out = import(payload.as_bytes(), <span class="prelude-val">None</span>, ts(), Limits::DEFAULT).unwrap();
-<a href=#559 id=559 data-nosnippet>559</a>        <span class="macro">assert!</span>(out.rejected.is_empty(), <span class="string">"{:?}"</span>, out.rejected);
-<a href=#560 id=560 data-nosnippet>560</a>        <span class="macro">assert_eq!</span>(out.skipped, <span class="number">1</span>);
-<a href=#561 id=561 data-nosnippet>561</a>        <span class="macro">assert_eq!</span>(out.items.len(), <span class="number">1</span>);
-<a href=#562 id=562 data-nosnippet>562</a>        <span class="kw">let </span>item = <span class="kw-2">&amp;</span>out.items[<span class="number">0</span>];
-<a href=#563 id=563 data-nosnippet>563</a>        <span class="macro">assert_eq!</span>(item.source, DiscoverySource::Forwarded);
-<a href=#564 id=564 data-nosnippet>564</a>        <span class="macro">assert_eq!</span>(item.action, Action::Audited);
-<a href=#565 id=565 data-nosnippet>565</a>        <span class="macro">assert_eq!</span>(item.device_name.as_deref(), <span class="prelude-val">Some</span>(<span class="string">"edge-win-1"</span>));
-<a href=#566 id=566 data-nosnippet>566</a>        <span class="macro">assert_eq!</span>(item.path.as_deref(), <span class="prelude-val">Some</span>(<span class="string">r"C:\Tools\run.exe"</span>));
-<a href=#567 id=567 data-nosnippet>567</a>        <span class="macro">assert_eq!</span>(item.sha256.unwrap().to_string(), hash);
-<a href=#568 id=568 data-nosnippet>568</a>        <span class="macro">assert_eq!</span>(item.user.as_deref(), <span class="prelude-val">Some</span>(<span class="string">"S-1-5-21-1-2-3-1001"</span>));
-<a href=#569 id=569 data-nosnippet>569</a>        <span class="macro">assert!</span>(item.identity_partial);
-<a href=#570 id=570 data-nosnippet>570</a>    }
-<a href=#571 id=571 data-nosnippet>571</a>
-<a href=#572 id=572 data-nosnippet>572</a>    <span class="attr">#[test]
-<a href=#573 id=573 data-nosnippet>573</a>    </span><span class="kw">fn </span>imports_forwarded_json_array_and_ndjson_and_rejects_sha1_only() {
-<a href=#574 id=574 data-nosnippet>574</a>        <span class="kw">let </span>hash = sha(<span class="string">'b'</span>);
-<a href=#575 id=575 data-nosnippet>575</a>        <span class="kw">let </span>arr = <span class="macro">format!</span>(
-<a href=#576 id=576 data-nosnippet>576</a>            <span class="string">r#"[{{"sha256":"{hash}","path":"C:\\App\\a.exe","action":"blocked","device_name":"SRV-1"}},
-<a href=#577 id=577 data-nosnippet>577</a>                {{"sha1":"{}","path":"C:\\App\\only-sha1.exe"}}]"#</span>,
-<a href=#578 id=578 data-nosnippet>578</a>            <span class="string">"1"</span>.repeat(<span class="number">40</span>)
-<a href=#579 id=579 data-nosnippet>579</a>        );
-<a href=#580 id=580 data-nosnippet>580</a>        <span class="kw">let </span>out = import(arr.as_bytes(), <span class="prelude-val">None</span>, ts(), Limits::DEFAULT).unwrap();
-<a href=#581 id=581 data-nosnippet>581</a>        <span class="macro">assert_eq!</span>(out.items.len(), <span class="number">1</span>);
-<a href=#582 id=582 data-nosnippet>582</a>        <span class="macro">assert_eq!</span>(out.rejected_total, <span class="number">1</span>);
-<a href=#583 id=583 data-nosnippet>583</a>        <span class="macro">assert_eq!</span>(out.items[<span class="number">0</span>].source, DiscoverySource::Forwarded);
-<a href=#584 id=584 data-nosnippet>584</a>        <span class="macro">assert_eq!</span>(out.items[<span class="number">0</span>].action, Action::Blocked);
-<a href=#585 id=585 data-nosnippet>585</a>        <span class="macro">assert_eq!</span>(out.items[<span class="number">0</span>].device_name.as_deref(), <span class="prelude-val">Some</span>(<span class="string">"SRV-1"</span>));
-<a href=#586 id=586 data-nosnippet>586</a>
-<a href=#587 id=587 data-nosnippet>587</a>        <span class="kw">let </span>ndjson = <span class="macro">format!</span>(
-<a href=#588 id=588 data-nosnippet>588</a>            <span class="string">"{{\"sha256\":\"{hash}\",\"file_name\":\"tool.exe\",\"folder_path\":\"C:\\\\Tools\"}}\nnot-json\n"
-<a href=#589 id=589 data-nosnippet>589</a>        </span>);
-<a href=#590 id=590 data-nosnippet>590</a>        <span class="kw">let </span>out = import(ndjson.as_bytes(), <span class="prelude-val">Some</span>(<span class="string">"FALLBACK"</span>), ts(), Limits::DEFAULT).unwrap();
-<a href=#591 id=591 data-nosnippet>591</a>        <span class="macro">assert_eq!</span>(out.items.len(), <span class="number">1</span>);
-<a href=#592 id=592 data-nosnippet>592</a>        <span class="macro">assert_eq!</span>(out.rejected_total, <span class="number">1</span>);
-<a href=#593 id=593 data-nosnippet>593</a>        <span class="macro">assert_eq!</span>(out.items[<span class="number">0</span>].device_name.as_deref(), <span class="prelude-val">Some</span>(<span class="string">"FALLBACK"</span>));
-<a href=#594 id=594 data-nosnippet>594</a>        <span class="macro">assert_eq!</span>(out.items[<span class="number">0</span>].path.as_deref(), <span class="prelude-val">Some</span>(<span class="string">r"C:\Tools\tool.exe"</span>));
-<a href=#595 id=595 data-nosnippet>595</a>    }
-<a href=#596 id=596 data-nosnippet>596</a>
-<a href=#597 id=597 data-nosnippet>597</a>    <span class="attr">#[test]
-<a href=#598 id=598 data-nosnippet>598</a>    </span><span class="kw">fn </span>size_cap_fails_closed() {
-<a href=#599 id=599 data-nosnippet>599</a>        <span class="kw">let </span>payload = <span class="macro">format!</span>(<span class="string">r#"[{{"sha256":"{}"}}]"#</span>, sha(<span class="string">'c'</span>));
-<a href=#600 id=600 data-nosnippet>600</a>        <span class="kw">let </span>err = import(
-<a href=#601 id=601 data-nosnippet>601</a>            payload.as_bytes(),
-<a href=#602 id=602 data-nosnippet>602</a>            <span class="prelude-val">None</span>,
-<a href=#603 id=603 data-nosnippet>603</a>            ts(),
-<a href=#604 id=604 data-nosnippet>604</a>            Limits {
-<a href=#605 id=605 data-nosnippet>605</a>                max_bytes: <span class="number">8</span>,
-<a href=#606 id=606 data-nosnippet>606</a>                ..Limits::DEFAULT
-<a href=#607 id=607 data-nosnippet>607</a>            },
-<a href=#608 id=608 data-nosnippet>608</a>        )
-<a href=#609 id=609 data-nosnippet>609</a>        .unwrap_err();
-<a href=#610 id=610 data-nosnippet>610</a>        <span class="macro">assert_eq!</span>(err, ImportError::TooLarge(payload.len()));
-<a href=#611 id=611 data-nosnippet>611</a>    }
-<a href=#612 id=612 data-nosnippet>612</a>}
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/palisade-proto/src/discovery/forwarded.rs`."><title>forwarded.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="palisade_proto" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0 (0ef1bc386 2026-11-09)" data-channel="1.100.0" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../static.files/src-script-813739b1.js"></script><script defer src="../../../src-files.js"></script><script defer src="../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">palisade_proto/discovery/</div>forwarded.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Forwarded discovery log import (#73): events received over syslog/CEF/LEEF or HTTP from external collectors, tagged [`DiscoverySource::Forwarded`].
+<a href=#2 id=2 data-nosnippet>2</a>
+<a href=#3 id=3 data-nosnippet>3</a></span><span class="attr">#![forbid(unsafe_code)]
+<a href=#4 id=4 data-nosnippet>4</a>
+<a href=#5 id=5 data-nosnippet>5</a></span><span class="kw">use </span>std::collections::BTreeMap;
+<a href=#6 id=6 data-nosnippet>6</a>
+<a href=#7 id=7 data-nosnippet>7</a><span class="kw">use </span>serde_json::Value;
+<a href=#8 id=8 data-nosnippet>8</a>
+<a href=#9 id=9 data-nosnippet>9</a><span class="kw">use super</span>::{
+<a href=#10 id=10 data-nosnippet>10</a>    Action, DiscoveryItem, DiscoverySource, ImportError, Limits, MAX_NAME_CHARS, MAX_PATH_CHARS,
+<a href=#11 id=11 data-nosnippet>11</a>    Outcome, ReportedSigner, bounded, check_size, digest, join_path, tbs, text,
+<a href=#12 id=12 data-nosnippet>12</a>};
+<a href=#13 id=13 data-nosnippet>13</a><span class="kw">use </span><span class="kw">crate</span>::events::{Event, EventType, Outcome <span class="kw">as </span>EventOutcome, Timestamp};
+<a href=#14 id=14 data-nosnippet>14</a><span class="kw">use </span><span class="kw">crate</span>::syslog::{SyslogMessage, SyslogPayload, parse_syslog};
+<a href=#15 id=15 data-nosnippet>15</a>
+<a href=#16 id=16 data-nosnippet>16</a><span class="kw">fn </span>parse_action(raw: <span class="kw-2">&amp;</span>str) -&gt; Action {
+<a href=#17 id=17 data-nosnippet>17</a>    <span class="kw">match </span>raw.trim().to_ascii_lowercase().as_str() {
+<a href=#18 id=18 data-nosnippet>18</a>        <span class="string">"block" </span>| <span class="string">"blocked" </span>| <span class="string">"deny" </span>| <span class="string">"denied" </span>| <span class="string">"prevent" </span>| <span class="string">"prevented" </span>| <span class="string">"drop" </span>| <span class="string">"dropped"
+<a href=#19 id=19 data-nosnippet>19</a>        </span>| <span class="string">"reject" </span>| <span class="string">"rejected" </span>=&gt; Action::Blocked,
+<a href=#20 id=20 data-nosnippet>20</a>        <span class="string">"audit" </span>| <span class="string">"audited" </span>| <span class="string">"would_block" </span>| <span class="string">"wouldblock" </span>| <span class="string">"alert" </span>| <span class="string">"monitor" </span>=&gt; Action::Audited,
+<a href=#21 id=21 data-nosnippet>21</a>        <span class="string">"allow" </span>| <span class="string">"allowed" </span>| <span class="string">"permit" </span>| <span class="string">"permitted" </span>| <span class="string">"accept" </span>| <span class="string">"accepted" </span>| <span class="string">"pass" </span>=&gt; {
+<a href=#22 id=22 data-nosnippet>22</a>            Action::Allowed
+<a href=#23 id=23 data-nosnippet>23</a>        }
+<a href=#24 id=24 data-nosnippet>24</a>        <span class="kw">_ </span>=&gt; Action::Observed,
+<a href=#25 id=25 data-nosnippet>25</a>    }
+<a href=#26 id=26 data-nosnippet>26</a>}
+<a href=#27 id=27 data-nosnippet>27</a>
+<a href=#28 id=28 data-nosnippet>28</a><span class="kw">fn </span>opt_bounded(
+<a href=#29 id=29 data-nosnippet>29</a>    field: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str,
+<a href=#30 id=30 data-nosnippet>30</a>    val: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#31 id=31 data-nosnippet>31</a>    max: usize,
+<a href=#32 id=32 data-nosnippet>32</a>) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;String&gt;, String&gt; {
+<a href=#33 id=33 data-nosnippet>33</a>    <span class="prelude-val">Ok</span>(val.map(|v| bounded(field, v, max)).transpose()<span class="question-mark">?</span>.flatten())
+<a href=#34 id=34 data-nosnippet>34</a>}
+<a href=#35 id=35 data-nosnippet>35</a>
+<a href=#36 id=36 data-nosnippet>36</a><span class="kw">fn </span>opt_tbs(field: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str, val: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;String&gt;, String&gt; {
+<a href=#37 id=37 data-nosnippet>37</a>    <span class="prelude-val">Ok</span>(val.map(|v| tbs(field, v)).transpose()<span class="question-mark">?</span>.flatten())
+<a href=#38 id=38 data-nosnippet>38</a>}
+<a href=#39 id=39 data-nosnippet>39</a>
+<a href=#40 id=40 data-nosnippet>40</a><span class="kw">fn </span>opt_digest&lt;<span class="kw">const </span>N: usize&gt;(
+<a href=#41 id=41 data-nosnippet>41</a>    field: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str,
+<a href=#42 id=42 data-nosnippet>42</a>    val: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#43 id=43 data-nosnippet>43</a>) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;<span class="kw">crate</span>::events::Hex&lt;N&gt;&gt;, String&gt; {
+<a href=#44 id=44 data-nosnippet>44</a>    <span class="kw">match </span>val {
+<a href=#45 id=45 data-nosnippet>45</a>        <span class="prelude-val">Some</span>(raw) =&gt; digest::&lt;N&gt;(field, raw),
+<a href=#46 id=46 data-nosnippet>46</a>        <span class="prelude-val">None </span>=&gt; <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>),
+<a href=#47 id=47 data-nosnippet>47</a>    }
+<a href=#48 id=48 data-nosnippet>48</a>}
+<a href=#49 id=49 data-nosnippet>49</a>
+<a href=#50 id=50 data-nosnippet>50</a><span class="kw">fn </span>lookup_ci&lt;<span class="lifetime">'a</span>&gt;(map: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>BTreeMap&lt;String, String&gt;, keys: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span><span class="lifetime">'a </span>str&gt; {
+<a href=#51 id=51 data-nosnippet>51</a>    <span class="kw">let </span>valid = |v: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>String| text(v).filter(|<span class="kw-2">&amp;</span>t| t != <span class="string">"-"</span>);
+<a href=#52 id=52 data-nosnippet>52</a>    <span class="kw">for </span><span class="kw-2">&amp;</span>wanted <span class="kw">in </span>keys {
+<a href=#53 id=53 data-nosnippet>53</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(t) = map.get(wanted).and_then(valid) {
+<a href=#54 id=54 data-nosnippet>54</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(t);
+<a href=#55 id=55 data-nosnippet>55</a>        }
+<a href=#56 id=56 data-nosnippet>56</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(t) = map
+<a href=#57 id=57 data-nosnippet>57</a>            .iter()
+<a href=#58 id=58 data-nosnippet>58</a>            .find(|(k, <span class="kw">_</span>)| k.eq_ignore_ascii_case(wanted))
+<a href=#59 id=59 data-nosnippet>59</a>            .and_then(|(<span class="kw">_</span>, v)| valid(v))
+<a href=#60 id=60 data-nosnippet>60</a>        {
+<a href=#61 id=61 data-nosnippet>61</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(t);
+<a href=#62 id=62 data-nosnippet>62</a>        }
+<a href=#63 id=63 data-nosnippet>63</a>    }
+<a href=#64 id=64 data-nosnippet>64</a>    <span class="prelude-val">None
+<a href=#65 id=65 data-nosnippet>65</a></span>}
+<a href=#66 id=66 data-nosnippet>66</a>
+<a href=#67 id=67 data-nosnippet>67</a><span class="doccomment">/// Converts a parsed syslog/CEF/LEEF/`key=value` message into a forwarded [`DiscoveryItem`] when it carries file telemetry.
+<a href=#68 id=68 data-nosnippet>68</a></span><span class="kw">pub fn </span>item_from_syslog_message(
+<a href=#69 id=69 data-nosnippet>69</a>    msg: <span class="kw-2">&amp;</span>SyslogMessage,
+<a href=#70 id=70 data-nosnippet>70</a>    received_at: Timestamp,
+<a href=#71 id=71 data-nosnippet>71</a>    device_override: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#72 id=72 data-nosnippet>72</a>) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;DiscoveryItem&gt;, String&gt; {
+<a href=#73 id=73 data-nosnippet>73</a>    <span class="kw">let </span>fields = <span class="kw">match </span><span class="kw-2">&amp;</span>msg.payload {
+<a href=#74 id=74 data-nosnippet>74</a>        SyslogPayload::Cef(c) =&gt; <span class="kw-2">&amp;</span>c.extensions,
+<a href=#75 id=75 data-nosnippet>75</a>        SyslogPayload::Leef(l) =&gt; <span class="kw-2">&amp;</span>l.attributes,
+<a href=#76 id=76 data-nosnippet>76</a>        SyslogPayload::KeyValue(kv) =&gt; kv,
+<a href=#77 id=77 data-nosnippet>77</a>        SyslogPayload::Text(<span class="kw">_</span>) =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>),
+<a href=#78 id=78 data-nosnippet>78</a>    };
+<a href=#79 id=79 data-nosnippet>79</a>    <span class="kw">let </span>get = |ks: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]| lookup_ci(fields, ks);
+<a href=#80 id=80 data-nosnippet>80</a>    <span class="kw">let </span>raw_sha256 = get(<span class="kw-2">&amp;</span>[<span class="string">"sha256"</span>, <span class="string">"fileHashSha256"</span>, <span class="string">"file_sha256"</span>, <span class="string">"fileHash"</span>]);
+<a href=#81 id=81 data-nosnippet>81</a>    <span class="kw">let </span>raw_auth = get(<span class="kw-2">&amp;</span>[
+<a href=#82 id=82 data-nosnippet>82</a>        <span class="string">"authenticodeSha256"</span>,
+<a href=#83 id=83 data-nosnippet>83</a>        <span class="string">"authenticode_sha256"</span>,
+<a href=#84 id=84 data-nosnippet>84</a>        <span class="string">"authenticodeHash"</span>,
+<a href=#85 id=85 data-nosnippet>85</a>        <span class="string">"authenticode_hash"</span>,
+<a href=#86 id=86 data-nosnippet>86</a>    ]);
+<a href=#87 id=87 data-nosnippet>87</a>    <span class="kw">let </span>raw_sha1 = get(<span class="kw-2">&amp;</span>[<span class="string">"sha1"</span>, <span class="string">"fileHashSha1"</span>, <span class="string">"file_sha1"</span>]);
+<a href=#88 id=88 data-nosnippet>88</a>    <span class="kw">let </span>raw_path = get(<span class="kw-2">&amp;</span>[<span class="string">"filePath"</span>, <span class="string">"file_path"</span>, <span class="string">"path"</span>, <span class="string">"targetFilePath"</span>]);
+<a href=#89 id=89 data-nosnippet>89</a>    <span class="kw">let </span>raw_fname = get(<span class="kw-2">&amp;</span>[<span class="string">"fname"</span>, <span class="string">"fileName"</span>, <span class="string">"file_name"</span>]);
+<a href=#90 id=90 data-nosnippet>90</a>    <span class="kw">let </span>raw_fdir = get(<span class="kw-2">&amp;</span>[<span class="string">"fdir"</span>, <span class="string">"folderPath"</span>, <span class="string">"folder_path"</span>]);
+<a href=#91 id=91 data-nosnippet>91</a>    <span class="kw">if </span>raw_sha256.is_none()
+<a href=#92 id=92 data-nosnippet>92</a>        &amp;&amp; raw_auth.is_none()
+<a href=#93 id=93 data-nosnippet>93</a>        &amp;&amp; raw_sha1.is_none()
+<a href=#94 id=94 data-nosnippet>94</a>        &amp;&amp; raw_path.is_none()
+<a href=#95 id=95 data-nosnippet>95</a>        &amp;&amp; raw_fname.is_none()
+<a href=#96 id=96 data-nosnippet>96</a>    {
+<a href=#97 id=97 data-nosnippet>97</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
+<a href=#98 id=98 data-nosnippet>98</a>    }
+<a href=#99 id=99 data-nosnippet>99</a>
+<a href=#100 id=100 data-nosnippet>100</a>    <span class="kw">let </span>(sha256, inferred_sha1) = <span class="kw">match </span>raw_sha256 {
+<a href=#101 id=101 data-nosnippet>101</a>        <span class="prelude-val">Some</span>(h) <span class="kw">if </span>h.len() == <span class="number">40 </span>&amp;&amp; h.bytes().all(|b| b.is_ascii_hexdigit()) =&gt; (<span class="prelude-val">None</span>, <span class="prelude-val">Some</span>(h)),
+<a href=#102 id=102 data-nosnippet>102</a>        other =&gt; (opt_digest::&lt;<span class="number">32</span>&gt;(<span class="string">"sha256"</span>, other)<span class="question-mark">?</span>, <span class="prelude-val">None</span>),
+<a href=#103 id=103 data-nosnippet>103</a>    };
+<a href=#104 id=104 data-nosnippet>104</a>    <span class="kw">let </span>authenticode_sha256 = opt_digest::&lt;<span class="number">32</span>&gt;(<span class="string">"authenticode_sha256"</span>, raw_auth)<span class="question-mark">?</span>;
+<a href=#105 id=105 data-nosnippet>105</a>    <span class="kw">let </span>sha1 = opt_digest::&lt;<span class="number">20</span>&gt;(<span class="string">"sha1"</span>, raw_sha1.or(inferred_sha1))<span class="question-mark">?</span>;
+<a href=#106 id=106 data-nosnippet>106</a>    <span class="kw">if </span>sha256.is_none() &amp;&amp; authenticode_sha256.is_none() {
+<a href=#107 id=107 data-nosnippet>107</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"forwarded syslog record names no SHA-256 of the file"</span>.to_owned());
+<a href=#108 id=108 data-nosnippet>108</a>    }
+<a href=#109 id=109 data-nosnippet>109</a>
+<a href=#110 id=110 data-nosnippet>110</a>    <span class="kw">let </span>action = get(<span class="kw-2">&amp;</span>[<span class="string">"act"</span>, <span class="string">"action"</span>, <span class="string">"actionType"</span>, <span class="string">"outcome"</span>, <span class="string">"verdict"</span>])
+<a href=#111 id=111 data-nosnippet>111</a>        .map_or(Action::Observed, parse_action);
+<a href=#112 id=112 data-nosnippet>112</a>    <span class="kw">let </span><span class="kw-2">mut </span>item = DiscoveryItem::new(DiscoverySource::Forwarded, action);
+<a href=#113 id=113 data-nosnippet>113</a>    item.time = <span class="prelude-val">Some</span>(msg.timestamp.unwrap_or(received_at));
+<a href=#114 id=114 data-nosnippet>114</a>    <span class="kw">let </span>raw_dev = get(<span class="kw-2">&amp;</span>[
+<a href=#115 id=115 data-nosnippet>115</a>        <span class="string">"dvchost"</span>,
+<a href=#116 id=116 data-nosnippet>116</a>        <span class="string">"shost"</span>,
+<a href=#117 id=117 data-nosnippet>117</a>        <span class="string">"dhost"</span>,
+<a href=#118 id=118 data-nosnippet>118</a>        <span class="string">"deviceName"</span>,
+<a href=#119 id=119 data-nosnippet>119</a>        <span class="string">"device_name"</span>,
+<a href=#120 id=120 data-nosnippet>120</a>        <span class="string">"hostname"</span>,
+<a href=#121 id=121 data-nosnippet>121</a>    ])
+<a href=#122 id=122 data-nosnippet>122</a>    .or(msg.hostname.as_deref())
+<a href=#123 id=123 data-nosnippet>123</a>    .or(device_override);
+<a href=#124 id=124 data-nosnippet>124</a>    item.device_name = opt_bounded(<span class="string">"device_name"</span>, raw_dev, MAX_NAME_CHARS)<span class="question-mark">?</span>;
+<a href=#125 id=125 data-nosnippet>125</a>    item.device_id = opt_bounded(
+<a href=#126 id=126 data-nosnippet>126</a>        <span class="string">"device_id"</span>,
+<a href=#127 id=127 data-nosnippet>127</a>        get(<span class="kw-2">&amp;</span>[<span class="string">"deviceExternalId"</span>, <span class="string">"deviceId"</span>, <span class="string">"device_id"</span>]),
+<a href=#128 id=128 data-nosnippet>128</a>        MAX_NAME_CHARS,
+<a href=#129 id=129 data-nosnippet>129</a>    )<span class="question-mark">?</span>;
+<a href=#130 id=130 data-nosnippet>130</a>    <span class="kw">let </span>combined_path = raw_path
+<a href=#131 id=131 data-nosnippet>131</a>        .map(str::to_owned)
+<a href=#132 id=132 data-nosnippet>132</a>        .or_else(|| join_path(raw_fdir, raw_fname));
+<a href=#133 id=133 data-nosnippet>133</a>    item.path = opt_bounded(<span class="string">"path"</span>, combined_path.as_deref(), MAX_PATH_CHARS)<span class="question-mark">?</span>;
+<a href=#134 id=134 data-nosnippet>134</a>    item.sha256 = sha256;
+<a href=#135 id=135 data-nosnippet>135</a>    item.authenticode_sha256 = authenticode_sha256;
+<a href=#136 id=136 data-nosnippet>136</a>    item.sha1 = sha1;
+<a href=#137 id=137 data-nosnippet>137</a>    item.signer = ReportedSigner {
+<a href=#138 id=138 data-nosnippet>138</a>        publisher: opt_bounded(
+<a href=#139 id=139 data-nosnippet>139</a>            <span class="string">"publisher"</span>,
+<a href=#140 id=140 data-nosnippet>140</a>            get(<span class="kw-2">&amp;</span>[<span class="string">"publisher"</span>, <span class="string">"publisherName"</span>, <span class="string">"publisher_name"</span>]),
+<a href=#141 id=141 data-nosnippet>141</a>            MAX_NAME_CHARS,
+<a href=#142 id=142 data-nosnippet>142</a>        )<span class="question-mark">?</span>,
+<a href=#143 id=143 data-nosnippet>143</a>        issuer: opt_bounded(
+<a href=#144 id=144 data-nosnippet>144</a>            <span class="string">"issuer"</span>,
+<a href=#145 id=145 data-nosnippet>145</a>            get(<span class="kw-2">&amp;</span>[<span class="string">"issuer"</span>, <span class="string">"issuerName"</span>, <span class="string">"issuer_name"</span>]),
+<a href=#146 id=146 data-nosnippet>146</a>            MAX_NAME_CHARS,
+<a href=#147 id=147 data-nosnippet>147</a>        )<span class="question-mark">?</span>,
+<a href=#148 id=148 data-nosnippet>148</a>        publisher_tbs: opt_tbs(
+<a href=#149 id=149 data-nosnippet>149</a>            <span class="string">"publisher_tbs"</span>,
+<a href=#150 id=150 data-nosnippet>150</a>            get(<span class="kw-2">&amp;</span>[<span class="string">"publisherTbs"</span>, <span class="string">"publisher_tbs"</span>, <span class="string">"publisherTBSHash"</span>]),
+<a href=#151 id=151 data-nosnippet>151</a>        )<span class="question-mark">?</span>,
+<a href=#152 id=152 data-nosnippet>152</a>        issuer_tbs: opt_tbs(
+<a href=#153 id=153 data-nosnippet>153</a>            <span class="string">"issuer_tbs"</span>,
+<a href=#154 id=154 data-nosnippet>154</a>            get(<span class="kw-2">&amp;</span>[<span class="string">"issuerTbs"</span>, <span class="string">"issuer_tbs"</span>, <span class="string">"issuerTBSHash"</span>]),
+<a href=#155 id=155 data-nosnippet>155</a>        )<span class="question-mark">?</span>,
+<a href=#156 id=156 data-nosnippet>156</a>    };
+<a href=#157 id=157 data-nosnippet>157</a>    item.policy_id = opt_bounded(<span class="string">"policy_id"</span>, get(<span class="kw-2">&amp;</span>[<span class="string">"policyId"</span>, <span class="string">"policy_id"</span>]), MAX_NAME_CHARS)<span class="question-mark">?</span>;
+<a href=#158 id=158 data-nosnippet>158</a>    item.policy_name = opt_bounded(
+<a href=#159 id=159 data-nosnippet>159</a>        <span class="string">"policy_name"</span>,
+<a href=#160 id=160 data-nosnippet>160</a>        get(<span class="kw-2">&amp;</span>[<span class="string">"policyName"</span>, <span class="string">"policy_name"</span>]),
+<a href=#161 id=161 data-nosnippet>161</a>        MAX_NAME_CHARS,
+<a href=#162 id=162 data-nosnippet>162</a>    )<span class="question-mark">?</span>;
+<a href=#163 id=163 data-nosnippet>163</a>    item.user = opt_bounded(
+<a href=#164 id=164 data-nosnippet>164</a>        <span class="string">"user"</span>,
+<a href=#165 id=165 data-nosnippet>165</a>        get(<span class="kw-2">&amp;</span>[<span class="string">"suser"</span>, <span class="string">"duser"</span>, <span class="string">"user"</span>, <span class="string">"userName"</span>, <span class="string">"user_sid"</span>]),
+<a href=#166 id=166 data-nosnippet>166</a>        MAX_NAME_CHARS,
+<a href=#167 id=167 data-nosnippet>167</a>    )<span class="question-mark">?</span>;
+<a href=#168 id=168 data-nosnippet>168</a>    item.process_path = opt_bounded(
+<a href=#169 id=169 data-nosnippet>169</a>        <span class="string">"process_path"</span>,
+<a href=#170 id=170 data-nosnippet>170</a>        get(<span class="kw-2">&amp;</span>[<span class="string">"sproc"</span>, <span class="string">"processPath"</span>, <span class="string">"process_path"</span>]),
+<a href=#171 id=171 data-nosnippet>171</a>        MAX_PATH_CHARS,
+<a href=#172 id=172 data-nosnippet>172</a>    )<span class="question-mark">?</span>;
+<a href=#173 id=173 data-nosnippet>173</a>    item.product_name = opt_bounded(
+<a href=#174 id=174 data-nosnippet>174</a>        <span class="string">"product_name"</span>,
+<a href=#175 id=175 data-nosnippet>175</a>        get(<span class="kw-2">&amp;</span>[<span class="string">"productName"</span>, <span class="string">"product_name"</span>]),
+<a href=#176 id=176 data-nosnippet>176</a>        MAX_NAME_CHARS,
+<a href=#177 id=177 data-nosnippet>177</a>    )<span class="question-mark">?</span>;
+<a href=#178 id=178 data-nosnippet>178</a>    item.file_version = opt_bounded(
+<a href=#179 id=179 data-nosnippet>179</a>        <span class="string">"file_version"</span>,
+<a href=#180 id=180 data-nosnippet>180</a>        get(<span class="kw-2">&amp;</span>[<span class="string">"fileVersion"</span>, <span class="string">"file_version"</span>]),
+<a href=#181 id=181 data-nosnippet>181</a>        MAX_NAME_CHARS,
+<a href=#182 id=182 data-nosnippet>182</a>    )<span class="question-mark">?</span>;
+<a href=#183 id=183 data-nosnippet>183</a>    item.original_file_name = opt_bounded(
+<a href=#184 id=184 data-nosnippet>184</a>        <span class="string">"original_file_name"</span>,
+<a href=#185 id=185 data-nosnippet>185</a>        get(<span class="kw-2">&amp;</span>[<span class="string">"originalFileName"</span>, <span class="string">"original_file_name"</span>]),
+<a href=#186 id=186 data-nosnippet>186</a>        MAX_NAME_CHARS,
+<a href=#187 id=187 data-nosnippet>187</a>    )<span class="question-mark">?</span>;
+<a href=#188 id=188 data-nosnippet>188</a>    <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(item))
+<a href=#189 id=189 data-nosnippet>189</a>}
+<a href=#190 id=190 data-nosnippet>190</a>
+<a href=#191 id=191 data-nosnippet>191</a><span class="doccomment">/// Converts a canonical forwarded [`Event`] into a [`DiscoveryItem`] tagged [`DiscoverySource::Forwarded`].
+<a href=#192 id=192 data-nosnippet>192</a></span><span class="attr">#[must_use]
+<a href=#193 id=193 data-nosnippet>193</a></span><span class="kw">pub fn </span>item_from_event(event: <span class="kw-2">&amp;</span>Event) -&gt; <span class="prelude-ty">Option</span>&lt;DiscoveryItem&gt; {
+<a href=#194 id=194 data-nosnippet>194</a>    <span class="kw">if </span>!<span class="macro">matches!</span>(
+<a href=#195 id=195 data-nosnippet>195</a>        event.event_type,
+<a href=#196 id=196 data-nosnippet>196</a>        EventType::ExecDecision
+<a href=#197 id=197 data-nosnippet>197</a>            | EventType::LibraryDecision
+<a href=#198 id=198 data-nosnippet>198</a>            | EventType::DriverDecision
+<a href=#199 id=199 data-nosnippet>199</a>            | EventType::ScriptDecision
+<a href=#200 id=200 data-nosnippet>200</a>            | EventType::InstallerDecision
+<a href=#201 id=201 data-nosnippet>201</a>            | EventType::PackagedAppDecision
+<a href=#202 id=202 data-nosnippet>202</a>    ) {
+<a href=#203 id=203 data-nosnippet>203</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#204 id=204 data-nosnippet>204</a>    }
+<a href=#205 id=205 data-nosnippet>205</a>    <span class="kw">let </span>action = <span class="kw">match </span>event.outcome {
+<a href=#206 id=206 data-nosnippet>206</a>        EventOutcome::Allowed =&gt; Action::Allowed,
+<a href=#207 id=207 data-nosnippet>207</a>        EventOutcome::Audited =&gt; Action::Audited,
+<a href=#208 id=208 data-nosnippet>208</a>        EventOutcome::Blocked =&gt; Action::Blocked,
+<a href=#209 id=209 data-nosnippet>209</a>        <span class="kw">_ </span>=&gt; Action::Observed,
+<a href=#210 id=210 data-nosnippet>210</a>    };
+<a href=#211 id=211 data-nosnippet>211</a>    <span class="kw">let </span>f = event.file.as_ref()<span class="question-mark">?</span>;
+<a href=#212 id=212 data-nosnippet>212</a>    <span class="kw">let </span><span class="kw-2">mut </span>item = DiscoveryItem::new(DiscoverySource::Forwarded, action);
+<a href=#213 id=213 data-nosnippet>213</a>    item.time = <span class="prelude-val">Some</span>(event.ts);
+<a href=#214 id=214 data-nosnippet>214</a>    item.device_name = event.host.name.as_ref().map(|n| n.as_str().to_owned());
+<a href=#215 id=215 data-nosnippet>215</a>    item.device_id = <span class="prelude-val">Some</span>(event.host.id.<span class="number">0</span>.to_string());
+<a href=#216 id=216 data-nosnippet>216</a>    item.path = f.path.as_ref().map(|p| p.as_str().to_owned());
+<a href=#217 id=217 data-nosnippet>217</a>    item.sha256 = f.hashes.sha256;
+<a href=#218 id=218 data-nosnippet>218</a>    item.authenticode_sha256 = f.hashes.authenticode_sha256;
+<a href=#219 id=219 data-nosnippet>219</a>    item.sha1 = f.hashes.sha1;
+<a href=#220 id=220 data-nosnippet>220</a>    item.authenticode_sha1 = f.hashes.authenticode_sha1;
+<a href=#221 id=221 data-nosnippet>221</a>    item.key()<span class="question-mark">?</span>;
+<a href=#222 id=222 data-nosnippet>222</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(s) = f.signers.as_slice().first() {
+<a href=#223 id=223 data-nosnippet>223</a>        item.signer = ReportedSigner {
+<a href=#224 id=224 data-nosnippet>224</a>            publisher: s.publisher.as_ref().map(|n| n.as_str().to_owned()),
+<a href=#225 id=225 data-nosnippet>225</a>            issuer: s.issuer.as_ref().map(|n| n.as_str().to_owned()),
+<a href=#226 id=226 data-nosnippet>226</a>            publisher_tbs: s.tbs_hash.as_ref().map(ToString::to_string),
+<a href=#227 id=227 data-nosnippet>227</a>            issuer_tbs: s.issuer_tbs_hash.as_ref().map(ToString::to_string),
+<a href=#228 id=228 data-nosnippet>228</a>        };
+<a href=#229 id=229 data-nosnippet>229</a>    }
+<a href=#230 id=230 data-nosnippet>230</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(n) = event.native.as_ref() {
+<a href=#231 id=231 data-nosnippet>231</a>        item.policy_id = n
+<a href=#232 id=232 data-nosnippet>232</a>            .policy_id
+<a href=#233 id=233 data-nosnippet>233</a>            .as_ref()
+<a href=#234 id=234 data-nosnippet>234</a>            .map(|p| p.as_str().to_owned())
+<a href=#235 id=235 data-nosnippet>235</a>            .or_else(|| n.policy_guid.map(|g| g.to_string()));
+<a href=#236 id=236 data-nosnippet>236</a>        item.policy_name = n.policy_name.as_ref().map(|p| p.as_str().to_owned());
+<a href=#237 id=237 data-nosnippet>237</a>    }
+<a href=#238 id=238 data-nosnippet>238</a>    item.user = event
+<a href=#239 id=239 data-nosnippet>239</a>        .user
+<a href=#240 id=240 data-nosnippet>240</a>        .as_ref()
+<a href=#241 id=241 data-nosnippet>241</a>        .and_then(|u| u.sid.as_ref())
+<a href=#242 id=242 data-nosnippet>242</a>        .map(|s| s.as_str().to_owned());
+<a href=#243 id=243 data-nosnippet>243</a>    item.process_path = event
+<a href=#244 id=244 data-nosnippet>244</a>        .process
+<a href=#245 id=245 data-nosnippet>245</a>        .as_ref()
+<a href=#246 id=246 data-nosnippet>246</a>        .and_then(|p| p.image_path.as_ref())
+<a href=#247 id=247 data-nosnippet>247</a>        .map(|p| p.as_str().to_owned());
+<a href=#248 id=248 data-nosnippet>248</a>    item.product_name = f
+<a href=#249 id=249 data-nosnippet>249</a>        .version_info
+<a href=#250 id=250 data-nosnippet>250</a>        .product_name
+<a href=#251 id=251 data-nosnippet>251</a>        .as_ref()
+<a href=#252 id=252 data-nosnippet>252</a>        .map(|n| n.as_str().to_owned());
+<a href=#253 id=253 data-nosnippet>253</a>    item.file_version = f
+<a href=#254 id=254 data-nosnippet>254</a>        .version_info
+<a href=#255 id=255 data-nosnippet>255</a>        .file_version
+<a href=#256 id=256 data-nosnippet>256</a>        .as_ref()
+<a href=#257 id=257 data-nosnippet>257</a>        .map(|n| n.as_str().to_owned());
+<a href=#258 id=258 data-nosnippet>258</a>    item.original_file_name = f
+<a href=#259 id=259 data-nosnippet>259</a>        .version_info
+<a href=#260 id=260 data-nosnippet>260</a>        .original_filename
+<a href=#261 id=261 data-nosnippet>261</a>        .as_ref()
+<a href=#262 id=262 data-nosnippet>262</a>        .map(|n| n.as_str().to_owned());
+<a href=#263 id=263 data-nosnippet>263</a>    <span class="prelude-val">Some</span>(item)
+<a href=#264 id=264 data-nosnippet>264</a>}
+<a href=#265 id=265 data-nosnippet>265</a>
+<a href=#266 id=266 data-nosnippet>266</a><span class="kw">fn </span>json_str&lt;<span class="lifetime">'a</span>&gt;(obj: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>serde_json::Map&lt;String, Value&gt;, keys: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span><span class="lifetime">'a </span>str&gt; {
+<a href=#267 id=267 data-nosnippet>267</a>    keys.iter()
+<a href=#268 id=268 data-nosnippet>268</a>        .find_map(|<span class="kw-2">&amp;</span>k| obj.get(k).and_then(Value::as_str).and_then(text))
+<a href=#269 id=269 data-nosnippet>269</a>}
+<a href=#270 id=270 data-nosnippet>270</a>
+<a href=#271 id=271 data-nosnippet>271</a><span class="kw">fn </span>item_from_json_object(
+<a href=#272 id=272 data-nosnippet>272</a>    obj: <span class="kw-2">&amp;</span>serde_json::Map&lt;String, Value&gt;,
+<a href=#273 id=273 data-nosnippet>273</a>    device_override: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#274 id=274 data-nosnippet>274</a>    received_at: Timestamp,
+<a href=#275 id=275 data-nosnippet>275</a>) -&gt; <span class="prelude-ty">Result</span>&lt;DiscoveryItem, String&gt; {
+<a href=#276 id=276 data-nosnippet>276</a>    <span class="kw">let </span>get = |ks: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]| json_str(obj, ks);
+<a href=#277 id=277 data-nosnippet>277</a>    <span class="kw">let </span>sha256 = opt_digest::&lt;<span class="number">32</span>&gt;(<span class="string">"sha256"</span>, get(<span class="kw-2">&amp;</span>[<span class="string">"sha256"</span>, <span class="string">"SHA256"</span>, <span class="string">"file_sha256"</span>]))<span class="question-mark">?</span>;
+<a href=#278 id=278 data-nosnippet>278</a>    <span class="kw">let </span>authenticode_sha256 = opt_digest::&lt;<span class="number">32</span>&gt;(
+<a href=#279 id=279 data-nosnippet>279</a>        <span class="string">"authenticode_sha256"</span>,
+<a href=#280 id=280 data-nosnippet>280</a>        get(<span class="kw-2">&amp;</span>[
+<a href=#281 id=281 data-nosnippet>281</a>            <span class="string">"authenticode_sha256"</span>,
+<a href=#282 id=282 data-nosnippet>282</a>            <span class="string">"authenticode_hash"</span>,
+<a href=#283 id=283 data-nosnippet>283</a>            <span class="string">"AuthenticodeHash"</span>,
+<a href=#284 id=284 data-nosnippet>284</a>        ]),
+<a href=#285 id=285 data-nosnippet>285</a>    )<span class="question-mark">?</span>;
+<a href=#286 id=286 data-nosnippet>286</a>    <span class="kw">let </span>sha1 = opt_digest::&lt;<span class="number">20</span>&gt;(<span class="string">"sha1"</span>, get(<span class="kw-2">&amp;</span>[<span class="string">"sha1"</span>, <span class="string">"SHA1"</span>]))<span class="question-mark">?</span>;
+<a href=#287 id=287 data-nosnippet>287</a>    <span class="kw">let </span>authenticode_sha1 = opt_digest::&lt;<span class="number">20</span>&gt;(<span class="string">"authenticode_sha1"</span>, get(<span class="kw-2">&amp;</span>[<span class="string">"authenticode_sha1"</span>]))<span class="question-mark">?</span>;
+<a href=#288 id=288 data-nosnippet>288</a>    <span class="kw">if </span>sha256.is_none() &amp;&amp; authenticode_sha256.is_none() {
+<a href=#289 id=289 data-nosnippet>289</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"forwarded JSON record names no SHA-256 of the file"</span>.to_owned());
+<a href=#290 id=290 data-nosnippet>290</a>    }
+<a href=#291 id=291 data-nosnippet>291</a>    <span class="kw">let </span>time = <span class="kw">match </span>get(<span class="kw-2">&amp;</span>[<span class="string">"time"</span>, <span class="string">"timestamp"</span>, <span class="string">"Timestamp"</span>, <span class="string">"ts"</span>]) {
+<a href=#292 id=292 data-nosnippet>292</a>        <span class="prelude-val">Some</span>(raw) =&gt; <span class="prelude-val">Some</span>(
+<a href=#293 id=293 data-nosnippet>293</a>            Timestamp::parse_utc(raw).map_err(|<span class="kw">_</span>| <span class="string">"timestamp is not RFC 3339 UTC"</span>.to_owned())<span class="question-mark">?</span>,
+<a href=#294 id=294 data-nosnippet>294</a>        ),
+<a href=#295 id=295 data-nosnippet>295</a>        <span class="prelude-val">None </span>=&gt; <span class="prelude-val">Some</span>(received_at),
+<a href=#296 id=296 data-nosnippet>296</a>    };
+<a href=#297 id=297 data-nosnippet>297</a>    <span class="kw">let </span>action = get(<span class="kw-2">&amp;</span>[<span class="string">"action"</span>, <span class="string">"action_type"</span>, <span class="string">"ActionType"</span>, <span class="string">"outcome"</span>])
+<a href=#298 id=298 data-nosnippet>298</a>        .map_or(Action::Observed, parse_action);
+<a href=#299 id=299 data-nosnippet>299</a>    <span class="kw">let </span><span class="kw-2">mut </span>item = DiscoveryItem::new(DiscoverySource::Forwarded, action);
+<a href=#300 id=300 data-nosnippet>300</a>    item.time = time;
+<a href=#301 id=301 data-nosnippet>301</a>    item.device_name = opt_bounded(
+<a href=#302 id=302 data-nosnippet>302</a>        <span class="string">"device_name"</span>,
+<a href=#303 id=303 data-nosnippet>303</a>        get(<span class="kw-2">&amp;</span>[<span class="string">"device_name"</span>, <span class="string">"DeviceName"</span>, <span class="string">"hostname"</span>, <span class="string">"host"</span>]).or(device_override),
+<a href=#304 id=304 data-nosnippet>304</a>        MAX_NAME_CHARS,
+<a href=#305 id=305 data-nosnippet>305</a>    )<span class="question-mark">?</span>;
+<a href=#306 id=306 data-nosnippet>306</a>    item.device_id = opt_bounded(<span class="string">"device_id"</span>, get(<span class="kw-2">&amp;</span>[<span class="string">"device_id"</span>, <span class="string">"DeviceId"</span>]), MAX_NAME_CHARS)<span class="question-mark">?</span>;
+<a href=#307 id=307 data-nosnippet>307</a>    <span class="kw">let </span>path = get(<span class="kw-2">&amp;</span>[<span class="string">"path"</span>, <span class="string">"file_path"</span>, <span class="string">"FilePath"</span>])
+<a href=#308 id=308 data-nosnippet>308</a>        .map(str::to_owned)
+<a href=#309 id=309 data-nosnippet>309</a>        .or_else(|| {
+<a href=#310 id=310 data-nosnippet>310</a>            join_path(
+<a href=#311 id=311 data-nosnippet>311</a>                get(<span class="kw-2">&amp;</span>[<span class="string">"folder_path"</span>, <span class="string">"FolderPath"</span>]),
+<a href=#312 id=312 data-nosnippet>312</a>                get(<span class="kw-2">&amp;</span>[<span class="string">"file_name"</span>, <span class="string">"FileName"</span>]),
+<a href=#313 id=313 data-nosnippet>313</a>            )
+<a href=#314 id=314 data-nosnippet>314</a>        });
+<a href=#315 id=315 data-nosnippet>315</a>    item.path = opt_bounded(<span class="string">"path"</span>, path.as_deref(), MAX_PATH_CHARS)<span class="question-mark">?</span>;
+<a href=#316 id=316 data-nosnippet>316</a>    item.sha256 = sha256;
+<a href=#317 id=317 data-nosnippet>317</a>    item.authenticode_sha256 = authenticode_sha256;
+<a href=#318 id=318 data-nosnippet>318</a>    item.sha1 = sha1;
+<a href=#319 id=319 data-nosnippet>319</a>    item.authenticode_sha1 = authenticode_sha1;
+<a href=#320 id=320 data-nosnippet>320</a>    <span class="kw">let </span>s = obj.get(<span class="string">"signer"</span>).and_then(Value::as_object);
+<a href=#321 id=321 data-nosnippet>321</a>    <span class="kw">let </span>sget = |sk: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str], ok: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]| s.and_then(|m| json_str(m, sk)).or_else(|| get(ok));
+<a href=#322 id=322 data-nosnippet>322</a>    item.signer = ReportedSigner {
+<a href=#323 id=323 data-nosnippet>323</a>        publisher: opt_bounded(
+<a href=#324 id=324 data-nosnippet>324</a>            <span class="string">"publisher"</span>,
+<a href=#325 id=325 data-nosnippet>325</a>            sget(
+<a href=#326 id=326 data-nosnippet>326</a>                <span class="kw-2">&amp;</span>[<span class="string">"publisher"</span>, <span class="string">"publisher_name"</span>],
+<a href=#327 id=327 data-nosnippet>327</a>                <span class="kw-2">&amp;</span>[<span class="string">"publisher"</span>, <span class="string">"publisher_name"</span>, <span class="string">"PublisherName"</span>],
+<a href=#328 id=328 data-nosnippet>328</a>            ),
+<a href=#329 id=329 data-nosnippet>329</a>            MAX_NAME_CHARS,
+<a href=#330 id=330 data-nosnippet>330</a>        )<span class="question-mark">?</span>,
+<a href=#331 id=331 data-nosnippet>331</a>        issuer: opt_bounded(
+<a href=#332 id=332 data-nosnippet>332</a>            <span class="string">"issuer"</span>,
+<a href=#333 id=333 data-nosnippet>333</a>            sget(
+<a href=#334 id=334 data-nosnippet>334</a>                <span class="kw-2">&amp;</span>[<span class="string">"issuer"</span>, <span class="string">"issuer_name"</span>],
+<a href=#335 id=335 data-nosnippet>335</a>                <span class="kw-2">&amp;</span>[<span class="string">"issuer"</span>, <span class="string">"issuer_name"</span>, <span class="string">"IssuerName"</span>],
+<a href=#336 id=336 data-nosnippet>336</a>            ),
+<a href=#337 id=337 data-nosnippet>337</a>            MAX_NAME_CHARS,
+<a href=#338 id=338 data-nosnippet>338</a>        )<span class="question-mark">?</span>,
+<a href=#339 id=339 data-nosnippet>339</a>        publisher_tbs: opt_tbs(
+<a href=#340 id=340 data-nosnippet>340</a>            <span class="string">"publisher_tbs"</span>,
+<a href=#341 id=341 data-nosnippet>341</a>            sget(<span class="kw-2">&amp;</span>[<span class="string">"publisher_tbs"</span>], <span class="kw-2">&amp;</span>[<span class="string">"publisher_tbs"</span>, <span class="string">"PublisherTBSHash"</span>]),
+<a href=#342 id=342 data-nosnippet>342</a>        )<span class="question-mark">?</span>,
+<a href=#343 id=343 data-nosnippet>343</a>        issuer_tbs: opt_tbs(
+<a href=#344 id=344 data-nosnippet>344</a>            <span class="string">"issuer_tbs"</span>,
+<a href=#345 id=345 data-nosnippet>345</a>            sget(<span class="kw-2">&amp;</span>[<span class="string">"issuer_tbs"</span>], <span class="kw-2">&amp;</span>[<span class="string">"issuer_tbs"</span>, <span class="string">"IssuerTBSHash"</span>]),
+<a href=#346 id=346 data-nosnippet>346</a>        )<span class="question-mark">?</span>,
+<a href=#347 id=347 data-nosnippet>347</a>    };
+<a href=#348 id=348 data-nosnippet>348</a>    item.policy_id = opt_bounded(<span class="string">"policy_id"</span>, get(<span class="kw-2">&amp;</span>[<span class="string">"policy_id"</span>, <span class="string">"PolicyId"</span>]), MAX_NAME_CHARS)<span class="question-mark">?</span>;
+<a href=#349 id=349 data-nosnippet>349</a>    item.policy_name = opt_bounded(
+<a href=#350 id=350 data-nosnippet>350</a>        <span class="string">"policy_name"</span>,
+<a href=#351 id=351 data-nosnippet>351</a>        get(<span class="kw-2">&amp;</span>[<span class="string">"policy_name"</span>, <span class="string">"PolicyName"</span>]),
+<a href=#352 id=352 data-nosnippet>352</a>        MAX_NAME_CHARS,
+<a href=#353 id=353 data-nosnippet>353</a>    )<span class="question-mark">?</span>;
+<a href=#354 id=354 data-nosnippet>354</a>    item.user = opt_bounded(<span class="string">"user"</span>, get(<span class="kw-2">&amp;</span>[<span class="string">"user"</span>, <span class="string">"user_sid"</span>]), MAX_NAME_CHARS)<span class="question-mark">?</span>;
+<a href=#355 id=355 data-nosnippet>355</a>    item.process_path = opt_bounded(<span class="string">"process_path"</span>, get(<span class="kw-2">&amp;</span>[<span class="string">"process_path"</span>]), MAX_PATH_CHARS)<span class="question-mark">?</span>;
+<a href=#356 id=356 data-nosnippet>356</a>    item.product_name = opt_bounded(<span class="string">"product_name"</span>, get(<span class="kw-2">&amp;</span>[<span class="string">"product_name"</span>]), MAX_NAME_CHARS)<span class="question-mark">?</span>;
+<a href=#357 id=357 data-nosnippet>357</a>    item.file_version = opt_bounded(<span class="string">"file_version"</span>, get(<span class="kw-2">&amp;</span>[<span class="string">"file_version"</span>]), MAX_NAME_CHARS)<span class="question-mark">?</span>;
+<a href=#358 id=358 data-nosnippet>358</a>    item.original_file_name = opt_bounded(
+<a href=#359 id=359 data-nosnippet>359</a>        <span class="string">"original_file_name"</span>,
+<a href=#360 id=360 data-nosnippet>360</a>        get(<span class="kw-2">&amp;</span>[<span class="string">"original_file_name"</span>]),
+<a href=#361 id=361 data-nosnippet>361</a>        MAX_NAME_CHARS,
+<a href=#362 id=362 data-nosnippet>362</a>    )<span class="question-mark">?</span>;
+<a href=#363 id=363 data-nosnippet>363</a>    <span class="prelude-val">Ok</span>(item)
+<a href=#364 id=364 data-nosnippet>364</a>}
+<a href=#365 id=365 data-nosnippet>365</a>
+<a href=#366 id=366 data-nosnippet>366</a><span class="doccomment">/// Imports forwarded collector logs (JSON array, NDJSON, or syslog/CEF/LEEF lines), tagging every produced [`DiscoveryItem`] with [`DiscoverySource::Forwarded`].
+<a href=#367 id=367 data-nosnippet>367</a></span><span class="kw">pub fn </span>import(
+<a href=#368 id=368 data-nosnippet>368</a>    data: <span class="kw-2">&amp;</span>[u8],
+<a href=#369 id=369 data-nosnippet>369</a>    device_name: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#370 id=370 data-nosnippet>370</a>    received_at: Timestamp,
+<a href=#371 id=371 data-nosnippet>371</a>    limits: Limits,
+<a href=#372 id=372 data-nosnippet>372</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Outcome, ImportError&gt; {
+<a href=#373 id=373 data-nosnippet>373</a>    check_size(data, <span class="kw-2">&amp;</span>limits)<span class="question-mark">?</span>;
+<a href=#374 id=374 data-nosnippet>374</a>    <span class="kw">let </span>raw = std::str::from_utf8(data)
+<a href=#375 id=375 data-nosnippet>375</a>        .map_err(|<span class="kw">_</span>| ImportError::Format(<span class="string">"forwarded payload is not valid UTF-8"</span>.to_owned()))<span class="question-mark">?</span>;
+<a href=#376 id=376 data-nosnippet>376</a>    <span class="kw">let </span>trimmed = raw.trim();
+<a href=#377 id=377 data-nosnippet>377</a>    <span class="kw">if </span>trimmed.is_empty() {
+<a href=#378 id=378 data-nosnippet>378</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ImportError::Format(<span class="string">"forwarded payload is empty"</span>.to_owned()));
+<a href=#379 id=379 data-nosnippet>379</a>    }
+<a href=#380 id=380 data-nosnippet>380</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = Outcome::default();
+<a href=#381 id=381 data-nosnippet>381</a>    <span class="kw">let </span>push_json = |out: <span class="kw-2">&amp;mut </span>Outcome, at: u64, obj: <span class="kw-2">&amp;</span>serde_json::Map&lt;String, Value&gt;| -&gt; bool {
+<a href=#382 id=382 data-nosnippet>382</a>        <span class="kw">match </span>item_from_json_object(obj, device_name, received_at) {
+<a href=#383 id=383 data-nosnippet>383</a>            <span class="prelude-val">Ok</span>(item) =&gt; out.keep(<span class="kw-2">&amp;</span>limits, item),
+<a href=#384 id=384 data-nosnippet>384</a>            <span class="prelude-val">Err</span>(reason) =&gt; {
+<a href=#385 id=385 data-nosnippet>385</a>                out.reject(<span class="kw-2">&amp;</span>limits, at, reason);
+<a href=#386 id=386 data-nosnippet>386</a>                <span class="bool-val">true
+<a href=#387 id=387 data-nosnippet>387</a>            </span>}
+<a href=#388 id=388 data-nosnippet>388</a>        }
+<a href=#389 id=389 data-nosnippet>389</a>    };
+<a href=#390 id=390 data-nosnippet>390</a>    <span class="kw">if </span>trimmed.starts_with(<span class="string">'['</span>) {
+<a href=#391 id=391 data-nosnippet>391</a>        <span class="kw">let </span>rows: Vec&lt;Value&gt; = serde_json::from_str(trimmed)
+<a href=#392 id=392 data-nosnippet>392</a>            .map_err(|e| ImportError::Format(<span class="macro">format!</span>(<span class="string">"invalid forwarded JSON array: {e}"</span>)))<span class="question-mark">?</span>;
+<a href=#393 id=393 data-nosnippet>393</a>        <span class="kw">for </span>(idx, val) <span class="kw">in </span>rows.into_iter().enumerate() {
+<a href=#394 id=394 data-nosnippet>394</a>            <span class="kw">let </span>at = u64::try_from(idx).unwrap_or(u64::MAX).saturating_add(<span class="number">1</span>);
+<a href=#395 id=395 data-nosnippet>395</a>            <span class="kw">match </span>val.as_object() {
+<a href=#396 id=396 data-nosnippet>396</a>                <span class="prelude-val">Some</span>(obj) =&gt; {
+<a href=#397 id=397 data-nosnippet>397</a>                    <span class="kw">if </span>!push_json(<span class="kw-2">&amp;mut </span>out, at, obj) {
+<a href=#398 id=398 data-nosnippet>398</a>                        <span class="kw">break</span>;
+<a href=#399 id=399 data-nosnippet>399</a>                    }
+<a href=#400 id=400 data-nosnippet>400</a>                }
+<a href=#401 id=401 data-nosnippet>401</a>                <span class="prelude-val">None </span>=&gt; out.reject(<span class="kw-2">&amp;</span>limits, at, <span class="string">"expected a JSON object"</span>),
+<a href=#402 id=402 data-nosnippet>402</a>            }
+<a href=#403 id=403 data-nosnippet>403</a>        }
+<a href=#404 id=404 data-nosnippet>404</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(out);
+<a href=#405 id=405 data-nosnippet>405</a>    }
+<a href=#406 id=406 data-nosnippet>406</a>    <span class="kw">for </span>(idx, line) <span class="kw">in </span>raw.lines().enumerate() {
+<a href=#407 id=407 data-nosnippet>407</a>        <span class="kw">let </span>line = line.trim();
+<a href=#408 id=408 data-nosnippet>408</a>        <span class="kw">if </span>line.is_empty() {
+<a href=#409 id=409 data-nosnippet>409</a>            <span class="kw">continue</span>;
+<a href=#410 id=410 data-nosnippet>410</a>        }
+<a href=#411 id=411 data-nosnippet>411</a>        <span class="kw">let </span>at = u64::try_from(idx).unwrap_or(u64::MAX).saturating_add(<span class="number">1</span>);
+<a href=#412 id=412 data-nosnippet>412</a>        <span class="kw">if </span>line.starts_with(<span class="string">'{'</span>) {
+<a href=#413 id=413 data-nosnippet>413</a>            <span class="kw">match </span>serde_json::from_str::&lt;Value&gt;(line) {
+<a href=#414 id=414 data-nosnippet>414</a>                <span class="prelude-val">Ok</span>(Value::Object(obj)) =&gt; {
+<a href=#415 id=415 data-nosnippet>415</a>                    <span class="kw">if </span>!push_json(<span class="kw-2">&amp;mut </span>out, at, <span class="kw-2">&amp;</span>obj) {
+<a href=#416 id=416 data-nosnippet>416</a>                        <span class="kw">break</span>;
+<a href=#417 id=417 data-nosnippet>417</a>                    }
+<a href=#418 id=418 data-nosnippet>418</a>                }
+<a href=#419 id=419 data-nosnippet>419</a>                <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; out.reject(<span class="kw-2">&amp;</span>limits, at, <span class="string">"expected a JSON object"</span>),
+<a href=#420 id=420 data-nosnippet>420</a>                <span class="prelude-val">Err</span>(e) =&gt; out.reject(<span class="kw-2">&amp;</span>limits, at, <span class="macro">format!</span>(<span class="string">"invalid JSON: {e}"</span>)),
+<a href=#421 id=421 data-nosnippet>421</a>            }
+<a href=#422 id=422 data-nosnippet>422</a>        } <span class="kw">else if </span>line.starts_with(<span class="string">'&lt;'</span>) {
+<a href=#423 id=423 data-nosnippet>423</a>            <span class="kw">match </span>parse_syslog(line.as_bytes(), received_at) {
+<a href=#424 id=424 data-nosnippet>424</a>                <span class="prelude-val">Ok</span>(msg) =&gt; <span class="kw">match </span>item_from_syslog_message(<span class="kw-2">&amp;</span>msg, received_at, device_name) {
+<a href=#425 id=425 data-nosnippet>425</a>                    <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(item)) =&gt; {
+<a href=#426 id=426 data-nosnippet>426</a>                        <span class="kw">if </span>!out.keep(<span class="kw-2">&amp;</span>limits, item) {
+<a href=#427 id=427 data-nosnippet>427</a>                            <span class="kw">break</span>;
+<a href=#428 id=428 data-nosnippet>428</a>                        }
+<a href=#429 id=429 data-nosnippet>429</a>                    }
+<a href=#430 id=430 data-nosnippet>430</a>                    <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>) =&gt; out.skipped = out.skipped.saturating_add(<span class="number">1</span>),
+<a href=#431 id=431 data-nosnippet>431</a>                    <span class="prelude-val">Err</span>(reason) =&gt; out.reject(<span class="kw-2">&amp;</span>limits, at, reason),
+<a href=#432 id=432 data-nosnippet>432</a>                },
+<a href=#433 id=433 data-nosnippet>433</a>                <span class="prelude-val">Err</span>(e) =&gt; out.reject(<span class="kw-2">&amp;</span>limits, at, <span class="macro">format!</span>(<span class="string">"invalid syslog message: {e}"</span>)),
+<a href=#434 id=434 data-nosnippet>434</a>            }
+<a href=#435 id=435 data-nosnippet>435</a>        } <span class="kw">else </span>{
+<a href=#436 id=436 data-nosnippet>436</a>            out.reject(
+<a href=#437 id=437 data-nosnippet>437</a>                <span class="kw-2">&amp;</span>limits,
+<a href=#438 id=438 data-nosnippet>438</a>                at,
+<a href=#439 id=439 data-nosnippet>439</a>                <span class="string">"unrecognised forwarded line (expected JSON object or syslog &lt;PRI&gt; frame)"</span>,
+<a href=#440 id=440 data-nosnippet>440</a>            );
+<a href=#441 id=441 data-nosnippet>441</a>        }
+<a href=#442 id=442 data-nosnippet>442</a>    }
+<a href=#443 id=443 data-nosnippet>443</a>    <span class="prelude-val">Ok</span>(out)
+<a href=#444 id=444 data-nosnippet>444</a>}
+<a href=#445 id=445 data-nosnippet>445</a>
+<a href=#446 id=446 data-nosnippet>446</a><span class="attr">#[cfg(test)]
+<a href=#447 id=447 data-nosnippet>447</a></span><span class="kw">mod </span>tests {
+<a href=#448 id=448 data-nosnippet>448</a>    <span class="attr">#![allow(clippy::indexing_slicing)]
+<a href=#449 id=449 data-nosnippet>449</a>    </span><span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#450 id=450 data-nosnippet>450</a>
+<a href=#451 id=451 data-nosnippet>451</a>    <span class="kw">fn </span>ts() -&gt; Timestamp {
+<a href=#452 id=452 data-nosnippet>452</a>        Timestamp::parse_utc(<span class="string">"2026-12-01T10:00:00Z"</span>).unwrap()
+<a href=#453 id=453 data-nosnippet>453</a>    }
+<a href=#454 id=454 data-nosnippet>454</a>    <span class="kw">fn </span>sha(c: char) -&gt; String {
+<a href=#455 id=455 data-nosnippet>455</a>        c.to_string().repeat(<span class="number">64</span>)
+<a href=#456 id=456 data-nosnippet>456</a>    }
+<a href=#457 id=457 data-nosnippet>457</a>
+<a href=#458 id=458 data-nosnippet>458</a>    <span class="attr">#[test]
+<a href=#459 id=459 data-nosnippet>459</a>    </span><span class="kw">fn </span>imports_forwarded_syslog_cef_json_and_enforces_size_cap() {
+<a href=#460 id=460 data-nosnippet>460</a>        <span class="kw">let </span>h_a = sha(<span class="string">'a'</span>);
+<a href=#461 id=461 data-nosnippet>461</a>        <span class="kw">let </span>cef = <span class="macro">format!</span>(
+<a href=#462 id=462 data-nosnippet>462</a>            <span class="string">"&lt;134&gt;1 2026-12-01T09:59:00Z edge-win-1 collector - - - CEF:0|Collector|Sensor|1.0|3076|App Audit|5|filePath=C:\\\\Tools\\\\run.exe fileHashSha256={h_a} act=audit suser=S-1-5-21-1-2-3-1001\n\
+<a href=#463 id=463 data-nosnippet>463</a>             &lt;134&gt;1 2026-12-01T09:59:01Z fw-1 edge-fw - - - CEF:0|EdgeNet|Gateway|1.0|100|Block|7|src=10.0.0.1 dst=198.51.100.1 act=deny\n"
+<a href=#464 id=464 data-nosnippet>464</a>        </span>);
+<a href=#465 id=465 data-nosnippet>465</a>        <span class="kw">let </span>out = import(cef.as_bytes(), <span class="prelude-val">None</span>, ts(), Limits::DEFAULT).unwrap();
+<a href=#466 id=466 data-nosnippet>466</a>        <span class="macro">assert!</span>(out.rejected.is_empty() &amp;&amp; out.skipped == <span class="number">1 </span>&amp;&amp; out.items.len() == <span class="number">1</span>);
+<a href=#467 id=467 data-nosnippet>467</a>        <span class="kw">let </span>it = <span class="kw-2">&amp;</span>out.items[<span class="number">0</span>];
+<a href=#468 id=468 data-nosnippet>468</a>        <span class="macro">assert_eq!</span>(
+<a href=#469 id=469 data-nosnippet>469</a>            (
+<a href=#470 id=470 data-nosnippet>470</a>                it.source,
+<a href=#471 id=471 data-nosnippet>471</a>                it.action,
+<a href=#472 id=472 data-nosnippet>472</a>                it.device_name.as_deref(),
+<a href=#473 id=473 data-nosnippet>473</a>                it.path.as_deref(),
+<a href=#474 id=474 data-nosnippet>474</a>                it.user.as_deref(),
+<a href=#475 id=475 data-nosnippet>475</a>                it.identity_partial
+<a href=#476 id=476 data-nosnippet>476</a>            ),
+<a href=#477 id=477 data-nosnippet>477</a>            (
+<a href=#478 id=478 data-nosnippet>478</a>                DiscoverySource::Forwarded,
+<a href=#479 id=479 data-nosnippet>479</a>                Action::Audited,
+<a href=#480 id=480 data-nosnippet>480</a>                <span class="prelude-val">Some</span>(<span class="string">"edge-win-1"</span>),
+<a href=#481 id=481 data-nosnippet>481</a>                <span class="prelude-val">Some</span>(<span class="string">r"C:\Tools\run.exe"</span>),
+<a href=#482 id=482 data-nosnippet>482</a>                <span class="prelude-val">Some</span>(<span class="string">"S-1-5-21-1-2-3-1001"</span>),
+<a href=#483 id=483 data-nosnippet>483</a>                <span class="bool-val">true
+<a href=#484 id=484 data-nosnippet>484</a>            </span>)
+<a href=#485 id=485 data-nosnippet>485</a>        );
+<a href=#486 id=486 data-nosnippet>486</a>        <span class="macro">assert_eq!</span>(it.sha256.unwrap().to_string(), h_a);
+<a href=#487 id=487 data-nosnippet>487</a>
+<a href=#488 id=488 data-nosnippet>488</a>        <span class="kw">let </span>h_b = sha(<span class="string">'b'</span>);
+<a href=#489 id=489 data-nosnippet>489</a>        <span class="kw">let </span>arr = <span class="macro">format!</span>(
+<a href=#490 id=490 data-nosnippet>490</a>            <span class="string">r#"[{{"sha256":"{h_b}","path":"C:\\App\\a.exe","action":"blocked","device_name":"SRV-1"}},{{"sha1":"{}","path":"C:\\App\\only-sha1.exe"}}]"#</span>,
+<a href=#491 id=491 data-nosnippet>491</a>            <span class="string">"1"</span>.repeat(<span class="number">40</span>)
+<a href=#492 id=492 data-nosnippet>492</a>        );
+<a href=#493 id=493 data-nosnippet>493</a>        <span class="kw">let </span>out = import(arr.as_bytes(), <span class="prelude-val">None</span>, ts(), Limits::DEFAULT).unwrap();
+<a href=#494 id=494 data-nosnippet>494</a>        <span class="macro">assert_eq!</span>(
+<a href=#495 id=495 data-nosnippet>495</a>            (
+<a href=#496 id=496 data-nosnippet>496</a>                out.items.len(),
+<a href=#497 id=497 data-nosnippet>497</a>                out.rejected_total,
+<a href=#498 id=498 data-nosnippet>498</a>                out.items[<span class="number">0</span>].source,
+<a href=#499 id=499 data-nosnippet>499</a>                out.items[<span class="number">0</span>].action,
+<a href=#500 id=500 data-nosnippet>500</a>                out.items[<span class="number">0</span>].device_name.as_deref()
+<a href=#501 id=501 data-nosnippet>501</a>            ),
+<a href=#502 id=502 data-nosnippet>502</a>            (
+<a href=#503 id=503 data-nosnippet>503</a>                <span class="number">1</span>,
+<a href=#504 id=504 data-nosnippet>504</a>                <span class="number">1</span>,
+<a href=#505 id=505 data-nosnippet>505</a>                DiscoverySource::Forwarded,
+<a href=#506 id=506 data-nosnippet>506</a>                Action::Blocked,
+<a href=#507 id=507 data-nosnippet>507</a>                <span class="prelude-val">Some</span>(<span class="string">"SRV-1"</span>)
+<a href=#508 id=508 data-nosnippet>508</a>            )
+<a href=#509 id=509 data-nosnippet>509</a>        );
+<a href=#510 id=510 data-nosnippet>510</a>
+<a href=#511 id=511 data-nosnippet>511</a>        <span class="kw">let </span>ndjson = <span class="macro">format!</span>(
+<a href=#512 id=512 data-nosnippet>512</a>            <span class="string">"{{\"sha256\":\"{h_b}\",\"file_name\":\"tool.exe\",\"folder_path\":\"C:\\\\Tools\"}}\nnot-json\n"
+<a href=#513 id=513 data-nosnippet>513</a>        </span>);
+<a href=#514 id=514 data-nosnippet>514</a>        <span class="kw">let </span>out = import(ndjson.as_bytes(), <span class="prelude-val">Some</span>(<span class="string">"FALLBACK"</span>), ts(), Limits::DEFAULT).unwrap();
+<a href=#515 id=515 data-nosnippet>515</a>        <span class="macro">assert_eq!</span>(
+<a href=#516 id=516 data-nosnippet>516</a>            (
+<a href=#517 id=517 data-nosnippet>517</a>                out.items.len(),
+<a href=#518 id=518 data-nosnippet>518</a>                out.rejected_total,
+<a href=#519 id=519 data-nosnippet>519</a>                out.items[<span class="number">0</span>].device_name.as_deref(),
+<a href=#520 id=520 data-nosnippet>520</a>                out.items[<span class="number">0</span>].path.as_deref()
+<a href=#521 id=521 data-nosnippet>521</a>            ),
+<a href=#522 id=522 data-nosnippet>522</a>            (<span class="number">1</span>, <span class="number">1</span>, <span class="prelude-val">Some</span>(<span class="string">"FALLBACK"</span>), <span class="prelude-val">Some</span>(<span class="string">r"C:\Tools\tool.exe"</span>))
+<a href=#523 id=523 data-nosnippet>523</a>        );
+<a href=#524 id=524 data-nosnippet>524</a>
+<a href=#525 id=525 data-nosnippet>525</a>        <span class="kw">let </span>payload = <span class="macro">format!</span>(<span class="string">r#"[{{"sha256":"{}"}}]"#</span>, sha(<span class="string">'c'</span>));
+<a href=#526 id=526 data-nosnippet>526</a>        <span class="macro">assert_eq!</span>(
+<a href=#527 id=527 data-nosnippet>527</a>            import(
+<a href=#528 id=528 data-nosnippet>528</a>                payload.as_bytes(),
+<a href=#529 id=529 data-nosnippet>529</a>                <span class="prelude-val">None</span>,
+<a href=#530 id=530 data-nosnippet>530</a>                ts(),
+<a href=#531 id=531 data-nosnippet>531</a>                Limits {
+<a href=#532 id=532 data-nosnippet>532</a>                    max_bytes: <span class="number">8</span>,
+<a href=#533 id=533 data-nosnippet>533</a>                    ..Limits::DEFAULT
+<a href=#534 id=534 data-nosnippet>534</a>                }
+<a href=#535 id=535 data-nosnippet>535</a>            ),
+<a href=#536 id=536 data-nosnippet>536</a>            <span class="prelude-val">Err</span>(ImportError::TooLarge(payload.len()))
+<a href=#537 id=537 data-nosnippet>537</a>        );
+<a href=#538 id=538 data-nosnippet>538</a>    }
+<a href=#539 id=539 data-nosnippet>539</a>}
 </code></pre></div></section></main></body></html>
