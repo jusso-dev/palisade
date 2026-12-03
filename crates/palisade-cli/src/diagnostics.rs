@@ -292,15 +292,35 @@ fn live(request: &Request) -> std::io::Result<Reply> {
 /// Runs `request` over the live Windows local IPC pipe (`\\.\pipe\palisade.agent.v1`).
 #[cfg(windows)]
 pub fn run(request: Request, json: bool) -> ExitCode {
-    match live(&request) {
-        Ok(reply) => {
-            println!("{}", render(&request, &reply, json));
-            ExitCode::SUCCESS
-        }
+    match live(&request).and_then(|reply| {
+        let code = reply_exit_code(&request, &reply)?;
+        println!("{}", render(&request, &reply, json));
+        Ok(code)
+    }) {
+        Ok(code) => code,
         Err(error) => {
             eprintln!("Live agent diagnostics failed: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn reply_exit_code(request: &Request, reply: &Reply) -> std::io::Result<ExitCode> {
+    #[derive(serde::Deserialize)]
+    struct SelftestResult {
+        exit_code: u8,
+    }
+    if !matches!(request, Request::Selftest) {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let report: SelftestResult = serde_json::from_str(&reply.payload_json)?;
+    match report.exit_code {
+        code @ (0 | 1 | 3) => Ok(ExitCode::from(code)),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid self-test exit code",
+        )),
     }
 }
 
@@ -371,6 +391,24 @@ mod tests {
             }],
             ..status()
         }
+    }
+
+    #[test]
+    fn live_selftest_returns_the_reported_check_result() {
+        for code in [0_u8, 1, 3] {
+            let reply = Reply::json_ok(serde_json::json!({ "exit_code": code }).to_string());
+            assert_eq!(
+                reply_exit_code(&Request::Selftest, &reply).unwrap(),
+                ExitCode::from(code)
+            );
+        }
+        for invalid in ["{}", r#"{"exit_code":2}"#, r#"{"exit_code":"0"}"#] {
+            assert!(reply_exit_code(&Request::Selftest, &Reply::json_ok(invalid.into())).is_err());
+        }
+        assert_eq!(
+            reply_exit_code(&Request::Status, &status()).unwrap(),
+            ExitCode::SUCCESS
+        );
     }
 
     #[tokio::test]
