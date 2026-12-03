@@ -1,18 +1,4 @@
-//! Registration codes (#223): what proves an install may join a tenant and
-//! group.
-//!
-//! A code is 12 to 24 characters from [`ALPHABET`], 30 characters with
-//! nothing a reader can confuse (no `0`/`O`, `1`/`I`/`L`, or `U`). The
-//! server generates it from the OS secure random source ([`generate`]), so a
-//! 20-character code carries about 98 bits. It is shown to the
-//! administrator once and stored only as its peppered hash
-//! ([`Pepper::hash`]): HMAC-SHA-256 under a server-side secret, so a leaked
-//! database does not reveal codes and cannot be brute-forced offline without
-//! the pepper.
-//!
-//! People type codes, so [`normalise`] accepts lower case and ignores
-//! spaces and hyphens before hashing: `abcd-efgh-jkmn` and `ABCDEFGHJKMN`
-//! are the same code.
+//! Registration codes (#223): what proves an install may join a tenant and group.
 
 use std::fmt;
 
@@ -57,25 +43,13 @@ pub enum CodeError {
     Random,
 }
 
-impl fmt::Display for CodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Length => "a registration code is 12 to 24 characters",
-            Self::Character => "a registration code has a character outside its alphabet",
-            Self::Random => "the secure random source failed",
-        })
-    }
-}
+crate::impl_display_error!(CodeError {
+    Self::Length => "a registration code is 12 to 24 characters",
+    Self::Character => "a registration code has a character outside its alphabet",
+    Self::Random => "the secure random source failed",
+});
 
-impl std::error::Error for CodeError {}
-
-/// Reads a typed or installed code: ASCII letters in either case, with any
-/// spaces and hyphens ignored.
-///
-/// # Errors
-///
-/// [`CodeError::Character`] for any other character, and
-/// [`CodeError::Length`] unless 12 to 24 characters remain.
+/// Reads a typed or installed code: ASCII letters in either case, with any spaces and hyphens ignored.
 pub fn normalise(text: &str) -> Result<Code, CodeError> {
     let mut out = String::with_capacity(text.len().min(MAX_LEN));
     for c in text.chars() {
@@ -97,13 +71,7 @@ pub fn normalise(text: &str) -> Result<Code, CodeError> {
     Ok(Code(out))
 }
 
-/// A new code of `len` characters, drawn uniformly from [`ALPHABET`] with
-/// the OS secure random source.
-///
-/// # Errors
-///
-/// [`CodeError::Length`] unless `len` is 12 to 24, and
-/// [`CodeError::Random`] if the random source fails.
+/// A new code of `len` characters, drawn uniformly from [`ALPHABET`] with the OS secure random source.
 pub fn generate(len: usize) -> Result<Code, CodeError> {
     if !(MIN_LEN..=MAX_LEN).contains(&len) {
         return Err(CodeError::Length);

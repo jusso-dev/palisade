@@ -1,45 +1,18 @@
-//! Bounded recursive archive extraction (`deep_crawl`, #72) for folder and
-//! share application capture.
-//!
-//! Supported container formats, detected by magic bytes:
-//! - **ZIP** (`PK\x03\x04` / `PK\x05\x06`): stored (method 0) and raw DEFLATE
-//!   (method 8) members, checked against CRC-32 and streaming size bounds;
-//! - **MSI** (MS-CFB compound files, `D0 CF 11 E0 A1 B1 1A E1`): every stream
-//!   in the compound file, including embedded CAB streams and binary payloads,
-//!   reusing [`crate::installer::cfb::CompoundFile`];
-//! - **CAB** (Cabinet archive, `MSCF`): `NONE` and `MSZIP` folders;
-//! - **ISO** (ISO 9660 and Joliet Supplementary Volume Descriptor, `CD001`):
-//!   directory tree traversal with extent-cycle protection;
-//! - **WIM** (Windows Imaging Format, `MSWIM\0\0\0`): image metadata tree and
-//!   uncompressed or XPRESS-compressed file resources.
-//!
-//! # Safety and bounds
-//!
-//! Untrusted archives (including zip bombs and recursive archive quines) are
-//! bounded by [`CrawlLimits`]:
-//! - [`CrawlLimits::max_total_bytes`]: total extracted bytes across the entire
-//!   crawl (default [`MAX_TOTAL_EXTRACTED_BYTES`], 2 GiB). Decompression stops
-//!   the instant a stream would cross the remaining budget, returning
-//!   [`CrawlError::BudgetExceeded`].
-//! - [`CrawlLimits::max_entry_bytes`]: cap on any single extracted member.
-//! - [`CrawlLimits::max_depth`]: maximum archive nesting depth.
-//! - [`CrawlLimits::max_entries`]: maximum extracted entries emitted.
-//!
-//! Every entry path is sanitised: traversal segments (`..`, `.`), NUL bytes,
-//! empty segments and absolute roots are refused.
+//! Bounded recursive archive extraction (`deep_crawl`, #72): ZIP, MSI, CAB, ISO, WIM.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+
+use palisade_core::bytes::{u16_le, u32_le, u64_le};
 
 use crate::installer::cfb::{CompoundFile, Entry as CfbEntry};
 use crate::installer::database::decode_stream_name;
 use crate::package::zip::crc as crc32;
 
-/// Default total extracted bytes limit across one crawl: 2 GiB.
+/// Default total extracted bytes limit across one crawl (2 GiB).
 pub const MAX_TOTAL_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Default cap on one extracted member in memory: 128 MiB.
+/// Default cap on one extracted member in memory (128 MiB).
 pub const MAX_SINGLE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 /// Default maximum nested archive recursion depth.
 pub const DEFAULT_MAX_DEPTH: usize = 8;
@@ -60,7 +33,7 @@ const WIM_MAGIC: [u8; 8] = *b"MSWIM\0\0\0";
 /// Supported archive container kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArchiveKind {
-    /// ZIP archive (including `.zip`, `.msix`, `.appx`, `.nupkg`, `.jar`).
+    /// ZIP archive (`.zip`, `.msix`, `.appx`, `.nupkg`, `.jar`).
     Zip,
     /// Compound File Binary / Windows Installer package (`.msi`, `.msm`, `.msp`).
     Msi,
@@ -73,31 +46,22 @@ pub enum ArchiveKind {
 }
 
 impl ArchiveKind {
-    /// Detects the container kind from leading bytes and ISO volume descriptor
-    /// signatures. Returns `None` for non-archive content (e.g. plain PE/text).
+    /// Detects the container kind from magic bytes or ISO PVD signature.
     #[must_use]
     pub fn detect(data: &[u8]) -> Option<Self> {
-        if data.len() >= 8 && data.get(..8) == Some(&CFB_MAGIC) {
-            return Some(Self::Msi);
+        if data.get(..8) == Some(&CFB_MAGIC[..]) {
+            Some(Self::Msi)
+        } else if data.get(..8) == Some(&WIM_MAGIC[..]) {
+            Some(Self::Wim)
+        } else if data.get(..4) == Some(&CAB_MAGIC[..]) {
+            Some(Self::Cab)
+        } else if matches!(u32_le(data, 0), Some(ZIP_LOCAL_SIG | ZIP_EOCD_SIG)) {
+            Some(Self::Zip)
+        } else if data.get(0x8001..0x8006) == Some(b"CD001") {
+            Some(Self::Iso)
+        } else {
+            None
         }
-        if data.len() >= 8 && data.get(..8) == Some(&WIM_MAGIC) {
-            return Some(Self::Wim);
-        }
-        if data.len() >= 4 && data.get(..4) == Some(&CAB_MAGIC) {
-            return Some(Self::Cab);
-        }
-        if data.len() >= 4 {
-            let sig = u32_le(data, 0);
-            if sig == Some(ZIP_LOCAL_SIG) || sig == Some(ZIP_EOCD_SIG) {
-                return Some(Self::Zip);
-            }
-        }
-        // ISO 9660 Primary Volume Descriptor at sector 16 (byte 32768):
-        // byte 0 = descriptor type (1 = primary), bytes 1..6 = "CD001".
-        if data.get(0x8001..0x8006) == Some(b"CD001") {
-            return Some(Self::Iso);
-        }
-        None
     }
 }
 
@@ -130,38 +94,38 @@ impl Default for CrawlLimits {
 pub enum CrawlError {
     /// Extracting another byte would exceed [`CrawlLimits::max_total_bytes`].
     BudgetExceeded {
-        /// The configured byte limit.
+        /// Configured byte limit.
         limit: u64,
     },
     /// A single archive entry exceeded [`CrawlLimits::max_entry_bytes`].
     EntryTooLarge {
         /// Virtual path of the oversized entry.
         path: String,
-        /// The configured single-entry limit.
+        /// Configured single-entry limit.
         limit: u64,
     },
     /// Nested archives exceeded [`CrawlLimits::max_depth`].
     MaxDepthExceeded {
         /// Virtual path of the overly nested archive.
         path: String,
-        /// The configured depth limit.
+        /// Configured depth limit.
         max_depth: usize,
     },
     /// More than [`CrawlLimits::max_entries`] entries were encountered.
     TooManyEntries {
-        /// The configured entry limit.
+        /// Configured entry limit.
         limit: usize,
     },
-    /// The archive header, directory or compressed stream is corrupt.
+    /// Archive header, directory, or compressed stream is corrupt.
     Malformed {
-        /// Container kind, if detected.
+        /// Container kind.
         kind: ArchiveKind,
         /// Virtual path of the archive.
         path: String,
         /// Short explanation.
         detail: String,
     },
-    /// An unsupported archive feature (encryption or unsupported codec).
+    /// Unsupported archive feature (encryption or codec).
     Unsupported {
         /// Container kind.
         kind: ArchiveKind,
@@ -172,35 +136,16 @@ pub enum CrawlError {
     },
 }
 
-impl fmt::Display for CrawlError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::BudgetExceeded { limit } => {
-                write!(f, "archive extraction exceeded {limit}-byte total budget")
-            }
-            Self::EntryTooLarge { path, limit } => {
-                write!(f, "archive entry {path:?} exceeds {limit}-byte entry limit")
-            }
-            Self::MaxDepthExceeded { path, max_depth } => write!(
-                f,
-                "nested archive {path:?} exceeded maximum depth {max_depth}"
-            ),
-            Self::TooManyEntries { limit } => {
-                write!(f, "archive crawl exceeded {limit} entries")
-            }
-            Self::Malformed { kind, path, detail } => {
-                write!(f, "malformed {kind:?} archive {path:?}: {detail}")
-            }
-            Self::Unsupported { kind, path, detail } => {
-                write!(f, "unsupported {kind:?} feature in {path:?}: {detail}")
-            }
-        }
-    }
-}
+crate::impl_display_error!(CrawlError => {
+    Self::BudgetExceeded { limit } => "archive extraction exceeded {limit}-byte total budget";
+    Self::EntryTooLarge { path, limit } => "archive entry {path:?} exceeds {limit}-byte entry limit";
+    Self::MaxDepthExceeded { path, max_depth } => "nested archive {path:?} exceeded maximum depth {max_depth}";
+    Self::TooManyEntries { limit } => "archive crawl exceeded {limit} entries";
+    Self::Malformed { kind, path, detail } => "malformed {kind:?} archive {path:?}: {detail}";
+    Self::Unsupported { kind, path, detail } => "unsupported {kind:?} feature in {path:?}: {detail}";
+});
 
-impl std::error::Error for CrawlError {}
-
-/// Shared extraction budget tracked across all files in a folder/share crawl.
+/// Shared extraction budget tracked across a crawl.
 #[derive(Clone, Debug)]
 pub struct CrawlBudget {
     limits: CrawlLimits,
@@ -288,15 +233,13 @@ impl CrawlBudget {
 /// One extracted leaf entry produced by [`crawl_archive`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtractedEntry {
-    /// Virtual path joining nested archives with `!`, e.g.
-    /// `bundle.zip!installer.msi!Data1.cab!app.exe`.
+    /// Virtual path joining nested archives with `!`.
     pub virtual_path: String,
     /// Raw extracted bytes.
     pub bytes: Vec<u8>,
 }
 
-/// Non-fatal note recorded while crawling an archive (for example, a member
-/// using an unsupported compression codec inside a CAB or WIM).
+/// Non-fatal warning recorded while crawling an archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CrawlWarning {
     /// Virtual path where the warning occurred.
@@ -308,23 +251,13 @@ pub struct CrawlWarning {
 /// Outcome of crawling one archive with [`crawl_archive`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CrawlOutput {
-    /// Extracted leaf entries (and any nested archive members).
+    /// Extracted leaf entries (and nested MSI packages).
     pub entries: Vec<ExtractedEntry>,
     /// Non-fatal warnings (e.g. skipped unsupported codec members).
     pub warnings: Vec<CrawlWarning>,
 }
 
-/// Recursively extracts all members from `data` (at `container_path`) into
-/// `out`, charging every extracted byte to `budget`.
-///
-/// If `data` is not a recognised archive ([`ArchiveKind::detect`] returns
-/// `None`), does nothing and returns `Ok(())`.
-///
-/// # Errors
-///
-/// Returns [`CrawlError`] if extraction exceeds the total byte budget, single
-/// entry limit, entry count limit, recursion depth limit, or encounters a
-/// malformed archive.
+/// Recursively extracts members from `data` (at `container_path`) into `out`, charging `budget`.
 pub fn crawl_archive(
     container_path: &str,
     data: &[u8],
@@ -358,12 +291,9 @@ fn crawl_inner(
         ArchiveKind::Iso => extract_iso(container_path, data, budget)?,
         ArchiveKind::Wim => extract_wim(container_path, data, budget, &mut out.warnings)?,
     };
-
     for (rel_path, bytes) in members {
         let vpath = format!("{container_path}!{rel_path}");
         if let Some(nested) = ArchiveKind::detect(&bytes) {
-            // Recurse into nested container (ZIP/MSI/CAB/ISO/WIM). Also emit
-            // MSI packages themselves so installer identities are captured.
             if nested == ArchiveKind::Msi {
                 out.entries.push(ExtractedEntry {
                     virtual_path: vpath.clone(),
@@ -381,8 +311,6 @@ fn crawl_inner(
     Ok(())
 }
 
-/// Sanitises an archive member name, rejecting path traversal, NULs and
-/// absolute paths, and normalising separators to `\`.
 fn sanitise_member_path(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.contains('\0') {
         return None;
@@ -405,21 +333,6 @@ fn sanitise_member_path(raw: &str) -> Option<String> {
     Some(parts.join("\\"))
 }
 
-fn u16_le(data: &[u8], at: usize) -> Option<u16> {
-    let bytes: [u8; 2] = data.get(at..at.checked_add(2)?)?.try_into().ok()?;
-    Some(u16::from_le_bytes(bytes))
-}
-
-fn u32_le(data: &[u8], at: usize) -> Option<u32> {
-    let bytes: [u8; 4] = data.get(at..at.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-fn u64_le(data: &[u8], at: usize) -> Option<u64> {
-    let bytes: [u8; 8] = data.get(at..at.checked_add(8)?)?.try_into().ok()?;
-    Some(u64::from_le_bytes(bytes))
-}
-
 fn malformed(kind: ArchiveKind, path: &str, detail: impl Into<String>) -> CrawlError {
     CrawlError::Malformed {
         kind,
@@ -428,9 +341,6 @@ fn malformed(kind: ArchiveKind, path: &str, detail: impl Into<String>) -> CrawlE
     }
 }
 
-/// Streaming raw-DEFLATE inflate that enforces both `entry_limit` and `budget`
-/// incrementally, stopping immediately on a zip bomb before allocating past the
-/// budget.
 fn inflate_bounded(
     input: &[u8],
     path: &str,
@@ -443,10 +353,7 @@ fn inflate_bounded(
 
     let mut state = InflateState::new_boxed(DataFormat::Raw);
     let mut scratch = vec![0_u8; 64 * 1024];
-    let mut out = Vec::new();
-    let mut remaining = input;
-    let mut produced = 0_u64;
-
+    let (mut out, mut remaining, mut produced) = (Vec::new(), input, 0_u64);
     loop {
         let res = inflate(&mut state, remaining, &mut scratch, MZFlush::None);
         remaining = remaining.get(res.bytes_consumed..).unwrap_or_default();
@@ -466,26 +373,20 @@ fn inflate_bounded(
         }
         budget.consume_bytes(chunk_len)?;
         out.extend_from_slice(chunk);
-
         match res.status {
             Ok(MZStatus::StreamEnd) => return Ok(out),
             Ok(MZStatus::Ok) | Err(MZError::Buf)
                 if res.bytes_written > 0 || res.bytes_consumed > 0 => {}
-            _ => {
-                return Err(malformed(kind, path, "corrupt DEFLATE stream"));
-            }
+            _ => return Err(malformed(kind, path, "corrupt DEFLATE stream")),
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// ZIP reader (general bounded ZIP, supports stored + DEFLATE)
+// ZIP reader (stored + DEFLATE)
 // ---------------------------------------------------------------------------
 
 fn find_zip_eocd(data: &[u8]) -> Option<usize> {
-    if data.len() < 22 {
-        return None;
-    }
     let min_pos = data.len().saturating_sub(22 + 65_535);
     let mut pos = data.len().checked_sub(22)?;
     loop {
@@ -508,105 +409,67 @@ fn extract_zip(
     budget: &mut CrawlBudget,
     warnings: &mut Vec<CrawlWarning>,
 ) -> Result<Vec<(String, Vec<u8>)>, CrawlError> {
-    let eocd = find_zip_eocd(data)
-        .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "missing EOCD record"))?;
-    let total_entries = usize::from(
-        u16_le(data, eocd + 10)
-            .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "short EOCD"))?,
-    );
-    let cd_size = usize::try_from(
-        u32_le(data, eocd + 12)
-            .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "short EOCD"))?,
-    )
-    .map_err(|_| malformed(ArchiveKind::Zip, container_path, "invalid CD size"))?;
-    let cd_offset = usize::try_from(
-        u32_le(data, eocd + 16)
-            .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "short EOCD"))?,
-    )
-    .map_err(|_| malformed(ArchiveKind::Zip, container_path, "invalid CD offset"))?;
+    let err = |msg: &str| malformed(ArchiveKind::Zip, container_path, msg);
+    let eocd = find_zip_eocd(data).ok_or_else(|| err("missing EOCD record"))?;
+    let total_entries = usize::from(u16_le(data, eocd + 10).ok_or_else(|| err("short EOCD"))?);
+    let cd_size = usize::try_from(u32_le(data, eocd + 12).ok_or_else(|| err("short EOCD"))?)
+        .map_err(|_| err("invalid CD size"))?;
+    let cd_offset = usize::try_from(u32_le(data, eocd + 16).ok_or_else(|| err("short EOCD"))?)
+        .map_err(|_| err("invalid CD offset"))?;
     let cd_end = cd_offset
         .checked_add(cd_size)
         .filter(|&end| end <= eocd)
-        .ok_or_else(|| {
-            malformed(
-                ArchiveKind::Zip,
-                container_path,
-                "central directory outside archive",
-            )
-        })?;
+        .ok_or_else(|| err("central directory outside archive"))?;
 
     let mut out = Vec::new();
     let mut cursor = cd_offset;
     for _ in 0..total_entries {
         if u32_le(data, cursor) != Some(ZIP_CENTRAL_SIG) {
-            return Err(malformed(
-                ArchiveKind::Zip,
-                container_path,
-                "invalid central directory signature",
-            ));
+            return Err(err("invalid central directory signature"));
         }
-        let flags = u16_le(data, cursor + 8)
-            .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "short CD entry"))?;
-        let method = u16_le(data, cursor + 10)
-            .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "short CD entry"))?;
-        let expected_crc = u32_le(data, cursor + 16)
-            .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "short CD entry"))?;
-        let comp_size = u64::from(
-            u32_le(data, cursor + 20)
-                .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "short CD entry"))?,
+        let u16_cd = |off| u16_le(data, cursor + off).ok_or_else(|| err("short CD entry"));
+        let u32_cd = |off| u32_le(data, cursor + off).ok_or_else(|| err("short CD entry"));
+        let flags = u16_cd(8)?;
+        let method = u16_cd(10)?;
+        let expected_crc = u32_cd(16)?;
+        let comp_size = u64::from(u32_cd(20)?);
+        let uncomp_size = u64::from(u32_cd(24)?);
+        let (name_len, extra_len, comment_len) = (
+            usize::from(u16_cd(28)?),
+            usize::from(u16_cd(30)?),
+            usize::from(u16_cd(32)?),
         );
-        let uncomp_size = u64::from(
-            u32_le(data, cursor + 24)
-                .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "short CD entry"))?,
-        );
-        let name_len = usize::from(
-            u16_le(data, cursor + 28)
-                .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "short CD entry"))?,
-        );
-        let extra_len = usize::from(
-            u16_le(data, cursor + 30)
-                .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "short CD entry"))?,
-        );
-        let comment_len = usize::from(
-            u16_le(data, cursor + 32)
-                .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "short CD entry"))?,
-        );
-        let local_off = usize::try_from(
-            u32_le(data, cursor + 42)
-                .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "short CD entry"))?,
-        )
-        .map_err(|_| malformed(ArchiveKind::Zip, container_path, "invalid local offset"))?;
+        let local_off = usize::try_from(u32_cd(42)?).map_err(|_| err("invalid local offset"))?;
 
         let name_start = cursor
             .checked_add(46)
-            .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "offset overflow"))?;
+            .ok_or_else(|| err("offset overflow"))?;
         let name_end = name_start
             .checked_add(name_len)
-            .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "offset overflow"))?;
+            .ok_or_else(|| err("offset overflow"))?;
         let name_bytes = data
             .get(name_start..name_end)
-            .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "truncated entry name"))?;
-        let next_cursor = name_end
+            .ok_or_else(|| err("truncated entry name"))?;
+        cursor = name_end
             .checked_add(extra_len)
             .and_then(|v| v.checked_add(comment_len))
             .filter(|&end| end <= cd_end)
-            .ok_or_else(|| malformed(ArchiveKind::Zip, container_path, "CD entry past end"))?;
-        cursor = next_cursor;
+            .ok_or_else(|| err("CD entry past end"))?;
 
-        let raw_name = std::str::from_utf8(name_bytes)
-            .map_err(|_| malformed(ArchiveKind::Zip, container_path, "non-UTF-8 entry name"))?;
+        let raw_name = std::str::from_utf8(name_bytes).map_err(|_| err("non-UTF-8 entry name"))?;
         if raw_name.ends_with('/') || raw_name.ends_with('\\') {
             continue;
         }
-        let Some(clean_name) = sanitise_member_path(raw_name) else {
-            return Err(malformed(
+        let clean_name = sanitise_member_path(raw_name).ok_or_else(|| {
+            malformed(
                 ArchiveKind::Zip,
                 container_path,
                 format!("unsafe entry path {raw_name:?}"),
-            ));
-        };
+            )
+        })?;
         budget.record_entry()?;
         let vpath = format!("{container_path}!{clean_name}");
+        let verr = |msg: &str| malformed(ArchiveKind::Zip, &vpath, msg);
 
         if flags & (ZIP_FLAG_ENCRYPTED | ZIP_FLAG_STRONG | ZIP_FLAG_MASKED) != 0 {
             warnings.push(CrawlWarning {
@@ -623,59 +486,43 @@ fn extract_zip(
             continue;
         }
         if u32_le(data, local_off) != Some(ZIP_LOCAL_SIG) {
-            return Err(malformed(
-                ArchiveKind::Zip,
-                &vpath,
-                "invalid local file header signature",
-            ));
+            return Err(verr("invalid local file header signature"));
         }
-        let l_name_len = usize::from(
-            u16_le(data, local_off + 26)
-                .ok_or_else(|| malformed(ArchiveKind::Zip, &vpath, "short local header"))?,
-        );
-        let l_extra_len = usize::from(
-            u16_le(data, local_off + 28)
-                .ok_or_else(|| malformed(ArchiveKind::Zip, &vpath, "short local header"))?,
-        );
+        let l_name_len =
+            usize::from(u16_le(data, local_off + 26).ok_or_else(|| verr("short local header"))?);
+        let l_extra_len =
+            usize::from(u16_le(data, local_off + 28).ok_or_else(|| verr("short local header"))?);
         let data_start = local_off
             .checked_add(30)
             .and_then(|v| v.checked_add(l_name_len))
             .and_then(|v| v.checked_add(l_extra_len))
-            .ok_or_else(|| malformed(ArchiveKind::Zip, &vpath, "local header overflow"))?;
-        let comp_usize = usize::try_from(comp_size)
-            .map_err(|_| malformed(ArchiveKind::Zip, &vpath, "compressed size overflow"))?;
+            .ok_or_else(|| verr("local header overflow"))?;
+        let comp_usize =
+            usize::try_from(comp_size).map_err(|_| verr("compressed size overflow"))?;
         let data_end = data_start
             .checked_add(comp_usize)
             .filter(|&end| end <= cd_offset)
-            .ok_or_else(|| malformed(ArchiveKind::Zip, &vpath, "compressed payload past CD"))?;
+            .ok_or_else(|| verr("compressed payload past CD"))?;
         let compressed = data
             .get(data_start..data_end)
-            .ok_or_else(|| malformed(ArchiveKind::Zip, &vpath, "truncated payload"))?;
+            .ok_or_else(|| verr("truncated payload"))?;
 
         let cap = budget.entry_cap(&vpath, Some(uncomp_size))?;
         let bytes = if method == 0 {
             if comp_size != uncomp_size {
-                return Err(malformed(
-                    ArchiveKind::Zip,
-                    &vpath,
-                    "stored member size mismatch",
-                ));
+                return Err(verr("stored member size mismatch"));
             }
             budget.consume_bytes(uncomp_size)?;
             compressed.to_vec()
         } else {
             let inflated = inflate_bounded(compressed, &vpath, ArchiveKind::Zip, cap, budget)?;
             if u64::try_from(inflated.len()).unwrap_or(u64::MAX) != uncomp_size {
-                return Err(malformed(
-                    ArchiveKind::Zip,
-                    &vpath,
-                    "inflated size does not match central directory",
-                ));
+                return Err(verr("inflated size does not match central directory"));
             }
             inflated
         };
         if crc32(&bytes) != expected_crc {
-            return Err(malformed(ArchiveKind::Zip, &vpath, "CRC-32 mismatch"));
+            return Err(verr("CRC-32 mismatch"));
         }
         out.push((clean_name, bytes));
     }
@@ -683,7 +530,7 @@ fn extract_zip(
 }
 
 // ---------------------------------------------------------------------------
-// MSI (MS-CFB) reader — extracts embedded streams (CABs, binaries, nested files)
+// MSI (MS-CFB) reader
 // ---------------------------------------------------------------------------
 
 fn extract_msi(
@@ -708,15 +555,13 @@ fn collect_cfb_streams(
 ) -> Result<(), CrawlError> {
     for child in &entry.children {
         let decoded = decode_stream_name(&child.name);
-        // Skip MSI internal metadata tables (start with U+4840) and OLE
-        // summary/signature streams (start with '\x05').
         if decoded.starts_with('\u{4840}') || decoded.starts_with('\x05') {
             continue;
         }
-        let cleaned = decoded
+        let cleaned: String = decoded
             .chars()
-            .filter(|c| !c.is_control() && *c != ':' && *c != '/' && *c != '\\')
-            .collect::<String>();
+            .filter(|c| !c.is_control() && !matches!(*c, ':' | '/' | '\\'))
+            .collect();
         if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
             continue;
         }
@@ -727,29 +572,27 @@ fn collect_cfb_streams(
         };
         if child.is_storage {
             collect_cfb_streams(cfb, child, &rel, container_path, budget, out)?;
-        } else {
-            budget.record_entry()?;
-            let vpath = format!("{container_path}!{rel}");
-            let _ = budget.entry_cap(&vpath, Some(child.size))?;
-            budget.consume_bytes(child.size)?;
-            let bytes = cfb.stream(child);
-            // Keep streams that look like nested archives or executable payloads.
-            let is_interesting = ArchiveKind::detect(&bytes).is_some()
-                || bytes.get(..2) == Some(b"MZ")
-                || rel.to_ascii_lowercase().ends_with(".cab")
-                || rel.to_ascii_lowercase().ends_with(".exe")
-                || rel.to_ascii_lowercase().ends_with(".dll")
-                || rel.to_ascii_lowercase().ends_with(".sys");
-            if is_interesting {
-                out.push((rel, bytes));
-            }
+            continue;
+        }
+        budget.record_entry()?;
+        let _ = budget.entry_cap(&format!("{container_path}!{rel}"), Some(child.size))?;
+        budget.consume_bytes(child.size)?;
+        let bytes = cfb.stream(child);
+        let lower = rel.to_ascii_lowercase();
+        let interesting = ArchiveKind::detect(&bytes).is_some()
+            || bytes.get(..2) == Some(b"MZ")
+            || [".cab", ".exe", ".dll", ".sys"]
+                .iter()
+                .any(|ext| lower.ends_with(ext));
+        if interesting {
+            out.push((rel, bytes));
         }
     }
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// CAB (Cabinet archive) reader — NONE and MSZIP folders
+// CAB reader (NONE + MSZIP)
 // ---------------------------------------------------------------------------
 
 struct CabFolder {
@@ -771,70 +614,45 @@ fn extract_cab(
     budget: &mut CrawlBudget,
     warnings: &mut Vec<CrawlWarning>,
 ) -> Result<Vec<(String, Vec<u8>)>, CrawlError> {
-    if data.len() < 36 || data.get(..4) != Some(&CAB_MAGIC) {
-        return Err(malformed(ArchiveKind::Cab, container_path, "short header"));
+    let err = |msg: &str| malformed(ArchiveKind::Cab, container_path, msg);
+    if data.len() < 36 || data.get(..4) != Some(&CAB_MAGIC[..]) {
+        return Err(err("short header"));
     }
-    let coff_files = usize::try_from(
-        u32_le(data, 16)
-            .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short header"))?,
-    )
-    .map_err(|_| malformed(ArchiveKind::Cab, container_path, "invalid file offset"))?;
-    let c_folders = usize::from(
-        u16_le(data, 26)
-            .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short header"))?,
-    );
-    let c_files = usize::from(
-        u16_le(data, 28)
-            .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short header"))?,
-    );
-    let flags = u16_le(data, 30)
-        .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short header"))?;
+    let coff_files = usize::try_from(u32_le(data, 16).ok_or_else(|| err("short header"))?)
+        .map_err(|_| err("invalid file offset"))?;
+    let c_folders = usize::from(u16_le(data, 26).ok_or_else(|| err("short header"))?);
+    let c_files = usize::from(u16_le(data, 28).ok_or_else(|| err("short header"))?);
+    let flags = u16_le(data, 30).ok_or_else(|| err("short header"))?;
 
-    let mut cursor = 36_usize;
-    let mut cb_cf_folder = 0_usize;
-    let mut cb_cf_data = 0_usize;
+    let (mut cursor, mut cb_cf_folder, mut cb_cf_data) = (36_usize, 0_usize, 0_usize);
     if flags & 0x0004 != 0 {
-        let cb_cf_header = usize::from(
-            u16_le(data, cursor)
-                .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short reserve"))?,
-        );
+        let cb_cf_header = usize::from(u16_le(data, cursor).ok_or_else(|| err("short reserve"))?);
         cb_cf_folder = usize::from(
             data.get(cursor + 2)
                 .copied()
-                .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short reserve"))?,
+                .ok_or_else(|| err("short reserve"))?,
         );
         cb_cf_data = usize::from(
             data.get(cursor + 3)
                 .copied()
-                .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short reserve"))?,
+                .ok_or_else(|| err("short reserve"))?,
         );
         cursor = cursor
             .checked_add(4)
             .and_then(|v| v.checked_add(cb_cf_header))
-            .ok_or_else(|| {
-                malformed(ArchiveKind::Cab, container_path, "header reserve overflow")
-            })?;
+            .ok_or_else(|| err("header reserve overflow"))?;
     }
-    // Skip optional previous/next cabinet name strings (multi-cabinet sets).
     for bit in [0x0001_u16, 0x0002_u16] {
         if flags & bit != 0 {
             for _ in 0..2 {
                 let nul = data
                     .get(cursor..)
                     .and_then(|s| s.iter().position(|&b| b == 0))
-                    .ok_or_else(|| {
-                        malformed(
-                            ArchiveKind::Cab,
-                            container_path,
-                            "unterminated cabinet string",
-                        )
-                    })?;
+                    .ok_or_else(|| err("unterminated cabinet string"))?;
                 cursor = cursor
                     .checked_add(nul)
                     .and_then(|v| v.checked_add(1))
-                    .ok_or_else(|| {
-                        malformed(ArchiveKind::Cab, container_path, "offset overflow")
-                    })?;
+                    .ok_or_else(|| err("offset overflow"))?;
             }
         }
     }
@@ -842,66 +660,51 @@ fn extract_cab(
     let mut folders = Vec::with_capacity(c_folders.min(1024));
     for _ in 0..c_folders {
         let data_offset =
-            usize::try_from(u32_le(data, cursor).ok_or_else(|| {
-                malformed(ArchiveKind::Cab, container_path, "short folder entry")
-            })?)
-            .map_err(|_| malformed(ArchiveKind::Cab, container_path, "invalid folder offset"))?;
+            usize::try_from(u32_le(data, cursor).ok_or_else(|| err("short folder entry"))?)
+                .map_err(|_| err("invalid folder offset"))?;
         let data_blocks =
-            usize::from(u16_le(data, cursor + 4).ok_or_else(|| {
-                malformed(ArchiveKind::Cab, container_path, "short folder entry")
-            })?);
-        let compression_type = u16_le(data, cursor + 6)
-            .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short folder entry"))?;
+            usize::from(u16_le(data, cursor + 4).ok_or_else(|| err("short folder entry"))?);
+        let compression_type =
+            u16_le(data, cursor + 6).ok_or_else(|| err("short folder entry"))? & 0x000f;
         cursor = cursor
             .checked_add(8)
             .and_then(|v| v.checked_add(cb_cf_folder))
-            .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "folder offset overflow"))?;
+            .ok_or_else(|| err("folder offset overflow"))?;
         folders.push(CabFolder {
             data_offset,
             data_blocks,
-            compression_type: compression_type & 0x000f,
+            compression_type,
         });
     }
 
     let mut files_by_folder: BTreeMap<usize, Vec<CabFile>> = BTreeMap::new();
     let mut fpos = coff_files;
     for _ in 0..c_files {
-        let size = u64::from(
-            u32_le(data, fpos)
-                .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short CFFILE"))?,
-        );
-        let folder_offset = u64::from(
-            u32_le(data, fpos + 4)
-                .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short CFFILE"))?,
-        );
-        let folder_index = usize::from(
-            u16_le(data, fpos + 8)
-                .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short CFFILE"))?,
-        );
-        let name_start = fpos
-            .checked_add(16)
-            .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "CFFILE overflow"))?;
+        let size = u64::from(u32_le(data, fpos).ok_or_else(|| err("short CFFILE"))?);
+        let folder_offset = u64::from(u32_le(data, fpos + 4).ok_or_else(|| err("short CFFILE"))?);
+        let folder_index = usize::from(u16_le(data, fpos + 8).ok_or_else(|| err("short CFFILE"))?);
+        let name_start = fpos.checked_add(16).ok_or_else(|| err("CFFILE overflow"))?;
         let nul = data
             .get(name_start..)
             .and_then(|s| s.iter().position(|&b| b == 0))
-            .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "unterminated file name"))?;
+            .ok_or_else(|| err("unterminated file name"))?;
         let raw_name = std::str::from_utf8(
             data.get(name_start..name_start + nul)
-                .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short file name"))?,
+                .ok_or_else(|| err("short file name"))?,
         )
-        .map_err(|_| malformed(ArchiveKind::Cab, container_path, "non-UTF-8 file name"))?;
+        .map_err(|_| err("non-UTF-8 file name"))?;
         fpos = name_start
             .checked_add(nul)
             .and_then(|v| v.checked_add(1))
-            .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "CFFILE offset overflow"))?;
+            .ok_or_else(|| err("CFFILE offset overflow"))?;
 
-        let Some(clean_name) = sanitise_member_path(raw_name) else {
-            return Err(malformed(
+        let clean_name = sanitise_member_path(raw_name).ok_or_else(|| {
+            malformed(
                 ArchiveKind::Cab,
                 container_path,
                 format!("unsafe CAB member path {raw_name:?}"),
-            ));
-        };
+            )
+        })?;
         budget.record_entry()?;
         if folder_index >= folders.len() {
             warnings.push(CrawlWarning {
@@ -941,47 +744,30 @@ fn extract_cab(
         let mut uncompressed = Vec::new();
         let mut dpos = folder.data_offset;
         for _ in 0..folder.data_blocks {
-            let cb_data = usize::from(
-                u16_le(data, dpos + 4)
-                    .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short CFDATA"))?,
-            );
-            let cb_uncomp = u64::from(
-                u16_le(data, dpos + 6)
-                    .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short CFDATA"))?,
-            );
+            let cb_data = usize::from(u16_le(data, dpos + 4).ok_or_else(|| err("short CFDATA"))?);
+            let cb_uncomp = u64::from(u16_le(data, dpos + 6).ok_or_else(|| err("short CFDATA"))?);
             let payload_start = dpos
                 .checked_add(8)
                 .and_then(|v| v.checked_add(cb_cf_data))
-                .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "CFDATA overflow"))?;
+                .ok_or_else(|| err("CFDATA overflow"))?;
             let payload_end = payload_start
                 .checked_add(cb_data)
                 .filter(|&end| end <= data.len())
-                .ok_or_else(|| {
-                    malformed(ArchiveKind::Cab, container_path, "CFDATA past end of file")
-                })?;
+                .ok_or_else(|| err("CFDATA past end of file"))?;
             let payload = data
                 .get(payload_start..payload_end)
-                .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "truncated CFDATA"))?;
+                .ok_or_else(|| err("truncated CFDATA"))?;
             dpos = payload_end;
 
             if folder.compression_type == 0 {
                 if u64::try_from(payload.len()).unwrap_or(u64::MAX) != cb_uncomp {
-                    return Err(malformed(
-                        ArchiveKind::Cab,
-                        container_path,
-                        "uncompressed CFDATA size mismatch",
-                    ));
+                    return Err(err("uncompressed CFDATA size mismatch"));
                 }
                 budget.consume_bytes(cb_uncomp)?;
                 uncompressed.extend_from_slice(payload);
             } else {
-                // MSZIP: each block starts with "CK" followed by raw DEFLATE.
                 if payload.get(..2) != Some(b"CK") {
-                    return Err(malformed(
-                        ArchiveKind::Cab,
-                        container_path,
-                        "MSZIP block missing CK signature",
-                    ));
+                    return Err(err("MSZIP block missing CK signature"));
                 }
                 let cap = budget.entry_cap(container_path, Some(cb_uncomp))?;
                 let block = inflate_bounded(
@@ -992,23 +778,16 @@ fn extract_cab(
                     budget,
                 )?;
                 if u64::try_from(block.len()).unwrap_or(u64::MAX) != cb_uncomp {
-                    return Err(malformed(
-                        ArchiveKind::Cab,
-                        container_path,
-                        "MSZIP block size mismatch",
-                    ));
+                    return Err(err("MSZIP block size mismatch"));
                 }
                 uncompressed.extend_from_slice(&block);
             }
         }
-
         for f in folder_files {
             debug_assert_eq!(f.folder_index, folder_idx);
-            let start = usize::try_from(f.folder_offset).map_err(|_| {
-                malformed(ArchiveKind::Cab, container_path, "folder offset overflow")
-            })?;
-            let len = usize::try_from(f.size)
-                .map_err(|_| malformed(ArchiveKind::Cab, container_path, "file size overflow"))?;
+            let start =
+                usize::try_from(f.folder_offset).map_err(|_| err("folder offset overflow"))?;
+            let len = usize::try_from(f.size).map_err(|_| err("file size overflow"))?;
             let end = start
                 .checked_add(len)
                 .filter(|&e| e <= uncompressed.len())
@@ -1021,7 +800,7 @@ fn extract_cab(
                 })?;
             let slice = uncompressed
                 .get(start..end)
-                .ok_or_else(|| malformed(ArchiveKind::Cab, container_path, "short folder data"))?;
+                .ok_or_else(|| err("short folder data"))?;
             out.push((f.name.clone(), slice.to_vec()));
         }
     }
@@ -1032,28 +811,31 @@ fn extract_cab(
 // ISO 9660 (+ Joliet) reader
 // ---------------------------------------------------------------------------
 
+struct IsoWalker<'a> {
+    container_path: &'a str,
+    data: &'a [u8],
+    block_size: usize,
+    joliet: bool,
+    visited: BTreeSet<u32>,
+    out: Vec<(String, Vec<u8>)>,
+}
+
 fn extract_iso(
     container_path: &str,
     data: &[u8],
     budget: &mut CrawlBudget,
 ) -> Result<Vec<(String, Vec<u8>)>, CrawlError> {
-    let mut sector = 16_usize;
-    let mut primary: Option<(usize, u32, u32)> = None;
-    let mut joliet: Option<(usize, u32, u32)> = None;
-
-    for _ in 0..64 {
+    let err = |msg: &str| malformed(ArchiveKind::Iso, container_path, msg);
+    let (mut primary, mut joliet) = (None, None);
+    for sector in 16_usize..80 {
         let off = sector
             .checked_mul(2048)
-            .ok_or_else(|| malformed(ArchiveKind::Iso, container_path, "sector overflow"))?;
+            .ok_or_else(|| err("sector overflow"))?;
         let desc = data
             .get(off..off.saturating_add(2048))
-            .ok_or_else(|| malformed(ArchiveKind::Iso, container_path, "truncated descriptors"))?;
+            .ok_or_else(|| err("truncated descriptors"))?;
         if desc.get(1..6) != Some(b"CD001") {
-            return Err(malformed(
-                ArchiveKind::Iso,
-                container_path,
-                "missing CD001 descriptor signature",
-            ));
+            return Err(err("missing CD001 descriptor signature"));
         }
         let kind = desc.first().copied().unwrap_or(0);
         if kind == 255 {
@@ -1063,213 +845,147 @@ fn extract_iso(
             let block_size = usize::from(
                 u16_le(desc, 128)
                     .filter(|&b| b >= 512 && b.is_power_of_two())
-                    .ok_or_else(|| {
-                        malformed(
-                            ArchiveKind::Iso,
-                            container_path,
-                            "invalid logical block size",
-                        )
-                    })?,
+                    .ok_or_else(|| err("invalid logical block size"))?,
             );
-            let root_lba = u32_le(desc, 156 + 2)
-                .ok_or_else(|| malformed(ArchiveKind::Iso, container_path, "short root record"))?;
-            let root_len = u32_le(desc, 156 + 10)
-                .ok_or_else(|| malformed(ArchiveKind::Iso, container_path, "short root record"))?;
+            let root_lba = u32_le(desc, 158).ok_or_else(|| err("short root record"))?;
+            let root_len = u32_le(desc, 166).ok_or_else(|| err("short root record"))?;
             if kind == 1 && primary.is_none() {
                 primary = Some((block_size, root_lba, root_len));
-            } else if kind == 2 {
-                let esc = desc.get(88..91);
-                if matches!(esc, Some(b"%/@" | b"%/C" | b"%/E")) {
-                    joliet = Some((block_size, root_lba, root_len));
-                }
+            } else if kind == 2 && matches!(desc.get(88..91), Some(b"%/@" | b"%/C" | b"%/E")) {
+                joliet = Some((block_size, root_lba, root_len));
             }
         }
-        sector = sector.saturating_add(1);
     }
-
     let (use_joliet, (block_size, root_lba, root_len)) = match (joliet, primary) {
         (Some(j), _) => (true, j),
         (None, Some(p)) => (false, p),
-        (None, None) => {
-            return Err(malformed(
-                ArchiveKind::Iso,
-                container_path,
-                "no primary volume descriptor",
-            ));
-        }
+        (None, None) => return Err(err("no primary volume descriptor")),
     };
-
-    let mut out = Vec::new();
-    let mut visited_dirs = BTreeSet::new();
-    walk_iso_dir(
+    let mut walker = IsoWalker {
         container_path,
         data,
         block_size,
-        use_joliet,
-        root_lba,
-        root_len,
-        "",
-        0,
-        &mut visited_dirs,
-        budget,
-        &mut out,
-    )?;
-    Ok(out)
+        joliet: use_joliet,
+        visited: BTreeSet::new(),
+        out: Vec::new(),
+    };
+    walker.walk_dir(root_lba, root_len, "", 0, budget)?;
+    Ok(walker.out)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal ISO directory recursion state"
-)]
-fn walk_iso_dir(
-    container_path: &str,
-    data: &[u8],
-    block_size: usize,
-    joliet: bool,
-    lba: u32,
-    len: u32,
-    prefix: &str,
-    dir_depth: usize,
-    visited: &mut BTreeSet<u32>,
-    budget: &mut CrawlBudget,
-    out: &mut Vec<(String, Vec<u8>)>,
-) -> Result<(), CrawlError> {
-    if dir_depth > 64 {
-        return Err(malformed(
-            ArchiveKind::Iso,
-            container_path,
-            "directory depth exceeds 64",
-        ));
-    }
-    if !visited.insert(lba) {
-        return Err(malformed(
-            ArchiveKind::Iso,
-            container_path,
-            "directory extent cycle",
-        ));
-    }
-    let dir_off = usize::try_from(lba)
-        .ok()
-        .and_then(|b| b.checked_mul(block_size))
-        .ok_or_else(|| malformed(ArchiveKind::Iso, container_path, "LBA overflow"))?;
-    let dir_len = usize::try_from(len)
-        .map_err(|_| malformed(ArchiveKind::Iso, container_path, "dir length overflow"))?;
-    let dir_end = dir_off
-        .checked_add(dir_len)
-        .filter(|&e| e <= data.len())
-        .ok_or_else(|| malformed(ArchiveKind::Iso, container_path, "directory past end"))?;
-
-    let mut pos = dir_off;
-    while pos < dir_end {
-        let rec_len = usize::from(data.get(pos).copied().unwrap_or(0));
-        if rec_len == 0 {
-            // Advance to next logical block boundary.
-            let next_block = ((pos - dir_off) / block_size + 1)
-                .checked_mul(block_size)
-                .and_then(|o| dir_off.checked_add(o))
-                .unwrap_or(dir_end);
-            pos = next_block.min(dir_end);
-            continue;
+impl IsoWalker<'_> {
+    fn walk_dir(
+        &mut self,
+        lba: u32,
+        len: u32,
+        prefix: &str,
+        dir_depth: usize,
+        budget: &mut CrawlBudget,
+    ) -> Result<(), CrawlError> {
+        let err = |msg: &str| malformed(ArchiveKind::Iso, self.container_path, msg);
+        if dir_depth > 64 {
+            return Err(err("directory depth exceeds 64"));
         }
-        if rec_len < 34 || pos.checked_add(rec_len).is_none_or(|e| e > dir_end) {
-            return Err(malformed(
-                ArchiveKind::Iso,
-                container_path,
-                "invalid directory record length",
-            ));
+        if !self.visited.insert(lba) {
+            return Err(err("directory extent cycle"));
         }
-        let rec = data
-            .get(pos..pos + rec_len)
-            .ok_or_else(|| malformed(ArchiveKind::Iso, container_path, "short directory record"))?;
-        pos += rec_len;
+        let dir_off = usize::try_from(lba)
+            .ok()
+            .and_then(|b| b.checked_mul(self.block_size))
+            .ok_or_else(|| err("LBA overflow"))?;
+        let dir_len = usize::try_from(len).map_err(|_| err("dir length overflow"))?;
+        let dir_end = dir_off
+            .checked_add(dir_len)
+            .filter(|&e| e <= self.data.len())
+            .ok_or_else(|| err("directory past end"))?;
 
-        let extent_lba = u32_le(rec, 2)
-            .ok_or_else(|| malformed(ArchiveKind::Iso, container_path, "short extent"))?;
-        let data_len = u32_le(rec, 10)
-            .ok_or_else(|| malformed(ArchiveKind::Iso, container_path, "short data length"))?;
-        let flags = rec.get(25).copied().unwrap_or(0);
-        let id_len = usize::from(rec.get(32).copied().unwrap_or(0));
-        let id_bytes = rec
-            .get(33..33_usize.saturating_add(id_len))
-            .ok_or_else(|| malformed(ArchiveKind::Iso, container_path, "short file identifier"))?;
-
-        // Special dot (`\0`) and dot-dot (`\x01`) entries.
-        if id_bytes == [0] || id_bytes == [1] {
-            continue;
-        }
-        let raw_name = if joliet {
-            if id_bytes.len() % 2 != 0 {
-                return Err(malformed(
-                    ArchiveKind::Iso,
-                    container_path,
-                    "odd-length Joliet filename",
-                ));
+        let mut pos = dir_off;
+        while pos < dir_end {
+            let rec_len = usize::from(self.data.get(pos).copied().unwrap_or(0));
+            if rec_len == 0 {
+                let next_block = ((pos - dir_off) / self.block_size + 1)
+                    .checked_mul(self.block_size)
+                    .and_then(|o| dir_off.checked_add(o))
+                    .unwrap_or(dir_end);
+                pos = next_block.min(dir_end);
+                continue;
             }
-            let units: Vec<u16> = id_bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_be_bytes(c))
-                .collect();
-            String::from_utf16(&units)
-                .map_err(|_| malformed(ArchiveKind::Iso, container_path, "invalid UTF-16 name"))?
-        } else {
-            String::from_utf8_lossy(id_bytes).into_owned()
-        };
-        let stripped = raw_name
-            .split_once(';')
-            .map_or(raw_name.as_str(), |(n, _)| n)
-            .trim_end_matches('.');
-        let Some(clean) = sanitise_member_path(stripped) else {
-            continue;
-        };
-        let rel = if prefix.is_empty() {
-            clean
-        } else {
-            format!("{prefix}\\{clean}")
-        };
-        let is_dir = flags & 0x02 != 0;
-        if is_dir {
-            walk_iso_dir(
-                container_path,
-                data,
-                block_size,
-                joliet,
-                extent_lba,
-                data_len,
-                &rel,
-                dir_depth + 1,
-                visited,
-                budget,
-                out,
-            )?;
-        } else {
-            budget.record_entry()?;
-            let vpath = format!("{container_path}!{rel}");
-            let size_u64 = u64::from(data_len);
-            let _ = budget.entry_cap(&vpath, Some(size_u64))?;
-            let f_off = usize::try_from(extent_lba)
-                .ok()
-                .and_then(|b| b.checked_mul(block_size))
-                .ok_or_else(|| malformed(ArchiveKind::Iso, &vpath, "file LBA overflow"))?;
-            let f_len = usize::try_from(data_len)
-                .map_err(|_| malformed(ArchiveKind::Iso, &vpath, "file size overflow"))?;
-            let f_end = f_off
-                .checked_add(f_len)
-                .filter(|&e| e <= data.len())
-                .ok_or_else(|| malformed(ArchiveKind::Iso, &vpath, "file extent past end"))?;
-            budget.consume_bytes(size_u64)?;
-            let bytes = data
-                .get(f_off..f_end)
-                .ok_or_else(|| malformed(ArchiveKind::Iso, &vpath, "truncated file extent"))?;
-            out.push((rel, bytes.to_vec()));
+            if rec_len < 34 || pos.checked_add(rec_len).is_none_or(|e| e > dir_end) {
+                return Err(err("invalid directory record length"));
+            }
+            let rec = self
+                .data
+                .get(pos..pos + rec_len)
+                .ok_or_else(|| err("short directory record"))?;
+            pos += rec_len;
+
+            let extent_lba = u32_le(rec, 2).ok_or_else(|| err("short extent"))?;
+            let data_len = u32_le(rec, 10).ok_or_else(|| err("short data length"))?;
+            let flags = rec.get(25).copied().unwrap_or(0);
+            let id_len = usize::from(rec.get(32).copied().unwrap_or(0));
+            let id_bytes = rec
+                .get(33..33_usize.saturating_add(id_len))
+                .ok_or_else(|| err("short file identifier"))?;
+            if id_bytes == [0] || id_bytes == [1] {
+                continue;
+            }
+            let raw_name = if self.joliet {
+                if id_bytes.len() % 2 != 0 {
+                    return Err(err("odd-length Joliet filename"));
+                }
+                let units: Vec<u16> = id_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_be_bytes(c))
+                    .collect();
+                String::from_utf16(&units).map_err(|_| err("invalid UTF-16 name"))?
+            } else {
+                String::from_utf8_lossy(id_bytes).into_owned()
+            };
+            let stripped = raw_name
+                .split_once(';')
+                .map_or(raw_name.as_str(), |(n, _)| n)
+                .trim_end_matches('.');
+            let Some(clean) = sanitise_member_path(stripped) else {
+                continue;
+            };
+            let rel = if prefix.is_empty() {
+                clean
+            } else {
+                format!("{prefix}\\{clean}")
+            };
+            if flags & 0x02 != 0 {
+                self.walk_dir(extent_lba, data_len, &rel, dir_depth + 1, budget)?;
+            } else {
+                budget.record_entry()?;
+                let vpath = format!("{}!{rel}", self.container_path);
+                let verr = |msg: &str| malformed(ArchiveKind::Iso, &vpath, msg);
+                let size_u64 = u64::from(data_len);
+                let _ = budget.entry_cap(&vpath, Some(size_u64))?;
+                let f_off = usize::try_from(extent_lba)
+                    .ok()
+                    .and_then(|b| b.checked_mul(self.block_size))
+                    .ok_or_else(|| verr("file LBA overflow"))?;
+                let f_len = usize::try_from(data_len).map_err(|_| verr("file size overflow"))?;
+                let f_end = f_off
+                    .checked_add(f_len)
+                    .filter(|&e| e <= self.data.len())
+                    .ok_or_else(|| verr("file extent past end"))?;
+                budget.consume_bytes(size_u64)?;
+                let bytes = self
+                    .data
+                    .get(f_off..f_end)
+                    .ok_or_else(|| verr("truncated file extent"))?;
+                self.out.push((rel, bytes.to_vec()));
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// WIM (Windows Imaging Format) reader — uncompressed + XPRESS plain
+// WIM reader (uncompressed + XPRESS plain)
 // ---------------------------------------------------------------------------
 
 const WIM_FLAG_COMPRESSION: u32 = 0x0000_0002;
@@ -1288,15 +1004,11 @@ struct WimResource {
 
 fn parse_wim_reshdr_short(data: &[u8], at: usize) -> Option<WimResource> {
     let raw = u64_le(data, at)?;
-    let size = raw & 0x00ff_ffff_ffff_ffff;
-    let flags = u8::try_from(raw >> 56).ok()?;
-    let offset = u64_le(data, at + 8)?;
-    let original_size = u64_le(data, at + 16)?;
     Some(WimResource {
-        size,
-        flags,
-        offset,
-        original_size,
+        size: raw & 0x00ff_ffff_ffff_ffff,
+        flags: u8::try_from(raw >> 56).ok()?,
+        offset: u64_le(data, at + 8)?,
+        original_size: u64_le(data, at + 16)?,
     })
 }
 
@@ -1308,26 +1020,21 @@ fn read_wim_resource(
     chunk_size: u32,
     budget: &mut CrawlBudget,
 ) -> Result<Option<Vec<u8>>, CrawlError> {
-    let start = usize::try_from(res.offset)
-        .map_err(|_| malformed(ArchiveKind::Wim, container_path, "resource offset overflow"))?;
-    let comp_len = usize::try_from(res.size)
-        .map_err(|_| malformed(ArchiveKind::Wim, container_path, "resource size overflow"))?;
+    let err = |msg: &str| malformed(ArchiveKind::Wim, container_path, msg);
+    let start = usize::try_from(res.offset).map_err(|_| err("resource offset overflow"))?;
+    let comp_len = usize::try_from(res.size).map_err(|_| err("resource size overflow"))?;
     let end = start
         .checked_add(comp_len)
         .filter(|&e| e <= data.len())
-        .ok_or_else(|| malformed(ArchiveKind::Wim, container_path, "resource past end"))?;
+        .ok_or_else(|| err("resource past end"))?;
     let raw = data
         .get(start..end)
-        .ok_or_else(|| malformed(ArchiveKind::Wim, container_path, "truncated resource"))?;
+        .ok_or_else(|| err("truncated resource"))?;
 
     let _ = budget.entry_cap(container_path, Some(res.original_size))?;
     if res.flags & WIM_RESHDR_FLAG_COMPRESSED == 0 {
         if u64::try_from(raw.len()).unwrap_or(u64::MAX) != res.original_size {
-            return Err(malformed(
-                ArchiveKind::Wim,
-                container_path,
-                "uncompressed resource size mismatch",
-            ));
+            return Err(err("uncompressed resource size mismatch"));
         }
         budget.consume_bytes(res.original_size)?;
         return Ok(Some(raw.to_vec()));
@@ -1336,11 +1043,15 @@ fn read_wim_resource(
         return Ok(None);
     }
     let chunk_size = usize::try_from(chunk_size.max(32_768)).unwrap_or(32_768);
-    let out = decompress_wim_xpress(container_path, raw, res.original_size, chunk_size, budget)?;
-    Ok(Some(out))
+    Ok(Some(decompress_wim_xpress(
+        container_path,
+        raw,
+        res.original_size,
+        chunk_size,
+        budget,
+    )?))
 }
 
-/// Decompresses a chunked WIM XPRESS (LZ77 plain) resource with strict budget checks.
 fn decompress_wim_xpress(
     container_path: &str,
     raw: &[u8],
@@ -1348,85 +1059,65 @@ fn decompress_wim_xpress(
     chunk_size: usize,
     budget: &mut CrawlBudget,
 ) -> Result<Vec<u8>, CrawlError> {
+    let err = |msg: &str| malformed(ArchiveKind::Wim, container_path, msg);
     if original_size == 0 {
         return Ok(Vec::new());
     }
-    let total = usize::try_from(original_size)
-        .map_err(|_| malformed(ArchiveKind::Wim, container_path, "original size overflow"))?;
+    let total = usize::try_from(original_size).map_err(|_| err("original size overflow"))?;
     let chunks = total.div_ceil(chunk_size);
     let entry_width: usize = if original_size < (1_u64 << 32) { 4 } else { 8 };
     let table_len = chunks
         .saturating_sub(1)
         .checked_mul(entry_width)
-        .ok_or_else(|| malformed(ArchiveKind::Wim, container_path, "chunk table overflow"))?;
+        .ok_or_else(|| err("chunk table overflow"))?;
     if table_len > raw.len() {
-        return Err(malformed(
-            ArchiveKind::Wim,
-            container_path,
-            "truncated chunk table",
-        ));
+        return Err(err("truncated chunk table"));
     }
     let mut offsets = Vec::with_capacity(chunks.saturating_add(1));
     offsets.push(0_usize);
     for i in 0..chunks.saturating_sub(1) {
         let at = i * entry_width;
-        let val = if entry_width == 4 {
-            usize::try_from(
-                u32_le(raw, at)
-                    .ok_or_else(|| malformed(ArchiveKind::Wim, container_path, "short table"))?,
-            )
-            .map_err(|_| malformed(ArchiveKind::Wim, container_path, "chunk offset overflow"))?
+        let raw_val = if entry_width == 4 {
+            u32_le(raw, at).map(u64::from)
         } else {
-            usize::try_from(
-                u64_le(raw, at)
-                    .ok_or_else(|| malformed(ArchiveKind::Wim, container_path, "short table"))?,
-            )
-            .map_err(|_| malformed(ArchiveKind::Wim, container_path, "chunk offset overflow"))?
-        };
-        offsets.push(val);
+            u64_le(raw, at)
+        }
+        .ok_or_else(|| err("short table"))?;
+        offsets.push(usize::try_from(raw_val).map_err(|_| err("chunk offset overflow"))?);
     }
     let body = raw.get(table_len..).unwrap_or_default();
     offsets.push(body.len());
 
     let mut out = Vec::with_capacity(total.min(1024 * 1024));
     for idx in 0..chunks {
-        let start = offsets.get(idx).copied().unwrap_or(0);
-        let end = offsets.get(idx + 1).copied().unwrap_or(0);
+        let (start, end) = (
+            offsets.get(idx).copied().unwrap_or(0),
+            offsets.get(idx + 1).copied().unwrap_or(0),
+        );
         if start > end || end > body.len() {
-            return Err(malformed(
-                ArchiveKind::Wim,
-                container_path,
-                "invalid chunk bounds",
-            ));
+            return Err(err("invalid chunk bounds"));
         }
         let expected = if idx + 1 == chunks {
             total.saturating_sub(idx.saturating_mul(chunk_size))
         } else {
             chunk_size
         };
-        let expected_u64 = u64::try_from(expected).unwrap_or(u64::MAX);
-        budget.consume_bytes(expected_u64)?;
+        budget.consume_bytes(u64::try_from(expected).unwrap_or(u64::MAX))?;
         let chunk = body.get(start..end).unwrap_or_default();
         if chunk.len() == expected {
-            // Uncompressed chunk stored verbatim.
             out.extend_from_slice(chunk);
         } else {
-            let dec = decode_xpress_plain(chunk, expected)
-                .ok_or_else(|| malformed(ArchiveKind::Wim, container_path, "bad XPRESS stream"))?;
-            out.extend_from_slice(&dec);
+            out.extend_from_slice(
+                &decode_xpress_plain(chunk, expected).ok_or_else(|| err("bad XPRESS stream"))?,
+            );
         }
     }
     Ok(out)
 }
 
-/// Decodes one MS-XCA Plain LZ77 (XPRESS) chunk of `expected` bytes.
 fn decode_xpress_plain(input: &[u8], expected: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(expected);
-    let mut pos = 0_usize;
-    let mut flags = 0_u32;
-    let mut bits_left = 0_u8;
-    let mut nibble_pos: Option<usize> = None;
-
+    let (mut pos, mut flags, mut bits_left, mut nibble_pos) = (0_usize, 0_u32, 0_u8, None::<usize>);
     while out.len() < expected {
         if bits_left == 0 {
             flags = u32_le(input, pos)?;
@@ -1436,11 +1127,9 @@ fn decode_xpress_plain(input: &[u8], expected: usize) -> Option<Vec<u8>> {
         let is_match = (flags & 0x8000_0000) != 0;
         flags <<= 1;
         bits_left -= 1;
-
         if !is_match {
-            let b = *input.get(pos)?;
+            out.push(*input.get(pos)?);
             pos = pos.checked_add(1)?;
-            out.push(b);
             continue;
         }
         let token = u16_le(input, pos)?;
@@ -1448,7 +1137,7 @@ fn decode_xpress_plain(input: &[u8], expected: usize) -> Option<Vec<u8>> {
         let offset = usize::from(token >> 3).checked_add(1)?;
         let mut length = usize::from(token & 0x07);
         if length == 7 {
-            let nib = match nibble_pos.take() {
+            length = match nibble_pos.take() {
                 Some(np) => usize::from(*input.get(np)? >> 4),
                 None => {
                     let b = *input.get(pos)?;
@@ -1457,7 +1146,6 @@ fn decode_xpress_plain(input: &[u8], expected: usize) -> Option<Vec<u8>> {
                     usize::from(b & 0x0f)
                 }
             };
-            length = nib;
             if length == 15 {
                 let extra = usize::from(*input.get(pos)?);
                 pos = pos.checked_add(1)?;
@@ -1477,11 +1165,20 @@ fn decode_xpress_plain(input: &[u8], expected: usize) -> Option<Vec<u8>> {
         }
         for _ in 0..length {
             let src = out.len().checked_sub(offset)?;
-            let b = *out.get(src)?;
-            out.push(b);
+            out.push(*out.get(src)?);
         }
     }
     Some(out)
+}
+
+struct WimWalker<'a> {
+    container_path: &'a str,
+    data: &'a [u8],
+    header_flags: u32,
+    chunk_size: u32,
+    resources: &'a BTreeMap<[u8; 20], WimResource>,
+    warnings: &'a mut Vec<CrawlWarning>,
+    out: &'a mut Vec<(String, Vec<u8>)>,
 }
 
 fn extract_wim(
@@ -1490,24 +1187,17 @@ fn extract_wim(
     budget: &mut CrawlBudget,
     warnings: &mut Vec<CrawlWarning>,
 ) -> Result<Vec<(String, Vec<u8>)>, CrawlError> {
-    if data.len() < 208 || data.get(..8) != Some(&WIM_MAGIC) {
-        return Err(malformed(ArchiveKind::Wim, container_path, "short header"));
+    let err = |msg: &str| malformed(ArchiveKind::Wim, container_path, msg);
+    if data.len() < 208 || data.get(..8) != Some(&WIM_MAGIC[..]) {
+        return Err(err("short header"));
     }
-    let header_size = u32_le(data, 8)
-        .ok_or_else(|| malformed(ArchiveKind::Wim, container_path, "short header"))?;
-    if header_size < 208 {
-        return Err(malformed(
-            ArchiveKind::Wim,
-            container_path,
-            "header smaller than 208 bytes",
-        ));
+    if u32_le(data, 8).ok_or_else(|| err("short header"))? < 208 {
+        return Err(err("header smaller than 208 bytes"));
     }
-    let header_flags = u32_le(data, 16)
-        .ok_or_else(|| malformed(ArchiveKind::Wim, container_path, "short header"))?;
-    let chunk_size = u32_le(data, 20)
-        .ok_or_else(|| malformed(ArchiveKind::Wim, container_path, "short header"))?;
-    let offset_table = parse_wim_reshdr_short(data, 48)
-        .ok_or_else(|| malformed(ArchiveKind::Wim, container_path, "missing offset table"))?;
+    let header_flags = u32_le(data, 16).ok_or_else(|| err("short header"))?;
+    let chunk_size = u32_le(data, 20).ok_or_else(|| err("short header"))?;
+    let offset_table =
+        parse_wim_reshdr_short(data, 48).ok_or_else(|| err("missing offset table"))?;
 
     let Some(table_bytes) = read_wim_resource(
         container_path,
@@ -1525,15 +1215,10 @@ fn extract_wim(
         return Ok(Vec::new());
     };
     if table_bytes.len() % 50 != 0 {
-        return Err(malformed(
-            ArchiveKind::Wim,
-            container_path,
-            "offset table is not a multiple of 50 bytes",
-        ));
+        return Err(err("offset table is not a multiple of 50 bytes"));
     }
 
-    let mut resources_by_sha1: BTreeMap<[u8; 20], WimResource> = BTreeMap::new();
-    let mut metadata_resources: Vec<WimResource> = Vec::new();
+    let (mut resources_by_sha1, mut metadata_resources) = (BTreeMap::new(), Vec::new());
     for entry in table_bytes.as_chunks::<50>().0 {
         let Some(res) = parse_wim_reshdr_short(entry, 0) else {
             continue;
@@ -1550,6 +1235,15 @@ fn extract_wim(
     }
 
     let mut out = Vec::new();
+    let mut walker = WimWalker {
+        container_path,
+        data,
+        header_flags,
+        chunk_size,
+        resources: &resources_by_sha1,
+        warnings,
+        out: &mut out,
+    };
     for (img_idx, meta_res) in metadata_resources.into_iter().enumerate() {
         let Some(meta) = read_wim_resource(
             container_path,
@@ -1560,7 +1254,7 @@ fn extract_wim(
             budget,
         )?
         else {
-            warnings.push(CrawlWarning {
+            walker.warnings.push(CrawlWarning {
                 path: container_path.to_owned(),
                 reason: format!(
                     "WIM image {} metadata uses unsupported compression",
@@ -1569,476 +1263,395 @@ fn extract_wim(
             });
             continue;
         };
-        let sec_len = usize::try_from(
-            u32_le(&meta, 0)
-                .ok_or_else(|| malformed(ArchiveKind::Wim, container_path, "short metadata"))?,
-        )
-        .map_err(|_| malformed(ArchiveKind::Wim, container_path, "security block overflow"))?;
-        // Security block is padded to an 8-byte boundary (at least 8 bytes).
+        let sec_len = usize::try_from(u32_le(&meta, 0).ok_or_else(|| err("short metadata"))?)
+            .map_err(|_| err("security block overflow"))?;
         let root_off = sec_len.max(8).next_multiple_of(8);
         let img_prefix = if img_idx == 0 {
             String::new()
         } else {
             format!("image_{}", img_idx + 1)
         };
-        let mut visited = BTreeSet::new();
-        walk_wim_dir(
-            container_path,
-            data,
+        walker.walk_dir(
             &meta,
             root_off,
             &img_prefix,
             0,
-            header_flags,
-            chunk_size,
-            &resources_by_sha1,
-            &mut visited,
+            &mut BTreeSet::new(),
             budget,
-            warnings,
-            &mut out,
         )?;
     }
     Ok(out)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal WIM metadata traversal state"
-)]
-fn walk_wim_dir(
-    container_path: &str,
-    data: &[u8],
-    meta: &[u8],
-    start: usize,
-    prefix: &str,
-    depth: usize,
-    header_flags: u32,
-    chunk_size: u32,
-    resources: &BTreeMap<[u8; 20], WimResource>,
-    visited: &mut BTreeSet<usize>,
-    budget: &mut CrawlBudget,
-    warnings: &mut Vec<CrawlWarning>,
-    out: &mut Vec<(String, Vec<u8>)>,
-) -> Result<(), CrawlError> {
-    if depth > 64 {
-        return Err(malformed(
-            ArchiveKind::Wim,
-            container_path,
-            "directory depth exceeds 64",
-        ));
-    }
-    if !visited.insert(start) {
-        return Err(malformed(
-            ArchiveKind::Wim,
-            container_path,
-            "metadata directory cycle",
-        ));
-    }
-    let mut pos = start;
-    while pos.saturating_add(8) <= meta.len() {
-        let entry_len = usize::try_from(
-            u64_le(meta, pos)
-                .ok_or_else(|| malformed(ArchiveKind::Wim, container_path, "short DIRENTRY"))?,
-        )
-        .map_err(|_| malformed(ArchiveKind::Wim, container_path, "DIRENTRY length overflow"))?;
-        if entry_len == 0 {
-            break;
+impl WimWalker<'_> {
+    fn walk_dir(
+        &mut self,
+        meta: &[u8],
+        start: usize,
+        prefix: &str,
+        depth: usize,
+        visited: &mut BTreeSet<usize>,
+        budget: &mut CrawlBudget,
+    ) -> Result<(), CrawlError> {
+        let err = |msg: &str| malformed(ArchiveKind::Wim, self.container_path, msg);
+        if depth > 64 {
+            return Err(err("directory depth exceeds 64"));
         }
-        if entry_len < 102 || pos.checked_add(entry_len).is_none_or(|e| e > meta.len()) {
-            return Err(malformed(
-                ArchiveKind::Wim,
-                container_path,
-                "invalid DIRENTRY length",
-            ));
+        if !visited.insert(start) {
+            return Err(err("metadata directory cycle"));
         }
-        let rec = meta
-            .get(pos..pos + entry_len)
-            .ok_or_else(|| malformed(ArchiveKind::Wim, container_path, "short DIRENTRY"))?;
-        pos += entry_len;
-
-        let attrs = u32_le(rec, 8).unwrap_or(0);
-        let subdir_off = usize::try_from(u64_le(rec, 16).unwrap_or(0)).unwrap_or(0);
-        let sha1: [u8; 20] = rec
-            .get(64..84)
-            .and_then(|s| s.try_into().ok())
-            .unwrap_or([0; 20]);
-        let name_bytes_len = usize::from(u16_le(rec, 100).unwrap_or(0));
-        let raw_name = if name_bytes_len == 0 {
-            String::new()
-        } else {
-            let name_slice = rec
-                .get(102..102_usize.saturating_add(name_bytes_len))
-                .ok_or_else(|| {
-                    malformed(ArchiveKind::Wim, container_path, "truncated WIM filename")
-                })?;
-            if name_slice.len() % 2 != 0 {
-                return Err(malformed(
-                    ArchiveKind::Wim,
-                    container_path,
-                    "odd-length UTF-16 WIM filename",
-                ));
+        let mut pos = start;
+        while pos.saturating_add(8) <= meta.len() {
+            let entry_len =
+                usize::try_from(u64_le(meta, pos).ok_or_else(|| err("short DIRENTRY"))?)
+                    .map_err(|_| err("DIRENTRY length overflow"))?;
+            if entry_len == 0 {
+                break;
             }
-            let units: Vec<u16> = name_slice
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_le_bytes(c))
-                .collect();
-            String::from_utf16(&units)
-                .map_err(|_| malformed(ArchiveKind::Wim, container_path, "invalid UTF-16 name"))?
-        };
+            if entry_len < 102 || pos.checked_add(entry_len).is_none_or(|e| e > meta.len()) {
+                return Err(err("invalid DIRENTRY length"));
+            }
+            let rec = meta
+                .get(pos..pos + entry_len)
+                .ok_or_else(|| err("short DIRENTRY"))?;
+            pos += entry_len;
 
-        let rel = if raw_name.is_empty() {
-            prefix.to_owned()
-        } else {
-            let Some(clean) = sanitise_member_path(&raw_name) else {
-                continue;
-            };
-            if prefix.is_empty() {
-                clean
+            let attrs = u32_le(rec, 8).unwrap_or(0);
+            let subdir_off = usize::try_from(u64_le(rec, 16).unwrap_or(0)).unwrap_or(0);
+            let sha1: [u8; 20] = rec
+                .get(64..84)
+                .and_then(|s| s.try_into().ok())
+                .unwrap_or([0; 20]);
+            let name_len = usize::from(u16_le(rec, 100).unwrap_or(0));
+            let raw_name = if name_len == 0 {
+                String::new()
             } else {
-                format!("{prefix}\\{clean}")
-            }
-        };
-
-        if attrs & WIM_ATTR_DIRECTORY != 0 {
-            if subdir_off != 0 {
-                walk_wim_dir(
-                    container_path,
-                    data,
-                    meta,
-                    subdir_off,
-                    &rel,
-                    depth + 1,
-                    header_flags,
-                    chunk_size,
-                    resources,
-                    visited,
-                    budget,
-                    warnings,
-                    out,
-                )?;
-            }
-        } else if !rel.is_empty() && sha1 != [0; 20] {
-            budget.record_entry()?;
-            let Some(&res) = resources.get(&sha1) else {
-                continue;
+                let slice = rec
+                    .get(102..102_usize.saturating_add(name_len))
+                    .ok_or_else(|| err("truncated WIM filename"))?;
+                if slice.len() % 2 != 0 {
+                    return Err(err("odd-length UTF-16 WIM filename"));
+                }
+                let units: Vec<u16> = slice
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_le_bytes(c))
+                    .collect();
+                String::from_utf16(&units).map_err(|_| err("invalid UTF-16 name"))?
             };
-            let vpath = format!("{container_path}!{rel}");
-            match read_wim_resource(&vpath, data, res, header_flags, chunk_size, budget)? {
-                Some(bytes) => out.push((rel, bytes)),
-                None => warnings.push(CrawlWarning {
-                    path: vpath,
-                    reason: "WIM file resource uses unsupported compression".to_owned(),
-                }),
+            let rel = if raw_name.is_empty() {
+                prefix.to_owned()
+            } else {
+                let Some(clean) = sanitise_member_path(&raw_name) else {
+                    continue;
+                };
+                if prefix.is_empty() {
+                    clean
+                } else {
+                    format!("{prefix}\\{clean}")
+                }
+            };
+            if attrs & WIM_ATTR_DIRECTORY != 0 {
+                if subdir_off != 0 {
+                    self.walk_dir(meta, subdir_off, &rel, depth + 1, visited, budget)?;
+                }
+            } else if !rel.is_empty() && sha1 != [0; 20] {
+                budget.record_entry()?;
+                let Some(&res) = self.resources.get(&sha1) else {
+                    continue;
+                };
+                let vpath = format!("{}!{rel}", self.container_path);
+                match read_wim_resource(
+                    &vpath,
+                    self.data,
+                    res,
+                    self.header_flags,
+                    self.chunk_size,
+                    budget,
+                )? {
+                    Some(bytes) => self.out.push((rel, bytes)),
+                    None => self.warnings.push(CrawlWarning {
+                        path: vpath,
+                        reason: "WIM file resource uses unsupported compression".to_owned(),
+                    }),
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Builds a minimal valid ZIP file from `(name, content, deflate)` tuples.
+    fn put16(b: &mut Vec<u8>, v: u16) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put32(b: &mut Vec<u8>, v: u32) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    fn set16(b: &mut [u8], at: usize, v: u16) {
+        b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn set32(b: &mut [u8], at: usize, v: u32) {
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn set64(b: &mut [u8], at: usize, v: u64) {
+        b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
     fn make_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut cd = Vec::new();
+        let (mut out, mut cd) = (Vec::new(), Vec::new());
         for &(name, content, deflate) in entries {
             let local_off = u32::try_from(out.len()).unwrap();
-            let method: u16 = if deflate { 8 } else { 0 };
-            let compressed = if deflate {
+            let method = if deflate { 8_u16 } else { 0 };
+            let comp = if deflate {
                 miniz_oxide::deflate::compress_to_vec(content, 6)
             } else {
                 content.to_vec()
             };
-            let c = crc32(content);
-            let comp_len = u32::try_from(compressed.len()).unwrap();
-            let uncomp_len = u32::try_from(content.len()).unwrap();
-            let name_len = u16::try_from(name.len()).unwrap();
-
-            // Local file header
-            out.extend_from_slice(&ZIP_LOCAL_SIG.to_le_bytes());
-            out.extend_from_slice(&20_u16.to_le_bytes()); // version needed
-            out.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8
-            out.extend_from_slice(&method.to_le_bytes());
-            out.extend_from_slice(&0_u32.to_le_bytes()); // mod time/date
-            out.extend_from_slice(&c.to_le_bytes());
-            out.extend_from_slice(&comp_len.to_le_bytes());
-            out.extend_from_slice(&uncomp_len.to_le_bytes());
-            out.extend_from_slice(&name_len.to_le_bytes());
-            out.extend_from_slice(&0_u16.to_le_bytes()); // extra len
+            let (crc, comp_len, ulen, nlen) = (
+                crc32(content),
+                u32::try_from(comp.len()).unwrap(),
+                u32::try_from(content.len()).unwrap(),
+                u16::try_from(name.len()).unwrap(),
+            );
+            put32(&mut out, ZIP_LOCAL_SIG);
+            put16(&mut out, 20);
+            put16(&mut out, 0x0800);
+            put16(&mut out, method);
+            put32(&mut out, 0);
+            put32(&mut out, crc);
+            put32(&mut out, comp_len);
+            put32(&mut out, ulen);
+            put16(&mut out, nlen);
+            put16(&mut out, 0);
             out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(&compressed);
+            out.extend_from_slice(&comp);
 
-            // Central directory header
-            cd.extend_from_slice(&ZIP_CENTRAL_SIG.to_le_bytes());
-            cd.extend_from_slice(&20_u16.to_le_bytes());
-            cd.extend_from_slice(&20_u16.to_le_bytes());
-            cd.extend_from_slice(&0x0800_u16.to_le_bytes());
-            cd.extend_from_slice(&method.to_le_bytes());
-            cd.extend_from_slice(&0_u32.to_le_bytes());
-            cd.extend_from_slice(&c.to_le_bytes());
-            cd.extend_from_slice(&comp_len.to_le_bytes());
-            cd.extend_from_slice(&uncomp_len.to_le_bytes());
-            cd.extend_from_slice(&name_len.to_le_bytes());
-            cd.extend_from_slice(&0_u16.to_le_bytes());
-            cd.extend_from_slice(&0_u16.to_le_bytes());
-            cd.extend_from_slice(&0_u16.to_le_bytes());
-            cd.extend_from_slice(&0_u16.to_le_bytes());
-            cd.extend_from_slice(&0_u32.to_le_bytes());
-            cd.extend_from_slice(&local_off.to_le_bytes());
+            put32(&mut cd, ZIP_CENTRAL_SIG);
+            put16(&mut cd, 20);
+            put16(&mut cd, 20);
+            put16(&mut cd, 0x0800);
+            put16(&mut cd, method);
+            put32(&mut cd, 0);
+            put32(&mut cd, crc);
+            put32(&mut cd, comp_len);
+            put32(&mut cd, ulen);
+            put16(&mut cd, nlen);
+            for _ in 0..4 {
+                put16(&mut cd, 0);
+            }
+            put32(&mut cd, 0);
+            put32(&mut cd, local_off);
             cd.extend_from_slice(name.as_bytes());
         }
-        let cd_off = u32::try_from(out.len()).unwrap();
-        let cd_size = u32::try_from(cd.len()).unwrap();
-        let count = u16::try_from(entries.len()).unwrap();
+        let (cd_off, cd_size, count) = (
+            u32::try_from(out.len()).unwrap(),
+            u32::try_from(cd.len()).unwrap(),
+            u16::try_from(entries.len()).unwrap(),
+        );
         out.extend_from_slice(&cd);
-        // EOCD
-        out.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&cd_size.to_le_bytes());
-        out.extend_from_slice(&cd_off.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
+        put32(&mut out, ZIP_EOCD_SIG);
+        put16(&mut out, 0);
+        put16(&mut out, 0);
+        put16(&mut out, count);
+        put16(&mut out, count);
+        put32(&mut out, cd_size);
+        put32(&mut out, cd_off);
+        put16(&mut out, 0);
         out
     }
 
-    /// Builds a minimal valid CAB file with one folder (`mszip` or `none`).
     fn make_cab(files: &[(&str, &[u8])], mszip: bool) -> Vec<u8> {
-        let mut folder_data = Vec::new();
-        let mut offsets = Vec::new();
+        let (mut folder_data, mut offsets) = (Vec::new(), Vec::new());
         for &(_, content) in files {
             offsets.push(u32::try_from(folder_data.len()).unwrap());
             folder_data.extend_from_slice(content);
         }
         let payload = if mszip {
-            let mut p = b"CK".to_vec();
-            p.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(&folder_data, 6));
-            p
+            [
+                b"CK".as_slice(),
+                &miniz_oxide::deflate::compress_to_vec(&folder_data, 6),
+            ]
+            .concat()
         } else {
             folder_data.clone()
         };
-
-        let header_len = 36_usize;
-        let folder_len = 8_usize;
-        let coff_files = header_len + folder_len;
+        let coff_files = 44_usize;
         let mut cffiles = Vec::new();
         for (&(name, content), off) in files.iter().zip(offsets) {
-            cffiles.extend_from_slice(&u32::try_from(content.len()).unwrap().to_le_bytes());
-            cffiles.extend_from_slice(&off.to_le_bytes());
-            cffiles.extend_from_slice(&0_u16.to_le_bytes()); // iFolder
-            cffiles.extend_from_slice(&0_u16.to_le_bytes()); // date
-            cffiles.extend_from_slice(&0_u16.to_le_bytes()); // time
-            cffiles.extend_from_slice(&0_u16.to_le_bytes()); // attribs
+            put32(&mut cffiles, u32::try_from(content.len()).unwrap());
+            put32(&mut cffiles, off);
+            for _ in 0..4 {
+                put16(&mut cffiles, 0);
+            }
             cffiles.extend_from_slice(name.as_bytes());
             cffiles.push(0);
         }
         let coff_cab_start = coff_files + cffiles.len();
         let cb_cabinet = coff_cab_start + 8 + payload.len();
-
         let mut out = Vec::with_capacity(cb_cabinet);
         out.extend_from_slice(&CAB_MAGIC);
-        out.extend_from_slice(&0_u32.to_le_bytes());
-        out.extend_from_slice(&u32::try_from(cb_cabinet).unwrap().to_le_bytes());
-        out.extend_from_slice(&0_u32.to_le_bytes());
-        out.extend_from_slice(&u32::try_from(coff_files).unwrap().to_le_bytes());
-        out.extend_from_slice(&0_u32.to_le_bytes());
-        out.push(3); // versionMinor
-        out.push(1); // versionMajor
-        out.extend_from_slice(&1_u16.to_le_bytes()); // cFolders
-        out.extend_from_slice(&u16::try_from(files.len()).unwrap().to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes()); // flags
-        out.extend_from_slice(&0_u16.to_le_bytes()); // setID
-        out.extend_from_slice(&0_u16.to_le_bytes()); // iCabinet
-        // CFFOLDER
-        out.extend_from_slice(&u32::try_from(coff_cab_start).unwrap().to_le_bytes());
-        out.extend_from_slice(&1_u16.to_le_bytes()); // cCFData
-        out.extend_from_slice(&(if mszip { 1_u16 } else { 0_u16 }).to_le_bytes());
-        // CFFILEs
+        put32(&mut out, 0);
+        put32(&mut out, u32::try_from(cb_cabinet).unwrap());
+        put32(&mut out, 0);
+        put32(&mut out, u32::try_from(coff_files).unwrap());
+        put32(&mut out, 0);
+        out.extend_from_slice(&[3, 1]);
+        put16(&mut out, 1);
+        put16(&mut out, u16::try_from(files.len()).unwrap());
+        for _ in 0..3 {
+            put16(&mut out, 0);
+        }
+        put32(&mut out, u32::try_from(coff_cab_start).unwrap());
+        put16(&mut out, 1);
+        put16(&mut out, u16::from(mszip));
         out.extend_from_slice(&cffiles);
-        // CFDATA
-        out.extend_from_slice(&0_u32.to_le_bytes()); // csum
-        out.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_le_bytes());
-        out.extend_from_slice(&u16::try_from(folder_data.len()).unwrap().to_le_bytes());
+        put32(&mut out, 0);
+        put16(&mut out, u16::try_from(payload.len()).unwrap());
+        put16(&mut out, u16::try_from(folder_data.len()).unwrap());
         out.extend_from_slice(&payload);
         out
     }
 
-    /// Builds a minimal valid ISO 9660 image with one root file.
     fn make_iso(name: &str, content: &[u8]) -> Vec<u8> {
-        let sector_size = 2048_usize;
-        let file_sectors = content.len().div_ceil(sector_size).max(1);
-        // Sectors: 0..16 system, 16 PVD, 17 terminator, 18 root dir, 19.. file.
-        let total_sectors = 19 + file_sectors;
-        let mut iso = vec![0_u8; total_sectors * sector_size];
-
-        // Primary Volume Descriptor at sector 16.
-        let pvd = &mut iso[16 * sector_size..17 * sector_size];
+        let s = 2048_usize;
+        let mut iso = vec![0_u8; (19 + content.len().div_ceil(s).max(1)) * s];
+        let write_rec = |dst: &mut [u8], lba: u32, len: u32, flags: u8, id: &[u8]| {
+            dst[0] =
+                u8::try_from((33 + id.len() + usize::from(id.len().is_multiple_of(2))).max(34))
+                    .unwrap();
+            set32(dst, 2, lba);
+            set32(dst, 10, len);
+            dst[25] = flags;
+            dst[32] = u8::try_from(id.len()).unwrap();
+            dst[33..33 + id.len()].copy_from_slice(id);
+        };
+        let pvd = &mut iso[16 * s..17 * s];
         pvd[0] = 1;
         pvd[1..6].copy_from_slice(b"CD001");
         pvd[6] = 1;
-        pvd[128..130].copy_from_slice(&2048_u16.to_le_bytes());
-        // Root directory record at PVD offset 156 (34 bytes).
-        pvd[156] = 34;
-        pvd[156 + 2..156 + 6].copy_from_slice(&18_u32.to_le_bytes());
-        pvd[156 + 10..156 + 14].copy_from_slice(&2048_u32.to_le_bytes());
-        pvd[156 + 25] = 0x02;
-        pvd[156 + 32] = 1;
-        pvd[156 + 33] = 0;
-
-        // Volume Descriptor Set Terminator at sector 17.
-        let term = &mut iso[17 * sector_size..18 * sector_size];
+        set16(pvd, 128, 2048);
+        write_rec(&mut pvd[156..], 18, 2048, 0x02, &[0]);
+        let term = &mut iso[17 * s..18 * s];
         term[0] = 255;
         term[1..6].copy_from_slice(b"CD001");
         term[6] = 1;
-
-        // Root directory at sector 18: `.`, `..`, and our file.
-        let dir = &mut iso[18 * sector_size..19 * sector_size];
-        let mut off = 0_usize;
-        // `.`
-        dir[off] = 34;
-        dir[off + 2..off + 6].copy_from_slice(&18_u32.to_le_bytes());
-        dir[off + 10..off + 14].copy_from_slice(&2048_u32.to_le_bytes());
-        dir[off + 25] = 0x02;
-        dir[off + 32] = 1;
-        dir[off + 33] = 0;
-        off += 34;
-        // `..`
-        dir[off] = 34;
-        dir[off + 2..off + 6].copy_from_slice(&18_u32.to_le_bytes());
-        dir[off + 10..off + 14].copy_from_slice(&2048_u32.to_le_bytes());
-        dir[off + 25] = 0x02;
-        dir[off + 32] = 1;
-        dir[off + 33] = 1;
-        off += 34;
-        // File record
-        let id = format!("{name};1");
-        let rec_len = (33 + id.len() + usize::from(id.len() % 2 == 0)).max(34);
-        dir[off] = u8::try_from(rec_len).unwrap();
-        dir[off + 2..off + 6].copy_from_slice(&19_u32.to_le_bytes());
-        dir[off + 10..off + 14]
-            .copy_from_slice(&u32::try_from(content.len()).unwrap().to_le_bytes());
-        dir[off + 25] = 0;
-        dir[off + 32] = u8::try_from(id.len()).unwrap();
-        dir[off + 33..off + 33 + id.len()].copy_from_slice(id.as_bytes());
-
-        // File content at sector 19.
-        iso[19 * sector_size..19 * sector_size + content.len()].copy_from_slice(content);
+        let dir = &mut iso[18 * s..19 * s];
+        write_rec(&mut dir[0..], 18, 2048, 0x02, &[0]);
+        write_rec(&mut dir[34..], 18, 2048, 0x02, &[1]);
+        write_rec(
+            &mut dir[68..],
+            19,
+            u32::try_from(content.len()).unwrap(),
+            0,
+            format!("{name};1").as_bytes(),
+        );
+        iso[19 * s..19 * s + content.len()].copy_from_slice(content);
         iso
     }
 
-    /// Builds a minimal uncompressed WIM container holding one file.
+    fn to_u64(n: usize) -> u64 {
+        u64::try_from(n).unwrap()
+    }
+
     fn make_wim(file_name: &str, content: &[u8]) -> Vec<u8> {
         use sha1::{Digest as _, Sha1};
         let file_sha1: [u8; 20] = Sha1::digest(content).into();
-
-        // Build metadata resource: 8-byte security header + root DIRENTRY + child DIRENTRY + terminators.
-        let mut meta = Vec::new();
-        meta.extend_from_slice(&8_u32.to_le_bytes()); // dwTotalLength
-        meta.extend_from_slice(&0_u32.to_le_bytes()); // dwNumEntries
-
         let name_utf16: Vec<u8> = file_name
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
-        let root_len = 104_usize; // >= 102, 8-byte aligned
-        let child_off = 8 + root_len + 8; // after root + 8-byte terminator
-        let child_len = (102 + name_utf16.len() + 2).next_multiple_of(8);
-
-        // Root directory entry at offset 8
+        let (root_len, child_off, child_len) = (
+            104_usize,
+            120_usize,
+            (102 + name_utf16.len() + 2).next_multiple_of(8),
+        );
+        let mut meta = Vec::new();
+        put32(&mut meta, 8);
+        put32(&mut meta, 0);
         let mut root = vec![0_u8; root_len];
-        root[0..8].copy_from_slice(&u64::try_from(root_len).unwrap().to_le_bytes());
-        root[8..12].copy_from_slice(&WIM_ATTR_DIRECTORY.to_le_bytes());
-        root[16..24].copy_from_slice(&u64::try_from(child_off).unwrap().to_le_bytes());
+        set64(&mut root, 0, to_u64(root_len));
+        set32(&mut root, 8, WIM_ATTR_DIRECTORY);
+        set64(&mut root, 16, to_u64(child_off));
         meta.extend_from_slice(&root);
-        meta.extend_from_slice(&0_u64.to_le_bytes()); // end of root level
-
-        // Child file entry at child_off
+        meta.extend_from_slice(&0_u64.to_le_bytes());
         let mut child = vec![0_u8; child_len];
-        child[0..8].copy_from_slice(&u64::try_from(child_len).unwrap().to_le_bytes());
-        child[8..12].copy_from_slice(&0x20_u32.to_le_bytes()); // ARCHIVE
+        set64(&mut child, 0, to_u64(child_len));
+        set32(&mut child, 8, 0x20);
         child[64..84].copy_from_slice(&file_sha1);
-        child[100..102].copy_from_slice(&u16::try_from(name_utf16.len()).unwrap().to_le_bytes());
+        set16(&mut child, 100, u16::try_from(name_utf16.len()).unwrap());
         child[102..102 + name_utf16.len()].copy_from_slice(&name_utf16);
         meta.extend_from_slice(&child);
-        meta.extend_from_slice(&0_u64.to_le_bytes()); // end of dir
+        meta.extend_from_slice(&0_u64.to_le_bytes());
 
-        let file_off = 208_u64;
-        let meta_off = file_off + u64::try_from(content.len()).unwrap();
-        let table_off = meta_off + u64::try_from(meta.len()).unwrap();
-
-        let pack_short = |size: u64, flags: u8, off: u64, orig: u64| -> [u8; 24] {
+        let (file_off, meta_off) = (208_u64, 208 + to_u64(content.len()));
+        let table_off = meta_off + to_u64(meta.len());
+        let pack_short = |size: u64, flags: u8, off: u64, orig: u64| {
             let mut b = [0_u8; 24];
-            let sf = (size & 0x00ff_ffff_ffff_ffff) | (u64::from(flags) << 56);
-            b[0..8].copy_from_slice(&sf.to_le_bytes());
-            b[8..16].copy_from_slice(&off.to_le_bytes());
-            b[16..24].copy_from_slice(&orig.to_le_bytes());
+            set64(
+                &mut b,
+                0,
+                (size & 0x00ff_ffff_ffff_ffff) | (u64::from(flags) << 56),
+            );
+            set64(&mut b, 8, off);
+            set64(&mut b, 16, orig);
             b
         };
-
-        let mut offset_table = Vec::new();
-        // Entry 1: file data
-        let mut e1 = [0_u8; 50];
-        e1[0..24].copy_from_slice(&pack_short(
-            u64::try_from(content.len()).unwrap(),
-            0,
-            file_off,
-            u64::try_from(content.len()).unwrap(),
-        ));
-        e1[24..26].copy_from_slice(&1_u16.to_le_bytes());
-        e1[26..30].copy_from_slice(&1_u32.to_le_bytes());
-        e1[30..50].copy_from_slice(&file_sha1);
-        offset_table.extend_from_slice(&e1);
-
-        // Entry 2: metadata resource
+        let pack_entry = |size: u64, flags: u8, off: u64, sha: [u8; 20]| {
+            let mut e = [0_u8; 50];
+            e[0..24].copy_from_slice(&pack_short(size, flags, off, size));
+            set16(&mut e, 24, 1);
+            set32(&mut e, 26, 1);
+            e[30..50].copy_from_slice(&sha);
+            e
+        };
         let meta_sha1: [u8; 20] = Sha1::digest(&meta).into();
-        let mut e2 = [0_u8; 50];
-        e2[0..24].copy_from_slice(&pack_short(
-            u64::try_from(meta.len()).unwrap(),
-            WIM_RESHDR_FLAG_METADATA,
-            meta_off,
-            u64::try_from(meta.len()).unwrap(),
-        ));
-        e2[24..26].copy_from_slice(&1_u16.to_le_bytes());
-        e2[26..30].copy_from_slice(&1_u32.to_le_bytes());
-        e2[30..50].copy_from_slice(&meta_sha1);
-        offset_table.extend_from_slice(&e2);
-
+        let table = [
+            pack_entry(to_u64(content.len()), 0, file_off, file_sha1),
+            pack_entry(
+                to_u64(meta.len()),
+                WIM_RESHDR_FLAG_METADATA,
+                meta_off,
+                meta_sha1,
+            ),
+        ]
+        .concat();
         let mut header = vec![0_u8; 208];
         header[0..8].copy_from_slice(&WIM_MAGIC);
-        header[8..12].copy_from_slice(&208_u32.to_le_bytes());
-        header[12..16].copy_from_slice(&0x0001_0d00_u32.to_le_bytes());
-        header[40..44].copy_from_slice(&1_u32.to_le_bytes()); // dwImageCount
+        set32(&mut header, 8, 208);
+        set32(&mut header, 12, 0x0001_0d00);
+        set32(&mut header, 40, 1);
         header[48..72].copy_from_slice(&pack_short(
-            u64::try_from(offset_table.len()).unwrap(),
+            to_u64(table.len()),
             0,
             table_off,
-            u64::try_from(offset_table.len()).unwrap(),
+            to_u64(table.len()),
         ));
-
-        let mut out = header;
-        out.extend_from_slice(content);
-        out.extend_from_slice(&meta);
-        out.extend_from_slice(&offset_table);
-        out
+        [header.as_slice(), content, &meta, &table].concat()
     }
 
     #[test]
-    fn nested_iso_wim_cab_zip_deep_crawl() {
+    fn nested_crawl_limits_and_security() {
         let payload = b"MZ\x90\x00fake-lob-binary-payload";
-        let inner_zip = make_zip(&[("bin/lob.exe", payload, true)]);
-        let cab = make_cab(&[("bundle.zip", &inner_zip)], true);
-        let wim = make_wim("payload.cab", &cab);
-        let iso = make_iso("INSTALL.WIM", &wim);
-
-        let mut budget = CrawlBudget::new(CrawlLimits::default());
-        let mut out = CrawlOutput::default();
+        let iso = make_iso(
+            "INSTALL.WIM",
+            &make_wim(
+                "payload.cab",
+                &make_cab(
+                    &[("bundle.zip", &make_zip(&[("bin/lob.exe", payload, true)]))],
+                    true,
+                ),
+            ),
+        );
+        let (mut budget, mut out) = (
+            CrawlBudget::new(CrawlLimits::default()),
+            CrawlOutput::default(),
+        );
         crawl_archive("media.iso", &iso, &mut budget, &mut out).unwrap();
-
         assert_eq!(out.entries.len(), 1);
         assert_eq!(
             out.entries[0].virtual_path,
@@ -2046,61 +1659,50 @@ mod tests {
         );
         assert_eq!(out.entries[0].bytes, payload);
         assert!(budget.extracted_bytes() > 0);
-    }
-
-    #[test]
-    fn zip_bomb_hits_budget_cap_safely() {
-        // 512 KiB of zeroes compresses to < 1 KiB with DEFLATE.
-        let zeros = vec![0_u8; 512 * 1024];
-        let bomb = make_zip(&[("bomb.bin", &zeros, true)]);
-        assert!(bomb.len() < 4096);
-
-        let limits = CrawlLimits {
-            max_total_bytes: 64 * 1024,
-            max_entry_bytes: 1024 * 1024,
-            ..CrawlLimits::default()
-        };
-        let mut budget = CrawlBudget::new(limits);
-        let mut out = CrawlOutput::default();
-        let err = crawl_archive("bomb.zip", &bomb, &mut budget, &mut out).unwrap_err();
-        assert_eq!(err, CrawlError::BudgetExceeded { limit: 64 * 1024 });
-        assert!(out.entries.is_empty());
-    }
-
-    #[test]
-    fn default_total_budget_is_two_gib() {
         assert_eq!(
             CrawlLimits::default().max_total_bytes,
             2 * 1024 * 1024 * 1024
         );
-    }
 
-    #[test]
-    fn nested_depth_limit_stops_recursive_archives() {
-        let mut data = make_zip(&[("leaf.bin", b"ok", false)]);
+        let bomb = make_zip(&[("bomb.bin", &vec![0_u8; 512 * 1024], true)]);
+        assert!(bomb.len() < 4096);
+        let (mut b, mut o) = (
+            CrawlBudget::new(CrawlLimits {
+                max_total_bytes: 64 * 1024,
+                max_entry_bytes: 1024 * 1024,
+                ..CrawlLimits::default()
+            }),
+            CrawlOutput::default(),
+        );
+        assert_eq!(
+            crawl_archive("bomb.zip", &bomb, &mut b, &mut o),
+            Err(CrawlError::BudgetExceeded { limit: 64 * 1024 })
+        );
+        assert!(o.entries.is_empty());
+
+        let mut deep = make_zip(&[("leaf.bin", b"ok", false)]);
         for _ in 0..4 {
-            data = make_zip(&[("inner.zip", &data, false)]);
+            deep = make_zip(&[("inner.zip", &deep, false)]);
         }
-        let limits = CrawlLimits {
-            max_depth: 3,
-            ..CrawlLimits::default()
-        };
-        let mut budget = CrawlBudget::new(limits);
-        let mut out = CrawlOutput::default();
-        let err = crawl_archive("outer.zip", &data, &mut budget, &mut out).unwrap_err();
+        let (mut b, mut o) = (
+            CrawlBudget::new(CrawlLimits {
+                max_depth: 3,
+                ..CrawlLimits::default()
+            }),
+            CrawlOutput::default(),
+        );
         assert!(matches!(
-            err,
-            CrawlError::MaxDepthExceeded { max_depth: 3, .. }
+            crawl_archive("outer.zip", &deep, &mut b, &mut o),
+            Err(CrawlError::MaxDepthExceeded { max_depth: 3, .. })
         ));
-    }
 
-    #[test]
-    fn zip_traversal_path_is_rejected() {
         let bad = make_zip(&[("../evil.exe", b"MZ", false)]);
-        let mut budget = CrawlBudget::new(CrawlLimits::default());
-        let mut out = CrawlOutput::default();
+        let (mut b, mut o) = (
+            CrawlBudget::new(CrawlLimits::default()),
+            CrawlOutput::default(),
+        );
         assert!(matches!(
-            crawl_archive("bad.zip", &bad, &mut budget, &mut out),
+            crawl_archive("bad.zip", &bad, &mut b, &mut o),
             Err(CrawlError::Malformed {
                 kind: ArchiveKind::Zip,
                 ..
@@ -2110,96 +1712,72 @@ mod tests {
 
     #[test]
     fn msi_compound_file_extracts_embedded_cab() {
-        // Build a minimal version-3 CFB with one stream named "Data1.cab" containing a CAB.
-        let cab = make_cab(&[("app.dll", b"MZ-embedded-dll")], false);
-        let sector = 512_usize;
-        // Pad CAB to >= 4096 bytes so it lives in regular FAT sectors (not mini stream).
-        let mut padded_cab = cab.clone();
+        let mut padded_cab = make_cab(&[("app.dll", b"MZ-embedded-dll")], false);
         padded_cab.resize(4096, 0);
-        // Layout: header (512), sector 0 = FAT, sector 1 = Directory, sectors 2..10 = Data1.cab
-        let cab_sectors = padded_cab.len() / sector;
-        let total_sectors = 2 + cab_sectors;
-        let mut cfb = vec![0_u8; (1 + total_sectors) * sector];
-        // Header
+        let (sector, cab_sectors) = (512_usize, padded_cab.len() / 512);
+        let mut cfb = vec![0_u8; (3 + cab_sectors) * sector];
         cfb[0..8].copy_from_slice(&CFB_MAGIC);
-        cfb[0x18..0x1a].copy_from_slice(&0x003e_u16.to_le_bytes()); // minor version
-        cfb[0x1a..0x1c].copy_from_slice(&3_u16.to_le_bytes()); // version 3
-        cfb[0x1c..0x1e].copy_from_slice(&0xfffe_u16.to_le_bytes()); // byte order
-        cfb[0x1e..0x20].copy_from_slice(&9_u16.to_le_bytes()); // sector shift (512)
-        cfb[0x20..0x22].copy_from_slice(&6_u16.to_le_bytes()); // mini shift (64)
-        cfb[0x2c..0x30].copy_from_slice(&1_u32.to_le_bytes()); // FAT sector count
-        cfb[0x30..0x34].copy_from_slice(&1_u32.to_le_bytes()); // first dir sector
-        cfb[0x38..0x3c].copy_from_slice(&4096_u32.to_le_bytes()); // mini cutoff
-        cfb[0x3c..0x40].copy_from_slice(&0xffff_fffe_u32.to_le_bytes()); // first mini FAT
-        cfb[0x40..0x44].copy_from_slice(&0_u32.to_le_bytes()); // mini FAT count
-        cfb[0x44..0x48].copy_from_slice(&0xffff_fffe_u32.to_le_bytes()); // first DIFAT
-        cfb[0x48..0x4c].copy_from_slice(&0_u32.to_le_bytes()); // DIFAT count
-        // DIFAT[0] = sector 0, rest FREESECT
-        cfb[0x4c..0x50].copy_from_slice(&0_u32.to_le_bytes());
+        set16(&mut cfb, 0x18, 0x003e);
+        set16(&mut cfb, 0x1a, 3);
+        set16(&mut cfb, 0x1c, 0xfffe);
+        set16(&mut cfb, 0x1e, 9);
+        set16(&mut cfb, 0x20, 6);
+        set32(&mut cfb, 0x2c, 1);
+        set32(&mut cfb, 0x30, 1);
+        set32(&mut cfb, 0x38, 4096);
+        set32(&mut cfb, 0x3c, 0xffff_fffe);
+        set32(&mut cfb, 0x44, 0xffff_fffe);
         for i in 1..109 {
-            cfb[0x4c + i * 4..0x50 + i * 4].copy_from_slice(&0xffff_ffff_u32.to_le_bytes());
+            set32(&mut cfb, 0x4c + i * 4, 0xffff_ffff);
         }
-
-        // Sector 0: FAT
-        let fat_off = sector;
+        let fat = sector;
         for i in 0..(sector / 4) {
-            cfb[fat_off + i * 4..fat_off + i * 4 + 4]
-                .copy_from_slice(&0xffff_ffff_u32.to_le_bytes());
+            set32(&mut cfb, fat + i * 4, 0xffff_ffff);
         }
-        // sector 0 = FATSECT, sector 1 = ENDOFCHAIN (dir), sectors 2..2+cab_sectors = stream chain
-        cfb[fat_off..fat_off + 4].copy_from_slice(&0xffff_fffd_u32.to_le_bytes());
-        cfb[fat_off + 4..fat_off + 8].copy_from_slice(&0xffff_fffe_u32.to_le_bytes());
+        set32(&mut cfb, fat, 0xffff_fffd);
+        set32(&mut cfb, fat + 4, 0xffff_fffe);
         for i in 0..cab_sectors {
-            let next = if i + 1 == cab_sectors {
-                0xffff_fffe_u32
-            } else {
-                u32::try_from(2 + i + 1).unwrap()
-            };
-            let idx = 2 + i;
-            cfb[fat_off + idx * 4..fat_off + idx * 4 + 4].copy_from_slice(&next.to_le_bytes());
+            set32(
+                &mut cfb,
+                fat + (2 + i) * 4,
+                if i + 1 == cab_sectors {
+                    0xffff_fffe
+                } else {
+                    u32::try_from(3 + i).unwrap()
+                },
+            );
         }
-
-        // Sector 1: Directory (entry 0 = Root Entry, entry 1 = Data1.cab)
-        let dir_off = 2 * sector;
-        let write_dir_entry =
+        let write_dir =
             |buf: &mut [u8], name: &str, kind: u8, child: u32, start: u32, size: u64| {
-                let utf16: Vec<u16> = name.encode_utf16().chain([0]).collect();
-                for (i, u) in utf16.iter().enumerate() {
-                    buf[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+                let u16s: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                for (i, &u) in u16s.iter().enumerate() {
+                    set16(buf, i * 2, u);
                 }
-                buf[0x40..0x42]
-                    .copy_from_slice(&u16::try_from(utf16.len() * 2).unwrap().to_le_bytes());
+                set16(buf, 0x40, u16::try_from(u16s.len() * 2).unwrap());
                 buf[0x42] = kind;
-                buf[0x43] = 1; // black
-                buf[0x44..0x48].copy_from_slice(&0xffff_ffff_u32.to_le_bytes());
-                buf[0x48..0x4c].copy_from_slice(&0xffff_ffff_u32.to_le_bytes());
-                buf[0x4c..0x50].copy_from_slice(&child.to_le_bytes());
-                buf[0x74..0x78].copy_from_slice(&start.to_le_bytes());
-                buf[0x78..0x80].copy_from_slice(&size.to_le_bytes());
+                buf[0x43] = 1;
+                set32(buf, 0x44, 0xffff_ffff);
+                set32(buf, 0x48, 0xffff_ffff);
+                set32(buf, 0x4c, child);
+                set32(buf, 0x74, start);
+                set64(buf, 0x78, size);
             };
-        write_dir_entry(
-            &mut cfb[dir_off..dir_off + 128],
-            "Root Entry",
-            5,
-            1,
-            0xffff_fffe,
-            0,
-        );
-        write_dir_entry(
-            &mut cfb[dir_off + 128..dir_off + 256],
+        let dir = 2 * sector;
+        write_dir(&mut cfb[dir..dir + 128], "Root Entry", 5, 1, 0xffff_fffe, 0);
+        write_dir(
+            &mut cfb[dir + 128..dir + 256],
             "Data1.cab",
             2,
             0xffff_ffff,
             2,
-            u64::try_from(padded_cab.len()).unwrap(),
+            to_u64(padded_cab.len()),
         );
+        cfb[3 * sector..3 * sector + padded_cab.len()].copy_from_slice(&padded_cab);
 
-        // Sectors 2..: CAB stream
-        let data_off = 3 * sector;
-        cfb[data_off..data_off + padded_cab.len()].copy_from_slice(&padded_cab);
-
-        let mut budget = CrawlBudget::new(CrawlLimits::default());
-        let mut out = CrawlOutput::default();
+        let (mut budget, mut out) = (
+            CrawlBudget::new(CrawlLimits::default()),
+            CrawlOutput::default(),
+        );
         crawl_archive("setup.msi", &cfb, &mut budget, &mut out).unwrap();
         assert_eq!(out.entries.len(), 1);
         assert_eq!(out.entries[0].virtual_path, "setup.msi!Data1.cab!app.dll");

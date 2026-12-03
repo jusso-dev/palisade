@@ -9,8 +9,7 @@ use crate::hash::HashError;
 
 const MAX_CHUNK: usize = 64 * 1024;
 
-/// The inventory scheduler grants bytes before each disk read and receives
-/// the actual count afterwards. Returning `None` abandons this identity.
+/// Grants bytes before each disk read and accounts for bytes read; `None` abandons the identity.
 pub trait ContentReadBudget {
     /// Allows up to this many bytes, or pauses the file for later replay.
     fn grant(&mut self, requested: NonZeroUsize) -> Option<NonZeroUsize>;
@@ -28,7 +27,6 @@ pub(super) struct BudgetedFile<'a> {
 
 impl Read for BudgetedFile<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // Bound the time between stop checks even if there is no I/O cap.
         let Some(request) = NonZeroUsize::new(buf.len().min(MAX_CHUNK)) else {
             return Ok(0);
         };
@@ -41,7 +39,6 @@ impl Read for BudgetedFile<'_> {
             return Ok(n);
         }
         self.paused = true;
-        // Read::read_to_end automatically retries ErrorKind::Interrupted.
         Err(io::Error::other("background read paused"))
     }
 }
@@ -59,8 +56,6 @@ impl BudgetedFile<'_> {
         len: u64,
         options: &ImageHashOptions,
     ) -> Option<Result<ImageHashStatus, HashError>> {
-        // The snapshot was charged on its way off disk. Only poll for pauses
-        // during this serial hash pass.
         let reader = Snapshot {
             bytes,
             budget: self.budget,
@@ -115,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn buffered_and_streamed_package_identities_match_direct_inspection() {
+    fn budgeted_reads_match_direct_and_honor_pause() {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package/app-sha384.msix");
         let mut file = File::open(&path).unwrap();
@@ -128,41 +123,46 @@ mod tests {
             let actual =
                 identify_open_with_read_budget(&path, &mut file, Tiers::ALL, &ctx, &mut trace)
                     .unwrap();
-            assert_eq!(actual.content_sha256, expected.content_sha256);
-            assert_eq!(actual.hashes, expected.hashes);
-            assert_eq!(actual.computed_tiers, expected.computed_tiers);
-            assert_eq!(actual.kind, expected.kind);
-            assert_eq!(actual.signatures, expected.signatures);
-            assert_eq!(actual.package, expected.package);
-            assert_eq!(actual.errors, expected.errors);
+            assert_eq!(
+                (
+                    &actual.content_sha256,
+                    &actual.hashes,
+                    actual.computed_tiers,
+                    &actual.kind,
+                    &actual.signatures,
+                    &actual.package,
+                    &actual.errors
+                ),
+                (
+                    &expected.content_sha256,
+                    &expected.hashes,
+                    expected.computed_tiers,
+                    &expected.kind,
+                    &expected.signatures,
+                    &expected.package,
+                    &expected.errors
+                )
+            );
             if limit == 0 {
-                // Classification probes plus the full streaming hash pass.
                 assert!(trace.bytes >= size);
             } else {
                 assert_eq!(trace.bytes, size);
-                let package = actual.package.computed().unwrap();
-                assert!(package.signed && package.signature_valid);
+                let pkg = actual.package.computed().unwrap();
+                assert!(pkg.signed && pkg.signature_valid);
             }
         }
-    }
-
-    #[test]
-    fn pause_after_disk_read_abandons_the_in_memory_hash() {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package/app-sha384.msix");
-        let mut file = File::open(&path).unwrap();
         let mut trace = Trace {
             pause_hash: true,
             ..Trace::default()
         };
-        let result = identify_open_with_read_budget(
+        let res = identify_open_with_read_budget(
             &path,
             &mut file,
             Tiers::ALL,
             &IdentityContext::untrusted(0),
             &mut trace,
         );
-        assert!(matches!(result, Err(IdentifyError::ReadPaused)));
-        assert_eq!(trace.bytes, file.metadata().unwrap().len());
+        assert!(matches!(res, Err(IdentifyError::ReadPaused)));
+        assert_eq!(trace.bytes, size);
     }
 }

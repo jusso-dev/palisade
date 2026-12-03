@@ -1,45 +1,4 @@
-//! File repository sync (#64): file identities uploaded once per content
-//! hash, and file contents retrieved on demand.
-//!
-//! # Identities
-//!
-//! ```text
-//! agent                                              server
-//!   | POST /v1/repo/have  HaveIdentities { lib_version, hashes ≤ 1,000 }
-//!   |   <------ HaveReply { lacking }   the hashes it has not got, or has
-//!   |                                   only from an older fileid library
-//!   | POST /v1/repo/identities  UploadIdentities { identities ≤ 100 }
-//!   |   <------ UploadReply { stored, already_known, rejected }
-//! ```
-//!
-//! The repository is keyed by content. Each [`IdentityUpload`] carries the
-//! content-derived part of a `fileid.v1` record ([`IdentityContent`]) and,
-//! apart from it, what this device saw ([`Observation`]): the path, the
-//! owner and whether the location is user-writable. The content refuses
-//! the per-device groups ([`PER_DEVICE_KEYS`]), so a path never lands in
-//! the shared record, and must name the SHA-256 it is uploaded under.
-//!
-//! # File retrieval
-//!
-//! The server asks with a [`Command::UploadFile`] in the check-in reply.
-//! The agent decides locally whether policy allows it, finds the file,
-//! checks its SHA-256, and sends it in [`FileChunk`]s of at most
-//! [`CHUNK_LEN`] bytes to `POST /v1/repo/file`. The reply's
-//! [`ChunkReply::next_offset`] is what the server holds, so an upload cut
-//! off mid-way resumes there: an empty chunk at offset 0 asks for it. When
-//! the last byte arrives the server hashes the whole file itself and keeps
-//! it only if the digest matches ([`UploadState::Verified`]). A file the
-//! agent will not or cannot send is answered with a [`FileRefused`] on
-//! `POST /v1/repo/file/refused`, with a [`RefusalReason`]. Contents travel
-//! inside TLS only; nothing here encrypts them again.
-//!
-//! The server accepts chunks only for a request it made to that device,
-//! and never more than the request's `max_size`.
-//!
-//! Commands are trusted because they arrive over the mutually
-//! authenticated channel. End-to-end signed commands are #62's; until
-//! then the agent's own policy is the gate ([`FileRequest`] asks, the
-//! agent decides).
+//! File repository sync (#64): file identities uploaded once per content hash, and file contents retrieved on demand.
 
 #![forbid(unsafe_code)]
 
@@ -69,12 +28,9 @@ pub const MAX_UPLOAD: usize = 100;
 pub const MAX_IDENTITY_BYTES: usize = 256 * 1024;
 /// The largest identity request or reply body, in bytes.
 pub const MAX_REPO_BODY: usize = 4 * 1024 * 1024;
-/// The most file bytes in one [`FileChunk`]. Smaller than the issue's
-/// 4 MB so one chunk crosses a slow link within the agent's per-request
-/// timeout; resumption makes the size otherwise unimportant.
+/// The most file bytes in one [`FileChunk`].
 pub const CHUNK_LEN: usize = 1024 * 1024;
-/// The largest chunk request body, in bytes: the base64 of a full chunk
-/// and the fields around it.
+/// The largest chunk request body, in bytes: the base64 of a full chunk and the fields around it.
 pub const MAX_CHUNK_BODY: usize = CHUNK_LEN.div_ceil(3) * 4 + 4096;
 /// The largest reply to a chunk or a refusal, in bytes.
 pub const MAX_CHUNK_REPLY: usize = 4096;
@@ -87,13 +43,10 @@ pub const MAX_COMMANDS: usize = 16;
 /// The longest path, in characters (the Windows extended-length limit).
 pub const MAX_PATH: usize = 32_767;
 
-/// The top-level members of a `fileid.v1` record that describe one device's
-/// copy rather than the content: they go in the [`Observation`] or nowhere,
-/// never in the shared [`IdentityContent`].
+/// The top-level members of a `fileid.v1` record that describe one device's copy rather than the content: they go in the [`Observation`] or nowhere, never in the shared [`IdentityContent`].
 pub const PER_DEVICE_KEYS: &[&str] = &["path", "name_hint", "name", "timestamps", "fs"];
 
-/// The SHA-256 of file contents, as the repository keys them. The server
-/// hashes every uploaded file with this before keeping it.
+/// The SHA-256 of file contents, as the repository keys them.
 #[must_use]
 pub fn content_sha256(bytes: &[u8]) -> Sha256Hex {
     Sha256Hex::from_bytes(crate::pki::crypto::sha256(bytes))
@@ -105,11 +58,6 @@ pub struct LibVersion(Text<64>);
 
 impl LibVersion {
     /// Wraps a version.
-    ///
-    /// # Errors
-    ///
-    /// [`super::WireError::Malformed`] unless it is three dot-separated
-    /// decimal numbers, optionally followed by `-` and a pre-release label.
     pub fn new(version: &str) -> Result<Self, super::WireError> {
         if Self::numbers(version).is_none() {
             return Err(super::WireError::Malformed);
@@ -177,8 +125,7 @@ pub struct HaveIdentities {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HaveReply {
-    /// The hashes the server has no identity for, or has only from an older
-    /// library version. Always a subset of the request.
+    /// The hashes the server has no identity for, or has only from an older library version.
     pub lacking: BoundedVec<Sha256Hex, MAX_HAVE>,
 }
 
@@ -196,21 +143,12 @@ pub enum Trigger {
     Inventory,
 }
 
-/// The content-derived part of a `fileid.v1` record, as JSON: an object
-/// whose `schema` is `fileid.v1`, without any of [`PER_DEVICE_KEYS`], at
-/// most [`MAX_IDENTITY_BYTES`] long. Other members are kept as they are:
-/// `fileid.v1` only ever adds fields, and consumers ignore unknown ones.
+/// The content-derived part of a `fileid.v1` record, as JSON: an object whose `schema` is `fileid.v1`, without any of [`PER_DEVICE_KEYS`], at most [`MAX_IDENTITY_BYTES`] long.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityContent(serde_json::Map<String, serde_json::Value>);
 
 impl IdentityContent {
-    /// The content part of a full record's JSON: the per-device members
-    /// are removed.
-    ///
-    /// # Errors
-    ///
-    /// [`super::WireError::Malformed`] if it is not a `fileid.v1` object,
-    /// [`super::WireError::TooLarge`] if what is left is too long.
+    /// The content part of a full record's JSON: the per-device members are removed.
     pub fn from_record(record: serde_json::Value) -> Result<Self, super::WireError> {
         let serde_json::Value::Object(mut map) = record else {
             return Err(super::WireError::Malformed);
@@ -237,8 +175,7 @@ impl IdentityContent {
         Ok(Self(map))
     }
 
-    /// The SHA-256 the record says the content has: `content_sha256`, or
-    /// else the computed flat hash. `None` if it names neither.
+    /// The SHA-256 the record says the content has: `content_sha256`, or else the computed flat hash.
     #[must_use]
     pub fn sha256(&self) -> Option<Sha256Hex> {
         let direct = self.0.get("content_sha256").and_then(|v| v.as_str());
@@ -286,8 +223,7 @@ impl<'de> Deserialize<'de> for IdentityContent {
     }
 }
 
-/// What one device saw of the content: kept per device, never in the
-/// shared record.
+/// What one device saw of the content: kept per device, never in the shared record.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Observation {
@@ -309,8 +245,7 @@ pub struct Observation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityUpload {
-    /// The content hash it is stored under. Must match what the content
-    /// names ([`IdentityContent::sha256`]).
+    /// The content hash it is stored under.
     pub sha256: Sha256Hex,
     /// Why it is uploaded.
     pub trigger: Trigger,
@@ -319,10 +254,7 @@ pub struct IdentityUpload {
     /// What this device saw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<Observation>,
-    /// Recomputed because the server asked ([`Command::RequestIdentity`]
-    /// with `recompute`): it replaces a stored record from the same library
-    /// version, never one from a newer library. The server honours it only
-    /// for a recomputation it asked this device for.
+    /// Recomputed because the server asked ([`Command::RequestIdentity`] with `recompute`): it replaces a stored record from the same library version, never one from a newer library.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refresh: bool,
 }
@@ -363,8 +295,7 @@ pub struct UploadReply {
     pub stored: u32,
     /// Identities the server already held at that version or newer.
     pub already_known: u32,
-    /// Identities refused, with the reason. Sending them again will not
-    /// help.
+    /// Identities refused, with the reason.
     #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
     pub rejected: BoundedVec<RejectedIdentity, MAX_UPLOAD>,
 }
@@ -411,8 +342,7 @@ const fn default_diag_etl_duration_s() -> u32 {
     DEFAULT_DIAG_ETL_DURATION_S
 }
 
-/// A server request to collect a redacted (and optionally encrypted) support
-/// bundle and upload it through the `#64` chunked upload seam (#67).
+/// A server request to collect a redacted (and optionally encrypted) support bundle and upload it through the `#64` chunked upload seam (#67).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiagnosticsRequest {
@@ -459,8 +389,7 @@ impl DiagnosticsRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    /// Upload the identity of this content, recomputing it first when
-    /// `recompute` is set (a newer library, or changed trust inputs).
+    /// Upload the identity of this content, recomputing it first when `recompute` is set (a newer library, or changed trust inputs).
     RequestIdentity {
         /// The command's ID.
         id: Uuid7,
@@ -472,8 +401,7 @@ pub enum Command {
     },
     /// Upload this file's contents, if policy allows.
     UploadFile(FileRequest),
-    /// Forget which identities were uploaded, so the next ones negotiate
-    /// again (the server's repository was reset).
+    /// Forget which identities were uploaded, so the next ones negotiate again (the server's repository was reset).
     ResetUploaded {
         /// The command's ID.
         id: Uuid7,
@@ -528,8 +456,7 @@ pub enum UploadState {
     Partial,
     /// Every byte arrived and the server's SHA-256 matches.
     Verified,
-    /// Every byte arrived but the digest differs: the server discarded the
-    /// bytes, and the request is closed.
+    /// Every byte arrived but the digest differs: the server discarded the bytes, and the request is closed.
     HashMismatch,
 }
 
@@ -575,9 +502,7 @@ pub struct FileRefused {
     pub reason: RefusalReason,
 }
 
-/// `POST /v1/repo/identities/unavailable`: the agent gave up computing a
-/// requested identity after retrying, so the server may retire any
-/// outstanding recomputation authorisation for it.
+/// `POST /v1/repo/identities/unavailable`: the agent gave up computing a requested identity after retrying, so the server may retire any outstanding recomputation authorisation for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityUnavailable {
@@ -599,16 +524,19 @@ mod tests {
 
     fn record() -> serde_json::Value {
         json!({
-            "schema": "fileid.v1",
-            "library_version": "0.1.0",
-            "path": "C:\\Users\\a\\x.exe",
-            "name_hint": null,
-            "name": {"file_name": "x.exe"},
-            "timestamps": {"status": "computed", "value": {}},
-            "fs": {"path": {"status": "not_requested"}},
-            "content_sha256": SHA,
-            "hashes": {"status": "computed", "value": {"sha256": SHA}},
+            "schema": "fileid.v1", "library_version": "0.1.0", "path": "C:\\Users\\a\\x.exe",
+            "name_hint": null, "name": {"file_name": "x.exe"},
+            "timestamps": {"status": "computed", "value": {}}, "fs": {"path": {"status": "not_requested"}},
+            "content_sha256": SHA, "hashes": {"status": "computed", "value": {"sha256": SHA}},
         })
+    }
+
+    fn rt<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(
+        v: &T,
+    ) -> String {
+        let text = serde_json::to_string(v).unwrap();
+        assert_eq!(&serde_json::from_str::<T>(&text).unwrap(), v);
+        text
     }
 
     #[test]
@@ -617,17 +545,24 @@ mod tests {
         for k in PER_DEVICE_KEYS {
             assert!(!c.as_map().contains_key(*k), "{k}");
         }
-        assert_eq!(c.sha256().unwrap().to_string(), SHA);
-        assert_eq!(c.lib_version().unwrap().as_str(), "0.1.0");
+        assert_eq!(
+            (
+                c.sha256().unwrap().to_string(),
+                c.lib_version().unwrap().as_str()
+            ),
+            (SHA.to_owned(), "0.1.0")
+        );
 
-        // Only the computed flat hash.
         let mut r = record();
         r.as_object_mut().unwrap().remove("content_sha256");
-        let c = IdentityContent::from_record(r).unwrap();
-        assert_eq!(c.sha256().unwrap().to_string(), SHA);
-        // Neither, or a hash not computed.
-        let mut r = record();
-        r.as_object_mut().unwrap().remove("content_sha256");
+        assert_eq!(
+            IdentityContent::from_record(r.clone())
+                .unwrap()
+                .sha256()
+                .unwrap()
+                .to_string(),
+            SHA
+        );
         r["hashes"] = json!({"status": "not_requested"});
         assert_eq!(IdentityContent::from_record(r).unwrap().sha256(), None);
     }
@@ -641,19 +576,24 @@ mod tests {
         let mut r = record();
         r["schema"] = json!("fileid.v2");
         assert!(IdentityContent::from_record(r).is_err());
-        // Over the wire, a per-device member is refused, not dropped.
-        let wire = json!({"schema": "fileid.v1", "path": "C:\\a"});
-        assert!(serde_json::from_value::<IdentityContent>(wire).is_err());
+        assert!(
+            serde_json::from_value::<IdentityContent>(
+                json!({"schema": "fileid.v1", "path": "C:\\a"})
+            )
+            .is_err()
+        );
         let ok = json!({"schema": "fileid.v1", "x": 1});
-        let c: IdentityContent = serde_json::from_value(ok.clone()).unwrap();
-        assert_eq!(serde_json::to_value(&c).unwrap(), ok);
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<IdentityContent>(ok.clone()).unwrap())
+                .unwrap(),
+            ok
+        );
         let mut big = record();
         big["blob"] = json!("a".repeat(MAX_IDENTITY_BYTES));
         assert_eq!(
             IdentityContent::from_record(big).unwrap_err(),
             crate::comms::WireError::TooLarge
         );
-        // A bad library version is not a version.
         let mut r = record();
         r["library_version"] = json!("one");
         assert_eq!(IdentityContent::from_record(r).unwrap().lib_version(), None);
@@ -681,20 +621,22 @@ mod tests {
     fn messages_round_trip_strictly() {
         let sha = Sha256Hex::from_str(SHA).unwrap();
         let id = Uuid7::from_str("019a0000-0000-7000-8000-000000000001").unwrap();
-        let have = HaveIdentities {
+        rt(&HaveIdentities {
             lib_version: LibVersion::new("0.1.0").unwrap(),
             hashes: BoundedVec::new(vec![sha]).unwrap(),
-        };
-        let text = serde_json::to_string(&have).unwrap();
-        assert_eq!(serde_json::from_str::<HaveIdentities>(&text).unwrap(), have);
+        });
         assert!(
             serde_json::from_str::<HaveIdentities>(
                 r#"{"lib_version":"0.1.0","hashes":[],"extra":1}"#
             )
             .is_err()
         );
-        let too_many = json!({"lib_version": "0.1.0", "hashes": vec![SHA; MAX_HAVE + 1]});
-        assert!(serde_json::from_value::<HaveIdentities>(too_many).is_err());
+        assert!(
+            serde_json::from_value::<HaveIdentities>(
+                json!({"lib_version": "0.1.0", "hashes": vec![SHA; MAX_HAVE + 1]})
+            )
+            .is_err()
+        );
 
         let upload = UploadIdentities {
             identities: BoundedVec::new(vec![IdentityUpload {
@@ -709,20 +651,10 @@ mod tests {
             }])
             .unwrap(),
         };
-        let text = serde_json::to_string(&upload).unwrap();
-        assert_eq!(
-            serde_json::from_str::<UploadIdentities>(&text).unwrap(),
-            upload
-        );
-        // An ordinary upload leaves the marker out, and reads back without it.
+        rt(&upload);
         let mut plain = upload.identities.as_slice()[0].clone();
         plain.refresh = false;
-        let text = serde_json::to_string(&plain).unwrap();
-        assert!(!text.contains("refresh"));
-        assert_eq!(
-            serde_json::from_str::<IdentityUpload>(&text).unwrap(),
-            plain
-        );
+        assert!(!rt(&plain).contains("refresh"));
 
         let commands = vec![
             Command::RequestIdentity {
@@ -749,8 +681,7 @@ mod tests {
             },
         ];
         for c in &commands {
-            let text = serde_json::to_string(c).unwrap();
-            assert_eq!(&serde_json::from_str::<Command>(&text).unwrap(), c);
+            rt(c);
             assert_eq!(c.id(), id);
         }
         let Command::UploadFile(r) = &commands[1] else {
@@ -765,35 +696,26 @@ mod tests {
         );
         assert!(serde_json::from_value::<Command>(json!({"type": "format_disk"})).is_err());
 
-        let chunk = FileChunk {
+        rt(&FileChunk {
             request_id: id,
             sha256: sha,
             total_size: 3,
             offset: 0,
             data: Base64::new(vec![1, 2, 3]).unwrap(),
-        };
-        let text = serde_json::to_string(&chunk).unwrap();
-        assert_eq!(serde_json::from_str::<FileChunk>(&text).unwrap(), chunk);
+        });
         assert!(Base64::<CHUNK_LEN>::new(vec![0; CHUNK_LEN + 1]).is_err());
-        let reply = ChunkReply {
+        rt(&ChunkReply {
             next_offset: 3,
             state: UploadState::Verified,
-        };
-        let text = serde_json::to_string(&reply).unwrap();
-        assert_eq!(serde_json::from_str::<ChunkReply>(&text).unwrap(), reply);
-        let refused = FileRefused {
-            request_id: id,
-            reason: RefusalReason::NoticeUnavailable,
-        };
-        let text = serde_json::to_string(&refused).unwrap();
-        assert!(text.contains("notice_unavailable"));
-        assert_eq!(serde_json::from_str::<FileRefused>(&text).unwrap(), refused);
-        let unavailable = IdentityUnavailable { sha256: sha };
-        let text = serde_json::to_string(&unavailable).unwrap();
-        assert_eq!(
-            serde_json::from_str::<IdentityUnavailable>(&text).unwrap(),
-            unavailable
+        });
+        assert!(
+            rt(&FileRefused {
+                request_id: id,
+                reason: RefusalReason::NoticeUnavailable
+            })
+            .contains("notice_unavailable")
         );
+        rt(&IdentityUnavailable { sha256: sha });
         assert!(
             serde_json::from_value::<IdentityUnavailable>(json!({"sha256": SHA, "extra": 1}))
                 .is_err()

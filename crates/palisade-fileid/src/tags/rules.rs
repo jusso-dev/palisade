@@ -1,183 +1,157 @@
-//! Rule sources, as policy carries them, and their compiled form.
-//!
-//! A [`RuleSetSource`] is plain data (`serde`), so the policy bundle can
-//! carry it in whatever encoding it uses. [`compile`] checks every limit
-//! and turns it into the matcher tables the scanner uses.
+//! Content rule sources (`serde`) and compilation into scanner tables.
 
 #![forbid(unsafe_code)]
 
 use std::fmt;
 
+use palisade_core::bytes::u32_le;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::pattern::Pattern;
 use super::{MAX_RULES, MAX_STRINGS, MAX_STRINGS_PER_RULE, MAX_TAG_LEN, TAIL_SCAN_LEN};
 
-/// A versioned set of organisation rules.
+/// Versioned set of organisation content rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSetSource {
-    /// The rule set version, reported with every result
-    /// ([`TagReport::rules_version`](super::TagReport::rules_version)).
+    /// Rule set version reported in [`TagReport::rules_version`](super::TagReport::rules_version).
     pub version: u64,
-    /// The rules, at most [`MAX_RULES`].
+    /// Organisation rules, at most [`MAX_RULES`].
     pub rules: Vec<RuleSource>,
 }
 
-/// One rule: when its condition holds, the file gets its tag.
+/// One content tagging rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSource {
-    /// The tag: two to four segments of lowercase ASCII letters, digits and
-    /// `-`, joined by `:` (`installer:in-house`). Each segment is 1 to 32
-    /// bytes, and the whole tag at most [`MAX_TAG_LEN`] bytes. It must not
-    /// be a built-in tag.
+    /// Tag: 2–4 `[a-z0-9-]` segments (1–32 bytes each) joined by `:`, at most [`MAX_TAG_LEN`] bytes.
     pub tag: String,
-    /// The rule applies only to a PE image (one that
-    /// [`filetype::classify`](crate::filetype::classify) would call
-    /// [`FileKind::Pe`](crate::filetype::FileKind::Pe)).
+    /// Only apply to valid PE images.
     #[serde(default)]
     pub require_pe: bool,
-    /// The rule applies only to files of at most this many bytes.
+    /// Only apply to files of at most this many bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_file_size: Option<u64>,
-    /// The rule does not apply to a file that starts with this pattern.
-    /// It is checked before anything else is scanned. If it cannot be
-    /// checked (the file ended early, or the budget ran out first), the
-    /// rule is not reported.
+    /// Skip this rule when the file starts with this pattern (or if unchecked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unless_start: Option<PatternSource>,
-    /// The strings, 1 to [`MAX_STRINGS_PER_RULE`].
+    /// Patterns to match (1 to [`MAX_STRINGS_PER_RULE`]).
     pub strings: Vec<StringSource>,
-    /// How many of the strings must be found.
+    /// How many strings must match.
     #[serde(default)]
     pub condition: Condition,
 }
 
-/// A pattern and where it may be found.
+/// Pattern paired with its allowed file location.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StringSource {
-    /// What to look for.
+    /// Pattern to match.
     pub pattern: PatternSource,
-    /// Where its first byte may be.
+    /// Where the first byte may appear.
     #[serde(default)]
     pub location: Location,
 }
 
-/// What a string matches. Every pattern has a fixed length of at most
-/// [`MAX_PATTERN_LEN`](super::MAX_PATTERN_LEN) bytes.
+/// Pattern encoding (fixed length, at most [`MAX_PATTERN_LEN`](super::MAX_PATTERN_LEN) bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PatternSource {
-    /// Hex bytes, with `?` for a wildcard nibble and optional whitespace:
-    /// `"4D 5A ?? 0?"`. Unless the string's location is
-    /// [`Location::At`], it needs a run of at least [`MIN_ATOM_LEN`](super::MIN_ATOM_LEN) exact
-    /// bytes, which the searcher looks for.
+    /// Hex bytes with optional `?` wildcard nibbles and whitespace.
     Hex(String),
-    /// The UTF-8 bytes of the text, exactly.
+    /// Exact UTF-8 bytes.
     Text(String),
-    /// ASCII text as UTF-16LE.
+    /// ASCII text encoded as UTF-16LE.
     WideText(String),
-    /// A PE image: `MZ`, then an `e_lfanew` of `0x40` to `0x400` that
-    /// points at `PE\0\0`.
+    /// PE image header (`MZ`, `e_lfanew` in `0x40..=0x400`, pointing to `PE\0\0`).
     PeImage,
 }
 
-/// Where a string's first byte may be, as a file offset.
+/// Allowed starting file offset for a string match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum Location {
-    /// Anywhere in the scanned bytes.
+    /// Anywhere in scanned bytes.
     #[default]
     Anywhere,
-    /// Exactly at this offset. Such a string needs no exact-byte run.
+    /// Exactly at this offset.
     At(u64),
-    /// At this offset or later.
+    /// At or after this offset.
     From(u64),
-    /// From `start` up to, but not including, `end`.
+    /// Half-open offset range `start..end`.
     Range {
-        /// The first offset.
+        /// First allowed offset.
         start: u64,
-        /// One past the last offset.
+        /// One past the last allowed offset.
         end: u64,
     },
-    /// In a PE image's appended data: at or after the end of the headers
-    /// and of every section's raw data. A certificate table, if any, is
-    /// not excluded. Never matches in a file that is not a PE image. A
-    /// crafted image can declare section data or headers that cover its
-    /// appended bytes, so that such a rule does not match them: a missing
-    /// tag is never proof of absence.
+    /// In a PE image's appended overlay data.
     Overlay,
-    /// In the last this many bytes of the file (1 to [`TAIL_SCAN_LEN`]).
+    /// In the last `n` bytes of the file (`1..=TAIL_SCAN_LEN`).
     Tail(u64),
 }
 
-/// How many of a rule's strings must be found.
+/// How many of a rule's strings must match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Condition {
-    /// At least one.
+    /// At least one string.
     #[default]
     Any,
-    /// Every one.
+    /// Every string.
     All,
-    /// At least this many (1 to the number of strings).
+    /// At least `n` strings (`1..=strings.len()`).
     AtLeast(u32),
 }
 
-/// Why a rule set was rejected.
+/// Why a rule set failed validation or compilation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleError {
-    /// The error is in the built-in rules, not the organisation's (a bug).
+    /// Whether the error occurred in the built-in rules.
     pub builtin: bool,
-    /// The index of the rule, if the error is in one.
+    /// Index of the offending rule, if applicable.
     pub rule: Option<usize>,
-    /// The index of the string in that rule, if the error is in one.
+    /// Index of the offending string within that rule, if applicable.
     pub string: Option<usize>,
-    /// What is wrong.
+    /// Failure reason.
     pub kind: RuleErrorKind,
 }
 
-/// What is wrong with a rule.
+/// Specific validation or compilation error for a rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RuleErrorKind {
-    /// More than [`MAX_RULES`] rules, or more than [`MAX_STRINGS`] strings
-    /// over all rules.
+    /// Too many rules or too many total strings.
     TooManyRules,
-    /// A rule has no strings.
+    /// Rule has no strings.
     NoStrings,
-    /// A rule has more than [`MAX_STRINGS_PER_RULE`] strings.
+    /// Rule exceeds [`MAX_STRINGS_PER_RULE`].
     TooManyStrings,
-    /// The tag is not two to four `[a-z0-9-]` segments of 1 to 32 bytes
-    /// joined by `:`, or is longer than [`MAX_TAG_LEN`].
+    /// Tag syntax or length is invalid.
     BadTag,
-    /// The tag is a built-in tag; the built-in set is read-only.
+    /// Organisation rule reuses a built-in tag.
     ReservedTag,
-    /// Two rules have the same tag.
+    /// Two rules share the same tag.
     DuplicateTag,
-    /// Hex text that is not pairs of hex digits or `?`.
+    /// Invalid hex pattern syntax.
     BadHex,
-    /// A pattern of no bytes.
+    /// Empty pattern.
     EmptyPattern,
-    /// A pattern longer than [`MAX_PATTERN_LEN`](super::MAX_PATTERN_LEN) bytes.
+    /// Pattern exceeds [`MAX_PATTERN_LEN`](super::MAX_PATTERN_LEN).
     PatternTooLong,
-    /// Wide text that is not ASCII.
+    /// Wide text contains non-ASCII characters.
     WideNotAscii,
-    /// A string that is not at a fixed offset has no run of
-    /// [`MIN_ATOM_LEN`](super::MIN_ATOM_LEN) exact bytes.
+    /// Non-anchored pattern lacks a [`MIN_ATOM_LEN`](super::MIN_ATOM_LEN) exact-byte run.
     NoAtom,
-    /// [`Condition::AtLeast`] of zero or of more than the strings.
+    /// Invalid [`Condition::AtLeast`] threshold.
     BadCondition,
-    /// An empty [`Location::Range`], or a [`Location::Tail`] of zero or
-    /// more than [`TAIL_SCAN_LEN`].
+    /// Empty range or out-of-bounds tail length.
     BadLocation,
-    /// The search automaton could not be built.
+    /// Search automaton construction failed.
     TooLarge,
 }
 
@@ -199,18 +173,15 @@ impl fmt::Display for RuleError {
 
 impl std::error::Error for RuleError {}
 
-/// What a compiled string matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Matcher {
     Bytes(Pattern),
     PeImage,
 }
 
-/// The lowest and highest `e_lfanew` a [`PatternSource::PeImage`] accepts.
 const PE_IMAGE_LFANEW: std::ops::RangeInclusive<usize> = 0x40..=0x400;
 
 impl Matcher {
-    /// The most bytes a match can cover.
     pub(super) fn span(&self) -> usize {
         match self {
             Self::Bytes(p) => p.len(),
@@ -218,7 +189,6 @@ impl Matcher {
         }
     }
 
-    /// The most comparisons one check costs.
     pub(super) fn cost(&self) -> u64 {
         match self {
             Self::Bytes(p) => u64::try_from(p.len()).unwrap_or(u64::MAX),
@@ -226,8 +196,6 @@ impl Matcher {
         }
     }
 
-    /// Whether a match starts at `at`. Bytes past the end of `buf` never
-    /// match.
     pub(super) fn matches_at(&self, buf: &[u8], at: usize) -> bool {
         let Some(rest) = buf.get(at..) else {
             return false;
@@ -235,11 +203,7 @@ impl Matcher {
         match self {
             Self::Bytes(p) => p.matches(rest),
             Self::PeImage => {
-                let lfanew = rest
-                    .get(0x3c..0x40)
-                    .and_then(|b| b.try_into().ok())
-                    .map(u32::from_le_bytes)
-                    .and_then(|v| usize::try_from(v).ok());
+                let lfanew = u32_le(rest, 0x3c).and_then(|v| usize::try_from(v).ok());
                 rest.starts_with(b"MZ")
                     && lfanew.is_some_and(|e| {
                         PE_IMAGE_LFANEW.contains(&e) && rest.get(e..e + 4) == Some(&b"PE\0\0"[..])
@@ -248,8 +212,6 @@ impl Matcher {
         }
     }
 
-    /// The exact bytes the searcher looks for, and their offset in the
-    /// pattern.
     fn atom(&self) -> Option<(usize, Vec<u8>)> {
         match self {
             Self::Bytes(p) => p.atom().map(|(at, bytes)| (at, bytes.to_vec())),
@@ -258,57 +220,40 @@ impl Matcher {
     }
 }
 
-/// A compiled string.
 #[derive(Debug, Clone)]
 pub(super) struct CompiledString {
     pub(super) matcher: Matcher,
     pub(super) location: Location,
 }
 
-/// A compiled rule. Its strings are `strings` in [`Compiled::strings`].
 #[derive(Debug, Clone)]
 pub(super) struct CompiledRule {
     pub(super) tag: String,
     pub(super) require_pe: bool,
     pub(super) max_file_size: Option<u64>,
-    /// The index of the `unless_start` pattern in [`Compiled::prefixes`].
     pub(super) unless: Option<usize>,
     pub(super) strings: std::ops::Range<usize>,
-    /// How many of `strings` must be found.
     pub(super) need: usize,
 }
 
-/// A string at a fixed offset, checked by the chunk that owns the offset.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Anchored {
     pub(super) start: u64,
     pub(super) string: usize,
 }
 
-/// Every rule, ready to scan with.
 #[derive(Debug, Clone)]
 pub(super) struct Compiled {
     pub(super) strings: Vec<CompiledString>,
     pub(super) rules: Vec<CompiledRule>,
-    /// The searcher over the distinct atoms, if any string has one.
     pub(super) searcher: Option<aho_corasick::AhoCorasick>,
-    /// For each atom (by searcher pattern ID): the strings that use it,
-    /// with the atom's offset in each.
     pub(super) atom_users: Vec<Vec<(usize, usize)>>,
-    /// Strings at a fixed offset, sorted by `start`.
     pub(super) anchored: Vec<Anchored>,
-    /// The longest span of any string (at least 1).
     pub(super) window: usize,
-    /// The `unless_start` patterns. They are checked against the start of
-    /// the file before anything else is scanned, so a rule is never
-    /// reported with its filter unchecked.
     pub(super) prefixes: Vec<Matcher>,
-    /// The longest span of any prefix pattern.
     pub(super) prefix_len: usize,
 }
 
-/// Compiles the built-in rules followed by the organisation's, checking
-/// every limit.
 pub(super) fn compile(
     builtin: &[RuleSource],
     org: Option<&RuleSetSource>,
@@ -352,18 +297,12 @@ pub(super) fn compile(
                 return Err(err(None, RuleErrorKind::TooManyRules));
             }
         }
-        check_tag(&rule.tag).map_err(|kind| err(None, kind))?;
-        if out.rules.iter().any(|r| r.tag == rule.tag) {
-            let builtin_tag = builtin.iter().any(|b| b.tag == rule.tag);
-            let kind = if builtin_tag && !is_builtin {
-                RuleErrorKind::ReservedTag
-            } else {
-                RuleErrorKind::DuplicateTag
-            };
-            return Err(err(None, kind));
-        }
+        check_tag(&rule.tag).map_err(|k| err(None, k))?;
         if !is_builtin && builtin.iter().any(|b| b.tag == rule.tag) {
             return Err(err(None, RuleErrorKind::ReservedTag));
+        }
+        if out.rules.iter().any(|r| r.tag == rule.tag) {
+            return Err(err(None, RuleErrorKind::DuplicateTag));
         }
         if rule.strings.is_empty() {
             return Err(err(None, RuleErrorKind::NoStrings));
@@ -381,15 +320,14 @@ pub(super) fn compile(
         };
         let first = out.strings.len();
         for (si, s) in rule.strings.iter().enumerate() {
-            let matcher = compile_pattern(&s.pattern).map_err(|kind| err(Some(si), kind))?;
-            check_location(s.location).map_err(|kind| err(Some(si), kind))?;
-            add_string(&mut out, &mut atoms, matcher, s.location)
-                .map_err(|kind| err(Some(si), kind))?;
+            let matcher = compile_pattern(&s.pattern).map_err(|k| err(Some(si), k))?;
+            check_location(s.location).map_err(|k| err(Some(si), k))?;
+            add_string(&mut out, &mut atoms, matcher, s.location).map_err(|k| err(Some(si), k))?;
         }
         let strings = first..out.strings.len();
         let unless = match &rule.unless_start {
             Some(p) => {
-                let matcher = compile_pattern(p).map_err(|kind| err(None, kind))?;
+                let matcher = compile_pattern(p).map_err(|k| err(None, k))?;
                 out.prefix_len = out.prefix_len.max(matcher.span());
                 out.prefixes.push(matcher);
                 Some(out.prefixes.len() - 1)
@@ -407,22 +345,21 @@ pub(super) fn compile(
     }
     out.anchored.sort_by_key(|a| (a.start, a.string));
     if !atoms.is_empty() {
-        let searcher = aho_corasick::AhoCorasick::builder()
-            .match_kind(aho_corasick::MatchKind::Standard)
-            .build(&atoms)
-            .map_err(|_| RuleError {
-                builtin: false,
-                rule: None,
-                string: None,
-                kind: RuleErrorKind::TooLarge,
-            })?;
-        out.searcher = Some(searcher);
+        out.searcher = Some(
+            aho_corasick::AhoCorasick::builder()
+                .match_kind(aho_corasick::MatchKind::Standard)
+                .build(&atoms)
+                .map_err(|_| RuleError {
+                    builtin: false,
+                    rule: None,
+                    string: None,
+                    kind: RuleErrorKind::TooLarge,
+                })?,
+        );
     }
     Ok(out)
 }
 
-/// Adds one compiled string: to the anchored list if it is at a fixed
-/// offset, otherwise under its atom.
 fn add_string(
     out: &mut Compiled,
     atoms: &mut Vec<Vec<u8>>,
@@ -430,8 +367,7 @@ fn add_string(
     location: Location,
 ) -> Result<(), RuleErrorKind> {
     let index = out.strings.len();
-    let span = matcher.span();
-    out.window = out.window.max(span);
+    out.window = out.window.max(matcher.span());
     if let Location::At(start) = location {
         out.anchored.push(Anchored {
             start,
@@ -439,14 +375,11 @@ fn add_string(
         });
     } else {
         let (offset, atom) = matcher.atom().ok_or(RuleErrorKind::NoAtom)?;
-        let id = match atoms.iter().position(|a| *a == atom) {
-            Some(id) => id,
-            None => {
-                atoms.push(atom);
-                out.atom_users.push(Vec::new());
-                atoms.len() - 1
-            }
-        };
+        let id = atoms.iter().position(|a| *a == atom).unwrap_or_else(|| {
+            atoms.push(atom);
+            out.atom_users.push(Vec::new());
+            atoms.len() - 1
+        });
         if let Some(users) = out.atom_users.get_mut(id) {
             users.push((index, offset));
         }
@@ -472,29 +405,18 @@ fn check_location(location: Location) -> Result<(), RuleErrorKind> {
     }
 }
 
-/// Two to four segments of `[a-z0-9-]`, each 1 to 32 bytes, joined by `:`.
 fn check_tag(tag: &str) -> Result<(), RuleErrorKind> {
-    if tag.len() > MAX_TAG_LEN {
-        return Err(RuleErrorKind::BadTag);
-    }
-    let segments: Vec<&str> = tag.split(':').collect();
+    let segs: Vec<&str> = tag.split(':').collect();
     let ok = tag.len() <= MAX_TAG_LEN
-        && (2..=4).contains(&segments.len())
-        && segments.iter().all(|s| {
+        && (2..=4).contains(&segs.len())
+        && segs.iter().all(|s| {
             (1..=32).contains(&s.len())
                 && s.bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         });
-    if ok {
-        Ok(())
-    } else {
-        Err(RuleErrorKind::BadTag)
-    }
+    ok.then_some(()).ok_or(RuleErrorKind::BadTag)
 }
 
-/// SHA-256 over a canonical encoding of a rule set that compiled: the
-/// same rules give the same digest however their hex is spaced or cased,
-/// and any change to what they match gives a different one.
 pub(super) fn digest(set: &RuleSetSource) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"palisade-content-rules-v1\0");
@@ -504,7 +426,10 @@ pub(super) fn digest(set: &RuleSetSource) -> [u8; 32] {
         len(&mut h, rule.tag.len());
         h.update(rule.tag.as_bytes());
         h.update([u8::from(rule.require_pe)]);
-        opt_u64(&mut h, rule.max_file_size);
+        match rule.max_file_size {
+            Some(v) => tagged(&mut h, 1, &[v]),
+            None => h.update([0]),
+        }
         match &rule.unless_start {
             Some(p) => {
                 h.update([1]);
@@ -537,13 +462,6 @@ fn len(h: &mut Sha256, n: usize) {
     h.update(u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes());
 }
 
-fn opt_u64(h: &mut Sha256, v: Option<u64>) {
-    match v {
-        Some(v) => tagged(h, 1, &[v]),
-        None => h.update([0]),
-    }
-}
-
 fn tagged(h: &mut Sha256, tag: u8, values: &[u64]) {
     h.update([tag]);
     for v in values {
@@ -551,7 +469,6 @@ fn tagged(h: &mut Sha256, tag: u8, values: &[u64]) {
     }
 }
 
-/// A pattern by what it matches: the value and mask bytes.
 fn pattern(h: &mut Sha256, p: &PatternSource) {
     match compile_pattern(p) {
         Ok(Matcher::Bytes(p)) => {
@@ -559,7 +476,6 @@ fn pattern(h: &mut Sha256, p: &PatternSource) {
             p.encode(h);
         }
         Ok(Matcher::PeImage) => h.update([1]),
-        // Only rule sets that compiled are digested.
         Err(_) => h.update([0xff]),
     }
 }
@@ -578,24 +494,21 @@ mod tests {
             condition: Condition::Any,
         }
     }
-
     fn hex(h: &str) -> StringSource {
         StringSource {
             pattern: PatternSource::Hex(h.to_owned()),
             location: Location::Anywhere,
         }
     }
-
     fn org(rules: Vec<RuleSource>) -> RuleSetSource {
         RuleSetSource { version: 7, rules }
     }
-
     fn compile_err(set: &RuleSetSource) -> RuleError {
         compile(&[], Some(set)).unwrap_err()
     }
 
     #[test]
-    fn tags_are_checked() {
+    fn tags_and_limits() {
         for good in ["a:b", "installer:in-house", "a:b:c:d", "x1:2y"] {
             assert_eq!(check_tag(good), Ok(()), "{good}");
         }
@@ -615,22 +528,25 @@ mod tests {
         ] {
             assert_eq!(check_tag(bad), Err(RuleErrorKind::BadTag), "{bad}");
         }
-    }
-
-    #[test]
-    fn limits_are_enforced() {
         let e = compile_err(&org(vec![rule("a:b", vec![])]));
         assert_eq!((e.rule, e.kind), (Some(0), RuleErrorKind::NoStrings));
-        let many = vec![hex("41 42 43"); MAX_STRINGS_PER_RULE + 1];
         assert_eq!(
-            compile_err(&org(vec![rule("a:b", many)])).kind,
+            compile_err(&org(vec![rule(
+                "a:b",
+                vec![hex("41 42 43"); MAX_STRINGS_PER_RULE + 1]
+            )]))
+            .kind,
             RuleErrorKind::TooManyStrings
         );
-        let rules: Vec<_> = (0..=MAX_RULES)
+        let too_many_rules: Vec<_> = (0..=MAX_RULES)
             .map(|i| rule(&format!("a:r{i}"), vec![hex("41 42 43")]))
             .collect();
-        assert_eq!(compile_err(&org(rules)).kind, RuleErrorKind::TooManyRules);
-        let rules: Vec<_> = (0..MAX_RULES)
+        assert_eq!(
+            compile_err(&org(too_many_rules)).kind,
+            RuleErrorKind::TooManyRules
+        );
+        const { assert!(MAX_RULES * MAX_STRINGS_PER_RULE > MAX_STRINGS) };
+        let too_many_strings: Vec<_> = (0..MAX_RULES)
             .map(|i| {
                 rule(
                     &format!("a:r{i}"),
@@ -638,12 +554,14 @@ mod tests {
                 )
             })
             .collect();
-        const { assert!(MAX_RULES * MAX_STRINGS_PER_RULE > MAX_STRINGS) };
-        assert_eq!(compile_err(&org(rules)).kind, RuleErrorKind::TooManyRules);
+        assert_eq!(
+            compile_err(&org(too_many_strings)).kind,
+            RuleErrorKind::TooManyRules
+        );
     }
 
     #[test]
-    fn patterns_need_an_atom_unless_anchored() {
+    fn atoms_conditions_locations_and_reserved() {
         let e = compile_err(&org(vec![rule("a:b", vec![hex("41"), hex("41 ?? 42")])]));
         assert_eq!((e.string, e.kind), (Some(0), RuleErrorKind::NoAtom));
         let at = StringSource {
@@ -656,10 +574,7 @@ mod tests {
             ..rule("a:b", vec![hex("41 42 43")])
         };
         assert!(compile(&[], Some(&org(vec![unless]))).is_ok());
-    }
 
-    #[test]
-    fn conditions_and_locations_are_checked() {
         for (condition, ok) in [
             (Condition::AtLeast(0), false),
             (Condition::AtLeast(1), true),
@@ -671,10 +586,10 @@ mod tests {
                 condition,
                 ..rule("a:b", vec![hex("41 42 43"), hex("44 45 46")])
             };
-            let result = compile(&[], Some(&org(vec![r])));
-            assert_eq!(result.is_ok(), ok, "{condition:?}");
+            let res = compile(&[], Some(&org(vec![r])));
+            assert_eq!(res.is_ok(), ok, "{condition:?}");
             if !ok {
-                assert_eq!(result.unwrap_err().kind, RuleErrorKind::BadCondition);
+                assert_eq!(res.unwrap_err().kind, RuleErrorKind::BadCondition);
             }
         }
         for (location, ok) in [
@@ -688,13 +603,13 @@ mod tests {
                 pattern: PatternSource::Hex("41 42 43".to_owned()),
                 location,
             };
-            let result = compile(&[], Some(&org(vec![rule("a:b", vec![s])])));
-            assert_eq!(result.is_ok(), ok, "{location:?}");
+            assert_eq!(
+                compile(&[], Some(&org(vec![rule("a:b", vec![s])]))).is_ok(),
+                ok,
+                "{location:?}"
+            );
         }
-    }
 
-    #[test]
-    fn built_in_tags_are_read_only() {
         let builtin = [rule("installer:x", vec![hex("41 42 43")])];
         let e = compile(
             &builtin,
@@ -709,22 +624,19 @@ mod tests {
         let e = compile(&builtin, Some(&twice)).unwrap_err();
         assert_eq!((e.rule, e.kind), (Some(1), RuleErrorKind::DuplicateTag));
         assert!(e.to_string().contains("content rule 1"));
-    }
 
-    #[test]
-    fn atoms_are_shared() {
-        let set = org(vec![
+        let shared = org(vec![
             rule("a:b", vec![hex("41 42 43 ?? 01")]),
             rule("a:c", vec![hex("41 42 43 ?? 02"), hex("44 45 46")]),
         ]);
-        let c = compile(&[], Some(&set)).unwrap();
+        let c = compile(&[], Some(&shared)).unwrap();
         assert_eq!(c.atom_users.len(), 2);
         assert_eq!(c.atom_users[0], vec![(0, 0), (1, 0)]);
         assert_eq!(c.window, 5);
     }
 
     #[test]
-    fn digest_is_canonical() {
+    fn digest_and_pe_matcher() {
         let a = org(vec![rule("a:b", vec![hex("4d5a 90")])]);
         let b = org(vec![rule("a:b", vec![hex("4D 5A 90")])]);
         let text = org(vec![rule(
@@ -735,36 +647,27 @@ mod tests {
             }],
         )]);
         assert_eq!(digest(&a), digest(&b));
-        // "\u{90}" is two bytes in UTF-8, so this is a different pattern.
         assert_ne!(digest(&a), digest(&text));
-        let mut changed = a.clone();
-        changed.version = 8;
-        assert_ne!(digest(&a), digest(&changed));
-        let mut changed = a.clone();
-        changed.rules[0].strings[0].location = Location::From(0);
-        assert_ne!(digest(&a), digest(&changed));
-        let mut changed = a.clone();
-        changed.rules[0].require_pe = true;
-        assert_ne!(digest(&a), digest(&changed));
-        let mut changed = a.clone();
-        changed.rules[0].condition = Condition::All;
-        assert_ne!(digest(&a), digest(&changed));
-    }
+        for mutator in [
+            (|s: &mut RuleSetSource| s.version = 8) as fn(&mut RuleSetSource),
+            |s| s.rules[0].strings[0].location = Location::From(0),
+            |s| s.rules[0].require_pe = true,
+            |s| s.rules[0].condition = Condition::All,
+        ] {
+            let mut changed = a.clone();
+            mutator(&mut changed);
+            assert_ne!(digest(&a), digest(&changed));
+        }
 
-    #[test]
-    fn pe_image_matcher() {
         let mut image = vec![0_u8; 0x200];
         image[..2].copy_from_slice(b"MZ");
         image[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
         image[0x80..0x84].copy_from_slice(b"PE\0\0");
         assert!(Matcher::PeImage.matches_at(&image, 0));
         assert!(!Matcher::PeImage.matches_at(&image, 1));
-        assert!(!Matcher::PeImage.matches_at(&image[..0x83], 0), "cut short");
+        assert!(!Matcher::PeImage.matches_at(&image[..0x83], 0));
         image[0x3c..0x40].copy_from_slice(&0x20_u32.to_le_bytes());
-        assert!(
-            !Matcher::PeImage.matches_at(&image, 0),
-            "e_lfanew too small"
-        );
+        assert!(!Matcher::PeImage.matches_at(&image, 0));
         image[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(!Matcher::PeImage.matches_at(&image, 0));
         assert!(!Matcher::PeImage.matches_at(&image, usize::MAX));

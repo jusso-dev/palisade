@@ -1,46 +1,4 @@
-//! Imported and offline discovery sources (#73): evidence about what runs
-//! that does not come from a live Palisade agent.
-//!
-//! Each importer reads one untrusted upload and produces
-//! [`DiscoveryItem`]s, one per file event or sighting, labelled with its
-//! [`DiscoverySource`]:
-//!
-//! - [`evtx`]: an exported OS code integrity or rule-collection log
-//!   (`.evtx`). Records go through the same decoder, correlator and mapping
-//!   files as the agent's live ingestion (#58), so 3076/3077 are paired with
-//!   their 3089 signature records by activity ID.
-//! - [`csv`]: an endpoint telemetry export, read through a column
-//!   [`csv::Profile`]. The built-in profile is the documented column set
-//!   (`Timestamp`, `DeviceId`, `DeviceName`, `ActionType`, `FileName`,
-//!   `FolderPath`, `SHA1`, `SHA256`, `IssuerName`, `IssuerTBSHash`,
-//!   `PublisherName`, `PublisherTBSHash`, `AuthenticodeHash`, `PolicyId`,
-//!   `PolicyName`). Columns may come in any order; values are strict.
-//! - [`osquery`]: osquery results for the `file`, `hash`, `authenticode`,
-//!   `processes` and `programs` tables (or joins of them), as the JSON
-//!   logger writes them or as an `osqueryi --json` export. osquery is never
-//!   part of the agent.
-//! - [`scan`]: an offline baseline, the `palisade.offline-scan.v1` file an
-//!   air-gapped scan produces.
-//! - [`forwarded`]: events forwarded over syslog/CEF/LEEF or HTTP from
-//!   external collectors, tagged [`DiscoverySource::Forwarded`].
-//!
-//! # What an item may claim
-//!
-//! An item is evidence, not an identity. SHA-1 digests are kept as
-//! evidence only and never identify a file (ADR 0008, ADR 0017): an item
-//! needs a SHA-256 (flat or Authenticode) to be kept at all. Signer names
-//! and TBS hashes are reported as the source wrote them; nothing here
-//! checks a signature, so a reader must never treat them as a trusted
-//! signer. Every item is `identity_partial` until the server finds the
-//! file's own identity in its repository.
-//!
-//! # Limits
-//!
-//! Every importer takes [`Limits`]: the upload size (2 GiB by default, as
-//! #73 asks), the items kept, and the rejected rows listed (the rest are
-//! counted). A row that breaks a rule is rejected with its reason, and the
-//! rest of the file is still read. A file that is not of the format at all
-//! is an [`ImportError`].
+//! Imported and offline discovery sources (#73): evidence about what runs that does not come from a live Palisade agent.
 
 #![forbid(unsafe_code)]
 
@@ -50,7 +8,6 @@ pub mod forwarded;
 pub mod osquery;
 pub mod scan;
 
-use std::fmt;
 use std::io::Read;
 
 use serde::{Deserialize, Serialize};
@@ -58,15 +15,12 @@ use serde::{Deserialize, Serialize};
 use crate::comms::repo::IdentityContent;
 use crate::events::{Event, Sha1Hex, Sha256Hex, SourceKind, Timestamp};
 
-/// Label key stamped onto canonical events arriving via forwarded ingest
-/// (inbound syslog or HTTP collector endpoints, #73).
+/// Label key stamped onto canonical events arriving via forwarded ingest (inbound syslog or HTTP collector endpoints, #73).
 pub const FORWARDED_SOURCE_LABEL_KEY: &str = "discovery.source";
 /// Label value paired with [`FORWARDED_SOURCE_LABEL_KEY`] for forwarded events.
 pub const FORWARDED_SOURCE_LABEL_VALUE: &str = "forwarded";
 
-/// Returns `true` when `event` arrived via forwarded ingest rather than a
-/// live Palisade endpoint agent (either explicitly tagged
-/// `discovery.source=forwarded` or marked [`SourceKind::ThirdParty`]).
+/// Returns `true` when `event` arrived via forwarded ingest rather than a live Palisade endpoint agent (either explicitly tagged `discovery.source=forwarded` or marked [`SourceKind::ThirdParty`]).
 #[must_use]
 pub fn is_forwarded_event(event: &Event) -> bool {
     let tagged = event.labels.as_map().iter().any(|(k, v)| {
@@ -220,12 +174,10 @@ pub struct DiscoveryItem {
     /// The version resource's original file name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_file_name: Option<String>,
-    /// The file's `fileid.v1` identity, from an offline scan. Never
-    /// verified: the scan file is not signed yet.
+    /// The file's `fileid.v1` identity, from an offline scan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<IdentityContent>,
-    /// The source does not carry the file's full identity. The server
-    /// clears it when its repository has the file.
+    /// The source does not carry the file's full identity.
     pub identity_partial: bool,
 }
 
@@ -262,16 +214,14 @@ impl DiscoveryItem {
         }
     }
 
-    /// The deduplication key: the flat SHA-256, else the Authenticode
-    /// SHA-256. Never a SHA-1.
+    /// The deduplication key: the flat SHA-256, else the Authenticode SHA-256.
     #[must_use]
     pub fn key(&self) -> Option<Sha256Hex> {
         self.sha256.or(self.authenticode_sha256)
     }
 }
 
-/// A software installation record (osquery `programs`), kept with the
-/// import for reading: it names no file, so it is not evidence about one.
+/// A software installation record (osquery `programs`), kept with the import for reading: it names no file, so it is not evidence about one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstalledProgram {
@@ -294,8 +244,7 @@ pub struct InstalledProgram {
 /// A row or record that was not imported, and why.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rejected {
-    /// Where: the CSV line, the event record ID, the osquery line or row,
-    /// or the scan entry index (all 1-based except record IDs).
+    /// Where: the CSV line, the event record ID, the osquery line or row, or the scan entry index (all 1-based except record IDs).
     pub at: u64,
     /// Why.
     pub reason: String,
@@ -312,8 +261,7 @@ pub struct Outcome {
     pub rejected: Vec<Rejected>,
     /// Every rejected row, listed or not.
     pub rejected_total: u64,
-    /// Records that contribute no item, including unrelated events, orphan or duplicate
-    /// signature companions, other tables and `removed` results.
+    /// Records that contribute no item, including unrelated events, orphan or duplicate signature companions, other tables and `removed` results.
     pub skipped: u64,
     /// [`Limits::max_items`] stopped the read: later rows were not read.
     pub truncated: bool,
@@ -330,8 +278,7 @@ impl Outcome {
         }
     }
 
-    /// Keeps `item`; `false` when [`Limits::max_items`] is reached (and the
-    /// outcome is marked truncated).
+    /// Keeps `item`; `false` when [`Limits::max_items`] is reached (and the outcome is marked truncated).
     fn keep(&mut self, limits: &Limits, item: DiscoveryItem) -> bool {
         if self.items.len() >= limits.max_items {
             self.truncated = true;
@@ -377,16 +324,10 @@ pub enum ImportError {
     Format(String),
 }
 
-impl fmt::Display for ImportError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooLarge(n) => write!(f, "{n} bytes is larger than the import limit"),
-            Self::Format(m) => f.write_str(m),
-        }
-    }
-}
-
-impl std::error::Error for ImportError {}
+crate::impl_display_error!(ImportError {
+    Self::TooLarge(n) => "{n} bytes is larger than the import limit",
+    Self::Format(m) => "{m}",
+});
 
 fn check_size(data: &[u8], limits: &Limits) -> Result<(), ImportError> {
     if data.len() > limits.max_bytes {
@@ -395,14 +336,7 @@ fn check_size(data: &[u8], limits: &Limits) -> Result<(), ImportError> {
     Ok(())
 }
 
-/// Reads an untrusted stream up to [`Limits::max_bytes`], failing closed
-/// with [`ImportError::TooLarge`] as soon as one extra byte is observed so
-/// callers never buffer unbounded uploads in memory.
-///
-/// # Errors
-///
-/// [`ImportError::TooLarge`] when the stream yields more than
-/// `limits.max_bytes` bytes, or [`ImportError::Format`] on an I/O read error.
+/// Reads an untrusted stream up to [`Limits::max_bytes`], failing closed with [`ImportError::TooLarge`] as soon as one extra byte is observed so callers never buffer unbounded uploads in memory.
 pub fn read_bounded<R: Read>(reader: R, limits: &Limits) -> Result<Vec<u8>, ImportError> {
     let cap_u64 = u64::try_from(limits.max_bytes)
         .unwrap_or(u64::MAX)

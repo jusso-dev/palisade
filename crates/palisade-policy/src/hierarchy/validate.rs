@@ -10,23 +10,24 @@ use super::limits::{
 use super::placement::{self, PlacementRule};
 use super::{
     Builtin, HierarchyCode, HierarchyDocument, HierarchyError, LevelOrder, ModeMerge, Node, NodeId,
-    NodeKind, herr,
+    NodeKind, TenantOptions, herr,
 };
 use crate::library::{
-    Catalogue, Library, LibraryCode, LibraryContent, LibraryError, LibraryId, LibraryRef, Realm,
-    Version, Visibility, name_problem, refs_in,
+    Catalogue, Library, LibraryCode, LibraryContent, LibraryError, LibraryId, LibraryRef, Pin,
+    Realm, Version, Visibility, name_problem, refs_in,
 };
-use crate::model::{Mode, PolicyDocument, PolicyId, PolicySettings, RuleSet};
+use crate::model::{
+    GovernanceSettings, Metadata, Mode, ModeOptions, PerfExclusions, PerfSettings, Policy,
+    PolicyDocument, PolicyId, PolicySettings, PrecedenceModel, PrecedenceOptions, RuleSet,
+    UnknownPolicy,
+};
 use crate::schema;
-use crate::validate::ErrorCode;
+use crate::validate::{ErrorCode, Severity};
 
-/// A node, with what validation worked out about it.
 #[derive(Clone, Debug)]
 pub(crate) struct NodeInfo {
     pub(crate) node: Node,
     pub(crate) index: usize,
-    /// The tenant it is in, or `None` for the global node and global
-    /// templates.
     pub(crate) tenant: Option<NodeId>,
 }
 
@@ -37,88 +38,68 @@ impl NodeInfo {
             None => Visibility::Global,
         }
     }
-
     pub(crate) fn path(&self) -> String {
         format!("/nodes/{}", self.index)
     }
 }
 
-/// A policy, with its references replaced and validated.
 #[derive(Clone, Debug)]
 pub(crate) struct PolicyInfo {
     pub(crate) index: usize,
     pub(crate) realm: Realm,
-    /// The document, with every `ref` replaced, as validation normalised it.
     pub(crate) document: PolicyDocument,
-    /// The library versions its trees use.
     pub(crate) used: BTreeSet<Version>,
-    /// The libraries its trees refer to directly.
     pub(crate) refs: BTreeSet<LibraryId>,
 }
 
-/// A rule set library version, with its references replaced and validated.
 #[derive(Clone, Debug)]
 pub(crate) struct RuleSetInfo {
     pub(crate) rule_set: RuleSet,
     pub(crate) used: BTreeSet<Version>,
 }
 
-/// A hierarchy snapshot that passed validation. It can only be built by
-/// [`HierarchyDocument::validate`].
+/// A hierarchy snapshot that passed validation via [`HierarchyDocument::validate`].
 #[derive(Clone, Debug)]
 pub struct ValidatedHierarchy {
     pub(crate) revision: u64,
     pub(crate) nodes: BTreeMap<NodeId, NodeInfo>,
-    /// The global node.
     pub(crate) global: Option<NodeId>,
-    /// Each tenant's `unassigned` group.
     pub(crate) unassigned: BTreeMap<NodeId, NodeId>,
     pub(crate) policies: BTreeMap<PolicyId, PolicyInfo>,
     pub(crate) catalogue: Catalogue,
     pub(crate) rule_sets: BTreeMap<Version, RuleSetInfo>,
     pub(crate) library_index: BTreeMap<Version, usize>,
-    /// Each tenant's placement rules, in evaluation order.
     pub(crate) placement: BTreeMap<NodeId, Vec<PlacementRule>>,
 }
 
-/// The top-level keys of the policy settings, from its schema.
-pub(crate) fn setting_keys() -> &'static BTreeSet<String> {
-    static KEYS: OnceLock<BTreeSet<String>> = OnceLock::new();
-    KEYS.get_or_init(|| {
-        let generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
-        let schema = generator.into_root_schema_for::<PolicySettings>();
-        schema
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
-            .map(|p| p.keys().cloned().collect())
-            .unwrap_or_default()
-    })
+fn settings_schema_props() -> serde_json::Map<String, serde_json::Value> {
+    schemars::generate::SchemaSettings::draft2020_12()
+        .into_generator()
+        .into_root_schema_for::<PolicySettings>()
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default()
 }
 
-/// The keys besides `settings` that `locked_settings` may name.
+pub(crate) fn setting_keys() -> &'static BTreeSet<String> {
+    static KEYS: OnceLock<BTreeSet<String>> = OnceLock::new();
+    KEYS.get_or_init(|| settings_schema_props().keys().cloned().collect())
+}
+
 pub(crate) const MODE_OPTION_LOCKS: [&str; 3] = [
     "mode_options.mode_disconnected",
     "mode_options.disconnected_after_secs",
     "mode_options.mode_by_type",
 ];
 
-/// The default value of every setting, including those the model leaves
-/// out when they are empty (`[]` or `{}`), so provenance never reports
-/// `null` for a setting that has a value.
 pub(crate) fn default_settings() -> &'static serde_json::Value {
     static DEFAULT: OnceLock<serde_json::Value> = OnceLock::new();
     DEFAULT.get_or_init(|| {
         let mut value = serde_json::to_value(PolicySettings::default()).unwrap_or_default();
-        let generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
-        let schema = generator.into_root_schema_for::<PolicySettings>();
-        if let (Some(map), Some(props)) = (
-            value.as_object_mut(),
-            schema
-                .get("properties")
-                .and_then(serde_json::Value::as_object),
-        ) {
-            for (key, prop) in props {
-                if map.contains_key(key) {
+        if let Some(map) = value.as_object_mut() {
+            for (key, prop) in settings_schema_props() {
+                if map.contains_key(&key) {
                     continue;
                 }
                 let empty = match prop.get("type").and_then(serde_json::Value::as_str) {
@@ -126,15 +107,13 @@ pub(crate) fn default_settings() -> &'static serde_json::Value {
                     Some("object") => serde_json::json!({}),
                     _ => continue,
                 };
-                map.insert(key.clone(), empty);
+                map.insert(key, empty);
             }
         }
         value
     })
 }
 
-/// Why one setting's value is not valid, if it is not: it must read as
-/// that key of [`PolicySettings`].
 pub(crate) fn setting_problem(key: &str, value: &serde_json::Value) -> Option<String> {
     if !setting_keys().contains(key) {
         return Some(format!("`{key}` is not a policy setting"));
@@ -146,28 +125,28 @@ pub(crate) fn setting_problem(key: &str, value: &serde_json::Value) -> Option<St
         .map(|e| format!("not a valid value for `{key}`: {e}"))
 }
 
+const fn realm_vis(realm: Realm) -> Visibility {
+    match realm {
+        Realm::Global => Visibility::Global,
+        Realm::Tenant(t) => Visibility::Tenant(t),
+    }
+}
+
 fn lib_errors(
     prefix: &str,
     errors: Vec<LibraryError>,
 ) -> impl Iterator<Item = HierarchyError> + '_ {
-    errors.into_iter().map(move |e| HierarchyError {
-        code: HierarchyCode::Library(e.code),
-        path: format!("{prefix}{}", e.path),
-        message: e.message,
+    errors.into_iter().map(move |e| {
+        herr(
+            HierarchyCode::Library(e.code),
+            format!("{prefix}{}", e.path),
+            e.message,
+        )
     })
 }
 
 impl HierarchyDocument {
-    /// Checks the snapshot: the shape of the tree, every reference between
-    /// nodes, policies and libraries, every library and policy (with its
-    /// references replaced), the placement rules, and the effective policy
-    /// of every global, tenant and group node. Devices are checked when
-    /// their effective policy is computed, because it depends on their
-    /// dynamic groups.
-    ///
-    /// # Errors
-    ///
-    /// Every finding, in a stable order.
+    /// Validates the hierarchy snapshot, libraries, policies, placement rules, and effective policies.
     pub fn validate(self) -> Result<ValidatedHierarchy, Vec<HierarchyError>> {
         let mut errors = Vec::new();
         if !self.schema_version.is_readable_by(schema::CURRENT) {
@@ -194,7 +173,6 @@ impl HierarchyDocument {
                 return Err(errors);
             }
         }
-
         let library_index = library_positions(&self.libraries);
         let catalogue = match Catalogue::new(self.libraries.clone()) {
             Ok(c) => Some(c),
@@ -203,7 +181,6 @@ impl HierarchyDocument {
                 None
             }
         };
-
         let nodes = check_nodes(&self.nodes, &mut errors);
         let tenants: BTreeSet<NodeId> = nodes
             .values()
@@ -221,7 +198,6 @@ impl HierarchyDocument {
                 ));
             }
         }
-
         let (policies, rule_sets) = match &catalogue {
             Some(c) => (
                 check_policies(&self.policies, &tenants, c, &mut errors),
@@ -235,7 +211,6 @@ impl HierarchyDocument {
             }
         }
         let placement = placement::check(&self.placement, &nodes, &mut errors);
-
         errors.extend(unknown_scope_bounds(&nodes, &policies));
         if !errors.is_empty() {
             return Err(errors);
@@ -260,14 +235,6 @@ impl HierarchyDocument {
             library_index,
             placement,
         };
-        // The effective policy of every configured structural node: catches
-        // suppressions of rules that are not inherited, precedence
-        // conflicts and effective documents that do not validate before any
-        // device is computed. A group that configures nothing has the
-        // findings of its parent, so it is skipped. Each check costs what
-        // computing one device's policy costs, with no regular expression
-        // compiled again and no hash, so validation is bounded by the work
-        // the server does anyway to compute its devices' policies (#10).
         let mut seen = BTreeSet::new();
         for info in validated.nodes.values() {
             let structural = matches!(
@@ -300,31 +267,13 @@ impl HierarchyDocument {
     }
 }
 
-/// The unknown-application limits (`unknown.scope_limits`) of any device's
-/// effective policy must stay within [`MAX_UNKNOWN_SCOPE_VALUES`] (#39).
-/// For each structural node and device, this sums an upper bound: the
-/// scope values of every policy on its own layers (the node, its
-/// ancestors, and the templates they link to), plus those of every
-/// dynamic group of its tenant and their templates, since which dynamic
-/// groups a device is in is only known when its policy is computed. A
-/// node over the cap is reported once, at the nearest node that makes the
-/// total exceed it, with the largest contributors.
-///
-/// Each node's chain total is memoised from its parent's, so the check is
-/// linear in the nodes whatever the depth (validation also has to stay
-/// fast on the over-deep chains it rejects). The largest contributors are
-/// only gathered for the few nodes it reports.
 fn unknown_scope_bounds(
     nodes: &BTreeMap<NodeId, NodeInfo>,
     policies: &BTreeMap<PolicyId, PolicyInfo>,
 ) -> Vec<HierarchyError> {
-    // Scope values one policy contributes: its `scope` (one) and its
-    // `unknown.scopes`. A policy with no limit contributes none.
     let size = |p: &PolicyInfo| {
-        let d = &p.document.policy;
-        usize::from(d.scope.is_some()) + d.unknown.scopes.len()
+        usize::from(p.document.policy.scope.is_some()) + p.document.policy.unknown.scopes.len()
     };
-    // What one node's own assignments, and its linked template's, add.
     let own = |info: &NodeInfo| -> Vec<(usize, String)> {
         let mut out = Vec::new();
         let mut add = |n: &NodeInfo, via: &str| {
@@ -350,7 +299,6 @@ fn unknown_scope_bounds(
         out
     };
     let own_total = |info: &NodeInfo| own(info).iter().map(|(s, _)| s).sum::<usize>();
-    // Every dynamic group of each tenant could apply to its devices.
     let mut dynamic: BTreeMap<NodeId, Vec<(usize, String)>> = BTreeMap::new();
     for info in nodes.values() {
         if info.node.kind == NodeKind::DynamicGroup
@@ -368,16 +316,12 @@ fn unknown_scope_bounds(
             .and_then(|t| dynamic.get(&t))
             .map_or(0, |d| d.iter().map(|(s, _)| s).sum::<usize>())
     };
-    // Chain totals, memoised: a node's is its own plus its parent's. A
-    // cycle or a missing parent (reported elsewhere) stops the walk.
     let mut chain: BTreeMap<NodeId, usize> = BTreeMap::new();
     for id in nodes.keys() {
-        let mut path = Vec::new();
-        let mut at = Some(*id);
-        let mut base = 0;
+        let (mut path, mut at, mut base) = (Vec::new(), Some(*id), 0);
         while let Some(n) = at {
-            if let Some(t) = chain.get(&n) {
-                base = *t;
+            if let Some(&t) = chain.get(&n) {
+                base = t;
                 break;
             }
             if path.contains(&n) || path.len() > nodes.len() {
@@ -402,22 +346,16 @@ fn unknown_scope_bounds(
             continue;
         }
         let total = bound(info);
-        if total <= MAX_UNKNOWN_SCOPE_VALUES {
-            continue;
-        }
-        // Report at the nearest node only: one whose parent is within the
-        // cap.
-        if info
-            .node
-            .parent
-            .and_then(|p| nodes.get(&p))
-            .is_some_and(|p| bound(p) > MAX_UNKNOWN_SCOPE_VALUES)
+        if total <= MAX_UNKNOWN_SCOPE_VALUES
+            || info
+                .node
+                .parent
+                .and_then(|p| nodes.get(&p))
+                .is_some_and(|p| bound(p) > MAX_UNKNOWN_SCOPE_VALUES)
         {
             continue;
         }
-        let mut parts: Vec<(usize, String)> = Vec::new();
-        let mut at = Some(info);
-        let mut steps = 0;
+        let (mut parts, mut at, mut steps) = (Vec::new(), Some(info), 0);
         while let Some(n) = at {
             parts.extend(own(n));
             steps += 1;
@@ -444,14 +382,8 @@ fn unknown_scope_bounds(
     errors
 }
 
-/// Whether a structural node changes anything for the devices below it
-/// beyond what its parent gives them. The global node, tenants and built-in
-/// groups always count.
-fn configures(info: &NodeInfo) -> bool {
-    let n = &info.node;
-    n.kind != NodeKind::Group
-        || n.builtin.is_some()
-        || n.template.is_some()
+fn has_config(n: &Node) -> bool {
+    n.template.is_some()
         || !n.assignments.is_empty()
         || !n.rule_sets.is_empty()
         || !n.categories.is_empty()
@@ -463,6 +395,10 @@ fn configures(info: &NodeInfo) -> bool {
         || n.precedence.is_some()
 }
 
+fn configures(info: &NodeInfo) -> bool {
+    info.node.kind != NodeKind::Group || info.node.builtin.is_some() || has_config(&info.node)
+}
+
 fn library_positions(libraries: &[Library]) -> BTreeMap<Version, usize> {
     let mut out = BTreeMap::new();
     for (i, lib) in libraries.iter().enumerate() {
@@ -471,9 +407,8 @@ fn library_positions(libraries: &[Library]) -> BTreeMap<Version, usize> {
     out
 }
 
-/// The shape of the tree. Returns the nodes that are well placed.
 fn check_nodes(input: &[Node], errors: &mut Vec<HierarchyError>) -> BTreeMap<NodeId, NodeInfo> {
-    let mut by_id: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut by_id = BTreeMap::new();
     for (i, n) in input.iter().enumerate() {
         let base = format!("/nodes/{i}");
         if let Some(problem) = name_problem(&n.name) {
@@ -494,18 +429,12 @@ fn check_nodes(input: &[Node], errors: &mut Vec<HierarchyError>) -> BTreeMap<Nod
     }
     let kind_of = |id: &NodeId| by_id.get(id).map(|&i| &input[i]);
 
-    // Exactly one global node, with no parent.
-    let globals: Vec<usize> = (0..input.len())
-        .filter(|&i| input[i].kind == NodeKind::Global)
-        .collect();
-    if globals.len() != 1 {
+    let globals = input.iter().filter(|n| n.kind == NodeKind::Global).count();
+    if globals != 1 {
         errors.push(herr(
             HierarchyCode::InvalidParent,
             "/nodes",
-            format!(
-                "a snapshot has exactly one `global` node; found {}",
-                globals.len()
-            ),
+            format!("a snapshot has exactly one `global` node; found {globals}"),
         ));
     }
 
@@ -570,16 +499,9 @@ fn check_nodes(input: &[Node], errors: &mut Vec<HierarchyError>) -> BTreeMap<Nod
         check_fields(&base, n, errors);
     }
 
-    // Parent cycles, each named once, from its smallest node ID.
-    let mut cyclic: BTreeSet<NodeId> = BTreeSet::new();
-    let mut done: BTreeSet<NodeId> = BTreeSet::new();
-    let mut reported: BTreeSet<Vec<NodeId>> = BTreeSet::new();
+    let (mut cyclic, mut done, mut reported) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for n in input {
-        let mut walk: Vec<NodeId> = Vec::new();
-        // Position of each node on this walk, so a repeat is found in
-        // O(log n), and every node is walked once overall.
-        let mut on_walk: BTreeMap<NodeId, usize> = BTreeMap::new();
-        let mut at = Some(n.id);
+        let (mut walk, mut on_walk, mut at) = (Vec::new(), BTreeMap::new(), Some(n.id));
         while let Some(id) = at {
             if done.contains(&id) {
                 break;
@@ -618,28 +540,18 @@ fn check_nodes(input: &[Node], errors: &mut Vec<HierarchyError>) -> BTreeMap<Nod
         done.extend(walk);
     }
 
-    // Tenants, depths and built-in groups, for nodes not on a cycle.
-    let mut placed: BTreeMap<NodeId, (Option<NodeId>, usize)> = BTreeMap::new();
-    let mut out = BTreeMap::new();
+    let (mut placed, mut out) = (BTreeMap::new(), BTreeMap::new());
     let mut builtins: BTreeMap<(NodeId, Builtin), Vec<usize>> = BTreeMap::new();
     for (i, n) in input.iter().enumerate() {
         if cyclic.contains(&n.id) || by_id.get(&n.id) != Some(&i) {
             continue;
         }
         let (tenant, group_depth) = place_of(n.id, &kind_of, &cyclic, &mut placed);
-        let depth = if n.kind == NodeKind::Group {
-            group_depth
-        } else {
-            0
-        };
-        if n.kind == NodeKind::Group && depth > MAX_GROUP_DEPTH {
+        if n.kind == NodeKind::Group && group_depth > MAX_GROUP_DEPTH {
             errors.push(herr(
                 HierarchyCode::GroupTooDeep,
                 format!("/nodes/{i}/parent"),
-                format!(
-                    "group `{}` is nested {depth} deep below its tenant; at most {MAX_GROUP_DEPTH} is allowed",
-                    n.name
-                ),
+                format!("group `{}` is nested {group_depth} deep below its tenant; at most {MAX_GROUP_DEPTH} is allowed", n.name),
             ));
         }
         if let Some(b) = n.builtin {
@@ -666,9 +578,10 @@ fn check_nodes(input: &[Node], errors: &mut Vec<HierarchyError>) -> BTreeMap<Nod
         );
     }
     for info in out.values().filter(|n| n.node.kind == NodeKind::Tenant) {
-        let t = info.node.id;
         for b in [Builtin::Unassigned, Builtin::Unmanaged, Builtin::Staging] {
-            let found = builtins.get(&(t, b)).map_or(&[][..], Vec::as_slice);
+            let found = builtins
+                .get(&(info.node.id, b))
+                .map_or(&[][..], Vec::as_slice);
             let required = b == Builtin::Unassigned;
             if found.len() > 1 || (required && found.is_empty()) {
                 errors.push(herr(
@@ -689,13 +602,10 @@ fn check_nodes(input: &[Node], errors: &mut Vec<HierarchyError>) -> BTreeMap<Nod
             }
         }
     }
-    // A template link: to a template visible from the node, never from a
-    // template.
     for info in out.values() {
         let Some(t) = info.node.template else {
             continue;
         };
-        let base = format!("{}/template", info.path());
         let problem = match out.get(&t) {
             None => Some(format!("node {t} does not exist")),
             Some(target) if target.node.kind != NodeKind::Template => {
@@ -713,10 +623,13 @@ fn check_nodes(input: &[Node], errors: &mut Vec<HierarchyError>) -> BTreeMap<Nod
             Some(_) => None,
         };
         if let Some(problem) = problem {
-            errors.push(herr(HierarchyCode::InvalidTemplate, base, problem));
+            errors.push(herr(
+                HierarchyCode::InvalidTemplate,
+                format!("{}/template", info.path()),
+                problem,
+            ));
         }
     }
-    // Precedence on a group needs its tenant's permission.
     let global_options = out
         .values()
         .find(|n| n.node.kind == NodeKind::Global)
@@ -737,30 +650,20 @@ fn check_nodes(input: &[Node], errors: &mut Vec<HierarchyError>) -> BTreeMap<Nod
             errors.push(herr(
                 HierarchyCode::PrecedenceNotAllowed,
                 format!("{}/precedence", info.path()),
-                format!(
-                    "group `{}` sets a precedence model, but its tenant does not allow groups to (`tenant_options.allow_group_precedence`)",
-                    info.node.name
-                ),
+                format!("group `{}` sets a precedence model, but its tenant does not allow groups to (`tenant_options.allow_group_precedence`)", info.node.name),
             ));
         }
     }
     out
 }
 
-/// The tenant a node is in and, for a group, how deep it is below that
-/// tenant (a group directly below it is 1), memoised in `placed` so the
-/// whole tree costs O(n log n). The walk stops at the first node already
-/// placed, at a missing or cyclic parent, or at the tenant.
 fn place_of<'n>(
     id: NodeId,
     kind_of: &impl Fn(&NodeId) -> Option<&'n Node>,
     cyclic: &BTreeSet<NodeId>,
     placed: &mut BTreeMap<NodeId, (Option<NodeId>, usize)>,
 ) -> (Option<NodeId>, usize) {
-    // Walk up to a node whose answer is known.
-    let mut chain: Vec<&Node> = Vec::new();
-    let mut at = Some(id);
-    let mut known = (None, 0usize);
+    let (mut chain, mut at, mut known) = (Vec::new(), Some(id), (None, 0usize));
     while let Some(i) = at {
         if let Some(&p) = placed.get(&i) {
             known = p;
@@ -776,20 +679,17 @@ fn place_of<'n>(
         }
         at = node.parent;
     }
-    // Fill in from the top down.
     for node in chain.into_iter().rev() {
         known = match node.kind {
             NodeKind::Tenant => (Some(node.id), 0),
             NodeKind::Group => (known.0, known.1.saturating_add(1)),
-            // Devices, dynamic groups and templates do not add depth.
-            _ => (known.0, known.1),
+            _ => known,
         };
         placed.insert(node.id, known);
     }
     known
 }
 
-/// Fields that only some kinds of node may have, and per-node limits.
 fn check_fields(base: &str, n: &Node, errors: &mut Vec<HierarchyError>) {
     if n.mode == Some(Mode::Disabled) {
         errors.push(herr(
@@ -802,7 +702,7 @@ fn check_fields(base: &str, n: &Node, errors: &mut Vec<HierarchyError>) {
         errors.push(herr(
             HierarchyCode::FieldNotAllowed,
             format!("{base}/{field}"),
-            why.to_owned(),
+            why,
         ));
     };
     let kind = n.kind;
@@ -832,23 +732,11 @@ fn check_fields(base: &str, n: &Node, errors: &mut Vec<HierarchyError>) {
             "only a group takes part in placement",
         );
     }
-    if n.builtin == Some(Builtin::Unmanaged) {
-        let configured = !n.assignments.is_empty()
-            || !n.rule_sets.is_empty()
-            || !n.categories.is_empty()
-            || !n.suppress_inherited.is_empty()
-            || !n.settings.is_empty()
-            || !n.locked_settings.is_empty()
-            || n.mode.is_some()
-            || n.lock_mode
-            || n.template.is_some()
-            || n.precedence.is_some();
-        if configured {
-            not_allowed(
-                "builtin",
-                "the `unmanaged` group is removed from management: it has no policies, settings or modes",
-            );
-        }
+    if n.builtin == Some(Builtin::Unmanaged) && has_config(n) {
+        not_allowed(
+            "builtin",
+            "the `unmanaged` group is removed from management: it has no policies, settings or modes",
+        );
     }
     for (key, len, max) in [
         ("assignments", n.assignments.len(), MAX_ASSIGNMENTS_PER_NODE),
@@ -922,12 +810,10 @@ fn check_fields(base: &str, n: &Node, errors: &mut Vec<HierarchyError>) {
     }
 }
 
-/// JSON Pointer escaping (RFC 6901) of one key.
 pub(crate) fn pointer_escape(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
-/// Assignments, rule set libraries and the visibility of what a node uses.
 fn check_node_refs(
     info: &NodeInfo,
     policies: &BTreeMap<PolicyId, PolicyInfo>,
@@ -935,10 +821,8 @@ fn check_node_refs(
     errors: &mut Vec<HierarchyError>,
 ) {
     let base = info.path();
-    let n = &info.node;
-    let mut seen_policy = BTreeMap::new();
-    let mut seen_slot = BTreeMap::new();
-    for (i, a) in n.assignments.iter().enumerate() {
+    let (mut seen_policy, mut seen_slot) = (BTreeMap::new(), BTreeMap::new());
+    for (i, a) in info.node.assignments.iter().enumerate() {
         let path = format!("{base}/assignments/{i}");
         match policies.get(&a.policy) {
             None => errors.push(herr(
@@ -946,18 +830,15 @@ fn check_node_refs(
                 format!("{path}/policy"),
                 format!("policy {} does not exist", a.policy),
             )),
-            Some(p) => {
-                if !visible(p.realm, info) {
-                    errors.push(herr(
-                        HierarchyCode::NotVisible,
-                        format!("{path}/policy"),
-                        format!(
-                            "policy `{}` belongs to another tenant",
-                            p.document.policy.name
-                        ),
-                    ));
-                }
-            }
+            Some(p) if !visible(p.realm, info) => errors.push(herr(
+                HierarchyCode::NotVisible,
+                format!("{path}/policy"),
+                format!(
+                    "policy `{}` belongs to another tenant",
+                    p.document.policy.name
+                ),
+            )),
+            Some(_) => {}
         }
         if let Some(first) = seen_policy.insert(a.policy, i) {
             errors.push(herr(
@@ -970,18 +851,11 @@ fn check_node_refs(
             ));
         }
         if let Some(first) = seen_slot.insert(a.slot_order, i) {
-            errors.push(herr(
-                HierarchyCode::DuplicateAssignment,
-                format!("{path}/slot_order"),
-                format!(
-                    "slot {} is already used by {base}/assignments/{first}; each slot on a node is unique",
-                    a.slot_order
-                ),
-            ));
+            errors.push(herr(HierarchyCode::DuplicateAssignment, format!("{path}/slot_order"), format!("slot {} is already used by {base}/assignments/{first}; each slot on a node is unique", a.slot_order)));
         }
     }
     let mut seen_lib = BTreeMap::new();
-    for (i, r) in n.rule_sets.iter().enumerate() {
+    for (i, r) in info.node.rule_sets.iter().enumerate() {
         let path = format!("{base}/rule_sets/{i}");
         if let Some(first) = seen_lib.insert(r.id, i) {
             errors.push(herr(
@@ -995,23 +869,20 @@ fn check_node_refs(
         }
         match catalogue.resolve(r, info.visibility()) {
             Err(e) => errors.extend(lib_errors(&path, vec![e])),
-            Ok(lib) if !matches!(lib.content, LibraryContent::RuleSet { .. }) => {
-                errors.push(herr(
-                    HierarchyCode::Library(LibraryCode::RefKindNotAllowed),
-                    path,
-                    format!(
-                        "library `{}` is a `{}`; a node assigns rule set libraries only",
-                        lib.name,
-                        lib.content.kind()
-                    ),
-                ));
-            }
+            Ok(lib) if !matches!(lib.content, LibraryContent::RuleSet { .. }) => errors.push(herr(
+                HierarchyCode::Library(LibraryCode::RefKindNotAllowed),
+                path,
+                format!(
+                    "library `{}` is a `{}`; a node assigns rule set libraries only",
+                    lib.name,
+                    lib.content.kind()
+                ),
+            )),
             Ok(_) => {}
         }
     }
 }
 
-/// Whether something in `realm` may be used at the node.
 pub(crate) fn visible(realm: Realm, info: &NodeInfo) -> bool {
     match realm {
         Realm::Global => true,
@@ -1019,7 +890,6 @@ pub(crate) fn visible(realm: Realm, info: &NodeInfo) -> bool {
     }
 }
 
-/// Every policy, with its references replaced, validated on its own.
 fn check_policies(
     input: &[super::PolicyEntry],
     tenants: &BTreeSet<NodeId>,
@@ -1047,14 +917,9 @@ fn check_policies(
                 format!("tenant {t} does not exist"),
             ));
         }
-        let from = match entry.realm {
-            Realm::Global => Visibility::Global,
-            Realm::Tenant(t) => Visibility::Tenant(t),
-        };
+        let from = realm_vis(entry.realm);
         let mut document = entry.document.clone();
-        let mut used = BTreeSet::new();
-        let mut refs = BTreeSet::new();
-        let mut ok = true;
+        let (mut used, mut refs, mut ok) = (BTreeSet::new(), BTreeSet::new(), true);
         for (j, set) in document.rule_sets.iter_mut().enumerate() {
             for (k, rule) in set.rules.iter_mut().enumerate() {
                 for (_, r) in refs_in(&rule.match_) {
@@ -1072,21 +937,16 @@ fn check_policies(
                 }
             }
         }
-        // The library sets the policy's scopes use (#38): each must exist,
-        // be visible and be of the right kind, and is pinned to the version
-        // used, so the effective policy and its hash follow it.
         if !scope_refs(
             &mut document,
-            &format!("{base}/document"),
+            |p| format!("{base}/document{p}"),
             catalogue,
             from,
             &mut used,
             &mut refs,
             errors,
-        ) {
-            continue;
-        }
-        if !ok {
+        ) || !ok
+        {
             continue;
         }
         match document.validate() {
@@ -1105,7 +965,7 @@ fn check_policies(
             Err(findings) => {
                 for f in findings
                     .into_iter()
-                    .filter(|f| f.severity == crate::validate::Severity::Error)
+                    .filter(|f| f.severity == Severity::Error)
                 {
                     errors.push(herr(
                         HierarchyCode::Policy(f.code),
@@ -1119,8 +979,6 @@ fn check_policies(
     out
 }
 
-/// Every rule set library version, with its references replaced, checked
-/// as a policy of one rule set would be.
 fn check_rule_set_libraries(
     libraries: &[Library],
     catalogue: &Catalogue,
@@ -1135,13 +993,9 @@ fn check_rule_set_libraries(
             continue;
         }
         let base = format!("/libraries/{i}/content/rule_set");
-        let from = match lib.realm {
-            Realm::Global => Visibility::Global,
-            Realm::Tenant(t) => Visibility::Tenant(t),
-        };
+        let from = realm_vis(lib.realm);
         let mut set = rule_set.clone();
-        let mut used = BTreeSet::new();
-        let mut ok = true;
+        let (mut used, mut ok) = (BTreeSet::new(), true);
         for (k, rule) in set.rules.iter_mut().enumerate() {
             match catalogue.expand(&rule.match_, from, &mut used) {
                 Ok(tree) => rule.match_ = tree,
@@ -1158,24 +1012,13 @@ fn check_rule_set_libraries(
         let mut refs = BTreeSet::new();
         if !scope_refs(
             &mut wrapped,
-            "",
+            |p| format!("{base}{}", p.strip_prefix("/rule_sets/0").unwrap_or(p)),
             catalogue,
             from,
             &mut used,
             &mut refs,
-            &mut Vec::new(),
+            errors,
         ) {
-            for (path, problem) in scope_ref_problems(&wrapped, catalogue, from) {
-                let rest = path
-                    .strip_prefix("/rule_sets/0")
-                    .unwrap_or(&path)
-                    .to_owned();
-                errors.push(herr(
-                    HierarchyCode::Library(problem.code),
-                    format!("{base}{rest}"),
-                    problem.message,
-                ));
-            }
             continue;
         }
         let Some(mut set) = wrapped.rule_sets.pop() else {
@@ -1184,8 +1027,7 @@ fn check_rule_set_libraries(
         set.band = 0;
         match wrap(set).validate() {
             Ok(v) => {
-                let mut doc = v.into_document();
-                if let Some(set) = doc.rule_sets.pop() {
+                if let Some(set) = v.into_document().rule_sets.pop() {
                     out.insert(
                         (lib.id, lib.version),
                         RuleSetInfo {
@@ -1198,14 +1040,8 @@ fn check_rule_set_libraries(
             Err(findings) => {
                 for f in findings
                     .into_iter()
-                    .filter(|f| f.severity == crate::validate::Severity::Error)
+                    .filter(|f| f.severity == Severity::Error)
                 {
-                    // Every error is reported. Findings about the rule set
-                    // map to its path in the library; document-level ones
-                    // (`/rule_sets`, such as too many rules or regular
-                    // expressions) to the rule set itself. Nothing is
-                    // dropped, so an invalid library never validates and then
-                    // goes missing from an effective policy.
                     let rest = f.path.strip_prefix("/rule_sets/0").unwrap_or_default();
                     errors.push(herr(
                         HierarchyCode::Library(LibraryCode::InvalidRuleSet),
@@ -1219,98 +1055,78 @@ fn check_rule_set_libraries(
     out
 }
 
-/// The library set references of `doc` (its scopes and its location
-/// profiles' tests), resolved from `from`: each must name a library of the
-/// kind its position needs. A `latest` reference is pinned to the version it resolves to. Every
-/// version used goes into `used` and every library into `refs`. Returns
-/// whether all resolved; problems go to `errors` under `base`.
 fn scope_refs(
     doc: &mut PolicyDocument,
-    base: &str,
+    map_path: impl Fn(&str) -> String,
     catalogue: &Catalogue,
     from: Visibility,
     used: &mut BTreeSet<Version>,
     refs: &mut BTreeSet<LibraryId>,
     errors: &mut Vec<HierarchyError>,
 ) -> bool {
-    let problems = scope_ref_problems(doc, catalogue, from);
-    let ok = problems.is_empty();
-    for (path, e) in problems {
-        errors.push(HierarchyError {
-            code: HierarchyCode::Library(e.code),
-            path: format!("{base}{path}"),
-            message: e.message,
-        });
-    }
-    if !ok {
-        return false;
-    }
-    let pin = |r: &mut LibraryRef, used: &mut BTreeSet<Version>, refs: &mut BTreeSet<LibraryId>| {
-        if let Ok(lib) = catalogue.resolve(r, from) {
-            used.insert((lib.id, lib.version));
-            refs.insert(lib.id);
-            r.pin = crate::library::Pin::Version(lib.version);
-        }
-    };
-    crate::scope::for_each_document_set_ref(doc, |r| pin(r, used, refs));
-    true
-}
-
-/// The library set references of `doc` (its scopes and its location
-/// profiles' tests) that do not resolve to a library of the right kind,
-/// with their JSON Pointers.
-fn scope_ref_problems(
-    doc: &PolicyDocument,
-    catalogue: &Catalogue,
-    from: Visibility,
-) -> Vec<(String, LibraryError)> {
-    let mut out = Vec::new();
+    let mut ok = true;
     for (path, r, kind) in crate::scope::document_set_refs(doc) {
         match catalogue.resolve(&r, from) {
-            Err(e) => out.push((path, e)),
-            Ok(lib) if lib.content.kind() != kind => out.push((
-                path,
-                LibraryError {
-                    code: LibraryCode::RefKindNotAllowed,
-                    path: String::new(),
-                    message: format!(
+            Err(e) => {
+                ok = false;
+                errors.push(herr(
+                    HierarchyCode::Library(e.code),
+                    map_path(&path),
+                    e.message,
+                ));
+            }
+            Ok(lib) if lib.content.kind() != kind => {
+                ok = false;
+                errors.push(herr(
+                    HierarchyCode::Library(LibraryCode::RefKindNotAllowed),
+                    map_path(&path),
+                    format!(
                         "library `{}` is a `{}`; this position needs a `{}`",
                         lib.name,
                         lib.content.kind(),
                         kind.as_str()
                     ),
-                },
-            )),
+                ));
+            }
             Ok(_) => {}
         }
     }
-    out
+    if !ok {
+        return false;
+    }
+    crate::scope::for_each_document_set_ref(doc, |r| {
+        if let Ok(lib) = catalogue.resolve(r, from) {
+            used.insert((lib.id, lib.version));
+            refs.insert(lib.id);
+            r.pin = Pin::Version(lib.version);
+        }
+    });
+    true
 }
 
-/// A policy holding only `set`, to validate the set on its own.
 fn wrap(set: RuleSet) -> PolicyDocument {
     PolicyDocument {
         schema_version: schema::CURRENT,
-        policy: crate::model::Policy {
+        policy: Policy {
             id: PolicyId(set.id.0),
             name: "Library".to_owned(),
             description: None,
             revision: 0,
-            precedence_model: crate::model::PrecedenceModel::DenyWins,
-            precedence_options: crate::model::PrecedenceOptions::default(),
-            mode: crate::model::Mode::Enforce,
-            mode_options: crate::model::ModeOptions::default(),
+            precedence_model: PrecedenceModel::DenyWins,
+            precedence_options: PrecedenceOptions::default(),
+            mode: Mode::Enforce,
+            mode_options: ModeOptions::default(),
             settings: PolicySettings::default(),
-            unknown: crate::model::UnknownPolicy::default(),
-            governance: crate::model::GovernanceSettings::default(),
-            perf: crate::model::PerfSettings::default(),
-            exclusions: crate::model::PerfExclusions::default(),
+            unknown: UnknownPolicy::default(),
+            governance: GovernanceSettings::default(),
+            perf: PerfSettings::default(),
+            exclusions: PerfExclusions::default(),
             rule_sets: vec![set.id],
             scope: None,
             rule_set_scopes: Vec::new(),
             location_profiles: Vec::new(),
             confirm_permit_all: None,
-            metadata: crate::model::Metadata::default(),
+            metadata: Metadata::default(),
         },
         rule_sets: vec![set],
     }
@@ -1322,58 +1138,48 @@ impl ValidatedHierarchy {
     pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(&id).map(|n| &n.node)
     }
-
     /// The revision of the snapshot.
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
     }
-
     /// The libraries.
     #[must_use]
     pub const fn catalogue(&self) -> &Catalogue {
         &self.catalogue
     }
 
-    /// The `level_order` and `mode_merge` that apply in `tenant`: the
-    /// tenant's own, then the global node's, then the defaults.
-    pub(crate) fn options(&self, tenant: Option<NodeId>) -> (LevelOrder, ModeMerge) {
-        let global = self
-            .global
-            .and_then(|g| self.nodes.get(&g))
-            .and_then(|n| n.node.tenant_options);
-        let own = tenant
-            .and_then(|t| self.nodes.get(&t))
-            .and_then(|t| t.node.tenant_options);
-        let level = own
-            .and_then(|o| o.level_order)
-            .or_else(|| global.and_then(|o| o.level_order));
-        let merge = own
-            .and_then(|o| o.mode_merge)
-            .or_else(|| global.and_then(|o| o.mode_merge));
-        (level.unwrap_or_default(), merge.unwrap_or_default())
+    fn tenant_opt<T>(
+        &self,
+        tenant: Option<NodeId>,
+        f: impl Fn(TenantOptions) -> Option<T>,
+    ) -> Option<T> {
+        let get = |id: Option<NodeId>| {
+            id.and_then(|i| self.nodes.get(&i))?
+                .node
+                .tenant_options
+                .and_then(&f)
+        };
+        get(tenant).or_else(|| get(self.global))
     }
 
-    /// Whether a change of signed-in user re-runs placement in `tenant`.
+    pub(crate) fn options(&self, tenant: Option<NodeId>) -> (LevelOrder, ModeMerge) {
+        (
+            self.tenant_opt(tenant, |o| o.level_order)
+                .unwrap_or_default(),
+            self.tenant_opt(tenant, |o| o.mode_merge)
+                .unwrap_or_default(),
+        )
+    }
+
     pub(crate) fn place_on_user_change(&self, tenant: NodeId) -> bool {
-        let get = |id: Option<NodeId>| {
-            id.and_then(|i| self.nodes.get(&i))
-                .and_then(|n| n.node.tenant_options)
-                .and_then(|o| o.place_on_user_change)
-        };
-        get(Some(tenant))
-            .or_else(|| get(self.global))
+        self.tenant_opt(Some(tenant), |o| o.place_on_user_change)
             .unwrap_or(false)
     }
 
-    /// Checks that library `id` can be deleted: nothing references it.
-    ///
-    /// # Errors
-    ///
-    /// `in_use`, listing every referrer: nodes that assign it or one of its
-    /// categories, policies whose trees use it, and other libraries.
+    /// Checks that library `id` can be deleted (nothing references it).
     pub fn check_delete(&self, id: LibraryId) -> Result<(), HierarchyError> {
-        let mut users: BTreeSet<String> = BTreeSet::new();
+        let mut users = BTreeSet::new();
         for info in self.nodes.values() {
             if info.node.rule_sets.iter().any(|r: &LibraryRef| r.id == id) {
                 users.insert(format!("node `{}` ({})", info.node.name, info.path()));
@@ -1449,14 +1255,7 @@ impl ValidatedHierarchy {
         }
     }
 
-    /// A new node copied once from `template`, with no link to it:
-    /// assignments, rule set libraries, categories, suppressions,
-    /// settings, locks and mode. Add it to the next snapshot, which is
-    /// validated as usual.
-    ///
-    /// # Errors
-    ///
-    /// `invalid_template` if `template` is not a template.
+    /// Creates a new unlinked node copied once from `template`.
     pub fn copy_from_template(
         &self,
         template: NodeId,
@@ -1465,7 +1264,7 @@ impl ValidatedHierarchy {
         kind: NodeKind,
         parent: NodeId,
     ) -> Result<Node, HierarchyError> {
-        let t = self
+        let t = &self
             .nodes
             .get(&template)
             .filter(|t| t.node.kind == NodeKind::Template)
@@ -1475,8 +1274,8 @@ impl ValidatedHierarchy {
                     "",
                     format!("node {template} is not a template"),
                 )
-            })?;
-        let t = &t.node;
+            })?
+            .node;
         Ok(Node {
             id,
             name,

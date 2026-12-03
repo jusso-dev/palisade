@@ -1,9 +1,8 @@
-//! Walks the certificate table and verifies every embedded and nested
-//! Authenticode signature (#48).
+//! PE certificate table walking and Authenticode signature verification (#48).
 
 #![forbid(unsafe_code)]
 
-use super::crypto::{self, PublicKey, Scheme, Verified};
+use super::crypto::{self, Scheme, Verified};
 use super::hash::{AuthenticodeError, AuthenticodeHashes, HashRanges, image_digests};
 use super::pkcs7::{self, CertKey, Certificate, SignedData, Signer, Subject, Warnings};
 use super::signature::{
@@ -12,35 +11,27 @@ use super::signature::{
     SignatureKind, SignatureReport, SignatureStatus, SignatureWarning, SignerAttributes,
     SignerIdentifier, SigningState, Unsupported, VerifyOptions,
 };
+use super::trust::best_by_digest;
 use crate::hash::{AlgorithmSet, hash_bytes};
 use crate::pe::{self, DataDirectoryKind, ParseOptions, PeError, PeInfo};
 
-/// The most `WIN_CERTIFICATE` entries read from one table.
+/// Maximum `WIN_CERTIFICATE` entries read from one table.
 pub const MAX_CERTIFICATE_ENTRIES: usize = 16;
-/// The largest certificate table read: 16 MiB.
+/// Maximum certificate table size read: 16 MiB.
 pub const MAX_CERTIFICATE_TABLE_SIZE: u64 = 16 * 1024 * 1024;
-/// The deepest nested signature read: a signature nested in a signature,
-/// and so on, at most this many levels below an embedded one.
+/// Maximum nested signature depth below an embedded signature.
 pub const MAX_NESTING_DEPTH: u8 = 8;
-/// The most signatures, embedded and nested, read from one file.
+/// Maximum total signatures (embedded and nested) read from one file.
 pub const MAX_SIGNATURES: usize = 32;
 
-/// `WIN_CERT_REVISION_1_0` and `WIN_CERT_REVISION_2_0`.
 const REVISIONS: [u16; 2] = [0x0100, 0x0200];
-/// `WIN_CERT_TYPE_PKCS_SIGNED_DATA`.
 const PKCS_SIGNED_DATA: u16 = 0x0002;
-/// `WIN_CERTIFICATE` header size.
 const ENTRY_HEADER: usize = 8;
-/// Signers pad each entry to this boundary.
 const ENTRY_ALIGNMENT: usize = 8;
 
-/// Parses `data` as a PE image (headers only) and verifies its signatures.
-/// Fails only if `data` is not a PE image.
+/// Parses PE headers from `data` and verifies its embedded and nested signatures.
 pub fn verify_pe(data: &[u8], options: &VerifyOptions) -> Result<SignatureReport, PeError> {
     let info = pe::parse_with(data, &ParseOptions::metadata_only())?;
-    // `data` is the buffer `info` was parsed from, so the length always
-    // matches. Should it not, no image digest is available and every
-    // signature reports `ImageDigestUnavailable`: never a false `Valid`.
     let image =
         image_digests(data, &info, AlgorithmSet::ALL).unwrap_or_else(|_| AuthenticodeHashes {
             digests: Vec::new(),
@@ -52,9 +43,7 @@ pub fn verify_pe(data: &[u8], options: &VerifyOptions) -> Result<SignatureReport
     Ok(verify_certificate_table(data, &info, &image, options))
 }
 
-/// Verifies the signatures of `data`, the image `info` was parsed from,
-/// computing its Authenticode digests under every algorithm. Fails only if
-/// `data` is not the length `info` was parsed from.
+/// Computes Authenticode digests for `data` and verifies its signatures.
 pub fn verify_signatures(
     data: &[u8],
     info: &PeInfo,
@@ -64,11 +53,7 @@ pub fn verify_signatures(
     Ok(verify_certificate_table(data, info, &image, options))
 }
 
-/// Verifies the signatures in the certificate table of `data`, comparing
-/// each signed image digest with `image`, the file's Authenticode digests
-/// (from [`super::authenticode_hashes`] or a [`super::RangeHasher`]). A signature
-/// whose digest algorithm is missing from `image` is reported as
-/// [`Unsupported::ImageDigestUnavailable`].
+/// Verifies signatures in `data`'s certificate table against precomputed `image` digests.
 #[must_use]
 pub fn verify_certificate_table(
     data: &[u8],
@@ -88,13 +73,16 @@ pub fn verify_certificate_table(
     if !image.status.is_conformant() {
         report.warnings.push(ReportWarning::NonConformantImage);
     }
-
     let table_error = match read_table(data, info) {
         Ok(Some((table, offset))) => walk_table(table, offset, image, options, &mut report),
         Ok(None) => None,
         Err(e) => Some(e),
     };
+    finalize_report(&mut report, table_error);
+    report
+}
 
+fn finalize_report(report: &mut SignatureReport, table_error: Option<CertificateTableError>) {
     let total = report.signatures.len();
     for sig in &mut report.signatures {
         sig.total = total;
@@ -108,11 +96,8 @@ pub fn verify_certificate_table(
         (None, Some(e), None) => SigningState::Invalid(InvalidReason::CertificateTable(e)),
         (None, None, None) => SigningState::Unsigned,
     };
-    report
 }
 
-/// The certificate table's bytes and file offset, `None` if the image has
-/// none.
 fn read_table<'a>(
     data: &'a [u8],
     info: &PeInfo,
@@ -145,8 +130,6 @@ fn file_offset(table_offset: u64, pos: usize) -> u64 {
     table_offset.saturating_add(u64::try_from(pos).unwrap_or(u64::MAX))
 }
 
-/// Reads every `WIN_CERTIFICATE` entry and verifies the PKCS#7 ones. Returns
-/// an error only if the table is malformed before any entry could be read.
 fn walk_table(
     table: &[u8],
     table_offset: u64,
@@ -154,13 +137,11 @@ fn walk_table(
     options: &VerifyOptions,
     report: &mut SignatureReport,
 ) -> Option<CertificateTableError> {
-    let mut pos = 0_usize;
-    let mut malformed = None;
+    let (mut pos, mut malformed) = (0_usize, None);
     while pos < table.len() {
         let rest = table.get(pos..).unwrap_or_default();
         if rest.len() < ENTRY_HEADER {
             if pos == 0 {
-                // A table too short for even one entry header.
                 malformed = Some(CertificateTableError::Malformed {
                     offset: file_offset(table_offset, pos),
                 });
@@ -198,9 +179,6 @@ fn walk_table(
             report
                 .warnings
                 .push(ReportWarning::BadEntryLength { offset, length });
-            // The walk stops here, so any later signature is unreadable.
-            // With no signature read, the file is not "unsigned": its
-            // table is corrupt.
             if report.signatures.is_empty() {
                 malformed = Some(CertificateTableError::Malformed { offset });
             }
@@ -216,7 +194,6 @@ fn walk_table(
         });
         if REVISIONS.contains(&revision) && certificate_type == PKCS_SIGNED_DATA {
             if report.signatures.len() < MAX_SIGNATURES {
-                let base = pos.saturating_add(ENTRY_HEADER);
                 let index = report.signatures.len();
                 if let Some(entry) = report.entries.get_mut(entry_index) {
                     entry.signature = Some(index);
@@ -229,7 +206,13 @@ fn walk_table(
                     entry: entry_index,
                     subject: Subject::PeImage,
                 };
-                walker.signature(body, base, SignatureKind::Embedded, None, 0);
+                walker.signature(
+                    body,
+                    pos.saturating_add(ENTRY_HEADER),
+                    SignatureKind::Embedded,
+                    None,
+                    0,
+                );
             } else if !report.warnings.contains(&ReportWarning::TooManySignatures) {
                 report.warnings.push(ReportWarning::TooManySignatures);
             }
@@ -239,8 +222,6 @@ fn walk_table(
                 .push(ReportWarning::UnknownEntry { entry: entry_index });
         }
 
-        // `dwLength` counts the header and data; the next entry starts on
-        // the next 8-byte boundary, and the padding must be zero.
         let end = pos.saturating_add(ENTRY_HEADER).saturating_add(body.len());
         let next = end
             .checked_add(ENTRY_ALIGNMENT - 1)
@@ -259,20 +240,12 @@ fn walk_table(
     malformed
 }
 
-/// What a signature's signed digest is compared with.
 pub(crate) enum Expected<'r> {
-    /// The subject's digests, one per algorithm: a PE image's Authenticode
-    /// hashes, an installer package's content hashes.
     Digests(&'r AuthenticodeHashes),
-    /// A function that builds the whole expected signed digest under an
-    /// algorithm, or `None` if it cannot: an app package's tagged digest
-    /// list (#53).
     Blob(&'r dyn Fn(DigestAlgorithm) -> Option<Vec<u8>>),
 }
 
 impl Expected<'_> {
-    /// Whether `signed` is what the subject hashes to under `alg`; `None`
-    /// if that could not be computed.
     fn matches(&self, alg: DigestAlgorithm, signed: &[u8]) -> Option<bool> {
         match self {
             Self::Digests(d) => alg
@@ -291,13 +264,11 @@ impl Expected<'_> {
     }
 }
 
-/// Parses and verifies one signature and, recursively, its nested ones.
 struct Walker<'r> {
     image: &'r Expected<'r>,
     options: &'r VerifyOptions,
     report: &'r mut SignatureReport,
     entry: usize,
-    /// What every signature in this walk must sign.
     subject: Subject,
 }
 
@@ -314,8 +285,6 @@ impl Walker<'_> {
         let (mut info, nested) = match pkcs7::parse_content_info_for(der, base, self.subject) {
             Ok((signed, trailing)) => {
                 let mut info = check(&signed, self.image, self.options);
-                // Signers pad entries with up to 7 zero bytes; more, or
-                // anything non-zero, is unsigned data hidden in the file.
                 let all_zero = trailing.iter().all(|b| *b == 0);
                 if !trailing.is_empty() && (trailing.len() >= ENTRY_ALIGNMENT || !all_zero) {
                     let mut warnings = Warnings(std::mem::take(&mut info.warnings));
@@ -327,7 +296,7 @@ impl Walker<'_> {
                 }
                 (info, signed.signer.nested)
             }
-            Err(e) => (malformed(e), Vec::new()),
+            Err(e) => (blank(SignatureStatus::Malformed(e)), Vec::new()),
         };
         info.index = index;
         info.kind = kind;
@@ -372,12 +341,6 @@ impl Walker<'_> {
     }
 }
 
-/// Verifies one detached Authenticode signature over a non-PE subject (an
-/// installer package's `\u{5}DigitalSignature` stream, #53) and its nested
-/// signatures. `content` holds the subject's content digests, which the
-/// signed digest is compared with; `kind` is the top-level signature's
-/// kind. The report has no `WIN_CERTIFICATE` entries, and its
-/// `image_status` is `content`'s.
 pub(crate) fn verify_detached(
     der: &[u8],
     content: &Expected<'_>,
@@ -406,22 +369,10 @@ pub(crate) fn verify_detached(
         subject,
     };
     walker.signature(der, 0, kind, None, 0);
-    let total = report.signatures.len();
-    for sig in &mut report.signatures {
-        sig.total = total;
-    }
-    report.primary = select_primary(&report.signatures);
-    report.signing_state = match (report.primary, report.signatures.first()) {
-        (Some(_), _) => SigningState::Valid,
-        (None, Some(first)) => {
-            SigningState::Invalid(InvalidReason::Signature(first.status.clone()))
-        }
-        (None, None) => SigningState::Unsigned,
-    };
+    finalize_report(&mut report, None);
     report
 }
 
-/// A placeholder [`SignatureInfo`]; the walker fills in the position fields.
 pub(crate) fn blank(status: SignatureStatus) -> SignatureInfo {
     SignatureInfo {
         index: 0,
@@ -452,20 +403,13 @@ pub(crate) fn blank(status: SignatureStatus) -> SignatureInfo {
     }
 }
 
-fn malformed(e: super::signature::SignatureError) -> SignatureInfo {
-    blank(SignatureStatus::Malformed(e))
-}
-
-/// Runs every check on one parsed signature.
 pub(crate) fn check(
     sd: &SignedData<'_>,
     image: &Expected<'_>,
     options: &VerifyOptions,
 ) -> SignatureInfo {
     let mut warnings = Warnings(sd.warnings.0.clone());
-    let signer = &sd.signer;
-    let indirect = &sd.indirect;
-
+    let (signer, indirect) = (&sd.signer, &sd.indirect);
     let signer_cert = find_signer_cert(&sd.certificates, &signer.sid, &mut warnings);
 
     let image_alg = indirect.digest_alg.as_ref().ok().copied();
@@ -485,13 +429,11 @@ pub(crate) fn check(
         indirect.content,
         signer_cert.as_ref().map(|(_, c)| c),
     );
-
-    // Compare the signed image digest with the file.
-    let digest_match = match indirect.digest_alg {
-        Ok(alg) => image.matches(alg, indirect.digest),
-        Err(_) => None,
-    };
-
+    let digest_match = indirect
+        .digest_alg
+        .as_ref()
+        .ok()
+        .and_then(|&alg| image.matches(alg, indirect.digest));
     let weak = [image_alg, signer_alg]
         .into_iter()
         .flatten()
@@ -502,7 +444,6 @@ pub(crate) fn check(
         match (&signature_valid, digest_match) {
             (SignatureCheck::Invalid(why), _) => SignatureStatus::BadSignature(*why),
             (SignatureCheck::Unsupported(why), _) => SignatureStatus::Unsupported(why.clone()),
-            // `check_signature` never returns this; fail closed if it does.
             (SignatureCheck::NotChecked, _) => {
                 SignatureStatus::BadSignature(BadSignature::SignatureInvalid)
             }
@@ -520,10 +461,9 @@ pub(crate) fn check(
         }
     };
 
-    let (key_alg, key_bits) = match &signer_cert {
-        Some((_, cert)) => (Some(cert.key_alg.clone()), cert.key_bits),
-        None => (None, None),
-    };
+    let (key_alg, key_bits) = signer_cert.as_ref().map_or((None, None), |(_, cert)| {
+        (Some(cert.key_alg.clone()), cert.key_bits)
+    });
     let os_ci_issues = os_ci_issues(key_alg.as_ref(), key_bits, weak);
     if let (Some(KeyAlgorithm::Rsa), Some(bits)) = (&key_alg, key_bits)
         && bits < 2048
@@ -570,9 +510,6 @@ pub(crate) fn check(
     }
 }
 
-/// The certificate among `certificates` that `sid` names, with its index.
-/// Records a warning for every certificate that does not parse, and for a
-/// second match (the first is used).
 pub(crate) fn find_signer_cert<'a>(
     certificates: &[&'a [u8]],
     sid: &SignerIdentifier,
@@ -595,8 +532,6 @@ pub(crate) fn find_signer_cert<'a>(
     signer_cert
 }
 
-/// The `messageDigest` attribute check against `content` (the content
-/// octets of the signed content), then the signature itself.
 pub(crate) fn check_signature(
     signer: &Signer<'_>,
     content: &[u8],
@@ -610,10 +545,10 @@ pub(crate) fn check_signature(
         return SignatureCheck::Unsupported(Unsupported::WeakAlgorithm(signer_alg));
     };
     let content_digest = hash_bytes(content, AlgorithmSet::from(hash_alg));
-    let matches = content_digest
+    if !content_digest
         .get(hash_alg)
-        .is_some_and(|d| d.as_bytes() == signer.message_digest);
-    if !matches {
+        .is_some_and(|d| d.as_bytes() == signer.message_digest)
+    {
         return SignatureCheck::Invalid(BadSignature::MessageDigestMismatch);
     }
     let Some(cert) = cert else {
@@ -623,12 +558,8 @@ pub(crate) fn check_signature(
         Ok(scheme) => scheme,
         Err(why) => return SignatureCheck::Unsupported(why),
     };
-    let key = match cert.key {
-        Some(CertKey::Rsa { der, bits }) => PublicKey::Rsa { der, bits },
-        Some(CertKey::Ec { curve, point }) => PublicKey::Ec { curve, point },
-        None => {
-            return SignatureCheck::Unsupported(Unsupported::KeyAlgorithm(cert.key_alg.clone()));
-        }
+    let Some(key) = cert.key.map(CertKey::to_public_key) else {
+        return SignatureCheck::Unsupported(Unsupported::KeyAlgorithm(cert.key_alg.clone()));
     };
     match crypto::verify(scheme, key, &signer.signed_attrs, signer.signature) {
         Verified::Valid => SignatureCheck::Valid,
@@ -637,8 +568,6 @@ pub(crate) fn check_signature(
     }
 }
 
-/// The scheme to verify with. The digest a scheme uses is always the
-/// SignerInfo's (parsing rejects a conflicting one).
 pub(crate) fn scheme(
     alg: &SignatureAlgorithm,
     signer_alg: DigestAlgorithm,
@@ -682,24 +611,11 @@ pub(crate) fn os_ci_issues(
     issues
 }
 
-/// The rank of a signature's weaker digest: SHA-2 above SHA-1.
-fn strength(sig: &SignatureInfo) -> u8 {
-    let rank = |alg: Option<DigestAlgorithm>| match alg {
-        Some(a) if a.is_sha2() => 2,
-        Some(DigestAlgorithm::Sha1) => 1,
-        _ => 0,
-    };
-    rank(sig.digest_alg).min(rank(sig.signer_digest_alg))
-}
-
-/// The first valid signature with the strongest digest.
 pub(crate) fn select_primary(signatures: &[SignatureInfo]) -> Option<usize> {
-    let mut best: Option<(usize, u8)> = None;
-    for sig in signatures.iter().filter(|s| s.status.is_valid()) {
-        let s = strength(sig);
-        if best.is_none_or(|(_, b)| s > b) {
-            best = Some((sig.index, s));
-        }
-    }
-    best.map(|(i, _)| i)
+    best_by_digest(
+        signatures
+            .iter()
+            .filter(|s| s.status.is_valid())
+            .map(|s| (s.index, s.digest_alg, s.signer_digest_alg)),
+    )
 }

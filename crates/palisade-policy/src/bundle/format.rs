@@ -1,65 +1,31 @@
-//! The bundle's byte format (#43): a header that decodes on its own, then
-//! the body.
-//!
-//! A bundle is one canonical CBOR array of two items, `[header, body]`:
-//!
-//! - the **header** names what the bundle is for and when it may run:
-//!   format and schema version, tenant, target, `policy_version`,
-//!   `min_agent_version`, `generated_at` and an optional `expires_at`.
-//!   [`decode_header`] reads it without reading the body, so the signature
-//!   envelope (#225, in `palisade-proto`) can check the target and version
-//!   cheaply. It is safe on untrusted input;
-//! - the **body** is the effective policy, the library sets its scopes
-//!   use, the source revisions and the digest of the governance metadata
-//!   that stays on the server.
-//!
-//! Every map key is a [registry](super::keys) ID. The encoding is
-//! canonical at two levels: the CBOR is deterministic ([`super::cbor`]),
-//! and the body is in canonical order ([`Body::new`]: rule sets, rules,
-//! assignments and profiles sorted by ID or name, governance metadata
-//! removed). [`PolicyBundle::decode`] refuses input that is not in that
-//! form, so one content has exactly one byte string, and
-//! [`bundle_hash`] identifies it.
-//!
-//! [`PolicyBundle::decision_hash`] covers only what decisions depend on,
-//! for the decision cache (#42): it leaves out the header, the source
-//! revisions, the metadata digest, the policy revision, and every name,
-//! description and display-only field.
+//! Canonical CBOR bundle format (`[header, body]`) with integer registry keys (#43).
 
 use core::fmt;
+use std::collections::BTreeMap;
 
 use palisade_core::{SchemaVersion, Uuid7};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::cbor::{self, DecodeError, Limits, Map, Value};
-use super::keys;
-use super::serial;
+use super::{keys, serial};
 use crate::library::{LibraryContent, LibraryId};
 use crate::model::{Metadata, PolicyDocument, PolicyId};
 
-/// The bundle format this crate writes and reads.
-///
-/// - 1: the first format (#43).
-/// - 2: library hash sets (#368) as sorted raw 32-byte SHA-256 digests
-///   ([`SetContent::HashSet`]), which `member_of` criteria name by ID and
-///   version, and hash-set patches in deltas.
+/// Bundle format version (1: initial #43; 2: library hash sets and patches #368).
 pub const FORMAT_VERSION: u16 = 2;
-
-/// The default size limit of one bundle, 64 MiB (#43).
+/// Default maximum bundle size, 64 MiB (#43).
 pub const DEFAULT_MAX_BYTES: usize = 64 << 20;
-
 /// A SHA-256 digest.
 pub type Sha256Digest = [u8; 32];
 
-/// SHA-256 over a bundle's bytes: the `bundle_hash` that identifies the
-/// artefact, which #225 signs and events carry (#16).
+/// SHA-256 over a bundle's bytes (`bundle_hash` for signing and events).
 #[must_use]
 pub fn bundle_hash(bytes: &[u8]) -> Sha256Digest {
     Sha256::digest(bytes).into()
 }
 
-/// Lowercase hex of a digest, as decision traces and events show it.
+/// Lowercase hex encoding of a SHA-256 digest.
 #[must_use]
 pub fn hex(digest: &Sha256Digest) -> String {
     use fmt::Write as _;
@@ -70,7 +36,7 @@ pub fn hex(digest: &Sha256Digest) -> String {
     out
 }
 
-/// What a bundle is for: a group or one device, in a tenant.
+/// Bundle target: a group or single device within a tenant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Target {
     /// The tenant.
@@ -117,7 +83,7 @@ impl fmt::Display for AgentVersion {
     }
 }
 
-/// The header: everything the envelope checks need before the body.
+/// The bundle header: everything envelope checks need before reading the body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Header {
     /// The bundle format, [`FORMAT_VERSION`].
@@ -130,11 +96,9 @@ pub struct Header {
     pub policy_version: u64,
     /// The oldest agent that may load the bundle.
     pub min_agent_version: AgentVersion,
-    /// When the server compiled it, in microseconds since the Unix epoch.
-    /// Informational: not in the decision hash.
+    /// Compilation timestamp in microseconds since Unix epoch (not in decision hash).
     pub generated_at: i64,
-    /// When it stops being current, in microseconds since the Unix epoch,
-    /// if ever (#225 staleness). Not in the decision hash.
+    /// Optional expiry timestamp in microseconds since Unix epoch (not in decision hash).
     pub expires_at: Option<i64>,
 }
 
@@ -152,15 +116,12 @@ impl Header {
             expires_at: None,
         }
     }
-
-    /// Whether an agent at `agent` may load the bundle (#225 check step 5).
+    /// Whether an agent at `agent` may load the bundle.
     #[must_use]
     pub fn supports_agent(&self, agent: AgentVersion) -> bool {
         self.min_agent_version <= agent
     }
-
-    /// Whether this crate reads the bundle's format and schema (#225 check
-    /// step 6).
+    /// Whether this crate reads the bundle's format and schema.
     #[must_use]
     pub const fn schema_supported(&self) -> bool {
         self.format_version == FORMAT_VERSION
@@ -168,8 +129,7 @@ impl Header {
     }
 }
 
-/// The policy revisions and library versions a bundle was compiled from,
-/// as evidence of what was in force (ISM-1582). Not in the decision hash.
+/// Source policy revisions and library versions a bundle was compiled from (ISM-1582).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceRevisions {
@@ -188,10 +148,7 @@ impl SourceRevisions {
     }
 }
 
-/// One library version inlined in a bundle, for the sets that scopes read
-/// (#37, #38) and the hash sets that criteria name (#368). Other
-/// match-tree references are already expanded in an effective policy, so
-/// only principal, device, network, schedule and hash sets appear.
+/// One library version inlined in a bundle for scopes (#37, #38) and hash criteria (#368).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InlineLibrary {
@@ -225,7 +182,7 @@ pub enum SetContent {
 }
 
 impl SetContent {
-    /// The set held by a library's content, if it is one a scope reads.
+    /// Extracts the inlinable set content from a library, if applicable.
     #[must_use]
     pub fn of(content: &LibraryContent) -> Option<Self> {
         Some(match content {
@@ -244,7 +201,6 @@ impl SetContent {
     }
 }
 
-/// A 32-byte digest, written as a CBOR byte string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Bytes32(Sha256Digest);
 
@@ -272,7 +228,6 @@ impl<'de> Deserialize<'de> for Bytes32 {
     }
 }
 
-/// The body as it is written.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BodyRepr<D, L, R> {
@@ -295,7 +250,7 @@ pub struct SectionHashes {
     pub metadata_digest: Sha256Digest,
 }
 
-/// The body: the policy and what it needs, in canonical order.
+/// The body: the policy and its inlined libraries, in canonical order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Body {
     document: PolicyDocument,
@@ -305,20 +260,7 @@ pub struct Body {
 }
 
 impl Body {
-    /// The canonical body of `document`: its governance metadata is
-    /// replaced by [`Body::metadata_digest`], and rule sets, rules, rule set
-    /// assignments, location profiles, libraries and sources are sorted.
-    ///
-    /// Evaluation does not depend on any of these orders (the precedence
-    /// models are property-tested to be order-independent), so sorting
-    /// changes no decision and makes two servers write the same bytes.
-    /// Text is put in NFC, as the bytes hold it, so a body equals the body
-    /// decoded from its bytes.
-    ///
-    /// # Errors
-    ///
-    /// [`serial::Error`] if the document holds a name with no registered
-    /// key.
+    /// Builds the canonical body with metadata hashed/stripped, lists sorted, and text NFC-normalised.
     pub fn new(
         mut document: PolicyDocument,
         mut libraries: Vec<InlineLibrary>,
@@ -337,12 +279,6 @@ impl Body {
         Self::from_value(body.to_value()?)
     }
 
-    /// A body with a metadata digest already computed, as a delta carries
-    /// it: `document` must hold no governance metadata of its own.
-    ///
-    /// # Errors
-    ///
-    /// As [`Body::new`].
     pub(crate) fn with_digest(
         document: PolicyDocument,
         libraries: Vec<InlineLibrary>,
@@ -359,21 +295,17 @@ impl Body {
     pub const fn document(&self) -> &PolicyDocument {
         &self.document
     }
-
     /// The inlined library sets, sorted by ID and version.
     #[must_use]
     pub fn libraries(&self) -> &[InlineLibrary] {
         &self.libraries
     }
-
     /// Where it came from.
     #[must_use]
     pub const fn source_revisions(&self) -> &SourceRevisions {
         &self.source_revisions
     }
-
-    /// SHA-256 of the governance metadata the server kept: the policy's,
-    /// and every rule set's and rule's by ID ([`metadata_digest`]).
+    /// SHA-256 of the governance metadata retained by the server ([`metadata_digest`]).
     #[must_use]
     pub const fn metadata_digest(&self) -> &Sha256Digest {
         &self.metadata_digest
@@ -401,9 +333,8 @@ impl Body {
 
     pub(super) fn section_hashes(&self) -> Result<SectionHashes, serial::Error> {
         fn hash<T: Serialize>(value: &T) -> Result<Sha256Digest, serial::Error> {
-            let cbor = serial::to_value(value)?;
             Ok(bundle_hash(
-                &cbor::encode(&cbor).map_err(serial::Error::Encode)?,
+                &cbor::encode(&serial::to_value(value)?).map_err(serial::Error::Encode)?,
             ))
         }
         Ok(SectionHashes {
@@ -419,12 +350,9 @@ impl Body {
     }
 }
 
-/// SHA-256 over the governance metadata of `doc`: a JSON object with the
-/// policy's metadata, and every non-empty rule set's and rule's by ID.
-/// Field and key order is fixed, so the digest is deterministic.
+/// Deterministic SHA-256 over the governance metadata of `doc`.
 #[must_use]
 pub fn metadata_digest(doc: &PolicyDocument) -> Sha256Digest {
-    use std::collections::BTreeMap;
     #[derive(Serialize)]
     struct ExclusionMeta<'a> {
         kind: &'static str,
@@ -443,23 +371,24 @@ pub fn metadata_digest(doc: &PolicyDocument) -> Sha256Digest {
         exclusions: Vec<ExclusionMeta<'a>>,
     }
     let ex = &doc.policy.exclusions;
-    let mut exclusions = Vec::new();
-    for (kind, items) in [
+    let exclusions = [
         ("inventory", ex.inventory_exclusions.as_slice()),
         ("hash_skip", ex.hash_skip_paths.as_slice()),
         ("monitoring", ex.monitoring_exclusions.as_slice()),
-    ] {
-        for e in items {
-            if !e.owner.is_empty() || e.created_at.is_some() {
-                exclusions.push(ExclusionMeta {
-                    kind,
-                    pattern: &e.pattern,
-                    owner: &e.owner,
-                    created_at: e.created_at,
-                });
-            }
-        }
-    }
+    ]
+    .into_iter()
+    .flat_map(|(kind, items)| {
+        items
+            .iter()
+            .filter(|e| !e.owner.is_empty() || e.created_at.is_some())
+            .map(move |e| ExclusionMeta {
+                kind,
+                pattern: &e.pattern,
+                owner: &e.owner,
+                created_at: e.created_at,
+            })
+    })
+    .collect();
     let all = All {
         policy: &doc.policy.metadata,
         rule_sets: doc
@@ -477,20 +406,18 @@ pub fn metadata_digest(doc: &PolicyDocument) -> Sha256Digest {
             .collect(),
         exclusions,
     };
-    let json = serde_json::to_vec(&all).unwrap_or_default();
-    Sha256::digest(&json).into()
+    Sha256::digest(serde_json::to_vec(&all).unwrap_or_default()).into()
 }
 
 fn take_metadata(doc: &mut PolicyDocument) -> Sha256Digest {
     let digest = metadata_digest(doc);
     doc.policy.metadata = Metadata::default();
-    for e in doc
-        .policy
-        .exclusions
+    let ex = &mut doc.policy.exclusions;
+    for e in ex
         .inventory_exclusions
         .iter_mut()
-        .chain(&mut doc.policy.exclusions.hash_skip_paths)
-        .chain(&mut doc.policy.exclusions.monitoring_exclusions)
+        .chain(&mut ex.hash_skip_paths)
+        .chain(&mut ex.monitoring_exclusions)
     {
         e.owner.clear();
         e.created_at = None;
@@ -521,8 +448,6 @@ fn sort_libraries(libraries: &mut Vec<InlineLibrary>) {
     libraries.dedup_by_key(|l| (l.id, l.resolved_version));
 }
 
-/// The part of a document that decisions depend on: every name,
-/// description and display-only field cleared, and the revision 0.
 fn decision_view(doc: &PolicyDocument) -> PolicyDocument {
     let mut doc = doc.clone();
     let p = &mut doc.policy;
@@ -606,8 +531,7 @@ pub enum BundleError {
     UnsupportedSchema(SchemaVersion),
     /// The body does not read as a policy.
     Body(serial::Error),
-    /// The body is not in canonical form: for example, its rules are not
-    /// sorted, or a field holds a default the writer leaves out.
+    /// The body is not in canonical form.
     NonCanonical,
 }
 
@@ -642,18 +566,14 @@ impl fmt::Display for BundleError {
 impl std::error::Error for BundleError {}
 
 fn k(name: &'static str) -> Value {
-    // Every name used here is registered; `keys` tests that.
     Value::int(keys::id(name).unwrap_or(i64::MIN))
 }
-
 fn uuid(id: Uuid7) -> Value {
     Value::Bytes(id.as_bytes().to_vec())
 }
-
 fn triple(a: u64, b: u64, c: u64) -> Value {
     Value::Array(vec![Value::Uint(a), Value::Uint(b), Value::Uint(c)])
 }
-
 fn map(entries: Vec<(Value, Value)>) -> Result<Value, serial::Error> {
     Map::new(entries)
         .map(Value::Map)
@@ -666,8 +586,7 @@ impl Header {
             TargetScope::Group(id) => ("group", id),
             TargetScope::Device(id) => ("device", id),
         };
-        let s = self.schema_version;
-        let a = self.min_agent_version;
+        let (s, a) = (self.schema_version, self.min_agent_version);
         let mut entries = vec![
             (k("format_version"), Value::Uint(self.format_version.into())),
             (k("schema_version"), triple(s.major, s.minor, s.patch)),
@@ -690,8 +609,6 @@ impl Header {
         let Value::Map(m) = value else {
             return Err(BundleError::Shape("the header is not a map"));
         };
-        // The format version is read first, so a newer format is reported
-        // as such rather than as an unknown key.
         let format = match m.get(&k("format_version")) {
             Some(Value::Uint(v)) => *v,
             Some(_) => return Err(BundleError::Shape("`format_version` is not an integer")),
@@ -700,7 +617,9 @@ impl Header {
         if format != u64::from(FORMAT_VERSION) {
             return Err(BundleError::UnsupportedFormat(format));
         }
-        let mut h = HeaderFields::default();
+        let (mut schema_version, mut tenant, mut target) = (None, None, None);
+        let (mut policy_version, mut min_agent_version, mut generated_at, mut expires_at) =
+            (None, None, None, None);
         for (key, v) in m.into_entries() {
             let Some(id) = key.as_i64() else {
                 return Err(BundleError::Shape("a header key is not an integer"));
@@ -709,54 +628,38 @@ impl Header {
                 Some("format_version") => {}
                 Some("schema_version") => {
                     let [a, b, c] = ints(v, "schema_version")?;
-                    h.schema_version = Some(SchemaVersion::new(a, b, c));
+                    schema_version = Some(SchemaVersion::new(a, b, c));
                 }
-                Some("tenant") => h.tenant = Some(read_uuid(v, "tenant")?),
-                Some("target") => h.target = Some(read_target(v)?),
-                Some("policy_version") => h.policy_version = Some(uint(v, "policy_version")?),
+                Some("tenant") => tenant = Some(read_uuid(v, "tenant")?),
+                Some("target") => target = Some(read_target(v)?),
+                Some("policy_version") => policy_version = Some(uint(v, "policy_version")?),
                 Some("min_agent_version") => {
                     let [a, b, c] = ints(v, "min_agent_version")?;
-                    let n = |x: u64| {
+                    let n = |x| {
                         u32::try_from(x).map_err(|_| BundleError::Overflow("min_agent_version"))
                     };
-                    h.min_agent_version = Some(AgentVersion::new(n(a)?, n(b)?, n(c)?));
+                    min_agent_version = Some(AgentVersion::new(n(a)?, n(b)?, n(c)?));
                 }
-                Some("generated_at") => h.generated_at = Some(int(&v, "generated_at")?),
-                Some("expires_at") => h.expires_at = Some(int(&v, "expires_at")?),
+                Some("generated_at") => generated_at = Some(int(&v, "generated_at")?),
+                Some("expires_at") => expires_at = Some(int(&v, "expires_at")?),
                 _ if id < 0 => {}
                 _ => return Err(BundleError::UnknownCriticalKey(id)),
             }
         }
         Ok(Self {
             format_version: FORMAT_VERSION,
-            schema_version: h
-                .schema_version
-                .ok_or(BundleError::Missing("schema_version"))?,
+            schema_version: schema_version.ok_or(BundleError::Missing("schema_version"))?,
             target: Target {
-                tenant: h.tenant.ok_or(BundleError::Missing("tenant"))?,
-                scope: h.target.ok_or(BundleError::Missing("target"))?,
+                tenant: tenant.ok_or(BundleError::Missing("tenant"))?,
+                scope: target.ok_or(BundleError::Missing("target"))?,
             },
-            policy_version: h
-                .policy_version
-                .ok_or(BundleError::Missing("policy_version"))?,
-            min_agent_version: h
-                .min_agent_version
+            policy_version: policy_version.ok_or(BundleError::Missing("policy_version"))?,
+            min_agent_version: min_agent_version
                 .ok_or(BundleError::Missing("min_agent_version"))?,
-            generated_at: h.generated_at.ok_or(BundleError::Missing("generated_at"))?,
-            expires_at: h.expires_at,
+            generated_at: generated_at.ok_or(BundleError::Missing("generated_at"))?,
+            expires_at,
         })
     }
-}
-
-#[derive(Default)]
-struct HeaderFields {
-    schema_version: Option<SchemaVersion>,
-    tenant: Option<Uuid7>,
-    target: Option<TargetScope>,
-    policy_version: Option<u64>,
-    min_agent_version: Option<AgentVersion>,
-    generated_at: Option<i64>,
-    expires_at: Option<i64>,
 }
 
 fn uint(v: Value, field: &'static str) -> Result<u64, BundleError> {
@@ -816,9 +719,6 @@ fn read_target(v: Value) -> Result<TargetScope, BundleError> {
     }
 }
 
-/// Whether `written` is `read` with only ignorable map entries (negative
-/// keys) removed: what a reader that drops fields it does not know gives
-/// back. Everything else must be identical.
 fn same_but_dropped(read: &Value, written: &Value) -> bool {
     match (read, written) {
         (Value::Map(r), Value::Map(w)) => {
@@ -844,8 +744,6 @@ fn same_but_dropped(read: &Value, written: &Value) -> bool {
     }
 }
 
-/// Splits `bytes` into the header item and the rest, checking only the
-/// outer array and the size.
 fn split(bytes: &[u8], limits: &BundleLimits) -> Result<(), BundleError> {
     if bytes.len() > limits.max_bytes {
         return Err(BundleError::TooLarge {
@@ -853,27 +751,15 @@ fn split(bytes: &[u8], limits: &BundleLimits) -> Result<(), BundleError> {
             limit: limits.max_bytes,
         });
     }
-    // `[header, body]`: an array of two items, 0x82.
     match bytes.first() {
         Some(0x82) => Ok(()),
         _ => Err(BundleError::Shape("not an array of a header and a body")),
     }
 }
 
-/// The most data items a header can have, with room for ignorable fields.
 const HEADER_ITEMS: usize = 256;
 
-/// Reads only the header of a bundle. The body is not read or checked, so
-/// this is cheap on a large bundle, and safe on untrusted input: the
-/// header is canonical CBOR and bounded to a few hundred items.
-///
-/// `palisade-proto` calls this for the envelope checks (#225), and
-/// [`PolicyBundle::decode`] after the signature verifies.
-///
-/// # Errors
-///
-/// [`BundleError`] if the bytes are over the size limit, do not start with
-/// a canonical header, or the header is for another format.
+/// Reads only the bundle header, bounded to a small item count, without decoding the body.
 pub fn decode_header(bytes: &[u8], limits: &BundleLimits) -> Result<Header, BundleError> {
     split(bytes, limits)?;
     let cbor_limits = Limits {
@@ -895,29 +781,16 @@ impl PolicyBundle {
         Self { header, body }
     }
 
-    /// The canonical bytes.
-    ///
-    /// # Errors
-    ///
-    /// [`serial::Error`] if the body holds a name with no registered key,
-    /// which the key registry tests rule out.
+    /// Encodes the bundle as canonical CBOR bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>, serial::Error> {
-        let value = Value::Array(vec![self.header.to_value()?, self.body.to_value()?]);
-        cbor::encode(&value).map_err(serial::Error::Encode)
+        cbor::encode(&Value::Array(vec![
+            self.header.to_value()?,
+            self.body.to_value()?,
+        ]))
+        .map_err(serial::Error::Encode)
     }
 
-    /// Reads a bundle, strictly: the CBOR must be canonical, the format
-    /// and schema supported, every critical key known, and the body in
-    /// canonical form, so that the bytes are exactly what
-    /// [`to_bytes`](Self::to_bytes) writes for the result (apart from
-    /// ignorable fields this reader does not know, which it drops).
-    ///
-    /// This does not check `min_agent_version`, and it does not verify a
-    /// signature: verification comes first (#225).
-    ///
-    /// # Errors
-    ///
-    /// [`BundleError`] for anything else.
+    /// Decodes a bundle strictly, enforcing canonical CBOR, supported format/schema, and canonical body form.
     pub fn decode(bytes: &[u8], limits: &BundleLimits) -> Result<Self, BundleError> {
         split(bytes, limits)?;
         let cbor_limits = Limits {
@@ -925,16 +798,14 @@ impl PolicyBundle {
             max_items: limits.max_items,
             ..Limits::DEFAULT
         };
-        let value = cbor::decode_with_limits(bytes, &cbor_limits).map_err(BundleError::Cbor)?;
-        let Value::Array(mut items) = value else {
+        let Value::Array(items) =
+            cbor::decode_with_limits(bytes, &cbor_limits).map_err(BundleError::Cbor)?
+        else {
             return Err(BundleError::Shape("not an array"));
         };
-        let body_value = items
-            .pop()
-            .ok_or(BundleError::Shape("not an array of a header and a body"))?;
-        let header_value = items
-            .pop()
-            .ok_or(BundleError::Shape("not an array of a header and a body"))?;
+        let [header_value, body_value]: [Value; 2] = items
+            .try_into()
+            .map_err(|_| BundleError::Shape("not an array of a header and a body"))?;
         let header = Header::from_value(header_value.clone())?;
         if !header.schema_version.is_readable_by(crate::schema::CURRENT) {
             return Err(BundleError::UnsupportedSchema(header.schema_version));
@@ -943,8 +814,6 @@ impl PolicyBundle {
             serial::Error::UnknownCriticalKey(id) => BundleError::UnknownCriticalKey(id),
             e => BundleError::Body(e),
         })?;
-        // The canonical form of what was read must be what was read, apart
-        // from unknown ignorable entries.
         sort_document(&mut body.document);
         sort_libraries(&mut body.libraries);
         body.source_revisions.normalise();
@@ -957,14 +826,7 @@ impl PolicyBundle {
         Ok(Self { header, body })
     }
 
-    /// Validates the body as a policy (#30): decoding checks the encoding
-    /// and the model's shape, not the rules validation applies. A loader
-    /// calls this after [`decode`](Self::decode) and before it evaluates
-    /// anything.
-    ///
-    /// # Errors
-    ///
-    /// Every finding of [`PolicyDocument::validate`].
+    /// Validates the decoded body as a policy (#30).
     pub fn validate(
         &self,
     ) -> Result<crate::validate::ValidatedPolicy, Vec<crate::validate::ValidationError>> {
@@ -972,41 +834,19 @@ impl PolicyBundle {
     }
 
     /// SHA-256 of the canonical bytes ([`bundle_hash`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`to_bytes`](Self::to_bytes).
     pub fn bundle_hash(&self) -> Result<Sha256Digest, serial::Error> {
         self.to_bytes().map(|b| bundle_hash(&b))
     }
 
-    /// SHA-256 over the decision-relevant part of the body: the policy
-    /// without its names, descriptions, display-only rule set fields and
-    /// revision, and the inlined libraries. The header, the source
-    /// revisions and the metadata digest are left out, so a text-only
-    /// edit, a new `policy_version` or a new `generated_at` keeps it. It is
-    /// meant as the policy part of the decision cache key (#42).
-    ///
-    /// A cache keyed by it must not hand back a stored [`Decision`] as is:
-    /// a decision names the policy revision it was made under
-    /// ([`RuleRef::policy_revision`]), and rule names and display IDs, which
-    /// this hash leaves out. Re-stamp the revision (and anything else taken
-    /// from the current policy) when serving a cached decision, or key the
-    /// cache by the bundle hash instead. The engine's cache (#293) keys by
-    /// the snapshot generation today, which changes on every swap, so it is
-    /// not affected.
-    ///
-    /// [`Decision`]: crate::decision::Decision
-    /// [`RuleRef::policy_revision`]: crate::decision::RuleRef::policy_revision
-    ///
-    /// # Errors
-    ///
-    /// As [`to_bytes`](Self::to_bytes).
+    /// SHA-256 over the decision-relevant part of the body (for decision cache keys).
     pub fn decision_hash(&self) -> Result<Sha256Digest, serial::Error> {
         let doc = serial::to_value(&decision_view(&self.body.document))?;
         let libraries = serial::to_value(&self.body.libraries)?;
-        let value = map(vec![(k("document"), doc), (k("libraries"), libraries)])?;
-        let bytes = cbor::encode(&value).map_err(serial::Error::Encode)?;
+        let bytes = cbor::encode(&map(vec![
+            (k("document"), doc),
+            (k("libraries"), libraries),
+        ])?)
+        .map_err(serial::Error::Encode)?;
         Ok(Sha256::digest(&bytes).into())
     }
 }

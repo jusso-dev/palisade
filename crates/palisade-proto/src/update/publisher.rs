@@ -1,13 +1,6 @@
 //! Authenticode publisher SPKI pin verification for release packages (#226).
-//!
-//! Both `pal verify` and the endpoint agent's self-update path call this module
-//! to confirm that a release package (MSI installer or PE binary) carries a
-//! cryptographically valid Authenticode signature whose verified certificate
-//! chain matches a pinned publisher SPKI SHA-256 (leaf or intermediate).
 
 #![forbid(unsafe_code)]
-
-use std::fmt;
 
 use palisade_fileid::authenticode::{
     SignatureReport, SignatureStatus, TrustConfig, VerifyOptions, build_chain, verify_pe,
@@ -51,8 +44,7 @@ pub struct VerifiedPublisher {
     pub subject: String,
 }
 
-/// Extracted leaf and intermediate SPKI SHA-256 digests from a cryptographically
-/// valid Authenticode signature.
+/// Extracted leaf and intermediate SPKI SHA-256 digests from a cryptographically valid Authenticode signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtractedPublisherSpkis {
     /// The leaf signer certificate's SPKI SHA-256.
@@ -78,8 +70,7 @@ pub enum PublisherPinError {
     InvalidSignature,
     /// The embedded signer certificate chain could not be parsed or built.
     InvalidChain,
-    /// The Authenticode signature verified, but neither its leaf nor any
-    /// verified intermediate certificate matched a pinned publisher SPKI.
+    /// The Authenticode signature verified, but neither its leaf nor any verified intermediate certificate matched a pinned publisher SPKI.
     PinMismatch {
         /// The observed leaf certificate SPKI SHA-256.
         leaf_spki_sha256: Sha256Hex,
@@ -88,34 +79,15 @@ pub enum PublisherPinError {
     },
 }
 
-impl fmt::Display for PublisherPinError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoPinsConfigured => {
-                f.write_str("no Authenticode publisher SPKI pins are configured")
-            }
-            Self::UnsupportedPackage => {
-                f.write_str("package is neither a Windows Installer MSI nor a PE executable")
-            }
-            Self::InvalidPackage => f.write_str("package container failed integrity parsing"),
-            Self::Unsigned => f.write_str("package carries no Authenticode signature"),
-            Self::InvalidSignature => {
-                f.write_str("package Authenticode signature failed cryptographic verification")
-            }
-            Self::InvalidChain => {
-                f.write_str("package Authenticode certificate chain could not be verified")
-            }
-            Self::PinMismatch {
-                leaf_spki_sha256, ..
-            } => write!(
-                f,
-                "Authenticode publisher SPKI {leaf_spki_sha256} does not match any pinned leaf or intermediate SPKI"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PublisherPinError {}
+crate::impl_display_error!(PublisherPinError {
+    Self::NoPinsConfigured => "no Authenticode publisher SPKI pins are configured",
+    Self::UnsupportedPackage => "package is neither a Windows Installer MSI nor a PE executable",
+    Self::InvalidPackage => "package container failed integrity parsing",
+    Self::Unsigned => "package carries no Authenticode signature",
+    Self::InvalidSignature => "package Authenticode signature failed cryptographic verification",
+    Self::InvalidChain => "package Authenticode certificate chain could not be verified",
+    Self::PinMismatch { leaf_spki_sha256, .. } => "Authenticode publisher SPKI {leaf_spki_sha256} does not match any pinned leaf or intermediate SPKI",
+});
 
 fn signature_report(package_bytes: &[u8]) -> Result<SignatureReport, PublisherPinError> {
     match parse_installer(package_bytes) {
@@ -126,14 +98,7 @@ fn signature_report(package_bytes: &[u8]) -> Result<SignatureReport, PublisherPi
     }
 }
 
-/// Verifies the cryptographic Authenticode signature on `package_bytes` (MSI or
-/// PE) and returns its leaf and verified intermediate certificate SPKI SHA-256
-/// digests.
-///
-/// # Errors
-///
-/// Returns [`PublisherPinError`] if the package cannot be parsed, is unsigned,
-/// has an invalid Authenticode signature, or has an unparseable signer chain.
+/// Verifies the cryptographic Authenticode signature on `package_bytes` (MSI or PE) and returns its leaf and verified intermediate certificate SPKI SHA-256 digests.
 pub fn extract_authenticode_spkis(
     package_bytes: &[u8],
 ) -> Result<ExtractedPublisherSpkis, PublisherPinError> {
@@ -173,18 +138,7 @@ pub fn extract_authenticode_spkis(
     })
 }
 
-/// Verifies that `package_bytes` (MSI or PE) carries a cryptographically valid
-/// Authenticode signature whose leaf or verified intermediate certificate SPKI
-/// SHA-256 is in `pins`.
-///
-/// Self-signed root certificates are intentionally excluded from intermediate
-/// matching so pinning cannot accidentally trust every publisher under a broad
-/// root CA.
-///
-/// # Errors
-///
-/// Returns [`PublisherPinError`] if `pins` is empty, the signature is missing
-/// or invalid, or neither the leaf nor any verified intermediate matches.
+/// Verifies that `package_bytes` (MSI or PE) carries a cryptographically valid Authenticode signature whose leaf or verified intermediate certificate SPKI SHA-256 is in `pins`.
 pub fn verify_authenticode_publisher_pins(
     package_bytes: &[u8],
     pins: &[Sha256Hex],

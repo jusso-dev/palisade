@@ -1,22 +1,4 @@
-//! Implicit baseline on enforce: visible, time-bounded device-local allows
-//! (#69).
-//!
-//! When a device transitions into [`Mode::Enforce`](crate::model::Mode::Enforce)
-//! under a policy with
-//! [`ImplicitBaselineOnEnforce::ExistingAtInstall`] or
-//! [`ImplicitBaselineOnEnforce::SeenDuringLearning`], eligible files become
-//! device-local allows pinned by SHA-256.
-//!
-//! Every device-local allow is:
-//! - **Visible** (`visible: true`, never hidden from administrators or users);
-//! - **Time-bounded** with an explicit `expires_at` and `review_by` timestamp;
-//! - **Enumerable** for the exception register
-//!   ([`DeviceLocalAllowStore::exception_register`]).
-//!
-//! **Fail closed (ADR 0018).** Looking up an active allow requires trusted
-//! time (`now = Some(t)`) with `created_at <= t < expires_at`. Without trusted
-//! time, or once `t >= expires_at`, the allow is inactive. Mandatory blocklists
-//! and explicit deny rules always take precedence over device-local allows.
+//! Implicit baseline on enforce: visible, time-bounded device-local allows (#69).
 
 use std::collections::BTreeSet;
 
@@ -24,13 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::ImplicitBaselineOnEnforce;
 
-/// Default lifetime (and review horizon) for device-local allows created by
-/// `implicit_baseline_on_enforce`, in days (90 days, #69).
+/// Default lifetime (and review horizon) for implicit device-local allows, in days (90 days, #69).
 pub const DEFAULT_LOCAL_ALLOW_REVIEW_DAYS: u32 = 90;
-
 /// Minimum lifetime for a device-local allow, in seconds (1 day).
 pub const MIN_LOCAL_ALLOW_TTL_SECS: i64 = 86_400;
-
 /// Maximum lifetime for a device-local allow, in seconds (365 days).
 pub const MAX_LOCAL_ALLOW_TTL_SECS: i64 = 365 * 86_400;
 
@@ -38,8 +17,7 @@ pub const MAX_LOCAL_ALLOW_TTL_SECS: i64 = 365 * 86_400;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalAllowOrigin {
-    /// File was present at the initial baseline inventory scan (#60) and
-    /// remained unchanged up to enforcement.
+    /// File was present at the initial baseline inventory scan (#60) and remained unchanged.
     ExistingAtInstall,
     /// File was observed and learned during the learning window.
     SeenDuringLearning,
@@ -56,8 +34,7 @@ impl LocalAllowOrigin {
     }
 }
 
-/// One candidate file eligible to become a device-local allow when
-/// transitioning to `enforce`.
+/// One candidate file eligible to become a device-local allow when transitioning to `enforce`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BaselineCandidate {
     /// Content SHA-256 hex digest (64 ASCII hex characters).
@@ -70,8 +47,7 @@ pub struct BaselineCandidate {
     pub unchanged: bool,
 }
 
-/// A visible, time-bounded device-local allow created on transition to
-/// `enforce` (#69).
+/// A visible, time-bounded device-local allow created on transition to `enforce` (#69).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceLocalAllow {
@@ -96,36 +72,25 @@ pub struct DeviceLocalAllow {
 }
 
 impl DeviceLocalAllow {
-    /// Whether this allow is active at trusted time `now`. Returns `false`
-    /// without trusted time (ADR 0018) or at/after `expires_at`.
+    /// Whether this allow is active at trusted time `now` (fails closed when `now` is `None`).
     #[must_use]
     pub const fn is_active(&self, now: Option<i64>) -> bool {
-        match now {
-            Some(t) => t >= self.created_at && t < self.expires_at,
-            None => false,
-        }
+        matches!(now, Some(t) if t >= self.created_at && t < self.expires_at)
     }
 
     /// Whether this allow has expired at trusted time `now`.
     #[must_use]
     pub const fn is_expired(&self, now: Option<i64>) -> bool {
-        match now {
-            Some(t) => t >= self.expires_at,
-            None => false,
-        }
+        matches!(now, Some(t) if t >= self.expires_at)
     }
 
     /// Whether this allow has reached or passed its review date at `now`.
     #[must_use]
     pub const fn is_review_due(&self, now: Option<i64>) -> bool {
-        match now {
-            Some(t) => t >= self.review_by,
-            None => false,
-        }
+        matches!(now, Some(t) if t >= self.review_by)
     }
 
-    /// Projects this allow into an [`ExceptionRegisterEntry`] for audit and
-    /// governance enumeration.
+    /// Projects this allow into an [`ExceptionRegisterEntry`] for audit and governance enumeration.
     #[must_use]
     pub fn to_exception_entry(&self, now: Option<i64>) -> ExceptionRegisterEntry {
         ExceptionRegisterEntry {
@@ -190,17 +155,7 @@ impl DeviceLocalAllowStore {
         }
     }
 
-    /// Materialises device-local allows for a transition into `enforce` under
-    /// `setting`.
-    ///
-    /// - [`ImplicitBaselineOnEnforce::None`]: creates nothing.
-    /// - [`ImplicitBaselineOnEnforce::ExistingAtInstall`]: promotes only
-    ///   candidates with `existing_at_install == true` and `unchanged == true`
-    ///   and a valid SHA-256 digest.
-    /// - [`ImplicitBaselineOnEnforce::SeenDuringLearning`]: promotes learned
-    ///   candidates with a valid SHA-256 digest.
-    ///
-    /// Returns the number of newly added device-local allows.
+    /// Materialises device-local allows for a transition into `enforce` under `setting`; returns count added.
     pub fn materialize_on_enforce(
         &mut self,
         setting: ImplicitBaselineOnEnforce,
@@ -228,8 +183,6 @@ impl DeviceLocalAllowStore {
             .unwrap_or(default_ttl)
             .clamp(MIN_LOCAL_ALLOW_TTL_SECS, MAX_LOCAL_ALLOW_TTL_SECS);
         let expires_at = now.saturating_add(ttl);
-        // Schedule review at two-thirds of the lifetime (at least 1 day before
-        // expiry when ttl > 1 day) so operators have notice before expiry.
         let review_offset = if ttl > MIN_LOCAL_ALLOW_TTL_SECS {
             (ttl / 3).saturating_mul(2).max(MIN_LOCAL_ALLOW_TTL_SECS)
         } else {
@@ -242,12 +195,10 @@ impl DeviceLocalAllowStore {
         let mut added = 0usize;
 
         for c in candidates {
-            if origin == LocalAllowOrigin::ExistingAtInstall
-                && (!c.existing_at_install || !c.unchanged)
+            if (origin == LocalAllowOrigin::ExistingAtInstall
+                && (!c.existing_at_install || !c.unchanged))
+                || !is_valid_sha256(&c.sha256)
             {
-                continue;
-            }
-            if !is_valid_sha256(&c.sha256) {
                 continue;
             }
             let sha256 = c.sha256.to_ascii_lowercase();
@@ -270,8 +221,7 @@ impl DeviceLocalAllowStore {
         added
     }
 
-    /// Returns the matching active device-local allow for `sha256` at trusted
-    /// time `now`, or `None` if absent, expired, or trusted time is missing.
+    /// Returns the matching active device-local allow for `sha256` at trusted time `now`.
     #[must_use]
     pub fn active_allow(&self, sha256: &str, now: Option<i64>) -> Option<&DeviceLocalAllow> {
         let target = sha256.to_ascii_lowercase();
@@ -280,8 +230,7 @@ impl DeviceLocalAllowStore {
             .find(|e| e.sha256 == target && e.is_active(now))
     }
 
-    /// All stored device-local allows (both active and expired), visible for
-    /// inspection.
+    /// All stored device-local allows (both active and expired), visible for inspection.
     #[must_use]
     pub fn all(&self) -> &[DeviceLocalAllow] {
         &self.entries
@@ -293,8 +242,7 @@ impl DeviceLocalAllowStore {
         self.entries.iter().filter(|e| e.is_active(now)).collect()
     }
 
-    /// Enumerates every device-local allow as an [`ExceptionRegisterEntry`]
-    /// for the exception register.
+    /// Enumerates every device-local allow as an [`ExceptionRegisterEntry`].
     #[must_use]
     pub fn exception_register(&self, now: Option<i64>) -> Vec<ExceptionRegisterEntry> {
         self.entries
@@ -303,8 +251,7 @@ impl DeviceLocalAllowStore {
             .collect()
     }
 
-    /// Removes entries that have expired at trusted time `now` and returns
-    /// how many were removed.
+    /// Removes entries expired at trusted time `now` and returns how many were removed.
     pub fn prune_expired(&mut self, now: i64) -> usize {
         let before = self.entries.len();
         self.entries.retain(|e| !e.is_expired(Some(now)));
@@ -336,98 +283,100 @@ mod tests {
         format!("{byte:02x}").repeat(32)
     }
 
+    fn cand(
+        sha256: String,
+        path: &str,
+        existing_at_install: bool,
+        unchanged: bool,
+    ) -> BaselineCandidate {
+        BaselineCandidate {
+            sha256,
+            path: path.to_owned(),
+            existing_at_install,
+            unchanged,
+        }
+    }
+
     #[test]
     fn none_creates_no_local_allows() {
         let mut store = DeviceLocalAllowStore::new();
-        let existing = vec![BaselineCandidate {
-            sha256: sha(1),
-            path: r"C:\Program Files\App\app.exe".to_owned(),
-            existing_at_install: true,
-            unchanged: true,
-        }];
-        let added = store.materialize_on_enforce(
-            ImplicitBaselineOnEnforce::None,
-            &existing,
-            &existing,
-            10_000,
-            1,
-            None,
+        let existing = [cand(sha(1), r"C:\Program Files\App\app.exe", true, true)];
+        assert_eq!(
+            store.materialize_on_enforce(
+                ImplicitBaselineOnEnforce::None,
+                &existing,
+                &existing,
+                10_000,
+                1,
+                None
+            ),
+            0
         );
-        assert_eq!(added, 0);
-        assert!(store.is_empty());
-        assert!(store.exception_register(Some(10_000)).is_empty());
+        assert!(store.is_empty() && store.exception_register(Some(10_000)).is_empty());
     }
 
     #[test]
     fn existing_at_install_keeps_only_unchanged_initial_scan_files_with_expiry_and_visibility() {
         let mut store = DeviceLocalAllowStore::new();
-        let candidates = vec![
-            BaselineCandidate {
-                sha256: sha(1).to_uppercase(),
-                path: r"C:\Program Files\App\unchanged.exe".to_owned(),
-                existing_at_install: true,
-                unchanged: true,
-            },
-            BaselineCandidate {
-                sha256: sha(2),
-                path: r"C:\Program Files\App\modified.exe".to_owned(),
-                existing_at_install: true,
-                unchanged: false,
-            },
-            BaselineCandidate {
-                sha256: sha(3),
-                path: r"C:\Program Files\App\added_later.exe".to_owned(),
-                existing_at_install: false,
-                unchanged: true,
-            },
-            BaselineCandidate {
-                sha256: "not-a-hash".to_owned(),
-                path: r"C:\Program Files\App\bad.exe".to_owned(),
-                existing_at_install: true,
-                unchanged: true,
-            },
+        let candidates = [
+            cand(
+                sha(1).to_uppercase(),
+                r"C:\Program Files\App\unchanged.exe",
+                true,
+                true,
+            ),
+            cand(sha(2), r"C:\Program Files\App\modified.exe", true, false),
+            cand(sha(3), r"C:\Program Files\App\added_later.exe", false, true),
+            cand(
+                "not-a-hash".to_owned(),
+                r"C:\Program Files\App\bad.exe",
+                true,
+                true,
+            ),
         ];
-
-        let now = 1_700_000_000i64;
-        let ttl = 30 * 86_400;
-        let added = store.materialize_on_enforce(
-            ImplicitBaselineOnEnforce::ExistingAtInstall,
-            &candidates,
-            &[],
-            now,
-            4,
-            Some(ttl),
+        let (now, ttl) = (1_700_000_000i64, 30 * 86_400);
+        assert_eq!(
+            store.materialize_on_enforce(
+                ImplicitBaselineOnEnforce::ExistingAtInstall,
+                &candidates,
+                &[],
+                now,
+                4,
+                Some(ttl)
+            ),
+            1
         );
-        assert_eq!(added, 1);
         assert_eq!(store.len(), 1);
 
-        // Active with trusted time; inactive without trusted time (fail closed).
-        let allow = store.active_allow(&sha(1), Some(now)).unwrap();
-        assert!(allow.visible);
-        assert_eq!(allow.origin, LocalAllowOrigin::ExistingAtInstall);
-        assert_eq!(allow.expires_at, now + ttl);
-        assert!(allow.review_by > now && allow.review_by <= allow.expires_at);
-        assert_eq!(allow.policy_version, 4);
+        let allow = store.active_allow(&sha(1), Some(now)).unwrap().clone();
+        assert!(allow.visible && allow.review_by > now && allow.review_by <= allow.expires_at);
+        assert_eq!(
+            (allow.origin, allow.expires_at, allow.policy_version),
+            (LocalAllowOrigin::ExistingAtInstall, now + ttl, 4)
+        );
         assert!(store.active_allow(&sha(1), None).is_none());
-        assert!(store.active_allow(&sha(2), Some(now)).is_none());
-        assert!(store.active_allow(&sha(3), Some(now)).is_none());
+        assert!(
+            store.active_allow(&sha(2), Some(now)).is_none()
+                && store.active_allow(&sha(3), Some(now)).is_none()
+        );
 
-        // Exception register visibility before review, at review, and after expiry.
-        let reg_now = store.exception_register(Some(now));
-        assert_eq!(reg_now.len(), 1);
-        assert!(reg_now[0].visible);
-        assert!(reg_now[0].active);
-        assert!(!reg_now[0].review_due);
-        assert!(!reg_now[0].expired);
-
-        let reg_review = store.exception_register(Some(allow.review_by));
-        assert!(reg_review[0].active);
-        assert!(reg_review[0].review_due);
-        assert!(!reg_review[0].expired);
-
-        let reg_expired = store.exception_register(Some(allow.expires_at));
-        assert!(!reg_expired[0].active);
-        assert!(reg_expired[0].expired);
+        for (at, active, review_due, expired) in [
+            (now, true, false, false),
+            (allow.review_by, true, true, false),
+            (allow.expires_at, false, true, true),
+        ] {
+            let reg = store.exception_register(Some(at));
+            assert_eq!(
+                (
+                    reg.len(),
+                    reg[0].visible,
+                    reg[0].active,
+                    reg[0].review_due,
+                    reg[0].expired
+                ),
+                (1, true, active, review_due, expired)
+            );
+        }
         assert!(
             store
                 .active_allow(&sha(1), Some(allow.expires_at))
@@ -440,38 +389,36 @@ mod tests {
     #[test]
     fn seen_during_learning_materialises_learned_files_only() {
         let mut store = DeviceLocalAllowStore::new();
-        let learned = vec![
-            BaselineCandidate {
-                sha256: sha(10),
-                path: r"C:\Program Files\Vendor\tool.exe".to_owned(),
-                existing_at_install: false,
-                unchanged: true,
-            },
-            // Duplicate hash should deduplicate.
-            BaselineCandidate {
-                sha256: sha(10),
-                path: r"C:\Program Files\Vendor\tool-copy.exe".to_owned(),
-                existing_at_install: false,
-                unchanged: true,
-            },
+        let learned = [
+            cand(sha(10), r"C:\Program Files\Vendor\tool.exe", false, true),
+            cand(
+                sha(10),
+                r"C:\Program Files\Vendor\tool-copy.exe",
+                false,
+                true,
+            ),
         ];
         let now = 2_000_000_000i64;
-        let added = store.materialize_on_enforce(
-            ImplicitBaselineOnEnforce::SeenDuringLearning,
-            &[],
-            &learned,
-            now,
-            9,
-            None,
+        assert_eq!(
+            store.materialize_on_enforce(
+                ImplicitBaselineOnEnforce::SeenDuringLearning,
+                &[],
+                &learned,
+                now,
+                9,
+                None
+            ),
+            1
         );
-        assert_eq!(added, 1);
         let reg = store.exception_register(Some(now));
         assert_eq!(reg.len(), 1);
-        assert_eq!(reg[0].origin, LocalAllowOrigin::SeenDuringLearning);
         assert_eq!(
-            reg[0].expires_at,
-            now + i64::from(DEFAULT_LOCAL_ALLOW_REVIEW_DAYS) * 86_400
+            (reg[0].origin, reg[0].expires_at, reg[0].visible),
+            (
+                LocalAllowOrigin::SeenDuringLearning,
+                now + i64::from(DEFAULT_LOCAL_ALLOW_REVIEW_DAYS) * 86_400,
+                true
+            )
         );
-        assert!(reg[0].visible);
     }
 }

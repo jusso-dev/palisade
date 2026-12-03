@@ -1,45 +1,9 @@
-//! Scoped learning and location heuristics (#70): which learning
-//! candidates are learned, how, and which go to the not-learned queue.
+//! Scoped learning and location heuristics (#70): decides whether a learning
+//! candidate is in scope, how it may be learned (`path`/`publisher`/`hash` vs
+//! `hash`/`publisher` only), or why it goes to the not-learned queue.
 //!
-//! A learning candidate is an object that only the implicit deny would
-//! block while the device is in `learning` mode
-//! ([`Decision::learning_candidate`](crate::decision::Decision::learning_candidate)).
-//! [`CompiledScope`] compiles a policy's [`LearningScope`] and decides
-//! each candidate in two steps:
-//!
-//! 1. **Scope** ([`CompiledScope::in_scope`]): the filters the admin set
-//!    (paths, process trees, users, object types, signed only). A
-//!    candidate outside them is ignored: neither learned nor queued.
-//! 2. **Location** ([`location`]): where the file is decides whether it
-//!    can be learned at all, and how.
-//!
-//! # Location rules
-//!
-//! The location classes come from the stage-6 classifier
-//! ([`crate::unknown::location::classify`]), which is three-valued: a
-//! missing fact makes a class unknown, never absent. The rules, in order:
-//!
-//! | Where | Result |
-//! |---|---|
-//! | a removable, optical or network volume, an alternate data stream, a temporary folder, a user's profile (except per-user program folders), a drive root, or an `extra_denied` pattern | not learned: `denied_location` |
-//! | the Windows or program-files folders, on a fixed volume, where no standard user can write | learned; a path rule is allowed |
-//! | the Windows or program-files folders where users can write, or where that is not known | learned as hash or publisher only |
-//! | a per-user program folder (`%LOCALAPPDATA%\Programs`) | learned as hash or publisher only |
-//! | anywhere else on a fixed volume, with every class known | learned as hash or publisher only |
-//! | anything a missing fact leaves open | not learned: `unknown_location` |
-//!
-//! **A path rule is never learned where a standard user can write, or might
-//! (ADR 0018, ISM-1392).** A file learned as hash or publisher only that has
-//! neither a SHA-256 nor a verified signature is `no_identity`, not learned.
-//!
-//! # Triggers
-//!
-//! A scope with triggers learns nothing until one fires
-//! ([`CompiledScope::fires`]), and then for `post_trigger_secs`
-//! ([`TriggerState`]). Times are trusted time, as for the time box (#69):
-//! without it a trigger neither fires nor keeps learning open.
-//!
-//! Everything here is pure: the agent supplies the facts and the time.
+//! Never learns path rules where standard users can or might write (ADR 0018,
+//! ISM-1392); triggers open learning windows at trusted time (#69).
 
 use std::collections::BTreeSet;
 
@@ -55,61 +19,54 @@ use crate::model::{
 use crate::ops::{CompiledCriterion, EvalContext, Tri};
 use crate::unknown::location::{Hints, classify_with};
 
+/// Masquerade score at or above which learning refuses to learn an item (#55, #69).
+pub const MASQUERADE_THRESHOLD: u8 = 50;
+
+macro_rules! impl_as_str {
+    ($ty:ty, $doc:literal, { $($pat:pat => $val:expr),+ $(,)? }) => {
+        impl $ty {
+            #[doc = $doc]
+            #[must_use]
+            pub const fn as_str(self) -> &'static str { match self { $($pat => $val),+ } }
+        }
+    };
+}
+
 /// How a learned file may be allowed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LearnAs {
-    /// By path, publisher or hash: the location is one standard users
-    /// cannot write.
+    /// By path, publisher, or hash (admin-only location).
     PathPublisherOrHash,
     /// By hash or publisher only, never by path.
     HashOrPublisher,
 }
 
-impl LearnAs {
-    /// The stable `snake_case` name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::PathPublisherOrHash => "path_publisher_or_hash",
-            Self::HashOrPublisher => "hash_or_publisher",
-        }
-    }
-}
+impl_as_str!(LearnAs, "The stable `snake_case` name.", {
+    Self::PathPublisherOrHash => "path_publisher_or_hash",
+    Self::HashOrPublisher => "hash_or_publisher",
+});
 
-/// Masquerade score at or above which learning refuses to learn an item or
-/// anything spawned/loaded by that process (#55, #69). Matches
-/// `palisade_fileid::identity::MASQUERADE_THRESHOLD`.
-pub const MASQUERADE_THRESHOLD: u8 = 50;
-
-/// Why a candidate in scope was not learned: it goes to the not-learned
-/// queue for an explicit decision.
+/// Why an in-scope candidate was sent to the not-learned queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotLearnedReason {
-    /// A location that is never learned (see the module docs).
+    /// A location that is never learned.
     DeniedLocation,
     /// A missing fact leaves the location open.
     UnknownLocation,
-    /// It could only be learned by hash or publisher, and has neither.
+    /// Could only be learned by hash or publisher, and has neither.
     NoIdentity,
-    /// The file or its process has a masquerade score at or above
-    /// [`MASQUERADE_THRESHOLD`] (#55, #69).
+    /// Masquerade score is at or above [`MASQUERADE_THRESHOLD`] (#55, #69).
     Masquerade,
 }
 
-impl NotLearnedReason {
-    /// The stable `snake_case` name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DeniedLocation => "denied_location",
-            Self::UnknownLocation => "unknown_location",
-            Self::NoIdentity => "no_identity",
-            Self::Masquerade => "masquerade",
-        }
-    }
-}
+impl_as_str!(NotLearnedReason, "The stable `snake_case` name.", {
+    Self::DeniedLocation => "denied_location",
+    Self::UnknownLocation => "unknown_location",
+    Self::NoIdentity => "no_identity",
+    Self::Masquerade => "masquerade",
+});
 
 /// Where a file is, for learning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -117,7 +74,7 @@ impl NotLearnedReason {
 pub enum Location {
     /// The Windows or program-files folders, admin-only.
     Protected,
-    /// The Windows or program-files folders, but users can or might write.
+    /// The Windows or program-files folders, where users can or might write.
     ProtectedWritable,
     /// A per-user program folder.
     PerUserPrograms,
@@ -133,7 +90,7 @@ pub enum Location {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Denied {
-    /// A removable, optical or network volume.
+    /// A removable, optical, or network volume.
     Volume,
     /// An alternate data stream.
     Stream,
@@ -147,29 +104,16 @@ pub enum Denied {
     Policy,
 }
 
-impl Location {
-    /// The stable `snake_case` name, for events.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Protected => "protected",
-            Self::ProtectedWritable => "protected_writable",
-            Self::PerUserPrograms => "per_user_programs",
-            Self::Other => "other",
-            Self::Denied(Denied::Volume) => "denied_volume",
-            Self::Denied(Denied::Stream) => "denied_stream",
-            Self::Denied(Denied::Temp) => "denied_temp",
-            Self::Denied(Denied::UserProfile) => "denied_user_profile",
-            Self::Denied(Denied::Root) => "denied_root",
-            Self::Denied(Denied::Policy) => "denied_policy",
-            Self::Unknown => "unknown",
-        }
-    }
-}
+impl_as_str!(Location, "The stable `snake_case` name, for events.", {
+    Self::Protected => "protected", Self::ProtectedWritable => "protected_writable",
+    Self::PerUserPrograms => "per_user_programs", Self::Other => "other",
+    Self::Denied(Denied::Volume) => "denied_volume", Self::Denied(Denied::Stream) => "denied_stream",
+    Self::Denied(Denied::Temp) => "denied_temp", Self::Denied(Denied::UserProfile) => "denied_user_profile",
+    Self::Denied(Denied::Root) => "denied_root", Self::Denied(Denied::Policy) => "denied_policy",
+    Self::Unknown => "unknown",
+});
 
-/// Why a file in a denied location was exempted for learning, strictly as
-/// hash or publisher only (never path) and flagged for administrator review
-/// (#70, #78).
+/// Why a file in a denied location was exempted as hash/publisher-only for review (#70, #78).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeniedLocationException {
@@ -179,34 +123,19 @@ pub enum DeniedLocationException {
     TrustedPublisher,
 }
 
-impl DeniedLocationException {
-    /// The stable `snake_case` name, for events and reports.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::CatalogueEntry => "catalogue_entry",
-            Self::TrustedPublisher => "trusted_publisher",
-        }
-    }
-}
+impl_as_str!(DeniedLocationException, "The stable `snake_case` name, for events and reports.", {
+    Self::CatalogueEntry => "catalogue_entry",
+    Self::TrustedPublisher => "trusted_publisher",
+});
 
-/// Explicit opt-in exceptions allowing known files in denied locations to be
-/// learned strictly as hash or publisher rules (never path rules), flagged
-/// for review (#70, #78).
-///
-/// The default is empty: no denied location is exempted unless explicitly
-/// opted in. Alternate data streams and admin-configured `extra_denied`
-/// locations are never exempted.
+/// Opt-in exceptions allowing known files in denied locations as hash/publisher rules (#70, #78).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeniedLocationExceptions {
-    /// Explicitly opted-in trusted publisher names (matched case-insensitively
-    /// against verified, trusted signers).
+    /// Opted-in trusted publisher names (matched case-insensitively on verified signers).
     pub trusted_publishers: BTreeSet<String>,
-    /// Explicitly opted-in leaf certificate TBS hashes (hex, matched
-    /// case-insensitively against verified, trusted signers).
+    /// Opted-in leaf certificate TBS SHA-256 hex digests (matched case-insensitively).
     pub trusted_signer_tbs: BTreeSet<String>,
-    /// Whether explicitly opted-in curated catalogue matches
-    /// ([`Candidate::catalogue_match`]) may exempt a denied location.
+    /// Whether curated catalogue matches ([`Candidate::catalogue_match`]) exempt denied locations.
     pub allow_catalogue_entries: bool,
 }
 
@@ -260,25 +189,25 @@ impl DeniedLocationExceptions {
             return None;
         }
         let trusted_match = facts.signers.as_ref().is_some_and(|signers| {
-            signers.iter().any(|signer| {
-                if !trusted(signer.status) {
+            signers.iter().any(|s| {
+                if !trusted(s.status) {
                     return false;
                 }
-                let pub_hit = signer.publisher.as_deref().is_some_and(|p| {
-                    let norm = p.trim().to_ascii_lowercase();
+                let pub_hit = s.publisher.as_deref().is_some_and(|p| {
+                    let norm = p.trim();
                     !norm.is_empty()
                         && self
                             .trusted_publishers
                             .iter()
-                            .any(|allowed| allowed.trim().eq_ignore_ascii_case(&norm))
+                            .any(|a| a.trim().eq_ignore_ascii_case(norm))
                 });
-                let tbs_hit = signer.details.leaf_tbs_hash.as_deref().is_some_and(|h| {
+                let tbs_hit = s.details.leaf_tbs_hash.as_deref().is_some_and(|h| {
                     let norm = h.trim();
                     valid_tbs_digest(norm)
                         && self
                             .trusted_signer_tbs
                             .iter()
-                            .any(|allowed| allowed.trim().eq_ignore_ascii_case(norm))
+                            .any(|a| a.trim().eq_ignore_ascii_case(norm))
                 });
                 pub_hit || tbs_hit
             })
@@ -288,7 +217,7 @@ impl DeniedLocationExceptions {
 }
 
 fn valid_tbs_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// What to do with one candidate.
@@ -303,8 +232,7 @@ pub enum Assessment {
         how: LearnAs,
         /// Where it is.
         location: Location,
-        /// Non-`None` when a denied-location exception applied: learned
-        /// strictly as [`LearnAs::HashOrPublisher`] and flagged for review.
+        /// Applied denied-location exception, flagging the result for review.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exception: Option<DeniedLocationException>,
     },
@@ -322,24 +250,17 @@ pub enum Assessment {
 pub struct Candidate<'a> {
     /// What kind of object.
     pub object_type: ObjectType,
-    /// Its facts: path, hashes and signers as far as they are known.
+    /// Its facts: path, hashes, and signers as far as they are known.
     pub facts: &'a ObjectFacts,
     /// The path variables, for the user it ran as.
     pub variables: &'a PathVariables,
     /// The user it ran as, as a SID, if known.
     pub user_sid: Option<&'a str>,
-    /// The image paths of the processes above it, nearest first: for an
-    /// executable, its parent first; for a library, the process that loaded
-    /// it first; for a file write, the writer process first. `None` when the
-    /// chain is not known.
+    /// Ancestor process image paths, nearest first (`None` if unknown).
     pub ancestors: Option<&'a [String]>,
-    /// True when this candidate is a file written during the learning window
-    /// rather than an execution or image load (`written_by_window_process`).
-    /// When true, `facts.path` is the written file and is never matched as
-    /// the root process itself.
+    /// True when this candidate is a file written during the learning window.
     pub written_by_window_process: bool,
-    /// True when the file matched an explicitly opted-in curated catalogue
-    /// entry (#78) eligible for the denied-location exception.
+    /// True when the file matched an opted-in curated catalogue entry (#78).
     pub catalogue_match: bool,
 }
 
@@ -383,25 +304,18 @@ pub struct CompiledScope {
 }
 
 impl Default for CompiledScope {
-    /// The scope of a policy with no `learning`: every candidate, with the
-    /// location rules.
     fn default() -> Self {
-        Self::compile(&LearningScope::default()).unwrap_or_else(|_| unreachable_scope())
-    }
-}
-
-/// An empty scope can always compile; this is never reached.
-fn unreachable_scope() -> CompiledScope {
-    CompiledScope {
-        paths: Vec::new(),
-        processes: Vec::new(),
-        users: BTreeSet::new(),
-        object_types: BTreeSet::new(),
-        signed_only: false,
-        triggers: Vec::new(),
-        post_trigger_secs: crate::model::learning::limits::POST_TRIGGER_DEFAULT_SECS,
-        capture_modules: true,
-        extra_denied: Vec::new(),
+        Self::compile(&LearningScope::default()).unwrap_or_else(|_| Self {
+            paths: Vec::new(),
+            processes: Vec::new(),
+            users: BTreeSet::new(),
+            object_types: BTreeSet::new(),
+            signed_only: false,
+            triggers: Vec::new(),
+            post_trigger_secs: crate::model::learning::limits::POST_TRIGGER_DEFAULT_SECS,
+            capture_modules: true,
+            extra_denied: Vec::new(),
+        })
     }
 }
 
@@ -425,21 +339,17 @@ impl CompiledScope {
     /// Compiles `scope`.
     ///
     /// # Errors
-    ///
-    /// Every pattern that is not a valid `path.full` wildcard, and every
-    /// user that is not a SID.
+    /// Returns every invalid `path.full` wildcard pattern or non-SID user entry.
     pub fn compile(scope: &LearningScope) -> Result<Self, Vec<ScopeError>> {
         let mut errors = Vec::new();
         let mut each = |values: &[String], at: &str| -> Vec<CompiledCriterion> {
             values
                 .iter()
                 .enumerate()
-                .filter_map(|(i, v)| match pattern(v, format!("/{at}/{i}")) {
-                    Ok(c) => Some(c),
-                    Err(e) => {
-                        errors.push(e);
-                        None
-                    }
+                .filter_map(|(i, v)| {
+                    pattern(v, format!("/{at}/{i}"))
+                        .map_err(|e| errors.push(e))
+                        .ok()
                 })
                 .collect()
         };
@@ -467,18 +377,16 @@ impl CompiledScope {
         let mut triggers = Vec::new();
         for (i, t) in scope.triggers.iter().enumerate() {
             let at = format!("/triggers/{i}");
-            match t {
-                LearningTrigger::ProcessStart(p) => match pattern(p, at) {
-                    Ok(c) => triggers.push(CompiledTrigger::ProcessStart(c)),
-                    Err(e) => errors.push(e),
-                },
-                LearningTrigger::PathWrite(p) => match pattern(p, at) {
-                    Ok(c) => triggers.push(CompiledTrigger::PathWrite(c)),
-                    Err(e) => errors.push(e),
-                },
-                LearningTrigger::InstallDetected => {
-                    triggers.push(CompiledTrigger::InstallDetected);
+            let compiled = match t {
+                LearningTrigger::ProcessStart(p) => {
+                    pattern(p, at).map(CompiledTrigger::ProcessStart)
                 }
+                LearningTrigger::PathWrite(p) => pattern(p, at).map(CompiledTrigger::PathWrite),
+                LearningTrigger::InstallDetected => Ok(CompiledTrigger::InstallDetected),
+            };
+            match compiled {
+                Ok(c) => triggers.push(c),
+                Err(e) => errors.push(e),
             }
         }
         if !errors.is_empty() {
@@ -509,16 +417,13 @@ impl CompiledScope {
         self.post_trigger_secs
     }
 
-    /// Whether the libraries a learned process loads are learned too.
+    /// Whether libraries loaded by a learned process are learned too.
     #[must_use]
     pub const fn capture_modules(&self) -> bool {
         self.capture_modules
     }
 
-    /// Whether `event` fires one of the triggers. An installer is the
-    /// Windows Installer's own process: `msiexec.exe` in `%SYSTEM32%` (which
-    /// names `System32` and `SysWOW64`). A copy elsewhere, or a device whose
-    /// `%SYSTEM32%` is not known, fires nothing.
+    /// Whether `event` fires one of the triggers.
     #[must_use]
     pub fn fires(&self, event: TriggerEvent<'_>, variables: &PathVariables) -> bool {
         self.matching_trigger(event, variables).is_some()
@@ -543,8 +448,7 @@ impl CompiledScope {
         })
     }
 
-    /// Whether `c` is inside the scope's filters. A filter whose fact is
-    /// not known excludes the candidate: learning never widens on a guess.
+    /// Whether `c` is inside the scope's filters (missing facts exclude).
     #[must_use]
     pub fn in_scope(&self, c: &Candidate<'_>) -> bool {
         if !self.object_types.is_empty() && !self.object_types.contains(&c.object_type) {
@@ -582,9 +486,7 @@ impl CompiledScope {
         !self.processes.is_empty()
     }
 
-    /// Whether a running process `image` (with optional verified `ancestors`,
-    /// parent first) matches one of the scope's `processes` filters. Returns
-    /// `false` when no `processes` filter is configured.
+    /// Whether `image` (or any ancestor with `descendants`) matches a `processes` filter.
     #[must_use]
     pub fn matches_process_tree(
         &self,
@@ -600,22 +502,16 @@ impl CompiledScope {
             })
     }
 
-    /// For a matching root image, whether any matching process filter also
-    /// captures descendants. The agent propagates this through process keys.
+    /// For a matching root image, whether any matching process filter captures descendants.
     #[must_use]
     pub fn root_descendants(&self, image: &str, variables: &PathVariables) -> Option<bool> {
         self.processes
             .iter()
-            .filter(|(pattern, _)| matches(pattern, image, variables) == Tri::Match)
+            .filter(|(p, _)| matches(p, image, variables) == Tri::Match)
             .map(|(_, descendants)| *descendants)
             .max()
     }
 
-    /// The object itself is the root process, its nearest ancestor is, or,
-    /// with `descendants`, any ancestor is. For file writes
-    /// (`written_by_window_process`), `facts.path` is the written file, not a
-    /// running process, so only `ancestors` (starting with the writer process)
-    /// may match.
     fn in_process_tree(&self, c: &Candidate<'_>) -> bool {
         let own = c.object_type == ObjectType::Executable && !c.written_by_window_process;
         self.processes.iter().any(|(p, descendants)| {
@@ -647,14 +543,13 @@ impl CompiledScope {
         )
     }
 
-    /// What to do with candidate `c` with no denied-location exceptions.
+    /// Assesses candidate `c` with no denied-location exceptions.
     #[must_use]
     pub fn assess(&self, c: &Candidate<'_>) -> Assessment {
         self.assess_with_exceptions(c, &DeniedLocationExceptions::default())
     }
 
-    /// What to do with candidate `c`, applying any explicitly opted-in
-    /// denied-location `exceptions` (#70, #78).
+    /// Assesses candidate `c`, applying opted-in denied-location `exceptions` (#70, #78).
     #[must_use]
     pub fn assess_with_exceptions(
         &self,
@@ -667,19 +562,13 @@ impl CompiledScope {
         self.place_with_exceptions(c, exceptions)
     }
 
-    /// What to do with candidate `c` once it is known to be in scope, such
-    /// as a library loaded by a process that was learned
-    /// (`capture_modules`): the location rules only, with no denied-location
-    /// exceptions.
+    /// Applies location rules to an already in-scope candidate with no exceptions.
     #[must_use]
     pub fn place(&self, c: &Candidate<'_>) -> Assessment {
         self.place_with_exceptions(c, &DeniedLocationExceptions::default())
     }
 
-    /// Location rules for an in-scope candidate `c`, applying any explicitly
-    /// opted-in denied-location `exceptions` strictly as
-    /// [`LearnAs::HashOrPublisher`] (never path rules) and flagging the result
-    /// for review (#70, #78).
+    /// Applies location rules to an in-scope candidate with opted-in `exceptions` (#70, #78).
     #[must_use]
     pub fn place_with_exceptions(
         &self,
@@ -693,8 +582,6 @@ impl CompiledScope {
                 (LearnAs::HashOrPublisher, None)
             }
             Location::Denied(denied) => {
-                // Alternate data streams and explicit admin `extra_denied`
-                // patterns are never exempted.
                 let eligible = !matches!(denied, Denied::Stream | Denied::Policy);
                 if eligible && let Some(exc) = exceptions.matches(c.facts, c.catalogue_match) {
                     (LearnAs::HashOrPublisher, Some(exc))
@@ -734,15 +621,14 @@ pub struct TriggerState {
 }
 
 impl TriggerState {
-    /// Opens an armed window once. Further matching events cannot move its deadline.
+    /// Opens an armed window once; subsequent events cannot move its deadline.
     pub const fn fire(&mut self, now: Option<i64>) {
         if self.fired_at.is_none() {
             self.fired_at = now;
         }
     }
 
-    /// Whether learning is open at trusted time `now` under `scope`: always
-    /// without triggers, else from a trigger for `post_trigger_secs`.
+    /// Whether learning is open at trusted time `now` under `scope`.
     #[must_use]
     pub fn open(&self, scope: &CompiledScope, now: Option<i64>) -> bool {
         if !scope.has_triggers() {
@@ -757,7 +643,6 @@ impl TriggerState {
     }
 }
 
-/// Whether `image` is the Windows Installer in a system folder.
 fn installer(image: &str, variables: &PathVariables) -> bool {
     pattern("%SYSTEM32%\\msiexec.exe", String::new())
         .is_ok_and(|c| matches(&c, image, variables) == Tri::Match)
@@ -767,8 +652,6 @@ fn eval(c: &CompiledCriterion, path: PathFact, variables: &PathVariables) -> Tri
     let mut facts = ObjectFacts::new();
     facts.path = Some(path);
     let context = EvaluationContext::default();
-    // As an `audit` rule: a plain match, with no path trust, so an
-    // unknown fold or short name stays unknown.
     let ctx = EvalContext {
         action: ActionKind::Audit,
         variables,
@@ -795,21 +678,16 @@ fn signed(facts: &ObjectFacts) -> bool {
         .is_some_and(|s| s.iter().any(|x| trusted(x.status)))
 }
 
-/// A SHA-256, or one signature that both verified and names a publisher.
 fn has_identity(facts: &ObjectFacts) -> bool {
-    let hash = facts
-        .get(Field::HashSha256)
-        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-    hash || facts.signers.as_ref().is_some_and(|s| {
-        s.iter().any(|x| {
-            trusted(x.status) && x.publisher.as_deref().is_some_and(|p| !p.trim().is_empty())
+    facts.get(Field::HashSha256).is_some_and(valid_tbs_digest)
+        || facts.signers.as_ref().is_some_and(|s| {
+            s.iter().any(|x| {
+                trusted(x.status) && x.publisher.as_deref().is_some_and(|p| !p.trim().is_empty())
+            })
         })
-    })
 }
 
-/// Where a file is, for learning (see the module docs). `extra_denied` are
-/// compiled `path.full` wildcards; an unknown result on one counts as
-/// denied.
+/// Classifies a file's location for learning; unknown `extra_denied` matches count as denied.
 #[must_use]
 pub fn location(
     path: Option<&PathFact>,
@@ -834,7 +712,6 @@ pub fn location(
             .fold(Tri::NoMatch, Tri::or)
     };
     let p = &path.path;
-    // Denied by a fact: these win over everything.
     if any(&[L::Removable, L::Optical, L::Network]) == Tri::Match {
         return Location::Denied(Denied::Volume);
     }
@@ -858,9 +735,6 @@ pub fn location(
             Location::Denied(Denied::UserProfile)
         };
     }
-    // The system's folders on a fixed volume. A temporary folder below
-    // them was ruled out above; one that might be (`Temp` unknown) keeps
-    // the file to hash or publisher.
     if any(&[L::ProgramFiles, L::Windows]) == Tri::Match {
         return if classes.get(L::UserWritableOther) == Tri::NoMatch
             && classes.get(L::Temp) == Tri::NoMatch
@@ -871,7 +745,6 @@ pub fn location(
             Location::ProtectedWritable
         };
     }
-    // Anywhere else, every denied class must be ruled out.
     let open = any(&[
         L::Removable,
         L::Optical,
@@ -887,10 +760,6 @@ pub fn location(
     }
 }
 
-/// The location classes of `path`: the agent's, when it set them, else the
-/// stage-6 classifier's. Where the agent set them they are facts, exactly
-/// as stage 6 reads them, so a class the agent established is never
-/// overridden by the path.
 fn classes(
     path: &PathFact,
     variables: &PathVariables,
@@ -913,14 +782,10 @@ fn classes(
     }
 }
 
-/// Whether a drive or UNC path names a file directly in the volume's or
-/// share's root.
 fn at_root(p: &NormalizedPath) -> bool {
     matches!(p.kind(), PathKind::Drive | PathKind::Unc) && p.directory() == Some(p.root())
 }
 
-/// Whether `p` is in a per-user program folder: `%LOCALAPPDATA%\Programs`
-/// when the variable is set, else `X:\Users\<name>\AppData\Local\Programs`.
 fn per_user_programs(p: &NormalizedPath, variables: &PathVariables) -> Tri {
     let file = crate::ops::fold_path(p.without_stream(), false);
     let under = |base: &str| {
@@ -928,7 +793,7 @@ fn per_user_programs(p: &NormalizedPath, variables: &PathVariables) -> Tri {
         !base.is_empty()
             && file
                 .strip_prefix(base.as_str())
-                .is_some_and(|rest| rest.starts_with('\\'))
+                .is_some_and(|r| r.starts_with('\\'))
     };
     let local = variables.get(PathVariable::LocalAppData);
     if !local.is_empty() {

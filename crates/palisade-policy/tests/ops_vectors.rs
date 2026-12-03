@@ -1,6 +1,4 @@
-//! Table-driven operator vectors (#32): every `tests/vectors/ops/*.toml`
-//! case, compiled and evaluated. See `tests/vectors/ops/README.md` for the
-//! format.
+//! Table-driven operator vectors (#32): compiles and evaluates every `tests/vectors/ops/*.toml` case.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -15,6 +13,7 @@ use palisade_policy::facts::{ObjectFacts, PathFact, PathVariable, PathVariables}
 use palisade_policy::model::{ActionKind, Criterion};
 use palisade_policy::ops::net::{parse_ip, parse_mac};
 use palisade_policy::ops::{CompileErrorKind, CompiledCriterion, EvalContext, Tri};
+use palisade_policy::unknown::VolumeKind;
 
 fn error_name(kind: &CompileErrorKind) -> &'static str {
     match kind {
@@ -43,16 +42,16 @@ fn context(table: Option<&toml::Value>) -> EvaluationContext {
     let Some(table) = table else { return ctx };
     for (key, value) in table.as_table().expect("a table") {
         let text = || value.as_str().expect("a string").to_owned();
-        let number = || value.as_integer().expect("an integer");
+        let num = || value.as_integer().expect("an integer");
         match key.as_str() {
             "user.groups" => ctx.user.groups = Some(strings(value)),
             "user.dn" => ctx.user.dn = Some(text()),
             "user.integrity_level" => {
-                ctx.user.integrity_level = Some(IntegrityLevel::from_name(&text()).unwrap());
+                ctx.user.integrity_level = Some(IntegrityLevel::from_name(&text()).unwrap())
             }
-            "device.os_build" => ctx.device.os_build = Some(u32::try_from(number()).unwrap()),
+            "device.os_build" => ctx.device.os_build = Some(u32::try_from(num()).unwrap()),
             "device.dn" => ctx.device.dn = Some(text()),
-            "session.id" => ctx.session.id = Some(u32::try_from(number()).unwrap()),
+            "session.id" => ctx.session.id = Some(u32::try_from(num()).unwrap()),
             "session.client_ip" => ctx.session.client_ip = Some(parse_ip(&text()).unwrap()),
             "net.ip" => {
                 ctx.network.addresses = Some(
@@ -60,7 +59,7 @@ fn context(table: Option<&toml::Value>) -> EvaluationContext {
                         .iter()
                         .map(|s| parse_ip(s).unwrap())
                         .collect(),
-                );
+                )
             }
             "net.mac" => {
                 ctx.network.macs = Some(
@@ -68,16 +67,14 @@ fn context(table: Option<&toml::Value>) -> EvaluationContext {
                         .iter()
                         .map(|s| parse_mac(s).unwrap())
                         .collect(),
-                );
+                )
             }
             "net.dns_suffix" => ctx.network.dns_suffixes = Some(strings(value)),
             "net.locations" => ctx.network.locations = Some(strings(value)),
             "time.weekday" => ctx.time.weekday = Some(Weekday::from_name(&text()).unwrap()),
-            "time.minute" => ctx.time.minute_of_day = Some(u16::try_from(number()).unwrap()),
+            "time.minute" => ctx.time.minute_of_day = Some(u16::try_from(num()).unwrap()),
             "time.date" => ctx.time.date = Some(Date::parse(&text()).unwrap()),
-            "process.command_line" => {
-                ctx.process = ProcessContext::with_command_line(text());
-            }
+            "process.command_line" => ctx.process = ProcessContext::with_command_line(text()),
             other => panic!("unknown context key `{other}`"),
         }
     }
@@ -85,11 +82,10 @@ fn context(table: Option<&toml::Value>) -> EvaluationContext {
 }
 
 fn run_case(file: &str, case: &toml::Table) {
-    let name = case["name"].as_str().unwrap();
-    let label = format!("{file}: {name}");
-    let criterion_json = serde_json::to_value(&case["criterion"]).unwrap();
-    let criterion: Criterion = serde_json::from_value(criterion_json)
-        .unwrap_or_else(|e| panic!("{label}: the criterion does not read: {e}"));
+    let label = format!("{file}: {}", case["name"].as_str().unwrap());
+    let criterion: Criterion =
+        serde_json::from_value(serde_json::to_value(&case["criterion"]).unwrap())
+            .unwrap_or_else(|e| panic!("{label}: the criterion does not read: {e}"));
     let compiled = CompiledCriterion::compile(&criterion);
     if let Some(error) = case.get("error") {
         let errors = compiled
@@ -122,10 +118,10 @@ fn run_case(file: &str, case: &toml::Table) {
             .is_some_and(|w| w.as_bool().unwrap());
         p.volume = match case.get("volume").map(|v| v.as_str().unwrap()) {
             None => None,
-            Some("fixed") => Some(palisade_policy::unknown::VolumeKind::Fixed),
-            Some("removable") => Some(palisade_policy::unknown::VolumeKind::Removable),
-            Some("optical") => Some(palisade_policy::unknown::VolumeKind::Optical),
-            Some("network") => Some(palisade_policy::unknown::VolumeKind::Network),
+            Some("fixed") => Some(VolumeKind::Fixed),
+            Some("removable") => Some(VolumeKind::Removable),
+            Some("optical") => Some(VolumeKind::Optical),
+            Some("network") => Some(VolumeKind::Network),
             Some(other) => panic!("{label}: unknown volume `{other}`"),
         };
         facts = facts.with_path(p);
@@ -136,8 +132,6 @@ fn run_case(file: &str, case: &toml::Table) {
         Some(other) => panic!("{label}: unknown action `{other}`"),
     };
     let mut ctx = context(case.get("context"));
-    // What the agent found at the criterion's target (#329): `absent`,
-    // `present`, `other` (a value of another type), a string or a number.
     if let Some(probe) = case.get("probe") {
         let found = match probe {
             toml::Value::String(t) if t == "absent" => Probe::Absent,
@@ -161,14 +155,16 @@ fn run_case(file: &str, case: &toml::Table) {
     let mut variables = PathVariables::new();
     if let Some(values) = case.get("variables") {
         for (name, roots) in values.as_table().expect("path variable table") {
-            let variable = PathVariable::from_name(name).expect("known path variable");
-            let roots = roots
+            let roots: Vec<_> = roots
                 .as_array()
                 .expect("path variable roots")
                 .iter()
                 .map(|v| v.as_str().expect("path"))
-                .collect::<Vec<_>>();
-            variables.set(variable, &roots);
+                .collect();
+            variables.set(
+                PathVariable::from_name(name).expect("known path variable"),
+                &roots,
+            );
         }
     }
     let result = compiled

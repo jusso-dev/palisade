@@ -1,67 +1,4 @@
-//! Reusable libraries: objects that policies reference instead of copying
-//! (#37).
-//!
-//! A [`Library`] is one version of a named object: a rule set, an
-//! application definition, a match fragment, or a set of hashes,
-//! publishers, paths, principals, devices, networks or schedules, or a
-//! message template. Each version is immutable; editing makes a new
-//! version with the same [`LibraryId`].
-//!
-//! # References
-//!
-//! A match tree refers to a library with a `ref` node ([`LibraryRef`]): an
-//! ID and a pin. `pin: latest` (the default) tracks the newest version;
-//! `pin: 3` stays on version 3 until the reference is changed. A reference
-//! is resolved when the effective policy is built ([`crate::hierarchy`]),
-//! and the resolved version of every library used is recorded, so the same
-//! inputs always give the same policy. A policy document that is evaluated
-//! never holds a reference: validation rejects one (`unresolved_ref`).
-//!
-//! Only these kinds can be referenced from a match tree. Each is replaced
-//! by a tree:
-//!
-//! | Kind | Replaced by |
-//! |---|---|
-//! | `match_fragment` | its tree |
-//! | `application_definition` | its one tree, or `any` of its trees |
-//! | `hash_set`, `publisher_set`, `path_set` | one criterion on the set's field, or `any` of criteria of at most 25 values each |
-//! | a `hash_set` of more than 800 SHA-256 hashes | one `member_of` criterion that names the set at its resolved version (#368) |
-//!
-//! Rule set libraries are assigned to a hierarchy node, not referenced from
-//! a tree. Principal, device, network and schedule sets are read by scopes
-//! (#38), and message templates by notifications (#147): they are looked up
-//! with [`Catalogue::resolve`] and cannot appear in a tree
-//! (`ref_kind_not_allowed`).
-//!
-//! # Cycles and limits
-//!
-//! A library may reference other libraries: a rule set's rules, a fragment
-//! and an application definition may hold `ref` nodes. The reference graph
-//! is over library versions, with each pin resolved. [`Catalogue::new`]
-//! rejects every cycle in it (`library_cycle`), naming the path, such as
-//! `` `Script hosts` v2 -> `Document editors` v1 -> `Script hosts` v2 ``. References
-//! nest at most [`limits::MAX_REF_DEPTH`] deep, and expanding one rule's
-//! tree produces at most [`limits::MAX_EXPANDED_NODES`] nodes, so a chain of
-//! fragments that each use the next twice cannot grow without bound.
-//! Validation of the expanded rule then applies the usual tree limits.
-//!
-//! # Scope, ownership and copies
-//!
-//! A library is `global` (installation-wide, read-only to tenants) or
-//! belongs to one tenant. A tenant's trees may use global libraries and its
-//! own; a global library may use only global libraries. Only an
-//! installation administrator edits a global library. A tenant library is
-//! edited by its `owner` or a tenant administrator; anyone in the tenant
-//! may view, duplicate and attach it ([`Library::can_edit`],
-//! [`Library::can_use`]). A read-only (curated) library is never edited in
-//! place: [`Library::duplicate`] makes an editable copy that records
-//! `derived_from`.
-//!
-//! # Deleting
-//!
-//! [`crate::hierarchy::ValidatedHierarchy::check_delete`] refuses to delete
-//! a library that anything references, and lists every referrer. The
-//! 30-day soft delete is the server's (#10).
+//! Reusable libraries: versioned objects that policies reference instead of copying (#37).
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,11 +22,9 @@ pub mod limits {
     pub const MAX_SET_ENTRIES: usize = 100_000;
     /// Most trees in an application definition.
     pub const MAX_APPLICATION_MATCHES: usize = 32;
-    /// How deeply references may nest: a tree that refers to a fragment
-    /// that refers to another fragment has depth 2.
+    /// Maximum nesting depth of library references.
     pub const MAX_REF_DEPTH: usize = 8;
-    /// Most nodes one rule's tree may have after every reference in it is
-    /// replaced.
+    /// Most nodes one rule's tree may have after reference expansion.
     pub const MAX_EXPANDED_NODES: usize = 1_024;
     /// Most library versions in one catalogue.
     pub const MAX_LIBRARY_VERSIONS: usize = 100_000;
@@ -111,7 +46,6 @@ impl JsonSchema for LibraryId {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         "LibraryId".into()
     }
-
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         Uuid7::json_schema(generator)
     }
@@ -184,7 +118,6 @@ impl JsonSchema for Pin {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         "Pin".into()
     }
-
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "description": "`latest` (the newest version) or one version number.",
@@ -231,7 +164,7 @@ pub enum Realm {
 /// Who wants to change or use a library.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Actor {
-    /// The principal: a SID or directory object ID, as the server knows it.
+    /// The principal: a SID or directory object ID.
     pub principal: String,
     /// The tenant the actor works in, or `None` for the installation.
     pub tenant: Option<NodeId>,
@@ -269,9 +202,7 @@ pub struct Library {
     /// Curated: never edited in place, only duplicated.
     #[serde(default)]
     pub read_only: bool,
-    /// The principal who owns it, if any: a SID or a directory object ID,
-    /// compared in canonical form. Only the owner or a tenant administrator
-    /// edits a tenant library.
+    /// The owning principal (SID or directory object ID), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     /// The library and version this one was duplicated from.
@@ -285,15 +216,11 @@ pub struct Library {
 }
 
 /// What a library holds. The `kind` key names the variant.
-// A rule set's governance metadata (#40) makes the `RuleSet` variant the
-// largest. Libraries are few and held in a catalogue, not copied on a hot
-// path, so boxing it would only complicate the API.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LibraryContent {
-    /// A rule set, assigned to hierarchy nodes. Its `id` must be the
-    /// library's ID.
+    /// A rule set assigned to hierarchy nodes (its `id` must match the library's ID).
     RuleSet {
         /// The rule set.
         rule_set: RuleSet,
@@ -353,15 +280,12 @@ pub enum LibraryContent {
         /// Up to 100,000 device identifiers.
         devices: Vec<String>,
     },
-    /// Networks, for scopes (#38): address blocks (`10.0.0.0/8`), ranges
-    /// (`10.0.0.1-10.0.0.9`) and DNS suffixes (`corp.example.org`).
+    /// Networks, for scopes (#38): CIDRs, IP ranges, and DNS suffixes.
     NetworkSet {
         /// Up to 100,000 entries.
         entries: Vec<String>,
     },
-    /// A schedule, for scopes (#38): exactly one entry, the schedule
-    /// written as JSON, the same object as a scope's inline `schedule`
-    /// (whitespace and line breaks allowed), at most 1 MiB.
+    /// A schedule for scopes (#38): one JSON schedule object, at most 1 MiB.
     ScheduleSet {
         /// One entry.
         entries: Vec<String>,
@@ -391,52 +315,50 @@ pub enum ApplicationSource {
     Recommendation,
 }
 
-/// The kind of a library, without its content.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum LibraryKind {
-    /// `rule_set`.
-    RuleSet,
-    /// `application_definition`.
-    ApplicationDefinition,
-    /// `match_fragment`.
-    MatchFragment,
-    /// `hash_set`.
-    HashSet,
-    /// `publisher_set`.
-    PublisherSet,
-    /// `path_set`.
-    PathSet,
-    /// `principal_set`.
-    PrincipalSet,
-    /// `device_set`.
-    DeviceSet,
-    /// `network_set`.
-    NetworkSet,
-    /// `schedule_set`.
-    ScheduleSet,
-    /// `message_template`.
-    MessageTemplate,
+macro_rules! str_enum {
+    ($(#[$meta:meta])* pub enum $name:ident { $( $(#[$vmeta:meta])* $var:ident => $str:literal ),+ $(,)? }) => {
+        $(#[$meta])*
+        pub enum $name { $( $(#[$vmeta])* $var ),+ }
+        impl $name {
+            /// The `snake_case` name.
+            #[must_use] pub const fn as_str(self) -> &'static str { match self { $(Self::$var => $str),+ } }
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+        }
+    };
+}
+
+str_enum! {
+    /// The kind of a library, without its content.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum LibraryKind {
+        /// `rule_set`.
+        RuleSet => "rule_set",
+        /// `application_definition`.
+        ApplicationDefinition => "application_definition",
+        /// `match_fragment`.
+        MatchFragment => "match_fragment",
+        /// `hash_set`.
+        HashSet => "hash_set",
+        /// `publisher_set`.
+        PublisherSet => "publisher_set",
+        /// `path_set`.
+        PathSet => "path_set",
+        /// `principal_set`.
+        PrincipalSet => "principal_set",
+        /// `device_set`.
+        DeviceSet => "device_set",
+        /// `network_set`.
+        NetworkSet => "network_set",
+        /// `schedule_set`.
+        ScheduleSet => "schedule_set",
+        /// `message_template`.
+        MessageTemplate => "message_template",
+    }
 }
 
 impl LibraryKind {
-    /// The `snake_case` name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::RuleSet => "rule_set",
-            Self::ApplicationDefinition => "application_definition",
-            Self::MatchFragment => "match_fragment",
-            Self::HashSet => "hash_set",
-            Self::PublisherSet => "publisher_set",
-            Self::PathSet => "path_set",
-            Self::PrincipalSet => "principal_set",
-            Self::DeviceSet => "device_set",
-            Self::NetworkSet => "network_set",
-            Self::ScheduleSet => "schedule_set",
-            Self::MessageTemplate => "message_template",
-        }
-    }
-
     /// Whether a match tree may refer to a library of this kind.
     #[must_use]
     pub const fn in_trees(self) -> bool {
@@ -448,12 +370,6 @@ impl LibraryKind {
                 | Self::PublisherSet
                 | Self::PathSet
         )
-    }
-}
-
-impl fmt::Display for LibraryKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -476,8 +392,7 @@ impl LibraryContent {
         }
     }
 
-    /// The match trees it holds, with their JSON Pointers relative to the
-    /// library.
+    /// The match trees it holds, with their JSON Pointers relative to the library.
     #[must_use]
     pub fn trees(&self) -> Vec<(String, &Match)> {
         match self {
@@ -497,10 +412,7 @@ impl LibraryContent {
         }
     }
 
-    /// The entries of a set, in canonical form: hashes in lowercase hex,
-    /// SIDs and object IDs in canonical form, sorted, without repeats.
-    /// Empty for a kind that is not a set. Entries that are not valid are
-    /// kept as written; validation rejects them.
+    /// Sorted, deduplicated canonical entries of a set, or empty for non-sets.
     #[must_use]
     pub fn canonical_entries(&self) -> Vec<String> {
         let mut out: Vec<String> = match self {
@@ -538,19 +450,16 @@ impl HashSetIndex {
     pub const fn field(&self) -> Field {
         self.field
     }
-
     /// The number of distinct hashes.
     #[must_use]
     pub fn len(&self) -> usize {
         self.hashes.len()
     }
-
     /// Whether the set is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.hashes.is_empty()
     }
-
     /// Whether the set holds `hash`, in any case and with or without `0x`.
     #[must_use]
     pub fn contains(&self, hash: &str) -> bool {
@@ -559,9 +468,7 @@ impl HashSetIndex {
 }
 
 impl Library {
-    /// The digests of a SHA-256 hash set on `field` (#368), or `None` for
-    /// another kind, another field, or an entry that is not a SHA-256
-    /// (which validation rejects).
+    /// Digests of a SHA-256 hash set on `field` (#368), or `None`.
     #[must_use]
     pub fn hash_digests(&self, field: Field) -> Option<crate::hashset::Digests> {
         match &self.content {
@@ -586,9 +493,7 @@ impl Library {
         }
     }
 
-    /// Whether `actor` may edit this library. A read-only (curated) or
-    /// global library is edited only by an installation administrator; a
-    /// tenant library by its owner or an administrator of its tenant.
+    /// Whether `actor` may edit this library.
     #[must_use]
     pub fn can_edit(&self, actor: &Actor) -> bool {
         match self.realm {
@@ -602,22 +507,12 @@ impl Library {
         }
     }
 
-    /// Whether `actor` is the owner: both principals are SIDs or object
-    /// IDs and are equal in canonical form. An empty or malformed principal
-    /// is never an owner.
     fn is_owner(&self, actor: &Actor) -> bool {
         let canonical = crate::context::normalize_principal;
-        match (
-            self.owner.as_deref().and_then(canonical),
-            canonical(&actor.principal),
-        ) {
-            (Some(a), Some(b)) => a == b,
-            _ => false,
-        }
+        matches!((self.owner.as_deref().and_then(canonical), canonical(&actor.principal)), (Some(a), Some(b)) if a == b)
     }
 
-    /// Whether `actor` may view, duplicate and attach this library: a
-    /// global one from anywhere, a tenant one from inside its tenant.
+    /// Whether `actor` may view, duplicate, and attach this library.
     #[must_use]
     pub fn can_use(&self, actor: &Actor) -> bool {
         match self.realm {
@@ -626,11 +521,7 @@ impl Library {
         }
     }
 
-    /// An editable copy in `tenant`, owned by `owner`, as version 1 of the
-    /// new library `id`, recording what it was copied from. A rule set
-    /// gets `id` as its rule set ID, and each of its rules a new ID from
-    /// `new_rule_id`, because a rule ID is never reused. Nothing else
-    /// changes; references inside keep their pins.
+    /// Creates an editable v1 copy in `tenant` owned by `owner`, recording its derivation.
     #[must_use]
     pub fn duplicate(
         &self,
@@ -669,79 +560,46 @@ impl Library {
     }
 }
 
-/// The stable code of a library finding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum LibraryCode {
-    /// A name, description or text is not valid.
-    InvalidText,
-    /// Two libraries share an ID and version, or a version is 0.
-    InvalidVersion,
-    /// Versions of one library have different kinds or realms.
-    KindChanged,
-    /// A rule set library's rule set ID is not the library's ID.
-    IdMismatch,
-    /// A set has no entries, too many, or an entry that is not valid.
-    InvalidEntry,
-    /// A tree is too deep, or an application definition has no trees or
-    /// too many.
-    InvalidTree,
-    /// A reference names a library or version that does not exist.
-    UnknownLibrary,
-    /// A reference names a library that is not visible from where it is
-    /// used: another tenant's, or a tenant's from a global object.
-    NotVisible,
-    /// A tree refers to a kind that cannot be used in a tree.
-    RefKindNotAllowed,
-    /// References form a cycle.
-    LibraryCycle,
-    /// References nest too deeply, or a tree expands to too many nodes.
-    RefTooDeep,
-    /// A set is too large to test inline in one rule.
-    SetTooLarge,
-    /// The catalogue holds too many versions.
-    TooManyLibraries,
-    /// A rule set library's content does not validate as a policy.
-    InvalidRuleSet,
-    /// The owner is not a SID or a directory object ID.
-    InvalidOwner,
-    /// A rule set library's `read_only` differs from its rule set's.
-    ReadOnlyMismatch,
-}
-
-impl LibraryCode {
-    /// The stable `snake_case` name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidText => "invalid_text",
-            Self::InvalidVersion => "invalid_version",
-            Self::KindChanged => "kind_changed",
-            Self::IdMismatch => "id_mismatch",
-            Self::InvalidEntry => "invalid_entry",
-            Self::InvalidTree => "invalid_tree",
-            Self::UnknownLibrary => "unknown_library",
-            Self::NotVisible => "library_not_visible",
-            Self::RefKindNotAllowed => "ref_kind_not_allowed",
-            Self::LibraryCycle => "library_cycle",
-            Self::RefTooDeep => "ref_too_deep",
-            Self::SetTooLarge => "set_too_large",
-            Self::TooManyLibraries => "too_many_libraries",
-            Self::InvalidRuleSet => "invalid_rule_set",
-            Self::InvalidOwner => "invalid_owner",
-            Self::ReadOnlyMismatch => "read_only_mismatch",
-        }
+str_enum! {
+    /// The stable code of a library finding.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum LibraryCode {
+        /// A name, description or text is not valid.
+        InvalidText => "invalid_text",
+        /// Two libraries share an ID and version, or a version is 0.
+        InvalidVersion => "invalid_version",
+        /// Versions of one library have different kinds or realms.
+        KindChanged => "kind_changed",
+        /// A rule set library's rule set ID is not the library's ID.
+        IdMismatch => "id_mismatch",
+        /// A set has no entries, too many, or an entry that is not valid.
+        InvalidEntry => "invalid_entry",
+        /// A tree is too deep, or an application definition has no trees or too many.
+        InvalidTree => "invalid_tree",
+        /// A reference names a library or version that does not exist.
+        UnknownLibrary => "unknown_library",
+        /// A reference names a library that is not visible from where it is used.
+        NotVisible => "library_not_visible",
+        /// A tree refers to a kind that cannot be used in a tree.
+        RefKindNotAllowed => "ref_kind_not_allowed",
+        /// References form a cycle.
+        LibraryCycle => "library_cycle",
+        /// References nest too deeply, or a tree expands to too many nodes.
+        RefTooDeep => "ref_too_deep",
+        /// A set is too large to test inline in one rule.
+        SetTooLarge => "set_too_large",
+        /// The catalogue holds too many versions.
+        TooManyLibraries => "too_many_libraries",
+        /// A rule set library's content does not validate as a policy.
+        InvalidRuleSet => "invalid_rule_set",
+        /// The owner is not a SID or a directory object ID.
+        InvalidOwner => "invalid_owner",
+        /// A rule set library's `read_only` differs from its rule set's.
+        ReadOnlyMismatch => "read_only_mismatch",
     }
 }
 
-impl fmt::Display for LibraryCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// One library finding: a code, the JSON Pointer of the offending value
-/// (relative to the catalogue, as `/libraries/3/content/tree`, or to the
-/// tree being expanded), and a message.
+/// One library finding: a code, JSON Pointer path, and message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibraryError {
     /// The stable code.
@@ -768,8 +626,20 @@ fn err(code: LibraryCode, path: impl Into<String>, message: impl Into<String>) -
     }
 }
 
-/// From where a reference is resolved: the installation (for global
-/// objects) or one tenant.
+fn take_budget(budget: &mut usize, n: usize, at: &str) -> Result<(), LibraryError> {
+    *budget = budget.checked_sub(n).ok_or_else(|| {
+        err(
+            LibraryCode::RefTooDeep,
+            at,
+            format!(
+                "the tree has more than {MAX_EXPANDED_NODES} nodes once its references are replaced"
+            ),
+        )
+    })?;
+    Ok(())
+}
+
+/// From where a reference is resolved: the installation or one tenant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Visibility {
     /// Only global libraries.
@@ -787,7 +657,6 @@ impl Visibility {
         }
     }
 
-    /// The visibility of a library's own references.
     const fn of(scope: Realm) -> Self {
         match scope {
             Realm::Global => Self::Global,
@@ -799,41 +668,25 @@ impl Visibility {
 /// One library version, as `(id, version)`.
 pub type Version = (LibraryId, u32);
 
-/// Every library version, checked: unique versions, one kind and realm per
-/// library, valid content, every reference resolvable and visible, and no
-/// cycles.
+/// Checked index of library versions with validated content, visibility, and acyclic references.
 #[derive(Clone, Debug, Default)]
 pub struct Catalogue {
     by_id: BTreeMap<LibraryId, BTreeMap<u32, Library>>,
-    /// For each hash, publisher and path set version: its canonical entries
-    /// if they fit inline in one rule, or their count if not. Computed once
-    /// here, so expanding a reference costs O(min(entries, 800)) however
-    /// often a set is referenced.
     sets: BTreeMap<Version, Inline>,
 }
 
-/// A set as a tree uses it.
 #[derive(Clone, Debug)]
 enum Inline {
-    /// The canonical entries, at most [`inline_limit`].
     Entries(Vec<String>),
-    /// More distinct entries than fit inline: how many.
     TooLarge(usize),
 }
 
-/// Most entries a set may have to be inlined: 32 criteria of 25 values.
 const fn inline_limit() -> usize {
     MAX_VALUES_PER_CRITERION * crate::model::limits::MAX_CRITERIA_PER_RULE
 }
 
 impl Catalogue {
-    /// Checks `libraries` and indexes them. `index` maps each library to
-    /// its position in the input, for error paths, which are
-    /// `/libraries/<i>/...`.
-    ///
-    /// # Errors
-    ///
-    /// Every finding, in a stable order.
+    /// Validates and indexes `libraries`, reporting findings under `/libraries/<i>/...`.
     pub fn new(libraries: Vec<Library>) -> Result<Self, Vec<LibraryError>> {
         let mut errors = Vec::new();
         if libraries.len() > MAX_LIBRARY_VERSIONS {
@@ -870,16 +723,15 @@ impl Catalogue {
                 ));
             }
             if versions.contains_key(&lib.version) {
+                let first = paths
+                    .get(&(lib.id, lib.version))
+                    .map_or("?", String::as_str);
                 errors.push(err(
                     LibraryCode::InvalidVersion,
                     format!("{base}/version"),
                     format!(
-                        "library {} version {} is already defined by {}",
-                        lib.id,
-                        lib.version,
-                        paths
-                            .get(&(lib.id, lib.version))
-                            .map_or("?", String::as_str)
+                        "library {} version {} is already defined by {first}",
+                        lib.id, lib.version
                     ),
                 ));
                 continue;
@@ -909,21 +761,18 @@ impl Catalogue {
             })
             .collect();
         let catalogue = Self { by_id, sets };
-        // References: each must resolve, be visible and be of a kind a tree
-        // may use. Only then is the graph checked for cycles.
         let mut edges: BTreeMap<Version, Vec<Version>> = BTreeMap::new();
         for (version, lib) in catalogue.versions() {
             let base = paths.get(&version).cloned().unwrap_or_default();
             let mut targets = BTreeSet::new();
             for (pointer, tree) in lib.content.trees() {
                 for (at, r) in refs_in(tree) {
-                    let path = format!("{base}{pointer}{at}");
                     match catalogue.resolve_tree_ref(&r, Visibility::of(lib.realm)) {
                         Ok(target) => {
                             targets.insert((target.id, target.version));
                         }
                         Err(mut e) => {
-                            e.path = path;
+                            e.path = format!("{base}{pointer}{at}");
                             errors.push(e);
                         }
                     }
@@ -952,13 +801,7 @@ impl Catalogue {
         self.by_id.get(&id)?.get(&version)
     }
 
-    /// Resolves a reference: `latest` is the highest version.
-    ///
-    /// # Errors
-    ///
-    /// `unknown_library` if the library or version does not exist, and
-    /// `library_not_visible` if it is another tenant's, or a tenant's seen
-    /// from a global object.
+    /// Resolves a reference (`latest` picks the highest version) checking visibility.
     pub fn resolve(&self, r: &LibraryRef, from: Visibility) -> Result<&Library, LibraryError> {
         let versions = self.by_id.get(&r.id).ok_or_else(|| {
             err(
@@ -1008,9 +851,7 @@ impl Catalogue {
         }
     }
 
-    /// The rule set libraries whose `category_path` is `category` or below
-    /// it (`Tools` includes `Tools/Build`), visible from `from`, at their
-    /// latest versions, sorted by ID.
+    /// Latest versions of visible rule set libraries at or below `category`, sorted by ID.
     #[must_use]
     pub fn in_category(&self, category: &str, from: Visibility) -> Vec<&Library> {
         self.by_id
@@ -1030,15 +871,7 @@ impl Catalogue {
             .collect()
     }
 
-    /// `tree` with every reference replaced by the tree it names, resolved
-    /// from `from`. Every version used is added to `used`.
-    ///
-    /// # Errors
-    ///
-    /// A reference that does not resolve, a kind a tree cannot use, a
-    /// cycle, nesting deeper than [`limits::MAX_REF_DEPTH`], a result
-    /// larger than [`limits::MAX_EXPANDED_NODES`] nodes, or a set too large
-    /// to test inline. Paths are relative to `tree`.
+    /// Expands all library references in `tree` from `from`, recording used versions in `used`.
     pub fn expand(
         &self,
         tree: &Match,
@@ -1052,8 +885,7 @@ impl Catalogue {
                 format!("the tree is nested more than {MAX_TREE_DEPTH} deep"),
             ));
         }
-        let mut budget = MAX_EXPANDED_NODES;
-        let mut stack = Vec::new();
+        let (mut budget, mut stack) = (MAX_EXPANDED_NODES, Vec::new());
         self.expand_node(tree, "", from, &mut stack, &mut budget, used)
     }
 
@@ -1066,22 +898,11 @@ impl Catalogue {
         budget: &mut usize,
         used: &mut BTreeSet<Version>,
     ) -> Result<Match, LibraryError> {
-        *budget = budget.checked_sub(1).ok_or_else(|| {
-            err(
-                LibraryCode::RefTooDeep,
-                pointer,
-                format!(
-                    "the tree has more than {MAX_EXPANDED_NODES} nodes once its references are replaced"
-                ),
-            )
-        })?;
+        take_budget(budget, 1, pointer)?;
         Ok(match node {
             Match::All(children) | Match::Any(children) => {
-                let key = if matches!(node, Match::All(_)) {
-                    "all"
-                } else {
-                    "any"
-                };
+                let is_all = matches!(node, Match::All(_));
+                let key = if is_all { "all" } else { "any" };
                 let mut out = Vec::with_capacity(children.len());
                 for (i, child) in children.iter().enumerate() {
                     out.push(self.expand_node(
@@ -1093,7 +914,7 @@ impl Catalogue {
                         used,
                     )?);
                 }
-                if key == "all" {
+                if is_all {
                     Match::All(out)
                 } else {
                     Match::Any(out)
@@ -1109,8 +930,6 @@ impl Catalogue {
             )?)),
             Match::Criterion(c) => {
                 let mut c = c.clone();
-                // A hash set test (#368) is pinned to the version its
-                // reference resolves to, like a scope's set.
                 if let Some(r) = c.set {
                     let at = format!("{pointer}/criterion/set");
                     let lib = self.resolve(&r, from).map_err(|mut e| {
@@ -1164,9 +983,8 @@ impl Catalogue {
                 }
                 used.insert((lib.id, lib.version));
                 stack.push(lib);
-                // Each library's own references are seen from its realm.
-                let inner = Visibility::of(lib.realm);
-                let result = self.library_tree(lib, &at, inner, stack, budget, used);
+                let result =
+                    self.library_tree(lib, &at, Visibility::of(lib.realm), stack, budget, used);
                 stack.pop();
                 result?
             }
@@ -1213,14 +1031,7 @@ impl Catalogue {
             )),
         }
     }
-}
 
-impl Catalogue {
-    /// A set as criteria of at most 25 values each, under `any` if there
-    /// are several. A rule tests at most 32 criteria, so at most 800
-    /// entries fit. A larger SHA-256 hash set becomes one criterion that
-    /// names the set (#368); any other larger set is refused. The entries
-    /// were made canonical once, in [`Catalogue::new`].
     fn set_tree(
         &self,
         lib: &Library,
@@ -1231,22 +1042,11 @@ impl Catalogue {
     ) -> Result<Match, LibraryError> {
         let entries = match self.sets.get(&(lib.id, lib.version)) {
             Some(Inline::Entries(entries)) => entries,
-            // A large SHA-256 hash set is first-class (#368): one criterion
-            // that names the set at this version, matched through the set
-            // the bundle carries.
             Some(Inline::TooLarge(_))
                 if matches!(lib.content, LibraryContent::HashSet { .. })
                     && crate::hashset::field_allowed(field) =>
             {
-                *budget = budget.checked_sub(1).ok_or_else(|| {
-                    err(
-                        LibraryCode::RefTooDeep,
-                        at,
-                        format!(
-                            "the tree has more than {MAX_EXPANDED_NODES} nodes once its references are replaced"
-                        ),
-                    )
-                })?;
+                take_budget(budget, 1, at)?;
                 return Ok(Match::Criterion(Criterion::in_hash_set(
                     field,
                     LibraryRef {
@@ -1275,16 +1075,11 @@ impl Catalogue {
                 ));
             }
         };
-        let chunks = entries.len().div_ceil(MAX_VALUES_PER_CRITERION).max(1);
-        *budget = budget.checked_sub(chunks).ok_or_else(|| {
-            err(
-                LibraryCode::RefTooDeep,
-                at,
-                format!(
-                    "the tree has more than {MAX_EXPANDED_NODES} nodes once its references are replaced"
-                ),
-            )
-        })?;
+        take_budget(
+            budget,
+            entries.len().div_ceil(MAX_VALUES_PER_CRITERION).max(1),
+            at,
+        )?;
         let mut criteria: Vec<Match> = entries
             .chunks(MAX_VALUES_PER_CRITERION)
             .map(|chunk| Match::Criterion(Criterion::new(field, operator, chunk.iter().cloned())))
@@ -1297,12 +1092,10 @@ impl Catalogue {
     }
 }
 
-/// Every `ref` node in a tree, and every hash set a criterion names
-/// (#368), with its pointer relative to the tree, in document order.
+/// Every `ref` node and hash set reference (#368) in `tree`, with relative JSON Pointers.
 #[must_use]
 pub fn refs_in(tree: &Match) -> Vec<(String, LibraryRef)> {
-    let mut out = Vec::new();
-    let mut stack = vec![(tree, String::new())];
+    let (mut out, mut stack) = (Vec::new(), vec![(tree, String::new())]);
     while let Some((node, path)) = stack.pop() {
         match node {
             Match::All(children) | Match::Any(children) => {
@@ -1327,8 +1120,6 @@ pub fn refs_in(tree: &Match) -> Vec<(String, LibraryRef)> {
     out
 }
 
-/// Every cycle in the reference graph, once each, starting from its
-/// smallest version, and every chain longer than the nesting limit.
 fn cycles(
     catalogue: &Catalogue,
     edges: &BTreeMap<Version, Vec<Version>>,
@@ -1341,10 +1132,7 @@ fn cycles(
         Black,
     }
     let mut colour: BTreeMap<Version, Colour> = edges.keys().map(|v| (*v, Colour::White)).collect();
-    // The longest chain of references below each version, once known.
-    let mut height: BTreeMap<Version, usize> = BTreeMap::new();
-    let mut found: BTreeSet<Vec<Version>> = BTreeSet::new();
-    let mut errors = Vec::new();
+    let (mut height, mut found, mut errors) = (BTreeMap::new(), BTreeSet::new(), Vec::new());
     let label = |v: &Version| {
         catalogue
             .get(v.0, v.1)
@@ -1354,11 +1142,7 @@ fn cycles(
         if colour.get(&root) != Some(&Colour::White) {
             continue;
         }
-        // Explicit stack of (version, next edge index): no recursion. Each
-        // version's position on it, so a back edge finds its cycle's start
-        // in O(log n).
-        let mut stack: Vec<(Version, usize)> = vec![(root, 0)];
-        let mut position: BTreeMap<Version, usize> = BTreeMap::from([(root, 0)]);
+        let (mut stack, mut position) = (vec![(root, 0usize)], BTreeMap::from([(root, 0usize)]));
         colour.insert(root, Colour::Grey);
         while let Some(&mut (v, ref mut next)) = stack.last_mut() {
             let targets = edges.get(&v).map_or(&[][..], Vec::as_slice);
@@ -1412,10 +1196,7 @@ fn cycles(
                 errors.push(err(
                     LibraryCode::RefTooDeep,
                     paths.get(v).cloned().unwrap_or_default(),
-                    format!(
-                        "library {} starts a chain of {h} nested references; at most {MAX_REF_DEPTH} are allowed",
-                        label(v)
-                    ),
+                    format!("library {} starts a chain of {h} nested references; at most {MAX_REF_DEPTH} are allowed", label(v)),
                 ));
             }
         }
@@ -1475,10 +1256,7 @@ fn check_library(base: &str, lib: &Library, errors: &mut Vec<LibraryError>) {
                 errors.push(err(
                     LibraryCode::ReadOnlyMismatch,
                     format!("{c}/rule_set/read_only"),
-                    format!(
-                        "the rule set's `read_only` must match the library's ({}): it decides `curated_first` and the reserved `order` ranges, and only a curated library is curated",
-                        lib.read_only
-                    ),
+                    format!("the rule set's `read_only` must match the library's ({}): it decides `curated_first` and the reserved `order` ranges, and only a curated library is curated", lib.read_only),
                 ));
             }
             if rule_set.id.0 != lib.id.0 {
@@ -1548,17 +1326,13 @@ fn check_library(base: &str, lib: &Library, errors: &mut Vec<LibraryError>) {
             operator,
             paths,
         } => {
-            let field_ok = matches!(field, Field::PathFull | Field::PathDirectory);
-            let op_ok = matches!(
-                operator,
-                Operator::Equals | Operator::StartsWith | Operator::Wildcard
-            );
-            if !field_ok || !op_ok {
-                errors.push(err(
-                    LibraryCode::InvalidEntry,
-                    c.clone(),
-                    "a path set tests `path.full` or `path.directory` with `equals`, `starts_with` or `wildcard`",
-                ));
+            let ok = matches!(field, Field::PathFull | Field::PathDirectory)
+                && matches!(
+                    operator,
+                    Operator::Equals | Operator::StartsWith | Operator::Wildcard
+                );
+            if !ok {
+                errors.push(err(LibraryCode::InvalidEntry, c.clone(), "a path set tests `path.full` or `path.directory` with `equals`, `starts_with` or `wildcard`"));
             } else {
                 check_entries(&c, "paths", paths, MAX_SET_ENTRIES, errors, |p| {
                     criterion_problem(*field, *operator, p)
@@ -1573,25 +1347,21 @@ fn check_library(base: &str, lib: &Library, errors: &mut Vec<LibraryError>) {
             });
         }
         LibraryContent::DeviceSet { devices: v } => {
-            check_entries(&c, "devices", v, MAX_SET_ENTRIES, errors, plain_problem);
+            check_entries(&c, "devices", v, MAX_SET_ENTRIES, errors, plain_problem)
         }
         LibraryContent::NetworkSet { entries: v } => {
             check_entries(&c, "entries", v, MAX_SET_ENTRIES, errors, |e| {
                 plain_problem(e).or_else(|| crate::scope::network_entry_problem(e))
             });
         }
-        LibraryContent::ScheduleSet { entries: v } => {
-            // One schedule per set. It is JSON, so it may hold line breaks,
-            // and it is measured on its own limit, not a set entry's.
-            check_entries(
-                &c,
-                "entries",
-                v,
-                1,
-                errors,
-                crate::scope::schedule_entry_problem,
-            );
-        }
+        LibraryContent::ScheduleSet { entries: v } => check_entries(
+            &c,
+            "entries",
+            v,
+            1,
+            errors,
+            crate::scope::schedule_entry_problem,
+        ),
         LibraryContent::MessageTemplate { text } => {
             let problem = if text.trim().is_empty() {
                 Some("must not be empty".to_owned())
@@ -1632,8 +1402,6 @@ fn check_entries(
         ));
         return;
     }
-    // Every bad entry would be one finding each; a million bad hashes
-    // should not make a million findings.
     let mut reported = 0;
     for (i, entry) in entries.iter().enumerate() {
         if let Some(why) = problem(entry) {
@@ -1672,8 +1440,6 @@ fn plain_problem(value: &str) -> Option<String> {
     }
 }
 
-/// The policy-name rule: 1 to 128 characters, trimmed, no control or
-/// bidirectional formatting characters.
 pub(crate) fn name_problem(name: &str) -> Option<String> {
     let max = crate::model::limits::MAX_NAME_CHARS;
     if name.trim().is_empty() {

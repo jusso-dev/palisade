@@ -1,7 +1,4 @@
-//! Signed, compressed offline inventory. Version 1 is the eight-byte magic,
-//! a 32-byte Ed25519 public key, a 64-byte signature and one zstd frame.
-//! The signature covers the scan domain prefix and SHA-256 of that exact frame.
-//! A pin is the full SHA-256 of the public key's DER SubjectPublicKeyInfo.
+//! Signed, compressed offline inventory.
 
 use super::{ImportError, Limits, Sha256Hex, check_size};
 use crate::comms::compression;
@@ -27,10 +24,6 @@ pub struct Archive {
 }
 
 /// Compresses and signs a scan document with a new in-memory Ed25519 key.
-///
-/// # Errors
-///
-/// Returns an error if the cleartext or wire upload exceeds the limit, or key generation fails.
 pub fn pack(json: &[u8], limits: &Limits) -> Result<Archive, ImportError> {
     check_size(json, limits)?;
     let frame = compress_to_vec(json, CompressionLevel::Fastest);

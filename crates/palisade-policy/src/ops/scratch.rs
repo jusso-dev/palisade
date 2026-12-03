@@ -51,10 +51,10 @@ pub(crate) fn with_buffer<R>(f: impl FnOnce(&mut String) -> R) -> R {
 pub(crate) fn fold_into(out: &mut String, s: &str, case_sensitive: bool) {
     if s.is_ascii() {
         // ASCII is already NFC, and its simple upper case is ASCII.
-        if case_sensitive {
-            out.push_str(s);
-        } else {
-            out.extend(s.bytes().map(|b| char::from(b.to_ascii_uppercase())));
+        let start = out.len();
+        out.push_str(s);
+        if !case_sensitive {
+            out[start..].make_ascii_uppercase();
         }
     } else if case_sensitive {
         out.extend(s.nfc());
@@ -66,6 +66,9 @@ pub(crate) fn fold_into(out: &mut String, s: &str, case_sensitive: bool) {
 /// Runs `f` with `s` folded as [`super::fold`] folds it, without
 /// allocating once the thread's buffers are warm.
 pub(crate) fn with_folded<R>(s: &str, case_sensitive: bool, f: impl FnOnce(&str) -> R) -> R {
+    if s.is_ascii() && (case_sensitive || !s.bytes().any(|b| b.is_ascii_lowercase())) {
+        return f(s);
+    }
     with_buffer(|buf| {
         fold_into(buf, s, case_sensitive);
         f(buf)
@@ -78,7 +81,9 @@ pub(crate) fn fold_path_into(out: &mut String, s: &str, case_sensitive: bool) {
     if case_sensitive {
         out.push_str(s);
     } else if s.is_ascii() {
-        out.extend(s.bytes().map(|b| char::from(b.to_ascii_uppercase())));
+        let start = out.len();
+        out.push_str(s);
+        out[start..].make_ascii_uppercase();
     } else {
         out.extend(s.chars().map(palisade_core::upcase::upcase_char));
     }
@@ -87,6 +92,9 @@ pub(crate) fn fold_path_into(out: &mut String, s: &str, case_sensitive: bool) {
 /// Runs `f` with `s` folded as [`super::fold_path`] folds it, without
 /// allocating once the thread's buffers are warm.
 pub(crate) fn with_path_folded<R>(s: &str, case_sensitive: bool, f: impl FnOnce(&str) -> R) -> R {
+    if case_sensitive || (s.is_ascii() && !s.bytes().any(|b| b.is_ascii_lowercase())) {
+        return f(s);
+    }
     with_buffer(|buf| {
         fold_path_into(buf, s, case_sensitive);
         f(buf)

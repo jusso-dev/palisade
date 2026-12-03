@@ -1,21 +1,4 @@
-//! The canonical fields a mapping may write, and how a source value is read
-//! into each.
-//!
-//! A mapping names its targets by JSON Pointer into [`Event`](crate::events::Event).
-//! Only the leaves listed here are writable. Envelope fields that the agent
-//! owns (`event_id`, `seq`, `prev_hash`, `tenant_id`, `host`, the clock
-//! fields, `labels`) and the fields that the mapping entry itself sets
-//! (`event_type`, `category`, `action`, `outcome`, `mode`, `severity`,
-//! `description`, `ts`, and `source` apart from the source's own rule and
-//! policy names) are not, so an OS log can never claim a sequence number, a
-//! chain value or another device. Fields that only Palisade components
-//! produce are not writable either: principals (which need a `kind` a log
-//! cannot vouch for), administrative diffs, and JSON values.
-//!
-//! The test `every_target_exists_in_the_schema` checks each pointer against
-//! the generated JSON Schema, and `enum_targets_match_the_schema` checks
-//! each enum target's values against the schema's, so a target cannot name
-//! a field or a value that does not exist.
+//! The canonical fields a mapping may write, and how a source value is read into each.
 
 use std::str::FromStr;
 
@@ -25,42 +8,23 @@ use crate::events::{
     DnsName, Guid, HexBytes, IpAddress, Md5Hex, RegistryKey, Sha1Hex, Sha256Hex, Sid, Timestamp,
 };
 
-/// How a source value is read for a target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// Text of at most this many characters.
     Text(usize),
-    /// A security identifier, in any spelling the OS writes.
     Sid,
-    /// A GUID. Braces and uppercase are accepted and normalised.
     Guid,
-    /// A SHA-256 digest. A `0x` prefix and uppercase are accepted.
     Sha256,
-    /// A SHA-1 digest.
     Sha1,
-    /// An MD5 digest.
     Md5,
-    /// 1 to 64 bytes of hex.
     HexBytes,
-    /// An unsigned integer, decimal or `0x` hex, at most this value.
     Unsigned(u64),
-    /// `true`, `false`, `1` or `0`, in any case.
     Bool,
-    /// A flag written only when set: `true` or `1` sets it, `false` or `0`
-    /// leaves it out.
     Flag,
-    /// An RFC 3339 UTC timestamp, 0 to 9 fractional digits.
     Timestamp,
-    /// An IPv4 or IPv6 address in any form the standard library reads;
-    /// written in canonical form.
     Ip,
-    /// A DNS name; lowercased, without a trailing dot.
     Dns,
-    /// A registry key; the kernel form and short root names are accepted.
     RegistryKey,
-    /// One of these enum values, exactly as written (after a value table).
     Enum(&'static [&'static str]),
-    /// A set of these enum values, written in this order (the schema's).
     EnumSet(&'static [&'static str]),
 }
 
@@ -72,8 +36,6 @@ const U16: Kind = Kind::Unsigned(u16::MAX as u64);
 const U32: Kind = Kind::Unsigned(u32::MAX as u64);
 const U64: Kind = Kind::Unsigned(u64::MAX);
 
-/// The values of each enum a target can hold, in the order the schema lists
-/// them (the declaration order).
 pub(crate) mod enums {
     pub const LOGON_TYPE: &[&str] = &[
         "interactive",
@@ -209,7 +171,6 @@ pub(crate) mod enums {
     ];
 }
 
-/// Writable leaves of the event, by JSON Pointer.
 pub(crate) const EVENT_TARGETS: &[(&str, Kind)] = &[
     ("/user/sid", Kind::Sid),
     ("/user/name", NAME),
@@ -303,7 +264,6 @@ pub(crate) const EVENT_TARGETS: &[(&str, Kind)] = &[
     ("/native/diagnostics/from_mode", U8),
     ("/native/diagnostics/to_mode", U8),
     ("/native/diagnostics/hvci_audit_failures", U32),
-    // Since 1.9.
     ("/native/diagnostics/service_name", NAME),
     ("/native/diagnostics/service_type", NAME),
     ("/native/diagnostics/start_type", NAME),
@@ -311,7 +271,6 @@ pub(crate) const EVENT_TARGETS: &[(&str, Kind)] = &[
     ("/native/diagnostics/context_info", LONG),
     ("/native/diagnostics/cleared_channel", NAME),
     ("/native/diagnostics/exit_status", U32),
-    // Since 1.1.
     ("/network/direction", Kind::Enum(enums::DIRECTION)),
     ("/network/protocol", U8),
     ("/network/local_ip", Kind::Ip),
@@ -385,7 +344,6 @@ pub(crate) const EVENT_TARGETS: &[(&str, Kind)] = &[
     ("/fim/watch", NAME),
 ];
 
-/// Writable leaves of one signer, relative to the signer object.
 pub(crate) const SIGNER_TARGETS: &[(&str, Kind)] = &[
     ("publisher", NAME),
     ("issuer", NAME),
@@ -397,7 +355,6 @@ pub(crate) const SIGNER_TARGETS: &[(&str, Kind)] = &[
     ("verification_error", U8),
 ];
 
-/// Where a mapping entry with `signatures` puts its signers.
 pub(crate) const SIGNERS_POINTER: &str = "/file/signers";
 
 pub(crate) fn event_target(pointer: &str) -> Option<Kind> {
@@ -406,7 +363,6 @@ pub(crate) fn event_target(pointer: &str) -> Option<Kind> {
         .find(|(p, _)| *p == pointer)
         .map(|(_, k)| *k)
 }
-
 pub(crate) fn signer_target(name: &str) -> Option<Kind> {
     SIGNER_TARGETS
         .iter()
@@ -414,7 +370,6 @@ pub(crate) fn signer_target(name: &str) -> Option<Kind> {
         .map(|(_, k)| *k)
 }
 
-/// Lowercases hex and drops a `0x` prefix.
 fn normalise_hex(raw: &str) -> String {
     raw.strip_prefix("0x")
         .or_else(|| raw.strip_prefix("0X"))
@@ -423,15 +378,15 @@ fn normalise_hex(raw: &str) -> String {
 }
 
 fn parse_unsigned(raw: &str, max: u64) -> Option<u64> {
-    let value = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            u64::from_str_radix(hex, 16).ok()?
+    let v = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        Some(h) if !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            u64::from_str_radix(h, 16).ok()?
         }
         Some(_) => return None,
         None if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => raw.parse().ok()?,
         None => return None,
     };
-    (value <= max).then_some(value)
+    (v <= max).then_some(v)
 }
 
 fn canonical<T: FromStr + ToString>(text: &str) -> Option<Value> {
@@ -439,12 +394,6 @@ fn canonical<T: FromStr + ToString>(text: &str) -> Option<Value> {
 }
 
 impl Kind {
-    /// Reads one source value. `Ok(None)` for an empty value (treated as
-    /// absent) and for an unset [`Kind::Flag`]. `Err` with the reason for a
-    /// value that does not fit.
-    ///
-    /// A [`Kind::EnumSet`] reads one member here; the engine collects the
-    /// members of a split field into the set.
     pub(crate) fn read(self, raw: &str) -> Result<Option<Value>, &'static str> {
         if raw.is_empty() {
             return Ok(None);
@@ -459,13 +408,12 @@ impl Kind {
             Self::Sid => Sid::normalise(raw)
                 .ok()
                 .map(|v| Value::String(v.to_string())),
-            Self::Guid => {
-                let inner = raw
-                    .strip_prefix('{')
+            Self::Guid => canonical::<Guid>(
+                &raw.strip_prefix('{')
                     .and_then(|s| s.strip_suffix('}'))
-                    .unwrap_or(raw);
-                canonical::<Guid>(&inner.to_ascii_lowercase())
-            }
+                    .unwrap_or(raw)
+                    .to_ascii_lowercase(),
+            ),
             Self::Sha256 => canonical::<Sha256Hex>(&normalise_hex(raw)),
             Self::Sha1 => canonical::<Sha1Hex>(&normalise_hex(raw)),
             Self::Md5 => canonical::<Md5Hex>(&normalise_hex(raw)),
@@ -494,8 +442,8 @@ impl Kind {
             Self::RegistryKey => RegistryKey::normalise(raw)
                 .ok()
                 .map(|k| Value::String(k.to_string())),
-            Self::Enum(values) | Self::EnumSet(values) => {
-                values.contains(&raw).then(|| Value::String(raw.to_owned()))
+            Self::Enum(vals) | Self::EnumSet(vals) => {
+                vals.contains(&raw).then(|| Value::String(raw.to_owned()))
             }
         };
         value.map(Some).ok_or(match self {
@@ -515,10 +463,9 @@ impl Kind {
         })
     }
 
-    /// For an enum set, the position of a member in schema order.
     pub(crate) fn set_rank(self, member: &str) -> Option<usize> {
         match self {
-            Self::EnumSet(values) => values.iter().position(|v| *v == member),
+            Self::EnumSet(vals) => vals.iter().position(|v| *v == member),
             _ => None,
         }
     }

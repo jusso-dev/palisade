@@ -1,20 +1,17 @@
-//! A bound on how many files are hashed at once (`max_parallel_hashes`,
-//! #46).
+//! Concurrency bound for parallel hashing (`max_parallel_hashes`, #46).
 
 #![forbid(unsafe_code)]
 
 use std::sync::{Condvar, Mutex, PoisonError};
 
-/// The default number of hashes allowed at once: half the CPUs, at least
-/// one. The agent's CPU budget (#65) may set a lower limit.
+/// Default maximum parallel hashes: half the available CPUs, at least 1.
 #[must_use]
 pub fn default_max_parallel_hashes() -> usize {
     let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     (cpus / 2).max(1)
 }
 
-/// A counting semaphore for hashing. Each hash holds a [`HashPermit`] for
-/// as long as it reads; [`Self::acquire`] waits while the limit is reached.
+/// Counting semaphore limiting concurrent file hashing.
 #[derive(Debug)]
 pub struct HashLimiter {
     max: usize,
@@ -23,7 +20,7 @@ pub struct HashLimiter {
 }
 
 impl HashLimiter {
-    /// A limiter allowing `max` hashes at once (at least 1).
+    /// Creates a limiter allowing at most `max` concurrent hashes (minimum 1).
     #[must_use]
     pub fn new(max: usize) -> Self {
         Self {
@@ -33,19 +30,19 @@ impl HashLimiter {
         }
     }
 
-    /// The limit.
+    /// Configured concurrency limit.
     #[must_use]
     pub const fn max(&self) -> usize {
         self.max
     }
 
-    /// Hashes running now.
+    /// Number of currently active hashes.
     #[must_use]
     pub fn running(&self) -> usize {
         *self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits for a free slot and takes it.
+    /// Blocks until a slot is free and returns its permit.
     pub fn acquire(&self) -> HashPermit<'_> {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         while *running >= self.max {
@@ -58,7 +55,7 @@ impl HashLimiter {
         HashPermit { limiter: self }
     }
 
-    /// Takes a free slot if there is one, without waiting.
+    /// Acquires a free slot without blocking, if available.
     pub fn try_acquire(&self) -> Option<HashPermit<'_>> {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         if *running >= self.max {
@@ -75,7 +72,7 @@ impl Default for HashLimiter {
     }
 }
 
-/// A slot taken from a [`HashLimiter`], given back when dropped.
+/// Guard representing one acquired slot from a [`HashLimiter`].
 #[must_use = "the slot is given back as soon as the permit is dropped"]
 #[derive(Debug)]
 pub struct HashPermit<'a> {

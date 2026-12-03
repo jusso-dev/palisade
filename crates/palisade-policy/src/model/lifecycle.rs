@@ -1,15 +1,8 @@
-//! Rule lifecycle and governance types (#40): instants and dates, what
-//! happens when a rule expires, where a rule came from, and the tenant's
-//! governance settings.
-//!
-//! Instants are written as RFC 3339 date-times and dates as RFC 3339 full
-//! dates. Both are always UTC inside the engine: an offset is applied when
-//! a value is read, and values are written with `Z`. Fractions of a second
-//! are dropped, so an instant is a whole number of seconds since
-//! 1970-01-01T00:00:00Z.
+//! Rule lifecycle and governance types (#40): UTC RFC 3339 instants/dates, expiry actions, and governance settings.
 
 use std::collections::BTreeMap;
 
+use palisade_core::time::{civil_from_days, days_from_civil, days_in_month};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -17,77 +10,53 @@ use super::settings::unique_keys;
 
 /// Seconds in a day.
 pub const DAY_SECS: i64 = 86_400;
+const MIN_SECS: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
+const MAX_SECS: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
 
-/// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's
-/// `days_from_civil`).
-const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// The date of a day number (H. Hinnant's `civil_from_days`).
-const fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-const fn days_in_month(y: i64, m: i64) -> i64 {
-    match m {
-        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
-/// Reads exactly `n` ASCII digits.
 fn digits(s: &[u8], n: usize) -> Option<i64> {
-    let part = s.get(..n)?;
-    part.iter().try_fold(0i64, |acc, b| {
+    s.get(..n)?.iter().try_fold(0i64, |acc, b| {
         b.is_ascii_digit().then(|| acc * 10 + i64::from(b - b'0'))
     })
 }
 
-/// Parses `YYYY-MM-DD` into a day number. Years 0001 to 9999.
 fn parse_date(s: &[u8]) -> Option<i64> {
     if s.len() != 10 || s[4] != b'-' || s[7] != b'-' {
         return None;
     }
-    let y = digits(s, 4)?;
-    let m = digits(&s[5..], 2)?;
-    let d = digits(&s[8..], 2)?;
-    if y < 1 || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
-        return None;
-    }
-    Some(days_from_civil(y, m, d))
+    let (y, m, d) = (
+        digits(s, 4)?,
+        u8::try_from(digits(&s[5..], 2)?).ok()?,
+        u8::try_from(digits(&s[8..], 2)?).ok()?,
+    );
+    (y >= 1 && (1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d))
+        .then(|| days_from_civil(y, m, d))
 }
 
-/// The first representable instant, 0001-01-01T00:00:00Z.
-const MIN_SECS: i64 = -62_135_596_800;
-/// The last representable instant, 9999-12-31T23:59:59Z.
-const MAX_SECS: i64 = 253_402_300_799;
+macro_rules! rfc3339_wire {
+    ($ty:ty, $err:literal, $schema_name:literal, $desc:literal, $fmt:literal) => {
+        impl Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { s.collect_str(self) }
+        }
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                Self::parse(&String::deserialize(d)?).ok_or_else(|| serde::de::Error::custom($err))
+            }
+        }
+        impl JsonSchema for $ty {
+            fn schema_name() -> std::borrow::Cow<'static, str> { $schema_name.into() }
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({ "description": $desc, "type": "string", "format": $fmt })
+            }
+        }
+    };
+}
 
-/// An instant: whole seconds since 1970-01-01T00:00:00Z. Only instants in
-/// years 0001 to 9999 (UTC) are read and produced, so every instant has an
-/// RFC 3339 form that reads back.
+/// Whole UTC seconds since 1970-01-01T00:00:00Z, bounded to years 0001..=9999.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timestamp(pub i64);
 
 impl Timestamp {
-    /// The instant, if it is in years 0001 to 9999 UTC.
+    /// Returns the instant if it falls within years 0001 to 9999 UTC.
     #[must_use]
     pub const fn checked(secs: i64) -> Option<Self> {
         if secs >= MIN_SECS && secs <= MAX_SECS {
@@ -97,8 +66,7 @@ impl Timestamp {
         }
     }
 
-    /// The instant `days` days later, or `None` past the representable
-    /// range.
+    /// Returns the instant `days` days later, or `None` if out of range.
     #[must_use]
     pub const fn plus_days(self, days: i64) -> Option<Self> {
         match days.checked_mul(DAY_SECS) {
@@ -110,15 +78,13 @@ impl Timestamp {
         }
     }
 
-    /// The UTC date the instant falls on.
+    /// The UTC calendar date this instant falls on.
     #[must_use]
     pub const fn date(self) -> Date {
         Date(self.0.div_euclid(DAY_SECS))
     }
 
-    /// Reads an RFC 3339 date-time: `YYYY-MM-DDTHH:MM:SS`, an optional
-    /// fraction, and `Z` or an offset `±HH:MM`. `T` and `Z` may be lower
-    /// case. Leap seconds (`:60`) are not accepted.
+    /// Parses an RFC 3339 date-time (dropping fractional seconds; rejecting leap seconds).
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let s = text.as_bytes();
@@ -145,8 +111,7 @@ impl Timestamp {
         let offset = match rest {
             [b'Z' | b'z'] => 0,
             [sign @ (b'+' | b'-'), oh1, oh2, b':', om1, om2] => {
-                let oh = digits(&[*oh1, *oh2], 2)?;
-                let om = digits(&[*om1, *om2], 2)?;
+                let (oh, om) = (digits(&[*oh1, *oh2], 2)?, digits(&[*om1, *om2], 2)?);
                 if oh > 23 || om > 59 {
                     return None;
                 }
@@ -155,7 +120,6 @@ impl Timestamp {
             }
             _ => return None,
         };
-        // An offset can move the instant out of years 0001 to 9999.
         Self::checked(day * DAY_SECS + h * 3600 + mi * 60 + sec - offset)
     }
 }
@@ -163,13 +127,13 @@ impl Timestamp {
 impl core::fmt::Display for Timestamp {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let (y, m, d) = civil_from_days(self.0.div_euclid(DAY_SECS));
-        let secs = self.0.rem_euclid(DAY_SECS);
+        let s = self.0.rem_euclid(DAY_SECS);
         write!(
             f,
             "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-            secs / 3600,
-            secs % 3600 / 60,
-            secs % 60
+            s / 3600,
+            s % 3600 / 60,
+            s % 60
         )
     }
 }
@@ -181,38 +145,20 @@ impl core::str::FromStr for Timestamp {
     }
 }
 
-impl Serialize for Timestamp {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for Timestamp {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
-    }
-}
-
-impl JsonSchema for Timestamp {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "Timestamp".into()
-    }
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({
-            "description": "An RFC 3339 date-time, such as `2026-11-25T09:30:00Z`. Read as UTC; fractions of a second are dropped.",
-            "type": "string",
-            "format": "date-time"
-        })
-    }
-}
+rfc3339_wire!(
+    Timestamp,
+    "expected an RFC 3339 date-time such as 2026-11-25T09:30:00Z",
+    "Timestamp",
+    "An RFC 3339 date-time, such as `2026-11-25T09:30:00Z`. Read as UTC; fractions of a second are dropped.",
+    "date-time"
+);
 
 /// A calendar date in UTC: days since 1970-01-01.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Date(pub i64);
 
 impl Date {
-    /// The instant the day starts, clamped to the representable range.
+    /// The UTC midnight instant starting this day, clamped to the representable range.
     #[must_use]
     pub const fn start(self) -> Timestamp {
         match self.0.checked_mul(DAY_SECS) {
@@ -224,7 +170,7 @@ impl Date {
         }
     }
 
-    /// Reads an RFC 3339 full date, `YYYY-MM-DD`.
+    /// Parses an RFC 3339 full date (`YYYY-MM-DD`).
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         parse_date(text.as_bytes()).map(Self)
@@ -238,34 +184,14 @@ impl core::fmt::Display for Date {
     }
 }
 
-impl Serialize for Date {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for Date {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::parse(&s)
-            .ok_or_else(|| serde::de::Error::custom("expected a date such as 2026-11-25"))
-    }
-}
-
-impl JsonSchema for Date {
-    // Not `Date`: that name is the scope schedules' calendar date (#38),
-    // and two definitions with one name would replace each other.
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "UtcDate".into()
-    }
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({
-            "description": "An RFC 3339 full date, such as `2026-11-25`, in UTC.",
-            "type": "string",
-            "format": "date"
-        })
-    }
-}
+// Named `UtcDate` in JSON Schema to avoid colliding with `scope::Date`.
+rfc3339_wire!(
+    Date,
+    "expected a date such as 2026-11-25",
+    "UtcDate",
+    "An RFC 3339 full date, such as `2026-11-25`, in UTC.",
+    "date"
+);
 
 /// What happens when a rule expires.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -274,12 +200,9 @@ pub enum OnExpire {
     /// The rule behaves as absent. The default.
     #[default]
     Deactivate,
-    /// The rule is deleted this many days after it expires (1 to 3650):
-    /// it behaves as absent at once, and [`crate::lifecycle::retire_due`]
-    /// lists it for deletion once the days have passed.
+    #[doc = "The rule is deleted this many days after it expires (1 to 3650):\nit behaves as absent at once, and [`crate::lifecycle::retire_due`]\nlists it for deletion once the days have passed."]
     DeleteAfterDays(#[schemars(range(min = 1, max = 3650))] u16),
-    /// The rule becomes an `audit` rule: it still records matches, but no
-    /// longer decides.
+    #[doc = "The rule becomes an `audit` rule: it still records matches, but no\nlonger decides."]
     ConvertToAudit,
 }
 
@@ -361,34 +284,26 @@ pub mod limits {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct GovernanceSettings {
-    /// Governance mode: allow, trust, exclusion and exception rules need a
-    /// justification, allow and trust rules a review date, and exception
-    /// rules an expiry, an approver and a risk rating. Unset means on for
-    /// a policy with a compliance preset (`unknown.preset`) and off
-    /// otherwise.
+    #[doc = "Governance mode: allow, trust, exclusion and exception rules need a\njustification, allow and trust rules a review date, and exception\nrules an expiry, an approver and a risk rating. Unset means on for\na policy with a compliance preset (`unknown.preset`) and off\notherwise."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_justification: Option<bool>,
-    /// A rule with no hits for this many days, while usage was observed,
-    /// is stale: 1 to 3650, default 90.
+    #[doc = "A rule with no hits for this many days, while usage was observed,\nis stale: 1 to 3650, default 90."]
     #[schemars(range(min = 1, max = 3650))]
     pub stale_after_days: u16,
-    /// A rule that expires within this many days is expiring soon: 1 to
-    /// 365, default 14.
+    #[doc = "A rule that expires within this many days is expiring soon: 1 to\n365, default 14."]
     #[schemars(range(min = 1, max = 365))]
     pub expiring_soon_days: u16,
-    /// When the server tells a rule's owner that it expires, in days
-    /// before the expiry: at most 8 values, each at most 365, default
-    /// `[14, 3, 0]`.
+    #[doc = "When the server tells a rule's owner that it expires, in days\nbefore the expiry: at most 8 values, each at most 365, default\n`[14, 3, 0]`."]
     #[schemars(length(max = 8), inner(range(max = 365)))]
     pub expiry_notice_days: Vec<u16>,
-    /// How often the agent reports hit counters, in hours: 1 to 168,
-    /// default 24.
+    #[doc = "How often the agent reports hit counters, in hours: 1 to 168,\ndefault 24."]
     #[schemars(range(min = 1, max = 168))]
     pub counter_report_hours: u16,
-    /// The severity of policy-assistant findings, per finding code,
-    /// replacing the default.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde(deserialize_with = "unique_keys")]
+    #[doc = "The severity of policy-assistant findings, per finding code,\nreplacing the default."]
+    #[serde(
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "unique_keys"
+    )]
     #[schemars(transform = finding_code_keys)]
     pub severity: BTreeMap<String, FindingSeverity>,
 }
@@ -413,19 +328,13 @@ impl GovernanceSettings {
         self == &Self::default()
     }
 
-    /// Whether governance mode is on: `require_justification`, or, when
-    /// it is unset, whether the policy has a compliance preset (`preset`).
+    /// Whether governance mode is on (`require_justification`, or `preset` when unset).
     #[must_use]
     pub fn mode(&self, preset: bool) -> bool {
         self.require_justification.unwrap_or(preset)
     }
 
-    /// The same settings with governance mode written out when the policy
-    /// gets it from its compliance preset (`preset`), so that merging
-    /// layers ([`stricter`](Self::stricter)) keeps a mode an outer layer
-    /// gets from its preset. A mode that is off is left as written, so a
-    /// hierarchy where no layer is governed merges to the same settings as
-    /// before.
+    /// Materializes preset-implied governance mode as `Some(true)` before layer merging.
     #[must_use]
     pub fn resolved(&self, preset: bool) -> Self {
         Self {
@@ -438,16 +347,7 @@ impl GovernanceSettings {
         }
     }
 
-    /// The stricter combination of `self`, the nearer layer, and `other`,
-    /// for building an effective policy (#37). Resolve each layer first
-    /// ([`resolved`](Self::resolved)): governance mode is then on if
-    /// either side has it on, by setting or by preset. Rules go stale and
-    /// expiry warnings start at the earlier point; counters report at the
-    /// shorter interval; the nearest expiry notices of either side are
-    /// sent, at most 8; and each finding's severity is the more serious
-    /// one, a side without an entry counting as the code's default. A
-    /// nearer layer can therefore not relax governance that an outer layer
-    /// requires.
+    /// Stricter combination of two resolved governance layers for effective policies (#37).
     #[must_use]
     pub fn stricter(&self, other: &Self) -> Self {
         let require_justification = match (self.require_justification, other.require_justification)
@@ -456,8 +356,6 @@ impl GovernanceSettings {
             (Some(false), _) | (_, Some(false)) => Some(false),
             (None, None) => None,
         };
-        // The notices closest to expiry are kept: the last warning before a
-        // rule stops deciding matters most.
         let mut notices: Vec<u16> = self
             .expiry_notice_days
             .iter()
@@ -468,15 +366,19 @@ impl GovernanceSettings {
         notices.dedup();
         notices.truncate(limits::MAX_EXPIRY_NOTICES);
         notices.reverse();
-        let mut severity = BTreeMap::new();
-        for key in self.severity.keys().chain(other.severity.keys()) {
-            let default = crate::analysis::FindingCode::from_name(key).map_or(
-                FindingSeverity::Info,
-                crate::analysis::FindingCode::default_severity,
-            );
-            let of = |m: &BTreeMap<String, FindingSeverity>| m.get(key).copied().unwrap_or(default);
-            severity.insert(key.clone(), of(&self.severity).max(of(&other.severity)));
-        }
+        let severity = self
+            .severity
+            .keys()
+            .chain(other.severity.keys())
+            .map(|k| {
+                let def = crate::analysis::FindingCode::from_name(k).map_or(
+                    FindingSeverity::Info,
+                    crate::analysis::FindingCode::default_severity,
+                );
+                let of = |m: &BTreeMap<String, FindingSeverity>| m.get(k).copied().unwrap_or(def);
+                (k.clone(), of(&self.severity).max(of(&other.severity)))
+            })
+            .collect();
         Self {
             require_justification,
             stale_after_days: self.stale_after_days.min(other.stale_after_days),
@@ -488,7 +390,6 @@ impl GovernanceSettings {
     }
 }
 
-/// The schema of `severity` keys: the finding codes.
 fn finding_code_keys(schema: &mut schemars::Schema) {
     let names: Vec<&str> = crate::analysis::FindingCode::ALL
         .iter()
@@ -538,45 +439,34 @@ mod tests {
         }
     }
 
-    /// F5: a side with no entry for a code counts as the code's default,
-    /// so merging with a layer that never mentions it cannot lower it.
-    /// Notices: the eight nearest to expiry are kept.
     #[test]
     fn merging_keeps_default_severities_and_the_nearest_notices() {
         let outer = GovernanceSettings::default();
         let mut nearer = GovernanceSettings::default();
-        // As a merged policy could hold before validation rejected it.
         nearer
             .severity
             .insert("missing_justification".into(), FindingSeverity::Info);
-        let merged = nearer.stricter(&outer);
-        assert_eq!(
-            merged.severity.get("missing_justification"),
-            Some(&FindingSeverity::Error)
-        );
-        let merged = outer.stricter(&nearer);
-        assert_eq!(
-            merged.severity.get("missing_justification"),
-            Some(&FindingSeverity::Error)
-        );
+        for merged in [nearer.stricter(&outer), outer.stricter(&nearer)] {
+            assert_eq!(
+                merged.severity.get("missing_justification"),
+                Some(&FindingSeverity::Error)
+            );
+        }
         let a = GovernanceSettings {
             expiry_notice_days: vec![60, 30, 20, 14, 10],
-            ..GovernanceSettings::default()
+            ..Default::default()
         };
         let b = GovernanceSettings {
             expiry_notice_days: vec![90, 7, 5, 3, 1, 0],
-            ..GovernanceSettings::default()
+            ..Default::default()
         };
-        // Before the fix the farthest were kept: 90, 60, 30, 20, 14, 10, 7,
-        // 5, dropping the notices at 3, 1 and 0 days.
         assert_eq!(
             a.stricter(&b).expiry_notice_days,
             vec![20, 14, 10, 7, 5, 3, 1, 0]
         );
-        // Resolving keeps an explicit `false` without a preset.
         let off = GovernanceSettings {
             require_justification: Some(false),
-            ..GovernanceSettings::default()
+            ..Default::default()
         };
         assert_eq!(off.resolved(false).require_justification, Some(false));
         assert_eq!(off.resolved(true).require_justification, Some(false));

@@ -1,29 +1,4 @@
-//! Palisade path variables (`%WINDIR%`, `%PROGRAMFILES%` and so on).
-//!
-//! Rules can name well-known folders portably, and the policy compilers turn
-//! the variables into the OS's own macros where it has them (#6). Here, a
-//! normalised path is matched against the folders a variable stands for,
-//! and [`path_variables_matched`] lists every variable whose folder contains
-//! the path.
-//!
-//! The folder locations differ per machine and, for the profile folders, per
-//! user. The OS backend reads them; the caller passes them in
-//! [`KnownFolders`]. `%SYSTEM32%` covers both `System32` and `SysWOW64`, and
-//! `%PROGRAMFILES%` both Program Files folders, so the caller lists both.
-//!
-//! A path that may still contain an 8.3 short name matches no variable: it
-//! must be expanded first (see [`super::path`]). The same goes for each
-//! folder in [`KnownFolders`].
-//!
-//! Folder matching compares names case-insensitively, as on an ordinary
-//! NTFS directory. A directory can be made case-sensitive, and then
-//! `C:\Parent\Temp` and `C:\Parent\temp` are different folders. Matching
-//! goes through [`NormalizedPath::starts_with`], which compares a component
-//! exactly when either path has read its directory's flag and found it
-//! case-sensitive (or unreadable). Final paths from the Windows backend
-//! carry the flags (#332); a path whose flags were never read
-//! ([`NormalizedPath::case_sensitivity_checked`]) is still folded
-//! throughout.
+//! Palisade path variables (`%WINDIR%`, `%PROGRAMFILES%`, `%REMOVABLE%`, etc.).
 
 #![forbid(unsafe_code)]
 
@@ -32,37 +7,37 @@ use std::fmt;
 use super::path::{NormalizedPath, PathError};
 use super::volume::{LocationClass, VolumeInfo};
 
-/// A Palisade path variable.
+/// Palisade symbolic path variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PathVariable {
-    /// `%OSDRIVE%`: the root of the OS volume.
+    /// `%OSDRIVE%` (OS volume root).
     OsDrive,
     /// `%WINDIR%`.
     WinDir,
-    /// `%SYSTEM32%`: `System32` and `SysWOW64`.
+    /// `%SYSTEM32%` (`System32` and `SysWOW64`).
     System32,
-    /// `%PROGRAMFILES%`: both Program Files folders.
+    /// `%PROGRAMFILES%` (both Program Files folders).
     ProgramFiles,
     /// `%PROGRAMDATA%`.
     ProgramData,
     /// `%USERPROFILE%`.
     UserProfile,
-    /// `%APPDATA%` (roaming application data).
+    /// `%APPDATA%` (roaming).
     AppData,
     /// `%LOCALAPPDATA%`.
     LocalAppData,
-    /// `%TEMP%`: the user's and the system's temporary folders.
+    /// `%TEMP%` (user and system temp folders).
     Temp,
-    /// `%REMOVABLE%`: any path on removable media.
+    /// `%REMOVABLE%` (removable/optical media).
     Removable,
-    /// `%HOT%`: any path on a hot-pluggable device.
+    /// `%HOT%` (hot-pluggable device).
     Hot,
-    /// `%NETWORK%`: any path on a network share.
+    /// `%NETWORK%` (network share).
     Network,
 }
 
 impl PathVariable {
-    /// Every variable, in the order [`path_variables_matched`] reports them.
+    /// All variables in reporting order.
     pub const ALL: [Self; 12] = [
         Self::OsDrive,
         Self::WinDir,
@@ -78,7 +53,7 @@ impl PathVariable {
         Self::Network,
     ];
 
-    /// The variable as written in a rule, such as `%WINDIR%`.
+    /// Token syntax as written in rules (e.g. `"%WINDIR%"`).
     #[must_use]
     pub const fn token(self) -> &'static str {
         match self {
@@ -97,7 +72,7 @@ impl PathVariable {
         }
     }
 
-    /// Parses a token, ignoring ASCII case.
+    /// Parses a variable token ignoring ASCII case.
     #[must_use]
     pub fn from_token(token: &str) -> Option<Self> {
         Self::ALL
@@ -112,27 +87,26 @@ impl fmt::Display for PathVariable {
     }
 }
 
-/// The folders the folder variables stand for. Every path must already have
-/// its short names expanded. Empty lists match nothing.
+/// Long-name normalised folders backing the folder [`PathVariable`]s.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KnownFolders {
-    /// The root of the OS volume (`C:\`).
+    /// OS volume root (`C:\`).
     pub os_drive: Vec<NormalizedPath>,
-    /// The Windows folder.
+    /// Windows directory.
     pub windir: Vec<NormalizedPath>,
     /// `System32` and `SysWOW64`.
     pub system32: Vec<NormalizedPath>,
-    /// Both Program Files folders.
+    /// Both Program Files directories.
     pub program_files: Vec<NormalizedPath>,
     /// `ProgramData`.
     pub program_data: Vec<NormalizedPath>,
-    /// The user's profile folder.
+    /// User profile directory.
     pub user_profile: Vec<NormalizedPath>,
-    /// The user's roaming application-data folder.
+    /// Roaming AppData directory.
     pub app_data: Vec<NormalizedPath>,
-    /// The user's local application-data folder.
+    /// Local AppData directory.
     pub local_app_data: Vec<NormalizedPath>,
-    /// The user's and the system's temporary folders.
+    /// User and system temporary directories.
     pub temp: Vec<NormalizedPath>,
 }
 
@@ -153,13 +127,7 @@ impl KnownFolders {
     }
 }
 
-/// Every variable that covers `path`, in [`PathVariable::ALL`] order. A
-/// path usually matches several (a file under `%SYSTEM32%` is also under
-/// `%WINDIR%` and `%OSDRIVE%`). The location variables come from `volume`,
-/// the volume the path is on, when known.
-///
-/// Fails if `path` may still contain an unexpanded 8.3 short name. A known
-/// folder that may contain one is skipped, so it matches nothing.
+/// Returns every [`PathVariable`] covering `path` (in [`PathVariable::ALL`] order).
 pub fn path_variables_matched(
     path: &NormalizedPath,
     folders: &KnownFolders,
@@ -192,9 +160,6 @@ pub fn path_variables_matched(
     Ok(out)
 }
 
-/// A GUID-relative suffix does not identify which of several mount aliases
-/// was used. Form a candidate only for a single local mount, before any
-/// attempts to open the name. An inaccessible alternate is still ambiguous.
 #[cfg(any(test, all(windows, feature = "os-trust")))]
 pub(crate) fn single_mount_candidate(mounts: &[String], relative: &str) -> Option<String> {
     let [root] = mounts else { return None };
@@ -209,9 +174,6 @@ pub(crate) fn single_mount_candidate(mounts: &[String], relative: &str) -> Optio
     Some(format!(r"\\?\{}{}", root.trim_end_matches('\\'), relative))
 }
 
-/// The local mount prefix and volume GUID root of two normalized names
-/// returned for one open handle. Compare components and the named stream
-/// using the same parser as the file identity, preserving exact case.
 #[cfg(any(test, all(windows, feature = "os-trust")))]
 pub(crate) fn bound_mount_root(final_name: &str, guid_name: &str) -> Option<(String, String)> {
     use super::path::{Root, normalize_win32};
@@ -259,7 +221,6 @@ mod tests {
     }
 
     struct SensitiveUsers;
-
     impl super::super::path::CaseSensitivityResolver for SensitiveUsers {
         fn is_case_sensitive(&self, dir: &NormalizedPath) -> Option<bool> {
             Some(dir.case_folded() == r"C:\USERS")
@@ -267,113 +228,109 @@ mod tests {
     }
 
     #[test]
-    fn case_sensitive_folders_match_exactly() {
+    fn folders_locations_case_sensitivity_and_tokens() {
         let f = folders();
-        // `C:\Users` is case-sensitive, so `ALICE` is not `alice` there.
+        use PathVariable::*;
+        for (path, want) in [
+            (
+                r"c:\windows\syswow64\x.dll",
+                &[OsDrive, WinDir, System32][..],
+            ),
+            (
+                r"C:\Program Files (x86)\App\a.exe",
+                &[OsDrive, ProgramFiles],
+            ),
+            (
+                r"C:\Users\Alice\AppData\Local\Temp\x.exe",
+                &[OsDrive, UserProfile, LocalAppData, Temp],
+            ),
+            (r"C:\Windows\Temp\x.exe", &[OsDrive, WinDir, Temp]),
+            (r"C:\Windows2\x.exe", &[OsDrive]),
+            (r"D:\x.exe", &[]),
+        ] {
+            assert_eq!(
+                path_variables_matched(&p(path), &f, None).unwrap(),
+                want,
+                "{path}"
+            );
+        }
+
         let mut other = p(r"C:\Users\ALICE\x.exe");
         other.resolve_case_sensitivity(&SensitiveUsers);
         let vars = path_variables_matched(&other, &f, None).unwrap();
-        assert!(!vars.contains(&PathVariable::UserProfile), "{vars:?}");
-        assert!(vars.contains(&PathVariable::OsDrive));
+        assert!(!vars.contains(&UserProfile) && vars.contains(&OsDrive));
         let mut same = p(r"C:\Users\alice\x.exe");
         same.resolve_case_sensitivity(&SensitiveUsers);
-        let vars = path_variables_matched(&same, &f, None).unwrap();
-        assert!(vars.contains(&PathVariable::UserProfile), "{vars:?}");
-    }
+        assert!(
+            path_variables_matched(&same, &f, None)
+                .unwrap()
+                .contains(&UserProfile)
+        );
 
-    #[test]
-    fn folder_variables() {
-        let f = folders();
-        let m = |s: &str| path_variables_matched(&p(s), &f, None).unwrap();
-        assert_eq!(
-            m(r"c:\windows\syswow64\x.dll"),
-            [
-                PathVariable::OsDrive,
-                PathVariable::WinDir,
-                PathVariable::System32
-            ]
-        );
-        assert_eq!(
-            m(r"C:\Program Files (x86)\App\a.exe"),
-            [PathVariable::OsDrive, PathVariable::ProgramFiles]
-        );
-        assert_eq!(
-            m(r"C:\Users\Alice\AppData\Local\Temp\x.exe"),
-            [
-                PathVariable::OsDrive,
-                PathVariable::UserProfile,
-                PathVariable::LocalAppData,
-                PathVariable::Temp
-            ]
-        );
-        assert_eq!(
-            m(r"C:\Windows\Temp\x.exe"),
-            [
-                PathVariable::OsDrive,
-                PathVariable::WinDir,
-                PathVariable::Temp
-            ]
-        );
-        // A sibling whose name starts the same is not inside.
-        assert_eq!(m(r"C:\Windows2\x.exe"), [PathVariable::OsDrive]);
-        assert_eq!(m(r"D:\x.exe"), []);
-    }
-
-    #[test]
-    fn location_variables() {
-        let f = KnownFolders::default();
         let usb = VolumeInfo {
             drive_type: Some(DriveType::Removable),
             is_hotplug: Some(true),
             ..VolumeInfo::default()
         };
         assert_eq!(
-            path_variables_matched(&p(r"E:\x.exe"), &f, Some(&usb)).unwrap(),
-            [PathVariable::Removable, PathVariable::Hot]
+            path_variables_matched(&p(r"E:\x.exe"), &KnownFolders::default(), Some(&usb)).unwrap(),
+            [Removable, Hot]
         );
         assert_eq!(
-            path_variables_matched(&p(r"\\server\share\x.exe"), &f, None).unwrap(),
-            [PathVariable::Network]
+            path_variables_matched(&p(r"\\server\share\x.exe"), &KnownFolders::default(), None)
+                .unwrap(),
+            [Network]
         );
+        let optical = VolumeInfo {
+            drive_type: Some(DriveType::CdRom),
+            is_hotplug: Some(false),
+            ..VolumeInfo::default()
+        };
+        assert_eq!(
+            path_variables_matched(&p(r"D:\setup.exe"), &f, Some(&optical)).unwrap(),
+            [Removable]
+        );
+
+        assert!(path_variables_matched(&p(r"C:\PROGRA~1\x.exe"), &f, None).is_err());
+        let bad = KnownFolders {
+            program_files: vec![p(r"C:\PROGRA~1")],
+            ..KnownFolders::default()
+        };
+        assert_eq!(
+            path_variables_matched(&p(r"C:\Program Files\x.exe"), &bad, None).unwrap(),
+            []
+        );
+
+        for v in PathVariable::ALL {
+            assert_eq!(PathVariable::from_token(&v.token().to_lowercase()), Some(v));
+        }
+        assert_eq!(PathVariable::from_token("%NOPE%"), None);
     }
 
     #[test]
-    fn a_volume_relative_name_needs_a_unique_mount() {
-        let first = String::from(r"C:\One\");
-        let second = String::from(r"C:\Two\");
-        let suffix = r"\Tools\sample.bin:meta";
-        let single = std::slice::from_ref(&first);
+    fn mount_candidates_and_binding() {
+        let (first, second, suffix) = (
+            String::from(r"C:\One\"),
+            String::from(r"C:\Two\"),
+            r"\Tools\sample.bin:meta",
+        );
         assert_eq!(
-            single_mount_candidate(single, suffix).as_deref(),
+            single_mount_candidate(std::slice::from_ref(&first), suffix).as_deref(),
             Some(r"\\?\C:\One\Tools\sample.bin:meta")
         );
-        assert_eq!(
-            single_mount_candidate(&[first.clone(), second.clone()], suffix),
-            None
-        );
-        assert_eq!(
-            single_mount_candidate(&[second, first.clone()], suffix),
-            None
-        );
-        assert_eq!(
-            single_mount_candidate(&[first, "unresolved".into()], suffix),
-            None
-        );
-        assert_eq!(single_mount_candidate(&[], suffix), None);
-        assert_eq!(
-            single_mount_candidate(&[r"\\host\share\".into()], suffix),
-            None
-        );
-        assert_eq!(
-            single_mount_candidate(&[r"C:\One\".into()], r"\\other\name"),
-            None
-        );
-    }
+        for (mounts, rel) in [
+            (vec![first.clone(), second.clone()], suffix),
+            (vec![second, first.clone()], suffix),
+            (vec![first, "unresolved".into()], suffix),
+            (vec![], suffix),
+            (vec![r"\\host\share\".into()], suffix),
+            (vec![r"C:\One\".into()], r"\\other\name"),
+        ] {
+            assert_eq!(single_mount_candidate(&mounts, rel), None);
+        }
 
-    #[test]
-    fn volume_relative_names_bind_drive_and_nested_folder_mounts() {
         let guid = r"\\?\Volume{b75e2c83-0000-0000-0000-602f00000000}\";
-        for (name, relative, root) in [
+        for (name, rel, root) in [
             (r"E:\Tools\app.exe", r"Tools\app.exe", Some(r"E:\")),
             (
                 r"C:\Media\External\Tools\app.exe",
@@ -396,46 +353,10 @@ mod tests {
             (r"\\server\share\Tools\app.exe", r"Tools\app.exe", None),
         ] {
             assert_eq!(
-                bound_mount_root(name, &format!("{guid}{relative}")),
-                root.map(|r| (r.to_owned(), guid.to_owned())),
-                "{name} {relative}"
+                bound_mount_root(name, &format!("{guid}{rel}")),
+                root.map(|r| (r.to_owned(), guid.to_owned()))
             );
         }
         assert!(bound_mount_root(r"C:\Media\Tools\app.exe", r"E:\Tools\app.exe").is_none());
-    }
-
-    #[test]
-    fn optical_media_is_removable_without_a_hot_pluggable_device() {
-        let optical = VolumeInfo {
-            drive_type: Some(DriveType::CdRom),
-            is_hotplug: Some(false),
-            ..VolumeInfo::default()
-        };
-        assert_eq!(
-            path_variables_matched(&p(r"D:\setup.exe"), &folders(), Some(&optical)).unwrap(),
-            [PathVariable::Removable]
-        );
-    }
-
-    #[test]
-    fn short_names_must_be_expanded() {
-        let f = folders();
-        assert!(path_variables_matched(&p(r"C:\PROGRA~1\x.exe"), &f, None).is_err());
-        let bad = KnownFolders {
-            program_files: vec![p(r"C:\PROGRA~1")],
-            ..KnownFolders::default()
-        };
-        assert_eq!(
-            path_variables_matched(&p(r"C:\Program Files\x.exe"), &bad, None).unwrap(),
-            []
-        );
-    }
-
-    #[test]
-    fn tokens() {
-        for v in PathVariable::ALL {
-            assert_eq!(PathVariable::from_token(&v.token().to_lowercase()), Some(v));
-        }
-        assert_eq!(PathVariable::from_token("%NOPE%"), None);
     }
 }

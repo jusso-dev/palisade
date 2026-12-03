@@ -4,139 +4,101 @@
 
 use std::fmt;
 
-/// The COFF `Machine` field: the CPU an image targets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Machine {
-    /// `0x0000`: unknown or any machine.
-    Unknown,
-    /// `0x014c`: x86 (I386).
-    I386,
-    /// `0x8664`: x64 (AMD64).
-    Amd64,
-    /// `0xaa64`: ARM64. ARM64X images also use this value.
-    Arm64,
-    /// `0xa641`: ARM64EC.
-    Arm64Ec,
-    /// `0xa64e`: ARM64X.
-    Arm64X,
-    /// `0x01c4`: ARM Thumb-2 (ARMNT).
-    ArmNt,
-    /// `0x01c0`: ARM little-endian.
-    Arm,
-    /// `0x01c2`: ARM Thumb.
-    Thumb,
-    /// `0x3a64`: compiled hybrid PE (CHPE) x86.
-    ChpeX86,
-    /// `0x0200`: IA-64 (Itanium architecture).
-    Ia64,
-    /// `0x0ebc`: EFI byte code.
-    Ebc,
-    /// Any other value.
-    Other(u16),
+macro_rules! raw_u16_enum {
+    ($(#[$meta:meta])* $name:ident { $( $(#[$vmeta:meta])* $var:ident = $val:literal, )* }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        pub enum $name {
+            $( $(#[$vmeta])* $var, )*
+            /// Any other value.
+            Other(u16),
+        }
+        impl $name {
+            /// Decodes the raw field.
+            #[must_use]
+            pub const fn from_raw(value: u16) -> Self {
+                match value { $( $val => Self::$var, )* other => Self::Other(other) }
+            }
+        }
+    };
+    ($(#[$meta:meta])* $name:ident (raw) { $( $(#[$vmeta:meta])* $var:ident = $val:literal, )* }) => {
+        raw_u16_enum! { $(#[$meta])* $name { $( $(#[$vmeta])* $var = $val, )* } }
+        impl $name {
+            /// The raw field value.
+            #[must_use]
+            pub const fn raw(self) -> u16 {
+                match self { $( Self::$var => $val, )* Self::Other(other) => other }
+            }
+        }
+    };
 }
 
-impl Machine {
-    /// Decodes the raw field.
-    #[must_use]
-    pub const fn from_raw(value: u16) -> Self {
-        match value {
-            0x0000 => Self::Unknown,
-            0x014c => Self::I386,
-            0x8664 => Self::Amd64,
-            0xaa64 => Self::Arm64,
-            0xa641 => Self::Arm64Ec,
-            0xa64e => Self::Arm64X,
-            0x01c4 => Self::ArmNt,
-            0x01c0 => Self::Arm,
-            0x01c2 => Self::Thumb,
-            0x3a64 => Self::ChpeX86,
-            0x0200 => Self::Ia64,
-            0x0ebc => Self::Ebc,
-            other => Self::Other(other),
-        }
-    }
-
-    /// The raw field value.
-    #[must_use]
-    pub const fn raw(self) -> u16 {
-        match self {
-            Self::Unknown => 0x0000,
-            Self::I386 => 0x014c,
-            Self::Amd64 => 0x8664,
-            Self::Arm64 => 0xaa64,
-            Self::Arm64Ec => 0xa641,
-            Self::Arm64X => 0xa64e,
-            Self::ArmNt => 0x01c4,
-            Self::Arm => 0x01c0,
-            Self::Thumb => 0x01c2,
-            Self::ChpeX86 => 0x3a64,
-            Self::Ia64 => 0x0200,
-            Self::Ebc => 0x0ebc,
-            Self::Other(other) => other,
-        }
+raw_u16_enum! {
+    /// The COFF `Machine` field: the CPU an image targets.
+    Machine(raw) {
+        /// `0x0000`: unknown or any machine.
+        Unknown = 0x0000,
+        /// `0x014c`: x86 (I386).
+        I386 = 0x014c,
+        /// `0x8664`: x64 (AMD64).
+        Amd64 = 0x8664,
+        /// `0xaa64`: ARM64 (also used by ARM64X).
+        Arm64 = 0xaa64,
+        /// `0xa641`: ARM64EC.
+        Arm64Ec = 0xa641,
+        /// `0xa64e`: ARM64X.
+        Arm64X = 0xa64e,
+        /// `0x01c4`: ARM Thumb-2 (ARMNT).
+        ArmNt = 0x01c4,
+        /// `0x01c0`: ARM little-endian.
+        Arm = 0x01c0,
+        /// `0x01c2`: ARM Thumb.
+        Thumb = 0x01c2,
+        /// `0x3a64`: compiled hybrid PE (CHPE) x86.
+        ChpeX86 = 0x3a64,
+        /// `0x0200`: IA-64 (Itanium architecture).
+        Ia64 = 0x0200,
+        /// `0x0ebc`: EFI byte code.
+        Ebc = 0x0ebc,
     }
 }
 
-/// The optional header `Subsystem` field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Subsystem {
-    /// `0`: unknown.
-    Unknown,
-    /// `1`: native (kernel drivers and native processes).
-    Native,
-    /// `2`: Windows GUI.
-    WindowsGui,
-    /// `3`: Windows console (CUI).
-    WindowsCui,
-    /// `5`: OS/2 console.
-    Os2Cui,
-    /// `7`: POSIX console.
-    PosixCui,
-    /// `8`: native Win9x driver.
-    NativeWindows,
-    /// `9`: Windows CE GUI.
-    WindowsCeGui,
-    /// `10`: EFI application.
-    EfiApplication,
-    /// `11`: EFI boot service driver.
-    EfiBootServiceDriver,
-    /// `12`: EFI runtime driver.
-    EfiRuntimeDriver,
-    /// `13`: EFI ROM image.
-    EfiRom,
-    /// `14`: Xbox.
-    Xbox,
-    /// `16`: Windows boot application.
-    WindowsBootApplication,
-    /// Any other value.
-    Other(u16),
+raw_u16_enum! {
+    /// The optional header `Subsystem` field.
+    Subsystem {
+        /// `0`: unknown.
+        Unknown = 0,
+        /// `1`: native (kernel drivers and native processes).
+        Native = 1,
+        /// `2`: Windows GUI.
+        WindowsGui = 2,
+        /// `3`: Windows console (CUI).
+        WindowsCui = 3,
+        /// `5`: OS/2 console.
+        Os2Cui = 5,
+        /// `7`: POSIX console.
+        PosixCui = 7,
+        /// `8`: native Win9x driver.
+        NativeWindows = 8,
+        /// `9`: Windows CE GUI.
+        WindowsCeGui = 9,
+        /// `10`: EFI application.
+        EfiApplication = 10,
+        /// `11`: EFI boot service driver.
+        EfiBootServiceDriver = 11,
+        /// `12`: EFI runtime driver.
+        EfiRuntimeDriver = 12,
+        /// `13`: EFI ROM image.
+        EfiRom = 13,
+        /// `14`: Xbox.
+        Xbox = 14,
+        /// `16`: Windows boot application.
+        WindowsBootApplication = 16,
+    }
 }
 
 impl Subsystem {
-    /// Decodes the raw field.
-    #[must_use]
-    pub const fn from_raw(value: u16) -> Self {
-        match value {
-            0 => Self::Unknown,
-            1 => Self::Native,
-            2 => Self::WindowsGui,
-            3 => Self::WindowsCui,
-            5 => Self::Os2Cui,
-            7 => Self::PosixCui,
-            8 => Self::NativeWindows,
-            9 => Self::WindowsCeGui,
-            10 => Self::EfiApplication,
-            11 => Self::EfiBootServiceDriver,
-            12 => Self::EfiRuntimeDriver,
-            13 => Self::EfiRom,
-            14 => Self::Xbox,
-            16 => Self::WindowsBootApplication,
-            other => Self::Other(other),
-        }
-    }
-
     /// Whether this is one of the EFI subsystems (10 to 13).
     #[must_use]
     pub const fn is_efi(self) -> bool {
@@ -151,25 +113,15 @@ impl Subsystem {
 }
 
 macro_rules! flag_word {
-    (
-        $(#[$meta:meta])*
-        $name:ident($int:ty) {
-            $( $(#[$fmeta:meta])* $flag:ident = $value:expr; )*
-        }
-    ) => {
+    ($(#[$meta:meta])* $name:ident($int:ty) { $( $(#[$fmeta:meta])* $flag:ident = $value:expr; )* }) => {
         $(#[$meta])*
         #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
         pub struct $name(pub $int);
-
         impl $name {
             $( $(#[$fmeta])* pub const $flag: $int = $value; )*
-
             /// Whether every bit of `flag` is set.
             #[must_use]
-            pub const fn contains(self, flag: $int) -> bool {
-                self.0 & flag == flag
-            }
-
+            pub const fn contains(self, flag: $int) -> bool { self.0 & flag == flag }
             /// The names of the known flags that are set.
             #[must_use]
             pub fn names(self) -> Vec<&'static str> {
@@ -178,7 +130,6 @@ macro_rules! flag_word {
                 names
             }
         }
-
         impl fmt::Debug for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(f, "{}({:#x}, {:?})", stringify!($name), self.0, self.names())
@@ -215,19 +166,16 @@ impl FileCharacteristics {
     pub const fn is_dll(self) -> bool {
         self.contains(Self::DLL)
     }
-
     /// `IMAGE_FILE_EXECUTABLE_IMAGE` is set.
     #[must_use]
     pub const fn is_executable(self) -> bool {
         self.contains(Self::EXECUTABLE_IMAGE)
     }
-
     /// `IMAGE_FILE_LARGE_ADDRESS_AWARE` is set.
     #[must_use]
     pub const fn is_large_address_aware(self) -> bool {
         self.contains(Self::LARGE_ADDRESS_AWARE)
     }
-
     /// `IMAGE_FILE_SYSTEM` is set.
     #[must_use]
     pub const fn is_system(self) -> bool {
@@ -300,8 +248,7 @@ pub enum DataDirectoryKind {
     Resource,
     /// 3: exception table.
     Exception,
-    /// 4: attribute certificate table. Its address is a **file offset**,
-    /// not an RVA.
+    /// 4: attribute certificate table (file offset, not RVA).
     Security,
     /// 5: base relocation table.
     BaseRelocation,
@@ -360,7 +307,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn machine_round_trips() {
+    fn machine_subsystems_flags_and_dirs() {
         for raw in [
             0, 0x14c, 0x8664, 0xaa64, 0xa641, 0xa64e, 0x1c4, 0x1c0, 0x1c2, 0x3a64, 0x200, 0xebc,
             0x1234,
@@ -368,22 +315,13 @@ mod tests {
             assert_eq!(Machine::from_raw(raw).raw(), raw);
         }
         assert_eq!(Machine::from_raw(0x1234), Machine::Other(0x1234));
-    }
-
-    #[test]
-    fn subsystems() {
         assert_eq!(Subsystem::from_raw(1), Subsystem::Native);
         assert_eq!(Subsystem::from_raw(10), Subsystem::EfiApplication);
-        assert!(Subsystem::from_raw(12).is_efi());
-        assert!(!Subsystem::WindowsGui.is_efi());
+        assert!(Subsystem::from_raw(12).is_efi() && !Subsystem::WindowsGui.is_efi());
         assert_eq!(Subsystem::from_raw(99), Subsystem::Other(99));
-    }
 
-    #[test]
-    fn flag_words() {
         let c = FileCharacteristics(0x2022);
-        assert!(c.is_dll() && c.is_executable() && c.is_large_address_aware());
-        assert!(!c.is_system());
+        assert!(c.is_dll() && c.is_executable() && c.is_large_address_aware() && !c.is_system());
         assert_eq!(
             c.names(),
             ["EXECUTABLE_IMAGE", "LARGE_ADDRESS_AWARE", "DLL"]
@@ -396,10 +334,6 @@ mod tests {
             format!("{:?}", FileCharacteristics(0x1000)),
             "FileCharacteristics(0x1000, [\"SYSTEM\"])"
         );
-    }
-
-    #[test]
-    fn data_directory_indices() {
         for (i, kind) in DataDirectoryKind::ALL.iter().enumerate() {
             assert_eq!(kind.index(), i);
         }

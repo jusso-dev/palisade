@@ -1,37 +1,8 @@
-//! Certificate extraction (#49): every certificate a signed file carries,
-//! for building trust bundles offline.
-//!
-//! [`extract_certificates`] takes the bytes of a signed file and returns
-//! the certificates embedded in its signatures, outer and nested:
-//!
-//! - a **PE image**: every PKCS#7 entry of its certificate table;
-//! - a **cabinet** (`MSCF`): the PKCS#7 signature its reserved header area
-//!   points to;
-//! - a bare **PKCS#7 SignedData** (a detached `.p7`, an `.p7b`, a catalog
-//!   `.cat` or a package signature): the SignedData itself.
-//!
-//! [`CertSelection`] picks all of them, only each signature's signer (the
-//! leaf), or only the self-signed roots, and [`CertificateBundle`] collects
-//! certificates from many files without duplicates and writes them as one
-//! PEM bundle or as DER files. The `pal fileid certs` command (#55) is a
-//! thin wrapper over these; walking directories is the caller's job.
-//!
-//! Nothing here verifies a signature or decides trust: a certificate is
-//! listed because the file carries it, which is what a bundle author needs
-//! to review. The same strict DER reader as the rest of the crate is used:
-//! every element of each SignedData is checked as DER (tags and lengths),
-//! nested signatures included, one level at a time. A malformed outer
-//! signature is an error; a malformed nested one, or a certificate that
-//! does not parse as X.509, is skipped with a warning. Every count is
-//! bounded ([`MAX_EXTRACTED_SIGNATURES`], [`super::MAX_CERTIFICATES`] per
-//! signature, [`MAX_EXTRACT_NESTING`]). Only the first SignerInfo of a
-//! SignedData is read for its signer, as Authenticode and catalogs have
-//! exactly one.
+//! Certificate extraction from PE images, cabinets, and PKCS#7 blobs (#49).
 
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
-use std::fmt;
 
 use serde::Serialize;
 
@@ -42,30 +13,29 @@ use super::signature::SignerIdentifier;
 use super::x509::{self, Budget, CertSummary};
 use crate::pe::{self, DataDirectoryKind, ParseOptions};
 
-/// The most signatures (outer and nested) read from one file.
+/// Maximum signatures (outer and nested) read from one file.
 pub const MAX_EXTRACTED_SIGNATURES: usize = super::MAX_SIGNATURES;
-/// The deepest nested signature followed.
+/// Maximum nested signature depth followed.
 pub const MAX_EXTRACT_NESTING: usize = super::MAX_NESTING_DEPTH as usize;
-/// The most certificates a [`CertificateBundle`] holds.
+/// Maximum certificates held by a [`CertificateBundle`].
 pub const MAX_BUNDLE_CERTIFICATES: usize = 65_536;
-/// The largest input read: 256 MiB.
+/// Maximum input size read: 256 MiB.
 pub const MAX_EXTRACT_INPUT: usize = 256 * 1024 * 1024;
 
-/// What kind of file the certificates came from.
+/// File kind from which certificates were extracted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SignedFileKind {
-    /// A PE image's certificate table.
+    /// PE image certificate table.
     PeImage,
-    /// A cabinet's signature.
+    /// Cabinet (`MSCF`) signature.
     Cabinet,
-    /// A bare PKCS#7 SignedData (detached signature, certificate bag,
-    /// catalog, package signature).
+    /// Bare PKCS#7 SignedData (`.p7`, `.p7b`, `.cat`, etc.).
     Pkcs7,
 }
 
-/// Which certificates to keep.
+/// Which certificates to retain during extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CertSelection {
@@ -74,170 +44,127 @@ pub enum CertSelection {
     All,
     /// Each signature's signer certificate.
     Leaf,
-    /// The self-signed root at the top of each signer's as-provided chain,
-    /// when the file carries it.
+    /// Self-signed root of each signer's as-provided chain, when embedded.
     Root,
 }
 
-/// Why nothing could be extracted.
+/// Why certificate extraction failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ExtractError {
-    /// The input is larger than [`MAX_EXTRACT_INPUT`].
+    /// Input exceeds [`MAX_EXTRACT_INPUT`].
     TooLarge(usize),
-    /// The input is not a PE image, a cabinet or a PKCS#7 SignedData.
+    /// Input is not a PE image, cabinet, or PKCS#7 SignedData.
     UnknownFormat,
-    /// A PE image that could not be parsed.
+    /// PE image failed to parse.
     Pe(String),
-    /// A cabinet whose header or signature location is invalid.
+    /// Cabinet header or signature location is invalid.
     Cabinet(CabinetError),
-    /// The file is of a known kind but carries no signature.
+    /// File has a known format but no signature.
     Unsigned,
-    /// A signature (the outer one, or the only one) is not valid DER.
+    /// Outer signature is not valid DER.
     Asn1(Asn1Error),
 }
 
-impl fmt::Display for ExtractError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooLarge(n) => write!(f, "{n} bytes is larger than {MAX_EXTRACT_INPUT}"),
-            Self::UnknownFormat => f.write_str("not a PE image, a cabinet or a PKCS#7 SignedData"),
-            Self::Pe(e) => write!(f, "PE image: {e}"),
-            Self::Cabinet(e) => write!(f, "cabinet: {e}"),
-            Self::Unsigned => f.write_str("the file carries no signature"),
-            Self::Asn1(e) => write!(f, "signature: invalid DER: {e}"),
-        }
-    }
-}
+crate::impl_display_error!(ExtractError => {
+    Self::TooLarge(n) => "{n} bytes is larger than {MAX_EXTRACT_INPUT}";
+    Self::UnknownFormat => "not a PE image, a cabinet or a PKCS#7 SignedData";
+    Self::Pe(e) => "PE image: {e}";
+    Self::Cabinet(e) => "cabinet: {e}";
+    Self::Unsigned => "the file carries no signature";
+    Self::Asn1(e) => "signature: invalid DER: {e}";
+});
 
-impl std::error::Error for ExtractError {}
-
-/// Why a cabinet's signature could not be located.
+/// Why a cabinet signature could not be located.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CabinetError {
-    /// The header is shorter than its fixed fields.
+    /// Header is shorter than its fixed fields.
     Truncated,
-    /// The header's `cbCabinet` is longer than the file.
+    /// Header `cbCabinet` exceeds the file length.
     LengthMismatch {
-        /// What the header says.
+        /// Declared length.
         declared: u32,
-        /// The file's length.
+        /// Actual file length.
         actual: usize,
     },
-    /// The reserved header area is too short to hold a signature location.
+    /// Reserved header area is too short for a signature location.
     ReserveTooShort(u16),
-    /// The signature location lies outside the file, or inside the cabinet
-    /// itself (before `cbCabinet`): a signer appends it after the cabinet.
+    /// Signature location lies outside the file or inside `cbCabinet`.
     SignatureOutOfRange {
-        /// Its offset.
+        /// Signature offset.
         offset: u32,
-        /// Its length.
+        /// Signature length.
         size: u32,
     },
     /// `cbCabinet` is smaller than the fixed header.
     TooShort(u32),
-    /// The reserved area names a signature of zero bytes.
+    /// Reserved area names a zero-length signature.
     EmptySignature,
 }
 
-impl fmt::Display for CabinetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Truncated => f.write_str("truncated header"),
-            Self::LengthMismatch { declared, actual } => {
-                write!(
-                    f,
-                    "header says {declared} bytes, the file has only {actual}"
-                )
-            }
-            Self::ReserveTooShort(n) => {
-                write!(f, "reserved header area of {n} bytes holds no signature")
-            }
-            Self::SignatureOutOfRange { offset, size } => write!(
-                f,
-                "signature at {offset} ({size} bytes) is outside the file or inside the cabinet"
-            ),
-            Self::TooShort(n) => write!(f, "header says the cabinet is only {n} bytes"),
-            Self::EmptySignature => f.write_str("the signature location is empty"),
-        }
-    }
-}
+crate::impl_display_error!(CabinetError => {
+    Self::Truncated => "truncated header";
+    Self::LengthMismatch { declared, actual } => "header says {declared} bytes, the file has only {actual}";
+    Self::ReserveTooShort(n) => "reserved header area of {n} bytes holds no signature";
+    Self::SignatureOutOfRange { offset, size } => "signature at {offset} ({size} bytes) is outside the file or inside the cabinet";
+    Self::TooShort(n) => "header says the cabinet is only {n} bytes";
+    Self::EmptySignature => "the signature location is empty";
+});
 
-impl std::error::Error for CabinetError {}
-
-/// One certificate found in a file.
+/// One certificate extracted from a file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExtractedCert {
-    /// The signature it was found in: 0 for the first outer signature, then
-    /// in the order signatures are read (outer, then its nested ones).
+    /// Signature index in read order (outer, then nested).
     pub signature: usize,
-    /// Whether it is that signature's signer.
+    /// Whether this is that signature's signer certificate.
     pub is_signer: bool,
-    /// Whether it is the self-signed root of the signer's as-provided
-    /// chain.
+    /// Whether this is the self-signed root of the as-provided chain.
     pub is_root: bool,
-    /// The certificate.
+    /// Parsed certificate summary.
     pub cert: CertSummary,
 }
 
-/// Something that did not stop extraction.
+/// Non-fatal issue encountered during extraction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ExtractWarning {
     /// A certificate could not be parsed and was skipped.
     UnparseableCertificate {
-        /// The signature.
+        /// Signature index.
         signature: usize,
-        /// Its position among that signature's certificates.
+        /// Position among that signature's certificates.
         position: usize,
     },
-    /// A nested signature, or a later certificate table entry, is not valid
-    /// DER and was skipped.
+    /// A nested or later signature is invalid DER and was skipped.
     UnreadableSignature {
-        /// The index it would have had.
+        /// Index it would have had.
         signature: usize,
     },
-    /// The signer certificate is not among the signature's certificates.
+    /// Signer certificate was not found among embedded certificates.
     SignerNotFound {
-        /// The signature.
+        /// Signature index.
         signature: usize,
     },
-    /// More than [`super::MAX_CERTIFICATES`] certificates in one
-    /// SignedData, more than [`MAX_EXTRACTED_SIGNATURES`] signatures
-    /// (counting those that could not be read), more than
-    /// [`MAX_EXTRACTED_SIGNATURES`]
-    /// nested signature values on one signer, nesting deeper than
-    /// [`MAX_EXTRACT_NESTING`], more than [`super::MAX_CERTIFICATE_ENTRIES`]
-    /// certificate table entries, or more than
-    /// [`MAX_FILE_SIGNATURE_CHECKS`] certificate signature checks; the rest
-    /// were not read (or not checked, so a certificate may not be marked
-    /// as a root).
+    /// An extraction limit or signature-check budget was reached.
     LimitReached,
 }
 
-/// What [`extract_certificates`] found.
+/// Result of [`extract_certificates`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Extraction {
-    /// The kind of file.
+    /// Detected signed file kind.
     pub kind: SignedFileKind,
-    /// How many signatures were read.
+    /// Number of signatures read.
     pub signatures: usize,
-    /// The certificates [`CertSelection`] kept, each once per signature (a
-    /// copy the signature carries twice is kept once, by SHA-256
-    /// thumbprint), in the order the file carries them.
+    /// Deduplicated certificates matching [`CertSelection`].
     pub certificates: Vec<ExtractedCert>,
-    /// Anything unusual.
+    /// Non-fatal warnings encountered.
     pub warnings: Vec<ExtractWarning>,
 }
 
-/// Extracts the certificates of a signed file. See the module docs.
-///
-/// At most [`super::MAX_CERTIFICATES`] (64) certificates are read from any
-/// one SignedData, including a certificate bag (`.p7b`) with no signer; any
-/// more are left out and [`ExtractWarning::LimitReached`] is recorded. A
-/// larger bag must be split before it is read.
+/// Extracts certificates embedded in a signed PE, cabinet, or PKCS#7 blob.
 pub fn extract_certificates(
     data: &[u8],
     selection: CertSelection,
@@ -253,12 +180,14 @@ pub fn extract_certificates(
         )
     } else if data.starts_with(b"MSCF") {
         let blob = cabinet_signature(data).map_err(ExtractError::Cabinet)?;
-        let blobs = if blob.is_empty() {
-            Vec::new()
-        } else {
-            vec![blob]
-        };
-        (SignedFileKind::Cabinet, blobs)
+        (
+            SignedFileKind::Cabinet,
+            if blob.is_empty() {
+                Vec::new()
+            } else {
+                vec![blob]
+            },
+        )
     } else if data.first() == Some(&tag::SEQUENCE) {
         (SignedFileKind::Pkcs7, vec![data])
     } else {
@@ -274,7 +203,6 @@ pub fn extract_certificates(
     }
     for (i, blob) in blobs.iter().enumerate() {
         if let Err(e) = walker.signature(blob, 0) {
-            // The first signature must read; a later one is a warning.
             if i == 0 && walker.signatures.is_empty() {
                 return Err(ExtractError::Asn1(e));
             }
@@ -284,8 +212,6 @@ pub fn extract_certificates(
         }
     }
 
-    // Certificate self-signature checks and chain links share one budget
-    // for the file, as `evaluate_trust` does.
     let mut budget = Budget::new(MAX_FILE_SIGNATURE_CHECKS);
     let mut certificates = Vec::new();
     let mut cert_warnings = Vec::new();
@@ -306,8 +232,6 @@ pub fn extract_certificates(
                 }
             }
         }
-        // The signer: the first certificate that parsed in full and that
-        // the SignerInfo's identifier names.
         let signer = sig.sid.as_ref().and_then(|sid| {
             sig.certs.iter().enumerate().position(|(i, der)| {
                 parsed.get(i).is_some_and(Option::is_some)
@@ -321,13 +245,11 @@ pub fn extract_certificates(
             .and_then(|s| parsed.get(s))
             .and_then(Option::as_ref)
             .map(|c| c.sha256_thumbprint.clone());
-        // The root: the self-signed top of the signer's as-provided chain,
-        // built with no trust configuration (nothing is trusted here).
         let owned: Vec<Vec<u8>> = sig.certs.iter().map(|c| c.to_vec()).collect();
         let root_thumbprint = signer
             .and_then(|s| build_chain_within(&owned, s, &TrustConfig::new(), &mut budget).ok())
             .and_then(|chain| chain.root_cert().map(|r| r.sha256_thumbprint.clone()));
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen = HashSet::new();
         for cert in parsed.into_iter().flatten() {
             if !seen.insert(cert.sha256_thumbprint.clone()) {
                 continue;
@@ -362,10 +284,6 @@ pub fn extract_certificates(
     })
 }
 
-/// The PKCS#7 entries of a PE image's certificate table, at most
-/// [`super::MAX_CERTIFICATE_ENTRIES`] entries of any type, as the verifier
-/// reads it (#48). A table that is declared but rejected, too large, or
-/// whose first entry is malformed is an error, never "unsigned".
 fn pe_blobs<'a>(
     data: &'a [u8],
     warnings: &mut Vec<ExtractWarning>,
@@ -397,8 +315,7 @@ fn pe_blobs<'a>(
         .and_then(|(offset, size)| data.get(offset..offset.checked_add(size)?))
         .ok_or_else(|| ExtractError::Pe("certificate table outside the file".to_owned()))?;
     let mut blobs = Vec::new();
-    let mut pos = 0_usize;
-    let mut entries = 0_usize;
+    let (mut pos, mut entries) = (0_usize, 0_usize);
     while pos < table.len() {
         if entries >= super::MAX_CERTIFICATE_ENTRIES {
             warnings.push(ExtractWarning::LimitReached);
@@ -419,22 +336,15 @@ fn pe_blobs<'a>(
                     "the first certificate table entry is malformed".to_owned(),
                 ));
             }
-            // Padding or a damaged later entry: the walk stops here.
             break;
         };
         let kind = header
             .get(6..8)
             .and_then(|b| b.try_into().ok())
             .map(u16::from_le_bytes);
-        // WIN_CERT_TYPE_PKCS_SIGNED_DATA.
         if kind == Some(2) {
-            // The SignedData element only, without the entry's padding.
             let mut r = Reader::new(body, 0);
-            if let Ok(tlv) = r.read(tag::SEQUENCE) {
-                blobs.push(tlv.raw);
-            } else {
-                blobs.push(body);
-            }
+            blobs.push(r.read(tag::SEQUENCE).map_or(body, |tlv| tlv.raw));
         }
         let next = pos.saturating_add(length).saturating_add(7) & !7;
         if next <= pos {
@@ -445,10 +355,6 @@ fn pe_blobs<'a>(
     Ok(blobs)
 }
 
-/// The signature of a cabinet: `CFHEADER` with `cfhdrRESERVE_PRESENT`,
-/// whose reserved area starts with a 4-byte value, then the signature's
-/// offset and length (both 32-bit little-endian). `cbCabinet` counts the
-/// cabinet only; the signer appends the signature after it.
 fn cabinet_signature(data: &[u8]) -> Result<&[u8], CabinetError> {
     const FIXED: usize = 36;
     const RESERVE_PRESENT: u16 = 0x0004;
@@ -483,7 +389,6 @@ fn cabinet_signature(data: &[u8]) -> Result<&[u8], CabinetError> {
     let Some(reserve) = u16_at(FIXED) else {
         return Err(CabinetError::Truncated);
     };
-    // cbCFHeader (2), cbCFFolder (1), cbCFData (1), then abReserve.
     let area = FIXED + 4;
     if reserve < 12 {
         return Err(CabinetError::ReserveTooShort(reserve));
@@ -500,12 +405,10 @@ fn cabinet_signature(data: &[u8]) -> Result<&[u8], CabinetError> {
         return Err(CabinetError::EmptySignature);
     }
     let blob = range.ok_or(CabinetError::SignatureOutOfRange { offset, size })?;
-    // The signer pads the blob; keep the SignedData element only.
     let mut r = Reader::new(blob, 0);
     Ok(r.read(tag::SEQUENCE).map_or(blob, |tlv| tlv.raw))
 }
 
-/// One signature's certificates and signer.
 struct Found<'a> {
     certs: Vec<&'a [u8]>,
     sid: Option<SignerIdentifier>,
@@ -514,9 +417,6 @@ struct Found<'a> {
 #[derive(Default)]
 struct Walker<'a> {
     signatures: Vec<Found<'a>>,
-    /// Signatures tried, read or not: bounded by
-    /// [`MAX_EXTRACTED_SIGNATURES`], so unreadable nested values cannot make
-    /// the walk try without end.
     attempts: usize,
     warnings: Vec<ExtractWarning>,
 }
@@ -528,8 +428,6 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Reads one `ContentInfo` holding a SignedData, whatever its content
-    /// type, then its nested signatures.
     fn signature(&mut self, der: &'a [u8], depth: usize) -> Result<(), Asn1Error> {
         if self.attempts >= MAX_EXTRACTED_SIGNATURES || depth > MAX_EXTRACT_NESTING {
             self.warn(ExtractWarning::LimitReached);
@@ -537,20 +435,14 @@ impl<'a> Walker<'a> {
         }
         self.attempts += 1;
         let mut outer = Reader::new(der, 0);
-        // Read with the strict DER reader. Each certificate is validated
-        // whole; nested signatures are read (and so checked) one level at a
-        // time below, so their depth is bounded by MAX_EXTRACT_NESTING, not
-        // by the DER reader's own depth limit.
         let content_info = outer.read(tag::SEQUENCE)?;
         let mut ci = content_info.reader();
-        let content_type = read_oid(&mut ci)?;
-        if content_type != oid::SIGNED_DATA {
+        if read_oid(&mut ci)? != oid::SIGNED_DATA {
             return Err(content_info.error(asn1::Asn1ErrorKind::InvalidValue));
         }
         let explicit = ci.read(tag::context_cons(0))?;
         ci.finish()?;
-        let sd = asn1::single(explicit.content, explicit.content_offset, tag::SEQUENCE)?;
-        let mut r = sd.reader();
+        let mut r = explicit.inner(tag::SEQUENCE)?.reader();
         for t in [tag::INTEGER, tag::SET, tag::SEQUENCE] {
             asn1::validate(&r.read(t)?)?;
         }
@@ -574,13 +466,8 @@ impl<'a> Walker<'a> {
         }
         let infos = r.read(tag::SET)?;
         r.finish()?;
-        // Authenticode and catalogs have exactly one SignerInfo; only the
-        // first is read for the signer and nested signatures, and any
-        // others are checked as DER.
-        let mut sid = None;
-        let mut nested: Vec<&'a [u8]> = Vec::new();
+        let (mut sid, mut nested, mut first) = (None, Vec::new(), true);
         let mut i = infos.reader();
-        let mut first = true;
         while !i.is_empty() {
             let info = i.read(tag::SEQUENCE)?;
             if first {
@@ -605,28 +492,18 @@ impl<'a> Walker<'a> {
     }
 }
 
-/// A SignerInfo's identifier, its nested signatures, and whether nested
-/// values past the limit were dropped.
 type SignerParts<'a> = (Option<SignerIdentifier>, Vec<&'a [u8]>, bool);
 
-/// A SignerInfo's identifier and its nested signatures. Every part but the
-/// nested signatures (which the walker reads itself, one level at a time)
-/// is checked as DER.
-///
-/// At most [`MAX_EXTRACTED_SIGNATURES`] nested values are kept; the rest
-/// are still checked as DER, and the third value says some were dropped.
 fn signer_info<'a>(info: &Tlv<'a>) -> Result<SignerParts<'a>, Asn1Error> {
     let mut r = info.reader();
     r.read(tag::INTEGER)?;
     let sid_start = r.clone();
     let sid = pkcs7::parse_sid(&mut r).ok();
     if sid.is_none() {
-        // Not a form `parse_sid` knows: still one valid element.
         r = sid_start;
         asn1::validate(&r.read_any()?)?;
     }
-    let mut nested = Vec::new();
-    let mut truncated = false;
+    let (mut nested, mut truncated) = (Vec::new(), false);
     while !r.is_empty() {
         let field = r.read_any()?;
         if field.tag != tag::context_cons(1) {
@@ -658,8 +535,7 @@ fn signer_info<'a>(info: &Tlv<'a>) -> Result<SignerParts<'a>, Asn1Error> {
     Ok((sid, nested, truncated))
 }
 
-/// Certificates from many files, each kept once (by SHA-256 thumbprint), in
-/// the order first seen, up to [`MAX_BUNDLE_CERTIFICATES`].
+/// Deduplicated collection of certificates (by SHA-256 thumbprint), up to [`MAX_BUNDLE_CERTIFICATES`].
 #[derive(Debug, Clone, Default)]
 pub struct CertificateBundle {
     certificates: Vec<CertSummary>,
@@ -669,24 +545,22 @@ pub struct CertificateBundle {
 }
 
 impl CertificateBundle {
-    /// An empty bundle.
+    /// Creates an empty bundle.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Adds the certificates of `extraction`. Returns how many were new.
+    /// Adds all certificates from `extraction`, returning how many were new.
     pub fn add(&mut self, extraction: &Extraction) -> usize {
-        let mut added = 0;
-        for c in &extraction.certificates {
-            if self.insert(&c.cert) {
-                added += 1;
-            }
-        }
-        added
+        extraction
+            .certificates
+            .iter()
+            .filter(|c| self.insert(&c.cert))
+            .count()
     }
 
-    /// Adds one certificate. Returns whether it was new.
+    /// Inserts one certificate, returning whether it was new.
     pub fn insert(&mut self, cert: &CertSummary) -> bool {
         if self.seen.contains(&cert.sha256_thumbprint) {
             return false;
@@ -700,20 +574,19 @@ impl CertificateBundle {
         true
     }
 
-    /// The certificates, in the order first seen.
+    /// Certificates in first-seen order.
     #[must_use]
     pub fn certificates(&self) -> &[CertSummary] {
         &self.certificates
     }
 
-    /// Every certificate as PEM, one after another.
+    /// Concatenated PEM encoding of all certificates.
     #[must_use]
     pub fn to_pem(&self) -> String {
         self.certificates.iter().map(CertSummary::pem).collect()
     }
 
-    /// Each certificate's DER, with a file name: its SHA-256 thumbprint
-    /// and `.cer`. Thumbprints are hex, so the names are safe on every OS.
+    /// Iterator of `("<sha256>.cer", der_bytes)` pairs.
     pub fn der_files(&self) -> impl Iterator<Item = (String, &[u8])> {
         self.certificates
             .iter()

@@ -53,7 +53,6 @@ impl Drop for InitializedModule {
 }
 
 /// Owns one module initialization and serializes use of its authenticated session.
-/// Register multiple keys on the same token through a single provider.
 pub struct CryptokiProvider {
     session: Mutex<Session>,
     // Fields drop in declaration order: close the session before C_Finalize.
@@ -65,12 +64,6 @@ pub struct CryptokiProvider {
 
 impl CryptokiProvider {
     /// Loads a trusted native module and logs in to the specified slot and token.
-    /// The PIN is consumed only during login. The session cannot modify token objects.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the module is already initialized, the selected token
-    /// is absent, or initialization, session setup or authentication fails.
     pub fn open(
         module: &Path,
         slot_id: u64,

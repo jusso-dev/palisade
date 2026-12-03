@@ -1,103 +1,20 @@
-//! The Authenticode PE image hash (#47).
-//!
-//! The Authenticode hash identifies a PE image independently of its embedded
-//! signature. It covers every byte of the file except three regions:
-//!
-//! 1. the 4-byte `CheckSum` field of the optional header;
-//! 2. the 8-byte certificate table (security) entry in the data directories;
-//! 3. the certificate table itself, located by that entry.
-//!
-//! So the hash stays the same when a file is signed, re-signed or has its
-//! signature stripped, and any other byte change changes it.
-//!
-//! # How the bytes are chosen
-//!
-//! [`HashRanges::from_pe`] turns a [`PeInfo`] from [`crate::pe::parse`] into
-//! the list of file ranges to hash: the whole file in file order, minus the
-//! three regions above. It reuses the parser's certificate table location,
-//! so a table the parser rejected is never excluded. [`RangeHasher`] then
-//! streams the file through those ranges in a single pass.
-//!
-//! The Authenticode specification describes the hash section by section:
-//! the headers up to `SizeOfHeaders`, then each section's raw data sorted by
-//! `PointerToRawData` (skipping sections with no raw data), then any data
-//! after the last section up to the certificate table. For a conformant
-//! image, where the sections follow the headers and each other with no gaps
-//! or overlaps and the certificate table is the last thing in the file, that
-//! is exactly "every byte before the certificate table, in file order, minus
-//! the two header fields". [`HashRanges::from_pe`] checks that layout and
-//! reports any departure as [`AuthenticodeStatus::NonConformant`].
-//!
-//! For a non-conformant image the specification's steps either read bytes
-//! twice, skip bytes, or read past the end of the file, and implementations
-//! disagree. The digest returned is then a best effort that still covers
-//! every byte outside the three regions. The OS treats such files by their
-//! flat hash, so policy must too (#55).
-//!
-//! # What the hash does not cover
-//!
-//! Because the certificate table is excluded, bytes stored inside it can be
-//! changed without changing the Authenticode hash. Signature verification
-//! ([`super::verify_pe`], #48) checks the `WIN_CERTIFICATE` entries and flags
-//! hidden data between and after them; anything else in the table is not
-//! part of the file's identity. Rules that must cover every byte use the
-//! flat hash.
-//!
-//! # Padding
-//!
-//! A signer pads an image with zero bytes to a multiple of 8 before it
-//! appends the certificate table, because the table must start on an 8-byte
-//! boundary. Those padding bytes are part of the signed file and are hashed.
-//! When an image has **no** certificate table and its length is not a
-//! multiple of 8, the hash therefore includes the same zero padding (1 to 7
-//! bytes) after the last byte, so the digest equals the one the image will
-//! have once signed. One consequence: an unsigned image and the same image
-//! with those zero bytes actually appended have the same Authenticode digest.
-//! Their flat hashes differ.
-//!
-//! # Algorithms
-//!
-//! [`authenticode_hashes`] always computes SHA-256 and SHA-1, and any other
-//! algorithm in the set it is given. SHA-1 (and MD5) are **not collision
-//! resistant** and exist only to match older signatures and OS policy
-//! rules; they must never be the sole basis of an allow decision (ADR 0008).
-//!
-//! # Page hashes and files on disk
-//!
-//! [`authenticode_hashes`] also builds the page hash tables
-//! ([`super::page`]) in the same pass. [`RangeHasher`] takes a file's bytes
-//! in order, so a reader can feed one buffer to it, to a
-//! [`super::PageHasher`] and to the flat-hash [`MultiHasher`] at once;
-//! [`super::hash_image_file`] does that for a file on disk, in one
-//! sequential read.
+//! Authenticode PE image hashing (#47).
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
-
 use super::page::{PageHashError, PageHashTables, PageHasher, PageLayout};
 use crate::hash::{AlgorithmSet, Digest, FlatHashes, HashAlgorithm, MultiHasher};
-use crate::pe::{self, DataDirectoryKind, FileRange, ParseOptions, PeInfo, WarningKind};
+use crate::pe::{self, DataDirectoryKind, FileRange, PeInfo, WarningKind};
 
-/// Size of the `CheckSum` field.
 const CHECKSUM_SIZE: u64 = 4;
-/// Size of one data directory entry.
 const DIRECTORY_ENTRY_SIZE: u64 = 8;
-/// Size of one section header.
 const SECTION_HEADER_SIZE: u64 = 40;
-/// The certificate table starts on, and signers pad to, this boundary.
 const CERTIFICATE_ALIGNMENT: u64 = 8;
 
-/// The load context an OS policy hash rule applies to.
-///
-/// OS policy tooling emits each hash rule twice, once for user-mode and once
-/// for kernel-mode code, when it does not know how a file will be loaded.
-/// **The digest is the same in both cases.** The scenario is metadata on the
-/// rule, for the policy compilers (#6); nothing in this module computes a
-/// different hash per scenario.
+/// Load context an OS policy hash rule applies to (digest is identical for both).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HashScenario {
-    /// User-mode code (applications, DLLs, scripts hosts).
+    /// User-mode code (applications, DLLs, script hosts).
     UserMode,
     /// Kernel-mode code (drivers).
     KernelMode,
@@ -108,16 +25,12 @@ impl HashScenario {
     pub const ALL: [Self; 2] = [Self::UserMode, Self::KernelMode];
 }
 
-/// Whether an image's layout is one the Authenticode specification
-/// describes, so that the digest is the one every implementation computes.
+/// Whether an image's layout conforms to the Authenticode specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthenticodeStatus {
-    /// The layout follows the specification. The digest is authoritative.
+    /// Layout conforms to the specification; the digest is authoritative.
     Conformant,
-    /// The layout departs from the specification in these ways (at least
-    /// one, at most one per kind of check). The digest is a best effort over
-    /// every byte outside the excluded regions; use the flat hash as the
-    /// file's identity (#55).
+    /// Layout departs from the specification; digest is best-effort.
     NonConformant(Vec<NonConformance>),
 }
 
@@ -128,7 +41,7 @@ impl AuthenticodeStatus {
         matches!(self, Self::Conformant)
     }
 
-    /// The reasons the image is not conformant; empty when it is.
+    /// Reasons the image is not conformant; empty when conformant.
     #[must_use]
     pub fn reasons(&self) -> &[NonConformance] {
         match self {
@@ -142,21 +55,16 @@ impl AuthenticodeStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NonConformance {
-    /// The optional header has no certificate table entry
-    /// (`NumberOfRvaAndSizes` is below 5, or the header is too small). The
-    /// bytes where it would be are hashed like any others.
+    /// Optional header has no certificate table directory entry.
     NoSecurityDirectoryEntry,
-    /// Fewer section headers were read than `NumberOfSections` declares
-    /// (the table is cut off, or over [`pe::MAX_SECTIONS`]), so the layout
-    /// could not be checked in full.
+    /// Fewer section headers were read than `NumberOfSections` declares.
     SectionTableIncomplete {
         /// `NumberOfSections`.
         declared: u16,
         /// Section headers read.
         parsed: u16,
     },
-    /// `SizeOfHeaders` ends before the section table does, so the
-    /// specification's header step would leave part of the table out.
+    /// `SizeOfHeaders` ends before the section table does.
     SizeOfHeadersTooSmall {
         /// `SizeOfHeaders`.
         size_of_headers: u32,
@@ -168,10 +76,7 @@ pub enum NonConformance {
         /// `SizeOfHeaders`.
         size_of_headers: u32,
     },
-    /// Taken in `PointerToRawData` order, a section's raw data does not
-    /// start where the headers or the previous section end: there is a gap
-    /// (`pointer_to_raw_data > expected`) or an overlap (`<`). Only the
-    /// first such section is reported.
+    /// A section's raw data has a gap or overlap relative to the prior region.
     SectionNotContiguous {
         /// Index of the section in the section table.
         index: u16,
@@ -185,9 +90,7 @@ pub enum NonConformance {
         /// Index of the section in the section table.
         index: u16,
     },
-    /// The certificate table entry is non-zero but the parser did not accept
-    /// it as a certificate table (it points into the headers, runs past the
-    /// end of the file or overlaps a section). Nothing is excluded for it.
+    /// Certificate table entry is non-zero but was rejected by the PE parser.
     CertificateTableRejected {
         /// The entry's file offset field.
         offset: u32,
@@ -196,24 +99,19 @@ pub enum NonConformance {
         /// The parser's reason ([`PeInfo::certificate_table_issue`]).
         reason: Option<WarningKind>,
     },
-    /// The certificate table starts before the end of the section data as
-    /// the specification reads it (`PointerToRawData + SizeOfRawData` of the
-    /// last section). This happens when a section's pointer is not
-    /// sector-aligned: the loader, and so the parser, rounds it down, but
-    /// the specification's steps use it as written.
+    /// Certificate table starts before the end of section raw data.
     CertificateTableInsideSectionData {
         /// The table's file offset.
         offset: u64,
         /// Where the section data ends.
         sections_end: u64,
     },
-    /// The certificate table does not start on an 8-byte boundary.
+    /// Certificate table does not start on an 8-byte boundary.
     CertificateTableMisaligned {
         /// Its file offset.
         offset: u64,
     },
-    /// Data follows the certificate table. It is hashed, but a signer never
-    /// covered it, so a signature's digest will not match.
+    /// Extra bytes follow the certificate table.
     DataAfterCertificateTable {
         /// File offset where the extra data starts.
         offset: u64,
@@ -222,85 +120,30 @@ pub enum NonConformance {
     },
 }
 
-impl fmt::Display for NonConformance {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoSecurityDirectoryEntry => {
-                f.write_str("the optional header has no certificate table entry")
-            }
-            Self::SectionTableIncomplete { declared, parsed } => {
-                write!(f, "only {parsed} of {declared} section headers were read")
-            }
-            Self::SizeOfHeadersTooSmall {
-                size_of_headers,
-                headers_end,
-            } => write!(
-                f,
-                "SizeOfHeaders {size_of_headers:#x} ends before the section table ({headers_end:#x})"
-            ),
-            Self::HeadersOutOfFile { size_of_headers } => {
-                write!(
-                    f,
-                    "SizeOfHeaders {size_of_headers:#x} is past the end of the file"
-                )
-            }
-            Self::SectionNotContiguous {
-                index,
-                expected,
-                pointer_to_raw_data,
-            } => write!(
-                f,
-                "section {index} starts at {pointer_to_raw_data:#x}, not at {expected:#x}"
-            ),
-            Self::SectionOutOfFile { index } => {
-                write!(f, "section {index} runs past the end of the file")
-            }
-            Self::CertificateTableRejected { offset, size, .. } => write!(
-                f,
-                "the certificate table entry ({offset:#x}, {size:#x}) is not a valid table"
-            ),
-            Self::CertificateTableInsideSectionData {
-                offset,
-                sections_end,
-            } => write!(
-                f,
-                "the certificate table at {offset:#x} starts before the section data ends ({sections_end:#x})"
-            ),
-            Self::CertificateTableMisaligned { offset } => {
-                write!(
-                    f,
-                    "the certificate table at {offset:#x} is not 8-byte aligned"
-                )
-            }
-            Self::DataAfterCertificateTable { offset, size } => {
-                write!(
-                    f,
-                    "{size} bytes follow the certificate table at {offset:#x}"
-                )
-            }
-        }
-    }
-}
+crate::impl_display!(NonConformance => {
+    Self::NoSecurityDirectoryEntry => "the optional header has no certificate table entry";
+    Self::SectionTableIncomplete { declared, parsed } => "only {parsed} of {declared} section headers were read";
+    Self::SizeOfHeadersTooSmall { size_of_headers, headers_end } => "SizeOfHeaders {size_of_headers:#x} ends before the section table ({headers_end:#x})";
+    Self::HeadersOutOfFile { size_of_headers } => "SizeOfHeaders {size_of_headers:#x} is past the end of the file";
+    Self::SectionNotContiguous { index, expected, pointer_to_raw_data } => "section {index} starts at {pointer_to_raw_data:#x}, not at {expected:#x}";
+    Self::SectionOutOfFile { index } => "section {index} runs past the end of the file";
+    Self::CertificateTableRejected { offset, size, .. } => "the certificate table entry ({offset:#x}, {size:#x}) is not a valid table";
+    Self::CertificateTableInsideSectionData { offset, sections_end } => "the certificate table at {offset:#x} starts before the section data ends ({sections_end:#x})";
+    Self::CertificateTableMisaligned { offset } => "the certificate table at {offset:#x} is not 8-byte aligned";
+    Self::DataAfterCertificateTable { offset, size } => "{size} bytes follow the certificate table at {offset:#x}";
+});
 
-/// The byte ranges of one image that the Authenticode hash covers, built
-/// once from the parse with [`HashRanges::from_pe`].
+/// Byte ranges of one image covered by the Authenticode hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashRanges {
     file_size: u64,
-    /// Sorted, disjoint, non-empty and inside the file. At most four: the
-    /// three excluded regions split the file into at most four parts.
     included: Vec<FileRange>,
     padding: u64,
     status: AuthenticodeStatus,
 }
 
 impl HashRanges {
-    /// Works out which bytes of the image `info` describes are hashed, and
-    /// whether its layout conforms to the specification.
-    ///
-    /// Only `info` is used; no file data is read. Every offset is clamped to
-    /// [`PeInfo::file_size`], so the ranges always lie inside the file even
-    /// for a hand-built `info`.
+    /// Computes which bytes of `info` are hashed and checks layout conformance.
     #[must_use]
     pub fn from_pe(info: &PeInfo) -> Self {
         let file_size = info.file_size;
@@ -311,9 +154,6 @@ impl HashRanges {
             offset: info.optional.checksum_offset,
             size: CHECKSUM_SIZE,
         });
-        // The entry is excluded whatever it holds, even zero, because a
-        // signer writes it after hashing. If the header has no room for it
-        // the bytes there belong to something else and stay hashed.
         let security = info
             .data_directories
             .get(DataDirectoryKind::Security.index());
@@ -340,7 +180,6 @@ impl HashRanges {
                     });
                 }
             }
-            // A zero size means "no certificate table", whatever the offset.
             (None, Some(entry)) if entry.size != 0 => {
                 reasons.push(NonConformance::CertificateTableRejected {
                     offset: entry.virtual_address,
@@ -400,22 +239,19 @@ impl HashRanges {
         }
     }
 
-    /// The length of the file the ranges were built for.
+    /// Length of the file the ranges were built for.
     #[must_use]
     pub const fn file_size(&self) -> u64 {
         self.file_size
     }
 
-    /// The file ranges that are hashed, in file order. They are disjoint,
-    /// non-empty and inside the file.
+    /// Disjoint, non-empty file ranges hashed in file order.
     #[must_use]
     pub fn included(&self) -> &[FileRange] {
         &self.included
     }
 
-    /// The number of zero bytes hashed after the last range (0 to 7): the
-    /// padding a signer would add before appending a certificate table.
-    /// Always zero when the image has a certificate table.
+    /// Zero padding bytes hashed after the last range (0..=7, 0 when signed).
     #[must_use]
     pub const fn padding(&self) -> u64 {
         self.padding
@@ -428,14 +264,6 @@ impl HashRanges {
     }
 }
 
-/// Checks the layout the specification's section-by-section steps assume:
-/// the headers, then each section's raw data in `PointerToRawData` order with
-/// no gaps or overlaps, all inside the file. At most one reason is recorded
-/// for the headers and one for the sections.
-///
-/// Returns where the specification's section step ends (the end of the last
-/// section's raw data, or `SizeOfHeaders`), or `None` if the sections are
-/// not laid out that way.
 fn check_layout(info: &PeInfo, reasons: &mut Vec<NonConformance>) -> Option<u64> {
     let file_size = info.file_size;
     let parsed = u16::try_from(info.sections.len()).unwrap_or(u16::MAX);
@@ -463,7 +291,6 @@ fn check_layout(info: &PeInfo, reasons: &mut Vec<NonConformance>) -> Option<u64>
         reasons.push(NonConformance::HeadersOutOfFile { size_of_headers });
     }
 
-    // `sections` is bounded by `MAX_SECTIONS`, so this allocation is too.
     let mut with_data: Vec<(u32, u32, u16)> = info
         .sections
         .iter()
@@ -477,7 +304,6 @@ fn check_layout(info: &PeInfo, reasons: &mut Vec<NonConformance>) -> Option<u64>
             )
         })
         .collect();
-    // Stable, so sections with the same pointer keep table order.
     with_data.sort_by_key(|(pointer, _, _)| *pointer);
     let mut cursor = u64::from(size_of_headers);
     for (pointer, size, index) in with_data {
@@ -503,8 +329,7 @@ fn check_layout(info: &PeInfo, reasons: &mut Vec<NonConformance>) -> Option<u64>
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AuthenticodeError {
-    /// The data hashed is not the length of the file the ranges were built
-    /// for, so it is not that file.
+    /// Supplied byte length does not match [`HashRanges::file_size`].
     LengthMismatch {
         /// [`HashRanges::file_size`].
         expected: u64,
@@ -513,68 +338,51 @@ pub enum AuthenticodeError {
     },
 }
 
-impl fmt::Display for AuthenticodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::LengthMismatch { expected, actual } => write!(
-                f,
-                "expected {expected} bytes of image data for the Authenticode hash, got {actual}"
-            ),
-        }
-    }
-}
+crate::impl_display_error!(AuthenticodeError => {
+    Self::LengthMismatch { expected, actual } => "expected {expected} bytes of image data for the Authenticode hash, got {actual}";
+});
 
-impl std::error::Error for AuthenticodeError {}
-
-/// The Authenticode hashes of one image.
+/// Authenticode hashes of one image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticodeHashes {
     /// One digest per algorithm computed, in [`HashAlgorithm::ALL`] order.
     pub digests: Vec<Digest>,
     /// Bytes fed to each hash, including any zero padding.
     pub hashed_bytes: u64,
-    /// Whether the layout conforms to the specification. When it does not,
-    /// the digests are a best effort and the flat hash is authoritative.
+    /// Whether the layout conforms to the specification.
     pub status: AuthenticodeStatus,
-    /// The SHA-1 and SHA-256 page hash tables ([`super::page`]), or why the
-    /// image has none. `None` when they were not computed: a
-    /// [`RangeHasher`] alone does not compute them.
+    /// SHA-1 and SHA-256 page hash tables, or `None` if not computed.
     pub page_hashes: Option<Result<PageHashTables, PageHashError>>,
     /// Code integrity's first-page hashes for an image with multi-page headers.
-    /// A complete signed page table is tracked separately in `page_hashes`.
     pub policy_header: Option<FlatHashes>,
 }
 
 impl AuthenticodeHashes {
-    /// The digest for `alg`, if it was computed.
+    /// Digest for `alg`, if computed.
     #[must_use]
     pub fn get(&self, alg: HashAlgorithm) -> Option<&Digest> {
         self.digests.iter().find(|d| d.algorithm() == alg)
     }
 
-    /// The SHA-256 digest. Always present from [`authenticode_hashes`] and
-    /// [`hash_pe`]; present from a [`RangeHasher`] only if it was asked for.
+    /// SHA-256 digest, if computed.
     #[must_use]
     pub fn sha256(&self) -> Option<&Digest> {
         self.get(HashAlgorithm::Sha256)
     }
 
-    /// The SHA-1 digest, for matching older signatures and OS policy rules.
-    /// **Not collision resistant.** Present when [`Self::sha256`] is.
+    /// SHA-1 digest (not collision resistant), if computed.
     #[must_use]
     pub fn sha1(&self) -> Option<&Digest> {
         self.get(HashAlgorithm::Sha1)
     }
 
-    /// The page hash tables, if they were computed and the image has them.
+    /// Page hash tables, if computed and present.
     #[must_use]
     pub fn page_tables(&self) -> Option<&PageHashTables> {
         self.page_hashes.as_ref()?.as_ref().ok()
     }
 
-    /// The SHA-256 code integrity "page hash" rule value (the digest of the
-    /// header page), if the page hashes were computed and the image has
-    /// them.
+    /// SHA-256 code integrity page hash rule value, if available.
     #[must_use]
     pub fn page_sha256(&self) -> Option<Digest> {
         self.page_tables()
@@ -587,8 +395,7 @@ impl AuthenticodeHashes {
             })
     }
 
-    /// The SHA-1 code integrity "page hash" rule value. **Not collision
-    /// resistant.** Present when [`Self::page_sha256`] is.
+    /// SHA-1 code integrity page hash rule value (not collision resistant), if available.
     #[must_use]
     pub fn page_sha1(&self) -> Option<Digest> {
         self.page_tables()
@@ -602,12 +409,7 @@ impl AuthenticodeHashes {
     }
 }
 
-/// Streams an image through its [`HashRanges`], in one pass.
-///
-/// Feed the whole file, in order, from offset 0, in chunks of any size; only
-/// the included bytes reach the hashes. The same chunks can be fed to a
-/// [`MultiHasher`] for the flat hashes at the same time, so one read of the
-/// file yields both:
+/// Streams an image through its [`HashRanges`] in one pass.
 ///
 /// ```
 /// use palisade_fileid::authenticode::{HashRanges, RangeHasher};
@@ -633,7 +435,7 @@ pub struct RangeHasher {
 }
 
 impl RangeHasher {
-    /// A hasher for the algorithms in `set` over `ranges`.
+    /// Creates a hasher for the algorithms in `set` over `ranges`.
     #[must_use]
     pub fn new(ranges: HashRanges, set: AlgorithmSet) -> Self {
         Self {
@@ -653,7 +455,6 @@ impl RangeHasher {
             if from >= to {
                 continue;
             }
-            // `start <= from < to <= end`, so both fit in the chunk.
             let (Ok(a), Ok(b)) = (usize::try_from(from - start), usize::try_from(to - start))
             else {
                 continue;
@@ -665,8 +466,7 @@ impl RangeHasher {
         self.position = end;
     }
 
-    /// Finishes the hashes. Fails if the bytes fed are not exactly
-    /// [`HashRanges::file_size`] long.
+    /// Finalizes the hashes; fails if fed bytes do not equal [`HashRanges::file_size`].
     pub fn finalize(mut self) -> Result<AuthenticodeHashes, AuthenticodeError> {
         if self.position != self.ranges.file_size {
             return Err(AuthenticodeError::LengthMismatch {
@@ -688,14 +488,7 @@ impl RangeHasher {
     }
 }
 
-/// The Authenticode hashes of `data`, the image `info` was parsed from.
-///
-/// This is the issue's `authenticode_digest(pe, alg)`. SHA-256 and SHA-1
-/// are always computed, plus any other algorithm in `extra`; pick one with
-/// [`AuthenticodeHashes::get`]. The page hash tables are built in the same
-/// pass ([`AuthenticodeHashes::page_hashes`]). Check
-/// [`AuthenticodeHashes::status`] before treating a digest as
-/// authoritative. Fails if `data` is not the length `info` was parsed from.
+/// Computes Authenticode digests (SHA-256, SHA-1, plus `extra`) and page hash tables for `data`.
 pub fn authenticode_hashes(
     data: &[u8],
     info: &PeInfo,
@@ -722,8 +515,6 @@ pub fn authenticode_hashes(
     Ok(hashes)
 }
 
-/// The Authenticode digests of `data` for `set`, without page hashes: what
-/// signature verification needs.
 pub(crate) fn image_digests(
     data: &[u8],
     info: &PeInfo,
@@ -741,13 +532,10 @@ pub(crate) fn image_digests(
     hasher.finalize()
 }
 
-/// Parses `data` as a PE image and returns its Authenticode hashes, as
-/// [`authenticode_hashes`] does, or `None` if it is not a PE image.
-///
-/// Only the headers are parsed ([`ParseOptions::metadata_only`]). Script,
-/// MSI and catalog digests are other formats (#51, #52, #53).
+/// Parses PE headers from `data` and returns its Authenticode hashes, or `None` if not a PE.
 #[must_use]
 pub fn hash_pe(data: &[u8], extra: AlgorithmSet) -> Option<AuthenticodeHashes> {
-    let info = pe::parse_with(data, &ParseOptions::metadata_only()).ok()?;
+    let file_len = u64::try_from(data.len()).ok()?;
+    let info = pe::parse_headers_only(data, file_len).ok()?;
     authenticode_hashes(data, &info, extra).ok()
 }

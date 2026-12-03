@@ -1,17 +1,10 @@
-//! A file's identity, timestamps, attributes and hard links as file-system
-//! context (#54).
-//!
-//! The Windows backend reads these from one open handle
-//! (`FILE_BASIC_INFO`, `FILE_STANDARD_INFO`, `FILE_ID_INFO` and the
-//! change-journal record) and from `FindFirstFileNameW`. The types here are
-//! portable, so a server or CLI can fill them from other metadata and a
-//! consumer can test them anywhere.
+//! File IDs, timestamps, Windows attributes, and hard links (#54).
 
 #![forbid(unsafe_code)]
 
 use crate::hash::FileTime;
 
-/// `FILE_ATTRIBUTE_*` bits, as the file system reports them.
+/// Raw Windows `FILE_ATTRIBUTE_*` bitmask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FileAttributes(pub u32);
 
@@ -58,101 +51,90 @@ impl FileAttributes {
     pub const fn system(self) -> bool {
         self.has(Self::SYSTEM)
     }
-    /// A directory.
+    /// Directory.
     #[must_use]
     pub const fn directory(self) -> bool {
         self.has(Self::DIRECTORY)
     }
-    /// Sparse.
+    /// Sparse file.
     #[must_use]
     pub const fn sparse(self) -> bool {
         self.has(Self::SPARSE)
     }
-    /// Has a reparse point.
+    /// Reparse point.
     #[must_use]
     pub const fn reparse_point(self) -> bool {
         self.has(Self::REPARSE_POINT)
     }
-    /// Compressed by the file system.
+    /// File-system compressed.
     #[must_use]
     pub const fn compressed(self) -> bool {
         self.has(Self::COMPRESSED)
     }
-    /// Offline: the data is not stored locally.
+    /// Offline (data not stored locally).
     #[must_use]
     pub const fn offline(self) -> bool {
         self.has(Self::OFFLINE)
     }
-    /// Encrypted by the file system.
+    /// File-system encrypted.
     #[must_use]
     pub const fn encrypted(self) -> bool {
         self.has(Self::ENCRYPTED)
     }
-    /// Opening the file fetches it from elsewhere.
+    /// Recalled from cloud on open.
     #[must_use]
     pub const fn recall_on_open(self) -> bool {
         self.has(Self::RECALL_ON_OPEN)
     }
-    /// Reading the file's data fetches it from elsewhere.
+    /// Recalled from cloud on data read.
     #[must_use]
     pub const fn recall_on_data_access(self) -> bool {
         self.has(Self::RECALL_ON_DATA_ACCESS)
     }
-    /// A cloud placeholder: offline, or recalled on open or on data access.
+    /// Cloud placeholder (offline or recalled on open/data access).
     #[must_use]
     pub const fn is_placeholder(self) -> bool {
         self.offline() || self.recall_on_open() || self.recall_on_data_access()
     }
 }
 
-/// A file's IDs, timestamps and attributes: "timestamps and IDs" in #54.
-/// The timestamps and attributes are always read with the handle; the IDs
-/// are `None` where the file system does not report them.
+/// File identifiers, timestamps, and attributes read from one handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileMeta {
-    /// The 64-bit volume serial number (`FILE_ID_INFO`).
+    /// 64-bit volume serial number (`FILE_ID_INFO`).
     pub volume_serial: Option<u64>,
-    /// The 128-bit file ID. `None` if the file system reports none (an
-    /// all-zero ID).
+    /// 128-bit file ID (`None` if unreported/all-zero).
     pub file_id: Option<[u8; 16]>,
-    /// The change journal's ID and the file's last USN, on a local volume
-    /// with an active journal.
+    /// `(journal_id, usn)` on a volume with an active change journal.
     pub usn: Option<(u64, i64)>,
-    /// The creation time.
+    /// Creation timestamp.
     pub creation: FileTime,
-    /// The last write time.
+    /// Last write timestamp.
     pub last_write: FileTime,
-    /// The last change time (content, attributes or security).
+    /// Last metadata/content change timestamp.
     pub change: FileTime,
-    /// The last access time.
+    /// Last access timestamp.
     pub last_access: FileTime,
-    /// The attributes.
+    /// File attributes.
     pub attributes: FileAttributes,
 }
 
-/// The most names [`HardLinks`] lists, as #54 asks.
+/// Maximum number of hard-link names retained in [`HardLinks::names`].
 pub const MAX_HARD_LINK_NAMES: usize = 16;
 
-/// The names of one file (hard links).
+/// Hard-link count and volume-relative names for one file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HardLinks {
-    /// How many names the file has (`FILE_STANDARD_INFO.NumberOfLinks`).
+    /// Link count (`FILE_STANDARD_INFO.NumberOfLinks`).
     pub count: u32,
-    /// Up to [`MAX_HARD_LINK_NAMES`] of them, each relative to its volume
-    /// root (`\dir\file.exe`), in the order the OS lists them. Empty when
-    /// the file has one name.
+    /// Up to [`MAX_HARD_LINK_NAMES`] volume-relative names (empty when `count == 1`).
     pub names: Vec<String>,
-    /// Not every name is in `names`: there are more than the cap, or
-    /// listing them failed part way or not at all.
+    /// True if more links exist than listed or enumeration was incomplete.
     pub truncated: bool,
 }
 
 impl HardLinks {
-    /// The links of a file with `count` names, of which `names` were
-    /// listed. Keeps at most [`MAX_HARD_LINK_NAMES`]. `complete` says the
-    /// listing ran to its end; even then the list is marked truncated if it
-    /// holds fewer names than `count`, since the count is the file
-    /// system's own.
+    /// Builds [`HardLinks`], capping `names` to [`MAX_HARD_LINK_NAMES`] and computing `truncated`.
     #[must_use]
     pub fn new(count: u32, mut names: Vec<String>, complete: bool) -> Self {
         let cut = names.len() > MAX_HARD_LINK_NAMES;
@@ -165,8 +147,7 @@ impl HardLinks {
         }
     }
 
-    /// True if the file has more than one name, so writing through one
-    /// changes what the others name.
+    /// Returns whether the file has more than one hard link.
     #[must_use]
     pub const fn has_other_names(&self) -> bool {
         self.count > 1
@@ -178,13 +159,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attribute_bits() {
+    fn attributes_and_hard_links() {
         let a = FileAttributes(0x0000_0007);
         assert!(a.readonly() && a.hidden() && a.system());
         assert!(!a.sparse() && !a.encrypted() && !a.compressed() && !a.is_placeholder());
         let b = FileAttributes(0x0000_0200 | 0x0000_0800 | 0x0000_4000 | 0x0000_0400 | 0x10);
-        assert!(b.sparse() && b.compressed() && b.encrypted() && b.reparse_point());
-        assert!(b.directory());
+        assert!(
+            b.sparse() && b.compressed() && b.encrypted() && b.reparse_point() && b.directory()
+        );
         for bit in [
             FileAttributes::OFFLINE,
             FileAttributes::RECALL_ON_OPEN,
@@ -195,27 +177,20 @@ mod tests {
         assert!(FileAttributes(FileAttributes::RECALL_ON_OPEN).recall_on_open());
         assert!(FileAttributes(FileAttributes::RECALL_ON_DATA_ACCESS).recall_on_data_access());
         assert!(FileAttributes(FileAttributes::OFFLINE).offline());
-    }
 
-    #[test]
-    fn hard_links_are_capped() {
         let names = |n: usize| (0..n).map(|i| format!(r"\d\{i}.exe")).collect::<Vec<_>>();
         let one = HardLinks::new(1, Vec::new(), true);
         assert!(!one.truncated && !one.has_other_names());
         let all = HardLinks::new(3, names(3), true);
-        assert!(!all.truncated && all.has_other_names());
-        assert_eq!(all.names.len(), 3);
-        // Exactly the cap is complete.
-        let cap = HardLinks::new(16, names(16), true);
-        assert!(!cap.truncated);
-        // More names than the cap, or fewer listed than the count.
+        assert!(!all.truncated && all.has_other_names() && all.names.len() == 3);
+        assert!(!HardLinks::new(16, names(16), true).truncated);
         let many = HardLinks::new(30, names(30), true);
         assert_eq!(many.names.len(), MAX_HARD_LINK_NAMES);
-        assert!(many.truncated);
-        assert!(HardLinks::new(30, names(16), true).truncated);
-        assert!(HardLinks::new(3, names(2), true).truncated);
-        // A listing that stopped early, or never ran.
-        assert!(HardLinks::new(3, names(3), false).truncated);
+        assert!(many.truncated && HardLinks::new(30, names(16), true).truncated);
+        assert!(
+            HardLinks::new(3, names(2), true).truncated
+                && HardLinks::new(3, names(3), false).truncated
+        );
         assert!(HardLinks::new(2, Vec::new(), false).truncated);
     }
 }

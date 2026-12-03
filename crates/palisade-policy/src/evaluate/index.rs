@@ -174,6 +174,9 @@ struct DigestMap {
     /// `len` bytes of digest, then the rule as four little-endian bytes,
     /// per entry: sorted by digest, then rule, without duplicates.
     entries: Vec<u8>,
+    /// Optional 16-bit prefix directory (`65537` entries) narrowing binary
+    /// search on large maps from `O(log N)` random cache lines to ~1 line.
+    prefix: Box<[u32]>,
     /// Whether `entries` is sorted (it is after [`Self::seal`]).
     sealed: bool,
 }
@@ -183,6 +186,7 @@ impl DigestMap {
         matches!(len, 16 | 20 | 32 | 48 | 64).then(|| Self {
             len,
             entries: Vec::new(),
+            prefix: Box::new([]),
             sealed: false,
         })
     }
@@ -199,18 +203,110 @@ impl DigestMap {
         }
     }
 
+    fn insert_hex(&mut self, hex: &str, rule: u32) -> bool {
+        let raw = hex
+            .strip_prefix("0x")
+            .or_else(|| hex.strip_prefix("0X"))
+            .unwrap_or(hex);
+        if raw.len() != self.len * 2 {
+            return false;
+        }
+        let start = self.entries.len();
+        let stride = self.stride();
+        self.entries.resize(start + stride, 0);
+        if decode_hex_into(raw, &mut self.entries[start..start + self.len]).is_none() {
+            self.entries.truncate(start);
+            return false;
+        }
+        self.entries[start + self.len..start + stride].copy_from_slice(&rule.to_le_bytes());
+        self.sealed = false;
+        true
+    }
+
     /// Sorts the entries and drops duplicates, once every rule is filed.
     fn seal(&mut self) {
+        const BUCKETS: usize = 4_096;
         let stride = self.stride();
-        let mut rows: Vec<&[u8]> = self.entries.chunks_exact(stride).collect();
+        let raw = core::mem::take(&mut self.entries);
+        let n = raw.len() / stride;
+        if n >= 256 && u32::try_from(n).is_ok() {
+            // Single-pass 12-bit bucket scatter (16 KiB directory fits in L1
+            // cache), freeing `raw` before building the deduplicated output.
+            let bucket_of =
+                |row: &[u8]| -> usize { (usize::from(row[0]) << 4) | usize::from(row[1] >> 4) };
+            let mut counts = vec![0u32; BUCKETS];
+            for row in raw.chunks_exact(stride) {
+                counts[bucket_of(row)] += 1;
+            }
+            let mut offsets = vec![0u32; BUCKETS + 1];
+            let mut sum = 0u32;
+            for p in 0..BUCKETS {
+                offsets[p] = sum;
+                sum += counts[p];
+            }
+            offsets[BUCKETS] = sum;
+
+            let mut scattered = vec![0u8; n * stride];
+            let mut cursor = offsets[..BUCKETS].to_vec();
+            for row in raw.chunks_exact(stride) {
+                let p = bucket_of(row);
+                let dst = (cursor[p] as usize) * stride;
+                scattered[dst..dst + stride].copy_from_slice(row);
+                cursor[p] += 1;
+            }
+            drop(raw);
+            drop(counts);
+            drop(cursor);
+
+            let mut out = Vec::with_capacity(scattered.len());
+            let mut prefix = vec![0u32; BUCKETS + 1];
+            let mut scratch: Vec<&[u8]> = Vec::new();
+            let mut written = 0u32;
+            for p in 0..BUCKETS {
+                prefix[p] = written;
+                let s = offsets[p] as usize;
+                let e = offsets[p + 1] as usize;
+                let count = e - s;
+                if count == 0 {
+                    continue;
+                }
+                if count == 1 {
+                    let at = s * stride;
+                    out.extend_from_slice(&scattered[at..at + stride]);
+                    written += 1;
+                } else {
+                    scratch.clear();
+                    for idx in s..e {
+                        let at = idx * stride;
+                        scratch.push(&scattered[at..at + stride]);
+                    }
+                    scratch.sort_unstable();
+                    scratch.dedup();
+                    for row in &scratch {
+                        out.extend_from_slice(row);
+                    }
+                    written += u32::try_from(scratch.len()).unwrap_or(0);
+                }
+            }
+            prefix[BUCKETS] = written;
+            drop(scattered);
+            out.shrink_to_fit();
+            self.entries = out;
+            self.prefix = prefix.into_boxed_slice();
+            self.sealed = true;
+            return;
+        }
+        let mut rows: Vec<&[u8]> = raw.chunks_exact(stride).collect();
         rows.sort_unstable();
         rows.dedup();
         let mut sorted = Vec::with_capacity(rows.len() * stride);
         for row in rows {
             sorted.extend_from_slice(row);
         }
+        drop(raw);
         sorted.shrink_to_fit();
         self.entries = sorted;
+        self.prefix = Box::new([]);
         self.sealed = true;
     }
 
@@ -242,8 +338,14 @@ impl DigestMap {
             return false;
         }
         debug_assert!(self.sealed, "probed before sealing");
-        // The first row whose digest is not below the key.
-        let (mut lo, mut hi) = (0, self.rows());
+        // Narrow search range via 12-bit prefix directory when available.
+        let (mut lo, mut hi) = if self.prefix.len() == 4_097 {
+            let p = (usize::from(key[0]) << 4) | usize::from(key[1] >> 4);
+            (self.prefix[p] as usize, self.prefix[p + 1] as usize)
+        } else {
+            (0, self.rows())
+        };
+        let end = hi;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             if self.digest(mid) < &*key {
@@ -252,7 +354,7 @@ impl DigestMap {
                 hi = mid;
             }
         }
-        while lo < self.rows() && self.digest(lo) == &*key {
+        while lo < end && self.digest(lo) == &*key {
             out.push(self.rule(lo));
             lo += 1;
         }
@@ -530,6 +632,16 @@ impl IndexSet {
                             lookup(map, prefix, out);
                         }
                     });
+                    // A `match_ads: true` rule on `path.full` is indexed under
+                    // the host file path without a stream suffix; probe that
+                    // host path too so indexed evaluation matches linear.
+                    if *field == Field::PathFull && path.stream().is_some() {
+                        with_path_folded(path.without_stream(), false, |folded| {
+                            for prefix in probe_prefixes(folded) {
+                                lookup(map, prefix, out);
+                            }
+                        });
+                    }
                 }
                 known
             });
@@ -671,8 +783,24 @@ pub(crate) fn tree_anchor(tree: &Match) -> Option<Vec<LeafAnchor>> {
 pub(crate) fn is_indexed(rule: &crate::model::Rule) -> bool {
     let fails_closed = matches!(&rule.action, Action::Deny(o) if o.unknown_as == UnknownAs::Match)
         || safety_critical(&rule.match_);
-    !fails_closed
-        && tree_anchor(&rule.match_).is_some_and(|leaves| leaves.iter().all(IndexSet::fileable))
+    if fails_closed {
+        return false;
+    }
+    if let Match::Criterion(c) = &rule.match_
+        && c.operator == crate::model::Operator::Equals
+        && c.set.is_none()
+        && !c.values.is_empty()
+        && let FieldClass::Hash { hex_len } = c.field.class()
+    {
+        return c.values.iter().all(|v| {
+            let raw = v
+                .strip_prefix("0x")
+                .or_else(|| v.strip_prefix("0X"))
+                .unwrap_or(v);
+            raw.len() == hex_len && raw.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    }
+    tree_anchor(&rule.match_).is_some_and(|leaves| leaves.iter().all(IndexSet::fileable))
 }
 
 /// Whether a criterion of `tree` is `safety_critical` (#32): in a mandatory
@@ -801,11 +929,73 @@ impl RuleIndex {
             let reads = reads(compiled.rule);
             reads_all.push(reads);
             required.reads |= reads;
+            // Fast zero-allocation indexing for direct hash criteria (avoids
+            // allocating intermediate `Vec<Vec<u8>>` for 1M-hash policies).
+            let fails_closed = matches!(&compiled.rule.action, Action::Deny(o) if o.unknown_as == UnknownAs::Match)
+                || safety_critical(&compiled.rule.match_);
+            if !fails_closed
+                && let Match::Criterion(c) = &compiled.rule.match_
+                && !c.field.is_signer()
+                && c.operator == crate::model::Operator::Equals
+                && c.set.is_none()
+                && !c.values.is_empty()
+                && let FieldClass::Hash { hex_len } = c.field.class()
+            {
+                let byte_len = hex_len / 2;
+                let map = if let Some(idx) = set.hash.iter().position(|(f, _)| *f == c.field) {
+                    &mut set.hash[idx].1
+                } else {
+                    set.hash.push((
+                        c.field,
+                        DigestMap::for_len(byte_len).unwrap_or_else(|| DigestMap {
+                            len: byte_len,
+                            entries: Vec::new(),
+                            prefix: Box::new([]),
+                            sealed: false,
+                        }),
+                    ));
+                    let last = set.hash.len() - 1;
+                    &mut set.hash[last].1
+                };
+                let prev_len = map.entries.len();
+                let mut all_valid = true;
+                for v in &c.values {
+                    if !map.insert_hex(v, rule) {
+                        all_valid = false;
+                        break;
+                    }
+                }
+                if all_valid {
+                    stats.indexed_rules += 1;
+                    let classes = FactSet::of_field(c.field);
+                    required.anchored |= classes;
+                    let pending = &mut pending[tier as usize];
+                    for t in ObjectType::ALL {
+                        if !compiled.rule.object_types.is_empty()
+                            && !compiled.rule.object_types.contains(&t)
+                        {
+                            continue;
+                        }
+                        for class in classes.classes() {
+                            if reads.difference(class).is_empty() {
+                                let cell = pending.whole[type_slot(t)][bit(class)]
+                                    .get_or_insert(FactSet::EMPTY);
+                                *cell |= class | reads.intersection(rounds_to(class));
+                            } else {
+                                pending.mixed[type_slot(t)][bit(class)].push(rule);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                map.entries.truncate(prev_len);
+            }
             // A deny that applies on `Unknown` cannot be skipped when a
             // probe finds nothing, and every leaf of an anchor must be
             // filed, or the rule could be missed.
-            let anchor = if is_indexed(compiled.rule) {
+            let anchor = if !fails_closed {
                 tree_anchor(&compiled.rule.match_)
+                    .filter(|leaves| leaves.iter().all(IndexSet::fileable))
             } else {
                 None
             };
@@ -1054,41 +1244,44 @@ impl<'p> Evaluator<'p> {
             }
             // Rules of this tier anchored on a class that is not computed
             // could still match, unless the facts computed so far already
-            // settle them.
-            let pending = &index.pending[tier as usize];
-            for (b, whole) in pending.whole[slot].iter().enumerate() {
-                let class = FactSet::from_bits(1 << b);
-                if available.contains(class) {
-                    continue;
-                }
-                if let Some(need) = whole {
-                    missing |= class | *need;
-                }
-            }
-            for (b, rules) in pending.mixed[slot].iter().enumerate() {
-                let class = FactSet::from_bits(1 << b);
-                if available.contains(class) {
-                    continue;
-                }
-                for &i in rules {
-                    let need = class | index.reads[i as usize].intersection(rounds_to(class));
-                    if missing.contains(need.difference(available)) {
+            // settle them. When every class is already available, nothing can
+            // be pending.
+            if available != FactSet::ALL {
+                let pending = &index.pending[tier as usize];
+                for (b, whole) in pending.whole[slot].iter().enumerate() {
+                    let class = FactSet::from_bits(1 << b);
+                    if available.contains(class) {
                         continue;
                     }
-                    let Some(rule) = self.rules.get(i as usize) else {
-                        continue;
-                    };
-                    // A rule that is inactive, or that its scopes take out
-                    // whatever its tree says, needs nothing.
-                    let out = !self.live(rule) || {
-                        let scope = rule.scope_eval(subject);
-                        scope.result == Tri::NoMatch && scope.notes.is_empty()
-                    };
-                    if !out && rule.tree_result(subject) == Tri::Unknown {
-                        missing |= need;
+                    if let Some(need) = whole {
+                        missing |= class | *need;
                     }
-                    if expired(&rule.reference) {
-                        return Err(stop(rule, &hits, mandatory_done));
+                }
+                for (b, rules) in pending.mixed[slot].iter().enumerate() {
+                    let class = FactSet::from_bits(1 << b);
+                    if available.contains(class) {
+                        continue;
+                    }
+                    for &i in rules {
+                        let need = class | index.reads[i as usize].intersection(rounds_to(class));
+                        if missing.contains(need.difference(available)) {
+                            continue;
+                        }
+                        let Some(rule) = self.rules.get(i as usize) else {
+                            continue;
+                        };
+                        // A rule that is inactive, or that its scopes take out
+                        // whatever its tree says, needs nothing.
+                        let out = !self.live(rule) || {
+                            let scope = rule.scope_eval(subject);
+                            scope.result == Tri::NoMatch && scope.notes.is_empty()
+                        };
+                        if !out && rule.tree_result(subject) == Tri::Unknown {
+                            missing |= need;
+                        }
+                        if expired(&rule.reference) {
+                            return Err(stop(rule, &hits, mandatory_done));
+                        }
                     }
                 }
             }

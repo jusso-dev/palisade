@@ -1,5 +1,4 @@
 //! Negotiated RFC 8878 compression for authenticated upload routes (#62).
-//! Full and decompressed bodies share the same route limits.
 
 use super::{ingest, inventory, repo};
 use ruzstd::{
@@ -37,10 +36,6 @@ pub fn encode(body: &[u8], limit: usize) -> Option<Vec<u8>> {
 }
 
 /// Decode one complete frame with bounded output and decoder window.
-///
-/// # Errors
-///
-/// Refuses malformed, truncated, concatenated, oversized or trailing data.
 pub fn decode(wire: &[u8], limit: usize) -> io::Result<Vec<u8>> {
     decode_frame(wire, limit.min(MAX_UPLOAD), MAX_UPLOAD)
 }

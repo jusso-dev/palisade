@@ -69,7 +69,7 @@ pub mod readiness;
 mod record;
 pub mod simulate;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Serialize;
 
@@ -704,6 +704,409 @@ pub struct RuleDraft {
     pub caveats: Vec<&'static str>,
 }
 
+/// Precomputed per-rule index so [`Tracer::trace`] skips rules that
+/// mathematically cannot match, produce unknowns, emit warnings, or be near
+/// misses for a given subject, while staying bit-for-bit identical to a full
+/// linear scan.
+#[derive(Debug)]
+struct TraceIndex {
+    /// O(1) index into `Evaluator::rules` for each `TracedRule`.
+    eval_idx: Vec<Option<usize>>,
+    /// Rules grouped by `RuleStage` for `trace_timed`.
+    by_stage: [Vec<usize>; 6],
+    /// Rules that are disabled or carry an activity window.
+    inactive_or_timed: Vec<usize>,
+    /// Enabled rules that carry at least one scope.
+    scoped: Vec<usize>,
+    /// Rules with a user-controlled context leaf.
+    user_controlled: Vec<usize>,
+    /// Active unscoped rules whose unknown/warning behavior cannot be ruled out
+    /// by the fast cleanliness bitmask alone.
+    always_eval: Vec<usize>,
+    /// Active unscoped simple rules grouped by which clean-fact bit rules out
+    /// any `Unknown` result or warning on them:
+    /// 0 = valid sha256, 1 = clean signer publisher, 2 = meta.product_name present,
+    /// 3 = clean path present (non-unresolved, non-fold-unknown, ASCII, with dir if needed).
+    /// Note: `!path.acl_proven()` only emits `PathAclUnsafe` on rules whose path
+    /// actually matches, which are indexed in `path_full_idx` / `path_dir_idx`.
+    clean_buckets: [Vec<usize>; 4],
+    /// Indexed `PathFull` and `PathDirectory` rules (for both near-misses AND
+    /// `PathAclUnsafe` when `!path.acl_proven()`).
+    path_full_idx: HashMap<String, Vec<usize>>,
+    path_dir_idx: HashMap<String, Vec<usize>>,
+    /// Precomputed `facts_used` for always-active unscoped rules, per `ObjectType`.
+    static_used_by_type: BTreeMap<ObjectType, BTreeSet<(Field, Selector)>>,
+    /// Multi-leaf rules whose near-miss eligibility is indexed by positive
+    /// identity leaves (or unindexed fallback).
+    nm_sha256: HashMap<String, Vec<usize>>,
+    nm_publisher: HashMap<String, Vec<usize>>,
+    nm_meta_product: HashMap<String, Vec<usize>>,
+    nm_unindexed: Vec<usize>,
+}
+
+const STAGE_ORDER: [RuleStage; 6] = [
+    RuleStage::MandatoryDeny,
+    RuleStage::Exclusion,
+    RuleStage::Policy,
+    RuleStage::Annotation,
+    RuleStage::TrustSource,
+    RuleStage::Attribute,
+];
+
+const fn stage_slot(stage: RuleStage) -> usize {
+    match stage {
+        RuleStage::MandatoryDeny => 0,
+        RuleStage::Exclusion => 1,
+        RuleStage::Policy => 2,
+        RuleStage::Annotation => 3,
+        RuleStage::TrustSource => 4,
+        RuleStage::Attribute => 5,
+    }
+}
+
+/// Returns which cleanliness bit (0..4) guarantees a leaf never evaluates to
+/// `Tri::Unknown` (except `PathAclUnsafe` on an actual path hit, which is
+/// covered by `path_full_idx`/`path_dir_idx`) and never emits any trace warning.
+fn simple_leaf_bucket(leaf: &record::Leaf<'_>) -> Option<usize> {
+    if leaf.negated {
+        return None;
+    }
+    let c = leaf.criterion;
+    if c.set.is_some() || c.safety_critical || crate::context::probe::is_user_controlled(c) {
+        return None;
+    }
+    match (c.field, c.operator) {
+        (Field::HashSha256, Operator::Equals) => Some(0),
+        (Field::SignerPublisher, Operator::Equals) if c.signer.is_none() => Some(1),
+        (Field::MetaProductName, Operator::Equals) => Some(2),
+        (Field::PathFull | Field::PathDirectory, Operator::Equals | Operator::StartsWith)
+            if c.match_ads != Some(true)
+                && c.values.iter().all(|v| !v.contains('%') && v.is_ascii()) =>
+        {
+            Some(3)
+        }
+        _ => None,
+    }
+}
+
+fn subject_clean_flags(subject: &Subject<'_>) -> [bool; 4] {
+    let sha256_ok = subject
+        .facts
+        .get(Field::HashSha256)
+        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    let signer_pub_ok = subject.facts.signers.as_deref().is_some_and(|signers| {
+        signers
+            .iter()
+            .all(|s| !s.status.is_trusted() || s.publisher.is_some())
+    });
+    let meta_product_ok = subject.facts.get(Field::MetaProductName).is_some();
+    let path_ok = subject.facts.path.as_ref().is_some_and(|p| {
+        !p.short_name_unresolved
+            && !p.fold_unknown
+            && p.alias.is_none()
+            && p.path.is_resolved()
+            && p.path.file_name().is_some()
+            && p.path.as_str().is_ascii()
+            && p.path.stream().is_none()
+    });
+    [sha256_ok, signer_pub_ok, meta_product_ok, path_ok]
+}
+
+fn index_path_leaf(map: &mut HashMap<String, Vec<usize>>, c: &crate::model::Criterion, i: usize) {
+    for v in &c.values {
+        let folded = crate::ops::fold_path(v, false);
+        let key = folded.trim_end_matches('\\').to_owned();
+        map.entry(key).or_default().push(i);
+    }
+}
+
+impl TraceIndex {
+    fn build(
+        evaluator: &Evaluator<'_>,
+        rules: &[TracedRule<'_>],
+        case_defaults: &BTreeMap<crate::model::CaseSensitivityFamily, bool>,
+    ) -> Self {
+        let eval_map = evaluator.rule_indices();
+        let mut eval_idx = Vec::with_capacity(rules.len());
+        let mut by_stage: [Vec<usize>; 6] = Default::default();
+        let mut inactive_or_timed = Vec::new();
+        let mut scoped = Vec::new();
+        let mut user_controlled = Vec::new();
+        let mut always_eval = Vec::new();
+        let mut clean_buckets: [Vec<usize>; 4] = Default::default();
+        let mut path_full_idx: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut path_dir_idx: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut static_used_by_type: BTreeMap<ObjectType, BTreeSet<(Field, Selector)>> =
+            BTreeMap::new();
+        let mut nm_sha256: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut nm_publisher: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut nm_meta_product: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut nm_unindexed = Vec::new();
+
+        for (i, r) in rules.iter().enumerate() {
+            let eidx = eval_map.get(&r.rule.id).copied();
+            eval_idx.push(eidx);
+            by_stage[stage_slot(r.stage)].push(i);
+
+            let has_scope = eidx.is_some_and(|idx| evaluator.rule_has_scopes(idx));
+            let timed_or_off =
+                !r.rule.enabled || r.rule.activates_at.is_some() || r.rule.expires_at.is_some();
+            if timed_or_off {
+                inactive_or_timed.push(i);
+            }
+            if has_scope {
+                scoped.push(i);
+            }
+            if r.leaves
+                .iter()
+                .any(|l| crate::context::probe::is_user_controlled(l.criterion))
+            {
+                user_controlled.push(i);
+            }
+
+            // Precompute static `facts_used` for always-active unscoped rules.
+            if !timed_or_off && !has_scope {
+                let types: &[ObjectType] = if r.rule.object_types.is_empty() {
+                    &ObjectType::ALL
+                } else {
+                    &r.rule.object_types
+                };
+                for &ot in types {
+                    let entry = static_used_by_type.entry(ot).or_default();
+                    for leaf in &r.leaves {
+                        entry.insert((leaf.criterion.field, Selector::of(leaf.criterion)));
+                    }
+                }
+            }
+
+            // Classify unknown/warning eligibility for active unscoped rules.
+            if !timed_or_off && !has_scope {
+                let mut mask = 0u8;
+                let mut simple = !r.leaves.is_empty();
+                for leaf in &r.leaves {
+                    if let Some(b) = simple_leaf_bucket(leaf) {
+                        mask |= 1u8 << b;
+                    } else {
+                        simple = false;
+                        break;
+                    }
+                }
+                if simple {
+                    for (b, bucket) in clean_buckets.iter_mut().enumerate() {
+                        if mask & (1u8 << b) != 0 {
+                            bucket.push(i);
+                        }
+                    }
+                    // Index simple path leaves so `!path.acl_proven()` only
+                    // evaluates path rules whose prefix actually matches.
+                    for leaf in &r.leaves {
+                        match leaf.criterion.field {
+                            Field::PathFull => {
+                                index_path_leaf(&mut path_full_idx, leaf.criterion, i)
+                            }
+                            Field::PathDirectory => {
+                                index_path_leaf(&mut path_dir_idx, leaf.criterion, i);
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    always_eval.push(i);
+                }
+            } else if !has_scope && r.rule.enabled {
+                always_eval.push(i);
+            }
+
+            // Near-miss index: a rule with <= 1 positive non-negated leaf cannot
+            // be a near miss when it did not match (its tree equals that leaf).
+            let has_pos_id = r.leaves.iter().any(|l| {
+                !l.negated
+                    && l.criterion.operator.is_positive()
+                    && l.criterion.field.strength().is_some()
+            });
+            if has_pos_id {
+                let single_positive_leaf = r.leaves.len() == 1
+                    && !r.leaves[0].negated
+                    && r.stage != RuleStage::MandatoryDeny;
+                if !single_positive_leaf {
+                    let mut all_indexed = true;
+                    let mut indexed_any = false;
+                    for leaf in &r.leaves {
+                        if leaf.negated
+                            || !leaf.criterion.operator.is_positive()
+                            || leaf.criterion.field.strength().is_none()
+                        {
+                            continue;
+                        }
+                        let c = leaf.criterion;
+                        if c.set.is_some() {
+                            all_indexed = false;
+                            break;
+                        }
+                        let cs = crate::ops::effective_case_sensitive(c, case_defaults);
+                        match (c.field, c.operator) {
+                            (Field::HashSha256, Operator::Equals) => {
+                                indexed_any = true;
+                                for v in &c.values {
+                                    nm_sha256.entry(v.to_ascii_lowercase()).or_default().push(i);
+                                }
+                            }
+                            (Field::SignerPublisher, Operator::Equals)
+                                if c.signer.is_none() && !cs =>
+                            {
+                                indexed_any = true;
+                                for v in &c.values {
+                                    nm_publisher
+                                        .entry(crate::ops::fold(v, false))
+                                        .or_default()
+                                        .push(i);
+                                }
+                            }
+                            (Field::MetaProductName, Operator::Equals) if !cs => {
+                                indexed_any = true;
+                                for v in &c.values {
+                                    nm_meta_product
+                                        .entry(crate::ops::fold(v, false))
+                                        .or_default()
+                                        .push(i);
+                                }
+                            }
+                            (Field::PathFull, Operator::Equals | Operator::StartsWith)
+                                if c.match_ads != Some(true)
+                                    && c.values
+                                        .iter()
+                                        .all(|v| !v.contains('%') && v.is_ascii()) =>
+                            {
+                                indexed_any = true;
+                                index_path_leaf(&mut path_full_idx, c, i);
+                            }
+                            (Field::PathDirectory, Operator::Equals | Operator::StartsWith)
+                                if c.match_ads != Some(true)
+                                    && c.values
+                                        .iter()
+                                        .all(|v| !v.contains('%') && v.is_ascii()) =>
+                            {
+                                indexed_any = true;
+                                index_path_leaf(&mut path_dir_idx, c, i);
+                            }
+                            _ => {
+                                all_indexed = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !all_indexed || !indexed_any {
+                        nm_unindexed.push(i);
+                    }
+                }
+            }
+        }
+
+        // Deduplicate index buckets so a rule isn't inserted twice.
+        for map in [
+            &mut path_full_idx,
+            &mut path_dir_idx,
+            &mut nm_sha256,
+            &mut nm_publisher,
+            &mut nm_meta_product,
+        ] {
+            for v in map.values_mut() {
+                v.sort_unstable();
+                v.dedup();
+            }
+        }
+
+        Self {
+            eval_idx,
+            by_stage,
+            inactive_or_timed,
+            scoped,
+            user_controlled,
+            always_eval,
+            clean_buckets,
+            path_full_idx,
+            path_dir_idx,
+            static_used_by_type,
+            nm_sha256,
+            nm_publisher,
+            nm_meta_product,
+            nm_unindexed,
+        }
+    }
+
+    fn probe_paths(&self, subject: &Subject<'_>, out: &mut Vec<usize>) {
+        let Some(pf) = subject.facts.path.as_ref() else {
+            return;
+        };
+        let mut probe_one = |p: &palisade_core::path::NormalizedPath| {
+            if !self.path_full_idx.is_empty() {
+                crate::ops::scratch::with_path_folded(p.as_str(), false, |folded| {
+                    for prefix in crate::ops::anchor::probe_prefixes(folded) {
+                        if let Some(list) = self.path_full_idx.get(prefix) {
+                            out.extend_from_slice(list);
+                        }
+                    }
+                });
+            }
+            if !self.path_dir_idx.is_empty()
+                && let Some(dir) = p.directory()
+            {
+                crate::ops::scratch::with_path_folded(dir, false, |folded| {
+                    for prefix in crate::ops::anchor::probe_prefixes(folded) {
+                        if let Some(list) = self.path_dir_idx.get(prefix) {
+                            out.extend_from_slice(list);
+                        }
+                    }
+                });
+            }
+        };
+        probe_one(&pf.path);
+        if let Some(alias) = pf.alias.as_ref() {
+            probe_one(alias);
+        }
+    }
+
+    fn probe_near_misses(&self, subject: &Subject<'_>, out: &mut Vec<usize>) {
+        out.extend_from_slice(&self.nm_unindexed);
+        if !self.nm_sha256.is_empty()
+            && let Some(h) = subject.facts.get(Field::HashSha256)
+        {
+            crate::ops::scratch::with_buffer(|buf| {
+                buf.push_str(h);
+                buf.make_ascii_lowercase();
+                if let Some(list) = self.nm_sha256.get(buf.as_str()) {
+                    out.extend_from_slice(list);
+                }
+            });
+        }
+        if !self.nm_publisher.is_empty()
+            && let Some(signers) = subject.facts.signers.as_deref()
+        {
+            for s in signers {
+                if s.status.is_trusted()
+                    && let Some(pub_name) = s.publisher.as_deref()
+                {
+                    crate::ops::scratch::with_folded(pub_name, false, |folded| {
+                        if let Some(list) = self.nm_publisher.get(folded) {
+                            out.extend_from_slice(list);
+                        }
+                    });
+                }
+            }
+        }
+        if !self.nm_meta_product.is_empty()
+            && let Some(prod) = subject.facts.get(Field::MetaProductName)
+        {
+            crate::ops::scratch::with_folded(prod, false, |folded| {
+                if let Some(list) = self.nm_meta_product.get(folded) {
+                    out.extend_from_slice(list);
+                }
+            });
+        }
+        self.probe_paths(subject, out);
+    }
+}
+
 /// Builds traces for one policy. It holds an [`Evaluator`], which makes
 /// every decision, and its own view of every rule for the explanations.
 #[derive(Debug)]
@@ -711,7 +1114,8 @@ pub struct Tracer<'p> {
     evaluator: Evaluator<'p>,
     policy: &'p Policy,
     rules: Vec<TracedRule<'p>>,
-    by_id: BTreeMap<RuleId, usize>,
+    by_id: HashMap<RuleId, usize>,
+    index: TraceIndex,
     groups: Option<groups::GroupProvenance>,
 }
 
@@ -753,16 +1157,22 @@ impl<'p> Tracer<'p> {
                 }
             }
         }
-        let by_id = rules
+        let by_id: HashMap<RuleId, usize> = rules
             .iter()
             .enumerate()
             .map(|(i, r)| (r.rule.id, i))
             .collect();
+        let index = TraceIndex::build(
+            &evaluator,
+            &rules,
+            &policy.settings.case_sensitivity_defaults,
+        );
         Ok(Self {
             evaluator,
             policy,
             rules,
             by_id,
+            index,
             groups: None,
         })
     }
@@ -850,7 +1260,13 @@ impl<'p> Tracer<'p> {
         options: &TraceOptions,
         clock: Option<&dyn NanoClock>,
     ) -> Trace {
-        let decision = self.evaluator.evaluate_in(subject, state, trace_id);
+        let eval_out = self
+            .evaluator
+            .evaluate_in_with_matched(subject, state, trace_id);
+        let (decision, matched_vec) = match eval_out {
+            Some((d, m)) => (Some(d), m),
+            None => (None, Vec::new()),
+        };
         let decider = decision
             .as_ref()
             .and_then(|d| d.matched_rule())
@@ -901,53 +1317,88 @@ impl<'p> Tracer<'p> {
         let full = options.level == TraceLevel::Full;
         let privacy = &options.privacy;
 
-        // The recording pass: every rule, enabled or not, in stage order so
-        // that each stage can be timed.
-        let mut results: Vec<Option<RuleResult>> = vec![None; self.rules.len()];
+        let matched_ids: BTreeSet<RuleId> = matched_vec.into_iter().collect();
+        let decision_ref = decision.as_ref();
+
+        // Recording pass: when timed (`clock.is_some()`), evaluate every rule
+        // grouped by stage (1xN via `by_stage`). Otherwise evaluate only the
+        // sound candidate subset that can match, reject by scope, produce
+        // unknowns/warnings, or qualify as a near miss.
         let mut durations: BTreeMap<RuleStage, u64> = BTreeMap::new();
-        for stage in [
-            RuleStage::MandatoryDeny,
-            RuleStage::Exclusion,
-            RuleStage::Policy,
-            RuleStage::Annotation,
-            RuleStage::TrustSource,
-            RuleStage::Attribute,
-        ] {
-            let start = clock.map(NanoClock::now_ns);
-            for (i, r) in self.rules.iter().enumerate() {
-                if r.stage == stage {
-                    results[i] = Some(r.evaluate(subject));
+        let mut evaluated_indices: Vec<usize> = Vec::new();
+        let mut sparse_results: HashMap<usize, RuleResult> = HashMap::new();
+        let is_timed = clock.is_some();
+        if let Some(c) = clock {
+            sparse_results.reserve(self.rules.len());
+            evaluated_indices.reserve(self.rules.len());
+            for (slot, &stage) in STAGE_ORDER.iter().enumerate() {
+                let start = c.now_ns();
+                for &i in &self.index.by_stage[slot] {
+                    sparse_results.insert(i, self.rules[i].evaluate(subject));
+                    evaluated_indices.push(i);
+                }
+                durations.insert(stage, c.now_ns().saturating_sub(start));
+            }
+        } else {
+            for id in &matched_ids {
+                if let Some(&i) = self.by_id.get(id) {
+                    evaluated_indices.push(i);
                 }
             }
-            if let (Some(c), Some(s)) = (clock, start) {
-                durations.insert(stage, c.now_ns().saturating_sub(s));
+            if let Some(d) = decider
+                && let Some(&i) = self.by_id.get(&d.rule.id)
+            {
+                evaluated_indices.push(i);
+            }
+            evaluated_indices.extend_from_slice(&self.index.inactive_or_timed);
+            evaluated_indices.extend_from_slice(&self.index.scoped);
+            evaluated_indices.extend_from_slice(&self.index.user_controlled);
+            evaluated_indices.extend_from_slice(&self.index.always_eval);
+            let clean = subject_clean_flags(subject);
+            for (b, &ok) in clean.iter().enumerate() {
+                if !ok {
+                    evaluated_indices.extend_from_slice(&self.index.clean_buckets[b]);
+                }
+            }
+            if !subject
+                .facts
+                .path
+                .as_ref()
+                .is_some_and(crate::facts::PathFact::acl_proven)
+            {
+                self.index.probe_paths(subject, &mut evaluated_indices);
+            }
+            if full {
+                self.index
+                    .probe_near_misses(subject, &mut evaluated_indices);
+            }
+            evaluated_indices.sort_unstable();
+            evaluated_indices.dedup();
+            sparse_results.reserve(evaluated_indices.len());
+            for &i in &evaluated_indices {
+                sparse_results.insert(i, self.rules[i].evaluate(subject));
             }
         }
-        let result = |i: usize| results[i].as_ref();
-        // The scopes of every enabled rule whose type applies (#38), as
-        // the evaluator read them. A rule they take out is absent.
-        let scopes: Vec<Option<crate::scope::ScopeEvaluation>> = self
-            .rules
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let applies = r.rule.enabled && result(i).is_some_and(|x| x.type_applies);
-                if applies {
-                    self.evaluator.scope_of(r.rule.id, subject)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let out_of_scope = |i: usize| scopes[i].as_ref().is_some_and(|s| s.result == Tri::NoMatch);
+        let result = |i: usize| sparse_results.get(&i);
+
+        // Evaluate scopes in O(1) ONLY for rules that actually carry scopes.
+        let mut scopes: HashMap<usize, crate::scope::ScopeEvaluation> =
+            HashMap::with_capacity(self.index.scoped.len());
+        for &i in &self.index.scoped {
+            let r = &self.rules[i];
+            if r.rule.enabled
+                && result(i).is_some_and(|x| x.type_applies)
+                && let Some(eidx) = self.index.eval_idx[i]
+                && let Some(sc) = self.evaluator.scope_at(eidx, subject)
+            {
+                scopes.insert(i, sc);
+            }
+        }
+        let out_of_scope = |i: usize| scopes.get(&i).is_some_and(|s| s.result == Tri::NoMatch);
         // A rule whose scopes are not `Match` cannot be a near miss: its
         // criteria are not what kept it from applying.
-        let scope_open = |i: usize| scopes[i].as_ref().is_none_or(|s| s.result == Tri::Match);
-        let scope_unknown = |i: usize| scopes[i].as_ref().is_some_and(|s| s.result == Tri::Unknown);
-
-        let matched_ids: BTreeSet<RuleId> =
-            self.evaluator.matching_ids(subject).into_iter().collect();
-        let decision_ref = decision.as_ref();
+        let scope_open = |i: usize| scopes.get(&i).is_none_or(|s| s.result == Tri::Match);
+        let scope_unknown = |i: usize| scopes.get(&i).is_some_and(|s| s.result == Tri::Unknown);
 
         // The deciding rule's criteria.
         if let (Some(d), Some(r)) = (trace.decisive.as_mut(), decider)
@@ -994,13 +1445,14 @@ impl<'p> Tracer<'p> {
         // Inactive matches: rules outside their activity window (disabled,
         // not yet active or expired) whose tree matches.
         let mut inactive: Vec<&TracedRule<'p>> = self
-            .rules
+            .index
+            .inactive_or_timed
             .iter()
-            .enumerate()
-            .filter(|(i, r)| {
-                !self.active(r.rule) && result(*i).is_some_and(|x| x.tree == Tri::Match)
+            .filter_map(|&i| {
+                let r = &self.rules[i];
+                (!self.active(r.rule) && result(i).is_some_and(|x| x.tree == Tri::Match))
+                    .then_some(r)
             })
-            .map(|(_, r)| r)
             .collect();
         inactive.sort_by_key(|r| r.rule.id);
         trace.omitted.inactive_matches = count(inactive.len().saturating_sub(MAX_INACTIVE));
@@ -1023,11 +1475,11 @@ impl<'p> Tracer<'p> {
 
         // Scope rejections: the tree matched, the scopes did not.
         let mut rejected: Vec<(&TracedRule<'p>, crate::scope::ScopeFailure)> = self
-            .rules
+            .index
+            .scoped
             .iter()
-            .enumerate()
-            .filter(|(i, _)| result(*i).is_some_and(|x| x.tree == Tri::Match))
-            .filter_map(|(i, r)| Some((r, scopes[i].as_ref()?.failure?)))
+            .filter(|&&i| result(i).is_some_and(|x| x.tree == Tri::Match))
+            .filter_map(|&i| Some((&self.rules[i], scopes.get(&i)?.failure?)))
             .collect();
         rejected.sort_by_key(|(r, _)| r.rule.id);
         trace.omitted.scope_rejections = count(rejected.len().saturating_sub(MAX_INACTIVE));
@@ -1047,15 +1499,24 @@ impl<'p> Tracer<'p> {
         let mut warn: BTreeMap<WarningCode, BTreeMap<RuleId, RuleRef>> = BTreeMap::new();
         // A signer field read with several components or positions is
         // reported once for each.
-        let mut used: BTreeSet<(Field, Selector)> = BTreeSet::new();
-        for (i, r) in self.rules.iter().enumerate() {
+        let mut used: BTreeSet<(Field, Selector)> = if full && !is_timed {
+            self.index
+                .static_used_by_type
+                .get(&subject.object_type)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
+        for &i in &evaluated_indices {
+            let r = &self.rules[i];
             let Some(res) = result(i) else { continue };
             if !self.active(r.rule) || !res.type_applies {
                 continue;
             }
             // A scope note is worth a warning on a rule whose tree did not
             // rule it out: the note is why it applied or not.
-            if let Some(s) = scopes[i].as_ref().filter(|_| res.tree != Tri::NoMatch) {
+            if let Some(s) = scopes.get(&i).filter(|_| res.tree != Tri::NoMatch) {
                 for (note, code) in [
                     (crate::scope::ScopeNote::ScopeStale, WarningCode::ScopeStale),
                     (
@@ -1076,9 +1537,12 @@ impl<'p> Tracer<'p> {
             // Attribute rules are consulted only after a stage-4 allow
             // (#329); otherwise their unknowns had no effect.
             let consulted = r.stage != RuleStage::Attribute || after_allow(decider);
-            let contributing = r.contributing(res);
-            for ((leaf, lr), counts) in r.leaves.iter().zip(&res.leaves).zip(contributing) {
-                used.insert((leaf.criterion.field, Selector::of(leaf.criterion)));
+            let need_contrib = consulted && res.tree == Tri::Unknown;
+            let contributing = need_contrib.then(|| r.contributing(res));
+            for (li, (leaf, lr)) in r.leaves.iter().zip(&res.leaves).enumerate() {
+                if full {
+                    used.insert((leaf.criterion.field, Selector::of(leaf.criterion)));
+                }
                 if lr.notes.contains(Note::PathAclUnsafe) {
                     warn.entry(WarningCode::PathAclUnsafe)
                         .or_default()
@@ -1112,7 +1576,10 @@ impl<'p> Tracer<'p> {
                 }
                 // Only an unknown that left the rule's result unknown had an
                 // effect on it: one Kleene logic did not absorb.
-                if consulted && counts && lr.effective == Tri::Unknown && res.tree == Tri::Unknown {
+                if need_contrib
+                    && contributing.as_ref().is_some_and(|c| c[li])
+                    && lr.effective == Tri::Unknown
+                {
                     let e = unknown.entry(leaf.criterion.field).or_default();
                     e.0.extend(lr.notes.iter().map(Note::as_str));
                     e.1.insert(unknown_effect(r));
@@ -1236,13 +1703,10 @@ impl<'p> Tracer<'p> {
         }
 
         if full {
-            let in_scope: Vec<Option<RuleResult>> = results
-                .iter()
-                .enumerate()
-                .map(|(i, r)| if scope_open(i) { r.clone() } else { None })
-                .collect();
             trace.near_misses = self.near_misses(
-                &in_scope,
+                &evaluated_indices,
+                &sparse_results,
+                scope_open,
                 &matched_ids,
                 subject,
                 privacy,
@@ -1257,26 +1721,31 @@ impl<'p> Tracer<'p> {
         trace
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn near_misses(
         &self,
-        results: &[Option<RuleResult>],
+        evaluated: &[usize],
+        results: &HashMap<usize, RuleResult>,
+        scope_open: impl Fn(usize) -> bool,
         matched: &BTreeSet<RuleId>,
         subject: &Subject<'_>,
         privacy: &Privacy,
         omitted: &mut Omitted,
     ) -> Vec<NearMiss> {
-        let mut candidates: Vec<(usize, &TracedRule<'p>, &RuleResult)> = self
-            .rules
+        let mut candidates: Vec<(usize, &TracedRule<'p>, &RuleResult)> = evaluated
             .iter()
-            .zip(results)
-            .filter_map(|(r, res)| Some((r, res.as_ref()?)))
-            .filter(|(r, res)| {
-                self.active(r.rule)
+            .filter_map(|&i| {
+                if !scope_open(i) {
+                    return None;
+                }
+                let r = &self.rules[i];
+                let res = results.get(&i)?;
+                (self.active(r.rule)
                     && res.type_applies
                     && !matched.contains(&r.rule.id)
-                    && r.anchor_matched(res)
+                    && r.anchor_matched(res))
+                .then(|| (r.satisfied_count(res), r, res))
             })
-            .map(|(r, res)| (r.satisfied_count(res), r, res))
             .collect();
         // Most matched criteria first, then the lowest rule ID.
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.rule.id.cmp(&b.1.rule.id)));

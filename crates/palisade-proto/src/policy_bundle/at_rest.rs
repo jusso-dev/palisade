@@ -1,45 +1,4 @@
-//! Policy cache files at rest (#326): AES-256-GCM sealing under a data key,
-//! with the nonce and seal-count rules of ADR 0017.
-//!
-//! The agent seals each cache file (a signed bundle envelope, #325) before
-//! writing it, and opens it after reading. Sealing adds confidentiality and
-//! an integrity check, but it never replaces signature verification: the
-//! opened bytes are the signed envelope, which the agent verifies as if it
-//! had never been sealed. A file that does not open is unreadable, never
-//! trusted.
-//!
-//! # Formats
-//!
-//! All integers are big-endian.
-//!
-//! ```text
-//! sealed  = "PLCS" version:u8 (= 1) key_id:[u8;16] nonce:[u8;12] ciphertext tag:[u8;16]
-//! keyring = "PLKR" version:u8 (= 1) seals:u64 key_id:[u8;16] key:[u8;32]
-//!           retired:u8 (0 or 1) [key_id:[u8;16] key:[u8;32]]
-//! ```
-//!
-//! A sealed file's additional authenticated data is
-//! `"palisade-policy-cache-v1\0"` followed by its first 21 bytes (magic,
-//! version and key ID), so the key ID cannot be changed without failing the
-//! tag.
-//!
-//! # Keys and nonces (ADR 0017)
-//!
-//! [`KeyRing`] holds the current data key and, after a rotation, the one
-//! before it (to open files sealed before the rotation). Every nonce is
-//! drawn from the OS secure random source inside [`KeyRing::seal`]; no
-//! caller can pass one. A key seals at most [`KeyRing::SEAL_LIMIT`] (2^32)
-//! messages, which keeps the chance of any repeated nonce under one key at
-//! or below 2^-33. The count is persisted **before** a seal is used:
-//! [`KeyRing::reserve`] raises it (rotating first if the key is used up),
-//! the caller persists [`KeyRing::encode`], and only then does
-//! [`KeyRing::seal`] use the reservation. A keyring that is missing or does
-//! not decode is never repaired: the caller generates a new one, which
-//! "rotates now".
-//!
-//! The keyring holds raw keys, so the agent protects it before writing it
-//! (machine-scope DPAPI on Windows). `ring` does not wipe key memory on
-//! drop; the agent process is trusted with the keys for its life.
+//! Policy cache files at rest (#326): AES-256-GCM sealing under a data key, with the nonce and seal-count rules of ADR 0017.
 
 #![forbid(unsafe_code)]
 
@@ -64,8 +23,7 @@ pub const OVERHEAD: usize = HEADER_LEN + NONCE_LEN + TAG_LEN;
 const KEYRING_ONE: usize = 4 + 1 + 8 + KEY_ID_LEN + KEY_LEN + 1;
 const KEYRING_TWO: usize = KEYRING_ONE + KEY_ID_LEN + KEY_LEN;
 
-/// Why sealing or opening failed. Every failure means the file is not
-/// used.
+/// Why sealing or opening failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtRestError {
     /// The bytes are not in the format (wrong magic, version or length).
@@ -80,19 +38,13 @@ pub enum AtRestError {
     Random,
 }
 
-impl fmt::Display for AtRestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Malformed => "not a sealed policy cache file or keyring",
-            Self::UnknownKey => "sealed with a data key this keyring does not hold",
-            Self::Authentication => "the sealed file does not authenticate",
-            Self::NotReserved => "no seal was reserved",
-            Self::Random => "the secure random source failed",
-        })
-    }
-}
-
-impl std::error::Error for AtRestError {}
+crate::impl_display_error!(AtRestError {
+    Self::Malformed => "not a sealed policy cache file or keyring",
+    Self::UnknownKey => "sealed with a data key this keyring does not hold",
+    Self::Authentication => "the sealed file does not authenticate",
+    Self::NotReserved => "no seal was reserved",
+    Self::Random => "the secure random source failed",
+});
 
 /// One data key.
 struct DataKey {
@@ -116,8 +68,7 @@ impl DataKey {
     }
 }
 
-/// The data keys and the current key's persisted seal count. `Debug` never
-/// prints a key.
+/// The data keys and the current key's persisted seal count.
 pub struct KeyRing {
     current: DataKey,
     retired: Option<DataKey>,
@@ -142,10 +93,6 @@ impl KeyRing {
     pub const SEAL_LIMIT: u64 = 1 << 32;
 
     /// A new keyring with one fresh key and no seals.
-    ///
-    /// # Errors
-    ///
-    /// [`AtRestError::Random`] if the secure random source fails.
     pub fn generate() -> Result<Self, AtRestError> {
         Ok(Self {
             current: DataKey::generate()?,
@@ -156,9 +103,7 @@ impl KeyRing {
         })
     }
 
-    /// The same keyring, rotating once `limit` seals were reserved. For
-    /// tests of rotation; values above [`Self::SEAL_LIMIT`] are lowered to
-    /// it.
+    /// The same keyring, rotating once `limit` seals were reserved.
     #[must_use]
     pub fn with_limit(mut self, limit: u64) -> Self {
         self.limit = limit.min(Self::SEAL_LIMIT);
@@ -171,15 +116,7 @@ impl KeyRing {
         self.seals
     }
 
-    /// Reserves one seal. If the current key is used up, it is retired
-    /// first and a new key becomes current; the key retired before is then
-    /// dropped, so files sealed under it no longer open. Returns whether it
-    /// rotated. Persist [`Self::encode`] before calling [`Self::seal`].
-    ///
-    /// # Errors
-    ///
-    /// [`AtRestError::Random`] if a rotation needs a key and the secure
-    /// random source fails.
+    /// Reserves one seal.
     pub fn reserve(&mut self) -> Result<bool, AtRestError> {
         let rotate = self.seals >= self.limit;
         if rotate {
@@ -193,13 +130,7 @@ impl KeyRing {
         Ok(rotate)
     }
 
-    /// Seals `plaintext` under the current key with a fresh random nonce,
-    /// using one reservation.
-    ///
-    /// # Errors
-    ///
-    /// [`AtRestError::NotReserved`] without a reservation, and
-    /// [`AtRestError::Random`] if the secure random source fails.
+    /// Seals `plaintext` under the current key with a fresh random nonce, using one reservation.
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, AtRestError> {
         if self.reserved == 0 {
             return Err(AtRestError::NotReserved);
@@ -218,11 +149,6 @@ impl KeyRing {
     }
 
     /// Opens a sealed file under whichever key it names.
-    ///
-    /// # Errors
-    ///
-    /// [`AtRestError::Malformed`], [`AtRestError::UnknownKey`] or
-    /// [`AtRestError::Authentication`].
     pub fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, AtRestError> {
         let (head, body) = sealed
             .split_at_checked(HEADER_LEN)
@@ -262,25 +188,20 @@ impl KeyRing {
     }
 
     /// Decodes keyring bytes, strictly.
-    ///
-    /// # Errors
-    ///
-    /// [`AtRestError::Malformed`] for anything [`Self::encode`] would not
-    /// write.
     pub fn decode(bytes: &[u8]) -> Result<Self, AtRestError> {
         const M: AtRestError = AtRestError::Malformed;
         if bytes.len() != KEYRING_ONE && bytes.len() != KEYRING_TWO {
             return Err(M);
         }
-        let mut r = Reader(bytes);
-        if r.array::<4>()? != KEYRING_MAGIC || r.array::<1>()? != [FORMAT_VERSION] {
+        let mut r = crate::ByteReader(bytes);
+        if r.array::<4, _>(M)? != KEYRING_MAGIC || r.array::<1, _>(M)? != [FORMAT_VERSION] {
             return Err(M);
         }
-        let seals = u64::from_be_bytes(r.array()?);
-        let current = DataKey::new(r.array()?, r.array()?)?;
-        let retired = match (r.array::<1>()?, bytes.len()) {
+        let seals = r.u64_be(M)?;
+        let current = DataKey::new(r.array(M)?, r.array(M)?)?;
+        let retired = match (r.array::<1, _>(M)?, bytes.len()) {
             ([0], KEYRING_ONE) => None,
-            ([1], KEYRING_TWO) => Some(DataKey::new(r.array()?, r.array()?)?),
+            ([1], KEYRING_TWO) => Some(DataKey::new(r.array(M)?, r.array(M)?)?),
             _ => return Err(M),
         };
         if retired.as_ref().is_some_and(|k| k.id == current.id) {
@@ -320,21 +241,10 @@ fn sealed_key_id(head: &[u8]) -> Option<[u8; KEY_ID_LEN]> {
     id.try_into().ok()
 }
 
-/// Whether `bytes` start like a sealed file. Says nothing about whether it
-/// opens.
+/// Whether `bytes` start like a sealed file.
 #[must_use]
 pub fn looks_sealed(bytes: &[u8]) -> bool {
     bytes.starts_with(&SEALED_MAGIC)
-}
-
-struct Reader<'a>(&'a [u8]);
-
-impl Reader<'_> {
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], AtRestError> {
-        let (head, rest) = self.0.split_at_checked(N).ok_or(AtRestError::Malformed)?;
-        self.0 = rest;
-        head.try_into().map_err(|_| AtRestError::Malformed)
-    }
 }
 
 #[cfg(test)]

@@ -1,11 +1,4 @@
-//! Generates `registry_gen.rs` and `events/REGISTRY.md` from
-//! `events/registry.yaml`, and checks that the committed copies are current.
-//!
-//! Regenerate both after editing the registry:
-//!
-//! ```sh
-//! PALISADE_BLESS=1 cargo test -p palisade-proto --lib registry
-//! ```
+//! Generates `registry_gen.rs` and `events/REGISTRY.md` from `events/registry.yaml`, and checks that the committed copies are current.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -38,8 +31,6 @@ struct Entry {
     description: Description,
 }
 
-/// Reads and checks the registry. Panics with a message on any problem,
-/// because this only runs in tests.
 fn load() -> RegistryDoc {
     let value =
         palisade_policy::dsl::to_json_value(REGISTRY, &palisade_policy::dsl::Limits::DEFAULT)
@@ -64,9 +55,8 @@ fn load() -> RegistryDoc {
             entry.name
         );
         assert!(entry.severity <= 10, "`{}`: severity above 10", entry.name);
-        let sets: BTreeSet<_> = entry.required.iter().collect();
         assert_eq!(
-            sets.len(),
+            entry.required.iter().collect::<BTreeSet<_>>().len(),
             entry.required.len(),
             "`{}`: a field set is listed twice",
             entry.name
@@ -92,19 +82,16 @@ fn load() -> RegistryDoc {
     doc
 }
 
-/// `<area>.<what>`: two or more dot-separated words of lowercase letters,
-/// digits and `_`, each starting with a letter.
 fn valid_name(name: &str) -> bool {
     let words: Vec<&str> = name.split('.').collect();
     words.len() >= 2
         && words.iter().all(|w| {
-            let mut bytes = w.bytes();
-            bytes.next().is_some_and(|b| b.is_ascii_lowercase())
-                && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            let mut b = w.bytes();
+            b.next().is_some_and(|c| c.is_ascii_lowercase())
+                && b.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
         })
 }
 
-/// `agent.clock_unsynced` becomes `AgentClockUnsynced`.
 fn variant(name: &str) -> String {
     name.split(['.', '_'])
         .map(|w| {
@@ -121,15 +108,6 @@ fn json_name<T: serde::Serialize>(value: &T) -> String {
         Ok(serde_json::Value::String(s)) => s,
         other => panic!("not a string enum: {other:?}"),
     }
-}
-
-/// `packaged_app` becomes `PackagedApp`.
-fn rust_name(snake: &str) -> String {
-    variant(snake)
-}
-
-fn rust_string(text: &str) -> String {
-    format!("{text:?}")
 }
 
 fn generate_rust(doc: &RegistryDoc) -> String {
@@ -157,12 +135,15 @@ fn generate_rust(doc: &RegistryDoc) -> String {
     );
     let _ = writeln!(w, "pub enum EventType {{");
     for e in &doc.types {
-        let _ = writeln!(w, "    /// `{}`: {}", e.name, e.description);
-        let _ = writeln!(w, "    {},", variant(&e.name));
+        let _ = writeln!(
+            w,
+            "    /// `{}`: {}\n    {},",
+            e.name,
+            e.description,
+            variant(&e.name)
+        );
     }
-    let _ = writeln!(w, "}}");
-    let _ = writeln!(w);
-    let _ = writeln!(w, "impl EventType {{");
+    let _ = writeln!(w, "}}\n\nimpl EventType {{");
     let _ = writeln!(w, "    /// Every registered type, in registry order.");
     let _ = writeln!(w, "    pub const ALL: [Self; {}] = [", doc.types.len());
     for e in &doc.types {
@@ -170,25 +151,23 @@ fn generate_rust(doc: &RegistryDoc) -> String {
     }
     let _ = writeln!(w, "    ];");
     let mut method = |name: &str, doc_line: &str, ret: &str, body: &dyn Fn(&Entry) -> String| {
-        let _ = writeln!(w);
-        let _ = writeln!(w, "    /// {doc_line}");
-        let _ = writeln!(w, "    #[must_use]");
-        let _ = writeln!(w, "    pub const fn {name}(self) -> {ret} {{");
-        let _ = writeln!(w, "        match self {{");
+        let _ = writeln!(
+            w,
+            "\n    /// {doc_line}\n    #[must_use]\n    pub const fn {name}(self) -> {ret} {{\n        match self {{"
+        );
         for e in &doc.types {
             let _ = writeln!(w, "            Self::{} => {},", variant(&e.name), body(e));
         }
-        let _ = writeln!(w, "        }}");
-        let _ = writeln!(w, "    }}");
+        let _ = writeln!(w, "        }}\n    }}");
     };
     method("as_str", "The dotted name.", "&'static str", &|e| {
-        rust_string(&e.name)
+        format!("{:?}", e.name)
     });
     method(
         "category",
         "The category every event of this type has.",
         "Category",
-        &|e| format!("Category::{}", rust_name(&json_name(&e.category))),
+        &|e| format!("Category::{}", variant(&json_name(&e.category))),
     );
     method(
         "default_severity",
@@ -201,12 +180,14 @@ fn generate_rust(doc: &RegistryDoc) -> String {
         "The field sets every event of this type carries.",
         "&'static [FieldSet]",
         &|e| {
-            let sets: Vec<String> = e
-                .required
-                .iter()
-                .map(|s| format!("FieldSet::{}", rust_name(&json_name(s))))
-                .collect();
-            format!("&[{}]", sets.join(", "))
+            format!(
+                "&[{}]",
+                e.required
+                    .iter()
+                    .map(|s| format!("FieldSet::{}", variant(&json_name(s))))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         },
     );
     method(
@@ -230,7 +211,7 @@ fn generate_rust(doc: &RegistryDoc) -> String {
         "description",
         "One sentence about the type.",
         "&'static str",
-        &|e| rust_string(e.description.as_str()),
+        &|e| format!("{:?}", e.description.as_str()),
     );
     let _ = writeln!(w, "}}");
     out
@@ -239,30 +220,20 @@ fn generate_rust(doc: &RegistryDoc) -> String {
 fn generate_markdown(doc: &RegistryDoc) -> String {
     let mut out = String::new();
     let w = &mut out;
-    let _ = writeln!(w, "# Event types");
-    let _ = writeln!(w);
     let _ = writeln!(
         w,
-        "<!-- @generated from `registry.yaml`. Do not edit by hand. Regenerate with `PALISADE_BLESS=1 cargo test -p palisade-proto --lib registry`. -->"
+        "# Event types\n\n<!-- @generated from `registry.yaml`. Do not edit by hand. Regenerate with `PALISADE_BLESS=1 cargo test -p palisade-proto --lib registry`. -->\n\nRegistry schema version {}.\n\n| Type | Category | Default severity | Required field sets | Summarisable | Since | Description |\n|---|---|---|---|---|---|---|",
+        doc.schema_version
     );
-    let _ = writeln!(w);
-    let _ = writeln!(w, "Registry schema version {}.", doc.schema_version);
-    let _ = writeln!(w);
-    let _ = writeln!(
-        w,
-        "| Type | Category | Default severity | Required field sets | Summarisable | Since | Description |"
-    );
-    let _ = writeln!(w, "|---|---|---|---|---|---|---|");
     for e in &doc.types {
-        let required: Vec<String> = e
-            .required
-            .iter()
-            .map(|s| format!("`{}`", s.as_str()))
-            .collect();
-        let required = if required.is_empty() {
+        let req = if e.required.is_empty() {
             "none".to_owned()
         } else {
-            required.join(", ")
+            e.required
+                .iter()
+                .map(|s| format!("`{}`", s.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         let _ = writeln!(
             w,
@@ -270,7 +241,7 @@ fn generate_markdown(doc: &RegistryDoc) -> String {
             e.name,
             json_name(&e.category),
             e.severity,
-            required,
+            req,
             if e.summarisable { "yes" } else { "no" },
             e.since,
             e.description
@@ -307,19 +278,27 @@ fn registry_matches_generated_enum() {
     let doc = load();
     assert_eq!(doc.types.len(), super::EventType::ALL.len());
     for (entry, ty) in doc.types.iter().zip(super::EventType::ALL) {
-        assert_eq!(entry.name, ty.as_str());
-        assert_eq!(entry.category, ty.category());
-        assert_eq!(entry.severity, ty.default_severity().get());
-        assert_eq!(entry.required, ty.required());
-        assert_eq!(entry.summarisable, ty.summarisable());
-        assert_eq!(entry.since, ty.since());
+        assert_eq!(
+            (
+                entry.name.as_str(),
+                entry.category,
+                entry.severity,
+                entry.required.as_slice(),
+                entry.summarisable,
+                entry.since
+            ),
+            (
+                ty.as_str(),
+                ty.category(),
+                ty.default_severity().get(),
+                ty.required(),
+                ty.summarisable(),
+                ty.since()
+            )
+        );
     }
 }
 
-/// The 1.0 types as released. Changing a released type's category or
-/// required field sets, or removing it, is a major change (see the
-/// `events` module docs), so this list may only change with the major
-/// version.
 const RELEASED_1_0: &[(&str, &str, &[&str])] = &[
     ("exec.decision", "execution", &["file"]),
     ("library.decision", "library", &["file"]),
@@ -352,10 +331,16 @@ fn released_types_are_unchanged() {
             .find(|e| e.name == *name)
             .unwrap_or_else(|| panic!("released type `{name}` is gone or no longer 1.0"));
         assert_eq!(json_name(&entry.category), *category, "{name}");
-        let sets: Vec<&str> = entry.required.iter().map(|s| s.as_str()).collect();
-        assert_eq!(sets, *required, "{name}");
+        assert_eq!(
+            entry
+                .required
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>(),
+            *required,
+            "{name}"
+        );
     }
-    // A 1.1 type must not reuse a released name.
     assert!(
         doc.types
             .iter()
@@ -366,7 +351,6 @@ fn released_types_are_unchanged() {
 
 #[test]
 fn field_set_versions_are_consistent() {
-    // A field set's `since` and the `ADDED` table agree.
     for set in FieldSet::ALL {
         assert_eq!(set.since(), super::pointer_since(set.pointer()), "{set:?}");
         assert_eq!(set.pointer().trim_start_matches('/'), set.as_str());
@@ -394,7 +378,6 @@ fn registry_has_the_issue_minimum() {
         "agent.throttled",
         "agent.dropped",
         "agent.clock_unsynced",
-        // The remaining minimum types of #196, added in 1.1.
         "containment.decision",
         "device.attached",
         "device.detached",
@@ -422,7 +405,6 @@ fn registry_has_the_issue_minimum() {
         "detection.audit_policy_changed",
         "integrity.fim.changed",
         "compliance.probe.result",
-        // The policy integrity types of #225, added in 1.2.
         "policy.signature.invalid",
         "policy.rollback_rejected",
         "policy.target_mismatch",
@@ -441,9 +423,13 @@ fn registry_has_the_issue_minimum() {
 
 #[test]
 fn names_are_checked() {
-    assert!(valid_name("exec.decision"));
-    assert!(valid_name("agent.clock_unsynced"));
-    assert!(valid_name("integrity.fim.changed"));
+    for ok in [
+        "exec.decision",
+        "agent.clock_unsynced",
+        "integrity.fim.changed",
+    ] {
+        assert!(valid_name(ok));
+    }
     for bad in [
         "exec",
         "Exec.decision",
@@ -455,6 +441,11 @@ fn names_are_checked() {
     ] {
         assert!(!valid_name(bad), "{bad}");
     }
-    assert_eq!(variant("agent.clock_unsynced"), "AgentClockUnsynced");
-    assert_eq!(variant("packaged_app.decision"), "PackagedAppDecision");
+    assert_eq!(
+        (
+            variant("agent.clock_unsynced").as_str(),
+            variant("packaged_app.decision").as_str()
+        ),
+        ("AgentClockUnsynced", "PackagedAppDecision")
+    );
 }

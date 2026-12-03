@@ -1,72 +1,4 @@
-//! Authenticode page hashes (#47).
-//!
-//! A signer can put a table of page hashes in an Authenticode signature
-//! (an `SpcSerializedObject` in the signed `SpcPeImageData`: version 1 for
-//! SHA-1, version 2 for SHA-256). The OS can then check each page of the
-//! file as it maps it, instead of hashing the whole image first. This module
-//! builds that table from a file, checks a signed table against a file, and
-//! gives the single "page hash" value OS policy hash rules use.
-//!
-//! # How the table is built
-//!
-//! Pages are 4 KiB ([`PAGE_SIZE`]). Each entry is a page's file offset (a
-//! little-endian `u32`) and the digest of its bytes, zero-padded to 4 KiB:
-//!
-//! 1. **The header page**, at offset 0: the bytes from 0 to `SizeOfHeaders`,
-//!    minus the `CheckSum` field and the certificate table entry (the two
-//!    header fields the image hash leaves out too), then zeros up to 4 KiB.
-//!    The 12 excluded bytes are dropped, not zeroed, so 4,084 bytes are
-//!    hashed.
-//! 2. **Section pages**: for each section with raw data, in section table
-//!    order (which must also be file order), one entry every 4 KiB from
-//!    `PointerToRawData` to `PointerToRawData + SizeOfRawData`. A section's
-//!    last page stops at its end and is zero-padded.
-//! 3. **A final entry** at the end of the last section's data (or at
-//!    `SizeOfHeaders` when no section has raw data), with an all-zero
-//!    digest.
-//!
-//! The tests check this against page hash tables that an open-source
-//! signer made over synthetic images (`tests/fixtures/page_hash`).
-//!
-//! # When there is no table
-//!
-//! A page table says where each page's bytes are, so it is only built for
-//! an image whose layout conforms to the Authenticode specification (see
-//! [`super::hash`]) and whose headers fit in one page. Anything else is a
-//! [`PageHashError`], never a best-effort table: a guessed table would make
-//! rules that silently never match.
-//!
-//! # Checking a signed table
-//!
-//! [`verify_page_hashes`] compares a signature's table with the file and
-//! reports the first entry that does not match. A signed table is only as
-//! trustworthy as the signature that carries it, so
-//! [`verify_signature_page_hashes`] checks only tables from signatures that
-//! verify cryptographically. That includes signatures whose image digest no
-//! longer matches the file: the page check then names the first page that
-//! changed.
-//!
-//! # The code integrity "page hash" rule value
-//!
-//! For each file, OS policy tooling emits two single-value "page hash"
-//! rules (SHA-1 and SHA-256) next to the two Authenticode hash rules. By
-//! the current documentation the value is the digest of the file's first
-//! page as code integrity lays it out: the header page above.
-//! [`PageHashTables::page_sha1`] and [`PageHashTables::page_sha256`] return
-//! it. Like the Authenticode digest it is the same for user-mode and
-//! kernel-mode rules ([`super::HashScenario`]).
-//!
-//! The construction is not fully documented, so it is checked against the
-//! OS tooling itself: on Windows, `tests/os_policy_tooling.rs` runs the OS
-//! policy cmdlets over synthetic images through the committed script
-//! `tests/fixtures/page_hash/os-policy-hashes.ps1`, and compares every
-//! Authenticode and page hash rule they emit with this crate's values. CI
-//! runs it on its Windows runners.
-//!
-//! # Memory
-//!
-//! A table holds 24 (SHA-1) or 36 (SHA-256) bytes per 4 KiB page of section
-//! data, under 1% of the image size.
+//! Authenticode 4 KiB page hash tables and verification (#47).
 
 #![forbid(unsafe_code)]
 
@@ -77,19 +9,13 @@ use super::signature::{PageHashes, SignatureCheck, SignatureInfo, SignatureStatu
 use crate::hash::{AlgorithmSet, Digest, HashAlgorithm, MultiHasher};
 use crate::pe::{DataDirectoryKind, FileRange, PeInfo};
 
-/// The page size page hash tables use: 4 KiB.
+/// Page size used by page hash tables (4 KiB).
 pub const PAGE_SIZE: u64 = 4096;
 
-/// Size of the `CheckSum` field.
 const CHECKSUM_SIZE: u64 = 4;
-/// Size of one data directory entry.
 const DIRECTORY_ENTRY_SIZE: u64 = 8;
-/// Size of a table entry's offset field.
 const OFFSET_SIZE: usize = 4;
 
-/// Windows code integrity can identify the first 4 KiB even when the PE
-/// headers span several pages. A signed page table still requires a known
-/// layout for *every* page. Limit this fallback to otherwise conformant images.
 pub(super) fn large_header_digests(
     info: &PeInfo,
     prefix: &[u8],
@@ -100,8 +26,6 @@ pub(super) fn large_header_digests(
     }
     let page = prefix.get(..usize::try_from(PAGE_SIZE).ok()?)?;
     let mut hash = MultiHasher::new(AlgorithmSet::SHA1 | AlgorithmSet::SHA256);
-    // Hash only the portions of this page covered by Authenticode. In boot
-    // images even the PE header can begin beyond the first page.
     for range in HashRanges::from_pe(info).included() {
         let start = usize::try_from(range.offset.min(PAGE_SIZE)).ok()?;
         let end = usize::try_from(range.offset.saturating_add(range.size).min(PAGE_SIZE)).ok()?;
@@ -110,42 +34,36 @@ pub(super) fn large_header_digests(
     Some(hash.finalize())
 }
 
-/// Why there is no page hash table for an image.
+/// Why no page hash table could be built or checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PageHashError {
-    /// The image layout departs from the Authenticode specification, so
-    /// where each page's bytes are is not well defined.
+    /// Image layout is not Authenticode-conformant.
     NonConformantImage(Vec<NonConformance>),
-    /// `SizeOfHeaders` is larger than one page.
+    /// `SizeOfHeaders` exceeds one 4 KiB page.
     HeadersLargerThanPage {
         /// `SizeOfHeaders`.
         size_of_headers: u32,
     },
-    /// The section data ends past 4 GiB, so an offset does not fit the
-    /// table's 32-bit field.
+    /// Section data ends past 4 GiB and does not fit in 32 bits.
     OffsetTooLarge {
-        /// The offset that does not fit.
+        /// Overflowing offset.
         offset: u64,
     },
     /// Page hashes exist only for SHA-1 and SHA-256.
     UnsupportedAlgorithm(HashAlgorithm),
-    /// The sections with raw data are not in file order in the section
-    /// table. Signers list pages in section table order and the loader
-    /// looks them up by offset, so the order of such a table is not well
-    /// defined.
+    /// Sections with raw data are not in file order in the section table.
     SectionsNotInFileOrder,
-    /// A page hash table's length is not a whole number of entries.
+    /// Table byte length is not a whole number of entries.
     MalformedTable {
-        /// The table's length in bytes.
+        /// Table length in bytes.
         len: usize,
     },
-    /// The data hashed is not the length of the file the layout was built
-    /// for, so it is not that file.
+    /// Input byte length does not match [`PageLayout::file_size`].
     LengthMismatch {
-        /// [`PageLayout::file_size`].
+        /// Expected file size.
         expected: u64,
-        /// Bytes supplied.
+        /// Actual bytes supplied.
         actual: u64,
     },
 }
@@ -160,10 +78,12 @@ impl fmt::Display for PageHashError {
                 }
                 Ok(())
             }
-            Self::HeadersLargerThanPage { size_of_headers } => write!(
-                f,
-                "SizeOfHeaders {size_of_headers:#x} is larger than one {PAGE_SIZE}-byte page"
-            ),
+            Self::HeadersLargerThanPage { size_of_headers } => {
+                write!(
+                    f,
+                    "SizeOfHeaders {size_of_headers:#x} is larger than one {PAGE_SIZE}-byte page"
+                )
+            }
             Self::OffsetTooLarge { offset } => {
                 write!(f, "offset {offset:#x} does not fit in 32 bits")
             }
@@ -171,23 +91,22 @@ impl fmt::Display for PageHashError {
             Self::UnsupportedAlgorithm(alg) => {
                 write!(f, "there are no {alg} page hashes (only sha1 and sha256)")
             }
-            Self::MalformedTable { len } => {
+            Self::MalformedTable { len } => write!(
+                f,
+                "a {len}-byte page hash table is not a whole number of entries"
+            ),
+            Self::LengthMismatch { expected, actual } => {
                 write!(
                     f,
-                    "a {len}-byte page hash table is not a whole number of entries"
+                    "expected {expected} bytes of image data for the page hashes, got {actual}"
                 )
             }
-            Self::LengthMismatch { expected, actual } => write!(
-                f,
-                "expected {expected} bytes of image data for the page hashes, got {actual}"
-            ),
         }
     }
 }
 
 impl std::error::Error for PageHashError {}
 
-/// One page: a file range of at most [`PAGE_SIZE`] bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Page {
     offset: u32,
@@ -200,26 +119,17 @@ impl Page {
     }
 }
 
-/// Where each page of an image is, built once from the parse with
-/// [`PageLayout::from_pe`].
+/// Page map of a conformant PE image, built once from [`PeInfo`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageLayout {
     file_size: u64,
-    /// Sorted, disjoint, non-empty, inside the file and at most
-    /// [`PAGE_SIZE`] long each. The first is the header page.
     pages: Vec<Page>,
-    /// The two header fields left out of the header page, in file order.
     excluded: [FileRange; 2],
-    /// Offset of the final, zero-digest entry.
     end: u32,
 }
 
 impl PageLayout {
-    /// Works out where each page of the image `info` describes is. Only
-    /// `info` is used; no file data is read.
-    ///
-    /// Fails if the image is not Authenticode-conformant or its headers do
-    /// not fit in one page.
+    /// Computes the page layout from `info`; fails if non-conformant or headers exceed one page.
     pub fn from_pe(info: &PeInfo) -> Result<Self, PageHashError> {
         if let AuthenticodeStatus::NonConformant(reasons) = HashRanges::from_pe(info).status() {
             return Err(PageHashError::NonConformantImage(reasons.clone()));
@@ -228,8 +138,6 @@ impl PageLayout {
         if u64::from(size_of_headers) > PAGE_SIZE {
             return Err(PageHashError::HeadersLargerThanPage { size_of_headers });
         }
-        // A conformant image has a security entry; without one the image
-        // was rejected above. Both fields lie inside the header page.
         let security = info
             .data_directories
             .get(DataDirectoryKind::Security.index())
@@ -246,11 +154,6 @@ impl PageLayout {
                 size: DIRECTORY_ENTRY_SIZE,
             },
         ];
-
-        // In a conformant image the sections follow the headers and each
-        // other without gaps or overlaps and end inside the file, so the
-        // pages tile the file from 0 to the end of the section data, and
-        // their number is bounded by the file size.
         let sections: Vec<(u32, u32)> = info
             .sections
             .iter()
@@ -260,8 +163,6 @@ impl PageLayout {
         if !sections.is_sorted_by_key(|(pointer, _)| *pointer) {
             return Err(PageHashError::SectionsNotInFileOrder);
         }
-        // Checked before any page is listed, so an image near 4 GiB fails at
-        // once instead of after building a table it cannot use.
         if let Some(&(pointer, size)) = sections.last() {
             let end = u64::from(pointer) + u64::from(size);
             if u32::try_from(end).is_err() {
@@ -293,14 +194,13 @@ impl PageLayout {
         })
     }
 
-    /// The length of the file the layout was built for.
+    /// Length of the file the layout was built for.
     #[must_use]
     pub const fn file_size(&self) -> u64 {
         self.file_size
     }
 
-    /// The number of entries in a table for this layout, including the
-    /// final zero-digest entry.
+    /// Number of table entries including the final zero-digest sentinel.
     #[must_use]
     pub fn entry_count(&self) -> usize {
         self.pages.len().saturating_add(1)
@@ -308,21 +208,19 @@ impl PageLayout {
 }
 
 impl PageHashes {
-    /// The number of whole entries in the table (trailing bytes that do not
-    /// make an entry are not counted).
+    /// Number of whole entries in the table.
     #[must_use]
     pub fn len(&self) -> usize {
         self.table.len() / OFFSET_SIZE.saturating_add(self.algorithm.digest_len())
     }
 
-    /// Whether the table has no whole entry.
+    /// Whether the table has no whole entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// The digest of the first entry: the header page, in a table this
-    /// module builds.
+    /// Digest of the first (header page) entry.
     #[must_use]
     pub fn first_page(&self) -> Option<Digest> {
         let (_, digest) = self.entries().next()?;
@@ -330,20 +228,17 @@ impl PageHashes {
     }
 }
 
-/// The page hash tables of one image, for the algorithms asked for.
+/// SHA-1 and SHA-256 page hash tables for one image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageHashTables {
-    /// The SHA-1 table (page hash version 1). **SHA-1 is not collision
-    /// resistant**; it is computed only to match older signatures and OS
-    /// policy rules.
+    /// SHA-1 page hash table (v1; not collision resistant).
     pub sha1: Option<PageHashes>,
-    /// The SHA-256 table (page hash version 2).
+    /// SHA-256 page hash table (v2).
     pub sha256: Option<PageHashes>,
 }
 
 impl PageHashTables {
-    /// The table for `alg`, if it was computed. Only SHA-1 and SHA-256
-    /// have page hashes.
+    /// Table for `alg` (only SHA-1 and SHA-256 exist).
     #[must_use]
     pub const fn table(&self, alg: HashAlgorithm) -> Option<&PageHashes> {
         match alg {
@@ -353,38 +248,28 @@ impl PageHashTables {
         }
     }
 
-    /// The SHA-1 code integrity "page hash" rule value: the SHA-1 digest of
-    /// the header page. **SHA-1 is not collision resistant.**
+    /// SHA-1 header-page digest (not collision resistant).
     #[must_use]
     pub fn page_sha1(&self) -> Option<Digest> {
         self.sha1.as_ref()?.first_page()
     }
 
-    /// The SHA-256 code integrity "page hash" rule value: the SHA-256
-    /// digest of the header page.
+    /// SHA-256 header-page digest.
     #[must_use]
     pub fn page_sha256(&self) -> Option<Digest> {
         self.sha256.as_ref()?.first_page()
     }
 }
 
-/// The algorithms page hashes exist for.
 fn page_algorithms() -> AlgorithmSet {
     AlgorithmSet::SHA1 | AlgorithmSet::SHA256
 }
 
-/// Streams an image through its [`PageLayout`] in one pass and builds its
-/// page hash tables.
-///
-/// Feed the whole file, in order, from offset 0, in chunks of any size. The
-/// same chunks can go to a [`super::RangeHasher`] and a [`MultiHasher`] at
-/// the same time, so one read gives every digest
-/// ([`super::hash_image_reader`] does exactly that).
+/// Streams an image through its [`PageLayout`] in one pass to build page hash tables.
 #[derive(Debug, Clone)]
 pub struct PageHasher {
     layout: PageLayout,
     set: AlgorithmSet,
-    /// Index of the page being hashed.
     next: usize,
     current: Option<MultiHasher>,
     position: u64,
@@ -393,14 +278,13 @@ pub struct PageHasher {
 }
 
 impl PageHasher {
-    /// A hasher over `layout` for the algorithms in `set`, which must be
-    /// SHA-1, SHA-256 or both.
+    /// Creates a hasher over `layout` for SHA-1, SHA-256, or both.
     pub fn new(layout: PageLayout, set: AlgorithmSet) -> Result<Self, PageHashError> {
         if let Some(alg) = set.iter().find(|a| !page_algorithms().contains(*a)) {
             return Err(PageHashError::UnsupportedAlgorithm(alg));
         }
         let entries = layout.entry_count();
-        let capacity = |alg: HashAlgorithm| {
+        let cap = |alg: HashAlgorithm| {
             if set.contains(alg) {
                 entries.saturating_mul(OFFSET_SIZE + alg.digest_len())
             } else {
@@ -408,8 +292,8 @@ impl PageHasher {
             }
         };
         Ok(Self {
-            sha1: Vec::with_capacity(capacity(HashAlgorithm::Sha1)),
-            sha256: Vec::with_capacity(capacity(HashAlgorithm::Sha256)),
+            sha1: Vec::with_capacity(cap(HashAlgorithm::Sha1)),
+            sha256: Vec::with_capacity(cap(HashAlgorithm::Sha256)),
             layout,
             set,
             next: 0,
@@ -426,8 +310,7 @@ impl PageHasher {
             if u64::from(page.offset) >= end {
                 break;
             }
-            let from = u64::from(page.offset).max(start);
-            let to = page.end().min(end);
+            let (from, to) = (u64::from(page.offset).max(start), page.end().min(end));
             if from < to {
                 let set = self.set;
                 let hasher = self.current.get_or_insert_with(|| MultiHasher::new(set));
@@ -470,11 +353,8 @@ impl PageHasher {
         self.next = self.next.saturating_add(1);
     }
 
-    /// Finishes the tables. Fails if the bytes fed are not exactly
-    /// [`PageLayout::file_size`] long.
+    /// Finalizes the tables; fails if fed bytes do not equal [`PageLayout::file_size`].
     pub fn finalize(mut self) -> Result<PageHashTables, PageHashError> {
-        // Every page lies inside the file (the layout is conformant), so all
-        // of them are finished once the whole file has been fed.
         if self.position != self.layout.file_size || self.next != self.layout.pages.len() {
             return Err(PageHashError::LengthMismatch {
                 expected: self.layout.file_size,
@@ -499,8 +379,6 @@ impl PageHasher {
     }
 }
 
-/// Feeds the file bytes `from..to` of `chunk` (which starts at file offset
-/// `start`) to `hasher`, leaving out the `excluded` ranges (sorted).
 fn feed_excluding(
     hasher: &mut MultiHasher,
     chunk: &[u8],
@@ -522,7 +400,6 @@ fn feed(hasher: &mut MultiHasher, chunk: &[u8], start: u64, from: u64, to: u64) 
     if from >= to {
         return;
     }
-    // `start <= from < to <= start + chunk.len()`, so both fit.
     let (Ok(a), Ok(b)) = (usize::try_from(from - start), usize::try_from(to - start)) else {
         return;
     };
@@ -531,19 +408,14 @@ fn feed(hasher: &mut MultiHasher, chunk: &[u8], start: u64, from: u64, to: u64) 
     }
 }
 
-/// The SHA-1 and SHA-256 page hash tables of `data`, the image `info` was
-/// parsed from. Fails if the image has no page hash table (see
-/// [`PageLayout::from_pe`]) or `data` is not the length `info` was parsed
-/// from.
+/// Computes SHA-1 and SHA-256 page hash tables for `data`.
 pub fn page_hash_tables(data: &[u8], info: &PeInfo) -> Result<PageHashTables, PageHashError> {
     let mut hasher = PageHasher::new(PageLayout::from_pe(info)?, page_algorithms())?;
     hasher.update(data);
     hasher.finalize()
 }
 
-/// The page hash table of `data` for one algorithm (SHA-1 or SHA-256): the
-/// issue's `page_hash_table(alg)`. Read the entries with
-/// [`PageHashes::entries`].
+/// Computes the page hash table of `data` for one algorithm (SHA-1 or SHA-256).
 pub fn page_hash_table(
     data: &[u8],
     info: &PeInfo,
@@ -558,18 +430,17 @@ pub fn page_hash_table(
         .ok_or(PageHashError::UnsupportedAlgorithm(alg))
 }
 
-/// The result of checking a signed page hash table against a file.
+/// Result of verifying a signed page hash table against a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PageHashCheck {
-    /// Every entry of the signed table matches the file.
+    /// Every entry matches the file.
     Match,
-    /// The signed table does not describe this file.
+    /// First entry disagreeing with the file.
     Mismatch(PageHashMismatch),
-    /// The file has no page hash table to compare with.
+    /// File has no comparable page hash table or signed table is malformed.
     Unavailable(PageHashError),
-    /// The signature carrying the table does not verify, so the table was
-    /// not checked. Only [`verify_signature_page_hashes`] returns this.
+    /// Carrying signature did not verify cryptographically.
     SignatureNotValid,
 }
 
@@ -581,16 +452,14 @@ impl PageHashCheck {
     }
 }
 
-/// The first entry where a signed page hash table and the file disagree.
+/// First entry where a signed page hash table and the file disagree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageHashMismatch {
-    /// Index of the entry, counting from 0.
+    /// Entry index starting from 0.
     pub index: usize,
-    /// The file offset of the first page that does not verify: the signed
-    /// entry's offset, or the file's when the signed table has no entry
-    /// there.
+    /// File offset of the mismatched page.
     pub offset: u32,
-    /// What differs.
+    /// Kind of mismatch.
     pub kind: PageMismatchKind,
 }
 
@@ -598,42 +467,27 @@ pub struct PageHashMismatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PageMismatchKind {
-    /// The page is where the table says, but its digest differs: the page
-    /// was changed after signing.
+    /// Page digest differs from the signed digest.
     Digest {
-        /// The signed digest.
+        /// Signed digest.
         expected: Vec<u8>,
-        /// The file's digest.
+        /// Computed file digest.
         actual: Vec<u8>,
     },
-    /// The entry's offset is not where the file's page is.
+    /// Signed entry offset differs from the file's page offset.
     Offset {
-        /// The file's page offset.
+        /// File's page offset.
         actual: u32,
     },
-    /// The signed table ends before the file's pages do.
+    /// Signed table ends before the file's pages do.
     MissingEntry,
-    /// The signed table has more entries than the file has pages.
+    /// Signed table has extra entries beyond the file's pages.
     ExtraEntry,
 }
 
-/// Checks the signed page hash table `signed` against `data`, the image
-/// `info` was parsed from, and reports the first entry that does not match.
-///
-/// This checks only that the table describes the file. Whether the table
-/// can be trusted depends on the signature that carries it; see
-/// [`verify_signature_page_hashes`].
-///
-/// A page table covers the header page and each section's raw data, not
-/// the bytes between the last section and the certificate table (an
-/// overlay) or after it. Only the whole-image Authenticode digest covers
-/// those, so a [`PageHashCheck::Match`] for a signature whose image digest
-/// does not match ([`SignatureStatus::DigestMismatch`]) does not mean the
-/// file is unmodified: it means every mapped page is.
+/// Compares a signed page hash table against `data` and reports the first mismatch.
 #[must_use]
 pub fn verify_page_hashes(data: &[u8], info: &PeInfo, signed: &PageHashes) -> PageHashCheck {
-    // A table parsed from a signature is always whole entries, but the
-    // fields are public: trailing bytes must not be silently ignored.
     let record = OFFSET_SIZE.saturating_add(signed.algorithm.digest_len());
     if !signed.table.len().is_multiple_of(record) {
         return PageHashCheck::Unavailable(PageHashError::MalformedTable {
@@ -644,59 +498,43 @@ pub fn verify_page_hashes(data: &[u8], info: &PeInfo, signed: &PageHashes) -> Pa
         Ok(t) => t,
         Err(e) => return PageHashCheck::Unavailable(e),
     };
+    let mismatch = |index, offset, kind| {
+        PageHashCheck::Mismatch(PageHashMismatch {
+            index,
+            offset,
+            kind,
+        })
+    };
     let mut theirs = signed.entries();
     for (index, (offset, digest)) in ours.entries().enumerate() {
         let Some((signed_offset, signed_digest)) = theirs.next() else {
-            return PageHashCheck::Mismatch(PageHashMismatch {
-                index,
-                offset,
-                kind: PageMismatchKind::MissingEntry,
-            });
+            return mismatch(index, offset, PageMismatchKind::MissingEntry);
         };
         if signed_offset != offset {
-            return PageHashCheck::Mismatch(PageHashMismatch {
+            return mismatch(
                 index,
-                offset: signed_offset,
-                kind: PageMismatchKind::Offset { actual: offset },
-            });
+                signed_offset,
+                PageMismatchKind::Offset { actual: offset },
+            );
         }
         if signed_digest != digest {
-            return PageHashCheck::Mismatch(PageHashMismatch {
+            return mismatch(
                 index,
                 offset,
-                kind: PageMismatchKind::Digest {
+                PageMismatchKind::Digest {
                     expected: signed_digest.to_vec(),
                     actual: digest.to_vec(),
                 },
-            });
+            );
         }
     }
     if let Some((offset, _)) = theirs.next() {
-        return PageHashCheck::Mismatch(PageHashMismatch {
-            index: ours.len(),
-            offset,
-            kind: PageMismatchKind::ExtraEntry,
-        });
+        return mismatch(ours.len(), offset, PageMismatchKind::ExtraEntry);
     }
     PageHashCheck::Match
 }
 
-/// Checks the page hashes of `signature` against `data`, the image `info`
-/// was parsed from: the issue's on-demand `verify_page_hashes()`.
-///
-/// The table is checked only when the signature itself verifies: its
-/// [`SignatureInfo::signature_valid`] is [`SignatureCheck::Valid`] and its
-/// status is [`SignatureStatus::Valid`] or [`SignatureStatus::DigestMismatch`].
-/// The second case is what page hashes are for: the file was changed after
-/// signing, and the check names the first page that changed. Any other
-/// signature (a bad or unsupported signature, MD5, a non-conformant image)
-/// gives [`PageHashCheck::SignatureNotValid`], because a table it carries
-/// is attacker-controlled. Returns `None` when the signature has no page
-/// hash table.
-///
-/// "Verifies" here is the cryptographic check of #48. Whether the signer is
-/// trusted is the certificate chain's business (#49). See
-/// [`verify_page_hashes`] for what a match does and does not cover.
+/// Verifies `signature`'s embedded page hash table if the signature cryptographically verified.
 #[must_use]
 pub fn verify_signature_page_hashes(
     data: &[u8],

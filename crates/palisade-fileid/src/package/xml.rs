@@ -1,85 +1,57 @@
-//! A bounded, namespace-aware XML tree for package manifests and block
-//! maps.
-//!
-//! [`parse`] builds a small element tree with every element and attribute
-//! name resolved to `(namespace URI, local name)`, so a manifest that binds
-//! the schema namespace to an unusual prefix reads the same as one that
-//! uses the default namespace, and an attribute with a foreign prefix is
-//! never taken for the schema's.
-//!
-//! Hostile input is refused rather than guessed at: a document type
-//! declaration (so no entity can ever be defined, let alone expanded), an
-//! undefined entity, an undeclared prefix, an attribute that appears twice
-//! after namespace resolution, text outside the root, more than one root,
-//! and anything past [`MAX_INPUT`], [`MAX_DEPTH`], [`MAX_ELEMENTS`],
-//! [`MAX_ATTRS`], [`MAX_ATTR_LEN`] or [`MAX_TREE_BYTES`]. Input must be
-//! UTF-8, optionally with a byte order mark, as app package XML is.
-//!
-//! A namespace declaration's value is bound as written. So that it binds
-//! the same here as in a reader that normalises attribute values first, a
-//! declaration whose value contains a reference (`&`), or whitespace other
-//! than a plain space, or that is longer than [`MAX_NS_LEN`], is refused.
-//! Namespace URIs are shared between the elements that use them, so a long
-//! URI costs memory once.
+//! Bounded, namespace-aware XML parser without DTD support for package manifests and block maps.
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
 use std::sync::Arc;
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
 
-/// The deepest element nesting accepted.
+/// Maximum element nesting depth accepted.
 pub const MAX_DEPTH: usize = 64;
-/// The most elements read.
+/// Maximum number of elements parsed per document.
 pub const MAX_ELEMENTS: usize = 200_000;
-/// The longest attribute value or text kept, in bytes.
+/// Maximum byte length of an attribute value or element text.
 pub const MAX_ATTR_LEN: usize = 64 * 1024;
-/// The largest document parsed: 16 MiB.
+/// Maximum input document size in bytes (16 MiB).
 pub const MAX_INPUT: usize = 16 * 1024 * 1024;
-/// The most attributes on one element.
+/// Maximum attributes allowed on one element.
 pub const MAX_ATTRS: usize = 64;
-/// The longest namespace URI, in bytes.
+/// Maximum byte length of a namespace URI.
 pub const MAX_NS_LEN: usize = 1024;
-/// The most bytes of names, values and text kept in the whole tree.
+/// Maximum total bytes retained across all names, values, and text in a tree (32 MiB).
 pub const MAX_TREE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Why a document was refused.
+/// Error returned when an XML document is malformed or exceeds safety limits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct XmlError(pub String);
 
-impl fmt::Display for XmlError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "XML: {}", self.0)
-    }
-}
-
-impl std::error::Error for XmlError {}
+crate::impl_display_error!(XmlError => {
+    Self(msg) => "XML: {msg}";
+});
 
 fn err<T>(what: impl Into<String>) -> Result<T, XmlError> {
     Err(XmlError(what.into()))
 }
 
-/// One element.
+/// Namespace-resolved XML element node.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Element {
-    /// The namespace URI, empty for none.
+    /// Resolved namespace URI (empty if unbound).
     pub ns: Arc<str>,
-    /// The local name.
+    /// Local element name.
     pub name: String,
-    /// Attributes: `(namespace URI, local name, value)`. Unprefixed
-    /// attributes have no namespace.
+    /// Resolved attributes as `(namespace URI, local name, value)`.
     pub attrs: Vec<(Arc<str>, String, String)>,
-    /// Child elements, in order.
+    /// Child elements in document order.
     pub children: Vec<Element>,
-    /// Text directly inside, concatenated.
+    /// Concatenated direct text content.
     pub text: String,
 }
 
 impl Element {
-    /// The unprefixed attribute `name`.
+    /// Returns the value of unprefixed attribute `name`.
     #[must_use]
     pub fn attr(&self, name: &str) -> Option<&str> {
         self.attrs
@@ -88,7 +60,7 @@ impl Element {
             .map(|(_, _, v)| v.as_str())
     }
 
-    /// Children in namespace `ns` called `name`.
+    /// Iterates direct children whose namespace is in `ns` and local name equals `name`.
     pub fn children_named<'a>(
         &'a self,
         ns: &'a [&'a str],
@@ -99,7 +71,7 @@ impl Element {
             .filter(move |c| c.name == name && ns.contains(&&*c.ns))
     }
 
-    /// The first child in namespace `ns` called `name`.
+    /// Returns the first direct child matching `ns` and `name`.
     #[must_use]
     pub fn child(&self, ns: &[&str], name: &str) -> Option<&Element> {
         self.children
@@ -107,7 +79,7 @@ impl Element {
             .find(|c| c.name == name && ns.contains(&&*c.ns))
     }
 
-    /// Every element in the tree, depth first, this one included.
+    /// Returns all elements in the subtree (including `self`) in depth-first pre-order.
     #[must_use]
     pub fn descendants(&self) -> Vec<&Element> {
         let mut out = Vec::new();
@@ -122,7 +94,6 @@ impl Element {
     }
 }
 
-/// Namespace URIs seen so far, shared.
 #[derive(Default)]
 struct Namespaces(std::collections::BTreeSet<Arc<str>>);
 
@@ -142,8 +113,6 @@ impl Namespaces {
     }
 }
 
-/// Refuses a namespace declaration whose value a normalising reader would
-/// read differently, or that is too long.
 fn check_namespace_value(raw: &str) -> Result<(), XmlError> {
     if raw.len() > MAX_NS_LEN {
         return err("namespace URI too long");
@@ -230,12 +199,8 @@ fn push_text(top: &mut Element, piece: &str, budget: &mut usize) -> Result<(), X
     Ok(())
 }
 
-/// Checks an XML declaration: `version` (1.0, which is all this parser
-/// reads), then optionally `encoding` (UTF-8, the only one accepted) and
-/// `standalone` (`yes` or `no`), in that order, and nothing else.
 fn check_decl(d: &quick_xml::events::BytesDecl<'_>) -> Result<(), XmlError> {
     let bad = || XmlError("an XML declaration that is not version 1.0 in UTF-8".into());
-    // `version` must come first; the accessor checks that.
     if d.version().map_err(|_| bad())? != "1.0" {
         return Err(bad());
     }
@@ -249,20 +214,21 @@ fn check_decl(d: &quick_xml::events::BytesDecl<'_>) -> Result<(), XmlError> {
     {
         return Err(bad());
     }
-    // Nothing else, and in order: the names, as written, must be a prefix
-    // of `version encoding standalone` with optional ones left out.
     let text: &str = d;
     let mut names = Vec::new();
     let mut rest = text.strip_prefix("xml").unwrap_or(text);
-    while let Some(eq) = rest.find('=') {
-        names.push(rest[..eq].trim().to_owned());
-        let after = rest[eq + 1..].trim_start();
+    while let Some((name, after)) = rest.split_once('=') {
+        names.push(name.trim().to_owned());
+        let after = after.trim_start();
         let quote = after.chars().next().ok_or_else(bad)?;
         if !matches!(quote, '"' | '\'') {
             return Err(bad());
         }
-        let close = after[1..].find(quote).ok_or_else(bad)?;
-        rest = &after[close + 2..];
+        let (_, tail) = after
+            .strip_prefix(quote)
+            .and_then(|s| s.split_once(quote))
+            .ok_or_else(bad)?;
+        rest = tail;
     }
     if !rest.trim().is_empty() {
         return Err(bad());
@@ -279,7 +245,7 @@ fn check_decl(d: &quick_xml::events::BytesDecl<'_>) -> Result<(), XmlError> {
     Ok(())
 }
 
-/// Parses `data` into its root element.
+/// Parses UTF-8 XML bytes into a bounded, namespace-resolved root [`Element`].
 pub fn parse(data: &[u8]) -> Result<Element, XmlError> {
     if data.len() > MAX_INPUT {
         return err("document too large");
@@ -290,19 +256,19 @@ pub fn parse(data: &[u8]) -> Result<Element, XmlError> {
     }
     let text = std::str::from_utf8(data).or_else(|_| err("not UTF-8"))?;
     let mut reader = NsReader::from_str(text);
-    let config = reader.config_mut();
-    config.check_end_names = true;
-    config.check_comments = true;
-    let mut stack: Vec<Element> = Vec::new();
-    let mut root: Option<Element> = None;
-    let mut count = 0_usize;
+    reader.config_mut().check_end_names = true;
+    reader.config_mut().check_comments = true;
+    let (mut stack, mut root): (Vec<Element>, Option<Element>) = (Vec::new(), None);
+    let (mut count, mut budget, mut first) = (0_usize, MAX_TREE_BYTES, true);
     let mut nss = Namespaces::default();
-    let mut budget = MAX_TREE_BYTES;
-    let mut first = true;
+    let attach = |stack: &mut Vec<Element>, root: &mut Option<Element>, el: Element| match stack
+        .last_mut()
+    {
+        Some(parent) => parent.children.push(el),
+        None => *root = Some(el),
+    };
     loop {
         let event = reader.read_event().or_else(|e| err(e.to_string()))?;
-        // An XML declaration is allowed once, as the very first thing in
-        // the document (after an optional byte order mark).
         if let Event::Decl(ref d) = event {
             if !first {
                 return err("an XML declaration that is not at the start");
@@ -325,22 +291,16 @@ pub fn parse(data: &[u8]) -> Result<Element, XmlError> {
                 }
                 let el = element(&reader, e, &mut nss, &mut budget)?;
                 if matches!(event, Event::Empty(_)) {
-                    match stack.last_mut() {
-                        Some(parent) => parent.children.push(el),
-                        None => root = Some(el),
-                    }
+                    attach(&mut stack, &mut root, el);
                 } else {
                     stack.push(el);
                 }
             }
             Event::End(_) => {
-                let Some(el) = stack.pop() else {
-                    return err("unbalanced end tag");
-                };
-                match stack.last_mut() {
-                    Some(parent) => parent.children.push(el),
-                    None => root = Some(el),
-                }
+                let el = stack
+                    .pop()
+                    .ok_or_else(|| XmlError("unbalanced end tag".into()))?;
+                attach(&mut stack, &mut root, el);
             }
             Event::Text(t) => {
                 let raw = t.xml10_content();
@@ -354,10 +314,10 @@ pub fn parse(data: &[u8]) -> Result<Element, XmlError> {
             Event::CData(t) => {
                 let raw = t.xml10_content();
                 check_chars(&raw)?;
-                match stack.last_mut() {
-                    Some(top) => push_text(top, &raw, &mut budget)?,
-                    None => return err("CDATA outside the root element"),
-                }
+                let top = stack
+                    .last_mut()
+                    .ok_or_else(|| XmlError("CDATA outside the root element".into()))?;
+                push_text(top, &raw, &mut budget)?;
             }
             Event::GeneralRef(r) => {
                 let resolved = match r.resolve_char_ref() {
@@ -371,10 +331,10 @@ pub fn parse(data: &[u8]) -> Result<Element, XmlError> {
                     }
                     Err(e) => return err(e.to_string()),
                 };
-                match stack.last_mut() {
-                    Some(top) => push_text(top, &resolved, &mut budget)?,
-                    None => return err("reference outside the root element"),
-                }
+                let top = stack
+                    .last_mut()
+                    .ok_or_else(|| XmlError("reference outside the root element".into()))?;
+                push_text(top, &resolved, &mut budget)?;
             }
             Event::Eof => break,
             Event::Decl(_) | Event::PI(_) | Event::Comment(_) => {}
@@ -391,21 +351,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_xml_declaration_comes_first_and_once() {
+    fn xml_decl_namespaces_security_and_limits() {
         for ok in [
             &b"<?xml version=\"1.0\"?><a/>"[..],
             b"\xef\xbb\xbf<?xml version=\"1.0\"?><a/>",
             b"<a/>",
+            b"<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\"?><a/>",
+            b"<?xml version='1.0' encoding='UTF-8'?><a/>",
         ] {
             assert!(parse(ok).is_ok(), "{}", String::from_utf8_lossy(ok));
         }
+
+        let doc = br#"<?xml version="1.0"?><p:Package xmlns:p="urn:x" xmlns:q="urn:q"><p:Identity Name="a&amp;b" q:Name="evil"/></p:Package>"#;
+        let root = parse(doc).unwrap();
+        assert_eq!((&*root.ns, root.name.as_str()), ("urn:x", "Package"));
+        assert_eq!(
+            root.child(&["urn:x"], "Identity").unwrap().attr("Name"),
+            Some("a&b")
+        );
+
+        let long_ns = format!("<p:x xmlns:p=\"urn:{}\"/>", "a".repeat(MAX_NS_LEN));
+        let too_many_refs = format!("<x>{}</x>", "&amp;".repeat(MAX_ATTR_LEN + 1));
+        let too_many_attrs = format!(
+            "<x{}/>",
+            (0..=MAX_ATTRS)
+                .map(|i| format!(" a{i}=\"1\""))
+                .collect::<String>()
+        );
+        let too_deep = format!(
+            "{}{}",
+            "<a>".repeat(MAX_DEPTH + 1),
+            "</a>".repeat(MAX_DEPTH + 1)
+        );
         for bad in [
             &b"<a/><?xml version=\"1.0\"?>"[..],
             b"<a><?xml version=\"1.0\"?></a>",
             b"<?xml version=\"1.0\"?><?xml version=\"1.0\"?><a/>",
             b"<!-- c --><?xml version=\"1.0\"?><a/>",
             b" <?xml version=\"1.0\"?><a/>",
-            // Content: version 1.0 first, then UTF-8 and standalone only.
             b"<?xml?><a/>",
             b"<?xml encoding=\"UTF-8\"?><a/>",
             b"<?xml version=\"1.1\"?><a/>",
@@ -413,63 +396,25 @@ mod tests {
             b"<?xml version=\"1.0\" standalone=\"maybe\"?><a/>",
             b"<?xml version=\"1.0\" standalone=\"yes\" encoding=\"UTF-8\"?><a/>",
             b"<?xml version=\"1.0\" foo=\"bar\"?><a/>",
-            // Regression (#476): multi-byte UTF-8 or non-quote after `=` must
-            // fail cleanly instead of panicking on a char-boundary slice.
             "<?xml version=\"1.0\" x=\u{00e9}\u{00e9}?><a/>".as_bytes(),
             "<?xml version=\u{00e9}1.0\u{00e9}?><a/>".as_bytes(),
             b"<?xml version=\"1.0\" x=y?><a/>",
             b"<?xml version=\"1.0\" trailing?><a/>",
+            br#"<!DOCTYPE x [<!ENTITY e "boom">]><x>&e;</x>"#,
+            b"<x>&e;</x>",
+            b"<x y='1' y='2'/>",
+            b"<p:x/>",
+            b"<x/><y/>",
+            b"<x/>text",
+            br#"<p:x xmlns:p="urn:&#x61;"/>"#,
+            br#"<p:x xmlns:p="urn:&undef;"/>"#,
+            b"<p:x xmlns:p=\"urn:\ta\"/>",
+            long_ns.as_bytes(),
+            too_many_refs.as_bytes(),
+            too_many_attrs.as_bytes(),
+            too_deep.as_bytes(),
         ] {
             assert!(parse(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
-        for ok in [
-            &b"<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\"?><a/>"[..],
-            b"<?xml version='1.0' encoding='UTF-8'?><a/>",
-        ] {
-            assert!(parse(ok).is_ok(), "{}", String::from_utf8_lossy(ok));
-        }
-    }
-
-    #[test]
-    fn resolves_namespaces_and_refuses_doctypes() {
-        let doc = br#"<?xml version="1.0"?><p:Package xmlns:p="urn:x" xmlns:q="urn:q"><p:Identity Name="a&amp;b" q:Name="evil"/></p:Package>"#;
-        let root = parse(doc).unwrap();
-        assert_eq!((&*root.ns, root.name.as_str()), ("urn:x", "Package"));
-        let id = root.child(&["urn:x"], "Identity").unwrap();
-        assert_eq!(id.attr("Name"), Some("a&b"));
-
-        let dtd = br#"<!DOCTYPE x [<!ENTITY e "boom">]><x>&e;</x>"#;
-        assert!(parse(dtd).is_err());
-        assert!(parse(b"<x>&e;</x>").is_err());
-        assert!(parse(b"<x y='1' y='2'/>").is_err());
-        assert!(parse(b"<p:x/>").is_err());
-        assert!(parse(b"<x/><y/>").is_err());
-        assert!(parse(b"<x/>text").is_err());
-        // Namespace declarations a normalising reader would bind
-        // differently.
-        assert!(parse(br#"<p:x xmlns:p="urn:&#x61;"/>"#).is_err());
-        assert!(parse(br#"<p:x xmlns:p="urn:&undef;"/>"#).is_err());
-        assert!(parse(b"<p:x xmlns:p=\"urn:\ta\"/>").is_err());
-        assert!(
-            parse(format!("<p:x xmlns:p=\"urn:{}\"/>", "a".repeat(MAX_NS_LEN)).as_bytes()).is_err()
-        );
-        // Text from references counts against the limit.
-        let refs = "&amp;".repeat(MAX_ATTR_LEN + 1);
-        assert!(parse(format!("<x>{refs}</x>").as_bytes()).is_err());
-        // Too many attributes.
-        let attrs: String = (0..=MAX_ATTRS).map(|i| format!(" a{i}=\"1\"")).collect();
-        assert!(parse(format!("<x{attrs}/>").as_bytes()).is_err());
-    }
-
-    #[test]
-    fn depth_is_bounded() {
-        let mut doc = String::new();
-        for _ in 0..=MAX_DEPTH {
-            doc.push_str("<a>");
-        }
-        for _ in 0..=MAX_DEPTH {
-            doc.push_str("</a>");
-        }
-        assert!(parse(doc.as_bytes()).is_err());
     }
 }

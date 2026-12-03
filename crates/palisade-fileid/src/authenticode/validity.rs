@@ -1,77 +1,4 @@
-//! Signature validity: timestamps, expiry, revocation and the
-//! verification-error taxonomy (#50).
-//!
-//! [`evaluate_validity`] takes a file's verified signatures
-//! ([`SignatureReport`], #48) and their chains and trust verdicts
-//! ([`TrustReport`], #49), and decides for each signature whether it is
-//! **valid as of when it was made**. The answer for each is one
-//! [`VerificationError`] code from the shared table in `palisade-core`,
-//! whose codes 0 to 28 are the OS code integrity ones, plus the evidence
-//! behind it.
-//!
-//! # Signing time
-//!
-//! Every timestamp is verified ([`super::verify_timestamps`]) against the
-//! TSA trust configuration. A timestamp is also not used when it is SHA-1
-//! and its time is after [`ValidityPolicy::sha1_timestamp_cutoff`], or
-//! when a certificate of its TSA chain is revoked (by the same timing rule
-//! as below). The **trusted signing time** is the earliest remaining valid
-//! timestamp. Nothing else is: the `signingTime` authenticated attribute is
-//! the signer's own claim and never counts.
-//!
-//! # Expiry
-//!
-//! The validity periods checked are those of every certificate in the full
-//! chain except a configured anchor at its top (an anchor's lifetime is
-//! policy's business, #224). "Now" is the later of the caller's clock and
-//! its clock floor ([`ValidityContext::clock_floor`]), so setting the clock
-//! back can never revive an expired certificate.
-//!
-//! - With a trusted signing time whose accuracy window lies inside every
-//!   period: [`TimeValidity::ValidTimestamped`], even if a certificate has
-//!   expired since. A trusted time outside a period is
-//!   [`TimeValidity::SignedOutsideValidity`].
-//! - Without one: [`TimeValidity::Valid`] while now is inside every period,
-//!   otherwise [`TimeValidity::Expired`] or [`TimeValidity::NotYetValid`].
-//! - A leaf with the Lifetime Signing EKU is [`TimeValidity::Expired`] once
-//!   it has expired, whatever the timestamp says.
-//! - [`ExpiryPolicy`] decides what fails: `TimestampAware` (the default)
-//!   fails anything but `Valid` and `ValidTimestamped`; `Strict` also fails
-//!   a certificate that has expired by now, timestamp or not; `Ignore` never
-//!   fails on expiry (the state is still reported).
-//! - When the clock is suspect (before the floor), "not yet valid" alone is
-//!   not a failure; it is reported as a warning.
-//!
-//! # Revocation
-//!
-//! Revocation data comes from the caller ([`RevocationSet`]); nothing here
-//! does I/O. Every certificate of the full chain, and of each TSA chain, is
-//! checked. A revoked certificate still counts as good for a signature whose
-//! trusted signing time (its latest bound) is before the revocation date,
-//! when [`ValidityPolicy::revocation_honours_timestamp`] is on, unless the
-//! reason is a key, CA or attribute authority compromise and
-//! [`ValidityPolicy::strict_key_compromise`] is on. With no trusted signing
-//! time, any matching entry revokes: the wall clock is never used to judge a
-//! revocation date. A file whose hash is listed is
-//! [`VerificationError::RevokedByHash`].
-//!
-//! # Per-certificate relaxations
-//!
-//! [`CertificateOptions`] carry an [`ErrorIgnoreFlags`] mask for one
-//! certificate, pinned by SHA-256 thumbprint or TBS hash (forms that bind
-//! the key; issuer and serial do not, so they cannot pin). When a pinned
-//! certificate is on a signature's full chain, the flags relax the matching
-//! checks for that signature, and every relaxation actually used is
-//! recorded in [`SignatureValidity::relaxed`] for the decision trace (#41).
-//!
-//! Two flags reach into chain building (#49).
-//! [`ErrorIgnoreFlags::IGNORE_BASIC_CONSTRAINTS`] lets a pinned certificate
-//! issue although it is not a CA or its path length is exceeded
-//! ([`ValidityPolicy::relax_trust`] passes it to the [`TrustConfig`]); any
-//! chain that used such a relaxation for an issuer no option allows fails
-//! with code 1008. [`ErrorIgnoreFlags::IGNORE_TIME_NESTING`] excuses a
-//! chain that is not time nested when
-//! [`ValidityPolicy::require_time_nesting`] asks for it (code 1007).
+//! Signature validity evaluation: timestamps, expiry, revocation, and relaxations (#50).
 
 #![forbid(unsafe_code)]
 
@@ -89,72 +16,53 @@ use super::signature::{
 };
 use super::timestamp::{TimestampBudget, TimestampInfo, TimestampStatus, verify_timestamps_within};
 use super::trust::{
-    SignerIdentity, SignerTrust, TrustReport, UntrustedReason, digest_rank, identity,
+    SignerIdentity, SignerTrust, TrustReport, UntrustedReason, best_by_digest, identity,
 };
 use super::x509::CertSummary;
 use crate::hash::Digest;
 use crate::pe::version::VersionInfo;
 
-/// What certificate expiry does to a signature.
+/// Policy governing how certificate expiry affects a signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExpiryPolicy {
-    /// Expiry never fails a signature (compatibility mode). The state is
-    /// still reported.
+    /// Expiry never fails a signature (state is still reported).
     Ignore,
-    /// A signature is good while its chain is valid now, or when a trusted
-    /// timestamp proves it was made while the chain was valid (the default).
+    /// Valid while chain is valid now or proven by a trusted timestamp (default).
     #[default]
     TimestampAware,
-    /// As `TimestampAware`, and a certificate that has expired by now
-    /// always fails, timestamp or not.
+    /// Expired certificates always fail, timestamp or not.
     Strict,
 }
 
-/// A per-certificate relaxation mask, carried on trusted-publisher rules.
+/// Per-certificate relaxation bitmask carried on trusted-publisher rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 pub struct ErrorIgnoreFlags(pub u8);
 
 impl ErrorIgnoreFlags {
-    /// Expiry does not fail the signature.
+    /// Ignore expiry failures.
     pub const IGNORE_EXPIRY: u8 = 0x01;
-    /// A revocation state that could not be obtained does not fail the
-    /// signature, even when [`RevocationFailure::FailClosed`] is set.
+    /// Ignore unknown revocation state even under fail-closed policy.
     pub const IGNORE_REVOCATION_UNKNOWN: u8 = 0x02;
-    /// A chain that restricts its extended key usage away from code signing,
-    /// or a leaf whose key usage lacks `digitalSignature`, does not fail the
-    /// signature.
+    /// Ignore code-signing EKU or `digitalSignature` key usage failures.
     pub const IGNORE_INVALID_USAGE: u8 = 0x04;
-    /// A **complete** chain (one that ends at a self-signed root) that
-    /// reaches no configured anchor does not fail the signature. The pinned
-    /// certificate must be on the chain, every link of which is still
-    /// verified. An incomplete chain still fails: the embedded certificates
-    /// are unsigned, so anyone could strip the issuers above the pin to
-    /// escape their revocation, usage, expiry and key-size checks.
+    /// Allow a complete self-signed chain that reaches no configured anchor.
     pub const ALLOW_UNTRUSTED_ROOT: u8 = 0x08;
-    /// A chain whose certificates are not time nested (a certificate valid
-    /// outside its issuer's period) does not fail the signature when
-    /// [`ValidityPolicy::require_time_nesting`] is set.
+    /// Ignore certificate time-nesting violations.
     pub const IGNORE_TIME_NESTING: u8 = 0x10;
-    /// The pinned certificate may issue although it is not a CA or its
-    /// path length is exceeded. Unlike the other flags, it pins the
-    /// **issuer** itself: it relaxes only links that this certificate
-    /// issued. [`ValidityPolicy::relax_trust`] passes it to chain building
-    /// ([`TrustConfig::ignore_basic_constraints`]), which keeps every other
-    /// link check; [`evaluate_validity`] then fails, with code 1008, any
-    /// chain that used the relaxation for an issuer no option allows.
+    /// Allow the pinned issuer to sign despite basic constraints violations.
     pub const IGNORE_BASIC_CONSTRAINTS: u8 = 0x20;
-    /// Every flag.
+    /// All relaxation flags.
     pub const ALL: u8 = 0x3f;
 
-    /// Whether every bit of `flag` is set.
+    /// Whether all bits of `flag` are set.
     #[must_use]
     pub const fn contains(self, flag: u8) -> bool {
         self.0 & flag == flag
     }
 }
 
-/// One relaxation flag, as recorded in the decision trace.
+/// Individual relaxation flag recorded in the decision trace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IgnoreFlag {
@@ -185,56 +93,44 @@ impl IgnoreFlag {
     }
 }
 
-/// Relaxations for one trusted certificate.
+/// Relaxations attached to one pinned certificate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CertificateOptions {
-    /// A name for reports and console warnings.
+    /// Human-readable label for reports and warnings.
     pub label: String,
-    /// Which certificate.
+    /// Certificate pin (thumbprint or TBS hash).
     pub pin: CertificatePin,
-    /// What to relax.
+    /// Relaxation flags to apply.
     pub flags: ErrorIgnoreFlags,
 }
 
-/// The validity settings, from policy.
+/// Policy-controlled validity settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ValidityPolicy {
-    /// What expiry does. Default [`ExpiryPolicy::TimestampAware`].
+    /// Expiry handling mode.
     pub expiry_policy: ExpiryPolicy,
-    /// SHA-1 timestamps whose time (latest bound) is after this, in seconds
-    /// since the Unix epoch, are not used. `None` (the default) sets no
-    /// cutoff.
+    /// Reject SHA-1 timestamps whose latest bound exceeds this Unix timestamp.
     pub sha1_timestamp_cutoff: Option<i64>,
-    /// The rule-level minimum signing time: a signature passes only if its
-    /// trusted signing time (earliest bound) is at or after this. With no
-    /// trusted signing time it fails. Default `None`.
+    /// Require trusted signing time (earliest bound) at or after this Unix timestamp.
     pub sign_time_after: Option<i64>,
-    /// A trusted timestamp is required. Default `false`.
+    /// Require a trusted timestamp.
     pub requires_countersignature: bool,
-    /// A certificate revoked after the trusted signing time is still good
-    /// for that signature. Default `true`.
+    /// Honour trusted signing time before revocation date (default `true`).
     pub revocation_honours_timestamp: bool,
-    /// A key, CA or attribute authority compromise revokes whatever the
-    /// timestamp says. Default `true`.
+    /// Compromise revocation reasons override timestamps (default `true`).
     pub strict_key_compromise: bool,
-    /// The smallest RSA key allowed anywhere on the full chain, in bits.
-    /// Default `None` (no minimum).
+    /// Minimum RSA key size in bits across the full chain.
     pub min_rsa_bits: Option<u32>,
-    /// The smallest elliptic-curve key allowed, in bits. Default `None`.
+    /// Minimum EC key size in bits across the full chain.
     pub min_ec_bits: Option<u32>,
-    /// Every certificate on the full chain must be time nested: valid only
-    /// within its issuer's period (code 1007 otherwise). Default `false`,
-    /// as the OS ignores time nesting for code signing.
+    /// Require every certificate to nest within its issuer's validity period.
     pub require_time_nesting: bool,
     /// Per-certificate relaxations.
     pub certificate_options: Vec<CertificateOptions>,
 }
 
 impl ValidityPolicy {
-    /// Passes every [`ErrorIgnoreFlags::IGNORE_BASIC_CONSTRAINTS`] option
-    /// to chain building, so `config` lets those certificates issue. Call it
-    /// on the [`TrustConfig`] given to [`super::evaluate_trust`]; without
-    /// it, chains are built with basic constraints in force everywhere.
+    /// Forwards `IGNORE_BASIC_CONSTRAINTS` certificate pins to `config` for chain building.
     pub fn relax_trust(&self, config: &mut TrustConfig) {
         for option in &self.certificate_options {
             if option
@@ -264,149 +160,133 @@ impl Default for ValidityPolicy {
     }
 }
 
-/// Everything [`evaluate_validity`] judges against.
+/// Inputs [`evaluate_validity`] judges against.
 #[derive(Debug, Clone, Copy)]
 pub struct ValidityContext<'a> {
-    /// The current time, in seconds since the Unix epoch, from the caller's
-    /// clock (anchored time where the agent has it, ADR 0012).
+    /// Current wall-clock time in Unix seconds.
     pub now: i64,
-    /// A lower bound on real time: the latest of the build time of the
-    /// policy content, the agent's build time and the stored clock floor.
-    /// When `now` is before it the clock is suspect.
+    /// Lower bound on real time; `now` before this marks the clock suspect.
     pub clock_floor: Option<i64>,
-    /// The validity settings.
+    /// Validity policy settings.
     pub policy: &'a ValidityPolicy,
-    /// Revocation data.
+    /// Caller-supplied revocation data.
     pub revocation: &'a RevocationSet,
-    /// Anchors for timestamping authorities.
+    /// Trust configuration for timestamping authorities.
     pub tsa_trust: &'a TrustConfig,
-    /// Digests of the file (flat and Authenticode, any algorithms), for
-    /// revoked-hash entries.
+    /// File digests checked against revoked-hash entries.
     pub file_digests: &'a [Digest],
-    /// The file's version resource, for the primary signer's identity.
+    /// Optional PE version resource for primary signer identity.
     pub version: Option<&'a VersionInfo>,
 }
 
-/// When a signature's chain is valid, as far as time goes.
+/// Time-validity outcome for a signature's certificate chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeValidity {
-    /// No trusted signing time, and every certificate is valid now.
+    /// No trusted timestamp and every certificate is valid now.
     Valid,
-    /// A trusted signing time lies inside every certificate's validity.
+    /// Trusted signing time lies inside every certificate's validity period.
     ValidTimestamped,
-    /// The trusted signing time lies outside a certificate's validity.
+    /// Trusted signing time lies outside a certificate's validity period.
     SignedOutsideValidity,
-    /// No trusted signing time, and a certificate has expired; or the leaf
-    /// has the Lifetime Signing EKU and has expired; or, under
-    /// [`ExpiryPolicy::Strict`], a certificate has expired by now.
+    /// Expired now (without timestamp, with Lifetime Signing, or under Strict policy).
     Expired,
-    /// No trusted signing time, and a certificate is not valid yet.
+    /// No trusted timestamp and a certificate is not yet valid.
     NotYetValid,
 }
 
-/// A suppressed failure, for the decision trace.
+/// Suppressed verification failure recorded for the decision trace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RelaxedCheck {
-    /// The flag used.
+    /// Relaxation flag applied.
     pub flag: IgnoreFlag,
-    /// The option it came from: an index into
-    /// [`ValidityPolicy::certificate_options`].
+    /// Index into [`ValidityPolicy::certificate_options`].
     pub option: usize,
-    /// The failure it suppressed.
+    /// Suppressed error code.
     pub suppressed: VerificationError,
 }
 
-/// One certificate's revocation state.
+/// Revocation record for one certificate on a chain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChainRevocation {
-    /// Its position on the full chain, leaf first.
+    /// Leaf-first position on the full chain.
     pub position: usize,
-    /// Its SHA-256 thumbprint.
+    /// Certificate SHA-256 thumbprint.
     pub sha256_thumbprint: String,
-    /// The state.
+    /// Raw revocation state.
     pub state: CertRevocation,
-    /// Whether the entry counts against this signature, after the
-    /// timestamp rule.
+    /// Whether this record counts against the signature after timestamp rules.
     pub effective: bool,
 }
 
-/// Something about a signature's validity that does not fail it.
+/// Non-fatal warning recorded during validity evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ValidityWarning {
-    /// A certificate was revoked, but after the trusted signing time.
+    /// Certificate was revoked after the trusted signing time.
     RevokedAfterSigning {
-        /// Its position on the full chain.
+        /// Chain position.
         position: usize,
     },
-    /// A certificate's revocation state could not be obtained, and policy
-    /// fails open.
+    /// Certificate revocation state is unknown under fail-open policy.
     RevocationUnknown {
-        /// Its position on the full chain.
+        /// Chain position.
         position: usize,
     },
-    /// The chain is not yet valid, but the clock is suspect, so that alone
-    /// does not fail the signature.
+    /// Chain is not yet valid, excused because the clock is suspect.
     NotYetValidClockSuspect,
-    /// Expiry did not fail the signature because the expiry policy is
-    /// [`ExpiryPolicy::Ignore`].
+    /// Expiry was ignored under [`ExpiryPolicy::Ignore`].
     ExpiryIgnored,
-    /// A timestamp was dropped because it is SHA-1 and after the cutoff.
+    /// SHA-1 timestamp was dropped because it is past the cutoff.
     Sha1TimestampPastCutoff {
-        /// Its index in [`SignatureValidity::timestamps`].
+        /// Timestamp index.
         timestamp: usize,
     },
-    /// A TSA certificate's revocation state could not be obtained, and
-    /// policy fails open.
+    /// TSA certificate revocation state is unknown under fail-open policy.
     TsaRevocationUnknown {
-        /// The timestamp's index.
+        /// Timestamp index.
         timestamp: usize,
     },
 }
 
-/// Positive evidence about an authenticated signer at verification time, for review.
-/// Ordered so an effective certificate revocation takes precedence over expiry.
+/// Confirmed issue on an authenticated signer at verification time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignerIssue {
-    /// The leaf expired without a verified timestamp inside its validity period.
+    /// Leaf expired without a verified timestamp inside its validity period.
     ExpiredLeaf,
-    /// An effective revocation of a certificate in the signing chain.
+    /// Effective revocation of a certificate in the signing chain.
     RevokedChain,
 }
 
-/// One signature's validity verdict.
+/// Validity verdict for one signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SignatureValidity {
-    /// The signature: an index into [`SignatureReport::signatures`].
+    /// Signature index in [`SignatureReport::signatures`].
     pub signature: usize,
-    /// A confirmed signer issue. Absence makes no assertion of trust.
+    /// Confirmed signer issue, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signer_issue: Option<SignerIssue>,
-    /// Every timestamp, verified.
+    /// Verified timestamps.
     pub timestamps: Vec<TimestampInfo>,
-    /// The timestamp that gives the trusted signing time: an index into
-    /// [`Self::timestamps`].
+    /// Index into [`Self::timestamps`] providing the trusted signing time.
     pub trusted_timestamp: Option<usize>,
-    /// The trusted signing time.
+    /// Earliest trusted signing time in Unix seconds.
     pub signing_time: Option<i64>,
-    /// The chain's time validity. `None` when there is no chain (the
-    /// signature is not valid, or its signer certificate did not parse).
+    /// Chain time-validity state, if a chain exists.
     pub validity: Option<TimeValidity>,
-    /// The leaf has the Lifetime Signing EKU.
+    /// Whether the leaf carries the Lifetime Signing EKU.
     pub lifetime_signing: bool,
-    /// The revocation state of every full-chain certificate an entry names
-    /// or that has an unknown state.
+    /// Non-clean revocation records along the full chain.
     pub revocation: Vec<ChainRevocation>,
     /// Failures suppressed by per-certificate options.
     pub relaxed: Vec<RelaxedCheck>,
-    /// Every failure, in check order.
+    /// All failures in check order.
     pub failures: Vec<VerificationError>,
-    /// The verdict: the first failure, or [`VerificationError::Ok`].
+    /// First failure, or [`VerificationError::Ok`].
     pub error: VerificationError,
-    /// Anything that did not fail the signature.
+    /// Non-fatal warnings.
     pub warnings: Vec<ValidityWarning>,
 }
 
@@ -418,42 +298,34 @@ impl SignatureValidity {
     }
 }
 
-/// The validity verdict on a file's signatures.
+/// Validity verdict for all signatures of a file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ValidityReport {
-    /// One entry per signature, in [`SignatureReport::signatures`] order.
+    /// Per-signature verdicts in [`SignatureReport::signatures`] order.
     pub signatures: Vec<SignatureValidity>,
-    /// The primary signature after validity: the first signature that
-    /// passed every check, with the strongest digest (SHA-2 beats SHA-1),
-    /// as #48 and #49 rank them.
+    /// Primary passing signature with the strongest digest, if any.
     pub primary: Option<usize>,
-    /// The primary signer's identity. It equals
-    /// [`TrustReport::identity`] when the trust primary is also valid.
+    /// Identity of the primary passing signer.
     pub identity: Option<SignerIdentity>,
-    /// The file's verdict: `Ok` with a primary; otherwise the first
-    /// signature's error; with no signature, `RevokedByHash` for a revoked
-    /// hash, `MalformedSignature` when the certificate table could not be
-    /// read, and `NotSigned` otherwise.
+    /// Overall file verification error (`Ok` when `primary` is `Some`).
     pub error: VerificationError,
-    /// The time judged against: the later of the clock and the floor.
+    /// Effective evaluation time (`max(now, clock_floor)`).
     pub effective_now: i64,
-    /// The clock is before the floor. The agent raises a health event
-    /// (#67).
+    /// Whether `now` preceded `clock_floor`.
     pub clock_suspect: bool,
-    /// The file's hash is on the revoked list.
+    /// Whether a file digest matched a revoked hash entry.
     pub file_revoked: bool,
 }
 
 impl ValidityReport {
-    /// The primary signature's entry.
+    /// Primary signature's validity entry.
     #[must_use]
     pub fn primary_signature(&self) -> Option<&SignatureValidity> {
         self.primary.and_then(|i| self.signatures.get(i))
     }
 }
 
-/// Judges every signature of a file. `report` and `trust` must come from
-/// the same file ([`super::verify_pe`] and [`super::evaluate_trust`]).
+/// Evaluates timestamps, expiry, revocation, and relaxations for every signature in `report`.
 #[must_use]
 pub fn evaluate_validity(
     report: &SignatureReport,
@@ -481,17 +353,10 @@ pub fn evaluate_validity(
         })
         .collect();
 
-    let mut best: Option<(usize, u8)> = None;
-    for v in signatures.iter().filter(|v| v.is_ok()) {
-        let Some(sig) = report.signatures.get(v.signature) else {
-            continue;
-        };
-        let rank = digest_rank(sig.digest_alg).min(digest_rank(sig.signer_digest_alg));
-        if best.is_none_or(|(_, b)| rank > b) {
-            best = Some((v.signature, rank));
-        }
-    }
-    let primary = best.map(|(i, _)| i);
+    let primary = best_by_digest(signatures.iter().filter(|v| v.is_ok()).filter_map(|v| {
+        let sig = report.signatures.get(v.signature)?;
+        Some((v.signature, sig.digest_alg, sig.signer_digest_alg))
+    }));
     let identity = primary.and_then(|p| {
         let signer = trust.signers.iter().find(|s| s.signature == p)?;
         let mut id = identity(
@@ -500,8 +365,6 @@ pub fn evaluate_validity(
             signer.os_ci_compatible,
             ctx.version,
         );
-        // A package publisher name already checked against this signer
-        // (#53) carries over.
         if let Some(t) = trust.identity.as_ref().filter(|t| t.signature == p) {
             id.package_display_name.clone_from(&t.package_display_name);
         }
@@ -533,10 +396,8 @@ struct Judge<'c, 'a> {
     crl_cache: &'c mut CrlCache,
 }
 
-/// Collects failures and relaxations for one signature.
 struct Verdict<'p> {
     options: &'p [CertificateOptions],
-    /// Which options pin a certificate on the full chain.
     pinned: Vec<usize>,
     failures: Vec<VerificationError>,
     relaxed: Vec<RelaxedCheck>,
@@ -550,8 +411,6 @@ impl Verdict<'_> {
         }
     }
 
-    /// Fails with `error` unless a pinned option carries `flag`, in which
-    /// case the relaxation is recorded instead.
     fn fail_unless(&mut self, error: VerificationError, flag: IgnoreFlag) {
         let option = self.pinned.iter().copied().find(|i| {
             self.options
@@ -608,31 +467,23 @@ impl Judge<'_, '_> {
             warnings: Vec::new(),
         };
 
-        // 1. The file's hash is revoked.
         if self.file_revoked {
             v.fail(VerificationError::RevokedByHash);
         }
-        // 2. The signature itself.
         if let Some(e) = status_error(&sig.status) {
             v.fail(e);
         }
-        // 3. Trust.
         match signer {
             Some(signer) => self.trust_failures(signer, chain, &mut v),
-            // No trust verdict for this signature: `trust` is not this
-            // file's. Never valid.
             None => v.fail(VerificationError::Generic),
         }
         if let Some(chain) = chain {
             self.chain_constraints(chain, &mut v);
         }
         if sig.status.is_valid() && chain.is_none() && v.failures.is_empty() {
-            // A valid signature with no chain must have a reason on record;
-            // fail closed if it does not.
             v.fail(VerificationError::ChainIncomplete);
         }
 
-        // Timestamps, and the trusted signing time.
         let mut timestamps = if sig.status.is_valid() {
             verify_timestamps_within(sig, self.ctx.tsa_trust, budget)
         } else {
@@ -650,30 +501,26 @@ impl Judge<'_, '_> {
         let trusted_ts = trusted.and_then(|i| timestamps.get(i));
         let signing_time = trusted_ts.and_then(|t| t.time);
         let any_timestamp = !timestamps.is_empty();
-        // The code for "needed a trusted time and had none".
         let no_time_code = if sha1_dropped {
             VerificationError::Sha1TimestampPastCutoff
         } else {
             VerificationError::SigningTimeUntrusted
         };
 
-        let mut revocation = Vec::new();
-        let mut validity = None;
-        let mut lifetime_signing = false;
+        let (mut revocation, mut validity, mut lifetime_signing) = (Vec::new(), None, false);
         if let Some(chain) = chain {
-            // 4. Revocation, for chains that can pass: anchored, or with an
-            // untrusted root that policy allows. Anything else has already
-            // failed, and checking CRLs against keys only the file vouches
-            // for would spend the file's CRL budget for nothing.
             let can_pass = chain.full_chain.anchored
                 || v.relaxed
                     .iter()
                     .any(|r| r.flag == IgnoreFlag::AllowUntrustedRoot);
             if can_pass {
-                let window = trusted_ts.and_then(|t| t.latest());
-                self.revocation(&chain_certs, window, &mut revocation, &mut v);
+                self.revocation(
+                    &chain_certs,
+                    trusted_ts.and_then(|t| t.latest()),
+                    &mut revocation,
+                    &mut v,
+                );
             }
-            // 5. Key sizes.
             if policy.min_rsa_bits.is_some() || policy.min_ec_bits.is_some() {
                 let ok = chain_certs
                     .iter()
@@ -688,7 +535,6 @@ impl Judge<'_, '_> {
                     v.fail(VerificationError::KeyTooSmall);
                 }
             }
-            // 6. Expiry.
             let checked = periods(chain, &chain_certs);
             lifetime_signing = chain.leaf_has_eku(&eku::LIFETIME_SIGNING.id());
             let state = self.time_validity(&checked, trusted_ts, lifetime_signing, chain);
@@ -696,8 +542,6 @@ impl Judge<'_, '_> {
             self.expiry_failures(state, signing_time, any_timestamp, no_time_code, &mut v);
         }
 
-        // 7. Signing-time constraints, for a signature that verified (any
-        // other has already failed, and has no timestamps checked).
         if sig.status.is_valid() {
             if let Some(after) = policy.sign_time_after {
                 match trusted_ts.and_then(TimestampInfo::earliest) {
@@ -737,10 +581,9 @@ impl Judge<'_, '_> {
     ) {
         for reason in &signer.untrusted {
             match reason {
-                // Already reported from the signature status.
                 UntrustedReason::NotValid => {}
                 UntrustedReason::SignerCertificate(_) => {
-                    v.fail(VerificationError::MalformedSignature);
+                    v.fail(VerificationError::MalformedSignature)
                 }
                 UntrustedReason::NoTrustAnchor => {
                     if chain.is_some_and(|c| c.chain_complete) {
@@ -749,7 +592,6 @@ impl Judge<'_, '_> {
                             IgnoreFlag::AllowUntrustedRoot,
                         );
                     } else {
-                        // Never relaxed: see `ALLOW_UNTRUSTED_ROOT`.
                         v.fail(VerificationError::ChainIncomplete);
                     }
                 }
@@ -763,12 +605,8 @@ impl Judge<'_, '_> {
         }
     }
 
-    /// The chain-building relaxations (#49) the chain used, against the
-    /// options that allow them, and time nesting.
     fn chain_constraints(&self, chain: &ChainReport, v: &mut Verdict<'_>) {
         let options = &self.ctx.policy.certificate_options;
-        // Each relaxed issuer must be pinned, as itself, by an option that
-        // allows it.
         for issuer in &chain.basic_constraints_ignored {
             let Some(cert) = chain.cert(*issuer) else {
                 v.fail(VerificationError::BasicConstraintsViolated);
@@ -794,7 +632,6 @@ impl Judge<'_, '_> {
         }
     }
 
-    /// The SHA-1 cutoff and TSA revocation, after a timestamp verified.
     fn post_check_timestamp(
         &mut self,
         ts: &mut TimestampInfo,
@@ -804,8 +641,7 @@ impl Judge<'_, '_> {
         if !ts.valid {
             return;
         }
-        let policy = self.ctx.policy;
-        if let (Some(cutoff), Some(latest)) = (policy.sha1_timestamp_cutoff, ts.latest())
+        if let (Some(cutoff), Some(latest)) = (self.ctx.policy.sha1_timestamp_cutoff, ts.latest())
             && ts.uses_sha1()
             && latest > cutoff
         {
@@ -821,9 +657,7 @@ impl Judge<'_, '_> {
         };
         let certs: Vec<&CertSummary> = chain.full_chain_certs().collect();
         let latest = ts.latest();
-        let mut unknown = false;
-        let mut not_checked = false;
-        let mut revoked = false;
+        let (mut unknown, mut not_checked, mut revoked) = (false, false, false);
         for position in 0..certs.len() {
             let state =
                 self.ctx
@@ -841,30 +675,21 @@ impl Judge<'_, '_> {
         }
         if revoked {
             ts.set_status(TimestampStatus::TsaRevoked);
-        } else if not_checked {
-            // The CRL budget ran out: the timestamp is not used, whatever
-            // `revocation_failure` says.
+        } else if not_checked
+            || (unknown && self.ctx.revocation.failure == RevocationFailure::FailClosed)
+        {
             ts.set_status(TimestampStatus::TsaRevocationUnknown);
         } else if unknown {
-            if self.ctx.revocation.failure == RevocationFailure::FailClosed {
-                ts.set_status(TimestampStatus::TsaRevocationUnknown);
-            } else {
-                v.warn(ValidityWarning::TsaRevocationUnknown {
-                    timestamp: ts.index,
-                });
-            }
+            v.warn(ValidityWarning::TsaRevocationUnknown {
+                timestamp: ts.index,
+            });
         }
     }
 
-    /// Whether any of `entries` counts against the signature: each is
-    /// judged on its own date and reason, so a compromise entry cannot hide
-    /// behind an earlier, milder one.
     fn any_counts(&self, entries: &[RevokedCertificate], latest: Option<i64>) -> bool {
         entries.iter().any(|e| self.counts_against(e, latest))
     }
 
-    /// Whether a revocation entry counts against a signature whose trusted
-    /// signing time has `latest` as its latest bound.
     fn counts_against(&self, entry: &RevokedCertificate, latest: Option<i64>) -> bool {
         let policy = self.ctx.policy;
         match (entry.revoked_at, latest) {
@@ -873,7 +698,6 @@ impl Judge<'_, '_> {
                 let strict = policy.strict_key_compromise && entry.reason.is_compromise();
                 !(policy.revocation_honours_timestamp && before && !strict)
             }
-            // No date, or no trusted signing time: the entry revokes.
             _ => true,
         }
     }
@@ -894,8 +718,6 @@ impl Judge<'_, '_> {
             if entries.is_empty() && coverage == Coverage::Good {
                 continue;
             }
-            // Every entry is judged; if none counts, the certificate is
-            // still judged on its coverage.
             let effective = if self.any_counts(entries, latest) {
                 v.fail(VerificationError::Revoked);
                 true
@@ -905,7 +727,6 @@ impl Judge<'_, '_> {
                 }
                 match coverage {
                     Coverage::Good => false,
-                    // The CRL budget ran out: fail closed, never relaxed.
                     Coverage::NotChecked => {
                         v.fail(VerificationError::RevocationUnavailable);
                         true
@@ -981,8 +802,6 @@ impl Judge<'_, '_> {
                 v.warn(ValidityWarning::NotYetValidClockSuspect);
                 return;
             }
-            // The chain needed a trusted time, and the file carries
-            // timestamps but none could be used: say why.
             TimeValidity::Expired | TimeValidity::NotYetValid
                 if signing_time.is_none() && any_timestamp =>
             {
@@ -998,8 +817,6 @@ impl Judge<'_, '_> {
     }
 }
 
-/// Review evidence uses the leaf's own dates and every verified timestamp. A
-/// chain-wide expiry error could instead describe an intermediate or a future leaf.
 fn signer_issue(
     sig: &SignatureInfo,
     signer: Option<&SignerTrust>,
@@ -1038,9 +855,6 @@ fn signer_issue(
     Some(SignerIssue::ExpiredLeaf)
 }
 
-/// The certificates whose validity periods are checked: the full chain,
-/// without a configured anchor at its top. A leaf is always checked, even
-/// when it is itself the anchor (a pinned signer).
 fn periods<'c>(chain: &ChainReport, certs: &[&'c CertSummary]) -> Vec<&'c CertSummary> {
     let take = if chain.full_chain.anchored && certs.len() > 1 {
         certs.len().saturating_sub(1)
@@ -1060,7 +874,7 @@ fn now_state(checked: &[&CertSummary], now: i64) -> TimeValidity {
     }
 }
 
-/// The code for a signature that is not [`SignatureStatus::Valid`].
+/// Maps a non-valid [`SignatureStatus`] to its [`VerificationError`].
 #[must_use]
 pub fn status_error(status: &SignatureStatus) -> Option<VerificationError> {
     Some(match status {
@@ -1086,8 +900,6 @@ pub fn status_error(status: &SignatureStatus) -> Option<VerificationError> {
             | Unsupported::RsaKeySize(_),
         ) => VerificationError::UnsupportedKeyAlgorithm,
         SignatureStatus::Malformed(_) => VerificationError::MalformedSignature,
-        // A bad signature value, and anything else that could not be
-        // verified.
         _ => VerificationError::Generic,
     })
 }

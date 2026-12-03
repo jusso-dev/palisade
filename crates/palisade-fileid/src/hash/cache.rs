@@ -1,48 +1,4 @@
-//! The hash cache (#46): digests reused while a file is unchanged.
-//!
-//! An agent must not rehash a file at every launch. [`HashCache`] keeps the
-//! digests of each file under its [`FileKey`], and gives them back only
-//! while the file's current key is the same. Any change to a key component
-//! is a miss, and the stale entry is dropped.
-//!
-//! # What is cached
-//!
-//! A [`CacheValue`] holds the results by computation tier, each with its own
-//! version: the flat hashes ([`FlatTier`]) and the Authenticode image digests
-//! ([`ImageTier`]). When this library changes how a tier is computed, its
-//! version constant ([`FLAT_TIER_VERSION`], [`IMAGE_TIER_VERSION`]) goes up,
-//! and cached tiers of an older version are ignored: only the affected tier
-//! is recomputed. The value also records the library version that computed
-//! it, the file-type classifier version (#44) and when it was computed.
-//!
-//! # Memory bounds
-//!
-//! The cache is an LRU bounded by entries and by bytes ([`CacheConfig`];
-//! defaults 1,000,000 entries and 256 MiB). Inserting past either bound
-//! evicts the least recently used entries first.
-//!
-//! # Persisted records and tampering
-//!
-//! The agent persists the cache in its local store (#61, ADR 0007). Records
-//! leave memory only through [`HashCache::export`] and come back only
-//! through [`HashCache::import`], as [`CacheRecord`]s encoded with
-//! [`CacheRecord::encode`]. Each carries an HMAC-SHA-256 tag (ADR 0008) over
-//! every byte, keyed with an agent-held [`MacKey`] (#18). A record whose tag
-//! does not verify is discarded and counted as a tamper event
-//! ([`super::HashMetricsSnapshot::tamper_events`]); the file is simply hashed
-//! again, so a tampered store can never turn a deny into an allow. The key
-//! inside the record is covered by the tag, so a valid record cannot be
-//! moved onto another file, and an old record for the same file carries an
-//! old change stamp, so it misses.
-//!
-//! # Verify-on-launch
-//!
-//! [`HashVerifyMode`] is the policy setting that says when a cached digest
-//! may be used at execution time. [`hash_through`] puts it all together: it
-//! stamps the file, uses the cache when allowed, otherwise hashes, checks
-//! the file did not change while it was read (retrying up to
-//! [`MAX_UNSTABLE_RETRIES`] times, then [`Through::Unstable`]), and caches
-//! the result.
+//! Bounded LRU hash cache with HMAC-authenticated persistence and verify-on-launch (#46).
 
 #![forbid(unsafe_code)]
 
@@ -57,61 +13,53 @@ use super::stamp::{FileKey, FileStamp, FileTime};
 use super::{Digest, FlatHashes, HashAlgorithm};
 use crate::fsctx::LocationClass;
 
-/// The version of the flat-hash tier. Raised when the flat hashes are
-/// computed differently, which invalidates every cached flat tier.
+/// Version of the flat-hash tier; bumped to invalidate stale cached flat digests.
 pub const FLAT_TIER_VERSION: u32 = 1;
-/// The version of the Authenticode image-digest tier.
+/// Version of the Authenticode image-digest tier.
 pub const IMAGE_TIER_VERSION: u32 = 1;
-/// This library's version, recorded with every value.
+/// Crate version recorded alongside cached values.
 pub const FILEID_LIB_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default [`CacheConfig::max_entries`].
 pub const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
-/// Default [`CacheConfig::max_bytes`]: 256 MiB.
+/// Default [`CacheConfig::max_bytes`] (256 MiB).
 pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
-/// How many times [`hash_through`] rehashes a file that changed while it was
-/// read, before it gives up with [`Through::Unstable`].
+/// Maximum rehash retries in [`hash_through`] before returning [`Through::Unstable`].
 pub const MAX_UNSTABLE_RETRIES: u32 = 3;
 
-/// The longest path a record may hold, in bytes (32,767 UTF-16 units, at
-/// most three UTF-8 bytes each).
 const MAX_RECORD_PATH: usize = 32_767 * 3;
-/// Record magic and format version.
 const RECORD_MAGIC: &[u8; 4] = b"PHC1";
 const RECORD_FORMAT: u8 = 1;
-/// Fixed per-entry overhead counted against [`CacheConfig::max_bytes`].
 const ENTRY_OVERHEAD: usize = 96;
 
-/// The flat hashes of a file, as cached.
+/// Cached flat hashes for one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlatTier {
-    /// The tier version that computed them ([`FLAT_TIER_VERSION`]).
+    /// Tier version ([`FLAT_TIER_VERSION`]).
     pub version: u32,
-    /// The digests.
+    /// Computed flat hashes.
     pub hashes: FlatHashes,
 }
 
-/// The Authenticode image digests of a PE file, as cached (#47).
+/// Cached Authenticode image digests for a PE file (#47).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageTier {
-    /// The tier version that computed them ([`IMAGE_TIER_VERSION`]).
+    /// Tier version ([`IMAGE_TIER_VERSION`]).
     pub version: u32,
-    /// The image digests, in [`HashAlgorithm::ALL`] order.
+    /// Image digests in [`HashAlgorithm::ALL`] order.
     pub digests: Vec<Digest>,
-    /// Whether the image layout was Authenticode-conformant. When it was
-    /// not, the flat hash is the identity (#55).
+    /// Whether the PE image layout was Authenticode-conformant.
     pub conformant: bool,
 }
 
 impl ImageTier {
-    /// The image digest for `alg`, if computed.
+    /// Returns the image digest for `alg`, if present.
     #[must_use]
     pub fn get(&self, alg: HashAlgorithm) -> Option<&Digest> {
         self.digests.iter().find(|d| d.algorithm() == alg)
     }
 
-    /// The tier for the Authenticode `hashes` of an image, at the current
-    /// tier version.
+    /// Builds a current-version tier from [`crate::authenticode::AuthenticodeHashes`].
     #[must_use]
     pub fn from_authenticode(hashes: &crate::authenticode::AuthenticodeHashes) -> Self {
         Self {
@@ -122,24 +70,23 @@ impl ImageTier {
     }
 }
 
-/// What the cache holds for one file.
+/// Tiered cached value for one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheValue {
-    /// The flat hashes, if computed.
+    /// Cached flat-hash tier, if computed.
     pub flat: Option<FlatTier>,
-    /// The Authenticode image digests, if the file is a PE image and they
-    /// were computed.
+    /// Cached Authenticode image-digest tier, if computed.
     pub image: Option<ImageTier>,
-    /// The library version that computed the value ([`FILEID_LIB_VERSION`]).
+    /// Library version that produced this value ([`FILEID_LIB_VERSION`]).
     pub fileid_lib_version: String,
-    /// The file-type classifier version (#44) in force when it was computed.
+    /// File-type classifier version active at computation time.
     pub classifier_version: u32,
-    /// When it was computed.
+    /// Timestamp when computed.
     pub computed_at: FileTime,
 }
 
 impl CacheValue {
-    /// A value holding only flat hashes, at the current tier version.
+    /// Creates a current-version value holding only flat hashes.
     #[must_use]
     pub fn from_flat(hashes: FlatHashes, classifier_version: u32, computed_at: FileTime) -> Self {
         Self {
@@ -154,7 +101,7 @@ impl CacheValue {
         }
     }
 
-    /// The value with every tier of an older version removed.
+    /// Strips any tiers whose version differs from the current constants.
     #[must_use]
     pub fn current(mut self) -> Self {
         self.flat = self.flat.filter(|t| t.version == FLAT_TIER_VERSION);
@@ -162,7 +109,7 @@ impl CacheValue {
         self
     }
 
-    /// Whether no tier is left.
+    /// Returns whether no tiers remain.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.flat.is_none() && self.image.is_none()
@@ -180,13 +127,12 @@ impl CacheValue {
     }
 }
 
-/// The bounds of a [`HashCache`].
+/// Capacity bounds for a [`HashCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheConfig {
-    /// The most entries kept. At least 1.
+    /// Maximum entry count (at least 1).
     pub max_entries: usize,
-    /// The most bytes of entries kept, by the cache's own estimate of each
-    /// entry's size. At least one entry is always kept.
+    /// Maximum estimated byte footprint (at least one entry is always retained).
     pub max_bytes: usize,
 }
 
@@ -199,8 +145,6 @@ impl Default for CacheConfig {
     }
 }
 
-/// What identifies a file across versions: its file ID on a journalled
-/// volume, otherwise its path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Identity {
     File {
@@ -235,24 +179,20 @@ struct Entry {
     weight: usize,
 }
 
-/// Why a lookup missed.
+/// Reason a [`HashCache::get`] lookup missed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Miss {
-    /// Nothing is cached for the file.
+    /// No entry exists for the file.
     NotCached,
-    /// An entry was cached, but the file changed since (a key component
-    /// differs). The entry was dropped.
+    /// An entry existed but its key differed; the stale entry was dropped.
     Changed,
 }
 
-/// The cache. Not synchronised: share it behind a [`Mutex`], as
-/// [`hash_through`] expects.
+/// Unsynchronised bounded LRU cache of file hashes (wrap in [`Mutex`] for sharing).
 #[derive(Debug)]
 pub struct HashCache {
     config: CacheConfig,
     entries: HashMap<Identity, Entry>,
-    /// Recency order: tick to identity. The smallest tick is the least
-    /// recently used.
     order: BTreeMap<u64, Identity>,
     tick: u64,
     bytes: usize,
@@ -260,7 +200,7 @@ pub struct HashCache {
 }
 
 impl HashCache {
-    /// An empty cache with these bounds (each raised to at least 1).
+    /// Creates an empty cache with bounds clamped to at least 1.
     #[must_use]
     pub fn new(config: CacheConfig) -> Self {
         Self {
@@ -276,37 +216,31 @@ impl HashCache {
         }
     }
 
-    /// The counters this cache updates.
+    /// Counters updated by this cache.
     #[must_use]
     pub const fn metrics(&self) -> &HashMetrics {
         &self.metrics
     }
 
-    /// The number of entries.
+    /// Number of cached entries.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Whether the cache is empty.
+    /// Returns whether the cache holds no entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// The bytes used, by the cache's estimate.
+    /// Estimated bytes currently held in the cache.
     #[must_use]
     pub const fn bytes(&self) -> usize {
         self.bytes
     }
 
-    /// The value cached for the file whose current key is `key`, if it is
-    /// still valid, and marks it recently used. `path` is where the file was
-    /// seen now (through a hard link, say); it is recorded as the entry's
-    /// latest path, and the byte bound is enforced again.
-    ///
-    /// A hit or miss is counted in [`Self::metrics`]. A miss for a changed
-    /// file drops the stale entry.
+    /// Looks up `key`, updating recency, optional latest `path`, and metrics.
     pub fn get(&mut self, key: &FileKey, path: Option<&str>) -> Result<&CacheValue, Miss> {
         let id = Identity::of(key);
         let Some(entry) = self.entries.get(&id) else {
@@ -331,7 +265,6 @@ impl HashCache {
             entry.path = Some(p.to_owned());
             entry.weight = entry.weight.saturating_sub(old).saturating_add(p.len());
             self.bytes = self.bytes.saturating_sub(old).saturating_add(p.len());
-            // The entry just used is the newest, so it is evicted last.
             self.enforce_bounds();
         }
         self.entries
@@ -340,9 +273,7 @@ impl HashCache {
             .ok_or(Miss::NotCached)
     }
 
-    /// The value cached for `key`, without counting a lookup or changing
-    /// recency: for comparing with a fresh hash when the cache is not
-    /// trusted to skip one ([`HashVerifyMode::must_recompute`]).
+    /// Non-mutating lookup for `key` (does not affect metrics or recency).
     #[must_use]
     pub fn peek(&self, key: &FileKey) -> Option<&CacheValue> {
         self.entries
@@ -351,16 +282,13 @@ impl HashCache {
             .map(|e| &e.value)
     }
 
-    /// The latest path recorded for the file `key` identifies (whatever its
-    /// change stamp), if it is cached.
+    /// Latest path recorded for the file identified by `key`, if cached.
     #[must_use]
     pub fn path_of(&self, key: &FileKey) -> Option<&str> {
         self.entries.get(&Identity::of(key))?.path.as_deref()
     }
 
-    /// Caches `value` for the file whose current key is `key`, replacing any
-    /// entry for the same file. Tiers of an older version are not stored;
-    /// if no tier is left, the old entry is still dropped.
+    /// Inserts or replaces the entry for `key`, discarding outdated tiers.
     pub fn insert(&mut self, key: FileKey, path: Option<String>, value: CacheValue) {
         let id = Identity::of(&key);
         self.remove(&id);
@@ -388,10 +316,7 @@ impl HashCache {
         self.enforce_bounds();
     }
 
-    /// The key cached for the file with this ID, if any: for the change
-    /// journal consumer (#60), which knows a file only by its ID and needs
-    /// the cached key (and so its USN) to decide what a journal record
-    /// means for it.
+    /// Cached [`FileKey`] for a journalled file ID, if present.
     #[must_use]
     pub fn key_of(&self, volume_serial: u64, file_id: [u8; 16]) -> Option<&FileKey> {
         self.entries
@@ -402,41 +327,17 @@ impl HashCache {
             .map(|e| &e.key)
     }
 
-    /// For the change journal consumer (#60): every journal record for the
-    /// file after its cached USN, up to `new`'s, is a rename and nothing
-    /// else, so its key is now `new` and its path `new_path`. The entry is
-    /// carried over.
-    ///
-    /// The consumer must have checked that: find the cached key with
-    /// [`Self::key_of`], and read the journal from its USN. Only a strong
-    /// entry can be rekeyed, and only to a strong key for the same file
-    /// (volume and file ID) with the same journal, last-write time and
-    /// size, and a **later** USN. Anything else could let a stale entry
-    /// describe changed content, so the file's entry is dropped instead.
-    /// Returns whether it was kept.
+    /// Carries over a strong entry across a pure rename (`new` must share file/journal/mtime/size with a greater USN).
     pub fn rekey_after_rename(&mut self, new: FileKey, new_path: Option<String>) -> bool {
         let id = Identity::of(&new);
-        let carried = match (self.entries.get(&id).map(|e| &e.key), &new) {
+        let carried = matches!(
+            (self.entries.get(&id).map(|e| &e.key), &new),
             (
-                Some(FileKey::Strong {
-                    usn_journal_id: j1,
-                    usn: u1,
-                    last_write: w1,
-                    size: s1,
-                    ..
-                }),
-                FileKey::Strong {
-                    usn_journal_id: j2,
-                    usn: u2,
-                    last_write: w2,
-                    size: s2,
-                    ..
-                },
-            ) => j1 == j2 && u1 < u2 && w1 == w2 && s1 == s2,
-            _ => false,
-        };
-        let value = self.entries.get(&id).map(|e| e.value.clone());
-        match value {
+                Some(FileKey::Strong { usn_journal_id: j1, usn: u1, last_write: w1, size: s1, .. }),
+                FileKey::Strong { usn_journal_id: j2, usn: u2, last_write: w2, size: s2, .. },
+            ) if j1 == j2 && u1 < u2 && w1 == w2 && s1 == s2
+        );
+        match self.entries.get(&id).map(|e| e.value.clone()) {
             Some(value) if carried => {
                 self.insert(new, new_path, value);
                 true
@@ -462,9 +363,7 @@ impl HashCache {
         }
     }
 
-    /// Drops the entry for the file with this ID, if any: for the change
-    /// journal consumer (#60), which evicts as soon as it sees a change.
-    /// Returns whether one was dropped.
+    /// Evicts the strong-key entry for `(volume_serial, file_id)`, returning whether one existed.
     pub fn evict_file(&mut self, volume_serial: u64, file_id: [u8; 16]) -> bool {
         self.remove(&Identity::File {
             volume_serial,
@@ -472,21 +371,19 @@ impl HashCache {
         })
     }
 
-    /// Drops the weak-key entry for this path, if any. `path` must be the
-    /// same normalised match key as in [`FileKey::Weak`]: the lookup is an
-    /// exact string match.
+    /// Evicts the weak-key entry for the exact normalised `path`, returning whether one existed.
     pub fn evict_path(&mut self, path: &str) -> bool {
         self.remove(&Identity::Path(path.to_owned()))
     }
 
-    /// Drops every entry.
+    /// Removes all cached entries.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
         self.bytes = 0;
     }
 
-    /// Every entry, least recently used first, as records to persist.
+    /// Exports all entries in LRU-first order for persistence.
     #[must_use]
     pub fn export(&self) -> Vec<CacheRecord> {
         self.order
@@ -500,9 +397,7 @@ impl HashCache {
             .collect()
     }
 
-    /// Decodes a persisted record and caches it. A record that fails its
-    /// MAC is not cached and is counted as a tamper event; one that is
-    /// malformed is not cached either.
+    /// Verifies and imports a persisted record, counting MAC failures as tamper events.
     pub fn import(&mut self, bytes: &[u8], mac_key: &MacKey) -> Result<(), RecordError> {
         match CacheRecord::decode(bytes, mac_key) {
             Ok(record) => {
@@ -541,53 +436,47 @@ impl Default for HashCache {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Records.
-
-/// One cache entry as it is persisted.
+/// Persisted representation of one cache entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheRecord {
-    /// The file's key when the value was computed.
+    /// File key at computation time.
     pub key: FileKey,
-    /// The latest path the file was seen at.
+    /// Latest observed path.
     pub path: Option<String>,
-    /// The cached value.
+    /// Cached value.
     pub value: CacheValue,
 }
 
-/// Why a persisted record was rejected.
+/// Error returned when decoding a persisted [`CacheRecord`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RecordError {
-    /// The MAC does not verify: the record was changed or made without the
-    /// agent's key. A tamper event.
+    /// HMAC tag verification failed (tamper event).
     BadMac,
-    /// The MAC verifies but the record does not decode (a record from a
-    /// newer format, or a bug). It is ignored.
+    /// Authenticated payload failed structural decoding.
     Malformed,
 }
 
-impl fmt::Display for RecordError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::BadMac => "hash cache record failed its MAC check",
-            Self::Malformed => "hash cache record is malformed",
-        })
-    }
-}
-
-impl std::error::Error for RecordError {}
+crate::impl_display_error!(RecordError => {
+    Self::BadMac => "hash cache record failed its MAC check";
+    Self::Malformed => "hash cache record is malformed";
+});
 
 impl CacheRecord {
-    /// The record's bytes: a versioned encoding of every field, then an
-    /// HMAC-SHA-256 tag over all of it.
+    /// Encodes the record with a trailing HMAC-SHA-256 tag.
     #[must_use]
     pub fn encode(&self, mac_key: &MacKey) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(RECORD_MAGIC);
         out.push(RECORD_FORMAT);
         self.key.encode(&mut out);
-        put_opt_str(&mut out, self.path.as_deref());
+        match self.path.as_deref() {
+            None => out.push(0),
+            Some(s) => {
+                out.push(1);
+                put_str(&mut out, s);
+            }
+        }
         put_str(&mut out, &self.value.fileid_lib_version);
         out.extend_from_slice(&self.value.classifier_version.to_le_bytes());
         out.extend_from_slice(&self.value.computed_at.0.to_le_bytes());
@@ -615,8 +504,7 @@ impl CacheRecord {
         out
     }
 
-    /// Checks the MAC, then decodes. The MAC is checked first, over the
-    /// whole record, so unauthenticated bytes are never parsed into a value.
+    /// Verifies the HMAC tag before decoding the record payload.
     pub fn decode(bytes: &[u8], mac_key: &MacKey) -> Result<Self, RecordError> {
         let split = bytes
             .len()
@@ -631,19 +519,8 @@ impl CacheRecord {
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
-    let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
-    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(s.len()).unwrap_or(u32::MAX).to_le_bytes());
     out.extend_from_slice(s.as_bytes());
-}
-
-fn put_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
-    match s {
-        None => out.push(0),
-        Some(s) => {
-            out.push(1);
-            put_str(out, s);
-        }
-    }
 }
 
 fn alg_code(alg: HashAlgorithm) -> u8 {
@@ -656,26 +533,14 @@ fn alg_code(alg: HashAlgorithm) -> u8 {
     }
 }
 
-fn alg_from_code(code: u8) -> Option<HashAlgorithm> {
-    HashAlgorithm::ALL
-        .into_iter()
-        .find(|a| alg_code(*a) == code)
-}
-
-fn put_digest(out: &mut Vec<u8>, d: &Digest) {
-    out.push(alg_code(d.algorithm()));
-    out.extend_from_slice(d.as_bytes());
-}
-
 fn put_digests(out: &mut Vec<u8>, digests: &[Digest]) {
-    // At most one per algorithm, so at most five.
     out.push(u8::try_from(digests.len()).unwrap_or(u8::MAX));
     for d in digests {
-        put_digest(out, d);
+        out.push(alg_code(d.algorithm()));
+        out.extend_from_slice(d.as_bytes());
     }
 }
 
-/// A bounds-checked reader over a record body.
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -695,11 +560,9 @@ impl<'a> Reader<'a> {
     fn u8(&mut self) -> Option<u8> {
         self.array::<1>().map(|[b]| b)
     }
-
     fn u32(&mut self) -> Option<u32> {
         self.array().map(u32::from_le_bytes)
     }
-
     fn u64(&mut self) -> Option<u64> {
         self.array().map(u64::from_le_bytes)
     }
@@ -714,15 +577,9 @@ impl<'a> Reader<'a> {
 
     fn string(&mut self, max: usize) -> Option<String> {
         let len = usize::try_from(self.u32()?).ok()?;
-        if len > max {
-            return None;
-        }
-        String::from_utf8(self.take(len)?.to_vec()).ok()
-    }
-
-    fn digest(&mut self) -> Option<Digest> {
-        let alg = alg_from_code(self.u8()?)?;
-        Digest::new(alg, self.take(alg.digest_len())?).ok()
+        (len <= max)
+            .then(|| String::from_utf8(self.take(len)?.to_vec()).ok())
+            .flatten()
     }
 
     fn digests(&mut self) -> Option<Vec<Digest>> {
@@ -732,12 +589,12 @@ impl<'a> Reader<'a> {
         }
         let mut out: Vec<Digest> = Vec::with_capacity(n);
         for _ in 0..n {
-            let d = self.digest()?;
-            // Strictly in `HashAlgorithm::ALL` order: one per algorithm.
-            if out
-                .last()
-                .is_some_and(|p| alg_code(p.algorithm()) >= alg_code(d.algorithm()))
-            {
+            let code = self.u8()?;
+            let alg = HashAlgorithm::ALL
+                .into_iter()
+                .find(|a| alg_code(*a) == code)?;
+            let d = Digest::new(alg, self.take(alg.digest_len())?).ok()?;
+            if out.last().is_some_and(|p| alg_code(p.algorithm()) >= code) {
                 return None;
             }
             out.push(d);
@@ -765,9 +622,8 @@ fn decode_body(body: &[u8]) -> Option<CacheRecord> {
             if len > MAX_RECORD_PATH {
                 return None;
             }
-            let path = String::from_utf8(r.take(len)?.to_vec()).ok()?;
             FileKey::Weak {
-                path,
+                path: String::from_utf8(r.take(len)?.to_vec()).ok()?,
                 size: r.u64()?,
                 last_write: FileTime(r.u64()?),
                 creation: FileTime(r.u64()?),
@@ -784,16 +640,12 @@ fn decode_body(body: &[u8]) -> Option<CacheRecord> {
     let classifier_version = r.u32()?;
     let computed_at = FileTime(r.u64()?);
     let flat = if r.flag()? {
-        let version = r.u32()?;
-        let size = r.u64()?;
-        let empty = r.flag()?;
-        let digests = r.digests()?;
         Some(FlatTier {
-            version,
+            version: r.u32()?,
             hashes: FlatHashes {
-                size,
-                empty,
-                digests,
+                size: r.u64()?,
+                empty: r.flag()?,
+                digests: r.digests()?,
             },
         })
     } else {
@@ -808,10 +660,7 @@ fn decode_body(body: &[u8]) -> Option<CacheRecord> {
     } else {
         None
     };
-    if !r.0.is_empty() {
-        return None;
-    }
-    Some(CacheRecord {
+    r.0.is_empty().then_some(CacheRecord {
         key,
         path,
         value: CacheValue {
@@ -824,42 +673,29 @@ fn decode_body(body: &[u8]) -> Option<CacheRecord> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Verify-on-launch.
-
-/// When a cached digest may be used at execution time (`hash_verify_mode`,
-/// a policy setting).
+/// Policy setting controlling whether cached digests may be reused on launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HashVerifyMode {
-    /// Trust the cache whenever the file's key matches. The default.
+    /// Trust cached entries whenever the file key matches (default).
     #[default]
     Cached,
-    /// Always rehash at execution, and compare with the cached value.
+    /// Always rehash on launch and compare against the cached value.
     Recompute,
-    /// Rehash files in locations a standard user can change, and on
-    /// removable media and network shares; trust the cache elsewhere.
+    /// Rehash files in untrusted/user-writable/non-fixed locations or with weak keys.
     RecomputeUntrustedLocations,
 }
 
-/// Where a file is, for [`HashVerifyMode::RecomputeUntrustedLocations`].
-/// Each part is optional; anything not known counts as untrusted.
+/// File location metadata for [`HashVerifyMode::RecomputeUntrustedLocations`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FileLocation {
-    /// The location class of the file's volume ([`crate::fsctx::VolumeInfo::location_class`]).
+    /// Volume location class.
     pub class: Option<LocationClass>,
-    /// Whether a non-administrator may write the file or a folder above it
-    /// ([`crate::fsctx::Writability`]).
+    /// Whether a non-administrator can write the file or an ancestor folder.
     pub user_writable: Option<bool>,
 }
 
 impl HashVerifyMode {
-    /// Whether a file with this key and location must be rehashed rather
-    /// than taken from the cache.
-    ///
-    /// Under [`Self::RecomputeUntrustedLocations`] a file is trusted only
-    /// when it is on a fixed local disk, known not to be user-writable, and
-    /// has a strong key: a weak key's timestamps can be restored by whoever
-    /// can write the file. Missing information means rehash.
+    /// Returns whether `key` at `location` must be rehashed instead of served from cache.
     #[must_use]
     pub fn must_recompute(self, key: &FileKey, location: &FileLocation) -> bool {
         match self {
@@ -876,49 +712,41 @@ impl HashVerifyMode {
     }
 }
 
-/// Where the value [`hash_through`] returned came from.
+/// Origin of a value returned by [`hash_through`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueSource {
-    /// The cache, without reading the file.
+    /// Returned from cache without reading the file.
     Cache,
-    /// A fresh hash.
+    /// Freshly computed by reading the file.
     Computed,
 }
 
-/// The result of [`hash_through`].
+/// Outcome of [`hash_through`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Through {
-    /// The file's value.
+    /// Stable value obtained from cache or freshly hashed.
     Done {
-        /// The value.
+        /// Resulting cache value.
         value: CacheValue,
-        /// Where it came from.
+        /// Whether it came from cache or fresh computation.
         source: ValueSource,
-        /// Under [`HashVerifyMode::Recompute`], or a rehash because of the
-        /// location: a cached value existed for the same key as the fresh
-        /// hash, both have a flat SHA-256, and they differ. The file changed without its
-        /// key changing (a weak key's timestamps restored, or a stale or
-        /// tampered entry). The fresh value replaces it; report the event.
+        /// True when a recomputed SHA-256 differed from a cached value with the same key.
         cache_disagreed: bool,
     },
-    /// The file kept changing while it was being hashed, on every attempt,
-    /// or the bytes hashed did not match the size its key records
-    /// (`HashStatus::Unstable` in #46). Nothing was cached, and any entry
-    /// for the file was dropped.
+    /// File kept changing across retries or hashed size mismatched key size.
     Unstable {
-        /// Hashing attempts made: 1 plus [`MAX_UNSTABLE_RETRIES`] when the
-        /// file kept changing, fewer when a size mismatch stopped it early.
+        /// Number of hashing attempts made.
         attempts: u32,
     },
 }
 
-/// Why [`hash_through`] failed.
+/// Error returned by [`hash_through`].
 #[derive(Debug)]
 pub enum ThroughError<S, H> {
-    /// Opening the file or reading its stamp failed.
+    /// Opening, rewinding, or stamping the file failed.
     Stamp(S),
-    /// Hashing failed.
+    /// Computing the file's hash failed.
     Hash(H),
 }
 
@@ -936,31 +764,7 @@ impl<S: fmt::Debug + fmt::Display, H: fmt::Debug + fmt::Display> std::error::Err
 {
 }
 
-/// Gets the value for the file at `path` from `cache`, or computes it.
-///
-/// 1. The file is opened once ([`FileStamp::open`]). Everything after uses
-///    that handle, so a link or junction swapped mid-way cannot pair one
-///    file's key with another file's content.
-/// 2. The handle is stamped. If `mode` allows ([`HashVerifyMode::must_recompute`])
-///    and the cache has a valid value for that key, it is returned and the
-///    file is not read.
-/// 3. Otherwise the handle is rewound ([`FileStamp::rewind`]), `compute`
-///    hashes it from its first byte, and the handle is stamped again.
-///    `compute` may be called more than once on the same handle. If the two stamps differ, the file changed while it was read:
-///    the hash is thrown away and retried, up to [`MAX_UNSTABLE_RETRIES`]
-///    times. Then the result is [`Through::Unstable`], and any entry for the
-///    file is dropped.
-/// 4. A value whose flat hashes cover a different size than the key
-///    records is never cached; it is [`Through::Unstable`] too.
-/// 5. A stable value is cached and returned.
-///
-/// Under a recompute mode the cache is consulted without counting a lookup
-/// ([`HashCache::peek`]), and only to set `cache_disagreed`. That compares
-/// the flat SHA-256 of an entry for the **same** key as the fresh hash, and
-/// only when both have one.
-///
-/// The lock is held only to look up and to insert, never while hashing.
-/// The time spent hashing and the bytes hashed are added to the metrics.
+/// Serves a file's cached value or computes, validates stability, and caches it using one handle.
 pub fn hash_through<S, H, F>(
     cache: &Mutex<HashCache>,
     stamps: &S,
@@ -992,7 +796,6 @@ where
     let mut attempts = 0;
     loop {
         attempts += 1;
-        // Each attempt reads the whole file from its first byte.
         stamps.rewind(&file).map_err(ThroughError::Stamp)?;
         let started = Instant::now();
         let value = compute(&file).map_err(ThroughError::Hash)?;
@@ -1002,8 +805,7 @@ where
         lock(cache)
             .metrics
             .record_hash(hashed.unwrap_or(0), elapsed);
-        let size_matches = hashed.is_none_or(|n| n == after.size());
-        if after == key && size_matches {
+        if after == key && hashed.is_none_or(|n| n == after.size()) {
             let mut guard = lock(cache);
             let cache_disagreed = guard
                 .peek(&key)
@@ -1020,7 +822,6 @@ where
         if attempts > MAX_UNSTABLE_RETRIES || after == key {
             let mut guard = lock(cache);
             guard.metrics.record_unstable();
-            // Neither key can be trusted any more.
             guard.remove(&Identity::of(&key));
             guard.remove(&Identity::of(&after));
             return Ok(Through::Unstable { attempts });
@@ -1029,9 +830,6 @@ where
     }
 }
 
-/// Locks the cache, recovering it if a thread panicked while holding it:
-/// the cache holds only recomputable data, and every operation leaves it
-/// consistent.
 fn lock(cache: &Mutex<HashCache>) -> std::sync::MutexGuard<'_, HashCache> {
     cache
         .lock()

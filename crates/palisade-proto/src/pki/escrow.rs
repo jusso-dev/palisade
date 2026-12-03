@@ -1,18 +1,4 @@
-//! Forward-secret P-384 ECDH + HKDF-SHA384 + AES-256-GCM escrow for
-//! device-generated offline daily-code secrets at enrolment (#222, #223).
-//!
-//! At enrolment, the server generates a single-use ephemeral P-384 keypair
-//! ([`EscrowSession`]) and publishes its public point and random 16-byte key
-//! identifier ([`EscrowOffer`]). The device generates its 256-bit
-//! [`DeviceSecret`], runs ECDH P-384 with
-//! the server's offered point, derives an AES-256-GCM wrapping key via
-//! HKDF-SHA384 bound to both public points, the key identifier, and the
-//! device's SPKI SHA-256, and sends the sealed envelope ([`EscrowSealed`])
-//! inside its signed enrolment request.
-//!
-//! Binding `device_spki_sha256` into both the HKDF info and the AES-GCM AAD
-//! ensures a captured ciphertext cannot be transplanted to another device key
-//! or enrolment request.
+//! Forward-secret P-384 ECDH + HKDF-SHA384 + AES-256-GCM escrow for device-generated offline daily-code secrets (#222, #223).
 
 #![forbid(unsafe_code)]
 
@@ -42,23 +28,15 @@ pub enum EscrowError {
     Crypto(&'static str),
     /// Public point, key ID, or ciphertext failed length/format checks.
     Malformed(&'static str),
-    /// AEAD authentication failed (wrong key, wrong device binding, or tampering).
+    /// AEAD authentication failed.
     Authentication,
 }
 
-impl fmt::Display for EscrowError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Crypto(msg) => write!(f, "escrow cryptographic failure: {msg}"),
-            Self::Malformed(msg) => write!(f, "malformed escrow payload: {msg}"),
-            Self::Authentication => {
-                f.write_str("escrowed device secret did not authenticate for this device")
-            }
-        }
-    }
-}
-
-impl std::error::Error for EscrowError {}
+crate::impl_display_error!(EscrowError {
+    Self::Crypto(msg) => "escrow cryptographic failure: {msg}",
+    Self::Malformed(msg) => "malformed escrow payload: {msg}",
+    Self::Authentication => "escrowed device secret did not authenticate for this device",
+});
 
 /// Server-side single-use P-384 ECDH escrow session.
 pub struct EscrowSession {
@@ -102,17 +80,30 @@ fn build_aad(key_id: &[u8; KEY_ID_LEN], device_spki_sha256: &Sha256Hex) -> Vec<u
     aad
 }
 
+fn derive_aead(
+    kp: EcdhP384Ephemeral,
+    peer_pub: &[u8; P384_POINT_LEN],
+    key_id: &[u8; KEY_ID_LEN],
+    eph_pub: &[u8; P384_POINT_LEN],
+    srv_pub: &[u8; P384_POINT_LEN],
+    device_spki_sha256: &Sha256Hex,
+) -> Result<AeadKey, EscrowError> {
+    let info: [&[u8]; 4] = [key_id, eph_pub, srv_pub, device_spki_sha256.as_bytes()];
+    let kek = kp
+        .agree_and_derive_aes256(peer_pub, HKDF_SALT, &info)
+        .map_err(|e| EscrowError::Crypto(e.0))?;
+    AeadKey::new(&kek).map_err(|e| EscrowError::Crypto(e.0))
+}
+
 impl EscrowSession {
     /// Creates a fresh single-use server escrow session.
-    ///
-    /// # Errors
-    ///
-    /// [`EscrowError::Crypto`] if the CSPRNG or P-384 key generation fails.
     pub fn generate() -> Result<Self, EscrowError> {
         let mut key_id = [0u8; KEY_ID_LEN];
         crypto::random(&mut key_id).map_err(|e| EscrowError::Crypto(e.0))?;
-        let keypair = EcdhP384Ephemeral::generate().map_err(|e| EscrowError::Crypto(e.0))?;
-        Ok(Self { key_id, keypair })
+        Ok(Self {
+            key_id,
+            keypair: EcdhP384Ephemeral::generate().map_err(|e| EscrowError::Crypto(e.0))?,
+        })
     }
 
     /// Public offer sent to the enrolling device.
@@ -124,13 +115,7 @@ impl EscrowSession {
         }
     }
 
-    /// Consumes this single-use session to decrypt a device-generated secret,
-    /// verifying binding to `device_spki_sha256`.
-    ///
-    /// # Errors
-    ///
-    /// [`EscrowError::Malformed`] on key ID or length mismatch, or
-    /// [`EscrowError::Authentication`] if decryption fails.
+    /// Consumes this single-use session to decrypt a device-generated secret.
     pub fn open(
         self,
         device_spki_sha256: &Sha256Hex,
@@ -144,22 +129,21 @@ impl EscrowSession {
                 "unexpected escrow ciphertext length",
             ));
         }
-        let server_pub = *self.keypair.public_point();
-        let info: [&[u8]; 4] = [
+        let srv_pub = *self.keypair.public_point();
+        let aead = derive_aead(
+            self.keypair,
+            &sealed.ephemeral_point,
             &self.key_id,
             &sealed.ephemeral_point,
-            &server_pub,
-            device_spki_sha256.as_bytes(),
-        ];
-        let kek = self
-            .keypair
-            .agree_and_derive_aes256(&sealed.ephemeral_point, HKDF_SALT, &info)
-            .map_err(|e| EscrowError::Crypto(e.0))?;
-        let aead = AeadKey::new(&kek).map_err(|e| EscrowError::Crypto(e.0))?;
-        let aad = build_aad(&self.key_id, device_spki_sha256);
+            &srv_pub,
+            device_spki_sha256,
+        )?;
         let plain = Zeroizing::new(
-            aead.open(&aad, &sealed.ciphertext)
-                .ok_or(EscrowError::Authentication)?,
+            aead.open(
+                &build_aad(&self.key_id, device_spki_sha256),
+                &sealed.ciphertext,
+            )
+            .ok_or(EscrowError::Authentication)?,
         );
         let arr: [u8; DEVICE_SECRET_LEN] = plain
             .as_slice()
@@ -169,13 +153,7 @@ impl EscrowSession {
     }
 }
 
-/// Seals a device-generated [`DeviceSecret`] to the server's [`EscrowOffer`],
-/// cryptographically bound to `device_spki_sha256`.
-///
-/// # Errors
-///
-/// [`EscrowError::Malformed`] if `offer.public_point` is not an uncompressed
-/// P-384 point, or [`EscrowError::Crypto`] if key generation or sealing fails.
+/// Seals a device-generated [`DeviceSecret`] to the server's [`EscrowOffer`].
 pub fn seal_device_secret(
     offer: &EscrowOffer,
     device_spki_sha256: &Sha256Hex,
@@ -186,19 +164,19 @@ pub fn seal_device_secret(
     }
     let eph = EcdhP384Ephemeral::generate().map_err(|e| EscrowError::Crypto(e.0))?;
     let ephemeral_point = *eph.public_point();
-    let info: [&[u8]; 4] = [
+    let aead = derive_aead(
+        eph,
+        &offer.public_point,
         &offer.key_id,
         &ephemeral_point,
         &offer.public_point,
-        device_spki_sha256.as_bytes(),
-    ];
-    let kek = eph
-        .agree_and_derive_aes256(&offer.public_point, HKDF_SALT, &info)
-        .map_err(|e| EscrowError::Crypto(e.0))?;
-    let aead = AeadKey::new(&kek).map_err(|e| EscrowError::Crypto(e.0))?;
-    let aad = build_aad(&offer.key_id, device_spki_sha256);
+        device_spki_sha256,
+    )?;
     let ciphertext = aead
-        .seal(&aad, secret.as_bytes())
+        .seal(
+            &build_aad(&offer.key_id, device_spki_sha256),
+            secret.as_bytes(),
+        )
         .map_err(|e| EscrowError::Crypto(e.0))?;
     Ok(EscrowSealed {
         key_id: offer.key_id,
@@ -212,47 +190,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn escrow_round_trip_and_device_binding() {
+    fn escrow_round_trip_device_binding_and_tamper_rejection() {
         let session = EscrowSession::generate().unwrap();
-        let offer = session.offer();
-        let device_a = Sha256Hex::from_bytes([0x11; 32]);
-        let device_b = Sha256Hex::from_bytes([0x22; 32]);
+        let (device_a, device_b) = (
+            Sha256Hex::from_bytes([0x11; 32]),
+            Sha256Hex::from_bytes([0x22; 32]),
+        );
         let secret = DeviceSecret::generate().unwrap();
-
-        let sealed = seal_device_secret(&offer, &device_a, &secret).unwrap();
-        assert_eq!(sealed.ciphertext.len(), CIPHERTEXT_LEN);
-        assert_ne!(sealed.ciphertext.as_slice(), secret.as_bytes());
-
-        // Transplanting to another device key fails authentication.
-        let session_wrong_device = EscrowSession::generate().unwrap();
-        assert!(session_wrong_device.open(&device_b, &sealed).is_err());
-
-        // Correct session + device opens to the exact same 32-byte secret.
-        let opened = session.open(&device_a, &sealed).unwrap();
-        assert_eq!(opened.as_bytes(), secret.as_bytes());
-    }
-
-    #[test]
-    fn tampered_ciphertext_or_wrong_device_is_rejected() {
-        let session = EscrowSession::generate().unwrap();
-        let offer = session.offer();
-        let device_a = Sha256Hex::from_bytes([0xaa; 32]);
-        let device_b = Sha256Hex::from_bytes([0xbb; 32]);
-        let secret = DeviceSecret::generate().unwrap();
-        let sealed = seal_device_secret(&offer, &device_a, &secret).unwrap();
-
+        let sealed = seal_device_secret(&session.offer(), &device_a, &secret).unwrap();
+        assert!(
+            sealed.ciphertext.len() == CIPHERTEXT_LEN
+                && sealed.ciphertext.as_slice() != secret.as_bytes()
+        );
+        assert!(
+            EscrowSession::generate()
+                .unwrap()
+                .open(&device_b, &sealed)
+                .is_err()
+        );
         assert_eq!(
-            session.open(&device_b, &sealed).unwrap_err(),
+            session.open(&device_a, &sealed).unwrap().as_bytes(),
+            secret.as_bytes()
+        );
+
+        let s2 = EscrowSession::generate().unwrap();
+        let sealed2 = seal_device_secret(&s2.offer(), &device_a, &secret).unwrap();
+        assert_eq!(
+            s2.open(&device_b, &sealed2).unwrap_err(),
             EscrowError::Authentication
         );
 
-        let session2 = EscrowSession::generate().unwrap();
-        let mut bad = seal_device_secret(&session2.offer(), &device_a, &secret).unwrap();
+        let s3 = EscrowSession::generate().unwrap();
+        let mut bad = seal_device_secret(&s3.offer(), &device_a, &secret).unwrap();
         if let Some(first) = bad.ciphertext.first_mut() {
             *first ^= 0xff;
         }
         assert_eq!(
-            session2.open(&device_a, &bad).unwrap_err(),
+            s3.open(&device_a, &bad).unwrap_err(),
             EscrowError::Authentication
         );
     }

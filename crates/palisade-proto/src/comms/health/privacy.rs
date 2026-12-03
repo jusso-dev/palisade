@@ -1,7 +1,7 @@
 //! Shared diagnostic scrubbing for local snapshots and authenticated health reports.
+
 use palisade_policy::trace::privacy::Redactor;
 
-// Quoted values can contain escapes or end mid-value when a diagnostic is clipped.
 macro_rules! credential_pattern {
     ($prefix:literal) => {
         concat!(
@@ -13,34 +13,21 @@ macro_rules! credential_pattern {
 
 /// Built-in patterns for credentials in command lines.
 pub const DEFAULT_PATTERNS: &[&str] = &[
-    // `password=x`, `pwd: x`, `token=x`, `secret=x`, `apikey=x`, ...
     credential_pattern!(
         r"(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)\s*[=:]\s*"
     ),
-    // `-p x`, `/p x`, `--password x`, `-password x`, `/password:x`
     credential_pattern!(r"(?:^|\s)(?:-p|/p|--?password|/password)(?:\s+|:)"),
 ];
 
-/// The secret patterns removed from logs: the command-line defaults, plus
-/// credentials and tokens in headers and settings.
+/// The secret patterns removed from logs: the command-line defaults, plus credentials and tokens.
 pub const LOG_PATTERNS: &[&str] = &[
-    // A bare Palisade API token in a diagnostic from an older endpoint.
     r"pal_[a-z0-9]+_[a-z0-9]{8}_[a-z0-9]+",
-    // HTTP credentials.
     r"(?:bearer|basic)\s+[A-Za-z0-9+/=._~-]+",
-    // User information in a proxy or endpoint URL echoed by a component.
     r#"https?://[^\s/"'?#@]+@"#,
-    // Registration codes, break-glass stop/daily codes, enrolment tokens and other named secrets.
     credential_pattern!(
         r"(?:regcode|reg[_-]?code|registration[_ -]?code|(?:stop|daily|unlock)[_ -]?code|(?:enrol|enroll|enrolment|enrollment)[_ -]?token|authorization|cookie|private[_ -]?key)\s*[=:]\s*"
     ),
-    // A size-bounded diagnostic or a rotated log may end before the footer.
     r"-----BEGIN[^-\r\n]*PRIVATE KEY-----(?s:.*?)(?:-----END[^-\r\n]*PRIVATE KEY-----|\z)",
-    // The same names as quoted keys, as in JSON (`{"authToken":"x"}`,
-    // `"password": "x"`, `'apiKey': 'x'`, or `\"token\":\"x\"` escaped
-    // inside a JSON string), with any prefix or suffix on the name. A
-    // quoted value is removed up to its closing quote, or to the end of the
-    // line when it is cut off.
     concat!(
         r#"\\?["'][A-Za-z0-9_.-]*"#,
         r"(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|regcode|reg[_-]?code|registration[_-]?code|(?:stop|daily|unlock)[_-]?code|authorization|cookie|credentials?)",
@@ -50,10 +37,6 @@ pub const LOG_PATTERNS: &[&str] = &[
 ];
 
 /// The redactor for logs and other text that goes into a bundle.
-///
-/// # Errors
-///
-/// Diagnostics must stop if a built-in pattern fails to compile.
 pub fn redactor() -> Result<Redactor, String> {
     let mut patterns: Vec<&str> = DEFAULT_PATTERNS.to_vec();
     patterns.extend(LOG_PATTERNS);
@@ -69,102 +52,74 @@ pub fn health_redactor() -> std::io::Result<&'static Redactor> {
         .map_err(|_| std::io::Error::other("diagnostic redaction unavailable"))
 }
 
-/// The same privacy policy applies to check-ins and locally collected snapshots.
-pub fn redact_health_detail(redactor: &Redactor, d: &super::HealthDetail) -> super::HealthDetail {
-    use super::{HealthDetail, SubsystemHealth, clip};
-    use crate::events::BoundedVec;
-    let marker = || palisade_policy::trace::privacy::REDACTED;
-    let reasons = d
-        .degraded_reasons
-        .iter()
-        .filter_map(|t| scrub_text(redactor, t))
-        .collect();
-    let rows = d
-        .subsystems
-        .iter()
-        .filter_map(|row| {
-            Some(SubsystemHealth {
-                name: scrub_text(redactor, &row.name).or_else(|| clip(marker()))?,
-                status: row.status,
-                message: row.message.as_ref().and_then(|m| scrub_text(redactor, m)),
-                restarts: row.restarts,
-            })
-        })
-        .collect();
-    HealthDetail {
-        native_policies: d
-            .native_policies
-            .as_ref()
-            .map(|inventory| redact_native_inventory(redactor, inventory)),
-        state: d.state,
-        protection: d.protection,
-        // Never longer than the lists they come from.
-        degraded_reasons: BoundedVec::new(reasons).unwrap_or_default(),
-        subsystems: BoundedVec::new(rows).unwrap_or_default(),
-        selftest: d
-            .selftest
-            .as_ref()
-            .map(|summary| redact_selftest(redactor, summary)),
-    }
-}
-
-/// Scrubs free-text fields in a compact [`super::HealthDelta`] before sending
-/// or storing it.
-pub fn redact_health_delta(redactor: &Redactor, d: &super::HealthDelta) -> super::HealthDelta {
-    use super::{HealthDelta, NativePolicyPatch, SelftestPatch, SubsystemHealth, clip};
-    use crate::events::BoundedVec;
-    let marker = || palisade_policy::trace::privacy::REDACTED;
-    let degraded_reasons = d.degraded_reasons.as_ref().map(|list| {
-        BoundedVec::new(
-            list.iter()
-                .filter_map(|t| scrub_text(redactor, t))
-                .collect(),
-        )
-        .unwrap_or_default()
-    });
-    let subsystems_changed = BoundedVec::new(
-        d.subsystems_changed
-            .iter()
+fn redact_subsystems(
+    r: &Redactor,
+    rows: &[super::SubsystemHealth],
+) -> crate::events::BoundedVec<super::SubsystemHealth, { super::MAX_HEALTH_ITEMS }> {
+    let marker = palisade_policy::trace::privacy::REDACTED;
+    crate::events::BoundedVec::new(
+        rows.iter()
             .filter_map(|row| {
-                Some(SubsystemHealth {
-                    name: scrub_text(redactor, &row.name).or_else(|| clip(marker()))?,
+                Some(super::SubsystemHealth {
+                    name: scrub_text(r, &row.name).or_else(|| super::clip(marker))?,
                     status: row.status,
-                    message: row.message.as_ref().and_then(|m| scrub_text(redactor, m)),
+                    message: row.message.as_ref().and_then(|m| scrub_text(r, m)),
                     restarts: row.restarts,
                 })
             })
             .collect(),
     )
-    .unwrap_or_default();
-    let subsystems_removed = BoundedVec::new(
-        d.subsystems_removed
-            .iter()
-            .filter_map(|name| scrub_text(redactor, name))
-            .collect(),
-    )
-    .unwrap_or_default();
-    let native_policies = d.native_policies.as_ref().map(|patch| match patch {
-        NativePolicyPatch::Set { value } => NativePolicyPatch::Set {
-            value: redact_native_inventory(redactor, value),
-        },
-        NativePolicyPatch::Clear => NativePolicyPatch::Clear,
-    });
-    let selftest = d.selftest.as_ref().map(|patch| match patch {
-        SelftestPatch::Set { value } => SelftestPatch::Set {
-            value: redact_selftest(redactor, value),
-        },
-        SelftestPatch::Clear => SelftestPatch::Clear,
-    });
-    HealthDelta {
+    .unwrap_or_default()
+}
+
+fn redact_texts<const N: usize, const M: usize>(
+    r: &Redactor,
+    list: &[crate::events::Text<N>],
+) -> crate::events::BoundedVec<crate::events::Text<N>, M> {
+    crate::events::BoundedVec::new(list.iter().filter_map(|t| scrub_text(r, t)).collect())
+        .unwrap_or_default()
+}
+
+/// The same privacy policy applies to check-ins and locally collected snapshots.
+pub fn redact_health_detail(r: &Redactor, d: &super::HealthDetail) -> super::HealthDetail {
+    super::HealthDetail {
+        native_policies: d
+            .native_policies
+            .as_ref()
+            .map(|inv| redact_native_inventory(r, inv)),
+        state: d.state,
+        protection: d.protection,
+        degraded_reasons: redact_texts(r, d.degraded_reasons.as_slice()),
+        subsystems: redact_subsystems(r, d.subsystems.as_slice()),
+        selftest: d.selftest.as_ref().map(|s| redact_selftest(r, s)),
+    }
+}
+
+/// Scrubs free-text fields in a compact [`super::HealthDelta`] before sending or storing it.
+pub fn redact_health_delta(r: &Redactor, d: &super::HealthDelta) -> super::HealthDelta {
+    super::HealthDelta {
         base_version: d.base_version,
         version: d.version,
         state: d.state,
         protection: d.protection,
-        degraded_reasons,
-        subsystems_changed,
-        subsystems_removed,
-        native_policies,
-        selftest,
+        degraded_reasons: d
+            .degraded_reasons
+            .as_ref()
+            .map(|l| redact_texts(r, l.as_slice())),
+        subsystems_changed: redact_subsystems(r, d.subsystems_changed.as_slice()),
+        subsystems_removed: redact_texts(r, d.subsystems_removed.as_slice()),
+        native_policies: d.native_policies.as_ref().map(|p| match p {
+            super::NativePolicyPatch::Set { value } => super::NativePolicyPatch::Set {
+                value: redact_native_inventory(r, value),
+            },
+            super::NativePolicyPatch::Clear => super::NativePolicyPatch::Clear,
+        }),
+        selftest: d.selftest.as_ref().map(|p| match p {
+            super::SelftestPatch::Set { value } => super::SelftestPatch::Set {
+                value: redact_selftest(r, value),
+            },
+            super::SelftestPatch::Clear => super::SelftestPatch::Clear,
+        }),
     }
 }
 
@@ -175,67 +130,55 @@ fn scrub_text<const MAX: usize>(
     super::clip(&r.redact(t.as_str()))
 }
 
-// Friendly names and native tool errors are arbitrary OS text. A path
-// can contain a username or share name with no credential-shaped token.
 fn native_text<const MAX: usize>(
     r: &Redactor,
     t: &crate::events::Text<MAX>,
 ) -> Option<crate::events::Text<MAX>> {
     if t.as_str().contains(['\\', '/']) {
-        return super::clip(palisade_policy::trace::privacy::REDACTED);
+        super::clip(palisade_policy::trace::privacy::REDACTED)
+    } else {
+        scrub_text(r, t)
     }
-    scrub_text(r, t)
 }
 
 fn redact_native_inventory(
-    redactor: &Redactor,
-    inventory: &super::NativePolicyInventory,
+    r: &Redactor,
+    inv: &super::NativePolicyInventory,
 ) -> super::NativePolicyInventory {
-    use super::{NativePolicy, NativePolicyInventory};
-    use crate::events::BoundedVec;
-    NativePolicyInventory {
-        policies: BoundedVec::new(
-            inventory
-                .policies
+    super::NativePolicyInventory {
+        policies: crate::events::BoundedVec::new(
+            inv.policies
                 .iter()
-                .map(|policy| NativePolicy {
-                    name: policy.name.as_ref().and_then(|s| native_text(redactor, s)),
-                    ..policy.clone()
+                .map(|p| super::NativePolicy {
+                    name: p.name.as_ref().and_then(|s| native_text(r, s)),
+                    ..p.clone()
                 })
                 .collect(),
         )
         .unwrap_or_default(),
-        detail: inventory
-            .detail
-            .as_ref()
-            .and_then(|s| native_text(redactor, s)),
-        ..inventory.clone()
+        detail: inv.detail.as_ref().and_then(|s| native_text(r, s)),
+        ..inv.clone()
     }
 }
 
-fn redact_selftest(
-    redactor: &Redactor,
-    summary: &super::SelftestSummary,
-) -> super::SelftestSummary {
-    use super::{SelftestCheck, SelftestSummary, clip};
-    use crate::events::BoundedVec;
-    let marker = || palisade_policy::trace::privacy::REDACTED;
+fn redact_selftest(r: &Redactor, summary: &super::SelftestSummary) -> super::SelftestSummary {
+    let marker = palisade_policy::trace::privacy::REDACTED;
     let checks = summary
         .checks
         .iter()
         .filter_map(|c| {
-            Some(SelftestCheck {
-                name: scrub_text(redactor, &c.name).or_else(|| clip(marker()))?,
+            Some(super::SelftestCheck {
+                name: scrub_text(r, &c.name).or_else(|| super::clip(marker))?,
                 status: c.status,
-                message: c.message.as_ref().and_then(|m| scrub_text(redactor, m)),
+                message: c.message.as_ref().and_then(|m| scrub_text(r, m)),
                 duration_ms: c.duration_ms,
             })
         })
         .collect();
-    SelftestSummary {
+    super::SelftestSummary {
         ran_at: summary.ran_at,
         overall: summary.overall,
-        checks: BoundedVec::new(checks).unwrap_or_default(),
+        checks: crate::events::BoundedVec::new(checks).unwrap_or_default(),
     }
 }
 
@@ -247,20 +190,17 @@ mod tests {
     fn quoted_credentials_are_scrubbed_through_escapes_and_clipping() {
         let rules = health_redactor().unwrap();
         for prefix in ["password=", "--password ", "regcode: "] {
-            for value in [r#""one \"Sensitive tail""#, r#"'one \'Sensitive tail'"#] {
-                let text = format!("{prefix}{value} visible");
-                let safe = rules.redact(&text);
-                assert!(safe.ends_with(" visible"));
-                assert!(!safe.contains("Sensitive"));
+            for val in [r#""one \"Sensitive tail""#, r#"'one \'Sensitive tail'"#] {
+                let safe = rules.redact(&format!("{prefix}{val} visible"));
+                assert!(safe.ends_with(" visible") && !safe.contains("Sensitive"));
             }
-            for value in [
+            for val in [
                 r#""one \"Sensitive tail"#,
                 "'one Sensitive tail",
                 "\"one Sensitive\\",
             ] {
-                let safe = rules.redact(&format!("{prefix}{value}\nnext line"));
-                assert!(safe.ends_with("\nnext line"));
-                assert!(!safe.contains("Sensitive"));
+                let safe = rules.redact(&format!("{prefix}{val}\nnext line"));
+                assert!(safe.ends_with("\nnext line") && !safe.contains("Sensitive"));
             }
         }
     }

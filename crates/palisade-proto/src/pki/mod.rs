@@ -1,39 +1,4 @@
-//! Key inventory, signed trust sets and signing for Palisade's internal PKI
-//! (part of #224).
-//!
-//! Both the agent and the server need this code: the server builds and signs
-//! trust sets, and the agent verifies them. ADR 0003 puts code shared by the
-//! sibling binaries in `palisade-proto`. It cannot go in `palisade-core`,
-//! which has no third-party dependencies and builds `no_std` for the kernel
-//! driver, while signatures need `ring` (ADR 0008).
-//!
-//! - [`key`]: key IDs, purposes, algorithms, the key lifecycle and the
-//!   device-certificate binding.
-//! - [`trust_set`]: the signed trust-set manifest, its canonical encoding,
-//!   and the agent's acceptance rule.
-//! - [`signer`]: the [`Signer`] interface and an in-memory software back end.
-//! - [`lifecycle`]: renewal, expiry-alert and rotation-overlap schedules,
-//!   and trust-version adoption.
-//! - [`time`]: validity windows with clock-skew tolerance, and the clock.
-//! - [`unlock`]: break-glass unlock tokens (#222, mechanism A): the signed
-//!   format and the agent's offline verification.
-//! - [`secret_code`]: hashed break-glass stop codes and local CLI passwords
-//!   (#222, mechanisms B and D).
-//! - [`daily_code`]: offline rotating daily break-glass codes (#222,
-//!   mechanism C).
-//! - [`leaf_key`]: the software device key: enrolment proofs of possession
-//!   and TLS handshake signatures (#223).
-//! - `issue` (feature `issuance`): X.509 certificates and revocation lists
-//!   for the CA hierarchy, signed through a [`Signer`].
-//! - `kms` (feature `kms`): feature-gated cloud KMS [`Signer`] adapter over a
-//!   pluggable client interface.
-//! - `pkcs11` (feature `pkcs11`): feature-gated PKCS#11 / HSM [`Signer`]
-//!   adapter over a pluggable token provider interface.
-//!
-//! Every signature covers a [`Domain`] prefix followed by the payload, so a
-//! signature made for one purpose can never verify as another
-//! (threat: T-signer-02). The only module that calls `ring` is the
-//! crate-private `crypto` module.
+//! Key inventory, signed trust sets and signing for Palisade's internal PKI (part of #224).
 
 #![forbid(unsafe_code)]
 
@@ -88,8 +53,7 @@ pub use trust_set::{
     UpdateRootPointer, VerifyError,
 };
 
-/// What a signature is for. Each domain has its own prefix, and only keys of
-/// the matching purposes may sign for it (threats: T-signer-02, T-signer-06).
+/// What a signature is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Domain {
     /// A trust-set manifest. Signed by `root-ca` or `trust-set` keys.
@@ -98,22 +62,15 @@ pub enum Domain {
     Policy,
     /// A break-glass unlock token (#222). Signed by `unlock-token` keys.
     Unlock,
-    /// A signed device-release command for unmanaged uninstall (#222). Signed
-    /// by `unlock-token` keys under a separate domain prefix.
+    /// A signed device-release command for unmanaged uninstall (#222).
     Release,
     /// Transaction-scoped update recovery approval, signed by an unlock key.
     Recovery,
     /// An enrolment request's proof of possession of the device key (#223).
-    /// Signed by a device key ([`leaf_key::LeafKey`]), never by a key
-    /// in a [`Signer`].
     Enrol,
-    /// A certificate renewal request's proof of possession of the new device
-    /// key (#223, #224). Signed by a device key ([`leaf_key::LeafKey`]),
-    /// never by a key in a [`Signer`].
+    /// A certificate renewal request's proof of possession of the new device key (#223, #224).
     Renew,
-    /// An agent update manifest (#66, #226). Signed by `update-signing`
-    /// keys, which the trust set names only through its update-root pointer
-    /// ([`crate::update`]).
+    /// An agent update manifest (#66, #226).
     Update,
     /// A curated application catalogue signed by a dedicated content key.
     Catalogue,
@@ -122,14 +79,10 @@ pub enum Domain {
     /// Offline scan archive. Only the fresh key generated for that scan may sign it.
     OfflineScan,
     /// A pre-generated install-time `agent.toml` bootstrap bundle (#57).
-    /// Signed by `policy-signing` keys.
     BootstrapConfig,
     /// A signed event hash-chain initialisation or reset attestation (#63, #220).
-    /// Signed by a device key ([`leaf_key::LeafKey`]), never by a key in a [`Signer`].
     ChainReset,
-    /// A signed server command envelope (#62). Signed by `policy-signing` keys
-    /// under a distinct domain prefix so a policy bundle signature can never
-    /// verify as a command and vice versa.
+    /// A signed server command envelope (#62).
     Command,
 }
 
@@ -194,9 +147,7 @@ impl Domain {
         }
     }
 
-    /// Whether a key of `purpose` may sign for this domain. No purpose
-    /// signs [`Self::Enrol`]: only a device key does, which is not in the
-    /// key inventory.
+    /// Whether a key of `purpose` may sign for this domain.
     #[must_use]
     pub const fn signed_by(self, purpose: KeyPurpose) -> bool {
         matches!(

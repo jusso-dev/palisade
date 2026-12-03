@@ -1,8 +1,5 @@
 //! Resource tree and version resource parsing on synthetic images.
 
-// Test code: fixture sizes are small constants, so narrowing casts cannot
-// truncate, and helpers outside `#[test]` functions may unwrap, since a
-// failure there should fail the test loudly.
 #![allow(clippy::cast_possible_truncation, clippy::unwrap_used)]
 
 mod common;
@@ -21,13 +18,29 @@ fn standard() -> VersionSpec<'static> {
     }
 }
 
+fn vparse(spec: &VersionSpec<'_>) -> version::VersionInfo {
+    version::parse_version_info(&spec.build()).unwrap()
+}
+
+fn spec_of<'a>(
+    tables: Vec<(&'a str, Vec<Vec<u8>>)>,
+    translations: Vec<(u16, u16)>,
+) -> VersionSpec<'a> {
+    VersionSpec {
+        fixed: None,
+        tables,
+        translations,
+    }
+}
+
 #[test]
-fn extracts_every_standard_field() {
+fn extracts_every_standard_field_and_resource_summary() {
     let image = with_version(&standard()).build();
     let info = pe::parse(&image).unwrap();
     assert!(info.parse_warnings.is_empty(), "{:?}", info.parse_warnings);
     let v = info.version_info.unwrap();
     assert!(v.issues.is_empty(), "{:?}", v.issues);
+
     let expect = [
         (VersionField::OriginalFileName, "extool.exe"),
         (VersionField::InternalName, "extool"),
@@ -47,62 +60,78 @@ fn extracts_every_standard_field() {
         assert_eq!(v.get(field), Some(value), "{field:?}");
     }
     let fixed = v.fixed.unwrap();
-    assert_eq!(fixed.file_version, FileVersionQuad(1, 2, 3, 4));
-    assert_eq!(fixed.product_version, FileVersionQuad(1, 2, 0, 0));
-    assert_eq!(fixed.file_os, 0x0004_0004);
-    assert_eq!(fixed.file_type, 1);
-    assert_eq!(fixed.file_flags_mask, 0x3f);
+    assert_eq!(
+        (
+            fixed.file_version,
+            fixed.product_version,
+            fixed.file_os,
+            fixed.file_type,
+            fixed.file_flags_mask
+        ),
+        (
+            FileVersionQuad(1, 2, 3, 4),
+            FileVersionQuad(1, 2, 0, 0),
+            0x0004_0004,
+            1,
+            0x3f
+        )
+    );
     assert_eq!(v.file_version(), Some(FileVersionQuad(1, 2, 3, 4)));
     assert_eq!(v.product_version(), Some(FileVersionQuad(1, 2, 0, 0)));
-    assert!(!v.file_version_mismatch());
-    assert!(!v.product_version_mismatch());
-    assert_eq!(v.selection, Some(LanguageSelection::Translation));
-    assert_eq!(v.translations.len(), 1);
-    let table = v.selected_table().unwrap();
-    assert_eq!(table.key, "040904B0");
-    assert_eq!(table.translation.unwrap().language, 0x0409);
-}
-
-#[test]
-fn resource_summary() {
-    let mut builder = with_version(&standard());
-    builder.resources.push(Leaf {
-        type_id: resource_type::MANIFEST,
-        name_id: 1,
-        lang: 0x0409,
-        data: b"<assembly/>".to_vec(),
-    });
-    builder.resources.push(Leaf {
-        type_id: resource_type::GROUP_ICON,
-        name_id: 1,
-        lang: 0x0407,
-        data: vec![0; 20],
-    });
-    let image = builder.build();
-    let info = pe::parse(&image).unwrap();
-    let res = info.resources.unwrap();
-    assert!(res.has_icons);
-    assert_eq!(res.manifest_entries.len(), 1);
+    assert!(!v.file_version_mismatch() && !v.product_version_mismatch());
     assert_eq!(
-        res.manifest_entries[0].bytes(&image),
+        (v.selection, v.translations.len()),
+        (Some(LanguageSelection::Translation), 1)
+    );
+    let table = v.selected_table().unwrap();
+    assert_eq!(
+        (table.key.as_str(), table.translation.unwrap().language),
+        ("040904B0", 0x0409)
+    );
+
+    // Resource summary with manifest + icon + version.
+    let mut b = with_version(&standard());
+    b.resources.extend([
+        Leaf {
+            type_id: resource_type::MANIFEST,
+            name_id: 1,
+            lang: 0x0409,
+            data: b"<assembly/>".to_vec(),
+        },
+        Leaf {
+            type_id: resource_type::GROUP_ICON,
+            name_id: 1,
+            lang: 0x0407,
+            data: vec![0; 20],
+        },
+    ]);
+    let img = b.build();
+    let res = pe::parse(&img).unwrap().resources.unwrap();
+    assert!(res.has_icons && res.types.contains(&ResourceId::Id(resource_type::VERSION)));
+    assert_eq!(
+        (
+            res.manifest_entries.len(),
+            res.version_entries.len(),
+            res.entry_count
+        ),
+        (1, 1, 9)
+    );
+    assert_eq!(
+        res.manifest_entries[0].bytes(&img),
         Some(&b"<assembly/>"[..])
     );
-    assert_eq!(res.version_entries.len(), 1);
     assert_eq!(
         res.languages.iter().copied().collect::<Vec<_>>(),
         [0x0407, 0x0409]
     );
-    assert!(res.types.contains(&ResourceId::Id(resource_type::VERSION)));
-    // 3 types + 3 names + 3 languages.
-    assert_eq!(res.entry_count, 9);
 
     let none = pe::parse(&PeBuilder::default().build()).unwrap();
-    assert!(none.resources.is_none());
-    assert!(none.version_info.is_none());
+    assert!(none.resources.is_none() && none.version_info.is_none());
 }
 
 #[test]
-fn string_version_disagreeing_with_fixed_info_is_flagged() {
+fn version_mismatch_and_string_fallback() {
+    // Fixed info wins over disagreeing string FileVersion; string is preserved.
     let spec = VersionSpec {
         fixed: Some(fixed_info((10, 0, 19041, 1), (10, 0, 19041, 1))),
         tables: vec![(
@@ -118,155 +147,146 @@ fn string_version_disagreeing_with_fixed_info_is_flagged() {
         .unwrap()
         .version_info
         .unwrap();
-    // The fixed info wins.
     assert_eq!(v.file_version(), Some(FileVersionQuad(10, 0, 19041, 1)));
-    assert!(v.file_version_mismatch());
-    assert!(!v.product_version_mismatch());
-    // The string is kept as is.
+    assert!(v.file_version_mismatch() && !v.product_version_mismatch());
     assert_eq!(
         v.get(VersionField::FileVersion),
         Some("10.0.19041.2 (release.200101-1200)")
     );
-}
 
-#[test]
-fn version_falls_back_to_string_without_fixed_info() {
-    let spec = VersionSpec {
-        fixed: None,
-        tables: vec![(
+    // Without fixed info, version falls back to string table.
+    let v = vparse(&spec_of(
+        vec![(
             "040904B0",
             vec![string("FileVersion", "5, 812, 10240, 16384")],
         )],
-        translations: vec![],
-    };
-    let v = version::parse_version_info(&spec.build()).unwrap();
-    assert!(v.fixed.is_none());
+        vec![],
+    ));
+    assert!(v.fixed.is_none() && !v.file_version_mismatch());
     assert_eq!(
         v.file_version(),
         Some(FileVersionQuad(5, 812, 10240, 16384))
     );
-    assert!(!v.file_version_mismatch());
     assert_eq!(v.product_version(), None);
 }
 
 #[test]
-fn language_selection_order() {
-    let german = ("040704B0", vec![string("ProductName", "Beispiel")]);
-    let english = ("040904B0", vec![string("ProductName", "Example")]);
-    let french = ("040C04E4", vec![string("ProductName", "Exemple")]);
+fn language_selection_and_effective_file_name() {
+    let de = ("040704B0", vec![string("ProductName", "Beispiel")]);
+    let en = ("040904B0", vec![string("ProductName", "Example")]);
+    let fr = ("040C04E4", vec![string("ProductName", "Exemple")]);
+    let cases = [
+        (
+            None,
+            vec![de.clone(), en.clone(), fr.clone()],
+            vec![(0x040c, 0x04e4)],
+            Some(LanguageSelection::Translation),
+            Some("Exemple"),
+            3,
+        ),
+        (
+            None,
+            vec![de.clone(), en.clone()],
+            vec![],
+            Some(LanguageSelection::EnglishUnicode),
+            Some("Example"),
+            2,
+        ),
+        (
+            None,
+            vec![de.clone(), en],
+            vec![(0x0411, 0x04b0)],
+            Some(LanguageSelection::EnglishUnicode),
+            Some("Example"),
+            2,
+        ),
+        (
+            None,
+            vec![fr, de],
+            vec![],
+            Some(LanguageSelection::First),
+            Some("Exemple"),
+            2,
+        ),
+        (
+            Some(fixed_info((1, 0, 0, 0), (1, 0, 0, 0))),
+            vec![],
+            vec![(0x0409, 0x04b0)],
+            None,
+            None,
+            0,
+        ),
+    ];
+    for (fixed, tables, translations, sel, prod, langs) in cases {
+        let v = vparse(&VersionSpec {
+            fixed,
+            tables,
+            translations,
+        });
+        assert_eq!(
+            (
+                v.selection,
+                v.get(VersionField::ProductName),
+                v.all_langs.len()
+            ),
+            (sel, prod, langs)
+        );
+        if sel.is_none() {
+            assert_eq!(
+                (
+                    v.selected,
+                    v.effective_file_name(VersionField::OriginalFileName)
+                ),
+                (None, None)
+            );
+        }
+    }
 
-    // Translation match wins over English.
-    let spec = VersionSpec {
-        fixed: None,
-        tables: vec![german.clone(), english.clone(), french.clone()],
-        translations: vec![(0x040c, 0x04e4)],
-    };
-    let v = version::parse_version_info(&spec.build()).unwrap();
-    assert_eq!(v.selection, Some(LanguageSelection::Translation));
-    assert_eq!(v.get(VersionField::ProductName), Some("Exemple"));
-    assert_eq!(v.all_langs.len(), 3);
-
-    // Missing Translation: English Unicode.
-    let spec = VersionSpec {
-        fixed: None,
-        tables: vec![german.clone(), english.clone()],
-        translations: vec![],
-    };
-    let v = version::parse_version_info(&spec.build()).unwrap();
-    assert_eq!(v.selection, Some(LanguageSelection::EnglishUnicode));
-    assert_eq!(v.get(VersionField::ProductName), Some("Example"));
-
-    // A Translation that matches nothing still falls through to English.
-    let spec = VersionSpec {
-        fixed: None,
-        tables: vec![german.clone(), english],
-        translations: vec![(0x0411, 0x04b0)],
-    };
-    let v = version::parse_version_info(&spec.build()).unwrap();
-    assert_eq!(v.selection, Some(LanguageSelection::EnglishUnicode));
-
-    // Otherwise the first block.
-    let spec = VersionSpec {
-        fixed: None,
-        tables: vec![french, german],
-        translations: vec![],
-    };
-    let v = version::parse_version_info(&spec.build()).unwrap();
-    assert_eq!(v.selection, Some(LanguageSelection::First));
-    assert_eq!(v.get(VersionField::ProductName), Some("Exemple"));
-
-    // No string tables at all.
-    let spec = VersionSpec {
-        fixed: Some(fixed_info((1, 0, 0, 0), (1, 0, 0, 0))),
-        tables: vec![],
-        translations: vec![(0x0409, 0x04b0)],
-    };
-    let v = version::parse_version_info(&spec.build()).unwrap();
-    assert_eq!((v.selected, v.selection), (None, None));
-    assert_eq!(v.get(VersionField::ProductName), None);
-    assert_eq!(v.effective_file_name(VersionField::OriginalFileName), None);
-}
-
-#[test]
-fn effective_file_name_fallback_chain() {
-    let build = |strings: Vec<Vec<u8>>| {
-        version::parse_version_info(
-            &VersionSpec {
-                fixed: None,
-                tables: vec![("040904B0", strings)],
-                translations: vec![],
-            }
-            .build(),
-        )
-        .unwrap()
-    };
+    // Effective file name fallback chain.
+    let build = |strings| vparse(&spec_of(vec![("040904B0", strings)], vec![]));
     let full = build(all_standard_strings());
-    let name = full
+    let n = full
         .effective_file_name(VersionField::OriginalFileName)
         .unwrap();
     assert_eq!(
-        (name.field, name.value),
+        (n.field, n.value),
         (VersionField::OriginalFileName, "extool.exe")
     );
-    // Starting lower in the chain skips the earlier fields.
-    let name = full
-        .effective_file_name(VersionField::FileDescription)
-        .unwrap();
-    assert_eq!(name.field, VersionField::FileDescription);
-    // A field outside the chain is not a level.
+    assert_eq!(
+        full.effective_file_name(VersionField::FileDescription)
+            .unwrap()
+            .field,
+        VersionField::FileDescription
+    );
     assert_eq!(full.effective_file_name(VersionField::CompanyName), None);
 
-    // Empty and whitespace-only values are skipped.
     let partial = build(vec![
         string("OriginalFilename", ""),
         string("InternalName", "   "),
         string("ProductName", "Example Suite"),
     ]);
-    let name = partial
+    let n = partial
         .effective_file_name(VersionField::OriginalFileName)
         .unwrap();
     assert_eq!(
-        (name.field, name.value),
+        (n.field, n.value),
         (VersionField::ProductName, "Example Suite")
     );
-
-    let nothing = build(vec![string("CompanyName", "Example Org")]);
     assert_eq!(
-        nothing.effective_file_name(VersionField::OriginalFileName),
+        build(vec![string("CompanyName", "Example Org")])
+            .effective_file_name(VersionField::OriginalFileName),
         None
     );
 }
 
 #[test]
-fn nul_padding_and_odd_value_lengths() {
-    let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-    let mut padded = units("extool.exe");
+fn string_encoding_padding_and_non_ascii() {
+    let mut padded: Vec<u16> = "extool.exe".encode_utf16().collect();
     padded.extend([0, 0, 0, 0]);
-    let mut no_nul = units("Example");
+    let mut no_nul: Vec<u16> = "Example".encode_utf16().collect();
     no_nul.truncate(7);
-    let spec = VersionSpec {
-        fixed: None,
-        tables: vec![(
+    let v = vparse(&spec_of(
+        vec![(
             "040904B0",
             vec![
                 string_raw("OriginalFilename", &padded),
@@ -274,62 +294,52 @@ fn nul_padding_and_odd_value_lengths() {
                 string_raw("Comments", &[]),
             ],
         )],
-        translations: vec![],
-    };
-    let v = version::parse_version_info(&spec.build()).unwrap();
+        vec![],
+    ));
     assert_eq!(v.get(VersionField::OriginalFileName), Some("extool.exe"));
     assert_eq!(v.get(VersionField::ProductName), Some("Example"));
     assert_eq!(v.get(VersionField::Comments), Some(""));
-    // Lookup is ASCII case-insensitive, like the OS.
-    let table = v.selected_table().unwrap();
-    assert_eq!(table.get("originalfilename"), Some("extool.exe"));
-}
+    assert_eq!(
+        v.selected_table().unwrap().get("originalfilename"),
+        Some("extool.exe")
+    );
 
-#[test]
-fn non_ascii_values_are_preserved() {
-    let spec = VersionSpec {
-        fixed: None,
-        tables: vec![("041104B0", vec![string("ProductName", "製品 Ünïcode ✓")])],
-        translations: vec![(0x0411, 0x04b0)],
-    };
-    let v = version::parse_version_info(&spec.build()).unwrap();
+    let v = vparse(&spec_of(
+        vec![("041104B0", vec![string("ProductName", "製品 Ünïcode ✓")])],
+        vec![(0x0411, 0x04b0)],
+    ));
     assert_eq!(v.get(VersionField::ProductName), Some("製品 Ünïcode ✓"));
 }
 
 #[test]
-fn malformed_version_resources() {
-    // Wrong root key.
-    let bad_root = block("VS_VERSION_INFX", &[], 0, 0, &[]);
-    let err = version::parse_version_info(&bad_root).unwrap_err();
+fn malformed_version_resources_and_caps() {
+    let err = version::parse_version_info(&block("VS_VERSION_INFX", &[], 0, 0, &[])).unwrap_err();
     assert_eq!(
         err.kind,
         VersionIssueKind::BadRootKey("VS_VERSION_INFX".into())
     );
 
-    // A fixed info with a wrong signature is ignored, not fatal.
+    // Bad fixed info signature is ignored, not fatal.
     let mut fixed = fixed_info((1, 0, 0, 0), (1, 0, 0, 0));
     fixed[0] = 0;
-    let spec = VersionSpec {
+    let v = vparse(&VersionSpec {
         fixed: Some(fixed),
         tables: vec![("040904B0", vec![string("ProductName", "X")])],
         translations: vec![],
-    };
-    let v = version::parse_version_info(&spec.build()).unwrap();
-    assert!(v.fixed.is_none());
+    });
     assert!(
-        v.issues
-            .iter()
-            .any(|i| i.kind == VersionIssueKind::BadFixedInfo)
+        v.fixed.is_none()
+            && v.issues
+                .iter()
+                .any(|i| i.kind == VersionIssueKind::BadFixedInfo)
     );
     assert_eq!(v.get(VersionField::ProductName), Some("X"));
 
-    // A bad string table key is reported but the strings are kept.
-    let spec = VersionSpec {
-        fixed: None,
-        tables: vec![("english", vec![string("ProductName", "X")])],
-        translations: vec![],
-    };
-    let v = version::parse_version_info(&spec.build()).unwrap();
+    // Bad string table key reported, strings kept.
+    let v = vparse(&spec_of(
+        vec![("english", vec![string("ProductName", "X")])],
+        vec![],
+    ));
     assert!(
         v.issues
             .iter()
@@ -337,16 +347,11 @@ fn malformed_version_resources() {
     );
     assert_eq!(v.get(VersionField::ProductName), Some("X"));
 
-    // A child whose length overruns its parent is cut to the parent, and
-    // reported at the child. The root's own length stays valid.
+    // Child overrun is clamped to parent and reported at child offset.
     let mut data = standard().build();
-    let total = data.len();
-    let root_len = u16::from_le_bytes([data[0], data[1]]) as usize;
-    assert_eq!(root_len, total);
-    // The root's children start after its 52-byte fixed info.
+    assert_eq!(u16::from_le_bytes([data[0], data[1]]) as usize, data.len());
     let key = "VS_VERSION_INFO".encode_utf16().count() * 2 + 2;
-    let child = (6 + key).next_multiple_of(4) + 52;
-    let child = child.next_multiple_of(4);
+    let child = ((6 + key).next_multiple_of(4) + 52).next_multiple_of(4);
     let child_key: Vec<u8> = "StringFileInfo"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
@@ -363,8 +368,7 @@ fn malformed_version_resources() {
         .iter()
         .filter(|i| i.kind == VersionIssueKind::BlockOverrun)
         .collect();
-    assert_eq!(overruns.len(), 1);
-    assert_eq!(overruns[0].offset, child as u64);
+    assert_eq!((overruns.len(), overruns[0].offset), (1, child as u64));
     assert_eq!(v.get(VersionField::OriginalFileName), Some("extool.exe"));
 
     // Every truncation point parses or fails without panicking.
@@ -372,19 +376,12 @@ fn malformed_version_resources() {
     for cut in 0..data.len() {
         let _ = version::parse_version_info(&data[..cut]);
     }
-}
 
-#[test]
-fn string_table_count_is_capped() {
-    let tables: Vec<(&str, Vec<Vec<u8>>)> = (0..version::MAX_STRING_TABLES + 5)
+    // String table count cap.
+    let tables = (0..version::MAX_STRING_TABLES + 5)
         .map(|_| ("040904B0", vec![string("ProductName", "X")]))
         .collect();
-    let spec = VersionSpec {
-        fixed: None,
-        tables,
-        translations: vec![],
-    };
-    let v = version::parse_version_info(&spec.build()).unwrap();
+    let v = vparse(&spec_of(tables, vec![]));
     assert_eq!(v.all_langs.len(), version::MAX_STRING_TABLES);
     assert!(
         v.issues
@@ -394,8 +391,9 @@ fn string_table_count_is_capped() {
 }
 
 #[test]
-fn bad_version_resource_in_image_is_a_warning() {
-    let builder = PeBuilder {
+fn malformed_resource_trees_warn_in_image() {
+    // Bad version resource in image.
+    let img = PeBuilder {
         resources: vec![Leaf {
             type_id: resource_type::VERSION,
             name_id: 1,
@@ -403,42 +401,33 @@ fn bad_version_resource_in_image_is_a_warning() {
             data: block("NOT_VERSION", &[], 0, 0, &[]),
         }],
         ..PeBuilder::default()
-    };
-    let info = pe::parse(&builder.build()).unwrap();
+    }
+    .build();
+    let info = pe::parse(&img).unwrap();
     assert!(info.version_info.is_none());
-    assert!(info.parse_warnings
-        .iter()
-        .any(|w| matches!(&w.kind, WarningKind::VersionInfo(i) if matches!(i.kind, VersionIssueKind::BadRootKey(_)))));
-}
+    assert!(info.parse_warnings.iter().any(|w| matches!(&w.kind, WarningKind::VersionInfo(i) if matches!(i.kind, VersionIssueKind::BadRootKey(_)))));
 
-#[test]
-fn resource_loop_is_walked_once() {
-    let builder = with_version(&standard());
-    let mut image = builder.build();
-    let info = pe::parse(&image).unwrap();
-    let rsrc = info.sections.iter().find(|s| s.name == ".rsrc").unwrap();
-    let root = rsrc.pointer_to_raw_data as usize;
-    // Point the root's only entry back at the root directory itself.
-    image[root + 20..root + 24].copy_from_slice(&0x8000_0000_u32.to_le_bytes());
-    let info = pe::parse(&image).unwrap();
+    // Self-referential resource directory loop.
+    let mut img = with_version(&standard()).build();
+    let root = pe::parse(&img)
+        .unwrap()
+        .sections
+        .iter()
+        .find(|s| s.name == ".rsrc")
+        .unwrap()
+        .pointer_to_raw_data as usize;
+    img[root + 20..root + 24].copy_from_slice(&0x8000_0000_u32.to_le_bytes());
+    let info = pe::parse(&img).unwrap();
     assert!(
         info.parse_warnings
             .iter()
             .any(|w| w.kind == WarningKind::ResourceLoop)
     );
     assert!(info.version_info.is_none());
-}
 
-#[test]
-fn resource_entry_out_of_bounds_is_a_warning() {
-    let builder = with_version(&standard());
-    let mut image = builder.build();
-    let info = pe::parse(&image).unwrap();
-    let rsrc = info.sections.iter().find(|s| s.name == ".rsrc").unwrap();
-    let root = rsrc.pointer_to_raw_data as usize;
-    // Claim 0xffff ID entries in the root directory.
-    image[root + 14..root + 16].copy_from_slice(&0xffff_u16.to_le_bytes());
-    let info = pe::parse(&image).unwrap();
-    assert!(!info.parse_warnings.is_empty());
-    assert!(info.resources.is_some());
+    // Out-of-bounds ID entry count in root directory.
+    let mut img = with_version(&standard()).build();
+    img[root + 14..root + 16].copy_from_slice(&0xffff_u16.to_le_bytes());
+    let info = pe::parse(&img).unwrap();
+    assert!(!info.parse_warnings.is_empty() && info.resources.is_some());
 }

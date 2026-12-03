@@ -1,44 +1,29 @@
-//! Page hash tests (#47).
-//!
-//! The reference is an independent signer: `tests/fixtures/page_hash`
-//! holds page hash signatures that osslsigncode made over the synthetic
-//! images in [`fixture_images`]. Each test rebuilds the image, attaches the
-//! signature, and checks that the table this crate computes equals the one
-//! the signer wrote, entry for entry.
+//! Page hash tests (#47) against osslsigncode fixtures in `tests/fixtures/page_hash`.
 
-// Test code: fixture sizes are small constants, so narrowing casts cannot
-// truncate, and helpers may unwrap, since a failure should fail loudly.
 #![allow(clippy::cast_possible_truncation, clippy::unwrap_used)]
 
 mod common;
 
 use common::*;
 use palisade_fileid::authenticode::{
-    HashRanges, PAGE_SIZE, PageHashCheck, PageHashError, PageHasher, PageHashes, PageLayout,
-    PageMismatchKind, SignatureStatus, VerifyOptions, authenticode_hashes, page_hash_table,
-    page_hash_tables, verify_page_hashes, verify_pe, verify_signature_page_hashes,
+    DigestAlgorithm, HashRanges, PAGE_SIZE, PageHashCheck, PageHashError, PageHasher, PageHashes,
+    PageLayout, PageMismatchKind, SignatureStatus, VerifyOptions, authenticode_hashes,
+    page_hash_table, page_hash_tables, verify_page_hashes, verify_pe, verify_signature_page_hashes,
 };
 use palisade_fileid::hash::{AlgorithmSet, HashAlgorithm};
 use palisade_fileid::pe::{self, PeInfo};
 use proptest::prelude::*;
 use sha1::Sha1;
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
-/// Section data that is not all zeros, so a wrong range shows.
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
         .collect()
 }
 
-/// The images the page hash fixtures sign, by name.
-///
-/// - `default`: one small section (the image the #48 fixtures use).
-/// - `multi`: three sections, the second spanning three pages and ending
-///   mid-page, plus an empty (`.bss`-style) section.
-/// - `pe32`: a 32-bit image with a section of exactly two pages.
 fn fixture_images() -> Vec<(&'static str, PeBuilder)> {
     vec![
         ("default", PeBuilder::default()),
@@ -72,9 +57,8 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!("{FIXTURES}/{name}")).unwrap()
 }
 
-/// A `WIN_CERTIFICATE` entry for a PKCS#7 blob: header, data, padding.
 fn pkcs7_entry(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(data.len() + 16);
     out.extend_from_slice(&(data.len() as u32 + 8).to_le_bytes());
     out.extend_from_slice(&0x0200_u16.to_le_bytes());
     out.extend_from_slice(&2_u16.to_le_bytes());
@@ -85,7 +69,6 @@ fn pkcs7_entry(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The image `name`, signed with the fixture `blob`.
 fn signed(name: &str, blob: &str) -> Vec<u8> {
     PeBuilder {
         certificate: Some(pkcs7_entry(&fixture(blob))),
@@ -94,25 +77,21 @@ fn signed(name: &str, blob: &str) -> Vec<u8> {
     .build()
 }
 
-/// The page hash table a signature carries, checked to be from a valid
-/// signature over `image`.
 fn signed_table(image: &[u8]) -> PageHashes {
     let report = verify_pe(image, &VerifyOptions::default()).unwrap();
     assert_eq!(report.signatures.len(), 1, "{report:#?}");
-    let sig = &report.signatures[0];
-    assert_eq!(sig.status, SignatureStatus::Valid, "{sig:#?}");
-    sig.page_hashes.clone().unwrap()
+    assert_eq!(
+        report.signatures[0].status,
+        SignatureStatus::Valid,
+        "{:#?}",
+        report.signatures[0]
+    );
+    report.signatures[0].page_hashes.clone().unwrap()
 }
 
-/// An independent page hash table, straight from the description in the
-/// module docs: the header page minus the two fields, then each section's
-/// pages, each zero-padded to 4 KiB of file bytes, then a zero entry at the
-/// end.
+/// Independent page hash table: header page minus excluded fields, each section's 4 KiB zero-padded pages, trailing zero entry.
 fn reference_table<D: sha2::Digest>(data: &[u8], info: &PeInfo) -> Vec<(u32, Vec<u8>)> {
     let page = PAGE_SIZE as usize;
-    // `span` is how many file bytes the page covers; the padding takes it
-    // to 4 KiB. For the header page the 12 excluded bytes are dropped, not
-    // padded, so 4,084 bytes are hashed.
     let hash = |bytes: &[u8], span: usize| {
         let mut h = D::new();
         h.update(bytes);
@@ -122,10 +101,12 @@ fn reference_table<D: sha2::Digest>(data: &[u8], info: &PeInfo) -> Vec<(u32, Vec
     let checksum = info.optional.checksum_offset as usize;
     let entry = info.data_directories[4].entry_offset as usize;
     let headers = info.optional.size_of_headers as usize;
-    let mut first = Vec::new();
-    first.extend_from_slice(&data[..checksum]);
-    first.extend_from_slice(&data[checksum + 4..entry]);
-    first.extend_from_slice(&data[entry + 8..headers]);
+    let first = [
+        &data[..checksum],
+        &data[checksum + 4..entry],
+        &data[entry + 8..headers],
+    ]
+    .concat();
     let mut out = vec![(0, hash(&first, headers))];
     let mut end = headers;
     for s in info.sections.iter().filter(|s| s.size_of_raw_data != 0) {
@@ -144,12 +125,8 @@ fn entries(table: &PageHashes) -> Vec<(u32, Vec<u8>)> {
     table.entries().map(|(o, d)| (o, d.to_vec())).collect()
 }
 
-// --- Agreement with the signer. ------------------------------------------------
-
-/// Every fixture: the signer's table equals ours, and both equal the
-/// reference.
 #[test]
-fn tables_match_the_signer() {
+fn tables_match_signer_shape_and_header_invariance() {
     for (name, blob, alg) in [
         (
             "default",
@@ -178,16 +155,18 @@ fn tables_match_the_signer() {
             "{blob}"
         );
     }
-}
 
-#[test]
-fn table_shape() {
+    // Table shape and header invariance across signing.
+    let unsigned = builder("multi").build();
+    let before = page_hash_tables(&unsigned, &pe::parse(&unsigned).unwrap()).unwrap();
     let image = signed("multi", "page_hash/multi-sha256.p7");
     let info = pe::parse(&image).unwrap();
-    let table = page_hash_table(&image, &info, HashAlgorithm::Sha256).unwrap();
+    let after = page_hash_tables(&image, &info).unwrap();
+    assert_eq!(before, after);
+    assert!(before.sha1.is_some() && before.sha256.is_some());
+
+    let table = after.sha256.unwrap();
     let offsets: Vec<u32> = table.entries().map(|(o, _)| o).collect();
-    // Headers; .text (one page); .data (9000 bytes, rounded to 9216: three
-    // pages); no .bss page; .tls (one page); then the end.
     assert_eq!(offsets, [0x0, 0x400, 0x600, 0x1600, 0x2600, 0x2a00, 0x2c00]);
     assert_eq!(table.len(), offsets.len());
     assert!(table.entries().last().unwrap().1.iter().all(|b| *b == 0));
@@ -197,206 +176,185 @@ fn table_shape() {
     );
 }
 
-/// The header page is the same before and after signing, so the first
-/// entry does not depend on the signature.
 #[test]
-fn header_page_ignores_the_signature() {
-    let unsigned = builder("multi").build();
-    let info = pe::parse(&unsigned).unwrap();
-    let before = page_hash_tables(&unsigned, &info).unwrap();
-    let image = signed("multi", "page_hash/multi-sha256.p7");
-    let info = pe::parse(&image).unwrap();
-    let after = page_hash_tables(&image, &info).unwrap();
-    assert_eq!(before, after);
-    assert!(before.sha1.is_some() && before.sha256.is_some());
-}
-
-// --- Checking a signed table. ----------------------------------------------------
-
-#[test]
-fn patched_page_is_reported() {
+fn verification_mismatches_exclusions_and_signature_gating() {
+    // Patched section page.
     let mut image = signed("multi", "page_hash/multi-sha256.p7");
     let info = pe::parse(&image).unwrap();
     let table = signed_table(&image);
-    // A byte in the second page of .data.
     image[0x1600 + 10] ^= 0xff;
-    let check = verify_page_hashes(&image, &info, &table);
-    let PageHashCheck::Mismatch(m) = check else {
-        panic!("{check:?}");
+    let PageHashCheck::Mismatch(m) = verify_page_hashes(&image, &info, &table) else {
+        panic!("expected mismatch")
     };
     assert_eq!((m.index, m.offset), (3, 0x1600));
     assert!(matches!(m.kind, PageMismatchKind::Digest { .. }));
-
-    // The whole-image digest no longer matches either; the signature is
-    // still cryptographically sound, so its page table is checked.
-    let report = verify_pe(&image, &VerifyOptions::default()).unwrap();
-    let sig = &report.signatures[0];
+    let sig = &verify_pe(&image, &VerifyOptions::default())
+        .unwrap()
+        .signatures[0];
     assert_eq!(sig.status, SignatureStatus::DigestMismatch);
-    let check = verify_signature_page_hashes(&image, &info, sig).unwrap();
-    assert!(matches!(check, PageHashCheck::Mismatch(m) if m.offset == 0x1600));
-}
+    assert!(
+        matches!(verify_signature_page_hashes(&image, &info, sig), Some(PageHashCheck::Mismatch(m)) if m.offset == 0x1600)
+    );
 
-#[test]
-fn patched_header_is_reported_at_offset_zero() {
-    let mut image = signed("default", "authenticode/rsa2048-page-hashes.p7");
-    let table = signed_table(&image);
-    image[0x80] ^= 1; // inside the optional header
-    let info = pe::parse(&image).unwrap();
-    let check = verify_page_hashes(&image, &info, &table);
-    assert!(matches!(check, PageHashCheck::Mismatch(m) if m.index == 0 && m.offset == 0));
-}
+    // Patched header at offset 0.
+    let mut def = signed("default", "authenticode/rsa2048-page-hashes.p7");
+    let def_table = signed_table(&def);
+    def[0x80] ^= 1;
+    assert!(matches!(
+        verify_page_hashes(&def, &pe::parse(&def).unwrap(), &def_table),
+        PageHashCheck::Mismatch(m) if m.index == 0 && m.offset == 0
+    ));
 
-#[test]
-fn excluded_fields_do_not_change_pages() {
-    let mut image = signed("multi", "page_hash/multi-sha256.p7");
-    let table = signed_table(&image);
-    let checksum = builder("multi").checksum_offset();
-    image[checksum..checksum + 4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
-    let info = pe::parse(&image).unwrap();
+    // Excluded fields (checksum) do not affect pages.
+    let mut clean = signed("multi", "page_hash/multi-sha256.p7");
+    let csum = builder("multi").checksum_offset();
+    clean[csum..csum + 4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
     assert_eq!(
-        verify_page_hashes(&image, &info, &table),
+        verify_page_hashes(&clean, &pe::parse(&clean).unwrap(), &table),
         PageHashCheck::Match
     );
-}
 
-#[test]
-fn table_shape_mismatches_are_reported() {
-    let image = signed("multi", "page_hash/multi-sha256.p7");
-    let info = pe::parse(&image).unwrap();
-    let table = signed_table(&image);
+    // Table shape mismatches + malformed trailing byte.
     let record = 4 + 32;
-
     let short = PageHashes {
         table: table.table[..table.table.len() - record].to_vec(),
         ..table.clone()
     };
-    let check = verify_page_hashes(&image, &info, &short);
-    assert!(
-        matches!(&check, PageHashCheck::Mismatch(m) if m.kind == PageMismatchKind::MissingEntry && m.index == table.len() - 1),
-        "{check:?}"
-    );
-
+    assert!(matches!(
+        verify_page_hashes(&clean, &info, &short),
+        PageHashCheck::Mismatch(m) if m.kind == PageMismatchKind::MissingEntry && m.index == table.len() - 1
+    ));
     let mut long = table.clone();
     long.table.extend_from_slice(&table.table[..record]);
-    let check = verify_page_hashes(&image, &info, &long);
-    assert!(
-        matches!(&check, PageHashCheck::Mismatch(m) if m.kind == PageMismatchKind::ExtraEntry && m.index == table.len()),
-        "{check:?}"
-    );
-
+    assert!(matches!(
+        verify_page_hashes(&clean, &info, &long),
+        PageHashCheck::Mismatch(m) if m.kind == PageMismatchKind::ExtraEntry && m.index == table.len()
+    ));
     let mut moved = table.clone();
     moved.table[record..record + 4].copy_from_slice(&0x500_u32.to_le_bytes());
-    let check = verify_page_hashes(&image, &info, &moved);
-    assert!(
-        matches!(&check, PageHashCheck::Mismatch(m) if m.index == 1 && m.offset == 0x500 && m.kind == PageMismatchKind::Offset { actual: 0x400 }),
-        "{check:?}"
+    assert!(matches!(
+        verify_page_hashes(&clean, &info, &moved),
+        PageHashCheck::Mismatch(m) if m.index == 1 && m.offset == 0x500 && m.kind == PageMismatchKind::Offset { actual: 0x400 }
+    ));
+    let mut malformed = table.clone();
+    malformed.table.push(0);
+    assert_eq!(
+        malformed.len(),
+        PageLayout::from_pe(&info).unwrap().entry_count()
     );
-}
+    assert_eq!(
+        verify_page_hashes(&clean, &info, &malformed),
+        PageHashCheck::Unavailable(PageHashError::MalformedTable {
+            len: malformed.table.len()
+        })
+    );
 
-#[test]
-fn tables_from_bad_signatures_are_not_checked() {
-    let blob = fixture("page_hash/multi-sha256.p7");
-    // Flip the last byte of the blob: the SignerInfo signature value.
-    let mut bad = blob.clone();
-    *bad.last_mut().unwrap() ^= 1;
-    let image = PeBuilder {
-        certificate: Some(pkcs7_entry(&bad)),
+    // Bad, weak, non-conformant, or tableless signatures.
+    let mut bad_blob = fixture("page_hash/multi-sha256.p7");
+    *bad_blob.last_mut().unwrap() ^= 1;
+    let bad_img = PeBuilder {
+        certificate: Some(pkcs7_entry(&bad_blob)),
         ..builder("multi")
     }
     .build();
-    let info = pe::parse(&image).unwrap();
-    let report = verify_pe(&image, &VerifyOptions::default()).unwrap();
-    let sig = &report.signatures[0];
+    let bad_sig = &verify_pe(&bad_img, &VerifyOptions::default())
+        .unwrap()
+        .signatures[0];
     assert!(
-        matches!(sig.status, SignatureStatus::BadSignature(_)),
-        "{sig:#?}"
+        matches!(bad_sig.status, SignatureStatus::BadSignature(_)),
+        "{bad_sig:#?}"
     );
-    assert!(sig.page_hashes.is_some());
+    assert!(bad_sig.page_hashes.is_some());
     assert_eq!(
-        verify_signature_page_hashes(&image, &info, sig),
+        verify_signature_page_hashes(&bad_img, &pe::parse(&bad_img).unwrap(), bad_sig),
         Some(PageHashCheck::SignatureNotValid)
     );
 
-    // No table at all.
-    let image = PeBuilder {
+    let no_tbl = PeBuilder {
         certificate: Some(pkcs7_entry(&fixture("authenticode/rsa2048-sha256.p7"))),
         ..PeBuilder::default()
     }
     .build();
-    let info = pe::parse(&image).unwrap();
-    let report = verify_pe(&image, &VerifyOptions::default()).unwrap();
+    let no_tbl_rep = verify_pe(&no_tbl, &VerifyOptions::default()).unwrap();
     assert_eq!(
-        verify_signature_page_hashes(&image, &info, &report.signatures[0]),
+        verify_signature_page_hashes(
+            &no_tbl,
+            &pe::parse(&no_tbl).unwrap(),
+            &no_tbl_rep.signatures[0]
+        ),
         None
     );
+
+    let mut sig = verify_pe(&clean, &VerifyOptions::default())
+        .unwrap()
+        .signatures[0]
+        .clone();
+    for status in [
+        SignatureStatus::WeakAlgorithm(DigestAlgorithm::Md5),
+        SignatureStatus::NonConformantImage,
+    ] {
+        sig.status = status;
+        assert_eq!(
+            verify_signature_page_hashes(&clean, &info, &sig),
+            Some(PageHashCheck::SignatureNotValid)
+        );
+    }
 }
 
-// --- Images with no table. ---------------------------------------------------------
-
 #[test]
-fn non_conformant_images_have_no_table() {
-    // Data after the certificate table.
-    let image = PeBuilder {
+fn unavailable_tables_and_error_cases() {
+    // Non-conformant image (overlay after certificate table).
+    let non_conf = PeBuilder {
         certificate: Some(pkcs7_entry(&fixture("authenticode/rsa2048-page-hashes.p7"))),
         overlay: vec![1, 2, 3, 4, 5, 6, 7, 8],
         ..PeBuilder::default()
     }
     .build();
-    let info = pe::parse(&image).unwrap();
-    let err = page_hash_tables(&image, &info).unwrap_err();
+    let nc_info = pe::parse(&non_conf).unwrap();
     assert!(
-        matches!(err, PageHashError::NonConformantImage(ref r) if !r.is_empty()),
-        "{err}"
+        matches!(page_hash_tables(&non_conf, &nc_info), Err(PageHashError::NonConformantImage(ref r)) if !r.is_empty())
     );
-    let table = signed_table_unchecked(&image);
+    let nc_table = verify_pe(&non_conf, &VerifyOptions::default())
+        .unwrap()
+        .signatures[0]
+        .page_hashes
+        .clone()
+        .unwrap();
     assert!(matches!(
-        verify_page_hashes(&image, &info, &table),
+        verify_page_hashes(&non_conf, &nc_info, &nc_table),
         PageHashCheck::Unavailable(PageHashError::NonConformantImage(_))
     ));
-    // And the image hash result says why.
-    let hashes = authenticode_hashes(&image, &info, AlgorithmSet::EMPTY).unwrap();
     assert!(matches!(
-        hashes.page_hashes,
+        authenticode_hashes(&non_conf, &nc_info, AlgorithmSet::EMPTY)
+            .unwrap()
+            .page_hashes,
         Some(Err(PageHashError::NonConformantImage(_)))
     ));
-}
 
-fn signed_table_unchecked(image: &[u8]) -> PageHashes {
-    let report = verify_pe(image, &VerifyOptions::default()).unwrap();
-    report.signatures[0].page_hashes.clone().unwrap()
-}
-
-#[test]
-fn headers_over_one_page_have_no_table() {
-    use sha2::Digest as _;
-    let mut image = PeBuilder::default().build();
-    let info = pe::parse(&image).unwrap();
-    // Grow SizeOfHeaders past a page, and move the section to match so the
-    // image stays conformant.
-    let soh = info.optional.offset as usize + 60;
-    let mut big = image[..0x400].to_vec();
+    // Headers larger than one page + multi-page DOS stub before PE header.
+    let base = PeBuilder::default().build();
+    let base_info = pe::parse(&base).unwrap();
+    let soh = base_info.optional.offset as usize + 60;
+    let ptr = base_info.sections[0].header_offset as usize + 20;
+    let mut big = base[..0x400].to_vec();
     big.resize(0x1200, 0);
-    big.extend_from_slice(&image[0x400..]);
+    big.extend_from_slice(&base[0x400..]);
     big[soh..soh + 4].copy_from_slice(&0x1200_u32.to_le_bytes());
-    let ptr = info.sections[0].header_offset as usize + 20;
     big[ptr..ptr + 4].copy_from_slice(&0x1200_u32.to_le_bytes());
-    image = big;
-    let info = pe::parse(&image).unwrap();
-    assert!(HashRanges::from_pe(&info).status().is_conformant());
+    let big_info = pe::parse(&big).unwrap();
+    assert!(HashRanges::from_pe(&big_info).status().is_conformant());
     assert_eq!(
-        page_hash_tables(&image, &info).unwrap_err(),
+        page_hash_tables(&big, &big_info).unwrap_err(),
         PageHashError::HeadersLargerThanPage {
             size_of_headers: 0x1200
         }
     );
-    // Independently spell the policy's input: only the two excluded header
-    // fields on page zero are skipped. The following header page stays out.
-    let checksum = info.optional.checksum_offset as usize;
-    let security = info.data_directories[4].entry_offset as usize;
-    let mut first_page = image[..checksum].to_vec();
-    first_page.extend_from_slice(&image[checksum + 4..security]);
-    first_page.extend_from_slice(&image[security + 8..4096]);
-    let hashes = authenticode_hashes(&image, &info, AlgorithmSet::EMPTY).unwrap();
+    let (csum, sec) = (
+        big_info.optional.checksum_offset as usize,
+        big_info.data_directories[4].entry_offset as usize,
+    );
+    let first_page = [&big[..csum], &big[csum + 4..sec], &big[sec + 8..4096]].concat();
+    let hashes = authenticode_hashes(&big, &big_info, AlgorithmSet::EMPTY).unwrap();
     assert_eq!(
         hashes.page_sha256().unwrap().as_bytes(),
         &Sha256::digest(&first_page)[..]
@@ -406,105 +364,90 @@ fn headers_over_one_page_have_no_table() {
         &Sha1::digest(&first_page)[..]
     );
 
-    // Some boot images put the entire PE header after a multi-page DOS stub.
-    // In that case the first page consists entirely of ordinary hashed bytes.
-    let pe_offset = info.e_lfanew as usize;
-    let mut stub = image[..pe_offset].to_vec();
-    stub.resize(pe_offset + 4096, 0x5a);
-    stub.extend_from_slice(&image[pe_offset..]);
-    stub[60..64].copy_from_slice(&((pe_offset + 4096) as u32).to_le_bytes());
-    stub[soh + 4096..soh + 4100].copy_from_slice(&0x2200u32.to_le_bytes());
-    stub[ptr + 4096..ptr + 4100].copy_from_slice(&0x2200u32.to_le_bytes());
-    let info = pe::parse(&stub).unwrap();
-    let hashes = authenticode_hashes(&stub, &info, AlgorithmSet::EMPTY).unwrap();
+    let pe_off = big_info.e_lfanew as usize;
+    let mut stub = big[..pe_off].to_vec();
+    stub.resize(pe_off + 4096, 0x5a);
+    stub.extend_from_slice(&big[pe_off..]);
+    stub[60..64].copy_from_slice(&((pe_off + 4096) as u32).to_le_bytes());
+    stub[soh + 4096..soh + 4100].copy_from_slice(&0x2200_u32.to_le_bytes());
+    stub[ptr + 4096..ptr + 4100].copy_from_slice(&0x2200_u32.to_le_bytes());
+    let stub_hashes =
+        authenticode_hashes(&stub, &pe::parse(&stub).unwrap(), AlgorithmSet::EMPTY).unwrap();
     assert_eq!(
-        hashes.page_sha256().unwrap().as_bytes(),
+        stub_hashes.page_sha256().unwrap().as_bytes(),
         &Sha256::digest(&stub[..4096])[..]
     );
     assert_eq!(
-        hashes.page_sha1().unwrap().as_bytes(),
+        stub_hashes.page_sha1().unwrap().as_bytes(),
         &Sha1::digest(&stub[..4096])[..]
     );
-}
 
-#[test]
-fn sections_out_of_table_order_have_no_table() {
-    let mut image = builder("multi").build();
-    let info = pe::parse(&image).unwrap();
-    // Swap the first two section headers: file order and table order now
-    // disagree, though the layout itself is still contiguous.
-    let a = info.sections[0].header_offset as usize;
-    let b = info.sections[1].header_offset as usize;
-    let first: Vec<u8> = image[a..a + 40].to_vec();
-    let second: Vec<u8> = image[b..b + 40].to_vec();
-    image[a..a + 40].copy_from_slice(&second);
-    image[b..b + 40].copy_from_slice(&first);
-    let info = pe::parse(&image).unwrap();
-    assert!(HashRanges::from_pe(&info).status().is_conformant());
+    // Sections out of file order.
+    let mut swapped = builder("multi").build();
+    let sw_info = pe::parse(&swapped).unwrap();
+    let (a, b) = (
+        sw_info.sections[0].header_offset as usize,
+        sw_info.sections[1].header_offset as usize,
+    );
+    let (s0, s1) = (swapped[a..a + 40].to_vec(), swapped[b..b + 40].to_vec());
+    swapped[a..a + 40].copy_from_slice(&s1);
+    swapped[b..b + 40].copy_from_slice(&s0);
+    let sw_info = pe::parse(&swapped).unwrap();
+    assert!(HashRanges::from_pe(&sw_info).status().is_conformant());
     assert_eq!(
-        page_hash_tables(&image, &info).unwrap_err(),
+        page_hash_tables(&swapped, &sw_info).unwrap_err(),
         PageHashError::SectionsNotInFileOrder
     );
-}
 
-#[test]
-fn only_sha1_and_sha256_have_page_hashes() {
-    let image = PeBuilder::default().build();
-    let info = pe::parse(&image).unwrap();
+    // Unsupported algorithms, wrong input length, and section past 4 GiB.
     for alg in [
         HashAlgorithm::Md5,
         HashAlgorithm::Sha384,
         HashAlgorithm::Sha512,
     ] {
         assert_eq!(
-            page_hash_table(&image, &info, alg).unwrap_err(),
+            page_hash_table(&base, &base_info, alg).unwrap_err(),
             PageHashError::UnsupportedAlgorithm(alg)
         );
     }
-    let layout = PageLayout::from_pe(&info).unwrap();
-    assert!(PageHasher::new(layout, AlgorithmSet::SHA384).is_err());
-}
-
-#[test]
-fn wrong_length_input_is_rejected() {
-    let image = PeBuilder::default().build();
-    let info = pe::parse(&image).unwrap();
-    let mut short =
-        PageHasher::new(PageLayout::from_pe(&info).unwrap(), AlgorithmSet::SHA256).unwrap();
-    short.update(&image[..image.len() - 1]);
+    let layout = PageLayout::from_pe(&base_info).unwrap();
+    assert!(PageHasher::new(layout.clone(), AlgorithmSet::SHA384).is_err());
+    let mut short = PageHasher::new(layout, AlgorithmSet::SHA256).unwrap();
+    short.update(&base[..base.len() - 1]);
     assert_eq!(
         short.finalize().unwrap_err(),
         PageHashError::LengthMismatch {
-            expected: image.len() as u64,
-            actual: image.len() as u64 - 1
+            expected: base.len() as u64,
+            actual: base.len() as u64 - 1
+        }
+    );
+
+    let mut huge = base_info;
+    let size = u32::MAX - 0x3ff;
+    huge.sections[0].size_of_raw_data = size;
+    huge.file_size = 0x400 + u64::from(size);
+    assert!(HashRanges::from_pe(&huge).status().is_conformant());
+    assert_eq!(
+        PageLayout::from_pe(&huge).unwrap_err(),
+        PageHashError::OffsetTooLarge {
+            offset: 0x1_0000_0000
         }
     );
 }
 
-// --- Streaming. --------------------------------------------------------------------
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// The tables do not depend on how the file is split into chunks.
     #[test]
     fn chunking_does_not_matter(chunk in 1_usize..9000) {
         let image = signed("multi", "page_hash/multi-sha256.p7");
         let info = pe::parse(&image).unwrap();
         let whole = page_hash_tables(&image, &info).unwrap();
-        let mut hasher = PageHasher::new(
-            PageLayout::from_pe(&info).unwrap(),
-            AlgorithmSet::SHA1 | AlgorithmSet::SHA256,
-        )
-        .unwrap();
-        for part in image.chunks(chunk) {
-            hasher.update(part);
-        }
+        let mut hasher = PageHasher::new(PageLayout::from_pe(&info).unwrap(), AlgorithmSet::SHA1 | AlgorithmSet::SHA256).unwrap();
+        for part in image.chunks(chunk) { hasher.update(part); }
         prop_assert_eq!(hasher.finalize().unwrap(), whole);
     }
 
-    /// Mutated headers: the layout either fails with a typed error or gives
-    /// a table that matches the reference.
     #[test]
     fn mutated_images_match_the_reference(
         edits in proptest::collection::vec((0_usize..0x400, any::<u32>()), 1..4),
@@ -514,22 +457,14 @@ proptest! {
             let at = at.min(image.len() - 4);
             image[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
-        let Ok(info) = pe::parse(&image) else {
-            return Ok(());
-        };
+        let Ok(info) = pe::parse(&image) else { return Ok(()); };
         if let Ok(tables) = page_hash_tables(&image, &info) {
-            let expected = reference_table::<Sha256>(&image, &info);
-            prop_assert_eq!(entries(tables.sha256.as_ref().unwrap()), expected);
+            prop_assert_eq!(entries(tables.sha256.as_ref().unwrap()), reference_table::<Sha256>(&image, &info));
         }
     }
 }
 
-/// Writes the unsigned fixture images for `generate.sh`:
-///
-/// ```sh
-/// PALISADE_PAGE_HASH_IMAGES=/tmp/dir \
-///     cargo test -p palisade-fileid --test page_hash -- --ignored write_page_hash_images
-/// ```
+/// Writes unsigned fixture images for `tests/fixtures/page_hash/generate.sh`.
 #[test]
 #[ignore = "writes files; run by tests/fixtures/page_hash/generate.sh"]
 fn write_page_hash_images() {
@@ -538,62 +473,5 @@ fn write_page_hash_images() {
     std::fs::create_dir_all(dir).unwrap();
     for (name, b) in fixture_images() {
         std::fs::write(dir.join(format!("{name}.exe")), b.build()).unwrap();
-    }
-}
-
-#[test]
-fn malformed_tables_are_not_compared() {
-    let image = signed("multi", "page_hash/multi-sha256.p7");
-    let info = pe::parse(&image).unwrap();
-    let mut table = signed_table(&image);
-    table.table.push(0);
-    assert_eq!(
-        table.len(),
-        PageLayout::from_pe(&info).unwrap().entry_count()
-    );
-    assert_eq!(
-        verify_page_hashes(&image, &info, &table),
-        PageHashCheck::Unavailable(PageHashError::MalformedTable {
-            len: table.table.len()
-        })
-    );
-}
-
-#[test]
-fn section_data_past_4_gib_has_no_table() {
-    let image = PeBuilder::default().build();
-    let mut info = pe::parse(&image).unwrap();
-    // A hand-built layout: one section from 0x400 to just past 4 GiB, in a
-    // file that is that long. No data is needed to build the layout.
-    let size = u32::MAX - 0x3ff;
-    info.sections[0].size_of_raw_data = size;
-    info.file_size = 0x400 + u64::from(size);
-    assert!(HashRanges::from_pe(&info).status().is_conformant());
-    assert_eq!(
-        PageLayout::from_pe(&info).unwrap_err(),
-        PageHashError::OffsetTooLarge {
-            offset: 0x1_0000_0000
-        }
-    );
-}
-
-#[test]
-fn weak_and_non_conformant_signatures_are_not_checked() {
-    // A status other than Valid or DigestMismatch, even with a sound
-    // signature, is never checked: a weak digest, or an image whose layout
-    // is not conformant (so its digest is not authoritative).
-    let image = signed("multi", "page_hash/multi-sha256.p7");
-    let info = pe::parse(&image).unwrap();
-    let report = verify_pe(&image, &VerifyOptions::default()).unwrap();
-    let mut sig = report.signatures[0].clone();
-    for status in [
-        SignatureStatus::WeakAlgorithm(palisade_fileid::authenticode::DigestAlgorithm::Md5),
-        SignatureStatus::NonConformantImage,
-    ] {
-        sig.status = status;
-        assert_eq!(
-            verify_signature_page_hashes(&image, &info, &sig),
-            Some(PageHashCheck::SignatureNotValid)
-        );
     }
 }

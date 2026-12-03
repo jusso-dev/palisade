@@ -1,17 +1,4 @@
-//! Admin API tokens (#227): format, generation, strict parsing and
-//! constant-time verification.
-//!
-//! Format: `pal_<env>_<id>_<secret>`
-//!
-//! - `<env>`: 1 to 16 lowercase ASCII letters or digits (for example `prod`,
-//!   `staging`, `dev`).
-//! - `<id>`: 8 base62 characters generated from the OS CSPRNG.
-//! - `<secret>`: 32 random bytes encoded as 43 base62 characters (256 bits of
-//!   entropy).
-//!
-//! The non-secret prefix `pal_<env>_<id>_` may be stored and displayed in
-//! logs and the UI (and matches `palisade-server`'s log redaction rule).
-//! Only the SHA-256 hash of the full token is stored server-side.
+//! Admin API tokens (#227): format, generation, strict parsing and constant-time verification.
 
 #![forbid(unsafe_code)]
 
@@ -32,8 +19,7 @@ pub const ID_LEN: usize = 8;
 pub const SECRET_BYTES: usize = 32;
 /// Fixed length of a base62-encoded 32-byte secret (`62^43 > 2^256`).
 pub const GENERATED_SECRET_LEN: usize = 43;
-/// Minimum accepted `<secret>` length when parsing untrusted input (matches
-/// log redaction).
+/// Minimum accepted `<secret>` length when parsing untrusted input.
 pub const MIN_SECRET_LEN: usize = 20;
 /// Maximum accepted `<secret>` length when parsing untrusted input.
 pub const MAX_SECRET_LEN: usize = 64;
@@ -57,23 +43,14 @@ pub enum TokenError {
     Random,
 }
 
-impl fmt::Display for TokenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::InvalidEnv => {
-                "token environment must be 1..=16 lowercase ASCII letters or digits"
-            }
-            Self::InvalidHeader => "malformed Authorization Bearer header",
-            Self::InvalidFormat => "malformed admin API token",
-            Self::Random => "the secure random source failed",
-        })
-    }
-}
+crate::impl_display_error!(TokenError {
+    Self::InvalidEnv => "token environment must be 1..=16 lowercase ASCII letters or digits",
+    Self::InvalidHeader => "malformed Authorization Bearer header",
+    Self::InvalidFormat => "malformed admin API token",
+    Self::Random => "the secure random source failed",
+});
 
-impl std::error::Error for TokenError {}
-
-/// A newly generated admin API token. The full secret is held in a
-/// [`Zeroizing`] buffer and never printed by `Debug` or `Display`.
+/// A newly generated admin API token.
 pub struct GeneratedToken {
     /// Non-secret 8-character identifier.
     pub id: String,
@@ -86,26 +63,17 @@ pub struct GeneratedToken {
 
 impl GeneratedToken {
     /// Generates a new token for `env` (for example `"prod"` or `"dev"`).
-    ///
-    /// # Errors
-    ///
-    /// [`TokenError::InvalidEnv`] if `env` is invalid, or
-    /// [`TokenError::Random`] if the CSPRNG fails.
     pub fn generate(env: &str) -> Result<Self, TokenError> {
         validate_env(env)?;
         let id = random_base62_chars(ID_LEN)?;
         let mut raw_secret = Zeroizing::new([0u8; SECRET_BYTES]);
         crypto::random(&mut *raw_secret).map_err(|_| TokenError::Random)?;
         let secret_b62 = Zeroizing::new(encode_base62_fixed(&raw_secret));
-
         let prefix = format!("{TOKEN_PREFIX}{env}_{id}_");
-        let mut full = Zeroizing::new(String::with_capacity(
-            prefix.len().saturating_add(secret_b62.len()),
-        ));
+        let mut full = Zeroizing::new(String::with_capacity(prefix.len() + secret_b62.len()));
         full.push_str(&prefix);
         full.push_str(&secret_b62);
         let hash = Sha256Hex::from_bytes(crypto::sha256(full.as_bytes()));
-
         Ok(Self {
             id,
             prefix,
@@ -114,13 +82,11 @@ impl GeneratedToken {
         })
     }
 
-    /// Exposes the full token string to show once to the caller. Never log
-    /// this value.
+    /// Exposes the full token string to show once to the caller.
     #[must_use]
     pub fn expose_secret(&self) -> &str {
         &self.secret
     }
-
     /// Consumes this value and returns the zeroising full token string.
     #[must_use]
     pub fn into_secret(self) -> Zeroizing<String> {
@@ -138,8 +104,7 @@ impl fmt::Debug for GeneratedToken {
     }
 }
 
-/// A parsed, syntactically valid admin API token borrowed from untrusted
-/// input. `Debug` never prints the secret portion.
+/// A parsed, syntactically valid admin API token borrowed from untrusted input.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ParsedToken<'a> {
     raw: &'a str,
@@ -150,37 +115,26 @@ pub struct ParsedToken<'a> {
 
 impl<'a> ParsedToken<'a> {
     /// Strictly parses a raw admin API token string.
-    ///
-    /// # Errors
-    ///
-    /// [`TokenError::InvalidFormat`] on any length, character or delimiter
-    /// violation.
     pub fn parse(raw: &'a str) -> Result<Self, TokenError> {
         if raw.is_empty() || raw.len() > MAX_TOKEN_LEN || !raw.is_ascii() {
             return Err(TokenError::InvalidFormat);
         }
-        let after_pal = raw
+        let (env, after_env) = raw
             .strip_prefix(TOKEN_PREFIX)
+            .and_then(|s| s.split_once('_'))
             .ok_or(TokenError::InvalidFormat)?;
-        let (env, after_env) = after_pal.split_once('_').ok_or(TokenError::InvalidFormat)?;
         validate_env(env).map_err(|_| TokenError::InvalidFormat)?;
         let (id, secret) = after_env.split_once('_').ok_or(TokenError::InvalidFormat)?;
-        if id.len() != ID_LEN || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(TokenError::InvalidFormat);
-        }
-        if secret.len() < MIN_SECRET_LEN
-            || secret.len() > MAX_SECRET_LEN
+        if id.len() != ID_LEN
+            || !(MIN_SECRET_LEN..=MAX_SECRET_LEN).contains(&secret.len())
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric())
             || !secret.bytes().all(|b| b.is_ascii_alphanumeric())
         {
             return Err(TokenError::InvalidFormat);
         }
-        let prefix_len = TOKEN_PREFIX
-            .len()
-            .saturating_add(env.len())
-            .saturating_add(1)
-            .saturating_add(ID_LEN)
-            .saturating_add(1);
-        let prefix = raw.get(..prefix_len).ok_or(TokenError::InvalidFormat)?;
+        let prefix = raw
+            .get(..TOKEN_PREFIX.len() + env.len() + 1 + ID_LEN + 1)
+            .ok_or(TokenError::InvalidFormat)?;
         Ok(Self {
             raw,
             env,
@@ -190,30 +144,24 @@ impl<'a> ParsedToken<'a> {
     }
 
     /// Strictly parses an HTTP `Authorization: Bearer <token>` header value.
-    ///
-    /// Accepts `Bearer` in any ASCII case followed by one or more ASCII
-    /// spaces (`0x20`), rejects control characters, tabs, newlines and
-    /// trailing arguments.
-    ///
-    /// # Errors
-    ///
-    /// [`TokenError::InvalidHeader`] or [`TokenError::InvalidFormat`].
     pub fn parse_authorization_header(header: &'a str) -> Result<Self, TokenError> {
-        if header.len() > MAX_AUTH_HEADER_LEN || !header.is_ascii() {
-            return Err(TokenError::InvalidHeader);
-        }
-        if header.bytes().any(|b| b.is_ascii_control() || b == b'\t') {
+        if header.len() > MAX_AUTH_HEADER_LEN
+            || !header.is_ascii()
+            || header.bytes().any(|b| b.is_ascii_control() || b == b'\t')
+        {
             return Err(TokenError::InvalidHeader);
         }
         let trimmed = header.trim_matches(' ');
-        let scheme = trimmed.get(..6).ok_or(TokenError::InvalidHeader)?;
-        if !scheme.eq_ignore_ascii_case("bearer") {
+        if !trimmed
+            .get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
+        {
             return Err(TokenError::InvalidHeader);
         }
-        let rest = trimmed.get(6..).ok_or(TokenError::InvalidHeader)?;
-        if !rest.starts_with(' ') {
-            return Err(TokenError::InvalidHeader);
-        }
+        let rest = trimmed
+            .get(6..)
+            .filter(|r| r.starts_with(' '))
+            .ok_or(TokenError::InvalidHeader)?;
         let token = rest.trim_start_matches(' ');
         if token.contains(' ') {
             return Err(TokenError::InvalidHeader);
@@ -226,31 +174,25 @@ impl<'a> ParsedToken<'a> {
     pub const fn env(&self) -> &'a str {
         self.env
     }
-
     /// The 8-character token ID.
     #[must_use]
     pub const fn id(&self) -> &'a str {
         self.id
     }
-
     /// The non-secret display prefix (`pal_<env>_<id>_`).
     #[must_use]
     pub const fn prefix(&self) -> &'a str {
         self.prefix
     }
-
     /// The SHA-256 hash of the full token string.
     #[must_use]
     pub fn sha256_hash(&self) -> Sha256Hex {
         Sha256Hex::from_bytes(crypto::sha256(self.raw.as_bytes()))
     }
-
-    /// Compares this token's SHA-256 digest against `expected` in constant
-    /// time.
+    /// Compares this token's SHA-256 digest against `expected` in constant time.
     #[must_use]
     pub fn verify_hash(&self, expected: &Sha256Hex) -> bool {
-        let actual = crypto::sha256(self.raw.as_bytes());
-        crypto::constant_time_eq(&actual, expected.as_bytes())
+        crypto::constant_time_eq(&crypto::sha256(self.raw.as_bytes()), expected.as_bytes())
     }
 }
 
@@ -277,20 +219,15 @@ fn validate_env(env: &str) -> Result<(), TokenError> {
     Ok(())
 }
 
-/// Draws `len` unbiased base62 characters from the OS CSPRNG via rejection
-/// sampling (`248 = 62 * 4`).
 fn random_base62_chars(len: usize) -> Result<String, TokenError> {
-    const LIMIT: u8 = 248;
-    let mut out = String::with_capacity(len);
-    let mut buf = [0u8; 32];
+    let (mut out, mut buf) = (String::with_capacity(len), [0u8; 32]);
     while out.len() < len {
         crypto::random(&mut buf).map_err(|_| TokenError::Random)?;
         for &b in &buf {
-            if b < LIMIT {
-                let idx = usize::from(b % 62);
-                if let Some(&ch) = BASE62.get(idx) {
-                    out.push(char::from(ch));
-                }
+            if b < 248
+                && let Some(&ch) = BASE62.get(usize::from(b % 62))
+            {
+                out.push(char::from(ch));
                 if out.len() == len {
                     break;
                 }
@@ -300,18 +237,15 @@ fn random_base62_chars(len: usize) -> Result<String, TokenError> {
     Ok(out)
 }
 
-/// Encodes a 32-byte big-endian unsigned integer as a fixed-width
-/// [`GENERATED_SECRET_LEN`]-character base62 string.
 fn encode_base62_fixed(bytes: &[u8; SECRET_BYTES]) -> String {
     let mut num = Zeroizing::new(*bytes);
     let mut digits = Zeroizing::new([b'0'; GENERATED_SECRET_LEN]);
     for pos in (0..GENERATED_SECRET_LEN).rev() {
-        let mut rem: u16 = 0;
+        let mut rem = 0u16;
         for byte in num.iter_mut() {
             let cur = (rem << 8) | u16::from(*byte);
-            let q = cur / 62;
+            *byte = u8::try_from(cur / 62).unwrap_or(0);
             rem = cur % 62;
-            *byte = u8::try_from(q).unwrap_or(0);
         }
         if let (Some(slot), Some(&ch)) = (digits.get_mut(pos), BASE62.get(usize::from(rem))) {
             *slot = ch;
@@ -325,62 +259,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generated_token_parses_and_verifies() {
-        let generated = GeneratedToken::generate("prod").unwrap();
-        assert_eq!(generated.id.len(), ID_LEN);
-        assert_eq!(generated.prefix, format!("pal_prod_{}_", generated.id));
-        assert!(generated.expose_secret().starts_with(&generated.prefix));
+    fn token_generate_parse_verify_redact_and_reject() {
+        let g = GeneratedToken::generate("prod").unwrap();
         assert_eq!(
-            generated.expose_secret().len(),
-            generated.prefix.len() + GENERATED_SECRET_LEN
+            (g.id.len(), g.prefix.as_str(), g.expose_secret().len()),
+            (
+                ID_LEN,
+                format!("pal_prod_{}_", g.id).as_str(),
+                g.prefix.len() + GENERATED_SECRET_LEN
+            )
+        );
+        assert!(g.expose_secret().starts_with(&g.prefix));
+
+        let p = ParsedToken::parse(g.expose_secret()).unwrap();
+        assert_eq!(
+            (p.env(), p.id(), p.prefix(), p.sha256_hash()),
+            ("prod", g.id.as_str(), g.prefix.as_str(), g.hash)
+        );
+        assert!(p.verify_hash(&g.hash));
+        assert!(!p.verify_hash(&GeneratedToken::generate("prod").unwrap().hash));
+
+        let hdr = format!("Bearer {}", g.expose_secret());
+        let from_hdr = ParsedToken::parse_authorization_header(&hdr).unwrap();
+        assert_eq!(from_hdr.id(), g.id);
+        assert!(from_hdr.verify_hash(&g.hash));
+        assert!(
+            ParsedToken::parse_authorization_header(&format!("bearer {}", g.expose_secret()))
+                .is_ok()
         );
 
-        let parsed = ParsedToken::parse(generated.expose_secret()).unwrap();
-        assert_eq!(parsed.env(), "prod");
-        assert_eq!(parsed.id(), generated.id);
-        assert_eq!(parsed.prefix(), generated.prefix);
-        assert_eq!(parsed.sha256_hash(), generated.hash);
-        assert!(parsed.verify_hash(&generated.hash));
+        let secret = g.expose_secret().strip_prefix(&g.prefix).unwrap();
+        let (dg, dp) = (format!("{g:?}"), format!("{p:?}"));
+        assert!(
+            !dg.contains(secret)
+                && dg.contains(&g.prefix)
+                && !dp.contains(secret)
+                && dp.contains("[REDACTED]")
+        );
 
-        let header = format!("Bearer {}", generated.expose_secret());
-        let from_header = ParsedToken::parse_authorization_header(&header).unwrap();
-        assert_eq!(from_header.id(), generated.id);
-        assert!(from_header.verify_hash(&generated.hash));
-
-        // Case-insensitive Bearer scheme is accepted.
-        let lower_header = format!("bearer {}", generated.expose_secret());
-        assert!(ParsedToken::parse_authorization_header(&lower_header).is_ok());
-    }
-
-    #[test]
-    fn debug_never_exposes_secret() {
-        let generated = GeneratedToken::generate("dev").unwrap();
-        let secret_part = generated
-            .expose_secret()
-            .strip_prefix(&generated.prefix)
-            .unwrap();
-        let dbg_gen = format!("{generated:?}");
-        assert!(!dbg_gen.contains(secret_part), "{dbg_gen}");
-        assert!(dbg_gen.contains(&generated.prefix));
-
-        let parsed = ParsedToken::parse(generated.expose_secret()).unwrap();
-        let dbg_parsed = format!("{parsed:?}");
-        assert!(!dbg_parsed.contains(secret_part), "{dbg_parsed}");
-        assert!(dbg_parsed.contains("[REDACTED]"));
-    }
-
-    #[test]
-    fn rejects_invalid_env_and_malformed_headers() {
         for bad_env in ["", "PROD", "prod-1", "a_b", "12345678901234567"] {
             assert_eq!(
                 GeneratedToken::generate(bad_env).unwrap_err(),
                 TokenError::InvalidEnv
             );
         }
-
-        let generated = GeneratedToken::generate("prod").unwrap();
-        let tok = generated.expose_secret();
-        for bad_header in [
+        let tok = g.expose_secret();
+        for bad in [
             "",
             tok,
             &format!("Basic {tok}"),
@@ -392,29 +316,20 @@ mod tests {
             "Bearer pal_prod_12345678_12345678901234567890_extra",
         ] {
             assert!(
-                ParsedToken::parse_authorization_header(bad_header).is_err(),
-                "accepted bad header: {bad_header:?}"
+                ParsedToken::parse_authorization_header(bad).is_err(),
+                "{bad:?}"
             );
         }
-    }
 
-    #[test]
-    fn base62_encoding_handles_extremes() {
-        let zeros = encode_base62_fixed(&[0u8; SECRET_BYTES]);
-        assert_eq!(zeros.len(), GENERATED_SECRET_LEN);
-        assert!(zeros.bytes().all(|b| b == b'0'));
-
-        let max = encode_base62_fixed(&[0xffu8; SECRET_BYTES]);
-        assert_eq!(max.len(), GENERATED_SECRET_LEN);
-        assert!(max.bytes().all(|b| b.is_ascii_alphanumeric()));
-        assert_ne!(zeros, max);
-    }
-
-    #[test]
-    fn wrong_hash_does_not_verify() {
-        let a = GeneratedToken::generate("prod").unwrap();
-        let b = GeneratedToken::generate("prod").unwrap();
-        let parsed_a = ParsedToken::parse(a.expose_secret()).unwrap();
-        assert!(!parsed_a.verify_hash(&b.hash));
+        let (zeros, max) = (
+            encode_base62_fixed(&[0u8; SECRET_BYTES]),
+            encode_base62_fixed(&[0xffu8; SECRET_BYTES]),
+        );
+        assert!(zeros.len() == GENERATED_SECRET_LEN && zeros.bytes().all(|b| b == b'0'));
+        assert!(
+            max.len() == GENERATED_SECRET_LEN
+                && max.bytes().all(|b| b.is_ascii_alphanumeric())
+                && zeros != max
+        );
     }
 }

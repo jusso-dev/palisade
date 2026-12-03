@@ -1,5 +1,4 @@
-//! Refuse unknown protobuf fields before prost can discard them. The agent's
-//! HTTPS contract already refuses unknown fields, including in nested reports.
+//! Refuse unknown protobuf fields before prost can discard them.
 use prost::{Message, bytes::Buf as _, encoding};
 use std::marker::PhantomData;
 use tonic::codec::{Codec, DecodeBuf, Decoder};

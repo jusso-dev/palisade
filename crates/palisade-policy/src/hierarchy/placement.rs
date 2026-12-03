@@ -1,37 +1,4 @@
-//! Automatic placement: which group a device belongs in (#37).
-//!
-//! Each tenant has an ordered list of placement rules. The first rule whose
-//! conditions all match places the device in its target group. Every list
-//! ends with an implicit catch-all that places every other device in the
-//! tenant's built-in `unassigned` group, so the catch-all cannot be deleted
-//! or reordered. A rule may target only an ordinary group of the same
-//! tenant that has not opted out (`allow_auto_assignment: false`); `staging`,
-//! `unmanaged` and `unassigned` cannot be targets (`unassigned` is reached
-//! through the catch-all).
-//!
-//! A device whose current group has opted out is never moved
-//! ([`PlacementOutcome::Kept`]). Placement runs on first contact and on
-//! every reconnect, and on a change of signed-in user only if the tenant
-//! sets `place_on_user_change` ([`PlacementTrigger`]).
-//!
-//! # Conditions
-//!
-//! Each set condition must match; within one condition, any value may.
-//! Text is compared without case.
-//!
-//! - `directory_ou`: the device's directory OU equals the value or is
-//!   below it (`OU=Laptops,DC=example,DC=org` includes
-//!   `OU=Sales,OU=Laptops,DC=example,DC=org`).
-//! - `directory_groups`: the device is in one of the groups (SIDs or object
-//!   IDs, canonical form).
-//! - `hostname`: a wildcard with `*` (any run of characters) and `?` (one).
-//! - `networks`: the device's IP address is in one of the CIDRs (IPv4 or
-//!   IPv6).
-//! - `tags`: the device has every tag.
-//! - `os`: the device's OS name starts with one of the values.
-//!
-//! A fact the device did not report never matches, so an unknown device
-//! falls through to `unassigned`.
+//! Automatic placement: ordered per-tenant rules with an implicit `unassigned` catch-all (#37).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -63,8 +30,7 @@ pub struct PlacementRule {
     pub conditions: PlacementConditions,
 }
 
-/// The conditions of a placement rule. Every condition that is set must
-/// match, and at least one must be set.
+/// The conditions of a placement rule; every set condition must match and at least one must be set.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementConditions {
@@ -94,7 +60,7 @@ impl PlacementConditions {
     }
 }
 
-/// What a device reported. A fact it did not report is `None` or empty.
+/// What a device reported; unreported facts are `None` or empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlacementFacts {
     /// The directory OU, as a distinguished name.
@@ -125,8 +91,7 @@ pub enum PlacementTrigger {
 /// The result of placement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlacementOutcome {
-    /// The device belongs in `group`. `rule` is the placement rule that
-    /// matched, or `None` for the catch-all.
+    /// The device belongs in `group`, matched by `rule` or `None` for the catch-all.
     Place {
         /// The group.
         group: NodeId,
@@ -167,9 +132,11 @@ pub(super) fn check(
                 message,
             ));
         };
-        match nodes.get(&r.tenant) {
-            Some(t) if t.node.kind == NodeKind::Tenant => {}
-            _ => bad("/tenant", format!("node {} is not a tenant", r.tenant)),
+        if !nodes
+            .get(&r.tenant)
+            .is_some_and(|t| t.node.kind == NodeKind::Tenant)
+        {
+            bad("/tenant", format!("node {} is not a tenant", r.tenant));
         }
         if let Some(first) = orders.insert((r.tenant, r.order), i) {
             bad(
@@ -182,34 +149,30 @@ pub(super) fn check(
         }
         match nodes.get(&r.target) {
             None => bad("/target", format!("node {} does not exist", r.target)),
-            Some(t) => {
-                if t.node.kind != NodeKind::Group || t.tenant != Some(r.tenant) {
-                    bad(
-                        "/target",
-                        format!("`{}` is not a group of this tenant", t.node.name),
-                    );
-                } else if t.node.builtin.is_some() {
-                    bad(
-                        "/target",
-                        format!(
-                            "`{}` is built in; devices reach `unassigned` through the catch-all, and cannot be placed in `staging` or `unmanaged`",
-                            t.node.name
-                        ),
-                    );
-                } else if t.node.allow_auto_assignment == Some(false) {
-                    bad(
-                        "/target",
-                        format!("group `{}` has opted out of placement", t.node.name),
-                    );
-                }
+            Some(t) if t.node.kind != NodeKind::Group || t.tenant != Some(r.tenant) => {
+                bad(
+                    "/target",
+                    format!("`{}` is not a group of this tenant", t.node.name),
+                );
             }
+            Some(t) if t.node.builtin.is_some() => bad(
+                "/target",
+                format!(
+                    "`{}` is built in; devices reach `unassigned` through the catch-all, and cannot be placed in `staging` or `unmanaged`",
+                    t.node.name
+                ),
+            ),
+            Some(t) if t.node.allow_auto_assignment == Some(false) => {
+                bad(
+                    "/target",
+                    format!("group `{}` has opted out of placement", t.node.name),
+                );
+            }
+            Some(_) => {}
         }
         let c = &r.conditions;
         if c.is_empty() {
-            bad(
-                "/conditions",
-                "a placement rule needs at least one condition; every other device reaches the catch-all".to_owned(),
-            );
+            bad("/conditions", "a placement rule needs at least one condition; every other device reaches the catch-all".to_owned());
         }
         for (key, values) in [
             ("directory_ou", &c.directory_ou),
@@ -231,16 +194,18 @@ pub(super) fn check(
                         .any(|c| c.is_control() || crate::validate::is_bidi_control(c))
                     || v.len() > 2048
                 {
-                    Some("values are 1 to 2048 bytes with no control or bidirectional formatting characters".to_owned())
+                    Some(
+                        "values are 1 to 2048 bytes with no control or bidirectional formatting characters",
+                    )
                 } else if key == "directory_groups" && normalize_principal(v).is_none() {
-                    Some("not a SID or an object ID".to_owned())
+                    Some("not a SID or an object ID")
                 } else if key == "networks" && parse_cidr(v).is_none() {
-                    Some("not a CIDR such as `10.0.0.0/8` or `2001:db8::/32`".to_owned())
+                    Some("not a CIDR such as `10.0.0.0/8` or `2001:db8::/32`")
                 } else {
                     None
                 };
                 if let Some(problem) = problem {
-                    bad(&format!("/conditions/{key}/{j}"), problem);
+                    bad(&format!("/conditions/{key}/{j}"), problem.to_owned());
                 }
             }
         }
@@ -251,10 +216,7 @@ pub(super) fn check(
             errors.push(herr(
                 HierarchyCode::TooMany,
                 "/placement",
-                format!(
-                    "tenant {tenant} has {} placement rules; at most {MAX_PLACEMENT_RULES} are allowed",
-                    list.len()
-                ),
+                format!("tenant {tenant} has {} placement rules; at most {MAX_PLACEMENT_RULES} are allowed", list.len()),
             ));
         }
         list.sort_by_key(|r| (r.order, r.id));
@@ -263,8 +225,7 @@ pub(super) fn check(
 }
 
 impl super::ValidatedHierarchy {
-    /// Places a device in `tenant`. `current` is its primary group, if it
-    /// has one.
+    /// Places a device in `tenant`, given its optional `current` primary group, `facts`, and `trigger`.
     ///
     /// # Errors
     ///
@@ -364,32 +325,18 @@ pub fn matches(c: &PlacementConditions, f: &PlacementFacts) -> bool {
     ou && groups && host && net && tags && os
 }
 
-/// Whether the distinguished name `ou` is `want` or below it: equal, or
-/// ending with `want` after a separating comma that is not escaped (RFC
-/// 4514: a comma preceded by an odd number of backslashes is part of a
-/// value, so `OU=A\,OU=B,...` is one OU named `A,OU=B`, not below `OU=B`).
-/// Both are lowercase.
 fn ou_within(ou: &str, want: &str) -> bool {
     if ou == want {
         return true;
     }
-    let Some(head) = ou.strip_suffix(want) else {
+    let Some(before) = ou.strip_suffix(want).and_then(|h| h.strip_suffix(',')) else {
         return false;
     };
-    let Some(before) = head.strip_suffix(',') else {
-        return false;
-    };
-    let slashes = before.bytes().rev().take_while(|b| *b == b'\\').count();
-    slashes % 2 == 0
+    before.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 0
 }
 
-/// Longest hostname compared, in bytes (a DNS name is at most 253).
 const MAX_HOSTNAME_BYTES: usize = 255;
 
-/// `*` and `?` wildcard matching with two pointers and one backtrack
-/// point: O(|pattern| × |text|) in the worst case, and no extra space.
-/// Patterns are at most 2,048 bytes (validated) and hostnames at most
-/// [`MAX_HOSTNAME_BYTES`] (longer ones never match), so the work is bounded.
 fn wildcard(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -413,7 +360,6 @@ fn wildcard(pattern: &str, text: &str) -> bool {
     p[pi..].iter().all(|c| *c == '*')
 }
 
-/// A network, as an address and a prefix length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Cidr {
     addr: IpAddr,
@@ -457,57 +403,63 @@ mod tests {
 
     #[test]
     fn an_escaped_comma_is_not_an_ou_boundary() {
-        let within = |ou: &str, want: &str| ou_within(&ou.to_lowercase(), &want.to_lowercase());
-        let trusted = "OU=Trusted,DC=example,DC=org";
-        assert!(within("OU=Trusted,DC=example,DC=org", trusted));
-        assert!(within("OU=Sales,OU=Trusted,DC=example,DC=org", trusted));
-        assert!(!within("OU=Other\\,OU=Trusted,DC=example,DC=org", trusted));
-        assert!(
-            within("OU=Back\\\\,OU=Trusted,DC=example,DC=org", trusted),
-            "an escaped backslash"
-        );
-        assert!(!within("OU=NotTrusted,DC=example,DC=org", trusted));
+        let trusted = "ou=trusted,dc=example,dc=org";
+        for (ou, want) in [
+            ("OU=Trusted,DC=example,DC=org", true),
+            ("OU=Sales,OU=Trusted,DC=example,DC=org", true),
+            ("OU=Other\\,OU=Trusted,DC=example,DC=org", false),
+            ("OU=Back\\\\,OU=Trusted,DC=example,DC=org", true),
+            ("OU=NotTrusted,DC=example,DC=org", false),
+        ] {
+            assert_eq!(ou_within(&ou.to_lowercase(), trusted), want, "{ou}");
+        }
     }
 
     #[test]
     fn overlong_hostnames_never_match() {
         let c = PlacementConditions {
             hostname: vec!["*".to_owned()],
-            ..PlacementConditions::default()
+            ..Default::default()
         };
         let f = PlacementFacts {
             hostname: Some("a".repeat(256)),
-            ..PlacementFacts::default()
+            ..Default::default()
         };
         assert!(!matches(&c, &f));
     }
 
     #[test]
     fn wildcards_match_runs_and_single_characters() {
-        assert!(wildcard("ws-*", "ws-001"));
-        assert!(wildcard("ws-??1", "ws-001"));
-        assert!(!wildcard("ws-??1", "ws-0011"));
-        assert!(wildcard("*", ""));
-        assert!(!wildcard("srv*", "ws-001"));
-        assert!(wildcard("*-*-*", "a-b-c"));
+        for (pat, text, want) in [
+            ("ws-*", "ws-001", true),
+            ("ws-??1", "ws-001", true),
+            ("ws-??1", "ws-0011", false),
+            ("*", "", true),
+            ("srv*", "ws-001", false),
+            ("*-*-*", "a-b-c", true),
+        ] {
+            assert_eq!(wildcard(pat, text), want, "{pat} {text}");
+        }
     }
 
     #[test]
     fn cidrs_contain_addresses_of_their_family_only() {
-        let n = parse_cidr("10.1.0.0/16").unwrap();
-        assert!(n.contains("10.1.200.3".parse().unwrap()));
-        assert!(!n.contains("10.2.0.1".parse().unwrap()));
-        assert!(!n.contains("::1".parse().unwrap()));
-        assert!(
-            parse_cidr("0.0.0.0/0")
-                .unwrap()
-                .contains("192.0.2.1".parse().unwrap())
-        );
-        let v6 = parse_cidr("2001:db8::/32").unwrap();
-        assert!(v6.contains("2001:db8:1::5".parse().unwrap()));
-        assert!(parse_cidr("10.0.0.0/33").is_none());
-        assert!(parse_cidr("10.0.0.0/+8").is_none());
-        assert!(parse_cidr("10.0.0.0").is_none());
+        for (cidr, ip, want) in [
+            ("10.1.0.0/16", "10.1.200.3", true),
+            ("10.1.0.0/16", "10.2.0.1", false),
+            ("10.1.0.0/16", "::1", false),
+            ("0.0.0.0/0", "192.0.2.1", true),
+            ("2001:db8::/32", "2001:db8:1::5", true),
+        ] {
+            assert_eq!(
+                parse_cidr(cidr).unwrap().contains(ip.parse().unwrap()),
+                want,
+                "{cidr} {ip}"
+            );
+        }
+        for bad in ["10.0.0.0/33", "10.0.0.0/+8", "10.0.0.0"] {
+            assert!(parse_cidr(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]
@@ -515,12 +467,12 @@ mod tests {
         let c = PlacementConditions {
             directory_ou: vec!["OU=Laptops,DC=example,DC=org".to_owned()],
             hostname: vec!["LT-*".to_owned()],
-            ..PlacementConditions::default()
+            ..Default::default()
         };
         let mut f = PlacementFacts {
             directory_ou: Some("ou=sales,OU=Laptops,DC=example,DC=org".to_owned()),
             hostname: Some("lt-0042".to_owned()),
-            ..PlacementFacts::default()
+            ..Default::default()
         };
         assert!(matches(&c, &f));
         f.hostname = None;
@@ -528,14 +480,17 @@ mod tests {
         f.hostname = Some("lt-0042".to_owned());
         f.directory_ou = Some("OU=NotLaptops,DC=example,DC=org".to_owned());
         assert!(!matches(&c, &f));
+
         let tags = PlacementConditions {
             tags: vec!["Finance".to_owned(), "vdi".to_owned()],
-            ..PlacementConditions::default()
+            ..Default::default()
         };
-        let f = PlacementFacts {
-            tags: vec!["finance".to_owned()],
-            ..PlacementFacts::default()
-        };
-        assert!(!matches(&tags, &f), "every tag is required");
+        assert!(!matches(
+            &tags,
+            &PlacementFacts {
+                tags: vec!["finance".to_owned()],
+                ..Default::default()
+            }
+        ));
     }
 }

@@ -1,68 +1,35 @@
 //! Versioned local IPC protocol (`\\.\pipe\palisade.agent.v1`, #56, #67, #220).
-//!
-//! One request and one response per pipe connection. Each protobuf payload is
-//! prefixed by its length as a little-endian `u32` and bounded by [`MAX_FRAME`].
-//! Every request carries [`PROTOCOL_VERSION`] so version negotiation happens
-//! explicitly on connect, and every frame must match its canonical protobuf
-//! encoding byte for byte (rejecting unknown fields, duplicate tags, trailing
-//! bytes and non-canonical varints before dispatch).
-//!
-//! Access control uses a 3-tier model ([`AccessTier`]):
-//!
-//! - [`AccessTier::Interactive`]: unprivileged interactive users (`status` only).
-//! - [`AccessTier::Admin`]: elevated administrators using the signed installed
-//!   CLI (read-only diagnostics and mutating admin commands; mutating commands
-//!   additionally require policy-issued local admin code or `#222` break-glass
-//!   authorisation enforced by the service and are always audited).
-//! - [`AccessTier::System`]: `LocalSystem` callers (`set_tamper_level`, plus
-//!   all lower-tier verbs).
 
 #[cfg(feature = "local-ipc")]
 use prost::Message;
 
 /// Local SCM service named pipe endpoint (v1, #56).
 pub const PIPE: &str = r"\\.\pipe\palisade.agent.v1";
-
 /// Wire protocol version negotiated on every frame.
 pub const PROTOCOL_VERSION: u32 = 1;
-
 /// Absolute bound on either frame payload, excluding its 4-byte length prefix.
 pub const MAX_FRAME: usize = 64 * 1024;
-
 /// Maximum length of a serialized break-glass unlock token or admin auth code in an IPC request.
 pub const MAX_TOKEN_BYTES: usize = 4096;
-
 /// Maximum length of an operator/policy reason string in an IPC request.
 pub const MAX_REASON_BYTES: usize = 256;
-
 /// Maximum length of a search query in `inventory find`.
 pub const MAX_QUERY_BYTES: usize = 512;
-
 /// Maximum length of a path in `identity`.
 pub const MAX_PATH_BYTES: usize = 4096;
-
 /// Maximum length of redacted configuration text returned by `config_show`.
 pub const MAX_CONFIG_TEXT_BYTES: usize = 48 * 1024;
-
 /// Maximum length of structured JSON payload returned by admin CLI queries.
 pub const MAX_PAYLOAD_JSON_BYTES: usize = 48 * 1024;
-
 /// Maximum length of a structured status detail string in a reply.
 pub const MAX_DETAIL_BYTES: usize = 256;
-
 /// Maximum events returned by `events tail`.
 pub const MAX_EVENTS_TAIL_LIMIT: u32 = 1000;
-
 /// Maximum debug log-level override duration (24 hours, #67).
 pub const MAX_LOGLEVEL_DURATION_SECS: u32 = 86_400;
-
 /// Maximum ETL trace capture duration (10 minutes, #67).
 pub const MAX_ETL_DURATION_SECS: u32 = 600;
-
-/// Windows SDDL for [`PIPE`]: `LocalSystem` gets full control, built-in
-/// Administrators and Interactive Users get connect/read/write/read-attributes/read-control
-/// (`0x0012_0083`). `FILE_APPEND_DATA` (which aliases `FILE_CREATE_PIPE_INSTANCE`)
-/// is never granted to non-SYSTEM callers.
+/// Windows SDDL for [`PIPE`].
 pub const PIPE_SDDL_V1: &str = "O:SYG:SYD:P(A;;GA;;;SY)(A;;0x00120083;;;BA)(A;;0x00120083;;;IU)";
 
 /// Caller privilege tier verified by the service from the OS pipe token.
@@ -83,8 +50,7 @@ pub struct CallerIdentity {
     pub tier: AccessTier,
     /// Whether the client image matches the signed installed Palisade binary.
     pub signed_caller: bool,
-    /// Whether this live process was already observed before the listener rotated,
-    /// preventing PID-reuse races across privileged requests.
+    /// Whether this live process was already observed before the listener rotated.
     pub predates_listener: bool,
 }
 
@@ -93,8 +59,7 @@ pub struct CallerIdentity {
 pub enum AuthDecision {
     /// Request may proceed to dispatch.
     Allowed,
-    /// Caller is authorised, but must reconnect once so the service pins the
-    /// live process across pipe instances.
+    /// Caller is authorised, but must reconnect once so the service pins the live process across pipe instances.
     Reconnect,
     /// Caller lacks the required privilege tier or signature.
     Denied,
@@ -116,9 +81,9 @@ pub enum IpcTamperLevel {
     Off,
     /// Minimal ACL + watchdog protection.
     Minimal,
-    /// Moderate protection (mitigations + caller verification + driver when present).
+    /// Moderate protection.
     Moderate,
-    /// Strong protection (strict signature & anti-debug).
+    /// Strong protection.
     Strong,
 }
 
@@ -150,24 +115,16 @@ pub enum FrameError {
     InvalidRequest,
 }
 
-impl core::fmt::Display for FrameError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::InvalidLength(len) => write!(f, "IPC frame length {len} outside 1..={MAX_FRAME}"),
-            Self::Truncated => f.write_str("IPC frame truncated or has trailing bytes"),
-            Self::Malformed => f.write_str("malformed or non-canonical IPC payload"),
-            Self::UnsupportedVersion(v) => {
-                write!(
-                    f,
-                    "unsupported IPC protocol version {v} (expected {PROTOCOL_VERSION})"
-                )
-            }
-            Self::InvalidRequest => f.write_str("invalid IPC verb or arguments"),
-        }
-    }
-}
-
-impl std::error::Error for FrameError {}
+crate::impl_display_error!(FrameError, |s, f| match s {
+    Self::InvalidLength(len) => write!(f, "IPC frame length {len} outside 1..={MAX_FRAME}"),
+    Self::Truncated => f.write_str("IPC frame truncated or has trailing bytes"),
+    Self::Malformed => f.write_str("malformed or non-canonical IPC payload"),
+    Self::UnsupportedVersion(v) => write!(
+        f,
+        "unsupported IPC protocol version {v} (expected {PROTOCOL_VERSION})"
+    ),
+    Self::InvalidRequest => f.write_str("invalid IPC verb or arguments"),
+});
 
 /// Supported versioned local IPC requests (#56, #67, #220).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,8 +133,7 @@ pub enum Request {
     Status,
     /// Named subsystem checks and restart counts (`Admin` tier + signed CLI).
     Subsystems,
-    /// Redacted effective agent configuration (`Admin` tier + signed CLI;
-    /// additionally gated by `tamper.config_read_level`).
+    /// Redacted effective agent configuration (`Admin` tier + signed CLI).
     ConfigShow,
     /// Redeem a break-glass unlock token (`Admin` tier + signed CLI).
     Unlock {
@@ -190,7 +146,7 @@ pub enum Request {
     SetTamperLevel {
         /// Requested target tamper protection level.
         level: IpcTamperLevel,
-        /// Short audit reason / ticket reference (printable ASCII, bounded).
+        /// Short audit reason / ticket reference.
         reason: String,
     },
     /// Collect a redacted diagnostics summary/bundle (`Admin` tier + signed CLI).
@@ -242,7 +198,7 @@ pub enum Request {
     CheckIn {
         /// Request rapid check-in cadence.
         rapid: bool,
-        /// Policy-issued local admin code or `#222` unlock token (empty if omitted).
+        /// Policy-issued local admin code or `#222` unlock token.
         auth_code: String,
     },
     /// Roll back to the previous last-known-good policy bundle (mutating; audited).
@@ -342,35 +298,11 @@ impl Request {
         match self {
             Self::Status => AccessTier::Interactive,
             Self::SetTamperLevel { .. } => AccessTier::System,
-            Self::Subsystems
-            | Self::ConfigShow
-            | Self::Unlock { .. }
-            | Self::CollectDiagnostics
-            | Self::Version
-            | Self::Selftest
-            | Self::PolicyShow { .. }
-            | Self::PolicyHistory
-            | Self::InventoryFind { .. }
-            | Self::InventoryStats
-            | Self::Identity { .. }
-            | Self::EventsTail { .. }
-            | Self::Processes { .. }
-            | Self::CommsStatus
-            | Self::UpdateStatus
-            | Self::RulesCounters
-            | Self::CheckIn { .. }
-            | Self::PolicyRollback { .. }
-            | Self::InventoryRescan { .. }
-            | Self::CacheFlush { .. }
-            | Self::LogLevel { .. }
-            | Self::DiagCollect { .. }
-            | Self::ServiceRestart { .. }
-            | Self::GroupsRefresh { .. } => AccessTier::Admin,
+            _ => AccessTier::Admin,
         }
     }
 
-    /// Whether this verb mutates agent state and requires admin/break-glass
-    /// authorisation (#222) plus an audit event (#67).
+    /// Whether this verb mutates agent state and requires admin/break-glass authorisation (#222) plus an audit event (#67).
     #[must_use]
     pub const fn is_mutating(&self) -> bool {
         matches!(
@@ -388,8 +320,7 @@ impl Request {
         )
     }
 
-    /// Returns the supplied admin/break-glass authorisation code for mutating
-    /// admin CLI verbs, if applicable.
+    /// Returns the supplied admin/break-glass authorisation code for mutating admin CLI verbs, if applicable.
     #[must_use]
     pub fn mutation_auth_code(&self) -> Option<&str> {
         match self {
@@ -408,33 +339,18 @@ impl Request {
     /// Whether this verb returns structured JSON in [`Reply::payload_json`].
     #[must_use]
     pub const fn uses_json_payload(&self) -> bool {
-        matches!(
+        !matches!(
             self,
-            Self::Version
-                | Self::Selftest
-                | Self::PolicyShow { .. }
-                | Self::PolicyHistory
-                | Self::InventoryFind { .. }
-                | Self::InventoryStats
-                | Self::Identity { .. }
-                | Self::EventsTail { .. }
-                | Self::Processes { .. }
-                | Self::CommsStatus
-                | Self::UpdateStatus
-                | Self::RulesCounters
-                | Self::CheckIn { .. }
-                | Self::PolicyRollback { .. }
-                | Self::InventoryRescan { .. }
-                | Self::CacheFlush { .. }
-                | Self::LogLevel { .. }
-                | Self::DiagCollect { .. }
-                | Self::ServiceRestart { .. }
-                | Self::GroupsRefresh { .. }
+            Self::Status
+                | Self::Subsystems
+                | Self::ConfigShow
+                | Self::Unlock { .. }
+                | Self::SetTamperLevel { .. }
+                | Self::CollectDiagnostics
         )
     }
 
-    /// Whether this verb requires a verified Palisade-signed caller image and
-    /// PID-reuse pinning across pipe instances.
+    /// Whether this verb requires a verified Palisade-signed caller image and PID-reuse pinning across pipe instances.
     #[must_use]
     pub const fn requires_signed_caller(&self) -> bool {
         !matches!(self, Self::Status)
@@ -456,685 +372,611 @@ impl Request {
             return AuthDecision::Denied;
         }
         if !caller.predates_listener {
-            return AuthDecision::Reconnect;
+            AuthDecision::Reconnect
+        } else {
+            AuthDecision::Allowed
         }
-        AuthDecision::Allowed
     }
 }
 
 #[cfg(feature = "local-ipc")]
-fn valid_token(token: &str) -> bool {
-    (1..=MAX_TOKEN_BYTES).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_graphic())
-}
+mod wire {
+    use super::*;
 
-#[cfg(feature = "local-ipc")]
-fn valid_optional_auth_code(code: &str) -> bool {
-    code.is_empty() || valid_token(code)
-}
+    const FLAG_A: u32 = 1 << 0;
+    const FLAG_B: u32 = 1 << 1;
+    const FLAG_C: u32 = 1 << 2;
 
-#[cfg(feature = "local-ipc")]
-fn valid_reason(reason: &str) -> bool {
-    reason.len() <= MAX_REASON_BYTES && !reason.chars().any(char::is_control)
-}
+    const F_UNLOCK: u8 = 1 << 0;
+    const F_TOKEN: u8 = 1 << 1;
+    const F_TAMPER: u8 = 1 << 2;
+    const F_REASON: u8 = 1 << 3;
+    const F_TEXT: u8 = 1 << 4;
+    const F_SCOPE: u8 = 1 << 5;
+    const F_NUM: u8 = 1 << 6;
+    const F_FLAGS: u8 = 1 << 7;
 
-#[cfg(feature = "local-ipc")]
-fn valid_detail(detail: &str) -> bool {
-    detail.len() <= MAX_DETAIL_BYTES && detail.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
-}
-
-#[cfg(feature = "local-ipc")]
-fn valid_query(q: &str, max: usize) -> bool {
-    (1..=max).contains(&q.len()) && !q.chars().any(char::is_control)
-}
-
-#[cfg(feature = "local-ipc")]
-fn valid_optional_ident(s: &str, max: usize) -> bool {
-    s.len() <= max
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
-}
-
-#[cfg(feature = "local-ipc")]
-fn valid_log_level(level: &str) -> bool {
-    matches!(level, "error" | "warn" | "info" | "debug" | "trace")
-}
-
-#[cfg(feature = "local-ipc")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
-#[repr(i32)]
-enum WireVerb {
-    Unspecified = 0,
-    Status = 1,
-    Subsystems = 2,
-    ConfigShow = 3,
-    Unlock = 4,
-    SetTamperLevel = 5,
-    CollectDiagnostics = 6,
-    Version = 7,
-    Selftest = 8,
-    PolicyShow = 9,
-    PolicyHistory = 10,
-    InventoryFind = 11,
-    InventoryStats = 12,
-    Identity = 13,
-    EventsTail = 14,
-    Processes = 15,
-    CommsStatus = 16,
-    UpdateStatus = 17,
-    RulesCounters = 18,
-    CheckIn = 19,
-    PolicyRollback = 20,
-    InventoryRescan = 21,
-    CacheFlush = 22,
-    LogLevel = 23,
-    DiagCollect = 24,
-    ServiceRestart = 25,
-    GroupsRefresh = 26,
-}
-
-#[cfg(feature = "local-ipc")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
-#[repr(i32)]
-enum WireUnlockOp {
-    Unspecified = 0,
-    Stop = 1,
-    Uninstall = 2,
-}
-
-#[cfg(feature = "local-ipc")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
-#[repr(i32)]
-enum WireTamperLevel {
-    Unspecified = 0,
-    Off = 1,
-    Minimal = 2,
-    Moderate = 3,
-    Strong = 4,
-}
-
-/// Versioned wire request message (protobuf).
-#[cfg(feature = "local-ipc")]
-#[derive(Clone, PartialEq, Message)]
-struct WireRequest {
-    #[prost(uint32, tag = "1")]
-    version: u32,
-    #[prost(enumeration = "WireVerb", tag = "2")]
-    verb: i32,
-    #[prost(enumeration = "WireUnlockOp", tag = "3")]
-    unlock_op: i32,
-    #[prost(string, tag = "4")]
-    token: String,
-    #[prost(enumeration = "WireTamperLevel", tag = "5")]
-    tamper_level: i32,
-    #[prost(string, tag = "6")]
-    reason: String,
-    /// Primary string argument (`query`, `path`, `event_type`, `level`).
-    #[prost(string, tag = "7")]
-    arg_text: String,
-    /// Secondary string argument (`subsystem`).
-    #[prost(string, tag = "8")]
-    arg_scope: String,
-    /// Numeric argument (`limit`, `level`, `duration_secs`).
-    #[prost(uint32, tag = "9")]
-    arg_num: u32,
-    /// Bitmask of boolean flags (verb-specific).
-    #[prost(uint32, tag = "10")]
-    flags: u32,
-}
-
-#[cfg(feature = "local-ipc")]
-const FLAG_A: u32 = 1 << 0;
-#[cfg(feature = "local-ipc")]
-const FLAG_B: u32 = 1 << 1;
-#[cfg(feature = "local-ipc")]
-const FLAG_C: u32 = 1 << 2;
-
-#[cfg(feature = "local-ipc")]
-impl Request {
-    /// Encodes this request as a canonical versioned protobuf payload.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FrameError::InvalidRequest`] if string or numeric arguments
-    /// violate bounds, or [`FrameError::InvalidLength`] if the encoded payload
-    /// exceeds [`MAX_FRAME`].
-    pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
-        let base = |verb: WireVerb| WireRequest {
-            version: PROTOCOL_VERSION,
-            verb: verb as i32,
-            ..WireRequest::default()
-        };
-        let wire = match self {
-            Self::Status => base(WireVerb::Status),
-            Self::Subsystems => base(WireVerb::Subsystems),
-            Self::ConfigShow => base(WireVerb::ConfigShow),
-            Self::CollectDiagnostics => base(WireVerb::CollectDiagnostics),
-            Self::Version => base(WireVerb::Version),
-            Self::Selftest => base(WireVerb::Selftest),
-            Self::PolicyHistory => base(WireVerb::PolicyHistory),
-            Self::InventoryStats => base(WireVerb::InventoryStats),
-            Self::CommsStatus => base(WireVerb::CommsStatus),
-            Self::UpdateStatus => base(WireVerb::UpdateStatus),
-            Self::RulesCounters => base(WireVerb::RulesCounters),
-            Self::Unlock { operation, token } => {
-                if !valid_token(token) {
-                    return Err(FrameError::InvalidRequest);
-                }
-                let unlock_op = match operation {
-                    UnlockOperation::Stop => WireUnlockOp::Stop,
-                    UnlockOperation::Uninstall => WireUnlockOp::Uninstall,
-                };
-                WireRequest {
-                    unlock_op: unlock_op as i32,
-                    token: token.clone(),
-                    ..base(WireVerb::Unlock)
-                }
-            }
-            Self::SetTamperLevel { level, reason } => {
-                if !valid_reason(reason) {
-                    return Err(FrameError::InvalidRequest);
-                }
-                let tamper_level = match level {
-                    IpcTamperLevel::Off => WireTamperLevel::Off,
-                    IpcTamperLevel::Minimal => WireTamperLevel::Minimal,
-                    IpcTamperLevel::Moderate => WireTamperLevel::Moderate,
-                    IpcTamperLevel::Strong => WireTamperLevel::Strong,
-                };
-                WireRequest {
-                    tamper_level: tamper_level as i32,
-                    reason: reason.clone(),
-                    ..base(WireVerb::SetTamperLevel)
-                }
-            }
-            Self::PolicyShow {
-                rules,
-                version_only,
-            } => {
-                let mut flags = 0u32;
-                if *rules {
-                    flags |= FLAG_A;
-                }
-                if *version_only {
-                    flags |= FLAG_B;
-                }
-                WireRequest {
-                    flags,
-                    ..base(WireVerb::PolicyShow)
-                }
-            }
-            Self::InventoryFind { query } => {
-                if !valid_query(query, MAX_QUERY_BYTES) {
-                    return Err(FrameError::InvalidRequest);
-                }
-                WireRequest {
-                    arg_text: query.clone(),
-                    ..base(WireVerb::InventoryFind)
-                }
-            }
-            Self::Identity { path } => {
-                if !valid_query(path, MAX_PATH_BYTES) {
-                    return Err(FrameError::InvalidRequest);
-                }
-                WireRequest {
-                    arg_text: path.clone(),
-                    ..base(WireVerb::Identity)
-                }
-            }
-            Self::EventsTail { event_type, limit } => {
-                if !valid_optional_ident(event_type, 64) || *limit > MAX_EVENTS_TAIL_LIMIT {
-                    return Err(FrameError::InvalidRequest);
-                }
-                WireRequest {
-                    arg_text: event_type.clone(),
-                    arg_num: *limit,
-                    ..base(WireVerb::EventsTail)
-                }
-            }
-            Self::Processes { tree } => WireRequest {
-                flags: u32::from(*tree),
-                ..base(WireVerb::Processes)
-            },
-            Self::CheckIn { rapid, auth_code } => {
-                if !valid_optional_auth_code(auth_code) {
-                    return Err(FrameError::InvalidRequest);
-                }
-                WireRequest {
-                    token: auth_code.clone(),
-                    flags: u32::from(*rapid),
-                    ..base(WireVerb::CheckIn)
-                }
-            }
-            Self::PolicyRollback { auth_code } => {
-                if !valid_optional_auth_code(auth_code) {
-                    return Err(FrameError::InvalidRequest);
-                }
-                WireRequest {
-                    token: auth_code.clone(),
-                    ..base(WireVerb::PolicyRollback)
-                }
-            }
-            Self::InventoryRescan { level, auth_code } => {
-                if *level > 3 || !valid_optional_auth_code(auth_code) {
-                    return Err(FrameError::InvalidRequest);
-                }
-                WireRequest {
-                    token: auth_code.clone(),
-                    arg_num: *level,
-                    ..base(WireVerb::InventoryRescan)
-                }
-            }
-            Self::CacheFlush {
-                hash,
-                catalog,
-                auth_code,
-            } => {
-                if !valid_optional_auth_code(auth_code) {
-                    return Err(FrameError::InvalidRequest);
-                }
-                let mut flags = 0u32;
-                if *hash {
-                    flags |= FLAG_A;
-                }
-                if *catalog {
-                    flags |= FLAG_B;
-                }
-                WireRequest {
-                    token: auth_code.clone(),
-                    flags,
-                    ..base(WireVerb::CacheFlush)
-                }
-            }
-            Self::LogLevel {
-                level,
-                subsystem,
-                duration_secs,
-                auth_code,
-            } => {
-                if !valid_log_level(level)
-                    || !valid_optional_ident(subsystem, 64)
-                    || *duration_secs == 0
-                    || *duration_secs > MAX_LOGLEVEL_DURATION_SECS
-                    || !valid_optional_auth_code(auth_code)
-                {
-                    return Err(FrameError::InvalidRequest);
-                }
-                WireRequest {
-                    token: auth_code.clone(),
-                    arg_text: level.clone(),
-                    arg_scope: subsystem.clone(),
-                    arg_num: *duration_secs,
-                    ..base(WireVerb::LogLevel)
-                }
-            }
-            Self::DiagCollect {
-                etl,
-                duration_secs,
-                include_policy,
-                redact_pii,
-                auth_code,
-            } => {
-                if *duration_secs > MAX_ETL_DURATION_SECS || !valid_optional_auth_code(auth_code) {
-                    return Err(FrameError::InvalidRequest);
-                }
-                let mut flags = 0u32;
-                if *etl {
-                    flags |= FLAG_A;
-                }
-                if *include_policy {
-                    flags |= FLAG_B;
-                }
-                if *redact_pii {
-                    flags |= FLAG_C;
-                }
-                WireRequest {
-                    token: auth_code.clone(),
-                    arg_num: *duration_secs,
-                    flags,
-                    ..base(WireVerb::DiagCollect)
-                }
-            }
-            Self::ServiceRestart { auth_code } => {
-                if !valid_optional_auth_code(auth_code) {
-                    return Err(FrameError::InvalidRequest);
-                }
-                WireRequest {
-                    token: auth_code.clone(),
-                    ..base(WireVerb::ServiceRestart)
-                }
-            }
-            Self::GroupsRefresh { auth_code } => {
-                if !valid_optional_auth_code(auth_code) {
-                    return Err(FrameError::InvalidRequest);
-                }
-                WireRequest {
-                    token: auth_code.clone(),
-                    ..base(WireVerb::GroupsRefresh)
-                }
-            }
-        };
-        let bytes = wire.encode_to_vec();
-        if bytes.is_empty() || bytes.len() > MAX_FRAME {
-            return Err(FrameError::InvalidLength(bytes.len()));
-        }
-        Ok(bytes)
+    fn valid_token(t: &str) -> bool {
+        (1..=MAX_TOKEN_BYTES).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_graphic())
+    }
+    fn valid_opt_auth(c: &str) -> bool {
+        c.is_empty() || valid_token(c)
+    }
+    fn valid_reason(r: &str) -> bool {
+        r.len() <= MAX_REASON_BYTES && !r.chars().any(char::is_control)
+    }
+    pub(super) fn valid_detail(d: &str) -> bool {
+        d.len() <= MAX_DETAIL_BYTES && d.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+    }
+    fn valid_query(q: &str, max: usize) -> bool {
+        (1..=max).contains(&q.len()) && !q.chars().any(char::is_control)
+    }
+    fn valid_opt_ident(s: &str, max: usize) -> bool {
+        s.len() <= max
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    }
+    fn valid_log_level(l: &str) -> bool {
+        matches!(l, "error" | "warn" | "info" | "debug" | "trace")
+    }
+    fn pack_flags(a: bool, b: bool, c: bool) -> u32 {
+        (if a { FLAG_A } else { 0 }) | (if b { FLAG_B } else { 0 }) | (if c { FLAG_C } else { 0 })
     }
 
-    /// Encodes this request with its 4-byte little-endian length prefix.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::encode`].
-    pub fn encode_frame(&self) -> Result<Vec<u8>, FrameError> {
-        let payload = self.encode()?;
-        let len =
-            u32::try_from(payload.len()).map_err(|_| FrameError::InvalidLength(payload.len()))?;
+    pub(super) fn frame_bytes(payload: &[u8]) -> Option<Vec<u8>> {
+        let len = u32::try_from(payload.len()).ok()?;
         let mut frame = Vec::with_capacity(4 + payload.len());
         frame.extend_from_slice(&len.to_le_bytes());
-        frame.extend_from_slice(&payload);
-        Ok(frame)
+        frame.extend_from_slice(payload);
+        Some(frame)
     }
 
-    /// Decodes a canonical versioned protobuf request payload.
-    ///
-    /// # Errors
-    ///
-    /// Rejects oversized, non-canonical, unknown-field, unsupported-version, or
-    /// malformed verb payloads.
-    pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
-        if bytes.is_empty() || bytes.len() > MAX_FRAME {
-            return Err(FrameError::InvalidLength(bytes.len()));
-        }
-        let wire = WireRequest::decode(bytes).map_err(|_| FrameError::Malformed)?;
-        if wire.encode_to_vec() != bytes {
-            return Err(FrameError::Malformed);
-        }
-        if wire.version != PROTOCOL_VERSION {
-            return Err(FrameError::UnsupportedVersion(wire.version));
-        }
-        let verb = WireVerb::try_from(wire.verb).map_err(|_| FrameError::InvalidRequest)?;
-        let no_extra = wire.unlock_op == 0
-            && wire.token.is_empty()
-            && wire.tamper_level == 0
-            && wire.reason.is_empty()
-            && wire.arg_text.is_empty()
-            && wire.arg_scope.is_empty()
-            && wire.arg_num == 0
-            && wire.flags == 0;
-        let only_auth = wire.unlock_op == 0
-            && wire.tamper_level == 0
-            && wire.reason.is_empty()
-            && wire.arg_text.is_empty()
-            && wire.arg_scope.is_empty()
-            && wire.arg_num == 0
-            && wire.flags == 0
-            && valid_optional_auth_code(&wire.token);
-        match verb {
-            WireVerb::Unspecified => Err(FrameError::InvalidRequest),
-            WireVerb::Status if no_extra => Ok(Self::Status),
-            WireVerb::Subsystems if no_extra => Ok(Self::Subsystems),
-            WireVerb::ConfigShow if no_extra => Ok(Self::ConfigShow),
-            WireVerb::CollectDiagnostics if no_extra => Ok(Self::CollectDiagnostics),
-            WireVerb::Version if no_extra => Ok(Self::Version),
-            WireVerb::Selftest if no_extra => Ok(Self::Selftest),
-            WireVerb::PolicyHistory if no_extra => Ok(Self::PolicyHistory),
-            WireVerb::InventoryStats if no_extra => Ok(Self::InventoryStats),
-            WireVerb::CommsStatus if no_extra => Ok(Self::CommsStatus),
-            WireVerb::UpdateStatus if no_extra => Ok(Self::UpdateStatus),
-            WireVerb::RulesCounters if no_extra => Ok(Self::RulesCounters),
-            WireVerb::Unlock => {
-                if wire.tamper_level != 0
-                    || !wire.reason.is_empty()
-                    || !wire.arg_text.is_empty()
-                    || !wire.arg_scope.is_empty()
-                    || wire.arg_num != 0
-                    || wire.flags != 0
-                    || !valid_token(&wire.token)
-                {
-                    return Err(FrameError::InvalidRequest);
-                }
-                let operation = match WireUnlockOp::try_from(wire.unlock_op) {
-                    Ok(WireUnlockOp::Stop) => UnlockOperation::Stop,
-                    Ok(WireUnlockOp::Uninstall) => UnlockOperation::Uninstall,
-                    _ => return Err(FrameError::InvalidRequest),
-                };
-                Ok(Self::Unlock {
-                    operation,
-                    token: wire.token,
-                })
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+    #[repr(i32)]
+    pub(super) enum WireVerb {
+        Unspecified = 0,
+        Status = 1,
+        Subsystems = 2,
+        ConfigShow = 3,
+        Unlock = 4,
+        SetTamperLevel = 5,
+        CollectDiagnostics = 6,
+        Version = 7,
+        Selftest = 8,
+        PolicyShow = 9,
+        PolicyHistory = 10,
+        InventoryFind = 11,
+        InventoryStats = 12,
+        Identity = 13,
+        EventsTail = 14,
+        Processes = 15,
+        CommsStatus = 16,
+        UpdateStatus = 17,
+        RulesCounters = 18,
+        CheckIn = 19,
+        PolicyRollback = 20,
+        InventoryRescan = 21,
+        CacheFlush = 22,
+        LogLevel = 23,
+        DiagCollect = 24,
+        ServiceRestart = 25,
+        GroupsRefresh = 26,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+    #[repr(i32)]
+    enum WireUnlockOp {
+        Unspecified = 0,
+        Stop = 1,
+        Uninstall = 2,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+    #[repr(i32)]
+    enum WireTamperLevel {
+        Unspecified = 0,
+        Off = 1,
+        Minimal = 2,
+        Moderate = 3,
+        Strong = 4,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct WireRequest {
+        #[prost(uint32, tag = "1")]
+        pub(super) version: u32,
+        #[prost(enumeration = "WireVerb", tag = "2")]
+        pub(super) verb: i32,
+        #[prost(enumeration = "WireUnlockOp", tag = "3")]
+        unlock_op: i32,
+        #[prost(string, tag = "4")]
+        token: String,
+        #[prost(enumeration = "WireTamperLevel", tag = "5")]
+        tamper_level: i32,
+        #[prost(string, tag = "6")]
+        pub(super) reason: String,
+        #[prost(string, tag = "7")]
+        arg_text: String,
+        #[prost(string, tag = "8")]
+        arg_scope: String,
+        #[prost(uint32, tag = "9")]
+        arg_num: u32,
+        #[prost(uint32, tag = "10")]
+        flags: u32,
+    }
+
+    impl WireRequest {
+        fn present_mask(&self) -> u8 {
+            let mut m = 0;
+            if self.unlock_op != 0 {
+                m |= F_UNLOCK;
             }
-            WireVerb::SetTamperLevel => {
-                if wire.unlock_op != 0
-                    || !wire.token.is_empty()
-                    || !wire.arg_text.is_empty()
-                    || !wire.arg_scope.is_empty()
-                    || wire.arg_num != 0
-                    || wire.flags != 0
-                    || !valid_reason(&wire.reason)
-                {
-                    return Err(FrameError::InvalidRequest);
+            if !self.token.is_empty() {
+                m |= F_TOKEN;
+            }
+            if self.tamper_level != 0 {
+                m |= F_TAMPER;
+            }
+            if !self.reason.is_empty() {
+                m |= F_REASON;
+            }
+            if !self.arg_text.is_empty() {
+                m |= F_TEXT;
+            }
+            if !self.arg_scope.is_empty() {
+                m |= F_SCOPE;
+            }
+            if self.arg_num != 0 {
+                m |= F_NUM;
+            }
+            if self.flags != 0 {
+                m |= F_FLAGS;
+            }
+            m
+        }
+        fn check_only(&self, allowed: u8, flag_mask: u32) -> Result<(), FrameError> {
+            if (self.present_mask() & !allowed) != 0 || (self.flags & !flag_mask) != 0 {
+                return Err(FrameError::InvalidRequest);
+            }
+            Ok(())
+        }
+    }
+
+    impl Request {
+        /// Encodes this request as a canonical versioned protobuf payload.
+        pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
+            let base = |verb: WireVerb| WireRequest {
+                version: PROTOCOL_VERSION,
+                verb: verb as i32,
+                ..WireRequest::default()
+            };
+            let req_auth = |c: &str| {
+                valid_opt_auth(c)
+                    .then_some(())
+                    .ok_or(FrameError::InvalidRequest)
+            };
+            let wire = match self {
+                Self::Status => base(WireVerb::Status),
+                Self::Subsystems => base(WireVerb::Subsystems),
+                Self::ConfigShow => base(WireVerb::ConfigShow),
+                Self::CollectDiagnostics => base(WireVerb::CollectDiagnostics),
+                Self::Version => base(WireVerb::Version),
+                Self::Selftest => base(WireVerb::Selftest),
+                Self::PolicyHistory => base(WireVerb::PolicyHistory),
+                Self::InventoryStats => base(WireVerb::InventoryStats),
+                Self::CommsStatus => base(WireVerb::CommsStatus),
+                Self::UpdateStatus => base(WireVerb::UpdateStatus),
+                Self::RulesCounters => base(WireVerb::RulesCounters),
+                Self::Unlock { operation, token } => {
+                    if !valid_token(token) {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    let op = match operation {
+                        UnlockOperation::Stop => WireUnlockOp::Stop,
+                        UnlockOperation::Uninstall => WireUnlockOp::Uninstall,
+                    };
+                    WireRequest {
+                        unlock_op: op as i32,
+                        token: token.clone(),
+                        ..base(WireVerb::Unlock)
+                    }
                 }
-                let level = match WireTamperLevel::try_from(wire.tamper_level) {
-                    Ok(WireTamperLevel::Off) => IpcTamperLevel::Off,
-                    Ok(WireTamperLevel::Minimal) => IpcTamperLevel::Minimal,
-                    Ok(WireTamperLevel::Moderate) => IpcTamperLevel::Moderate,
-                    Ok(WireTamperLevel::Strong) => IpcTamperLevel::Strong,
-                    _ => return Err(FrameError::InvalidRequest),
-                };
-                Ok(Self::SetTamperLevel {
+                Self::SetTamperLevel { level, reason } => {
+                    if !valid_reason(reason) {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    let lv = match level {
+                        IpcTamperLevel::Off => WireTamperLevel::Off,
+                        IpcTamperLevel::Minimal => WireTamperLevel::Minimal,
+                        IpcTamperLevel::Moderate => WireTamperLevel::Moderate,
+                        IpcTamperLevel::Strong => WireTamperLevel::Strong,
+                    };
+                    WireRequest {
+                        tamper_level: lv as i32,
+                        reason: reason.clone(),
+                        ..base(WireVerb::SetTamperLevel)
+                    }
+                }
+                Self::PolicyShow {
+                    rules,
+                    version_only,
+                } => WireRequest {
+                    flags: pack_flags(*rules, *version_only, false),
+                    ..base(WireVerb::PolicyShow)
+                },
+                Self::InventoryFind { query } => {
+                    if !valid_query(query, MAX_QUERY_BYTES) {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    WireRequest {
+                        arg_text: query.clone(),
+                        ..base(WireVerb::InventoryFind)
+                    }
+                }
+                Self::Identity { path } => {
+                    if !valid_query(path, MAX_PATH_BYTES) {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    WireRequest {
+                        arg_text: path.clone(),
+                        ..base(WireVerb::Identity)
+                    }
+                }
+                Self::EventsTail { event_type, limit } => {
+                    if !valid_opt_ident(event_type, 64) || *limit > MAX_EVENTS_TAIL_LIMIT {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    WireRequest {
+                        arg_text: event_type.clone(),
+                        arg_num: *limit,
+                        ..base(WireVerb::EventsTail)
+                    }
+                }
+                Self::Processes { tree } => WireRequest {
+                    flags: u32::from(*tree),
+                    ..base(WireVerb::Processes)
+                },
+                Self::CheckIn { rapid, auth_code } => {
+                    req_auth(auth_code)?;
+                    WireRequest {
+                        token: auth_code.clone(),
+                        flags: u32::from(*rapid),
+                        ..base(WireVerb::CheckIn)
+                    }
+                }
+                Self::PolicyRollback { auth_code } => {
+                    req_auth(auth_code)?;
+                    WireRequest {
+                        token: auth_code.clone(),
+                        ..base(WireVerb::PolicyRollback)
+                    }
+                }
+                Self::InventoryRescan { level, auth_code } => {
+                    if *level > 3 {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    req_auth(auth_code)?;
+                    WireRequest {
+                        token: auth_code.clone(),
+                        arg_num: *level,
+                        ..base(WireVerb::InventoryRescan)
+                    }
+                }
+                Self::CacheFlush {
+                    hash,
+                    catalog,
+                    auth_code,
+                } => {
+                    req_auth(auth_code)?;
+                    WireRequest {
+                        token: auth_code.clone(),
+                        flags: pack_flags(*hash, *catalog, false),
+                        ..base(WireVerb::CacheFlush)
+                    }
+                }
+                Self::LogLevel {
                     level,
-                    reason: wire.reason,
-                })
-            }
-            WireVerb::PolicyShow => {
-                if wire.unlock_op != 0
-                    || !wire.token.is_empty()
-                    || wire.tamper_level != 0
-                    || !wire.reason.is_empty()
-                    || !wire.arg_text.is_empty()
-                    || !wire.arg_scope.is_empty()
-                    || wire.arg_num != 0
-                    || (wire.flags & !(FLAG_A | FLAG_B)) != 0
-                {
-                    return Err(FrameError::InvalidRequest);
+                    subsystem,
+                    duration_secs,
+                    auth_code,
+                } => {
+                    if !valid_log_level(level)
+                        || !valid_opt_ident(subsystem, 64)
+                        || *duration_secs == 0
+                        || *duration_secs > MAX_LOGLEVEL_DURATION_SECS
+                    {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    req_auth(auth_code)?;
+                    WireRequest {
+                        token: auth_code.clone(),
+                        arg_text: level.clone(),
+                        arg_scope: subsystem.clone(),
+                        arg_num: *duration_secs,
+                        ..base(WireVerb::LogLevel)
+                    }
                 }
-                Ok(Self::PolicyShow {
-                    rules: (wire.flags & FLAG_A) != 0,
-                    version_only: (wire.flags & FLAG_B) != 0,
-                })
-            }
-            WireVerb::InventoryFind => {
-                if wire.unlock_op != 0
-                    || !wire.token.is_empty()
-                    || wire.tamper_level != 0
-                    || !wire.reason.is_empty()
-                    || !wire.arg_scope.is_empty()
-                    || wire.arg_num != 0
-                    || wire.flags != 0
-                    || !valid_query(&wire.arg_text, MAX_QUERY_BYTES)
-                {
-                    return Err(FrameError::InvalidRequest);
+                Self::DiagCollect {
+                    etl,
+                    duration_secs,
+                    include_policy,
+                    redact_pii,
+                    auth_code,
+                } => {
+                    if *duration_secs > MAX_ETL_DURATION_SECS {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    req_auth(auth_code)?;
+                    WireRequest {
+                        token: auth_code.clone(),
+                        arg_num: *duration_secs,
+                        flags: pack_flags(*etl, *include_policy, *redact_pii),
+                        ..base(WireVerb::DiagCollect)
+                    }
                 }
-                Ok(Self::InventoryFind {
-                    query: wire.arg_text,
-                })
-            }
-            WireVerb::Identity => {
-                if wire.unlock_op != 0
-                    || !wire.token.is_empty()
-                    || wire.tamper_level != 0
-                    || !wire.reason.is_empty()
-                    || !wire.arg_scope.is_empty()
-                    || wire.arg_num != 0
-                    || wire.flags != 0
-                    || !valid_query(&wire.arg_text, MAX_PATH_BYTES)
-                {
-                    return Err(FrameError::InvalidRequest);
+                Self::ServiceRestart { auth_code } => {
+                    req_auth(auth_code)?;
+                    WireRequest {
+                        token: auth_code.clone(),
+                        ..base(WireVerb::ServiceRestart)
+                    }
                 }
-                Ok(Self::Identity {
-                    path: wire.arg_text,
-                })
-            }
-            WireVerb::EventsTail => {
-                if wire.unlock_op != 0
-                    || !wire.token.is_empty()
-                    || wire.tamper_level != 0
-                    || !wire.reason.is_empty()
-                    || !wire.arg_scope.is_empty()
-                    || wire.flags != 0
-                    || !valid_optional_ident(&wire.arg_text, 64)
-                    || wire.arg_num > MAX_EVENTS_TAIL_LIMIT
-                {
-                    return Err(FrameError::InvalidRequest);
+                Self::GroupsRefresh { auth_code } => {
+                    req_auth(auth_code)?;
+                    WireRequest {
+                        token: auth_code.clone(),
+                        ..base(WireVerb::GroupsRefresh)
+                    }
                 }
-                Ok(Self::EventsTail {
-                    event_type: wire.arg_text,
-                    limit: wire.arg_num,
-                })
+            };
+            let bytes = wire.encode_to_vec();
+            if bytes.is_empty() || bytes.len() > MAX_FRAME {
+                return Err(FrameError::InvalidLength(bytes.len()));
             }
-            WireVerb::Processes => {
-                if wire.unlock_op != 0
-                    || !wire.token.is_empty()
-                    || wire.tamper_level != 0
-                    || !wire.reason.is_empty()
-                    || !wire.arg_text.is_empty()
-                    || !wire.arg_scope.is_empty()
-                    || wire.arg_num != 0
-                    || (wire.flags & !FLAG_A) != 0
-                {
-                    return Err(FrameError::InvalidRequest);
-                }
-                Ok(Self::Processes {
-                    tree: (wire.flags & FLAG_A) != 0,
-                })
-            }
-            WireVerb::CheckIn => {
-                if wire.unlock_op != 0
-                    || wire.tamper_level != 0
-                    || !wire.reason.is_empty()
-                    || !wire.arg_text.is_empty()
-                    || !wire.arg_scope.is_empty()
-                    || wire.arg_num != 0
-                    || (wire.flags & !FLAG_A) != 0
-                    || !valid_optional_auth_code(&wire.token)
-                {
-                    return Err(FrameError::InvalidRequest);
-                }
-                Ok(Self::CheckIn {
-                    rapid: (wire.flags & FLAG_A) != 0,
-                    auth_code: wire.token,
-                })
-            }
-            WireVerb::PolicyRollback if only_auth => Ok(Self::PolicyRollback {
-                auth_code: wire.token,
-            }),
-            WireVerb::InventoryRescan => {
-                if wire.unlock_op != 0
-                    || wire.tamper_level != 0
-                    || !wire.reason.is_empty()
-                    || !wire.arg_text.is_empty()
-                    || !wire.arg_scope.is_empty()
-                    || wire.flags != 0
-                    || wire.arg_num > 3
-                    || !valid_optional_auth_code(&wire.token)
-                {
-                    return Err(FrameError::InvalidRequest);
-                }
-                Ok(Self::InventoryRescan {
-                    level: wire.arg_num,
-                    auth_code: wire.token,
-                })
-            }
-            WireVerb::CacheFlush => {
-                if wire.unlock_op != 0
-                    || wire.tamper_level != 0
-                    || !wire.reason.is_empty()
-                    || !wire.arg_text.is_empty()
-                    || !wire.arg_scope.is_empty()
-                    || wire.arg_num != 0
-                    || (wire.flags & !(FLAG_A | FLAG_B)) != 0
-                    || !valid_optional_auth_code(&wire.token)
-                {
-                    return Err(FrameError::InvalidRequest);
-                }
-                Ok(Self::CacheFlush {
-                    hash: (wire.flags & FLAG_A) != 0,
-                    catalog: (wire.flags & FLAG_B) != 0,
-                    auth_code: wire.token,
-                })
-            }
-            WireVerb::LogLevel => {
-                if wire.unlock_op != 0
-                    || wire.tamper_level != 0
-                    || !wire.reason.is_empty()
-                    || wire.flags != 0
-                    || !valid_log_level(&wire.arg_text)
-                    || !valid_optional_ident(&wire.arg_scope, 64)
-                    || wire.arg_num == 0
-                    || wire.arg_num > MAX_LOGLEVEL_DURATION_SECS
-                    || !valid_optional_auth_code(&wire.token)
-                {
-                    return Err(FrameError::InvalidRequest);
-                }
-                Ok(Self::LogLevel {
-                    level: wire.arg_text,
-                    subsystem: wire.arg_scope,
-                    duration_secs: wire.arg_num,
-                    auth_code: wire.token,
-                })
-            }
-            WireVerb::DiagCollect => {
-                if wire.unlock_op != 0
-                    || wire.tamper_level != 0
-                    || !wire.reason.is_empty()
-                    || !wire.arg_text.is_empty()
-                    || !wire.arg_scope.is_empty()
-                    || wire.arg_num > MAX_ETL_DURATION_SECS
-                    || (wire.flags & !(FLAG_A | FLAG_B | FLAG_C)) != 0
-                    || !valid_optional_auth_code(&wire.token)
-                {
-                    return Err(FrameError::InvalidRequest);
-                }
-                Ok(Self::DiagCollect {
-                    etl: (wire.flags & FLAG_A) != 0,
-                    duration_secs: wire.arg_num,
-                    include_policy: (wire.flags & FLAG_B) != 0,
-                    redact_pii: (wire.flags & FLAG_C) != 0,
-                    auth_code: wire.token,
-                })
-            }
-            WireVerb::ServiceRestart if only_auth => Ok(Self::ServiceRestart {
-                auth_code: wire.token,
-            }),
-            WireVerb::GroupsRefresh if only_auth => Ok(Self::GroupsRefresh {
-                auth_code: wire.token,
-            }),
-            _ => Err(FrameError::InvalidRequest),
+            Ok(bytes)
         }
-    }
 
-    /// Decodes a complete 4-byte length-prefixed request frame.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FrameError::Truncated`] if `frame` does not hold the 4-byte
-    /// header plus the exact declared payload length, or any [`Self::decode`]
-    /// error.
-    pub fn decode_frame(frame: &[u8]) -> Result<Self, FrameError> {
-        let Some((header, body)) = frame.split_at_checked(4) else {
-            return Err(FrameError::Truncated);
-        };
-        let Ok(header): Result<[u8; 4], _> = header.try_into() else {
-            return Err(FrameError::Truncated);
-        };
-        let len = usize::try_from(u32::from_le_bytes(header))
-            .map_err(|_| FrameError::InvalidLength(usize::MAX))?;
-        if len == 0 || len > MAX_FRAME {
-            return Err(FrameError::InvalidLength(len));
+        /// Encodes this request with its 4-byte little-endian length prefix.
+        pub fn encode_frame(&self) -> Result<Vec<u8>, FrameError> {
+            let payload = self.encode()?;
+            frame_bytes(&payload).ok_or(FrameError::InvalidLength(payload.len()))
         }
-        if body.len() != len {
-            return Err(FrameError::Truncated);
+
+        /// Decodes a canonical versioned protobuf request payload.
+        pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
+            if bytes.is_empty() || bytes.len() > MAX_FRAME {
+                return Err(FrameError::InvalidLength(bytes.len()));
+            }
+            let wire = WireRequest::decode(bytes).map_err(|_| FrameError::Malformed)?;
+            if wire.encode_to_vec() != bytes {
+                return Err(FrameError::Malformed);
+            }
+            if wire.version != PROTOCOL_VERSION {
+                return Err(FrameError::UnsupportedVersion(wire.version));
+            }
+            let verb = WireVerb::try_from(wire.verb).map_err(|_| FrameError::InvalidRequest)?;
+            let req_auth = |w: &WireRequest| {
+                valid_opt_auth(&w.token)
+                    .then_some(())
+                    .ok_or(FrameError::InvalidRequest)
+            };
+            match verb {
+                WireVerb::Unspecified => Err(FrameError::InvalidRequest),
+                WireVerb::Status => {
+                    wire.check_only(0, 0)?;
+                    Ok(Self::Status)
+                }
+                WireVerb::Subsystems => {
+                    wire.check_only(0, 0)?;
+                    Ok(Self::Subsystems)
+                }
+                WireVerb::ConfigShow => {
+                    wire.check_only(0, 0)?;
+                    Ok(Self::ConfigShow)
+                }
+                WireVerb::CollectDiagnostics => {
+                    wire.check_only(0, 0)?;
+                    Ok(Self::CollectDiagnostics)
+                }
+                WireVerb::Version => {
+                    wire.check_only(0, 0)?;
+                    Ok(Self::Version)
+                }
+                WireVerb::Selftest => {
+                    wire.check_only(0, 0)?;
+                    Ok(Self::Selftest)
+                }
+                WireVerb::PolicyHistory => {
+                    wire.check_only(0, 0)?;
+                    Ok(Self::PolicyHistory)
+                }
+                WireVerb::InventoryStats => {
+                    wire.check_only(0, 0)?;
+                    Ok(Self::InventoryStats)
+                }
+                WireVerb::CommsStatus => {
+                    wire.check_only(0, 0)?;
+                    Ok(Self::CommsStatus)
+                }
+                WireVerb::UpdateStatus => {
+                    wire.check_only(0, 0)?;
+                    Ok(Self::UpdateStatus)
+                }
+                WireVerb::RulesCounters => {
+                    wire.check_only(0, 0)?;
+                    Ok(Self::RulesCounters)
+                }
+                WireVerb::Unlock => {
+                    wire.check_only(F_UNLOCK | F_TOKEN, 0)?;
+                    if !valid_token(&wire.token) {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    let operation = match WireUnlockOp::try_from(wire.unlock_op) {
+                        Ok(WireUnlockOp::Stop) => UnlockOperation::Stop,
+                        Ok(WireUnlockOp::Uninstall) => UnlockOperation::Uninstall,
+                        _ => return Err(FrameError::InvalidRequest),
+                    };
+                    Ok(Self::Unlock {
+                        operation,
+                        token: wire.token,
+                    })
+                }
+                WireVerb::SetTamperLevel => {
+                    wire.check_only(F_TAMPER | F_REASON, 0)?;
+                    if !valid_reason(&wire.reason) {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    let level = match WireTamperLevel::try_from(wire.tamper_level) {
+                        Ok(WireTamperLevel::Off) => IpcTamperLevel::Off,
+                        Ok(WireTamperLevel::Minimal) => IpcTamperLevel::Minimal,
+                        Ok(WireTamperLevel::Moderate) => IpcTamperLevel::Moderate,
+                        Ok(WireTamperLevel::Strong) => IpcTamperLevel::Strong,
+                        _ => return Err(FrameError::InvalidRequest),
+                    };
+                    Ok(Self::SetTamperLevel {
+                        level,
+                        reason: wire.reason,
+                    })
+                }
+                WireVerb::PolicyShow => {
+                    wire.check_only(F_FLAGS, FLAG_A | FLAG_B)?;
+                    Ok(Self::PolicyShow {
+                        rules: (wire.flags & FLAG_A) != 0,
+                        version_only: (wire.flags & FLAG_B) != 0,
+                    })
+                }
+                WireVerb::InventoryFind => {
+                    wire.check_only(F_TEXT, 0)?;
+                    if !valid_query(&wire.arg_text, MAX_QUERY_BYTES) {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    Ok(Self::InventoryFind {
+                        query: wire.arg_text,
+                    })
+                }
+                WireVerb::Identity => {
+                    wire.check_only(F_TEXT, 0)?;
+                    if !valid_query(&wire.arg_text, MAX_PATH_BYTES) {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    Ok(Self::Identity {
+                        path: wire.arg_text,
+                    })
+                }
+                WireVerb::EventsTail => {
+                    wire.check_only(F_TEXT | F_NUM, 0)?;
+                    if !valid_opt_ident(&wire.arg_text, 64) || wire.arg_num > MAX_EVENTS_TAIL_LIMIT
+                    {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    Ok(Self::EventsTail {
+                        event_type: wire.arg_text,
+                        limit: wire.arg_num,
+                    })
+                }
+                WireVerb::Processes => {
+                    wire.check_only(F_FLAGS, FLAG_A)?;
+                    Ok(Self::Processes {
+                        tree: (wire.flags & FLAG_A) != 0,
+                    })
+                }
+                WireVerb::CheckIn => {
+                    wire.check_only(F_TOKEN | F_FLAGS, FLAG_A)?;
+                    req_auth(&wire)?;
+                    Ok(Self::CheckIn {
+                        rapid: (wire.flags & FLAG_A) != 0,
+                        auth_code: wire.token,
+                    })
+                }
+                WireVerb::PolicyRollback => {
+                    wire.check_only(F_TOKEN, 0)?;
+                    req_auth(&wire)?;
+                    Ok(Self::PolicyRollback {
+                        auth_code: wire.token,
+                    })
+                }
+                WireVerb::InventoryRescan => {
+                    wire.check_only(F_TOKEN | F_NUM, 0)?;
+                    req_auth(&wire)?;
+                    if wire.arg_num > 3 {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    Ok(Self::InventoryRescan {
+                        level: wire.arg_num,
+                        auth_code: wire.token,
+                    })
+                }
+                WireVerb::CacheFlush => {
+                    wire.check_only(F_TOKEN | F_FLAGS, FLAG_A | FLAG_B)?;
+                    req_auth(&wire)?;
+                    Ok(Self::CacheFlush {
+                        hash: (wire.flags & FLAG_A) != 0,
+                        catalog: (wire.flags & FLAG_B) != 0,
+                        auth_code: wire.token,
+                    })
+                }
+                WireVerb::LogLevel => {
+                    wire.check_only(F_TOKEN | F_TEXT | F_SCOPE | F_NUM, 0)?;
+                    req_auth(&wire)?;
+                    if !valid_log_level(&wire.arg_text)
+                        || !valid_opt_ident(&wire.arg_scope, 64)
+                        || wire.arg_num == 0
+                        || wire.arg_num > MAX_LOGLEVEL_DURATION_SECS
+                    {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    Ok(Self::LogLevel {
+                        level: wire.arg_text,
+                        subsystem: wire.arg_scope,
+                        duration_secs: wire.arg_num,
+                        auth_code: wire.token,
+                    })
+                }
+                WireVerb::DiagCollect => {
+                    wire.check_only(F_TOKEN | F_NUM | F_FLAGS, FLAG_A | FLAG_B | FLAG_C)?;
+                    req_auth(&wire)?;
+                    if wire.arg_num > MAX_ETL_DURATION_SECS {
+                        return Err(FrameError::InvalidRequest);
+                    }
+                    Ok(Self::DiagCollect {
+                        etl: (wire.flags & FLAG_A) != 0,
+                        duration_secs: wire.arg_num,
+                        include_policy: (wire.flags & FLAG_B) != 0,
+                        redact_pii: (wire.flags & FLAG_C) != 0,
+                        auth_code: wire.token,
+                    })
+                }
+                WireVerb::ServiceRestart => {
+                    wire.check_only(F_TOKEN, 0)?;
+                    req_auth(&wire)?;
+                    Ok(Self::ServiceRestart {
+                        auth_code: wire.token,
+                    })
+                }
+                WireVerb::GroupsRefresh => {
+                    wire.check_only(F_TOKEN, 0)?;
+                    req_auth(&wire)?;
+                    Ok(Self::GroupsRefresh {
+                        auth_code: wire.token,
+                    })
+                }
+            }
         }
-        Self::decode(body)
+
+        /// Decodes a complete 4-byte length-prefixed request frame.
+        pub fn decode_frame(frame: &[u8]) -> Result<Self, FrameError> {
+            let len_u32 = palisade_core::bytes::u32_le(frame, 0).ok_or(FrameError::Truncated)?;
+            let body = frame.get(4..).ok_or(FrameError::Truncated)?;
+            let len =
+                usize::try_from(len_u32).map_err(|_| FrameError::InvalidLength(usize::MAX))?;
+            if len == 0 || len > MAX_FRAME {
+                return Err(FrameError::InvalidLength(len));
+            }
+            if body.len() != len {
+                return Err(FrameError::Truncated);
+            }
+            Self::decode(body)
+        }
     }
 }
 
@@ -1148,7 +990,7 @@ pub struct Reply {
     /// Coarse agent state, e.g. `"running"`.
     #[prost(string, tag = "2")]
     pub state: String,
-    /// Privileged, bounded subsystem rows. Free-text reasons are omitted.
+    /// Privileged, bounded subsystem rows.
     #[prost(message, repeated, tag = "3")]
     pub subsystems: Vec<Row>,
     /// Negotiated wire protocol version (`PROTOCOL_VERSION`).
@@ -1157,8 +999,7 @@ pub struct Reply {
     /// Redacted effective configuration text (`Request::ConfigShow` only).
     #[prost(string, tag = "5")]
     pub config_text: String,
-    /// Bounded structured status detail (`Unlock`, `SetTamperLevel`,
-    /// `CollectDiagnostics`).
+    /// Bounded structured status detail (`Unlock`, `SetTamperLevel`, `CollectDiagnostics`).
     #[prost(string, tag = "6")]
     pub detail: String,
     /// Bounded structured JSON payload for `#67` admin CLI commands.
@@ -1213,7 +1054,6 @@ impl Reply {
             ..Self::default()
         }
     }
-
     /// Constructs a successful structured JSON reply for `#67` admin verbs.
     #[must_use]
     pub fn json_ok(payload_json: String) -> Self {
@@ -1225,20 +1065,19 @@ impl Reply {
         }
     }
 
-    /// Decode only the bounded, canonical reply shape for `request`. Never
-    /// expose free text, detail rows on a coarse request, or fields on an error.
+    /// Decode only the bounded, canonical reply shape for `request`.
     #[must_use]
     pub fn from_payload(bytes: &[u8], request: &Request) -> Option<Self> {
         if bytes.is_empty() || bytes.len() > MAX_FRAME {
             return None;
         }
-        let reply = Self::decode(bytes).ok()?;
-        if reply.version != PROTOCOL_VERSION {
+        let r = Self::decode(bytes).ok()?;
+        if r.version != PROTOCOL_VERSION {
             return None;
         }
-        let outcome = Outcome::try_from(reply.outcome).ok()?;
+        let outcome = Outcome::try_from(r.outcome).ok()?;
         let valid_state = matches!(
-            reply.state.as_str(),
+            r.state.as_str(),
             "starting"
                 | "running"
                 | "degraded"
@@ -1248,22 +1087,16 @@ impl Reply {
                 | "safe_mode"
                 | "fail_safe"
         );
+        let no_extra = r.config_text.is_empty() && r.detail.is_empty() && r.payload_json.is_empty();
+        let empty_all = r.state.is_empty() && r.subsystems.is_empty() && no_extra;
         let valid = match outcome {
             Outcome::Ok => match request {
-                Request::Status => {
-                    valid_state
-                        && reply.subsystems.is_empty()
-                        && reply.config_text.is_empty()
-                        && reply.detail.is_empty()
-                        && reply.payload_json.is_empty()
-                }
+                Request::Status => valid_state && r.subsystems.is_empty() && no_extra,
                 Request::Subsystems => {
                     valid_state
-                        && reply.config_text.is_empty()
-                        && reply.detail.is_empty()
-                        && reply.payload_json.is_empty()
-                        && reply.subsystems.len() <= crate::comms::health::MAX_HEALTH_ITEMS
-                        && reply.subsystems.iter().all(|row| {
+                        && no_extra
+                        && r.subsystems.len() <= crate::comms::health::MAX_HEALTH_ITEMS
+                        && r.subsystems.iter().all(|row| {
                             (1..=64).contains(&row.name.len())
                                 && row.name.bytes().all(|c| {
                                     c.is_ascii_lowercase()
@@ -1274,31 +1107,31 @@ impl Reply {
                         })
                 }
                 Request::ConfigShow => {
-                    reply.state.is_empty()
-                        && reply.subsystems.is_empty()
-                        && reply.detail.is_empty()
-                        && reply.payload_json.is_empty()
-                        && !reply.config_text.is_empty()
-                        && reply.config_text.len() <= MAX_CONFIG_TEXT_BYTES
+                    r.state.is_empty()
+                        && r.subsystems.is_empty()
+                        && r.detail.is_empty()
+                        && r.payload_json.is_empty()
+                        && !r.config_text.is_empty()
+                        && r.config_text.len() <= MAX_CONFIG_TEXT_BYTES
                 }
                 Request::Unlock { .. }
                 | Request::SetTamperLevel { .. }
                 | Request::CollectDiagnostics => {
-                    reply.state.is_empty()
-                        && reply.subsystems.is_empty()
-                        && reply.config_text.is_empty()
-                        && reply.payload_json.is_empty()
-                        && !reply.detail.is_empty()
-                        && valid_detail(&reply.detail)
+                    r.state.is_empty()
+                        && r.subsystems.is_empty()
+                        && r.config_text.is_empty()
+                        && r.payload_json.is_empty()
+                        && !r.detail.is_empty()
+                        && wire::valid_detail(&r.detail)
                 }
                 req if req.uses_json_payload() => {
-                    reply.state.is_empty()
-                        && reply.subsystems.is_empty()
-                        && reply.config_text.is_empty()
-                        && reply.detail.is_empty()
-                        && !reply.payload_json.is_empty()
-                        && reply.payload_json.len() <= MAX_PAYLOAD_JSON_BYTES
-                        && serde_json::from_str::<serde_json::Value>(&reply.payload_json).is_ok()
+                    r.state.is_empty()
+                        && r.subsystems.is_empty()
+                        && r.config_text.is_empty()
+                        && r.detail.is_empty()
+                        && !r.payload_json.is_empty()
+                        && r.payload_json.len() <= MAX_PAYLOAD_JSON_BYTES
+                        && serde_json::from_str::<serde_json::Value>(&r.payload_json).is_ok()
                 }
                 _ => false,
             },
@@ -1306,16 +1139,10 @@ impl Reply {
             | Outcome::Unavailable
             | Outcome::Reconnect
             | Outcome::UnsupportedVersion
-            | Outcome::InvalidRequest => {
-                reply.state.is_empty()
-                    && reply.subsystems.is_empty()
-                    && reply.config_text.is_empty()
-                    && reply.detail.is_empty()
-                    && reply.payload_json.is_empty()
-            }
+            | Outcome::InvalidRequest => empty_all,
             Outcome::Unspecified => false,
         };
-        (valid && reply.encode_to_vec() == bytes).then_some(reply)
+        (valid && r.encode_to_vec() == bytes).then_some(r)
     }
 
     /// Encodes a bounded response payload.
@@ -1324,24 +1151,16 @@ impl Reply {
         let bytes = self.encode_to_vec();
         (!bytes.is_empty() && bytes.len() <= MAX_FRAME).then_some(bytes)
     }
-
     /// Encodes a response with its 4-byte little-endian length prefix.
     #[must_use]
     pub fn encode_frame(&self) -> Option<Vec<u8>> {
-        let payload = self.payload()?;
-        let len = u32::try_from(payload.len()).ok()?;
-        let mut frame = Vec::with_capacity(4 + payload.len());
-        frame.extend_from_slice(&len.to_le_bytes());
-        frame.extend_from_slice(&payload);
-        Some(frame)
+        wire::frame_bytes(&self.payload()?)
     }
-
     /// Decodes a complete 4-byte length-prefixed response frame for `request`.
     #[must_use]
     pub fn decode_frame(frame: &[u8], request: &Request) -> Option<Self> {
-        let (header, body) = frame.split_at_checked(4)?;
-        let header: [u8; 4] = header.try_into().ok()?;
-        let len = usize::try_from(u32::from_le_bytes(header)).ok()?;
+        let len = usize::try_from(palisade_core::bytes::u32_le(frame, 0)?).ok()?;
+        let body = frame.get(4..)?;
         if !(1..=MAX_FRAME).contains(&len) || body.len() != len {
             return None;
         }
@@ -1352,7 +1171,7 @@ impl Reply {
 #[cfg(all(test, feature = "local-ipc"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-
+    use super::wire::{WireRequest, WireVerb};
     use super::*;
 
     #[test]
@@ -1433,95 +1252,67 @@ mod tests {
             },
         ];
         for req in requests {
-            let payload = req.encode().unwrap();
-            assert_eq!(Request::decode(&payload), Ok(req.clone()));
-            let frame = req.encode_frame().unwrap();
-            assert_eq!(Request::decode_frame(&frame), Ok(req));
+            assert_eq!(Request::decode(&req.encode().unwrap()), Ok(req.clone()));
+            assert_eq!(Request::decode_frame(&req.encode_frame().unwrap()), Ok(req));
         }
     }
 
     #[test]
     fn rejects_wrong_version_oversized_and_non_canonical_requests() {
-        let wrong_version = WireRequest {
-            version: 2,
-            verb: WireVerb::Status as i32,
-            ..WireRequest::default()
-        }
-        .encode_to_vec();
+        let mut wrong_ver = WireRequest::default();
+        (wrong_ver.version, wrong_ver.verb) = (2, WireVerb::Status as i32);
         assert_eq!(
-            Request::decode(&wrong_version),
+            Request::decode(&wrong_ver.encode_to_vec()),
             Err(FrameError::UnsupportedVersion(2))
         );
-
-        let extra_on_status = WireRequest {
-            version: PROTOCOL_VERSION,
-            verb: WireVerb::Status as i32,
-            reason: "unexpected".into(),
-            ..WireRequest::default()
-        }
-        .encode_to_vec();
+        let mut extra_arg = WireRequest::default();
+        (extra_arg.version, extra_arg.verb, extra_arg.reason) = (
+            PROTOCOL_VERSION,
+            WireVerb::Status as i32,
+            "unexpected".into(),
+        );
         assert_eq!(
-            Request::decode(&extra_on_status),
+            Request::decode(&extra_arg.encode_to_vec()),
             Err(FrameError::InvalidRequest)
         );
-
         let mut trailing = Request::Status.encode().unwrap();
         trailing.extend_from_slice(&[0x78, 0x01]);
         assert_eq!(Request::decode(&trailing), Err(FrameError::Malformed));
-
-        let bad_token = Request::Unlock {
-            operation: UnlockOperation::Stop,
-            token: "has space".into(),
-        };
-        assert_eq!(bad_token.encode(), Err(FrameError::InvalidRequest));
-
-        let bad_reason = Request::SetTamperLevel {
-            level: IpcTamperLevel::Minimal,
-            reason: "bad\nnewline".into(),
-        };
-        assert_eq!(bad_reason.encode(), Err(FrameError::InvalidRequest));
-
-        // Bounds on new verbs.
-        assert_eq!(
+        for bad in [
+            Request::Unlock {
+                operation: UnlockOperation::Stop,
+                token: "has space".into(),
+            },
+            Request::SetTamperLevel {
+                level: IpcTamperLevel::Minimal,
+                reason: "bad\nnewline".into(),
+            },
             Request::InventoryRescan {
                 level: 4,
-                auth_code: String::new()
-            }
-            .encode(),
-            Err(FrameError::InvalidRequest)
-        );
-        assert_eq!(
+                auth_code: String::new(),
+            },
             Request::LogLevel {
                 level: "verbose".into(),
                 subsystem: String::new(),
                 duration_secs: 60,
                 auth_code: String::new(),
-            }
-            .encode(),
-            Err(FrameError::InvalidRequest)
-        );
-        assert_eq!(
+            },
             Request::LogLevel {
                 level: "debug".into(),
                 subsystem: String::new(),
                 duration_secs: MAX_LOGLEVEL_DURATION_SECS + 1,
                 auth_code: String::new(),
-            }
-            .encode(),
-            Err(FrameError::InvalidRequest)
-        );
-        assert_eq!(
+            },
             Request::DiagCollect {
                 etl: true,
                 duration_secs: MAX_ETL_DURATION_SECS + 1,
                 include_policy: false,
                 redact_pii: true,
                 auth_code: String::new(),
-            }
-            .encode(),
-            Err(FrameError::InvalidRequest)
-        );
-
+            },
+        ] {
+            assert_eq!(bad.encode(), Err(FrameError::InvalidRequest));
+        }
         assert_eq!(Request::decode(&[]), Err(FrameError::InvalidLength(0)));
         assert_eq!(
             Request::decode(&vec![0u8; MAX_FRAME + 1]),
@@ -1531,107 +1322,87 @@ mod tests {
 
     #[test]
     fn three_tier_access_policy_enforces_interactive_admin_and_system() {
-        let interactive = CallerIdentity {
-            tier: AccessTier::Interactive,
-            signed_caller: true,
-            predates_listener: true,
+        let id = |tier, signed_caller, predates_listener| CallerIdentity {
+            tier,
+            signed_caller,
+            predates_listener,
         };
-        let admin = CallerIdentity {
-            tier: AccessTier::Admin,
-            signed_caller: true,
-            predates_listener: true,
-        };
-        let unsigned_admin = CallerIdentity {
-            tier: AccessTier::Admin,
-            signed_caller: false,
-            predates_listener: true,
-        };
-        let fresh_admin = CallerIdentity {
-            tier: AccessTier::Admin,
-            signed_caller: true,
-            predates_listener: false,
-        };
-        let system = CallerIdentity {
-            tier: AccessTier::System,
-            signed_caller: true,
-            predates_listener: true,
-        };
-
-        assert_eq!(
-            Request::Status.authorize(interactive),
-            AuthDecision::Allowed
+        let (interactive, admin, unsigned_admin, fresh_admin, system) = (
+            id(AccessTier::Interactive, true, true),
+            id(AccessTier::Admin, true, true),
+            id(AccessTier::Admin, false, true),
+            id(AccessTier::Admin, true, false),
+            id(AccessTier::System, true, true),
         );
-        assert_eq!(
-            Request::Subsystems.authorize(interactive),
-            AuthDecision::Denied
-        );
-        assert_eq!(
-            Request::Version.authorize(interactive),
-            AuthDecision::Denied
-        );
-        assert_eq!(Request::Version.authorize(admin), AuthDecision::Allowed);
-        assert_eq!(Request::Subsystems.authorize(admin), AuthDecision::Allowed);
-        assert_eq!(
-            Request::Subsystems.authorize(unsigned_admin),
-            AuthDecision::Denied
-        );
-        assert_eq!(
-            Request::Subsystems.authorize(fresh_admin),
-            AuthDecision::Reconnect
-        );
-        assert_eq!(Request::ConfigShow.authorize(admin), AuthDecision::Allowed);
         let set_level = Request::SetTamperLevel {
             level: IpcTamperLevel::Minimal,
             reason: "maintenance".into(),
         };
-        assert_eq!(set_level.authorize(admin), AuthDecision::Denied);
-        assert_eq!(set_level.authorize(system), AuthDecision::Allowed);
+        for (req, caller, want) in [
+            (&Request::Status, interactive, AuthDecision::Allowed),
+            (&Request::Subsystems, interactive, AuthDecision::Denied),
+            (&Request::Version, interactive, AuthDecision::Denied),
+            (&Request::Version, admin, AuthDecision::Allowed),
+            (&Request::Subsystems, admin, AuthDecision::Allowed),
+            (&Request::Subsystems, unsigned_admin, AuthDecision::Denied),
+            (&Request::Subsystems, fresh_admin, AuthDecision::Reconnect),
+            (&Request::ConfigShow, admin, AuthDecision::Allowed),
+            (&set_level, admin, AuthDecision::Denied),
+            (&set_level, system, AuthDecision::Allowed),
+        ] {
+            assert_eq!(req.authorize(caller), want);
+        }
     }
 
     #[test]
     fn reply_validation_is_strict_per_verb() {
-        let cfg_reply = Reply {
+        let cfg = Reply {
             outcome: Outcome::Ok as i32,
             version: PROTOCOL_VERSION,
             config_text: "tamper.level = moderate  # default\n".into(),
             ..Reply::default()
         };
-        let frame = cfg_reply.encode_frame().unwrap();
+        let frame = cfg.encode_frame().unwrap();
         assert_eq!(
-            Reply::decode_frame(&frame, &Request::ConfigShow),
-            Some(cfg_reply.clone())
+            (
+                Reply::decode_frame(&frame, &Request::ConfigShow),
+                Reply::decode_frame(&frame, &Request::Status)
+            ),
+            (Some(cfg), None)
         );
-        assert_eq!(Reply::decode_frame(&frame, &Request::Status), None);
-
-        let detail_reply = Reply {
+        let detail = Reply {
             outcome: Outcome::Ok as i32,
             version: PROTOCOL_VERSION,
             detail: "unlocked".into(),
             ..Reply::default()
         };
-        let frame = detail_reply.encode_frame().unwrap();
+        let frame = detail.encode_frame().unwrap();
+        let unlock = Request::Unlock {
+            operation: UnlockOperation::Stop,
+            token: "TOK".into(),
+        };
+        assert_eq!(
+            (
+                Reply::decode_frame(&frame, &unlock),
+                Reply::decode_frame(&frame, &Request::Version)
+            ),
+            (Some(detail), None)
+        );
+        let json = Reply::json_ok(r#"{"agent":"0.1.0"}"#.into());
+        let frame = json.encode_frame().unwrap();
+        assert_eq!(
+            (
+                Reply::decode_frame(&frame, &Request::Version),
+                Reply::decode_frame(&frame, &Request::Status)
+            ),
+            (Some(json), None)
+        );
         assert_eq!(
             Reply::decode_frame(
-                &frame,
-                &Request::Unlock {
-                    operation: UnlockOperation::Stop,
-                    token: "TOK".into(),
-                }
+                &Reply::json_ok("not json".into()).encode_frame().unwrap(),
+                &Request::Version
             ),
-            Some(detail_reply)
+            None
         );
-        assert_eq!(Reply::decode_frame(&frame, &Request::Version), None);
-
-        let json_reply = Reply::json_ok(r#"{"agent":"0.1.0"}"#.into());
-        let frame = json_reply.encode_frame().unwrap();
-        assert_eq!(
-            Reply::decode_frame(&frame, &Request::Version),
-            Some(json_reply)
-        );
-        assert_eq!(Reply::decode_frame(&frame, &Request::Status), None);
-
-        let invalid_json_reply = Reply::json_ok("not json".into());
-        let frame = invalid_json_reply.encode_frame().unwrap();
-        assert_eq!(Reply::decode_frame(&frame, &Request::Version), None);
     }
 }

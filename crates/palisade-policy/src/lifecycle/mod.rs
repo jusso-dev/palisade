@@ -1,70 +1,15 @@
-//! Rule lifecycle (#40): when a rule is active, which rules are
-//! exceptions, review dates, expiry notices, review campaigns and bulk
-//! changes. Everything here is pure: the caller supplies the time.
+//! Rule lifecycle (#40): activity windows, clock handling, exceptions, reviews, and retirement.
 //!
-//! # Active rules and the clock
-//!
-//! A rule is active when it is enabled, `activates_at` (if set) has been
-//! reached, and `expires_at` (if set) has not. An inactive rule behaves
-//! exactly as if it were absent: it never decides, annotates or grants
-//! ([`Evaluator::at`](crate::evaluate::Evaluator::at)). The decision trace
-//! (#41) reports it as inactive with [`Activity`]'s reason.
-//!
-//! Activity is checked against a [`RuleClock`]: the agent's time `now`,
-//! its **floor** (the lower bound on real time that the agent keeps in
-//! protected storage and never lowers), and whether the agent is
-//! **anchored** (ADR 0012, ADR 0018). While the agent is anchored, `now`
-//! is anchored time and the floor is raised to it, so the two agree. An
-//! **offline-started** agent (after a restart, before its next check-in)
-//! has only the wall clock for `now`, which anyone who can change the
-//! clock controls.
-//!
-//! While the agent is offline-started, a time-bounded rule that lets an
-//! object run, trusts it or excludes it ([`ActionKind::needs_identity`]) is
-//! inactive, whatever the readings say: grants from the policy bundle do
-//! not start or continue until the next check-in (ADR 0018, rule 2). It is
-//! reported as `expired` once the floor has passed its expiry, and as
-//! `not_yet_active` otherwise. This is the same result as with no clock at
-//! all ([`activity_at`]). Every other rule, and every rule while anchored,
-//! is judged from the two readings, each in the closed direction:
-//!
-//! - A rule that lets an object run, trusts it or excludes it
-//!   ([`ActionKind::needs_identity`]) is active only while **both**
-//!   readings are inside its window. It has expired once either reading
-//!   reaches `expires_at`, and the floor never goes back, so **an expired
-//!   allow never revives** after a clock rollback. It activates only once
-//!   both readings reach `activates_at`, so setting the clock forwards
-//!   cannot start it early.
-//! - A deny, `audit` or `defer` rule is active while **either** reading is
-//!   inside its window: it activates once either reaches `activates_at`,
-//!   and expires only once both reach `expires_at`. Setting the clock
-//!   forwards cannot end a deny early.
-//!
-//! With `on_expire: convert_to_audit` an expired rule becomes an `audit`
-//! rule instead of absent: it records matches but never decides.
-//! `delete_after_days` behaves as absent at once, and [`retire_due`] lists
-//! it for deletion once the days have passed.
-//!
-//! # Exceptions
-//!
-//! An exception ([`is_exception`]) is a rule that weakens the default-deny
-//! posture by its nature: an `ignore`, an allow whose path identity is in
-//! a user-writable location (#31), an allow with a weak identity (file
-//! name, metadata, or SHA-1 or MD5 only), or any rule with
-//! `metadata.exception: true`. In governance mode an exception needs
-//! `approved_at`, `expires_at` at most 365 days after it, `justification`,
-//! `approved_by` and `risk_rating` ([`crate::validate`], `exception_*`
-//! codes). The year counts from `approved_at` only ([`exception_start`]):
-//! only a renewal in a review ([`ReviewAction::Renew`]) moves it, so an
-//! attestation or a bulk extension never stretches an exception past a
-//! year from its approval.
+//! Pure functions taking [`RuleClock`] (anchored `now` + monotonic `floor`): permissive
+//! time-bounded rules fail closed unless both readings are in-window and anchored;
+//! denies stay active while either reading is in-window.
 
 pub mod counters;
 
 use serde::Serialize;
 
 use crate::decision::RuleRef;
-use crate::model::lifecycle::limits::REVIEW_PERIOD_DAYS;
+use crate::model::lifecycle::limits::{MAX_EXCEPTION_DAYS, REVIEW_PERIOD_DAYS};
 use crate::model::{
     Action, ActionKind, Date, Metadata, OnExpire, Policy, PolicyDocument, Rule, RuleId, RuleSet,
     RuleSetId, Timestamp,
@@ -75,24 +20,16 @@ pub use counters::{Counters, HitReport, RuleHits};
 /// The agent's view of time for rule activity (ADR 0012, ADR 0018).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RuleClock {
-    /// The current time: anchored time while the agent is anchored, or
-    /// the wall clock while it is offline-started. The server and tests
-    /// pass real time.
+    /// Current time (anchored when anchored, else wall clock).
     pub now: Timestamp,
-    /// The lower bound on real time the agent keeps in protected storage,
-    /// which never goes backwards. Pass `now` where there is none (the
-    /// server, the policy assistant).
+    /// Protected monotonic lower bound on real time (`now` when none exists).
     pub floor: Timestamp,
-    /// Whether `now` is trusted time: the agent holds anchored time, or
-    /// the caller is the server. `false` while the agent is
-    /// offline-started; time-bounded permissive rules are then inactive
-    /// (see the module documentation).
+    /// Whether `now` is trusted time (`false` while offline-started).
     pub anchored: bool,
 }
 
 impl RuleClock {
-    /// An anchored clock whose floor is `now`: for the server, the policy
-    /// assistant and tests.
+    /// An anchored clock whose floor is `now`, for server, assistant, and tests.
     #[must_use]
     pub const fn at(now: Timestamp) -> Self {
         Self {
@@ -102,8 +39,7 @@ impl RuleClock {
         }
     }
 
-    /// The clock of an offline-started agent: the wall clock `now` and
-    /// the stored floor.
+    /// Clock of an offline-started agent: wall clock `now` and stored `floor`.
     #[must_use]
     pub const fn offline_started(now: Timestamp, floor: Timestamp) -> Self {
         Self {
@@ -164,7 +100,6 @@ pub fn activity(rule: &Rule, clock: &RuleClock) -> Activity {
     }
     let permissive = rule.action.kind().needs_identity();
     let timed = rule.activates_at.is_some() || rule.expires_at.is_some();
-    // Offline-started: no bundle grant starts or continues (ADR 0018).
     if permissive && timed && !clock.anchored {
         return if rule.expires_at.is_some_and(|e| e <= clock.floor) {
             Activity::Expired
@@ -172,8 +107,6 @@ pub fn activity(rule: &Rule, clock: &RuleClock) -> Activity {
             Activity::NotYetActive
         };
     }
-    // A permissive rule needs both readings inside its window; any other
-    // rule needs only one.
     let (start, end) = if permissive {
         (clock.earliest(), clock.latest())
     } else {
@@ -188,11 +121,7 @@ pub fn activity(rule: &Rule, clock: &RuleClock) -> Activity {
     Activity::Active
 }
 
-/// Whether `rule` is active at `clock`, or with no clock at all: then a
-/// time-bounded rule that lets an object run, trusts it or excludes it is
-/// `not_yet_active`, and any other rule is active (the closed direction).
-/// The evaluator, the decision trace and the effective view all judge
-/// activity with this.
+/// Activity at `clock`, or fail-closed without a clock for time-bounded permissive rules.
 #[must_use]
 pub fn activity_at(rule: &Rule, clock: Option<&RuleClock>) -> Activity {
     if !rule.enabled {
@@ -208,9 +137,7 @@ pub fn activity_at(rule: &Rule, clock: Option<&RuleClock>) -> Activity {
     }
 }
 
-/// What the rule does in an evaluation at `clock`: its own action, an
-/// `audit` (an expired rule with `on_expire: convert_to_audit`), or
-/// nothing.
+/// Effective action at `clock`: its own action, `audit` on `convert_to_audit` expiry, or `None`.
 #[must_use]
 pub fn effective_action(rule: &Rule, clock: &RuleClock) -> Option<Action> {
     match activity(rule, clock) {
@@ -220,8 +147,7 @@ pub fn effective_action(rule: &Rule, clock: &RuleClock) -> Option<Action> {
     }
 }
 
-/// Whether `rule` is an exception by its nature or by its metadata (see
-/// the module documentation).
+/// Whether `rule` is an exception by metadata, `ignore` action, or weak/path allow identity.
 #[must_use]
 pub fn is_exception(rule: &Rule) -> bool {
     if rule.metadata.exception || matches!(rule.action, Action::Ignore {}) {
@@ -230,8 +156,8 @@ pub fn is_exception(rule: &Rule) -> bool {
     if !rule.action.kind().permits() {
         return false;
     }
-    let weak = crate::analysis::identity::weakest_identity(&rule.match_);
-    weak.is_weak() || crate::analysis::identity::has_path_identity(&rule.match_)
+    crate::analysis::identity::weakest_identity(&rule.match_).is_weak()
+        || crate::analysis::identity::has_path_identity(&rule.match_)
 }
 
 /// Whether a rule of this action needs a review date: allow and trust rules.
@@ -240,8 +166,7 @@ pub const fn needs_review(kind: ActionKind) -> bool {
     kind.permits() || matches!(kind, ActionKind::TrustSource)
 }
 
-/// When the object is due for review: `review_by`, or for an allow or trust
-/// rule without one, a year after `created_at`. `None` if neither is known.
+/// Review due date: `review_by`, or a year after `created_at` for allow/trust rules.
 #[must_use]
 pub fn review_by(metadata: &Metadata, kind: Option<ActionKind>) -> Option<Date> {
     metadata.review_by.or_else(|| {
@@ -252,24 +177,18 @@ pub fn review_by(metadata: &Metadata, kind: Option<ActionKind>) -> Option<Date> 
     })
 }
 
-/// When an exception's year starts: its approval, `approved_at`. Neither
-/// `created_at` nor `last_reviewed_at` counts, so a creation date written
-/// in the future or an attestation cannot stretch it. Only a renewal in a
-/// review ([`ReviewAction::Renew`]) re-approves an exception and so moves
-/// its start.
+/// When an exception's 365-day year starts: its `approved_at` timestamp.
 #[must_use]
 pub const fn exception_start(m: &Metadata) -> Option<Timestamp> {
     m.approved_at
 }
 
-/// The latest expiry an exception may have: 365 days after its approval,
-/// counted from no later than `now` when a time is known, so an approval
-/// dated in the future cannot stretch it. `None` without `approved_at`.
+/// Latest expiry an exception may have: 365 days after `min(approved_at, now)`.
 #[must_use]
 pub fn exception_limit(m: &Metadata, now: Option<Timestamp>) -> Option<Timestamp> {
     let start = exception_start(m)?;
-    let start = now.map_or(start, |n| start.min(n));
-    start.plus_days(crate::model::lifecycle::limits::MAX_EXCEPTION_DAYS)
+    now.map_or(start, |n| start.min(n))
+        .plus_days(MAX_EXCEPTION_DAYS)
 }
 
 /// A reference to one rule in a document, for review queues and reports.
@@ -281,13 +200,19 @@ pub struct RuleLocation {
     pub rule_id: RuleId,
 }
 
+const fn loc(set: &RuleSet, rule: &Rule) -> RuleLocation {
+    RuleLocation {
+        rule_set_id: set.id,
+        rule_id: rule.id,
+    }
+}
+
 /// One rule due for review.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReviewItem {
     /// The rule.
     pub rule: RuleLocation,
-    /// When it is due, or `null` when no date can be determined (no
-    /// `review_by` and no `created_at`): such a rule is due at once.
+    /// Due date, or `null` when undetermined (immediately due).
     pub review_by: Option<Date>,
     /// Its owner, if set.
     pub owner: Option<String>,
@@ -295,10 +220,6 @@ pub struct ReviewItem {
     pub exception: bool,
 }
 
-/// The rules a review campaign covers: enabled allow and trust rules of
-/// the policy's referenced rule sets, other than the managed
-/// `system_baseline` the engine adds after validation ([`managed_baseline`]). A
-/// read-only (curated) rule set is reviewed like any other.
 fn reviewable(doc: &PolicyDocument) -> impl Iterator<Item = (&RuleSet, &Rule)> {
     let exempt = managed_baseline(doc);
     referenced(doc)
@@ -307,20 +228,14 @@ fn reviewable(doc: &PolicyDocument) -> impl Iterator<Item = (&RuleSet, &Rule)> {
         .filter(|(_, r)| r.enabled && needs_review(r.action.kind()))
 }
 
-/// The rules due for review on or before `as_of`: their [`review_by`] date
-/// is at or before it, or cannot be determined. Sorted, undated first, then
-/// by date, rule set and rule ID, so the result is deterministic evidence
-/// (ISM-1582).
+/// Rules due for review on or before `as_of`, sorted deterministically (undated first).
 #[must_use]
 pub fn review_due(doc: &PolicyDocument, as_of: Date) -> Vec<ReviewItem> {
     let mut out: Vec<ReviewItem> = reviewable(doc)
         .filter_map(|(set, r)| {
             let due = review_by(&r.metadata, Some(r.action.kind()));
             due.is_none_or(|d| d <= as_of).then(|| ReviewItem {
-                rule: RuleLocation {
-                    rule_set_id: set.id,
-                    rule_id: r.id,
-                },
+                rule: loc(set, r),
                 review_by: due,
                 owner: r.metadata.owner.clone(),
                 exception: is_exception(r),
@@ -374,25 +289,21 @@ pub fn review_summary(doc: &PolicyDocument, as_of: Date) -> ReviewSummary {
 /// A review action on one rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewAction {
-    /// The rule is still needed as it is: the next review is a year on.
-    /// An exception's approval, and so its 365-day limit, is unchanged.
+    /// Still needed as-is: next review moves a year out without changing `approved_at`.
     Attest,
-    /// The rule is renewed: as attest, and its expiry moves to
-    /// `expires_at`. An exception is re-approved by the reviewer at the
-    /// review ([`exception_start`]), so `expires_at` must be at most 365
-    /// days after it.
+    /// Renewed to `expires_at` (re-approves exceptions, capped at 365 days).
     Renew {
         /// The new expiry.
         expires_at: Timestamp,
     },
-    /// The rule is no longer needed: it is disabled.
+    /// No longer needed: disables the rule.
     Retire,
 }
 
 /// Why a review or bulk change was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChangeError {
-    /// The actor or reviewer is empty, untrimmed or too long.
+    /// The actor or reviewer is empty, untrimmed, or too long.
     InvalidActor,
     /// The new expiry is not after `now`, or not after `activates_at`.
     InvalidExpiry,
@@ -417,8 +328,6 @@ impl core::fmt::Display for ChangeError {
 
 impl std::error::Error for ChangeError {}
 
-/// Whether `actor` is a valid metadata name: 1 to 128 trimmed characters
-/// with no control characters.
 fn valid_actor(actor: &str) -> bool {
     !actor.is_empty()
         && actor.trim() == actor
@@ -426,16 +335,10 @@ fn valid_actor(actor: &str) -> bool {
         && !actor.chars().any(char::is_control)
 }
 
-/// Applies a review action to `rule`, by `reviewer` at `now`: sets
-/// `last_reviewed_at` and `last_reviewed_by`, and `review_by` a year on.
-/// The rule stays valid: renewing an exception re-approves it, so its
-/// expiry is checked from the review. Attesting never moves
-/// `approved_at`.
+/// Applies a review action to `rule` by `reviewer` at `now`, updating review metadata.
 ///
 /// # Errors
-///
-/// Returns [`ChangeError`] for an invalid reviewer or expiry; the rule is
-/// then unchanged.
+/// Returns [`ChangeError`] for an invalid reviewer or expiry, leaving `rule` unchanged.
 pub fn review(
     rule: &mut Rule,
     action: &ReviewAction,
@@ -455,7 +358,7 @@ pub fn review(
         }
         if is_exception(rule)
             && now
-                .plus_days(crate::model::lifecycle::limits::MAX_EXCEPTION_DAYS)
+                .plus_days(MAX_EXCEPTION_DAYS)
                 .is_none_or(|l| *expires_at > l)
         {
             return Err(ChangeError::ExceptionTooLong);
@@ -480,8 +383,7 @@ pub fn review(
     Ok(())
 }
 
-/// One expiry notice the server sends to a rule's owner (#16):
-/// `rule.expiring`.
+/// One expiry notice sent to a rule's owner (#16): `rule.expiring`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ExpiryNotice {
     /// The rule.
@@ -490,17 +392,13 @@ pub struct ExpiryNotice {
     pub owner: Option<String>,
     /// When it expires.
     pub expires_at: Timestamp,
-    /// How many days before expiry this notice is: one of the policy's
-    /// `expiry_notice_days`, `0` at expiry.
+    /// Days before expiry (`0` at expiry).
     pub days_before: u16,
     /// When the notice is due.
     pub due_at: Timestamp,
 }
 
-/// The expiry notices due in `(since, until]`, for every rule of the
-/// policy's referenced rule sets with an `expires_at`. The server calls
-/// this on a schedule with the previous run's `until` as `since`, so each
-/// notice is sent once. Sorted by due time, then rule.
+/// Expiry notices due in `(since, until]` for enabled referenced rules, sorted by due time.
 #[must_use]
 pub fn expiry_notices(
     doc: &PolicyDocument,
@@ -514,19 +412,16 @@ pub fn expiry_notices(
             let Some(expires_at) = r.expires_at else {
                 continue;
             };
-            for d in days {
-                let Some(due_at) = expires_at.plus_days(-i64::from(*d)) else {
-                    continue;
-                };
-                if since < due_at && due_at <= until {
+            for &days_before in days {
+                if let Some(due_at) = expires_at.plus_days(-i64::from(days_before))
+                    && since < due_at
+                    && due_at <= until
+                {
                     out.push(ExpiryNotice {
-                        rule: RuleLocation {
-                            rule_set_id: set.id,
-                            rule_id: r.id,
-                        },
+                        rule: loc(set, r),
                         owner: r.metadata.owner.clone(),
                         expires_at,
-                        days_before: *d,
+                        days_before,
                         due_at,
                     });
                 }
@@ -538,8 +433,7 @@ pub fn expiry_notices(
     out
 }
 
-/// The expired rules whose `on_expire: delete_after_days` has passed at
-/// `now`: the server deletes them in a change set. Sorted.
+/// Expired rules whose `on_expire: delete_after_days` has passed at `now`, sorted.
 #[must_use]
 pub fn retire_due(doc: &PolicyDocument, now: Timestamp) -> Vec<RuleLocation> {
     let mut out: Vec<RuleLocation> = doc
@@ -547,13 +441,10 @@ pub fn retire_due(doc: &PolicyDocument, now: Timestamp) -> Vec<RuleLocation> {
         .iter()
         .flat_map(|set| set.rules.iter().map(move |r| (set, r)))
         .filter_map(|(set, r)| match (r.on_expire, r.expires_at) {
-            (OnExpire::DeleteAfterDays(days), Some(e))
-                if e.plus_days(i64::from(days)).is_some_and(|t| t <= now) =>
+            (OnExpire::DeleteAfterDays(d), Some(e))
+                if e.plus_days(i64::from(d)).is_some_and(|t| t <= now) =>
             {
-                Some(RuleLocation {
-                    rule_set_id: set.id,
-                    rule_id: r.id,
-                })
+                Some(loc(set, r))
             }
             _ => None,
         })
@@ -571,7 +462,7 @@ pub enum BulkOp {
     Disable,
     /// Move each rule's expiry to this instant.
     Extend(Timestamp),
-    /// Disable the rules, and mark them retired with a comment.
+    /// Disable the rules and mark them retired with a comment.
     Retire,
 }
 
@@ -588,8 +479,7 @@ pub struct RuleChange {
     pub comment: (Option<String>, Option<String>),
 }
 
-/// A bulk operation recorded as one change, with its reason, for the
-/// immutable change history (#10).
+/// A bulk operation recorded as one change for the immutable change history (#10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ChangeSet {
     /// Who made it.
@@ -611,14 +501,11 @@ pub enum BulkError {
     UnknownRule(RuleLocation),
     /// A read-only rule set cannot be edited.
     ReadOnly(RuleLocation),
-    /// The actor is not a valid name, or an expiry is not after the time
-    /// of the change.
+    /// Invalid actor or expiry timestamp.
     Invalid(ChangeError),
-    /// Extending would put an exception's expiry more than 365 days after
-    /// its approval: renew it in a review instead, which re-approves it.
+    /// Extending an exception past 365 days from its approval.
     ExceptionTooLong(RuleLocation),
-    /// Enabling the rule would leave the document invalid in governance
-    /// mode: it lacks the metadata these codes name.
+    /// Enabling the rule would fail governance-mode metadata checks.
     Governance(RuleLocation, Vec<crate::validate::ErrorCode>),
 }
 
@@ -651,14 +538,10 @@ impl core::fmt::Display for BulkError {
 
 impl std::error::Error for BulkError {}
 
-/// Applies `op` to every rule in `rules`, as one change set with `reason`.
-/// Nothing changes unless every rule can be changed.
+/// Atomically applies `op` to every rule in `rules` as one [`ChangeSet`].
 ///
 /// # Errors
-///
-/// Returns [`BulkError`] if there is no reason, a rule is missing, a rule
-/// set is read-only, an exception would be extended past a year from its
-/// approval, or a rule to enable lacks the metadata governance mode needs.
+/// Returns [`BulkError`] if any check fails; `doc` is then unchanged.
 pub fn bulk(
     doc: &mut PolicyDocument,
     rules: &[RuleLocation],
@@ -673,19 +556,19 @@ pub fn bulk(
     if !valid_actor(actor) {
         return Err(BulkError::Invalid(ChangeError::InvalidActor));
     }
-    for loc in rules {
+    for &loc in rules {
         let set = doc
             .rule_sets
             .iter()
             .find(|s| s.id == loc.rule_set_id)
-            .ok_or(BulkError::UnknownRule(*loc))?;
+            .ok_or(BulkError::UnknownRule(loc))?;
         let rule = set
             .rules
             .iter()
             .find(|r| r.id == loc.rule_id)
-            .ok_or(BulkError::UnknownRule(*loc))?;
+            .ok_or(BulkError::UnknownRule(loc))?;
         if set.read_only {
-            return Err(BulkError::ReadOnly(*loc));
+            return Err(BulkError::ReadOnly(loc));
         }
         if let BulkOp::Extend(t) = op {
             if *t <= at || rule.activates_at.is_some_and(|a| *t <= a) {
@@ -694,7 +577,7 @@ pub fn bulk(
             if is_exception(rule)
                 && exception_limit(&rule.metadata, Some(at)).is_none_or(|l| *t > l)
             {
-                return Err(BulkError::ExceptionTooLong(*loc));
+                return Err(BulkError::ExceptionTooLong(loc));
             }
         }
         if *op == BulkOp::Enable && !rule.enabled {
@@ -705,14 +588,14 @@ pub fn bulk(
                 .map(|(code, _, _)| code)
                 .collect();
             if !codes.is_empty() {
-                return Err(BulkError::Governance(*loc, codes));
+                return Err(BulkError::Governance(loc, codes));
             }
         }
     }
-    let mut changes = Vec::new();
-    let mut wanted: Vec<RuleLocation> = rules.to_vec();
+    let mut wanted = rules.to_vec();
     wanted.sort();
     wanted.dedup();
+    let mut changes = Vec::new();
     for loc in wanted {
         let Some(rule) = doc
             .rule_sets
@@ -732,8 +615,6 @@ pub fn bulk(
                 rule.enabled = false;
                 rule.metadata.last_reviewed_at = Some(at);
                 rule.metadata.last_reviewed_by = Some(actor.to_owned());
-                // Kept within the text limit; the full reason is in the
-                // change set.
                 let note = format!("retired: {}", reason.trim());
                 let text = match &rule.metadata.comment {
                     Some(c) => format!("{c}\n{note}"),
@@ -763,26 +644,22 @@ pub fn bulk(
     })
 }
 
-/// The rules that would have matched `subject` but are inactive at
-/// `clock`, with why, sorted by rule ID: what the decision trace (#41)
-/// reports as "would have matched disabled rule R" or "expired rule R".
-/// Not for the hot path: it compiles each inactive rule's tree.
+/// Inactive rules that would have matched `subject` at `clock`, sorted by rule ID (#41).
 #[must_use]
 pub fn inactive_matches(
     validated: &crate::validate::ValidatedPolicy,
     subject: &crate::evaluate::Subject<'_>,
     clock: &RuleClock,
 ) -> Vec<(RuleRef, Activity)> {
+    use crate::condition::Unparseable;
+    use crate::model::UnknownAs;
     let doc = validated.document();
     let mut out: Vec<(RuleRef, Activity)> = referenced(doc)
         .flat_map(|set| set.rules.iter().map(move |r| (set, r)))
         .filter_map(|(set, rule)| {
             let why = activity(rule, clock);
-            if why.is_active() {
-                return None;
-            }
-            // `defer` is never evaluated, active or not.
-            if matches!(rule.action, Action::Defer {})
+            if why.is_active()
+                || matches!(rule.action, Action::Defer {})
                 || (!rule.object_types.is_empty()
                     && !rule.object_types.contains(&subject.object_type))
             {
@@ -794,25 +671,20 @@ pub fn inactive_matches(
                 variables: subject.variables,
                 context: subject.context,
             };
-            // As the evaluator applies it: a deny's unknown handling counts.
             let (unknown_as, unparseable) = match &rule.action {
                 Action::Deny(o) => (
                     o.unknown_as,
-                    match o.on_unparseable {
-                        crate::model::UnknownAs::Match => {
-                            crate::condition::Unparseable::FavourMatch
-                        }
-                        crate::model::UnknownAs::NoMatch => crate::condition::Unparseable::Unknown,
+                    if o.on_unparseable == UnknownAs::Match {
+                        Unparseable::FavourMatch
+                    } else {
+                        Unparseable::Unknown
                     },
                 ),
-                _ => (
-                    crate::model::UnknownAs::NoMatch,
-                    crate::condition::Unparseable::Unknown,
-                ),
+                _ => (UnknownAs::NoMatch, Unparseable::Unknown),
             };
             let matched = match tree.eval_with(subject.facts, &ctx, unparseable).result {
                 crate::ops::Tri::Match => true,
-                crate::ops::Tri::Unknown => unknown_as == crate::model::UnknownAs::Match,
+                crate::ops::Tri::Unknown => unknown_as == UnknownAs::Match,
                 crate::ops::Tri::NoMatch => false,
             };
             matched.then(|| (RuleRef::new(&doc.policy, set, rule), why))
@@ -823,11 +695,7 @@ pub fn inactive_matches(
 }
 
 impl PolicyDocument {
-    /// The document without its governance metadata: what decides (#40,
-    /// #43). Metadata never changes a decision, so a bundle's
-    /// decision-relevant hash is taken over this form, and editing a
-    /// justification or a review date does not make agents re-verify
-    /// their decision caches. The full content hash still covers it.
+    /// Returns a clone stripped of governance metadata for decision-relevant hashing (#40, #43).
     #[must_use]
     pub fn decision_relevant(&self) -> Self {
         let mut doc = self.clone();
@@ -843,13 +711,7 @@ impl PolicyDocument {
     }
 }
 
-/// The managed `system_baseline` rule set, if the document holds it. Only
-/// the engine adds it, after validation
-/// ([`crate::validate::ValidatedPolicy::with_system_baseline`]); an
-/// authored document that uses its ID is rejected, so this is never a set
-/// a policy author wrote. It is the only rule set exempt from review
-/// campaigns and the assistant's governance checks; `read_only` alone
-/// exempts nothing.
+/// The managed `system_baseline` rule set ID, if present in `doc`.
 pub(crate) fn managed_baseline(doc: &PolicyDocument) -> Option<RuleSetId> {
     doc.rule_sets
         .iter()

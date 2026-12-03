@@ -52,361 +52,199 @@ pub enum Severity {
     Error,
 }
 
-/// The stable code of a finding. The `snake_case` name is part of the API.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ErrorCode {
-    /// The schema version's major is not this reader's.
-    UnsupportedSchemaVersion,
-    /// A name is empty, too long, untrimmed, or contains control characters.
-    InvalidName,
-    /// A free-text field is too long or contains disallowed control characters.
-    InvalidText,
-    /// Two objects share one ID.
-    DuplicateId,
-    /// The policy references a rule set that is not in the document.
-    UnknownRuleSet,
-    /// The policy lists the same rule set twice.
-    DuplicateRuleSetRef,
-    /// The document holds more than the allowed number of rules.
-    TooManyRules,
-    /// The document holds or references more than the allowed number of rule sets.
-    TooManyRuleSets,
-    /// A rule's match tree holds more than the allowed number of criteria.
-    TooManyCriteria,
-    /// A rule's match tree is nested too deeply.
-    TreeTooDeep,
-    /// An `all` or `any` node has no children.
-    EmptyGroup,
-    /// A criterion has no values, or too many.
-    InvalidValueCount,
-    /// A criterion value is empty, too long, or not valid for its field.
-    InvalidValue,
-    /// The operator cannot be used on the field.
-    OperatorFieldMismatch,
-    /// `case_sensitive` was set on a field that has no case, such as a hash,
-    /// a version or a SID.
-    CaseSensitivityNotApplicable,
-    /// A setting is outside its allowed range.
-    SettingOutOfRange,
-    /// An `advanced` key is not in the registry of known keys.
-    UnknownAdvancedKey,
-    /// An `advanced` key is not a well-formed identifier.
-    InvalidAdvancedKey,
-    /// `mandatory` is set on a rule set that is not a blocklist.
-    MandatoryNotBlocklist,
-    /// A mandatory blocklist contains a rule that does not deny.
-    MandatoryRuleNotDeny,
-    /// A rule in a mandatory blocklist is set never to be enforced.
-    MandatoryRuleNotEnforced,
-    /// A rule's `display_id` is not `R-` followed by 6 to 12 digits.
-    InvalidDisplayId,
-    /// An object type is listed twice in one rule.
-    DuplicateObjectType,
-    /// Too many tags, or a tag that is empty, too long, or repeated.
-    InvalidTag,
-    /// The only identity of a rule that lets an object run, trusts it or
-    /// excludes it is SHA-1 or MD5 (ADR 0008, #34).
-    WeakHashOnlyAllow,
-    /// The `allow_wins` model is not recommended for Essential Eight (ADR 0004).
-    AllowWinsNotRecommended,
-    /// A path through a rule's tree has no positive identity criterion: a
-    /// path of negations or context alone in a rule that lets an object
-    /// run, trusts it or excludes it (#34), or any rule's path
-    /// that includes a context criterion (#33). The message names the nodes
-    /// on one such path.
-    NoIdentityAnchor,
-    /// Every path through a deny or audit rule's tree that has no positive
-    /// identity criterion is made of negations alone, which match almost
-    /// every object (#32).
-    NegationOnly,
-    /// A regular expression uses look-around or a backreference, which the
-    /// linear-time engine does not support (#32).
-    UnsupportedRegex,
-    /// A regular expression is not valid.
-    InvalidRegex,
-    /// A regular expression or wildcard compiles to more than the size
-    /// limit (#32).
-    PatternTooLarge,
-    /// The policy holds more regular expressions than allowed (#32).
-    TooManyRegexes,
-    /// More enabled rules than [`ALWAYS_EVAL_WARN`](crate::evaluate::ALWAYS_EVAL_WARN)
-    /// have no index anchor, so they are evaluated for every object of
-    /// their types (#42). A warning.
-    UnindexedRules,
-    /// The strongest guaranteed identity of a rule that lets an object run,
-    /// trusts it or excludes it is weak, such as a file name or
-    /// version-resource string (#31, #34).
-    WeakIdentity,
-    /// The action is not valid in a rule set of this kind (#34).
-    ActionNotValidInRuleSet,
-    /// The action, or one of its options, is not valid for an object type
-    /// the rule applies to (#34).
-    ActionNotValidForObjectType,
-    /// An action option is malformed or inconsistent (#34).
-    InvalidActionOption,
-    /// `log: never` or `log: summary` on an action that needs an event per
-    /// decision (#34).
-    LogLevelNotAllowed,
-    /// A notification text, notification setting or help URL is not valid (#34).
-    InvalidNotification,
-    /// An effect flag is outside its allowed range (#34).
-    InvalidEffect,
-    /// `effects` on an action that makes no decision (#34).
-    EffectsNotApplicable,
-    /// An `ignore` rule: a performance exclusion that needs the
-    /// `admin.exclusions` permission at the server (#34).
-    ExclusionNeedsPermission,
-    /// Under `first_match`, a rule that allows or denies has no `order`
-    /// (#35).
-    OrderRequired,
-    /// Under `first_match`, a rule of a custom rule set has an `order` in a
-    /// reserved range (#35, [`order_ranges`]).
-    OrderReserved,
-    /// A rule's `order` is above 1000000 (#35).
-    OrderOutOfRange,
-    /// Under `priority`, a rule that allows or denies has no `priority`
-    /// (#35).
-    PriorityRequired,
-    /// Under `priority`, two rules with different actions share a
-    /// `priority`, so the fixed action order decides between them (#35).
-    DuplicatePriority,
-    /// A precedence option is set that the selected model does not use
-    /// (#35).
-    PrecedenceOptionUnused,
-    /// A mode is set where it is not allowed: `disabled` for a policy, an
-    /// object type or a rule set (#36).
-    ModeNotAllowed,
-    /// `mode_disconnected` is neither the policy's `mode` nor stricter, so
-    /// losing the server would relax the device, or it would never apply
-    /// (#36).
-    ModeDisconnectedWeaker,
-    /// `mode_override` on a rule set that is not a blocklist, or on a
-    /// mandatory blocklist (#36, ADR 0004).
-    ModeOverrideNotAllowed,
-    /// `mode_options.time_box.mode` is the policy's `mode` or stricter,
-    /// so the box would change nothing, or its end would relax the device
-    /// (#69).
-    ModeTimeBoxNotWeaker,
-    /// `enforcement_override` other than `inherit` on a rule that does not
-    /// deny: only a block can be enforced or relaxed (#36).
-    EnforcementOverrideNotDeny,
-    /// A match tree still holds a library reference (`ref`). References are
-    /// replaced with their trees when the effective policy is built (#37).
-    UnresolvedRef,
-    /// A `category_path` is not `Category` or `Category/Subcategory` with
-    /// valid parts (#37).
-    InvalidCategory,
-    /// `allow_child_suppress: true` on a mandatory rule set, whose rules
-    /// can never be suppressed (#37, ADR 0004).
-    SuppressNotAllowed,
-    /// A scope is malformed: a value not valid for its kind, a list over
-    /// its limit, an unknown location profile, or an option on rules it
-    /// does not apply to (#38).
-    InvalidScope,
-    /// A schedule is malformed: a window, a date range or a window-close
-    /// option (#38).
-    InvalidSchedule,
-    /// `user_pattern` in a position where a spoofed account name would
-    /// make a rule that lets an object run apply, or keep a deny from
-    /// applying (#38).
-    UserPatternNotAllowed,
-    /// A criterion option is set where it does not apply, such as
-    /// `anchored` on an operator that takes no regular expression (#32), or
-    /// `safety_critical` outside a mandatory blocklist (#32, #87).
-    OptionNotApplicable,
-    /// An unknown-handling level that cannot apply to the object type it is
-    /// set for: `restrict` other than for executables, scripts and
-    /// installers, or `prompt` for libraries and drivers (#39).
-    UnknownLevelNotValidForType,
-    /// A `restrict` level with no `restrict_profile` (#39).
-    RestrictProfileRequired,
-    /// The prompt settings are inconsistent: no options, a repeated option,
-    /// or a `prompt` fallback (#39).
-    InvalidPromptSettings,
-    /// An unknown-handling level is `allow`: unknown objects run silently
-    /// (#39).
-    UnknownAllow,
-    /// A policy tagged with an Essential Eight preset lets unknown objects
-    /// in user profiles or temporary folders run silently (#39, ISM-1870).
-    UnknownAllowNotPermitted,
-    /// A policy tagged with a compliance preset is weaker than the preset
-    /// for some object, or lacks what the preset requires (#39, #17).
-    ComplianceWeakened,
-    /// A deny would match one of Palisade's own pinned images (#39).
-    DenyMatchesSelf,
-    /// The `e8_ml3` preset needs a mandatory blocklist, and the policy
-    /// references none (#39).
-    MandatoryBlocklistRequired,
-    /// A signer criterion matches signatures that the default would not
-    /// trust: `allow_digest_mismatch`, or an `accept_status` beyond the
-    /// default in a rule that lets an object run, trusts it or excludes it
-    /// (#31).
-    SignatureStatusRelaxed,
-    /// `expires_at` is not after `activates_at` (#40).
-    InvalidActivityWindow,
-    /// A governance setting is out of range or repeated, or lowers a
-    /// finding's severity below its default (#40).
-    InvalidGovernance,
-    /// In governance mode, a rule that needs a justification has none
-    /// (#40).
-    JustificationRequired,
-    /// In governance mode, an allow or trust rule has no review date and
-    /// no creation time to derive one from (#40).
-    ReviewDateRequired,
-    /// In governance mode, an exception rule has no expiry, no
-    /// `approved_at`, an expiry more than 365 days after `approved_at`, no
-    /// approver, or no risk rating (#40).
-    ExceptionIncomplete,
-    /// `on_expire` on a rule without `expires_at`, or `convert_to_audit` on
-    /// a rule of a mandatory rule set (#40).
-    OnExpireNotApplicable,
-    /// A policy document holds a rule set with the managed
-    /// `system_baseline`'s well-known ID, which only the engine adds, after
-    /// validation (#39, #40).
-    ReservedRuleSetId,
-    /// A `catch_all` rule is malformed: its name neither starts with
-    /// `Default` nor contains `Catch-all`, its action is not `allow`,
-    /// `allow_contained`, `allow_elevated` or `deny`, it is in a mandatory
-    /// rule set, or its rule set already has one (#33, #329).
-    InvalidCatchAll,
-    /// A `catch_all` rule lets objects run, and the policy does not set
-    /// `confirm_permit_all: "I UNDERSTAND"` (#35, #329).
-    PermitAllUnconfirmed,
-    /// A `first_match` policy has no enabled `catch_all` rule, so objects
-    /// no rule matches fall to the unknown policy (#35, #329). A warning.
-    CatchAllMissing,
-    /// A rule reads context a user controls: an environment variable, a
-    /// file or folder, or a registry key outside `HKLM` (#33, #329). It can
-    /// only narrow the rule, and a user can change it. A warning.
-    UserControlledContext,
-    /// An `attribute` rule does not deny or audit, is in a mandatory rule
-    /// set, or is also a catch-all (#329).
-    InvalidAttributeRule,
-    /// A performance exclusion (`exclusions.*`) has a missing owner or reason,
-    /// a lifetime over a year, a malformed pattern, or overlaps the agent's
-    /// folders or protected OS paths (#65, #446).
-    InvalidExclusion,
-    /// A performance exclusion (`exclusions.*`) narrows background scanning or
-    /// telemetry and therefore weakens visibility (#65, #446, #10). A warning.
-    ExclusionWeakensVisibility,
-    /// `logon_grace.enabled` is set to `true`: enforcement is relaxed to
-    /// audit-only for logon scripts and shell startup processes during the
-    /// bounded grace window (#68). A warning.
-    LogonGraceEnabled,
+macro_rules! error_codes {
+    ($( $(#[$meta:meta])* $var:ident => $name:literal $([$sev:ident])? ),+ $(,)?) => {
+        /// The stable code of a finding. The `snake_case` name is part of the API.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum ErrorCode {
+            $( $(#[$meta])* $var ),+
+        }
+        impl ErrorCode {
+            /// The stable `snake_case` name.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$var => $name),+ }
+            }
+            /// The severity this code always has.
+            #[must_use]
+            pub const fn severity(self) -> Severity {
+                match self { $(Self::$var => error_codes!(@sev $($sev)?)),+ }
+            }
+        }
+    };
+    (@sev warn) => { Severity::Warning };
+    (@sev) => { Severity::Error };
 }
 
-impl ErrorCode {
-    /// The stable `snake_case` name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::UnsupportedSchemaVersion => "unsupported_schema_version",
-            Self::InvalidName => "invalid_name",
-            Self::InvalidText => "invalid_text",
-            Self::DuplicateId => "duplicate_id",
-            Self::UnknownRuleSet => "unknown_rule_set",
-            Self::DuplicateRuleSetRef => "duplicate_rule_set_ref",
-            Self::TooManyRules => "too_many_rules",
-            Self::TooManyRuleSets => "too_many_rule_sets",
-            Self::TooManyCriteria => "too_many_criteria",
-            Self::TreeTooDeep => "tree_too_deep",
-            Self::EmptyGroup => "empty_group",
-            Self::InvalidValueCount => "invalid_value_count",
-            Self::InvalidValue => "invalid_value",
-            Self::OperatorFieldMismatch => "operator_field_mismatch",
-            Self::CaseSensitivityNotApplicable => "case_sensitivity_not_applicable",
-            Self::SettingOutOfRange => "setting_out_of_range",
-            Self::UnknownAdvancedKey => "unknown_advanced_key",
-            Self::InvalidAdvancedKey => "invalid_advanced_key",
-            Self::MandatoryNotBlocklist => "mandatory_not_blocklist",
-            Self::MandatoryRuleNotDeny => "mandatory_rule_not_deny",
-            Self::MandatoryRuleNotEnforced => "mandatory_rule_not_enforced",
-            Self::InvalidDisplayId => "invalid_display_id",
-            Self::DuplicateObjectType => "duplicate_object_type",
-            Self::InvalidTag => "invalid_tag",
-            Self::WeakHashOnlyAllow => "weak_hash_only_allow",
-            Self::AllowWinsNotRecommended => "allow_wins_not_recommended",
-            Self::NoIdentityAnchor => "no_identity_anchor",
-            Self::NegationOnly => "negation_only",
-            Self::UnsupportedRegex => "unsupported_regex",
-            Self::InvalidRegex => "invalid_regex",
-            Self::PatternTooLarge => "pattern_too_large",
-            Self::TooManyRegexes => "too_many_regexes",
-            Self::UnindexedRules => "unindexed_rules",
-            Self::WeakIdentity => "weak_identity",
-            Self::ActionNotValidInRuleSet => "action_not_valid_in_rule_set",
-            Self::ActionNotValidForObjectType => "action_not_valid_for_object_type",
-            Self::InvalidActionOption => "invalid_action_option",
-            Self::LogLevelNotAllowed => "log_level_not_allowed",
-            Self::InvalidNotification => "invalid_notification",
-            Self::InvalidEffect => "invalid_effect",
-            Self::EffectsNotApplicable => "effects_not_applicable",
-            Self::ExclusionNeedsPermission => "exclusion_needs_permission",
-            Self::OrderRequired => "order_required",
-            Self::OrderReserved => "order_reserved",
-            Self::OrderOutOfRange => "order_out_of_range",
-            Self::PriorityRequired => "priority_required",
-            Self::DuplicatePriority => "duplicate_priority",
-            Self::PrecedenceOptionUnused => "precedence_option_unused",
-            Self::ModeNotAllowed => "mode_not_allowed",
-            Self::ModeDisconnectedWeaker => "mode_disconnected_weaker",
-            Self::ModeOverrideNotAllowed => "mode_override_not_allowed",
-            Self::ModeTimeBoxNotWeaker => "mode_time_box_not_weaker",
-            Self::EnforcementOverrideNotDeny => "enforcement_override_not_deny",
-            Self::UnresolvedRef => "unresolved_ref",
-            Self::InvalidCategory => "invalid_category",
-            Self::SuppressNotAllowed => "suppress_not_allowed",
-            Self::InvalidScope => "invalid_scope",
-            Self::InvalidSchedule => "invalid_schedule",
-            Self::UserPatternNotAllowed => "user_pattern_not_allowed",
-            Self::OptionNotApplicable => "option_not_applicable",
-            Self::UnknownLevelNotValidForType => "unknown_level_not_valid_for_type",
-            Self::RestrictProfileRequired => "restrict_profile_required",
-            Self::InvalidPromptSettings => "invalid_prompt_settings",
-            Self::UnknownAllow => "unknown_allow",
-            Self::UnknownAllowNotPermitted => "unknown_allow_not_permitted",
-            Self::ComplianceWeakened => "compliance_weakened",
-            Self::DenyMatchesSelf => "deny_matches_self",
-            Self::MandatoryBlocklistRequired => "mandatory_blocklist_required",
-            Self::SignatureStatusRelaxed => "signature_status_relaxed",
-            Self::InvalidActivityWindow => "invalid_activity_window",
-            Self::InvalidGovernance => "invalid_governance",
-            Self::JustificationRequired => "justification_required",
-            Self::ReviewDateRequired => "review_date_required",
-            Self::ExceptionIncomplete => "exception_incomplete",
-            Self::OnExpireNotApplicable => "on_expire_not_applicable",
-            Self::ReservedRuleSetId => "reserved_rule_set_id",
-            Self::InvalidCatchAll => "invalid_catch_all",
-            Self::PermitAllUnconfirmed => "permit_all_unconfirmed",
-            Self::CatchAllMissing => "catch_all_missing",
-            Self::UserControlledContext => "user_controlled_context",
-            Self::InvalidAttributeRule => "invalid_attribute_rule",
-            Self::InvalidExclusion => "invalid_exclusion",
-            Self::ExclusionWeakensVisibility => "exclusion_weakens_visibility",
-            Self::LogonGraceEnabled => "logon_grace_enabled",
-        }
-    }
-
-    /// The severity this code always has.
-    #[must_use]
-    pub const fn severity(self) -> Severity {
-        match self {
-            Self::AllowWinsNotRecommended
-            | Self::WeakIdentity
-            | Self::ExclusionNeedsPermission
-            | Self::DuplicatePriority
-            | Self::PrecedenceOptionUnused
-            | Self::UnknownAllow
-            | Self::ComplianceWeakened
-            | Self::SignatureStatusRelaxed
-            | Self::UnindexedRules
-            | Self::CatchAllMissing
-            | Self::UserControlledContext
-            | Self::ExclusionWeakensVisibility
-            | Self::LogonGraceEnabled => Severity::Warning,
-            _ => Severity::Error,
-        }
-    }
+error_codes! {
+    /// The schema version's major is not this reader's.
+    UnsupportedSchemaVersion => "unsupported_schema_version",
+    /// A name is empty, too long, untrimmed, or contains control characters.
+    InvalidName => "invalid_name",
+    /// A free-text field is too long or contains disallowed control characters.
+    InvalidText => "invalid_text",
+    /// Two objects share one ID.
+    DuplicateId => "duplicate_id",
+    /// The policy references a rule set that is not in the document.
+    UnknownRuleSet => "unknown_rule_set",
+    /// The policy lists the same rule set twice.
+    DuplicateRuleSetRef => "duplicate_rule_set_ref",
+    /// The document holds more than the allowed number of rules.
+    TooManyRules => "too_many_rules",
+    /// The document holds or references more than the allowed number of rule sets.
+    TooManyRuleSets => "too_many_rule_sets",
+    /// A rule's match tree holds more than the allowed number of criteria.
+    TooManyCriteria => "too_many_criteria",
+    /// A rule's match tree is nested too deeply.
+    TreeTooDeep => "tree_too_deep",
+    /// An `all` or `any` node has no children.
+    EmptyGroup => "empty_group",
+    /// A criterion has no values, or too many.
+    InvalidValueCount => "invalid_value_count",
+    /// A criterion value is empty, too long, or not valid for its field.
+    InvalidValue => "invalid_value",
+    /// The operator cannot be used on the field.
+    OperatorFieldMismatch => "operator_field_mismatch",
+    /// `case_sensitive` was set on a field that has no case.
+    CaseSensitivityNotApplicable => "case_sensitivity_not_applicable",
+    /// A setting is outside its allowed range.
+    SettingOutOfRange => "setting_out_of_range",
+    /// An `advanced` key is not in the registry of known keys.
+    UnknownAdvancedKey => "unknown_advanced_key",
+    /// An `advanced` key is not a well-formed identifier.
+    InvalidAdvancedKey => "invalid_advanced_key",
+    /// `mandatory` is set on a rule set that is not a blocklist.
+    MandatoryNotBlocklist => "mandatory_not_blocklist",
+    /// A mandatory blocklist contains a rule that does not deny.
+    MandatoryRuleNotDeny => "mandatory_rule_not_deny",
+    /// A rule in a mandatory blocklist is set never to be enforced.
+    MandatoryRuleNotEnforced => "mandatory_rule_not_enforced",
+    /// A rule's `display_id` is not `R-` followed by 6 to 12 digits.
+    InvalidDisplayId => "invalid_display_id",
+    /// An object type is listed twice in one rule.
+    DuplicateObjectType => "duplicate_object_type",
+    /// Too many tags, or a tag that is empty, too long, or repeated.
+    InvalidTag => "invalid_tag",
+    /// The only identity of a permitting rule is SHA-1 or MD5.
+    WeakHashOnlyAllow => "weak_hash_only_allow",
+    /// The `allow_wins` model is not recommended for Essential Eight.
+    AllowWinsNotRecommended => "allow_wins_not_recommended" [warn],
+    /// A path through a rule's tree has no positive identity criterion.
+    NoIdentityAnchor => "no_identity_anchor",
+    /// A deny/audit path has only negations and no positive identity criterion.
+    NegationOnly => "negation_only",
+    /// A regular expression uses look-around or a backreference.
+    UnsupportedRegex => "unsupported_regex",
+    /// A regular expression is not valid.
+    InvalidRegex => "invalid_regex",
+    /// A regular expression or wildcard compiles to more than the size limit.
+    PatternTooLarge => "pattern_too_large",
+    /// The policy holds more regular expressions than allowed.
+    TooManyRegexes => "too_many_regexes",
+    /// More enabled rules than `ALWAYS_EVAL_WARN` have no index anchor.
+    UnindexedRules => "unindexed_rules" [warn],
+    /// The strongest guaranteed identity of a permitting rule is weak.
+    WeakIdentity => "weak_identity" [warn],
+    /// The action is not valid in a rule set of this kind.
+    ActionNotValidInRuleSet => "action_not_valid_in_rule_set",
+    /// The action or option is not valid for an object type the rule applies to.
+    ActionNotValidForObjectType => "action_not_valid_for_object_type",
+    /// An action option is malformed or inconsistent.
+    InvalidActionOption => "invalid_action_option",
+    /// `log: never` or `log: summary` on an action needing per-decision logging.
+    LogLevelNotAllowed => "log_level_not_allowed",
+    /// A notification text, setting, or help URL is not valid.
+    InvalidNotification => "invalid_notification",
+    /// An effect flag is outside its allowed range.
+    InvalidEffect => "invalid_effect",
+    /// `effects` on an action that makes no decision.
+    EffectsNotApplicable => "effects_not_applicable",
+    /// An `ignore` rule needs `admin.exclusions` permission at the server.
+    ExclusionNeedsPermission => "exclusion_needs_permission" [warn],
+    /// Under `first_match`, a deciding rule has no `order`.
+    OrderRequired => "order_required",
+    /// Under `first_match`, a custom rule's `order` is in a reserved range.
+    OrderReserved => "order_reserved",
+    /// A rule's `order` is above 1000000.
+    OrderOutOfRange => "order_out_of_range",
+    /// Under `priority`, a deciding rule has no `priority`.
+    PriorityRequired => "priority_required",
+    /// Under `priority`, two rules with different actions share a `priority`.
+    DuplicatePriority => "duplicate_priority" [warn],
+    /// A precedence option is set that the selected model does not use.
+    PrecedenceOptionUnused => "precedence_option_unused" [warn],
+    /// A mode is set where it is not allowed.
+    ModeNotAllowed => "mode_not_allowed",
+    /// `mode_disconnected` is weaker than the policy's `mode`.
+    ModeDisconnectedWeaker => "mode_disconnected_weaker",
+    /// `mode_override` on a non-blocklist or mandatory blocklist.
+    ModeOverrideNotAllowed => "mode_override_not_allowed",
+    /// `mode_options.time_box.mode` is not weaker than the policy's `mode`.
+    ModeTimeBoxNotWeaker => "mode_time_box_not_weaker",
+    /// `enforcement_override` other than `inherit` on a non-deny rule.
+    EnforcementOverrideNotDeny => "enforcement_override_not_deny",
+    /// A match tree still holds an unresolved library reference.
+    UnresolvedRef => "unresolved_ref",
+    /// A `category_path` is not valid `Category` or `Category/Subcategory`.
+    InvalidCategory => "invalid_category",
+    /// `allow_child_suppress: true` on a mandatory rule set.
+    SuppressNotAllowed => "suppress_not_allowed",
+    /// A scope is malformed.
+    InvalidScope => "invalid_scope",
+    /// A schedule is malformed.
+    InvalidSchedule => "invalid_schedule",
+    /// `user_pattern` used where spoofing could widen an allow or narrow a deny.
+    UserPatternNotAllowed => "user_pattern_not_allowed",
+    /// A criterion option is set where it does not apply.
+    OptionNotApplicable => "option_not_applicable",
+    /// An unknown-handling level cannot apply to the given object type.
+    UnknownLevelNotValidForType => "unknown_level_not_valid_for_type",
+    /// A `restrict` level with no `restrict_profile`.
+    RestrictProfileRequired => "restrict_profile_required",
+    /// Prompt settings are inconsistent.
+    InvalidPromptSettings => "invalid_prompt_settings",
+    /// An unknown-handling level is `allow`.
+    UnknownAllow => "unknown_allow" [warn],
+    /// An Essential Eight policy allows unknown objects in writable folders.
+    UnknownAllowNotPermitted => "unknown_allow_not_permitted",
+    /// A policy tagged with a compliance preset is weaker than the preset.
+    ComplianceWeakened => "compliance_weakened" [warn],
+    /// A deny would match one of Palisade's own pinned images.
+    DenyMatchesSelf => "deny_matches_self",
+    /// The `e8_ml3` preset needs a mandatory blocklist.
+    MandatoryBlocklistRequired => "mandatory_blocklist_required",
+    /// A signer criterion relaxes trusted signature status.
+    SignatureStatusRelaxed => "signature_status_relaxed" [warn],
+    /// `expires_at` is not after `activates_at`.
+    InvalidActivityWindow => "invalid_activity_window",
+    /// A governance setting is out of range, repeated, or lowers severity.
+    InvalidGovernance => "invalid_governance",
+    /// In governance mode, a rule needs a justification.
+    JustificationRequired => "justification_required",
+    /// In governance mode, an allow or trust rule needs a review date.
+    ReviewDateRequired => "review_date_required",
+    /// In governance mode, an exception rule is incomplete.
+    ExceptionIncomplete => "exception_incomplete",
+    /// `on_expire` set where not applicable.
+    OnExpireNotApplicable => "on_expire_not_applicable",
+    /// A rule set uses the reserved `system_baseline` ID.
+    ReservedRuleSetId => "reserved_rule_set_id",
+    /// A `catch_all` rule is malformed.
+    InvalidCatchAll => "invalid_catch_all",
+    /// A permitting `catch_all` rule lacks `confirm_permit_all`.
+    PermitAllUnconfirmed => "permit_all_unconfirmed",
+    /// A `first_match` policy has no enabled `catch_all` rule.
+    CatchAllMissing => "catch_all_missing" [warn],
+    /// A rule reads user-controlled context.
+    UserControlledContext => "user_controlled_context" [warn],
+    /// An `attribute` rule is malformed.
+    InvalidAttributeRule => "invalid_attribute_rule",
+    /// A performance exclusion is malformed or overlaps protected paths.
+    InvalidExclusion => "invalid_exclusion",
+    /// A performance exclusion weakens background visibility.
+    ExclusionWeakensVisibility => "exclusion_weakens_visibility" [warn],
+    /// `logon_grace.enabled` is `true`.
+    LogonGraceEnabled => "logon_grace_enabled" [warn],
 }
 
 impl fmt::Display for ErrorCode {
@@ -572,7 +410,11 @@ fn normalize_hashes(doc: &mut PolicyDocument) {
                 Match::Criterion(c) => {
                     if let FieldClass::Hash { .. } | FieldClass::Digest = c.field.class() {
                         for value in &mut c.values {
-                            if let Some(hex) = ops::normalize_hex(value) {
+                            if !value
+                                .bytes()
+                                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                                && let Some(hex) = ops::normalize_hex(value)
+                            {
                                 *value = hex;
                             }
                         }
@@ -1099,9 +941,23 @@ impl Validator {
         // are not compiled at all, so hostile input cannot make validation
         // compile more than the limits allow.
         let mut all_ok = true;
+        let fast_hash_len = match (c.field.class(), c.operator) {
+            (
+                FieldClass::Hash { hex_len },
+                crate::model::Operator::Equals | crate::model::Operator::NotEquals,
+            ) => Some(hex_len),
+            _ => None,
+        };
         for (i, value) in c.values.iter().enumerate().take(MAX_VALUES_PER_CRITERION) {
-            let path = format!("{base}/values/{i}");
+            // Fast zero-allocation path for canonical hex digests.
+            if let Some(hex_len) = fast_hash_len
+                && value.len() == hex_len
+                && value.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
             if let Some(problem) = value_problem(value) {
+                let path = format!("{base}/values/{i}");
                 self.push(ErrorCode::InvalidValue, &path, problem);
                 all_ok = false;
             } else if c.operator.is_regex() && !self.compile_regexes {
@@ -1111,6 +967,7 @@ impl Validator {
             } else if let Err(kind) =
                 CompiledCriterion::check_value_with_defaults(c, value, &self.case_defaults)
             {
+                let path = format!("{base}/values/{i}");
                 self.compile_error(&path, &kind);
                 all_ok = false;
             }
@@ -1229,27 +1086,28 @@ impl Validator {
             }
         };
         if let Some(t) = &s.tamper {
-            range(
-                self,
-                "tamper/config_read_level",
-                t.config_read_level.into(),
-                0,
-                2,
-            );
-            range(
-                self,
-                "tamper/integrity_check_interval_s",
-                t.integrity_check_interval_s.into(),
-                60,
-                86_400,
-            );
-            range(
-                self,
-                "tamper/clock_skew_threshold_s",
-                t.clock_skew_threshold_s.into(),
-                60,
-                3_600,
-            );
+            for (f, val, lo, hi) in [
+                (
+                    "tamper/config_read_level",
+                    u64::from(t.config_read_level),
+                    0,
+                    2,
+                ),
+                (
+                    "tamper/integrity_check_interval_s",
+                    u64::from(t.integrity_check_interval_s),
+                    60,
+                    86_400,
+                ),
+                (
+                    "tamper/clock_skew_threshold_s",
+                    u64::from(t.clock_skew_threshold_s),
+                    60,
+                    3_600,
+                ),
+            ] {
+                range(self, f, val, lo, hi);
+            }
         }
         if let Some(material) = &s.file_signing
             && let Err(error) = material.decode()
@@ -1277,51 +1135,49 @@ impl Validator {
             }
         }
         if let Some(bg) = &s.break_glass {
-            range(
-                self,
-                "break_glass/daily_code_tolerance_days",
-                bg.daily_code_tolerance_days.into(),
-                0,
-                1,
-            );
-            range(
-                self,
-                "break_glass/cli_lockout_threshold",
-                bg.cli_lockout_threshold.into(),
-                1,
-                100,
-            );
-            range(
-                self,
-                "break_glass/cli_lockout_window_secs",
-                bg.cli_lockout_window_secs.into(),
-                60,
-                86_400,
-            );
-            range(
-                self,
-                "break_glass/cli_lockout_duration_secs",
-                bg.cli_lockout_duration_secs.into(),
-                60,
-                86_400,
-            );
-            if let Some(hash) = &bg.stopcode_hash
-                && !crate::model::BreakGlassSettings::valid_secret_hash(hash)
-            {
-                self.push(
-                    ErrorCode::InvalidValue,
-                    &format!("{base}/break_glass/stopcode_hash"),
-                    "stopcode_hash must be a salted Argon2id PHC or PBKDF2 hash, never plaintext",
-                );
+            for (f, val, lo, hi) in [
+                (
+                    "break_glass/daily_code_tolerance_days",
+                    u64::from(bg.daily_code_tolerance_days),
+                    0,
+                    1,
+                ),
+                (
+                    "break_glass/cli_lockout_threshold",
+                    u64::from(bg.cli_lockout_threshold),
+                    1,
+                    100,
+                ),
+                (
+                    "break_glass/cli_lockout_window_secs",
+                    u64::from(bg.cli_lockout_window_secs),
+                    60,
+                    86_400,
+                ),
+                (
+                    "break_glass/cli_lockout_duration_secs",
+                    u64::from(bg.cli_lockout_duration_secs),
+                    60,
+                    86_400,
+                ),
+            ] {
+                range(self, f, val, lo, hi);
             }
-            if let Some(hash) = &bg.cli_password_hash
-                && !crate::model::BreakGlassSettings::valid_secret_hash(hash)
-            {
-                self.push(
-                    ErrorCode::InvalidValue,
-                    &format!("{base}/break_glass/cli_password_hash"),
-                    "cli_password_hash must be a salted Argon2id PHC or PBKDF2 hash, never plaintext",
-                );
+            for (name, val) in [
+                ("stopcode_hash", &bg.stopcode_hash),
+                ("cli_password_hash", &bg.cli_password_hash),
+            ] {
+                if let Some(hash) = val
+                    && !crate::model::BreakGlassSettings::valid_secret_hash(hash)
+                {
+                    self.push(
+                        ErrorCode::InvalidValue,
+                        &format!("{base}/break_glass/{name}"),
+                        format!(
+                            "{name} must be a salted Argon2id PHC or PBKDF2 hash, never plaintext"
+                        ),
+                    );
+                }
             }
         }
         if let Some(ev) = &s.events {
@@ -1386,11 +1242,8 @@ impl Validator {
             );
             for (i, expr) in ev.exclude_filters.iter().enumerate() {
                 if !expr.valid() {
-                    self.push(
-                        ErrorCode::SettingOutOfRange,
-                        &format!("{base}/events/exclude_filters/{i}"),
-                        "event exclusion filter exceeds depth/predicate bounds or uses an unsupported field",
-                    );
+                    self.push(ErrorCode::SettingOutOfRange, &format!("{base}/events/exclude_filters/{i}"),
+                        "event exclusion filter exceeds depth/predicate bounds or uses an unsupported field");
                 }
             }
             range(
@@ -1454,12 +1307,12 @@ impl Validator {
             if let Some(pac) = &c.pac_url {
                 let valid = pac
                     .strip_prefix("https://")
-                    .and_then(|url| url.split_once('/'))
-                    .is_some_and(|(authority, path)| {
+                    .and_then(|u| u.split_once('/'))
+                    .is_some_and(|(auth, path)| {
                         !path.is_empty()
-                            && !authority.is_empty()
+                            && !auth.is_empty()
                             && crate::model::CommsEndpoint {
-                                url: format!("https://{authority}"),
+                                url: format!("https://{auth}"),
                                 priority: 0,
                                 mode: Default::default(),
                             }
@@ -1490,41 +1343,38 @@ impl Validator {
                         "endpoints need a unique valid server/relay URL and a common mode at each priority".to_owned());
                 }
             }
-            range(
-                self,
-                "comms/checkin_interval_s",
-                c.checkin_interval_s.into(),
-                10,
-                86400,
-            );
-            range(
-                self,
-                "comms/event_upload_interval_s",
-                c.event_upload_interval_s.into(),
-                1,
-                86400,
-            );
-            range(self, "comms/jitter_pct", c.jitter_pct.into(), 0, 100);
-            range(
-                self,
-                "comms/inventory_upload_interval_s",
-                c.inventory_upload_interval_s.into(),
-                1,
-                86400,
-            );
-            range(
-                self,
-                "comms/identity_upload_interval_s",
-                c.identity_upload_interval_s.into(),
-                1,
-                86400,
-            );
+            for (f, val, lo, hi) in [
+                (
+                    "comms/checkin_interval_s",
+                    u64::from(c.checkin_interval_s),
+                    10,
+                    86400,
+                ),
+                (
+                    "comms/event_upload_interval_s",
+                    u64::from(c.event_upload_interval_s),
+                    1,
+                    86400,
+                ),
+                ("comms/jitter_pct", u64::from(c.jitter_pct), 0, 100),
+                (
+                    "comms/inventory_upload_interval_s",
+                    u64::from(c.inventory_upload_interval_s),
+                    1,
+                    86400,
+                ),
+                (
+                    "comms/identity_upload_interval_s",
+                    u64::from(c.identity_upload_interval_s),
+                    1,
+                    86400,
+                ),
+            ] {
+                range(self, f, val, lo, hi);
+            }
             if !c.policy_apply_window.valid() {
-                self.push(
-                    ErrorCode::SettingOutOfRange,
-                    &format!("{base}/comms/policy_apply_window"),
-                    "daily apply window requires distinct HH:MM start and end times and jitter_s <= 86400".to_owned(),
-                );
+                self.push(ErrorCode::SettingOutOfRange, &format!("{base}/comms/policy_apply_window"),
+                    "daily apply window requires distinct HH:MM start and end times and jitter_s <= 86400".to_owned());
             }
         }
         if let Some(vdi) = &s.vdi {
@@ -1552,11 +1402,8 @@ impl Validator {
                 ranges::LOGON_GRACE_SECS_MAX.into(),
             );
             if grace.enabled {
-                self.push(
-                    ErrorCode::LogonGraceEnabled,
-                    &format!("{base}/logon_grace/enabled"),
-                    "`logon_grace` relaxes enforcement to audit-only during interactive session logon; mandatory denies still enforce, but disabling it once logon scripts are allowlisted is recommended",
-                );
+                self.push(ErrorCode::LogonGraceEnabled, &format!("{base}/logon_grace/enabled"),
+                    "`logon_grace` relaxes enforcement to audit-only during interactive session logon; mandatory denies still enforce, but disabling it once logon scripts are allowlisted is recommended");
             }
         }
         if let Some(u) = &s.update {
@@ -1569,11 +1416,8 @@ impl Validator {
             );
             for (i, w) in u.window.iter().enumerate() {
                 if !w.valid() {
-                    self.push(
-                        ErrorCode::SettingOutOfRange,
-                        &format!("{base}/update/window/{i}"),
-                        "expected 1..=7 unique weekdays, start_hour in 0..=23, and end_hour in 1..=24",
-                    );
+                    self.push(ErrorCode::SettingOutOfRange, &format!("{base}/update/window/{i}"),
+                        "expected 1..=7 unique weekdays, start_hour in 0..=23, and end_hour in 1..=24");
                 }
             }
             match &u.target {
@@ -1617,78 +1461,81 @@ impl Validator {
                     );
                 }
             }
-            range(
-                self,
-                "update/max_concurrent_pct",
-                u.max_concurrent_pct.into(),
-                1,
-                100,
-            );
-            range(
-                self,
-                "update/commit_timeout_secs",
-                u.commit_timeout_secs.into(),
-                ranges::UPDATE_COMMIT_TIMEOUT_MIN.into(),
-                ranges::UPDATE_COMMIT_TIMEOUT_MAX.into(),
-            );
-            range(
-                self,
-                "update/min_battery_pct",
-                u.min_battery_pct.into(),
-                0,
-                100,
-            );
+            for (f, val, lo, hi) in [
+                (
+                    "update/max_concurrent_pct",
+                    u64::from(u.max_concurrent_pct),
+                    1,
+                    100,
+                ),
+                (
+                    "update/commit_timeout_secs",
+                    u64::from(u.commit_timeout_secs),
+                    u64::from(ranges::UPDATE_COMMIT_TIMEOUT_MIN),
+                    u64::from(ranges::UPDATE_COMMIT_TIMEOUT_MAX),
+                ),
+                (
+                    "update/min_battery_pct",
+                    u64::from(u.min_battery_pct),
+                    0,
+                    100,
+                ),
+            ] {
+                range(self, f, val, lo, hi);
+            }
         }
-        range(
-            self,
-            "poll_interval_secs",
-            s.poll_interval_secs.into(),
-            ranges::POLL_INTERVAL_MIN.into(),
-            ranges::POLL_INTERVAL_MAX.into(),
-        );
-        range(
-            self,
-            "decision_cache_ttl_secs",
-            s.decision_cache_ttl_secs.into(),
-            0,
-            ranges::DECISION_CACHE_TTL_MAX.into(),
-        );
-        range(
-            self,
-            "group_cache_max_age_secs",
-            s.group_cache_max_age_secs.into(),
-            ranges::GROUP_CACHE_MAX_AGE_MIN.into(),
-            ranges::GROUP_CACHE_MAX_AGE_MAX.into(),
-        );
-        range(
-            self,
-            "condition_budget_ms",
-            s.condition_budget_ms.into(),
-            ranges::CONDITION_BUDGET_MIN.into(),
-            ranges::CONDITION_BUDGET_MAX.into(),
-        );
-        for (field, value, max) in [
+        for (f, val, lo, hi) in [
+            (
+                "poll_interval_secs",
+                u64::from(s.poll_interval_secs),
+                u64::from(ranges::POLL_INTERVAL_MIN),
+                u64::from(ranges::POLL_INTERVAL_MAX),
+            ),
+            (
+                "decision_cache_ttl_secs",
+                u64::from(s.decision_cache_ttl_secs),
+                0,
+                u64::from(ranges::DECISION_CACHE_TTL_MAX),
+            ),
+            (
+                "group_cache_max_age_secs",
+                u64::from(s.group_cache_max_age_secs),
+                u64::from(ranges::GROUP_CACHE_MAX_AGE_MIN),
+                u64::from(ranges::GROUP_CACHE_MAX_AGE_MAX),
+            ),
+            (
+                "condition_budget_ms",
+                u64::from(s.condition_budget_ms),
+                u64::from(ranges::CONDITION_BUDGET_MIN),
+                u64::from(ranges::CONDITION_BUDGET_MAX),
+            ),
             (
                 "max_criteria_per_rule",
-                s.max_criteria_per_rule,
-                ranges::CRITERIA_PER_RULE_MAX,
+                u64::from(s.max_criteria_per_rule),
+                1,
+                u64::from(ranges::CRITERIA_PER_RULE_MAX),
             ),
-            ("max_tree_depth", s.max_tree_depth, ranges::TREE_DEPTH_MAX),
+            (
+                "max_tree_depth",
+                u64::from(s.max_tree_depth),
+                1,
+                u64::from(ranges::TREE_DEPTH_MAX),
+            ),
             (
                 "max_values_per_criterion",
-                s.max_values_per_criterion,
-                ranges::VALUES_PER_CRITERION_MAX,
+                u64::from(s.max_values_per_criterion),
+                1,
+                u64::from(ranges::VALUES_PER_CRITERION_MAX),
+            ),
+            (
+                "max_ancestor_depth",
+                u64::from(s.max_ancestor_depth),
+                u64::from(ranges::ANCESTOR_DEPTH_MIN),
+                u64::from(ranges::ANCESTOR_DEPTH_MAX),
             ),
         ] {
-            range(self, field, value.into(), 1, max.into());
+            range(self, f, val, lo, hi);
         }
-        range(
-            self,
-            "max_ancestor_depth",
-            s.max_ancestor_depth.into(),
-            ranges::ANCESTOR_DEPTH_MIN.into(),
-            ranges::ANCESTOR_DEPTH_MAX.into(),
-        );
         if s.override_durations.len() > ranges::OVERRIDE_SLOTS_MAX {
             self.push(
                 ErrorCode::SettingOutOfRange,
@@ -1722,11 +1569,8 @@ impl Validator {
         }
         for (i, sid) in s.admin_sids.iter().enumerate() {
             if crate::context::normalize_sid(sid).is_none() {
-                self.push(
-                    ErrorCode::InvalidValue,
-                    &format!("{base}/admin_sids/{i}"),
-                    format!("`{sid}` is not a valid Windows SID (expected `S-1-<authority>-<sub-authority>...`)"),
-                );
+                self.push(ErrorCode::InvalidValue, &format!("{base}/admin_sids/{i}"),
+                    format!("`{sid}` is not a valid Windows SID (expected `S-1-<authority>-<sub-authority>...`)"));
             }
         }
         if let Err(reason) = crate::model::diagnostics::DiagnosticWindow::from_settings(s) {
@@ -1749,22 +1593,16 @@ impl Validator {
         }
         for (key, value) in &s.advanced {
             let path = format!("{base}/advanced/{}", pointer_token(key));
+            let is_bool_key = matches!(
+                key.as_str(),
+                crate::model::settings::KERNEL_FILE_KEY | crate::model::settings::FILE_WRITES_KEY
+            );
             if !is_valid_advanced_key(key) {
-                self.push(
-                    ErrorCode::InvalidAdvancedKey,
-                    &path,
-                    format!(
-                        "keys are a lowercase letter, then up to {} lowercase letters, digits, `_`, `.` or `-`",
-                        ADVANCED_KEY_MAX_BYTES - 1
-                    ),
-                );
+                self.push(ErrorCode::InvalidAdvancedKey, &path,
+                    format!("keys are a lowercase letter, then up to {} lowercase letters, digits, `_`, `.` or `-`", ADVANCED_KEY_MAX_BYTES - 1));
             } else if !s.allow_unknown_advanced
                 && !crate::model::diagnostics::KEYS.contains(&key.as_str())
-                && !matches!(
-                    key.as_str(),
-                    crate::model::settings::KERNEL_FILE_KEY
-                        | crate::model::settings::FILE_WRITES_KEY
-                )
+                && !is_bool_key
             {
                 self.push(
                     ErrorCode::UnknownAdvancedKey,
@@ -1772,11 +1610,7 @@ impl Validator {
                     format!("`{key}` is not a known advanced setting"),
                 );
             }
-            if matches!(
-                key.as_str(),
-                crate::model::settings::KERNEL_FILE_KEY | crate::model::settings::FILE_WRITES_KEY
-            ) && !matches!(value, crate::model::AdvancedValue::Bool(_))
-            {
+            if is_bool_key && !matches!(value, crate::model::AdvancedValue::Bool(_)) {
                 self.push(
                     ErrorCode::InvalidValue,
                     &path,
@@ -1786,13 +1620,8 @@ impl Validator {
             if let crate::model::AdvancedValue::Text(text) = value
                 && (text.len() > MAX_VALUE_BYTES || text.chars().any(char::is_control))
             {
-                self.push(
-                        ErrorCode::InvalidValue,
-                        &path,
-                        format!(
-                            "advanced text values are at most {MAX_VALUE_BYTES} bytes with no control characters"
-                        ),
-                    );
+                self.push(ErrorCode::InvalidValue, &path,
+                    format!("advanced text values are at most {MAX_VALUE_BYTES} bytes with no control characters"));
             }
         }
     }

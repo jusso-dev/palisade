@@ -1,47 +1,6 @@
-//! OCSP responses as revocation data (#50).
-//!
-//! Like CRLs, OCSP responses are **data the caller supplies**: the agent or
-//! server fetches them (#4, #126), and this module parses and checks them,
-//! with no I/O. [`OcspResponse::from_der`] reads an `OCSPResponse` (RFC
-//! 6960) strictly, and [`super::RevocationSet::add_ocsp`] adds it to the
-//! revocation data [`super::evaluate_validity`] judges with.
-//!
-//! A response counts for a certificate only when all of these hold:
-//!
-//! - its status is `successful` and its type is `id-pkix-ocsp-basic`;
-//! - a `SingleResponse` names the certificate: its `CertID` hashes (SHA-1
-//!   or SHA-256) of the issuer's name and key match the certificate's
-//!   issuer on the chain being checked, and its serial is the certificate's;
-//! - the response is signed by the issuer itself, or by a **delegated
-//!   responder**: a certificate in the response that the issuer issued
-//!   (its signature verifies with the issuer's key), whose extended key
-//!   usage lists OCSP Signing, whose key usage, if restricted, allows
-//!   digital signatures, that was valid when the response was produced,
-//!   and that no revocation data in the set revokes (offline entries, the
-//!   issuer's verified CRLs, the issuer's own OCSP answers). The responder
-//!   ID (by name or by key hash) must name the key that signed. A delegated
-//!   responder's `good` answers, and its answers as coverage, count only
-//!   inside its validity period; its `revoked` answers always count.
-//!
-//! What it shows:
-//!
-//! - `revoked`: the certificate is revoked from `revocationTime`, with the
-//!   reason if given. Like a CRL entry, this counts however old the
-//!   response is.
-//! - `good`: only while the response is current (`thisUpdate <= now <=
-//!   nextUpdate`, with `nextUpdate` present). A stale `good` vouches for
-//!   nothing.
-//! - `unknown`: nothing; the certificate's coverage is judged as if there
-//!   were no response.
-//!
-//! A response with a critical extension this module does not process, a
-//! nonce it cannot check (the caller asked without one, as background
-//! fetching does), or more than [`MAX_OCSP_RESPONSES_PER_RESPONSE`]
-//! `SingleResponse`s is rejected. At most [`MAX_OCSP_SIZE`] bytes are read.
+//! Strict RFC 6960 OCSP response parsing and issuer/responder verification (#50).
 
 #![forbid(unsafe_code)]
-
-use std::fmt;
 
 use serde::Serialize;
 
@@ -53,14 +12,13 @@ use super::signature::{DigestAlgorithm, SignatureAlgorithm};
 use super::x509::{self, CertSummary, KeyUsage};
 use crate::hash::{AlgorithmSet, HashAlgorithm, hash_bytes};
 
-/// The largest OCSP response [`OcspResponse::from_der`] reads: 1 MiB.
+/// Maximum OCSP response size read by [`OcspResponse::from_der`]: 1 MiB.
 pub const MAX_OCSP_SIZE: usize = 1024 * 1024;
-/// The most `SingleResponse`s kept from one response.
+/// Maximum `SingleResponse` entries accepted per OCSP response.
 pub const MAX_OCSP_RESPONSES_PER_RESPONSE: usize = 256;
-/// The most certificates a response may carry for its responder.
+/// Maximum responder certificates accepted per OCSP response.
 pub const MAX_OCSP_CERTIFICATES: usize = 8;
 
-/// 1.3.6.1.5.5.7.48.1.1 `id-pkix-ocsp-basic`.
 const OCSP_BASIC: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01];
 
 /// Why an OCSP response was rejected.
@@ -68,92 +26,67 @@ const OCSP_BASIC: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum OcspError {
-    /// The DER encoding is invalid.
+    /// Invalid DER encoding.
     Asn1(Asn1Error),
-    /// The response is larger than [`MAX_OCSP_SIZE`].
+    /// Response exceeds [`MAX_OCSP_SIZE`].
     TooLarge(usize),
-    /// `responseStatus` is not `successful` (0): the responder sent an
-    /// error (malformed request, internal error, try later, unauthorised).
+    /// `responseStatus` is not `successful` (0).
     Unsuccessful(u32),
-    /// The response type is not `id-pkix-ocsp-basic`.
+    /// Response type is not `id-pkix-ocsp-basic`.
     UnsupportedType(ObjectId),
-    /// The `ResponseData` version is not v1.
+    /// `ResponseData` version is not v1.
     UnsupportedVersion(u32),
-    /// An algorithm identifier is invalid.
+    /// Invalid algorithm parameters.
     AlgorithmParameters,
-    /// A `CertID` hash algorithm other than SHA-1 or SHA-256.
+    /// `CertID` hash algorithm is not SHA-1 or SHA-256.
     UnsupportedCertIdHash(ObjectId),
-    /// A `CertID` hash is not as long as its algorithm's output.
+    /// `CertID` hash length does not match its algorithm.
     CertIdHashLength,
-    /// The responder's name could not be read.
+    /// Responder name could not be parsed.
     BadName,
-    /// A `revocationReason` that is not a defined reason.
+    /// Undefined `revocationReason` code.
     BadReason(u32),
-    /// More than [`MAX_OCSP_RESPONSES_PER_RESPONSE`] `SingleResponse`s, or
-    /// more than [`MAX_OCSP_CERTIFICATES`] certificates.
+    /// Too many `SingleResponse`s or certificates.
     TooMany,
-    /// A certificate in the response does not parse.
+    /// Responder certificate failed to parse.
     Certificate,
-    /// An extension appears twice.
+    /// Extension appears more than once.
     DuplicateExtension(ObjectId),
-    /// A critical extension this module does not process (a nonce
-    /// included: no request nonce is checked here).
+    /// Critical extension is not processed.
     UnhandledCriticalExtension(ObjectId),
 }
 
-impl fmt::Display for OcspError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Asn1(e) => write!(f, "invalid DER: {e}"),
-            Self::TooLarge(n) => write!(
-                f,
-                "OCSP response of {n} bytes is larger than {MAX_OCSP_SIZE}"
-            ),
-            Self::Unsuccessful(s) => write!(f, "OCSP response status {s} is not successful"),
-            Self::UnsupportedType(o) => write!(f, "OCSP response type {o} is not basic"),
-            Self::UnsupportedVersion(v) => write!(f, "OCSP response version {v} is not v1"),
-            Self::AlgorithmParameters => f.write_str("invalid algorithm parameters"),
-            Self::UnsupportedCertIdHash(o) => {
-                write!(f, "CertID hash algorithm {o} is not supported")
-            }
-            Self::CertIdHashLength => f.write_str("a CertID hash has the wrong length"),
-            Self::BadName => f.write_str("invalid responder name"),
-            Self::BadReason(r) => write!(f, "undefined revocation reason {r}"),
-            Self::TooMany => f.write_str("too many responses or certificates"),
-            Self::Certificate => f.write_str("a responder certificate does not parse"),
-            Self::DuplicateExtension(o) => write!(f, "extension {o} appears twice"),
-            Self::UnhandledCriticalExtension(o) => {
-                write!(f, "unprocessed critical OCSP extension {o}")
-            }
-        }
-    }
-}
+crate::impl_display_error!(OcspError => {
+    Self::Asn1(e) => "invalid DER: {e}";
+    Self::TooLarge(n) => "OCSP response of {n} bytes is larger than {MAX_OCSP_SIZE}";
+    Self::Unsuccessful(s) => "OCSP response status {s} is not successful";
+    Self::UnsupportedType(o) => "OCSP response type {o} is not basic";
+    Self::UnsupportedVersion(v) => "OCSP response version {v} is not v1";
+    Self::AlgorithmParameters => "invalid algorithm parameters";
+    Self::UnsupportedCertIdHash(o) => "CertID hash algorithm {o} is not supported";
+    Self::CertIdHashLength => "a CertID hash has the wrong length";
+    Self::BadName => "invalid responder name";
+    Self::BadReason(r) => "undefined revocation reason {r}";
+    Self::TooMany => "too many responses or certificates";
+    Self::Certificate => "a responder certificate does not parse";
+    Self::DuplicateExtension(o) => "extension {o} appears twice";
+    Self::UnhandledCriticalExtension(o) => "unprocessed critical OCSP extension {o}";
+});
 
-impl std::error::Error for OcspError {}
+asn1::impl_from_asn1!(OcspError);
 
-impl From<Asn1Error> for OcspError {
-    fn from(e: Asn1Error) -> Self {
-        Self::Asn1(e)
-    }
-}
-
-/// How the response names its signer.
+/// How an OCSP response identifies its signer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponderId {
-    /// `byName`: the responder's subject `Name`, DER.
-    #[serde(serialize_with = "serialize_hex")]
+    /// `byName`: DER-encoded responder subject `Name`.
+    #[serde(serialize_with = "super::x509::serialize_hex")]
     ByName(Vec<u8>),
-    /// `byKey`: the SHA-1 of the responder's public key (the BIT STRING
-    /// contents of its `subjectPublicKey`), hex.
+    /// `byKey`: SHA-1 hex digest of responder `subjectPublicKey`.
     ByKey(String),
 }
 
-fn serialize_hex<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&x509::hex(bytes))
-}
-
-/// A certificate's status in one `SingleResponse`.
+/// Certificate status in one `SingleResponse`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OcspCertStatus {
@@ -161,51 +94,45 @@ pub enum OcspCertStatus {
     Good,
     /// `revoked`.
     Revoked {
-        /// `revocationTime`, in seconds since the Unix epoch.
+        /// `revocationTime` in Unix seconds.
         at: i64,
-        /// `revocationReason`, or `Unspecified`.
+        /// `revocationReason` (defaults to `Unspecified`).
         reason: RevocationReason,
     },
     /// `unknown`.
     Unknown,
 }
 
-/// One `SingleResponse`.
+/// One OCSP `SingleResponse`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SingleResponse {
-    /// The `CertID` hash algorithm: SHA-1 or SHA-256.
+    /// `CertID` hash algorithm (SHA-1 or SHA-256).
     pub hash_alg: DigestAlgorithm,
-    /// `issuerNameHash`, hex.
+    /// `issuerNameHash` in hex.
     pub issuer_name_hash: String,
-    /// `issuerKeyHash`, hex.
+    /// `issuerKeyHash` in hex.
     pub issuer_key_hash: String,
-    /// `serialNumber`: lowercase hex of the INTEGER content octets, as
-    /// [`CertSummary::serial`] gives it.
+    /// `serialNumber` in lowercase hex.
     pub serial: String,
-    /// The status.
+    /// Reported certificate status.
     pub status: OcspCertStatus,
-    /// `thisUpdate`.
+    /// `thisUpdate` in Unix seconds.
     pub this_update: i64,
-    /// `nextUpdate`, if present.
+    /// Optional `nextUpdate` in Unix seconds.
     pub next_update: Option<i64>,
 }
 
 impl SingleResponse {
-    /// Whether this names `cert`, issued by `issuer`: `cert` names
-    /// `issuer` as its issuer (by DER name, and by key identifier when both
-    /// carry one), and the `CertID` hashes `issuer`'s name and key and
-    /// carries `cert`'s serial.
+    /// Whether this `CertID` matches `cert` issued by `issuer`.
     #[must_use]
     pub fn names(&self, cert: &CertSummary, issuer: &CertSummary) -> bool {
-        if cert.issuer.der != issuer.subject.der {
+        if cert.issuer.der != issuer.subject.der || !self.serial.eq_ignore_ascii_case(&cert.serial)
+        {
             return false;
         }
         if let (Some(aki), Some(ski)) = (&cert.authority_key_id, &issuer.subject_key_id)
             && aki != ski
         {
-            return false;
-        }
-        if !self.serial.eq_ignore_ascii_case(&cert.serial) {
             return false;
         }
         let Some((name, key)) = self
@@ -219,17 +146,13 @@ impl SingleResponse {
             && key.eq_ignore_ascii_case(&self.issuer_key_hash)
     }
 
-    /// Whether this response is current at `now`: `thisUpdate <= now <=
-    /// nextUpdate`. Without `nextUpdate` it is never current, so it can
-    /// revoke but never vouch.
+    /// Whether `thisUpdate <= now <= nextUpdate` (`false` when `nextUpdate` is absent).
     #[must_use]
     pub fn is_current(&self, now: i64) -> bool {
         self.this_update <= now && self.next_update.is_some_and(|next| now <= next)
     }
 }
 
-/// The `CertID` hashes of `issuer`: of its subject `Name` (DER) and of its
-/// public key (the `subjectPublicKey` BIT STRING contents), under `alg`.
 fn cert_id_hashes(issuer: &CertSummary, alg: HashAlgorithm) -> Option<(String, String)> {
     let key = subject_public_key(issuer)?;
     let set = AlgorithmSet::from(alg);
@@ -238,7 +161,6 @@ fn cert_id_hashes(issuer: &CertSummary, alg: HashAlgorithm) -> Option<(String, S
     Some((name, key))
 }
 
-/// The contents of a certificate's `subjectPublicKey` BIT STRING.
 fn subject_public_key(cert: &CertSummary) -> Option<&[u8]> {
     let c = asn1::single(&cert.der, 0, tag::SEQUENCE).ok()?;
     let tbs = c.reader().read(tag::SEQUENCE).ok()?;
@@ -246,7 +168,6 @@ fn subject_public_key(cert: &CertSummary) -> Option<&[u8]> {
     if t.peek_tag() == Some(tag::context_cons(0)) {
         t.read_any().ok()?;
     }
-    // serial, signature, issuer, validity, subject, then the SPKI.
     for _ in 0..5 {
         t.read_any().ok()?;
     }
@@ -256,32 +177,19 @@ fn subject_public_key(cert: &CertSummary) -> Option<&[u8]> {
     asn1::bit_string_octets(&s.read(tag::BIT_STRING).ok()?).ok()
 }
 
-/// Who signed an OCSP response, for one issuer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Signer {
-    /// The issuer itself.
     Issuer,
-    /// A responder the issuer delegated to, valid from `valid_from` to
-    /// `valid_until`. Whether revocation data revokes it is decided by
-    /// [`super::RevocationSet`], which has the data.
     Delegated {
-        /// The responder certificate: an index into
-        /// [`OcspResponse::certificates`].
         responder: usize,
-        /// The responder certificate's `notBefore`.
         valid_from: i64,
-        /// The responder certificate's `notAfter`.
         valid_until: i64,
     },
-    /// Nobody the issuer vouches for.
     None,
-    /// The check budget ran out first.
     NotChecked,
 }
 
 impl Signer {
-    /// Whether this signer can vouch at `now`: the issuer always, a
-    /// delegated responder only inside its validity period.
     pub(crate) fn valid_at(self, now: i64) -> bool {
         match self {
             Self::Issuer => true,
@@ -294,10 +202,6 @@ impl Signer {
         }
     }
 
-    /// Whether an answer by this signer counts at `now`. A `revoked` answer
-    /// counts whenever the response was authorised (it can only make a
-    /// certificate fail); a `good` or `unknown` one only while the signer
-    /// can vouch ([`Self::valid_at`]).
     pub(crate) fn vouches(self, answer: &SingleResponse, now: i64) -> bool {
         match self {
             Self::Issuer => true,
@@ -309,20 +213,27 @@ impl Signer {
     }
 }
 
-/// A parsed OCSP response. Its signature is checked only when it is used
-/// against an issuer ([`Self::verified_by`]).
+fn spend(budget: &mut usize) -> bool {
+    if *budget == 0 {
+        false
+    } else {
+        *budget -= 1;
+        true
+    }
+}
+
+/// Parsed OCSP response; signature is checked against an issuer when queried.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OcspResponse {
-    /// Who signed it.
+    /// Responder identifier.
     pub responder: ResponderId,
-    /// `producedAt`.
+    /// `producedAt` in Unix seconds.
     pub produced_at: i64,
-    /// The `SingleResponse`s, in order.
+    /// `SingleResponse` entries in order.
     pub responses: Vec<SingleResponse>,
-    /// The signature algorithm.
+    /// Response signature algorithm.
     pub sig_alg: SignatureAlgorithm,
-    /// The certificates the response carries (a delegated responder and
-    /// perhaps its chain).
+    /// Certificates carried in the response.
     pub certificates: Vec<CertSummary>,
     #[serde(skip)]
     tbs: Vec<u8>,
@@ -336,62 +247,26 @@ impl OcspResponse {
         if der.len() > MAX_OCSP_SIZE {
             return Err(OcspError::TooLarge(der.len()));
         }
-        let outer = asn1::single(der, 0, tag::SEQUENCE)?;
-        let mut o = outer.reader();
+        let mut o = asn1::single(der, 0, tag::SEQUENCE)?.reader();
         let status = asn1::small_uint(&o.read(tag::ENUMERATED)?)?;
         if status != 0 {
             return Err(OcspError::Unsuccessful(status));
         }
         let explicit = o.read(tag::context_cons(0))?;
         o.finish()?;
-        let bytes = asn1::single(explicit.content, explicit.content_offset, tag::SEQUENCE)?;
-        let mut b = bytes.reader();
+        let mut b = explicit.inner(tag::SEQUENCE)?.reader();
         let kind = read_oid(&mut b)?;
         if kind != OCSP_BASIC {
             return Err(OcspError::UnsupportedType(ObjectId::from_der(kind)));
         }
         let basic_octets = b.read(tag::OCTET_STRING)?;
         b.finish()?;
-        let basic = asn1::single(
-            basic_octets.content,
-            basic_octets.content_offset,
-            tag::SEQUENCE,
-        )?;
-        parse_basic(&basic)
+        parse_basic(&basic_octets.inner(tag::SEQUENCE)?)
     }
 
-    /// Who signed the response, as far as `issuer` is concerned: `issuer`
-    /// itself, or a delegated responder `issuer` authorised, or nobody it
-    /// vouches for. See [`Signer`]. `budget` bounds the signature
-    /// verifications made (at most [`Self::max_checks`]); when it runs out
-    /// the answer is [`Signer::NotChecked`].
-    ///
-    /// A delegated responder must:
-    /// - be named by the responder ID;
-    /// - name `issuer` as its issuer (by DER name and key identifier) and
-    ///   carry a signature that verifies with `issuer`'s key;
-    /// - list the OCSP Signing EKU, allow `digitalSignature` if its key usage
-    ///   is restricted, and carry no unprocessed critical extension;
-    /// - have been valid when the response was produced (`producedAt`).
-    ///
-    /// Only the cheap checks above run before a signature is checked, and
-    /// each signature check spends `budget`. Whether revocation data
-    /// revokes the responder is checked afterwards, by
-    /// [`super::RevocationSet`], only for a responder that passed all of
-    /// this. Whether it is valid now is [`Signer::valid_at`]'s business:
-    /// only then do its `good` answers count, or any answer as coverage.
     pub(crate) fn signer_for(&self, issuer: &CertSummary, budget: &mut usize) -> Signer {
-        let mut spend = || {
-            if *budget == 0 {
-                false
-            } else {
-                *budget -= 1;
-                true
-            }
-        };
-        // The issuer signed it.
         if self.names_responder(issuer) {
-            if !spend() {
+            if !spend(budget) {
                 return Signer::NotChecked;
             }
             if self.signature_valid(issuer) {
@@ -401,19 +276,8 @@ impl OcspResponse {
         self.signer_for_delegates(issuer, budget)
     }
 
-    /// [`Self::signer_for`] without the issuer's own signature (already
-    /// known not to be it): a delegated responder, or nobody.
     pub(crate) fn signer_for_delegates(&self, issuer: &CertSummary, budget: &mut usize) -> Signer {
-        let mut spend = || {
-            if *budget == 0 {
-                false
-            } else {
-                *budget -= 1;
-                true
-            }
-        };
         let mut ran_out = false;
-        // A delegated responder, issued by the issuer.
         for (index, r) in self.certificates.iter().enumerate() {
             let eligible = self.names_responder(r)
                 && r.issuer.der == issuer.subject.der
@@ -430,14 +294,14 @@ impl OcspResponse {
             if !eligible {
                 continue;
             }
-            if !spend() {
+            if !spend(budget) {
                 ran_out = true;
                 break;
             }
             if !issued_by(r, issuer) {
                 continue;
             }
-            if !spend() {
+            if !spend(budget) {
                 ran_out = true;
                 break;
             }
@@ -456,11 +320,7 @@ impl OcspResponse {
         }
     }
 
-    /// Whether `issuer`, or a responder `issuer` delegated to, signed the
-    /// response (see [`Self::answers_for`] for the rules). This alone does
-    /// not say the response is about a certificate `issuer` issued, and it
-    /// checks no revocation of the responder; [`Self::answers_for`] and
-    /// revocation do both.
+    /// Whether `issuer` or an authorized delegated responder signed this response.
     #[must_use]
     pub fn verified_by(&self, issuer: &CertSummary) -> bool {
         let mut budget = self.max_checks();
@@ -470,16 +330,12 @@ impl OcspResponse {
         )
     }
 
-    /// The most signature verifications checking a response can make: one
-    /// for the issuer, and two (the responder's certificate, then the
-    /// response) for each certificate the response carries.
+    /// Maximum signature verifications checking this response can perform.
     #[must_use]
     pub fn max_checks(&self) -> usize {
         1 + 2 * self.certificates.len()
     }
 
-    /// Whether `issuer` itself signed the response: the responder ID names
-    /// it and the signature verifies with its key. One signature check.
     pub(crate) fn signed_by(&self, issuer: &CertSummary) -> bool {
         self.names_responder(issuer) && self.signature_valid(issuer)
     }
@@ -498,35 +354,10 @@ impl OcspResponse {
     }
 
     fn signature_valid(&self, signer: &CertSummary) -> bool {
-        if x509::signature_digest(&self.sig_alg).is_some_and(DigestAlgorithm::is_broken) {
-            return false;
-        }
-        let Ok(signer_raw) = x509::split(&signer.der) else {
-            return false;
-        };
-        let child = x509::Raw {
-            tbs: &self.tbs,
-            signature: &self.signature,
-            key: None,
-        };
-        x509::check_signed_by(&child, &self.sig_alg, &signer_raw, &signer.public_key_alg)
-            == Verified::Valid
+        x509::verify_tbs(&self.tbs, &self.signature, &self.sig_alg, signer) == Verified::Valid
     }
 
-    /// The answers this response gives about `cert`, issued by `issuer`,
-    /// at time `now`: the `SingleResponse`s whose `CertID` names `cert`
-    /// under `issuer`, and only if `issuer` signed the response, or a
-    /// delegated responder did. Such a responder must be named by the
-    /// responder ID; name `issuer` as its issuer (by DER name and key
-    /// identifier) with a signature that verifies with `issuer`'s key; list
-    /// the OCSP Signing EKU, allow `digitalSignature` if its key usage is
-    /// restricted, and carry no unprocessed critical extension; and have
-    /// been valid when the response was produced. A `good` answer from a
-    /// delegated responder that has expired by `now` is left out: it can no
-    /// longer vouch, and so is one before the responder became valid.
-    /// Empty otherwise. This checks no revocation data:
-    /// [`super::RevocationSet`] also rejects a responder that its offline
-    /// entries, the issuer's CRLs or the issuer's own OCSP answers revoke.
+    /// Verified `SingleResponse`s for `cert` under `issuer` that count at `now`.
     #[must_use]
     pub fn answers_for<'a>(
         &'a self,
@@ -546,8 +377,7 @@ impl OcspResponse {
             .collect()
     }
 
-    /// The `SingleResponse`s for `cert`, issued by `issuer`, in order,
-    /// whoever signed the response.
+    /// Matching `SingleResponse`s for `cert` under `issuer`, without checking signatures.
     pub fn responses_for<'a>(
         &'a self,
         cert: &'a CertSummary,
@@ -557,31 +387,19 @@ impl OcspResponse {
     }
 }
 
-/// Whether `child`'s signature verifies with `issuer`'s key.
 fn issued_by(child: &CertSummary, issuer: &CertSummary) -> bool {
-    if x509::signature_digest(&child.sig_alg).is_some_and(DigestAlgorithm::is_broken) {
-        return false;
-    }
-    let (Ok(c), Ok(i)) = (x509::split(&child.der), x509::split(&issuer.der)) else {
-        return false;
-    };
-    x509::check_signed_by(&c, &child.sig_alg, &i, &issuer.public_key_alg) == Verified::Valid
+    x509::verify_cert(child, issuer) == Verified::Valid
 }
 
-/// `BasicOCSPResponse ::= SEQUENCE { tbsResponseData, signatureAlgorithm,
-/// signature BIT STRING, certs [0] EXPLICIT SEQUENCE OF Certificate
-/// OPTIONAL }`.
 fn parse_basic(basic: &Tlv<'_>) -> Result<OcspResponse, OcspError> {
     let mut r = basic.reader();
     let tbs = r.read(tag::SEQUENCE)?;
-    let sig_alg_tlv = r.read(tag::SEQUENCE)?;
-    let sig_alg =
-        x509::signature_algorithm(&sig_alg_tlv).map_err(|_| OcspError::AlgorithmParameters)?;
+    let sig_alg = x509::signature_algorithm(&r.read(tag::SEQUENCE)?)
+        .map_err(|_| OcspError::AlgorithmParameters)?;
     let signature = asn1::bit_string_octets(&r.read(tag::BIT_STRING)?)?;
     let mut certificates = Vec::new();
     if let Some(explicit) = r.read_optional(tag::context_cons(0))? {
-        let list = asn1::single(explicit.content, explicit.content_offset, tag::SEQUENCE)?;
-        let mut l = list.reader();
+        let mut l = explicit.inner(tag::SEQUENCE)?.reader();
         while !l.is_empty() {
             let cert = l.read(tag::SEQUENCE)?;
             if certificates.len() >= MAX_OCSP_CERTIFICATES {
@@ -594,10 +412,7 @@ fn parse_basic(basic: &Tlv<'_>) -> Result<OcspResponse, OcspError> {
 
     let mut t = tbs.reader();
     if let Some(version) = t.read_optional(tag::context_cons(0))? {
-        // DEFAULT v1: DER omits it, so any explicit version is either not
-        // DER (v1) or unknown.
-        let v = asn1::single(version.content, version.content_offset, tag::INTEGER)?;
-        let n = asn1::small_uint(&v)?;
+        let n = asn1::small_uint(&version.inner(tag::INTEGER)?)?;
         if n == 0 {
             return Err(version.error(Asn1ErrorKind::InvalidValue).into());
         }
@@ -605,14 +420,12 @@ fn parse_basic(basic: &Tlv<'_>) -> Result<OcspResponse, OcspError> {
     }
     let responder = match t.peek_tag() {
         Some(t1) if t1 == tag::context_cons(1) => {
-            let name_tlv = t.read_any()?;
-            let name = asn1::single(name_tlv.content, name_tlv.content_offset, tag::SEQUENCE)?;
+            let name = t.read_any()?.inner(tag::SEQUENCE)?;
             x509::parse_name(&name).map_err(|_| OcspError::BadName)?;
             ResponderId::ByName(name.raw.to_vec())
         }
         Some(t2) if t2 == tag::context_cons(2) => {
-            let key_tlv = t.read_any()?;
-            let hash = asn1::single(key_tlv.content, key_tlv.content_offset, tag::OCTET_STRING)?;
+            let hash = t.read_any()?.inner(tag::OCTET_STRING)?;
             if hash.content.len() != 20 {
                 return Err(hash.error(Asn1ErrorKind::InvalidValue).into());
             }
@@ -629,9 +442,8 @@ fn parse_basic(basic: &Tlv<'_>) -> Result<OcspResponse, OcspError> {
         }
     };
     let produced_at = generalized_time(&t.read(tag::GENERALIZED_TIME)?)?;
-    let list = t.read(tag::SEQUENCE)?;
     let mut responses = Vec::new();
-    let mut l = list.reader();
+    let mut l = t.read(tag::SEQUENCE)?.reader();
     while !l.is_empty() {
         if responses.len() >= MAX_OCSP_RESPONSES_PER_RESPONSE {
             return Err(OcspError::TooMany);
@@ -639,8 +451,7 @@ fn parse_basic(basic: &Tlv<'_>) -> Result<OcspResponse, OcspError> {
         responses.push(parse_single(&l.read(tag::SEQUENCE)?)?);
     }
     if let Some(explicit) = t.read_optional(tag::context_cons(1))? {
-        let exts = asn1::single(explicit.content, explicit.content_offset, tag::SEQUENCE)?;
-        check_extensions(&exts)?;
+        check_extensions(&explicit.inner(tag::SEQUENCE)?)?;
     }
     t.finish()?;
     Ok(OcspResponse {
@@ -654,15 +465,10 @@ fn parse_basic(basic: &Tlv<'_>) -> Result<OcspResponse, OcspError> {
     })
 }
 
-/// `SingleResponse ::= SEQUENCE { certID, certStatus, thisUpdate
-/// GeneralizedTime, nextUpdate [0] EXPLICIT GeneralizedTime OPTIONAL,
-/// singleExtensions [1] EXPLICIT Extensions OPTIONAL }`.
 fn parse_single(single: &Tlv<'_>) -> Result<SingleResponse, OcspError> {
     let mut s = single.reader();
-    let cert_id = s.read(tag::SEQUENCE)?;
-    let mut c = cert_id.reader();
-    let alg = c.read(tag::SEQUENCE)?;
-    let mut a = alg.reader();
+    let mut c = s.read(tag::SEQUENCE)?.reader();
+    let mut a = c.read(tag::SEQUENCE)?.reader();
     let alg_oid = read_oid(&mut a)?;
     if !a.is_empty() {
         let p = a.read_any()?;
@@ -691,13 +497,13 @@ fn parse_single(single: &Tlv<'_>) -> Result<SingleResponse, OcspError> {
         t if t == tag::context_cons(1) => {
             let mut ri = status_tlv.reader();
             let at = generalized_time(&ri.read(tag::GENERALIZED_TIME)?)?;
-            let mut reason = RevocationReason::Unspecified;
-            if let Some(explicit) = ri.read_optional(tag::context_cons(0))? {
-                let code =
-                    asn1::single(explicit.content, explicit.content_offset, tag::ENUMERATED)?;
-                let n = asn1::small_uint(&code)?;
-                reason = RevocationReason::from_code(n).ok_or(OcspError::BadReason(n))?;
-            }
+            let reason = match ri.read_optional(tag::context_cons(0))? {
+                Some(explicit) => {
+                    let n = asn1::small_uint(&explicit.inner(tag::ENUMERATED)?)?;
+                    RevocationReason::from_code(n).ok_or(OcspError::BadReason(n))?
+                }
+                None => RevocationReason::Unspecified,
+            };
             ri.finish()?;
             OcspCertStatus::Revoked { at, reason }
         }
@@ -706,16 +512,11 @@ fn parse_single(single: &Tlv<'_>) -> Result<SingleResponse, OcspError> {
     };
     let this_update = generalized_time(&s.read(tag::GENERALIZED_TIME)?)?;
     let next_update = match s.read_optional(tag::context_cons(0))? {
-        Some(explicit) => Some(generalized_time(&asn1::single(
-            explicit.content,
-            explicit.content_offset,
-            tag::GENERALIZED_TIME,
-        )?)?),
+        Some(explicit) => Some(generalized_time(&explicit.inner(tag::GENERALIZED_TIME)?)?),
         None => None,
     };
     if let Some(explicit) = s.read_optional(tag::context_cons(1))? {
-        let exts = asn1::single(explicit.content, explicit.content_offset, tag::SEQUENCE)?;
-        check_extensions(&exts)?;
+        check_extensions(&explicit.inner(tag::SEQUENCE)?)?;
     }
     s.finish()?;
     Ok(SingleResponse {
@@ -729,16 +530,10 @@ fn parse_single(single: &Tlv<'_>) -> Result<SingleResponse, OcspError> {
     })
 }
 
-/// A GeneralizedTime, which OCSP uses for every time.
 fn generalized_time(tlv: &Tlv<'_>) -> Result<i64, OcspError> {
-    let tlv = *tlv;
-    Ok(asn1::time(&tlv.expect(tag::GENERALIZED_TIME)?)?)
+    Ok(asn1::time(&(*tlv).expect(tag::GENERALIZED_TIME)?)?)
 }
 
-/// `Extensions ::= SEQUENCE SIZE (1..MAX) OF Extension`: non-empty, no
-/// duplicates, DER, and no critical extension (none is processed). A
-/// non-critical nonce (`id-pkix-ocsp-nonce`) is ignored: it binds a
-/// response to a request, and background fetching sends none to bind.
 fn check_extensions(list: &Tlv<'_>) -> Result<(), OcspError> {
     let mut l = list.reader();
     if l.is_empty() {
@@ -746,17 +541,7 @@ fn check_extensions(list: &Tlv<'_>) -> Result<(), OcspError> {
     }
     let mut seen = std::collections::HashSet::new();
     while !l.is_empty() {
-        let ext = l.read(tag::SEQUENCE)?;
-        let mut x = ext.reader();
-        let id = read_oid(&mut x)?;
-        let critical = match x.read_optional(tag::BOOLEAN)? {
-            Some(flag) if asn1::boolean(&flag)? => true,
-            Some(flag) => return Err(flag.error(Asn1ErrorKind::InvalidValue).into()),
-            None => false,
-        };
-        let value = x.read(tag::OCTET_STRING)?;
-        x.finish()?;
-        asn1::validate(&value)?;
+        let (id, critical, _) = asn1::read_extension(&mut l)?;
         if !seen.insert(id) {
             return Err(OcspError::DuplicateExtension(ObjectId::from_der(id)));
         }

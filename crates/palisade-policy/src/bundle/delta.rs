@@ -1,44 +1,12 @@
-//! Deltas between two bundles (#43).
-//!
-//! [`diff`] describes how to turn one bundle into another, and [`apply`]
-//! does it. A [`BundleDelta`] names the bundle it applies to and the
-//! bundle it produces by their [`bundle_hash`]es. `apply` takes the base as
-//! the bytes the agent verified and refuses any other base, and checks that
-//! the result hashes to `result_bundle_hash` before it returns it, so a
-//! delta can only ever give the exact canonical bytes of the new bundle,
-//! or an error.
-//!
-//! Operations work on the canonical body:
-//!
-//! - rules are added or replaced (`put_rule`) and removed (`remove_rule`)
-//!   by rule ID, within their rule set;
-//! - a rule set whose own fields changed, or that is new, is replaced
-//!   whole, without its rules (`put_rule_set`), and one that is gone is
-//!   removed (`remove_rule_set`);
-//! - the header, the policy (without its rule sets), the source revisions
-//!   and the metadata digest are replaced whole when they changed;
-//! - inlined libraries are added or replaced (`put_library`) and removed
-//!   (`remove_library`) by ID and version. A new version of a hash set
-//!   (#368) is sent as the digests it adds to and removes from a version
-//!   the base holds (`patch_hash_set`) when that is smaller than the set.
-//!   The patch is strict (every digest removed is in the base set, none
-//!   added is), and the result is checked against `result_bundle_hash`
-//!   like every other operation, so a patch can only rebuild the exact
-//!   set the server signed.
-//!
-//! The delta is itself encoded with [`to_bytes`](BundleDelta::to_bytes),
-//! canonically, so #225 can sign it with both hashes. The server sends a
-//! delta only when the agent's bundle is its base and it is smaller than
-//! half the full bundle ([`worth_sending`]).
+//! Canonical deltas between two bundles (#43), including strict hash-set patches (#368).
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use super::cbor::{self, Limits, Value};
-use super::format::SetContent;
 use super::format::{
-    Body, BundleError, BundleLimits, Header, InlineLibrary, PolicyBundle, Sha256Digest,
+    Body, BundleError, BundleLimits, Header, InlineLibrary, PolicyBundle, SetContent, Sha256Digest,
     SourceRevisions, bundle_hash,
 };
 use super::serial;
@@ -50,8 +18,7 @@ use crate::model::{Policy, PolicyDocument, Rule, RuleId, RuleSet, RuleSetId};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
-    /// Adds or replaces a rule set's own fields. Its `rules` are empty
-    /// here: they stay as they were, and change by `put_rule`.
+    /// Adds or replaces a rule set's own fields (rules are carried separately by `put_rule`).
     PutRuleSet(Box<RuleSet>),
     /// Removes a rule set and its rules.
     RemoveRuleSet(RuleSetId),
@@ -69,13 +36,11 @@ pub enum Op {
     PutLibrary(Box<InlineLibrary>),
     /// Removes one inlined library version.
     RemoveLibrary(LibraryId, u32),
-    /// Adds or replaces a hash set version (#368), built from another
-    /// version of the same set that the base holds.
+    /// Adds or replaces a hash set version (#368) by patching a version present in the base.
     PatchHashSet(Box<HashSetPatch>),
 }
 
-/// A hash set version as the change from another version of the same set
-/// (#368).
+/// A hash set version expressed as additions and removals from a base version (#368).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HashSetPatch {
@@ -115,8 +80,7 @@ pub enum DeltaError {
     MissingRuleSet(RuleSetId),
     /// An operation removes a rule that the base does not have.
     MissingRule(RuleId),
-    /// An operation removes or patches a library version that the base
-    /// does not have, or patches one that is not a hash set.
+    /// An operation removes or patches a missing or non-hash-set library version.
     MissingLibrary(LibraryId, u32),
     /// A hash set patch does not fit its base set (#368).
     Patch(DigestsError),
@@ -159,16 +123,11 @@ fn without_rules(set: &RuleSet) -> RuleSet {
     }
 }
 
-/// The delta from `old` to `new`.
-///
-/// # Errors
-///
-/// [`DeltaError::Encode`] if either bundle does not encode.
+/// Computes the canonical delta from `old` to `new`.
 pub fn diff(old: &PolicyBundle, new: &PolicyBundle) -> Result<BundleDelta, DeltaError> {
     let (a, b) = (old.body.document(), new.body.document());
     let mut ops = Vec::new();
-    let policy_of = |d: &PolicyDocument| d.policy.clone();
-    if policy_of(a) != policy_of(b) || a.schema_version != b.schema_version {
+    if a.policy != b.policy || a.schema_version != b.schema_version {
         ops.push(Op::PutPolicy(Box::new(b.policy.clone())));
     }
     let (ia, ib) = (index(a), index(b));
@@ -204,19 +163,7 @@ pub fn diff(old: &PolicyBundle, new: &PolicyBundle) -> Result<BundleDelta, Delta
     })
 }
 
-/// Applies `delta` to the bundle whose canonical bytes are `old_bytes`, as
-/// the agent holds them, giving the new bundle and its canonical bytes.
-///
-/// The base is checked by hashing `old_bytes`, the bytes that were
-/// verified, not by encoding a decoded bundle again. The result takes the
-/// delta header's schema version, so a delta can cross a schema change.
-///
-/// # Errors
-///
-/// [`DeltaError::WrongBase`] unless `old_bytes` hash to the delta's base,
-/// [`DeltaError::Decode`] if they are not a bundle within `limits`,
-/// [`DeltaError::ResultMismatch`] unless the result hashes to its result,
-/// and the errors of operations that do not fit the base.
+/// Applies `delta` to the verified canonical `old_bytes`, returning the new bundle and its bytes.
 pub fn apply(
     old_bytes: &[u8],
     delta: &BundleDelta,
@@ -285,27 +232,20 @@ pub fn apply(
     if bundle_hash(&bytes) != delta.result_bundle_hash {
         return Err(DeltaError::ResultMismatch);
     }
-    // The result must be a bundle the agent can load under the same limits
-    // as the base: a delta that grows it past them is refused here, not
-    // left to fail on the next load.
     PolicyBundle::decode(&bytes, limits).map_err(DeltaError::Decode)?;
     Ok((bundle, bytes))
 }
 
-/// The library operations from `old` to `new`, both sorted by ID and
-/// version: additions and replacements first, each a hash set patch where
-/// that is smaller than the set, then removals, so a patch can start from
-/// a version the result no longer holds.
 fn library_ops(old: &[InlineLibrary], new: &[InlineLibrary], ops: &mut Vec<Op>) {
     let key = |l: &InlineLibrary| (l.id, l.resolved_version);
     for l in new {
         if old.iter().any(|o| o == l) {
             continue;
         }
-        match best_patch(old, l) {
-            Some(p) => ops.push(Op::PatchHashSet(Box::new(p))),
-            None => ops.push(Op::PutLibrary(Box::new(l.clone()))),
-        }
+        ops.push(match best_patch(old, l) {
+            Some(p) => Op::PatchHashSet(Box::new(p)),
+            None => Op::PutLibrary(Box::new(l.clone())),
+        });
     }
     for l in old {
         if !new.iter().any(|n| key(n) == key(l)) {
@@ -314,8 +254,6 @@ fn library_ops(old: &[InlineLibrary], new: &[InlineLibrary], ops: &mut Vec<Op>) 
     }
 }
 
-/// The smallest patch that gives hash set `new` from a version of the same
-/// set in `old`, if one is smaller than the set itself.
 fn best_patch(old: &[InlineLibrary], new: &InlineLibrary) -> Option<HashSetPatch> {
     let SetContent::HashSet { field, digests } = &new.content else {
         return None;
@@ -342,13 +280,11 @@ fn best_patch(old: &[InlineLibrary], new: &InlineLibrary) -> Option<HashSetPatch
         .min_by_key(|p| (p.add.len() + p.remove.len(), p.base_version))
 }
 
-/// Adds `library`, replacing any library of the same ID and version.
 fn put_library(libraries: &mut Vec<InlineLibrary>, library: InlineLibrary) {
     libraries.retain(|l| (l.id, l.resolved_version) != (library.id, library.resolved_version));
     libraries.push(library);
 }
 
-/// The hash set `p` gives from the version it starts from in `libraries`.
 fn patch_hash_set(
     libraries: &[InlineLibrary],
     p: &HashSetPatch,
@@ -373,9 +309,7 @@ fn patch_hash_set(
     })
 }
 
-/// Whether to send `delta` rather than the full bundle of `full_len` bytes:
-/// the agent's reported bundle hash is the delta's base, and the encoded
-/// delta is under half the full size.
+/// Whether `delta` matches `agent_hash` and is strictly smaller than half of `full_len`.
 #[must_use]
 pub fn worth_sending(
     delta: &BundleDelta,
@@ -402,13 +336,7 @@ fn k(name: &str) -> Value {
 }
 
 impl BundleDelta {
-    /// The canonical bytes of the delta, for signing (#225) and sending: a
-    /// map of the two hashes, the result's header and metadata digest, and
-    /// the operations.
-    ///
-    /// # Errors
-    ///
-    /// [`DeltaError::Encode`] if it does not encode.
+    /// Encodes the delta as canonical CBOR bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>, DeltaError> {
         let enc = DeltaError::Encode;
         let value = Value::Map(
@@ -433,12 +361,7 @@ impl BundleDelta {
         cbor::encode(&value).map_err(|e| enc(serial::Error::Encode(e)))
     }
 
-    /// Reads a delta written by [`to_bytes`](Self::to_bytes), strictly. The
-    /// result it gives is trusted only after [`apply`] checks its hash.
-    ///
-    /// # Errors
-    ///
-    /// [`DeltaError::Decode`] if the bytes are not a canonical delta.
+    /// Decodes a canonical delta written by [`to_bytes`](Self::to_bytes).
     pub fn from_bytes(bytes: &[u8], limits: &BundleLimits) -> Result<Self, DeltaError> {
         let dec = DeltaError::Decode;
         if bytes.len() > limits.max_bytes {

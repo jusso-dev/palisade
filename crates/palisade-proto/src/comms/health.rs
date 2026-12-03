@@ -1,11 +1,4 @@
-//! The agent health model (#67), sent with each check-in as
-//! [`super::CheckIn::detail`].
-//!
-//! It refines the coarse [`super::HealthSummary`]: the agent state and why
-//! it is degraded, one row per subsystem, and a coarse
-//! [`ProtectionStatus`]. Every string and list is bounded, and unknown
-//! fields are refused, like every other message here. The field is
-//! optional, so a check-in without it reads as before.
+//! The agent health model (#67), sent with each check-in as [`super::CheckIn::detail`].
 
 pub mod privacy;
 
@@ -28,16 +21,13 @@ pub const ETW_SESSION_LOST: &str = "EtwSessionLost";
 pub enum ProtectionStatus {
     /// Enforcing its current policy.
     Protected,
-    /// Running, but only auditing (first install, or a policy in audit
-    /// mode).
+    /// Running, but only auditing (first install, or a policy in audit mode).
     AuditOnly,
-    /// Enforcing, but not the current policy (stale, or the emergency
-    /// policy).
+    /// Enforcing, but not the current policy (stale, or the emergency policy).
     OutOfDate,
     /// The agent or its enforcement is not functional.
     Unprotected,
-    /// The agent cannot tell, for example before it knows the policy's
-    /// mode.
+    /// The agent cannot tell, for example before it knows the policy's mode.
     Unknown,
 }
 
@@ -224,8 +214,7 @@ pub enum SelftestPatch {
     Clear,
 }
 
-/// Compact delta-only health update sent on check-ins after the first full
-/// [`HealthDetail`] report (#67).
+/// Compact delta-only health update sent on check-ins after the first full [`HealthDetail`] report (#67).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthDelta {
@@ -259,27 +248,16 @@ pub struct HealthDelta {
 /// Why a [`HealthDelta`] could not be applied to a stored [`HealthDetail`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HealthDeltaError {
-    /// The delta's `base_version` does not match the server's stored version,
-    /// or `version != base_version + 1`. The server should request a full resync.
+    /// The delta's `base_version` does not match the server's stored version, or `version != base_version + 1`.
     VersionMismatch,
     /// Applying the delta would exceed [`MAX_HEALTH_ITEMS`] subsystem rows.
     SubsystemLimitExceeded,
 }
 
-impl std::fmt::Display for HealthDeltaError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::VersionMismatch => {
-                f.write_str("health delta version mismatch; full resync required")
-            }
-            Self::SubsystemLimitExceeded => {
-                f.write_str("health delta would exceed maximum subsystem rows")
-            }
-        }
-    }
-}
-
-impl std::error::Error for HealthDeltaError {}
+crate::impl_display_error!(HealthDeltaError {
+    Self::VersionMismatch => "health delta version mismatch; full resync required",
+    Self::SubsystemLimitExceeded => "health delta would exceed maximum subsystem rows",
+});
 
 impl HealthDelta {
     /// Returns `true` when no field changed between `base_version` and `version`.
@@ -296,9 +274,7 @@ impl HealthDelta {
 }
 
 impl HealthDetail {
-    /// The coarse summary: `unhealthy` when unprotected or a subsystem
-    /// fails, `degraded` when anything warns or the state is not
-    /// `running`, `healthy` otherwise.
+    /// The coarse summary: `unhealthy` when unprotected or a subsystem fails, `degraded` when anything warns or the state is not `running`, `healthy` otherwise.
     #[must_use]
     pub fn summary(&self) -> super::HealthSummary {
         let any = |s| self.subsystems.iter().any(|r| r.status == s);
@@ -324,8 +300,7 @@ impl HealthDetail {
         }
     }
 
-    /// Computes a compact [`HealthDelta`] transforming `self` (at `base_version`)
-    /// into `next` (at `base_version + 1`).
+    /// Computes a compact [`HealthDelta`] transforming `self` (at `base_version`) into `next` (at `base_version + 1`).
     #[must_use]
     pub fn diff(&self, next: &Self, base_version: u64) -> HealthDelta {
         let state = (self.state != next.state).then_some(next.state);
@@ -384,13 +359,6 @@ impl HealthDetail {
     }
 
     /// Applies `delta` onto `self` assuming `self` is at `current_version`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HealthDeltaError::VersionMismatch`] if `delta.base_version != current_version`
-    /// or `delta.version != current_version.saturating_add(1)`, or
-    /// [`HealthDeltaError::SubsystemLimitExceeded`] if the patched subsystem
-    /// list exceeds [`MAX_HEALTH_ITEMS`].
     pub fn apply_delta(
         &self,
         delta: &HealthDelta,

@@ -1,45 +1,11 @@
 //! Index anchors of single criteria (#42).
 //!
-//! An anchor is a set of keys with one guarantee: if the criterion is
-//! `Match` for an object, then the object's facts contain at least one of
-//! the keys. The rule index ([`crate::evaluate`]) files each rule under the
-//! keys of its anchor, and a probe with the object's facts then finds every
-//! rule that could match without evaluating the others.
-//!
-//! Keys are computed from the criterion's values with the same
-//! normalisation that [`CompiledCriterion::compile`](super::CompiledCriterion::compile)
-//! applies, and probes apply the same normalisation to the facts, so the
-//! guarantee follows from how each operator matches:
-//!
-//! - Hashes (`equals`): the fact equals a value as hex digits in either
-//!   case, so its decoded bytes equal the value's decoded bytes.
-//! - Text (`equals` on version-resource strings, signer names, file names
-//!   and extensions): the folded fact equals a folded value. Both sides are
-//!   NFC-normalised before folding, and a case-sensitive comparison of NFC
-//!   strings that succeeds also succeeds after the simple upper-case
-//!   mapping, so keys and probes are always case-folded ([`fold`] with
-//!   `case_sensitive` off). File names and extensions are folded as names
-//!   in a path ([`fold_path`](super::fold_path), #399): the value in NFC,
-//!   then upper-cased with the upcase table; the fact upper-cased only. An
-//!   exact match also matches after upper-casing, so the same holds.
-//! - Paths (`equals`, `starts_with`, `wildcard` on `path.full` and
-//!   `path.directory`), folded as file names are: the folded fact starts with the value's literal
-//!   part. For a wildcard that is the text before its first `*`, `?` or
-//!   `[`. The key is that literal cut back to its last `\`, without the
-//!   `\`, so a probe only has to look at the fact's prefixes that end at a
-//!   separator. A value that starts with a path variable cannot match
-//!   unless the variable has a value, so it is filed under the variable.
-//! - SIDs and principals (`equals` on `user.sid` and `user.primary_group`,
-//!   `member_of` on `user.groups` and `device.groups`): the canonical fact,
-//!   or a canonical member of the fact, equals a canonical value.
-//!
-//! Every other criterion has no anchor: negative operators, regular
-//! expressions, `contains`, `ends_with`, versions, yes-or-no facts and the
-//! other context facts.
+//! An anchor is a set of keys guaranteed to intersect an object's facts whenever
+//! the criterion matches, using the same normalisation as [`CompiledCriterion::compile`](super::CompiledCriterion::compile).
 
 use crate::context::{normalize_principal, normalize_sid};
 use crate::facts::PathVariable;
-use crate::model::{Criterion, Field, FieldClass, Operator};
+use crate::model::{Criterion, Field, FieldClass, Operator, SubjectComponent, TbsPosition};
 
 use super::{fold, fold_path_value, is_path_name, normalize_hex, path_value};
 
@@ -50,20 +16,15 @@ pub(crate) enum LeafAnchor {
     Hash(Field, Vec<Vec<u8>>),
     /// Decoded SHA-256 leaf certificate thumbprints.
     Thumbprint(Vec<[u8; 32]>),
-    /// Lower-case hex TBS hashes of the leaf certificate
-    /// (`signer.tbs_hash` with `position: leaf`, #31): 40, 64, 96 or 128
-    /// digits.
+    /// Lower-case hex TBS hashes of the leaf certificate (`position: leaf`, #31).
     LeafTbs(Vec<String>),
-    /// Folded text of a text or file-name field, including the signer
-    /// publisher and issuer.
+    /// Folded text of a text or file-name field, including signer publisher/issuer.
     Text(Field, Vec<String>),
-    /// Path prefixes and path variables of `path.full` or
-    /// `path.directory`.
+    /// Path prefixes and path variables of `path.full` or `path.directory`.
     Path {
         /// `path.full` or `path.directory`.
         field: Field,
-        /// Folded literal prefixes, each ending before a `\` of the fact
-        /// or at its end. Never empty strings.
+        /// Folded literal prefixes, each ending before a `\` or at its end; never empty.
         prefixes: Vec<String>,
         /// The variables that values start with.
         variables: Vec<PathVariable>,
@@ -73,11 +34,7 @@ pub(crate) enum LeafAnchor {
 }
 
 impl LeafAnchor {
-    /// Which anchor of an `all` the rule is filed under, lowest first: the
-    /// one whose fact is cheapest to compute ([`crate::demand::FactSet::round`]),
-    /// then the most selective. A rule is then a candidate as soon as its
-    /// cheap facts allow it, and its expensive facts are only asked for if
-    /// the cheap part of its tree did not already rule it out.
+    /// Anchor ordering for an `all` node: cheapest fact round first, then most selective.
     pub(crate) fn rank(&self) -> (usize, u8) {
         (
             crate::demand::FactSet::of_field(self.field()).round(),
@@ -85,15 +42,12 @@ impl LeafAnchor {
         )
     }
 
-    /// How selective the anchor is, lowest first.
     const fn selectivity(&self) -> u8 {
         match self {
             Self::Hash(..) => 0,
             Self::Thumbprint(_) | Self::LeafTbs(_) => 1,
-            Self::Text(field, _) => match field {
-                Field::SignerPublisher => 2,
-                _ => 3,
-            },
+            Self::Text(Field::SignerPublisher, _) => 2,
+            Self::Text(..) => 3,
             Self::Principal(..) => 4,
             Self::Path { .. } => 5,
         }
@@ -112,28 +66,15 @@ impl LeafAnchor {
     }
 }
 
-/// The anchor of a criterion, if it has one. The criterion must compile;
-/// for one that does not, the result is `None`.
+/// The anchor of a criterion, if it has one (`None` if unanchored or uncompilable).
 pub(crate) fn leaf_anchor(c: &Criterion) -> Option<LeafAnchor> {
     if !c.operator.is_positive() || !c.operator.applies_to(c.field.class()) {
         return None;
     }
     let field = c.field;
-    // The signer probe reads only the SHA-256 leaf thumbprint and the
-    // publisher (common name) and issuer of signatures with a trusted
-    // status: every other `signer.*` field (#316, #317) is evaluated
-    // without an anchor, never filed as a hash of the file. Options that
-    // can make a criterion match a signature the probe does not read
-    // (`accept_status`, `allow_digest_mismatch`, a `component` other than
-    // the common name) leave it without an anchor too. The others only
-    // narrow which signatures match, so the anchor still holds.
     if field.is_signer() {
-        // The leaf TBS hash only with `position: leaf`: a CA's TBS hash
-        // (`intermediate`, `root` or the default `any`) is shared by every
-        // file that CA signed, so it is evaluated for every object.
         let leaf_tbs = field == Field::SignerTbsHash
-            && c.signer.as_deref().and_then(|o| o.position)
-                == Some(crate::model::TbsPosition::Leaf);
+            && c.signer.as_deref().and_then(|o| o.position) == Some(TbsPosition::Leaf);
         let probed = leaf_tbs
             || matches!(
                 field,
@@ -142,16 +83,13 @@ pub(crate) fn leaf_anchor(c: &Criterion) -> Option<LeafAnchor> {
         let widened = c.signer.as_deref().is_some_and(|o| {
             o.accept_status.is_some()
                 || o.allow_digest_mismatch
-                || o.component
-                    .is_some_and(|k| k != crate::model::SubjectComponent::Cn)
+                || o.component.is_some_and(|k| k != SubjectComponent::Cn)
         });
         if !probed || widened {
             return None;
         }
     }
     match (field.class(), c.operator) {
-        // As the evaluator compares it: the fact must be a digest, equal
-        // to a value ignoring case.
         (FieldClass::Digest, Operator::Equals) => Some(LeafAnchor::LeafTbs(
             c.values
                 .iter()
@@ -195,8 +133,7 @@ pub(crate) fn leaf_anchor(c: &Criterion) -> Option<LeafAnchor> {
         }
         (FieldClass::Path, Operator::Equals | Operator::StartsWith | Operator::Wildcard) => {
             let wildcard = c.operator == Operator::Wildcard;
-            let mut prefixes = Vec::new();
-            let mut variables = Vec::new();
+            let (mut prefixes, mut variables) = (Vec::new(), Vec::new());
             for v in &c.values {
                 let (variable, text, _) = path_value(v, wildcard).ok()?;
                 if let Some(variable) = variable {
@@ -204,15 +141,9 @@ pub(crate) fn leaf_anchor(c: &Criterion) -> Option<LeafAnchor> {
                     continue;
                 }
                 let folded = fold_path_value(&text, false);
-                let literal = if wildcard {
-                    match folded.find(['*', '?', '[']) {
-                        // Only the components before the one that holds
-                        // the first wildcard are fixed.
-                        Some(end) => folded[..end].rfind('\\').map(|cut| &folded[..cut])?,
-                        None => trim_separator(&folded),
-                    }
-                } else {
-                    trim_separator(&folded)
+                let literal = match (wildcard, folded.find(['*', '?', '['])) {
+                    (true, Some(end)) => folded[..end].rfind('\\').map(|cut| &folded[..cut])?,
+                    _ => trim_separator(&folded),
                 };
                 if literal.is_empty() {
                     return None;
@@ -245,8 +176,6 @@ pub(crate) fn leaf_anchor(c: &Criterion) -> Option<LeafAnchor> {
     }
 }
 
-/// The text fields with an index: version-resource strings, the signer's
-/// names, and the file name and extension.
 const fn is_text_field(field: Field) -> bool {
     matches!(
         field,
@@ -262,7 +191,6 @@ const fn is_text_field(field: Field) -> bool {
     )
 }
 
-/// `s` without one trailing `\`.
 fn trim_separator(s: &str) -> &str {
     s.strip_suffix('\\').unwrap_or(s)
 }
@@ -273,8 +201,7 @@ pub(crate) fn decode_hex(hex: &str) -> Option<Vec<u8>> {
     decode_hex_into(hex, &mut out).map(|()| out)
 }
 
-/// Decodes `hex` into `out`, which must be exactly half its length. Does
-/// not allocate.
+/// Decodes `hex` into `out` (which must be half its length) without allocating.
 pub(crate) fn decode_hex_into(hex: &str, out: &mut [u8]) -> Option<()> {
     let digits = hex.as_bytes();
     if digits.len() != out.len() * 2 {
@@ -295,9 +222,7 @@ const fn nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// The prefixes of a folded path fact that a probe looks up: the text
-/// before each `\`, and the whole text without a trailing `\`. Does not
-/// allocate.
+/// Prefixes of a folded path fact before each `\` and without a trailing `\`; zero-allocation.
 pub(crate) fn probe_prefixes(fact: &str) -> impl Iterator<Item = &str> {
     fact.match_indices('\\')
         .map(move |(i, _)| &fact[..i])
@@ -308,6 +233,7 @@ pub(crate) fn probe_prefixes(fact: &str) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::SignerOptions;
 
     fn crit(field: Field, operator: Operator, values: &[&str]) -> Criterion {
         Criterion::new(field, operator, values.iter().copied())
@@ -322,42 +248,38 @@ mod tests {
 
     #[test]
     fn hashes_are_decoded() {
-        let a = leaf_anchor(&crit(
-            Field::HashSha256,
-            Operator::Equals,
-            &[&"AB".repeat(32)],
-        ));
         assert_eq!(
-            a,
+            leaf_anchor(&crit(
+                Field::HashSha256,
+                Operator::Equals,
+                &[&"AB".repeat(32)]
+            )),
             Some(LeafAnchor::Hash(Field::HashSha256, vec![vec![0xab; 32]]))
         );
-        let a = leaf_anchor(&crit(
-            Field::SignerLeafThumbprint,
-            Operator::Equals,
-            &[&format!("0x{}", "01".repeat(32))],
-        ));
-        assert_eq!(a, Some(LeafAnchor::Thumbprint(vec![[1; 32]])));
-        // The leaf TBS hash, only at `position: leaf`.
+        assert_eq!(
+            leaf_anchor(&crit(
+                Field::SignerLeafThumbprint,
+                Operator::Equals,
+                &[&format!("0x{}", "01".repeat(32))]
+            )),
+            Some(LeafAnchor::Thumbprint(vec![[1; 32]]))
+        );
         let mut tbs = crit(Field::SignerTbsHash, Operator::Equals, &[&"AB".repeat(32)]);
         assert_eq!(leaf_anchor(&tbs), None);
-        tbs.signer = Some(Box::new(crate::model::SignerOptions {
-            position: Some(crate::model::TbsPosition::Leaf),
-            ..Default::default()
-        }));
-        assert_eq!(
-            leaf_anchor(&tbs),
-            Some(LeafAnchor::LeafTbs(vec!["ab".repeat(32)]))
-        );
-        for p in [
-            crate::model::TbsPosition::Root,
-            crate::model::TbsPosition::Intermediate,
-            crate::model::TbsPosition::Any,
+        for (pos, want) in [
+            (
+                TbsPosition::Leaf,
+                Some(LeafAnchor::LeafTbs(vec!["ab".repeat(32)])),
+            ),
+            (TbsPosition::Root, None),
+            (TbsPosition::Intermediate, None),
+            (TbsPosition::Any, None),
         ] {
-            tbs.signer = Some(Box::new(crate::model::SignerOptions {
-                position: Some(p),
+            tbs.signer = Some(Box::new(SignerOptions {
+                position: Some(pos),
                 ..Default::default()
             }));
-            assert_eq!(leaf_anchor(&tbs), None, "{p:?}");
+            assert_eq!(leaf_anchor(&tbs), want, "{pos:?}");
         }
         assert_eq!(
             leaf_anchor(&crit(
@@ -371,63 +293,59 @@ mod tests {
 
     #[test]
     fn path_prefixes() {
-        let p = |op, v: &str| prefixes(leaf_anchor(&crit(Field::PathFull, op, &[v])));
-        assert_eq!(p(Operator::Equals, r"C:\Tools\a.exe"), [r"C:\TOOLS\A.EXE"]);
-        assert_eq!(p(Operator::StartsWith, r"c:\tools\"), [r"C:\TOOLS"]);
+        for (op, val, want) in [
+            (Operator::Equals, r"C:\Tools\a.exe", r"C:\TOOLS\A.EXE"),
+            (Operator::StartsWith, r"c:\tools\", r"C:\TOOLS"),
+            (
+                Operator::Wildcard,
+                r"C:\Program Files\App*\x.exe",
+                r"C:\PROGRAM FILES",
+            ),
+            (Operator::Wildcard, r"C:\a\b\*.exe", r"C:\A\B"),
+            (Operator::Wildcard, r"C:\a\b", r"C:\A\B"),
+            (Operator::Equals, r"C:\", "C:"),
+        ] {
+            assert_eq!(
+                prefixes(leaf_anchor(&crit(Field::PathFull, op, &[val]))),
+                [want],
+                "{val}"
+            );
+        }
+        for (op, val) in [
+            (Operator::Wildcard, r"**\cmd.exe"),
+            (Operator::Wildcard, r"?:\x\y"),
+            (Operator::Wildcard, r"C*"),
+            (Operator::EndsWith, r".exe"),
+            (Operator::NotEquals, r"C:\a"),
+        ] {
+            assert_eq!(
+                leaf_anchor(&crit(Field::PathFull, op, &[val])),
+                None,
+                "{val}"
+            );
+        }
         assert_eq!(
-            p(Operator::Wildcard, r"C:\Program Files\App*\x.exe"),
-            [r"C:\PROGRAM FILES"]
-        );
-        assert_eq!(p(Operator::Wildcard, r"C:\a\b\*.exe"), [r"C:\A\B"]);
-        assert_eq!(p(Operator::Wildcard, r"C:\a\b"), [r"C:\A\B"]);
-        assert_eq!(p(Operator::Equals, r"C:\"), ["C:"]);
-        // No fixed component: no anchor.
-        assert_eq!(
-            leaf_anchor(&crit(Field::PathFull, Operator::Wildcard, &[r"**\cmd.exe"])),
-            None
-        );
-        assert_eq!(
-            leaf_anchor(&crit(Field::PathFull, Operator::Wildcard, &[r"?:\x\y"])),
-            None
-        );
-        assert_eq!(
-            leaf_anchor(&crit(Field::PathFull, Operator::Wildcard, &[r"C*"])),
-            None
-        );
-        // Variables are filed under the variable.
-        let a = leaf_anchor(&crit(
-            Field::PathDirectory,
-            Operator::StartsWith,
-            &[r"%PROGRAMFILES%\App"],
-        ));
-        assert_eq!(
-            a,
+            leaf_anchor(&crit(
+                Field::PathDirectory,
+                Operator::StartsWith,
+                &[r"%PROGRAMFILES%\App"]
+            )),
             Some(LeafAnchor::Path {
                 field: Field::PathDirectory,
                 prefixes: vec![],
-                variables: vec![PathVariable::ProgramFiles]
+                variables: vec![PathVariable::ProgramFiles],
             })
-        );
-        // Negative and text operators have none.
-        assert_eq!(
-            leaf_anchor(&crit(Field::PathFull, Operator::EndsWith, &[r".exe"])),
-            None
-        );
-        assert_eq!(
-            leaf_anchor(&crit(Field::PathFull, Operator::NotEquals, &[r"C:\a"])),
-            None
         );
     }
 
     #[test]
     fn text_and_principals() {
-        let a = leaf_anchor(&crit(
-            Field::SignerPublisher,
-            Operator::Equals,
-            &["Example Ltd"],
-        ));
         assert_eq!(
-            a,
+            leaf_anchor(&crit(
+                Field::SignerPublisher,
+                Operator::Equals,
+                &["Example Ltd"]
+            )),
             Some(LeafAnchor::Text(
                 Field::SignerPublisher,
                 vec!["EXAMPLE LTD".into()]
@@ -441,14 +359,6 @@ mod tests {
                 Field::MetaProductName,
                 vec!["SUITE".into()]
             ))
-        );
-        assert_eq!(
-            leaf_anchor(&crit(Field::MetaProductName, Operator::Contains, &["S"])),
-            None
-        );
-        assert_eq!(
-            leaf_anchor(&crit(Field::MetaFileVersion, Operator::Equals, &["1.0"])),
-            None
         );
         assert_eq!(
             leaf_anchor(&crit(Field::UserSid, Operator::Equals, &["s-1-5-032-544"])),
@@ -466,28 +376,28 @@ mod tests {
             .map(|a| a.field()),
             Some(Field::UserGroups)
         );
-        assert_eq!(
-            leaf_anchor(&crit(
-                Field::UserGroups,
-                Operator::NotMemberOf,
-                &["S-1-5-32-544"]
-            )),
-            None
-        );
-        assert_eq!(
-            leaf_anchor(&crit(Field::DeviceHostname, Operator::Equals, &["h"])),
-            None
-        );
+        for (field, op, val) in [
+            (Field::MetaProductName, Operator::Contains, "S"),
+            (Field::MetaFileVersion, Operator::Equals, "1.0"),
+            (Field::UserGroups, Operator::NotMemberOf, "S-1-5-32-544"),
+            (Field::DeviceHostname, Operator::Equals, "h"),
+        ] {
+            assert_eq!(leaf_anchor(&crit(field, op, &[val])), None, "{field:?}");
+        }
     }
 
     #[test]
     fn probe_prefixes_end_at_separators() {
-        let p: Vec<&str> = probe_prefixes(r"C:\A\B.EXE").collect();
-        assert_eq!(p, ["C:", r"C:\A", r"C:\A\B.EXE"]);
-        let p: Vec<&str> = probe_prefixes(r"C:\").collect();
-        assert_eq!(p, ["C:", "C:"]);
-        let p: Vec<&str> = probe_prefixes(r"\\SRV\SHARE\X").collect();
-        assert_eq!(p, [r"\", r"\\SRV", r"\\SRV\SHARE", r"\\SRV\SHARE\X"]);
+        for (input, want) in [
+            (r"C:\A\B.EXE", &["C:", r"C:\A", r"C:\A\B.EXE"][..]),
+            (r"C:\", &["C:", "C:"][..]),
+            (
+                r"\\SRV\SHARE\X",
+                &[r"\", r"\\SRV", r"\\SRV\SHARE", r"\\SRV\SHARE\X"][..],
+            ),
+        ] {
+            assert_eq!(probe_prefixes(input).collect::<Vec<_>>(), want, "{input}");
+        }
     }
 
     #[test]

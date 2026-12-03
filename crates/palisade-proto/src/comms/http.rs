@@ -1,20 +1,4 @@
-//! The HTTP/1.1 response head, as the agent reads it from the server and
-//! from a proxy (#62).
-//!
-//! The agent talks HTTP/1.1 with `Connection: close`, one request per
-//! connection, so it only ever needs a response head and a body of known
-//! length. Keeping its own strict parser keeps a general HTTP client stack
-//! out of the privileged service (ADR 0003). Everything here is bounded and
-//! nothing indexes: the head is at most [`MAX_HEAD`] bytes and
-//! [`MAX_HEADERS`] lines, each line must end in CRLF, header names must be
-//! tokens, and values may not hold control characters.
-//!
-//! Only what the agent acts on is extracted: the status, `Content-Length`,
-//! `Retry-After` (seconds) and whether `Transfer-Encoding` is present. The
-//! agent refuses a body with `Transfer-Encoding` or more than one
-//! `Content-Length`, so a response cannot be framed two ways.
-
-use std::fmt;
+//! The HTTP/1.1 response head, as the agent reads it from the server and from a proxy (#62).
 
 /// The longest response head accepted, in bytes.
 pub const MAX_HEAD: usize = 8 * 1024;
@@ -26,8 +10,7 @@ pub const MAX_HEADERS: usize = 64;
 pub struct Head {
     /// The status code, 100 to 599.
     pub status: u16,
-    /// How many bytes the head took, including the blank line. The body
-    /// starts here.
+    /// How many bytes the head took, including the blank line.
     pub head_len: usize,
     /// `Content-Length`, if present.
     pub content_length: Option<u64>,
@@ -50,36 +33,19 @@ pub struct Head {
 pub enum HeadError {
     /// More input is needed: the blank line has not arrived yet.
     Incomplete,
-    /// The head is longer than [`MAX_HEAD`] or has more than
-    /// [`MAX_HEADERS`] lines.
+    /// The head is longer than [`MAX_HEAD`] or has more than [`MAX_HEADERS`] lines.
     TooLarge,
-    /// The status line or a header line is malformed, or the framing
-    /// headers are ambiguous.
+    /// The status line or a header line is malformed, or the framing headers are ambiguous.
     Malformed,
 }
 
-impl fmt::Display for HeadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Incomplete => "the response head is incomplete",
-            Self::TooLarge => "the response head is too large",
-            Self::Malformed => "the response is not a well-formed HTTP/1.x response",
-        })
-    }
-}
+crate::impl_display_error!(HeadError {
+    Self::Incomplete => "the response head is incomplete",
+    Self::TooLarge => "the response head is too large",
+    Self::Malformed => "the response is not a well-formed HTTP/1.x response",
+});
 
-impl std::error::Error for HeadError {}
-
-/// Parses the response head at the start of `input`. Call again with more
-/// bytes while it returns [`HeadError::Incomplete`].
-///
-/// # Errors
-///
-/// [`HeadError::Incomplete`] until a full head is present,
-/// [`HeadError::TooLarge`] past the limits, and [`HeadError::Malformed`]
-/// for anything that is not `HTTP/1.0` or `HTTP/1.1`, a three-digit status
-/// and well-formed header lines, or for two `Content-Length` headers or one
-/// that is not a decimal number.
+/// Parses the response head at the start of `input`.
 pub fn parse_head(input: &[u8]) -> Result<Head, HeadError> {
     let window = input.get(..input.len().min(MAX_HEAD)).unwrap_or_default();
     let Some(end) = window.windows(4).position(|w| w == b"\r\n\r\n") else {
@@ -169,8 +135,7 @@ fn trim(value: &[u8]) -> &[u8] {
     value.get(start..end).unwrap_or_default()
 }
 
-/// The lines of a head, split on CRLF. A bare CR or LF inside a line is
-/// left in it, and the line checks then refuse it as a control character.
+/// The lines of a head, split on CRLF.
 struct CrlfLines<'a>(Option<&'a [u8]>);
 
 impl<'a> Iterator for CrlfLines<'a> {

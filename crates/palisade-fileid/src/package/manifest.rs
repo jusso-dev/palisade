@@ -1,181 +1,159 @@
-//! `AppxManifest.xml` and `AppxMetadata/AppxBundleManifest.xml`.
-//!
-//! Elements are matched by namespace URI and local name, so the prefix a
-//! manifest uses does not matter. The package schema namespaces are listed
-//! in [`ns`]; the "foundation" namespace (2010) and its successors carry
-//! `Package`, `Identity`, `Properties`, `Applications`, `Capabilities`,
-//! `Extensions` and `Dependencies`; the others add capability and extension
-//! vocabularies, which are recorded with their namespace.
+//! Parsers for `AppxManifest.xml` and `AppxMetadata/AppxBundleManifest.xml`.
 
 #![forbid(unsafe_code)]
-
-use std::fmt;
 
 use super::identity::PackageVersion;
 use super::xml::{self, Element, XmlError};
 
-/// Namespace URIs.
+/// XML namespace URIs used by app package and bundle manifests.
 pub mod ns {
     pub use super::super::os_ids::{
         APPX_2010, APPX_2013, BUNDLE_2013, BUNDLE_2016, DESKTOP, FOUNDATION, RESCAP, UAP, UAP3,
     };
 
-    /// The namespaces whose `Package` element is a package manifest. The
-    /// Windows 8.1 schema (`APPX_2013`) only adds extension vocabulary to
-    /// a 2010 `Package`; it defines no `Package` root of its own.
+    /// Valid namespaces for a package manifest `<Package>` root.
     pub const PACKAGE: [&str; 2] = [FOUNDATION, APPX_2010];
-    /// The namespaces whose `Bundle` element is a bundle manifest.
+    /// Valid namespaces for a bundle manifest `<Bundle>` root.
     pub const BUNDLE: [&str; 1] = [BUNDLE_2013];
-    /// Namespaces whose `Bundle` children may also come from.
+    /// Namespaces accepted for children of `<Bundle>`.
     pub const BUNDLE_ANY: [&str; 2] = [BUNDLE_2013, BUNDLE_2016];
 }
 
-/// Element and attribute values longer than this are refused.
+/// Maximum byte length of a single manifest element or attribute value.
 pub const MAX_VALUE: usize = 4096;
-/// The most applications, capabilities, extensions, dependencies or bundle
-/// members kept.
+/// Maximum items collected for any repeated manifest section.
 pub const MAX_ITEMS: usize = 1024;
 
-/// Why a manifest could not be used.
+/// Error returned when a package or bundle manifest cannot be parsed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ManifestError {
-    /// The XML was refused.
+    /// Underlying XML parsing failure.
     Xml(XmlError),
-    /// The root is not a package (or bundle) manifest.
+    /// Root element is not a recognized package or bundle manifest.
     NotManifest,
-    /// No `Identity`, or more than one.
+    /// Manifest does not contain exactly one `<Identity>` element.
     Identity,
-    /// A required identity attribute is missing or invalid.
+    /// Required `<Identity>` attribute is missing or invalid.
     Attribute(&'static str),
-    /// More than [`MAX_ITEMS`] of something.
+    /// Repeated section exceeds [`MAX_ITEMS`].
     TooMany(&'static str),
-    /// A section that may appear once appears more than once.
+    /// Singleton manifest section appears more than once.
     Duplicate(&'static str),
-    /// A value outside the identity is missing, malformed or over
-    /// [`MAX_VALUE`]: the element and attribute (or property) named.
+    /// Non-identity element or attribute value is missing, malformed, or exceeds [`MAX_VALUE`].
     Value(&'static str),
 }
 
-impl fmt::Display for ManifestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Xml(e) => e.fmt(f),
-            Self::NotManifest => f.write_str("not a package manifest"),
-            Self::Identity => f.write_str("the manifest must have exactly one Identity"),
-            Self::Attribute(a) => write!(f, "Identity@{a} is missing or invalid"),
-            Self::TooMany(what) => write!(f, "more than {MAX_ITEMS} {what}"),
-            Self::Duplicate(what) => write!(f, "{what} appears more than once"),
-            Self::Value(what) => write!(f, "{what} is missing, malformed or too long"),
-        }
-    }
-}
+crate::impl_display_error!(ManifestError => {
+    Self::Xml(e) => "{e}";
+    Self::NotManifest => "not a package manifest";
+    Self::Identity => "the manifest must have exactly one Identity";
+    Self::Attribute(a) => "Identity@{a} is missing or invalid";
+    Self::TooMany(what) => "more than {MAX_ITEMS} {what}";
+    Self::Duplicate(what) => "{what} appears more than once";
+    Self::Value(what) => "{what} is missing, malformed or too long";
+});
 
-impl std::error::Error for ManifestError {}
-
-/// The `Identity` element.
+/// Parsed `<Identity>` element.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
-    /// `Name`.
+    /// `Name` attribute.
     pub name: String,
-    /// `Publisher`: the publisher DN string exactly as written.
+    /// `Publisher` DN string as written.
     pub publisher: String,
-    /// `Version`.
+    /// Parsed `Version` attribute.
     pub version: PackageVersion,
-    /// `ProcessorArchitecture`, lowercased; empty when absent (neutral).
+    /// Lowercased `ProcessorArchitecture` (empty when neutral or bundle).
     pub arch: String,
-    /// `ResourceId`; empty when absent, and `~` for a bundle (its full name
-    /// always uses `~`).
+    /// `ResourceId` (empty when absent, `"~"` for bundles).
     pub resource_id: String,
 }
 
-/// One application.
+/// Parsed `<Application>` element.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Application {
-    /// `Id`.
+    /// Application `Id`.
     pub id: Option<String>,
-    /// `Executable`, relative to the package root.
+    /// Package-relative `Executable` path.
     pub executable: Option<String>,
-    /// `EntryPoint`.
+    /// `EntryPoint` attribute.
     pub entry_point: Option<String>,
 }
 
-/// One capability.
+/// Parsed capability element under `<Capabilities>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capability {
-    /// The namespace URI of the element.
+    /// Element namespace URI.
     pub ns: String,
-    /// The element's local name (`Capability`, `DeviceCapability`).
+    /// Element local name (`Capability`, `DeviceCapability`, etc.).
     pub element: String,
-    /// `Name`.
+    /// Capability `Name` attribute.
     pub name: String,
 }
 
 impl Capability {
-    /// Whether it is a restricted capability (`rescap:`).
+    /// Whether this capability belongs to the `rescap` restricted namespace.
     #[must_use]
     pub fn is_restricted(&self) -> bool {
         self.ns == ns::RESCAP
     }
 }
 
-/// One extension (`Extension` element anywhere in the manifest).
+/// Parsed `<Extension>` element.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Extension {
-    /// The namespace URI of the element.
+    /// Element namespace URI.
     pub ns: String,
-    /// `Category`, such as `windows.fullTrustProcess`,
-    /// `windows.appExecutionAlias`, `windows.service`, `windows.comServer`.
+    /// Extension `Category` attribute.
     pub category: String,
-    /// `Executable`, when present.
+    /// Optional `Executable` attribute.
     pub executable: Option<String>,
-    /// For an app execution alias: the alias file names.
+    /// Declared `ExecutionAlias` file names.
     pub aliases: Vec<String>,
-    /// The application `Id` it belongs to, if it is under one.
+    /// Owning application `Id`, if declared under `<Application>`.
     pub application: Option<String>,
 }
 
-/// One dependency.
+/// Parsed dependency element under `<Dependencies>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependency {
-    /// `TargetDeviceFamily` or `PackageDependency`.
+    /// Element local name (`TargetDeviceFamily`, `PackageDependency`, etc.).
     pub kind: String,
-    /// `Name`.
+    /// Dependency `Name`.
     pub name: String,
-    /// `Publisher` (package dependencies).
+    /// Optional `Publisher` attribute.
     pub publisher: Option<String>,
-    /// `MinVersion`.
+    /// Optional `MinVersion` attribute.
     pub min_version: Option<String>,
-    /// `MaxVersionTested` (device families).
+    /// Optional `MaxVersionTested` attribute.
     pub max_version_tested: Option<String>,
 }
 
-/// A parsed package manifest.
+/// Parsed `AppxManifest.xml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageManifest {
-    /// The identity.
+    /// Package identity.
     pub identity: Identity,
     /// `Properties/DisplayName`.
     pub display_name: Option<String>,
     /// `Properties/PublisherDisplayName`.
     pub publisher_display_name: Option<String>,
-    /// `Properties/Framework` is true (`true` or `1`).
+    /// Whether `Properties/Framework` is true (`true` or `1`).
     pub is_framework: bool,
-    /// `Properties/ResourcePackage` is true (`true` or `1`).
+    /// Whether `Properties/ResourcePackage` is true (`true` or `1`).
     pub is_resource_package: bool,
-    /// Applications.
+    /// Declared applications.
     pub applications: Vec<Application>,
-    /// Capabilities.
+    /// Declared capabilities.
     pub capabilities: Vec<Capability>,
-    /// Extensions.
+    /// Declared extensions.
     pub extensions: Vec<Extension>,
-    /// Dependencies.
+    /// Declared dependencies.
     pub dependencies: Vec<Dependency>,
 }
 
 impl PackageManifest {
-    /// Whether the package declares the restricted `runFullTrust`
-    /// capability.
+    /// Whether the package requests the restricted `runFullTrust` capability.
     #[must_use]
     pub fn runs_full_trust(&self) -> bool {
         self.capabilities
@@ -184,33 +162,31 @@ impl PackageManifest {
     }
 }
 
-/// One package listed in a bundle manifest.
+/// One member `<Package>` entry in a bundle manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleMember {
-    /// `Type`: `application` or `resource` (the default when omitted).
+    /// `Type` (`application` or `resource`, defaulting to `resource`).
     pub kind: String,
-    /// `Version` (required: a member without a valid one is a manifest
-    /// error, so this is always `Some`).
+    /// Required member `Version`.
     pub version: Option<PackageVersion>,
-    /// `Architecture`, lowercased; `neutral` when omitted, the bundle
-    /// schema's default.
+    /// Lowercased `Architecture` (defaulting to `neutral`).
     pub arch: String,
-    /// `ResourceId`.
+    /// `ResourceId` attribute.
     pub resource_id: String,
-    /// `FileName`: the member's name in the bundle.
+    /// Member `FileName` inside the bundle.
     pub file_name: String,
-    /// `Offset`: where the member's data starts in the bundle file.
+    /// Declared member data `Offset`.
     pub offset: Option<u64>,
-    /// `Size`.
+    /// Declared member `Size`.
     pub size: Option<u64>,
 }
 
-/// A parsed bundle manifest.
+/// Parsed `AppxMetadata/AppxBundleManifest.xml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleManifest {
-    /// The bundle identity (no architecture or resource ID).
+    /// Bundle identity.
     pub identity: Identity,
-    /// The packages it lists.
+    /// Listed payload packages.
     pub members: Vec<BundleMember>,
 }
 
@@ -222,7 +198,6 @@ fn value(e: &Element, name: &'static str) -> Result<Option<String>, ManifestErro
     }
 }
 
-/// Identity names: 3 to 50 characters of `[A-Za-z0-9.-]`.
 fn valid_name(n: &str) -> bool {
     (3..=50).contains(&n.len())
         && n.bytes()
@@ -243,8 +218,9 @@ fn identity(e: &Element, bundle: bool) -> Result<Identity, ManifestError> {
     let arch = if bundle {
         String::new()
     } else {
-        let a = value(e, "ProcessorArchitecture")?.unwrap_or_default();
-        let lower = a.to_ascii_lowercase();
+        let lower = value(e, "ProcessorArchitecture")?
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         if !matches!(
             lower.as_str(),
             "" | "x86" | "x64" | "arm" | "arm64" | "x86a64" | "neutral"
@@ -257,20 +233,19 @@ fn identity(e: &Element, bundle: bool) -> Result<Identity, ManifestError> {
             lower
         }
     };
-    // A bundle's resource ID is always `~` in its full name.
     let resource_id = if bundle {
         "~".to_owned()
     } else {
-        value(e, "ResourceId")?.unwrap_or_default()
-    };
-    if !bundle
-        && (resource_id.len() > 30
-            || !resource_id
+        let rid = value(e, "ResourceId")?.unwrap_or_default();
+        if rid.len() > 30
+            || !rid
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
-    {
-        return Err(ManifestError::Attribute("ResourceId"));
-    }
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err(ManifestError::Attribute("ResourceId"));
+        }
+        rid
+    };
     Ok(Identity {
         name,
         publisher,
@@ -289,8 +264,6 @@ fn the_identity(root: &Element, nss: &[&str], bundle: bool) -> Result<Identity, 
     identity(first, bundle)
 }
 
-/// The child section `name`, which must appear at most once: a second one
-/// would be read by one reader and ignored by another.
 fn section<'a>(
     parent: &'a Element,
     nss: &[&str],
@@ -335,8 +308,6 @@ pub fn parse_package_manifest(data: &[u8]) -> Result<PackageManifest, ManifestEr
         Ok(Some(t).filter(|t| !t.is_empty()))
     };
     let flag = |name: &'static str| -> Result<bool, ManifestError> {
-        // `xs:boolean`: `true` or `1` (lower case only); anything else,
-        // `false` and `0` included, is false.
         Ok(text(name)?.is_some_and(|t| t == "true" || t == "1"))
     };
     let mut out = PackageManifest {
@@ -366,12 +337,15 @@ pub fn parse_package_manifest(data: &[u8]) -> Result<PackageManifest, ManifestEr
     if let Some(caps) = section(&root, &foundation, "Capabilities")? {
         for c in &caps.children {
             if let Some(name) = value(c, "Name")? {
-                let cap = Capability {
-                    ns: c.ns.to_string(),
-                    element: c.name.clone(),
-                    name,
-                };
-                push(&mut out.capabilities, cap, "capabilities")?;
+                push(
+                    &mut out.capabilities,
+                    Capability {
+                        ns: c.ns.to_string(),
+                        element: c.name.clone(),
+                        name,
+                    },
+                    "capabilities",
+                )?;
             }
         }
     }
@@ -393,10 +367,6 @@ pub fn parse_package_manifest(data: &[u8]) -> Result<PackageManifest, ManifestEr
     Ok(out)
 }
 
-/// Every `Extension` directly under an `Extensions` child of `parent` in
-/// the manifest's own namespace `foundation` (an `Extensions` from another
-/// namespace is not the package schema's, and adds nothing). The
-/// `Extension` elements themselves may come from any extension vocabulary.
 fn collect_extensions(
     parent: &Element,
     foundation: &str,
@@ -443,7 +413,6 @@ pub fn parse_bundle_manifest(data: &[u8]) -> Result<BundleManifest, ManifestErro
     let mut members = Vec::new();
     if let Some(packages) = section(&root, &ns::BUNDLE_ANY, "Packages")? {
         for p in packages.children_named(&ns::BUNDLE_ANY, "Package") {
-            // `FileName` and `Version` are required (the bundle schema).
             let file_name =
                 value(p, "FileName")?.ok_or(ManifestError::Value("Package@FileName"))?;
             let version = value(p, "Version")?
@@ -456,10 +425,8 @@ pub fn parse_bundle_manifest(data: &[u8]) -> Result<BundleManifest, ManifestErro
                     .transpose()
             };
             let m = BundleMember {
-                // The bundle schema's default for an omitted `Type`.
                 kind: value(p, "Type")?.unwrap_or_else(|| "resource".into()),
                 version: Some(version),
-                // The bundle schema's default for an omitted `Architecture`.
                 arch: value(p, "Architecture")?
                     .unwrap_or_else(|| "neutral".into())
                     .to_ascii_lowercase(),

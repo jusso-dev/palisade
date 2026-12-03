@@ -2513,31 +2513,16 @@ pub enum LoadError {
     MissingSchemaVersion,
     /// The event's major version is not the one this reader implements.
     UnsupportedSchemaVersion(SchemaVersion),
-    /// The event is from a newer minor version than this reader. Upgrade the
-    /// reader.
+    /// The event is from a newer minor version than this reader.
     NewerMinorVersion(SchemaVersion),
 }
 
-impl fmt::Display for LoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Json(e) => write!(f, "invalid event: {e}"),
-            Self::MissingSchemaVersion => {
-                f.write_str("invalid event: missing or invalid `schema_version`")
-            }
-            Self::UnsupportedSchemaVersion(v) => {
-                write!(
-                    f,
-                    "unsupported event schema version {v}: this reader implements {CURRENT}"
-                )
-            }
-            Self::NewerMinorVersion(v) => write!(
-                f,
-                "event schema version {v} is newer than this reader ({CURRENT}); upgrade the reader"
-            ),
-        }
-    }
-}
+crate::impl_display!(LoadError {
+    Self::Json(e) => "invalid event: {e}",
+    Self::MissingSchemaVersion => "invalid event: missing or invalid `schema_version`",
+    Self::UnsupportedSchemaVersion(v) => "unsupported event schema version {v}: this reader implements {CURRENT}",
+    Self::NewerMinorVersion(v) => "event schema version {v} is newer than this reader ({CURRENT}); upgrade the reader",
+});
 
 impl std::error::Error for LoadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
@@ -2549,10 +2534,6 @@ impl std::error::Error for LoadError {
 }
 
 /// Whether a reader at [`CURRENT`] may read an event at `version`.
-///
-/// # Errors
-///
-/// Returns the [`LoadError`] that [`Event::from_json`] would return.
 pub const fn check_version(version: SchemaVersion) -> Result<(), LoadError> {
     if !version.is_readable_by(CURRENT) {
         return Err(LoadError::UnsupportedSchemaVersion(version));
@@ -2581,102 +2562,66 @@ pub enum EventErrorCode {
     CategoryMismatch,
     /// A field set the event type requires is missing.
     MissingFieldSet(FieldSet),
-    /// `prev_hash` is missing although `seq` is not 0, or present although
-    /// `seq` is 0.
+    /// `prev_hash` is missing when `seq != 0` or present when `seq == 0`.
     ChainLink,
     /// A script has both a `path` and `inline`, or neither.
     ScriptPathXorInline,
-    /// The event uses a part of the schema that is newer than its
-    /// `schema_version` ([`Event::min_version`]).
+    /// The event uses a part of the schema newer than `schema_version`.
     NewerThanVersion,
-    /// `source.format` is missing although `source.kind` is `third_party`,
-    /// or present although it is not.
+    /// `source.format` does not match `source.kind == third_party`.
     SourceFormat,
     /// `network.resolution` is present without `network.remote_hostname`.
     ResolutionWithoutHostname,
-    /// A registry value has both a `value_name` and `default_value`.
+    /// A registry value has both `value_name` and `default_value`.
     RegistryValueName,
-    /// Registry data is marked `truncated` but has no `preview`.
+    /// Registry data is marked `truncated` without `preview`.
     TruncatedWithoutPreview,
-    /// An admin change does not have exactly the `old` and `new` values its
-    /// `op` needs.
+    /// An admin change does not have the `old`/`new` values its `op` needs.
     ChangeValues,
-    /// A summary on an event that is not an allowed decision of a
-    /// summarisable type. Since 1.4.
+    /// A summary on an event that is not an allowed decision of a summarisable type.
     SummaryNotAllowed,
     /// `local_ts` is required exactly when `time_source` is `server_corrected`.
-    /// Since 1.9.
     ServerCorrectedTime,
 }
 
 impl fmt::Display for EventError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.path)?;
         match self.code {
-            EventErrorCode::UnsupportedSchemaVersion => {
-                write!(f, "{}: unsupported schema version", self.path)
-            }
+            EventErrorCode::UnsupportedSchemaVersion => f.write_str("unsupported schema version"),
             EventErrorCode::CategoryMismatch => {
-                write!(
-                    f,
-                    "{}: does not match the event type's registered category",
-                    self.path
-                )
+                f.write_str("does not match the event type's registered category")
             }
-            EventErrorCode::MissingFieldSet(set) => {
-                write!(
-                    f,
-                    "{}: the event type requires the `{}` field set",
-                    self.path,
-                    set.as_str()
-                )
-            }
-            EventErrorCode::ChainLink => {
-                write!(f, "{}: required exactly when `seq` is not 0", self.path)
-            }
+            EventErrorCode::MissingFieldSet(set) => write!(
+                f,
+                "the event type requires the `{}` field set",
+                set.as_str()
+            ),
+            EventErrorCode::ChainLink => f.write_str("required exactly when `seq` is not 0"),
             EventErrorCode::ScriptPathXorInline => {
-                write!(
-                    f,
-                    "{}: a script is either a file (`path`) or `inline`",
-                    self.path
-                )
+                f.write_str("a script is either a file (`path`) or `inline`")
             }
-            EventErrorCode::NewerThanVersion => write!(
-                f,
-                "{}: the event uses fields or values newer than this version",
-                self.path
-            ),
-            EventErrorCode::SourceFormat => write!(
-                f,
-                "{}: required exactly when `source.kind` is `third_party`",
-                self.path
-            ),
-            EventErrorCode::ResolutionWithoutHostname => write!(
-                f,
-                "{}: needs `remote_hostname`, the name it describes",
-                self.path
-            ),
-            EventErrorCode::RegistryValueName => write!(
-                f,
-                "{}: a value has a name or is the default value, not both",
-                self.path
-            ),
-            EventErrorCode::TruncatedWithoutPreview => {
-                write!(f, "{}: `truncated` needs a `preview`", self.path)
+            EventErrorCode::NewerThanVersion => {
+                f.write_str("the event uses fields or values newer than this version")
             }
-            EventErrorCode::ChangeValues => write!(
-                f,
-                "{}: `add` has `new` only, `remove` `old` only, and `replace` both",
-                self.path
-            ),
-            EventErrorCode::SummaryNotAllowed => write!(
-                f,
-                "{}: only allowed decisions of a summarisable type are summarised",
-                self.path
-            ),
-            EventErrorCode::ServerCorrectedTime => write!(
-                f,
-                "{}: `local_ts` is required exactly when `time_source` is `server_corrected`",
-                self.path
+            EventErrorCode::SourceFormat => {
+                f.write_str("required exactly when `source.kind` is `third_party`")
+            }
+            EventErrorCode::ResolutionWithoutHostname => {
+                f.write_str("needs `remote_hostname`, the name it describes")
+            }
+            EventErrorCode::RegistryValueName => {
+                f.write_str("a value has a name or is the default value, not both")
+            }
+            EventErrorCode::TruncatedWithoutPreview => f.write_str("`truncated` needs a `preview`"),
+            EventErrorCode::ChangeValues => {
+                f.write_str("`add` has `new` only, `remove` `old` only, and `replace` both")
+            }
+            EventErrorCode::SummaryNotAllowed => {
+                f.write_str("only allowed decisions of a summarisable type are summarised")
+            }
+            EventErrorCode::ServerCorrectedTime => f.write_str(
+                "`local_ts` is required exactly when `time_source` is `server_corrected`",
             ),
         }
     }
@@ -2685,104 +2630,93 @@ impl fmt::Display for EventError {
 impl std::error::Error for EventError {}
 
 impl Event {
-    /// Reads an event from JSON.
-    ///
-    /// The schema version is checked first ([`check_version`]), so an event
-    /// from another version gets a version error rather than a confusing
-    /// field error. Unknown fields are rejected. This does not run
-    /// [`Event::validate`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoadError`] if the input is not an event this reader
-    /// understands.
+    /// Reads an event from JSON, checking `schema_version` first.
     pub fn from_json(input: &str) -> Result<Self, LoadError> {
-        #[derive(Deserialize)]
-        struct Header {
-            #[serde(default)]
-            schema_version: VersionPeek,
+        match serde_json::from_str::<Self>(input) {
+            Ok(event) => {
+                check_version(event.schema_version)?;
+                Ok(event)
+            }
+            Err(err) => {
+                #[derive(Deserialize)]
+                struct Header {
+                    #[serde(default)]
+                    schema_version: VersionPeek,
+                }
+                if let Ok(header) = serde_json::from_str::<Header>(input) {
+                    check_version(
+                        header
+                            .schema_version
+                            .0
+                            .ok_or(LoadError::MissingSchemaVersion)?,
+                    )?;
+                }
+                Err(LoadError::Json(err))
+            }
         }
-        let header: Header = serde_json::from_str(input).map_err(LoadError::Json)?;
-        let version = header
-            .schema_version
-            .0
-            .ok_or(LoadError::MissingSchemaVersion)?;
-        check_version(version)?;
-        serde_json::from_str(input).map_err(LoadError::Json)
     }
 
-    /// The canonical JSON form: compact, fields in schema order, optional
-    /// fields that are not set left out, labels sorted by key. Equal events
-    /// have equal canonical forms. This is the form producers send and chain.
-    ///
-    /// # Errors
-    ///
-    /// Only fails if serialisation itself fails, which these types do not do.
+    /// The canonical JSON form.
     pub fn to_canonical_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
     }
 
-    /// Checks the rules that the types cannot express, and reports every
-    /// broken rule.
-    ///
-    /// # Errors
-    ///
-    /// Returns every [`EventError`] found.
+    /// Checks the rules that the types cannot express, reporting every broken rule.
     pub fn validate(&self) -> Result<(), Vec<EventError>> {
+        use EventErrorCode as E;
         let mut errors = Vec::new();
         let mut fail = |code, path| errors.push(EventError { code, path });
         if check_version(self.schema_version).is_err() {
-            fail(EventErrorCode::UnsupportedSchemaVersion, "/schema_version");
+            fail(E::UnsupportedSchemaVersion, "/schema_version");
         }
         if self.category != self.event_type.category() {
-            fail(EventErrorCode::CategoryMismatch, "/category");
+            fail(E::CategoryMismatch, "/category");
         }
         for &set in self.event_type.required() {
             if !self.has(set) {
-                fail(EventErrorCode::MissingFieldSet(set), set.pointer());
+                fail(E::MissingFieldSet(set), set.pointer());
             }
         }
         if (self.seq == 0) == self.prev_hash.is_some() {
-            fail(EventErrorCode::ChainLink, "/prev_hash");
+            fail(E::ChainLink, "/prev_hash");
         }
         if self
             .script
             .as_ref()
             .is_some_and(|s| s.inline == s.path.is_some())
         {
-            fail(EventErrorCode::ScriptPathXorInline, "/script");
+            fail(E::ScriptPathXorInline, "/script");
         }
         if self.min_version() > self.schema_version {
-            fail(EventErrorCode::NewerThanVersion, "/schema_version");
+            fail(E::NewerThanVersion, "/schema_version");
         }
-        if let Some(source) = &self.source
-            && (source.kind == SourceKind::ThirdParty) != source.format.is_some()
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|s| (s.kind == SourceKind::ThirdParty) != s.format.is_some())
         {
-            fail(EventErrorCode::SourceFormat, "/source/format");
+            fail(E::SourceFormat, "/source/format");
         }
         if self
             .network
             .as_ref()
             .is_some_and(|n| n.resolution.is_some() && n.remote_hostname.is_none())
         {
-            fail(
-                EventErrorCode::ResolutionWithoutHostname,
-                "/network/resolution",
-            );
+            fail(E::ResolutionWithoutHostname, "/network/resolution");
         }
-        if let Some(registry) = &self.registry {
-            if registry.default_value && registry.value_name.is_some() {
-                fail(EventErrorCode::RegistryValueName, "/registry/default_value");
+        if let Some(reg) = &self.registry {
+            if reg.default_value && reg.value_name.is_some() {
+                fail(E::RegistryValueName, "/registry/default_value");
             }
             for (data, path) in [
-                (&registry.old, "/registry/old/truncated"),
-                (&registry.new, "/registry/new/truncated"),
+                (&reg.old, "/registry/old/truncated"),
+                (&reg.new, "/registry/new/truncated"),
             ] {
                 if data
                     .as_ref()
                     .is_some_and(|d| d.truncated && d.preview.is_none())
                 {
-                    fail(EventErrorCode::TruncatedWithoutPreview, path);
+                    fail(E::TruncatedWithoutPreview, path);
                 }
             }
         }
@@ -2791,7 +2725,7 @@ impl Event {
             .as_ref()
             .is_some_and(|a| a.changes.iter().any(|c| !c.is_well_formed()))
         {
-            fail(EventErrorCode::ChangeValues, "/admin/changes");
+            fail(E::ChangeValues, "/admin/changes");
         }
         if self
             .aggregate
@@ -2799,10 +2733,10 @@ impl Event {
             .is_some_and(|a| a.kind == AggregateKind::Summary)
             && !(self.outcome == Outcome::Allowed && self.event_type.summarisable())
         {
-            fail(EventErrorCode::SummaryNotAllowed, "/aggregate/kind");
+            fail(E::SummaryNotAllowed, "/aggregate/kind");
         }
         if (self.time_source == Some(TimeSource::ServerCorrected)) != self.local_ts.is_some() {
-            fail(EventErrorCode::ServerCorrectedTime, "/local_ts");
+            fail(E::ServerCorrectedTime, "/local_ts");
         }
         if errors.is_empty() {
             Ok(())
@@ -2838,9 +2772,7 @@ impl Event {
         }
     }
 
-    /// The oldest schema version that has every field, field set, event
-    /// type and enum value this event uses. An event labelled with an older
-    /// `schema_version` is invalid.
+    /// The oldest schema version that has every field, field set, event type and enum value this event uses.
     #[must_use]
     pub fn min_version(&self) -> SchemaVersion {
         let mut version = self.event_type.since();
@@ -2854,31 +2786,25 @@ impl Event {
                 need(set.since());
             }
         }
-        if let Some(source) = &self.source {
-            need(source.kind.since());
-            if source.format.is_some() {
+        if let Some(s) = &self.source {
+            need(s.kind.since());
+            if s.format.is_some() {
                 need(pointer_since("/source/format"));
             }
-            if source.rule_name.is_some() {
+            if s.rule_name.is_some() {
                 need(pointer_since("/source/rule_name"));
             }
         }
         if self.script.as_ref().is_some_and(|s| s.text.is_some()) {
             need(pointer_since("/script/text"));
         }
-        if self
-            .process
-            .as_ref()
-            .is_some_and(|p| p.process_arch.is_some() || p.emulated.is_some())
-        {
-            need(V1_7);
-        }
-        if self
-            .process
-            .as_ref()
-            .is_some_and(|p| p.creator_key.is_some())
-        {
-            need(V1_9);
+        if let Some(p) = &self.process {
+            if p.process_arch.is_some() || p.emulated.is_some() {
+                need(V1_7);
+            }
+            if p.creator_key.is_some() {
+                need(V1_9);
+            }
         }
         if self.user.as_ref().is_some_and(|u| u.session.is_some()) {
             need(V1_7);
@@ -2903,15 +2829,13 @@ impl Event {
         {
             need(V1_9);
         }
-        if self
-            .learning
-            .as_ref()
-            .is_some_and(|l| l.written_by_window_process || l.denied_location_exception.is_some())
-        {
-            need(V1_9);
-        }
-        if self.learning.as_ref().is_some_and(|l| l.trigger.is_some()) {
-            need(V1_10);
+        if let Some(l) = &self.learning {
+            if l.written_by_window_process || l.denied_location_exception.is_some() {
+                need(V1_9);
+            }
+            if l.trigger.is_some() {
+                need(V1_10);
+            }
         }
         if self.policy.as_ref().is_some_and(|p| p.kid.is_some()) {
             need(pointer_since("/policy/kid"));
@@ -2926,9 +2850,9 @@ impl Event {
             if a.ingest_lag_records.is_some() || a.ingest_queue_depth.is_some() {
                 need(V1_9);
             }
-        }
-        if self.agent.as_ref().is_some_and(|a| a.chain_reset.is_some()) {
-            need(pointer_since("/agent/chain_reset"));
+            if a.chain_reset.is_some() {
+                need(pointer_since("/agent/chain_reset"));
+            }
         }
         if self.time_source.is_some() {
             need(pointer_since("/time_source"));
@@ -2939,60 +2863,47 @@ impl Event {
         version
     }
 
-    /// The ISM-0585 fields this event lacks, by name. Empty when the event
-    /// records the date and time, the user or process, the file name, a
-    /// description and the device.
-    ///
-    /// `ts`, `description` and `host` are required by the type, so only the
-    /// subject and object can be missing. The "file name" is the name of the
-    /// object acted on: a file path, a script path or inline marker, a
-    /// packaged app's name, or, for COM activation, the class ID. Since 1.1
-    /// it may also be a network destination (URL, UNC path, remote host name
-    /// or address), a device (instance ID, friendly name or serial) or a
-    /// registry key, for decisions about those objects.
+    /// The ISM-0585 fields this event lacks, by name.
     #[must_use]
     pub fn ism_0585_gaps(&self) -> Vec<&'static str> {
         let mut gaps = Vec::new();
-        let user = self
+        let has_subject = self
             .user
             .as_ref()
-            .is_some_and(|u| u.sid.is_some() || u.name.is_some());
-        let process = self
-            .process
-            .as_ref()
-            .is_some_and(|p| p.image_path.is_some() || p.pid.is_some());
-        if !user && !process {
+            .is_some_and(|u| u.sid.is_some() || u.name.is_some())
+            || self
+                .process
+                .as_ref()
+                .is_some_and(|p| p.image_path.is_some() || p.pid.is_some());
+        if !has_subject {
             gaps.push("user or process");
         }
-        let file = self
+        let has_object = self
             .file
             .as_ref()
-            .is_some_and(|f| f.path.is_some() || f.package_name.is_some());
-        let script = self
-            .script
-            .as_ref()
-            .is_some_and(|s| s.path.is_some() || s.inline);
-        let com_class = self.native.as_ref().is_some_and(|n| n.clsid.is_some());
-        let network = self.network.as_ref().is_some_and(|n| {
-            n.url.is_some()
-                || n.unc.is_some()
-                || n.remote_hostname.is_some()
-                || n.remote_ip.is_some()
-        });
-        let device = self.device.as_ref().is_some_and(|d| {
-            d.instance_id.is_some() || d.friendly_name.is_some() || d.serial.is_some()
-        });
-        let registry = self.registry.as_ref().is_some_and(|r| r.key.is_some());
-        if !file && !script && !com_class && !network && !device && !registry {
+            .is_some_and(|f| f.path.is_some() || f.package_name.is_some())
+            || self
+                .script
+                .as_ref()
+                .is_some_and(|s| s.path.is_some() || s.inline)
+            || self.native.as_ref().is_some_and(|n| n.clsid.is_some())
+            || self.network.as_ref().is_some_and(|n| {
+                n.url.is_some()
+                    || n.unc.is_some()
+                    || n.remote_hostname.is_some()
+                    || n.remote_ip.is_some()
+            })
+            || self.device.as_ref().is_some_and(|d| {
+                d.instance_id.is_some() || d.friendly_name.is_some() || d.serial.is_some()
+            })
+            || self.registry.as_ref().is_some_and(|r| r.key.is_some());
+        if !has_object {
             gaps.push("file name");
         }
         gaps
     }
 }
 
-/// The `schema_version` of a document, read without keeping any other value:
-/// a string that parses as a version, or `None` for anything else. Values of
-/// other types are skipped without being built.
 #[derive(Default)]
 struct VersionPeek(Option<SchemaVersion>);
 

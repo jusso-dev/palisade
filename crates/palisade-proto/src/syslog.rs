@@ -1,12 +1,4 @@
-//! Inbound syslog (RFC 5424, RFC 3164), CEF, LEEF, and key=value parser plus
-//! canonical network event normalisation (#207).
-//!
-//! Pure, bounded, `#![forbid(unsafe_code)]` decoding for untrusted inbound
-//! firewall and network appliance logs, plus CIDR source allowlisting and
-//! per-source token-bucket rate limiting for UDP/TCP/TLS syslog listeners.
-//!
-//! Every normalised [`Event`] is validated against the canonical schema
-//! (`EventType::NetworkHostDecision`, `SourceKind::ThirdParty`).
+//! Inbound syslog (RFC 5424, RFC 3164), CEF, LEEF, and key=value parser plus canonical network event normalisation (#207).
 
 #![forbid(unsafe_code)]
 
@@ -34,7 +26,6 @@ pub const MAX_RATE_SOURCES: usize = 4096;
 pub const MAX_PARSER_PROFILES: usize = 64;
 /// Maximum byte length of one per-source regex parser pattern.
 pub const MAX_REGEX_PATTERN_BYTES: usize = 1024;
-/// Maximum compiled automaton memory budget per regex parser profile (256 KiB).
 const MAX_REGEX_ENGINE_BYTES: usize = 256 * 1024;
 
 /// Why an inbound syslog message or network normalisation was rejected.
@@ -50,32 +41,21 @@ pub enum SyslogError {
     InvalidHeader(&'static str),
     /// Structured-data or payload structure was malformed or exceeded limits.
     InvalidPayload(&'static str),
-    /// Parsed message did not contain enough network fields to form a valid
-    /// canonical network event.
+    /// Parsed message did not contain enough network fields to form a valid canonical network event.
     InsufficientNetworkFields,
     /// Produced event failed canonical schema validation.
     SchemaValidation(String),
 }
 
-impl fmt::Display for SyslogError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidLength => {
-                write!(f, "syslog message must be 1 to {MAX_SYSLOG_BYTES} bytes")
-            }
-            Self::InvalidUtf8 => f.write_str("syslog message is not valid UTF-8"),
-            Self::InvalidPriority => f.write_str("missing or invalid syslog <PRI> header"),
-            Self::InvalidHeader(what) => write!(f, "invalid syslog header: {what}"),
-            Self::InvalidPayload(what) => write!(f, "invalid syslog payload: {what}"),
-            Self::InsufficientNetworkFields => {
-                f.write_str("syslog payload lacks network address fields")
-            }
-            Self::SchemaValidation(msg) => write!(f, "canonical event validation failed: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for SyslogError {}
+crate::impl_display_error!(SyslogError, |s, f| match s {
+    Self::InvalidLength => write!(f, "syslog message must be 1 to {MAX_SYSLOG_BYTES} bytes"),
+    Self::InvalidUtf8 => f.write_str("syslog message is not valid UTF-8"),
+    Self::InvalidPriority => f.write_str("missing or invalid syslog <PRI> header"),
+    Self::InvalidHeader(w) => write!(f, "invalid syslog header: {w}"),
+    Self::InvalidPayload(w) => write!(f, "invalid syslog payload: {w}"),
+    Self::InsufficientNetworkFields => f.write_str("syslog payload lacks network address fields"),
+    Self::SchemaValidation(m) => write!(f, "canonical event validation failed: {m}"),
+});
 
 /// Which wire format the syslog header used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,29 +154,18 @@ pub struct SyslogMessage {
 }
 
 /// Parses one inbound RFC 5424 or RFC 3164 syslog line.
-///
-/// `received_at` supplies the receiver's UTC timestamp for resolving RFC 3164
-/// timestamps (which omit the year).
-///
-/// # Errors
-///
-/// [`SyslogError`] on oversized input, invalid UTF-8, bad `<PRI>`, or
-/// malformed headers.
 pub fn parse_syslog(raw: &[u8], received_at: Timestamp) -> Result<SyslogMessage, SyslogError> {
     if raw.is_empty() || raw.len() > MAX_SYSLOG_BYTES {
         return Err(SyslogError::InvalidLength);
     }
-    let text = std::str::from_utf8(raw).map_err(|_| SyslogError::InvalidUtf8)?;
-    let trimmed = text.trim_end_matches(['\r', '\n']);
+    let trimmed = std::str::from_utf8(raw)
+        .map_err(|_| SyslogError::InvalidUtf8)?
+        .trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() {
         return Err(SyslogError::InvalidLength);
     }
-
     let (pri, rest) = parse_pri(trimmed)?;
-    let facility = pri / 8;
-    let severity = pri % 8;
-
-    // RFC 5424 starts immediately after `<PRI>` with version digit(s) + SP.
+    let (facility, severity) = (pri / 8, pri % 8);
     if let Some(after_ver) = rest.strip_prefix("1 ") {
         return parse_rfc5424(facility, severity, after_ver);
     }
@@ -219,23 +188,19 @@ fn parse_pri(input: &str) -> Result<(u8, &str), SyslogError> {
     if pri > 191 {
         return Err(SyslogError::InvalidPriority);
     }
-    let after = rest.get(end + 1..).ok_or(SyslogError::InvalidPriority)?;
-    Ok((pri, after))
+    Ok((
+        pri,
+        rest.get(end + 1..).ok_or(SyslogError::InvalidPriority)?,
+    ))
 }
 
 fn next_token(input: &str) -> Option<(&str, &str)> {
     let idx = input.find(' ')?;
-    let tok = input.get(..idx)?;
-    let rest = input.get(idx + 1..)?;
-    Some((tok, rest))
+    Some((input.get(..idx)?, input.get(idx + 1..)?))
 }
 
 fn nil_value(tok: &str) -> Option<String> {
-    if tok.is_empty() || tok == "-" {
-        None
-    } else {
-        Some(tok.to_owned())
-    }
+    (!tok.is_empty() && tok != "-").then(|| tok.to_owned())
 }
 
 fn parse_rfc5424(facility: u8, severity: u8, rest: &str) -> Result<SyslogMessage, SyslogError> {
@@ -244,7 +209,6 @@ fn parse_rfc5424(facility: u8, severity: u8, rest: &str) -> Result<SyslogMessage
     let (app_tok, rest) = next_token(rest).ok_or(SyslogError::InvalidHeader("app-name"))?;
     let (proc_tok, rest) = next_token(rest).ok_or(SyslogError::InvalidHeader("procid"))?;
     let (msgid_tok, rest) = next_token(rest).ok_or(SyslogError::InvalidHeader("msgid"))?;
-
     let timestamp = if ts_tok == "-" {
         None
     } else {
@@ -256,7 +220,6 @@ fn parse_rfc5424(facility: u8, severity: u8, rest: &str) -> Result<SyslogMessage
         .unwrap_or(msg_part)
         .to_owned();
     let payload = parse_payload(&raw_message)?;
-
     Ok(SyslogMessage {
         format: SyslogFormat::Rfc5424,
         facility,
@@ -272,10 +235,8 @@ fn parse_rfc5424(facility: u8, severity: u8, rest: &str) -> Result<SyslogMessage
     })
 }
 
-/// Parses an RFC 5424 timestamp (UTC `Z` or `±HH:MM` offset) into UTC [`Timestamp`].
 fn parse_rfc5424_timestamp(raw: &str) -> Option<Timestamp> {
-    // Direct UTC timestamps pass straight through `Timestamp::parse_utc`.
-    if raw.ends_with('Z') || raw.ends_with('z') {
+    if raw.ends_with(['Z', 'z']) {
         let normalized = if raw.ends_with('z') {
             format!("{}Z", raw.get(..raw.len().saturating_sub(1))?)
         } else {
@@ -283,34 +244,28 @@ fn parse_rfc5424_timestamp(raw: &str) -> Option<Timestamp> {
         };
         return Timestamp::parse_utc(&normalized).ok();
     }
-    // Handle `YYYY-MM-DDTHH:MM:SS(.frac)?±HH:MM`.
     if raw.len() < 25 {
         return None;
     }
     let sign_pos = raw.len().checked_sub(6)?;
-    let sign_byte = raw.as_bytes().get(sign_pos).copied()?;
-    let sign: i64 = match sign_byte {
+    let sign: i64 = match raw.as_bytes().get(sign_pos).copied()? {
         b'+' => 1,
         b'-' => -1,
         _ => return None,
     };
-    let offset_str = raw.get(sign_pos + 1..)?;
-    let (oh_s, om_s) = offset_str.split_once(':')?;
+    let (oh_s, om_s) = raw.get(sign_pos + 1..)?.split_once(':')?;
     if oh_s.len() != 2 || om_s.len() != 2 {
         return None;
     }
-    let oh: i64 = oh_s.parse().ok()?;
-    let om: i64 = om_s.parse().ok()?;
+    let (oh, om): (i64, i64) = (oh_s.parse().ok()?, om_s.parse().ok()?);
     if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
         return None;
     }
-    let base_str = format!("{}Z", raw.get(..sign_pos)?);
-    let local_as_utc = Timestamp::parse_utc(&base_str).ok()?;
+    let local_as_utc = Timestamp::parse_utc(&format!("{}Z", raw.get(..sign_pos)?)).ok()?;
     let offset_micros = sign
         .checked_mul(oh * 3600 + om * 60)?
         .checked_mul(1_000_000)?;
-    let utc_micros = local_as_utc.unix_micros().checked_sub(offset_micros)?;
-    Timestamp::from_unix_micros(utc_micros)
+    Timestamp::from_unix_micros(local_as_utc.unix_micros().checked_sub(offset_micros)?)
 }
 
 fn parse_structured_data(input: &str) -> Result<(Vec<StructuredData>, &str), SyslogError> {
@@ -320,8 +275,7 @@ fn parse_structured_data(input: &str) -> Result<(Vec<StructuredData>, &str), Sys
     if let Some(after) = input.strip_prefix("- ") {
         return Ok((Vec::new(), after));
     }
-    let mut elements = Vec::new();
-    let mut cursor = input;
+    let (mut elements, mut cursor) = (Vec::new(), input);
     while let Some(after_open) = cursor.strip_prefix('[') {
         if elements.len() >= MAX_SD_ELEMENTS {
             return Err(SyslogError::InvalidPayload(
@@ -341,7 +295,6 @@ fn parse_structured_data(input: &str) -> Result<(Vec<StructuredData>, &str), Sys
         rest = rest
             .get(id_end..)
             .ok_or(SyslogError::InvalidPayload("truncated SD-ELEMENT"))?;
-
         let mut params = BTreeMap::new();
         loop {
             if let Some(after_close) = rest.strip_prefix(']') {
@@ -365,10 +318,9 @@ fn parse_structured_data(input: &str) -> Result<(Vec<StructuredData>, &str), Sys
             if key.is_empty() {
                 return Err(SyslogError::InvalidPayload("empty SD-PARAM name"));
             }
-            let after_eq = rest
+            let after_quote = rest
                 .get(eq + 1..)
-                .ok_or(SyslogError::InvalidPayload("truncated SD-PARAM"))?;
-            let after_quote = after_eq
+                .ok_or(SyslogError::InvalidPayload("truncated SD-PARAM"))?
                 .strip_prefix('"')
                 .ok_or(SyslogError::InvalidPayload("SD-PARAM value must be quoted"))?;
             let (val, after_val) = parse_sd_quoted_value(after_quote)?;
@@ -395,23 +347,19 @@ fn parse_structured_data(input: &str) -> Result<(Vec<StructuredData>, &str), Sys
 }
 
 fn parse_sd_quoted_value(input: &str) -> Result<(String, &str), SyslogError> {
-    let mut out = String::new();
-    let mut chars = input.char_indices();
+    let (mut out, mut chars) = (String::new(), input.char_indices());
     while let Some((idx, ch)) = chars.next() {
         match ch {
-            '"' => {
-                let rest = input.get(idx + 1..).unwrap_or("");
-                return Ok((out, rest));
-            }
+            '"' => return Ok((out, input.get(idx + 1..).unwrap_or(""))),
             '\\' => {
-                let Some((_, escaped)) = chars.next() else {
+                let Some((_, esc)) = chars.next() else {
                     return Err(SyslogError::InvalidPayload("dangling escape in SD-PARAM"));
                 };
-                if matches!(escaped, '"' | '\\' | ']') {
-                    out.push(escaped);
+                if matches!(esc, '"' | '\\' | ']') {
+                    out.push(esc);
                 } else {
                     out.push('\\');
-                    out.push(escaped);
+                    out.push(esc);
                 }
             }
             other => out.push(other),
@@ -426,14 +374,10 @@ fn parse_rfc3164(
     rest: &str,
     received_at: Timestamp,
 ) -> Result<SyslogMessage, SyslogError> {
-    // Try `Mmm dd hh:mm:ss HOSTNAME TAG: MSG` (15 bytes for timestamp).
-    let (timestamp, after_ts) = if let Some((ts, tail)) = parse_rfc3164_timestamp(rest, received_at)
-    {
-        (Some(ts), tail)
-    } else {
-        (None, rest)
+    let (timestamp, after_ts) = match parse_rfc3164_timestamp(rest, received_at) {
+        Some((ts, tail)) => (Some(ts), tail),
+        None => (None, rest),
     };
-
     let (hostname, after_host) = if timestamp.is_some() {
         match next_token(after_ts) {
             Some((h, tail)) if !h.contains(':') || h.parse::<Ipv6Addr>().is_ok() => {
@@ -444,11 +388,9 @@ fn parse_rfc3164(
     } else {
         (None, after_ts)
     };
-
     let (app_name, proc_id, body) = parse_rfc3164_tag(after_host);
     let raw_message = body.to_owned();
     let payload = parse_payload(&raw_message)?;
-
     Ok(SyslogMessage {
         format: SyslogFormat::Rfc3164,
         facility,
@@ -465,12 +407,10 @@ fn parse_rfc3164(
 }
 
 fn parse_rfc3164_timestamp(input: &str, received_at: Timestamp) -> Option<(Timestamp, &str)> {
-    // Format: `Mmm dd hh:mm:ss ` (16 ASCII bytes, with single-digit day space-padded).
     if input.len() < 16 {
         return None;
     }
-    let month_str = input.get(0..3)?;
-    let month: u8 = match month_str {
+    let month: u8 = match input.get(0..3)? {
         "Jan" => 1,
         "Feb" => 2,
         "Mar" => 3,
@@ -489,53 +429,39 @@ fn parse_rfc3164_timestamp(input: &str, received_at: Timestamp) -> Option<(Times
         return None;
     }
     let day: u8 = input.get(4..6)?.trim_start().parse().ok()?;
-    let time_str = input.get(7..15)?;
-    let hour: u8 = time_str.get(0..2)?.parse().ok()?;
-    if time_str.get(2..3)? != ":" || time_str.get(5..6)? != ":" {
+    let t = input.get(7..15)?;
+    if t.get(2..3)? != ":" || t.get(5..6)? != ":" {
         return None;
     }
-    let minute: u8 = time_str.get(3..5)?.parse().ok()?;
-    let second: u8 = time_str.get(6..8)?.parse().ok()?;
+    let (hour, minute, second): (u8, u8, u8) = (
+        t.get(0..2)?.parse().ok()?,
+        t.get(3..5)?.parse().ok()?,
+        t.get(6..8)?.parse().ok()?,
+    );
     if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
-
-    // Resolve year against `received_at`, handling Dec/Jan year rollover.
     let (mut year, recv_month) = utc_year_month(received_at);
     if month == 12 && recv_month == 1 {
         year = year.saturating_sub(1);
     } else if month == 1 && recv_month == 12 {
         year = year.saturating_add(1);
     }
-    let iso = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z");
-    let ts = Timestamp::parse_utc(&iso).ok()?;
-    let tail = input.get(16..)?;
-    Some((ts, tail))
+    let ts = Timestamp::parse_utc(&format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
+    .ok()?;
+    Some((ts, input.get(16..)?))
 }
 
-/// Extracts `(year, month)` in UTC from `ts` using Howard Hinnant's civil
-/// calendar algorithm.
 fn utc_year_month(ts: Timestamp) -> (u16, u8) {
-    let secs = ts.unix_micros().div_euclid(1_000_000);
-    let z = secs.div_euclid(86_400) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    if m <= 2 {
-        y += 1;
-    }
-    (
-        u16::try_from(y.clamp(0, 9999)).unwrap_or(1970),
-        u8::try_from(m).unwrap_or(1),
-    )
+    let (y, m, _) = palisade_core::time::civil_from_days(
+        ts.unix_micros().div_euclid(1_000_000).div_euclid(86_400),
+    );
+    (u16::try_from(y.clamp(0, 9999)).unwrap_or(1970), m)
 }
 
 fn parse_rfc3164_tag(input: &str) -> (Option<String>, Option<String>, &str) {
-    // Do not misparse `CEF:0|...` or `LEEF:1.0|...` as an RFC 3164 tag.
     if input.starts_with("CEF:") || input.starts_with("LEEF:") {
         return (None, None, input);
     }
@@ -545,7 +471,7 @@ fn parse_rfc3164_tag(input: &str) -> (Option<String>, Option<String>, &str) {
     let Some(tag) = input.get(..colon) else {
         return (None, None, input);
     };
-    if tag.is_empty() || tag.len() > 64 || tag.contains(' ') || tag.contains('=') {
+    if tag.is_empty() || tag.len() > 64 || tag.contains([' ', '=']) {
         return (None, None, input);
     }
     let after_colon = input.get(colon + 1..).unwrap_or("");
@@ -553,8 +479,10 @@ fn parse_rfc3164_tag(input: &str) -> (Option<String>, Option<String>, &str) {
     if let Some(open) = tag.find('[')
         && let Some(close) = tag.strip_suffix(']')
     {
-        let app = close.get(..open).unwrap_or("").to_owned();
-        let pid = close.get(open + 1..).unwrap_or("").to_owned();
+        let (app, pid) = (
+            close.get(..open).unwrap_or("").to_owned(),
+            close.get(open + 1..).unwrap_or("").to_owned(),
+        );
         return (
             (!app.is_empty()).then_some(app),
             (!pid.is_empty()).then_some(pid),
@@ -564,11 +492,8 @@ fn parse_rfc3164_tag(input: &str) -> (Option<String>, Option<String>, &str) {
     (Some(tag.to_owned()), None, body)
 }
 
-/// Returns `true` when `kv` contains at least one recognised network endpoint
-/// key so single-pair network logs (for example `src=192.0.2.10`) stay
-/// structured for [`normalize_network_event`].
 fn has_network_endpoint_key(kv: &BTreeMap<String, String>) -> bool {
-    const ENDPOINT_KEYS: &[&str] = &[
+    const KEYS: &[&str] = &[
         "src",
         "srcip",
         "src_ip",
@@ -585,14 +510,10 @@ fn has_network_endpoint_key(kv: &BTreeMap<String, String>) -> bool {
         "remote_host",
         "hostname",
     ];
-    ENDPOINT_KEYS.iter().any(|k| kv.contains_key(*k))
+    KEYS.iter().any(|k| kv.contains_key(*k))
 }
 
 /// Parses a structured payload (CEF, LEEF, generic `key=value`, or raw text).
-///
-/// # Errors
-///
-/// [`SyslogError::InvalidPayload`] if a `CEF:` or `LEEF:` header is malformed.
 pub fn parse_payload(message: &str) -> Result<SyslogPayload, SyslogError> {
     let trimmed = message.trim();
     if let Some(rest) = trimmed.strip_prefix("CEF:") {
@@ -610,11 +531,12 @@ pub fn parse_payload(message: &str) -> Result<SyslogPayload, SyslogError> {
 }
 
 fn parse_cef(after_prefix: &str) -> Result<CefPayload, SyslogError> {
-    let mut fields = Vec::with_capacity(7);
-    let mut current = String::new();
-    let mut chars = after_prefix.char_indices();
-    let mut ext_start = after_prefix.len();
-
+    let (mut fields, mut current, mut chars, mut ext_start) = (
+        Vec::with_capacity(7),
+        String::new(),
+        after_prefix.char_indices(),
+        after_prefix.len(),
+    );
     while let Some((idx, ch)) = chars.next() {
         if ch == '\\' {
             if let Some((_, esc)) = chars.next() {
@@ -622,9 +544,9 @@ fn parse_cef(after_prefix: &str) -> Result<CefPayload, SyslogError> {
                     '|' | '\\' => current.push(esc),
                     'n' => current.push('\n'),
                     'r' => current.push('\r'),
-                    other => {
+                    o => {
                         current.push('\\');
-                        current.push(other);
+                        current.push(o);
                     }
                 }
             }
@@ -641,66 +563,43 @@ fn parse_cef(after_prefix: &str) -> Result<CefPayload, SyslogError> {
     if fields.len() < 7 {
         return Err(SyslogError::InvalidPayload("CEF requires 7 header fields"));
     }
-    let ver_str = fields
+    let version: u8 = fields
         .first()
-        .ok_or(SyslogError::InvalidPayload("missing CEF version"))?;
-    let version: u8 = ver_str
+        .ok_or(SyslogError::InvalidPayload("missing CEF version"))?
         .parse()
         .map_err(|_| SyslogError::InvalidPayload("invalid CEF version"))?;
-    let ext_raw = after_prefix.get(ext_start..).unwrap_or("");
-    let extensions = parse_cef_extensions(ext_raw);
-
+    let f = |i: usize| fields.get(i).cloned().unwrap_or_default();
     Ok(CefPayload {
         version,
-        vendor: fields.get(1).cloned().unwrap_or_default(),
-        product: fields.get(2).cloned().unwrap_or_default(),
-        device_version: fields.get(3).cloned().unwrap_or_default(),
-        signature_id: fields.get(4).cloned().unwrap_or_default(),
-        name: fields.get(5).cloned().unwrap_or_default(),
-        severity: fields.get(6).cloned().unwrap_or_default(),
-        extensions,
+        vendor: f(1),
+        product: f(2),
+        device_version: f(3),
+        signature_id: f(4),
+        name: f(5),
+        severity: f(6),
+        extensions: parse_cef_extensions(after_prefix.get(ext_start..).unwrap_or("")),
     })
 }
 
-/// Parses CEF extension `key=value key2=value with spaces` pairs, handling
-/// `\\`, `\=`, `\n`, `\r` escapes.
 fn parse_cef_extensions(input: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    let bytes = input.as_bytes();
-    let mut eq_positions: Vec<(usize, usize)> = Vec::new();
-
-    // Locate unescaped `=` tokens preceded by a valid key (`[A-Za-z0-9_.-]+`)
-    // that starts either at index 0 or immediately after whitespace.
-    let mut i = 0;
-    while i < bytes.len() {
-        let Some(&b) = bytes.get(i) else {
-            break;
-        };
+    let (mut map, bytes, mut eq_positions, mut i) =
+        (BTreeMap::new(), input.as_bytes(), Vec::new(), 0);
+    while let Some(&b) = bytes.get(i) {
         if b == b'\\' {
             i = i.saturating_add(2);
             continue;
         }
         if b == b'=' {
-            // Walk back to start of key.
-            let mut kstart = i;
-            while kstart > 0 {
-                let Some(&prev) = bytes.get(kstart - 1) else {
-                    break;
-                };
-                if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'.' | b'-') {
-                    kstart -= 1;
-                } else {
-                    break;
-                }
+            let mut ks = i;
+            while ks > 0
+                && bytes
+                    .get(ks - 1)
+                    .is_some_and(|&p| p.is_ascii_alphanumeric() || matches!(p, b'_' | b'.' | b'-'))
+            {
+                ks -= 1;
             }
-            let preceded_by_ws = kstart == 0
-                || bytes
-                    .get(kstart - 1)
-                    .is_some_and(|c| c.is_ascii_whitespace());
-            if preceded_by_ws && kstart < i {
-                eq_positions.push((kstart, i));
-                // Scan one past `MAX_KV_PAIRS` so the last retained field's value
-                // terminates cleanly at the start of field `MAX_KV_PAIRS + 1`.
+            if (ks == 0 || bytes.get(ks - 1).is_some_and(u8::is_ascii_whitespace)) && ks < i {
+                eq_positions.push((ks, i));
                 if eq_positions.len() > MAX_KV_PAIRS {
                     break;
                 }
@@ -708,27 +607,17 @@ fn parse_cef_extensions(input: &str) -> BTreeMap<String, String> {
         }
         i += 1;
     }
-
-    for (idx, &(kstart, eq_pos)) in eq_positions.iter().take(MAX_KV_PAIRS).enumerate() {
-        let Some(key) = input.get(kstart..eq_pos) else {
-            continue;
-        };
-        let vstart = eq_pos + 1;
-        let vend = eq_positions
-            .get(idx + 1)
-            .map_or(input.len(), |&(next_kstart, _)| next_kstart);
-        let Some(raw_val) = input.get(vstart..vend) else {
-            continue;
-        };
-        let val = unescape_cef_value(raw_val.trim_end());
-        map.insert(key.to_owned(), val);
+    for (idx, &(ks, eq)) in eq_positions.iter().take(MAX_KV_PAIRS).enumerate() {
+        let vend = eq_positions.get(idx + 1).map_or(input.len(), |&(n, _)| n);
+        if let (Some(key), Some(raw_val)) = (input.get(ks..eq), input.get(eq + 1..vend)) {
+            map.insert(key.to_owned(), unescape_cef_value(raw_val.trim_end()));
+        }
     }
     map
 }
 
 fn unescape_cef_value(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars();
+    let (mut out, mut chars) = (String::with_capacity(input.len()), input.chars());
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             match chars.next() {
@@ -736,9 +625,9 @@ fn unescape_cef_value(input: &str) -> String {
                 Some('=') => out.push('='),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
-                Some(other) => {
+                Some(o) => {
                     out.push('\\');
-                    out.push(other);
+                    out.push(o);
                 }
                 None => out.push('\\'),
             }
@@ -750,56 +639,36 @@ fn unescape_cef_value(input: &str) -> String {
 }
 
 fn parse_leef(after_prefix: &str) -> Result<LeefPayload, SyslogError> {
-    let mut parts = after_prefix.splitn(6, '|');
-    let version = parts
-        .next()
-        .ok_or(SyslogError::InvalidPayload("missing LEEF version"))?;
-    let vendor = parts
-        .next()
-        .ok_or(SyslogError::InvalidPayload("missing LEEF vendor"))?;
-    let product = parts
-        .next()
-        .ok_or(SyslogError::InvalidPayload("missing LEEF product"))?;
-    let device_version = parts
-        .next()
-        .ok_or(SyslogError::InvalidPayload("missing LEEF device version"))?;
-    let event_id = parts
-        .next()
-        .ok_or(SyslogError::InvalidPayload("missing LEEF event ID"))?;
-    let rest = parts
-        .next()
-        .ok_or(SyslogError::InvalidPayload("missing LEEF attributes"))?;
-
-    let (delimiter, attrs_str) = if version == "2.0" {
-        if let Some((delim_spec, after_delim)) = rest.split_once('|') {
-            let delim = parse_leef_delimiter(delim_spec)?;
-            (delim, after_delim)
-        } else {
-            ('\t', rest)
-        }
-    } else if version == "1.0" {
-        ('\t', rest)
-    } else {
-        return Err(SyslogError::InvalidPayload("unsupported LEEF version"));
+    let mut p = after_prefix.splitn(6, '|');
+    let mut req = |msg| p.next().ok_or(SyslogError::InvalidPayload(msg));
+    let (version, vendor, product, device_version, event_id, rest) = (
+        req("missing LEEF version")?,
+        req("missing LEEF vendor")?,
+        req("missing LEEF product")?,
+        req("missing LEEF device version")?,
+        req("missing LEEF event ID")?,
+        req("missing LEEF attributes")?,
+    );
+    let (delimiter, attrs_str) = match version {
+        "2.0" => match rest.split_once('|') {
+            Some((spec, after)) => (parse_leef_delimiter(spec)?, after),
+            None => ('\t', rest),
+        },
+        "1.0" => ('\t', rest),
+        _ => return Err(SyslogError::InvalidPayload("unsupported LEEF version")),
     };
-
     let mut attributes = BTreeMap::new();
     for pair in attrs_str.split(delimiter) {
         if attributes.len() >= MAX_KV_PAIRS {
             break;
         }
-        let pair = pair.trim();
-        if pair.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = pair.split_once('=') {
+        if let Some((k, v)) = pair.trim().split_once('=') {
             let k = k.trim();
             if !k.is_empty() {
                 attributes.insert(k.to_owned(), v.trim().to_owned());
             }
         }
     }
-
     Ok(LeefPayload {
         version: version.to_owned(),
         vendor: vendor.to_owned(),
@@ -818,7 +687,6 @@ fn parse_leef_delimiter(spec: &str) -> Result<char, SyslogError> {
     let first = chars
         .next()
         .ok_or(SyslogError::InvalidPayload("empty LEEF delimiter"))?;
-    // A single-character delimiter spec (including literal `x`/`X`) is literal.
     if chars.next().is_none() {
         return Ok(first);
     }
@@ -838,36 +706,35 @@ fn parse_leef_delimiter(spec: &str) -> Result<char, SyslogError> {
     ))
 }
 
+fn valid_kv_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// Parses generic `key=value` and `key="quoted value"` pairs from a syslog body.
 #[must_use]
 pub fn parse_kv_pairs(input: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let mut rest = input.trim();
+    let (mut out, mut rest) = (BTreeMap::new(), input.trim());
     while !rest.is_empty() && out.len() < MAX_KV_PAIRS {
         rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
-        if rest.is_empty() {
-            break;
-        }
-        let Some(eq) = rest.find('=') else {
+        let Some(eq) = rest.find('=') else { break };
+        let Some(candidate) = rest.get(..eq) else {
             break;
         };
-        let Some(candidate_key) = rest.get(..eq) else {
-            break;
-        };
-        // If there was non-kv preamble words before the key, take the last token.
-        let key = candidate_key
+        let key = candidate
             .rsplit(|c: char| c.is_ascii_whitespace() || c == ',')
             .next()
             .unwrap_or("");
         let after_eq = rest.get(eq + 1..).unwrap_or("");
         let (val, next_rest) = if let Some(after_q) = after_eq.strip_prefix('"') {
-            if let Some(end_q) = after_q.find('"') {
-                (
+            match after_q.find('"') {
+                Some(end_q) => (
                     after_q.get(..end_q).unwrap_or("").to_owned(),
                     after_q.get(end_q + 1..).unwrap_or(""),
-                )
-            } else {
-                (after_q.to_owned(), "")
+                ),
+                None => (after_q.to_owned(), ""),
             }
         } else {
             let end = after_eq
@@ -878,11 +745,7 @@ pub fn parse_kv_pairs(input: &str) -> BTreeMap<String, String> {
                 after_eq.get(end..).unwrap_or(""),
             )
         };
-        if !key.is_empty()
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        {
+        if valid_kv_key(key) {
             out.insert(key.to_owned(), val);
         }
         rest = next_rest;
@@ -890,14 +753,7 @@ pub fn parse_kv_pairs(input: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// Normalises a parsed inbound syslog message (CEF, LEEF, or `key=value`) into
-/// a validated canonical [`Event`] (`network.host.decision`, `SourceKind::ThirdParty`).
-///
-/// # Errors
-///
-/// [`SyslogError::InsufficientNetworkFields`] if the message carries no
-/// parseable network endpoint, or [`SyslogError::SchemaValidation`] if the
-/// resulting event fails canonical validation.
+/// Normalises a parsed inbound syslog message into a validated canonical [`Event`].
 pub fn normalize_network_event(
     msg: &SyslogMessage,
     envelope: &Envelope,
@@ -912,16 +768,7 @@ pub fn normalize_network_event(
     )
 }
 
-/// Normalises a parsed inbound syslog message into a validated canonical
-/// [`Event`] (`network.host.decision`, `SourceKind::ThirdParty`), trying any
-/// matching per-source parser profile in `profiles` before falling back to
-/// built-in CEF, LEEF, and `key=value` extraction (#207).
-///
-/// # Errors
-///
-/// [`SyslogError::InsufficientNetworkFields`] if the message carries no
-/// parseable network endpoint, or [`SyslogError::SchemaValidation`] if the
-/// resulting event fails canonical validation.
+/// Normalises a parsed inbound syslog message using per-source parser profiles before built-in extractors (#207).
 pub fn normalize_network_event_with_profiles(
     msg: &SyslogMessage,
     peer_ip: Option<IpAddr>,
@@ -935,20 +782,18 @@ pub fn normalize_network_event_with_profiles(
             .or_else(|| extracted.get("policy"))
             .map(String::as_str)
             .or(Some(profile_name));
-        let desc = format!("Inbound syslog event ({profile_name})");
         return normalize_network_fields(
             msg,
             "syslog",
             rule_name,
-            desc,
+            format!("Inbound syslog event ({profile_name})"),
             &extracted,
             None,
             envelope,
             received_at,
         );
     }
-
-    let (format_tag, rule_name, description_raw, fields, payload_sev) = match &msg.payload {
+    let (format_tag, rule_name, desc, fields, payload_sev) = match &msg.payload {
         SyslogPayload::Cef(c) => (
             "cef",
             (!c.name.is_empty()).then_some(c.name.as_str()),
@@ -982,12 +827,11 @@ pub fn normalize_network_event_with_profiles(
         ),
         SyslogPayload::Text(_) => return Err(SyslogError::InsufficientNetworkFields),
     };
-
     normalize_network_fields(
         msg,
         format_tag,
         rule_name,
-        description_raw,
+        desc,
         fields,
         payload_sev,
         envelope,
@@ -1014,7 +858,7 @@ fn normalize_network_fields(
     )
     .and_then(|s| IpAddress::from_str(s).ok());
     let src_port = lookup_first(fields, &["spt", "srcPort", "srcport", "src_port", "sport"])
-        .and_then(|s| s.parse::<u16>().ok());
+        .and_then(|s| s.parse().ok());
     let dst_port = lookup_first(
         fields,
         &[
@@ -1026,7 +870,7 @@ fn normalize_network_fields(
             "remote_port",
         ],
     )
-    .and_then(|s| s.parse::<u16>().ok());
+    .and_then(|s| s.parse().ok());
     let protocol = lookup_first(fields, &["proto", "protocol"]).and_then(parse_ip_protocol);
     let direction =
         lookup_first(fields, &["deviceDirection", "direction", "dir"]).and_then(parse_direction);
@@ -1034,28 +878,21 @@ fn normalize_network_fields(
         .and_then(|s| DnsName::from_str(s).ok());
     let url =
         lookup_first(fields, &["request", "url"]).and_then(|s| LongText::new(s.to_owned()).ok());
-
     if src_ip.is_none() && dst_ip.is_none() && remote_hostname.is_none() {
         return Err(SyslogError::InsufficientNetworkFields);
     }
 
-    let action_str =
-        lookup_first(fields, &["act", "action", "disposition", "verdict"]).unwrap_or("info");
-    let (outcome, mode) = map_network_outcome(action_str);
-
+    let (outcome, mode) = map_network_outcome(
+        lookup_first(fields, &["act", "action", "disposition", "verdict"]).unwrap_or("info"),
+    );
     let severity = payload_sev
         .or_else(|| map_syslog_severity(msg.severity, outcome))
         .ok_or_else(|| SyslogError::SchemaValidation("invalid severity".to_owned()))?;
-
-    // `Network` defines `local_*` as the device's endpoint and `remote_*` as
-    // the peer. For inbound traffic, the source is the remote peer and the
-    // destination is the local device.
     let (local_ip, local_port, remote_ip, remote_port) = if direction == Some(Direction::Inbound) {
         (dst_ip, dst_port, src_ip, src_port)
     } else {
         (src_ip, src_port, dst_ip, dst_port)
     };
-
     let network = Network {
         direction,
         protocol,
@@ -1070,20 +907,13 @@ fn normalize_network_fields(
         url,
         unc: None,
     };
-
     let format =
         Token::from_str(format_tag).map_err(|e| SyslogError::SchemaValidation(e.to_string()))?;
     let action =
         Token::from_str("connect").map_err(|e| SyslogError::SchemaValidation(e.to_string()))?;
-    let desc_clamped: String = description_raw.chars().take(512).collect();
-    let description =
-        Description::new(desc_clamped).map_err(|e| SyslogError::SchemaValidation(e.to_string()))?;
-    let channel = msg
-        .app_name
-        .as_deref()
-        .and_then(|s| Name::new(s.chars().take(256).collect::<String>()).ok());
-    let rule_name = rule_name.and_then(|s| Name::new(s.chars().take(256).collect::<String>()).ok());
-
+    let description = Description::new(description_raw.chars().take(512).collect::<String>())
+        .map_err(|e| SyslogError::SchemaValidation(e.to_string()))?;
+    let clamp_name = |s: &str| Name::new(s.chars().take(256).collect::<String>()).ok();
     let event = Event {
         schema_version: CURRENT,
         event_id: envelope.event_id,
@@ -1109,10 +939,10 @@ fn normalize_network_fields(
             kind: SourceKind::ThirdParty,
             event_id: None,
             record_id: None,
-            channel,
+            channel: msg.app_name.as_deref().and_then(clamp_name),
             activity_id: None,
             format: Some(format),
-            rule_name,
+            rule_name: rule_name.and_then(clamp_name),
         }),
         process: None,
         file: None,
@@ -1136,41 +966,35 @@ fn normalize_network_fields(
         time_source: None,
         local_ts: None,
     };
-
     event.validate().map_err(|errs| {
-        let joined = errs
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("; ");
-        SyslogError::SchemaValidation(joined)
+        SyslogError::SchemaValidation(
+            errs.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
     })?;
     Ok(event)
 }
 
 fn lookup_first<'a>(map: &'a BTreeMap<String, String>, keys: &[&str]) -> Option<&'a str> {
-    for &key in keys {
-        if let Some(v) = map.get(key)
-            && !v.is_empty()
-            && v != "-"
-        {
-            return Some(v.as_str());
-        }
-    }
-    None
+    keys.iter().find_map(|&k| {
+        map.get(k)
+            .filter(|v| !v.is_empty() && v.as_str() != "-")
+            .map(String::as_str)
+    })
 }
 
 fn parse_ip_protocol(raw: &str) -> Option<u8> {
-    if let Ok(n) = raw.parse::<u8>() {
-        return Some(n);
-    }
-    match raw.to_ascii_lowercase().as_str() {
-        "icmp" => Some(1),
-        "tcp" => Some(6),
-        "udp" => Some(17),
-        "icmpv6" | "ipv6-icmp" => Some(58),
-        _ => None,
-    }
+    raw.parse()
+        .ok()
+        .or_else(|| match raw.to_ascii_lowercase().as_str() {
+            "icmp" => Some(1),
+            "tcp" => Some(6),
+            "udp" => Some(17),
+            "icmpv6" | "ipv6-icmp" => Some(58),
+            _ => None,
+        })
 }
 
 fn parse_direction(raw: &str) -> Option<Direction> {
@@ -1200,28 +1024,22 @@ fn parse_cef_severity(raw: &str) -> Option<Severity> {
     if let Ok(n) = raw.parse::<u8>() {
         return Severity::new(n.min(10));
     }
-    let mapped = match raw.to_ascii_lowercase().as_str() {
+    Severity::new(match raw.to_ascii_lowercase().as_str() {
         "low" => 3,
         "medium" => 5,
         "high" => 7,
         "very-high" | "critical" => 9,
         _ => return None,
-    };
-    Severity::new(mapped)
+    })
 }
 
-/// Parses an IBM LEEF `sev` attribute (integer on the 1..=10 scale).
 fn parse_leef_severity(raw: &str) -> Option<Severity> {
     let n: u8 = raw.trim().parse().ok()?;
-    if (1..=10).contains(&n) {
-        Severity::new(n)
-    } else {
-        None
-    }
+    (1..=10).contains(&n).then(|| Severity::new(n)).flatten()
 }
 
 fn map_syslog_severity(syslog_sev: u8, outcome: Outcome) -> Option<Severity> {
-    let val = match syslog_sev {
+    let v = match syslog_sev {
         0 => 10,
         1 => 9,
         2 => 8,
@@ -1231,17 +1049,12 @@ fn map_syslog_severity(syslog_sev: u8, outcome: Outcome) -> Option<Severity> {
         6 => 2,
         _ => 1,
     };
-    let val = if outcome == Outcome::Blocked && val < 5 {
+    Severity::new(if outcome == Outcome::Blocked && v < 5 {
         6
     } else {
-        val
-    };
-    Severity::new(val)
+        v
+    })
 }
-
-// ---------------------------------------------------------------------------
-// Listener guardrails: CIDR allowlist & per-source token-bucket rate limiter
-// ---------------------------------------------------------------------------
 
 /// An IPv4 or IPv6 CIDR prefix (for example `10.0.0.0/8` or `2001:db8::/32`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1264,43 +1077,36 @@ pub enum CidrPrefix {
 
 impl CidrPrefix {
     /// Parses `<addr>/<prefix_len>` (or a bare IP address as `/32` or `/128`).
-    ///
-    /// # Errors
-    ///
-    /// Returns a static reason if the address or prefix length is invalid.
     pub fn parse(raw: &str) -> Result<Self, &'static str> {
         let trimmed = raw.trim();
-        let (addr_str, len_opt) = match trimmed.split_once('/') {
-            Some((a, l)) => (a, Some(l)),
-            None => (trimmed, None),
-        };
-        let ip: IpAddr = addr_str.parse().map_err(|_| "invalid IP address")?;
-        match ip {
+        let (addr_str, len_opt) = trimmed
+            .split_once('/')
+            .map_or((trimmed, None), |(a, l)| (a, Some(l)));
+        match addr_str
+            .parse::<IpAddr>()
+            .map_err(|_| "invalid IP address")?
+        {
             IpAddr::V4(v4) => {
-                let prefix_len = match len_opt {
-                    Some(l) => l.parse::<u8>().map_err(|_| "invalid IPv4 prefix length")?,
-                    None => 32,
-                };
+                let prefix_len = len_opt.map_or(Ok(32), |l| {
+                    l.parse::<u8>().map_err(|_| "invalid IPv4 prefix length")
+                })?;
                 if prefix_len > 32 {
                     return Err("IPv4 prefix length exceeds 32");
                 }
-                let mask = v4_mask(prefix_len);
                 Ok(Self::V4 {
-                    network: Ipv4Addr::from(u32::from(v4) & mask),
+                    network: Ipv4Addr::from(u32::from(v4) & v4_mask(prefix_len)),
                     prefix_len,
                 })
             }
             IpAddr::V6(v6) => {
-                let prefix_len = match len_opt {
-                    Some(l) => l.parse::<u8>().map_err(|_| "invalid IPv6 prefix length")?,
-                    None => 128,
-                };
+                let prefix_len = len_opt.map_or(Ok(128), |l| {
+                    l.parse::<u8>().map_err(|_| "invalid IPv6 prefix length")
+                })?;
                 if prefix_len > 128 {
                     return Err("IPv6 prefix length exceeds 128");
                 }
-                let mask = v6_mask(prefix_len);
                 Ok(Self::V6 {
-                    network: Ipv6Addr::from(u128::from(v6) & mask),
+                    network: Ipv6Addr::from(u128::from(v6) & v6_mask(prefix_len)),
                     prefix_len,
                 })
             }
@@ -1308,9 +1114,6 @@ impl CidrPrefix {
     }
 
     /// Whether `ip` falls within this CIDR prefix.
-    ///
-    /// Out-of-range prefix lengths (`> 32` for IPv4 or `> 128` for IPv6)
-    /// defensively return `false` without panicking.
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (*self, ip) {
@@ -1321,8 +1124,8 @@ impl CidrPrefix {
                 },
                 IpAddr::V4(v4),
             ) if prefix_len <= 32 => {
-                let mask = v4_mask(prefix_len);
-                (u32::from(v4) & mask) == (u32::from(network) & mask)
+                let m = v4_mask(prefix_len);
+                (u32::from(v4) & m) == (u32::from(network) & m)
             }
             (
                 Self::V6 {
@@ -1331,37 +1134,34 @@ impl CidrPrefix {
                 },
                 IpAddr::V6(v6),
             ) if prefix_len <= 128 => {
-                let mask = v6_mask(prefix_len);
-                (u128::from(v6) & mask) == (u128::from(network) & mask)
+                let m = v6_mask(prefix_len);
+                (u128::from(v6) & m) == (u128::from(network) & m)
             }
             _ => false,
         }
     }
 }
 
-const fn v4_mask(prefix_len: u8) -> u32 {
-    if prefix_len == 0 {
+const fn v4_mask(n: u8) -> u32 {
+    if n == 0 {
         0
-    } else if prefix_len >= 32 {
+    } else if n >= 32 {
         u32::MAX
     } else {
-        u32::MAX << (32 - prefix_len)
+        u32::MAX << (32 - n)
     }
 }
-
-const fn v6_mask(prefix_len: u8) -> u128 {
-    if prefix_len == 0 {
+const fn v6_mask(n: u8) -> u128 {
+    if n == 0 {
         0
-    } else if prefix_len >= 128 {
+    } else if n >= 128 {
         u128::MAX
     } else {
-        u128::MAX << (128 - prefix_len)
+        u128::MAX << (128 - n)
     }
 }
 
 /// Allowed-sources CIDR list for inbound syslog listeners (#207).
-///
-/// An empty allowlist fails closed (denies all sources).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CidrAllowlist {
     prefixes: Vec<CidrPrefix>,
@@ -1369,38 +1169,27 @@ pub struct CidrAllowlist {
 
 impl CidrAllowlist {
     /// Builds an allowlist from CIDR strings.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first invalid CIDR error.
-    pub fn from_strs<I, S>(iter: I) -> Result<Self, &'static str>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut prefixes = Vec::new();
-        for item in iter {
-            prefixes.push(CidrPrefix::parse(item.as_ref())?);
-        }
-        Ok(Self { prefixes })
+    pub fn from_strs<I: IntoIterator<Item = S>, S: AsRef<str>>(
+        iter: I,
+    ) -> Result<Self, &'static str> {
+        Ok(Self {
+            prefixes: iter
+                .into_iter()
+                .map(|i| CidrPrefix::parse(i.as_ref()))
+                .collect::<Result<_, _>>()?,
+        })
     }
-
     /// Whether `ip` matches any configured CIDR prefix.
     #[must_use]
     pub fn is_allowed(&self, ip: IpAddr) -> bool {
         self.prefixes.iter().any(|p| p.contains(ip))
     }
-
     /// Whether the allowlist has no CIDR entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.prefixes.is_empty()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Configurable per-source parser profiles (regex named captures & key=value)
-// ---------------------------------------------------------------------------
 
 /// Why a per-source syslog parser profile could not be compiled (#207).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1417,44 +1206,32 @@ pub enum SourceParserError {
     InvalidSeparator,
 }
 
-impl fmt::Display for SourceParserError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooManyProfiles => {
-                write!(f, "at most {MAX_PARSER_PROFILES} parser profiles allowed")
-            }
-            Self::EmptyName => f.write_str("parser profile name must not be empty"),
-            Self::PatternTooLong => write!(
-                f,
-                "parser regex pattern exceeds {MAX_REGEX_PATTERN_BYTES} bytes"
-            ),
-            Self::InvalidPattern(msg) => write!(f, "invalid parser regex pattern: {msg}"),
-            Self::InvalidSeparator => f.write_str("invalid key-value delimiter or separator"),
-        }
-    }
-}
-
-impl std::error::Error for SourceParserError {}
+crate::impl_display_error!(SourceParserError, |s, f| match s {
+    Self::TooManyProfiles => write!(f, "at most {MAX_PARSER_PROFILES} parser profiles allowed"),
+    Self::EmptyName => f.write_str("parser profile name must not be empty"),
+    Self::PatternTooLong => write!(
+        f,
+        "parser regex pattern exceeds {MAX_REGEX_PATTERN_BYTES} bytes"
+    ),
+    Self::InvalidPattern(m) => write!(f, "invalid parser regex pattern: {m}"),
+    Self::InvalidSeparator => f.write_str("invalid key-value delimiter or separator"),
+});
 
 /// How a per-source syslog parser extracts network fields from `raw_message` (#207).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceParserKind {
-    /// Linear-time regular expression with named capture groups (for example
-    /// `(?<src>[0-9.]+)`). Optional `field_map` renames capture group names to
-    /// canonical keys (`src`, `dst`, `spt`, `dpt`, `proto`, `act`, `direction`,
-    /// `dhost`, `rule`).
+    /// Linear-time regular expression with named capture groups.
     Regex {
         /// Regular expression pattern (bounded to [`MAX_REGEX_PATTERN_BYTES`]).
         pattern: String,
         /// Optional capture-group name to canonical field key remapping.
         field_map: BTreeMap<String, String>,
     },
-    /// Delimited `key<sep>value` extraction with configurable pair delimiter,
-    /// key/value separator, and optional field-name remapping.
+    /// Delimited `key<sep>value` extraction with configurable pair delimiter and separator.
     KeyValue {
-        /// Character separating pairs (for example `' '`, `','`, `';'`, `'|'`, `'\t'`).
+        /// Character separating pairs.
         delimiter: char,
-        /// Character separating key from value (for example `'='` or `':'`).
+        /// Character separating key from value.
         kv_separator: char,
         /// Optional source key to canonical field key remapping.
         field_map: BTreeMap<String, String>,
@@ -1501,31 +1278,17 @@ struct CompiledProfile {
 
 impl CompiledProfile {
     fn matches(&self, peer_ip: Option<IpAddr>, msg: &SyslogMessage) -> bool {
-        if !self.source_cidrs.is_empty()
-            && !peer_ip.is_some_and(|ip| self.source_cidrs.is_allowed(ip))
-        {
-            return false;
-        }
-        if let Some(expected_app) = &self.app_name
-            && !msg
-                .app_name
-                .as_deref()
-                .is_some_and(|a| a.eq_ignore_ascii_case(expected_app))
-        {
-            return false;
-        }
-        if let Some(expected_host) = &self.hostname
-            && !msg
-                .hostname
-                .as_deref()
-                .is_some_and(|h| h.eq_ignore_ascii_case(expected_host))
-        {
-            return false;
-        }
-        true
+        let eq_opt = |exp: &Option<String>, got: &Option<String>| {
+            exp.as_deref()
+                .is_none_or(|e| got.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(e)))
+        };
+        (self.source_cidrs.is_empty() || peer_ip.is_some_and(|ip| self.source_cidrs.is_allowed(ip)))
+            && eq_opt(&self.app_name, &msg.app_name)
+            && eq_opt(&self.hostname, &msg.hostname)
     }
 
     fn extract(&self, raw_message: &str) -> Option<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
         match &self.parser {
             CompiledParser::Regex {
                 regex,
@@ -1537,44 +1300,37 @@ impl CompiledProfile {
                 if !caps.is_match() {
                     return None;
                 }
-                let mut out = BTreeMap::new();
-                for (group_idx, name) in capture_names {
+                for (idx, name) in capture_names {
                     if out.len() >= MAX_KV_PAIRS {
                         break;
                     }
-                    if let Some(span) = caps.get_group(*group_idx)
-                        && let Some(val) = raw_message.get(span.start..span.end)
+                    if let Some(span) = caps.get_group(*idx)
+                        && let Some(v) = raw_message.get(span.start..span.end)
                     {
-                        let trimmed = val.trim();
-                        if !trimmed.is_empty() {
-                            let target =
-                                field_map.get(name).cloned().unwrap_or_else(|| name.clone());
-                            out.insert(target, trimmed.to_owned());
+                        let t = v.trim();
+                        if !t.is_empty() {
+                            out.insert(
+                                field_map.get(name).cloned().unwrap_or_else(|| name.clone()),
+                                t.to_owned(),
+                            );
                         }
                     }
                 }
-                (!out.is_empty()).then_some(out)
             }
             CompiledParser::KeyValue {
                 delimiter,
                 kv_separator,
                 field_map,
             } => {
-                let raw_pairs = parse_delimited_kv_pairs(raw_message, *delimiter, *kv_separator);
-                if raw_pairs.is_empty() {
-                    return None;
-                }
-                let mut out = BTreeMap::new();
-                for (k, v) in raw_pairs {
+                for (k, v) in parse_delimited_kv_pairs(raw_message, *delimiter, *kv_separator) {
                     if out.len() >= MAX_KV_PAIRS {
                         break;
                     }
-                    let target = field_map.get(&k).cloned().unwrap_or(k);
-                    out.insert(target, v);
+                    out.insert(field_map.get(&k).cloned().unwrap_or(k), v);
                 }
-                (!out.is_empty()).then_some(out)
             }
         }
+        (!out.is_empty()).then_some(out)
     }
 }
 
@@ -1595,11 +1351,6 @@ impl fmt::Debug for SourceParserRegistry {
 
 impl SourceParserRegistry {
     /// Compiles a bounded ordered list of per-source parser profiles.
-    ///
-    /// # Errors
-    ///
-    /// [`SourceParserError`] if the profile count, pattern length, syntax, or
-    /// memory budget is exceeded.
     pub fn compile(profiles: &[SourceParserProfile]) -> Result<Self, SourceParserError> {
         if profiles.len() > MAX_PARSER_PROFILES {
             return Err(SourceParserError::TooManyProfiles);
@@ -1628,11 +1379,11 @@ impl SourceParserRegistry {
                         )
                         .build(pattern)
                         .map_err(|e| SourceParserError::InvalidPattern(e.to_string()))?;
-                    let capture_names: Vec<(usize, String)> = regex
+                    let capture_names: Vec<_> = regex
                         .group_info()
                         .pattern_names(regex_automata::PatternID::ZERO)
                         .enumerate()
-                        .filter_map(|(idx, name)| name.map(|n| (idx, n.to_owned())))
+                        .filter_map(|(i, n)| n.map(|s| (i, s.to_owned())))
                         .collect();
                     if capture_names.is_empty() {
                         return Err(SourceParserError::InvalidPattern(
@@ -1653,7 +1404,7 @@ impl SourceParserRegistry {
                     if *delimiter == *kv_separator
                         || *delimiter == '"'
                         || *kv_separator == '"'
-                        || delimiter.is_control() && *delimiter != '\t'
+                        || (delimiter.is_control() && *delimiter != '\t')
                         || kv_separator.is_control()
                     {
                         return Err(SourceParserError::InvalidSeparator);
@@ -1681,13 +1432,11 @@ impl SourceParserRegistry {
     pub fn len(&self) -> usize {
         self.profiles.len()
     }
-
     /// Whether no profiles are configured.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.profiles.is_empty()
     }
-
     /// Applies the first matching profile to `msg` and returns `(profile_name, fields)`.
     #[must_use]
     pub fn extract(
@@ -1695,15 +1444,10 @@ impl SourceParserRegistry {
         peer_ip: Option<IpAddr>,
         msg: &SyslogMessage,
     ) -> Option<(&str, BTreeMap<String, String>)> {
-        for profile in &self.profiles {
-            if !profile.matches(peer_ip, msg) {
-                continue;
-            }
-            if let Some(fields) = profile.extract(&msg.raw_message) {
-                return Some((profile.name.as_str(), fields));
-            }
-        }
-        None
+        self.profiles
+            .iter()
+            .filter(|p| p.matches(peer_ip, msg))
+            .find_map(|p| p.extract(&msg.raw_message).map(|f| (p.name.as_str(), f)))
     }
 }
 
@@ -1714,28 +1458,20 @@ pub fn parse_delimited_kv_pairs(
     delimiter: char,
     kv_separator: char,
 ) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let mut token = String::new();
-    let mut in_quotes = false;
-    let mut push_token = |raw_tok: &str| {
+    let (mut out, mut token, mut in_quotes) = (BTreeMap::new(), String::new(), false);
+    let mut push = |raw_tok: &str| {
         if out.len() >= MAX_KV_PAIRS {
             return;
         }
-        let trimmed = raw_tok.trim();
-        let Some((k, v)) = trimmed.split_once(kv_separator) else {
+        let Some((k, v)) = raw_tok.trim().split_once(kv_separator) else {
             return;
         };
-        let key = k.trim();
-        let val = v.trim();
+        let (key, val) = (k.trim(), v.trim());
         let unquoted = val
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .unwrap_or(val);
-        if !key.is_empty()
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        {
+        if valid_kv_key(key) {
             out.insert(key.to_owned(), unquoted.to_owned());
         }
     };
@@ -1744,20 +1480,18 @@ pub fn parse_delimited_kv_pairs(
             in_quotes = !in_quotes;
             token.push(ch);
         } else if !in_quotes && ch == delimiter {
-            push_token(&token);
+            push(&token);
             token.clear();
         } else {
             token.push(ch);
         }
     }
     if !token.is_empty() {
-        push_token(&token);
+        push(&token);
     }
     out
 }
 
-/// Fixed-point token scale: `1_000_000` micro-tokens equal 1 whole token, so
-/// fractional refill credit is preserved losslessly across calls.
 const MICRO_TOKEN_SCALE: u128 = 1_000_000;
 
 #[derive(Debug)]
@@ -1776,8 +1510,7 @@ pub struct SourceRateLimiter {
 }
 
 impl SourceRateLimiter {
-    /// Creates a rate limiter allowing `rate_per_sec` messages per second per
-    /// source IP (with a 1-second burst capacity).
+    /// Creates a rate limiter allowing `rate_per_sec` messages per second per source IP (with a 1-second burst capacity).
     #[must_use]
     pub const fn new(rate_per_sec: u32) -> Self {
         let r = rate_per_sec as u64;
@@ -1788,26 +1521,24 @@ impl SourceRateLimiter {
             dropped: 0,
         }
     }
-
     /// Total messages dropped by rate limiting.
     #[must_use]
     pub const fn dropped(&self) -> u64 {
         self.dropped
     }
-
     fn capacity_micro_tokens(&self) -> u128 {
         u128::from(self.burst).saturating_mul(MICRO_TOKEN_SCALE)
     }
-
-    fn refilled_micro_tokens(&self, bucket: &Bucket, now_micros: u64) -> u128 {
-        let cap = self.capacity_micro_tokens();
-        let elapsed = u128::from(now_micros.saturating_sub(bucket.last_micros));
-        let added = elapsed.saturating_mul(u128::from(self.rate_per_sec));
-        bucket.micro_tokens.saturating_add(added).min(cap)
+    fn refilled_micro_tokens(&self, b: &Bucket, now: u64) -> u128 {
+        b.micro_tokens
+            .saturating_add(
+                u128::from(now.saturating_sub(b.last_micros))
+                    .saturating_mul(u128::from(self.rate_per_sec)),
+            )
+            .min(self.capacity_micro_tokens())
     }
 
-    /// Returns `true` if `source` is permitted to send a message at monotonic
-    /// time `now_micros`.
+    /// Returns `true` if `source` is permitted to send a message at monotonic time `now_micros`.
     pub fn allow(&mut self, source: IpAddr, now_micros: u64) -> bool {
         if self.rate_per_sec == 0 {
             self.dropped = self.dropped.saturating_add(1);
@@ -1815,33 +1546,33 @@ impl SourceRateLimiter {
         }
         let cap = self.capacity_micro_tokens();
         if !self.buckets.contains_key(&source) && self.buckets.len() >= MAX_RATE_SOURCES {
-            // Only evict a bucket that has fully refilled to `burst`, so we
-            // never clear an active rate quota early. If every slot carries an
-            // active quota, reject untracked sources fail-closed.
-            let full_oldest = self
+            if let Some(evict) = self
                 .buckets
                 .iter()
                 .filter(|(_, b)| self.refilled_micro_tokens(b, now_micros) >= cap)
                 .min_by_key(|(_, b)| b.last_micros)
-                .map(|(ip, _)| *ip);
-            if let Some(evict_ip) = full_oldest {
-                self.buckets.remove(&evict_ip);
+                .map(|(ip, _)| *ip)
+            {
+                self.buckets.remove(&evict);
             } else {
                 self.dropped = self.dropped.saturating_add(1);
                 return false;
             }
         }
         let rate = u128::from(self.rate_per_sec);
-        let bucket = self.buckets.entry(source).or_insert(Bucket {
+        let b = self.buckets.entry(source).or_insert(Bucket {
             micro_tokens: cap,
             last_micros: now_micros,
         });
-        let elapsed = u128::from(now_micros.saturating_sub(bucket.last_micros));
-        let added = elapsed.saturating_mul(rate);
-        bucket.micro_tokens = bucket.micro_tokens.saturating_add(added).min(cap);
-        bucket.last_micros = now_micros;
-        if bucket.micro_tokens >= MICRO_TOKEN_SCALE {
-            bucket.micro_tokens -= MICRO_TOKEN_SCALE;
+        b.micro_tokens = b
+            .micro_tokens
+            .saturating_add(
+                u128::from(now_micros.saturating_sub(b.last_micros)).saturating_mul(rate),
+            )
+            .min(cap);
+        b.last_micros = now_micros;
+        if b.micro_tokens >= MICRO_TOKEN_SCALE {
+            b.micro_tokens -= MICRO_TOKEN_SCALE;
             true
         } else {
             self.dropped = self.dropped.saturating_add(1);
@@ -1852,20 +1583,19 @@ impl SourceRateLimiter {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing)]
     use super::*;
     use crate::events::{Host, HostId, Labels, TenantId, Uuid7};
 
     fn ts() -> Timestamp {
         Timestamp::parse_utc("2026-11-30T12:00:00Z").unwrap()
     }
-
     fn uuid(n: u8) -> Uuid7 {
         let mut b = [n; 16];
         b[6] = 0x70 | (n & 0x0f);
         b[8] = 0x80 | (n & 0x3f);
         Uuid7::from_bytes(b).unwrap()
     }
-
     fn test_envelope() -> Envelope {
         Envelope {
             event_id: uuid(1),
@@ -1890,415 +1620,403 @@ mod tests {
             labels: Labels::default(),
         }
     }
+    fn profile(name: &str, kind: SourceParserKind) -> SourceParserProfile {
+        SourceParserProfile {
+            name: name.to_owned(),
+            source_cidrs: CidrAllowlist::default(),
+            app_name: None,
+            hostname: None,
+            kind,
+        }
+    }
 
     #[test]
     fn parses_rfc5424_cef_and_normalizes_to_valid_canonical_event() {
         let line = b"<134>1 2026-11-30T11:55:00Z fw-edge-01 netwall 421 - [meta@32473 env=\"prod\"] CEF:0|Acme|EdgeWall|2.4|FW-100|Outbound\\|Block|7|src=10.1.2.3 spt=54321 dst=198.51.100.7 dpt=443 proto=TCP act=block deviceDirection=1 dhost=bad.example.test msg=blocked\\=rule\n";
-        let parsed = parse_syslog(line, ts()).unwrap();
-        assert_eq!(parsed.format, SyslogFormat::Rfc5424);
-        assert_eq!(parsed.facility, 16);
-        assert_eq!(parsed.severity, 6);
-        assert_eq!(parsed.hostname.as_deref(), Some("fw-edge-01"));
-        assert_eq!(parsed.app_name.as_deref(), Some("netwall"));
-        assert_eq!(parsed.structured_data.len(), 1);
+        let p = parse_syslog(line, ts()).unwrap();
         assert_eq!(
-            parsed
-                .structured_data
-                .first()
-                .unwrap()
-                .params
-                .get("env")
-                .map(String::as_str),
+            (
+                p.format,
+                p.facility,
+                p.severity,
+                p.hostname.as_deref(),
+                p.app_name.as_deref(),
+                p.structured_data.len()
+            ),
+            (
+                SyslogFormat::Rfc5424,
+                16,
+                6,
+                Some("fw-edge-01"),
+                Some("netwall"),
+                1
+            )
+        );
+        assert_eq!(
+            p.structured_data[0].params.get("env").map(String::as_str),
             Some("prod")
         );
-
-        let SyslogPayload::Cef(ref cef) = parsed.payload else {
-            panic!("expected CEF payload");
+        let SyslogPayload::Cef(ref cef) = p.payload else {
+            panic!("expected CEF payload")
         };
-        assert_eq!(cef.name, "Outbound|Block");
         assert_eq!(
-            cef.extensions.get("msg").map(String::as_str),
-            Some("blocked=rule")
+            (
+                cef.name.as_str(),
+                cef.extensions.get("msg").map(String::as_str)
+            ),
+            ("Outbound|Block", Some("blocked=rule"))
         );
-
-        let event = normalize_network_event(&parsed, &test_envelope(), ts()).unwrap();
-        assert_eq!(event.event_type, EventType::NetworkHostDecision);
-        assert_eq!(event.outcome, Outcome::Blocked);
-        assert_eq!(event.severity.get(), 7);
+        let ev = normalize_network_event(&p, &test_envelope(), ts()).unwrap();
         assert_eq!(
-            event
-                .source
-                .as_ref()
-                .and_then(|s| s.format.as_ref().map(Token::as_str)),
-            Some("cef")
+            (
+                ev.event_type,
+                ev.outcome,
+                ev.severity.get(),
+                ev.source
+                    .as_ref()
+                    .and_then(|s| s.format.as_ref().map(Token::as_str))
+            ),
+            (
+                EventType::NetworkHostDecision,
+                Outcome::Blocked,
+                7,
+                Some("cef")
+            )
         );
-        let net = event.network.as_ref().unwrap();
-        assert_eq!(net.direction, Some(Direction::Outbound));
-        assert_eq!(net.protocol, Some(6));
-        assert_eq!(net.local_port, Some(54321));
-        assert_eq!(net.remote_port, Some(443));
+        let net = ev.network.as_ref().unwrap();
         assert_eq!(
-            net.remote_hostname.as_ref().map(DnsName::as_str),
-            Some("bad.example.test")
+            (
+                net.direction,
+                net.protocol,
+                net.local_port,
+                net.remote_port,
+                net.remote_hostname.as_ref().map(DnsName::as_str)
+            ),
+            (
+                Some(Direction::Outbound),
+                Some(6),
+                Some(54321),
+                Some(443),
+                Some("bad.example.test")
+            )
         );
     }
 
     #[test]
-    fn parses_rfc3164_leef_2_with_custom_delimiter() {
-        let line = b"<14>Nov 30 11:59:59 border-gw fw[99]: LEEF:2.0|Acme|Gateway|1.0|DENY_CONN|^|src=192.0.2.10^dst=203.0.113.5^dstPort=22^proto=tcp^action=deny";
-        let parsed = parse_syslog(line, ts()).unwrap();
-        assert_eq!(parsed.format, SyslogFormat::Rfc3164);
-        assert_eq!(parsed.hostname.as_deref(), Some("border-gw"));
-        assert_eq!(parsed.app_name.as_deref(), Some("fw"));
-        assert_eq!(parsed.proc_id.as_deref(), Some("99"));
-
-        let event = normalize_network_event(&parsed, &test_envelope(), ts()).unwrap();
-        assert_eq!(event.outcome, Outcome::Blocked);
+    fn parses_rfc3164_leef_2_and_kv_syslog() {
+        let p = parse_syslog(b"<14>Nov 30 11:59:59 border-gw fw[99]: LEEF:2.0|Acme|Gateway|1.0|DENY_CONN|^|src=192.0.2.10^dst=203.0.113.5^dstPort=22^proto=tcp^action=deny", ts()).unwrap();
         assert_eq!(
-            event
-                .source
-                .as_ref()
-                .and_then(|s| s.format.as_ref().map(Token::as_str)),
-            Some("leef")
+            (
+                p.format,
+                p.hostname.as_deref(),
+                p.app_name.as_deref(),
+                p.proc_id.as_deref()
+            ),
+            (
+                SyslogFormat::Rfc3164,
+                Some("border-gw"),
+                Some("fw"),
+                Some("99")
+            )
         );
-        let net = event.network.as_ref().unwrap();
-        assert_eq!(net.remote_port, Some(22));
-        assert_eq!(net.protocol, Some(6));
-    }
-
-    #[test]
-    fn parses_key_value_firewall_syslog() {
-        let line = b"<134>1 2026-11-30T11:50:00+02:00 gw01 pktfilter - - - action=allow src_ip=10.0.0.5 dst_ip=198.51.100.20 dst_port=80 proto=tcp direction=outbound";
-        let parsed = parse_syslog(line, ts()).unwrap();
+        let ev = normalize_network_event(&p, &test_envelope(), ts()).unwrap();
         assert_eq!(
-            parsed.timestamp,
+            (
+                ev.outcome,
+                ev.source
+                    .as_ref()
+                    .and_then(|s| s.format.as_ref().map(Token::as_str)),
+                ev.network.as_ref().unwrap().remote_port,
+                ev.network.as_ref().unwrap().protocol
+            ),
+            (Outcome::Blocked, Some("leef"), Some(22), Some(6))
+        );
+
+        let kv = parse_syslog(b"<134>1 2026-11-30T11:50:00+02:00 gw01 pktfilter - - - action=allow src_ip=10.0.0.5 dst_ip=198.51.100.20 dst_port=80 proto=tcp direction=outbound", ts()).unwrap();
+        assert_eq!(
+            kv.timestamp,
             Some(Timestamp::parse_utc("2026-11-30T09:50:00Z").unwrap())
         );
-        let event = normalize_network_event(&parsed, &test_envelope(), ts()).unwrap();
-        assert_eq!(event.outcome, Outcome::Allowed);
-        assert_eq!(event.network.as_ref().unwrap().remote_port, Some(80));
+        let kv_ev = normalize_network_event(&kv, &test_envelope(), ts()).unwrap();
+        assert_eq!(
+            (kv_ev.outcome, kv_ev.network.as_ref().unwrap().remote_port),
+            (Outcome::Allowed, Some(80))
+        );
     }
 
     #[test]
     fn cidr_allowlist_and_rate_limiter_enforce_bounds() {
         let list = CidrAllowlist::from_strs(["10.0.0.0/8", "2001:db8::/32"]).unwrap();
-        assert!(list.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 42, 1, 9))));
-        assert!(!list.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
-        assert!(list.is_allowed("2001:db8::1".parse().unwrap()));
-        assert!(!list.is_allowed("2001:db9::1".parse().unwrap()));
+        assert!(
+            list.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 42, 1, 9)))
+                && !list.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)))
+        );
+        assert!(
+            list.is_allowed("2001:db8::1".parse().unwrap())
+                && !list.is_allowed("2001:db9::1".parse().unwrap())
+        );
+        assert!(
+            !CidrPrefix::V4 {
+                network: Ipv4Addr::new(10, 0, 0, 0),
+                prefix_len: 33
+            }
+            .contains(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+        );
+        assert!(
+            !CidrPrefix::V6 {
+                network: Ipv6Addr::LOCALHOST,
+                prefix_len: 129
+            }
+            .contains(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        );
 
-        let mut rl = SourceRateLimiter::new(2);
-        let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-        assert!(rl.allow(src, 0));
-        assert!(rl.allow(src, 100));
-        assert!(!rl.allow(src, 200));
-        assert_eq!(rl.dropped(), 1);
-        // After 1 second, tokens refill.
-        assert!(rl.allow(src, 1_000_200));
+        let (mut rl, src) = (
+            SourceRateLimiter::new(2),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        );
+        assert!(
+            rl.allow(src, 0)
+                && rl.allow(src, 100)
+                && !rl.allow(src, 200)
+                && rl.dropped() == 1
+                && rl.allow(src, 1_000_200)
+        );
+        let mut rl2 = SourceRateLimiter::new(2);
+        assert!(
+            rl2.allow(src, 0)
+                && rl2.allow(src, 0)
+                && !rl2.allow(src, 0)
+                && rl2.allow(src, 750_000)
+                && rl2.allow(src, 1_000_000)
+        );
+
+        let mut cap = SourceRateLimiter::new(1);
+        let first = IpAddr::V4(Ipv4Addr::from(0x0a00_0000_u32));
+        for i in 0..u32::try_from(MAX_RATE_SOURCES).unwrap() {
+            assert!(cap.allow(IpAddr::V4(Ipv4Addr::from(0x0a00_0000_u32 + i)), 0));
+        }
+        let extra = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        assert!(
+            !cap.allow(extra, 500_000) && !cap.allow(first, 500_000) && cap.allow(extra, 1_000_000)
+        );
     }
 
     #[test]
-    fn rfc5424_sd_validation_and_escape_preservation() {
-        // Missing structured-data field must be rejected.
-        assert!(parse_syslog(b"<14>1 - - - - - ", ts()).is_err());
-        // `-` and SD-only remain valid.
-        assert!(parse_syslog(b"<14>1 - - - - - -", ts()).is_ok());
-        let sd_only = parse_syslog(
+    fn rfc5424_sd_rfc3164_edge_cases_cef_and_leef_edges() {
+        assert!(
+            parse_syslog(b"<14>1 - - - - - ", ts()).is_err()
+                && parse_syslog(b"<14>1 - - - - - -", ts()).is_ok()
+        );
+        let sd = &parse_syslog(
             br#"<14>1 - - - - - [meta@32473 path="C:\temp" q="a\"b\\c\]"]"#,
             ts(),
         )
-        .unwrap();
-        let sd = sd_only.structured_data.first().unwrap();
-        assert_eq!(sd.params.get("path").map(String::as_str), Some(r"C:\temp"));
-        assert_eq!(sd.params.get("q").map(String::as_str), Some(r#"a"b\c]"#));
-    }
-
-    #[test]
-    fn rfc3164_ipv6_hostname_and_no_space_tag() {
-        let ipv6 = parse_syslog(b"<14>Nov 30 11:59:59 2001:db8::1 fw: hello", ts()).unwrap();
-        assert_eq!(ipv6.hostname.as_deref(), Some("2001:db8::1"));
-        assert_eq!(ipv6.app_name.as_deref(), Some("fw"));
-        assert_eq!(ipv6.raw_message, "hello");
-
-        let tight = parse_syslog(b"<14>Nov 30 11:59:59 gw fw:hello", ts()).unwrap();
-        assert_eq!(tight.hostname.as_deref(), Some("gw"));
-        assert_eq!(tight.app_name.as_deref(), Some("fw"));
-        assert_eq!(tight.raw_message, "hello");
-    }
-
-    #[test]
-    fn cef_overflow_boundary_and_inbound_direction_swap() {
-        let mut ext = String::new();
-        for idx in 0..127 {
-            ext.push_str(&format!("k{idx}=v{idx} "));
-        }
-        ext.push_str("src=192.0.2.1 msg=closed");
-        let line = format!("<14>1 - fw - - - - CEF:0|V|P|1|1|In|5|{ext}");
-        let parsed = parse_syslog(line.as_bytes(), ts()).unwrap();
-        if let SyslogPayload::Cef(c) = &parsed.payload {
+        .unwrap()
+        .structured_data[0];
+        assert_eq!(
+            (
+                sd.params.get("path").map(String::as_str),
+                sd.params.get("q").map(String::as_str)
+            ),
+            (Some(r"C:\temp"), Some(r#"a"b\c]"#))
+        );
+        for (line, host, app, msg) in [
+            (
+                &b"<14>Nov 30 11:59:59 2001:db8::1 fw: hello"[..],
+                "2001:db8::1",
+                "fw",
+                "hello",
+            ),
+            (b"<14>Nov 30 11:59:59 gw fw:hello", "gw", "fw", "hello"),
+        ] {
+            let p = parse_syslog(line, ts()).unwrap();
             assert_eq!(
-                c.extensions.get("src").map(String::as_str),
-                Some("192.0.2.1")
+                (
+                    p.hostname.as_deref(),
+                    p.app_name.as_deref(),
+                    p.raw_message.as_str()
+                ),
+                (Some(host), Some(app), msg)
             );
-            assert!(!c.extensions.contains_key("msg"));
-        } else {
-            panic!("expected CEF payload");
         }
-
-        // Inbound direction swaps src -> remote and dst -> local.
-        let inbound = parse_syslog(
-            b"<14>1 - fw - - - - CEF:0|V|P|1|1|In|5|src=198.51.100.9 spt=55555 dst=10.0.0.8 dpt=443 deviceDirection=0 act=block",
+        let mut ext: String = (0..127).map(|i| format!("k{i}=v{i} ")).collect();
+        ext.push_str("src=192.0.2.1 msg=closed");
+        let p = parse_syslog(
+            format!("<14>1 - fw - - - - CEF:0|V|P|1|1|In|5|{ext}").as_bytes(),
             ts(),
         )
         .unwrap();
-        let ev = normalize_network_event(&inbound, &test_envelope(), ts()).unwrap();
-        let net = ev.network.as_ref().unwrap();
-        assert_eq!(net.direction, Some(Direction::Inbound));
-        assert_eq!(net.local_ip, IpAddress::from_str("10.0.0.8").ok());
-        assert_eq!(net.local_port, Some(443));
-        assert_eq!(net.remote_ip, IpAddress::from_str("198.51.100.9").ok());
-        assert_eq!(net.remote_port, Some(55555));
-    }
-
-    #[test]
-    fn leef_literal_x_delimiter_sev_and_firewall_aliases_and_single_endpoint() {
-        // Literal `x` delimiter and `sev=10` override PRI 14.
-        let leef = parse_syslog(
-            b"<14>1 - fw - - - - LEEF:2.0|V|P|1|ALLOW|x|src=10.0.0.1xdst=198.51.100.2xaction=allowxsev=10",
-            ts(),
-        )
-        .unwrap();
-        let ev = normalize_network_event(&leef, &test_envelope(), ts()).unwrap();
-        assert_eq!(ev.severity.get(), 10);
-
-        // Hex `x78` delimiter also splits on `x`.
-        let leef_hex = parse_syslog(
-            b"<14>1 - fw - - - - LEEF:2.0|V|P|1|ALLOW|x78|src=10.0.0.1xaction=allow",
-            ts(),
-        )
-        .unwrap();
-        assert!(normalize_network_event(&leef_hex, &test_envelope(), ts()).is_ok());
-
-        // Raw firewall endpoint aliases (`srcip`/`dstip`/`srcport`/`dstport`).
-        let fw = parse_syslog(
-            b"<14>1 - fw - - - - action=\"accept\" srcip=10.1.1.2 dstip=198.51.100.4 srcport=12345 dstport=8443",
-            ts(),
-        )
-        .unwrap();
-        let fw_ev = normalize_network_event(&fw, &test_envelope(), ts()).unwrap();
-        let net = fw_ev.network.as_ref().unwrap();
-        assert_eq!(net.local_port, Some(12345));
-        assert_eq!(net.remote_port, Some(8443));
-
-        // Single recognized endpoint key stays structured.
-        let single = parse_syslog(b"<14>1 - gw - - - - src=192.0.2.10", ts()).unwrap();
-        assert!(normalize_network_event(&single, &test_envelope(), ts()).is_ok());
-    }
-
-    #[test]
-    fn cidr_invalid_len_does_not_panic_and_rate_limiter_preserves_credit_and_active_quotas() {
-        let bad_v4 = CidrPrefix::V4 {
-            network: Ipv4Addr::new(10, 0, 0, 0),
-            prefix_len: 33,
+        let SyslogPayload::Cef(c) = &p.payload else {
+            panic!("expected CEF")
         };
-        assert!(!bad_v4.contains(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
-        let bad_v6 = CidrPrefix::V6 {
-            network: Ipv6Addr::LOCALHOST,
-            prefix_len: 129,
-        };
-        assert!(!bad_v6.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert_eq!(
+            c.extensions.get("src").map(String::as_str),
+            Some("192.0.2.1")
+        );
+        assert!(!c.extensions.contains_key("msg"));
 
-        // Fractional refill credit preserved across calls at rate 2.
-        let mut rl = SourceRateLimiter::new(2);
-        let src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-        assert!(rl.allow(src, 0));
-        assert!(rl.allow(src, 0));
-        assert!(!rl.allow(src, 0));
-        // After 750ms, 1.5 tokens earned -> 1 allowed, 0.5 remaining.
-        assert!(rl.allow(src, 750_000));
-        // 250ms later (t=1s), +0.5 -> 1.0 token earned -> 2nd call allowed!
-        assert!(rl.allow(src, 1_000_000));
+        let inbound = parse_syslog(b"<14>1 - fw - - - - CEF:0|V|P|1|1|In|5|src=198.51.100.9 spt=55555 dst=10.0.0.8 dpt=443 deviceDirection=0 act=block", ts()).unwrap();
+        let net = normalize_network_event(&inbound, &test_envelope(), ts())
+            .unwrap()
+            .network
+            .unwrap();
+        assert_eq!(
+            (
+                net.direction,
+                net.local_ip,
+                net.local_port,
+                net.remote_ip,
+                net.remote_port
+            ),
+            (
+                Some(Direction::Inbound),
+                IpAddress::from_str("10.0.0.8").ok(),
+                Some(443),
+                IpAddress::from_str("198.51.100.9").ok(),
+                Some(55555)
+            )
+        );
 
-        // Active quotas are never evicted when MAX_RATE_SOURCES is full.
-        let mut cap_rl = SourceRateLimiter::new(1);
-        let first = IpAddr::V4(Ipv4Addr::from(0x0a00_0000_u32));
-        for idx in 0..u32::try_from(MAX_RATE_SOURCES).unwrap() {
-            let ip = IpAddr::V4(Ipv4Addr::from(0x0a00_0000_u32 + idx));
-            assert!(cap_rl.allow(ip, 0));
-        }
-        // Extra untracked source at t=500ms must be rejected rather than evicting `first`.
-        let extra = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
-        assert!(!cap_rl.allow(extra, 500_000));
-        assert!(!cap_rl.allow(first, 500_000));
-        // Once `first` refills fully at t=1s, `extra` can evict an idle full bucket.
-        assert!(cap_rl.allow(extra, 1_000_000));
+        let leef = parse_syslog(b"<14>1 - fw - - - - LEEF:2.0|V|P|1|ALLOW|x|src=10.0.0.1xdst=198.51.100.2xaction=allowxsev=10", ts()).unwrap();
+        assert_eq!(
+            normalize_network_event(&leef, &test_envelope(), ts())
+                .unwrap()
+                .severity
+                .get(),
+            10
+        );
+        assert!(
+            normalize_network_event(
+                &parse_syslog(
+                    b"<14>1 - fw - - - - LEEF:2.0|V|P|1|ALLOW|x78|src=10.0.0.1xaction=allow",
+                    ts()
+                )
+                .unwrap(),
+                &test_envelope(),
+                ts()
+            )
+            .is_ok()
+        );
+        let fw = normalize_network_event(&parse_syslog(b"<14>1 - fw - - - - action=\"accept\" srcip=10.1.1.2 dstip=198.51.100.4 srcport=12345 dstport=8443", ts()).unwrap(), &test_envelope(), ts()).unwrap().network.unwrap();
+        assert_eq!((fw.local_port, fw.remote_port), (Some(12345), Some(8443)));
+        assert!(
+            normalize_network_event(
+                &parse_syslog(b"<14>1 - gw - - - - src=192.0.2.10", ts()).unwrap(),
+                &test_envelope(),
+                ts()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
-    fn per_source_regex_and_custom_kv_profiles_extract_and_normalize() {
-        let regex_profile = SourceParserProfile {
-            name: "edge-appliance-regex".to_owned(),
-            source_cidrs: CidrAllowlist::from_strs(["10.50.0.0/16"]).unwrap(),
-            app_name: Some("edgefw".to_owned()),
-            hostname: None,
-            kind: SourceParserKind::Regex {
-                pattern: r"FLOW\s+(?P<verdict>DENY|ALLOW)\s+(?P<proto>TCP|UDP)\s+(?P<client>[0-9.]+):(?P<cport>\d+)\s+->\s+(?P<target>[0-9.]+):(?P<tport>\d+)".to_owned(),
-                field_map: BTreeMap::from([
-                    ("verdict".to_owned(), "act".to_owned()),
-                    ("client".to_owned(), "src".to_owned()),
-                    ("cport".to_owned(), "spt".to_owned()),
-                    ("target".to_owned(), "dst".to_owned()),
-                    ("tport".to_owned(), "dpt".to_owned()),
-                ]),
+    fn per_source_profiles_extract_and_validate() {
+        let map = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let reg = SourceParserRegistry::compile(&[
+            SourceParserProfile {
+                name: "edge-appliance-regex".to_owned(), source_cidrs: CidrAllowlist::from_strs(["10.50.0.0/16"]).unwrap(),
+                app_name: Some("edgefw".to_owned()), hostname: None,
+                kind: SourceParserKind::Regex {
+                    pattern: r"FLOW\s+(?P<verdict>DENY|ALLOW)\s+(?P<proto>TCP|UDP)\s+(?P<client>[0-9.]+):(?P<cport>\d+)\s+->\s+(?P<target>[0-9.]+):(?P<tport>\d+)".to_owned(),
+                    field_map: map(&[("verdict", "act"), ("client", "src"), ("cport", "spt"), ("target", "dst"), ("tport", "dpt")]),
+                },
             },
-        };
-        let kv_profile = SourceParserProfile {
-            name: "semicolon-kv".to_owned(),
-            source_cidrs: CidrAllowlist::default(),
-            app_name: Some("proxy".to_owned()),
-            hostname: Some("proxy-01".to_owned()),
-            kind: SourceParserKind::KeyValue {
-                delimiter: ';',
-                kv_separator: ':',
-                field_map: BTreeMap::from([
-                    ("client_ip".to_owned(), "src".to_owned()),
-                    ("dest_ip".to_owned(), "dst".to_owned()),
-                    ("dest_port".to_owned(), "dpt".to_owned()),
-                    ("result".to_owned(), "act".to_owned()),
-                ]),
+            SourceParserProfile {
+                name: "semicolon-kv".to_owned(), source_cidrs: CidrAllowlist::default(),
+                app_name: Some("proxy".to_owned()), hostname: Some("proxy-01".to_owned()),
+                kind: SourceParserKind::KeyValue {
+                    delimiter: ';', kv_separator: ':',
+                    field_map: map(&[("client_ip", "src"), ("dest_ip", "dst"), ("dest_port", "dpt"), ("result", "act")]),
+                },
             },
-        };
-        let registry = SourceParserRegistry::compile(&[regex_profile, kv_profile]).unwrap();
-        assert_eq!(registry.len(), 2);
-        assert!(!registry.is_empty());
-
-        let regex_line = b"<134>1 2026-11-30T11:55:00Z fw-01 edgefw - - - FLOW DENY TCP 10.50.1.8:51000 -> 198.51.100.9:443";
-        let msg = parse_syslog(regex_line, ts()).unwrap();
+        ]).unwrap();
+        assert_eq!((reg.len(), reg.is_empty()), (2, false));
+        let msg = parse_syslog(b"<134>1 2026-11-30T11:55:00Z fw-01 edgefw - - - FLOW DENY TCP 10.50.1.8:51000 -> 198.51.100.9:443", ts()).unwrap();
         assert!(matches!(msg.payload, SyslogPayload::Text(_)));
-        // Peer outside CIDR does not match regex profile -> InsufficientNetworkFields.
         assert_eq!(
             normalize_network_event_with_profiles(
                 &msg,
                 Some("192.0.2.1".parse().unwrap()),
-                &registry,
+                &reg,
                 &test_envelope(),
                 ts()
             )
             .unwrap_err(),
             SyslogError::InsufficientNetworkFields
         );
-        // Matching peer extracts via regex profile and validates canonically.
         let ev = normalize_network_event_with_profiles(
             &msg,
             Some("10.50.2.1".parse().unwrap()),
-            &registry,
+            &reg,
             &test_envelope(),
             ts(),
         )
         .unwrap();
-        assert_eq!(ev.outcome, Outcome::Blocked);
         assert_eq!(
-            ev.source
-                .as_ref()
-                .and_then(|s| s.rule_name.as_ref().map(Name::as_str)),
-            Some("edge-appliance-regex")
+            (
+                ev.outcome,
+                ev.source
+                    .as_ref()
+                    .and_then(|s| s.rule_name.as_ref().map(Name::as_str))
+            ),
+            (Outcome::Blocked, Some("edge-appliance-regex"))
         );
         let net = ev.network.as_ref().unwrap();
-        assert_eq!(net.protocol, Some(6));
-        assert_eq!(net.local_port, Some(51000));
-        assert_eq!(net.remote_port, Some(443));
+        assert_eq!(
+            (net.protocol, net.local_port, net.remote_port),
+            (Some(6), Some(51000), Some(443))
+        );
 
-        // Custom semicolon/colon key-value profile with hostname + app_name match.
-        let kv_line = b"<134>1 2026-11-30T11:56:00Z proxy-01 proxy - - - client_ip:10.0.0.5;dest_ip:203.0.113.4;dest_port:8443;proto:tcp;result:\"allow\"";
-        let kv_msg = parse_syslog(kv_line, ts()).unwrap();
+        let kv_msg = parse_syslog(b"<134>1 2026-11-30T11:56:00Z proxy-01 proxy - - - client_ip:10.0.0.5;dest_ip:203.0.113.4;dest_port:8443;proto:tcp;result:\"allow\"", ts()).unwrap();
         let kv_ev = normalize_network_event_with_profiles(
             &kv_msg,
             Some("10.0.0.1".parse().unwrap()),
-            &registry,
+            &reg,
             &test_envelope(),
             ts(),
         )
         .unwrap();
-        assert_eq!(kv_ev.outcome, Outcome::Allowed);
-        assert_eq!(kv_ev.network.as_ref().unwrap().remote_port, Some(8443));
-    }
-
-    #[test]
-    fn source_parser_registry_rejects_invalid_or_unbounded_profiles() {
-        // Empty name.
         assert_eq!(
-            SourceParserRegistry::compile(&[SourceParserProfile {
-                name: " ".to_owned(),
-                source_cidrs: CidrAllowlist::default(),
-                app_name: None,
-                hostname: None,
-                kind: SourceParserKind::KeyValue {
-                    delimiter: ';',
-                    kv_separator: '=',
-                    field_map: BTreeMap::new(),
-                },
-            }])
-            .unwrap_err(),
+            (kv_ev.outcome, kv_ev.network.as_ref().unwrap().remote_port),
+            (Outcome::Allowed, Some(8443))
+        );
+
+        let kv = |d, s| SourceParserKind::KeyValue {
+            delimiter: d,
+            kv_separator: s,
+            field_map: BTreeMap::new(),
+        };
+        let re = |p: String| SourceParserKind::Regex {
+            pattern: p,
+            field_map: BTreeMap::new(),
+        };
+        assert_eq!(
+            SourceParserRegistry::compile(&[profile(" ", kv(';', '='))]).unwrap_err(),
             SourceParserError::EmptyName
         );
-        // Identical delimiter & separator.
         assert_eq!(
-            SourceParserRegistry::compile(&[SourceParserProfile {
-                name: "bad-kv".to_owned(),
-                source_cidrs: CidrAllowlist::default(),
-                app_name: None,
-                hostname: None,
-                kind: SourceParserKind::KeyValue {
-                    delimiter: '=',
-                    kv_separator: '=',
-                    field_map: BTreeMap::new(),
-                },
-            }])
-            .unwrap_err(),
+            SourceParserRegistry::compile(&[profile("bad-kv", kv('=', '='))]).unwrap_err(),
             SourceParserError::InvalidSeparator
         );
-        // Oversized regex pattern.
         assert_eq!(
-            SourceParserRegistry::compile(&[SourceParserProfile {
-                name: "long-re".to_owned(),
-                source_cidrs: CidrAllowlist::default(),
-                app_name: None,
-                hostname: None,
-                kind: SourceParserKind::Regex {
-                    pattern: "a".repeat(MAX_REGEX_PATTERN_BYTES + 1),
-                    field_map: BTreeMap::new(),
-                },
-            }])
+            SourceParserRegistry::compile(&[profile(
+                "long-re",
+                re("a".repeat(MAX_REGEX_PATTERN_BYTES + 1))
+            )])
             .unwrap_err(),
             SourceParserError::PatternTooLong
         );
-        // Regex without named captures is rejected.
         assert!(matches!(
-            SourceParserRegistry::compile(&[SourceParserProfile {
-                name: "no-groups".to_owned(),
-                source_cidrs: CidrAllowlist::default(),
-                app_name: None,
-                hostname: None,
-                kind: SourceParserKind::Regex {
-                    pattern: r"FLOW (\d+)".to_owned(),
-                    field_map: BTreeMap::new(),
-                },
-            }]),
+            SourceParserRegistry::compile(&[profile("no-groups", re(r"FLOW (\d+)".to_owned()))]),
             Err(SourceParserError::InvalidPattern(_))
         ));
-        // Too many profiles.
         let many: Vec<_> = (0..=MAX_PARSER_PROFILES)
-            .map(|i| SourceParserProfile {
-                name: format!("p-{i}"),
-                source_cidrs: CidrAllowlist::default(),
-                app_name: None,
-                hostname: None,
-                kind: SourceParserKind::KeyValue {
-                    delimiter: ';',
-                    kv_separator: '=',
-                    field_map: BTreeMap::new(),
-                },
-            })
+            .map(|i| profile(&format!("p-{i}"), kv(';', '=')))
             .collect();
         assert_eq!(
             SourceParserRegistry::compile(&many).unwrap_err(),

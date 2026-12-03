@@ -1,24 +1,4 @@
 //! Feature-gated PKCS#11 / HSM [`Signer`] adapter (`pkcs11` feature, #224).
-//!
-//! [`Pkcs11Signer`] implements [`Signer`] (including [`Signer::sign_x509`])
-//! over a pluggable [`Pkcs11Provider`] trait modelled directly on PKCS#11
-//! v2.40/v3.0 slots, token objects (`CKA_LABEL` / `CKA_ID`) and mechanisms
-//! (`CKM_ECDSA_SHA384` and `CKM_EDDSA`).
-//!
-//! [`CryptokiProvider`] opens an authenticated session on a configured token.
-//! [`InMemoryPkcs11Provider`] implements the same interface for unit tests.
-//!
-//! Security invariants enforced by [`Pkcs11Signer`] before invoking the token:
-//!
-//! - Every registered key handle is bound to exactly one [`KeyPurpose`] and
-//!   one [`SignatureAlgorithm`].
-//! - [`Signer::sign`] checks [`Domain::signed_by`] and prepends
-//!   [`Domain::prefix`] before invoking `C_Sign`.
-//! - [`Signer::sign_x509`] permits only `root-ca` and `issuing-ca` P-384 keys,
-//!   rejects messages that do not start with DER `SEQUENCE` (`0x30`), and
-//!   encodes the token's 96-byte fixed `r ‖ s` output into canonical DER
-//!   `ECDSA-Sig-Value`.
-//! - [`Debug`] implementations never print token PINs or private key material.
 
 #![forbid(unsafe_code)]
 
@@ -27,7 +7,7 @@ pub use native::CryptokiProvider;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use zeroize::Zeroizing;
 
@@ -36,7 +16,6 @@ use super::crypto::{self, PrivateKey, Rng};
 use super::key::{KeyError, KeyPurpose, KeyType, Kid, PublicKey, SignatureAlgorithm};
 use super::signer::{Signature, Signer, SignerError, signs_x509};
 
-/// The DER `SEQUENCE` tag every X.509 structure starts with.
 const DER_SEQUENCE: u8 = 0x30;
 
 /// PKCS#11 signing mechanisms supported by Palisade (ADR 0008, #224).
@@ -107,43 +86,20 @@ pub enum Pkcs11Error {
     Module(String),
 }
 
-impl fmt::Display for Pkcs11Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SlotNotFound(slot) => write!(f, "PKCS#11 slot {slot} not found"),
-            Self::AuthFailed => f.write_str("PKCS#11 token login failed"),
-            Self::ObjectNotFound(label) => write!(f, "PKCS#11 key object not found: {label}"),
-            Self::Key(e) => e.fmt(f),
-            Self::DuplicateKey(kid) => write!(f, "PKCS#11 key {kid} is already registered"),
-            Self::Module(msg) => write!(f, "PKCS#11 module error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for Pkcs11Error {}
+crate::impl_display_error!(Pkcs11Error {
+    Self::SlotNotFound(slot) => "PKCS#11 slot {slot} not found",
+    Self::AuthFailed => "PKCS#11 token login failed",
+    Self::ObjectNotFound(label) => "PKCS#11 key object not found: {label}",
+    Self::Key(e) => "{e}",
+    Self::DuplicateKey(kid) => "PKCS#11 key {kid} is already registered",
+    Self::Module(msg) => "PKCS#11 module error: {msg}",
+});
 
 /// Pluggable PKCS#11 module / HSM session seam (#224).
-///
-/// [`CryptokiProvider`] implements this trait
-/// over an authenticated `Session` (`CKU_USER`), reading `CKA_EC_POINT` /
-/// `CKA_EC_PARAMS` into a canonical DER `SubjectPublicKeyInfo` and delegating
-/// `sign` to `C_Sign` with `CKM_ECDSA_SHA384` or `CKM_EDDSA`.
 pub trait Pkcs11Provider: Send + Sync {
     /// Reads the public key of `handle` from the token as canonical DER SPKI.
-    ///
-    /// # Errors
-    ///
-    /// [`Pkcs11Error`] if the slot, session or key object cannot be read.
     fn public_key(&self, handle: &Pkcs11KeyHandle) -> Result<PublicKey, Pkcs11Error>;
-
     /// Signs `message` inside the token using `handle` and `mechanism`.
-    ///
-    /// Per PKCS#11, `CKM_ECDSA_SHA384` returns the 96-byte fixed `r ‖ s`
-    /// signature and `CKM_EDDSA` returns the 64-byte Ed25519 signature.
-    ///
-    /// # Errors
-    ///
-    /// [`Pkcs11Error`] if the token rejects the session, handle or mechanism.
     fn sign(
         &self,
         handle: &Pkcs11KeyHandle,
@@ -166,9 +122,6 @@ pub struct Pkcs11KeyBinding {
 }
 
 /// A [`Signer`] backed by a [`Pkcs11Provider`] (HSM or SoftHSM2, #224).
-///
-/// `Debug` prints only key IDs, purposes and object handles, never PINs or
-/// private key material.
 pub struct Pkcs11Signer<P> {
     provider: P,
     keys: BTreeMap<Kid, Pkcs11KeyBinding>,
@@ -185,13 +138,6 @@ impl<P: Pkcs11Provider> Pkcs11Signer<P> {
     }
 
     /// Registers a token key object for `purpose` and `algorithm`.
-    ///
-    /// # Errors
-    ///
-    /// [`Pkcs11Error::Key`] if `purpose` does not allow `algorithm` or the
-    /// token's public key has the wrong key type, [`Pkcs11Error::DuplicateKey`]
-    /// if the key is already registered, or any error from
-    /// [`Pkcs11Provider::public_key`].
     pub fn register(
         &mut self,
         handle: Pkcs11KeyHandle,
@@ -225,8 +171,6 @@ impl<P: Pkcs11Provider> Pkcs11Signer<P> {
         Ok(kid)
     }
 
-    // Labels and IDs are operator-assigned. A token may hold mismatched
-    // objects or the private object may have been replaced since registration.
     fn sign_verified(
         &self,
         kid: Kid,
@@ -257,12 +201,10 @@ impl<P: Pkcs11Provider> Pkcs11Signer<P> {
     pub fn binding(&self, kid: &Kid) -> Option<&Pkcs11KeyBinding> {
         self.keys.get(kid)
     }
-
     /// The IDs of all registered PKCS#11 keys, in ascending order.
     pub fn kids(&self) -> impl Iterator<Item = Kid> + '_ {
         self.keys.keys().copied()
     }
-
     /// Shared access to the underlying PKCS#11 provider.
     #[must_use]
     pub const fn provider(&self) -> &P {
@@ -292,7 +234,6 @@ impl<P: Pkcs11Provider> Signer for Pkcs11Signer<P> {
     fn public_key(&self, kid: &Kid) -> Option<PublicKey> {
         self.keys.get(kid).map(|b| b.public_key.clone())
     }
-
     fn purpose(&self, kid: &Kid) -> Option<KeyPurpose> {
         self.keys.get(kid).map(|b| b.purpose)
     }
@@ -319,8 +260,9 @@ impl<P: Pkcs11Provider> Signer for Pkcs11Signer<P> {
         if binding.algorithm != SignatureAlgorithm::EcdsaP384Sha384 {
             return Err(SignerError::Failed("only P-384 keys sign X.509 structures"));
         }
-        let signature = self.sign_verified(*kid, binding, tbs)?;
-        Ok(crypto::ecdsa_fixed_to_der(signature.bytes()))
+        Ok(crypto::ecdsa_fixed_to_der(
+            self.sign_verified(*kid, binding, tbs)?.bytes(),
+        ))
     }
 }
 
@@ -337,9 +279,6 @@ struct SimulatedSlot {
 }
 
 /// Deterministic in-memory PKCS#11 token simulator for tests.
-///
-/// Enforces slot/token lookup, user PIN login (with constant-time comparison
-/// and zeroised PIN storage), non-exportable private keys and mechanism checks.
 pub struct InMemoryPkcs11Provider {
     rng: Rng,
     slots: Mutex<BTreeMap<u64, SimulatedSlot>>,
@@ -355,12 +294,13 @@ impl InMemoryPkcs11Provider {
         }
     }
 
+    fn lock_slots(&self) -> Result<MutexGuard<'_, BTreeMap<u64, SimulatedSlot>>, Pkcs11Error> {
+        self.slots
+            .lock()
+            .map_err(|_| Pkcs11Error::Module("PKCS#11 lock poisoned".to_owned()))
+    }
+
     /// Initialises a simulated token slot with `token_label` and `user_pin`.
-    ///
-    /// # Errors
-    ///
-    /// [`Pkcs11Error::Module`] if the slot is already initialised or the PIN is
-    /// empty.
     pub fn init_slot(
         &self,
         slot_id: u64,
@@ -372,10 +312,7 @@ impl InMemoryPkcs11Provider {
                 "token PIN must not be empty".to_owned(),
             ));
         }
-        let mut slots = self
-            .slots
-            .lock()
-            .map_err(|_| Pkcs11Error::Module("PKCS#11 lock poisoned".to_owned()))?;
+        let mut slots = self.lock_slots()?;
         if slots.contains_key(&slot_id) {
             return Err(Pkcs11Error::Module(format!(
                 "slot {slot_id} is already initialised"
@@ -394,15 +331,8 @@ impl InMemoryPkcs11Provider {
     }
 
     /// Opens an authenticated `CKU_USER` session on `slot_id`.
-    ///
-    /// # Errors
-    ///
-    /// [`Pkcs11Error::SlotNotFound`] or [`Pkcs11Error::AuthFailed`].
     pub fn login(&self, slot_id: u64, user_pin: &[u8]) -> Result<(), Pkcs11Error> {
-        let mut slots = self
-            .slots
-            .lock()
-            .map_err(|_| Pkcs11Error::Module("PKCS#11 lock poisoned".to_owned()))?;
+        let mut slots = self.lock_slots()?;
         let slot = slots
             .get_mut(&slot_id)
             .ok_or(Pkcs11Error::SlotNotFound(slot_id))?;
@@ -413,30 +343,17 @@ impl InMemoryPkcs11Provider {
         Ok(())
     }
 
-    /// Logs out of `slot_id` (`C_Logout`), causing subsequent signing calls to
-    /// fail with [`Pkcs11Error::AuthFailed`] until [`Self::login`] succeeds.
-    ///
-    /// # Errors
-    ///
-    /// [`Pkcs11Error::SlotNotFound`] or [`Pkcs11Error::Module`].
+    /// Logs out of `slot_id` (`C_Logout`), blocking subsequent signing until [`Self::login`] succeeds.
     pub fn logout(&self, slot_id: u64) -> Result<(), Pkcs11Error> {
-        let mut slots = self
-            .slots
-            .lock()
-            .map_err(|_| Pkcs11Error::Module("PKCS#11 lock poisoned".to_owned()))?;
-        let slot = slots
+        let mut slots = self.lock_slots()?;
+        slots
             .get_mut(&slot_id)
-            .ok_or(Pkcs11Error::SlotNotFound(slot_id))?;
-        slot.logged_in = false;
+            .ok_or(Pkcs11Error::SlotNotFound(slot_id))?
+            .logged_in = false;
         Ok(())
     }
 
     /// Generates a non-exportable key pair inside `handle`'s token slot.
-    ///
-    /// # Errors
-    ///
-    /// [`Pkcs11Error`] if the slot is missing, not logged in, the token label
-    /// disagrees, or the object already exists.
     pub fn generate_keypair(
         &self,
         handle: &Pkcs11KeyHandle,
@@ -450,11 +367,7 @@ impl InMemoryPkcs11Provider {
         };
         let public =
             PublicKey::from_raw(key_type, private.raw_public_key()).map_err(Pkcs11Error::Key)?;
-
-        let mut slots = self
-            .slots
-            .lock()
-            .map_err(|_| Pkcs11Error::Module("PKCS#11 lock poisoned".to_owned()))?;
+        let mut slots = self.lock_slots()?;
         let slot = slots
             .get_mut(&handle.slot_id)
             .ok_or(Pkcs11Error::SlotNotFound(handle.slot_id))?;
@@ -497,19 +410,15 @@ impl fmt::Debug for InMemoryPkcs11Provider {
 
 impl Pkcs11Provider for InMemoryPkcs11Provider {
     fn public_key(&self, handle: &Pkcs11KeyHandle) -> Result<PublicKey, Pkcs11Error> {
-        let slots = self
-            .slots
-            .lock()
-            .map_err(|_| Pkcs11Error::Module("PKCS#11 lock poisoned".to_owned()))?;
+        let slots = self.lock_slots()?;
         let slot = slots
             .get(&handle.slot_id)
             .ok_or(Pkcs11Error::SlotNotFound(handle.slot_id))?;
         if slot.token_label != handle.token_label {
             return Err(Pkcs11Error::ObjectNotFound(handle.object_label.clone()));
         }
-        let key = (handle.object_label.clone(), handle.cka_id.clone());
         slot.objects
-            .get(&key)
+            .get(&(handle.object_label.clone(), handle.cka_id.clone()))
             .map(|o| o.public.clone())
             .ok_or_else(|| Pkcs11Error::ObjectNotFound(handle.object_label.clone()))
     }
@@ -520,10 +429,7 @@ impl Pkcs11Provider for InMemoryPkcs11Provider {
         mechanism: Pkcs11Mechanism,
         message: &[u8],
     ) -> Result<Vec<u8>, Pkcs11Error> {
-        let slots = self
-            .slots
-            .lock()
-            .map_err(|_| Pkcs11Error::Module("PKCS#11 lock poisoned".to_owned()))?;
+        let slots = self.lock_slots()?;
         let slot = slots
             .get(&handle.slot_id)
             .ok_or(Pkcs11Error::SlotNotFound(handle.slot_id))?;
@@ -533,10 +439,9 @@ impl Pkcs11Provider for InMemoryPkcs11Provider {
         if !slot.logged_in {
             return Err(Pkcs11Error::AuthFailed);
         }
-        let key = (handle.object_label.clone(), handle.cka_id.clone());
         let obj = slot
             .objects
-            .get(&key)
+            .get(&(handle.object_label.clone(), handle.cka_id.clone()))
             .ok_or_else(|| Pkcs11Error::ObjectNotFound(handle.object_label.clone()))?;
         if Pkcs11Mechanism::for_algorithm(obj.private.algorithm()) != mechanism {
             return Err(Pkcs11Error::Module(
@@ -557,32 +462,27 @@ mod tests {
     fn token_login_signing_and_logout_enforced() {
         let hsm = InMemoryPkcs11Provider::new();
         hsm.init_slot(0, "palisade-hsm", b"123456").unwrap();
-
-        let handle = Pkcs11KeyHandle::new(0, "palisade-hsm", "policy-active", vec![0x01]);
-        // Cannot generate before login.
+        let h = Pkcs11KeyHandle::new(0, "palisade-hsm", "policy-active", vec![0x01]);
         assert_eq!(
-            hsm.generate_keypair(&handle, SignatureAlgorithm::EcdsaP384Sha384)
+            hsm.generate_keypair(&h, SignatureAlgorithm::EcdsaP384Sha384)
                 .unwrap_err(),
             Pkcs11Error::AuthFailed
         );
-        // Wrong PIN fails.
         assert_eq!(
             hsm.login(0, b"wrong-pin").unwrap_err(),
             Pkcs11Error::AuthFailed
         );
         hsm.login(0, b"123456").unwrap();
-        hsm.generate_keypair(&handle, SignatureAlgorithm::EcdsaP384Sha384)
+        hsm.generate_keypair(&h, SignatureAlgorithm::EcdsaP384Sha384)
             .unwrap();
-
         let mut signer = Pkcs11Signer::new(hsm);
         let kid = signer
             .register(
-                handle,
+                h,
                 KeyPurpose::PolicySigning,
                 SignatureAlgorithm::EcdsaP384Sha384,
             )
             .unwrap();
-
         let sig = signer.sign(&kid, Domain::Policy, b"bundle").unwrap();
         assert_eq!(sig.bytes().len(), 96);
         assert!(signer.public_key(&kid).unwrap().verify(
@@ -591,13 +491,8 @@ mod tests {
             b"bundle",
             sig.bytes()
         ));
-
-        // Debug output never exposes PIN.
         let dbg = format!("{signer:?}");
-        assert!(!dbg.contains("123456"));
-        assert!(dbg.contains("policy-active"));
-
-        // Logout blocks signing until logged back in.
+        assert!(!dbg.contains("123456") && dbg.contains("policy-active"));
         signer.provider().logout(0).unwrap();
         assert!(matches!(
             signer.sign(&kid, Domain::Policy, b"bundle"),
@@ -610,30 +505,27 @@ mod tests {
         let hsm = InMemoryPkcs11Provider::new();
         hsm.init_slot(1, "ca-token", b"token-pin").unwrap();
         hsm.login(1, b"token-pin").unwrap();
-
-        let issuing_handle = Pkcs11KeyHandle::new(1, "ca-token", "issuing-ca", vec![0x10]);
-        let unlock_handle = Pkcs11KeyHandle::new(1, "ca-token", "unlock-ed", vec![0x20]);
-        hsm.generate_keypair(&issuing_handle, SignatureAlgorithm::EcdsaP384Sha384)
+        let issuing_h = Pkcs11KeyHandle::new(1, "ca-token", "issuing-ca", vec![0x10]);
+        let unlock_h = Pkcs11KeyHandle::new(1, "ca-token", "unlock-ed", vec![0x20]);
+        hsm.generate_keypair(&issuing_h, SignatureAlgorithm::EcdsaP384Sha384)
             .unwrap();
-        hsm.generate_keypair(&unlock_handle, SignatureAlgorithm::Ed25519)
+        hsm.generate_keypair(&unlock_h, SignatureAlgorithm::Ed25519)
             .unwrap();
-
         let mut signer = Pkcs11Signer::new(hsm);
         let issuing_kid = signer
             .register(
-                issuing_handle,
+                issuing_h,
                 KeyPurpose::IssuingCa,
                 SignatureAlgorithm::EcdsaP384Sha384,
             )
             .unwrap();
         let unlock_kid = signer
             .register(
-                unlock_handle,
+                unlock_h,
                 KeyPurpose::UnlockToken,
                 SignatureAlgorithm::Ed25519,
             )
             .unwrap();
-
         assert_eq!(
             signer
                 .sign_x509(&issuing_kid, b"not-a-sequence")
@@ -647,8 +539,6 @@ mod tests {
             &tbs,
             &der_sig
         ));
-
-        // Unlock key cannot sign X.509 or policy domain.
         assert_eq!(
             signer.sign_x509(&unlock_kid, &tbs).unwrap_err(),
             SignerError::NotACertificateKey(KeyPurpose::UnlockToken)
@@ -657,7 +547,7 @@ mod tests {
             signer.sign(&unlock_kid, Domain::Policy, b"x").unwrap_err(),
             SignerError::WrongPurpose {
                 purpose: KeyPurpose::UnlockToken,
-                domain: Domain::Policy,
+                domain: Domain::Policy
             }
         );
     }
@@ -665,23 +555,20 @@ mod tests {
     #[cfg(feature = "issuance")]
     #[test]
     fn pkcs11_signer_issues_ca_and_crl() {
-        use std::str::FromStr;
-
         use crate::events::Timestamp;
         use crate::pki::Validity;
         use crate::pki::issue::{CaCertificate, RevocationReason, Revoked, revocation_list};
+        use std::str::FromStr;
 
         let hsm = InMemoryPkcs11Provider::new();
         hsm.init_slot(2, "root-token", b"root-pin").unwrap();
         hsm.login(2, b"root-pin").unwrap();
-
         let root_h = Pkcs11KeyHandle::new(2, "root-token", "root-ca", vec![0x01]);
         let issuing_h = Pkcs11KeyHandle::new(2, "root-token", "issuing-ca", vec![0x02]);
         hsm.generate_keypair(&root_h, SignatureAlgorithm::EcdsaP384Sha384)
             .unwrap();
         hsm.generate_keypair(&issuing_h, SignatureAlgorithm::EcdsaP384Sha384)
             .unwrap();
-
         let mut signer = Pkcs11Signer::new(hsm);
         let root_kid = signer
             .register(
@@ -697,18 +584,19 @@ mod tests {
                 SignatureAlgorithm::EcdsaP384Sha384,
             )
             .unwrap();
-
-        let start = Timestamp::from_str("2026-01-01T00:00:00.000000Z").unwrap();
-        let end = Timestamp::from_str("2030-01-01T00:00:00.000000Z").unwrap();
-        let validity = Validity::new(start, end).unwrap();
+        let ts = |s| Timestamp::from_str(s).unwrap();
+        let validity = Validity::new(
+            ts("2026-01-01T00:00:00.000000Z"),
+            ts("2030-01-01T00:00:00.000000Z"),
+        )
+        .unwrap();
         let root =
             CaCertificate::self_signed_root(&signer, &root_kid, "Palisade HSM Root", validity)
                 .unwrap();
-        let issuing_pk = signer.public_key(&issuing_kid).unwrap();
         let issuing = CaCertificate::issuing_ca(
             &signer,
             &root,
-            &issuing_pk,
+            &signer.public_key(&issuing_kid).unwrap(),
             "Palisade HSM Issuing CA",
             validity,
         )
@@ -717,11 +605,11 @@ mod tests {
             &signer,
             &root,
             1,
-            Timestamp::from_str("2026-06-01T00:00:00.000000Z").unwrap(),
-            Timestamp::from_str("2026-06-08T00:00:00.000000Z").unwrap(),
+            ts("2026-06-01T00:00:00.000000Z"),
+            ts("2026-06-08T00:00:00.000000Z"),
             &[Revoked {
                 serial: issuing.serial().to_vec(),
-                revoked_at: Timestamp::from_str("2026-06-01T00:00:00.000000Z").unwrap(),
+                revoked_at: ts("2026-06-01T00:00:00.000000Z"),
                 reason: Some(RevocationReason::CaCompromise),
             }],
         )

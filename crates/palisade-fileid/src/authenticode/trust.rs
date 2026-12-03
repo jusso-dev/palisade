@@ -1,27 +1,6 @@
-//! Signer trust and identity (#49): chains for every signature, the
-//! trust-aware primary signature, and the identity strings publisher rules
-//! match on.
-//!
-//! A [`SignatureStatus::Valid`] signature is sound and signs the file, but
-//! anyone can sign a file, and anyone can append a nested signature to a
-//! signed file. So [`evaluate_trust`] builds each valid signature's chain
-//! against a [`TrustConfig`], and chooses the primary signature only among
-//! the **trusted** ones. An untrusted signer, nested or not, never becomes
-//! primary, and only a trusted primary yields a [`SignerIdentity`].
-//!
-//! "Trusted" here means: the signature is valid, its signer certificate
-//! chains to a configured anchor, every certificate in that chain permits
-//! code signing, and the signer's key usage (if restricted) allows digital
-//! signatures. Validity periods, timestamps and revocation are judged
-//! afterwards by [`super::evaluate_validity`] (#50), and the OS trust store
-//! is not consulted (the `os-trust` cross-check in #48).
-//!
-//! Everything here is plain data. Policy (#31) matches on it without
-//! depending on this crate's internals.
+//! Signer trust evaluation, trust-aware primary selection, and publisher identity (#49).
 
 #![forbid(unsafe_code)]
-
-use std::fmt;
 
 use serde::Serialize;
 
@@ -29,8 +8,7 @@ use super::chain::{ChainReport, MAX_FILE_SIGNATURE_CHECKS, TrustConfig, build_ch
 use super::signature::{
     DigestAlgorithm, KeyAlgorithm, SignatureInfo, SignatureReport, SignatureStatus,
 };
-use super::x509::Budget;
-use super::x509::{AttributeKind, CertSummary, CertificateError, KeyUsage};
+use super::x509::{AttributeKind, Budget, CertSummary, CertificateError, KeyUsage};
 use crate::pe::version::{FileVersionQuad, VersionField, VersionInfo};
 
 /// Why a signature is not trusted.
@@ -38,48 +16,39 @@ use crate::pe::version::{FileVersionQuad, VersionField, VersionInfo};
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum UntrustedReason {
-    /// The signature is not [`SignatureStatus::Valid`].
+    /// Signature is not [`SignatureStatus::Valid`].
     NotValid,
-    /// The signer certificate could not be parsed, so no chain was built.
+    /// Signer certificate could not be parsed.
     SignerCertificate(CertificateError),
-    /// The chain reaches no configured trust anchor.
+    /// Chain reaches no configured trust anchor.
     NoTrustAnchor,
-    /// A certificate in the chain restricts its extended key usage to
-    /// purposes other than code signing.
+    /// A certificate in the chain restricts EKU away from code signing.
     CodeSigningNotPermitted,
-    /// The signer certificate's key usage does not include
-    /// `digitalSignature`.
+    /// Signer certificate's key usage omits `digitalSignature`.
     SignerKeyUsage,
 }
 
 /// One signature's chain and trust verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SignerTrust {
-    /// The signature: an index into [`SignatureReport::signatures`].
+    /// Index into [`SignatureReport::signatures`].
     pub signature: usize,
-    /// The chains of its signer certificate. `None` when the signature has
-    /// no usable signer (not valid, or its certificate did not parse).
+    /// Signer certificate chains, or `None` if invalid/unparseable.
     pub chain: Option<ChainReport>,
-    /// Whether the signer is trusted: [`Self::untrusted`] is empty.
+    /// Whether [`Self::untrusted`] is empty.
     pub trusted: bool,
-    /// Why it is not trusted.
+    /// Reasons the signature is not trusted.
     pub untrusted: Vec<UntrustedReason>,
-    /// The signature's image digest algorithm.
+    /// Signature image digest algorithm.
     pub digest_alg: Option<DigestAlgorithm>,
-    /// The SignerInfo's digest algorithm. Primary selection ranks a
-    /// signature by the weaker of the two.
+    /// SignerInfo digest algorithm.
     pub signer_digest_alg: Option<DigestAlgorithm>,
-    /// Whether an OS-native code integrity signer rule can use this signer:
-    /// the signature itself is compatible
-    /// ([`SignatureInfo::os_ci_compatible`]), and every certificate in the
-    /// full chain has an RSA key of at most 4096 bits. Conservative: a
-    /// `false` only means a rule must fall back to a hash level.
+    /// Whether an OS-native code integrity signer rule can use this signer.
     pub os_ci_compatible: bool,
 }
 
 impl SignerTrust {
-    /// Whether every key in the full chain is at least this long (see
-    /// [`ChainReport::meets_min_key_bits`]). `false` without a chain.
+    /// Whether every key in the full chain meets the given minimum bit lengths.
     #[must_use]
     pub fn meets_min_key_bits(&self, min_rsa_bits: u32, min_ec_bits: u32) -> bool {
         self.chain
@@ -92,57 +61,51 @@ impl SignerTrust {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NameSource {
-    /// The leaf subject's `CN`.
+    /// Leaf subject `CN`.
     CommonName,
-    /// The leaf subject's `O`, because it has no `CN`.
+    /// Leaf subject `O` (no `CN` present).
     Organization,
 }
 
-/// The publisher name rules match on.
+/// Publisher name rules match on.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct PublisherName {
-    /// The name.
+    /// Name text.
     pub value: String,
-    /// Which attribute it came from.
+    /// Attribute it came from.
     pub source: NameSource,
 }
 
-/// The root part of an OS-native Publisher rule.
+/// Root part of an OS-native Publisher rule.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OsRuleRoot {
-    /// The chain's root is an OS-vendor well-known root, named by its ID.
+    /// OS-vendor well-known root ID.
     WellKnown(u8),
-    /// The TBS hash of the PCA certificate (lowercase hex, under its own
-    /// signature digest).
+    /// Lowercase hex TBS hash of the PCA certificate.
     PcaTbsHash(String),
 }
 
-/// The OS "Publisher" level: a root (PCA TBS hash or well-known root) and
-/// the leaf `CN`.
+/// OS "Publisher" rule level: root and leaf `CN`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct PublisherOsRule {
-    /// The root part.
+    /// Root identifier.
     pub root: OsRuleRoot,
-    /// The leaf subject's `CN`.
+    /// Leaf subject `CN`.
     pub leaf_cn: String,
 }
 
-/// The OS "FilePublisher" level: Publisher, the file name and a minimum
-/// version.
+/// OS "FilePublisher" rule level: publisher, file name, and minimum version.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct FilePublisherOsRule {
-    /// The Publisher level.
+    /// Publisher level.
     pub publisher: PublisherOsRule,
-    /// The file name from the version resource's fallback chain
-    /// ([`VersionInfo::effective_file_name`]).
+    /// File name from [`VersionInfo::effective_file_name`].
     pub file_name: String,
-    /// The field the file name came from. Serialised as its OS event
-    /// name, such as `"OriginalFileName"`.
+    /// Version field the file name came from.
     #[serde(serialize_with = "serialize_field")]
     pub file_name_field: VersionField,
-    /// The file's version, the lowest a rule made from this file allows.
-    /// Serialised as `"major.minor.build.revision"`.
+    /// Minimum allowed file version.
     #[serde(serialize_with = "serialize_version")]
     pub min_version: FileVersionQuad,
 }
@@ -155,117 +118,77 @@ fn serialize_version<S: serde::Serializer>(v: &FileVersionQuad, s: S) -> Result<
     s.collect_str(v)
 }
 
-/// Something that limits which publisher rules can be made for a signer.
+/// Something limiting which publisher rules can be built for a signer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum IdentityIssue {
-    /// The leaf subject's `CN` (or, with no `CN`, its `O`) is not an exact
-    /// decoding, is empty or only whitespace, or holds a control
-    /// character, so it is not used as a name.
+    /// Leaf `CN` (or fallback `O`) is lossy, blank, or contains control characters.
     UnusableName,
-    /// A leaf subject attribute is not an exact, control-free decoding, so
-    /// no `publisher_dn` is given.
+    /// Leaf subject has a lossy or control-character attribute.
     UnusableDn,
-    /// The leaf subject has more than one `CN`; the first is used.
+    /// Leaf subject has multiple `CN` attributes; the first is used.
     MultipleCommonNames,
-    /// The leaf subject has neither `CN` nor `O`.
+    /// Leaf subject has neither `CN` nor `O`.
     NoName,
-    /// The leaf subject has no usable `CN` (the publisher name came from
-    /// `O`), so the OS Publisher and FilePublisher levels, which need the
-    /// leaf `CN`, cannot be made.
+    /// Leaf subject has no usable `CN`, blocking OS Publisher/FilePublisher rules.
     NoCommonName,
-    /// The file carries no intermediate, so there is no PCA, and the root
-    /// is not a well-known root: Publisher-level OS rules cannot be made.
+    /// No intermediate PCA and root is not well-known.
     NoPca,
-    /// The PCA's signature digest has no TBS hash form (not SHA-1 or
-    /// SHA-2).
+    /// PCA signature digest has no TBS hash form.
     NoPcaTbsHash,
-    /// The version resource has no `ProductName`.
+    /// Version resource has no `ProductName`.
     NoProductName,
-    /// The version resource has no usable file name or version.
+    /// Version resource has no usable file name or version.
     NoFileNameOrVersion,
-    /// The signer is not OS code integrity compatible
-    /// ([`SignerTrust::os_ci_compatible`] is `false`), so the OS Publisher
-    /// and FilePublisher levels are not given: the OS would not honour
-    /// them, and a rule must fall back to a hash level.
+    /// Signer is not OS code integrity compatible.
     NotOsCiCompatible,
 }
 
-/// The identity of a trusted signer, as publisher rules use it.
+/// Identity of a trusted signer for publisher rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SignerIdentity {
-    /// The signature it comes from.
+    /// Signature index.
     pub signature: usize,
-    /// The leaf `CN`, or `O` when there is no `CN`.
+    /// Leaf `CN`, or `O` when absent.
     pub publisher_name: Option<PublisherName>,
-    /// The full canonical subject DN of the leaf. `None` when the subject
-    /// is empty, or any subject attribute is not an exact, control-free
-    /// decoding (see
-    /// [`super::NameAttribute::lossy`]), because such a DN could match a
-    /// pattern meant for another name.
+    /// Canonical leaf subject DN, if exact and control-free.
     pub publisher_dn: Option<String>,
-    /// The product name from the version resource (`ProductName`).
+    /// `ProductName` from version resource.
     pub product_name: Option<String>,
-    /// `(publisher_name, product_name)`: both present, for publisher plus
-    /// product rules (ISM-1471).
+    /// `(publisher_name, product_name)` when both are present.
     pub publisher_product: Option<(String, String)>,
-    /// The OS "Publisher" level. `None` when the signer is not OS code
-    /// integrity compatible ([`IdentityIssue::NotOsCiCompatible`]).
+    /// OS "Publisher" rule level, if OS CI compatible.
     pub publisher_os_rule: Option<PublisherOsRule>,
-    /// The OS "FilePublisher" level. `None` whenever
-    /// [`Self::publisher_os_rule`] is.
+    /// OS "FilePublisher" rule level, if available.
     pub file_publisher_os_rule: Option<FilePublisherOsRule>,
-    /// What limits the rules above.
+    /// Issues limiting rule construction.
     pub issues: Vec<IdentityIssue>,
-    /// The packaged app's publisher display name (`PublisherDisplayName`
-    /// in its manifest, #53), once [`Self::attach_package_publisher`] has
-    /// checked that the manifest's publisher is this signer. For display
-    /// and grouping only: rules match on [`Self::publisher_dn`] and
-    /// [`Self::publisher_name`], never on it.
+    /// Verified packaged-app `PublisherDisplayName` for display/grouping only.
     pub package_display_name: Option<String>,
 }
 
-/// Why [`SignerIdentity::attach_package_publisher`] refused a package's
-/// publisher.
+/// Why [`SignerIdentity::attach_package_publisher`] refused a package publisher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PackagePublisherError {
-    /// The signer has no usable DN ([`IdentityIssue::UnusableDn`]), so
-    /// nothing can be compared.
+    /// Signer has no usable DN to compare.
     NoSignerDn,
-    /// The manifest's `Identity@Publisher` is not the signer's subject DN.
-    /// A package whose manifest names another publisher than its signer is
-    /// not that publisher's package.
+    /// Manifest `Identity@Publisher` does not match the signer DN.
     PublisherMismatch,
-    /// The display name is empty, only whitespace, or holds a control
-    /// character.
+    /// Display name is empty, blank, or contains control characters.
     UnusableDisplayName,
 }
 
-impl fmt::Display for PackagePublisherError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::NoSignerDn => "the signer has no usable DN to compare",
-            Self::PublisherMismatch => "the manifest's publisher is not the signer",
-            Self::UnusableDisplayName => "the display name is empty or holds control characters",
-        })
-    }
-}
-
-impl std::error::Error for PackagePublisherError {}
+crate::impl_display_error!(PackagePublisherError => {
+    Self::NoSignerDn => "the signer has no usable DN to compare";
+    Self::PublisherMismatch => "the manifest's publisher is not the signer";
+    Self::UnusableDisplayName => "the display name is empty or holds control characters";
+});
 
 impl SignerIdentity {
-    /// Carries a packaged app's publisher display name (#53) onto this
-    /// identity. `manifest_publisher` is the manifest's `Identity@Publisher`
-    /// DN string and `display_name` its `Properties/PublisherDisplayName`.
-    ///
-    /// The OS installs a package only when `Identity@Publisher` equals its
-    /// signer's subject, so the name is attached only when
-    /// `manifest_publisher` equals [`Self::publisher_dn`] (both in the
-    /// canonical `CN=…, O=…` form; surrounding whitespace is ignored).
-    /// Otherwise nothing changes and the reason is returned.
+    /// Attaches a packaged app's `display_name` when `manifest_publisher` matches [`Self::publisher_dn`].
     pub fn attach_package_publisher(
         &mut self,
         manifest_publisher: &str,
@@ -286,47 +209,37 @@ impl SignerIdentity {
     }
 }
 
-/// The vendor a file claims, unverified: the version resource's
-/// `CompanyName`. Only for display, discovery grouping and warnings about
-/// unverified vendors. It is a separate type from [`SignerIdentity`] so it
-/// can never satisfy a publisher rule.
+/// Unverified vendor `CompanyName` from the version resource (never satisfies publisher rules).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VendorHint {
-    /// The claimed company name, as stored.
+    /// Claimed company name as stored.
     pub company_name: String,
     /// Always `true`.
     pub unverified: bool,
 }
 
-/// The trust verdict on a file's signatures.
+/// Trust verdict on a file's signatures.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrustReport {
-    /// One entry per signature, in [`SignatureReport::signatures`] order.
+    /// One entry per signature in [`SignatureReport::signatures`] order.
     pub signers: Vec<SignerTrust>,
-    /// The primary signature, chosen after trust: the first trusted
-    /// signature with the strongest digest (SHA-2 beats SHA-1). `None` if
-    /// no signature is trusted. A position in [`SignatureReport::signatures`]
-    /// (and in [`Self::signers`]).
+    /// First trusted signature with strongest digest, or `None`.
     pub primary: Option<usize>,
-    /// The identity of the primary signer.
+    /// Identity of the primary trusted signer.
     pub identity: Option<SignerIdentity>,
-    /// When no signature is trusted: the `CompanyName` the file claims,
-    /// marked unverified.
+    /// Unverified `CompanyName` hint when no signature is trusted.
     pub vendor_hint: Option<VendorHint>,
 }
 
 impl TrustReport {
-    /// The primary signer's trust entry.
+    /// Primary signer's trust entry.
     #[must_use]
     pub fn primary_signer(&self) -> Option<&SignerTrust> {
         self.primary.and_then(|i| self.signers.get(i))
     }
 }
 
-/// Builds the chain of every valid signature in `report`, decides which are
-/// trusted under `config`, and chooses the primary signature among the
-/// trusted ones. `version` is the file's version resource
-/// ([`crate::pe::PeInfo::version_info`]), for the product and file names.
+/// Builds chains for every valid signature in `report`, evaluates trust under `config`, and selects the primary signer.
 #[must_use]
 pub fn evaluate_trust(
     report: &SignatureReport,
@@ -337,28 +250,26 @@ pub fn evaluate_trust(
     let signers: Vec<SignerTrust> = report
         .signatures
         .iter()
-        .map(|sig| signer_trust(sig, config, &mut budget))
+        .map(|s| signer_trust(s, config, &mut budget))
         .collect();
     let primary = select_primary(&signers);
     let identity = primary.and_then(|p| {
-        let signer = signers.get(p)?;
+        let s = signers.get(p)?;
         Some(identity(
-            signer.signature,
-            signer.chain.as_ref()?,
-            signer.os_ci_compatible,
+            s.signature,
+            s.chain.as_ref()?,
+            s.os_ci_compatible,
             version,
         ))
     });
-    let vendor_hint = match primary {
-        Some(_) => None,
-        None => version
-            .and_then(|v| v.get(VersionField::CompanyName))
-            .filter(|name| !name.trim().is_empty())
-            .map(|name| VendorHint {
-                company_name: name.to_owned(),
-                unverified: true,
-            }),
-    };
+    let vendor_hint = version
+        .filter(|_| primary.is_none())
+        .and_then(|v| v.get(VersionField::CompanyName))
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| VendorHint {
+            company_name: name.to_owned(),
+            unverified: true,
+        });
     TrustReport {
         signers,
         primary,
@@ -369,8 +280,6 @@ pub fn evaluate_trust(
 
 fn signer_trust(sig: &SignatureInfo, config: &TrustConfig, budget: &mut Budget) -> SignerTrust {
     let mut untrusted = Vec::new();
-    // Only a valid signature's signer is looked at. `signer` is also set
-    // for a tolerated digest mismatch, which is never trusted.
     let signer = match (&sig.status, &sig.signer) {
         (SignatureStatus::Valid, Some(attrs)) if !sig.untrusted_signer_attrs => {
             Some(attrs.signer_cert)
@@ -397,18 +306,18 @@ fn signer_trust(sig: &SignatureInfo, config: &TrustConfig, budget: &mut Budget) 
         if !chain.permits_code_signing() {
             untrusted.push(UntrustedReason::CodeSigningNotPermitted);
         }
-        let leaf_ku = chain.leaf_cert().and_then(|c| c.key_usage);
-        if leaf_ku.is_some_and(|ku| !ku.contains(KeyUsage::DIGITAL_SIGNATURE)) {
+        if chain
+            .leaf_cert()
+            .and_then(|c| c.key_usage)
+            .is_some_and(|ku| !ku.contains(KeyUsage::DIGITAL_SIGNATURE))
+        {
             untrusted.push(UntrustedReason::SignerKeyUsage);
         }
     }
     let os_ci_compatible = sig.os_ci_compatible()
         && chain.as_ref().is_some_and(|c| {
             c.full_chain_certs().all(|cert| {
-                matches!(
-                    (&cert.public_key_alg, cert.key_bits),
-                    (KeyAlgorithm::Rsa, Some(bits)) if bits <= 4096
-                )
+                matches!((&cert.public_key_alg, cert.key_bits), (KeyAlgorithm::Rsa, Some(bits)) if bits <= 4096)
             })
         });
     SignerTrust {
@@ -422,8 +331,6 @@ fn signer_trust(sig: &SignatureInfo, config: &TrustConfig, budget: &mut Budget) 
     }
 }
 
-/// The rank of a digest for primary selection: SHA-2 above SHA-1 above
-/// anything else.
 pub(crate) const fn digest_rank(d: Option<DigestAlgorithm>) -> u8 {
     match d {
         Some(a) if a.is_sha2() => 2,
@@ -432,17 +339,27 @@ pub(crate) const fn digest_rank(d: Option<DigestAlgorithm>) -> u8 {
     }
 }
 
-/// The first trusted signature with the strongest digest, ranking each by
-/// the weaker of its image and signer digests (as #48 does).
-fn select_primary(signers: &[SignerTrust]) -> Option<usize> {
+pub(crate) fn best_by_digest(
+    iter: impl Iterator<Item = (usize, Option<DigestAlgorithm>, Option<DigestAlgorithm>)>,
+) -> Option<usize> {
     let mut best: Option<(usize, u8)> = None;
-    for (i, s) in signers.iter().enumerate().filter(|(_, s)| s.trusted) {
-        let r = digest_rank(s.digest_alg).min(digest_rank(s.signer_digest_alg));
-        if best.is_none_or(|(_, b)| r > b) {
-            best = Some((i, r));
+    for (idx, a, b) in iter {
+        let rank = digest_rank(a).min(digest_rank(b));
+        if best.is_none_or(|(_, r)| rank > r) {
+            best = Some((idx, rank));
         }
     }
     best.map(|(i, _)| i)
+}
+
+fn select_primary(signers: &[SignerTrust]) -> Option<usize> {
+    best_by_digest(
+        signers
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.trusted)
+            .map(|(i, s)| (i, s.digest_alg, s.signer_digest_alg)),
+    )
 }
 
 pub(crate) fn identity(
@@ -453,10 +370,7 @@ pub(crate) fn identity(
 ) -> SignerIdentity {
     let mut issues = Vec::new();
     let leaf = chain.leaf_cert();
-    let (publisher_name, leaf_cn) = match leaf {
-        Some(cert) => names(cert, &mut issues),
-        None => (None, None),
-    };
+    let (publisher_name, leaf_cn) = leaf.map_or((None, None), |c| names(c, &mut issues));
     let publisher_dn = leaf
         .filter(|c| {
             !c.subject.rdns.is_empty()
@@ -532,9 +446,6 @@ pub(crate) fn identity(
     }
 }
 
-/// The publisher name and the leaf `CN` for OS rules. A name that is not
-/// clean is not used, and no fallback replaces it: falling back to `O`
-/// would let a garbled `CN` change the identity.
 fn names(
     cert: &CertSummary,
     issues: &mut Vec<IdentityIssue>,

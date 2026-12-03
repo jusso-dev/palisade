@@ -1,10 +1,8 @@
-//! The catalog store: catalogs loaded within limits, and the member index
-//! from digest to catalog.
+//! In-memory catalog store: bounded loading and digest-indexed member lookups.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -19,29 +17,25 @@ use crate::authenticode::{
 use crate::fsctx::NormalizedPath;
 use crate::hash::{AlgorithmSet, Digest, FlatHashes, HashAlgorithm, hash_bytes};
 
-/// The most matches [`CatalogStore::lookup`] returns. A digest listed in
-/// more catalogs keeps the best ones ([`LookupResult::truncated`]).
+/// Maximum matches returned by [`CatalogStore::lookup`].
 pub const MAX_MATCHES: usize = 32;
-/// The most errors a [`LoadReport`] keeps.
+/// Maximum errors retained in a [`LoadReport`].
 pub const MAX_LOAD_ERRORS: usize = 256;
 
-/// Where a catalog came from. Each source is its own namespace, with its
-/// own [`TrustConfig`] ([`CatalogStoreBuilder::trust`]).
+/// Catalog namespace, each with its own [`TrustConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum CatalogSource {
-    /// The OS catalog store (the `{GUID}` folders under `catroot`).
+    /// OS catalog store (`catroot` `{GUID}` directories).
     System,
-    /// The OS driver store (`DriverStore\FileRepository`).
+    /// OS driver store (`DriverStore\FileRepository`).
     DriverStore,
-    /// Catalogs delivered with policy, kept under the agent's data
-    /// directory and never written into the OS store.
+    /// Policy-delivered catalogs stored under the agent data directory.
     Policy,
 }
 
 impl CatalogSource {
     const COUNT: usize = 3;
-
     const fn index(self) -> usize {
         match self {
             Self::System => 0,
@@ -51,32 +45,24 @@ impl CatalogSource {
     }
 }
 
-/// Bounds on what a store loads. Every limit fails closed: whatever is not
-/// loaded or indexed matches nothing.
+/// Fail-closed resource bounds for loading catalogs into a store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreLimits {
-    /// The most catalogs (records) held.
+    /// Maximum catalog records held.
     pub max_catalogs: usize,
-    /// The largest catalog file read, at most [`MAX_CATALOG_SIZE`].
+    /// Maximum size of a single catalog file (clamped to [`MAX_CATALOG_SIZE`]).
     pub max_catalog_size: u64,
-    /// The most catalog bytes read in total. A file's length is checked
-    /// against what is left before it is read.
+    /// Maximum total catalog bytes read across the store.
     pub max_total_bytes: u64,
-    /// The most members indexed in total. A catalog that does not fit is
-    /// indexed in part ([`CatalogRecord::index_truncated`]).
+    /// Maximum indexed members across all catalogs.
     pub max_members: usize,
-    /// The deepest directory [`CatalogStoreBuilder::add_dir`] descends to
-    /// below its root.
+    /// Maximum subdirectory recursion depth for [`CatalogStoreBuilder::add_dir`].
     pub max_depth: usize,
-    /// The most directory entries [`CatalogStoreBuilder::add_dir`] looks
-    /// at, per call.
+    /// Maximum directory entries inspected per [`CatalogStoreBuilder::add_dir`] call.
     pub max_dir_entries: usize,
 }
 
 impl Default for StoreLimits {
-    /// 100,000 catalogs, [`MAX_CATALOG_SIZE`] each, 2 GiB in total,
-    /// 4,194,304 members (about 180 MB of index), 16 levels and 1,048,576
-    /// directory entries.
     fn default() -> Self {
         Self {
             max_catalogs: 100_000,
@@ -89,211 +75,175 @@ impl Default for StoreLimits {
     }
 }
 
-/// The state of a loaded catalog.
+/// Verification status of a loaded catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CatalogStatus {
-    /// Its signature is cryptographically valid; its members are indexed.
+    /// Cryptographically valid signature; members are indexed.
     Valid,
-    /// It decodes, but its signature is not valid. Nothing is indexed.
+    /// Decoded successfully, but signature failed verification; not indexed.
     InvalidSignature(SignatureStatus),
-    /// It could not be decoded. Nothing is indexed.
+    /// Could not be read or decoded; not indexed.
     Unreadable(CatalogError),
 }
 
-/// What the store knows about one catalog.
+/// Stored metadata for one loaded catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogRecord {
-    /// The SHA-256 of the catalog file. `None` only when it was too large
-    /// to read.
+    /// SHA-256 of the catalog file (`None` if too large to read).
     pub id: Option<Digest>,
-    /// Where it was read from, if from a file.
+    /// Source file path, if loaded from disk.
     pub path: Option<PathBuf>,
-    /// Its namespace.
+    /// Catalog namespace.
     pub source: CatalogSource,
-    /// Its size in bytes.
+    /// File size in bytes.
     pub size: u64,
-    /// Its state.
+    /// Verification status.
     pub status: CatalogStatus,
-    /// The signer: an index into [`CatalogStore::signers`]. `None` unless
-    /// the signature is valid.
+    /// Index into [`CatalogStore::signers`], present only when the signature is valid.
     pub signer: Option<usize>,
-    /// Whether the signer is trusted: the signature is valid and the chain
-    /// reaches a configured anchor (see
-    /// [`crate::authenticode::evaluate_trust`]).
+    /// Whether the signer chain is trusted under the namespace's [`TrustConfig`].
     pub trusted: bool,
-    /// How many members the catalog lists (up to
-    /// [`super::MAX_MEMBERS`]).
+    /// Number of members listed in the CTL (up to [`super::MAX_MEMBERS`]).
     pub member_count: usize,
-    /// How many of them are indexed: those with a SHA-256 or SHA-1 digest,
-    /// within [`StoreLimits::max_members`].
+    /// Number of members indexed (SHA-256/SHA-1 within [`StoreLimits::max_members`]).
     pub indexed_members: usize,
-    /// Whether members were left out of the index: the catalog lists more
-    /// than [`super::MAX_MEMBERS`], or the store's member limit was
-    /// reached.
+    /// Whether any members were omitted due to catalog or store limits.
     pub index_truncated: bool,
-    /// The digest algorithm of the catalog's own signature (the
-    /// SignerInfo's). `None` unless it decoded to a known algorithm.
+    /// Digest algorithm of the catalog's own signature, if known.
     pub signature_digest_alg: Option<DigestAlgorithm>,
-    /// The CTL's subject algorithm.
+    /// CTL `subjectAlgorithm`.
     pub subject_algorithm: Option<SubjectAlgorithm>,
-    /// The catalog-wide OS attribute (`OSAttr` or `OS`).
+    /// Catalog-wide OS attribute (`OSAttr` or `OS`).
     pub os_attr: Option<String>,
-    /// `ctlThisUpdate`, in seconds since the Unix epoch (UTC).
+    /// `ctlThisUpdate` in Unix seconds (UTC).
     pub this_update: Option<i64>,
-    /// The signer's `signingTime` claim, in seconds since the Unix epoch
-    /// (UTC). Not a trusted time: see [`CatalogValidity::signing_time`].
+    /// Untrusted `signingTime` claim in Unix seconds (UTC).
     pub signing_time: Option<i64>,
-    /// The catalog signature's validity (timestamps, expiry, revocation),
-    /// when the builder was given [`ValidityOptions`]. `None` when it was
-    /// not, or the signature is not valid.
+    /// Signature validity verdict when [`ValidityOptions`] were supplied.
     pub validity: Option<CatalogValidity>,
-    /// Anything unusual about the file.
+    /// Non-fatal file-level warnings.
     pub warnings: Vec<CatalogWarning>,
 }
 
 impl CatalogRecord {
-    /// Whether a match in this catalog may stand for a signature: the
-    /// signer is trusted and, when validity was judged, the signature
-    /// passed every check. Without [`ValidityOptions`] only trust is known,
-    /// and this is `false`: a catalog whose expiry and revocation were never
-    /// checked does not vouch for a file.
+    /// Whether the catalog is trusted and passed signature validity checks.
     #[must_use]
     pub fn usable(&self) -> bool {
         self.trusted && self.validity.as_ref().is_some_and(|v| v.error.is_ok())
     }
 }
 
-/// What [`crate::authenticode::evaluate_validity`] (#50) said about a
-/// catalog's signature, as kept in its record.
+/// Summary of [`crate::authenticode::evaluate_validity`] for a catalog signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogValidity {
     /// Confirmed signer issue from verifying the catalog itself.
     pub signer_issue: Option<crate::authenticode::SignerIssue>,
-    /// The verdict: [`VerificationError::Ok`], or the first failure.
+    /// Overall verdict ([`VerificationError::Ok`] or first failure).
     pub error: VerificationError,
-    /// Every failure, in check order.
+    /// All failures in check order.
     pub failures: Vec<VerificationError>,
-    /// The trusted signing time, from the catalog's own timestamps.
+    /// Trusted signing time from catalog timestamps.
     pub signing_time: Option<i64>,
-    /// The chain's time validity.
+    /// Chain time-validity outcome.
     pub time_validity: Option<TimeValidity>,
-    /// Relaxations used, for the decision trace (#41).
+    /// Policy relaxations applied during validation.
     pub relaxed: Vec<RelaxedCheck>,
-    /// Anything that did not fail the signature.
+    /// Non-fatal validity warnings.
     pub warnings: Vec<ValidityWarning>,
-    /// The time judged against.
+    /// Effective evaluation timestamp.
     pub effective_now: i64,
-    /// The clock was before its floor.
+    /// Whether the system clock was below its floor.
     pub clock_suspect: bool,
 }
 
-/// What catalog signatures are judged against (#50), owned by the builder.
-/// The catalog file's own SHA-256 is checked against the revoked file
-/// hashes, so a catalog can be revoked by hash (code 19).
+/// Owned options for judging catalog signature validity (#50).
 #[derive(Debug, Clone)]
 pub struct ValidityOptions {
-    /// The validity settings.
+    /// Validity policy settings.
     pub policy: ValidityPolicy,
-    /// Revocation data.
+    /// Revocation data (checked against chains and catalog file SHA-256).
     pub revocation: RevocationSet,
-    /// Anchors for the timestamping authorities that timestamp catalogs.
+    /// Trust anchors for timestamping authorities.
     pub tsa_trust: TrustConfig,
-    /// The current time, in seconds since the Unix epoch.
+    /// Current time in Unix seconds.
     pub now: i64,
-    /// The clock floor ([`ValidityContext::clock_floor`]).
+    /// Optional clock floor ([`ValidityContext::clock_floor`]).
     pub clock_floor: Option<i64>,
 }
 
-/// A catalog signer, shared by every catalog in one namespace with the same
-/// signer certificate, embedded certificates (so the same chain) and
-/// signature digest algorithms, under the same trust configuration.
+/// Deduplicated signer trust verdict and identity shared across matching catalogs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogSigner {
-    /// The namespace whose [`TrustConfig`] decided it.
+    /// Namespace whose [`TrustConfig`] produced this verdict.
     pub source: CatalogSource,
-    /// The chain and trust verdict.
+    /// Chain and trust evaluation result.
     pub trust: SignerTrust,
-    /// The trusted signer's identity, at signer level (no file version
-    /// resource, so no product or file name). `None` unless trusted.
+    /// Signer-level identity when trusted (`None` if untrusted).
     pub identity: Option<SignerIdentity>,
 }
 
-/// Why a catalog was not loaded.
+/// Reason a catalog or directory entry could not be loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LoadError {
-    /// An I/O error.
+    /// Filesystem I/O error.
     Io {
-        /// The path.
+        /// Path that failed.
         path: PathBuf,
-        /// What went wrong.
+        /// Underlying I/O error kind.
         kind: io::ErrorKind,
     },
-    /// The path is not a regular file.
+    /// Path is not a regular file.
     NotAFile(PathBuf),
-    /// The catalog is larger than [`StoreLimits::max_catalog_size`] (or
-    /// [`MAX_CATALOG_SIZE`]). It is recorded as unreadable, with its real
-    /// size, and not read.
+    /// File exceeds [`StoreLimits::max_catalog_size`] or [`MAX_CATALOG_SIZE`].
     TooLarge {
-        /// The path, if any.
+        /// Source path, if loaded from disk.
         path: Option<PathBuf>,
-        /// Its size.
+        /// Observed file size in bytes.
         size: u64,
     },
-    /// [`StoreLimits::max_catalogs`] was reached; nothing more is loaded.
+    /// [`StoreLimits::max_catalogs`] reached.
     CatalogLimit,
-    /// [`StoreLimits::max_total_bytes`] would be exceeded; the catalog
-    /// was not read or recorded. [`CatalogStoreBuilder::add_dir`] stops
-    /// once the budget is spent.
+    /// [`StoreLimits::max_total_bytes`] reached.
     ByteLimit,
-    /// The file's length changed while it was read. It was not recorded.
+    /// File length changed while being read.
     Changed(PathBuf),
-    /// [`StoreLimits::max_members`] was reached; later members are not
-    /// indexed.
+    /// [`StoreLimits::max_members`] reached.
     MemberLimit,
-    /// A directory deeper than [`StoreLimits::max_depth`] was not read.
+    /// Directory exceeds [`StoreLimits::max_depth`].
     DepthLimit(PathBuf),
-    /// [`StoreLimits::max_dir_entries`] was reached; the rest of the tree
-    /// was not read.
+    /// [`StoreLimits::max_dir_entries`] reached.
     EntryLimit,
 }
 
-impl fmt::Display for LoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io { path, kind } => write!(f, "{}: {kind}", path.display()),
-            Self::NotAFile(p) => write!(f, "{}: not a regular file", p.display()),
-            Self::TooLarge { path, size } => match path {
-                Some(p) => write!(f, "{}: {size} bytes is too large", p.display()),
-                None => write!(f, "catalog of {size} bytes is too large"),
-            },
-            Self::CatalogLimit => f.write_str("catalog limit reached"),
-            Self::ByteLimit => f.write_str("catalog byte limit reached"),
-            Self::Changed(p) => write!(f, "{}: changed while it was read", p.display()),
-            Self::MemberLimit => f.write_str("member index limit reached"),
-            Self::DepthLimit(p) => write!(f, "{}: too deep", p.display()),
-            Self::EntryLimit => f.write_str("directory entry limit reached"),
-        }
-    }
-}
+crate::impl_display_error!(LoadError => {
+    Self::Io { path, kind } => "{}: {kind}", path.display();
+    Self::NotAFile(p) => "{}: not a regular file", p.display();
+    Self::TooLarge { path: Some(p), size } => "{}: {size} bytes is too large", p.display();
+    Self::TooLarge { path: None, size } => "catalog of {size} bytes is too large";
+    Self::CatalogLimit => "catalog limit reached";
+    Self::ByteLimit => "catalog byte limit reached";
+    Self::Changed(p) => "{}: changed while it was read", p.display();
+    Self::MemberLimit => "member index limit reached";
+    Self::DepthLimit(p) => "{}: too deep", p.display();
+    Self::EntryLimit => "directory entry limit reached";
+});
 
-impl std::error::Error for LoadError {}
-
-/// What one load call did.
+/// Summary counts and errors from a load call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadReport {
-    /// Catalogs recorded (valid, invalid or unreadable).
+    /// Total catalogs recorded (valid, invalid, or unreadable).
     pub recorded: usize,
-    /// Of those, catalogs whose signature is valid.
+    /// Recorded catalogs whose signature was valid.
     pub valid: usize,
-    /// Catalogs already in the same namespace (same SHA-256), skipped.
+    /// Duplicate catalogs skipped within the same namespace.
     pub duplicates: usize,
-    /// Files skipped because their name does not end in `.cat`.
+    /// Non-`.cat` files skipped during directory walks.
     pub skipped: usize,
-    /// What could not be loaded, up to [`MAX_LOAD_ERRORS`].
+    /// Load errors up to [`MAX_LOAD_ERRORS`].
     pub errors: Vec<LoadError>,
-    /// Whether errors past [`MAX_LOAD_ERRORS`] were dropped.
+    /// Whether additional errors past [`MAX_LOAD_ERRORS`] were dropped.
     pub errors_truncated: bool,
 }
 
@@ -330,35 +280,36 @@ const fn is_limit(e: &LoadError) -> bool {
     )
 }
 
-/// Which of a file's digests matched, in lookup order.
+fn io_err(path: PathBuf, e: &io::Error) -> LoadError {
+    LoadError::Io {
+        path,
+        kind: e.kind(),
+    }
+}
+
+/// Which file digest matched a catalog member, ordered by preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DigestKind {
-    /// The Authenticode SHA-256 image hash, against a PE member.
+    /// Authenticode SHA-256 image hash against a PE member.
     AuthenticodeSha256,
-    /// The Authenticode SHA-1 image hash, against a PE member. **Not
-    /// collision resistant**: compatibility only (ADR 0008).
+    /// Authenticode SHA-1 image hash against a PE member (compatibility only, ADR 0008).
     AuthenticodeSha1,
-    /// The flat SHA-256, against a non-PE member.
+    /// Flat SHA-256 hash against a non-PE member.
     FlatSha256,
-    /// The flat SHA-1, against a non-PE member. **Not collision
-    /// resistant**: compatibility only (ADR 0008).
+    /// Flat SHA-1 hash against a non-PE member (compatibility only, ADR 0008).
     FlatSha1,
 }
 
 impl DigestKind {
-    /// Whether the digest is SHA-1, which no allow decision may rest on
-    /// alone.
+    /// Whether this digest kind uses SHA-1 (not sufficient for allow decisions alone).
     #[must_use]
     pub const fn is_sha1(self) -> bool {
         matches!(self, Self::AuthenticodeSha1 | Self::FlatSha1)
     }
-
-    const fn is_authenticode(self) -> bool {
+    pub(crate) const fn is_authenticode(self) -> bool {
         matches!(self, Self::AuthenticodeSha256 | Self::AuthenticodeSha1)
     }
-
-    /// The algorithm a digest in this slot must have.
-    const fn algorithm(self) -> HashAlgorithm {
+    pub(crate) const fn algorithm(self) -> HashAlgorithm {
         match self {
             Self::AuthenticodeSha256 | Self::FlatSha256 => HashAlgorithm::Sha256,
             Self::AuthenticodeSha1 | Self::FlatSha1 => HashAlgorithm::Sha1,
@@ -366,30 +317,21 @@ impl DigestKind {
     }
 }
 
-/// The digests of one file that a catalog lookup tries. A digest whose
-/// algorithm is not its field's (a SHA-1 digest in a SHA-256 field, say)
-/// is ignored.
+/// File digests queried against a catalog store or index.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileDigests {
-    /// The Authenticode SHA-256 image hash.
+    /// Authenticode SHA-256 image hash.
     pub authenticode_sha256: Option<Digest>,
-    /// The Authenticode SHA-1 image hash.
+    /// Authenticode SHA-1 image hash.
     pub authenticode_sha1: Option<Digest>,
-    /// The flat SHA-256.
+    /// Flat SHA-256 hash.
     pub flat_sha256: Option<Digest>,
-    /// The flat SHA-1.
+    /// Flat SHA-1 hash.
     pub flat_sha1: Option<Digest>,
 }
 
 impl FileDigests {
-    /// The digests to look up for a file, from its Authenticode image hash
-    /// (if it is a PE image) and its flat hashes.
-    ///
-    /// The Authenticode digests are left out when the image is not
-    /// conformant (#47): such a digest is not authoritative, so it must
-    /// not match a catalog, just as it never makes an embedded signature
-    /// valid. The flat digests are left out for an empty file, whose
-    /// digest is never a file identity.
+    /// Builds lookup digests from conformant Authenticode hashes and non-empty flat hashes.
     #[must_use]
     pub fn from_hashes(
         authenticode: Option<&AuthenticodeHashes>,
@@ -405,8 +347,7 @@ impl FileDigests {
         }
     }
 
-    /// Computes the digests of `data`: the Authenticode hashes if it parses
-    /// as a PE image, and the flat hashes.
+    /// Computes Authenticode (if PE) and flat digests directly from `data`.
     #[must_use]
     pub fn of_bytes(data: &[u8]) -> Self {
         let image = hash_pe(data, AlgorithmSet::EMPTY);
@@ -414,7 +355,7 @@ impl FileDigests {
         Self::from_hashes(image.as_ref(), Some(&flat))
     }
 
-    fn in_order(&self) -> [(DigestKind, Option<&Digest>); 4] {
+    pub(crate) fn in_order(&self) -> [(DigestKind, Option<&Digest>); 4] {
         [
             (
                 DigestKind::AuthenticodeSha256,
@@ -430,19 +371,18 @@ impl FileDigests {
     }
 }
 
-/// A catalog that lists a file.
+/// A catalog in [`CatalogStore`] that lists a queried file digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogMatch<'a> {
-    /// The catalog: an index into [`CatalogStore::records`].
+    /// Index into [`CatalogStore::records`].
     pub catalog: usize,
-    /// The catalog's record.
+    /// Matching catalog record.
     pub record: &'a CatalogRecord,
-    /// The catalog's signer. Always present: only catalogs with a valid
-    /// signature are indexed.
+    /// Signer metadata for the matching catalog.
     pub signer: Option<&'a CatalogSigner>,
-    /// The member's position in the catalog's trust list.
+    /// Member index within the catalog's CTL.
     pub member: usize,
-    /// Which digest matched.
+    /// Digest kind that matched.
     pub matched_by: DigestKind,
 }
 
@@ -452,23 +392,16 @@ impl CatalogMatch<'_> {
     pub const fn trusted(&self) -> bool {
         self.record.trusted
     }
-
-    /// Whether the match may stand for a signature
-    /// ([`CatalogRecord::usable`]): trusted, and valid when judged.
+    /// Whether the match is trusted and passed signature validity checks.
     #[must_use]
     pub fn usable(&self) -> bool {
         self.record.usable()
     }
-
-    /// Whether the match rests on SHA-1 anywhere: the member digest that
-    /// matched, or the catalog's own signature. **Not collision
-    /// resistant**: no allow decision may rest on such a match alone (ADR
-    /// 0008).
+    /// Whether the match depends on SHA-1 in either the member digest or catalog signature.
     #[must_use]
     pub fn relies_on_sha1(&self) -> bool {
         self.matched_by.is_sha1() || !self.signature_is_sha2()
     }
-
     fn signature_is_sha2(&self) -> bool {
         self.record
             .signature_digest_alg
@@ -476,20 +409,15 @@ impl CatalogMatch<'_> {
     }
 }
 
-/// The result of [`CatalogStore::lookup`].
+/// Ordered lookup results from [`CatalogStore`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LookupResult<'a> {
-    /// Each catalog that lists the file, once, by its best matching
-    /// digest: usable catalogs first ([`CatalogRecord::usable`]), then
-    /// trusted ones, then by [`DigestKind`] order, then SHA-2-signed
-    /// catalogs before SHA-1-signed ones, then in load order.
-    /// At most [`MAX_MATCHES`].
+    /// Matching catalogs ordered by usability, trust, digest kind, SHA-2 signature, and load order.
     pub matches: Vec<CatalogMatch<'a>>,
-    /// Whether more catalogs matched than [`MAX_MATCHES`].
+    /// Whether more than [`MAX_MATCHES`] catalogs matched.
     pub truncated: bool,
 }
 
-/// The signed indirect data determines how to compute a member's digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum MemberForm {
     PeImage,
@@ -498,7 +426,6 @@ enum MemberForm {
     Other,
 }
 
-/// One index entry: a member digest and where it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Entry<const N: usize> {
     digest: [u8; N],
@@ -507,7 +434,6 @@ struct Entry<const N: usize> {
     form: MemberForm,
 }
 
-/// A sorted list of entries for one digest length.
 #[derive(Debug, Clone, Default)]
 struct Index<const N: usize>(Vec<Entry<N>>);
 
@@ -526,19 +452,35 @@ impl<const N: usize> Index<N> {
             .get(start..start.saturating_add(len))
             .unwrap_or_default()
     }
+
+    fn push_entry(&mut self, raw: &[u8], catalog: u32, member: u32, form: MemberForm) -> bool {
+        let Ok(digest) = <[u8; N]>::try_from(raw) else {
+            return false;
+        };
+        self.0.push(Entry {
+            digest,
+            catalog,
+            member,
+            form,
+        });
+        true
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (u32, u32, [u8; N], bool)> + '_ {
+        self.0
+            .iter()
+            .map(|e| (e.catalog, e.member, e.digest, e.form == MemberForm::PeImage))
+    }
 }
 
-/// Loads catalogs into a [`CatalogStore`].
+/// Builder that loads and verifies catalogs into a [`CatalogStore`].
 #[derive(Debug, Clone, Default)]
 pub struct CatalogStoreBuilder {
     limits: StoreLimits,
     trust: [TrustConfig; CatalogSource::COUNT],
     records: Vec<CatalogRecord>,
     signers: Vec<CatalogSigner>,
-    /// Signers by the SHA-256 of what decides their chain.
     signer_keys: BTreeMap<Vec<u8>, usize>,
-    /// Bumped by every [`Self::trust`] call, so a signer decided under an
-    /// earlier configuration is never reused.
     generation: u64,
     seen: BTreeSet<(CatalogSource, Digest)>,
     sha256: Index<32>,
@@ -549,8 +491,7 @@ pub struct CatalogStoreBuilder {
 }
 
 impl CatalogStoreBuilder {
-    /// A builder with `limits`, trusting nothing until
-    /// [`Self::trust`] is called.
+    /// Creates a builder with `limits` and no trust anchors configured.
     #[must_use]
     pub fn new(limits: StoreLimits) -> Self {
         Self {
@@ -559,8 +500,7 @@ impl CatalogStoreBuilder {
         }
     }
 
-    /// Sets the trust configuration for catalogs from `source` loaded
-    /// after this call. A source with none trusts nothing.
+    /// Configures the [`TrustConfig`] for catalogs subsequently loaded from `source`.
     #[must_use]
     pub fn trust(mut self, source: CatalogSource, config: TrustConfig) -> Self {
         if let Some(slot) = self.trust.get_mut(source.index()) {
@@ -570,17 +510,14 @@ impl CatalogStoreBuilder {
         self
     }
 
-    /// Judges the signature of every catalog loaded after this call (#50):
-    /// its timestamps, expiry and revocation, under `options`. Without it,
-    /// records carry no [`CatalogRecord::validity`] and none is
-    /// [`CatalogRecord::usable`].
+    /// Enables full signature validity checks (#50) for subsequently loaded catalogs.
     #[must_use]
     pub fn validity(mut self, options: ValidityOptions) -> Self {
         self.validity = Some(Box::new(options));
         self
     }
 
-    /// Loads one catalog from `bytes`. `path` is recorded, for reports.
+    /// Loads one catalog from `bytes`, optionally recording `path`.
     pub fn add_bytes(
         &mut self,
         source: CatalogSource,
@@ -597,9 +534,7 @@ impl CatalogStoreBuilder {
         report
     }
 
-    /// Loads the catalog file at `path`. Its length is checked against
-    /// the size and byte limits before anything is read, and at most that
-    /// many bytes are read.
+    /// Loads a regular catalog file from `path` within configured size and byte limits.
     pub fn add_file(&mut self, source: CatalogSource, path: &Path) -> LoadReport {
         let mut report = LoadReport::default();
         if self.full() {
@@ -612,23 +547,17 @@ impl CatalogStoreBuilder {
         let size = match file.metadata() {
             Ok(m) => m.len(),
             Err(e) => {
-                report.error(LoadError::Io {
-                    path: path.to_owned(),
-                    kind: e.kind(),
-                });
+                report.error(io_err(path.to_owned(), &e));
                 return report;
             }
         };
         let path_buf = path.to_owned();
-        if !self.admit(source, Some(&path_buf), size, &mut report) {
-            return report;
+        if self.admit(source, Some(&path_buf), size, &mut report) {
+            self.read_admitted(source, path_buf, size, file, &mut report);
         }
-        self.read_admitted(source, path_buf, size, file, &mut report);
         report
     }
 
-    /// Reads and records an admitted catalog of `size` bytes from
-    /// `reader`, charging what is read to the byte budget.
     fn read_admitted(
         &mut self,
         source: CatalogSource,
@@ -637,18 +566,12 @@ impl CatalogStoreBuilder {
         reader: impl Read,
         report: &mut LoadReport,
     ) {
-        // One byte more than the length, to notice a file that grew.
         let mut bytes = Vec::new();
         let result = reader.take(size.saturating_add(1)).read_to_end(&mut bytes);
-        // Charged before the result is looked at: a read that fails part
-        // way has still read (and allocated) what it returned.
         let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         self.bytes = self.bytes.saturating_add(read);
         if let Err(e) = result {
-            report.error(LoadError::Io {
-                path,
-                kind: e.kind(),
-            });
+            report.error(io_err(path, &e));
             return;
         }
         if read != size {
@@ -659,40 +582,26 @@ impl CatalogStoreBuilder {
         self.record(source, Some(path), size, parsed, Some(&bytes), report);
     }
 
-    /// Loads every `*.cat` file (any case) under `root`, descending at most
-    /// [`StoreLimits::max_depth`] levels. Symbolic links (and other reparse
-    /// points the OS reports as links) are not followed. Entries are read
-    /// in name order, so the result does not depend on the directory's
-    /// order. The walk stops, before listing another directory or reading
-    /// another catalog, once [`StoreLimits::max_catalogs`],
-    /// [`StoreLimits::max_total_bytes`] or [`StoreLimits::max_members`] is
-    /// spent.
-    ///
-    /// For the OS layout, load `catroot` (its `{GUID}` folders) as
-    /// [`CatalogSource::System`] and `DriverStore\FileRepository` as
-    /// [`CatalogSource::DriverStore`]. An exported catalog folder for
-    /// offline analysis loads the same way.
+    /// Recursively loads all `*.cat` files under `root` in sorted order without following links.
     pub fn add_dir(&mut self, source: CatalogSource, root: &Path) -> LoadReport {
-        let mut report = LoadReport::default();
-        let mut entries_seen = 0_usize;
-        let mut stack = vec![(root.to_owned(), 0_usize)];
+        let (mut report, mut entries_seen, mut stack) = (
+            LoadReport::default(),
+            0_usize,
+            vec![(root.to_owned(), 0_usize)],
+        );
         while let Some((dir, depth)) = stack.pop() {
             if let Some(limit) = self.spent() {
                 report.error(limit);
                 return report;
             }
             let listing = match std::fs::read_dir(&dir) {
-                Ok(listing) => listing,
+                Ok(l) => l,
                 Err(e) => {
-                    report.error(LoadError::Io {
-                        path: dir,
-                        kind: e.kind(),
-                    });
+                    report.error(io_err(dir, &e));
                     continue;
                 }
             };
-            let mut files = Vec::new();
-            let mut dirs = Vec::new();
+            let (mut files, mut dirs) = (Vec::new(), Vec::new());
             for entry in listing {
                 entries_seen = entries_seen.saturating_add(1);
                 if entries_seen > self.limits.max_dir_entries {
@@ -702,23 +611,16 @@ impl CatalogStoreBuilder {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(e) => {
-                        report.error(LoadError::Io {
-                            path: dir.clone(),
-                            kind: e.kind(),
-                        });
+                        report.error(io_err(dir.clone(), &e));
                         continue;
                     }
                 };
                 let path = entry.path();
-                // `DirEntry::file_type` does not follow symbolic links.
                 match entry.file_type() {
                     Ok(t) if t.is_dir() => dirs.push(path),
                     Ok(t) if t.is_file() => files.push(path),
                     Ok(_) => {}
-                    Err(e) => report.error(LoadError::Io {
-                        path,
-                        kind: e.kind(),
-                    }),
+                    Err(e) => report.error(io_err(path, &e)),
                 }
             }
             files.sort();
@@ -739,7 +641,6 @@ impl CatalogStoreBuilder {
                     report.error(LoadError::DepthLimit(path));
                 }
             } else {
-                // Reversed, so the stack pops them in name order.
                 for path in dirs.into_iter().rev() {
                     stack.push((path, depth.saturating_add(1)));
                 }
@@ -748,7 +649,7 @@ impl CatalogStoreBuilder {
         report
     }
 
-    /// Finishes loading.
+    /// Finalizes the sorted member indices and returns the [`CatalogStore`].
     #[must_use]
     pub fn build(mut self) -> CatalogStore {
         self.sha256.0.sort_unstable();
@@ -764,10 +665,10 @@ impl CatalogStoreBuilder {
     fn full(&self) -> bool {
         self.records.len() >= self.limits.max_catalogs
     }
+    fn remaining_bytes(&self) -> u64 {
+        self.limits.max_total_bytes.saturating_sub(self.bytes)
+    }
 
-    /// The limit that stops [`Self::add_dir`], if one is spent: no catalog
-    /// can be recorded, no byte can be read, or no member can be indexed
-    /// (reading more catalogs would then only spend time).
     fn spent(&self) -> Option<LoadError> {
         if self.full() {
             Some(LoadError::CatalogLimit)
@@ -780,15 +681,6 @@ impl CatalogStoreBuilder {
         }
     }
 
-    /// The bytes left in the [`StoreLimits::max_total_bytes`] budget.
-    fn remaining_bytes(&self) -> u64 {
-        self.limits.max_total_bytes.saturating_sub(self.bytes)
-    }
-
-    /// Checks the catalog, size and byte limits for a catalog of `size`
-    /// bytes, before it is read. A catalog over the size limit is recorded
-    /// as unreadable (with its real size) and not read; one that does not
-    /// fit the byte budget is not recorded.
     fn admit(
         &mut self,
         source: CatalogSource,
@@ -800,8 +692,7 @@ impl CatalogStoreBuilder {
             report.error(LoadError::CatalogLimit);
             return false;
         }
-        let limit = self.limits.max_catalog_size.min(MAX_CATALOG_SIZE);
-        if size > limit {
+        if size > self.limits.max_catalog_size.min(MAX_CATALOG_SIZE) {
             report.error(LoadError::TooLarge {
                 path: path.cloned(),
                 size,
@@ -886,8 +777,7 @@ impl CatalogStoreBuilder {
         let trusted = signer
             .and_then(|i| self.signers.get(i))
             .is_some_and(|s| s.trust.trusted);
-        let mut indexed = 0_usize;
-        let mut index_truncated = catalog.ctl.members_truncated;
+        let (mut indexed, mut index_truncated) = (0_usize, catalog.ctl.members_truncated);
         if valid {
             for (m, member) in catalog.ctl.members.iter().enumerate() {
                 let Some(d) = &member.digest else { continue };
@@ -907,26 +797,10 @@ impl CatalogStoreBuilder {
                     _ => MemberForm::Other,
                 };
                 let pushed = match d.alg {
-                    DigestAlgorithm::Sha256 => <[u8; 32]>::try_from(d.digest.as_slice())
-                        .map(|digest| {
-                            self.sha256.0.push(Entry {
-                                digest,
-                                catalog: catalog_index,
-                                member: m,
-                                form,
-                            });
-                        })
-                        .is_ok(),
-                    _ => <[u8; 20]>::try_from(d.digest.as_slice())
-                        .map(|digest| {
-                            self.sha1.0.push(Entry {
-                                digest,
-                                catalog: catalog_index,
-                                member: m,
-                                form,
-                            });
-                        })
-                        .is_ok(),
+                    DigestAlgorithm::Sha256 => {
+                        self.sha256.push_entry(&d.digest, catalog_index, m, form)
+                    }
+                    _ => self.sha1.push_entry(&d.digest, catalog_index, m, form),
                 };
                 if pushed {
                     indexed = indexed.saturating_add(1);
@@ -939,7 +813,6 @@ impl CatalogStoreBuilder {
         let status = match signature.map(|s| &s.status) {
             Some(SignatureStatus::Valid) => CatalogStatus::Valid,
             Some(other) => CatalogStatus::InvalidSignature(other.clone()),
-            // `parse_catalog` always reports one signature.
             None => CatalogStatus::InvalidSignature(SignatureStatus::BadSignature(
                 BadSignature::SignatureInvalid,
             )),
@@ -970,10 +843,7 @@ impl CatalogStoreBuilder {
             report.valid = report.valid.saturating_add(1);
         }
     }
-}
 
-impl CatalogStoreBuilder {
-    /// The catalog signature's validity, when options were given.
     fn judge(&self, catalog: &Catalog, signer: usize) -> Option<CatalogValidity> {
         let options = self.validity.as_deref()?;
         let signer = self.signers.get(signer)?;
@@ -1008,15 +878,9 @@ impl CatalogStoreBuilder {
         })
     }
 
-    /// The signer of a catalog with a valid signature, shared with earlier
-    /// catalogs whose chain is built from the same input.
     fn signer_of(&mut self, source: CatalogSource, catalog: &Catalog) -> Option<usize> {
         let sig = catalog.signature()?;
         let signer_cert = sig.signer.as_ref()?.signer_cert;
-        // The verdict depends on the certificates, the signer's position
-        // among them, the namespace's trust configuration, and the
-        // signature's own digest algorithms (which `SignerTrust` reports
-        // and ranks by).
         let mut key = self.generation.to_le_bytes().to_vec();
         key.push(u8::try_from(source.index()).unwrap_or(u8::MAX));
         key.extend(format!("{:?}/{:?};", sig.digest_alg, sig.signer_digest_alg).bytes());
@@ -1028,11 +892,10 @@ impl CatalogStoreBuilder {
         let key = hash_bytes(&key, AlgorithmSet::SHA256)
             .get(HashAlgorithm::Sha256)
             .map(|d| d.as_bytes().to_vec())?;
-        if let Some(index) = self.signer_keys.get(&key) {
-            return Some(*index);
+        if let Some(&index) = self.signer_keys.get(&key) {
+            return Some(index);
         }
-        let config = self.trust.get(source.index())?;
-        let report = catalog.trust(config);
+        let report = catalog.trust(self.trust.get(source.index())?);
         let trust = report.signers.into_iter().next()?;
         let index = self.signers.len();
         self.signers.push(CatalogSigner {
@@ -1045,44 +908,29 @@ impl CatalogStoreBuilder {
     }
 }
 
-/// Opens `path` for reading if it is a regular file, recording why not.
 fn open_regular(path: &Path, report: &mut LoadReport) -> Option<std::fs::File> {
-    let io_error = |e: io::Error| LoadError::Io {
-        path: path.to_owned(),
-        kind: e.kind(),
-    };
-    // `metadata` first: opening a directory fails on some OSes before
-    // anything could be checked, with an OS-specific error.
-    match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => {}
+    let check = |meta: io::Result<std::fs::Metadata>, report: &mut LoadReport| match meta {
+        Ok(m) if m.is_file() => true,
         Ok(_) => {
             report.error(LoadError::NotAFile(path.to_owned()));
-            return None;
+            false
         }
         Err(e) => {
-            report.error(io_error(e));
-            return None;
+            report.error(io_err(path.to_owned(), &e));
+            false
         }
+    };
+    if !check(std::fs::metadata(path), report) {
+        return None;
     }
     let file = match crate::hash::open_without_blocking(path) {
         Ok(file) => file,
         Err(e) => {
-            report.error(io_error(e));
+            report.error(io_err(path.to_owned(), &e));
             return None;
         }
     };
-    // The path may have been replaced since `metadata`.
-    match file.metadata() {
-        Ok(m) if m.is_file() => Some(file),
-        Ok(_) => {
-            report.error(LoadError::NotAFile(path.to_owned()));
-            None
-        }
-        Err(e) => {
-            report.error(io_error(e));
-            None
-        }
-    }
+    check(file.metadata(), report).then_some(file)
 }
 
 fn has_cat_extension(path: &Path) -> bool {
@@ -1091,11 +939,7 @@ fn has_cat_extension(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("cat"))
 }
 
-/// Loaded catalogs and the index of their members.
-///
-/// The index is in memory: 44 bytes per SHA-256 member and 32 per SHA-1
-/// member, sorted for binary search. Only catalogs whose signature is
-/// valid are indexed. Each distinct signer is kept once, with its chain.
+/// Loaded catalogs and their sorted in-memory digest indices.
 #[derive(Debug, Clone, Default)]
 pub struct CatalogStore {
     records: Vec<CatalogRecord>,
@@ -1105,55 +949,33 @@ pub struct CatalogStore {
 }
 
 impl CatalogStore {
-    /// Every catalog recorded, in load order.
+    /// Returns all catalog records in load order.
     #[must_use]
     pub fn records(&self) -> &[CatalogRecord] {
         &self.records
     }
-
-    /// Every distinct catalog signer.
+    /// Returns all distinct catalog signers.
     #[must_use]
     pub fn signers(&self) -> &[CatalogSigner] {
         &self.signers
     }
-
-    /// How many members are indexed.
+    /// Returns the total number of indexed member entries.
     #[must_use]
     pub fn indexed_members(&self) -> usize {
         self.sha256.0.len().saturating_add(self.sha1.0.len())
     }
-
-    /// The SHA-256 index entries: `(catalog, member, digest, pe_image)`.
     pub(crate) fn entries_sha256(&self) -> impl Iterator<Item = (u32, u32, [u8; 32], bool)> + '_ {
-        self.sha256
-            .0
-            .iter()
-            .map(|e| (e.catalog, e.member, e.digest, e.form == MemberForm::PeImage))
+        self.sha256.entries()
     }
-
-    /// The SHA-1 index entries: `(catalog, member, digest, pe_image)`.
     pub(crate) fn entries_sha1(&self) -> impl Iterator<Item = (u32, u32, [u8; 20], bool)> + '_ {
-        self.sha1
-            .0
-            .iter()
-            .map(|e| (e.catalog, e.member, e.digest, e.form == MemberForm::PeImage))
+        self.sha1.entries()
     }
-
-    /// The catalogs, from any source, that list a file with `digests`.
+    /// Looks up `digests` across all catalog sources.
     #[must_use]
     pub fn lookup(&self, digests: &FileDigests) -> LookupResult<'_> {
-        self.lookup_in(
-            digests,
-            &[
-                CatalogSource::System,
-                CatalogSource::DriverStore,
-                CatalogSource::Policy,
-            ],
-        )
+        self.lookup_in(digests, super::CatalogScope::All.sources())
     }
 
-    /// Whole-file catalog members sign the script bytes. SIP members sign
-    /// the script package digest. A match must use the member's own form.
     pub(crate) fn lookup_script(&self, flat: &FileDigests, sip: &FileDigests) -> LookupResult<'_> {
         let candidates = flat.in_order().into_iter().zip(sip.in_order()).flat_map(
             |((kind, raw), (_, signed))| {
@@ -1166,11 +988,7 @@ impl CatalogStore {
         self.lookup_candidates(super::CatalogScope::All.sources(), candidates)
     }
 
-    /// The catalogs that list a file with `digests` under `settings`: none
-    /// when lookups are disabled or `path` (the file's normalised path) is
-    /// under a [`CatalogSettings::skip_catalog_for_paths`] entry (with the
-    /// reason, for the log), else those from the sources
-    /// [`CatalogSettings::catalog_scope`] covers.
+    /// Looks up `digests` under `settings` and optional normalised file `path`.
     #[must_use]
     pub fn lookup_with(
         &self,
@@ -1183,18 +1001,16 @@ impl CatalogStore {
         })
     }
 
-    /// The catalogs from `sources` that list a file with `digests`. The
-    /// Authenticode SHA-256 is tried first, then the Authenticode SHA-1,
-    /// the flat SHA-256 and the flat SHA-1. An Authenticode digest matches
-    /// only PE members (`SPC_PE_IMAGE_DATA`), and a flat digest only other
-    /// members.
+    /// Looks up `digests` restricted to `sources`.
     #[must_use]
     pub fn lookup_in(&self, digests: &FileDigests, sources: &[CatalogSource]) -> LookupResult<'_> {
-        let candidates = digests
-            .in_order()
-            .into_iter()
-            .map(|(kind, digest)| (kind, digest, None));
-        self.lookup_candidates(sources, candidates)
+        self.lookup_candidates(
+            sources,
+            digests
+                .in_order()
+                .into_iter()
+                .map(|(kind, digest)| (kind, digest, None)),
+        )
     }
 
     fn lookup_candidates<'a>(
@@ -1202,46 +1018,40 @@ impl CatalogStore {
         sources: &[CatalogSource],
         candidates: impl IntoIterator<Item = (DigestKind, Option<&'a Digest>, Option<MemberForm>)>,
     ) -> LookupResult<'_> {
-        let mut found: Vec<(usize, usize, DigestKind)> = Vec::new();
-        let mut seen = BTreeSet::new();
+        let (mut found, mut seen) = (Vec::new(), BTreeSet::new());
         for (kind, digest, expected_form) in candidates {
             let Some(digest) = digest else { continue };
-            // A digest is used only in the slot of its own algorithm, so a
-            // SHA-1 digest can never be reported as a SHA-256 match.
-            let hits: Box<dyn Iterator<Item = (u32, u32, MemberForm)>> =
-                match (kind.algorithm(), digest.algorithm()) {
-                    (HashAlgorithm::Sha256, HashAlgorithm::Sha256) => Box::new(
-                        self.sha256
-                            .find(digest.as_bytes())
-                            .iter()
-                            .map(|e| (e.catalog, e.member, e.form)),
-                    ),
-                    (HashAlgorithm::Sha1, HashAlgorithm::Sha1) => Box::new(
-                        self.sha1
-                            .find(digest.as_bytes())
-                            .iter()
-                            .map(|e| (e.catalog, e.member, e.form)),
-                    ),
-                    _ => continue,
-                };
-            for (catalog, member, form) in hits {
+            let mut visit = |catalog: u32, member: u32, form: MemberForm| {
                 if (form == MemberForm::PeImage) != kind.is_authenticode()
                     || expected_form.is_some_and(|expected| expected != form)
                 {
-                    continue;
+                    return;
                 }
                 let (Ok(catalog), Ok(member)) = (usize::try_from(catalog), usize::try_from(member))
                 else {
-                    continue;
+                    return;
                 };
-                let in_scope = self
+                if self
                     .records
                     .get(catalog)
-                    .is_some_and(|r| sources.contains(&r.source));
-                // Each catalog once, by its first (best) match.
-                if in_scope && seen.insert(catalog) {
+                    .is_some_and(|r| sources.contains(&r.source))
+                    && seen.insert(catalog)
+                {
                     found.push((catalog, member, kind));
                 }
+            };
+            match (kind.algorithm(), digest.algorithm()) {
+                (HashAlgorithm::Sha256, HashAlgorithm::Sha256) => {
+                    for e in self.sha256.find(digest.as_bytes()) {
+                        visit(e.catalog, e.member, e.form);
+                    }
+                }
+                (HashAlgorithm::Sha1, HashAlgorithm::Sha1) => {
+                    for e in self.sha1.find(digest.as_bytes()) {
+                        visit(e.catalog, e.member, e.form);
+                    }
+                }
+                _ => {}
             }
         }
         let mut matches: Vec<CatalogMatch<'_>> = found
@@ -1257,8 +1067,6 @@ impl CatalogStore {
                 })
             })
             .collect();
-        // Usable first, then trusted, then by member digest, then
-        // SHA-2-signed catalogs before SHA-1-signed ones, then load order.
         matches.sort_by_key(|m| {
             (
                 !m.usable(),
@@ -1281,8 +1089,6 @@ mod tests {
     #[test]
     fn whole_file_script_members_require_the_exact_file_digest() {
         use crate::script::{ScriptKind, ScriptOptions, verify_script};
-        // The signed catalog also used by tests/catalog.rs lists these
-        // bytes under SPC_CAB_DATA. PowerShell's SIP hashes their UTF-16 form.
         let bytes = b"Palisade catalog test: a flat (non-PE) member file.\n";
         let mut builder = CatalogStoreBuilder::new(StoreLimits::default());
         let cat = include_bytes!("../../tests/fixtures/catalog/v2-sha256.cat");
@@ -1298,19 +1104,16 @@ mod tests {
         assert!(store.lookup_script(&sip, &flat).matches.is_empty());
     }
 
-    /// Returns `ok` bytes, then fails.
-    struct FailsAfter {
-        ok: usize,
-    }
+    struct FailsAfter(usize);
 
     impl Read for FailsAfter {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.ok == 0 {
+            if self.0 == 0 {
                 return Err(io::Error::other("device error"));
             }
-            let n = buf.len().min(self.ok);
+            let n = buf.len().min(self.0);
             buf.iter_mut().take(n).for_each(|b| *b = 0x30);
-            self.ok -= n;
+            self.0 -= n;
             Ok(n)
         }
     }
@@ -1321,13 +1124,12 @@ mod tests {
             max_total_bytes: 1000,
             ..StoreLimits::default()
         });
-        let mut report = LoadReport::default();
-        let path = PathBuf::from("x.cat");
+        let (mut report, path) = (LoadReport::default(), PathBuf::from("x.cat"));
         b.read_admitted(
             CatalogSource::System,
             path.clone(),
             1000,
-            FailsAfter { ok: 600 },
+            FailsAfter(600),
             &mut report,
         );
         assert_eq!(
@@ -1337,10 +1139,10 @@ mod tests {
                 kind: io::ErrorKind::Other
             }]
         );
-        assert_eq!(b.bytes, 600);
-        assert_eq!(b.remaining_bytes(), 400);
-        assert!(b.records.is_empty());
-        // What is left no longer admits a catalog of the same size.
+        assert_eq!(
+            (b.bytes, b.remaining_bytes(), b.records.is_empty()),
+            (600, 400, true)
+        );
         let mut report = LoadReport::default();
         assert!(!b.admit(CatalogSource::System, None, 1000, &mut report));
         assert_eq!(report.errors, [LoadError::ByteLimit]);

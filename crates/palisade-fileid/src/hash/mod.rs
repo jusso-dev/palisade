@@ -1,32 +1,4 @@
-//! Whole-file ("flat") hashes, computed in one streaming pass (#46).
-//!
-//! [`MultiHasher`] feeds every chunk of input to each selected algorithm at
-//! once, so a file is read a single time however many digests are needed.
-//! [`hash_reader`] and [`hash_file`] drive it over any [`Read`] source with a
-//! fixed-size buffer, so memory use does not grow with the file size.
-//!
-//! **SHA-256 is the primary identity.** SHA-1 and MD5 are **not collision
-//! resistant**. They are computed only to match external lists, imported
-//! policies and OS events, and must never be the sole basis of an allow
-//! decision (ADR 0008). SHA-384 and SHA-512 are optional extras.
-//!
-//! The digest of an empty input is a well-known constant that any attacker
-//! can produce, so [`FlatHashes::empty`] flags it and rules must never trust
-//! it.
-//!
-//! The rest of #46 lives in submodules:
-//!
-//! - [`stamp`]: the [`FileKey`] that identifies one version of a file, and
-//!   the [`FileStamp`] trait the OS backend implements to read it;
-//! - [`cache`]: the [`HashCache`] (an LRU bounded by entries and bytes,
-//!   with tiered, versioned values and MAC-protected persisted records), the
-//!   [`HashVerifyMode`] policy setting and [`hash_through`], which ties
-//!   them together and detects files that change while they are hashed;
-//! - [`limit`]: [`HashLimiter`], the `max_parallel_hashes` bound;
-//! - [`metrics`]: bytes hashed, cache hit ratio, average latency, and tamper
-//!   and unstable-file counts, for health reporting (#67);
-//! - [`skip_for_inventory`]: which files an inventory scan must not read,
-//!   because reading them would recall them from cloud storage.
+//! Whole-file ("flat") streaming hashes, cache, concurrency limiter, and metrics (#46).
 
 #![forbid(unsafe_code)]
 
@@ -45,6 +17,7 @@ pub use mac::{MAC_LEN, MIN_KEY_LEN, MacKey, MacKeyTooShort};
 pub use metrics::{HashMetrics, HashMetricsSnapshot};
 pub use stamp::{FileKey, FileStamp, FileTime};
 
+use std::cell::RefCell;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
@@ -55,14 +28,14 @@ use md5::Md5;
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256, Sha384, Sha512};
 
-/// A flat-hash algorithm.
+/// Supported flat-hash algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HashAlgorithm {
-    /// SHA-256, the primary file identity.
+    /// SHA-256, primary file identity.
     Sha256,
-    /// SHA-1. Interop only: **not collision resistant**.
+    /// SHA-1 (interop only; not collision resistant).
     Sha1,
-    /// MD5. Interop only: **not collision resistant**.
+    /// MD5 (interop only; not collision resistant).
     Md5,
     /// SHA-384 (optional).
     Sha384,
@@ -71,7 +44,7 @@ pub enum HashAlgorithm {
 }
 
 impl HashAlgorithm {
-    /// Every algorithm, in the order digests are reported.
+    /// All algorithms in reporting order.
     pub const ALL: [Self; 5] = [
         Self::Sha256,
         Self::Sha1,
@@ -80,7 +53,7 @@ impl HashAlgorithm {
         Self::Sha512,
     ];
 
-    /// The digest length in bytes.
+    /// Digest length in bytes.
     #[must_use]
     pub const fn digest_len(self) -> usize {
         match self {
@@ -92,7 +65,7 @@ impl HashAlgorithm {
         }
     }
 
-    /// A lowercase name such as `"sha256"`.
+    /// Lowercase algorithm name (e.g. `"sha256"`).
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -104,8 +77,7 @@ impl HashAlgorithm {
         }
     }
 
-    /// Whether the algorithm is collision resistant. `false` for SHA-1 and
-    /// MD5, which must never be the only identity behind an allow decision.
+    /// Returns whether the algorithm is collision resistant (`false` for SHA-1 and MD5).
     #[must_use]
     pub const fn is_collision_resistant(self) -> bool {
         !matches!(self, Self::Sha1 | Self::Md5)
@@ -128,15 +100,12 @@ impl fmt::Display for HashAlgorithm {
     }
 }
 
-/// A set of [`HashAlgorithm`]s, stored as bit flags.
-///
-/// Issue #46 calls this `HashSet`. It is named `AlgorithmSet` so it does not
-/// shadow `std::collections::HashSet`.
+/// Bitflag set of [`HashAlgorithm`]s.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AlgorithmSet(u8);
 
 impl AlgorithmSet {
-    /// No algorithms.
+    /// Empty set.
     pub const EMPTY: Self = Self(0);
     /// SHA-256 only.
     pub const SHA256: Self = Self(HashAlgorithm::Sha256.bit());
@@ -148,29 +117,29 @@ impl AlgorithmSet {
     pub const SHA384: Self = Self(HashAlgorithm::Sha384.bit());
     /// SHA-512 only.
     pub const SHA512: Self = Self(HashAlgorithm::Sha512.bit());
-    /// Every algorithm.
+    /// Every supported algorithm.
     pub const ALL: Self = Self(0b1_1111);
-    /// The default set: SHA-256, SHA-1 and MD5.
+    /// Default set: SHA-256, SHA-1, and MD5.
     pub const DEFAULT: Self = Self(Self::SHA256.0 | Self::SHA1.0 | Self::MD5.0);
 
-    /// Whether `alg` is in the set.
+    /// Returns whether `alg` is included.
     #[must_use]
     pub const fn contains(self, alg: HashAlgorithm) -> bool {
         self.0 & alg.bit() != 0
     }
 
-    /// Adds `alg` to the set.
+    /// Inserts `alg` into the set.
     pub fn insert(&mut self, alg: HashAlgorithm) {
         self.0 |= alg.bit();
     }
 
-    /// Whether the set is empty.
+    /// Returns whether no algorithms are selected.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
-    /// The algorithms in the set, in [`HashAlgorithm::ALL`] order.
+    /// Iterates over selected algorithms in [`HashAlgorithm::ALL`] order.
     pub fn iter(self) -> impl Iterator<Item = HashAlgorithm> {
         HashAlgorithm::ALL
             .into_iter()
@@ -219,11 +188,7 @@ impl fmt::Debug for AlgorithmSet {
     }
 }
 
-/// A digest: the algorithm and the raw bytes, whose length always matches
-/// [`HashAlgorithm::digest_len`].
-///
-/// `Display` prints lowercase hex. [`Digest::parse`] accepts upper- or
-/// lowercase hex with an optional `0x` prefix.
+/// Algorithm-tagged raw digest bytes (`Display` prints lowercase hex).
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Digest {
     alg: HashAlgorithm,
@@ -231,7 +196,7 @@ pub struct Digest {
 }
 
 impl Digest {
-    /// Builds a digest from raw bytes, checking the length.
+    /// Constructs a digest from raw bytes, validating its length.
     pub fn new(alg: HashAlgorithm, bytes: &[u8]) -> Result<Self, DigestError> {
         if bytes.len() != alg.digest_len() {
             return Err(DigestError::WrongLength {
@@ -246,9 +211,7 @@ impl Digest {
         })
     }
 
-    /// Parses a hex digest for `alg`. Upper- and lowercase hex are accepted,
-    /// with an optional `0x` or `0X` prefix. Anything else, including
-    /// whitespace, is rejected.
+    /// Parses upper- or lowercase hex (optional `0x`/`0X` prefix) for `alg`.
     pub fn parse(alg: HashAlgorithm, text: &str) -> Result<Self, DigestError> {
         let hex = text
             .strip_prefix("0x")
@@ -274,13 +237,13 @@ impl Digest {
         Ok(Self { alg, bytes })
     }
 
-    /// The algorithm.
+    /// Hash algorithm of this digest.
     #[must_use]
     pub const fn algorithm(&self) -> HashAlgorithm {
         self.alg
     }
 
-    /// The raw digest bytes.
+    /// Raw digest bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
@@ -311,85 +274,61 @@ const fn hex_value(c: u8) -> Option<u8> {
     }
 }
 
-/// Why a digest could not be built or parsed.
+/// Error returned when constructing or parsing a [`Digest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DigestError {
-    /// Raw digest bytes of the wrong length were given to [`Digest::new`].
+    /// Raw byte slice length did not match the algorithm.
     WrongLength {
-        /// The algorithm the digest was for.
+        /// Target algorithm.
         alg: HashAlgorithm,
-        /// The expected length in bytes.
+        /// Expected byte length.
         expected: usize,
-        /// The length supplied, in bytes.
+        /// Actual byte length supplied.
         actual: usize,
     },
-    /// Hex text of the wrong length was given to [`Digest::parse`]. Lengths
-    /// count hex characters (bytes of the text), after any `0x` prefix.
+    /// Hex text length (excluding optional `0x` prefix) did not match the algorithm.
     WrongHexLength {
-        /// The algorithm the digest was for.
+        /// Target algorithm.
         alg: HashAlgorithm,
-        /// The expected number of hex characters.
+        /// Expected hex digit count.
         expected: usize,
-        /// The number supplied.
+        /// Actual character count supplied.
         actual: usize,
     },
-    /// A character that is not a hex digit, at this index of the hex text
-    /// (after any `0x` prefix).
+    /// Non-hex character encountered at `index` (after optional `0x` prefix).
     InvalidHex {
-        /// Index of the bad character.
+        /// Byte index of the invalid character.
         index: usize,
     },
 }
 
-impl fmt::Display for DigestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::WrongLength {
-                alg,
-                expected,
-                actual,
-            } => write!(f, "{alg} digest must be {expected} bytes, got {actual}"),
-            Self::WrongHexLength {
-                alg,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "{alg} digest must be {expected} hex digits, got {actual} characters"
-            ),
-            Self::InvalidHex { index } => write!(f, "invalid hex digit at index {index}"),
-        }
-    }
-}
+crate::impl_display_error!(DigestError => {
+    Self::WrongLength { alg, expected, actual } => "{alg} digest must be {expected} bytes, got {actual}";
+    Self::WrongHexLength { alg, expected, actual } => "{alg} digest must be {expected} hex digits, got {actual} characters";
+    Self::InvalidHex { index } => "invalid hex digit at index {index}";
+});
 
-impl std::error::Error for DigestError {}
-
-/// The flat hashes of one input.
+/// Whole-file hashes computed for one input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlatHashes {
     /// Number of bytes hashed.
     pub size: u64,
-    /// The input was empty, so every digest is the well-known empty digest.
-    /// Rules must never trust such a digest as a file identity.
+    /// True if the input was 0 bytes (never trust as a unique identity).
     pub empty: bool,
-    /// One digest per selected algorithm, in [`HashAlgorithm::ALL`] order.
+    /// Computed digests in [`HashAlgorithm::ALL`] order.
     pub digests: Vec<Digest>,
 }
 
 impl FlatHashes {
-    /// The digest for `alg`, if it was computed.
+    /// Returns the digest for `alg`, if computed.
     #[must_use]
     pub fn get(&self, alg: HashAlgorithm) -> Option<&Digest> {
         self.digests.iter().find(|d| d.alg == alg)
     }
 }
 
-/// Feeds input to several hash algorithms in a single pass.
-///
-/// Call [`update`](Self::update) with consecutive chunks, then
-/// [`finalize`](Self::finalize). The result does not depend on how the
-/// input is split into chunks.
+/// Single-pass streaming hasher across multiple selected algorithms.
 #[derive(Clone)]
 pub struct MultiHasher {
     sha256: Option<Sha256>,
@@ -401,7 +340,7 @@ pub struct MultiHasher {
 }
 
 impl MultiHasher {
-    /// A hasher for the algorithms in `set`.
+    /// Creates a hasher for all algorithms in `set`.
     #[must_use]
     pub fn new(set: AlgorithmSet) -> Self {
         Self {
@@ -414,7 +353,7 @@ impl MultiHasher {
         }
     }
 
-    /// Feeds the next chunk of input.
+    /// Feeds the next chunk to every active algorithm.
     pub fn update(&mut self, chunk: &[u8]) {
         if let Some(h) = &mut self.sha256 {
             h.update(chunk);
@@ -435,17 +374,15 @@ impl MultiHasher {
         self.size = self.size.saturating_add(len);
     }
 
-    /// Bytes fed so far.
+    /// Total bytes fed so far.
     #[must_use]
     pub const fn bytes_hashed(&self) -> u64 {
         self.size
     }
 
-    /// Finishes every hash.
+    /// Finalises every selected digest.
     #[must_use]
     pub fn finalize(self) -> FlatHashes {
-        // Each output has exactly the algorithm's length, so building the
-        // `Digest` directly keeps the length invariant.
         let mut digests = Vec::with_capacity(5);
         if let Some(h) = self.sha256 {
             digests.push(finished(HashAlgorithm::Sha256, &h.finalize()));
@@ -503,8 +440,6 @@ impl fmt::Debug for MultiHasher {
     }
 }
 
-/// A streaming SHA-256 whose result is always a [`Digest`] (no
-/// algorithm-set lookup that could come back empty).
 #[derive(Clone, Default)]
 pub(crate) struct Sha256Stream(Sha256);
 
@@ -518,14 +453,13 @@ impl Sha256Stream {
     }
 }
 
-/// SHA-256 of `data`.
 pub(crate) fn sha256_of(data: &[u8]) -> Digest {
     let mut h = Sha256Stream::default();
     h.update(data);
     h.finish()
 }
 
-/// Hashes an in-memory buffer.
+/// Hashes an in-memory byte slice.
 #[must_use]
 pub fn hash_bytes(data: &[u8], set: AlgorithmSet) -> FlatHashes {
     let mut hasher = MultiHasher::new(set);
@@ -533,25 +467,23 @@ pub fn hash_bytes(data: &[u8], set: AlgorithmSet) -> FlatHashes {
     hasher.finalize()
 }
 
-/// Smallest allowed read buffer: 64 KiB.
+/// Minimum allowed read buffer size (64 KiB).
 pub const MIN_BUFFER_SIZE: usize = 64 * 1024;
-/// Largest allowed read buffer: 8 MiB.
+/// Maximum allowed read buffer size (8 MiB).
 pub const MAX_BUFFER_SIZE: usize = 8 * 1024 * 1024;
-/// Default read buffer: 1 MiB.
+/// Default read buffer size (1 MiB).
 pub const DEFAULT_BUFFER_SIZE: usize = 1024 * 1024;
-/// Default size limit: 4 GiB.
+/// Default maximum hashed file size (4 GiB).
 pub const DEFAULT_MAX_HASH_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Options for [`hash_reader`] and [`hash_file`].
+/// Configuration for [`hash_reader`] and [`hash_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HashOptions {
-    /// Algorithms to compute. Defaults to [`AlgorithmSet::DEFAULT`].
+    /// Algorithms to compute (default [`AlgorithmSet::DEFAULT`]).
     pub algorithms: AlgorithmSet,
-    /// Read buffer size in bytes, from [`MIN_BUFFER_SIZE`] to
-    /// [`MAX_BUFFER_SIZE`]. Defaults to [`DEFAULT_BUFFER_SIZE`].
+    /// Read buffer size in `MIN_BUFFER_SIZE..=MAX_BUFFER_SIZE` (default 1 MiB).
     pub buffer_size: usize,
-    /// Inputs larger than this many bytes are not hashed and return
-    /// [`HashStatus::TooLarge`]. Defaults to [`DEFAULT_MAX_HASH_SIZE`].
+    /// Inputs larger than this return [`HashStatus::TooLarge`] (default 4 GiB).
     pub max_hash_size: u64,
 }
 
@@ -577,60 +509,48 @@ impl HashOptions {
     }
 }
 
-/// The outcome of hashing a file or stream.
+/// Outcome of hashing a file or stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HashStatus {
-    /// Every selected digest was computed.
+    /// All selected digests were computed.
     Complete(FlatHashes),
-    /// The input is larger than [`HashOptions::max_hash_size`], so it was not
-    /// hashed. No digest is returned, because a digest of a prefix would be
-    /// a wrong identity.
+    /// Input exceeded [`HashOptions::max_hash_size`].
     TooLarge {
-        /// The configured limit, in bytes.
+        /// Configured byte limit.
         limit: u64,
     },
-    /// The file was not read, on purpose. See [`skip_for_inventory`].
+    /// File was intentionally skipped (see [`skip_for_inventory`]).
     Deferred(DeferReason),
-    /// The file kept changing while it was hashed, on every attempt, so no
-    /// digest describes it. See [`cache::hash_through`].
+    /// File kept changing during every hashing attempt.
     Unstable,
 }
 
-/// Why a file was not hashed ([`HashStatus::Deferred`]).
+/// Reason a file was deferred without reading ([`HashStatus::Deferred`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DeferReason {
-    /// The file is a cloud placeholder (offline, or recalled on access).
-    /// Reading it would download it, so an inventory scan leaves it.
+    /// Cloud placeholder that would be recalled on read.
     CloudPlaceholder,
 }
 
-/// `FILE_ATTRIBUTE_OFFLINE`.
+/// Windows `FILE_ATTRIBUTE_OFFLINE`.
 pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
-/// `FILE_ATTRIBUTE_RECALL_ON_OPEN`.
+/// Windows `FILE_ATTRIBUTE_RECALL_ON_OPEN`.
 pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
-/// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`.
+/// Windows `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`.
 pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
-/// Why hashing is happening, which decides whether a cloud placeholder may
-/// be read.
+/// Purpose of hashing, used to decide whether cloud placeholders may be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HashPurpose {
-    /// A background inventory scan (#60). Placeholders are skipped.
+    /// Background inventory scan (skips cloud placeholders).
     Inventory,
-    /// An execution decision. The OS recalls the file to run it anyway, so
-    /// it is always hashed.
+    /// Execution-time decision (always hashes).
     Execution,
 }
 
-/// Whether a file with these Windows file attributes must be left unread,
-/// and why: `Some(DeferReason::CloudPlaceholder)` for an offline or
-/// recall-on-access file during an inventory scan, `None` otherwise.
-///
-/// The attributes come from the OS backend (#54). Sparse files are not
-/// skipped on their own: a sparse file that is not a placeholder reads
-/// locally.
+/// Returns `Some(DeferReason::CloudPlaceholder)` for offline/recall placeholders during inventory.
 #[must_use]
 pub const fn skip_for_inventory(attributes: u32, purpose: HashPurpose) -> Option<DeferReason> {
     let placeholder = attributes
@@ -644,47 +564,34 @@ pub const fn skip_for_inventory(attributes: u32, purpose: HashPurpose) -> Option
     }
 }
 
-/// Why hashing failed.
+/// Error returned while hashing a file or stream.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum HashError {
-    /// [`HashOptions::buffer_size`] is outside 64 KiB to 8 MiB.
+    /// [`HashOptions::buffer_size`] outside `MIN_BUFFER_SIZE..=MAX_BUFFER_SIZE`.
     InvalidBufferSize(usize),
     /// [`HashOptions::algorithms`] is empty.
     NoAlgorithms,
-    /// The path is not a regular file (a directory, pipe or device).
+    /// Path is not a regular file.
     NotAFile,
-    /// The input did not have the length its metadata gave: the file grew
-    /// or shrank while it was read, so its digests would describe no single
-    /// version of it.
+    /// File length changed while being read.
     SizeChanged {
-        /// The length the metadata gave.
+        /// Metadata length before reading.
         expected: u64,
-        /// The bytes actually read (when the file grew, as soon as that
-        /// was seen).
+        /// Bytes actually read.
         actual: u64,
     },
-    /// Reading the input failed.
+    /// Underlying I/O error.
     Io(io::Error),
 }
 
-impl fmt::Display for HashError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidBufferSize(size) => write!(
-                f,
-                "hash buffer size {size} is outside {MIN_BUFFER_SIZE}..={MAX_BUFFER_SIZE} bytes"
-            ),
-            Self::NoAlgorithms => f.write_str("no hash algorithms selected"),
-            Self::NotAFile => f.write_str("not a regular file"),
-            Self::SizeChanged { expected, actual } => write!(
-                f,
-                "file changed size while being hashed: expected {expected} bytes, read {actual}"
-            ),
-            Self::Io(e) => write!(f, "read failed while hashing: {e}"),
-        }
-    }
-}
+crate::impl_display!(HashError => {
+    Self::InvalidBufferSize(size) => "hash buffer size {size} is outside {MIN_BUFFER_SIZE}..={MAX_BUFFER_SIZE} bytes";
+    Self::NoAlgorithms => "no hash algorithms selected";
+    Self::NotAFile => "not a regular file";
+    Self::SizeChanged { expected, actual } => "file changed size while being hashed: expected {expected} bytes, read {actual}";
+    Self::Io(e) => "read failed while hashing: {e}";
+});
 
 impl std::error::Error for HashError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
@@ -701,68 +608,70 @@ impl From<io::Error> for HashError {
     }
 }
 
-/// Hashes everything `reader` yields, in one pass, with a buffer of
-/// [`HashOptions::buffer_size`] bytes.
-///
-/// Reading stops as soon as more than [`HashOptions::max_hash_size`] bytes
-/// have been seen, and the result is [`HashStatus::TooLarge`]. Reads that
-/// fail with [`ErrorKind::Interrupted`] are retried.
-pub fn hash_reader<R: Read>(mut reader: R, options: &HashOptions) -> Result<HashStatus, HashError> {
-    options.validate()?;
-    let mut buffer = vec![0_u8; options.buffer_size];
-    let mut hasher = MultiHasher::new(options.algorithms);
-    loop {
-        let n = match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(HashError::Io(e)),
-        };
-        let chunk = buffer.get(..n).ok_or_else(|| {
-            HashError::Io(io::Error::new(
-                ErrorKind::InvalidData,
-                "reader reported more bytes than the buffer holds",
-            ))
-        })?;
-        let len = u64::try_from(n).unwrap_or(u64::MAX);
-        let over = hasher
-            .bytes_hashed()
-            .checked_add(len)
-            .is_none_or(|total| total > options.max_hash_size);
-        if over {
-            return Ok(HashStatus::TooLarge {
-                limit: options.max_hash_size,
-            });
-        }
-        hasher.update(chunk);
-    }
-    Ok(HashStatus::Complete(hasher.finalize()))
+thread_local! {
+    static READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Hashes the file at `path` (its default data stream).
-///
-/// Anything that is not a regular file (a directory, pipe or device) returns
-/// [`HashError::NotAFile`]. The opened handle is what is checked and hashed,
-/// and it is opened without blocking, so replacing the path with a pipe,
-/// even after the path check, cannot stall the call. A file whose metadata
-/// length is over the limit returns [`HashStatus::TooLarge`] without reading
-/// any content. The limit is also
-/// enforced while reading, in case the file grows.
-///
-/// The file is opened with [`File::open`]. On Windows its default share mode
-/// already lets other processes read, write and delete the file while it is
-/// hashed. This portable version does not add `FILE_FLAG_SEQUENTIAL_SCAN`,
-/// skip cloud placeholders, or detect concurrent modification. The Windows
-/// backend does (`palisade_fileid::win::file`, with the `os-trust`
-/// feature): `open_for_hashing`, `hash_open_file` and `WinStamps` with
-/// [`cache::hash_through`].
+fn with_read_buffer<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    if size > DEFAULT_BUFFER_SIZE {
+        let mut buf = vec![0_u8; size];
+        return f(&mut buf);
+    }
+    let mut buf = READ_SCRATCH
+        .try_with(|c| c.borrow_mut().split_off(0))
+        .unwrap_or_default();
+    if buf.len() < size {
+        buf.resize(size, 0);
+    } else {
+        buf.truncate(size);
+    }
+    let res = f(&mut buf);
+    let _ = READ_SCRATCH.try_with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.capacity() < buf.capacity() {
+            *slot = buf;
+        }
+    });
+    res
+}
+
+/// Streams `reader` through all selected algorithms in a single pass.
+pub fn hash_reader<R: Read>(mut reader: R, options: &HashOptions) -> Result<HashStatus, HashError> {
+    options.validate()?;
+    with_read_buffer(options.buffer_size, |buffer| {
+        let mut hasher = MultiHasher::new(options.algorithms);
+        loop {
+            let n = match reader.read(buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(HashError::Io(e)),
+            };
+            let chunk = buffer.get(..n).ok_or_else(|| {
+                HashError::Io(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "reader reported more bytes than the buffer holds",
+                ))
+            })?;
+            let len = u64::try_from(n).unwrap_or(u64::MAX);
+            let over = hasher
+                .bytes_hashed()
+                .checked_add(len)
+                .is_none_or(|total| total > options.max_hash_size);
+            if over {
+                return Ok(HashStatus::TooLarge {
+                    limit: options.max_hash_size,
+                });
+            }
+            hasher.update(chunk);
+        }
+        Ok(HashStatus::Complete(hasher.finalize()))
+    })
+}
+
+/// Hashes the regular file at `path` without blocking on FIFOs.
 pub fn hash_file(path: &Path, options: &HashOptions) -> Result<HashStatus, HashError> {
     options.validate()?;
-    // Pipes, devices and directories have no stable content to identify.
-    // The path is checked first, for a clear error (on Windows a directory
-    // cannot be opened as a file at all). It can be replaced after this
-    // check, so the open itself must not block and the opened handle is
-    // checked again: only the handle decides what is hashed.
     if !std::fs::metadata(path)?.is_file() {
         return Err(HashError::NotAFile);
     }
@@ -779,17 +688,7 @@ pub fn hash_file(path: &Path, options: &HashOptions) -> Result<HashStatus, HashE
     hash_reader(file, options)
 }
 
-/// Opens `path` for reading without waiting on a FIFO.
-///
-/// On Unix, opening a FIFO for reading blocks until a writer appears unless
-/// `O_NONBLOCK` is set. The flag has no effect on reads from a regular file,
-/// which is the only kind of handle [`hash_file`] goes on to read. Opening a
-/// named pipe on Windows does not wait for the server, so no flag is needed
-/// there. Callers that require a regular file must check the returned handle.
-///
-/// # Errors
-///
-/// Returns the operating system's error when the file cannot be opened.
+/// Opens `path` for reading with `O_NONBLOCK` on Unix so FIFOs do not stall.
 pub fn open_without_blocking(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -806,10 +705,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn set_defaults_and_iteration_order() {
-        let set = AlgorithmSet::default();
+    fn algorithms_hex_and_options() {
         assert_eq!(
-            set.iter().collect::<Vec<_>>(),
+            AlgorithmSet::default().iter().collect::<Vec<_>>(),
             [
                 HashAlgorithm::Sha256,
                 HashAlgorithm::Sha1,
@@ -823,66 +721,21 @@ mod tests {
             .collect();
         assert_eq!(built, AlgorithmSet::SHA256 | AlgorithmSet::SHA512);
         assert_eq!(format!("{built:?}"), "{Sha256, Sha512}");
-    }
 
-    #[test]
-    fn collision_resistance_flags() {
-        assert!(HashAlgorithm::Sha256.is_collision_resistant());
-        assert!(HashAlgorithm::Sha384.is_collision_resistant());
-        assert!(HashAlgorithm::Sha512.is_collision_resistant());
-        assert!(!HashAlgorithm::Sha1.is_collision_resistant());
-        assert!(!HashAlgorithm::Md5.is_collision_resistant());
-    }
-
-    #[test]
-    fn hex_values() {
-        assert_eq!(hex_value(b'0'), Some(0));
-        assert_eq!(hex_value(b'f'), Some(15));
-        assert_eq!(hex_value(b'F'), Some(15));
-        assert_eq!(hex_value(b'g'), None);
-    }
-
-    /// The state just after a path that passed the file check is swapped for
-    /// a FIFO: the open must return at once, and the handle check must then
-    /// reject it.
-    #[cfg(unix)]
-    #[test]
-    fn open_does_not_block_on_a_swapped_in_fifo() {
-        let dir = std::env::temp_dir().join(format!("palisade-fileid-race-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let fifo = dir.join("pipe");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success()
+        for (alg, cr) in [
+            (HashAlgorithm::Sha256, true),
+            (HashAlgorithm::Sha384, true),
+            (HashAlgorithm::Sha512, true),
+            (HashAlgorithm::Sha1, false),
+            (HashAlgorithm::Md5, false),
+        ] {
+            assert_eq!(alg.is_collision_resistant(), cr);
+        }
+        assert_eq!(
+            (*b"0fFg").map(hex_value),
+            [Some(0), Some(15), Some(15), None]
         );
-        let (tx, rx) = std::sync::mpsc::channel();
-        let path = fifo.clone();
-        std::thread::spawn(move || {
-            let opened = open_without_blocking(&path).and_then(|f| f.metadata());
-            let _ = tx.send(opened.map(|m| m.is_file()));
-        });
-        let is_file = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("opening a FIFO blocked")
-            .unwrap();
-        assert!(!is_file);
-        // A regular file still opens and reads normally.
-        let file = dir.join("data");
-        std::fs::write(&file, b"abc").unwrap();
-        let mut text = String::new();
-        open_without_blocking(&file)
-            .unwrap()
-            .read_to_string(&mut text)
-            .unwrap();
-        assert_eq!(text, "abc");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 
-    #[test]
-    fn options_are_validated() {
         let mut opts = HashOptions {
             buffer_size: MIN_BUFFER_SIZE - 1,
             ..HashOptions::default()
@@ -902,5 +755,43 @@ mod tests {
             hash_reader(&b""[..], &opts),
             Err(HashError::NoAlgorithms)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_does_not_block_on_a_swapped_in_fifo() {
+        let dir = std::env::temp_dir().join(format!("palisade-fileid-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                open_without_blocking(&path)
+                    .and_then(|f| f.metadata())
+                    .map(|m| m.is_file()),
+            );
+        });
+        assert!(
+            !rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("opening a FIFO blocked")
+                .unwrap()
+        );
+        let file = dir.join("data");
+        std::fs::write(&file, b"abc").unwrap();
+        let mut text = String::new();
+        open_without_blocking(&file)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "abc");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

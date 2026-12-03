@@ -13,7 +13,6 @@ use crate::model::{
     SubjectComponent, TbsPosition,
 };
 use crate::ops::{CompileErrorKind, CompiledCriterion, EvalContext, Note, Tri};
-
 use Tri::{Match, NoMatch, Unknown};
 
 static NO_CONTEXT: EvaluationContext = EvaluationContext::EMPTY;
@@ -31,7 +30,19 @@ const CODE_SIGNING: &str = "1.3.6.1.5.5.7.3.3";
 /// 2024-01-01T00:00:00Z.
 const JAN_2024: i64 = 1_704_067_200;
 
-/// A valid embedded signature with every fact known.
+fn key(kind: KeyKind, bits: u32) -> KeyFact {
+    KeyFact { kind, bits }
+}
+fn opts() -> SignerOptions {
+    SignerOptions::default()
+}
+fn bare() -> SignerFact {
+    SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded)
+}
+fn with_status(status: SignerStatus) -> SignerFact {
+    SignerFact { status, ..full() }
+}
+
 fn full() -> SignerFact {
     SignerFact {
         publisher: Some("Example Software Ltd".to_owned()),
@@ -53,38 +64,35 @@ fn full() -> SignerFact {
             eku: Some(vec![CODE_SIGNING.to_owned()]),
             timestamp: Some(JAN_2024 + 86_400),
             countersigned: Some(true),
-            keys: Some(vec![
-                KeyFact {
-                    kind: KeyKind::Rsa,
-                    bits: 3072,
-                },
-                KeyFact {
-                    kind: KeyKind::Ec,
-                    bits: 384,
-                },
-            ]),
+            keys: Some(vec![key(KeyKind::Rsa, 3072), key(KeyKind::Ec, 384)]),
             algorithms: Some(vec![DigestAlgorithm::Sha256, DigestAlgorithm::Sha384]),
         },
-        ..SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded)
+        ..bare()
     }
 }
 
-/// A valid embedded signature with nothing known but its status.
-fn bare() -> SignerFact {
-    SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded)
+fn full_with(f: impl FnOnce(&mut SignerFact)) -> SignerFact {
+    let mut s = full();
+    f(&mut s);
+    s
 }
-
-fn with_status(status: SignerStatus) -> SignerFact {
-    SignerFact { status, ..full() }
-}
-
-fn crit(field: Field, operator: Operator, values: &[&str], o: SignerOptions) -> Criterion {
+fn crit(f: Field, op: Operator, vals: &[&str], o: SignerOptions) -> Criterion {
     Criterion {
         signer: Some(Box::new(o)),
-        ..Criterion::new(field, operator, values.iter().copied())
+        ..Criterion::new(f, op, vals.iter().copied())
     }
 }
-
+fn c_eq(f: Field, v: &str) -> Criterion {
+    crit(f, Operator::Equals, &[v], opts())
+}
+fn publisher(o: SignerOptions) -> Criterion {
+    crit(
+        Field::SignerPublisher,
+        Operator::Equals,
+        &["Example Software Ltd"],
+        o,
+    )
+}
 fn compile(c: &Criterion) -> CompiledCriterion {
     CompiledCriterion::compile(c).unwrap_or_else(|e| panic!("{c:?}: {e:?}"))
 }
@@ -97,626 +105,480 @@ fn run(
     let mut facts = ObjectFacts::new();
     facts.signers = signers;
     let variables = PathVariables::new();
-    let ctx = EvalContext {
-        action,
-        variables: &variables,
-        context: &NO_CONTEXT,
-    };
-    let e = c.eval(&facts, &ctx);
+    let e = c.eval(
+        &facts,
+        &EvalContext {
+            action,
+            variables: &variables,
+            context: &NO_CONTEXT,
+        },
+    );
     (
         e.result,
         e.notes.contains(Note::FactMissing),
         e.notes.contains(Note::SignerNotTrusted),
     )
 }
-
-/// Evaluates in an allow rule, whose fail-closed behaviour matters most.
 fn eval(c: &Criterion, signers: Vec<SignerFact>) -> Tri {
     run(&compile(c), Some(signers), ActionKind::Allow).0
 }
+fn ev1(c: &Criterion, s: SignerFact) -> Tri {
+    eval(c, vec![s])
+}
+fn ev_with(c: &Criterion, f: impl FnOnce(&mut SignerFact)) -> Tri {
+    ev1(c, full_with(f))
+}
 
-/// `Match` on [`full`], `NoMatch` with `miss` applied, and `Unknown` with
-/// `forget` applied, in both an allow and a deny; the negated operator is
-/// the Kleene complement each time, so an unknown fact never lets a
-/// negation match either.
 fn three_ways(c: &Criterion, miss: impl Fn(&mut SignerFact), forget: impl Fn(&mut SignerFact)) {
-    let mut missed = full();
-    miss(&mut missed);
-    let mut forgotten = full();
-    forget(&mut forgotten);
+    let (missed, forgotten) = (full_with(miss), full_with(forget));
+    let neg_op = match c.operator {
+        Operator::Equals => Operator::NotEquals,
+        Operator::MemberOf => Operator::NotMemberOf,
+        o => o,
+    };
     let negated = Criterion {
-        operator: match c.operator {
-            Operator::Equals => Operator::NotEquals,
-            Operator::MemberOf => Operator::NotMemberOf,
-            other => other,
-        },
+        operator: neg_op,
         ..c.clone()
     };
     for action in [ActionKind::Allow, ActionKind::Deny] {
-        for (signer, expected) in [
+        for (signer, exp) in [
             (full(), Match),
             (missed.clone(), NoMatch),
             (forgotten.clone(), Unknown),
         ] {
-            let got = run(&compile(c), Some(vec![signer.clone()]), action).0;
-            assert_eq!(got, expected, "{:?} {action:?} {signer:#?}", c.field);
-            if negated.operator != c.operator {
-                let neg = run(&compile(&negated), Some(vec![signer]), action).0;
-                assert_eq!(neg, expected.not(), "not {:?}", c.field);
+            assert_eq!(
+                run(&compile(c), Some(vec![signer.clone()]), action).0,
+                exp,
+                "{:?} {action:?}",
+                c.field
+            );
+            if neg_op != c.operator {
+                assert_eq!(
+                    run(&compile(&negated), Some(vec![signer]), action).0,
+                    exp.not(),
+                    "not {:?}",
+                    c.field
+                );
             }
         }
     }
 }
 
-fn opts() -> SignerOptions {
-    SignerOptions::default()
-}
-
 #[test]
-fn publisher_components() {
-    let cn = crit(
-        Field::SignerPublisher,
-        Operator::Equals,
-        &["example software ltd"],
-        opts(),
-    );
+fn publisher_pca_issuer_thumbprints_and_hashes() {
+    use {Field as F, Operator as O, SubjectComponent as SC, TbsPosition as TP};
     three_ways(
-        &cn,
+        &c_eq(F::SignerPublisher, "example software ltd"),
         |s| s.publisher = Some("Other".into()),
         |s| s.publisher = None,
     );
-    let o = crit(
-        Field::SignerPublisher,
-        Operator::Equals,
+    let org = crit(
+        F::SignerPublisher,
+        O::Equals,
         &["Example Software"],
         SignerOptions {
-            component: Some(SubjectComponent::O),
+            component: Some(SC::O),
             ..opts()
         },
     );
     three_ways(
-        &o,
+        &org,
         |s| s.details.subject_organization = Some("Other".into()),
         |s| s.details.subject_organization = None,
     );
-    // The CN does not stand in for an unknown O.
-    let mut no_o = full();
-    no_o.details.subject_organization = None;
-    assert_eq!(eval(&o, vec![no_o]), Unknown);
-    let dn = crit(
-        Field::SignerPublisher,
-        Operator::Wildcard,
-        &["CN=Example Software Ltd,*"],
-        SignerOptions {
-            component: Some(SubjectComponent::FullDn),
-            ..opts()
-        },
+    assert_eq!(
+        ev_with(&org, |s| s.details.subject_organization = None),
+        Unknown
     );
     three_ways(
-        &dn,
+        &crit(
+            F::SignerPublisher,
+            O::Wildcard,
+            &["CN=Example Software Ltd,*"],
+            SignerOptions {
+                component: Some(SC::FullDn),
+                ..opts()
+            },
+        ),
         |s| s.details.subject_dn = Some("CN=Other,O=Example Software".into()),
         |s| s.details.subject_dn = None,
     );
-}
-
-#[test]
-fn pca_and_issuer() {
-    let pca = crit(
-        Field::SignerPca,
-        Operator::Equals,
-        &["Example Code Signing PCA"],
-        opts(),
-    );
     three_ways(
-        &pca,
+        &c_eq(F::SignerPca, "Example Code Signing PCA"),
         |s| s.details.pca = Some("Other PCA".into()),
         |s| s.details.pca = None,
     );
-    let issuer = crit(
-        Field::SignerIssuer,
-        Operator::Equals,
-        &["Example Issuing CA"],
-        opts(),
-    );
     three_ways(
-        &issuer,
+        &c_eq(F::SignerIssuer, "Example Issuing CA"),
         |s| s.issuer = Some("Other".into()),
         |s| s.issuer = None,
     );
-}
-
-#[test]
-fn thumbprints() {
-    let leaf1 = crit(
-        Field::SignerLeafThumbprintSha1,
-        Operator::Equals,
-        &[&LEAF_SHA1.to_ascii_uppercase()],
-        opts(),
-    );
     three_ways(
-        &leaf1,
+        &c_eq(F::SignerLeafThumbprintSha1, &LEAF_SHA1.to_ascii_uppercase()),
         |s| s.details.leaf_thumbprint_sha1 = Some(ROOT_SHA1.into()),
         |s| s.details.leaf_thumbprint_sha1 = None,
     );
-    let root = crit(
-        Field::SignerRootThumbprint,
-        Operator::Equals,
-        &[&format!("0x{ROOT_SHA256}")],
-        opts(),
-    );
     three_ways(
-        &root,
+        &c_eq(F::SignerRootThumbprint, &format!("0x{ROOT_SHA256}")),
         |s| s.details.root_thumbprint_sha256 = Some(LEAF_TBS.into()),
         |s| s.details.root_thumbprint_sha256 = None,
     );
-    let root1 = crit(
-        Field::SignerRootThumbprintSha1,
-        Operator::Equals,
-        &[ROOT_SHA1],
-        opts(),
-    );
+    let root1 = c_eq(F::SignerRootThumbprintSha1, ROOT_SHA1);
     three_ways(
         &root1,
         |s| s.details.root_thumbprint_sha1 = Some(LEAF_SHA1.into()),
         |s| s.details.root_thumbprint_sha1 = None,
     );
-    // A thumbprint of the wrong length is a malformed fact: unknown.
-    let mut short = full();
-    short.details.root_thumbprint_sha1 = Some("abc".into());
-    assert_eq!(eval(&root1, vec![short]), Unknown);
-    // Lengths are checked per field.
-    assert!(
-        CompiledCriterion::compile(&crit(
-            Field::SignerRootThumbprint,
-            Operator::Equals,
-            &[ROOT_SHA1],
-            opts()
-        ))
-        .is_err()
+    assert_eq!(
+        ev_with(&root1, |s| s.details.root_thumbprint_sha1 =
+            Some("abc".into())),
+        Unknown
     );
-}
+    assert!(CompiledCriterion::compile(&c_eq(F::SignerRootThumbprint, ROOT_SHA1)).is_err());
 
-#[test]
-fn tbs_hash_positions() {
-    let at = |position, value: &str| {
+    // TBS hash positions.
+    let at_tbs = |position, v: &str| {
         crit(
-            Field::SignerTbsHash,
-            Operator::Equals,
-            &[value],
+            F::SignerTbsHash,
+            O::Equals,
+            &[v],
             SignerOptions { position, ..opts() },
         )
     };
     three_ways(
-        &at(Some(TbsPosition::Leaf), LEAF_TBS),
+        &at_tbs(Some(TP::Leaf), LEAF_TBS),
         |s| s.details.leaf_tbs_hash = Some(ROOT_TBS.into()),
         |s| s.details.leaf_tbs_hash = None,
     );
     three_ways(
-        &at(
-            Some(TbsPosition::Intermediate),
-            &MID_TBS.to_ascii_uppercase(),
-        ),
+        &at_tbs(Some(TP::Intermediate), &MID_TBS.to_ascii_uppercase()),
         |s| s.details.intermediate_tbs_hashes = Some(vec![]),
         |s| s.details.intermediate_tbs_hashes = None,
     );
     three_ways(
-        &at(Some(TbsPosition::Root), ROOT_TBS),
+        &at_tbs(Some(TP::Root), ROOT_TBS),
         |s| s.details.root_tbs_hash = Some(LEAF_TBS.into()),
         |s| s.details.root_tbs_hash = None,
     );
-    // A hash at another position does not match.
     assert_eq!(
-        eval(&at(Some(TbsPosition::Leaf), ROOT_TBS), vec![full()]),
-        NoMatch
+        (
+            ev1(&at_tbs(Some(TP::Leaf), ROOT_TBS), full()),
+            ev1(&at_tbs(Some(TP::Root), MID_TBS), full())
+        ),
+        (NoMatch, NoMatch)
     );
-    assert_eq!(
-        eval(&at(Some(TbsPosition::Root), MID_TBS), vec![full()]),
-        NoMatch
-    );
-    // `any` (the default) finds each, and is unknown while any position
-    // that could hold it is unknown.
-    for value in [LEAF_TBS, MID_TBS, ROOT_TBS] {
-        assert_eq!(eval(&at(None, value), vec![full()]), Match, "{value}");
+    for v in [LEAF_TBS, MID_TBS, ROOT_TBS] {
+        assert_eq!(ev1(&at_tbs(None, v), full()), Match, "{v}");
     }
-    let mut partial = full();
-    partial.details.root_tbs_hash = None;
-    assert_eq!(eval(&at(None, MID_TBS), vec![partial.clone()]), Match);
-    assert_eq!(eval(&at(None, &"4".repeat(64)), vec![partial]), Unknown);
-    assert_eq!(eval(&at(None, &"4".repeat(64)), vec![full()]), NoMatch);
-    // Values are 40, 64, 96 or 128 hex digits.
+    let (p_tbs, miss4, len63) = (
+        full_with(|s| s.details.root_tbs_hash = None),
+        "4".repeat(64),
+        "1".repeat(63),
+    );
+    assert_eq!(
+        (
+            ev1(&at_tbs(None, MID_TBS), p_tbs.clone()),
+            ev1(&at_tbs(None, &miss4), p_tbs),
+            ev1(&at_tbs(None, &miss4), full())
+        ),
+        (Match, Unknown, NoMatch)
+    );
     for bad in [
         "abc",
-        &"1".repeat(63),
+        len63.as_str(),
         "xyz1111111111111111111111111111111111111",
     ] {
         assert!(matches!(
-            CompiledCriterion::compile(&at(None, bad)).unwrap_err()[0].kind,
+            CompiledCriterion::compile(&at_tbs(None, bad)).unwrap_err()[0].kind,
             CompileErrorKind::InvalidValue(_)
         ));
     }
-}
 
-#[test]
-fn spki_hash_positions() {
-    let at = |position, value: &str| {
+    // SPKI hash positions and reissued certificate (#318).
+    let at_key = |position, v: &str| {
         crit(
-            Field::SignerSpkiSha256,
-            Operator::Equals,
-            &[value],
+            F::SignerSpkiSha256,
+            O::Equals,
+            &[v],
             SignerOptions { position, ..opts() },
         )
     };
     three_ways(
-        &at(Some(TbsPosition::Leaf), LEAF_KEY),
+        &at_key(Some(TP::Leaf), LEAF_KEY),
         |s| s.details.leaf_spki_sha256 = Some(ROOT_KEY.into()),
         |s| s.details.leaf_spki_sha256 = None,
     );
     three_ways(
-        &at(
-            Some(TbsPosition::Intermediate),
-            &MID_KEY.to_ascii_uppercase(),
-        ),
+        &at_key(Some(TP::Intermediate), &MID_KEY.to_ascii_uppercase()),
         |s| s.details.intermediate_spki_sha256 = Some(vec![]),
         |s| s.details.intermediate_spki_sha256 = None,
     );
     three_ways(
-        &at(Some(TbsPosition::Root), ROOT_KEY),
+        &at_key(Some(TP::Root), ROOT_KEY),
         |s| s.details.root_spki_sha256 = Some(LEAF_KEY.into()),
         |s| s.details.root_spki_sha256 = None,
     );
-    // A key at another position does not match.
-    assert_eq!(
-        eval(&at(Some(TbsPosition::Leaf), ROOT_KEY), vec![full()]),
-        NoMatch
-    );
-    // `any` (the default) finds each, and is unknown while any position
-    // that could hold it is unknown.
-    for value in [LEAF_KEY, MID_KEY, ROOT_KEY] {
-        assert_eq!(eval(&at(None, value), vec![full()]), Match, "{value}");
+    assert_eq!(ev1(&at_key(Some(TP::Leaf), ROOT_KEY), full()), NoMatch);
+    for v in [LEAF_KEY, MID_KEY, ROOT_KEY] {
+        assert_eq!(ev1(&at_key(None, v), full()), Match, "{v}");
     }
-    let mut partial = full();
-    partial.details.root_spki_sha256 = None;
-    assert_eq!(eval(&at(None, MID_KEY), vec![partial.clone()]), Match);
-    assert_eq!(eval(&at(None, &"7".repeat(64)), vec![partial]), Unknown);
-    assert_eq!(eval(&at(None, &"7".repeat(64)), vec![full()]), NoMatch);
-    // A malformed key hash is unknown, never a match, at any position.
-    for bad in ["abc", "z".repeat(64).as_str(), &"4".repeat(40)] {
-        let mut odd = full();
-        odd.details.leaf_spki_sha256 = Some(bad.to_owned());
-        assert_eq!(
-            eval(&at(Some(TbsPosition::Leaf), LEAF_KEY), vec![odd.clone()]),
-            Unknown
-        );
+    let (p_key, miss7, z64, f40, h40, h96) = (
+        full_with(|s| s.details.root_spki_sha256 = None),
+        "7".repeat(64),
+        "z".repeat(64),
+        "4".repeat(40),
+        "1".repeat(40),
+        "1".repeat(96),
+    );
+    assert_eq!(
+        (
+            ev1(&at_key(None, MID_KEY), p_key.clone()),
+            ev1(&at_key(None, &miss7), p_key),
+            ev1(&at_key(None, &miss7), full())
+        ),
+        (Match, Unknown, NoMatch)
+    );
+    for bad in ["abc", z64.as_str(), f40.as_str()] {
+        let mut odd = full_with(|s| s.details.leaf_spki_sha256 = Some(bad.to_owned()));
+        assert_eq!(ev1(&at_key(Some(TP::Leaf), LEAF_KEY), odd.clone()), Unknown);
         odd.details.intermediate_spki_sha256 = Some(vec![bad.to_owned()]);
-        assert_eq!(
-            eval(&at(Some(TbsPosition::Intermediate), MID_KEY), vec![odd]),
-            Unknown
-        );
+        assert_eq!(ev1(&at_key(Some(TP::Intermediate), MID_KEY), odd), Unknown);
     }
-    // Values are SHA-256 only: 64 hex digits, optionally after `0x`.
-    assert_eq!(
-        eval(&at(None, &format!("0x{LEAF_KEY}")), vec![full()]),
-        Match
-    );
-    for bad in ["abc", &"1".repeat(40), &"1".repeat(96)] {
+    assert_eq!(ev1(&at_key(None, &format!("0x{LEAF_KEY}")), full()), Match);
+    for bad in ["abc", h40.as_str(), h96.as_str()] {
         assert!(matches!(
-            CompiledCriterion::compile(&at(None, bad)).unwrap_err()[0].kind,
+            CompiledCriterion::compile(&at_key(None, bad)).unwrap_err()[0].kind,
             CompileErrorKind::InvalidValue(_)
         ));
     }
+    let reissued = full_with(|s| {
+        s.details.leaf_tbs_hash = Some("9".repeat(64));
+        s.leaf_thumbprint_sha256 = Some("8".repeat(64));
+    });
+    let (k, t) = (
+        at_key(Some(TP::Leaf), LEAF_KEY),
+        at_tbs(Some(TP::Leaf), LEAF_TBS),
+    );
+    assert_eq!(
+        (
+            ev1(&k, full()),
+            ev1(&t, full()),
+            ev1(&k, reissued.clone()),
+            ev1(&t, reissued)
+        ),
+        (Match, Match, Match, NoMatch)
+    );
 }
 
 #[test]
-fn a_key_hash_follows_a_reissued_certificate() {
-    // The CA reissues the stolen key's certificate: new serial and
-    // validity, so a new TBS hash and thumbprint, but the same key (#318).
-    let mut reissued = full();
-    reissued.details.leaf_tbs_hash = Some("9".repeat(64));
-    reissued.leaf_thumbprint_sha256 = Some("8".repeat(64));
-    let leaf = SignerOptions {
-        position: Some(TbsPosition::Leaf),
-        ..opts()
+fn eku_timestamps_observations_and_constraints() {
+    use {
+        Field as F, Operator as O, SignerStatus as SS, SubjectComponent as SC, TbsPosition as TP,
     };
-    let key = crit(
-        Field::SignerSpkiSha256,
-        Operator::Equals,
-        &[LEAF_KEY],
-        leaf.clone(),
-    );
-    let tbs = crit(Field::SignerTbsHash, Operator::Equals, &[LEAF_TBS], leaf);
-    assert_eq!(eval(&key, vec![full()]), Match);
-    assert_eq!(eval(&tbs, vec![full()]), Match);
-    assert_eq!(eval(&key, vec![reissued.clone()]), Match);
-    assert_eq!(eval(&tbs, vec![reissued]), NoMatch);
-}
-
-#[test]
-fn eku_sets() {
-    let c = crit(
-        Field::SignerEku,
-        Operator::MemberOf,
-        &["1.3.6.1.5.5.7.3.03"],
-        opts(),
-    );
+    // EKU sets.
+    let eku = crit(F::SignerEku, O::MemberOf, &["1.3.6.1.5.5.7.3.03"], opts());
     three_ways(
-        &c,
+        &eku,
         |s| s.details.eku = Some(vec![]),
         |s| s.details.eku = None,
     );
     let both = crit(
-        Field::SignerEku,
-        Operator::AllOf,
+        F::SignerEku,
+        O::AllOf,
         &[CODE_SIGNING, "1.3.6.1.4.1.311.10.3.5"],
         opts(),
     );
-    assert_eq!(eval(&both, vec![full()]), NoMatch);
-    let mut driver = full();
-    driver.details.eku = Some(vec![CODE_SIGNING.into(), "1.3.6.1.4.1.311.10.3.5".into()]);
-    assert_eq!(eval(&both, vec![driver]), Match);
-    // An unreadable OID could be the one asked for.
-    let mut odd = full();
-    odd.details.eku = Some(vec!["garbage".into()]);
-    assert_eq!(eval(&c, vec![odd.clone()]), Unknown);
-    let not = Criterion {
-        operator: Operator::NotMemberOf,
-        ..c.clone()
+    assert_eq!(
+        (
+            ev1(&both, full()),
+            ev_with(&both, |s| s.details.eku =
+                Some(vec![CODE_SIGNING.into(), "1.3.6.1.4.1.311.10.3.5".into()]))
+        ),
+        (NoMatch, Match)
+    );
+    let odd = full_with(|s| s.details.eku = Some(vec!["garbage".into()]));
+    assert_eq!(
+        (
+            ev1(&eku, odd.clone()),
+            ev1(
+                &Criterion {
+                    operator: O::NotMemberOf,
+                    ..eku
+                },
+                odd
+            )
+        ),
+        (Unknown, Unknown)
+    );
+    assert!(
+        CompiledCriterion::compile(&crit(F::SignerEku, O::MemberOf, &["code signing"], opts()))
+            .is_err()
+    );
+    assert!(CompiledCriterion::compile(&c_eq(F::SignerEku, CODE_SIGNING)).is_err());
+
+    // Timestamps & fractional rounding.
+    let after = |s: &str| {
+        publisher(SignerOptions {
+            signed_after: Some(s.into()),
+            ..opts()
+        })
     };
-    assert_eq!(eval(&not, vec![odd]), Unknown);
-    assert!(
-        CompiledCriterion::compile(&crit(
-            Field::SignerEku,
-            Operator::MemberOf,
-            &["code signing"],
-            opts()
-        ))
-        .is_err()
-    );
-    assert!(
-        CompiledCriterion::compile(&crit(
-            Field::SignerEku,
-            Operator::Equals,
-            &[CODE_SIGNING],
-            opts()
-        ))
-        .is_err()
-    );
-}
-
-fn publisher(o: SignerOptions) -> Criterion {
-    crit(
-        Field::SignerPublisher,
-        Operator::Equals,
-        &["Example Software Ltd"],
-        o,
-    )
-}
-
-#[test]
-fn signed_after_needs_a_trusted_timestamp() {
-    let c = publisher(SignerOptions {
-        signed_after: Some("2024-01-01T00:00:00Z".into()),
-        ..opts()
-    });
+    let ca = after("2024-01-01T00:00:00Z");
     three_ways(
-        &c,
+        &ca,
         |s| s.details.timestamp = Some(JAN_2024 - 1),
         |s| s.details.timestamp = None,
     );
-    // At the instant itself.
-    let mut exact = full();
-    exact.details.timestamp = Some(JAN_2024);
-    assert_eq!(eval(&c, vec![exact]), Match);
-    // Offsets are honoured: 2024-01-01T10:00:00+10:00 is midnight UTC.
-    let c = publisher(SignerOptions {
-        signed_after: Some("2024-01-01T10:00:00+10:00".into()),
-        ..opts()
-    });
-    let mut exact = full();
-    exact.details.timestamp = Some(JAN_2024);
-    assert_eq!(eval(&c, vec![exact]), Match);
-}
-
-#[test]
-fn fractional_signed_after_rounds_up() {
-    // Trusted timestamps are whole seconds: a threshold half a second after
-    // midnight needs a timestamp of at least one second after it.
-    let c = publisher(SignerOptions {
-        signed_after: Some("2024-01-01T00:00:00.500Z".into()),
-        ..opts()
-    });
-    for (at, expected) in [
+    assert_eq!(
+        ev_with(&ca, |s| s.details.timestamp = Some(JAN_2024)),
+        Match
+    );
+    assert_eq!(
+        ev_with(&after("2024-01-01T10:00:00+10:00"), |s| s
+            .details
+            .timestamp =
+            Some(JAN_2024)),
+        Match
+    );
+    let frac = after("2024-01-01T00:00:00.500Z");
+    for (at, exp) in [
         (JAN_2024 - 1, NoMatch),
         (JAN_2024, NoMatch),
         (JAN_2024 + 1, Match),
         (JAN_2024 + 2, Match),
     ] {
-        let mut s = full();
-        s.details.timestamp = Some(at);
-        assert_eq!(eval(&c, vec![s]), expected, "{at}");
+        assert_eq!(
+            ev_with(&frac, |s| s.details.timestamp = Some(at)),
+            exp,
+            "{at}"
+        );
     }
-    // A whole-second threshold is unchanged.
-    assert_eq!(super::instant("2024-01-01T00:00:00Z"), Some(JAN_2024));
     assert_eq!(
-        super::instant("2024-01-01T00:00:00.000000001Z"),
-        Some(JAN_2024 + 1)
-    );
-    assert_eq!(super::instant("2023-12-31T23:59:59.999Z"), Some(JAN_2024));
-}
-
-#[test]
-fn observations_follow_the_selectors() {
-    let s = full();
-    let sel =
-        |field, o: SignerOptions| super::Selector::of(&crit(field, Operator::Equals, &["x"], o));
-    let at = |position| {
-        sel(
-            Field::SignerTbsHash,
-            SignerOptions {
-                position: Some(position),
-                ..opts()
-            },
-        )
-    };
-    let of = |component| {
-        sel(
-            Field::SignerPublisher,
-            SignerOptions {
-                component: Some(component),
-                ..opts()
-            },
-        )
-    };
-    let observed = |field, sel| super::observed(field, sel, &s);
-    assert_eq!(
-        observed(Field::SignerTbsHash, at(TbsPosition::Leaf)).as_deref(),
-        Some(LEAF_TBS)
-    );
-    assert_eq!(
-        observed(Field::SignerTbsHash, at(TbsPosition::Root)).as_deref(),
-        Some(ROOT_TBS)
-    );
-    assert_eq!(
-        observed(Field::SignerTbsHash, at(TbsPosition::Intermediate)).as_deref(),
-        Some(MID_TBS)
-    );
-    assert_eq!(
-        observed(Field::SignerTbsHash, sel(Field::SignerTbsHash, opts())),
-        Some(format!("{LEAF_TBS}, {MID_TBS}, {ROOT_TBS}"))
-    );
-    let key = |position| {
-        sel(
-            Field::SignerSpkiSha256,
-            SignerOptions {
-                position: Some(position),
-                ..opts()
-            },
-        )
-    };
-    assert_eq!(
-        observed(Field::SignerSpkiSha256, key(TbsPosition::Leaf)).as_deref(),
-        Some(LEAF_KEY)
-    );
-    assert_eq!(
-        observed(Field::SignerSpkiSha256, key(TbsPosition::Root)).as_deref(),
-        Some(ROOT_KEY)
-    );
-    assert_eq!(
-        observed(Field::SignerSpkiSha256, key(TbsPosition::Intermediate)).as_deref(),
-        Some(MID_KEY)
-    );
-    assert_eq!(
-        observed(
-            Field::SignerSpkiSha256,
-            sel(Field::SignerSpkiSha256, opts())
+        (
+            super::instant("2024-01-01T00:00:00Z"),
+            super::instant("2024-01-01T00:00:00.000000001Z"),
+            super::instant("2023-12-31T23:59:59.999Z")
         ),
-        Some(format!("{LEAF_KEY}, {MID_KEY}, {ROOT_KEY}"))
+        (Some(JAN_2024), Some(JAN_2024 + 1), Some(JAN_2024))
     );
-    assert_eq!(
-        observed(Field::SignerPublisher, of(SubjectComponent::Cn)).as_deref(),
-        Some("Example Software Ltd")
+
+    // Observations follow selectors.
+    let s = full();
+    let sel = |f, o: SignerOptions| super::Selector::of(&crit(f, O::Equals, &["x"], o));
+    let pos = |p| SignerOptions {
+        position: Some(p),
+        ..opts()
+    };
+    let comp = |c| SignerOptions {
+        component: Some(c),
+        ..opts()
+    };
+    let (all_tbs, all_keys) = (
+        format!("{LEAF_TBS}, {MID_TBS}, {ROOT_TBS}"),
+        format!("{LEAF_KEY}, {MID_KEY}, {ROOT_KEY}"),
     );
+    for (f, o, want) in [
+        (F::SignerTbsHash, pos(TP::Leaf), LEAF_TBS),
+        (F::SignerTbsHash, pos(TP::Root), ROOT_TBS),
+        (F::SignerTbsHash, pos(TP::Intermediate), MID_TBS),
+        (F::SignerTbsHash, opts(), all_tbs.as_str()),
+        (F::SignerSpkiSha256, pos(TP::Leaf), LEAF_KEY),
+        (F::SignerSpkiSha256, pos(TP::Root), ROOT_KEY),
+        (F::SignerSpkiSha256, pos(TP::Intermediate), MID_KEY),
+        (F::SignerSpkiSha256, opts(), all_keys.as_str()),
+        (F::SignerPublisher, comp(SC::Cn), "Example Software Ltd"),
+        (F::SignerPublisher, comp(SC::O), "Example Software"),
+        (
+            F::SignerPublisher,
+            comp(SC::FullDn),
+            "CN=Example Software Ltd,O=Example Software,C=AU",
+        ),
+    ] {
+        assert_eq!(super::observed(f, sel(f, o), &s).as_deref(), Some(want));
+    }
     assert_eq!(
-        observed(Field::SignerPublisher, of(SubjectComponent::O)).as_deref(),
-        Some("Example Software")
-    );
-    assert_eq!(
-        observed(Field::SignerPublisher, of(SubjectComponent::FullDn)).as_deref(),
-        Some("CN=Example Software Ltd,O=Example Software,C=AU")
-    );
-    // An unknown position is unknown, not another position's hash.
-    let mut no_root = full();
-    no_root.details.root_tbs_hash = None;
-    assert_eq!(
-        super::observed(Field::SignerTbsHash, at(TbsPosition::Root), &no_root),
+        super::observed(
+            F::SignerTbsHash,
+            sel(F::SignerTbsHash, pos(TP::Root)),
+            &full_with(|s| s.details.root_tbs_hash = None)
+        ),
         None
     );
-    // An option on a field it does not apply to selects nothing.
-    let stray = sel(
-        Field::SignerIssuer,
-        SignerOptions {
-            component: Some(SubjectComponent::O),
-            ..opts()
-        },
+    assert_eq!(
+        sel(F::SignerIssuer, comp(SC::O)),
+        super::Selector::default()
     );
-    assert_eq!(stray, super::Selector::default());
-}
 
-#[test]
-fn countersigned() {
-    let c = publisher(SignerOptions {
-        countersigned: true,
-        ..opts()
-    });
+    // Countersigned, key bits, algorithms, accept_status, digest_mismatch.
     three_ways(
-        &c,
+        &publisher(SignerOptions {
+            countersigned: true,
+            ..opts()
+        }),
         |s| s.details.countersigned = Some(false),
         |s| s.details.countersigned = None,
     );
-    // Without the option, an unknown countersignature does not matter.
-    let mut unknown = full();
-    unknown.details.countersigned = None;
-    assert_eq!(eval(&publisher(opts()), vec![unknown]), Match);
-}
+    assert_eq!(
+        ev_with(&publisher(opts()), |s| s.details.countersigned = None),
+        Match
+    );
 
-#[test]
-fn min_key_bits_covers_every_key() {
-    let c = publisher(SignerOptions {
-        min_key_bits: Some(2048),
-        ..opts()
-    });
+    let bits = |b| {
+        publisher(SignerOptions {
+            min_key_bits: Some(b),
+            ..opts()
+        })
+    };
+    let c2048 = bits(2048);
     three_ways(
-        &c,
+        &c2048,
         |s| {
-            s.details.keys.as_mut().unwrap().push(KeyFact {
-                kind: KeyKind::Rsa,
-                bits: 1024,
-            });
+            s.details
+                .keys
+                .as_mut()
+                .unwrap()
+                .push(key(KeyKind::Rsa, 1024))
         },
         |s| s.details.keys = None,
     );
-    // Elliptic curves count in RSA-equivalent bits: P-256 is 3072.
-    let mut ec = full();
-    ec.details.keys = Some(vec![KeyFact {
-        kind: KeyKind::Ec,
-        bits: 256,
-    }]);
-    let strict = publisher(SignerOptions {
-        min_key_bits: Some(3072),
-        ..opts()
-    });
-    assert_eq!(eval(&strict, vec![ec.clone()]), Match);
-    let stricter = publisher(SignerOptions {
-        min_key_bits: Some(4096),
-        ..opts()
-    });
-    assert_eq!(eval(&stricter, vec![ec]), NoMatch);
-    // A key of another algorithm cannot be checked: unknown, and a weak
-    // key elsewhere in the chain still fails it.
-    let mut other = full();
-    other.details.keys = Some(vec![KeyFact {
-        kind: KeyKind::Other,
-        bits: 256,
-    }]);
-    assert_eq!(eval(&c, vec![other.clone()]), Unknown);
-    other.details.keys.as_mut().unwrap().push(KeyFact {
-        kind: KeyKind::Rsa,
-        bits: 1024,
-    });
-    assert_eq!(eval(&c, vec![other]), NoMatch);
-    // A chain with no keys is malformed.
-    let mut none = full();
-    none.details.keys = Some(vec![]);
-    assert_eq!(eval(&c, vec![none]), Unknown);
-}
+    let ec = full_with(|s| s.details.keys = Some(vec![key(KeyKind::Ec, 256)]));
+    assert_eq!(
+        (ev1(&bits(3072), ec.clone()), ev1(&bits(4096), ec)),
+        (Match, NoMatch)
+    );
+    let mut other = full_with(|s| s.details.keys = Some(vec![key(KeyKind::Other, 256)]));
+    assert_eq!(ev1(&c2048, other.clone()), Unknown);
+    other
+        .details
+        .keys
+        .as_mut()
+        .unwrap()
+        .push(key(KeyKind::Rsa, 1024));
+    assert_eq!(
+        (
+            ev1(&c2048, other),
+            ev_with(&c2048, |s| s.details.keys = Some(vec![]))
+        ),
+        (NoMatch, Unknown)
+    );
+    assert_eq!(
+        [192, 224, 256, 384, 521].map(|b| key(KeyKind::Ec, b).rsa_equivalent_bits()),
+        [Some(1024), Some(2048), Some(3072), Some(7680), Some(15_360)]
+    );
+    assert_eq!(
+        (
+            key(KeyKind::Rsa, 4096).rsa_equivalent_bits(),
+            key(KeyKind::Other, 4096).rsa_equivalent_bits()
+        ),
+        (Some(4096), None)
+    );
 
-#[test]
-fn disallowed_algorithms() {
-    let c = publisher(SignerOptions {
+    let alg = publisher(SignerOptions {
         disallowed_algorithms: vec![DigestAlgorithm::Sha1, DigestAlgorithm::Md5],
         ..opts()
     });
     three_ways(
-        &c,
+        &alg,
         |s| {
             s.details
                 .algorithms
@@ -726,184 +588,135 @@ fn disallowed_algorithms() {
         },
         |s| s.details.algorithms = None,
     );
-    let mut none = full();
-    none.details.algorithms = Some(vec![]);
-    assert_eq!(eval(&c, vec![none]), Unknown);
-}
+    assert_eq!(
+        ev_with(&alg, |s| s.details.algorithms = Some(vec![])),
+        Unknown
+    );
 
-#[test]
-fn accept_status_and_digest_mismatch() {
-    let default = publisher(opts());
-    // The default refuses revoked, digest-mismatched and unsigned objects.
-    for status in [
-        SignerStatus::Revoked,
-        SignerStatus::DigestMismatch,
-        SignerStatus::Expired,
-        SignerStatus::UntrustedRoot,
+    let def = publisher(opts());
+    for st in [
+        SS::Revoked,
+        SS::DigestMismatch,
+        SS::Expired,
+        SS::UntrustedRoot,
     ] {
         let (r, _, untrusted) = run(
-            &compile(&default),
-            Some(vec![with_status(status)]),
+            &compile(&def),
+            Some(vec![with_status(st)]),
             ActionKind::Allow,
         );
-        assert_eq!((r, untrusted), (NoMatch, true), "{status:?}");
+        assert_eq!((r, untrusted), (NoMatch, true), "{st:?}");
     }
-    assert_eq!(eval(&default, vec![]), NoMatch);
-    // `accept_status` replaces the default set.
-    let expired = publisher(SignerOptions {
-        accept_status: Some(vec![SignerStatus::Expired]),
+    assert_eq!(eval(&def, vec![]), NoMatch);
+    let exp = publisher(SignerOptions {
+        accept_status: Some(vec![SS::Expired]),
         ..opts()
     });
     assert_eq!(
-        eval(&expired, vec![with_status(SignerStatus::Expired)]),
-        Match
+        (
+            ev1(&exp, with_status(SS::Expired)),
+            ev1(&exp, with_status(SS::Valid)),
+            ev1(&exp, with_status(SS::DigestMismatch))
+        ),
+        (Match, NoMatch, NoMatch)
     );
-    assert_eq!(
-        eval(&expired, vec![with_status(SignerStatus::Valid)]),
-        NoMatch
-    );
-    assert_eq!(
-        eval(&expired, vec![with_status(SignerStatus::DigestMismatch)]),
-        NoMatch
-    );
-    // Nothing but `allow_digest_mismatch` lets a tampered file match, and
-    // it adds only that status to the accepted set.
-    let tampered = publisher(SignerOptions {
+    let tamp = publisher(SignerOptions {
         allow_digest_mismatch: true,
         ..opts()
     });
     assert_eq!(
-        eval(&tampered, vec![with_status(SignerStatus::DigestMismatch)]),
-        Match
+        (
+            ev1(&tamp, with_status(SS::DigestMismatch)),
+            ev1(&tamp, with_status(SS::Valid)),
+            ev1(&tamp, with_status(SS::Revoked))
+        ),
+        (Match, Match, NoMatch)
     );
-    assert_eq!(
-        eval(&tampered, vec![with_status(SignerStatus::Valid)]),
-        Match
+    assert!(
+        CompiledCriterion::compile(&publisher(SignerOptions {
+            accept_status: Some(vec![SS::DigestMismatch]),
+            ..opts()
+        }))
+        .is_err()
     );
-    assert_eq!(
-        eval(&tampered, vec![with_status(SignerStatus::Revoked)]),
-        NoMatch
-    );
-    // `digest_mismatch` cannot be accepted by listing it.
-    let listed = publisher(SignerOptions {
-        accept_status: Some(vec![SignerStatus::DigestMismatch]),
-        ..opts()
-    });
-    assert!(CompiledCriterion::compile(&listed).is_err());
 }
 
 #[test]
-fn source_and_signature_index() {
-    let catalog = || SignerFact {
-        source: SignatureSource::Catalog,
-        status: SignerStatus::CatalogSigned,
-        publisher: Some("Catalog Signer".into()),
-        ..full()
-    };
-    let nested = || SignerFact {
-        publisher: Some("Nested Signer".into()),
-        ..full()
-    };
-    let signatures = vec![full(), catalog(), nested()];
-    let on = |name: &str, source, index| {
+fn source_index_binding_absent_and_validation() {
+    use {Field as F, Operator as O, SignerSource as Src, Strength as St};
+    let sigs = vec![
+        full(),
+        SignerFact {
+            source: SignatureSource::Catalog,
+            status: SignerStatus::CatalogSigned,
+            publisher: Some("Catalog Signer".into()),
+            ..full()
+        },
+        SignerFact {
+            publisher: Some("Nested Signer".into()),
+            ..full()
+        },
+    ];
+    let on = |name: &str, source, signature_index| {
         crit(
-            Field::SignerPublisher,
-            Operator::Equals,
+            F::SignerPublisher,
+            O::Equals,
             &[name],
             SignerOptions {
                 source,
-                signature_index: index,
+                signature_index,
                 ..opts()
             },
         )
     };
-    for (name, source, index, expected) in [
-        // Any signature by default.
+    for (name, source, idx, exp) in [
         ("Catalog Signer", None, None, Match),
         ("Nested Signer", None, None, Match),
-        (
-            "Catalog Signer",
-            Some(SignerSource::Embedded),
-            None,
-            NoMatch,
-        ),
-        ("Catalog Signer", Some(SignerSource::Catalog), None, Match),
-        (
-            "Example Software Ltd",
-            Some(SignerSource::Catalog),
-            None,
-            NoMatch,
-        ),
-        // Indexes count within the source.
-        (
-            "Example Software Ltd",
-            Some(SignerSource::Embedded),
-            Some(0),
-            Match,
-        ),
-        (
-            "Nested Signer",
-            Some(SignerSource::Embedded),
-            Some(0),
-            NoMatch,
-        ),
-        (
-            "Nested Signer",
-            Some(SignerSource::Embedded),
-            Some(1),
-            Match,
-        ),
-        (
-            "Catalog Signer",
-            Some(SignerSource::Catalog),
-            Some(0),
-            Match,
-        ),
+        ("Catalog Signer", Some(Src::Embedded), None, NoMatch),
+        ("Catalog Signer", Some(Src::Catalog), None, Match),
+        ("Example Software Ltd", Some(Src::Catalog), None, NoMatch),
+        ("Example Software Ltd", Some(Src::Embedded), Some(0), Match),
+        ("Nested Signer", Some(Src::Embedded), Some(0), NoMatch),
+        ("Nested Signer", Some(Src::Embedded), Some(1), Match),
+        ("Catalog Signer", Some(Src::Catalog), Some(0), Match),
         ("Nested Signer", None, Some(2), Match),
         ("Nested Signer", None, Some(3), NoMatch),
     ] {
         assert_eq!(
-            eval(&on(name, source, index), signatures.clone()),
-            expected,
-            "{name} {source:?} {index:?}"
+            eval(&on(name, source, idx), sigs.clone()),
+            exp,
+            "{name} {source:?} {idx:?}"
         );
     }
-    // An untrusted signature at the index is not replaced by another one.
-    let mut revoked = full();
-    revoked.status = SignerStatus::Revoked;
     let at0 = on("Example Software Ltd", None, Some(0));
-    assert_eq!(eval(&at0, vec![revoked, full()]), NoMatch);
-    // Unknown signatures stay unknown.
-    assert_eq!(run(&compile(&at0), None, ActionKind::Allow).0, Unknown);
-}
+    assert_eq!(
+        (
+            eval(&at0, vec![with_status(SignerStatus::Revoked), full()]),
+            run(&compile(&at0), None, ActionKind::Allow).0
+        ),
+        (NoMatch, Unknown)
+    );
 
-#[test]
-fn constraints_bind_to_the_signature_that_matched() {
-    // The publisher's signature is weak; a strong one is by someone else.
-    let mut weak = full();
-    weak.details.keys = Some(vec![KeyFact {
-        kind: KeyKind::Rsa,
-        bits: 1024,
-    }]);
-    let mut strong_other = full();
-    strong_other.publisher = Some("Other".into());
-    let c = publisher(SignerOptions {
+    // Constraints bind to the matching signature.
+    let c2048 = publisher(SignerOptions {
         min_key_bits: Some(2048),
         ..opts()
     });
-    assert_eq!(eval(&c, vec![weak, strong_other]), NoMatch);
-    // A signature that fails the field test is not unknown because a
-    // constraint's fact is.
+    assert_eq!(
+        eval(
+            &c2048,
+            vec![
+                full_with(|s| s.details.keys = Some(vec![key(KeyKind::Rsa, 1024)])),
+                full_with(|s| s.publisher = Some("Other".into()))
+            ]
+        ),
+        NoMatch
+    );
     let mut other_bare = bare();
     other_bare.publisher = Some("Other".into());
-    assert_eq!(eval(&c, vec![other_bare, full()]), Match);
-}
+    assert_eq!(eval(&c2048, vec![other_bare, full()]), Match);
 
-#[test]
-fn absent_facts_never_match() {
-    // Every signer field, with every option that needs a fact, on a
-    // signature that has no facts: never `Match`, in any action, and the
-    // negation is never `Match` either.
+    // Absent facts never match across all 10 signer fields.
     let all = SignerOptions {
         signed_after: Some("2024-01-01T00:00:00Z".into()),
         countersigned: true,
@@ -911,82 +724,42 @@ fn absent_facts_never_match() {
         disallowed_algorithms: vec![DigestAlgorithm::Sha1],
         ..opts()
     };
-    let cases: Vec<Criterion> = vec![
-        crit(
-            Field::SignerPublisher,
-            Operator::Equals,
-            &["x"],
-            all.clone(),
-        ),
-        crit(Field::SignerIssuer, Operator::Equals, &["x"], all.clone()),
-        crit(Field::SignerPca, Operator::Equals, &["x"], all.clone()),
-        crit(
-            Field::SignerLeafThumbprint,
-            Operator::Equals,
-            &[ROOT_SHA256],
-            all.clone(),
-        ),
-        crit(
-            Field::SignerLeafThumbprintSha1,
-            Operator::Equals,
-            &[LEAF_SHA1],
-            all.clone(),
-        ),
-        crit(
-            Field::SignerRootThumbprint,
-            Operator::Equals,
-            &[ROOT_SHA256],
-            all.clone(),
-        ),
-        crit(
-            Field::SignerRootThumbprintSha1,
-            Operator::Equals,
-            &[ROOT_SHA1],
-            all.clone(),
-        ),
-        crit(
-            Field::SignerTbsHash,
-            Operator::Equals,
-            &[LEAF_TBS],
-            all.clone(),
-        ),
-        crit(
-            Field::SignerEku,
-            Operator::MemberOf,
-            &[CODE_SIGNING],
-            all.clone(),
-        ),
-        crit(
-            Field::SignerSpkiSha256,
-            Operator::Equals,
-            &[LEAF_KEY],
-            all.clone(),
-        ),
-    ];
-    for c in &cases {
-        let compiled = compile(c);
+    for (f, op, v) in [
+        (F::SignerPublisher, O::Equals, "x"),
+        (F::SignerIssuer, O::Equals, "x"),
+        (F::SignerPca, O::Equals, "x"),
+        (F::SignerLeafThumbprint, O::Equals, ROOT_SHA256),
+        (F::SignerLeafThumbprintSha1, O::Equals, LEAF_SHA1),
+        (F::SignerRootThumbprint, O::Equals, ROOT_SHA256),
+        (F::SignerRootThumbprintSha1, O::Equals, ROOT_SHA1),
+        (F::SignerTbsHash, O::Equals, LEAF_TBS),
+        (F::SignerEku, O::MemberOf, CODE_SIGNING),
+        (F::SignerSpkiSha256, O::Equals, LEAF_KEY),
+    ] {
+        let compiled = compile(&crit(f, op, &[v], all.clone()));
         for action in [ActionKind::Allow, ActionKind::Deny] {
             let (r, missing, _) = run(&compiled, Some(vec![bare()]), action);
-            assert_eq!((r, missing), (Unknown, true), "{:?}", c.field);
-            assert_eq!(run(&compiled, None, action).0, Unknown, "{:?}", c.field);
+            assert_eq!(
+                (r, missing, run(&compiled, None, action).0),
+                (Unknown, true, Unknown),
+                "{f:?}"
+            );
         }
     }
-}
 
-#[test]
-fn options_are_checked() {
+    // Option validation, strength, and compatibility.
     let problems = |c: &Criterion| -> Vec<&'static str> {
         super::option_problems(c)
             .into_iter()
             .map(|(p, _)| p)
             .collect()
     };
-    let mut c = Criterion::new(Field::MetaProductName, Operator::Equals, ["x"]);
-    c.signer = Some(Box::default());
-    assert_eq!(problems(&c), ["signer"]);
-    let c = crit(
-        Field::SignerIssuer,
-        Operator::Equals,
+    let mut bad_field = Criterion::new(F::MetaProductName, O::Equals, ["x"]);
+    bad_field.signer = Some(Box::default());
+    assert_eq!(problems(&bad_field), ["signer"]);
+    let bad_opts = crit(
+        F::SignerIssuer,
+        O::Equals,
         &["x"],
         SignerOptions {
             component: Some(SubjectComponent::O),
@@ -999,83 +772,45 @@ fn options_are_checked() {
         },
     );
     assert_eq!(
-        problems(&c),
+        problems(&bad_opts),
         [
             "signer/component",
             "signer/position",
             "signer/accept_status",
             "signer/signature_index",
             "signer/signed_after",
-            "signer/min_key_bits",
+            "signer/min_key_bits"
         ]
     );
-    assert!(CompiledCriterion::compile(&c).is_err());
-}
+    assert!(CompiledCriterion::compile(&bad_opts).is_err());
 
-#[test]
-fn strength_and_compatibility() {
-    use Strength::{Medium, Strong, Weak};
-    for (field, strength) in [
-        (Field::SignerTbsHash, Strong),
-        (Field::SignerSpkiSha256, Strong),
-        (Field::SignerLeafThumbprint, Strong),
-        (Field::SignerPublisher, Medium),
-        (Field::SignerLeafThumbprintSha1, Weak),
-        (Field::SignerRootThumbprint, Weak),
-        (Field::SignerRootThumbprintSha1, Weak),
-        (Field::SignerPca, Weak),
-        (Field::SignerIssuer, Weak),
-        (Field::SignerEku, Weak),
+    for (f, strength) in [
+        (F::SignerTbsHash, St::Strong),
+        (F::SignerSpkiSha256, St::Strong),
+        (F::SignerLeafThumbprint, St::Strong),
+        (F::SignerPublisher, St::Medium),
+        (F::SignerLeafThumbprintSha1, St::Weak),
+        (F::SignerRootThumbprint, St::Weak),
+        (F::SignerRootThumbprintSha1, St::Weak),
+        (F::SignerPca, St::Weak),
+        (F::SignerIssuer, St::Weak),
+        (F::SignerEku, St::Weak),
     ] {
-        assert_eq!(field.strength(), Some(strength), "{field:?}");
-        assert!(field.is_signer());
+        assert_eq!(f.strength(), Some(strength), "{f:?}");
+        assert!(f.is_signer());
     }
-    assert!(Field::SignerLeafThumbprintSha1.is_weak_hash());
-    assert!(Field::SignerRootThumbprintSha1.is_weak_hash());
-    for op in Operator::ALL {
+    assert!(
+        F::SignerLeafThumbprintSha1.is_weak_hash() && F::SignerRootThumbprintSha1.is_weak_hash()
+    );
+    for op in O::ALL {
         assert_eq!(
-            op.applies_to_field(Field::SignerTbsHash),
-            matches!(op, Operator::Equals | Operator::NotEquals),
+            op.applies_to_field(F::SignerTbsHash),
+            matches!(op, O::Equals | O::NotEquals),
             "{op:?}"
         );
-        assert_eq!(op.applies_to_field(Field::SignerEku), op.is_set(), "{op:?}");
-        assert_eq!(
-            op.applies_to_field(Field::SignerPca),
-            op.is_text(),
-            "{op:?}"
-        );
+        assert_eq!(op.applies_to_field(F::SignerEku), op.is_set(), "{op:?}");
+        assert_eq!(op.applies_to_field(F::SignerPca), op.is_text(), "{op:?}");
     }
-}
-
-#[test]
-fn rsa_equivalent_bits() {
-    let ec = |bits| {
-        KeyFact {
-            kind: KeyKind::Ec,
-            bits,
-        }
-        .rsa_equivalent_bits()
-    };
-    assert_eq!(
-        [ec(192), ec(224), ec(256), ec(384), ec(521)],
-        [Some(1024), Some(2048), Some(3072), Some(7680), Some(15_360)]
-    );
-    assert_eq!(
-        KeyFact {
-            kind: KeyKind::Rsa,
-            bits: 4096
-        }
-        .rsa_equivalent_bits(),
-        Some(4096)
-    );
-    assert_eq!(
-        KeyFact {
-            kind: KeyKind::Other,
-            bits: 4096
-        }
-        .rsa_equivalent_bits(),
-        None
-    );
 }
 
 fn signer_strategy() -> impl Strategy<Value = SignerFact> {
@@ -1107,10 +842,7 @@ fn signer_strategy() -> impl Strategy<Value = SignerFact> {
                 s.details.countersigned = countersigned;
                 s.details.keys = keys.map(|k| {
                     k.into_iter()
-                        .map(|(rsa, bits)| KeyFact {
-                            kind: if rsa { KeyKind::Rsa } else { KeyKind::Ec },
-                            bits,
-                        })
+                        .map(|(rsa, bits)| key(if rsa { KeyKind::Rsa } else { KeyKind::Ec }, bits))
                         .collect()
                 });
                 s
@@ -1149,15 +881,17 @@ fn options_strategy() -> impl Strategy<Value = SignerOptions> {
                 after,
                 countersigned,
                 min_key_bits,
-            )| SignerOptions {
-                accept_status,
-                allow_digest_mismatch,
-                source: Some(source),
-                signature_index,
-                signed_after: after.then(|| "2024-01-01T00:00:00Z".to_owned()),
-                countersigned,
-                min_key_bits,
-                ..SignerOptions::default()
+            )| {
+                SignerOptions {
+                    accept_status,
+                    allow_digest_mismatch,
+                    source: Some(source),
+                    signature_index,
+                    signed_after: after.then(|| "2024-01-01T00:00:00Z".to_owned()),
+                    countersigned,
+                    min_key_bits,
+                    ..SignerOptions::default()
+                }
             },
         )
 }
@@ -1165,9 +899,6 @@ fn options_strategy() -> impl Strategy<Value = SignerOptions> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
-    /// A match needs a signature that takes part and whose every needed
-    /// fact is known and passes; nothing else can match. A digest
-    /// mismatch only ever matches with `allow_digest_mismatch`.
     #[test]
     fn a_match_always_has_a_witness(
         signers in proptest::collection::vec(signer_strategy(), 0..4),
@@ -1197,8 +928,6 @@ proptest! {
         }
     }
 
-    /// A negated signer test is the Kleene complement of the positive one,
-    /// so an unknown fact never lets it match.
     #[test]
     fn negation_is_the_kleene_complement(
         signers in proptest::option::of(proptest::collection::vec(signer_strategy(), 0..4)),
@@ -1211,7 +940,6 @@ proptest! {
         prop_assert_eq!(n, p.not());
     }
 
-    /// Forgetting a fact never turns a result into a match.
     #[test]
     fn forgetting_a_fact_never_creates_a_match(
         signers in proptest::collection::vec(signer_strategy(), 1..4),

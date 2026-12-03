@@ -1,7 +1,4 @@
-//! A serde `Deserializer` over the located tree from [`super::parse`].
-//!
-//! Every error is tagged with the location and JSON Pointer of the innermost
-//! node that raised it, so a model mismatch points at the source.
+//! Serde `Deserializer` over the located node tree from [`super::parse`], tagging errors with source location and JSON Pointer.
 
 use core::fmt;
 
@@ -10,7 +7,6 @@ use serde::de::{self, DeserializeSeed, IntoDeserializer, Visitor};
 use super::Location;
 use super::parse::{Entry, Node, Value};
 
-/// A path from the root, built on the stack as the deserializer descends.
 pub(crate) enum Path<'p> {
     Root,
     Key(&'p Path<'p>, &'p str),
@@ -18,7 +14,6 @@ pub(crate) enum Path<'p> {
 }
 
 impl Path<'_> {
-    /// The JSON Pointer (RFC 6901) of this path.
     pub(crate) fn pointer(&self) -> String {
         let mut tokens = Vec::new();
         let mut at = self;
@@ -43,7 +38,6 @@ impl Path<'_> {
     }
 }
 
-/// A model mismatch, with where it happened once known.
 #[derive(Debug)]
 pub(crate) struct DeError {
     pub(crate) message: String,
@@ -52,13 +46,10 @@ pub(crate) struct DeError {
 }
 
 impl DeError {
-    /// Records where the error happened, unless a deeper node already did.
     fn locate(mut self, node: &Node, path: &Path<'_>) -> Self {
         if self.location.is_none() {
             self.location = Some(node.location);
             self.pointer = Some(path.pointer());
-            // Plain scalars that are not text were typed by the loader. When
-            // text was expected, the usual fix is to quote them.
             if !matches!(
                 node.value,
                 Value::Str(_) | Value::Seq(_) | Value::Map(_) | Value::Null
@@ -81,14 +72,10 @@ impl DeError {
     }
 }
 
-/// Whether a serde "invalid type" message says that text was expected.
-/// Model types that read text say so: `a string`, `a UUIDv7 ...`, a
-/// version, or one of the enum's variant names.
 fn expects_text(message: &str) -> bool {
     let Some((_, expected)) = message.split_once(", expected ") else {
         return false;
     };
-    // `enum Match` is a tree node, always a one-key map, never a name.
     !(expected.starts_with('u')
         || expected.starts_with('i')
         || expected.starts_with("a boolean")
@@ -103,9 +90,7 @@ impl fmt::Display for DeError {
         f.write_str(&self.message)
     }
 }
-
 impl std::error::Error for DeError {}
-
 impl de::Error for DeError {
     fn custom<T: fmt::Display>(msg: T) -> Self {
         Self {
@@ -116,7 +101,6 @@ impl de::Error for DeError {
     }
 }
 
-/// Deserializes one node.
 pub(crate) struct De<'de, 'p> {
     pub(crate) node: &'de Node,
     pub(crate) path: &'p Path<'p>,
@@ -130,10 +114,6 @@ impl<'de> De<'de, '_> {
             Value::UInt(n) => visitor.visit_u64(*n),
             Value::NegInt(n) => visitor.visit_i64(*n),
             Value::Float(f) => visitor.visit_f64(*f),
-            // As serde_json does: an integer too large for 64 bits is read
-            // as the nearest float using serde_json's own parser so rounding
-            // matches identically; integer fields still reject it as a float,
-            // and a number too large for a float is an error (#190).
             Value::OutOfRange(text) => match serde_json::from_str::<serde_json::Number>(text)
                 .ok()
                 .and_then(|n| n.as_f64())
@@ -168,6 +148,15 @@ impl<'de> De<'de, '_> {
             }
         }
     }
+
+    fn map_only<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+        let result = if matches!(self.node.value, Value::Seq(_)) {
+            Err(de::Error::invalid_type(de::Unexpected::Seq, &visitor))
+        } else {
+            self.any(visitor)
+        };
+        result.map_err(|e| e.locate(self.node, self.path))
+    }
 }
 
 impl<'de> de::Deserializer<'de> for De<'de, '_> {
@@ -177,7 +166,6 @@ impl<'de> de::Deserializer<'de> for De<'de, '_> {
         self.any(visitor)
             .map_err(|e| e.locate(self.node, self.path))
     }
-
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
         if self.node.value == Value::Null {
             visitor.visit_none()
@@ -186,10 +174,9 @@ impl<'de> de::Deserializer<'de> for De<'de, '_> {
             visitor.visit_some(self).map_err(|e| e.locate(node, path))
         }
     }
-
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        _: &'static str,
         visitor: V,
     ) -> Result<V::Value, DeError> {
         let (node, path) = (self.node, self.path);
@@ -197,17 +184,14 @@ impl<'de> de::Deserializer<'de> for De<'de, '_> {
             .visit_newtype_struct(self)
             .map_err(|e| e.locate(node, path))
     }
-
     fn deserialize_enum<V: Visitor<'de>>(
         self,
-        _name: &'static str,
-        _variants: &'static [&'static str],
+        _: &'static str,
+        _: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, DeError> {
         let result = match &self.node.value {
-            // A unit variant, written as its name.
             Value::Str(s) => visitor.visit_enum(de::value::BorrowedStrDeserializer::new(s)),
-            // Any other variant: a map with exactly one key, the variant name.
             Value::Map(map) => match map.entries.as_slice() {
                 [entry] => visitor.visit_enum(EnumAccess {
                     entry,
@@ -222,39 +206,21 @@ impl<'de> de::Deserializer<'de> for De<'de, '_> {
         };
         result.map_err(|e| e.locate(self.node, self.path))
     }
-
-    // A struct or map is only read from a map. serde's derived struct
-    // readers also accept a sequence and bind its items to fields by
-    // position, which neither the JSON Schema nor the documented form allows.
     fn deserialize_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
-        _fields: &'static [&'static str],
+        _: &'static str,
+        _: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, DeError> {
         self.map_only(visitor)
     }
-
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
         self.map_only(visitor)
     }
 
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf unit unit_struct seq tuple tuple_struct
-        identifier ignored_any
-    }
-}
-
-impl<'de> De<'de, '_> {
-    fn map_only<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
-        let result = match &self.node.value {
-            Value::Map(_) => self.any(visitor),
-            Value::Seq(_) => Err(de::Error::invalid_type(de::Unexpected::Seq, &visitor)),
-            // Scalars give serde's usual message for the visitor.
-            _ => self.any(visitor),
-        };
-        result.map_err(|e| e.locate(self.node, self.path))
+        bytes byte_buf unit unit_struct seq tuple tuple_struct identifier ignored_any
     }
 }
 
@@ -266,7 +232,6 @@ struct SeqAccess<'de, 'p> {
 
 impl<'de> de::SeqAccess<'de> for SeqAccess<'de, '_> {
     type Error = DeError;
-
     fn next_element_seed<T: DeserializeSeed<'de>>(
         &mut self,
         seed: T,
@@ -280,7 +245,6 @@ impl<'de> de::SeqAccess<'de> for SeqAccess<'de, '_> {
             .map(Some)
             .map_err(|e| e.locate(node, &path))
     }
-
     fn size_hint(&self) -> Option<usize> {
         Some(self.items.len())
     }
@@ -294,7 +258,6 @@ struct MapAccess<'de, 'p> {
 
 impl<'de> de::MapAccess<'de> for MapAccess<'de, '_> {
     type Error = DeError;
-
     fn next_key_seed<K: DeserializeSeed<'de>>(
         &mut self,
         seed: K,
@@ -304,11 +267,10 @@ impl<'de> de::MapAccess<'de> for MapAccess<'de, '_> {
         };
         self.current = Some(entry);
         let path = Path::Key(self.path, &entry.key);
-        seed.deserialize(KeyDe { key: &entry.key })
+        seed.deserialize(KeyDe(&entry.key))
             .map(Some)
             .map_err(|e| e.at_key(entry.key_location, &path))
     }
-
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, DeError> {
         let Some(entry) = self.current.take() else {
             return Err(de::Error::custom("a map value was read before its key"));
@@ -320,49 +282,39 @@ impl<'de> de::MapAccess<'de> for MapAccess<'de, '_> {
         })
         .map_err(|e| e.locate(&entry.value, &path))
     }
-
     fn size_hint(&self) -> Option<usize> {
         Some(self.entries.len())
     }
 }
 
-/// Deserializes a map key, which is always text.
-struct KeyDe<'de> {
-    key: &'de str,
-}
+struct KeyDe<'de>(&'de str);
 
 impl<'de> de::Deserializer<'de> for KeyDe<'de> {
     type Error = DeError;
-
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
-        visitor.visit_borrowed_str(self.key)
+        visitor.visit_borrowed_str(self.0)
     }
-
     fn deserialize_enum<V: Visitor<'de>>(
         self,
-        _name: &'static str,
-        _variants: &'static [&'static str],
+        _: &'static str,
+        _: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, DeError> {
-        visitor.visit_enum(self.key.into_deserializer())
+        visitor.visit_enum(self.0.into_deserializer())
     }
-
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        _: &'static str,
         visitor: V,
     ) -> Result<V::Value, DeError> {
         visitor.visit_newtype_struct(self)
     }
-
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf option unit unit_struct seq tuple
-        tuple_struct map struct identifier ignored_any
+        bytes byte_buf option unit unit_struct seq tuple tuple_struct map struct identifier ignored_any
     }
 }
 
-/// An enum written as `{variant: value}`.
 struct EnumAccess<'de, 'p> {
     entry: &'de Entry,
     path: &'p Path<'p>,
@@ -371,16 +323,13 @@ struct EnumAccess<'de, 'p> {
 impl<'de, 'p> de::EnumAccess<'de> for EnumAccess<'de, 'p> {
     type Error = DeError;
     type Variant = VariantAccess<'de, 'p>;
-
     fn variant_seed<V: DeserializeSeed<'de>>(
         self,
         seed: V,
     ) -> Result<(V::Value, Self::Variant), DeError> {
         let path = Path::Key(self.path, &self.entry.key);
         let variant = seed
-            .deserialize(KeyDe {
-                key: &self.entry.key,
-            })
+            .deserialize(KeyDe(&self.entry.key))
             .map_err(|e| e.at_key(self.entry.key_location, &path))?;
         Ok((
             variant,
@@ -410,28 +359,22 @@ impl<'de> VariantAccess<'de, '_> {
 
 impl<'de> de::VariantAccess<'de> for VariantAccess<'de, '_> {
     type Error = DeError;
-
-    // A variant reached through a one-key map has a value. A unit variant
-    // is only written as its name (`mode: audit`), not `mode: {audit: null}`.
     fn unit_variant(self) -> Result<(), DeError> {
-        let message = format!(
+        let msg = format!(
             "`{}` takes no value; write it as the plain name `{}`, not as a map",
             self.entry.key, self.entry.key
         );
-        self.value(|_| Err(de::Error::custom(message)))
+        self.value(|_| Err(de::Error::custom(msg)))
     }
-
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, DeError> {
         self.value(|de| seed.deserialize(de))
     }
-
-    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, DeError> {
+    fn tuple_variant<V: Visitor<'de>>(self, _: usize, visitor: V) -> Result<V::Value, DeError> {
         self.value(|de| de::Deserializer::deserialize_seq(de, visitor))
     }
-
     fn struct_variant<V: Visitor<'de>>(
         self,
-        _fields: &'static [&'static str],
+        _: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, DeError> {
         self.value(|de| de::Deserializer::deserialize_map(de, visitor))

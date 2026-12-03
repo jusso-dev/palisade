@@ -1,28 +1,20 @@
-// Tests may index: a panic is a test failure.
 #![allow(clippy::indexing_slicing)]
+
 use proptest::prelude::*;
+use serde_json::{Value, json};
 
 use super::arbitrary;
 use super::*;
 
 const UUID: &str = "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f";
+const TS: &str = "2026-11-24T03:15:22.123456Z";
 
-/// The smallest valid event.
-fn minimal_json() -> serde_json::Value {
-    serde_json::json!({
-        "schema_version": "1.0.0",
-        "event_id": UUID,
-        "event_type": "agent.started",
-        "category": "agent",
-        "action": "start",
-        "outcome": "info",
-        "severity": 2,
-        "description": "The agent started.",
-        "ts": "2026-11-24T03:15:22.123456Z",
-        "clock_synced": true,
-        "tenant_id": UUID,
-        "host": { "id": UUID },
-        "seq": 0
+fn minimal_json() -> Value {
+    json!({
+        "schema_version": "1.0.0", "event_id": UUID, "event_type": "agent.started",
+        "category": "agent", "action": "start", "outcome": "info", "severity": 2,
+        "description": "The agent started.", "ts": TS, "clock_synced": true,
+        "tenant_id": UUID, "host": { "id": UUID }, "seq": 0
     })
 }
 
@@ -30,7 +22,7 @@ fn minimal() -> Event {
     serde_json::from_value(minimal_json()).unwrap()
 }
 
-fn with(patch: serde_json::Value) -> serde_json::Value {
+fn with(patch: Value) -> Value {
     let mut value = minimal_json();
     for (k, v) in patch.as_object().unwrap() {
         if v.is_null() {
@@ -42,43 +34,79 @@ fn with(patch: serde_json::Value) -> serde_json::Value {
     value
 }
 
+fn parse(patch: Value) -> Result<Event, LoadError> {
+    Event::from_json(&with(patch).to_string())
+}
+
+fn parse_ok(patch: Value) -> Event {
+    parse(patch).unwrap()
+}
+
+fn v11(patch: Value) -> Event {
+    let mut v = with(json!({ "schema_version": "1.1.0" }));
+    for (k, val) in patch.as_object().unwrap() {
+        v[k] = val.clone();
+    }
+    Event::from_json(&v.to_string()).unwrap()
+}
+
+fn codes(event: &Event) -> Vec<EventErrorCode> {
+    event
+        .validate()
+        .err()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.code)
+        .collect()
+}
+
+fn added_at(v: SchemaVersion) -> Vec<&'static str> {
+    ADDED
+        .iter()
+        .filter(|(_, ver)| *ver == v)
+        .map(|(p, _)| *p)
+        .collect()
+}
+
 // ---------------------------------------------------------------- values
 
 #[test]
 fn timestamps_have_one_spelling() {
-    let t: Timestamp = "2026-11-24T03:15:22.123456Z".parse().unwrap();
-    assert_eq!(t.to_string(), "2026-11-24T03:15:22.123456Z");
+    assert_eq!(TS.parse::<Timestamp>().unwrap().to_string(), TS);
     for bad in [
-        "2026-11-24T03:15:22Z",         // no fraction
-        "2026-11-24T03:15:22.123Z",     // three digits
-        "2026-11-24T03:15:22.1234567Z", // seven digits
+        "2026-11-24T03:15:22Z",
+        "2026-11-24T03:15:22.123Z",
+        "2026-11-24T03:15:22.1234567Z",
         "2026-11-24T03:15:22.123456+00:00",
         "2026-11-24t03:15:22.123456Z",
         "2026-11-24 03:15:22.123456Z",
-        "2026-02-30T00:00:00.000000Z", // no such day
-        "2025-02-29T00:00:00.000000Z", // not a leap year
+        "2026-02-30T00:00:00.000000Z",
+        "2025-02-29T00:00:00.000000Z",
         "2026-11-24T24:00:00.000000Z",
-        "2026-11-24T23:59:60.000000Z", // leap second
+        "2026-11-24T23:59:60.000000Z",
         "0000-01-01T00:00:00.000000Z",
         "+2026-11-24T03:15:22.123456Z",
+        "1900-02-29T00:00:00.000000Z",
     ] {
         assert!(bad.parse::<Timestamp>().is_err(), "accepted {bad:?}");
     }
-    assert!("2024-02-29T00:00:00.000000Z".parse::<Timestamp>().is_ok());
-    assert!("2000-02-29T00:00:00.000000Z".parse::<Timestamp>().is_ok());
-    assert!("1900-02-29T00:00:00.000000Z".parse::<Timestamp>().is_err());
+    for ok in ["2024-02-29T00:00:00.000000Z", "2000-02-29T00:00:00.000000Z"] {
+        assert!(ok.parse::<Timestamp>().is_ok(), "rejected {ok:?}");
+    }
 }
 
 #[test]
 fn timestamps_from_os_logs_are_truncated_to_microseconds() {
-    let t = Timestamp::parse_utc("2026-11-24T03:15:22.1234567Z").unwrap();
-    assert_eq!(t.to_string(), "2026-11-24T03:15:22.123456Z");
-    let t = Timestamp::parse_utc("2026-11-24T03:15:22Z").unwrap();
-    assert_eq!(t.to_string(), "2026-11-24T03:15:22.000000Z");
-    let t = Timestamp::parse_utc("2026-11-24T03:15:22.5Z").unwrap();
-    assert_eq!(t.to_string(), "2026-11-24T03:15:22.500000Z");
-    assert!(Timestamp::parse_utc("2026-11-24T03:15:22.Z").is_err());
-    assert!(Timestamp::parse_utc("2026-11-24T03:15:22.1234567890Z").is_err());
+    for (raw, want) in [
+        ("2026-11-24T03:15:22.1234567Z", TS),
+        ("2026-11-24T03:15:22Z", "2026-11-24T03:15:22.000000Z"),
+        ("2026-11-24T03:15:22.5Z", "2026-11-24T03:15:22.500000Z"),
+    ] {
+        assert_eq!(Timestamp::parse_utc(raw).unwrap().to_string(), want);
+    }
+    for bad in ["2026-11-24T03:15:22.Z", "2026-11-24T03:15:22.1234567890Z"] {
+        assert!(Timestamp::parse_utc(bad).is_err());
+    }
 }
 
 #[test]
@@ -113,11 +141,11 @@ fn sids_are_canonical() {
         "",
         "S-1",
         "S-1-",
-        "s-1-5-18",            // lowercase: normalise first
-        "S-1-0x5-18",          // hex authority below 2^32: written in decimal
-        "S-1-4294967296",      // 2^32 in decimal: written in hex
-        "S-1-0x000100000000a", // too many hex digits
-        "S-1-0x00010000000a",  // lowercase hex
+        "s-1-5-18",
+        "S-1-0x5-18",
+        "S-1-4294967296",
+        "S-1-0x000100000000a",
+        "S-1-0x00010000000a",
         "S-2-5-18",
         "S-1-05-18",
         "S-1-5-018",
@@ -138,14 +166,10 @@ fn sids_normalise_os_spellings() {
         ("S-1-0x5-18", "S-1-5-18"),
         ("S-1-0x100000000-1", "S-1-0x000100000000-1"),
         ("S-1-0xabcdefabcdef", "S-1-0xABCDEFABCDEF"),
+        ("S-1-4294967296", "S-1-0x000100000000"),
     ] {
         assert_eq!(Sid::normalise(raw).unwrap().as_str(), canonical, "{raw}");
     }
-    // A large authority in decimal is read, and written back in hex.
-    assert_eq!(
-        Sid::normalise("S-1-4294967296").unwrap().as_str(),
-        "S-1-0x000100000000"
-    );
     assert!(Sid::normalise("not a sid").is_err());
 }
 
@@ -167,26 +191,28 @@ fn sids_agree_with_the_file_identity_parser() {
 
 #[test]
 fn hex_values_are_lowercase_and_sized() {
-    let h: Sha256Hex = "ab".repeat(32).parse().unwrap();
-    assert_eq!(h.to_string(), "ab".repeat(32));
-    assert!("AB".repeat(32).parse::<Sha256Hex>().is_err());
-    assert!("ab".repeat(31).parse::<Sha256Hex>().is_err());
-    assert!(
-        format!("0x{}", "ab".repeat(32))
-            .parse::<Sha256Hex>()
-            .is_err()
+    assert_eq!(
+        "ab".repeat(32).parse::<Sha256Hex>().unwrap().to_string(),
+        "ab".repeat(32)
     );
+    for bad in [
+        "AB".repeat(32),
+        "ab".repeat(31),
+        format!("0x{}", "ab".repeat(32)),
+    ] {
+        assert!(bad.parse::<Sha256Hex>().is_err());
+    }
     assert!("ab".repeat(20).parse::<Sha1Hex>().is_ok());
     assert!("ab".parse::<HexBytes>().is_ok());
-    assert!("".parse::<HexBytes>().is_err());
-    assert!("abc".parse::<HexBytes>().is_err());
-    assert!("ab".repeat(65).parse::<HexBytes>().is_err());
+    for bad in ["", "abc", &"ab".repeat(65)] {
+        assert!(bad.parse::<HexBytes>().is_err());
+    }
 }
 
 #[test]
 fn guids_are_canonical() {
-    let g: Guid = "a244370e-44c9-4c06-b551-f6016e563076".parse().unwrap();
-    assert_eq!(g.to_string(), "a244370e-44c9-4c06-b551-f6016e563076");
+    let g = "a244370e-44c9-4c06-b551-f6016e563076";
+    assert_eq!(g.parse::<Guid>().unwrap().to_string(), g);
     for bad in [
         "{a244370e-44c9-4c06-b551-f6016e563076}",
         "A244370E-44C9-4C06-B551-F6016E563076",
@@ -223,7 +249,6 @@ fn severity_maps_to_syslog() {
     assert!(Severity::new(11).is_none());
     assert!(serde_json::from_str::<Severity>("11").is_err());
     assert!(serde_json::from_str::<Severity>("-1").is_err());
-    // Never emergency: that level belongs to the host OS.
     assert!((0..=10).all(|s| Severity::new(s).unwrap().syslog() != SyslogSeverity::Emergency));
 }
 
@@ -232,42 +257,39 @@ fn text_and_lists_are_bounded() {
     assert!(Name::new("").is_err());
     assert!(Name::new("x".repeat(256)).is_ok());
     assert!(Name::new("x".repeat(257)).is_err());
-    // Characters, not bytes, as JSON Schema counts them.
     assert!(Name::new("\u{4e2d}".repeat(256)).is_ok());
-    assert!(serde_json::from_value::<Name>(serde_json::json!("x".repeat(2000))).is_err());
-    assert!(serde_json::from_value::<Name>(serde_json::json!("x".repeat(256))).is_ok());
+    assert!(serde_json::from_value::<Name>(json!("x".repeat(2000))).is_err());
+    assert!(serde_json::from_value::<Name>(json!("x".repeat(256))).is_ok());
     let too_many: Vec<String> = (0..33).map(|i| format!("\"10.0.0.{i}\"")).collect();
-    let json = format!("[{}]", too_many.join(","));
-    assert!(serde_json::from_str::<BoundedVec<IpAddress, 32>>(&json).is_err());
+    assert!(
+        serde_json::from_str::<BoundedVec<IpAddress, 32>>(&format!("[{}]", too_many.join(",")))
+            .is_err()
+    );
 }
 
 #[test]
 fn labels_reject_duplicates_and_bad_keys() {
-    assert!(serde_json::from_str::<Labels>(r#"{"team":"a","team":"b"}"#).is_err());
-    assert!(serde_json::from_str::<Labels>(r#"{"Team":"a"}"#).is_err());
-    assert!(serde_json::from_str::<Labels>(r#"{"team":""}"#).is_err());
+    for bad in [
+        r#"{"team":"a","team":"b"}"#,
+        r#"{"Team":"a"}"#,
+        r#"{"team":""}"#,
+    ] {
+        assert!(serde_json::from_str::<Labels>(bad).is_err());
+    }
     assert!(serde_json::from_str::<Labels>(r#"{"app.tier":"web"}"#).is_ok());
 }
 
 #[test]
 fn event_mode_follows_policy_mode() {
-    assert_eq!(EventMode::from_policy_mode(Mode::Disabled), None);
-    assert_eq!(
-        EventMode::from_policy_mode(Mode::Enforce),
-        Some(EventMode::Enforce)
-    );
-    assert_eq!(
-        EventMode::from_policy_mode(Mode::Audit),
-        Some(EventMode::Audit)
-    );
-    assert_eq!(
-        EventMode::from_policy_mode(Mode::Monitor),
-        Some(EventMode::Monitor)
-    );
-    assert_eq!(
-        EventMode::from_policy_mode(Mode::Learning),
-        Some(EventMode::Learning)
-    );
+    for (pm, em) in [
+        (Mode::Disabled, None),
+        (Mode::Enforce, Some(EventMode::Enforce)),
+        (Mode::Audit, Some(EventMode::Audit)),
+        (Mode::Monitor, Some(EventMode::Monitor)),
+        (Mode::Learning, Some(EventMode::Learning)),
+    ] {
+        assert_eq!(EventMode::from_policy_mode(pm), em);
+    }
 }
 
 // ---------------------------------------------------------------- envelope
@@ -277,17 +299,17 @@ fn minimal_event_reads_and_validates() {
     let event = Event::from_json(&minimal_json().to_string()).unwrap();
     assert_eq!(event, minimal());
     event.validate().unwrap();
-    // Canonical form: compact, schema field order, unset optionals left out.
     assert_eq!(
         event.to_canonical_json().unwrap(),
         format!(
             concat!(
                 r#"{{"schema_version":"1.0.0","event_id":"{u}","event_type":"agent.started","#,
                 r#""category":"agent","action":"start","outcome":"info","severity":2,"#,
-                r#""description":"The agent started.","ts":"2026-11-24T03:15:22.123456Z","#,
+                r#""description":"The agent started.","ts":"{t}","#,
                 r#""clock_synced":true,"tenant_id":"{u}","host":{{"id":"{u}"}},"seq":0}}"#
             ),
-            u = UUID
+            u = UUID,
+            t = TS
         )
     );
 }
@@ -295,24 +317,23 @@ fn minimal_event_reads_and_validates() {
 #[test]
 fn unknown_fields_are_rejected_everywhere() {
     for patch in [
-        serde_json::json!({ "extra": 1 }),
-        serde_json::json!({ "host": { "id": UUID, "extra": 1 } }),
-        serde_json::json!({ "file": { "hashes": { "sha512": "00" } } }),
-        serde_json::json!({ "process": { "parent": { "parent": {} } } }),
+        json!({ "extra": 1 }),
+        json!({ "host": { "id": UUID, "extra": 1 } }),
+        json!({ "file": { "hashes": { "sha512": "00" } } }),
+        json!({ "process": { "parent": { "parent": {} } } }),
     ] {
-        let json = with(patch.clone()).to_string();
-        assert!(Event::from_json(&json).is_err(), "accepted {patch}");
+        assert!(parse(patch.clone()).is_err(), "accepted {patch}");
     }
 }
 
 #[test]
 fn null_is_never_a_value() {
     for patch in [
-        serde_json::json!({ "prev_hash": serde_json::Value::Null, "seq": 1 }),
-        serde_json::json!({ "file": serde_json::Value::Null }),
-        serde_json::json!({ "mode": serde_json::Value::Null }),
-        serde_json::json!({ "host": { "id": UUID, "name": serde_json::Value::Null } }),
-        serde_json::json!({ "script": { "path": serde_json::Value::Null, "inline": true } }),
+        json!({ "prev_hash": Value::Null, "seq": 1 }),
+        json!({ "file": Value::Null }),
+        json!({ "mode": Value::Null }),
+        json!({ "host": { "id": UUID, "name": Value::Null } }),
+        json!({ "script": { "path": Value::Null, "inline": true } }),
     ] {
         let mut value = minimal_json();
         for (k, v) in patch.as_object().unwrap() {
@@ -328,15 +349,14 @@ fn null_is_never_a_value() {
 #[test]
 fn version_peek_skips_other_values() {
     for v in [
-        serde_json::json!(1),
-        serde_json::json!([1, 2, 3]),
-        serde_json::json!({ "a": [1, { "b": 2 }] }),
-        serde_json::json!(true),
+        json!(1),
+        json!([1, 2, 3]),
+        json!({ "a": [1, { "b": 2 }] }),
+        json!(true),
     ] {
-        let json = with(serde_json::json!({ "schema_version": v })).to_string();
         assert!(
             matches!(
-                Event::from_json(&json),
+                parse(json!({ "schema_version": v })),
                 Err(LoadError::MissingSchemaVersion)
             ),
             "{v}"
@@ -346,40 +366,29 @@ fn version_peek_skips_other_values() {
 
 #[test]
 fn versions_are_checked_before_fields() {
-    let read = |v: &str| {
-        Event::from_json(&with(serde_json::json!({ "schema_version": v, "extra": 1 })).to_string())
-    };
-    assert!(matches!(
-        read("2.0.0"),
-        Err(LoadError::UnsupportedSchemaVersion(_))
-    ));
-    assert!(matches!(
-        read("0.9.0"),
-        Err(LoadError::UnsupportedSchemaVersion(_))
-    ));
+    let read = |v: &str| parse(json!({ "schema_version": v, "extra": 1 }));
+    for v in ["2.0.0", "0.9.0"] {
+        assert!(matches!(
+            read(v),
+            Err(LoadError::UnsupportedSchemaVersion(_))
+        ));
+    }
     assert!(matches!(
         read("1.11.0"),
         Err(LoadError::NewerMinorVersion(_))
     ));
-    for older_or_same in [
+    for v in [
         "1.0.0", "1.0.1", "1.1.0", "1.1.7", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0",
         "1.8.0", "1.9.0", "1.10.0",
     ] {
-        assert!(
-            matches!(read(older_or_same), Err(LoadError::Json(_))),
-            "{older_or_same}: read, and the extra field fails"
-        );
+        assert!(matches!(read(v), Err(LoadError::Json(_))), "{v}");
     }
-    let missing = with(serde_json::json!({ "schema_version": null })).to_string();
-    assert!(matches!(
-        Event::from_json(&missing),
-        Err(LoadError::MissingSchemaVersion)
-    ));
-    let bad = with(serde_json::json!({ "schema_version": "1.0" })).to_string();
-    assert!(matches!(
-        Event::from_json(&bad),
-        Err(LoadError::MissingSchemaVersion)
-    ));
+    for patch in [
+        json!({ "schema_version": null }),
+        json!({ "schema_version": "1.0" }),
+    ] {
+        assert!(matches!(parse(patch), Err(LoadError::MissingSchemaVersion)));
+    }
 }
 
 #[test]
@@ -392,10 +401,14 @@ fn validate_reports_every_broken_rule() {
         inline: true,
         ..Script::default()
     });
-    let errors = event.validate().unwrap_err();
-    let codes: Vec<_> = errors.iter().map(|e| (e.code, e.path)).collect();
+    let got: Vec<_> = event
+        .validate()
+        .unwrap_err()
+        .iter()
+        .map(|e| (e.code, e.path))
+        .collect();
     assert_eq!(
-        codes,
+        got,
         [
             (EventErrorCode::CategoryMismatch, "/category"),
             (EventErrorCode::MissingFieldSet(FieldSet::File), "/file"),
@@ -405,16 +418,10 @@ fn validate_reports_every_broken_rule() {
     );
     let mut empty_script = minimal();
     empty_script.script = Some(Script::default());
-    assert_eq!(
-        empty_script.validate().unwrap_err()[0].code,
-        EventErrorCode::ScriptPathXorInline
-    );
+    assert_eq!(codes(&empty_script)[0], EventErrorCode::ScriptPathXorInline);
     let mut first = minimal();
     first.prev_hash = Some(Hex::from_bytes([0; 32]));
-    assert_eq!(
-        first.validate().unwrap_err()[0].code,
-        EventErrorCode::ChainLink
-    );
+    assert_eq!(codes(&first)[0], EventErrorCode::ChainLink);
 }
 
 #[test]
@@ -509,11 +516,9 @@ fn dns_names_are_canonical() {
     ] {
         assert_eq!(good.parse::<DnsName>().unwrap().as_str(), good);
     }
-    let long_label = "a".repeat(64);
-    // 253 characters is the limit; 255 is over it.
-    let at_limit = ["a"; 127].join(".");
+    let (long_label, at_limit, too_long) =
+        ("a".repeat(64), ["a"; 127].join("."), ["a"; 128].join("."));
     assert!(at_limit.parse::<DnsName>().is_ok());
-    let too_long = ["a"; 128].join(".");
     for bad in [
         "",
         "Files.example.org",
@@ -596,35 +601,32 @@ fn json_pointers_are_canonical() {
 fn json_values_have_one_form() {
     let read = |s: &str| serde_json::from_str::<JsonValue>(s);
     let v = read(r#"{"b":[1,-2,true,"x"],"a":{"c":18446744073709551615}}"#).unwrap();
-    // Keys are written sorted; integers keep their exact value.
     assert_eq!(
         serde_json::to_string(&v).unwrap(),
         r#"{"a":{"c":18446744073709551615},"b":[1,-2,true,"x"]}"#
     );
-    // One form per integer: a small `u64` and the same `i64` are equal.
     assert_eq!(
-        JsonValue::new(serde_json::json!(5u64)).unwrap(),
-        JsonValue::new(serde_json::json!(5i64)).unwrap()
+        JsonValue::new(json!(5u64)).unwrap(),
+        JsonValue::new(json!(5i64)).unwrap()
     );
-    assert_eq!(read("5").unwrap().to_json(), serde_json::json!(5));
+    assert_eq!(read("5").unwrap().to_json(), json!(5));
     assert_eq!(
         read("18446744073709551615").unwrap().to_json(),
-        serde_json::json!(u64::MAX)
+        json!(u64::MAX)
     );
-    // The checked constructor applies the reader's rules.
+    let deep = (0..16).fold(json!(1), |v, _| json!([v]));
     for bad in [
-        serde_json::json!(null),
-        serde_json::json!([1, null]),
-        serde_json::json!(1.5),
-        serde_json::json!("x".repeat(4097)),
-        serde_json::json!({ "k".repeat(257): 1 }),
-        serde_json::Value::Array(vec![serde_json::json!(1); 1024]),
+        json!(null),
+        json!([1, null]),
+        json!(1.5),
+        json!("x".repeat(4097)),
+        json!({ "k".repeat(257): 1 }),
+        Value::Array(vec![json!(1); 1024]),
+        deep,
     ] {
         assert!(JsonValue::new(bad.clone()).is_err(), "built {bad}");
     }
-    let deep = (0..16).fold(serde_json::json!(1), |v, _| serde_json::json!([v]));
-    assert!(JsonValue::new(deep).is_err(), "17 levels");
-    let ok = serde_json::json!({ "b": [1, "x", true], "a": { "c": -1 } });
+    let ok = json!({ "b": [1, "x", true], "a": { "c": -1 } });
     assert_eq!(JsonValue::new(ok.clone()).unwrap().to_json(), ok);
     for bad in [
         "null",
@@ -637,15 +639,10 @@ fn json_values_have_one_form() {
     ] {
         assert!(read(bad).is_err(), "accepted {bad}");
     }
-    // Depth: 16 levels are accepted, 17 are not.
     let nest = |n: usize| format!("{}1{}", "[".repeat(n - 1), "]".repeat(n - 1));
-    assert!(read(&nest(16)).is_ok());
-    assert!(read(&nest(17)).is_err());
-    // Size: 1024 values in all.
     let items = |n: usize| format!("[{}]", vec!["1"; n].join(","));
-    assert!(read(&items(1023)).is_ok());
-    assert!(read(&items(1024)).is_err());
-    // String and key limits.
+    assert!(read(&nest(16)).is_ok() && read(&nest(17)).is_err());
+    assert!(read(&items(1023)).is_ok() && read(&items(1024)).is_err());
     assert!(read(&format!("\"{}\"", "x".repeat(4096))).is_ok());
     assert!(read(&format!("\"{}\"", "x".repeat(4097))).is_err());
     assert!(read(&format!("{{\"{}\":1}}", "k".repeat(257))).is_err());
@@ -679,58 +676,29 @@ fn sorted_sets_have_one_form() {
 
 #[test]
 fn new_flags_are_written_only_when_set() {
-    let reg = |extra: serde_json::Value| {
-        let mut v = with(serde_json::json!({ "schema_version": "1.1.0" }));
-        v["registry"] = extra;
-        Event::from_json(&v.to_string())
-    };
-    assert!(reg(serde_json::json!({ "default_value": true })).is_ok());
-    assert!(reg(serde_json::json!({ "default_value": false })).is_err());
-    assert!(reg(serde_json::json!({ "new": { "preview": "x", "truncated": false } })).is_err());
-    // `script.inline` keeps its 1.0 reading of `false`.
-    let mut v = minimal_json();
-    v["script"] = serde_json::json!({ "path": "a.ps1", "inline": false });
-    assert!(Event::from_json(&v.to_string()).is_ok());
+    let reg = |extra: Value| parse(json!({ "schema_version": "1.1.0", "registry": extra }));
+    assert!(reg(json!({ "default_value": true })).is_ok());
+    assert!(reg(json!({ "default_value": false })).is_err());
+    assert!(reg(json!({ "new": { "preview": "x", "truncated": false } })).is_err());
+    assert!(parse(json!({ "script": { "path": "a.ps1", "inline": false } })).is_ok());
 }
 
-// ---------------------------------------------------------------- 1.1 rules
-
-fn v11(patch: serde_json::Value) -> Event {
-    let mut v = with(serde_json::json!({ "schema_version": "1.1.0" }));
-    for (k, val) in patch.as_object().unwrap() {
-        v[k] = val.clone();
-    }
-    Event::from_json(&v.to_string()).unwrap()
-}
-
-fn codes(event: &Event) -> Vec<EventErrorCode> {
-    event
-        .validate()
-        .err()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|e| e.code)
-        .collect()
-}
+// ---------------------------------------------------------------- version & cross-field rules
 
 #[test]
 fn a_version_label_covers_everything_the_event_uses() {
-    // A 1.0 event is valid at 1.0 and at 1.1.
     let old = minimal();
     assert_eq!(old.min_version(), V1_0);
-    let mut relabelled = old.clone();
+    let mut relabelled = old;
     relabelled.schema_version = V1_1;
     assert_eq!(relabelled.validate(), Ok(()));
-    // Each 1.1 part makes a 1.0 label invalid.
     for patch in [
-        serde_json::json!({ "network": {} }),
-        serde_json::json!({ "fim": {} }),
-        serde_json::json!({ "source": { "kind": "third_party", "format": "generic" } }),
-        serde_json::json!({ "source": { "kind": "os_security", "rule_name": "x" } }),
-        serde_json::json!({ "script": { "inline": true, "text": "x" } }),
-        serde_json::json!({
-            "event_type": "process.created", "category": "execution", "process": {}
-        }),
+        json!({ "network": {} }),
+        json!({ "fim": {} }),
+        json!({ "source": { "kind": "third_party", "format": "generic" } }),
+        json!({ "source": { "kind": "os_security", "rule_name": "x" } }),
+        json!({ "script": { "inline": true, "text": "x" } }),
+        json!({ "event_type": "process.created", "category": "execution", "process": {} }),
     ] {
         let mut event = v11(patch.clone());
         assert_eq!(event.min_version(), V1_1, "{patch}");
@@ -742,8 +710,6 @@ fn a_version_label_covers_everything_the_event_uses() {
 
 #[test]
 fn the_1_2_policy_integrity_types_need_a_1_2_label() {
-    // #225's integrity types are the only 1.2 additions, and each needs a
-    // 1.2 label: an older reader would refuse the unknown type.
     let v1_2: Vec<&str> = EventType::ALL
         .iter()
         .filter(|t| t.since() == V1_2)
@@ -763,15 +729,15 @@ fn the_1_2_policy_integrity_types_need_a_1_2_label() {
         ]
     );
     for t in EventType::ALL.iter().filter(|t| t.since() == V1_2) {
-        let mut patch = serde_json::json!({
+        let mut patch = json!({
+            "schema_version": "1.2.0",
             "event_type": t.as_str(),
             "category": serde_json::to_value(t.category()).unwrap(),
         });
         if t.required().contains(&FieldSet::Policy) {
-            patch["policy"] = serde_json::json!({ "version": 7 });
+            patch["policy"] = json!({ "version": 7 });
         }
-        patch["schema_version"] = "1.2.0".into();
-        let mut event = Event::from_json(&with(patch).to_string()).unwrap();
+        let mut event = parse_ok(patch);
         assert_eq!(event.min_version(), V1_2, "{t}");
         assert_eq!(event.validate(), Ok(()), "{t}");
         event.schema_version = V1_1;
@@ -781,34 +747,26 @@ fn the_1_2_policy_integrity_types_need_a_1_2_label() {
 
 #[test]
 fn policy_kid_needs_a_1_3_label() {
-    // #325: the signing key of a policy bundle is the only 1.3 addition.
-    let added: Vec<&str> = ADDED
-        .iter()
-        .filter(|(_, v)| *v == V1_3)
-        .map(|(p, _)| *p)
-        .collect();
-    assert_eq!(added, ["/policy/kid"]);
+    assert_eq!(added_at(V1_3), ["/policy/kid"]);
     assert!(EventType::ALL.iter().all(|t| t.since() != V1_3));
-    let mut event = Event::from_json(
-        &with(serde_json::json!({
-            "schema_version": "1.3.0",
-            "event_type": "policy.applied",
-            "category": "policy",
-            "policy": { "version": 4, "kid": "06e3fd8fda29bb60ab59557de61edb0a" },
-        }))
-        .to_string(),
-    )
-    .unwrap();
+    let mut event = parse_ok(json!({
+        "schema_version": "1.3.0", "event_type": "policy.applied", "category": "policy",
+        "policy": { "version": 4, "kid": "06e3fd8fda29bb60ab59557de61edb0a" },
+    }));
     assert_eq!(event.min_version(), V1_3);
     assert_eq!(event.validate(), Ok(()));
-    let kid = event.policy.as_ref().and_then(|p| p.kid).unwrap();
-    assert_eq!(kid.to_string(), "06e3fd8fda29bb60ab59557de61edb0a");
+    assert_eq!(
+        event
+            .policy
+            .as_ref()
+            .and_then(|p| p.kid)
+            .unwrap()
+            .to_string(),
+        "06e3fd8fda29bb60ab59557de61edb0a"
+    );
     event.schema_version = V1_2;
     assert_eq!(codes(&event), [EventErrorCode::NewerThanVersion]);
-    // Without the key ID, the same event is a 1.0 event again.
-    if let Some(p) = event.policy.as_mut() {
-        p.kid = None;
-    }
+    event.policy.as_mut().unwrap().kid = None;
     assert_eq!(event.min_version(), V1_0);
 }
 
@@ -818,9 +776,8 @@ fn every_1_1_field_set_and_type_is_newer_than_1_0() {
         assert_eq!(set.since() == V1_1, pointer_since(set.pointer()) == V1_1);
     }
     for t in EventType::ALL {
-        assert!(t.since() <= CURRENT, "{}", t.as_str());
         assert!(
-            t.required().iter().all(|s| s.since() <= t.since()),
+            t.since() <= CURRENT && t.required().iter().all(|s| s.since() <= t.since()),
             "{}",
             t.as_str()
         );
@@ -834,41 +791,41 @@ fn every_1_1_field_set_and_type_is_newer_than_1_0() {
 fn the_1_1_cross_field_rules_hold() {
     for (patch, code) in [
         (
-            serde_json::json!({ "source": { "kind": "third_party" } }),
+            json!({ "source": { "kind": "third_party" } }),
             EventErrorCode::SourceFormat,
         ),
         (
-            serde_json::json!({ "source": { "kind": "os_security", "format": "generic" } }),
+            json!({ "source": { "kind": "os_security", "format": "generic" } }),
             EventErrorCode::SourceFormat,
         ),
         (
-            serde_json::json!({ "network": { "resolution": "dns" } }),
+            json!({ "network": { "resolution": "dns" } }),
             EventErrorCode::ResolutionWithoutHostname,
         ),
         (
-            serde_json::json!({ "registry": { "value_name": "Run", "default_value": true } }),
+            json!({ "registry": { "value_name": "Run", "default_value": true } }),
             EventErrorCode::RegistryValueName,
         ),
         (
-            serde_json::json!({ "registry": { "old": { "truncated": true } } }),
+            json!({ "registry": { "old": { "truncated": true } } }),
             EventErrorCode::TruncatedWithoutPreview,
         ),
         (
-            serde_json::json!({ "admin": { "changes": [{ "op": "add", "path": "/a" }] } }),
+            json!({ "admin": { "changes": [{ "op": "add", "path": "/a" }] } }),
             EventErrorCode::ChangeValues,
         ),
         (
-            serde_json::json!({ "admin": { "changes": [{ "op": "remove", "path": "/a", "old": 1, "new": 2 }] } }),
+            json!({ "admin": { "changes": [{ "op": "remove", "path": "/a", "old": 1, "new": 2 }] } }),
             EventErrorCode::ChangeValues,
         ),
     ] {
         assert_eq!(codes(&v11(patch.clone())), [code], "{patch}");
     }
     for ok in [
-        serde_json::json!({ "network": { "remote_hostname": "a.example", "resolution": "dns" } }),
-        serde_json::json!({ "registry": { "default_value": true } }),
-        serde_json::json!({ "registry": { "new": { "preview": "x", "truncated": true } } }),
-        serde_json::json!({ "admin": { "changes": [
+        json!({ "network": { "remote_hostname": "a.example", "resolution": "dns" } }),
+        json!({ "registry": { "default_value": true } }),
+        json!({ "registry": { "new": { "preview": "x", "truncated": true } } }),
+        json!({ "admin": { "changes": [
             { "op": "add", "path": "/a", "new": 1 },
             { "op": "remove", "path": "/b", "old": "x" },
             { "op": "replace", "path": "/c", "old": [], "new": {} }
@@ -880,302 +837,169 @@ fn the_1_1_cross_field_rules_hold() {
 
 #[test]
 fn ism_0585_accepts_network_device_and_registry_objects() {
-    for (patch, gaps) in [
-        (
-            serde_json::json!({ "network": { "url": "https://a.example/" } }),
-            0,
-        ),
-        (
-            serde_json::json!({ "network": { "remote_ip": "192.0.2.1" } }),
-            0,
-        ),
-        (serde_json::json!({ "network": { "remote_port": 443 } }), 1),
-        (
-            serde_json::json!({ "device": { "instance_id": "USB\\VID_1" } }),
-            0,
-        ),
-        (serde_json::json!({ "device": { "vendor_id": 1 } }), 1),
-        (
-            serde_json::json!({ "registry": { "key": "HKEY_USERS" } }),
-            0,
-        ),
-        (
-            serde_json::json!({ "registry": { "value_name": "Run" } }),
-            1,
-        ),
+    for (mut patch, gaps) in [
+        (json!({ "network": { "url": "https://a.example/" } }), 0),
+        (json!({ "network": { "remote_ip": "192.0.2.1" } }), 0),
+        (json!({ "network": { "remote_port": 443 } }), 1),
+        (json!({ "device": { "instance_id": "USB\\VID_1" } }), 0),
+        (json!({ "device": { "vendor_id": 1 } }), 1),
+        (json!({ "registry": { "key": "HKEY_USERS" } }), 0),
+        (json!({ "registry": { "value_name": "Run" } }), 1),
     ] {
-        let mut patch = patch;
-        patch["user"] = serde_json::json!({ "sid": "S-1-5-18" });
-        let event = v11(patch.clone());
-        assert_eq!(event.ism_0585_gaps().len(), gaps, "{patch}");
+        patch["user"] = json!({ "sid": "S-1-5-18" });
+        assert_eq!(v11(patch.clone()).ism_0585_gaps().len(), gaps, "{patch}");
     }
 }
 
 #[test]
 fn every_added_pointer_raises_the_minimum_version() {
-    // `min_version` checks each addition by hand; this ties it to `ADDED`.
     for (pointer, since) in ADDED {
         let keys: Vec<&str> = pointer.trim_start_matches('/').split('/').collect();
-        let mut value = with(serde_json::json!({ "schema_version": "1.1.0" }));
-        let leaf = match keys.as_slice() {
-            ["process", "process_arch"] => {
-                value["process"] = serde_json::json!({"process_arch": "x64"});
-                "process_arch"
-            }
-            ["process", "creator_key"] => {
-                value["process"] = serde_json::json!({"creator_key": "42-123"});
-                "creator_key"
-            }
-            ["process", "emulated"] => {
-                value["process"] = serde_json::json!({"emulated": true});
-                "emulated"
-            }
-            ["user", "session"] => {
-                value["user"] =
-                    serde_json::json!({"session_id": 2, "session": {"kind": "console"}});
-                "session"
-            }
-            ["mode_change"] => {
-                value["mode_change"] = serde_json::json!({
-                    "old": "audit",
-                    "new": "enforce",
-                    "cause": "policy_changed",
-                });
-                "mode_change"
-            }
-            ["learning"] => {
-                value["learning"] = serde_json::json!({
-                    "status": "not_learned",
-                    "reason": "denied_location",
-                    "location": "denied_user_profile",
-                    "count": 1,
-                    "first_seen": "2026-11-24T03:15:22.123456Z"
-                });
-                "learning"
-            }
-            ["aggregate"] => {
-                value["aggregate"] = serde_json::json!({
-                    "kind": "repeat",
-                    "count": 2,
-                    "first_seen": "2026-11-24T03:15:22.123456Z",
-                    "last_seen": "2026-11-24T03:15:22.123456Z"
-                });
-                "aggregate"
-            }
-            ["time_source"] => {
-                value["time_source"] = serde_json::json!("system");
-                "time_source"
-            }
+        let mut value = with(json!({ "schema_version": "1.1.0" }));
+        let (k, v): (&str, Value) = match keys.as_slice() {
+            ["process", "process_arch"] => ("process", json!({"process_arch": "x64"})),
+            ["process", "creator_key"] => ("process", json!({"creator_key": "42-123"})),
+            ["process", "emulated"] => ("process", json!({"emulated": true})),
+            ["user", "session"] => (
+                "user",
+                json!({"session_id": 2, "session": {"kind": "console"}}),
+            ),
+            ["mode_change"] => (
+                "mode_change",
+                json!({"old": "audit", "new": "enforce", "cause": "policy_changed"}),
+            ),
+            ["learning"] => (
+                "learning",
+                json!({"status": "not_learned", "reason": "denied_location", "location": "denied_user_profile", "count": 1, "first_seen": TS}),
+            ),
+            ["aggregate"] => (
+                "aggregate",
+                json!({"kind": "repeat", "count": 2, "first_seen": TS, "last_seen": TS}),
+            ),
+            ["time_source"] => ("time_source", json!("system")),
             ["local_ts"] => {
-                value["time_source"] = serde_json::json!("server_corrected");
-                value["local_ts"] = serde_json::json!("2026-11-24T03:15:22.123456Z");
-                "local_ts"
+                value["time_source"] = json!("server_corrected");
+                ("local_ts", json!(TS))
             }
-            [set] => {
-                value[*set] = serde_json::json!({});
-                *set
+            [set] => (*set, json!({})),
+            ["source", "rule_name"] => {
+                ("source", json!({ "kind": "os_security", "rule_name": "R" }))
             }
-            ["source", field] => {
-                value["source"] = serde_json::json!({ "kind": "third_party", "format": "generic" });
-                if *field == "rule_name" {
-                    value["source"] =
-                        serde_json::json!({ "kind": "os_security", "rule_name": "R" });
-                }
-                field
-            }
-            ["script", "text"] => {
-                value["script"] = serde_json::json!({ "inline": true, "text": "x" });
-                "text"
-            }
-            ["policy", "kid"] => {
-                value["policy"] = serde_json::json!({ "kid": "06e3fd8fda29bb60ab59557de61edb0a" });
-                "kid"
-            }
+            ["source", _] => (
+                "source",
+                json!({ "kind": "third_party", "format": "generic" }),
+            ),
+            ["script", "text"] => ("script", json!({ "inline": true, "text": "x" })),
+            ["policy", "kid"] => (
+                "policy",
+                json!({ "kid": "06e3fd8fda29bb60ab59557de61edb0a" }),
+            ),
             ["native", "diagnostics"] => {
-                value["native"] = serde_json::json!({"diagnostics": {"com_approved": false}});
-                "diagnostics"
+                ("native", json!({"diagnostics": {"com_approved": false}}))
             }
-            ["native", "diagnostics", field] => {
-                let sample = if *field == "exit_status" {
-                    serde_json::json!(0)
-                } else {
-                    serde_json::json!("x")
-                };
-                value["native"] = serde_json::json!({"diagnostics": { *field: sample }});
-                field
-            }
-            ["identity", "privileges"] => {
-                value["identity"] = serde_json::json!({"privileges": "SeDebugPrivilege"});
-                "privileges"
-            }
-            ["agent", "losses"] => {
-                value["agent"] = serde_json::json!({
-                    "losses": [{ "class": "allowed", "reason": "spool_full", "count": 1 }]
-                });
-                "losses"
-            }
-            ["agent", "chain_reset"] => {
-                value["agent"] = serde_json::json!({
-                    "chain_reset": {
-                        "reason": "reinstall",
-                        "key_spki_sha256": "00".repeat(32),
-                        "signature": "00".repeat(96)
-                    }
-                });
-                "chain_reset"
-            }
-            [
+            ["native", "diagnostics", f] => (
+                "native",
+                json!({"diagnostics": { *f: if *f == "exit_status" { json!(0) } else { json!("x") } }}),
+            ),
+            ["identity", "privileges"] => ("identity", json!({"privileges": "SeDebugPrivilege"})),
+            ["agent", "losses"] => (
                 "agent",
-                field @ ("ingest_lag_records" | "ingest_queue_depth"),
-            ] => {
-                value["agent"] = serde_json::json!({ *field: 42 });
-                field
+                json!({"losses": [{ "class": "allowed", "reason": "spool_full", "count": 1 }]}),
+            ),
+            ["agent", "chain_reset"] => (
+                "agent",
+                json!({"chain_reset": {"reason": "reinstall", "key_spki_sha256": "00".repeat(32), "signature": "00".repeat(96)}}),
+            ),
+            ["agent", f @ ("ingest_lag_records" | "ingest_queue_depth")] => {
+                ("agent", json!({ *f: 42 }))
             }
-            ["learning", "trigger"] => {
-                value["learning"] = serde_json::json!({
-                    "status": "learned", "location": "protected", "count": 1,
-                    "first_seen": "2026-11-24T03:15:22.123456Z",
-                    "trigger": {"at":"2026-11-24T03:15:22.123456Z", "index": 0}
-                });
-                "trigger"
-            }
-            ["learning", "written_by_window_process"] => {
-                value["learning"] = serde_json::json!({
-                    "status": "learned",
-                    "location": "protected",
-                    "count": 1,
-                    "first_seen": "2026-11-24T03:15:22.123456Z",
-                    "written_by_window_process": true
-                });
-                "written_by_window_process"
-            }
-            ["learning", "denied_location_exception"] => {
-                value["learning"] = serde_json::json!({
-                    "status": "learned",
-                    "location": "denied_user_profile",
-                    "count": 1,
-                    "first_seen": "2026-11-24T03:15:22.123456Z",
-                    "denied_location_exception": "catalogue_entry"
-                });
-                "denied_location_exception"
-            }
+            ["learning", "trigger"] => (
+                "learning",
+                json!({"status": "learned", "location": "protected", "count": 1, "first_seen": TS, "trigger": {"at": TS, "index": 0}}),
+            ),
+            ["learning", "written_by_window_process"] => (
+                "learning",
+                json!({"status": "learned", "location": "protected", "count": 1, "first_seen": TS, "written_by_window_process": true}),
+            ),
+            ["learning", "denied_location_exception"] => (
+                "learning",
+                json!({"status": "learned", "location": "denied_user_profile", "count": 1, "first_seen": TS, "denied_location_exception": "catalogue_entry"}),
+            ),
             other => panic!("add a case for {other:?}"),
         };
+        value[k] = v;
         let event =
             Event::from_json(&value.to_string()).unwrap_or_else(|e| panic!("{pointer}: {e}"));
-        assert_eq!(event.min_version(), *since, "{pointer} ({leaf})");
+        assert_eq!(event.min_version(), *since, "{pointer}");
     }
 }
 
 #[test]
 fn json_pointer_schema_pattern_is_unambiguous() {
-    // Every token excludes `/`, so the pattern cannot backtrack between the
-    // inner and outer repetition.
-    let schema = schema::generate();
     assert_eq!(
-        schema["$defs"]["JsonPointer"]["pattern"],
+        schema::generate()["$defs"]["JsonPointer"]["pattern"],
         "^(/([^~/]|~[01])*)+$"
     );
 }
 
 #[test]
 fn the_pipeline_counts_need_a_1_4_label() {
-    // #63, #197: `aggregate` and `agent.losses` are the 1.4 additions.
-    let added: Vec<&str> = ADDED
-        .iter()
-        .filter(|(_, v)| *v == V1_4)
-        .map(|(p, _)| *p)
-        .collect();
-    assert_eq!(added, ["/aggregate", "/agent/losses"]);
+    assert_eq!(added_at(V1_4), ["/aggregate", "/agent/losses"]);
     assert!(EventType::ALL.iter().all(|t| t.since() != V1_4));
-    let mut summary = Event::from_json(
-        &with(serde_json::json!({
-            "schema_version": "1.4.0",
-            "event_type": "exec.decision",
-            "category": "execution",
-            "action": "execute",
-            "outcome": "allowed",
-            "file": { "path": "C:\\a.exe" },
-            "aggregate": {
-                "kind": "summary",
-                "count": 41,
-                "first_seen": "2026-11-24T03:00:00.000000Z",
-                "last_seen": "2026-11-24T03:59:00.000000Z",
-                "window_secs": 3600,
-                "partial": true,
-                "cmdline_samples": ["a.exe /x", "a.exe /y"]
-            }
-        }))
-        .to_string(),
-    )
-    .unwrap();
+    let mut summary = parse_ok(json!({
+        "schema_version": "1.4.0", "event_type": "exec.decision", "category": "execution",
+        "action": "execute", "outcome": "allowed", "file": { "path": "C:\\a.exe" },
+        "aggregate": {
+            "kind": "summary", "count": 41, "first_seen": "2026-11-24T03:00:00.000000Z",
+            "last_seen": "2026-11-24T03:59:00.000000Z", "window_secs": 3600,
+            "partial": true, "cmdline_samples": ["a.exe /x", "a.exe /y"]
+        }
+    }));
     assert_eq!(summary.min_version(), V1_4);
     assert_eq!(summary.validate(), Ok(()));
-    let json = summary.to_canonical_json().unwrap();
-    assert_eq!(Event::from_json(&json).unwrap(), summary);
+    assert_eq!(
+        Event::from_json(&summary.to_canonical_json().unwrap()).unwrap(),
+        summary
+    );
     summary.schema_version = V1_3;
     assert_eq!(codes(&summary), [EventErrorCode::NewerThanVersion]);
     summary.schema_version = V1_4;
-    // Only allowed decisions of a summarisable type are summarised.
     summary.outcome = Outcome::Blocked;
     assert_eq!(codes(&summary), [EventErrorCode::SummaryNotAllowed]);
-    let err = summary.validate().unwrap_err().remove(0);
-    assert!(err.to_string().contains("summarisable"), "{err}");
-    // A blocked event may carry a repeat count.
-    if let Some(a) = summary.aggregate.as_mut() {
-        a.kind = AggregateKind::Repeat;
-    }
+    assert!(
+        summary.validate().unwrap_err()[0]
+            .to_string()
+            .contains("summarisable")
+    );
+    summary.aggregate.as_mut().unwrap().kind = AggregateKind::Repeat;
     assert_eq!(summary.validate(), Ok(()));
     summary.aggregate = None;
     assert_eq!(summary.min_version(), V1_0);
 
-    let losses = Event::from_json(
-        &with(serde_json::json!({
-            "schema_version": "1.4.0",
-            "event_type": "agent.dropped",
-            "category": "agent",
-            "outcome": "info",
-            "agent": {
-                "dropped_count": 7,
-                "losses": [{
-                    "class": "allowed",
-                    "reason": "spool_full",
-                    "count": 7,
-                    "from_seq": 10,
-                    "to_seq": 16
-                }]
-            }
-        }))
-        .to_string(),
-    )
-    .unwrap();
+    let losses = parse_ok(json!({
+        "schema_version": "1.4.0", "event_type": "agent.dropped", "category": "agent", "outcome": "info",
+        "agent": { "dropped_count": 7, "losses": [{ "class": "allowed", "reason": "spool_full", "count": 7, "from_seq": 10, "to_seq": 16 }] }
+    }));
     assert_eq!(losses.min_version(), V1_4);
     assert_eq!(losses.validate(), Ok(()));
 }
 
 #[test]
 fn pipeline_counts_reject_bad_values() {
-    let aggregate = |patch: serde_json::Value| {
-        let mut a = serde_json::json!({
-            "kind": "repeat",
-            "count": 2,
-            "first_seen": "2026-11-24T03:15:22.123456Z",
-            "last_seen": "2026-11-24T03:15:22.123456Z"
-        });
+    let aggregate = |patch: Value| {
+        let mut a = json!({ "kind": "repeat", "count": 2, "first_seen": TS, "last_seen": TS });
         for (k, v) in patch.as_object().unwrap() {
             a[k] = v.clone();
         }
-        Event::from_json(
-            &with(serde_json::json!({ "schema_version": "1.4.0", "aggregate": a })).to_string(),
-        )
+        parse(json!({ "schema_version": "1.4.0", "aggregate": a }))
     };
-    assert!(aggregate(serde_json::json!({})).is_ok());
+    assert!(aggregate(json!({})).is_ok());
     for bad in [
-        serde_json::json!({ "count": 0 }),
-        serde_json::json!({ "partial": false }),
-        serde_json::json!({ "cmdline_samples": ["a", "b", "c", "d"] }),
-        serde_json::json!({ "kind": "rollup" }),
-        serde_json::json!({ "extra": 1 }),
+        json!({ "count": 0 }),
+        json!({ "partial": false }),
+        json!({ "cmdline_samples": ["a", "b", "c", "d"] }),
+        json!({ "kind": "rollup" }),
+        json!({ "extra": 1 }),
     ] {
         assert!(aggregate(bad.clone()).is_err(), "{bad}");
     }
@@ -1183,255 +1007,183 @@ fn pipeline_counts_reject_bad_values() {
 
 #[test]
 fn learning_needs_a_1_5_label() {
-    // #70: the `learning` field set and `learning.item` are the 1.5
-    // additions.
-    let added: Vec<&str> = ADDED
-        .iter()
-        .filter(|(_, v)| *v == V1_5)
-        .map(|(p, _)| *p)
-        .collect();
-    assert_eq!(added, ["/learning"]);
-    let types: Vec<EventType> = EventType::ALL
-        .iter()
-        .copied()
-        .filter(|t| t.since() == V1_5)
-        .collect();
-    assert_eq!(types, [EventType::LearningItem]);
+    assert_eq!(added_at(V1_5), ["/learning"]);
+    assert_eq!(
+        EventType::ALL
+            .iter()
+            .copied()
+            .filter(|t| t.since() == V1_5)
+            .collect::<Vec<_>>(),
+        [EventType::LearningItem]
+    );
     assert_eq!(
         EventType::LearningItem.required(),
         &[FieldSet::File, FieldSet::Learning]
     );
-    let item = |version: &str, learning: serde_json::Value| {
-        Event::from_json(
-            &with(serde_json::json!({
-                "schema_version": version,
-                "event_type": "learning.item",
-                "category": "policy",
-                "action": "learn",
-                "outcome": "info",
-                "file": { "path": "C:\\Users\\u\\Downloads\\tool.exe" },
-                "learning": learning,
-            }))
-            .to_string(),
-        )
+    let item = |version: &str, learning: Value| {
+        parse(json!({
+            "schema_version": version, "event_type": "learning.item", "category": "policy",
+            "action": "learn", "outcome": "info",
+            "file": { "path": "C:\\Users\\u\\Downloads\\tool.exe" }, "learning": learning,
+        }))
     };
-    let good = serde_json::json!({
-        "status": "not_learned", "reason": "denied_location",
-        "location": "denied_user_profile", "ancestry": ["C:\\Windows\\explorer.exe"],
-        "count": 3, "first_seen": "2026-11-24T03:15:22.123456Z", "window_revision": 7,
+    let good = json!({
+        "status": "not_learned", "reason": "denied_location", "location": "denied_user_profile",
+        "ancestry": ["C:\\Windows\\explorer.exe"], "count": 3, "first_seen": TS, "window_revision": 7,
     });
     let event = item("1.5.0", good.clone()).unwrap();
     assert_eq!(event.validate(), Ok(()));
     assert_eq!(event.min_version(), V1_5);
+    assert_eq!(
+        Event::from_json(&event.to_canonical_json().unwrap()).unwrap(),
+        event
+    );
     let mut old = event.clone();
     old.schema_version = V1_4;
-    assert!(old.validate().is_err(), "a 1.4 label cannot carry it");
-    // Round trip through the canonical form.
-    let again = Event::from_json(&event.to_canonical_json().unwrap()).unwrap();
-    assert_eq!(again, event);
-    // Bad values are refused.
+    assert!(old.validate().is_err());
     for (field, value) in [
-        ("count", serde_json::json!(0)),
-        ("status", serde_json::json!("maybe")),
-        ("location", serde_json::json!("Not A Token")),
-        ("extra", serde_json::json!(1)),
+        ("count", json!(0)),
+        ("status", json!("maybe")),
+        ("location", json!("Not A Token")),
+        ("extra", json!(1)),
     ] {
         let mut bad = good.clone();
         bad[field] = value;
         assert!(item("1.5.0", bad).is_err(), "{field}");
     }
-    let mut missing = event.clone();
+    let mut missing = event;
     missing.learning = None;
-    assert!(
-        missing.validate().is_err(),
-        "learning.item requires learning"
-    );
+    assert!(missing.validate().is_err());
 }
 
 #[test]
 fn mode_change_needs_a_1_6_label() {
-    // #447: the `mode_change` field set and `policy.mode_changed` are the 1.6
-    // additions.
-    let added: Vec<&str> = ADDED
-        .iter()
-        .filter(|(_, v)| *v == V1_6)
-        .map(|(p, _)| *p)
-        .collect();
-    assert_eq!(added, ["/mode_change"]);
-    let types: Vec<EventType> = EventType::ALL
-        .iter()
-        .copied()
-        .filter(|t| t.since() == V1_6)
-        .collect();
-    assert_eq!(types, [EventType::PolicyModeChanged]);
+    assert_eq!(added_at(V1_6), ["/mode_change"]);
+    assert_eq!(
+        EventType::ALL
+            .iter()
+            .copied()
+            .filter(|t| t.since() == V1_6)
+            .collect::<Vec<_>>(),
+        [EventType::PolicyModeChanged]
+    );
     assert_eq!(
         EventType::PolicyModeChanged.required(),
         &[FieldSet::ModeChange]
     );
-    let item = |version: &str, mode_change: serde_json::Value| {
-        Event::from_json(
-            &with(serde_json::json!({
-                "schema_version": version,
-                "event_type": "policy.mode_changed",
-                "category": "policy",
-                "action": "change_mode",
-                "outcome": "info",
-                "policy": { "version": 4 },
-                "mode_change": mode_change,
-            }))
-            .to_string(),
-        )
+    let item = |version: &str, mode_change: Value| {
+        parse(json!({
+            "schema_version": version, "event_type": "policy.mode_changed", "category": "policy",
+            "action": "change_mode", "outcome": "info", "policy": { "version": 4 }, "mode_change": mode_change,
+        }))
     };
-    let good = serde_json::json!({
-        "old": "learning",
-        "new": "enforce",
-        "cause": "time_box_ended",
-        "reason": "initial learning window complete",
-        "ticket": "CHG-1234",
-        "until": "2026-11-25T03:15:22.000000Z",
-        "learning_ended": true,
+    let good = json!({
+        "old": "learning", "new": "enforce", "cause": "time_box_ended",
+        "reason": "initial learning window complete", "ticket": "CHG-1234",
+        "until": "2026-11-25T03:15:22.000000Z", "learning_ended": true,
     });
     let event = item("1.6.0", good.clone()).unwrap();
     assert_eq!(event.validate(), Ok(()));
     assert_eq!(event.min_version(), V1_6);
+    assert_eq!(
+        Event::from_json(&event.to_canonical_json().unwrap()).unwrap(),
+        event
+    );
     let mut old = event.clone();
     old.schema_version = V1_5;
-    assert!(old.validate().is_err(), "a 1.5 label cannot carry it");
-    // Round trip through the canonical form.
-    let again = Event::from_json(&event.to_canonical_json().unwrap()).unwrap();
-    assert_eq!(again, event);
-    // Bad values are refused.
+    assert!(old.validate().is_err());
     for (field, value) in [
-        ("old", serde_json::json!("unknown")),
-        ("new", serde_json::json!("maintenance")),
-        ("cause", serde_json::json!("rebooted")),
-        ("learning_ended", serde_json::json!(false)),
-        ("extra", serde_json::json!(1)),
+        ("old", json!("unknown")),
+        ("new", json!("maintenance")),
+        ("cause", json!("rebooted")),
+        ("learning_ended", json!(false)),
+        ("extra", json!(1)),
     ] {
         let mut bad = good.clone();
         bad[field] = value;
         assert!(item("1.6.0", bad).is_err(), "{field}");
     }
-    let mut missing = event.clone();
+    let mut missing = event;
     missing.mode_change = None;
-    assert!(
-        missing.validate().is_err(),
-        "policy.mode_changed requires mode_change"
-    );
+    assert!(missing.validate().is_err());
 }
 
 #[test]
 fn server_corrected_time_and_chain_reset_validate_and_verify() {
     use crate::pki::leaf_key::LeafKey;
 
-    let mut corrected = Event::from_json(
-        &with(serde_json::json!({
-            "schema_version": "1.9.0",
-            "time_source": "server_corrected",
-            "local_ts": "2026-11-24T03:20:22.123456Z",
-        }))
-        .to_string(),
-    )
-    .unwrap();
+    let mut corrected = parse_ok(json!({
+        "schema_version": "1.9.0", "time_source": "server_corrected", "local_ts": "2026-11-24T03:20:22.123456Z",
+    }));
     assert_eq!(corrected.validate(), Ok(()));
     assert_eq!(corrected.min_version(), V1_9);
-
-    // Missing local_ts fails validation.
     corrected.local_ts = None;
     assert!(corrected.validate().is_err());
 
-    // local_ts without server_corrected fails validation.
-    let mut stray = Event::from_json(
-        &with(serde_json::json!({
-            "schema_version": "1.9.0",
-            "time_source": "system",
-            "local_ts": "2026-11-24T03:20:22.123456Z",
-        }))
-        .to_string(),
-    )
-    .unwrap();
+    let mut stray = parse_ok(json!({
+        "schema_version": "1.9.0", "time_source": "system", "local_ts": "2026-11-24T03:20:22.123456Z",
+    }));
     assert!(stray.validate().is_err());
     stray.local_ts = None;
     assert_eq!(stray.validate(), Ok(()));
 
-    // Signed ChainReset verifies with the issuing device key and rejects tampering.
-    let (key, _) = LeafKey::generate().unwrap();
-    let (other_key, _) = LeafKey::generate().unwrap();
-    let tenant = corrected.tenant_id;
-    let host = corrected.host.id;
-    let ts = corrected.ts;
-    let reason: Token = "reinstall".parse().unwrap();
-    let reset = ChainReset::sign(&key, tenant, host, 0, reason, Some(42), ts).unwrap();
+    let ((key, _), (other_key, _)) = (LeafKey::generate().unwrap(), LeafKey::generate().unwrap());
+    let (tenant, host, ts) = (corrected.tenant_id, corrected.host.id, corrected.ts);
+    let reset = ChainReset::sign(
+        &key,
+        tenant,
+        host,
+        0,
+        "reinstall".parse().unwrap(),
+        Some(42),
+        ts,
+    )
+    .unwrap();
     assert!(reset.verify(key.public_key(), tenant, host, 0, ts));
     assert!(!reset.verify(other_key.public_key(), tenant, host, 0, ts));
     let mut tampered = reset.clone();
     tampered.previous_seq = Some(43);
     assert!(!tampered.verify(key.public_key(), tenant, host, 0, ts));
 
-    let reset_event = Event::from_json(
-        &with(serde_json::json!({
-            "schema_version": "1.9.0",
-            "event_type": "agent.chain_reset",
-            "category": "agent",
-            "action": "chain_reset",
-            "outcome": "info",
-            "severity": 7,
-            "agent": { "chain_reset": reset },
-        }))
-        .to_string(),
-    )
-    .unwrap();
+    let reset_event = parse_ok(json!({
+        "schema_version": "1.9.0", "event_type": "agent.chain_reset", "category": "agent",
+        "action": "chain_reset", "outcome": "info", "severity": 7, "agent": { "chain_reset": reset },
+    }));
     assert_eq!(reset_event.validate(), Ok(()));
     assert_eq!(reset_event.min_version(), V1_9);
 }
 
 #[test]
 fn learning_v1_9_fields_require_1_9_label() {
-    let added: Vec<&str> = ADDED
-        .iter()
-        .filter(|(_, v)| *v == V1_9)
-        .map(|(p, _)| *p)
-        .collect();
+    let added = added_at(V1_9);
     assert!(added.contains(&"/learning/written_by_window_process"));
     assert!(added.contains(&"/learning/denied_location_exception"));
-    let make = |version: &str, learning: serde_json::Value| {
-        Event::from_json(
-            &with(serde_json::json!({
-                "schema_version": version,
-                "event_type": "learning.item",
-                "category": "policy",
-                "action": "learn",
-                "outcome": "info",
-                "file": { "path": "C:\\Users\\u\\Downloads\\tool.exe" },
-                "learning": learning,
-            }))
-            .to_string(),
-        )
+    let make = |version: &str, learning: Value| {
+        parse(json!({
+            "schema_version": version, "event_type": "learning.item", "category": "policy",
+            "action": "learn", "outcome": "info",
+            "file": { "path": "C:\\Users\\u\\Downloads\\tool.exe" }, "learning": learning,
+        }))
     };
-    let good = serde_json::json!({
-        "status": "learned",
-        "learn_as": "hash_or_publisher",
-        "location": "denied_user_profile",
-        "ancestry": ["C:\\Windows\\System32\\msiexec.exe"],
-        "count": 1,
-        "first_seen": "2026-11-24T03:15:22.123456Z",
-        "window_revision": 7,
-        "written_by_window_process": true,
+    let good = json!({
+        "status": "learned", "learn_as": "hash_or_publisher", "location": "denied_user_profile",
+        "ancestry": ["C:\\Windows\\System32\\msiexec.exe"], "count": 1, "first_seen": TS,
+        "window_revision": 7, "written_by_window_process": true,
         "denied_location_exception": "catalogue_entry",
     });
     let event = make("1.9.0", good.clone()).unwrap();
     assert_eq!(event.validate(), Ok(()));
     assert_eq!(event.min_version(), V1_9);
-    let mut old = event.clone();
-    old.schema_version = V1_8;
-    assert!(
-        old.validate().is_err(),
-        "a 1.8 label cannot carry 1.9 fields"
+    assert_eq!(
+        Event::from_json(&event.to_canonical_json().unwrap()).unwrap(),
+        event
     );
-    let again = Event::from_json(&event.to_canonical_json().unwrap()).unwrap();
-    assert_eq!(again, event);
+    let mut old = event;
+    old.schema_version = V1_8;
+    assert!(old.validate().is_err());
+
     let mut witnessed = good.clone();
-    witnessed["trigger"] = serde_json::json!({"at":good["first_seen"], "index":0});
+    witnessed["trigger"] = json!({"at": good["first_seen"], "index": 0});
     assert!(
         make("1.9.0", witnessed.clone())
             .unwrap()
@@ -1441,8 +1193,8 @@ fn learning_v1_9_fields_require_1_9_label() {
     let witnessed = make("1.10.0", witnessed).unwrap();
     assert_eq!(witnessed.min_version(), V1_10);
     assert_eq!(witnessed.validate(), Ok(()));
-    // `false` is rejected for flag fields; absent means false.
+
     let mut bad_flag = good;
-    bad_flag["written_by_window_process"] = serde_json::json!(false);
+    bad_flag["written_by_window_process"] = json!(false);
     assert!(make("1.9.0", bad_flag).is_err());
 }

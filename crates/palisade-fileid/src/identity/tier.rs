@@ -7,25 +7,21 @@ use std::str::FromStr;
 
 use serde::{Serialize, Serializer};
 
-/// One computation tier. Each costs more than the one before it.
+/// One computation tier; each costs more than the one before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tier {
-    /// T0: size, times and path forms, from the opened handle. No content
-    /// is read.
+    /// T0: size, times and path forms from the opened handle.
     Stat,
     /// T1: PE headers, version resource, manifest, imports and exports.
     Classify,
     /// T2: flat hashes, Authenticode image hashes and page hashes.
     Hash,
-    /// T3: embedded signatures, chains, timestamps, revocation and the
-    /// catalog lookup. Needs T2's digests, so it computes them too.
+    /// T3: embedded signatures, chains, timestamps, revocation and catalog lookup.
     Trust,
-    /// T4: owner, writability, streams, mark-of-the-web and path
-    /// variables.
+    /// T4: owner, writability, streams, mark-of-the-web and path variables.
     Context,
-    /// T5: installer tables, package manifests, script signatures and
-    /// content tags (#44, #52, #53).
+    /// T5: installer tables, package manifests, script signatures and content tags.
     Deep,
 }
 
@@ -53,7 +49,7 @@ impl Tier {
         }
     }
 
-    /// The serde name (`stat`, `classify` and so on).
+    /// The serde name (`stat`, `classify`, etc.).
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -71,11 +67,7 @@ impl Tier {
     }
 }
 
-impl fmt::Display for Tier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
+crate::impl_display!(Tier => { t => "{}", t.name() });
 
 /// A set of [`Tier`]s.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -86,7 +78,7 @@ impl Tiers {
     pub const EMPTY: Self = Self(0);
     /// Every tier.
     pub const ALL: Self = Self(0b11_1111);
-    /// T0 to T3: what the agent computes synchronously at execution time.
+    /// T0 to T3: computed synchronously at execution time.
     pub const EXECUTION: Self = Self(0b00_1111);
 
     /// The set holding only `tier`.
@@ -147,7 +139,6 @@ impl fmt::Debug for Tiers {
 }
 
 impl Serialize for Tiers {
-    /// As a list of tier names, cheapest first.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(self.iter())
     }
@@ -157,22 +148,13 @@ impl Serialize for Tiers {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TierParseError(pub String);
 
-impl fmt::Display for TierParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "unknown tier {:?}: use all, t0 to t5, a range such as t0..t3, or a tier name",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for TierParseError {}
+crate::impl_display_error!(TierParseError => {
+    Self(s) => "unknown tier {s:?}: use all, t0 to t5, a range such as t0..t3, or a tier name";
+});
 
 impl FromStr for Tier {
     type Err = TierParseError;
 
-    /// `t0` to `t5`, or a tier name, in any case.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::ALL
             .into_iter()
@@ -184,8 +166,6 @@ impl FromStr for Tier {
 impl FromStr for Tiers {
     type Err = TierParseError;
 
-    /// `all`, or a comma-separated list of tiers and inclusive ranges such
-    /// as `t0..t3`.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut set = Self::EMPTY;
         for part in s.split(',').map(str::trim) {
@@ -204,9 +184,10 @@ impl FromStr for Tiers {
             }
         }
         if set.is_empty() {
-            return Err(TierParseError(s.to_owned()));
+            Err(TierParseError(s.to_owned()))
+        } else {
+            Ok(set)
         }
-        Ok(set)
     }
 }
 
@@ -215,24 +196,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_tiers() {
+    fn parse_and_serialise_tiers() {
         assert_eq!("all".parse::<Tiers>(), Ok(Tiers::ALL));
         assert_eq!("t0..t3".parse::<Tiers>(), Ok(Tiers::EXECUTION));
-        let set: Tiers = "t1, hash".parse().unwrap();
-        assert_eq!(set.iter().collect::<Vec<_>>(), [Tier::Classify, Tier::Hash]);
-        assert!("t3..t1".parse::<Tiers>().is_err());
-        assert!("t9".parse::<Tiers>().is_err());
-        assert!("".parse::<Tiers>().is_err());
         assert_eq!(
-            Tiers::ALL.iter().count(),
-            Tier::ALL.len(),
-            "ALL holds every tier"
+            "t1, hash"
+                .parse::<Tiers>()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            [Tier::Classify, Tier::Hash]
         );
-    }
-
-    #[test]
-    fn serialises_as_names() {
-        let json = serde_json::to_string(&Tiers::EXECUTION).unwrap();
-        assert_eq!(json, r#"["stat","classify","hash","trust"]"#);
+        for bad in ["t3..t1", "t9", ""] {
+            assert!(bad.parse::<Tiers>().is_err(), "{bad}");
+        }
+        assert_eq!(Tiers::ALL.iter().count(), Tier::ALL.len());
+        assert_eq!(
+            serde_json::to_string(&Tiers::EXECUTION).unwrap(),
+            r#"["stat","classify","hash","trust"]"#
+        );
     }
 }

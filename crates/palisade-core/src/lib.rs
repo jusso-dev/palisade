@@ -4,7 +4,9 @@
 
 extern crate alloc;
 
+pub mod bytes;
 pub mod codeintegrity;
+pub mod crc32;
 mod id;
 mod mode;
 mod object;
@@ -12,6 +14,7 @@ pub mod path;
 pub mod platform;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
+pub mod time;
 pub mod upcase;
 mod verification;
 mod version;

@@ -1,27 +1,16 @@
-//! Explanations for people: [`explain`] turns a [`Trace`] into an
-//! [`ExplainDoc`], and the renderers write it as plain text (CLI),
-//! Markdown (console) or one short sentence (tray).
-//!
-//! An explanation is built from messages ([`Message`]): a stable ID and
-//! named arguments. The text comes from a [`Catalog`] of templates, so the
-//! same document can be rendered in any language. The built-in catalog is
-//! English ([`Catalog::english`]). A translation is a file in a subset of
-//! the Fluent syntax: one `id = text` per line, `#` comments, and
-//! `{ $name }` placeholders ([`Catalog::with_translation`]). A message the
-//! translation lacks falls back to English.
-//!
-//! Explain never creates a rule. "What would allow this?" is the trace's
-//! draft ([`Trace::allow_suggestion`]), described here and handed to the
-//! approval and recommendation flows (#5, #11).
+//! Explanations for people: [`explain`] turns a [`Trace`] into an [`ExplainDoc`],
+//! rendered as plain text (CLI), Markdown (console), or one short sentence (tray).
+//! Messages use stable template IDs and named arguments resolved via a [`Catalog`].
 
+use core::fmt::Write as _;
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 
 use super::record::{field_name, operator_name};
 use super::{
-    CriterionTrace, DraftIdentity, MatchRole, ModeStepKind, NearMiss, RuleStage, StageName,
-    StageOutcome, Trace, TriState, UnknownEffect, WarningCode,
+    CriterionTrace, DraftIdentity, InactiveReason, MatchRole, ModeStepKind, NearMiss, RuleStage,
+    StageName, StageOutcome, Trace, TriState, UnknownEffect, WarningCode,
 };
 use crate::decision::{Outcome, ReasonCode, RuleRef};
 use crate::model::{ActionKind, Field, FieldClass, Mode, Operator, PrecedenceModel};
@@ -32,8 +21,7 @@ use crate::model::{ActionKind, Field, FieldClass, Mode, Operator, PrecedenceMode
 pub enum Verbosity {
     /// The summary and the reason.
     Short,
-    /// Adds the mode, the stage, unknown facts, warnings, "why not
-    /// allowed?" and "what would allow this?".
+    /// Adds the mode, stage, unknown facts, warnings, why-not-allowed, and allow suggestion.
     Normal,
     /// Adds every mode resolution step and every near miss.
     Detailed,
@@ -55,7 +43,6 @@ impl Message {
             args: BTreeMap::new(),
         }
     }
-
     fn arg(mut self, name: &'static str, value: impl Into<String>) -> Self {
         self.args.insert(name, value.into());
         self
@@ -84,15 +71,13 @@ pub struct ExplainDoc {
     pub verbosity: Verbosity,
     /// One sentence: what happened.
     pub summary: Message,
-    /// Why: the deciding rule's criteria that a person can act on, such as
-    /// a group membership. `null` when there is nothing more to say.
+    /// Actionable criteria of the deciding rule, or `null` when none apply.
     pub reason: Option<Message>,
     /// The body.
     pub paragraphs: Vec<Message>,
-    /// "Why not allowed?": the rules that would have allowed the object,
-    /// and what kept each from matching.
+    /// Rules that would have allowed the object and what kept each from matching.
     pub why_not: Vec<Message>,
-    /// "What would allow this?": a description of the trace's draft rule.
+    /// Description of the trace's draft allow rule, if any.
     pub suggestion: Option<Message>,
     /// The rules that matched.
     pub table: Vec<TableRow>,
@@ -150,35 +135,29 @@ pub fn explain(trace: &Trace, verbosity: Verbosity) -> ExplainDoc {
         doc.paragraphs
             .push(Message::new("overridden").arg("count", overridden.to_string()));
     }
-    if trace
-        .decision
-        .as_ref()
-        .and_then(|d| d.unknown())
-        .is_some_and(|u| u.fallback == Some(crate::unknown::FallbackReason::PolicyOutOfScope))
-    {
-        doc.paragraphs.push(Message::new("unknown-out-of-scope"));
-    }
-    if let Some(u) = trace
-        .decision
-        .as_ref()
-        .and_then(|d| d.unknown())
-        .filter(|u| u.fallback == Some(crate::unknown::FallbackReason::MissingFact))
-    {
-        let facts: Vec<&str> = u.missing_facts.iter().map(|f| f.as_str()).collect();
-        doc.paragraphs
-            .push(Message::new("unknown-missing-fact").arg("facts", facts.join(", ")));
+    if let Some(u) = trace.decision.as_ref().and_then(|d| d.unknown()) {
+        match u.fallback {
+            Some(crate::unknown::FallbackReason::PolicyOutOfScope) => {
+                doc.paragraphs.push(Message::new("unknown-out-of-scope"));
+            }
+            Some(crate::unknown::FallbackReason::MissingFact) => {
+                let facts: Vec<&str> = u.missing_facts.iter().map(|f| f.as_str()).collect();
+                doc.paragraphs
+                    .push(Message::new("unknown-missing-fact").arg("facts", facts.join(", ")));
+            }
+            _ => {}
+        }
     }
     for u in &trace.unknown_facts {
         for e in &u.effects {
-            doc.paragraphs.push(
-                Message::new(match e {
-                    UnknownEffect::AllowNotApplied => "unknown-allow",
-                    UnknownEffect::DenyNotApplied => "unknown-deny",
-                    UnknownEffect::DenyAppliedFailClosed => "unknown-deny-closed",
-                    UnknownEffect::AnnotationNotApplied => "unknown-audit",
-                })
-                .arg("field", field_name(u.field)),
-            );
+            let id = match e {
+                UnknownEffect::AllowNotApplied => "unknown-allow",
+                UnknownEffect::DenyNotApplied => "unknown-deny",
+                UnknownEffect::DenyAppliedFailClosed => "unknown-deny-closed",
+                UnknownEffect::AnnotationNotApplied => "unknown-audit",
+            };
+            doc.paragraphs
+                .push(Message::new(id).arg("field", field_name(u.field)));
         }
     }
     for w in &trace.warnings {
@@ -186,14 +165,13 @@ pub fn explain(trace: &Trace, verbosity: Verbosity) -> ExplainDoc {
         doc.paragraphs.push(if w.rules.is_empty() {
             Message::new(alone)
         } else {
-            Message::new(id).arg(
-                "rules",
-                w.rules
-                    .iter()
-                    .map(rule_label)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )
+            let rules = w
+                .rules
+                .iter()
+                .map(rule_label)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Message::new(id).arg("rules", rules)
         });
         for d in &w.details {
             doc.paragraphs
@@ -201,39 +179,34 @@ pub fn explain(trace: &Trace, verbosity: Verbosity) -> ExplainDoc {
         }
     }
     for s in &trace.scope_rejections {
-        // A schedule is a scope dimension (see `ScopeRejection`), but
-        // "outside its schedule" says it more plainly.
-        let m = if s.dimension == Some("schedule") {
-            Message::new("scope-rejected-schedule")
+        let id = if s.dimension == Some("schedule") {
+            "scope-rejected-schedule"
         } else {
-            Message::new("scope-rejected")
-        }
-        .arg("rule", named(&s.name, &s.rule))
-        .arg("level", s.level.replace('_', " "));
-        doc.paragraphs.push(match s.dimension {
-            Some(d) => m.arg("dimension", d),
-            None => m.arg("dimension", "scope"),
-        });
+            "scope-rejected"
+        };
+        doc.paragraphs.push(
+            Message::new(id)
+                .arg("rule", named(&s.name, &s.rule))
+                .arg("level", s.level.replace('_', " "))
+                .arg("dimension", s.dimension.unwrap_or("scope")),
+        );
     }
     for i in &trace.inactive_matches {
+        let id = match i.reason {
+            InactiveReason::Disabled => "inactive",
+            InactiveReason::NotYetActive => "inactive-not-yet",
+            InactiveReason::Expired => "inactive-expired",
+        };
         doc.paragraphs.push(
-            Message::new(match i.reason {
-                super::InactiveReason::Disabled => "inactive",
-                super::InactiveReason::NotYetActive => "inactive-not-yet",
-                super::InactiveReason::Expired => "inactive-expired",
-            })
-            .arg("rule", named(&i.name, &i.rule))
-            .arg("action", i.action.as_str()),
+            Message::new(id)
+                .arg("rule", named(&i.name, &i.rule))
+                .arg("action", i.action.as_str()),
         );
     }
     let blocked = trace
         .decision
         .as_ref()
         .is_some_and(|d| d.would_have_been().stops());
-    // "Why not allowed?" lists the near misses that would have let the
-    // object run: for a block or a would-block, and at `detailed` for
-    // anything. Other near misses (a deny that nearly matched) are
-    // paragraphs at `detailed`.
     for n in &trace.near_misses {
         let Some(m) = why_not(n) else { continue };
         if n.action.permits() {
@@ -245,18 +218,13 @@ pub fn explain(trace: &Trace, verbosity: Verbosity) -> ExplainDoc {
         }
     }
     if let Some(s) = &trace.allow_suggestion {
-        let mut m = Message::new(match s.identity {
+        let id = match s.identity {
             DraftIdentity::Hash => "suggest-hash",
             DraftIdentity::PublisherProductVersion => "suggest-publisher-product-version",
             DraftIdentity::PublisherProduct => "suggest-publisher-product",
             DraftIdentity::Publisher => "suggest-publisher",
             DraftIdentity::Path => "suggest-path",
-        });
-        // What adding the draft would do, claiming no more than the
-        // evaluator would decide: a mandatory deny always blocks, and under
-        // `deny_wins` so does any matching deny. Under the other models the
-        // deny may still win. With no deny matched, the draft is the only
-        // policy candidate, so it allows the object under every model.
+        };
         let effect = if s.caveats.contains(&"mandatory_deny_matched") {
             "mandatory"
         } else if s.caveats.contains(&"deny_rule_matched") {
@@ -268,8 +236,7 @@ pub fn explain(trace: &Trace, verbosity: Verbosity) -> ExplainDoc {
         } else {
             "allow"
         };
-        m = m.arg("effect", effect);
-        doc.suggestion = Some(m);
+        doc.suggestion = Some(Message::new(id).arg("effect", effect));
     }
     doc.table = trace
         .matched
@@ -304,8 +271,9 @@ fn summary(trace: &Trace) -> Message {
         ReasonCode::ExplicitAllow => Message::new("summary-allowed").arg("rule", rule),
         ReasonCode::ExplicitDeny => Message::new("summary-blocked").arg("rule", rule),
         ReasonCode::MandatoryDeny => Message::new("summary-mandatory").arg("rule", rule),
+        ReasonCode::Exclusion => Message::new("summary-excluded").arg("rule", rule),
+        ReasonCode::InstanceLimit => Message::new("summary-instance-limit").arg("rule", rule),
         ReasonCode::ImplicitDenyUnknown => Message::new("summary-implicit").arg("object", object),
-        // The unknown-application policy (#39).
         ReasonCode::UnknownRestricted => {
             Message::new("summary-unknown-restricted").arg("object", object)
         }
@@ -321,8 +289,6 @@ fn summary(trace: &Trace) -> Message {
             Message::new("summary-restrict-unavailable").arg("object", object)
         }
         ReasonCode::SelfAllow => Message::new("summary-self-allow"),
-        ReasonCode::Exclusion => Message::new("summary-excluded").arg("rule", rule),
-        ReasonCode::InstanceLimit => Message::new("summary-instance-limit").arg("rule", rule),
         ReasonCode::AuditModeWouldBlock if d.would_have_been() == Outcome::PendingUser => {
             Message::new("summary-would-ask")
                 .arg("mode", mode_name(d.mode()))
@@ -333,8 +299,6 @@ fn summary(trace: &Trace) -> Message {
                 .arg("mode", mode_name(d.mode()))
                 .arg("object", object)
         }
-        // A decision the engine's watchdog stopped (#42): blocked, or let
-        // run in audit, before every rule was evaluated.
         ReasonCode::EvalTimeout => {
             let id = if d.outcome() == Outcome::Blocked {
                 "summary-timeout-blocked"
@@ -359,19 +323,13 @@ fn summary(trace: &Trace) -> Message {
     }
 }
 
-/// The deciding rule's context criteria that held, as a reason a person can
-/// act on, such as "you are not in S-1-5-32-544". Groups are named as the
-/// rule names them; directory display names arrive with the agent's
-/// context collection (#4).
 fn reason(trace: &Trace) -> Option<Message> {
     let d = trace.decisive.as_ref()?;
     let c = d
         .criteria
         .iter()
         .find(|c| c.field.is_context() && c.contributing && c.result == c.needed)?;
-    let values = c.expected.join(", ");
     let negative = !c.operator.is_positive() != c.under_not;
-    // A yes-or-no test: what the fact was, given that the test held.
     let holds_true = (c.operator == Operator::IsTrue) != c.under_not;
     let id = match (c.field, c.field.class(), negative) {
         (Field::UserGroups, _, false) => "reason-in-group",
@@ -384,7 +342,7 @@ fn reason(trace: &Trace) -> Option<Message> {
     };
     Some(
         Message::new(id)
-            .arg("values", values)
+            .arg("values", c.expected.join(", "))
             .arg("field", field_name(c.field))
             .arg("operator", operator_text(c)),
     )
@@ -400,38 +358,30 @@ fn why_not(n: &NearMiss) -> Option<Message> {
         ActionKind::TrustSource => "trust",
         _ => "allow",
     };
+    let more = (n.failing.len() + n.failing_omitted as usize)
+        .saturating_sub(1)
+        .to_string();
     let base = |id: &'static str| {
         Message::new(id)
             .arg("rule", rule.clone())
             .arg("verb", verb)
             .arg("field", field_name(c.field))
-            // Every other failing criterion, including those the trace
-            // left out of `failing`.
-            .arg(
-                "more",
-                (n.failing.len() + n.failing_omitted as usize)
-                    .saturating_sub(1)
-                    .to_string(),
-            )
+            .arg("more", more.clone())
     };
-    let expected = c.expected.join(", ");
-    if c.notes.contains(&"path_acl_unsafe") {
-        return Some(base("why-not-user-writable"));
-    }
-    if c.notes.contains(&"short_name_unresolved") {
-        return Some(base("why-not-short-name"));
-    }
-    if c.notes.contains(&"fold_unknown") {
-        return Some(base("why-not-fold-unknown"));
-    }
-    if c.notes.contains(&"signer_not_trusted") {
-        return Some(base("why-not-signer-untrusted"));
+    for (note, id) in [
+        ("path_acl_unsafe", "why-not-user-writable"),
+        ("short_name_unresolved", "why-not-short-name"),
+        ("fold_unknown", "why-not-fold-unknown"),
+        ("signer_not_trusted", "why-not-signer-untrusted"),
+    ] {
+        if c.notes.contains(&note) {
+            return Some(base(id));
+        }
     }
     if c.result == TriState::Unknown {
         return Some(base("why-not-unknown"));
     }
     if c.field.class() == FieldClass::Bool {
-        // `is_true` and `is_false` take no values: say what was needed.
         let needed_true = (c.operator == Operator::IsTrue) != c.under_not;
         return Some(base(if needed_true {
             "why-not-flag-true"
@@ -439,8 +389,8 @@ fn why_not(n: &NearMiss) -> Option<Message> {
             "why-not-flag-false"
         }));
     }
-    let observed = c.observed.as_ref();
-    match observed {
+    let expected = c.expected.join(", ");
+    match c.observed.as_ref() {
         Some(o) if o.known && !o.withheld && !o.values.is_empty() => Some(
             base("why-not-mismatch")
                 .arg("observed", o.values.join(", "))
@@ -464,59 +414,41 @@ fn rule_label(r: &RuleRef) -> String {
     r.display_id
         .map_or_else(|| r.rule_id.to_string(), |d| d.to_string())
 }
-
 fn named(name: &str, r: &RuleRef) -> String {
     format!("'{name}' ({})", rule_label(r))
 }
 
-const fn mode_name(m: Mode) -> &'static str {
-    match m {
-        Mode::Disabled => "disabled",
-        Mode::Monitor => "monitor",
-        Mode::Audit => "audit",
-        Mode::Learning => "learning",
-        Mode::Enforce => "enforce",
-    }
+macro_rules! const_str_map {
+    ($fn_name:ident, $ty:ty, { $($pat:path => $val:expr),+ $(,)? }) => {
+        const fn $fn_name(v: $ty) -> &'static str { match v { $($pat => $val),+ } }
+    };
 }
 
-const fn mode_step_name(k: ModeStepKind) -> &'static str {
-    match k {
-        ModeStepKind::Lockdown => "lockdown",
-        ModeStepKind::DeviceMode => "device_mode",
-        ModeStepKind::MandatoryDeny => "mandatory_deny",
-        ModeStepKind::Disconnected => "disconnected",
-        ModeStepKind::ObjectType => "object_type",
-        ModeStepKind::ControlLevel => "control_level",
-        ModeStepKind::RuleSetOverride => "rule_set_override",
-        ModeStepKind::RuleOverride => "rule_override",
-        ModeStepKind::Session => "session",
-        ModeStepKind::BootPhase => "boot_phase",
-        ModeStepKind::Effective => "effective",
-        ModeStepKind::Applied => "applied",
-    }
-}
+const_str_map!(mode_name, Mode, {
+    Mode::Disabled => "disabled", Mode::Monitor => "monitor", Mode::Audit => "audit",
+    Mode::Learning => "learning", Mode::Enforce => "enforce",
+});
 
-const fn stage_name(s: StageName) -> &'static str {
-    match s {
-        StageName::MandatoryDeny => "mandatory_deny",
-        StageName::Exclusion => "exclusion",
-        StageName::SessionOverride => "session_override",
-        StageName::Policy => "policy",
-        StageName::Attribute => "attribute",
-        StageName::Unknown => "unknown",
-    }
-}
+const_str_map!(mode_step_name, ModeStepKind, {
+    ModeStepKind::Lockdown => "lockdown", ModeStepKind::DeviceMode => "device_mode",
+    ModeStepKind::MandatoryDeny => "mandatory_deny", ModeStepKind::Disconnected => "disconnected",
+    ModeStepKind::ObjectType => "object_type", ModeStepKind::ControlLevel => "control_level",
+    ModeStepKind::RuleSetOverride => "rule_set_override", ModeStepKind::RuleOverride => "rule_override",
+    ModeStepKind::Session => "session", ModeStepKind::BootPhase => "boot_phase",
+    ModeStepKind::Effective => "effective", ModeStepKind::Applied => "applied",
+});
 
-const fn rule_stage_name(s: RuleStage) -> &'static str {
-    match s {
-        RuleStage::MandatoryDeny => "mandatory_deny",
-        RuleStage::Exclusion => "exclusion",
-        RuleStage::Policy => "policy",
-        RuleStage::Annotation => "annotation",
-        RuleStage::TrustSource => "trust_source",
-        RuleStage::Attribute => "attribute",
-    }
-}
+const_str_map!(stage_name, StageName, {
+    StageName::MandatoryDeny => "mandatory_deny", StageName::Exclusion => "exclusion",
+    StageName::SessionOverride => "session_override", StageName::Policy => "policy",
+    StageName::Attribute => "attribute", StageName::Unknown => "unknown",
+});
+
+const_str_map!(rule_stage_name, RuleStage, {
+    RuleStage::MandatoryDeny => "mandatory_deny", RuleStage::Exclusion => "exclusion",
+    RuleStage::Policy => "policy", RuleStage::Annotation => "annotation",
+    RuleStage::TrustSource => "trust_source", RuleStage::Attribute => "attribute",
+});
 
 fn model_name(trace: &Trace) -> String {
     match serde_json::to_value(trace.precedence_model) {
@@ -525,7 +457,6 @@ fn model_name(trace: &Trace) -> String {
     }
 }
 
-/// The message of a warning that names rules, and of one that names none.
 const fn warning_id(c: WarningCode) -> (&'static str, &'static str) {
     match c {
         WarningCode::PathAclUnsafe => ("warning-path-acl-unsafe", "warning-path-acl-unsafe-alone"),
@@ -547,8 +478,7 @@ const fn warning_id(c: WarningCode) -> (&'static str, &'static str) {
     }
 }
 
-/// The English templates, by message ID. Every message [`explain`] builds
-/// has one; a test checks that.
+/// The English templates, by message ID. Every message [`explain`] builds has one.
 pub const ENGLISH: &[(&str, &str)] = &[
     (
         "why-not-flag-true",
@@ -852,6 +782,14 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("column-role", "Role"),
 ];
 
+const COLUMNS: [&str; 5] = [
+    "column-rule",
+    "column-name",
+    "column-action",
+    "column-stage",
+    "column-role",
+];
+
 /// Message templates, by ID.
 #[derive(Clone, Debug)]
 pub struct Catalog {
@@ -887,15 +825,10 @@ impl Catalog {
         }
     }
 
-    /// English, overlaid with a translation in the Fluent subset: one
-    /// `id = text` per line, blank lines and `#` comments. Only IDs that
-    /// English has are accepted, so a typo is an error rather than a
-    /// message that never shows.
+    /// English overlaid with a Fluent-subset translation (`id = text`, blank lines, `#` comments).
     ///
     /// # Errors
-    ///
-    /// Returns the first line that is not a comment, blank, or `id = text`
-    /// with a known ID.
+    /// Returns the first invalid line or unknown message ID.
     pub fn with_translation(ftl: &str) -> Result<Self, CatalogError> {
         let mut c = Self::english();
         for (i, line) in ftl.lines().enumerate() {
@@ -921,18 +854,13 @@ impl Catalog {
         Ok(c)
     }
 
-    /// Renders one message as plain text. A placeholder whose argument is
-    /// missing is left as it is; an unknown ID renders as the ID. Control
-    /// characters in arguments become spaces, so a value cannot add lines.
+    /// Renders one message as plain text, replacing control characters in arguments with spaces.
     #[must_use]
     pub fn format(&self, m: &Message) -> String {
         self.styled(m, Style::Plain)
     }
 
-    /// Renders one message as Markdown: the template's text is kept, and
-    /// each argument is escaped, so text from a policy or a file cannot add
-    /// markup or links. An argument inside a code span (backticks in the
-    /// template) is fenced with enough backticks to hold it.
+    /// Renders one message as Markdown, escaping arguments and fencing inline code spans.
     #[must_use]
     pub fn format_markdown(&self, m: &Message) -> String {
         self.styled(m, Style::Markdown)
@@ -952,12 +880,8 @@ impl Catalog {
         fill(t, &m.args, style)
     }
 
-    fn text(&self, id: &'static str) -> String {
-        self.format(&Message::new(id))
-    }
-
-    fn text_markdown(&self, id: &'static str) -> String {
-        self.format_markdown(&Message::new(id))
+    fn text(&self, id: &'static str, style: Style) -> String {
+        self.styled(&Message::new(id), style)
     }
 }
 
@@ -973,7 +897,6 @@ enum Style {
     Markdown,
 }
 
-/// Replaces each `{ $name }` (spaces optional) with its argument.
 fn fill(template: &str, args: &BTreeMap<&'static str, String>, style: Style) -> String {
     let mut out = String::with_capacity(template.len());
     let mut in_code = false;
@@ -982,7 +905,6 @@ fn fill(template: &str, args: &BTreeMap<&'static str, String>, style: Style) -> 
         match c {
             '`' => {
                 in_code = !in_code;
-                // In Markdown the fence comes with the argument.
                 if style == Style::Plain {
                     out.push('`');
                 }
@@ -1001,7 +923,6 @@ fn fill(template: &str, args: &BTreeMap<&'static str, String>, style: Style) -> 
                             (Style::Markdown, true) => md_code(&value),
                             (Style::Markdown, false) => md(&value),
                         });
-                        // Skip past the closing brace.
                         while chars.peek().is_some_and(|(j, _)| *j <= i + 1 + end) {
                             chars.next();
                         }
@@ -1015,7 +936,6 @@ fn fill(template: &str, args: &BTreeMap<&'static str, String>, style: Style) -> 
     out
 }
 
-/// A value with control characters replaced by spaces.
 fn flat(value: &str) -> String {
     value
         .chars()
@@ -1023,11 +943,8 @@ fn flat(value: &str) -> String {
         .collect()
 }
 
-/// A Markdown code span holding `value` literally: fenced with one more
-/// backtick than its longest run, and padded if it starts or ends with one.
 fn md_code(value: &str) -> String {
-    let mut longest = 0;
-    let mut run = 0;
+    let (mut longest, mut run) = (0usize, 0usize);
     for c in value.chars() {
         run = if c == '`' { run + 1 } else { 0 };
         longest = longest.max(run);
@@ -1045,43 +962,30 @@ fn md_code(value: &str) -> String {
 #[must_use]
 pub fn render_text(doc: &ExplainDoc, catalog: &Catalog) -> String {
     let mut out = String::new();
-    out.push_str(&catalog.format(&doc.summary));
-    out.push('\n');
+    let _ = writeln!(out, "{}", catalog.format(&doc.summary));
     if let Some(r) = &doc.reason {
-        out.push_str(&format!("  ({})\n", catalog.format(r)));
+        let _ = writeln!(out, "  ({})", catalog.format(r));
     }
     for p in &doc.paragraphs {
-        out.push_str(&catalog.format(p));
-        out.push('\n');
+        let _ = writeln!(out, "{}", catalog.format(p));
     }
     if !doc.why_not.is_empty() {
-        out.push('\n');
-        out.push_str(&catalog.text("heading-why-not"));
-        out.push('\n');
+        let _ = writeln!(out, "\n{}", catalog.text("heading-why-not", Style::Plain));
         for m in &doc.why_not {
-            out.push_str("- ");
-            out.push_str(&why_not_text(m, catalog, Style::Plain));
-            out.push('\n');
+            let _ = writeln!(out, "- {}", why_not_text(m, catalog, Style::Plain));
         }
     }
     if let Some(s) = &doc.suggestion {
-        out.push('\n');
-        out.push_str(&catalog.text("heading-suggestion"));
-        out.push('\n');
-        out.push_str(&suggestion_text(s, catalog, Style::Plain));
-        out.push('\n');
+        let _ = writeln!(
+            out,
+            "\n{}\n{}",
+            catalog.text("heading-suggestion", Style::Plain),
+            suggestion_text(s, catalog, Style::Plain)
+        );
     }
     if !doc.table.is_empty() {
-        out.push('\n');
-        out.push_str(&catalog.text("heading-rules"));
-        out.push('\n');
-        let header = [
-            catalog.text("column-rule"),
-            catalog.text("column-name"),
-            catalog.text("column-action"),
-            catalog.text("column-stage"),
-            catalog.text("column-role"),
-        ];
+        let _ = writeln!(out, "\n{}", catalog.text("heading-rules", Style::Plain));
+        let header = COLUMNS.map(|id| catalog.text(id, Style::Plain));
         let rows: Vec<[String; 5]> = doc
             .table
             .iter()
@@ -1107,83 +1011,73 @@ pub fn render_text(doc: &ExplainDoc, catalog: &Catalog) -> String {
                 .zip(widths)
                 .map(|(c, w)| format!("{c:<w$}"))
                 .collect();
-            out.push_str(cells.join("  ").trim_end());
-            out.push('\n');
+            let _ = writeln!(out, "{}", cells.join("  ").trim_end());
         }
     }
     out
 }
 
-/// The whole document as Markdown, for the console. Text from the policy
-/// and the facts (rule names, values) is escaped, so it cannot add links or
-/// markup.
+/// The whole document as Markdown, for the console, with policy and fact text escaped.
 #[must_use]
 pub fn render_markdown(doc: &ExplainDoc, catalog: &Catalog) -> String {
     let mut out = String::new();
-    out.push_str("**");
-    out.push_str(&catalog.format_markdown(&doc.summary));
-    out.push_str("**\n");
+    let _ = writeln!(out, "**{}**", catalog.format_markdown(&doc.summary));
     if let Some(r) = &doc.reason {
-        out.push_str(&format!("\n_{}_\n", catalog.format_markdown(r)));
+        let _ = writeln!(out, "\n_{}_", catalog.format_markdown(r));
     }
     if !doc.paragraphs.is_empty() {
         out.push('\n');
         for p in &doc.paragraphs {
-            out.push_str(&catalog.format_markdown(p));
-            out.push_str("\n\n");
+            let _ = write!(out, "{}\n\n", catalog.format_markdown(p));
         }
         out.pop();
     }
     if !doc.why_not.is_empty() {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "\n### {}\n\n",
-            catalog.text_markdown("heading-why-not")
-        ));
+            catalog.text("heading-why-not", Style::Markdown)
+        );
         for m in &doc.why_not {
-            out.push_str(&format!(
-                "- {}\n",
-                why_not_text(m, catalog, Style::Markdown)
-            ));
+            let _ = writeln!(out, "- {}", why_not_text(m, catalog, Style::Markdown));
         }
     }
     if let Some(s) = &doc.suggestion {
-        out.push_str(&format!(
-            "\n### {}\n\n{}\n",
-            catalog.text_markdown("heading-suggestion"),
+        let _ = writeln!(
+            out,
+            "\n### {}\n\n{}",
+            catalog.text("heading-suggestion", Style::Markdown),
             suggestion_text(s, catalog, Style::Markdown)
-        ));
+        );
     }
     if !doc.table.is_empty() {
-        out.push_str(&format!(
-            "\n### {}\n\n",
-            catalog.text_markdown("heading-rules")
-        ));
-        out.push_str(&format!(
-            "| {} | {} | {} | {} | {} |\n|---|---|---|---|---|\n",
-            catalog.text_markdown("column-rule"),
-            catalog.text_markdown("column-name"),
-            catalog.text_markdown("column-action"),
-            catalog.text_markdown("column-stage"),
-            catalog.text_markdown("column-role"),
-        ));
+        let c = COLUMNS.map(|id| catalog.text(id, Style::Markdown));
+        let _ = write!(
+            out,
+            "\n### {}\n\n| {} | {} | {} | {} | {} |\n|---|---|---|---|---|\n",
+            catalog.text("heading-rules", Style::Markdown),
+            c[0],
+            c[1],
+            c[2],
+            c[3],
+            c[4],
+        );
         for r in &doc.table {
-            out.push_str(&format!(
-                "| {} | {} | {} | {} | {} |\n",
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} |",
                 md(&flat(&r.rule)),
                 md(&flat(&r.name)),
                 r.action,
                 r.stage,
                 r.role
-            ));
+            );
         }
     }
     out
 }
 
-/// One short sentence, for a tray notification: the summary, and the
-/// reason if there is one. For example: "Blocked by rule 'Block script
-/// hosts for standard users' (R-000412). This is because you are not in
-/// S-1-5-32-544."
+/// One short sentence for a tray notification: summary plus optional reason.
 #[must_use]
 pub fn render_tray(doc: &ExplainDoc, catalog: &Catalog) -> String {
     let summary = catalog.format(&doc.summary);
@@ -1228,7 +1122,6 @@ fn suggestion_text(m: &Message, catalog: &Catalog, style: Style) -> String {
     s
 }
 
-/// Escapes Markdown punctuation and HTML, so text renders literally.
 fn md(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {

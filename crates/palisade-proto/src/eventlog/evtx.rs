@@ -1,44 +1,7 @@
-//! A bounded reader for exported event-log files (`.evtx`), for imports
-//! (#73).
-//!
-//! An exported log is a 4 KiB file header followed by 64 KiB chunks. Each
-//! chunk holds records, and each record is binary XML ("BinXML"): a token
-//! stream that usually instantiates a template defined in the same chunk
-//! with the record's substitution values. This reader renders every record
-//! back to the event XML the OS would render for it, and [`decode`] reads
-//! that, exactly as the agent reads the OS's rendering (#58). There is one
-//! decoder, so an imported record maps the same as a live one.
-//!
-//! The input is untrusted. Nothing here indexes without a bounds check,
-//! and everything is capped:
-//!
-//! - the file: at most [`Limits::max_file`] bytes, the `ElfFile` header
-//!   (major version 3) with a matching CRC-32 unless the header says it
-//!   has none;
-//! - each chunk: the `ElfChnk` magic, its header and records CRC-32s
-//!   (unless it says it has none), and records only below its
-//!   free-space offset. A bad chunk is reported and skipped; the reader
-//!   goes on with the next;
-//! - each record: its magic, a size that fits the chunk and matches its
-//!   trailing copy, at most [`MAX_NESTING`] levels of templates and
-//!   embedded fragments, at most [`Limits::max_nodes`] elements and text
-//!   pieces, and rendered XML no larger than [`decode::MAX_XML`]. A
-//!   record that breaks one is reported and skipped;
-//! - the whole file: at most [`Limits::max_records`] records.
-//!
-//! Fail closed (ADR 0018): a value this reader does not render exactly
-//! (array substitutions, handles, embedded raw XML, a value whose size does
-//! not match its type) makes the record an error, never a guess. A string
-//! with an unpaired UTF-16 surrogate, or with a control character XML
-//! cannot carry, has that character replaced with U+FFFD, and its record
-//! is still read.
-//!
-//! The layout is the one the OS documents for its event-log file format;
-//! [`fixture`] writes small files in it, for tests and fuzz seeds.
+//! A bounded reader for exported event-log files (`.evtx`), for imports (#73).
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
 use std::fmt::Write as _;
 
 use super::decode::{self, Decoded};
@@ -66,8 +29,7 @@ const NO_CRC32: u32 = 0x4;
 pub struct Limits {
     /// The largest file read, in bytes.
     pub max_file: usize,
-    /// The most records read from one file. Records past it are not read,
-    /// and [`Records::truncated`] says so.
+    /// The most records read from one file.
     pub max_records: usize,
     /// The most elements and text pieces one record may render.
     pub max_nodes: usize,
@@ -101,28 +63,20 @@ pub enum FileError {
     HeaderChecksum,
 }
 
-impl fmt::Display for FileError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooLarge(n) => write!(f, "{n} bytes is larger than an import accepts"),
-            Self::NotEvtx => f.write_str("not an exported event-log file"),
-            Self::Version(major, minor) => {
-                write!(f, "event-log file version {major}.{minor} is not supported")
-            }
-            Self::HeaderChecksum => f.write_str("the file header's checksum does not match"),
-        }
-    }
-}
-
-impl std::error::Error for FileError {}
+crate::impl_display_error!(FileError, |s, f| match s {
+    Self::TooLarge(n) => write!(f, "{n} bytes is larger than an import accepts"),
+    Self::NotEvtx => f.write_str("not an exported event-log file"),
+    Self::Version(major, minor) =>
+        write!(f, "event-log file version {major}.{minor} is not supported"),
+    Self::HeaderChecksum => f.write_str("the file header's checksum does not match"),
+});
 
 /// Why a chunk or a record was skipped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordError {
     /// The chunk at this index is damaged; none of its records were read.
     Chunk(usize, &'static str),
-    /// A record of this chunk is damaged; the rest of the chunk was not
-    /// read, because the next record's start is not known.
+    /// A record of this chunk is damaged; the rest of the chunk was not read, because the next record's start is not known.
     Layout(usize, &'static str),
     /// The record with this ID could not be rendered.
     Render(u64, String),
@@ -130,18 +84,12 @@ pub enum RecordError {
     Decode(u64, decode::DecodeError),
 }
 
-impl fmt::Display for RecordError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Chunk(i, why) => write!(f, "chunk {i}: {why}"),
-            Self::Layout(i, why) => write!(f, "chunk {i}: a record is damaged: {why}"),
-            Self::Render(id, why) => write!(f, "record {id}: {why}"),
-            Self::Decode(id, e) => write!(f, "record {id}: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for RecordError {}
+crate::impl_display_error!(RecordError, |s, f| match s {
+    Self::Chunk(i, why) => write!(f, "chunk {i}: {why}"),
+    Self::Layout(i, why) => write!(f, "chunk {i}: a record is damaged: {why}"),
+    Self::Render(id, why) => write!(f, "record {id}: {why}"),
+    Self::Decode(id, e) => write!(f, "record {id}: {e}"),
+});
 
 /// One record, rendered and decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,11 +116,6 @@ pub struct Records<'a> {
 }
 
 /// Opens an exported event-log file.
-///
-/// # Errors
-///
-/// [`FileError`] if the file is too large or its header is not a valid
-/// event-log file header.
 pub fn open(data: &[u8], limits: Limits) -> Result<Records<'_>, FileError> {
     if data.len() > limits.max_file {
         return Err(FileError::TooLarge(data.len()));
@@ -360,68 +303,28 @@ impl Iterator for Records<'_> {
 // Bytes
 // ---------------------------------------------------------------------------
 
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    let s = b.get(at..at.checked_add(2)?)?;
-    Some(u16::from_le_bytes(s.try_into().ok()?))
-}
-
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    let s = b.get(at..at.checked_add(4)?)?;
-    Some(u32::from_le_bytes(s.try_into().ok()?))
-}
-
-fn u64_at(b: &[u8], at: usize) -> Option<u64> {
-    let s = b.get(at..at.checked_add(8)?)?;
-    Some(u64::from_le_bytes(s.try_into().ok()?))
-}
+use palisade_core::bytes::{u16_le as u16_at, u32_le as u32_at, u64_le as u64_at};
 
 /// The CRC-32 (IEEE 802.3, reflected) the file format uses.
 #[derive(Clone, Copy, Debug)]
 pub struct Crc32(u32);
 
-const CRC_TABLE: [u32; 256] = {
-    let mut t = [0_u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        #[allow(clippy::cast_possible_truncation, reason = "i is below 256")]
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 == 1 {
-                0xedb8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        #[allow(clippy::indexing_slicing, reason = "i is below 256")]
-        {
-            t[i] = c;
-        }
-        i += 1;
-    }
-    t
-};
-
 impl Crc32 {
     /// A new checksum.
     #[must_use]
     pub const fn new() -> Self {
-        Self(0xffff_ffff)
+        Self(0)
     }
 
     /// Adds `data`.
     pub fn update(&mut self, data: &[u8]) {
-        for b in data {
-            let i = usize::from(self.0.to_le_bytes()[0] ^ *b);
-            self.0 = CRC_TABLE.get(i).copied().unwrap_or(0) ^ (self.0 >> 8);
-        }
+        self.0 = palisade_core::crc32::update(self.0, data);
     }
 
     /// The checksum.
     #[must_use]
     pub const fn finish(self) -> u32 {
-        !self.0
+        self.0
     }
 }
 
@@ -434,9 +337,7 @@ impl Default for Crc32 {
 /// The CRC-32 of `data`.
 #[must_use]
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut c = Crc32::new();
-    c.update(data);
-    c.finish()
+    palisade_core::crc32::checksum(data)
 }
 
 // ---------------------------------------------------------------------------
@@ -483,8 +384,7 @@ struct Open {
     dependency: Option<u16>,
     /// The start tag is closed: values are content, not attribute text.
     started: bool,
-    /// The attribute being read: its name, value, and whether every part of
-    /// it so far was a null optional substitution.
+    /// The attribute being read: its name, value, and whether every part of it so far was a null optional substitution.
     attr: Option<(String, String, bool)>,
 }
 
@@ -575,8 +475,7 @@ impl<'a> Renderer<'a> {
         Ok(())
     }
 
-    /// Charges `n` bytes of kept text (names, attribute values, content)
-    /// to the record's budget, before they are kept.
+    /// Charges `n` bytes of kept text (names, attribute values, content) to the record's budget, before they are kept.
     fn charge(&mut self, n: usize) -> Result<(), RenderError> {
         self.bytes = self.bytes.saturating_add(n);
         if self.bytes > decode::MAX_XML {
@@ -606,8 +505,7 @@ impl<'a> Renderer<'a> {
         Ok(name)
     }
 
-    /// Reads a name reference, skipping the name when it is stored right
-    /// after the reference.
+    /// Reads a name reference, skipping the name when it is stored right after the reference.
     fn name_ref(&mut self, c: &mut Cursor<'a>) -> Result<String, RenderError> {
         let offset = c.u32()?;
         let name = self.name(offset)?;
@@ -620,9 +518,7 @@ impl<'a> Renderer<'a> {
         Ok(name)
     }
 
-    /// Renders the token stream in `[from, to)`. `values` are the template
-    /// instance's values when the stream is a template definition (whose
-    /// element starts carry a dependency).
+    /// Renders the token stream in `[from, to)`.
     fn stream(
         &mut self,
         from: usize,
@@ -781,8 +677,7 @@ impl<'a> Renderer<'a> {
         Ok(roots)
     }
 
-    /// Adds text to the open element: to its attribute being read, or as
-    /// content. `null` marks text from a null optional substitution.
+    /// Adds text to the open element: to its attribute being read, or as content.
     fn text(&mut self, stack: &mut [Open], text: String, null: bool) -> Result<(), RenderError> {
         let Some(top) = stack.last_mut() else {
             // Text outside any element is whitespace in practice; drop it.

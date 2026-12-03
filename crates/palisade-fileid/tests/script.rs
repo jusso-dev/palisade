@@ -1,26 +1,4 @@
 //! Script signature blocks and signed metadata (#52).
-//!
-//! Two kinds of fixture:
-//!
-//! - `fixtures/script`: scripts written and signed by `generate.sh` there,
-//!   with jsign (an independent signer whose script digests agree with OS
-//!   tooling, except on non-ASCII UTF-8 script host text) and a throwaway
-//!   test CA, in every format, encoding and line-ending combination. Each
-//!   must verify, and fail with a digest mismatch when one character
-//!   changes; the non-ASCII UTF-8 script host ones, which the OS rejects,
-//!   must be undecodable instead.
-//! - `fixtures/script/os-*`: script host files in UTF-8 with a byte order
-//!   mark, signed by the OS's own signer (`generate-os.ps1`). The OS
-//!   accepts the ASCII ones and rejects the others, and so must this crate.
-//! - Scripts signed here, by [`Signer`]: a P-256 key generated per run,
-//!   a certificate and SignedData built byte by byte. These cover the
-//!   cases no signer makes on request: signed metadata attributes, broken
-//!   blocks, mismatched packages, nested signatures, and trust policy.
-//!
-//! The digest rules themselves were checked against scripts signed by OS
-//! tooling and against signed scripts the OS ships; `sip_digest` below is a
-//! second, independent implementation of them that the library must agree
-//! with on every fixture.
 
 #![allow(
     missing_docs,
@@ -50,94 +28,20 @@ use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use sha2::{Digest as _, Sha256};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/script");
-
-fn fixture(name: &str) -> Vec<u8> {
-    std::fs::read(format!("{FIXTURES}/{name}")).unwrap_or_else(|e| panic!("{name}: {e}"))
-}
-
-fn kind_of(name: &str) -> ScriptKind {
-    ScriptKind::from_path(Path::new(name)).unwrap()
-}
-
-fn verify(data: &[u8], kind: ScriptKind) -> ScriptReport {
-    verify_script(data, kind, &ScriptOptions::default())
-}
-
-/// Every script fixture file name (not the OS-signing generator, which is
-/// itself a PowerShell script).
-fn script_files() -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(FIXTURES)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| ScriptKind::from_path(Path::new(n)).is_some())
-        .filter(|n| n != "generate-os.ps1")
-        .collect();
-    names.sort();
-    names
-}
-
-/// Every signed fixture `generate.sh` writes.
-fn fixture_names() -> Vec<String> {
-    script_files()
-        .into_iter()
-        .filter(|n| !n.contains("nonascii") && !n.starts_with("os-"))
-        .collect()
-}
-
-/// The fixtures `generate-os.ps1` writes with the OS's own signer.
-fn os_fixture_names() -> Vec<String> {
-    script_files()
-        .into_iter()
-        .filter(|n| n.starts_with("os-"))
-        .collect()
-}
-
-/// The report invariants the `script_sig` fuzz target asserts, checked
-/// here too so that `cargo test` catches a change that breaks them.
-fn assert_report_invariants(report: &ScriptReport) {
-    assert!(report.signatures.signatures.len() <= 1);
-    let valid = report.signing_state == ScriptSigningState::Valid;
-    assert_eq!(valid, report.signatures.primary.is_some());
-    if valid {
-        assert!(report.text_issue.is_none());
-        assert!(report.block.is_some());
-    }
-    if let Some(issue) = report.text_issue {
-        assert!(!valid);
-        assert!(report.sip_digests.is_none());
-        if issue != TextIssue::NonAsciiUtf8 {
-            assert!(report.normalised_hash.is_none());
-        }
-    }
-    if let Some(block) = report.block {
-        assert!(block.offset.saturating_add(block.len) <= report.size);
-    }
-}
-
-/// Whether a fixture is UTF-8 text with characters outside ASCII in a
-/// script host format: no signature over it is valid.
-fn is_non_ascii_utf8_script_host(name: &str) -> bool {
-    let script_host = ["js-", "vbs-", "wsf-", "os-js-", "os-vbs-", "os-wsf-"]
-        .iter()
-        .any(|p| name.starts_with(p));
-    let non_ascii_utf8 = if name.starts_with("os-") {
-        name.contains("-unicode-")
-    } else {
-        name.contains("-utf8bom-")
-    };
-    script_host && non_ascii_utf8
-}
-
-// ---------------------------------------------------------------------------
-// An independent implementation of the digest, for differential checks.
+const PS_BEGIN: &str = "# SIG # Begin signature block";
+const PS_END: &str = "# SIG # End signature block";
+const BODY: &str = "Write-Output 'palisade'\r\n";
+const SHA256: &str = "2.16.840.1.101.3.4.2.1";
+const ECDSA_SHA256: &str = "1.2.840.10045.4.3.2";
+const POWERSHELL_SIP: [u8; 16] = [
+    0x1f, 0xcc, 0x3b, 0x60, 0x59, 0x4b, 0x08, 0x4e, 0xb7, 0x24, 0xd2, 0xc6, 0x29, 0x7e, 0xf3, 0x51,
+];
+const VBSCRIPT_SIP: [u8; 16] = [
+    0x4e, 0xf0, 0x29, 0x16, 0x99, 0x27, 0xb5, 0x4d, 0x8f, 0xe5, 0xac, 0xe1, 0x0f, 0x17, 0xeb, 0xab,
+];
 
 const STYLES: &[(&str, &str, &str)] = &[
-    // (extensions, begin line, end line)
-    (
-        "ps1 psm1 psd1",
-        "# SIG # Begin signature block",
-        "# SIG # End signature block",
-    ),
+    ("ps1 psm1 psd1", PS_BEGIN, PS_END),
     (
         "ps1xml psc1 cdxml",
         "<!-- SIG # Begin signature block -->",
@@ -161,6 +65,65 @@ const STYLES: &[(&str, &str, &str)] = &[
     ("wsf", "<signature>", "</signature>"),
 ];
 
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{FIXTURES}/{name}")).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+fn kind_of(name: &str) -> ScriptKind {
+    ScriptKind::from_path(Path::new(name)).unwrap()
+}
+fn verify(data: &[u8], kind: ScriptKind) -> ScriptReport {
+    verify_script(data, kind, &ScriptOptions::default())
+}
+fn script_files() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(FIXTURES)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| ScriptKind::from_path(Path::new(n)).is_some() && n != "generate-os.ps1")
+        .collect();
+    names.sort();
+    names
+}
+fn fixture_names() -> Vec<String> {
+    script_files()
+        .into_iter()
+        .filter(|n| !n.contains("nonascii") && !n.starts_with("os-"))
+        .collect()
+}
+fn os_fixture_names() -> Vec<String> {
+    script_files()
+        .into_iter()
+        .filter(|n| n.starts_with("os-"))
+        .collect()
+}
+fn is_non_ascii_utf8_script_host(name: &str) -> bool {
+    ["js-", "vbs-", "wsf-", "os-js-", "os-vbs-", "os-wsf-"]
+        .iter()
+        .any(|p| name.starts_with(p))
+        && if name.starts_with("os-") {
+            name.contains("-unicode-")
+        } else {
+            name.contains("-utf8bom-")
+        }
+}
+
+fn assert_report_invariants(report: &ScriptReport) {
+    assert!(report.signatures.signatures.len() <= 1);
+    let valid = report.signing_state == ScriptSigningState::Valid;
+    assert_eq!(valid, report.signatures.primary.is_some());
+    if valid {
+        assert!(report.text_issue.is_none() && report.block.is_some());
+    }
+    if let Some(issue) = report.text_issue {
+        assert!(!valid && report.sip_digests.is_none());
+        if issue != TextIssue::NonAsciiUtf8 {
+            assert!(report.normalised_hash.is_none());
+        }
+    }
+    if let Some(block) = report.block {
+        assert!(block.offset.saturating_add(block.len) <= report.size);
+    }
+}
+
 fn markers(ext: &str) -> (&'static str, &'static str) {
     let (_, b, e) = STYLES
         .iter()
@@ -169,8 +132,6 @@ fn markers(ext: &str) -> (&'static str, &'static str) {
     (b, e)
 }
 
-/// Decodes `data` by its byte order mark into UTF-16 units, and whether it
-/// had one.
 fn utf16_of(data: &[u8]) -> (Vec<u16>, bool) {
     match data {
         [0xff, 0xfe, rest @ ..] => (
@@ -196,10 +157,7 @@ fn utf16_of(data: &[u8]) -> (Vec<u16>, bool) {
     }
 }
 
-/// The SHA-256 a script's package signs, computed from scratch: UTF-16LE of
-/// the text without "CRLF begin ... end CRLF"; the PowerShell package
-/// hashes a byte order mark as U+FEFF, the script host packages append the
-/// block's position.
+/// Independent SIP SHA-256 computation for differential checks.
 fn sip_digest(data: &[u8], ext: &str) -> [u8; 32] {
     let (units, bom) = utf16_of(data);
     let text = String::from_utf16(&units).unwrap();
@@ -208,80 +166,64 @@ fn sip_digest(data: &[u8], ext: &str) -> [u8; 32] {
     let stop = text.find(&format!("{end}\r\n")).unwrap() + end.len() + 2;
     let before: Vec<u16> = text[..start].encode_utf16().collect();
     let after: Vec<u16> = text[stop..].encode_utf16().collect();
-    let powershell = matches!(
+    let ps = matches!(
         ext,
         "ps1" | "psm1" | "psd1" | "ps1xml" | "psc1" | "cdxml" | "mof"
     );
     let mut h = Sha256::new();
-    if powershell && bom {
+    if ps && bom {
         h.update([0xff, 0xfe]);
     }
     for u in before.iter().chain(&after) {
         h.update(u.to_le_bytes());
     }
-    if !powershell {
+    if !ps {
         h.update((before.len() as u32).to_le_bytes());
     }
     h.finalize().into()
 }
 
-/// The digest a signature signs: the last OCTET STRING of the
-/// `SpcIndirectDataContent`, found by its DigestInfo prefix.
 fn signed_digest(report: &ScriptReport) -> Vec<u8> {
     report
         .signature()
         .and_then(|s| s.signed_image_digest.clone())
         .unwrap()
 }
-
-// ---------------------------------------------------------------------------
-// The committed fixture matrix.
-
-#[test]
-fn every_fixture_verifies() {
-    let names = fixture_names();
-    // 5 formats x 3 encodings x 3 line endings, 3 formats in UTF-16BE x 3,
-    // and the two other PowerShell extensions.
-    assert_eq!(names.len(), 45 + 9 + 2, "{names:?}");
-    let os_names = os_fixture_names();
-    // 3 formats x ASCII or not x 3 line endings.
-    assert_eq!(os_names.len(), 18, "{os_names:?}");
-    for name in names.iter().chain(&os_names) {
-        let data = fixture(name);
-        assert_report_invariants(&verify(&data, kind_of(name)));
-        if is_non_ascii_utf8_script_host(name) {
-            continue;
-        }
-        let report = verify(&data, kind_of(name));
-        assert_eq!(
-            report.signing_state,
-            ScriptSigningState::Valid,
-            "{name}: {report:#?}"
-        );
-        let sig = report.signature().unwrap();
-        assert_eq!(sig.kind, SignatureKind::Script);
-        assert_eq!(sig.status, SignatureStatus::Valid);
-        assert_eq!(sig.digest_match, Some(true));
-        assert_eq!(report.signatures.primary, Some(0));
-        assert_eq!(report.signatures.signing_state, SigningState::Valid);
-        assert!(report.text_issue.is_none());
-        assert!(report.warnings.is_empty(), "{name}: {:?}", report.warnings);
-        // The independent digest agrees with the library and the signer.
-        let ext = name.rsplit('.').next().unwrap();
-        let expected = sip_digest(&data, ext);
-        assert_eq!(signed_digest(&report), expected, "{name}");
-        let sha256 = report
-            .sip_digests
-            .as_ref()
-            .and_then(|d| d.get(palisade_fileid::hash::HashAlgorithm::Sha256))
-            .unwrap();
-        assert_eq!(sha256.as_bytes(), expected, "{name}");
-    }
+fn find(data: &[u8], needle: &[u8]) -> usize {
+    data.windows(needle.len())
+        .position(|w| w == needle)
+        .unwrap()
+}
+fn tamper(data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    out[find(data, b"x")] = b'y';
+    out
+}
+fn tamper_text(data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    out[find(data, b"palisade")] = b'P';
+    out
 }
 
-/// The encoding and line ending of a fixture's script text, read from its
-/// bytes: the byte order mark, and the line breaks before the signature
-/// block (whose own lines always end in CRLF).
+fn block_start(data: &[u8]) -> usize {
+    for needle in [
+        &b"\r\n# SIG # Begin"[..],
+        b"\r\n'' SIG '' Begin",
+        b"\r\n// SIG // Begin",
+        b"\r\n<!-- SIG # Begin",
+        b"\r\n<signature>",
+    ] {
+        if let Some(at) = data.windows(needle.len()).position(|w| w == needle) {
+            return at;
+        }
+        let wide: Vec<u8> = needle.iter().flat_map(|b| [*b, 0]).collect();
+        if let Some(at) = data.windows(wide.len()).position(|w| w == wide) {
+            return at;
+        }
+    }
+    panic!("no block");
+}
+
 fn encoding_and_eol(data: &[u8]) -> (&'static str, &'static str) {
     let (units, _) = utf16_of(data);
     let encoding = match data {
@@ -314,37 +256,91 @@ fn encoding_and_eol(data: &[u8]) -> (&'static str, &'static str) {
     (encoding, eol)
 }
 
-/// Each fixture is what its name says: the byte order mark, the line
-/// endings of its script text, and (with a byte order mark) text outside
-/// ASCII, or for the OS-signed ones the ASCII or not its name says. So a
-/// fixture replaced by another's content fails here even if the count and
-/// every digest still agree.
-#[test]
-fn fixtures_match_their_names() {
-    for name in fixture_names() {
-        let data = fixture(&name);
-        let stem = name.rsplit_once('.').unwrap().0;
-        let parts: Vec<&str> = stem.split('-').collect();
-        let (encoding, eol) = encoding_and_eol(&data);
-        assert_eq!((encoding, eol), (parts[1], parts[2]), "{name}");
-        let (units, _) = utf16_of(&data);
-        let ascii = units.iter().all(|u| *u < 0x80);
-        assert_eq!(ascii, encoding == "utf8", "{name}");
-    }
-    for name in os_fixture_names() {
-        let data = fixture(&name);
-        let stem = name.rsplit_once('.').unwrap().0;
-        let parts: Vec<&str> = stem.split('-').collect();
-        let (encoding, eol) = encoding_and_eol(&data);
-        assert_eq!((encoding, eol), (parts[2], parts[4]), "{name}");
-        let (units, _) = utf16_of(&data);
-        let ascii = units.iter().all(|u| *u < 0x80);
-        assert_eq!(ascii, parts[3] == "ascii", "{name}");
-    }
-}
+// ---------------------------------------------------------------------------
+// Committed fixture matrix.
 
 #[test]
-fn fixtures_cover_every_encoding() {
+fn every_fixture_verifies_and_detects_tampering() {
+    let names = fixture_names();
+    assert_eq!(names.len(), 45 + 9 + 2, "{names:?}");
+    let os_names = os_fixture_names();
+    assert_eq!(os_names.len(), 18, "{os_names:?}");
+
+    for name in names.iter().chain(&os_names) {
+        let data = fixture(name);
+        let report = verify(&data, kind_of(name));
+        assert_report_invariants(&report);
+        if is_non_ascii_utf8_script_host(name) {
+            continue;
+        }
+        assert_eq!(
+            report.signing_state,
+            ScriptSigningState::Valid,
+            "{name}: {report:#?}"
+        );
+        let sig = report.signature().unwrap();
+        assert_eq!(
+            (sig.kind, &sig.status, sig.digest_match),
+            (SignatureKind::Script, &SignatureStatus::Valid, Some(true))
+        );
+        assert_eq!(
+            (report.signatures.primary, &report.signatures.signing_state),
+            (Some(0), &SigningState::Valid)
+        );
+        assert!(
+            report.text_issue.is_none() && report.warnings.is_empty(),
+            "{name}: {:?}",
+            report.warnings
+        );
+
+        let expected = sip_digest(&data, name.rsplit('.').next().unwrap());
+        assert_eq!(signed_digest(&report), expected, "{name}");
+        let sha256 = report
+            .sip_digests
+            .as_ref()
+            .and_then(|d| d.get(palisade_fileid::hash::HashAlgorithm::Sha256))
+            .unwrap();
+        assert_eq!(sha256.as_bytes(), expected, "{name}");
+
+        // One-character tamper is a digest mismatch.
+        let bad = verify(&tamper(&data), kind_of(name));
+        assert_eq!(
+            bad.signing_state,
+            ScriptSigningState::DigestMismatch,
+            "{name}: {bad:#?}"
+        );
+        let bsig = bad.signature().unwrap();
+        assert_eq!(
+            (
+                &bsig.status,
+                bsig.digest_match,
+                bsig.signer.is_none(),
+                bad.signatures.primary
+            ),
+            (&SignatureStatus::DigestMismatch, Some(false), true, None)
+        );
+    }
+
+    // Fixtures match their names (encoding, EOL, ASCII vs non-ASCII).
+    for (list, enc_i, eol_i, is_os) in [(&names, 1, 2, false), (&os_names, 2, 4, true)] {
+        for name in list {
+            let data = fixture(name);
+            let parts: Vec<&str> = name.rsplit_once('.').unwrap().0.split('-').collect();
+            let (encoding, eol) = encoding_and_eol(&data);
+            assert_eq!((encoding, eol), (parts[enc_i], parts[eol_i]), "{name}");
+            let ascii = utf16_of(&data).0.iter().all(|u| *u < 0x80);
+            assert_eq!(
+                ascii,
+                if is_os {
+                    parts[3] == "ascii"
+                } else {
+                    encoding == "utf8"
+                },
+                "{name}"
+            );
+        }
+    }
+
     for (name, encoding) in [
         ("ps1-utf8-crlf.ps1", TextEncoding::NoBom),
         ("ps1-utf8bom-lf.ps1", TextEncoding::Utf8Bom),
@@ -358,293 +354,226 @@ fn fixtures_cover_every_encoding() {
             "{name}"
         );
     }
-}
 
-/// Changes one character of the script text, keeping its encoding valid:
-/// the first ASCII letter `x` of "fixture" becomes `y`.
-fn tamper(data: &[u8]) -> Vec<u8> {
-    let mut out = data.to_vec();
-    let at = data.windows(1).position(|w| w == b"x").unwrap();
-    out[at] = b'y';
-    out
-}
-
-#[test]
-fn changing_one_character_is_a_digest_mismatch() {
-    for name in fixture_names().into_iter().chain(os_fixture_names()) {
-        if is_non_ascii_utf8_script_host(&name) {
-            continue;
-        }
-        let data = tamper(&fixture(&name));
-        let report = verify(&data, kind_of(&name));
-        assert_eq!(
-            report.signing_state,
-            ScriptSigningState::DigestMismatch,
-            "{name}: {report:#?}"
-        );
-        let sig = report.signature().unwrap();
-        assert_eq!(sig.status, SignatureStatus::DigestMismatch);
-        assert_eq!(sig.digest_match, Some(false));
-        assert!(sig.signer.is_none());
-        assert_eq!(report.signatures.primary, None);
-    }
+    let js = verify(&fixture("js-utf8-crlf.js"), ScriptKind::JScript);
+    let sig = js.signature().unwrap();
+    assert_eq!(
+        (
+            sig.digest_alg,
+            sig.signer_digest_alg,
+            sig.os_ci_compatible()
+        ),
+        (
+            Some(DigestAlgorithm::Sha256),
+            Some(DigestAlgorithm::Sha256),
+            false
+        )
+    );
 }
 
 #[test]
-fn changing_line_endings_is_a_digest_mismatch() {
-    // An LF script converted to CRLF (as a checkout might) is a different
-    // text: its digest differs, so it is not validly signed.
+fn digests_normalised_hashes_and_block_layout() {
+    // Converting LF -> CRLF breaks SIP digest, keeps normalised hash.
     let data = fixture("ps1-utf8-lf.ps1");
     let begin = find(&data, b"\r\n# SIG # Begin");
     let mut converted = Vec::new();
-    for b in &data[..begin] {
-        if *b == b'\n' {
+    for &b in &data[..begin] {
+        if b == b'\n' {
             converted.push(b'\r');
         }
-        converted.push(*b);
+        converted.push(b);
     }
     converted.extend_from_slice(&data[begin..]);
     let report = verify(&converted, ScriptKind::PowerShell);
     assert_eq!(report.signing_state, ScriptSigningState::DigestMismatch);
-    // The normalised hash does not change.
     assert_eq!(
         report.normalised_hash,
         verify(&data, ScriptKind::PowerShell).normalised_hash
     );
-}
 
-#[test]
-fn line_ending_variants_have_distinct_digests() {
+    // Distinct EOLs give distinct SIP digests.
     for stem in ["ps1-utf8bom", "vbs-utf16le", "wsf-utf8"] {
         let ext = stem.split('-').next().unwrap();
-        let digests: Vec<_> = ["crlf", "lf", "cr"]
+        let d: Vec<_> = ["crlf", "lf", "cr"]
             .iter()
             .map(|eol| {
-                let name = format!("{stem}-{eol}.{ext}");
-                verify(&fixture(&name), kind_of(&name)).sip_digests
+                let n = format!("{stem}-{eol}.{ext}");
+                verify(&fixture(&n), kind_of(&n)).sip_digests
             })
             .collect();
-        assert_ne!(digests[0], digests[1], "{stem}");
-        assert_ne!(digests[1], digests[2], "{stem}");
-        assert_ne!(digests[0], digests[2], "{stem}");
+        assert!(d[0] != d[1] && d[1] != d[2] && d[0] != d[2], "{stem}");
     }
-}
 
-#[test]
-fn normalised_hash_ignores_encoding_line_endings_and_signature() {
-    // The same text in every encoding and line ending, signed: one
-    // normalised hash per format (for the text with a byte order mark,
-    // which carries the same characters in each encoding).
+    // Normalised hash ignores encoding, EOL, and signature block.
     for ext in ["ps1", "vbs", "js", "wsf", "ps1xml"] {
-        let mut hashes = Vec::new();
-        for encoding in ["utf8bom", "utf16le"] {
-            for eol in ["crlf", "lf", "cr"] {
-                let name = format!("{ext}-{encoding}-{eol}.{ext}");
-                hashes.push(verify(&fixture(&name), kind_of(&name)).normalised_hash);
-            }
-        }
-        assert!(hashes[0].is_some(), "{ext}");
-        assert!(hashes.iter().all(|h| *h == hashes[0]), "{ext}: {hashes:?}");
+        let hashes: Vec<_> = ["utf8bom", "utf16le"]
+            .iter()
+            .flat_map(|enc| {
+                ["crlf", "lf", "cr"]
+                    .iter()
+                    .map(move |eol| format!("{ext}-{enc}-{eol}.{ext}"))
+            })
+            .map(|n| verify(&fixture(&n), kind_of(&n)).normalised_hash)
+            .collect();
+        assert!(
+            hashes[0].is_some() && hashes.iter().all(|h| *h == hashes[0]),
+            "{ext}: {hashes:?}"
+        );
     }
-    // It is the SHA-256 of the UTF-8 text with LF line endings.
-    let report = verify(&fixture("ps1-utf16le-crlf.ps1"), ScriptKind::PowerShell);
-    let expected: [u8; 32] = Sha256::digest(
-        "# palisade fixture caf\u{e9} \u{20ac} \u{1f600}\nWrite-Output \"palisade fixture caf\u{e9} \u{20ac} \u{1f600}\"\n",
-    )
-    .into();
-    assert_eq!(report.normalised_hash.unwrap().as_bytes(), expected);
-}
+    let expected: [u8; 32] = Sha256::digest("# palisade fixture caf\u{e9} \u{20ac} \u{1f600}\nWrite-Output \"palisade fixture caf\u{e9} \u{20ac} \u{1f600}\"\n").into();
+    assert_eq!(
+        verify(&fixture("ps1-utf16le-crlf.ps1"), ScriptKind::PowerShell)
+            .normalised_hash
+            .unwrap()
+            .as_bytes(),
+        expected
+    );
 
-#[test]
-fn stripping_the_block_gives_the_unsigned_digest() {
-    // A PowerShell script's package digest is the same signed and unsigned.
+    // Stripping block preserves PowerShell SIP digest, normalised hash, and flat_sha256.
     for name in ["ps1-utf8bom-crlf.ps1", "ps1-utf16le-lf.ps1"] {
         let data = fixture(name);
         let signed = verify(&data, ScriptKind::PowerShell);
-        let start = block_start(&data);
-        let unsigned = verify(&data[..start], ScriptKind::PowerShell);
+        let unsigned = verify(&data[..block_start(&data)], ScriptKind::PowerShell);
         assert_eq!(unsigned.signing_state, ScriptSigningState::Unsigned);
-        assert_eq!(unsigned.sip_digests, signed.sip_digests, "{name}");
-        assert_eq!(unsigned.normalised_hash, signed.normalised_hash, "{name}");
         assert_eq!(
-            unsigned.catalog_digests().flat_sha256,
-            signed.catalog_digests().flat_sha256
-        );
-    }
-}
-
-#[test]
-fn block_location_is_reported() {
-    let data = fixture("vbs-utf16le-crlf.vbs");
-    let report = verify(&data, ScriptKind::VbScript);
-    let block = report.block.unwrap();
-    assert_eq!(block.offset as usize, block_start(&data));
-    assert_eq!((block.offset + block.len) as usize, data.len());
-}
-
-/// The byte offset of the CRLF before the begin line.
-fn block_start(data: &[u8]) -> usize {
-    let (units, bom) = utf16_of(data);
-    let _ = (units, bom);
-    for needle in [
-        &b"\r\n# SIG # Begin"[..],
-        b"\r\n'' SIG '' Begin",
-        b"\r\n// SIG // Begin",
-        b"\r\n<!-- SIG # Begin",
-        b"\r\n<signature>",
-    ] {
-        if let Some(at) = data.windows(needle.len()).position(|w| w == needle) {
-            return at;
-        }
-        let wide: Vec<u8> = needle.iter().flat_map(|b| [*b, 0]).collect();
-        if let Some(at) = data.windows(wide.len()).position(|w| w == wide) {
-            return at;
-        }
-    }
-    panic!("no block");
-}
-
-fn find(data: &[u8], needle: &[u8]) -> usize {
-    data.windows(needle.len())
-        .position(|w| w == needle)
-        .unwrap()
-}
-
-#[test]
-fn non_ascii_without_a_byte_order_mark_is_never_valid() {
-    // These are signed, but their digest depends on the code page of the
-    // machine that reads them.
-    for name in ["ps1-nobom-nonascii.ps1", "vbs-nobom-nonascii.vbs"] {
-        let report = verify(&fixture(name), kind_of(name));
-        assert_eq!(
-            report.signing_state,
-            ScriptSigningState::Invalid(ScriptInvalidReason::Text(TextIssue::NonAsciiWithoutBom)),
+            (
+                &unsigned.sip_digests,
+                &unsigned.normalised_hash,
+                unsigned.catalog_digests().flat_sha256
+            ),
+            (
+                &signed.sip_digests,
+                &signed.normalised_hash,
+                signed.catalog_digests().flat_sha256
+            ),
             "{name}"
         );
-        assert_eq!(report.text_issue, Some(TextIssue::NonAsciiWithoutBom));
-        assert!(report.signatures.signatures.is_empty());
-        assert!(report.sip_digests.is_none());
-        assert!(report.normalised_hash.is_none());
     }
-}
 
-/// UTF-8 script host text outside ASCII has no digest the OS agrees on:
-/// the OS's own verifier rejects it even when the OS's own signer signed it
-/// (`os-*-unicode-*`), and it rejects jsign's too. So it is never valid,
-/// tampered or not, and has no package digest, but keeps its normalised
-/// hash. UTF-8 that is all ASCII is valid (`os-*-ascii-*`), and so is
-/// non-ASCII UTF-8 PowerShell text, whose package the OS agrees with.
-#[test]
-fn non_ascii_utf8_script_host_text_is_never_valid() {
-    let names: Vec<String> = fixture_names()
-        .into_iter()
-        .chain(os_fixture_names())
-        .filter(|n| is_non_ascii_utf8_script_host(n))
-        .collect();
-    assert_eq!(names.len(), 9 + 9, "{names:?}");
-    for name in &names {
-        for data in [fixture(name), tamper(&fixture(name))] {
-            let report = verify(&data, kind_of(name));
-            assert_report_invariants(&report);
-            assert_eq!(
-                report.signing_state,
-                ScriptSigningState::Invalid(ScriptInvalidReason::Text(TextIssue::NonAsciiUtf8)),
-                "{name}"
-            );
-            assert_eq!(report.text_issue, Some(TextIssue::NonAsciiUtf8));
-            assert_eq!(
-                report.signatures.signing_state,
-                SigningState::Invalid(
-                    palisade_fileid::authenticode::InvalidReason::ScriptSignatureBlock
-                )
-            );
-            assert!(report.signatures.signatures.is_empty());
-            assert!(report.sip_digests.is_none());
-            assert!(report.normalised_hash.is_some());
-            assert!(report.block.is_some());
-        }
-    }
-    // The same text unsigned: unsigned, with no package digest to look up.
-    let data = fixture("vbs-utf8bom-crlf.vbs");
-    let report = verify(&data[..block_start(&data)], ScriptKind::VbScript);
-    assert_eq!(report.signing_state, ScriptSigningState::Unsigned);
-    assert_eq!(report.text_issue, Some(TextIssue::NonAsciiUtf8));
-    assert!(report.sip_digests.is_none());
-    assert!(report.catalog_digests().flat_sha256.is_none());
-    assert!(report.normalised_hash.is_some());
-    // PowerShell's package hashes the same encoding as the OS does.
-    let report = verify(&fixture("ps1-utf8bom-cr.ps1"), ScriptKind::PowerShell);
-    assert_eq!(report.signing_state, ScriptSigningState::Valid);
-    assert!(report.text_issue.is_none());
-}
+    // Block location reporting.
+    let vbs = fixture("vbs-utf16le-crlf.vbs");
+    let blk = verify(&vbs, ScriptKind::VbScript).block.unwrap();
+    assert_eq!(
+        (blk.offset as usize, (blk.offset + blk.len) as usize),
+        (block_start(&vbs), vbs.len())
+    );
 
-#[test]
-fn wsf_signature_moved_out_of_place_fails() {
-    // Moving the block earlier changes the position the digest covers.
-    let data = fixture("wsf-utf8-crlf.wsf");
-    let text = std::str::from_utf8(&data).unwrap();
-    let start = text.find("\r\n<signature>").unwrap();
-    let stop = text.find("</signature>\r\n").unwrap() + "</signature>\r\n".len();
-    let block = &text[start..stop];
-    let rest = format!("{}{}", &text[..start], &text[stop..]);
-    let first_line = rest.find("\r\n").unwrap();
-    let moved = format!("{}{}{}", &rest[..first_line], block, &rest[first_line..]);
-    let report = verify(moved.as_bytes(), ScriptKind::WindowsScriptFile);
-    assert_eq!(report.signing_state, ScriptSigningState::DigestMismatch);
-}
-
-#[test]
-fn wsf_signature_after_the_last_job_fails() {
-    // The block moved after the closing `</job>`: not inside a job.
-    let data = fixture("wsf-utf8-crlf.wsf");
-    let text = std::str::from_utf8(&data).unwrap();
+    // WSF block placement & cross-format mismatch.
+    let wsf = fixture("wsf-utf8-crlf.wsf");
+    let text = std::str::from_utf8(&wsf).unwrap();
     let start = text.find("\r\n<signature>").unwrap();
     let stop = text.find("</signature>\r\n").unwrap() + "</signature>\r\n".len();
     assert_eq!(&text[stop..], "</job>\r\n");
-    let moved = format!("{}</job>{}", &text[..start], &text[start..stop]);
-    let report = verify(moved.as_bytes(), ScriptKind::WindowsScriptFile);
+    let rest = format!("{}{}", &text[..start], &text[stop..]);
+    let fl = rest.find("\r\n").unwrap();
+    let moved_early = format!("{}{}{}", &rest[..fl], &text[start..stop], &rest[fl..]);
     assert_eq!(
-        report.signing_state,
-        ScriptSigningState::Invalid(ScriptInvalidReason::Block(BlockError::OutsideJob)),
-        "{report:#?}"
+        verify(moved_early.as_bytes(), ScriptKind::WindowsScriptFile).signing_state,
+        ScriptSigningState::DigestMismatch
     );
-    assert!(report.signatures.signatures.is_empty());
-    // With nothing at all after the block, likewise.
-    let report = verify(&data[..stop], ScriptKind::WindowsScriptFile);
+
+    let after_job = format!("{}</job>{}", &text[..start], &text[start..stop]);
+    let r = verify(after_job.as_bytes(), ScriptKind::WindowsScriptFile);
     assert_eq!(
-        report.signing_state,
+        r.signing_state,
+        ScriptSigningState::Invalid(ScriptInvalidReason::Block(BlockError::OutsideJob)),
+        "{r:#?}"
+    );
+    assert!(r.signatures.signatures.is_empty());
+    assert_eq!(
+        verify(&wsf[..stop], ScriptKind::WindowsScriptFile).signing_state,
         ScriptSigningState::Invalid(ScriptInvalidReason::Block(BlockError::OutsideJob))
     );
-    // In place it verifies.
     assert_eq!(
-        verify(&data, ScriptKind::WindowsScriptFile).signing_state,
+        verify(&wsf, ScriptKind::WindowsScriptFile).signing_state,
         ScriptSigningState::Valid
     );
-}
 
-#[test]
-fn fixture_signature_read_as_another_format_fails() {
-    // A VBScript block renamed .js has no JScript block: unsigned. The same
-    // signature under JScript markers names the wrong package.
-    let data = fixture("vbs-utf8-crlf.vbs");
+    let vbs8 = fixture("vbs-utf8-crlf.vbs");
     assert_eq!(
-        verify(&data, ScriptKind::JScript).signing_state,
+        verify(&vbs8, ScriptKind::JScript).signing_state,
         ScriptSigningState::Unsigned
     );
-    let text = std::str::from_utf8(&data)
+    let swapped = std::str::from_utf8(&vbs8)
         .unwrap()
         .replace("'' SIG '' ", "// SIG // ");
-    let report = verify(text.as_bytes(), ScriptKind::JScript);
     assert_eq!(
-        report.signing_state,
+        verify(swapped.as_bytes(), ScriptKind::JScript).signing_state,
         ScriptSigningState::Invalid(ScriptInvalidReason::Signature(SignatureStatus::Malformed(
             SignatureError::SipMismatch
         )))
     );
 }
 
+#[test]
+fn non_ascii_encoding_rules() {
+    for name in ["ps1-nobom-nonascii.ps1", "vbs-nobom-nonascii.vbs"] {
+        let r = verify(&fixture(name), kind_of(name));
+        assert_eq!(
+            r.signing_state,
+            ScriptSigningState::Invalid(ScriptInvalidReason::Text(TextIssue::NonAsciiWithoutBom)),
+            "{name}"
+        );
+        assert_eq!(r.text_issue, Some(TextIssue::NonAsciiWithoutBom));
+        assert!(
+            r.signatures.signatures.is_empty()
+                && r.sip_digests.is_none()
+                && r.normalised_hash.is_none()
+        );
+    }
+
+    let names: Vec<String> = fixture_names()
+        .into_iter()
+        .chain(os_fixture_names())
+        .filter(|n| is_non_ascii_utf8_script_host(n))
+        .collect();
+    assert_eq!(names.len(), 18, "{names:?}");
+    for name in &names {
+        for data in [fixture(name), tamper(&fixture(name))] {
+            let r = verify(&data, kind_of(name));
+            assert_report_invariants(&r);
+            assert_eq!(
+                r.signing_state,
+                ScriptSigningState::Invalid(ScriptInvalidReason::Text(TextIssue::NonAsciiUtf8)),
+                "{name}"
+            );
+            assert_eq!(r.text_issue, Some(TextIssue::NonAsciiUtf8));
+            assert_eq!(
+                r.signatures.signing_state,
+                SigningState::Invalid(
+                    palisade_fileid::authenticode::InvalidReason::ScriptSignatureBlock
+                )
+            );
+            assert!(
+                r.signatures.signatures.is_empty()
+                    && r.sip_digests.is_none()
+                    && r.normalised_hash.is_some()
+                    && r.block.is_some()
+            );
+        }
+    }
+
+    let vbs = fixture("vbs-utf8bom-crlf.vbs");
+    let r = verify(&vbs[..block_start(&vbs)], ScriptKind::VbScript);
+    assert_eq!(
+        (&r.signing_state, r.text_issue),
+        (&ScriptSigningState::Unsigned, Some(TextIssue::NonAsciiUtf8))
+    );
+    assert!(
+        r.sip_digests.is_none()
+            && r.catalog_digests().flat_sha256.is_none()
+            && r.normalised_hash.is_some()
+    );
+
+    let ps = verify(&fixture("ps1-utf8bom-cr.ps1"), ScriptKind::PowerShell);
+    assert_eq!(
+        (ps.signing_state, ps.text_issue),
+        (ScriptSigningState::Valid, None)
+    );
+}
+
 // ---------------------------------------------------------------------------
-// A signer for the cases no tool makes on request.
+// Synthetic DER/CMS Signer.
 
 fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
@@ -660,15 +589,12 @@ fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     out.extend_from_slice(content);
     out
 }
-
 fn seq(parts: &[&[u8]]) -> Vec<u8> {
     tlv(0x30, &parts.concat())
 }
-
 fn set(parts: &[&[u8]]) -> Vec<u8> {
     tlv(0x31, &parts.concat())
 }
-
 fn int(n: u32) -> Vec<u8> {
     let bytes = n.to_be_bytes();
     let skip = bytes.iter().take_while(|b| **b == 0).count().min(3);
@@ -678,13 +604,12 @@ fn int(n: u32) -> Vec<u8> {
     }
     tlv(0x02, &content)
 }
-
 fn oid(dotted: &str) -> Vec<u8> {
     let arcs: Vec<u64> = dotted.split('.').map(|a| a.parse().unwrap()).collect();
     let mut content = vec![(arcs[0] * 40 + arcs[1]) as u8];
-    for arc in &arcs[2..] {
-        let mut stack = vec![(*arc & 0x7f) as u8];
-        let mut v = *arc >> 7;
+    for &arc in &arcs[2..] {
+        let mut stack = vec![(arc & 0x7f) as u8];
+        let mut v = arc >> 7;
         while v > 0 {
             stack.push(0x80 | (v & 0x7f) as u8);
             v >>= 7;
@@ -693,42 +618,27 @@ fn oid(dotted: &str) -> Vec<u8> {
     }
     tlv(0x06, &content)
 }
-
 fn utf8(s: &str) -> Vec<u8> {
     tlv(0x0c, s.as_bytes())
 }
-
 fn name(cn: &str) -> Vec<u8> {
     seq(&[&set(&[&seq(&[&oid("2.5.4.3"), &utf8(cn)])])])
 }
-
-const SHA256: &str = "2.16.840.1.101.3.4.2.1";
-const ECDSA_SHA256: &str = "1.2.840.10045.4.3.2";
-
 fn alg(o: &str) -> Vec<u8> {
     seq(&[&oid(o)])
 }
-
 fn digest_alg() -> Vec<u8> {
     seq(&[&oid(SHA256), &tlv(0x05, &[])])
 }
-
-/// The SIP GUIDs, as encoded.
-const POWERSHELL_SIP: [u8; 16] = [
-    0x1f, 0xcc, 0x3b, 0x60, 0x59, 0x4b, 0x08, 0x4e, 0xb7, 0x24, 0xd2, 0xc6, 0x29, 0x7e, 0xf3, 0x51,
-];
-const VBSCRIPT_SIP: [u8; 16] = [
-    0x4e, 0xf0, 0x29, 0x16, 0x99, 0x27, 0xb5, 0x4d, 0x8f, 0xe5, 0xac, 0xe1, 0x0f, 0x17, 0xeb, 0xab,
-];
-
-/// A key and a two-certificate chain (root, code-signing leaf), made per
-/// run.
-struct Signer {
-    rng: SystemRandom,
-    root_key: EcdsaKeyPair,
-    leaf_key: EcdsaKeyPair,
-    root: Vec<u8>,
-    leaf: Vec<u8>,
+fn header_len(der: &[u8]) -> usize {
+    if der[1] < 0x80 {
+        2
+    } else {
+        2 + usize::from(der[1] & 0x7f)
+    }
+}
+fn metadata_attr(arc: u8, value: &[u8]) -> Vec<u8> {
+    seq(&[&oid(&format!("1.3.6.1.4.1.311.2.7.{arc}")), &set(&[value])])
 }
 
 fn spki(key: &EcdsaKeyPair) -> Vec<u8> {
@@ -737,35 +647,36 @@ fn spki(key: &EcdsaKeyPair) -> Vec<u8> {
         &tlv(0x03, &[&[0][..], key.public_key().as_ref()].concat()),
     ])
 }
-
 fn ski(key: &EcdsaKeyPair) -> Vec<u8> {
     Sha256::digest(key.public_key().as_ref())[..20].to_vec()
+}
+
+struct Signer {
+    rng: SystemRandom,
+    root_key: EcdsaKeyPair,
+    leaf_key: EcdsaKeyPair,
+    root: Vec<u8>,
+    leaf: Vec<u8>,
 }
 
 impl Signer {
     fn new() -> Self {
         let rng = SystemRandom::new();
-        let key = |rng: &SystemRandom| {
+        let make_key = |rng: &SystemRandom| {
             let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, rng).unwrap();
             EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), rng).unwrap()
         };
-        let root_key = key(&rng);
-        let leaf_key = key(&rng);
         let mut s = Self {
+            root_key: make_key(&rng),
+            leaf_key: make_key(&rng),
             rng,
-            root_key,
-            leaf_key,
             root: Vec::new(),
             leaf: Vec::new(),
         };
         let validity = seq(&[&tlv(0x17, b"200101000000Z"), &tlv(0x18, b"20991231000000Z")]);
-        let ext = |id: &str, critical: bool, value: &[u8]| {
-            let crit = if critical {
-                tlv(0x01, &[0xff])
-            } else {
-                Vec::new()
-            };
-            seq(&[&oid(id), &crit, &tlv(0x04, value)])
+        let ext = |id: &str, crit: bool, val: &[u8]| {
+            let c = if crit { tlv(0x01, &[0xff]) } else { Vec::new() };
+            seq(&[&oid(id), &c, &tlv(0x04, val)])
         };
         let root_name = name("Palisade Script Test Root");
         let root_tbs = seq(&[
@@ -807,7 +718,6 @@ impl Signer {
         s.leaf = s.certificate(&leaf_tbs, true);
         s
     }
-
     fn certificate(&self, tbs: &[u8], by_root: bool) -> Vec<u8> {
         let key = if by_root {
             &self.root_key
@@ -821,16 +731,11 @@ impl Signer {
             &tlv(0x03, &[&[0][..], sig.as_ref()].concat()),
         ])
     }
-
     fn trust(&self) -> TrustConfig {
         let mut config = TrustConfig::new();
         config.add_anchor("script test root", &self.root).unwrap();
         config
     }
-
-    /// A SignedData over `digest` with SIP `guid`/`version` and the extra
-    /// authenticated attributes `extra`; `nested` goes in the
-    /// unauthenticated attributes as nested signatures.
     fn signed_data(
         &self,
         digest: &[u8],
@@ -848,11 +753,13 @@ impl Signer {
             &int(0),
             &int(0),
         ]);
-        let data = seq(&[&oid("1.3.6.1.4.1.311.2.1.30"), &sip_info]);
-        self.signed_indirect(&data, digest, extra, nested)
+        self.signed_indirect(
+            &seq(&[&oid("1.3.6.1.4.1.311.2.1.30"), &sip_info]),
+            digest,
+            extra,
+            nested,
+        )
     }
-
-    /// A SignedData over `SpcIndirectDataContent { data, digest }`.
     fn signed_indirect(
         &self,
         data: &[u8],
@@ -861,24 +768,19 @@ impl Signer {
         nested: Option<&[u8]>,
     ) -> Vec<u8> {
         let indirect = seq(&[data, &seq(&[&digest_alg(), &tlv(0x04, digest)])]);
-        let indirect_content = &indirect[header_len(&indirect)..];
-        let message_digest = Sha256::digest(indirect_content);
+        let md = Sha256::digest(&indirect[header_len(&indirect)..]);
         let mut attrs = vec![
             seq(&[
                 &oid("1.2.840.113549.1.9.3"),
                 &set(&[&oid("1.3.6.1.4.1.311.2.1.4")]),
             ]),
-            seq(&[
-                &oid("1.2.840.113549.1.9.4"),
-                &set(&[&tlv(0x04, &message_digest)]),
-            ]),
+            seq(&[&oid("1.2.840.113549.1.9.4"), &set(&[&tlv(0x04, &md)])]),
         ];
         attrs.extend(extra.iter().cloned());
-        // DER orders SET OF by encoding.
         attrs.sort();
         let attrs_set = set(&attrs.iter().map(Vec::as_slice).collect::<Vec<_>>());
         let sig = self.leaf_key.sign(&self.rng, &attrs_set).unwrap();
-        let mut signed_attrs = attrs_set.clone();
+        let mut signed_attrs = attrs_set;
         signed_attrs[0] = 0xa0;
         let unsigned = nested
             .map(|n| tlv(0xa1, &seq(&[&oid("1.3.6.1.4.1.311.2.4.1"), &set(&[n])])))
@@ -903,20 +805,8 @@ impl Signer {
     }
 }
 
-fn header_len(der: &[u8]) -> usize {
-    if der[1] < 0x80 {
-        2
-    } else {
-        2 + usize::from(der[1] & 0x7f)
-    }
-}
-
-fn metadata_attr(arc: u8, value: &[u8]) -> Vec<u8> {
-    seq(&[&oid(&format!("1.3.6.1.4.1.311.2.7.{arc}")), &set(&[value])])
-}
-
 fn base64(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in data.chunks(3) {
         let n = chunk
@@ -924,22 +814,19 @@ fn base64(data: &[u8]) -> String {
             .enumerate()
             .fold(0_u32, |acc, (i, b)| acc | u32::from(*b) << (16 - 8 * i));
         for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            out.push(if i <= chunk.len() {
+                A[(n >> (18 - 6 * i) & 63) as usize] as char
             } else {
-                out.push('=');
-            }
+                '='
+            });
         }
     }
     out
 }
 
-/// A block in PowerShell style (or `begin`/`end`/`prefix`/`suffix`) around
-/// `der`, as signers write it.
 fn block(der: &[u8], begin: &str, end: &str, prefix: &str, suffix: &str) -> String {
-    let b64 = base64(der);
     let mut out = format!("\r\n{begin}\r\n");
-    for chunk in b64.as_bytes().chunks(64) {
+    for chunk in base64(der).as_bytes().chunks(64) {
         out.push_str(prefix);
         out.push_str(std::str::from_utf8(chunk).unwrap());
         out.push_str(suffix);
@@ -949,42 +836,49 @@ fn block(der: &[u8], begin: &str, end: &str, prefix: &str, suffix: &str) -> Stri
     out.push_str("\r\n");
     out
 }
-
-const PS_BEGIN: &str = "# SIG # Begin signature block";
-const PS_END: &str = "# SIG # End signature block";
-
 fn ps_block(der: &[u8]) -> String {
     block(der, PS_BEGIN, PS_END, "# ", "")
 }
 
-/// Signs the UTF-8 (with BOM) PowerShell script `body`, with `extra`
-/// authenticated attributes.
-fn sign_ps1(signer: &Signer, body: &str, extra: &[Vec<u8>]) -> Vec<u8> {
-    let mut data = b"\xef\xbb\xbf".to_vec();
-    data.extend_from_slice(body.as_bytes());
-    let mut probe = data.clone();
-    probe.extend_from_slice(ps_block(&[0]).as_bytes());
-    let digest = sip_digest(&probe, "ps1");
-    let der = signer.signed_data(&digest, POWERSHELL_SIP, 0x0001_0000, extra, None);
-    data.extend_from_slice(ps_block(&der).as_bytes());
-    data
+fn ps1_digest(prefix: &[u8]) -> [u8; 32] {
+    sip_digest(&[prefix, ps_block(&[0]).as_bytes()].concat(), "ps1")
 }
 
-const BODY: &str = "Write-Output 'palisade'\r\n";
+fn sign_ps1(signer: &Signer, body: &str, extra: &[Vec<u8>]) -> Vec<u8> {
+    let data = [b"\xef\xbb\xbf".as_slice(), body.as_bytes()].concat();
+    let der = signer.signed_data(&ps1_digest(&data), POWERSHELL_SIP, 0x0001_0000, extra, None);
+    [data, ps_block(&der).into_bytes()].concat()
+}
 
-#[test]
-fn signer_here_makes_valid_signatures() {
+fn signed_text() -> (Signer, String) {
     let signer = Signer::new();
     let data = sign_ps1(&signer, BODY, &[]);
-    let report = verify(&data, ScriptKind::PowerShell);
-    assert_eq!(
-        report.signing_state,
-        ScriptSigningState::Valid,
-        "{report:#?}"
-    );
+    (signer, String::from_utf8(data[3..].to_vec()).unwrap())
+}
+fn verify_text(text: &str) -> ScriptReport {
+    verify(
+        &[b"\xef\xbb\xbf".as_slice(), text.as_bytes()].concat(),
+        ScriptKind::PowerShell,
+    )
+}
+fn block_error(text: &str) -> Option<BlockError> {
+    match verify_text(text).signing_state {
+        ScriptSigningState::Invalid(ScriptInvalidReason::Block(e)) => Some(e),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic signatures, signed metadata, styles, nested/forged/broken.
+
+#[test]
+fn signed_metadata_in_scripts_and_pe() {
+    let signer = Signer::new();
+    // Baseline without metadata.
+    let r = verify(&sign_ps1(&signer, BODY, &[]), ScriptKind::PowerShell);
+    assert_eq!(r.signing_state, ScriptSigningState::Valid, "{r:#?}");
     assert!(
-        report
-            .signature()
+        r.signature()
             .unwrap()
             .signer
             .as_ref()
@@ -992,11 +886,8 @@ fn signer_here_makes_valid_signatures() {
             .signed_metadata
             .is_empty()
     );
-}
 
-#[test]
-fn every_signed_metadata_attribute_is_read_back() {
-    let signer = Signer::new();
+    // All 10 signed metadata attributes read back & carried into trust identity.
     let values = [
         "Palisade.Deploy",
         "2.1.0",
@@ -1009,19 +900,14 @@ fn every_signed_metadata_attribute_is_read_back() {
         "2026-10-28T12:00:00Z",
         "https://example.invalid/Deploy.ps1",
     ];
-    let extra: Vec<Vec<u8>> = values
+    let extra: Vec<_> = values
         .iter()
         .enumerate()
         .map(|(i, v)| metadata_attr(i as u8 + 1, &utf8(v)))
         .collect();
-    let data = sign_ps1(&signer, BODY, &extra);
-    let report = verify(&data, ScriptKind::PowerShell);
-    assert_eq!(
-        report.signing_state,
-        ScriptSigningState::Valid,
-        "{report:#?}"
-    );
-    let sig = report.signature().unwrap();
+    let r = verify(&sign_ps1(&signer, BODY, &extra), ScriptKind::PowerShell);
+    assert_eq!(r.signing_state, ScriptSigningState::Valid, "{r:#?}");
+    let sig = r.signature().unwrap();
     let expected = SignedMetadata {
         internal_name: Some(values[0].into()),
         file_version: Some(values[1].into()),
@@ -1043,10 +929,9 @@ fn every_signed_metadata_attribute_is_read_back() {
         sig.warnings
     );
 
-    // Trusted under the policy anchors: the identity carries them.
     let policy = signer.trust();
     let trust = evaluate_script_trust(
-        &report,
+        &r,
         &ScriptTrustAnchors {
             policy: &policy,
             os_root_store: None,
@@ -1058,28 +943,24 @@ fn every_signed_metadata_attribute_is_read_back() {
     assert_eq!(
         trust.publisher_product,
         Some((
-            "Palisade Script Test Signer".to_owned(),
-            "Palisade Tools".to_owned()
+            "Palisade Script Test Signer".into(),
+            "Palisade Tools".into()
         ))
     );
-}
 
-#[test]
-fn signed_metadata_is_read_from_pe_signatures() {
-    use palisade_fileid::authenticode::verify_pe;
-    use palisade_fileid::hash::{AlgorithmSet, HashAlgorithm};
-    let signer = Signer::new();
+    // Signed metadata in PE signatures.
     let unsigned = common::PeBuilder::default().build();
-    let digest = palisade_fileid::authenticode::hash_pe(&unsigned, AlgorithmSet::SHA256)
-        .unwrap()
-        .get(HashAlgorithm::Sha256)
-        .unwrap()
-        .as_bytes()
-        .to_vec();
-    // SPC_PE_IMAGE_DATA, with no optional value.
-    let data = seq(&[&oid("1.3.6.1.4.1.311.2.1.15")]);
+    let digest = palisade_fileid::authenticode::hash_pe(
+        &unsigned,
+        palisade_fileid::hash::AlgorithmSet::SHA256,
+    )
+    .unwrap()
+    .get(palisade_fileid::hash::HashAlgorithm::Sha256)
+    .unwrap()
+    .as_bytes()
+    .to_vec();
     let der = signer.signed_indirect(
-        &data,
+        &seq(&[&oid("1.3.6.1.4.1.311.2.1.15")]),
         &digest,
         &[
             metadata_attr(6, &utf8("Palisade.exe")),
@@ -1087,10 +968,13 @@ fn signed_metadata_is_read_from_pe_signatures() {
         ],
         None,
     );
-    let mut entry = ((der.len() + 8) as u32).to_le_bytes().to_vec();
-    entry.extend_from_slice(&0x0200_u16.to_le_bytes());
-    entry.extend_from_slice(&2_u16.to_le_bytes());
-    entry.extend_from_slice(&der);
+    let mut entry = [
+        ((der.len() + 8) as u32).to_le_bytes().as_slice(),
+        &0x0200_u16.to_le_bytes(),
+        &2_u16.to_le_bytes(),
+        &der,
+    ]
+    .concat();
     while !entry.len().is_multiple_of(8) {
         entry.push(0);
     }
@@ -1099,92 +983,79 @@ fn signed_metadata_is_read_from_pe_signatures() {
         ..common::PeBuilder::default()
     }
     .build();
-    let report = verify_pe(&image, &Default::default()).unwrap();
-    let sig = &report.signatures[0];
-    assert_eq!(sig.status, SignatureStatus::Valid, "{sig:#?}");
+    let pe_rep = palisade_fileid::authenticode::verify_pe(&image, &Default::default()).unwrap();
+    let pe_sig = &pe_rep.signatures[0];
+    assert_eq!(pe_sig.status, SignatureStatus::Valid, "{pe_sig:#?}");
     assert_eq!(
-        sig.signer.as_ref().unwrap().signed_metadata,
+        pe_sig.signer.as_ref().unwrap().signed_metadata,
         SignedMetadata {
             original_filename: Some("Palisade.exe".into()),
             file_version: Some("1.2.3.4".into()),
             ..SignedMetadata::default()
         }
     );
-}
 
-#[test]
-fn unreadable_signed_metadata_is_left_out() {
-    let signer = Signer::new();
+    // Unreadable metadata is skipped with warnings; arc .11 is unknown attribute.
     let extra = vec![
-        // Not a UTF8String.
         metadata_attr(1, &tlv(0x1e, &[0, b'x'])),
-        // Invalid UTF-8.
         metadata_attr(2, &tlv(0x0c, &[0xff, 0xfe])),
-        // A NUL, which a C-string reader would cut at.
         metadata_attr(4, &utf8("Palisade\0Other")),
-        // Too long.
         metadata_attr(6, &utf8(&"a".repeat(4097))),
-        // Readable.
         metadata_attr(5, &utf8("1.0")),
-        // An arc past .10 is an unknown attribute.
         metadata_attr(11, &utf8("x")),
     ];
-    let data = sign_ps1(&signer, BODY, &extra);
-    let report = verify(&data, ScriptKind::PowerShell);
+    let r = verify(&sign_ps1(&signer, BODY, &extra), ScriptKind::PowerShell);
+    assert_eq!(r.signing_state, ScriptSigningState::Valid, "{r:#?}");
+    let sig = r.signature().unwrap();
     assert_eq!(
-        report.signing_state,
-        ScriptSigningState::Valid,
-        "{report:#?}"
-    );
-    let sig = report.signature().unwrap();
-    let meta = &sig.signer.as_ref().unwrap().signed_metadata;
-    assert_eq!(
-        *meta,
+        sig.signer.as_ref().unwrap().signed_metadata,
         SignedMetadata {
             product_version: Some("1.0".into()),
             ..SignedMetadata::default()
         }
     );
-    let unreadable = sig
-        .warnings
-        .iter()
-        .filter(|w| matches!(w, SignatureWarning::SignedMetadataUnreadable(_)))
-        .count();
-    assert_eq!(unreadable, 4, "{:?}", sig.warnings);
+    assert_eq!(
+        sig.warnings
+            .iter()
+            .filter(|w| matches!(w, SignatureWarning::SignedMetadataUnreadable(_)))
+            .count(),
+        4,
+        "{:?}",
+        sig.warnings
+    );
     assert!(
         sig.warnings
             .iter()
             .any(|w| matches!(w, SignatureWarning::UnknownAuthenticatedAttribute(_)))
     );
-}
 
-#[test]
-fn duplicate_signed_metadata_is_malformed() {
-    let signer = Signer::new();
-    let extra = vec![
-        metadata_attr(4, &utf8("Palisade Tools")),
-        metadata_attr(4, &utf8("Other Tools")),
-    ];
-    let data = sign_ps1(&signer, BODY, &extra);
-    let report = verify(&data, ScriptKind::PowerShell);
+    // Duplicate attribute and multi-value attribute are malformed.
+    let dup = sign_ps1(
+        &signer,
+        BODY,
+        &[
+            metadata_attr(4, &utf8("Palisade Tools")),
+            metadata_attr(4, &utf8("Other Tools")),
+        ],
+    );
+    let r = verify(&dup, ScriptKind::PowerShell);
     assert!(
         matches!(
-            report.signing_state,
+            r.signing_state,
             ScriptSigningState::Invalid(ScriptInvalidReason::Signature(
                 SignatureStatus::Malformed(SignatureError::DuplicateAttribute(_))
             ))
         ),
-        "{report:#?}"
+        "{r:#?}"
     );
-    assert_eq!(report.signatures.primary, None);
-    // Two values in one attribute is malformed too.
+    assert_eq!(r.signatures.primary, None);
+
     let two = seq(&[
         &oid("1.3.6.1.4.1.311.2.7.4"),
         &set(&[&utf8("A"), &utf8("B")]),
     ]);
-    let data = sign_ps1(&signer, BODY, &[two]);
     assert!(matches!(
-        verify(&data, ScriptKind::PowerShell).signing_state,
+        verify(&sign_ps1(&signer, BODY, &[two]), ScriptKind::PowerShell).signing_state,
         ScriptSigningState::Invalid(ScriptInvalidReason::Signature(SignatureStatus::Malformed(
             SignatureError::AttributeValueCount(_)
         )))
@@ -1192,8 +1063,9 @@ fn duplicate_signed_metadata_is_malformed() {
 }
 
 #[test]
-fn powershell_xml_and_mof_styles_verify() {
+fn styles_sip_mismatch_nested_forged_and_broken_der() {
     let signer = Signer::new();
+    // PowerShell XML and MOF styles.
     for (kind, ext, begin, end, prefix, suffix) in [
         (
             ScriptKind::PowerShellXml,
@@ -1213,31 +1085,35 @@ fn powershell_xml_and_mof_styles_verify() {
         ),
     ] {
         let body = "<Types></Types>\r\n";
-        let mut probe = body.as_bytes().to_vec();
-        probe.extend_from_slice(block(&[0], begin, end, prefix, suffix).as_bytes());
-        let digest = sip_digest(&probe, ext);
-        let der = signer.signed_data(&digest, POWERSHELL_SIP, 0x0001_0000, &[], None);
-        let mut data = body.as_bytes().to_vec();
-        data.extend_from_slice(block(&der, begin, end, prefix, suffix).as_bytes());
-        let report = verify(&data, kind);
+        let probe = [
+            body.as_bytes(),
+            block(&[0], begin, end, prefix, suffix).as_bytes(),
+        ]
+        .concat();
+        let der = signer.signed_data(
+            &sip_digest(&probe, ext),
+            POWERSHELL_SIP,
+            0x0001_0000,
+            &[],
+            None,
+        );
+        let data = [
+            body.as_bytes(),
+            block(&der, begin, end, prefix, suffix).as_bytes(),
+        ]
+        .concat();
         assert_eq!(
-            report.signing_state,
+            verify(&data, kind).signing_state,
             ScriptSigningState::Valid,
-            "{ext}: {report:#?}"
+            "{ext}"
         );
     }
-}
 
-#[test]
-fn wrong_package_is_malformed() {
-    let signer = Signer::new();
-    let mut probe = BODY.as_bytes().to_vec();
-    probe.extend_from_slice(ps_block(&[0]).as_bytes());
-    let digest = sip_digest(&probe, "ps1");
-    for (guid, version) in [(VBSCRIPT_SIP, 0x0001_0000), (POWERSHELL_SIP, 1)] {
-        let der = signer.signed_data(&digest, guid, version, &[], None);
-        let mut data = BODY.as_bytes().to_vec();
-        data.extend_from_slice(ps_block(&der).as_bytes());
+    // Wrong SIP GUID or version -> SipMismatch.
+    let digest = ps1_digest(BODY.as_bytes());
+    for (guid, ver) in [(VBSCRIPT_SIP, 0x0001_0000), (POWERSHELL_SIP, 1)] {
+        let der = signer.signed_data(&digest, guid, ver, &[], None);
+        let data = [BODY.as_bytes(), ps_block(&der).as_bytes()].concat();
         assert_eq!(
             verify(&data, ScriptKind::PowerShell).signing_state,
             ScriptSigningState::Invalid(ScriptInvalidReason::Signature(
@@ -1245,60 +1121,46 @@ fn wrong_package_is_malformed() {
             ))
         );
     }
-}
 
-#[test]
-fn nested_signatures_are_ignored_with_a_warning() {
-    let signer = Signer::new();
-    let mut probe = BODY.as_bytes().to_vec();
-    probe.extend_from_slice(ps_block(&[0]).as_bytes());
-    let digest = sip_digest(&probe, "ps1");
-    // The nested signature signs another digest: it is never verified, so
-    // it cannot make the file valid, and an invalid one cannot break it.
+    // Nested signature ignored with warning; non-DER nested signature makes it malformed.
     let nested = signer.signed_data(&[0x55; 32], POWERSHELL_SIP, 0x0001_0000, &[], None);
     let der = signer.signed_data(&digest, POWERSHELL_SIP, 0x0001_0000, &[], Some(&nested));
-    let mut data = BODY.as_bytes().to_vec();
-    data.extend_from_slice(ps_block(&der).as_bytes());
-    let report = verify(&data, ScriptKind::PowerShell);
-    assert_eq!(report.signing_state, ScriptSigningState::Valid);
-    assert_eq!(
-        report.warnings,
-        vec![ScriptWarning::NestedSignaturesIgnored(1)]
+    let r = verify(
+        &[BODY.as_bytes(), ps_block(&der).as_bytes()].concat(),
+        ScriptKind::PowerShell,
     );
-    assert_eq!(report.signatures.signatures.len(), 1);
+    assert_eq!(
+        (r.signing_state, r.warnings, r.signatures.signatures.len()),
+        (
+            ScriptSigningState::Valid,
+            vec![ScriptWarning::NestedSignaturesIgnored(1)],
+            1
+        )
+    );
 
-    // A nested element that is not DER makes the whole signature malformed.
-    let mut bad_nested = nested.clone();
+    let mut bad_nested = nested;
     bad_nested[1] = 0x80;
     let der = signer.signed_data(&digest, POWERSHELL_SIP, 0x0001_0000, &[], Some(&bad_nested));
-    let mut data = BODY.as_bytes().to_vec();
-    data.extend_from_slice(ps_block(&der).as_bytes());
     assert!(matches!(
-        verify(&data, ScriptKind::PowerShell).signing_state,
+        verify(
+            &[BODY.as_bytes(), ps_block(&der).as_bytes()].concat(),
+            ScriptKind::PowerShell
+        )
+        .signing_state,
         ScriptSigningState::Invalid(ScriptInvalidReason::Signature(SignatureStatus::Malformed(
             _
         )))
     ));
-}
 
-#[test]
-fn a_forged_signature_is_not_valid() {
-    let signer = Signer::new();
-    let mut probe = b"\xef\xbb\xbf".to_vec();
-    probe.extend_from_slice(BODY.as_bytes());
-    let body = probe.clone();
-    probe.extend_from_slice(ps_block(&[0]).as_bytes());
-    let digest = sip_digest(&probe, "ps1");
+    // Forged ECDSA signature value.
+    let body = [b"\xef\xbb\xbf".as_slice(), BODY.as_bytes()].concat();
+    let digest = ps1_digest(&body);
     let der = signer.signed_data(&digest, POWERSHELL_SIP, 0x0001_0000, &[], None);
-    let script = |der: &[u8]| [body.as_slice(), ps_block(der).as_bytes()].concat();
-    // The control verifies.
+    let script = |d: &[u8]| [body.as_slice(), ps_block(d).as_bytes()].concat();
     assert_eq!(
         verify(&script(&der), ScriptKind::PowerShell).signing_state,
         ScriptSigningState::Valid
     );
-    // Change the last byte of the signer's signature value, the ECDSA `s`
-    // integer: still well-formed DER over the same digest, but the
-    // signature no longer verifies.
     let marker = [alg(ECDSA_SHA256), vec![0x04]].concat();
     let at = der
         .windows(marker.len())
@@ -1306,146 +1168,139 @@ fn a_forged_signature_is_not_valid() {
         .unwrap()
         + marker.len()
         - 1;
-    let last = at + 1 + usize::from(der[at + 1]);
     let mut forged = der.clone();
-    forged[last] ^= 0x01;
-    let report = verify(&script(&forged), ScriptKind::PowerShell);
+    forged[at + 1 + usize::from(der[at + 1])] ^= 0x01;
+    let r = verify(&script(&forged), ScriptKind::PowerShell);
     let bad = SignatureStatus::BadSignature(BadSignature::SignatureInvalid);
     assert_eq!(
-        report.signing_state,
+        r.signing_state,
         ScriptSigningState::Invalid(ScriptInvalidReason::Signature(bad.clone())),
-        "{report:#?}"
+        "{r:#?}"
     );
-    assert_eq!(report.signature().unwrap().status, bad);
     assert_eq!(
-        report.signature().unwrap().signed_image_digest.as_deref(),
-        Some(&digest[..])
+        (
+            &r.signature().unwrap().status,
+            r.signature().unwrap().signed_image_digest.as_deref(),
+            r.signatures.primary
+        ),
+        (&bad, Some(&digest[..]), None)
     );
-    assert_eq!(report.signatures.primary, None);
-}
 
-#[test]
-fn a_broken_signature_keeps_the_text_identity() {
-    // The block's boundaries and the text are unchanged, but its DER is
-    // not a SignedData: the text still has its identity.
-    let signer = Signer::new();
+    // Broken DER keeps text identity.
     let data = sign_ps1(&signer, BODY, &[]);
     let good = verify(&data, ScriptKind::PowerShell);
     let mut broken = data.clone();
-    // The first base64 character encodes the outer SEQUENCE tag.
-    let at = find(&data, b"\r\n# M") + 4;
-    broken[at] = b'N';
-    let report = verify(&broken, ScriptKind::PowerShell);
+    broken[find(&data, b"\r\n# M") + 4] = b'N';
+    let r = verify(&broken, ScriptKind::PowerShell);
     assert!(
         matches!(
-            report.signing_state,
+            r.signing_state,
             ScriptSigningState::Invalid(ScriptInvalidReason::Signature(
                 SignatureStatus::Malformed(_)
             ))
         ),
-        "{report:#?}"
+        "{r:#?}"
     );
-    assert_eq!(report.block, good.block);
     assert!(good.normalised_hash.is_some());
-    assert_eq!(report.normalised_hash, good.normalised_hash);
-    assert_eq!(report.sip_digests, good.sip_digests);
-    assert_eq!(report.catalog_digests(), good.catalog_digests());
-}
-
-// ---------------------------------------------------------------------------
-// Malformed blocks: each case is a valid signed script with one change.
-
-fn signed_text() -> (Signer, String) {
-    let signer = Signer::new();
-    let data = sign_ps1(&signer, BODY, &[]);
-    (signer, String::from_utf8(data[3..].to_vec()).unwrap())
-}
-
-fn verify_text(text: &str) -> ScriptReport {
-    let mut data = b"\xef\xbb\xbf".to_vec();
-    data.extend_from_slice(text.as_bytes());
-    verify(&data, ScriptKind::PowerShell)
-}
-
-fn block_error(text: &str) -> Option<BlockError> {
-    match verify_text(text).signing_state {
-        ScriptSigningState::Invalid(ScriptInvalidReason::Block(e)) => Some(e),
-        _ => None,
-    }
+    assert_eq!(
+        (
+            r.block,
+            &r.normalised_hash,
+            &r.sip_digests,
+            r.catalog_digests()
+        ),
+        (
+            good.block,
+            &good.normalised_hash,
+            &good.sip_digests,
+            good.catalog_digests()
+        )
+    );
 }
 
 #[test]
-fn malformed_blocks_are_invalid() {
-    let (_, good) = signed_text();
+fn malformed_blocks_markers_and_undecodable_text() {
+    let (signer, good) = signed_text();
     assert_eq!(verify_text(&good).signing_state, ScriptSigningState::Valid);
     let first_data = good.find("\r\n# M").unwrap() + 2;
     let end = good.find(PS_END).unwrap();
-
-    // Truncated: the end line and the last data lines are gone.
-    assert_eq!(
-        block_error(&good[..first_data + 30]),
-        Some(BlockError::MissingEnd)
-    );
-    // Truncated mid-block, keeping whole lines.
-    assert_eq!(block_error(&good[..end]), Some(BlockError::MissingEnd));
-    // Two blocks.
-    let twice = format!("{good}{}", &good[good.find("\r\n# SIG").unwrap()..]);
-    assert_eq!(block_error(&twice), Some(BlockError::MultipleBlocks));
-    // Not at the end of the file.
-    assert_eq!(
-        block_error(&format!("{good}Write-Output 'after'\r\n")),
-        Some(BlockError::NotAtEnd)
-    );
-    // No line break after the end line.
-    assert_eq!(
-        block_error(good.strip_suffix("\r\n").unwrap()),
-        Some(BlockError::Unterminated)
-    );
-    // An end line with no begin line.
-    assert_eq!(
-        block_error(&good.replace(PS_BEGIN, "# SIG # Begin signature")),
-        Some(BlockError::MissingBegin)
-    );
-    // A data line that is not base64.
-    let bad_char = format!("{}*{}", &good[..first_data + 4], &good[first_data + 5..]);
-    assert_eq!(
-        block_error(&bad_char),
-        Some(BlockError::BadLine { line: 1 })
-    );
-    // A data line without its prefix.
-    let no_prefix = format!("{}{}", &good[..first_data], &good[first_data + 2..]);
-    assert_eq!(
-        block_error(&no_prefix),
-        Some(BlockError::BadLine { line: 1 })
-    );
-    // A data line ending in a bare LF.
     let nl = good[first_data..].find("\r\n").unwrap() + first_data;
-    let bare_lf = format!("{}{}", &good[..nl], &good[nl + 1..]);
-    assert_eq!(
-        block_error(&bare_lf),
-        Some(BlockError::BadLineEnding { line: 1 })
-    );
-    // A blank line inside the block.
-    let blank = format!("{}\r\n{}", &good[..first_data], &good[first_data..]);
-    assert_eq!(block_error(&blank), Some(BlockError::BadLine { line: 1 }));
-    // The begin line not preceded by CRLF.
     let begin = good.find(PS_BEGIN).unwrap();
-    let lf_before = format!("{}\n{}", &good[..begin - 2], &good[begin..]);
-    assert_eq!(block_error(&lf_before), Some(BlockError::NoLineBreakBefore));
-    let at_start = &good[begin..];
-    assert_eq!(block_error(at_start), Some(BlockError::NoLineBreakBefore));
-    // An empty block.
-    let empty = format!("{}\r\n{PS_BEGIN}\r\n{PS_END}\r\n", &good[..begin - 2]);
-    assert_eq!(block_error(&empty), Some(BlockError::Empty));
-    // Base64 whose length is not a multiple of four.
-    let short = format!("{}{}", &good[..first_data + 2], &good[first_data + 3..]);
-    assert_eq!(block_error(&short), Some(BlockError::Base64));
-    // Extra bytes after the SignedData.
-    let (signer, _) = signed_text();
-    let mut probe = BODY.as_bytes().to_vec();
-    probe.extend_from_slice(ps_block(&[0]).as_bytes());
+
+    let cases = [
+        (good[..first_data + 30].to_owned(), BlockError::MissingEnd),
+        (good[..end].to_owned(), BlockError::MissingEnd),
+        (
+            format!("{good}{}", &good[good.find("\r\n# SIG").unwrap()..]),
+            BlockError::MultipleBlocks,
+        ),
+        (
+            format!("{good}Write-Output 'after'\r\n"),
+            BlockError::NotAtEnd,
+        ),
+        (
+            good.strip_suffix("\r\n").unwrap().to_owned(),
+            BlockError::Unterminated,
+        ),
+        (
+            good.replace(PS_BEGIN, "# SIG # Begin signature"),
+            BlockError::MissingBegin,
+        ),
+        (
+            format!("{}*{}", &good[..first_data + 4], &good[first_data + 5..]),
+            BlockError::BadLine { line: 1 },
+        ),
+        (
+            format!("{}{}", &good[..first_data], &good[first_data + 2..]),
+            BlockError::BadLine { line: 1 },
+        ),
+        (
+            format!("{}{}", &good[..nl], &good[nl + 1..]),
+            BlockError::BadLineEnding { line: 1 },
+        ),
+        (
+            format!("{}\r\n{}", &good[..first_data], &good[first_data..]),
+            BlockError::BadLine { line: 1 },
+        ),
+        (
+            format!("{}\n{}", &good[..begin - 2], &good[begin..]),
+            BlockError::NoLineBreakBefore,
+        ),
+        (good[begin..].to_owned(), BlockError::NoLineBreakBefore),
+        (
+            format!("{}\r\n{PS_BEGIN}\r\n{PS_END}\r\n", &good[..begin - 2]),
+            BlockError::Empty,
+        ),
+        (
+            format!("{}{}", &good[..first_data + 2], &good[first_data + 3..]),
+            BlockError::Base64,
+        ),
+        // Exact markers misplaced/indented/inline/quoted.
+        (
+            good.replace(PS_BEGIN, &format!(" {PS_BEGIN}"))
+                .replace(PS_END, &format!(" {PS_END}")),
+            BlockError::NoLineBreakBefore,
+        ),
+        (
+            good.replace(PS_BEGIN, &format!("{PS_BEGIN} extra")),
+            BlockError::BadLineEnding { line: 0 },
+        ),
+        (
+            format!("Write-Output '{PS_BEGIN}'\r\n{good}"),
+            BlockError::MultipleBlocks,
+        ),
+        (
+            format!("Write-Output '{PS_END}'\r\n{good}"),
+            BlockError::MultipleBlocks,
+        ),
+    ];
+    for (text, want) in cases {
+        assert_eq!(block_error(&text), Some(want), "{want:?}");
+    }
+
+    // Trailing bytes after DER SignedData.
     let mut der = signer.signed_data(
-        &sip_digest(&probe, "ps1"),
+        &ps1_digest(BODY.as_bytes()),
         POWERSHELL_SIP,
         0x0001_0000,
         &[],
@@ -1453,332 +1308,194 @@ fn malformed_blocks_are_invalid() {
     );
     der.extend_from_slice(&[0, 0, 0]);
     let trailing = format!("{BODY}{}", ps_block(&der));
-    let mut data = BODY.as_bytes().to_vec();
-    let _ = &mut data;
     assert_eq!(
-        match verify(trailing.as_bytes(), ScriptKind::PowerShell).signing_state {
-            ScriptSigningState::Invalid(ScriptInvalidReason::Block(e)) => Some(e),
-            _ => None,
-        },
-        Some(BlockError::TrailingData)
+        verify(trailing.as_bytes(), ScriptKind::PowerShell).signing_state,
+        ScriptSigningState::Invalid(ScriptInvalidReason::Block(BlockError::TrailingData))
     );
-}
 
-#[test]
-fn marker_variants_are_never_blocks() {
-    // Case and spacing variants of the markers are not marker text, so the
-    // file is unsigned.
-    let (_, good) = signed_text();
+    // Case/spacing marker variants are unsigned.
     for variant in [
         good.replace(PS_BEGIN, "# sig # Begin signature block")
             .replace(PS_END, "# sig # End signature block"),
         good.replace(PS_BEGIN, "#  SIG # Begin signature block")
             .replace(PS_END, "#  SIG # End signature block"),
     ] {
-        let report = verify_text(&variant);
-        assert_eq!(
-            report.signing_state,
-            ScriptSigningState::Unsigned,
-            "{variant:?}"
-        );
-        assert!(report.signatures.signatures.is_empty());
+        let r = verify_text(&variant);
+        assert_eq!(r.signing_state, ScriptSigningState::Unsigned, "{variant:?}");
+        assert!(r.signatures.signatures.is_empty());
     }
-    // The exact marker text anywhere but as a whole block line makes the
-    // file invalid: another reader could take it for the block.
-    let indented = good
-        .replace(PS_BEGIN, &format!(" {PS_BEGIN}"))
-        .replace(PS_END, &format!(" {PS_END}"));
-    assert_eq!(block_error(&indented), Some(BlockError::NoLineBreakBefore));
-    let inline = good.replace(PS_BEGIN, &format!("{PS_BEGIN} extra"));
-    assert_eq!(
-        block_error(&inline),
-        Some(BlockError::BadLineEnding { line: 0 })
-    );
-    // So does the marker text in the script itself, even inside a string.
-    let quoted = format!("Write-Output '{PS_BEGIN}'\r\n{good}");
-    assert_eq!(block_error(&quoted), Some(BlockError::MultipleBlocks));
-    let quoted_end = format!("Write-Output '{PS_END}'\r\n{good}");
-    assert_eq!(block_error(&quoted_end), Some(BlockError::MultipleBlocks));
-}
 
-#[test]
-fn undecodable_text_with_a_block_is_never_valid() {
-    let (_, good) = signed_text();
-    let cases: Vec<(Vec<u8>, TextIssue)> = vec![
-        // Invalid UTF-8 after a UTF-8 BOM.
+    // Undecodable text with a block is never valid.
+    let u16le: Vec<u8> = good.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let u16be: Vec<u8> = good.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    for (data, issue) in [
         (
             [b"\xef\xbb\xbf\xff".as_slice(), good.as_bytes()].concat(),
             TextIssue::InvalidUtf8,
         ),
-        // A NUL without a BOM.
         (
             [b"\0".as_slice(), good.as_bytes()].concat(),
             TextIssue::NulWithoutBom,
         ),
-        // Non-ASCII without a BOM.
         (
             [b"\xc3\xa9".as_slice(), good.as_bytes()].concat(),
             TextIssue::NonAsciiWithoutBom,
         ),
-        // UTF-16 with an odd length.
         (
-            [
-                b"\xff\xfe".as_slice(),
-                &good
-                    .encode_utf16()
-                    .flat_map(u16::to_le_bytes)
-                    .collect::<Vec<_>>(),
-                b"\0".as_slice(),
-            ]
-            .concat(),
+            [b"\xff\xfe".as_slice(), &u16le, b"\0"].concat(),
             TextIssue::OddUtf16Length,
         ),
-        // An unpaired surrogate.
         (
-            [
-                b"\xff\xfe\x00\xd8".as_slice(),
-                &good
-                    .encode_utf16()
-                    .flat_map(u16::to_le_bytes)
-                    .collect::<Vec<_>>(),
-            ]
-            .concat(),
+            [b"\xff\xfe\x00\xd8".as_slice(), &u16le].concat(),
             TextIssue::UnpairedSurrogate,
         ),
-        // UTF-16BE PowerShell.
         (
-            [
-                b"\xfe\xff".as_slice(),
-                &good
-                    .encode_utf16()
-                    .flat_map(u16::to_be_bytes)
-                    .collect::<Vec<_>>(),
-            ]
-            .concat(),
+            [b"\xfe\xff".as_slice(), &u16be].concat(),
             TextIssue::Utf16BeNotSigned,
         ),
-    ];
-    for (data, issue) in cases {
-        let report = verify(&data, ScriptKind::PowerShell);
+    ] {
+        let r = verify(&data, ScriptKind::PowerShell);
         assert_eq!(
-            report.signing_state,
+            r.signing_state,
             ScriptSigningState::Invalid(ScriptInvalidReason::Text(issue)),
             "{issue:?}"
         );
-        assert!(report.sip_digests.is_none());
-        assert!(report.normalised_hash.is_none());
+        assert!(r.sip_digests.is_none() && r.normalised_hash.is_none());
     }
-    // UTF-32LE text has no block a UTF-16 reading can see; it is
-    // unsigned, and its text is never hashed.
+
     let utf32: Vec<u8> = [0xff, 0xfe, 0, 0]
         .into_iter()
         .chain(good.chars().flat_map(|c| u32::from(c).to_le_bytes()))
         .collect();
-    let report = verify(&utf32, ScriptKind::PowerShell);
-    assert_eq!(report.signing_state, ScriptSigningState::Unsigned);
-    assert_eq!(report.text_issue, Some(TextIssue::Utf32Bom));
-    assert!(report.sip_digests.is_none());
-    // Without a block, undecodable text is unsigned, with no digests.
-    let report = verify(b"\xc3\xa9\r\n", ScriptKind::PowerShell);
-    assert_eq!(report.signing_state, ScriptSigningState::Unsigned);
-    assert_eq!(report.text_issue, Some(TextIssue::NonAsciiWithoutBom));
-    assert!(report.sip_digests.is_none());
+    let r = verify(&utf32, ScriptKind::PowerShell);
+    assert_eq!(
+        (r.signing_state, r.text_issue, r.sip_digests.is_none()),
+        (
+            ScriptSigningState::Unsigned,
+            Some(TextIssue::Utf32Bom),
+            true
+        )
+    );
+    let r = verify(b"\xc3\xa9\r\n", ScriptKind::PowerShell);
+    assert_eq!(
+        (r.signing_state, r.text_issue, r.sip_digests.is_none()),
+        (
+            ScriptSigningState::Unsigned,
+            Some(TextIssue::NonAsciiWithoutBom),
+            true
+        )
+    );
+
+    // Unreadable blocks are invalid in both ScriptReport and Authenticode validity evaluation.
+    use palisade_fileid::authenticode::{
+        InvalidReason, RevocationSet, ValidityContext, ValidityPolicy, VerificationError,
+        evaluate_trust, evaluate_validity,
+    };
+    let (policy, rev, tsa) = (
+        ValidityPolicy::default(),
+        RevocationSet::default(),
+        TrustConfig::new(),
+    );
+    let ctx = ValidityContext {
+        now: 1_800_000_000,
+        clock_floor: None,
+        policy: &policy,
+        revocation: &rev,
+        tsa_trust: &tsa,
+        file_digests: &[],
+        version: None,
+    };
+    let mut reports: Vec<ScriptReport> = [
+        format!("{good}{good}"),
+        good.replace(PS_BEGIN, "# SIG # Begin"),
+        good.strip_suffix("\r\n").unwrap().to_owned(),
+        format!("{good}x\r\n"),
+    ]
+    .iter()
+    .map(|c| verify_text(c))
+    .collect();
+    reports.push(verify(
+        &[b"\xef\xbb\xbf\xff".as_slice(), good.as_bytes()].concat(),
+        ScriptKind::PowerShell,
+    ));
+    for r in reports {
+        assert!(
+            matches!(r.signing_state, ScriptSigningState::Invalid(_)),
+            "{:?}",
+            r.signing_state
+        );
+        assert_eq!(
+            r.signatures.signing_state,
+            SigningState::Invalid(InvalidReason::ScriptSignatureBlock)
+        );
+        let trust = evaluate_trust(&r.signatures, &TrustConfig::new(), None);
+        assert_eq!(
+            evaluate_validity(&r.signatures, &trust, &ctx).error,
+            VerificationError::MalformedSignature
+        );
+    }
 }
 
 #[test]
-fn unsigned_scripts() {
+fn unsigned_empty_extensions_limits_and_unsupported_formats() {
+    // Unsigned scripts & empty text identity.
     for kind in [
         ScriptKind::PowerShell,
         ScriptKind::VbScript,
         ScriptKind::JScript,
         ScriptKind::WindowsScriptFile,
     ] {
-        let report = verify(b"echo palisade\r\n", kind);
-        assert_eq!(report.signing_state, ScriptSigningState::Unsigned);
-        assert!(report.signatures.signatures.is_empty());
-        assert!(report.normalised_hash.is_some());
-        // A .wsf has no block position until it is signed.
+        let r = verify(b"echo palisade\r\n", kind);
+        assert_eq!(r.signing_state, ScriptSigningState::Unsigned);
+        assert!(r.signatures.signatures.is_empty() && r.normalised_hash.is_some());
         assert_eq!(
-            report.sip_digests.is_some(),
+            r.sip_digests.is_some(),
             kind != ScriptKind::WindowsScriptFile,
             "{kind:?}"
         );
     }
-    let empty = verify(b"", ScriptKind::PowerShell);
-    assert_eq!(empty.signing_state, ScriptSigningState::Unsigned);
-}
-
-#[test]
-fn encoded_scripts_are_unsigned_with_a_warning() {
-    // Even with something that looks like a block.
-    let data = fixture("vbs-utf8-crlf.vbs");
-    for kind in [ScriptKind::EncodedVbScript, ScriptKind::EncodedJScript] {
-        let report = verify(&data, kind);
-        assert_eq!(report.signing_state, ScriptSigningState::Unsigned);
-        assert_eq!(report.warnings, vec![ScriptWarning::UnsupportedEncoding]);
-        assert!(report.encoding.is_none());
-        assert!(report.sip_digests.is_none());
-        assert!(kind.is_encoded());
-    }
     assert_eq!(
-        ScriptKind::from_extension("VBE"),
-        Some(ScriptKind::EncodedVbScript)
-    );
-    // Over the size limit too, as from a file.
-    let tiny = ScriptOptions {
-        max_size: 1,
-        ..ScriptOptions::default()
-    };
-    let report = verify_script(b"ab", ScriptKind::EncodedVbScript, &tiny);
-    assert_eq!(report.signing_state, ScriptSigningState::Unsigned);
-    assert_eq!(report.warnings, vec![ScriptWarning::UnsupportedEncoding]);
-    assert_eq!(report.size, 2);
-}
-
-/// A script component with a `<signature>` block exactly as a `.wsf`
-/// carries one: the signed `.wsf` fixture's text, which verifies as a
-/// `.wsf`.
-fn signed_component() -> Vec<u8> {
-    let data = fixture("wsf-utf8-crlf.wsf");
-    assert_eq!(
-        verify(&data, ScriptKind::WindowsScriptFile).signing_state,
-        ScriptSigningState::Valid
-    );
-    data
-}
-
-#[test]
-fn script_components_are_unsigned_with_a_warning() {
-    let kind = ScriptKind::ScriptComponent;
-    assert!(!kind.signature_supported() && !kind.is_encoded());
-    // A signature block that would be valid in a `.wsf` is not read.
-    let wsf_signed = signed_component();
-    // A component with a `<component>` wrapper around the same block.
-    let text = String::from_utf8(wsf_signed.clone()).unwrap();
-    let wrapped = text
-        .replacen("<job id=\"t\">", "<component>\r\n<job id=\"t\">", 1)
-        .replacen("</job>", "</job>\r\n</component>", 1);
-    for data in [
-        wsf_signed.clone(),
-        wrapped.into_bytes(),
-        b"<component><script>x</script></component>\r\n".to_vec(),
-        Vec::new(),
-    ] {
-        let report = verify(&data, kind);
-        assert_eq!(report.signing_state, ScriptSigningState::Unsigned);
-        assert_eq!(report.warnings, vec![ScriptWarning::UnsupportedFormat]);
-        assert!(report.signatures.signatures.is_empty());
-        assert!(report.signatures.primary.is_none());
-        assert!(report.signature().is_none());
-        assert!(report.block.is_none());
-        assert!(report.encoding.is_none() && report.sip_digests.is_none());
-        assert_eq!(report.size, data.len() as u64);
-    }
-    // A block that does not parse is unsigned too, never "invalid but
-    // signed" or valid: nothing in a component is read.
-    let mut broken = wsf_signed.clone();
-    let mid = broken.len() / 2;
-    broken[mid] ^= 0x55;
-    assert_eq!(
-        verify(&broken, kind).signing_state,
+        verify(b"", ScriptKind::PowerShell).signing_state,
         ScriptSigningState::Unsigned
     );
-    // Over the size limit too.
-    let tiny = ScriptOptions {
-        max_size: 1,
-        ..ScriptOptions::default()
-    };
-    let report = verify_script(&wsf_signed, kind, &tiny);
-    assert_eq!(report.signing_state, ScriptSigningState::Unsigned);
-    assert_eq!(report.warnings, vec![ScriptWarning::UnsupportedFormat]);
-    // Never trusted, under any anchor policy, even when the same signed
-    // text from a signer the anchors trust is trusted in its own format.
-    let signer = Signer::new();
-    let signed = sign_ps1(&signer, BODY, &[]);
-    let anchored = signer.trust();
-    let anchors = ScriptTrustAnchors {
-        policy: &anchored,
-        os_root_store: Some(&anchored),
-    };
-    let as_ps1 = evaluate_script_trust(
-        &verify(&signed, ScriptKind::PowerShell),
-        &anchors,
-        ScriptAnchorPolicy::Either,
-    );
-    assert!(as_ps1.anchor.is_some());
-    for policy in [
-        ScriptAnchorPolicy::OsRootStore,
-        ScriptAnchorPolicy::PolicyAnchors,
-        ScriptAnchorPolicy::Either,
+
+    for kind in [
+        ScriptKind::PowerShell,
+        ScriptKind::VbScript,
+        ScriptKind::JScript,
     ] {
-        for data in [&signed, &wsf_signed] {
-            let trust = evaluate_script_trust(&verify(data, kind), &anchors, policy);
-            assert_eq!(trust.anchor, None, "{policy:?}");
-            assert_eq!(trust.trust.primary, None);
-            assert!(trust.signed_metadata.is_none() && trust.publisher_product.is_none());
+        for data in [&b""[..], b"\xef\xbb\xbf", b"\xff\xfe"] {
+            let r = verify(data, kind);
+            assert_eq!(r.signing_state, ScriptSigningState::Unsigned);
+            assert!(
+                r.empty_text && r.normalised_hash.is_none(),
+                "{kind:?} {data:?}"
+            );
+            assert_eq!(
+                r.catalog_digests(),
+                palisade_fileid::catalog::FileDigests::default()
+            );
         }
+        let r = verify(b"x", kind);
+        assert!(!r.empty_text && r.normalised_hash.is_some());
     }
-}
-
-#[test]
-fn script_component_files_are_not_read() {
-    let dir = std::env::temp_dir().join(format!("palisade-wsc-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir(&dir).unwrap();
-    let path = dir.join("component.wsc");
-    let data = signed_component();
-    std::fs::write(&path, &data).unwrap();
-    assert_eq!(
-        ScriptKind::from_path(&path),
-        Some(ScriptKind::ScriptComponent)
-    );
-    for max_size in [1, DEFAULT_MAX_SCRIPT_SIZE] {
-        let options = ScriptOptions {
-            max_size,
-            ..ScriptOptions::default()
-        };
-        let report = verify_script_file(&path, ScriptKind::ScriptComponent, &options).unwrap();
-        assert_eq!(report.signing_state, ScriptSigningState::Unsigned);
-        assert_eq!(report.warnings, vec![ScriptWarning::UnsupportedFormat]);
-        assert!(report.signatures.primary.is_none());
-        assert_eq!(report.size, data.len() as u64);
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn size_limit() {
-    let data = fixture("ps1-utf8-crlf.ps1");
-    let small = ScriptOptions {
-        max_size: data.len() as u64 - 1,
-        ..ScriptOptions::default()
-    };
-    let report = verify_script(&data, ScriptKind::PowerShell, &small);
-    assert_eq!(
-        report.signing_state,
-        ScriptSigningState::TooLargeForSignatureCheck {
-            size: data.len() as u64,
-            limit: data.len() as u64 - 1
-        }
-    );
-    assert!(report.signatures.signatures.is_empty());
-    assert_eq!(ScriptOptions::default().max_size, DEFAULT_MAX_SCRIPT_SIZE);
-    assert_eq!(DEFAULT_MAX_SCRIPT_SIZE, 32 * 1024 * 1024);
-
-    // From a file: not read when over the limit, and read when within it.
-    let path = Path::new(FIXTURES).join("ps1-utf8-crlf.ps1");
-    let report = verify_script_file(&path, ScriptKind::PowerShell, &small).unwrap();
-    assert!(matches!(
-        report.signing_state,
-        ScriptSigningState::TooLargeForSignatureCheck { .. }
+    let signer = Signer::new();
+    let only_block = ps_block(&signer.signed_data(
+        &sip_digest(ps_block(&[0]).as_bytes(), "ps1"),
+        POWERSHELL_SIP,
+        0x0001_0000,
+        &[],
+        None,
     ));
-    let report =
-        verify_script_file(&path, ScriptKind::PowerShell, &ScriptOptions::default()).unwrap();
-    assert_eq!(report.signing_state, ScriptSigningState::Valid);
-}
+    let r = verify(only_block.as_bytes(), ScriptKind::PowerShell);
+    assert_eq!(r.signing_state, ScriptSigningState::Valid, "{r:#?}");
+    assert!(
+        r.empty_text
+            && r.normalised_hash.is_none()
+            && r.catalog_digests() == palisade_fileid::catalog::FileDigests::default()
+    );
 
-#[test]
-fn extensions() {
+    // Extensions table.
     for (ext, kind) in [
         ("ps1", ScriptKind::PowerShell),
         ("PSM1", ScriptKind::PowerShell),
@@ -1790,103 +1507,202 @@ fn extensions() {
         ("vbs", ScriptKind::VbScript),
         ("js", ScriptKind::JScript),
         ("wsf", ScriptKind::WindowsScriptFile),
+        ("VBE", ScriptKind::EncodedVbScript),
         ("jse", ScriptKind::EncodedJScript),
         ("wsc", ScriptKind::ScriptComponent),
         ("SCT", ScriptKind::ScriptComponent),
     ] {
         assert_eq!(ScriptKind::from_extension(ext), Some(kind), "{ext}");
     }
-    assert_eq!(ScriptKind::from_extension("exe"), None);
-    assert_eq!(ScriptKind::from_path(Path::new("noext")), None);
-}
+    assert_eq!(
+        (
+            ScriptKind::from_extension("exe"),
+            ScriptKind::from_path(Path::new("noext"))
+        ),
+        (None, None)
+    );
 
-#[test]
-fn unreadable_blocks_are_invalid_in_both_states() {
-    // A block that cannot be read must not leave the signature report
-    // "unsigned": validity evaluation must call it malformed.
-    use palisade_fileid::authenticode::{
-        InvalidReason, RevocationSet, ValidityContext, ValidityPolicy, VerificationError,
-        evaluate_trust, evaluate_validity,
+    // Size limit (bytes + file).
+    let ps_data = fixture("ps1-utf8-crlf.ps1");
+    let small = ScriptOptions {
+        max_size: ps_data.len() as u64 - 1,
+        ..ScriptOptions::default()
     };
-    let policy = ValidityPolicy::default();
-    let revocation = RevocationSet::default();
-    let tsa = TrustConfig::new();
-    let ctx = ValidityContext {
-        now: 1_800_000_000,
-        clock_floor: None,
-        policy: &policy,
-        revocation: &revocation,
-        tsa_trust: &tsa,
-        file_digests: &[],
-        version: None,
-    };
-    let (_, good) = signed_text();
-    let cases = [
-        format!("{good}{good}"),
-        good.replace(PS_BEGIN, "# SIG # Begin"),
-        good.strip_suffix("\r\n").unwrap().to_owned(),
-        format!("{good}x\r\n"),
-    ];
-    let mut bad_text = b"\xef\xbb\xbf\xff".to_vec();
-    bad_text.extend_from_slice(good.as_bytes());
-    let mut reports: Vec<ScriptReport> = cases.iter().map(|c| verify_text(c)).collect();
-    reports.push(verify(&bad_text, ScriptKind::PowerShell));
-    for report in reports {
-        assert!(
-            matches!(report.signing_state, ScriptSigningState::Invalid(_)),
-            "{:?}",
-            report.signing_state
-        );
+    let r = verify_script(&ps_data, ScriptKind::PowerShell, &small);
+    assert_eq!(
+        r.signing_state,
+        ScriptSigningState::TooLargeForSignatureCheck {
+            size: ps_data.len() as u64,
+            limit: ps_data.len() as u64 - 1
+        }
+    );
+    assert!(r.signatures.signatures.is_empty());
+    assert_eq!(
+        (ScriptOptions::default().max_size, DEFAULT_MAX_SCRIPT_SIZE),
+        (DEFAULT_MAX_SCRIPT_SIZE, 32 * 1024 * 1024)
+    );
+    let ps_path = Path::new(FIXTURES).join("ps1-utf8-crlf.ps1");
+    assert!(matches!(
+        verify_script_file(&ps_path, ScriptKind::PowerShell, &small)
+            .unwrap()
+            .signing_state,
+        ScriptSigningState::TooLargeForSignatureCheck { .. }
+    ));
+    assert_eq!(
+        verify_script_file(&ps_path, ScriptKind::PowerShell, &ScriptOptions::default())
+            .unwrap()
+            .signing_state,
+        ScriptSigningState::Valid
+    );
+
+    // Encoded scripts (bytes + file, even over size limit).
+    let vbs_data = fixture("vbs-utf8-crlf.vbs");
+    for kind in [ScriptKind::EncodedVbScript, ScriptKind::EncodedJScript] {
+        let r = verify(&vbs_data, kind);
         assert_eq!(
-            report.signatures.signing_state,
-            SigningState::Invalid(InvalidReason::ScriptSignatureBlock)
+            (r.signing_state, r.warnings),
+            (
+                ScriptSigningState::Unsigned,
+                vec![ScriptWarning::UnsupportedEncoding]
+            )
         );
-        let trust = evaluate_trust(&report.signatures, &TrustConfig::new(), None);
-        let validity = evaluate_validity(&report.signatures, &trust, &ctx);
-        assert_eq!(validity.error, VerificationError::MalformedSignature);
+        assert!(r.encoding.is_none() && r.sip_digests.is_none() && kind.is_encoded());
     }
-}
+    let tiny = ScriptOptions {
+        max_size: 1,
+        ..ScriptOptions::default()
+    };
+    let r = verify_script(b"ab", ScriptKind::EncodedVbScript, &tiny);
+    assert_eq!(
+        (r.signing_state, r.warnings, r.size),
+        (
+            ScriptSigningState::Unsigned,
+            vec![ScriptWarning::UnsupportedEncoding],
+            2
+        )
+    );
+    let vbs_path = Path::new(FIXTURES).join("vbs-utf8-crlf.vbs");
+    let r = verify_script_file(&vbs_path, ScriptKind::EncodedVbScript, &tiny).unwrap();
+    assert_eq!(
+        (r.signing_state, r.warnings, r.size),
+        (
+            ScriptSigningState::Unsigned,
+            vec![ScriptWarning::UnsupportedEncoding],
+            std::fs::metadata(&vbs_path).unwrap().len()
+        )
+    );
 
-#[test]
-fn empty_text_has_no_identity() {
-    for kind in [
-        ScriptKind::PowerShell,
-        ScriptKind::VbScript,
-        ScriptKind::JScript,
+    // Script components (.wsc/.sct): unsigned with UnsupportedFormat, never read or trusted.
+    let wsf_signed = fixture("wsf-utf8-crlf.wsf");
+    assert_eq!(
+        verify(&wsf_signed, ScriptKind::WindowsScriptFile).signing_state,
+        ScriptSigningState::Valid
+    );
+    let kind = ScriptKind::ScriptComponent;
+    assert!(!kind.signature_supported() && !kind.is_encoded());
+    let wrapped = String::from_utf8(wsf_signed.clone())
+        .unwrap()
+        .replacen("<job id=\"t\">", "<component>\r\n<job id=\"t\">", 1)
+        .replacen("</job>", "</job>\r\n</component>", 1);
+    let mut broken = wsf_signed.clone();
+    let mid = broken.len() / 2;
+    broken[mid] ^= 0x55;
+    for data in [
+        wsf_signed.clone(),
+        wrapped.into_bytes(),
+        b"<component><script>x</script></component>\r\n".to_vec(),
+        Vec::new(),
+        broken,
     ] {
-        for data in [&b""[..], b"\xef\xbb\xbf", b"\xff\xfe"] {
-            let report = verify(data, kind);
-            assert_eq!(report.signing_state, ScriptSigningState::Unsigned);
-            assert!(report.empty_text, "{kind:?} {data:?}");
-            assert!(report.normalised_hash.is_none());
-            assert_eq!(
-                report.catalog_digests(),
-                palisade_fileid::catalog::FileDigests::default()
+        let r = verify(&data, kind);
+        assert_eq!(
+            (&r.signing_state, &r.warnings, r.size),
+            (
+                &ScriptSigningState::Unsigned,
+                &vec![ScriptWarning::UnsupportedFormat],
+                data.len() as u64
+            )
+        );
+        assert!(
+            r.signatures.signatures.is_empty()
+                && r.signatures.primary.is_none()
+                && r.signature().is_none()
+                && r.block.is_none()
+                && r.encoding.is_none()
+                && r.sip_digests.is_none()
+        );
+    }
+    let r = verify_script(&wsf_signed, kind, &tiny);
+    assert_eq!(
+        (r.signing_state, r.warnings),
+        (
+            ScriptSigningState::Unsigned,
+            vec![ScriptWarning::UnsupportedFormat]
+        )
+    );
+
+    let signed = sign_ps1(&signer, BODY, &[]);
+    let anchored = signer.trust();
+    let anchors = ScriptTrustAnchors {
+        policy: &anchored,
+        os_root_store: Some(&anchored),
+    };
+    assert!(
+        evaluate_script_trust(
+            &verify(&signed, ScriptKind::PowerShell),
+            &anchors,
+            ScriptAnchorPolicy::Either
+        )
+        .anchor
+        .is_some()
+    );
+    for policy in [
+        ScriptAnchorPolicy::OsRootStore,
+        ScriptAnchorPolicy::PolicyAnchors,
+        ScriptAnchorPolicy::Either,
+    ] {
+        for data in [&signed, &wsf_signed] {
+            let t = evaluate_script_trust(&verify(data, kind), &anchors, policy);
+            assert!(
+                t.anchor.is_none()
+                    && t.trust.primary.is_none()
+                    && t.signed_metadata.is_none()
+                    && t.publisher_product.is_none(),
+                "{policy:?}"
             );
         }
-        let report = verify(b"x", kind);
-        assert!(!report.empty_text);
-        assert!(report.normalised_hash.is_some());
     }
-    // A file holding only a signature block: the signature is checked, but
-    // the (empty) text has no identity.
-    let signer = Signer::new();
-    let probe = ps_block(&[0]);
-    let digest = sip_digest(probe.as_bytes(), "ps1");
-    let der = signer.signed_data(&digest, POWERSHELL_SIP, 0x0001_0000, &[], None);
-    let only_block = ps_block(&der);
-    let report = verify(only_block.as_bytes(), ScriptKind::PowerShell);
+
+    let dir = std::env::temp_dir().join(format!("palisade-wsc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("component.wsc");
+    std::fs::write(&path, &wsf_signed).unwrap();
     assert_eq!(
-        report.signing_state,
-        ScriptSigningState::Valid,
-        "{report:#?}"
+        ScriptKind::from_path(&path),
+        Some(ScriptKind::ScriptComponent)
     );
-    assert!(report.empty_text);
-    assert!(report.normalised_hash.is_none());
-    assert_eq!(
-        report.catalog_digests(),
-        palisade_fileid::catalog::FileDigests::default()
-    );
+    for max_size in [1, DEFAULT_MAX_SCRIPT_SIZE] {
+        let r = verify_script_file(
+            &path,
+            kind,
+            &ScriptOptions {
+                max_size,
+                ..ScriptOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (r.signing_state, r.warnings, r.signatures.primary, r.size),
+            (
+                ScriptSigningState::Unsigned,
+                vec![ScriptWarning::UnsupportedFormat],
+                None,
+                wsf_signed.len() as u64
+            )
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -1895,11 +1711,13 @@ fn verify_script_file_refuses_non_files_without_blocking() {
     let dir = std::env::temp_dir().join(format!("palisade-script-fifo-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let fifo = dir.join("pipe.ps1");
-    let status = std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
     let (tx, rx) = std::sync::mpsc::channel();
     let path = fifo.clone();
     std::thread::spawn(move || {
@@ -1914,50 +1732,26 @@ fn verify_script_file_refuses_non_files_without_blocking() {
         .expect("verify_script_file blocked on a FIFO");
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     let _ = std::fs::remove_dir_all(&dir);
-    // A directory and a device are refused too.
     for path in [Path::new(FIXTURES), Path::new("/dev/zero")] {
-        let err = verify_script_file(path, ScriptKind::PowerShell, &ScriptOptions::default())
-            .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{path:?}");
+        assert_eq!(
+            verify_script_file(path, ScriptKind::PowerShell, &ScriptOptions::default())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput,
+            "{path:?}"
+        );
     }
 }
 
 #[test]
-fn encoded_script_files_are_not_read() {
-    let path = Path::new(FIXTURES).join("vbs-utf8-crlf.vbs");
-    let tiny = ScriptOptions {
-        max_size: 1,
-        ..ScriptOptions::default()
-    };
-    // Even over the size limit: it is not read, so it is unsigned.
-    let report = verify_script_file(&path, ScriptKind::EncodedVbScript, &tiny).unwrap();
-    assert_eq!(report.signing_state, ScriptSigningState::Unsigned);
-    assert_eq!(report.warnings, vec![ScriptWarning::UnsupportedEncoding]);
-    assert_eq!(report.size, std::fs::metadata(&path).unwrap().len());
-}
-
-// ---------------------------------------------------------------------------
-// Trust.
-
-#[test]
-fn trust_anchor_policy() {
+fn trust_policies_blank_products_and_tampering() {
+    use ScriptAnchorPolicy::{Either, OsRootStore, PolicyAnchors};
+    use ScriptAnchorSource as S;
     let signer = Signer::new();
     let data = sign_ps1(&signer, BODY, &[metadata_attr(4, &utf8("Palisade Tools"))]);
     let report = verify(&data, ScriptKind::PowerShell);
-    let anchored = signer.trust();
-    let empty = TrustConfig::new();
-    let eval = |policy_set: &TrustConfig, os: Option<&TrustConfig>, policy| {
-        evaluate_script_trust(
-            &report,
-            &ScriptTrustAnchors {
-                policy: policy_set,
-                os_root_store: os,
-            },
-            policy,
-        )
-    };
-    use ScriptAnchorPolicy::{Either, OsRootStore, PolicyAnchors};
-    use ScriptAnchorSource as S;
+    let (anchored, empty) = (signer.trust(), TrustConfig::new());
+
     for (policy_set, os, policy, expected) in [
         (&anchored, None, PolicyAnchors, Some(S::PolicyAnchors)),
         (&anchored, None, OsRootStore, None),
@@ -1968,11 +1762,26 @@ fn trust_anchor_policy() {
         (&anchored, Some(&anchored), Either, Some(S::PolicyAnchors)),
         (&empty, Some(&empty), Either, None),
     ] {
-        let trust = eval(policy_set, os, policy);
-        assert_eq!(trust.anchor, expected, "{policy:?}");
-        assert_eq!(trust.policy, policy);
-        assert_eq!(trust.signed_metadata.is_some(), expected.is_some());
-        assert_eq!(trust.publisher_product.is_some(), expected.is_some());
+        let trust = evaluate_script_trust(
+            &report,
+            &ScriptTrustAnchors {
+                policy: policy_set,
+                os_root_store: os,
+            },
+            policy,
+        );
+        assert_eq!(
+            (trust.anchor, trust.policy),
+            (expected, policy),
+            "{policy:?}"
+        );
+        assert_eq!(
+            (
+                trust.signed_metadata.is_some(),
+                trust.publisher_product.is_some()
+            ),
+            (expected.is_some(), expected.is_some())
+        );
         if expected.is_none() {
             assert_eq!(trust.trust.primary, None);
             assert!(
@@ -1985,53 +1794,39 @@ fn trust_anchor_policy() {
         }
     }
     assert_eq!(ScriptAnchorPolicy::default(), Either);
-}
 
-#[test]
-fn blank_products_make_no_publisher_product() {
-    let signer = Signer::new();
-    let policy = signer.trust();
+    // Blank / control-char products never become publisher_product.
     for product in ["", "   ", "Tools\u{7}", "Tools\nOther"] {
-        let data = sign_ps1(&signer, BODY, &[metadata_attr(4, &utf8(product))]);
-        let report = verify(&data, ScriptKind::PowerShell);
-        assert_eq!(report.signing_state, ScriptSigningState::Valid);
-        let trust = evaluate_script_trust(
-            &report,
+        let r = verify(
+            &sign_ps1(&signer, BODY, &[metadata_attr(4, &utf8(product))]),
+            ScriptKind::PowerShell,
+        );
+        assert_eq!(r.signing_state, ScriptSigningState::Valid);
+        let t = evaluate_script_trust(
+            &r,
             &ScriptTrustAnchors {
-                policy: &policy,
+                policy: &anchored,
                 os_root_store: None,
             },
-            ScriptAnchorPolicy::PolicyAnchors,
+            PolicyAnchors,
         );
-        assert!(trust.anchor.is_some());
-        // The metadata is reported as signed, but never as an identity.
-        assert_eq!(
-            trust.signed_metadata.unwrap().product.as_deref(),
-            Some(product)
+        assert!(
+            t.anchor.is_some() && t.publisher_product.is_none(),
+            "{product:?}"
         );
-        assert_eq!(trust.publisher_product, None, "{product:?}");
+        assert_eq!(t.signed_metadata.unwrap().product.as_deref(), Some(product));
     }
-}
 
-#[test]
-fn a_changed_script_is_never_trusted() {
-    let signer = Signer::new();
-    let data = sign_ps1(&signer, BODY, &[metadata_attr(4, &utf8("Palisade Tools"))]);
+    // Tampered script is never trusted, even with tolerate_digest_mismatch.
+    let anchors = ScriptTrustAnchors {
+        policy: &anchored,
+        os_root_store: Some(&anchored),
+    };
     let changed = verify(&tamper_text(&data), ScriptKind::PowerShell);
     assert_eq!(changed.signing_state, ScriptSigningState::DigestMismatch);
-    let policy = signer.trust();
-    let trust = evaluate_script_trust(
-        &changed,
-        &ScriptTrustAnchors {
-            policy: &policy,
-            os_root_store: Some(&policy),
-        },
-        ScriptAnchorPolicy::Either,
-    );
-    assert_eq!(trust.anchor, None);
-    assert_eq!(trust.signed_metadata, None);
-    // Even with the tolerate knob, which exposes signer attributes as
-    // untrusted.
+    let t = evaluate_script_trust(&changed, &anchors, Either);
+    assert_eq!((t.anchor, t.signed_metadata), (None, None));
+
     let tolerant = ScriptOptions {
         verify: palisade_fileid::authenticode::VerifyOptions {
             tolerate_digest_mismatch: true,
@@ -2039,53 +1834,22 @@ fn a_changed_script_is_never_trusted() {
         ..ScriptOptions::default()
     };
     let changed = verify_script(&tamper_text(&data), ScriptKind::PowerShell, &tolerant);
-    assert!(changed.signature().unwrap().untrusted_signer_attrs);
-    assert_eq!(changed.signing_state, ScriptSigningState::DigestMismatch);
+    assert!(
+        changed.signature().unwrap().untrusted_signer_attrs
+            && changed.signing_state == ScriptSigningState::DigestMismatch
+    );
     assert_eq!(
         changed.signatures.warnings,
         vec![
             palisade_fileid::authenticode::ReportWarning::DigestMismatchTolerated { signature: 0 }
         ]
     );
-    let trust = evaluate_script_trust(
-        &changed,
-        &ScriptTrustAnchors {
-            policy: &policy,
-            os_root_store: Some(&policy),
-        },
-        ScriptAnchorPolicy::Either,
+    assert_eq!(
+        evaluate_script_trust(&changed, &anchors, Either).anchor,
+        None
     );
-    assert_eq!(trust.anchor, None);
 }
 
-fn tamper_text(data: &[u8]) -> Vec<u8> {
-    let mut out = data.to_vec();
-    let at = find(data, b"palisade");
-    out[at] = b'P';
-    out
-}
-
-#[test]
-fn signature_digest_algorithm_is_recorded() {
-    let report = verify(&fixture("js-utf8-crlf.js"), ScriptKind::JScript);
-    let sig = report.signature().unwrap();
-    assert_eq!(sig.digest_alg, Some(DigestAlgorithm::Sha256));
-    assert_eq!(sig.signer_digest_alg, Some(DigestAlgorithm::Sha256));
-    assert!(!sig.os_ci_compatible(), "an ECDSA signer");
-}
-
-// ---------------------------------------------------------------------------
-// The OS, as a differential check (Windows only).
-
-/// On Windows, the OS's own verdict on every fixture (the OS-signed ones
-/// too) and on a copy with one character changed: whenever this crate says
-/// a script is validly signed the OS must say the signature itself is sound
-/// (valid, or valid but its root not trusted), whenever this crate says
-/// the digest does not match the OS must say so too, and the non-ASCII
-/// UTF-8 script host text this crate calls undecodable the OS must reject
-/// with a hash mismatch. No other status counts as agreement. Trust is not
-/// compared: the fixtures' roots are in no store. Every disagreement is
-/// collected and reported, not only the first.
 #[cfg(windows)]
 #[test]
 fn os_trust_verification_agrees() {
@@ -2094,31 +1858,23 @@ fn os_trust_verification_agrees() {
     let mut cases = Vec::new();
     for name in fixture_names().into_iter().chain(os_fixture_names()) {
         let data = fixture(&name);
-        let original = dir.join(&name);
-        std::fs::write(&original, &data).unwrap();
-        let tampered = dir.join(format!("tampered-{name}"));
-        std::fs::write(&tampered, tamper(&data)).unwrap();
-        cases.push((original, verify(&data, kind_of(&name)).signing_state));
-        cases.push((
-            tampered,
-            verify(&tamper(&data), kind_of(&name)).signing_state,
-        ));
+        let (orig, tamp) = (dir.join(&name), dir.join(format!("tampered-{name}")));
+        std::fs::write(&orig, &data).unwrap();
+        std::fs::write(&tamp, tamper(&data)).unwrap();
+        cases.push((orig, verify(&data, kind_of(&name)).signing_state));
+        cases.push((tamp, verify(&tamper(&data), kind_of(&name)).signing_state));
     }
     let list = dir.join("paths.txt");
-    let paths: Vec<String> = cases.iter().map(|(p, _)| p.display().to_string()).collect();
-    std::fs::write(&list, paths.join("\r\n")).unwrap();
-    // `Stop` turns any per-file error into a failing exit with a message,
-    // instead of a silently missing status line. Each line is the status
-    // and the OS's own result code for it, from the signature's status
-    // message.
-    let script = "$ErrorActionPreference = 'Stop'; \
-                  Get-Content -Encoding UTF8 -LiteralPath $env:PALISADE_SCRIPT_LIST | \
-                  ForEach-Object { $s = Get-AuthenticodeSignature -LiteralPath $_; \
-                  $s.Status.ToString() + '|' + ($s.StatusMessage -replace '\\s+', ' ') }";
-    // A test run started from PowerShell 7 (the CI default shell) passes its
-    // module path on, and Windows PowerShell then fails to load its own
-    // built-in security module, which provides `Get-AuthenticodeSignature`.
-    // Let it use its default path.
+    std::fs::write(
+        &list,
+        cases
+            .iter()
+            .map(|(p, _)| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\r\n"),
+    )
+    .unwrap();
+    let script = "$ErrorActionPreference = 'Stop'; Get-Content -Encoding UTF8 -LiteralPath $env:PALISADE_SCRIPT_LIST | ForEach-Object { $s = Get-AuthenticodeSignature -LiteralPath $_; $s.Status.ToString() + '|' + ($s.StatusMessage -replace '\\s+', ' ') }";
     let out = std::process::Command::new("powershell.exe")
         .env("PALISADE_SCRIPT_LIST", &list)
         .env_remove("PSModulePath")
@@ -2133,8 +1889,8 @@ fn os_trust_verification_agrees() {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(|l| {
-            let (status, message) = l.split_once('|').unwrap_or((l, ""));
-            (status.to_owned(), message.trim().to_owned())
+            let (s, m) = l.split_once('|').unwrap_or((l, ""));
+            (s.to_owned(), m.trim().to_owned())
         })
         .collect();
     assert_eq!(
@@ -2142,24 +1898,28 @@ fn os_trust_verification_agrees() {
         cases.len(),
         "statuses {statuses:?}; stderr {stderr}"
     );
+    let untrusted = |m: &str| {
+        [
+            "terminated in a root certificate which is not trusted",
+            "could not be built to a trusted root authority",
+        ]
+        .iter()
+        .any(|p| m.contains(p))
+    };
     let mut disagreements = Vec::new();
-    for ((path, ours), (os, message)) in cases.iter().zip(&statuses) {
+    for ((path, ours), (os, msg)) in cases.iter().zip(&statuses) {
         let name = path.file_name().unwrap().to_string_lossy();
         let agrees = match ours {
-            // A sound signature whose root is in no store: the OS reports
-            // it valid, or unknown with the untrusted-root message.
-            ScriptSigningState::Valid => {
-                os == "Valid" || (os == "UnknownError" && untrusted_root(message))
-            }
+            ScriptSigningState::Valid => os == "Valid" || (os == "UnknownError" && untrusted(msg)),
             ScriptSigningState::DigestMismatch
             | ScriptSigningState::Invalid(ScriptInvalidReason::Text(TextIssue::NonAsciiUtf8)) => {
                 os == "HashMismatch"
             }
             _ => false,
         };
-        eprintln!("{name}: ours {ours:?}, OS {os} ({message})");
+        eprintln!("{name}: ours {ours:?}, OS {os} ({msg})");
         if !agrees {
-            disagreements.push(format!("{name}: ours {ours:?}, OS {os} ({message})"));
+            disagreements.push(format!("{name}: ours {ours:?}, OS {os} ({msg})"));
         }
     }
     assert!(
@@ -2171,25 +1931,12 @@ fn os_trust_verification_agrees() {
     );
 }
 
-/// Whether an OS status message is the one for a chain that ends in a root
-/// no store trusts, and nothing else.
-#[cfg(windows)]
-fn untrusted_root(message: &str) -> bool {
-    [
-        "terminated in a root certificate which is not trusted",
-        "could not be built to a trusted root authority",
-    ]
-    .iter()
-    .any(|m| message.contains(m))
-}
-
 // ---------------------------------------------------------------------------
-// Properties.
+// Properties & fuzz seeds.
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
-    /// No input panics, and only a script whose block verifies is valid.
     #[test]
     fn arbitrary_input_is_never_valid(data in proptest::collection::vec(any::<u8>(), 0..512)) {
         for kind in [ScriptKind::PowerShell, ScriptKind::VbScript, ScriptKind::WindowsScriptFile] {
@@ -2200,9 +1947,6 @@ proptest! {
         }
     }
 
-    /// Any one-byte change to a signed script, outside the base64 data
-    /// (the text, the marker lines, the comment prefixes and every line
-    /// break), leaves it anything but validly signed.
     #[test]
     fn one_byte_changes_are_never_valid(index in 0_usize..4096, byte in any::<u8>()) {
         let (data, _, outside) = &*PS_FIXTURE_BYTES;
@@ -2210,20 +1954,11 @@ proptest! {
         prop_assume!(data[at] != byte);
         let mut changed = data.clone();
         changed[at] = byte;
-        let report = verify(&changed, ScriptKind::PowerShell);
-        prop_assert_ne!(report.signing_state, ScriptSigningState::Valid);
+        prop_assert_ne!(verify(&changed, ScriptKind::PowerShell).signing_state, ScriptSigningState::Valid);
     }
 
-    /// Any one-byte change to the base64 data leaves the script either not
-    /// validly signed, or validly signed but untrusted, or exactly as
-    /// trusted as before with the same signer, digest and attributes: a
-    /// change to a certificate the chain does not use (the embedded root,
-    /// when the policy holds it) changes nothing that is relied on.
     #[test]
-    fn one_byte_changes_to_the_signature_are_never_trusted_differently(
-        index in 0_usize..4096,
-        byte in any::<u8>(),
-    ) {
+    fn one_byte_changes_to_the_signature_are_never_trusted_differently(index in 0_usize..4096, byte in any::<u8>()) {
         let (data, inside, _) = &*PS_FIXTURE_BYTES;
         let at = inside[index % inside.len()];
         prop_assume!(data[at] != byte);
@@ -2232,53 +1967,43 @@ proptest! {
         let report = verify(&changed, ScriptKind::PowerShell);
         let mut config = TrustConfig::new();
         config.add_anchor("fixture root", &fixture("ca.der")).unwrap();
-        let anchors = ScriptTrustAnchors { policy: &config, os_root_store: None };
-        let trust = evaluate_script_trust(&report, &anchors, ScriptAnchorPolicy::PolicyAnchors);
+        let trust = evaluate_script_trust(&report, &ScriptTrustAnchors { policy: &config, os_root_store: None }, ScriptAnchorPolicy::PolicyAnchors);
         if trust.anchor.is_some() {
             let original = verify(data, ScriptKind::PowerShell);
-            let before = original.signature().unwrap();
-            let after = report.signature().unwrap();
+            let (before, after) = (original.signature().unwrap(), report.signature().unwrap());
             prop_assert_eq!(&before.signed_image_digest, &after.signed_image_digest);
             prop_assert_eq!(&before.signature_value, &after.signature_value);
-            let signer = |s: &palisade_fileid::authenticode::SignatureInfo| {
-                s.signer.as_ref().map(|a| s.certs_in_blob[a.signer_cert].clone())
-            };
+            let signer = |s: &palisade_fileid::authenticode::SignatureInfo| s.signer.as_ref().map(|a| s.certs_in_blob[a.signer_cert].clone());
             prop_assert_eq!(signer(before), signer(after));
         }
     }
 
-    /// Truncating a signed script anywhere never leaves it valid.
     #[test]
     fn truncation_is_never_valid(cut in 0_usize..4096) {
         let data = fixture("wsf-utf16le-crlf.wsf");
-        let cut = cut % data.len();
-        let report = verify(&data[..cut], ScriptKind::WindowsScriptFile);
-        prop_assert_ne!(report.signing_state, ScriptSigningState::Valid);
+        prop_assert_ne!(verify(&data[..cut % data.len()], ScriptKind::WindowsScriptFile).signing_state, ScriptSigningState::Valid);
     }
 }
 
-/// `ps1-utf8bom-crlf.ps1`, the offsets of its block's base64 characters,
-/// and every other offset; classified once for the properties.
 static PS_FIXTURE_BYTES: std::sync::LazyLock<(Vec<u8>, Vec<usize>, Vec<usize>)> =
     std::sync::LazyLock::new(|| {
         let data = fixture("ps1-utf8bom-crlf.ps1");
         let start = block_start(&data);
-        let mut inside = Vec::new();
-        let mut outside: Vec<usize> = (0..start).collect();
+        let (mut inside, mut outside) = (Vec::new(), (0..start).collect::<Vec<_>>());
         let mut line_start = start;
-        for (i, b) in data.iter().enumerate().skip(start) {
-            if *b == b'\n' {
+        for (i, &b) in data.iter().enumerate().skip(start) {
+            if b == b'\n' {
                 line_start = i + 1;
                 outside.push(i);
                 continue;
             }
             let line = &data[line_start..];
-            let line = &line[..line.iter().position(|b| *b == b'\r').unwrap_or(line.len())];
-            let base64 = line.starts_with(b"# ")
+            let line = &line[..line.iter().position(|x| *x == b'\r').unwrap_or(line.len())];
+            if line.starts_with(b"# ")
                 && !line.starts_with(b"# SIG #")
                 && i >= line_start + 2
-                && i < line_start + line.len();
-            if base64 {
+                && i < line_start + line.len()
+            {
                 inside.push(i);
             } else {
                 outside.push(i);
@@ -2287,17 +2012,6 @@ static PS_FIXTURE_BYTES: std::sync::LazyLock<(Vec<u8>, Vec<usize>, Vec<usize>)> 
         (data, inside, outside)
     });
 
-// ---------------------------------------------------------------------------
-// Fuzz seeds.
-
-/// Writes the fixtures, and scripts signed here, as seed inputs for the
-/// `script_sig` fuzz target. The target reads the first byte as the
-/// format, so each seed is a format byte and a script.
-///
-/// ```sh
-/// PALISADE_FUZZ_SEED_DIR=/tmp/seeds cargo test -p palisade-fileid --test script \
-///   -- --ignored --exact write_script_fuzz_seeds
-/// ```
 #[test]
 #[ignore = "writes files; run on demand to seed the fuzz corpus"]
 fn write_script_fuzz_seeds() {
@@ -2314,18 +2028,22 @@ fn write_script_fuzz_seeds() {
         _ => 6,
     };
     for name in fixture_names().into_iter().chain(os_fixture_names()) {
-        let mut seed = vec![format_byte(kind_of(&name))];
-        seed.extend_from_slice(&fixture(&name));
-        std::fs::write(dir.join(format!("seed-{name}")), seed).unwrap();
+        std::fs::write(
+            dir.join(format!("seed-{name}")),
+            [&[format_byte(kind_of(&name))][..], &fixture(&name)].concat(),
+        )
+        .unwrap();
     }
     let signer = Signer::new();
-    let mut seed = vec![0];
-    seed.extend_from_slice(&sign_ps1(
-        &signer,
-        BODY,
-        &[metadata_attr(4, &utf8("Palisade Tools"))],
-    ));
-    std::fs::write(dir.join("seed-metadata.ps1"), seed).unwrap();
+    std::fs::write(
+        dir.join("seed-metadata.ps1"),
+        [
+            &[0_u8][..],
+            &sign_ps1(&signer, BODY, &[metadata_attr(4, &utf8("Palisade Tools"))]),
+        ]
+        .concat(),
+    )
+    .unwrap();
     let body = "class A {};\r\n";
     let style = |der: &[u8]| {
         block(
@@ -2336,9 +2054,16 @@ fn write_script_fuzz_seeds() {
             " */",
         )
     };
-    let digest = sip_digest(format!("{body}{}", style(&[0])).as_bytes(), "mof");
-    let der = signer.signed_data(&digest, POWERSHELL_SIP, 0x0001_0000, &[], None);
-    let mut seed = vec![2];
-    seed.extend_from_slice(format!("{body}{}", style(&der)).as_bytes());
-    std::fs::write(dir.join("seed-signed.mof"), seed).unwrap();
+    let der = signer.signed_data(
+        &sip_digest(format!("{body}{}", style(&[0])).as_bytes(), "mof"),
+        POWERSHELL_SIP,
+        0x0001_0000,
+        &[],
+        None,
+    );
+    std::fs::write(
+        dir.join("seed-signed.mof"),
+        [&[2_u8][..], format!("{body}{}", style(&der)).as_bytes()].concat(),
+    )
+    .unwrap();
 }

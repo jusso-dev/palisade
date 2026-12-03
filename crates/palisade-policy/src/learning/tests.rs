@@ -10,25 +10,28 @@ use crate::unknown::VolumeKind;
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const USER: &str = "S-1-5-21-1-2-3-1001";
+const FIXED: Option<VolumeKind> = Some(VolumeKind::Fixed);
 
-/// The variables of a typical device, for user `u`.
 fn vars() -> PathVariables {
-    PathVariables::new()
-        .with(PathVariable::Windir, &["C:\\Windows"])
-        .with(PathVariable::System32, &["C:\\Windows\\System32"])
-        .with(
+    [
+        (PathVariable::Windir, &["C:\\Windows"][..]),
+        (PathVariable::System32, &["C:\\Windows\\System32"]),
+        (
             PathVariable::ProgramFiles,
             &["C:\\Program Files", "C:\\Program Files (x86)"],
-        )
-        .with(PathVariable::ProgramData, &["C:\\ProgramData"])
-        .with(PathVariable::UserProfile, &["C:\\Users\\u"])
-        .with(PathVariable::AppData, &["C:\\Users\\u\\AppData\\Roaming"])
-        .with(
+        ),
+        (PathVariable::ProgramData, &["C:\\ProgramData"]),
+        (PathVariable::UserProfile, &["C:\\Users\\u"]),
+        (PathVariable::AppData, &["C:\\Users\\u\\AppData\\Roaming"]),
+        (
             PathVariable::LocalAppData,
             &["C:\\Users\\u\\AppData\\Local"],
-        )
-        .with(PathVariable::Temp, &["C:\\Users\\u\\AppData\\Local\\Temp"])
-        .with(PathVariable::Public, &["C:\\Users\\Public"])
+        ),
+        (PathVariable::Temp, &["C:\\Users\\u\\AppData\\Local\\Temp"]),
+        (PathVariable::Public, &["C:\\Users\\Public"]),
+    ]
+    .into_iter()
+    .fold(PathVariables::new(), |v, (k, vals)| v.with(k, vals))
 }
 
 fn fact(path: &str, volume: Option<VolumeKind>, writable: Option<bool>) -> ObjectFacts {
@@ -41,19 +44,37 @@ fn fact(path: &str, volume: Option<VolumeKind>, writable: Option<bool>) -> Objec
     f
 }
 
-fn loc(path: &str, volume: Option<VolumeKind>, writable: Option<bool>) -> Location {
-    CompiledScope::default().location(&fact(path, volume, writable), &vars())
+fn fx(path: &str, writable: Option<bool>) -> ObjectFacts {
+    fact(path, FIXED, writable)
 }
 
-const FIXED: Option<VolumeKind> = Some(VolumeKind::Fixed);
+fn cand<'a>(
+    facts: &'a ObjectFacts,
+    variables: &'a PathVariables,
+    ancestors: Option<&'a [String]>,
+) -> Candidate<'a> {
+    Candidate {
+        object_type: ObjectType::Executable,
+        facts,
+        variables,
+        user_sid: Some(USER),
+        ancestors,
+        written_by_window_process: false,
+        catalogue_match: false,
+    }
+}
 
-/// The location fixture table (#70 test plan).
+fn scope(v: serde_json::Value) -> CompiledScope {
+    CompiledScope::compile(&serde_json::from_value::<LearningScope>(v).unwrap()).unwrap()
+}
+
 #[test]
-fn locations_follow_the_fixture_table() {
+fn locations_variables_and_location_classes() {
+    use crate::model::LocationClass as C;
     use Denied as D;
     use Location as L;
-    let table: &[(&str, Option<VolumeKind>, Option<bool>, Location)] = &[
-        // Admin-only system folders: a path rule is allowed.
+    let (s, v) = (CompiledScope::default(), vars());
+    for (path, volume, writable, want) in [
         (
             "C:\\Program Files\\Vendor\\app.exe",
             FIXED,
@@ -72,8 +93,6 @@ fn locations_follow_the_fixture_table() {
             Some(false),
             L::Protected,
         ),
-        // A user-writable subfolder, or one whose ACL is unknown, is hash
-        // or publisher only (ADR 0018).
         (
             "C:\\Windows\\Tasks\\x.exe",
             FIXED,
@@ -86,7 +105,6 @@ fn locations_follow_the_fixture_table() {
             None,
             L::ProtectedWritable,
         ),
-        // Temporary folders, the system's included.
         (
             "C:\\Windows\\Temp\\x.exe",
             FIXED,
@@ -105,8 +123,6 @@ fn locations_follow_the_fixture_table() {
             Some(true),
             L::Denied(D::Temp),
         ),
-        // A user's profile: downloads, desktop, documents, roaming data,
-        // the profile root.
         (
             "C:\\Users\\u\\Downloads\\tool.exe",
             FIXED,
@@ -143,16 +159,13 @@ fn locations_follow_the_fixture_table() {
             Some(true),
             L::Denied(D::UserProfile),
         ),
-        // Per-user program folders: hash or publisher only.
         (
             "C:\\Users\\u\\AppData\\Local\\Programs\\App\\app.exe",
             FIXED,
             Some(true),
             L::PerUserPrograms,
         ),
-        // The drive root.
         ("C:\\setup.exe", FIXED, Some(false), L::Denied(D::Root)),
-        // Removable, optical and network volumes, and shares.
         (
             "E:\\setup.exe",
             Some(VolumeKind::Removable),
@@ -171,14 +184,12 @@ fn locations_follow_the_fixture_table() {
             None,
             L::Denied(D::Volume),
         ),
-        // A stream.
         (
             "C:\\Tools\\a.exe:hidden",
             FIXED,
             Some(false),
             L::Denied(D::Stream),
         ),
-        // Elsewhere on a fixed disk.
         ("C:\\Tools\\a.exe", FIXED, Some(true), L::Other),
         (
             "C:\\ProgramData\\Vendor\\a.exe",
@@ -186,285 +197,311 @@ fn locations_follow_the_fixture_table() {
             Some(false),
             L::Other,
         ),
-        // A missing volume kind leaves everything open.
         ("C:\\Program Files\\V\\a.exe", None, Some(false), L::Unknown),
         ("C:\\Tools\\a.exe", None, Some(false), L::Unknown),
-    ];
-    for (path, volume, writable, want) in table {
-        assert_eq!(loc(path, *volume, *writable), *want, "{path}");
+    ] {
+        assert_eq!(
+            s.location(&fact(path, volume, writable), &v),
+            want,
+            "{path}"
+        );
     }
-    assert_eq!(
-        CompiledScope::default().location(&ObjectFacts::new(), &vars()),
-        Location::Unknown
-    );
-}
+    assert_eq!(s.location(&ObjectFacts::new(), &v), L::Unknown);
 
-#[test]
-fn without_variables_nothing_is_called_protected() {
-    let f = fact("C:\\Program Files\\V\\a.exe", FIXED, Some(false));
     let none = PathVariables::new();
+    for (path, w, want) in [
+        ("C:\\Program Files\\V\\a.exe", Some(false), L::Unknown),
+        (
+            "C:\\Users\\u\\Downloads\\a.exe",
+            Some(true),
+            L::Denied(D::UserProfile),
+        ),
+        (
+            "C:\\Users\\u\\AppData\\Local\\Programs\\A\\a.exe",
+            Some(true),
+            L::PerUserPrograms,
+        ),
+    ] {
+        assert_eq!(s.location(&fx(path, w), &none), want, "{path}");
+    }
+    let no_temp = PathVariables::new()
+        .with(PathVariable::Windir, &["C:\\Windows"])
+        .with(PathVariable::ProgramFiles, &["C:\\Program Files"]);
     assert_eq!(
-        CompiledScope::default().location(&f, &none),
-        Location::Unknown
+        s.location(&fx("C:\\Program Files\\V\\a.exe", Some(false)), &no_temp),
+        L::ProtectedWritable
     );
-    // A profile path is still recognised by its shape.
-    let f = fact("C:\\Users\\u\\Downloads\\a.exe", FIXED, Some(true));
-    assert_eq!(
-        CompiledScope::default().location(&f, &none),
-        Location::Denied(Denied::UserProfile)
-    );
-    let f = fact(
-        "C:\\Users\\u\\AppData\\Local\\Programs\\A\\a.exe",
-        FIXED,
-        Some(true),
-    );
-    assert_eq!(
-        CompiledScope::default().location(&f, &none),
-        Location::PerUserPrograms
-    );
-}
 
-fn candidate<'a>(
-    facts: &'a ObjectFacts,
-    variables: &'a PathVariables,
-    ancestors: Option<&'a [String]>,
-) -> Candidate<'a> {
-    Candidate {
-        object_type: ObjectType::Executable,
-        facts,
-        variables,
-        user_sid: Some(USER),
-        ancestors,
-        written_by_window_process: false,
-        catalogue_match: false,
+    let mut f = fx("C:\\Program Files\\V\\a.exe", Some(false));
+    for (classes, want) in [
+        (&[C::ProgramFiles, C::Temp][..], L::Denied(D::Temp)),
+        (
+            &[C::ProgramFiles, C::UserWritableOther][..],
+            L::ProtectedWritable,
+        ),
+        (&[C::Removable][..], L::Denied(D::Volume)),
+        (&[][..], L::Protected),
+    ] {
+        f.location_class = Some(classes.iter().copied().collect());
+        assert_eq!(s.location(&f, &v), want);
     }
 }
 
 #[test]
-fn a_download_goes_to_the_not_learned_queue() {
-    // Acceptance: a binary run from Downloads during learning is not
-    // learned, with the reason `denied_location`.
-    let v = vars();
-    let f = fact("C:\\Users\\u\\Downloads\\tool.exe", FIXED, Some(true));
+fn assessment_identity_and_process_and_attribute_filters() {
+    let (v, s) = (vars(), CompiledScope::default());
     assert_eq!(
-        CompiledScope::default().assess(&candidate(&f, &v, None)),
+        s.assess(&cand(
+            &fx("C:\\Users\\u\\Downloads\\tool.exe", Some(true)),
+            &v,
+            None
+        )),
         Assessment::NotLearned {
             reason: NotLearnedReason::DeniedLocation,
-            location: Location::Denied(Denied::UserProfile),
+            location: Location::Denied(Denied::UserProfile)
         }
     );
-}
-
-#[test]
-fn a_path_rule_is_learned_only_where_users_cannot_write() {
-    let v = vars();
-    let s = CompiledScope::default();
-    let protected = fact("C:\\Program Files\\V\\a.exe", FIXED, Some(false));
     assert!(matches!(
-        s.assess(&candidate(&protected, &v, None)),
+        s.assess(&cand(
+            &fx("C:\\Program Files\\V\\a.exe", Some(false)),
+            &v,
+            None
+        )),
         Assessment::Learn {
             how: LearnAs::PathPublisherOrHash,
             ..
         }
     ));
     for f in [
-        fact("C:\\Program Files\\V\\a.exe", FIXED, Some(true)),
-        fact("C:\\Tools\\a.exe", FIXED, Some(false)),
-        fact(
+        fx("C:\\Program Files\\V\\a.exe", Some(true)),
+        fx("C:\\Tools\\a.exe", Some(false)),
+        fx(
             "C:\\Users\\u\\AppData\\Local\\Programs\\A\\a.exe",
-            FIXED,
             Some(true),
         ),
     ] {
         assert!(matches!(
-            s.assess(&candidate(&f, &v, None)),
+            s.assess(&cand(&f, &v, None)),
             Assessment::Learn {
                 how: LearnAs::HashOrPublisher,
                 ..
             }
         ));
     }
-    // Hash or publisher only, and neither: not learned.
     let mut bare = ObjectFacts::new();
-    bare.path = fact("C:\\Tools\\a.exe", FIXED, Some(true)).path;
+    bare.path = fx("C:\\Tools\\a.exe", Some(true)).path;
     assert_eq!(
-        s.assess(&candidate(&bare, &v, None)),
+        s.assess(&cand(&bare, &v, None)),
         Assessment::NotLearned {
             reason: NotLearnedReason::NoIdentity,
-            location: Location::Other,
+            location: Location::Other
         }
     );
-    // A verified publisher is an identity.
+    let mut revoked = SignerFact::new(SignerStatus::Revoked, SignatureSource::Embedded);
+    revoked.publisher = Some("Vendor".to_owned());
+    bare.signers = Some(vec![
+        SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded),
+        revoked,
+    ]);
+    assert!(matches!(
+        s.assess(&cand(&bare, &v, None)),
+        Assessment::NotLearned {
+            reason: NotLearnedReason::NoIdentity,
+            ..
+        }
+    ));
     let mut signer = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
     signer.publisher = Some("Vendor".to_owned());
     bare.signers = Some(vec![signer]);
     assert!(matches!(
-        s.assess(&candidate(&bare, &v, None)),
+        s.assess(&cand(&bare, &v, None)),
         Assessment::Learn { .. }
     ));
-    // An unknown location is not learned.
-    let unknown = fact("C:\\Tools\\a.exe", None, None);
     assert!(matches!(
-        s.assess(&candidate(&unknown, &v, None)),
+        s.assess(&cand(&fact("C:\\Tools\\a.exe", None, None), &v, None)),
         Assessment::NotLearned {
             reason: NotLearnedReason::UnknownLocation,
             ..
         }
     ));
-}
 
-fn scope(v: serde_json::Value) -> CompiledScope {
-    let l: LearningScope = serde_json::from_value(v).unwrap();
-    CompiledScope::compile(&l).unwrap()
-}
-
-#[test]
-fn a_process_tree_scope_learns_only_that_tree() {
-    // Acceptance: `processes=[setup.exe]` with descendants learns only
-    // files run by that tree.
-    let s = scope(json!({"processes": [{"path": "**\\setup.exe"}]}));
-    let v = vars();
-    let f = fact("C:\\Program Files\\V\\helper.exe", FIXED, Some(false));
-    let tree: Vec<String> = vec![
+    // Process tree + written_by_window_process + matches_process_tree.
+    let ps = scope(json!({"processes": [{"path": "**\\setup.exe"}]}));
+    let f = fx("C:\\Program Files\\V\\helper.exe", Some(false));
+    let tree = [
         "C:\\Program Files\\V\\child.exe".to_owned(),
         "C:\\Users\\u\\Downloads\\setup.exe".to_owned(),
         "C:\\Windows\\explorer.exe".to_owned(),
     ];
-    let other: Vec<String> = vec!["C:\\Windows\\explorer.exe".to_owned()];
-    assert!(s.in_scope(&candidate(&f, &v, Some(&tree))));
-    assert!(!s.in_scope(&candidate(&f, &v, Some(&other))));
-    // An unknown chain never widens the scope.
-    assert!(!s.in_scope(&candidate(&f, &v, None)));
-    // The root process itself.
-    let root = fact("C:\\Users\\u\\Downloads\\setup.exe", FIXED, Some(true));
-    assert!(s.in_scope(&candidate(&root, &v, Some(&other))));
-    // Without descendants, only its own children.
-    let s = scope(json!({"processes": [{"path": "**\\setup.exe", "descendants": false}]}));
-    assert!(!s.in_scope(&candidate(&f, &v, Some(&tree))));
-    let direct: Vec<String> = vec!["C:\\x\\setup.exe".to_owned()];
-    assert!(s.in_scope(&candidate(&f, &v, Some(&direct))));
-}
+    let other = ["C:\\Windows\\explorer.exe".to_owned()];
+    assert!(
+        ps.in_scope(&cand(&f, &v, Some(&tree)))
+            && !ps.in_scope(&cand(&f, &v, Some(&other)))
+            && !ps.in_scope(&cand(&f, &v, None))
+    );
+    assert!(ps.in_scope(&cand(
+        &fx("C:\\Users\\u\\Downloads\\setup.exe", Some(true)),
+        &v,
+        Some(&other)
+    )));
+    let direct = scope(json!({"processes": [{"path": "**\\setup.exe", "descendants": false}]}));
+    assert!(
+        !direct.in_scope(&cand(&f, &v, Some(&tree)))
+            && direct.in_scope(&cand(&f, &v, Some(&["C:\\x\\setup.exe".to_owned()])))
+    );
 
-#[test]
-fn path_user_type_and_signature_filters_are_anded() {
-    let v = vars();
-    let s = scope(json!({
-        "paths": ["%PROGRAMFILES%\\Vendor\\*"],
-        "users": ["s-1-5-21-1-2-3-1001"],
-        "object_types": ["executable"],
-        "signed_only": true,
-    }));
-    let mut f = fact("C:\\Program Files\\Vendor\\a.exe", FIXED, Some(false));
-    let c = candidate(&f, &v, None);
-    assert!(!s.in_scope(&c), "not signed");
+    let written = fx("C:\\Program Files\\Vendor\\setup.exe", Some(false));
+    let notepad = ["C:\\Windows\\notepad.exe".to_owned()];
+    let mut wc = cand(&written, &v, Some(&notepad));
+    wc.written_by_window_process = true;
+    assert_eq!(ps.assess(&wc), Assessment::OutOfScope);
+    let inst = [
+        "C:\\Windows\\Temp\\custom_action.exe".to_owned(),
+        "C:\\Install\\setup.exe".to_owned(),
+    ];
+    wc.ancestors = Some(&inst);
+    assert_eq!(
+        ps.assess(&wc),
+        Assessment::Learn {
+            how: LearnAs::PathPublisherOrHash,
+            location: Location::Protected,
+            exception: None
+        }
+    );
+
+    let (root, child) = (r"C:\Install\setup.exe", r"C:\Tools\helper.exe");
+    let ancestors = [root.to_owned()];
+    assert!(!s.matches_process_tree(root, None, &v));
+    for desc in [false, true] {
+        let p = scope(json!({"processes": [{"path": "**\\setup.exe", "descendants": desc}]}));
+        assert!(
+            p.matches_process_tree(root, None, &v)
+                && !p.matches_process_tree(child, None, &v)
+                && p.matches_process_tree(child, Some(&ancestors), &v) == desc
+        );
+    }
+
+    // Combined path/user/type/signature filters + extra_denied.
+    let af = scope(
+        json!({"paths": ["%PROGRAMFILES%\\Vendor\\*"], "users": ["s-1-5-21-1-2-3-1001"], "object_types": ["executable"], "signed_only": true}),
+    );
+    let mut f = fx("C:\\Program Files\\Vendor\\a.exe", Some(false));
+    assert!(!af.in_scope(&cand(&f, &v, None)));
     f.signers = Some(vec![SignerFact::new(
         SignerStatus::Valid,
         SignatureSource::Embedded,
     )]);
-    assert!(s.in_scope(&candidate(&f, &v, None)));
-    let mut lib = candidate(&f, &v, None);
-    lib.object_type = ObjectType::Library;
-    assert!(!s.in_scope(&lib));
-    let mut someone = candidate(&f, &v, None);
-    someone.user_sid = Some("S-1-5-21-1-2-3-1002");
-    assert!(!s.in_scope(&someone));
-    someone.user_sid = None;
-    assert!(!s.in_scope(&someone));
-    let elsewhere = {
-        let mut g = fact("C:\\Program Files\\Other\\a.exe", FIXED, Some(false));
-        g.signers = f.signers.clone();
-        g
-    };
-    assert!(!s.in_scope(&candidate(&elsewhere, &v, None)));
+    assert!(af.in_scope(&cand(&f, &v, None)));
+    let mut c = cand(&f, &v, None);
+    c.object_type = ObjectType::Library;
+    assert!(!af.in_scope(&c));
+    c.object_type = ObjectType::Executable;
+    for sid in [Some("S-1-5-21-1-2-3-1002"), None] {
+        c.user_sid = sid;
+        assert!(!af.in_scope(&c));
+    }
+    let mut elsewhere = fx("C:\\Program Files\\Other\\a.exe", Some(false));
+    elsewhere.signers = f.signers.clone();
+    assert!(
+        !af.in_scope(&cand(&elsewhere, &v, None))
+            && af.assess(&cand(&elsewhere, &v, None)) == Assessment::OutOfScope
+    );
     let mut no_path = f.clone();
     no_path.path = None;
-    assert!(!s.in_scope(&candidate(&no_path, &v, None)));
+    assert!(!af.in_scope(&cand(&no_path, &v, None)));
+
+    let ex = scope(json!({"extra_denied": ["C:\\Program Files\\Sandbox\\*"]}));
     assert_eq!(
-        s.assess(&candidate(&elsewhere, &v, None)),
-        Assessment::OutOfScope
+        ex.location(&fx("C:\\Program Files\\Sandbox\\a.exe", Some(false)), &v),
+        Location::Denied(Denied::Policy)
+    );
+    assert_eq!(
+        ex.location(&fx("C:\\Program Files\\V\\a.exe", Some(false)), &v),
+        Location::Protected
     );
 }
 
 #[test]
-fn extra_denied_locations_only_add() {
-    let s = scope(json!({"extra_denied": ["C:\\Program Files\\Sandbox\\*"]}));
-    let v = vars();
-    let f = fact("C:\\Program Files\\Sandbox\\a.exe", FIXED, Some(false));
-    assert_eq!(s.location(&f, &v), Location::Denied(Denied::Policy));
-    let g = fact("C:\\Program Files\\V\\a.exe", FIXED, Some(false));
-    assert_eq!(s.location(&g, &v), Location::Protected);
-}
-
-#[test]
-fn triggers_open_learning_for_a_while_on_trusted_time() {
-    // Acceptance: a trigger-armed window learns nothing until the trigger
-    // process runs, then learns for `post_trigger_secs`.
-    let s = scope(json!({
-        "triggers": [{"process_start": "**\\setup.exe"}, "install_detected"],
-        "post_trigger_secs": 600,
-    }));
-    let v = vars();
-    let mut t = TriggerState::default();
-    assert!(!t.open(&s, Some(1_000)));
-    assert!(!s.fires(TriggerEvent::ProcessStart("C:\\Windows\\notepad.exe"), &v));
-    assert!(!s.fires(TriggerEvent::PathWrite("C:\\x\\setup.exe"), &v));
-    assert!(s.fires(TriggerEvent::ProcessStart("C:\\Users\\u\\setup.exe"), &v));
-    // Only the system's own Windows Installer is an installer.
-    let v = v.with(
+fn triggers_errors_names_round_trip_and_denied_exceptions() {
+    let s = scope(
+        json!({"triggers": [{"process_start": "**\\setup.exe"}, "install_detected"], "post_trigger_secs": 600}),
+    );
+    let v = vars().with(
         PathVariable::System32,
         &["C:\\Windows\\System32", "C:\\Windows\\SysWOW64"],
     );
-    assert!(s.fires(
-        TriggerEvent::ProcessStart("C:\\Windows\\System32\\MSIEXEC.EXE"),
-        &v
-    ));
-    assert!(s.fires(
-        TriggerEvent::ProcessStart("C:\\Windows\\SysWOW64\\msiexec.exe"),
-        &v
-    ));
-    assert!(!s.fires(
-        TriggerEvent::ProcessStart("C:\\Users\\u\\Downloads\\msiexec.exe"),
-        &v
-    ));
-    assert!(!s.fires(
-        TriggerEvent::ProcessStart("C:\\Windows\\System32\\msiexec.exe"),
-        &PathVariables::new()
-    ));
-    // Without trusted time a trigger records nothing.
+    let mut t = TriggerState::default();
+    assert!(!t.open(&s, Some(1_000)));
+    for (ev, vr, want) in [
+        (
+            TriggerEvent::ProcessStart("C:\\Windows\\notepad.exe"),
+            &v,
+            false,
+        ),
+        (TriggerEvent::PathWrite("C:\\x\\setup.exe"), &v, false),
+        (
+            TriggerEvent::ProcessStart("C:\\Users\\u\\setup.exe"),
+            &v,
+            true,
+        ),
+        (
+            TriggerEvent::ProcessStart("C:\\Windows\\System32\\MSIEXEC.EXE"),
+            &v,
+            true,
+        ),
+        (
+            TriggerEvent::ProcessStart("C:\\Windows\\SysWOW64\\msiexec.exe"),
+            &v,
+            true,
+        ),
+        (
+            TriggerEvent::ProcessStart("C:\\Users\\u\\Downloads\\msiexec.exe"),
+            &v,
+            false,
+        ),
+        (
+            TriggerEvent::ProcessStart("C:\\Windows\\System32\\msiexec.exe"),
+            &PathVariables::new(),
+            false,
+        ),
+    ] {
+        assert_eq!(s.fires(ev, vr), want);
+    }
     t.fire(None);
     assert!(!t.open(&s, Some(1_000)));
     t.fire(Some(1_000));
-    assert!(t.open(&s, Some(1_000)));
-    assert!(t.open(&s, Some(1_599)));
-    assert!(!t.open(&s, Some(1_600)));
-    assert!(!t.open(&s, Some(999)), "a clock before the trigger");
-    assert!(!t.open(&s, None));
-    // A path-write trigger.
+    for (now, want) in [
+        (Some(1_000), true),
+        (Some(1_599), true),
+        (Some(1_600), false),
+        (Some(999), false),
+        (None, false),
+    ] {
+        assert_eq!(t.open(&s, now), want, "{now:?}");
+    }
     let w = scope(json!({"triggers": [{"path_write": "%PROGRAMFILES%\\V\\*"}]}));
-    assert!(w.fires(TriggerEvent::PathWrite("C:\\Program Files\\V\\a.dll"), &v));
-    assert_eq!(w.post_trigger_secs(), 3_600);
-    // No triggers: always open.
-    assert!(TriggerState::default().open(&CompiledScope::default(), None));
-    assert!(CompiledScope::default().capture_modules());
-    assert!(!CompiledScope::default().has_triggers());
-}
+    assert!(
+        w.fires(TriggerEvent::PathWrite("C:\\Program Files\\V\\a.dll"), &v)
+            && w.post_trigger_secs() == 3_600
+    );
+    assert!(
+        TriggerState::default().open(&CompiledScope::default(), None)
+            && CompiledScope::default().capture_modules()
+            && !CompiledScope::default().has_triggers()
+    );
 
-#[test]
-fn bad_patterns_and_users_are_reported_with_their_paths() {
-    let l: LearningScope = serde_json::from_value(json!({
-        "processes": [{"path": "%NOPE%\\x"}],
-        "triggers": [{"process_start": "%NOPE%\\y"}, {"path_write": "%NOPE%\\z"}],
-        "extra_denied": ["%NOPE%\\w"],
-        "users": ["S-1-5-21-1-2-3-1001"],
-    }))
-    .unwrap();
-    let paths: Vec<String> = CompiledScope::compile(&l)
-        .unwrap_err()
-        .into_iter()
-        .map(|e| e.path)
-        .collect();
+    // Compile error paths, stable names, JSON round-trip.
+    let errs = |j| {
+        CompiledScope::compile(&serde_json::from_value::<LearningScope>(j).unwrap())
+            .unwrap_err()
+            .into_iter()
+            .map(|e| e.path)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        paths,
+        errs(
+            json!({"processes": [{"path": "%NOPE%\\x"}], "triggers": [{"process_start": "%NOPE%\\y"}, {"path_write": "%NOPE%\\z"}], "extra_denied": ["%NOPE%\\w"], "users": ["S-1-5-21-1-2-3-1001"]})
+        ),
         [
             "/extra_denied/0",
             "/processes/0/path",
@@ -472,21 +509,25 @@ fn bad_patterns_and_users_are_reported_with_their_paths() {
             "/triggers/1"
         ]
     );
-}
-
-#[test]
-fn names_are_stable() {
-    assert_eq!(LearnAs::HashOrPublisher.as_str(), "hash_or_publisher");
     assert_eq!(
-        LearnAs::PathPublisherOrHash.as_str(),
-        "path_publisher_or_hash"
+        errs(json!({"paths": [" "], "triggers": [{"process_start": ""}, {"path_write": ""}]})),
+        ["/paths/0", "/triggers/0", "/triggers/1"]
     );
-    assert_eq!(NotLearnedReason::DeniedLocation.as_str(), "denied_location");
     assert_eq!(
-        NotLearnedReason::UnknownLocation.as_str(),
-        "unknown_location"
+        (
+            LearnAs::HashOrPublisher.as_str(),
+            LearnAs::PathPublisherOrHash.as_str()
+        ),
+        ("hash_or_publisher", "path_publisher_or_hash")
     );
-    assert_eq!(NotLearnedReason::NoIdentity.as_str(), "no_identity");
+    assert_eq!(
+        (
+            NotLearnedReason::DeniedLocation.as_str(),
+            NotLearnedReason::UnknownLocation.as_str(),
+            NotLearnedReason::NoIdentity.as_str()
+        ),
+        ("denied_location", "unknown_location", "no_identity")
+    );
     for (l, n) in [
         (Location::Protected, "protected"),
         (Location::ProtectedWritable, "protected_writable"),
@@ -502,229 +543,90 @@ fn names_are_stable() {
     ] {
         assert_eq!(l.as_str(), n);
     }
-}
+    let j = json!({"processes": [{"path": "**\\setup.exe"}], "generation_style": "hashes_only"});
+    let l: LearningScope = serde_json::from_value(j.clone()).unwrap();
+    assert!(
+        l.capture_modules && l.processes[0].descendants && serde_json::to_value(&l).unwrap() == j
+    );
 
-#[test]
-fn a_scope_round_trips_through_json_with_defaults_left_out() {
-    let l: LearningScope = serde_json::from_value(json!({
-        "processes": [{"path": "**\\setup.exe"}],
-        "generation_style": "hashes_only",
-    }))
-    .unwrap();
-    assert!(l.capture_modules);
-    assert!(l.processes[0].descendants);
-    let v = serde_json::to_value(&l).unwrap();
+    // Denied-location exceptions require opt-in, valid signer, identity, and never exempt streams/extra_denied.
+    let sc = scope(json!({"extra_denied": ["C:\\Program Files\\Quarantine\\*"]}));
+    let mut dl = fx("C:\\Users\\u\\Downloads\\tool.exe", Some(true));
+    let mut sig = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
+    sig.publisher = Some("Acme Corp".to_owned());
+    sig.details.leaf_tbs_hash = Some("b".repeat(64));
+    dl.signers = Some(vec![sig]);
+    let denied_dl = Assessment::NotLearned {
+        reason: NotLearnedReason::DeniedLocation,
+        location: Location::Denied(Denied::UserProfile),
+    };
+    let learn_ex = |ex| Assessment::Learn {
+        how: LearnAs::HashOrPublisher,
+        location: Location::Denied(Denied::UserProfile),
+        exception: Some(ex),
+    };
+    let (by_pub, by_tbs, by_cat) = (
+        DeniedLocationExceptions::default().with_trusted_publisher("acme corp"),
+        DeniedLocationExceptions::default().with_trusted_signer_tbs("B".repeat(64)),
+        DeniedLocationExceptions::default().with_catalogue_entries(true),
+    );
+    assert_eq!(sc.assess(&cand(&dl, &v, None)), denied_dl);
     assert_eq!(
-        v,
-        json!({"processes": [{"path": "**\\setup.exe"}], "generation_style": "hashes_only"})
+        sc.assess_with_exceptions(&cand(&dl, &v, None), &by_pub),
+        learn_ex(DeniedLocationException::TrustedPublisher)
     );
-}
-
-#[test]
-fn the_agents_location_classes_win_over_the_path() {
-    use crate::model::LocationClass as C;
-    let v = vars();
-    let s = CompiledScope::default();
-    // The path says admin-only Program Files; the agent knows the folder
-    // is a cache (temp) or writable.
-    let mut f = fact("C:\\Program Files\\V\\a.exe", FIXED, Some(false));
-    f.location_class = Some([C::ProgramFiles, C::Temp].into_iter().collect());
-    assert_eq!(s.location(&f, &v), Location::Denied(Denied::Temp));
-    f.location_class = Some(
-        [C::ProgramFiles, C::UserWritableOther]
-            .into_iter()
-            .collect(),
-    );
-    assert_eq!(s.location(&f, &v), Location::ProtectedWritable);
-    f.location_class = Some([C::Removable].into_iter().collect());
-    assert_eq!(s.location(&f, &v), Location::Denied(Denied::Volume));
-    // An empty set means the agent did not classify: the path decides.
-    f.location_class = Some(std::collections::BTreeSet::new());
-    assert_eq!(s.location(&f, &v), Location::Protected);
-}
-
-#[test]
-fn an_unknown_temp_class_keeps_system_folders_to_hash_or_publisher() {
-    // Without %TEMP%, a temporary folder below Program Files cannot be
-    // ruled out, so no path rule.
-    let v = PathVariables::new()
-        .with(PathVariable::Windir, &["C:\\Windows"])
-        .with(PathVariable::ProgramFiles, &["C:\\Program Files"]);
-    let f = fact("C:\\Program Files\\V\\a.exe", FIXED, Some(false));
     assert_eq!(
-        CompiledScope::default().location(&f, &v),
-        Location::ProtectedWritable
+        sc.assess_with_exceptions(&cand(&dl, &v, None), &by_tbs),
+        learn_ex(DeniedLocationException::TrustedPublisher)
     );
-}
-
-#[test]
-fn a_publisher_identity_needs_one_verified_signer_with_a_name() {
-    let v = vars();
-    let s = CompiledScope::default();
-    let mut f = ObjectFacts::new();
-    f.path = fact("C:\\Tools\\a.exe", FIXED, Some(true)).path;
-    let valid_no_name = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
-    let mut revoked_named = SignerFact::new(SignerStatus::Revoked, SignatureSource::Embedded);
-    revoked_named.publisher = Some("Vendor".to_owned());
-    f.signers = Some(vec![valid_no_name, revoked_named]);
-    assert!(matches!(
-        s.assess(&candidate(&f, &v, None)),
-        Assessment::NotLearned {
-            reason: NotLearnedReason::NoIdentity,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn empty_patterns_are_refused() {
-    let l: LearningScope = serde_json::from_value(json!({
-        "paths": [" "],
-        "triggers": [{"process_start": ""}, {"path_write": ""}],
-    }))
-    .unwrap();
-    let paths: Vec<String> = CompiledScope::compile(&l)
-        .unwrap_err()
-        .into_iter()
-        .map(|e| e.path)
-        .collect();
-    assert_eq!(paths, ["/paths/0", "/triggers/0", "/triggers/1"]);
-}
-
-#[test]
-fn written_file_never_matches_process_filter_by_its_own_path() {
-    let v = vars();
-    let s = scope(json!({"processes": [{"path": "**\\setup.exe"}]}));
-    let written = fact("C:\\Program Files\\Vendor\\setup.exe", FIXED, Some(false));
-    let unrelated_writer = vec!["C:\\Windows\\notepad.exe".to_owned()];
-    let mut c = candidate(&written, &v, Some(&unrelated_writer));
-    c.written_by_window_process = true;
-    assert_eq!(s.assess(&c), Assessment::OutOfScope);
-
-    let installer_descendant = vec![
-        "C:\\Windows\\Temp\\custom_action.exe".to_owned(),
-        "C:\\Install\\setup.exe".to_owned(),
-    ];
-    c.ancestors = Some(&installer_descendant);
+    let mut rev = dl.clone();
+    rev.signers.as_mut().unwrap()[0].status = SignerStatus::Revoked;
     assert_eq!(
-        s.assess(&c),
-        Assessment::Learn {
-            how: LearnAs::PathPublisherOrHash,
-            location: Location::Protected,
-            exception: None,
-        }
+        sc.assess_with_exceptions(&cand(&rev, &v, None), &by_pub),
+        denied_dl
     );
-}
-
-#[test]
-fn denied_location_exceptions_require_explicit_opt_in_and_never_allow_path() {
-    let v = vars();
-    let s = scope(json!({"extra_denied": ["C:\\Program Files\\Quarantine\\*"]}));
-    let mut download = fact("C:\\Users\\u\\Downloads\\tool.exe", FIXED, Some(true));
-    let mut signer = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
-    signer.publisher = Some("Acme Corp".to_owned());
-    signer.details.leaf_tbs_hash = Some("b".repeat(64));
-    download.signers = Some(vec![signer]);
-
-    // Default (no exceptions): still NotLearned(DeniedLocation).
+    let mut cat_c = cand(&dl, &v, None);
+    cat_c.catalogue_match = true;
     assert_eq!(
-        s.assess(&candidate(&download, &v, None)),
-        Assessment::NotLearned {
-            reason: NotLearnedReason::DeniedLocation,
-            location: Location::Denied(Denied::UserProfile),
-        }
+        sc.assess_with_exceptions(&cat_c, &by_cat),
+        learn_ex(DeniedLocationException::CatalogueEntry)
     );
-
-    // Trusted publisher opt-in: learned strictly as HashOrPublisher with flag.
-    let by_pub = DeniedLocationExceptions::default().with_trusted_publisher("acme corp");
-    assert_eq!(
-        s.assess_with_exceptions(&candidate(&download, &v, None), &by_pub),
-        Assessment::Learn {
-            how: LearnAs::HashOrPublisher,
-            location: Location::Denied(Denied::UserProfile),
-            exception: Some(DeniedLocationException::TrustedPublisher),
-        }
-    );
-
-    // Trusted TBS opt-in works too.
-    let by_tbs = DeniedLocationExceptions::default().with_trusted_signer_tbs("B".repeat(64));
-    assert_eq!(
-        s.assess_with_exceptions(&candidate(&download, &v, None), &by_tbs),
-        Assessment::Learn {
-            how: LearnAs::HashOrPublisher,
-            location: Location::Denied(Denied::UserProfile),
-            exception: Some(DeniedLocationException::TrustedPublisher),
-        }
-    );
-
-    // Revoked signer never qualifies for trusted publisher exception.
-    let mut revoked = download.clone();
-    revoked.signers.as_mut().unwrap()[0].status = SignerStatus::Revoked;
-    assert_eq!(
-        s.assess_with_exceptions(&candidate(&revoked, &v, None), &by_pub),
-        Assessment::NotLearned {
-            reason: NotLearnedReason::DeniedLocation,
-            location: Location::Denied(Denied::UserProfile),
-        }
-    );
-
-    // Curated catalogue opt-in: strictly HashOrPublisher with CatalogueEntry flag.
-    let by_cat = DeniedLocationExceptions::default().with_catalogue_entries(true);
-    let mut cat_candidate = candidate(&download, &v, None);
-    cat_candidate.catalogue_match = true;
-    assert_eq!(
-        s.assess_with_exceptions(&cat_candidate, &by_cat),
-        Assessment::Learn {
-            how: LearnAs::HashOrPublisher,
-            location: Location::Denied(Denied::UserProfile),
-            exception: Some(DeniedLocationException::CatalogueEntry),
-        }
-    );
-
-    // Missing identity is still NoIdentity even with a catalogue match.
     let mut no_id = ObjectFacts::new();
-    no_id.path = download.path.clone();
-    let mut no_id_cand = candidate(&no_id, &v, None);
-    no_id_cand.catalogue_match = true;
+    no_id.path = dl.path.clone();
+    let mut no_id_c = cand(&no_id, &v, None);
+    no_id_c.catalogue_match = true;
     assert_eq!(
-        s.assess_with_exceptions(&no_id_cand, &by_cat),
+        sc.assess_with_exceptions(&no_id_c, &by_cat),
         Assessment::NotLearned {
             reason: NotLearnedReason::NoIdentity,
-            location: Location::Denied(Denied::UserProfile),
+            location: Location::Denied(Denied::UserProfile)
         }
     );
-
-    // Alternate data streams and admin `extra_denied` are NEVER exempted.
-    let mut stream = fact("C:\\Tools\\a.exe:ads", FIXED, Some(false));
-    stream.signers = download.signers.clone();
-    let mut stream_cand = candidate(&stream, &v, None);
-    stream_cand.catalogue_match = true;
-    assert_eq!(
-        s.assess_with_exceptions(&stream_cand, &by_cat),
-        Assessment::NotLearned {
-            reason: NotLearnedReason::DeniedLocation,
-            location: Location::Denied(Denied::Stream),
-        }
+    for (path, ex, kind) in [
+        ("C:\\Tools\\a.exe:ads", &by_cat, Denied::Stream),
+        (
+            "C:\\Program Files\\Quarantine\\a.exe",
+            &by_pub,
+            Denied::Policy,
+        ),
+    ] {
+        let mut f = fx(path, Some(false));
+        f.signers = dl.signers.clone();
+        let mut c = cand(&f, &v, None);
+        c.catalogue_match = true;
+        assert_eq!(
+            sc.assess_with_exceptions(&c, ex),
+            Assessment::NotLearned {
+                reason: NotLearnedReason::DeniedLocation,
+                location: Location::Denied(kind)
+            }
+        );
+    }
+    let (mut s2, mut f2) = (
+        SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded),
+        ObjectFacts::new(),
     );
-
-    let mut extra = fact("C:\\Program Files\\Quarantine\\a.exe", FIXED, Some(false));
-    extra.signers = download.signers.clone();
-    let mut extra_cand = candidate(&extra, &v, None);
-    extra_cand.catalogue_match = true;
-    assert_eq!(
-        s.assess_with_exceptions(&extra_cand, &by_pub),
-        Assessment::NotLearned {
-            reason: NotLearnedReason::DeniedLocation,
-            location: Location::Denied(Denied::Policy),
-        }
-    );
-}
-
-#[test]
-fn denied_location_exception_requires_a_complete_signer_digest() {
-    let mut signer = SignerFact::new(SignerStatus::Valid, SignatureSource::Embedded);
-    let mut facts = ObjectFacts::new();
-    for malformed in [
+    for bad in [
         String::new(),
         "b".repeat(63),
         "b".repeat(65),
@@ -732,35 +634,15 @@ fn denied_location_exception_requires_a_complete_signer_digest() {
     ] {
         assert!(
             DeniedLocationExceptions::default()
-                .with_trusted_signer_tbs(&malformed)
+                .with_trusted_signer_tbs(&bad)
                 .is_empty()
         );
-        // A caller can also supply the public exception set directly.
-        let exceptions = DeniedLocationExceptions {
-            trusted_signer_tbs: BTreeSet::from([malformed.clone()]),
+        let ex = DeniedLocationExceptions {
+            trusted_signer_tbs: BTreeSet::from([bad.clone()]),
             ..DeniedLocationExceptions::default()
         };
-        signer.details.leaf_tbs_hash = Some(malformed);
-        facts.signers = Some(vec![signer.clone()]);
-        assert_eq!(exceptions.matches(&facts, false), None);
-    }
-}
-
-#[test]
-fn learning_process_filter_requires_a_verified_root_or_an_enabled_ancestor() {
-    let v = vars();
-    let root = r"C:\Install\setup.exe";
-    let child = r"C:\Tools\helper.exe";
-    let ancestors = [root.to_owned()];
-    assert!(!CompiledScope::default().matches_process_tree(root, None, &v));
-    for descendants in [false, true] {
-        let scope =
-            scope(json!({"processes": [{"path": "**\\setup.exe", "descendants": descendants}]}));
-        assert!(scope.matches_process_tree(root, None, &v));
-        assert!(!scope.matches_process_tree(child, None, &v));
-        assert_eq!(
-            scope.matches_process_tree(child, Some(&ancestors), &v),
-            descendants
-        );
+        s2.details.leaf_tbs_hash = Some(bad);
+        f2.signers = Some(vec![s2.clone()]);
+        assert_eq!(ex.matches(&f2, false), None);
     }
 }

@@ -1,40 +1,4 @@
-//! DFS namespace resolution (#54): a path in a DFS namespace
-//! (`\\domain\dfs\apps\tool.exe`) names a file on a target share
-//! (`\\server\apps\tool.exe`), and rules about the file should match
-//! either.
-//!
-//! The lookup itself is the OS's (`palisade_fileid::win::paths::OsDfs`)
-//! and can block on the network for a long time, so it goes through a
-//! [`DfsResolver`] and a [`DfsCache`] that:
-//!
-//! - gives up after a timeout ([`DEFAULT_TIMEOUT`], 2 s, as #54 asks). A
-//!   lookup that times out keeps running on its own thread, so at most
-//!   [`DfsCache::max_in_flight`] such threads exist at once; past that, a
-//!   new lookup is reported as timed out without starting;
-//! - caches referrals for [`DfsCache::ttl`], and "not DFS", timeouts and
-//!   failures for [`DfsCache::negative_ttl`];
-//! - follows a target that is itself in a namespace up to [`MAX_HOPS`]
-//!   times.
-//!
-//! What a cached answer may stand for is limited, so two spellings of one
-//! file never resolve differently because of what was asked first:
-//!
-//! - A **link** referral (`\\domain\dfs\apps`) answers for every path
-//!   under its entry: DFS does not allow a link below another link in one
-//!   namespace. A link whose target is another namespace is a further hop.
-//! - A **root** referral (`\\domain\dfs` itself) answers only for the path
-//!   that was looked up. Links live below the root, so a cached root must
-//!   not stand in for an unseen descendant, which may be under a link.
-//! - "Not DFS" is cached for the path that was looked up, never for its
-//!   share: one path outside every link says nothing about another path
-//!   on the same share. No resolver gives share-wide evidence today. So
-//!   each new file reached through a link costs one lookup of its target
-//!   path, to see that the target is final.
-//! - A timeout or failure is cached for the whole share, so a slow or dead
-//!   server is not asked again on every file.
-//!
-//! A timeout or failure is reported as such, never as "not DFS": a caller
-//! must not treat an unresolved namespace path as matching no rule.
+//! Timed, cached DFS namespace resolution (#54).
 
 #![forbid(unsafe_code)]
 
@@ -46,93 +10,80 @@ use std::time::{Duration, Instant};
 
 use super::path::{NormalizedPath, Root};
 
-/// The lookup timeout #54 asks for.
+/// Default DFS lookup timeout (2 s).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// The most namespace-to-target steps followed for one path.
+/// Maximum chained namespace referrals followed per path.
 pub const MAX_HOPS: usize = 4;
 
-/// One DFS referral: paths under `entry` are on `target`.
+/// DFS referral mapping a namespace `entry` prefix to an active `target`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DfsReferral {
-    /// The namespace path the referral covers (`\\domain\dfs\apps`).
+    /// Namespace entry prefix (`\\domain\dfs\apps`).
     pub entry: NormalizedPath,
-    /// The active target it leads to (`\\server\apps`).
+    /// Active target share/path (`\\server\apps`).
     pub target: NormalizedPath,
 }
 
 impl DfsReferral {
-    /// Whether this is the referral of a namespace root (`\\domain\dfs`,
-    /// an entry with no folder below the share) rather than of a link.
-    /// See the module documentation for what each may be cached for.
+    /// Returns whether this referral covers a namespace root (`\\domain\dfs`) rather than a link.
     #[must_use]
     pub fn is_root(&self) -> bool {
         self.entry.components().is_empty()
     }
 }
 
-/// The OS lookup behind a [`DfsCache`].
+/// Blocking OS DFS referral lookup backend.
 pub trait DfsResolver: Send + Sync + 'static {
-    /// The referral that covers the UNC path `path`, or `Ok(None)` if it
-    /// is not in a DFS namespace. May block.
+    /// Returns the referral covering UNC `path`, or `Ok(None)` if not in DFS.
     fn referral(&self, path: &NormalizedPath) -> io::Result<Option<DfsReferral>>;
 }
 
-/// The result of [`DfsCache::resolve`].
+/// Outcome of [`DfsCache::resolve`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DfsOutcome {
-    /// The path is not in a DFS namespace (or is not a UNC path).
+    /// Path is not in a DFS namespace (or not UNC).
     NotDfs,
-    /// The target path.
+    /// Resolved target path.
     Resolved(NormalizedPath),
-    /// The lookup did not finish in time.
+    /// Lookup exceeded the timeout or in-flight cap.
     TimedOut,
-    /// The lookup failed, or the target chain was too long or looped.
+    /// Lookup failed, looped, or exceeded [`MAX_HOPS`].
     Failed(String),
 }
 
-/// A cached timeout or failure, for a share.
 #[derive(Debug, Clone)]
 enum Negative {
     TimedOut,
     Failed(String),
 }
 
-/// A cached answer for exactly one looked-up path.
 #[derive(Debug, Clone)]
 enum Exact {
-    /// The namespace root's referral.
     Root(Box<DfsReferral>),
-    /// Not in a namespace.
     NotDfs,
 }
 
-/// A key in the eviction order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Slot {
     Share(String),
     Path(String),
 }
 
-/// Timed, cached DFS resolution. See the module documentation.
+/// Bounded, timed cache over a [`DfsResolver`].
 pub struct DfsCache<R: DfsResolver> {
     resolver: Arc<R>,
-    /// How long one lookup may take.
+    /// Per-lookup timeout.
     pub timeout: Duration,
-    /// How long a referral is kept.
+    /// TTL for positive referrals.
     pub ttl: Duration,
-    /// How long a "not DFS" (per path), timeout or failure (per share) is
-    /// kept.
+    /// TTL for per-path `NotDfs` and per-share errors/timeouts.
     pub negative_ttl: Duration,
-    /// The most timed-out lookups left running at once.
+    /// Maximum concurrent timed-out lookup threads.
     pub max_in_flight: usize,
-    /// The most entries kept (of every kind together).
+    /// Maximum total cached entries across all tables.
     pub max_entries: usize,
-    /// Link referrals, each covering every path under its entry.
     referrals: Vec<(Instant, DfsReferral)>,
-    /// Answers for exactly one path, by its folded form.
     exact: HashMap<String, (Instant, Exact)>,
-    /// Timeouts and failures, by folded share.
     negatives: HashMap<String, (Instant, Negative)>,
     order: VecDeque<Slot>,
     in_flight: Arc<AtomicUsize>,
@@ -149,26 +100,18 @@ impl<R: DfsResolver> std::fmt::Debug for DfsCache<R> {
     }
 }
 
-/// The share (`\\server\share`) of a UNC path, folded, as the negative
-/// cache key.
 fn share_key(path: &NormalizedPath) -> Option<String> {
-    match path.root() {
-        Root::Unc { .. } => {
-            let mut key = path.case_folded();
-            // `\\SERVER\SHARE\…`: everything before the fourth backslash.
-            if let Some((i, _)) = key.match_indices('\\').nth(3) {
-                key.truncate(i);
-            }
-            Some(key)
+    matches!(path.root(), Root::Unc { .. }).then(|| {
+        let mut key = path.case_folded();
+        if let Some((i, _)) = key.match_indices('\\').nth(3) {
+            key.truncate(i);
         }
-        _ => None,
-    }
+        key
+    })
 }
 
 impl<R: DfsResolver> DfsCache<R> {
-    /// A cache over `resolver` with the defaults: a 2 s timeout, referrals
-    /// kept for 5 minutes and negative answers for 1 minute, at most 4
-    /// lookups left running and 1024 entries.
+    /// Creates a cache with default timeout (2 s), TTLs (5 min / 1 min), and bounds (4 / 1024).
     #[must_use]
     pub fn new(resolver: R) -> Self {
         Self {
@@ -186,7 +129,7 @@ impl<R: DfsResolver> DfsCache<R> {
         }
     }
 
-    /// Drops every cached answer.
+    /// Drops all cached entries.
     pub fn clear(&mut self) {
         self.referrals.clear();
         self.exact.clear();
@@ -194,15 +137,14 @@ impl<R: DfsResolver> DfsCache<R> {
         self.order.clear();
     }
 
-    /// The target of `path`, following up to [`MAX_HOPS`] referrals.
+    /// Resolves `path` through up to [`MAX_HOPS`] DFS referrals.
     pub fn resolve(&mut self, path: &NormalizedPath) -> DfsOutcome {
         self.resolve_at(path, Instant::now())
     }
 
-    /// As [`Self::resolve`], at the time `now` (for tests).
+    /// Resolves `path` using explicit clock `now` (for tests).
     pub fn resolve_at(&mut self, path: &NormalizedPath, now: Instant) -> DfsOutcome {
         let mut current = path.clone();
-        // One more step than hops, to see that the last target is final.
         for hop in 0..=MAX_HOPS {
             match self.step(&current, now) {
                 Ok(Some(next)) => current = next,
@@ -215,8 +157,6 @@ impl<R: DfsResolver> DfsCache<R> {
         DfsOutcome::Failed("DFS referral chain too long or looping".into())
     }
 
-    /// One referral step: the rebased path, `Ok(None)` if `path` is not
-    /// in a namespace.
     fn step(
         &mut self,
         path: &NormalizedPath,
@@ -225,17 +165,15 @@ impl<R: DfsResolver> DfsCache<R> {
         let Some(share) = share_key(path) else {
             return Ok(None);
         };
-        // A fresh link referral covers every path under it; the longest
-        // covering entry wins.
         self.referrals
             .retain(|(at, _)| now.saturating_duration_since(*at) < self.ttl);
-        let hit = self
+        if let Some((_, r)) = self
             .referrals
             .iter()
             .filter(|(_, r)| path.starts_with(&r.entry))
             .max_by_key(|(_, r)| r.entry.components().len())
-            .map(|(_, r)| r.clone());
-        if let Some(r) = hit {
+            .cloned()
+        {
             return rebase(path, &r);
         }
         let key = path.case_folded();
@@ -286,9 +224,6 @@ impl<R: DfsResolver> DfsCache<R> {
         }
     }
 
-    /// Records an answer for one path or a share (or nothing, only
-    /// counting a new link referral), evicting the oldest entries past
-    /// the bound.
     fn remember(
         &mut self,
         slot: Slot,
@@ -303,8 +238,9 @@ impl<R: DfsResolver> DfsCache<R> {
         if new {
             self.order.push_back(slot);
         }
-        let len = |c: &Self| c.exact.len() + c.negatives.len() + c.referrals.len();
-        while len(self) > self.max_entries.max(1) {
+        while self.exact.len() + self.negatives.len() + self.referrals.len()
+            > self.max_entries.max(1)
+        {
             match self.order.pop_front() {
                 Some(Slot::Path(k)) => {
                     self.exact.remove(&k);
@@ -320,24 +256,25 @@ impl<R: DfsResolver> DfsCache<R> {
         }
     }
 
-    /// The OS lookup, on its own thread, waited for at most `timeout`.
     fn lookup(&self, path: &NormalizedPath) -> Result<Option<DfsReferral>, Negative> {
         if self.in_flight.load(Ordering::Acquire) >= self.max_in_flight.max(1) {
             return Err(Negative::TimedOut);
         }
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let (tx, rx) = mpsc::channel();
-        let resolver = Arc::clone(&self.resolver);
-        let in_flight = Arc::clone(&self.in_flight);
-        let p = path.clone();
-        let spawned = std::thread::Builder::new()
+        let (resolver, in_flight, p) = (
+            Arc::clone(&self.resolver),
+            Arc::clone(&self.in_flight),
+            path.clone(),
+        );
+        if let Err(e) = std::thread::Builder::new()
             .name("palisade-dfs".into())
             .spawn(move || {
                 let r = resolver.referral(&p);
                 in_flight.fetch_sub(1, Ordering::AcqRel);
                 let _ = tx.send(r);
-            });
-        if let Err(e) = spawned {
+            })
+        {
             self.in_flight.fetch_sub(1, Ordering::AcqRel);
             return Err(Negative::Failed(e.to_string()));
         }
@@ -370,13 +307,10 @@ mod tests {
         normalize_win32(s).unwrap()
     }
 
-    /// A fake namespace: referrals by entry, a call counter, and an
-    /// optional gate for blocking a lookup.
     struct Fake {
         referrals: Vec<(&'static str, &'static str)>,
         gate: Option<Arc<Mutex<()>>>,
         calls: Arc<Mutex<usize>>,
-        /// Every path looked up, folded.
         asked: Arc<Mutex<Vec<String>>>,
         fail: bool,
     }
@@ -385,7 +319,7 @@ mod tests {
         fn referral(&self, path: &NormalizedPath) -> io::Result<Option<DfsReferral>> {
             *self.calls.lock().unwrap() += 1;
             self.asked.lock().unwrap().push(path.case_folded());
-            let _gate = self.gate.as_ref().map(|gate| gate.lock().unwrap());
+            let _gate = self.gate.as_ref().map(|g| g.lock().unwrap());
             if self.fail {
                 return Err(io::Error::other("server unreachable"));
             }
@@ -399,21 +333,23 @@ mod tests {
         }
     }
 
-    fn fake(referrals: Vec<(&'static str, &'static str)>) -> (Fake, Arc<Mutex<usize>>) {
-        let calls = Arc::new(Mutex::new(0));
+    type FakeSetup = (Fake, Arc<Mutex<usize>>, Arc<Mutex<Vec<String>>>);
+
+    fn fake(referrals: Vec<(&'static str, &'static str)>) -> FakeSetup {
+        let (calls, asked) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(Vec::new())));
         (
             Fake {
                 referrals,
                 gate: None,
                 calls: Arc::clone(&calls),
-                asked: Arc::new(Mutex::new(Vec::new())),
+                asked: Arc::clone(&asked),
                 fail: false,
             },
             calls,
+            asked,
         )
     }
 
-    /// How many lookups of paths under `prefix` (folded) the fake saw.
     fn asked_under(log: &Arc<Mutex<Vec<String>>>, prefix: &str) -> usize {
         log.lock()
             .unwrap()
@@ -423,89 +359,71 @@ mod tests {
     }
 
     #[test]
-    fn resolves_and_caches() {
-        let (f, calls) = fake(vec![
+    fn resolution_caching_roots_and_scoping() {
+        let (f, calls, log) = fake(vec![
             (r"\\corp\dfs\apps", r"\\srv1\apps$"),
             (r"\\corp\dfs\tools", r"\\srv2\x64"),
         ]);
-        let log = Arc::clone(&f.asked);
-        let mut c = DfsCache::new(f);
-        let now = Instant::now();
+        let (mut c, now) = (DfsCache::new(f), Instant::now());
         assert_eq!(
             c.resolve_at(&p(r"\\corp\dfs\apps\Tool\a.exe"), now),
             DfsOutcome::Resolved(p(r"\\srv1\apps$\Tool\a.exe"))
         );
-        // A sibling link has its own referral.
         assert_eq!(
             c.resolve_at(&p(r"\\corp\dfs\tools\b.exe"), now),
             DfsOutcome::Resolved(p(r"\\srv2\x64\b.exe"))
         );
         let before = asked_under(&log, r"\\CORP\");
-        // Same prefix, different case: the namespace is not asked again.
-        // (The target path is checked once, to see that it is final.)
         assert_eq!(
             c.resolve_at(&p(r"\\CORP\DFS\APPS\Other\c.exe"), now),
             DfsOutcome::Resolved(p(r"\\srv1\apps$\Other\c.exe"))
         );
         assert_eq!(asked_under(&log, r"\\CORP\"), before);
-        // Not DFS, and not a UNC path.
         assert_eq!(
             c.resolve_at(&p(r"\\plain\share\x.exe"), now),
             DfsOutcome::NotDfs
         );
         assert_eq!(c.resolve_at(&p(r"C:\x.exe"), now), DfsOutcome::NotDfs);
-        // The negative answer is cached for that path, in any case.
-        let before = *calls.lock().unwrap();
+        let n = *calls.lock().unwrap();
         assert_eq!(
             c.resolve_at(&p(r"\\PLAIN\SHARE\X.EXE"), now),
             DfsOutcome::NotDfs
         );
-        assert_eq!(*calls.lock().unwrap(), before);
-        // After the TTL, it is asked again.
-        let later = now + c.negative_ttl + Duration::from_secs(1);
+        assert_eq!(*calls.lock().unwrap(), n);
         assert_eq!(
-            c.resolve_at(&p(r"\\plain\share\x.exe"), later),
+            c.resolve_at(
+                &p(r"\\plain\share\x.exe"),
+                now + c.negative_ttl + Duration::from_secs(1)
+            ),
             DfsOutcome::NotDfs
         );
-        assert_eq!(*calls.lock().unwrap(), before + 1);
-    }
+        assert_eq!(*calls.lock().unwrap(), n + 1);
 
-    #[test]
-    fn a_cached_root_does_not_hide_a_child_link() {
-        // The reviewer's scenario: a root and a link below it.
-        let (f, calls) = fake(vec![
+        let (f, calls, log) = fake(vec![
             (r"\\corp\dfs", r"\\ns\root"),
             (r"\\corp\dfs\apps", r"\\srv\apps"),
         ]);
-        let log = Arc::clone(&f.asked);
         let mut c = DfsCache::new(f);
-        let now = Instant::now();
         assert_eq!(
             c.resolve_at(&p(r"\\corp\dfs"), now),
             DfsOutcome::Resolved(p(r"\\ns\root"))
         );
-        let before = *calls.lock().unwrap();
-        // The link is looked up, not answered by the cached root.
+        let n = *calls.lock().unwrap();
         assert_eq!(
             c.resolve_at(&p(r"\\corp\dfs\apps\f"), now),
             DfsOutcome::Resolved(p(r"\\srv\apps\f"))
         );
-        assert!(*calls.lock().unwrap() > before);
-        // The root's own answer is still cached for the root itself.
-        let before = *calls.lock().unwrap();
+        assert!(*calls.lock().unwrap() > n);
+        let n = *calls.lock().unwrap();
         assert_eq!(
             c.resolve_at(&p(r"\\CORP\DFS"), now),
             DfsOutcome::Resolved(p(r"\\ns\root"))
         );
-        assert_eq!(*calls.lock().unwrap(), before);
-        // A folder under the root but outside every link goes to the root
-        // target, looked up for its own path.
+        assert_eq!(*calls.lock().unwrap(), n);
         assert_eq!(
             c.resolve_at(&p(r"\\corp\dfs\docs\g"), now),
             DfsOutcome::Resolved(p(r"\\ns\root\docs\g"))
         );
-        // The link referral now covers its subtree without a namespace
-        // lookup.
         let before = asked_under(&log, r"\\CORP\");
         assert_eq!(
             c.resolve_at(&p(r"\\corp\dfs\apps\deeper\h"), now),
@@ -519,15 +437,9 @@ mod tests {
             }
             .is_root()
         );
-    }
 
-    #[test]
-    fn not_dfs_for_one_path_is_not_share_wide() {
-        // The reviewer's scenario: only `apps` is a link.
-        let (f, calls) = fake(vec![(r"\\corp\dfs\apps", r"\\srv\apps")]);
-        let log = Arc::clone(&f.asked);
+        let (f, calls, log) = fake(vec![(r"\\corp\dfs\apps", r"\\srv\apps")]);
         let mut c = DfsCache::new(f);
-        let now = Instant::now();
         assert_eq!(
             c.resolve_at(&p(r"\\corp\dfs\other\f"), now),
             DfsOutcome::NotDfs
@@ -537,91 +449,74 @@ mod tests {
             c.resolve_at(&p(r"\\corp\dfs\apps\f"), now),
             DfsOutcome::Resolved(p(r"\\srv\apps\f"))
         );
-        // The second path was looked up itself, not answered by the first.
         assert_eq!(asked_under(&log, r"\\CORP\"), before + 1);
-        // The first path's answer is still cached for itself.
-        let before = *calls.lock().unwrap();
+        let n = *calls.lock().unwrap();
         assert_eq!(
             c.resolve_at(&p(r"\\corp\dfs\other\f"), now),
             DfsOutcome::NotDfs
         );
-        assert_eq!(*calls.lock().unwrap(), before);
+        assert_eq!(*calls.lock().unwrap(), n);
     }
 
     #[test]
-    fn chained_and_looping_namespaces() {
-        let (f, _) = fake(vec![
+    fn chains_timeouts_failures_and_bounds() {
+        let (f, _, _) = fake(vec![
             (r"\\corp\dfs\apps", r"\\corp\inner\apps"),
             (r"\\corp\inner\apps", r"\\srv\apps"),
         ]);
-        let mut c = DfsCache::new(f);
         assert_eq!(
-            c.resolve(&p(r"\\corp\dfs\apps\a.exe")),
+            DfsCache::new(f).resolve(&p(r"\\corp\dfs\apps\a.exe")),
             DfsOutcome::Resolved(p(r"\\srv\apps\a.exe"))
         );
-        let (f, _) = fake(vec![
+        let (f, _, _) = fake(vec![
             (r"\\a\dfs\x", r"\\b\dfs\x"),
             (r"\\b\dfs\x", r"\\a\dfs\x"),
         ]);
-        let mut c = DfsCache::new(f);
         assert!(matches!(
-            c.resolve(&p(r"\\a\dfs\x\f.exe")),
+            DfsCache::new(f).resolve(&p(r"\\a\dfs\x\f.exe")),
             DfsOutcome::Failed(_)
         ));
-    }
 
-    #[test]
-    fn slow_and_failing_servers() {
-        let (mut f, _) = fake(vec![(r"\\corp\dfs\apps", r"\\srv\apps")]);
+        let (mut f, _, _) = fake(vec![(r"\\corp\dfs\apps", r"\\srv\apps")]);
         let gate = Arc::new(Mutex::new(()));
         let held = gate.lock().unwrap();
         f.gate = Some(Arc::clone(&gate));
         let mut c = DfsCache::new(f);
         c.timeout = Duration::from_millis(20);
-        let now = Instant::now();
-        let started = Instant::now();
+        let (now, started) = (Instant::now(), Instant::now());
         assert_eq!(
             c.resolve_at(&p(r"\\corp\dfs\apps\a.exe"), now),
             DfsOutcome::TimedOut
         );
         assert!(started.elapsed() < Duration::from_millis(400));
-        // The timeout is cached for the share: no second slow call.
         assert_eq!(
             c.resolve_at(&p(r"\\corp\dfs\apps\b.exe"), now),
             DfsOutcome::TimedOut
         );
         assert_eq!(c.in_flight.load(Ordering::Acquire), 1);
-        // Lookups left running are bounded.
         c.max_in_flight = 1;
         assert_eq!(
             c.resolve_at(&p(r"\\other\dfs\c.exe"), now),
             DfsOutcome::TimedOut
         );
-        assert_eq!(
-            c.in_flight.load(Ordering::Acquire),
-            1,
-            "no new thread past the bound"
-        );
+        assert_eq!(c.in_flight.load(Ordering::Acquire), 1);
         drop(held);
 
-        let (mut f, _) = fake(vec![]);
+        let (mut f, _, _) = fake(vec![]);
         f.fail = true;
-        let mut c = DfsCache::new(f);
         assert!(matches!(
-            c.resolve(&p(r"\\corp\dfs\a.exe")),
+            DfsCache::new(f).resolve(&p(r"\\corp\dfs\a.exe")),
             DfsOutcome::Failed(_)
         ));
-    }
 
-    #[test]
-    fn the_cache_is_bounded() {
-        let (f, _) = fake(vec![]);
+        let (f, _, _) = fake(vec![]);
         let mut c = DfsCache::new(f);
         c.max_entries = 3;
-        let now = Instant::now();
         for i in 0..10 {
-            let s = format!(r"\\srv{i}\share\x.exe");
-            assert_eq!(c.resolve_at(&p(&s), now), DfsOutcome::NotDfs);
+            assert_eq!(
+                c.resolve_at(&p(&format!(r"\\srv{i}\share\x.exe")), now),
+                DfsOutcome::NotDfs
+            );
         }
         assert!(c.exact.len() + c.negatives.len() + c.referrals.len() <= 3);
         assert_eq!(c.order.len(), c.exact.len() + c.negatives.len());

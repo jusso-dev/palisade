@@ -1,24 +1,8 @@
 //! End-to-end signed server commands (`GetCommands` / `AckCommands`, #62).
-//!
-//! Commands delivered from the server (or through an untrusted relay) are
-//! signed under [`Domain::Command`] and verified against the device's pinned
-//! [`TrustSet`] before execution. Transport authentication alone is never
-//! trusted for commands (ADR 0015, ADR 0017).
-//!
-//! Every [`CommandEnvelope`] is rejected fail-closed if:
-//! - it has no signatures (`Unsigned`);
-//! - a known trust-set key's signature is invalid or mislabelled (`BadSignature`);
-//! - no trusted, in-validity key verified the payload (`UntrustedSigner`);
-//! - its payload is malformed or uses an unknown format version;
-//! - `tenant_id` or `device_id` does not match this device (`WrongTarget`);
-//! - `now` is before `issued_at - skew` (`NotYetValid`) or at/after `expires_at` (`Expired`);
-//! - its lifetime exceeds [`MAX_COMMAND_LIFETIME_MICROS`] (`LifetimeTooLong`);
-//! - its `command_id` or 128-bit `nonce` has already been seen (`Replayed`).
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -35,7 +19,6 @@ use crate::pki::{
 pub const PATH_COMMANDS: &str = "/v1/commands";
 /// The command acknowledgement endpoint (`POST /v1/commands/ack`, mTLS).
 pub const PATH_COMMANDS_ACK: &str = "/v1/commands/ack";
-
 /// The command payload format version.
 pub const COMMAND_FORMAT_VERSION: u8 = 1;
 /// Most signed commands returned in one `GetCommands` batch.
@@ -59,8 +42,7 @@ pub const MAX_REPLAY_ENTRIES: usize = 4_096;
 pub enum CommandAction {
     /// Trigger an immediate check-in round.
     ForceCheckIn,
-    /// Fetch and apply the latest published policy. When `emergency` is `true`,
-    /// the agent bypasses any configured daily `policy_apply_window`.
+    /// Fetch and apply the latest published policy.
     RefreshPolicy {
         /// Whether to bypass `policy_apply_window`.
         #[serde(default)]
@@ -104,10 +86,6 @@ pub struct CommandPayload {
 
 impl CommandPayload {
     /// Validates structural bounds and time invariants on this payload.
-    ///
-    /// # Errors
-    ///
-    /// [`CommandRejection`] if any invariant fails.
     pub fn validate_structure(&self) -> Result<(), CommandRejection> {
         if self.version != COMMAND_FORMAT_VERSION {
             return Err(CommandRejection::UnsupportedVersion);
@@ -170,18 +148,12 @@ pub enum CommandError {
     Sign(SignerError),
 }
 
-impl fmt::Display for CommandError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidPayload(r) => write!(f, "invalid command payload: {r}"),
-            Self::InvalidKeyList => f.write_str("between 1 and 8 signing keys are required"),
-            Self::Encode => f.write_str("command payload could not be encoded within bounds"),
-            Self::Sign(e) => write!(f, "command signing failed: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for CommandError {}
+crate::impl_display_error!(CommandError {
+    Self::InvalidPayload(r) => "invalid command payload: {r}",
+    Self::InvalidKeyList => "between 1 and 8 signing keys are required",
+    Self::Encode => "command payload could not be encoded within bounds",
+    Self::Sign(e) => "command signing failed: {e}",
+});
 
 /// Why a [`CommandEnvelope`] was rejected fail-closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -227,22 +199,10 @@ impl CommandRejection {
     }
 }
 
-impl fmt::Display for CommandRejection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::error::Error for CommandRejection {}
+crate::impl_display_error!(CommandRejection, |s, f| f.write_str(s.as_str()));
 
 impl CommandEnvelope {
-    /// Encodes `payload` and signs the exact bytes with every key in `kids`
-    /// under [`Domain::Command`].
-    ///
-    /// # Errors
-    ///
-    /// [`CommandError`] if `payload` is invalid, `kids` is empty or too large,
-    /// or signing fails.
+    /// Encodes `payload` and signs the exact bytes with every key in `kids` under [`Domain::Command`].
     pub fn sign(
         payload: &CommandPayload,
         signer: &dyn Signer,
@@ -254,29 +214,26 @@ impl CommandEnvelope {
         if kids.is_empty() || kids.len() > MAX_COMMAND_SIGNATURES {
             return Err(CommandError::InvalidKeyList);
         }
-        let bytes = serde_json::to_vec(payload).map_err(|_| CommandError::Encode)?;
-        let encoded = Base64::new(bytes).map_err(|_| CommandError::Encode)?;
+        let encoded = Base64::new(serde_json::to_vec(payload).map_err(|_| CommandError::Encode)?)
+            .map_err(|_| CommandError::Encode)?;
         let mut sigs = Vec::with_capacity(kids.len());
         for kid in kids {
-            let signature = signer
+            let sig = signer
                 .sign(kid, Domain::Command, encoded.as_bytes())
                 .map_err(CommandError::Sign)?;
             sigs.push(CommandSignature {
-                kid: Text::new(signature.kid().to_string()).map_err(|_| CommandError::Encode)?,
-                alg: Text::new(signature.algorithm().label()).map_err(|_| CommandError::Encode)?,
-                sig: Base64::new(signature.bytes().to_vec()).map_err(|_| CommandError::Encode)?,
+                kid: Text::new(sig.kid().to_string()).map_err(|_| CommandError::Encode)?,
+                alg: Text::new(sig.algorithm().label()).map_err(|_| CommandError::Encode)?,
+                sig: Base64::new(sig.bytes().to_vec()).map_err(|_| CommandError::Encode)?,
             });
         }
-        let signatures = BoundedVec::new(sigs).map_err(|_| CommandError::InvalidKeyList)?;
         Ok(Self {
             payload: encoded,
-            signatures,
+            signatures: BoundedVec::new(sigs).map_err(|_| CommandError::InvalidKeyList)?,
         })
     }
 
-    /// Best-effort extraction of `command_id` from an unverified envelope, used
-    /// only so the agent can report a `Rejected` [`CommandAck`] back to the
-    /// server when verification fails. Never trust any field returned here.
+    /// Best-effort extraction of `command_id` from an unverified envelope.
     #[must_use]
     pub fn unverified_command_id(&self) -> Option<Uuid7> {
         serde_json::from_slice::<CommandPayload>(self.payload.as_bytes())
@@ -284,13 +241,7 @@ impl CommandEnvelope {
             .map(|p| p.command_id)
     }
 
-    /// Verifies this envelope fail-closed against `trust`, binding it to
-    /// `(tenant, device)` at trusted time `now` with `skew` tolerance on
-    /// `issued_at` and key validity (never extending `expires_at`).
-    ///
-    /// # Errors
-    ///
-    /// [`CommandRejection`] on the first failed check.
+    /// Verifies this envelope fail-closed against `trust`, binding it to `(tenant, device)` at `now`.
     pub fn verify(
         &self,
         trust: &TrustSet,
@@ -302,8 +253,7 @@ impl CommandEnvelope {
         if self.signatures.is_empty() {
             return Err(CommandRejection::Unsigned);
         }
-        let mut verified = false;
-        let mut seen_kids = std::collections::BTreeSet::new();
+        let (mut verified, mut seen_kids) = (false, BTreeSet::new());
         for entry in self.signatures.iter() {
             let kid = Kid::from_str(entry.kid.as_str()).map_err(|_| CommandRejection::Malformed)?;
             if !seen_kids.insert(kid) {
@@ -321,13 +271,14 @@ impl CommandEnvelope {
                 skew,
             ) {
                 Ok(_) => verified = true,
-                Err(VerifyError::UnknownKey(_)) => {}
-                Err(VerifyError::Time(_)) => {}
+                Err(VerifyError::UnknownKey(_) | VerifyError::Time(_)) => {}
                 Err(
                     VerifyError::BadSignature
                     | VerifyError::AlgorithmMismatch
                     | VerifyError::AlgorithmNotAccepted(_),
-                ) => return Err(CommandRejection::BadSignature),
+                ) => {
+                    return Err(CommandRejection::BadSignature);
+                }
             }
         }
         if !verified {
@@ -339,11 +290,12 @@ impl CommandEnvelope {
         if payload.tenant_id != tenant || payload.device_id != device {
             return Err(CommandRejection::WrongTarget);
         }
-        let earliest = payload
-            .issued_at
-            .unix_micros()
-            .saturating_sub(skew.as_micros());
-        if now.unix_micros() < earliest {
+        if now.unix_micros()
+            < payload
+                .issued_at
+                .unix_micros()
+                .saturating_sub(skew.as_micros())
+        {
             return Err(CommandRejection::NotYetValid);
         }
         if now.unix_micros() >= payload.expires_at.unix_micros() {
@@ -411,11 +363,6 @@ pub struct CommandAckReceipt {
 }
 
 /// Bounded in-memory replay cache for verified signed commands.
-///
-/// Tracks both `command_id` and 128-bit `nonce` until each command's
-/// `expires_at` passes. Fails closed (`CommandRejection::Replayed`) if a
-/// duplicate is seen or if the cache reaches [`MAX_REPLAY_ENTRIES`] with no
-/// expired entries to evict.
 #[derive(Clone, Debug, Default)]
 pub struct CommandReplayCache {
     by_id: BTreeMap<Uuid7, Timestamp>,
@@ -438,12 +385,6 @@ impl CommandReplayCache {
     }
 
     /// Checks and records `payload`'s `command_id` and `nonce`.
-    ///
-    /// # Errors
-    ///
-    /// [`CommandRejection::Replayed`] if either identifier has already been
-    /// recorded or the cache is saturated, and [`CommandRejection::Malformed`]
-    /// if the nonce is not 16 bytes.
     pub fn check_and_record(
         &mut self,
         payload: &CommandPayload,
@@ -455,10 +396,11 @@ impl CommandReplayCache {
             .as_bytes()
             .try_into()
             .map_err(|_| CommandRejection::Malformed)?;
-        if self.by_id.contains_key(&payload.command_id) || self.by_nonce.contains_key(&nonce) {
-            return Err(CommandRejection::Replayed);
-        }
-        if self.by_id.len() >= MAX_REPLAY_ENTRIES || self.by_nonce.len() >= MAX_REPLAY_ENTRIES {
+        if self.by_id.contains_key(&payload.command_id)
+            || self.by_nonce.contains_key(&nonce)
+            || self.by_id.len() >= MAX_REPLAY_ENTRIES
+            || self.by_nonce.len() >= MAX_REPLAY_ENTRIES
+        {
             return Err(CommandRejection::Replayed);
         }
         self.by_id.insert(payload.command_id, payload.expires_at);
@@ -471,7 +413,6 @@ impl CommandReplayCache {
     pub fn len(&self) -> usize {
         self.by_id.len()
     }
-
     /// Whether no active command IDs are tracked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -480,10 +421,6 @@ impl CommandReplayCache {
 }
 
 /// Generates a random 128-bit command replay nonce from the OS CSPRNG.
-///
-/// # Errors
-///
-/// [`SignerError::Failed`] if the OS secure random source fails.
 pub fn random_nonce() -> Result<[u8; 16], SignerError> {
     let mut nonce = [0u8; 16];
     crate::pki::crypto::random(&mut nonce).map_err(|e| SignerError::Failed(e.0))?;
@@ -498,13 +435,17 @@ mod tests {
     fn ts(secs: i64) -> Timestamp {
         Timestamp::from_unix_micros(secs * 1_000_000).unwrap()
     }
+    fn uuid(s: &str) -> Uuid7 {
+        Uuid7::from_str(s).unwrap()
+    }
 
-    fn setup() -> (SoftwareSigner, Kid, TrustSet, TenantId, HostId) {
+    #[test]
+    fn signed_command_verifies_and_rejects_invalid_cases() {
         let mut signer = SoftwareSigner::new();
         let alg = SignatureAlgorithm::EcdsaP384Sha384;
         let root = signer.generate(KeyPurpose::RootCa, alg).unwrap();
-        let policy = signer.generate(KeyPurpose::PolicySigning, alg).unwrap();
-        let validity = Validity::new(ts(1_700_000_000), ts(1_800_000_000)).unwrap();
+        let kid = signer.generate(KeyPurpose::PolicySigning, alg).unwrap();
+        let val = Validity::new(ts(1_700_000_000), ts(1_800_000_000)).unwrap();
         let mut trust = TrustSet::new(1, ts(1_700_000_000), &[alg]).unwrap();
         trust
             .add_trust_key(
@@ -513,7 +454,7 @@ mod tests {
                     KeyPurpose::RootCa,
                     alg,
                     KeyStatus::Active,
-                    validity,
+                    val,
                 )
                 .unwrap(),
             )
@@ -521,62 +462,47 @@ mod tests {
         trust
             .add_policy_key(
                 TrustedKey::new(
-                    signer.public_key(&policy).unwrap(),
+                    signer.public_key(&kid).unwrap(),
                     KeyPurpose::PolicySigning,
                     alg,
                     KeyStatus::Active,
-                    validity,
+                    val,
                 )
                 .unwrap(),
             )
             .unwrap();
-        let tenant = TenantId(Uuid7::from_str("019a0000-0000-7000-8000-0000000000aa").unwrap());
-        let device = HostId(Uuid7::from_str("019a0000-0000-7000-8000-000000000001").unwrap());
-        (signer, policy, trust, tenant, device)
-    }
-
-    fn sample_payload(tenant: TenantId, device: HostId) -> CommandPayload {
-        CommandPayload {
+        let tenant = TenantId(uuid("019a0000-0000-7000-8000-0000000000aa"));
+        let device = HostId(uuid("019a0000-0000-7000-8000-000000000001"));
+        let now = ts(1_750_000_100);
+        let payload = CommandPayload {
             version: COMMAND_FORMAT_VERSION,
-            command_id: Uuid7::from_str("019a0000-0000-7000-8000-000000000101").unwrap(),
+            command_id: uuid("019a0000-0000-7000-8000-000000000101"),
             tenant_id: tenant,
             device_id: device,
             nonce: Base64::new(vec![0x42; 16]).unwrap(),
             issued_at: ts(1_750_000_000),
             expires_at: ts(1_750_003_600),
             action: CommandAction::RefreshPolicy { emergency: true },
-        }
-    }
-
-    #[test]
-    fn signed_command_verifies_and_rejects_unsigned_tampered_expired_wrong_target_and_replayed() {
-        let (signer, kid, trust, tenant, device) = setup();
-        let now = ts(1_750_000_100);
-        let payload = sample_payload(tenant, device);
+        };
         let env = CommandEnvelope::sign(&payload, &signer, &[kid]).unwrap();
-
-        // Valid verification
         let verified = env
             .verify(&trust, tenant, device, now, SkewTolerance::DEFAULT)
             .unwrap();
         assert_eq!(verified, payload);
 
-        // Replay cache accepts once, then rejects duplicate command_id or nonce
         let mut cache = CommandReplayCache::new();
         assert!(cache.check_and_record(&verified, now).is_ok());
         assert_eq!(
             cache.check_and_record(&verified, now),
             Err(CommandRejection::Replayed)
         );
-        // Same nonce with different command_id is also rejected
         let mut same_nonce = payload.clone();
-        same_nonce.command_id = Uuid7::from_str("019a0000-0000-7000-8000-000000000102").unwrap();
+        same_nonce.command_id = uuid("019a0000-0000-7000-8000-000000000102");
         assert_eq!(
             cache.check_and_record(&same_nonce, now),
             Err(CommandRejection::Replayed)
         );
 
-        // Unsigned rejected fail-closed
         let unsigned = CommandEnvelope {
             payload: env.payload.clone(),
             signatures: BoundedVec::default(),
@@ -585,8 +511,6 @@ mod tests {
             unsigned.verify(&trust, tenant, device, now, SkewTolerance::DEFAULT),
             Err(CommandRejection::Unsigned)
         );
-
-        // Tampered payload rejected fail-closed
         let mut bad_bytes = env.payload.as_bytes().to_vec();
         if let Some(first) = bad_bytes.first_mut() {
             *first ^= 0x01;
@@ -599,8 +523,6 @@ mod tests {
             tampered.verify(&trust, tenant, device, now, SkewTolerance::DEFAULT),
             Err(CommandRejection::BadSignature)
         );
-
-        // Expired rejected fail-closed (no skew grace on expiry)
         assert_eq!(
             env.verify(
                 &trust,
@@ -611,8 +533,6 @@ mod tests {
             ),
             Err(CommandRejection::Expired)
         );
-
-        // Not yet valid beyond skew rejected
         assert_eq!(
             env.verify(
                 &trust,
@@ -623,24 +543,21 @@ mod tests {
             ),
             Err(CommandRejection::NotYetValid)
         );
-
-        // Wrong device rejected
-        let other_device = HostId(Uuid7::from_str("019a0000-0000-7000-8000-000000000099").unwrap());
+        let other = HostId(uuid("019a0000-0000-7000-8000-000000000099"));
         assert_eq!(
-            env.verify(&trust, tenant, other_device, now, SkewTolerance::DEFAULT),
+            env.verify(&trust, tenant, other, now, SkewTolerance::DEFAULT),
             Err(CommandRejection::WrongTarget)
         );
 
-        // Cross-domain signature (Domain::Policy) rejected
-        let policy_sig = signer
+        let psig = signer
             .sign(&kid, Domain::Policy, env.payload.as_bytes())
             .unwrap();
         let wrong_domain = CommandEnvelope {
             payload: env.payload.clone(),
             signatures: BoundedVec::new(vec![CommandSignature {
-                kid: Text::new(policy_sig.kid().to_string()).unwrap(),
-                alg: Text::new(policy_sig.algorithm().label()).unwrap(),
-                sig: Base64::new(policy_sig.bytes().to_vec()).unwrap(),
+                kid: Text::new(psig.kid().to_string()).unwrap(),
+                alg: Text::new(psig.algorithm().label()).unwrap(),
+                sig: Base64::new(psig.bytes().to_vec()).unwrap(),
             }])
             .unwrap(),
         };

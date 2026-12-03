@@ -1,58 +1,31 @@
-//! `Decision` construction and its stable JSON form.
-//!
-//! Each case is compared with a committed snapshot in
-//! `tests/snapshots/decision/<name>.json`. After a deliberate change to the
-//! JSON form, regenerate them with:
-//!
-//! ```sh
-//! PALISADE_BLESS=1 cargo test -p palisade-policy decision::
-//! ```
+//! `Decision` construction and stable JSON snapshots (`PALISADE_BLESS=1` regenerates).
 
 use std::path::PathBuf;
 
+use serde_json::{Value, json};
+
 use super::*;
 use crate::model::{
-    ContainmentProfileRef, DenyOptions, Effects, ElevationAuth, ElevationCondition, EventSeverity,
-    LogLevel, Notify, PolicyDocument, TokenProfileRef, TrustMode, Upload,
+    ContainmentProfileRef, DenyOptions, Effects, ElevationAuth, ElevationCondition,
+    ElevationDirective, EventSeverity, LogLevel, Notify, PolicyDocument, TokenProfileRef,
+    TrustMode, TrustSourceDirective, Upload,
 };
 
 const TRACE: TraceId = TraceId([
     0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78, 0x87, 0x96, 0xa5, 0xb4, 0xc3, 0xd2, 0xe1, 0xf0,
 ]);
 
-/// A validated document with one rule set holding one rule.
-fn document(kind: &str, mandatory: bool, rule: serde_json::Value) -> PolicyDocument {
-    let mut rule = rule;
+fn document(kind: &str, mandatory: bool, mut rule: Value) -> PolicyDocument {
     let object = rule.as_object_mut().unwrap();
     object.insert("id".into(), "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e61".into());
     object.insert("name".into(), "Rule".into());
-    object.entry("match").or_insert(serde_json::json!({
-        "criterion": {
-            "field": "hash.sha256",
-            "operator": "equals",
-            "values": ["a".repeat(64)]
-        }
-    }));
-    let json = serde_json::json!({
+    object.entry("match").or_insert(json!({"criterion": {"field": "hash.sha256", "operator": "equals", "values": ["a".repeat(64)]}}));
+    let json = json!({
         "schema_version": "1.0.0",
-        "policy": {
-            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f",
-            "name": "Snapshot",
-            "revision": 42,
-            "mode": "enforce",
-            "rule_sets": ["01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60"]
-        },
-        "rule_sets": [{
-            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60",
-            "name": "Set",
-            "kind": kind,
-            "mandatory": mandatory,
-            "rules": [rule]
-        }]
+        "policy": {"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f", "name": "Snapshot", "revision": 42, "mode": "enforce", "rule_sets": ["01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60"]},
+        "rule_sets": [{"id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60", "name": "Set", "kind": kind, "mandatory": mandatory, "rules": [rule]}]
     });
     let doc = PolicyDocument::from_json(&json.to_string()).unwrap();
-    // Only valid documents are snapshotted, so the snapshots show
-    // decisions a real policy can produce.
     doc.clone().validate().unwrap();
     doc
 }
@@ -84,224 +57,236 @@ fn snapshot(name: &str, decision: &Decision) {
 }
 
 #[test]
-fn explicit_allow() {
-    let doc = document(
+fn decision_snapshots() {
+    let d = decide(&document(
         "allowlist",
         false,
-        serde_json::json!({"display_id": "R-000123", "action": {"type": "allow"}}),
+        json!({"display_id": "R-000123", "action": {"type": "allow"}}),
+    ))
+    .unwrap();
+    assert_eq!(
+        (d.outcome(), d.would_have_been(), d.reason_code()),
+        (
+            Outcome::Allowed,
+            Outcome::Allowed,
+            ReasonCode::ExplicitAllow
+        )
     );
-    let d = decide(&doc).unwrap();
-    assert_eq!(d.outcome(), Outcome::Allowed);
-    assert_eq!(d.would_have_been(), Outcome::Allowed);
-    assert_eq!(d.reason_code(), ReasonCode::ExplicitAllow);
-    assert_eq!(d.effects().log, LogLevel::Summary);
-    assert_eq!(d.effects().upload, Upload::Batched);
-    assert_eq!(d.effects().suppress_duplicates_secs, 86_400);
-    let rule = d.matched_rule().unwrap();
-    assert_eq!(rule.display_id.unwrap().to_string(), "R-000123");
-    assert_eq!(rule.policy_revision, 42);
+    assert_eq!(
+        (
+            d.effects().log,
+            d.effects().upload,
+            d.effects().suppress_duplicates_secs
+        ),
+        (LogLevel::Summary, Upload::Batched, 86_400)
+    );
+    let r = d.matched_rule().unwrap();
+    assert_eq!(
+        (
+            r.display_id.unwrap().to_string().as_str(),
+            r.policy_revision
+        ),
+        ("R-000123", 42)
+    );
     snapshot("allowed", &d);
-}
 
-#[test]
-fn allow_contained_carries_its_profile() {
-    let doc = document(
-        "containment",
-        false,
-        serde_json::json!({
-            "object_types": ["executable"],
-            "action": {"type": "allow_contained", "profile_id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e80"}
-        }),
+    let d = decide(&document("containment", false, json!({
+        "object_types": ["executable"],
+        "action": {"type": "allow_contained", "profile_id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e80"}
+    }))).unwrap();
+    assert_eq!(
+        (d.outcome(), d.action()),
+        (Outcome::Allowed, ActionKind::AllowContained)
     );
-    let d = decide(&doc).unwrap();
-    assert_eq!(d.outcome(), Outcome::Allowed);
-    assert_eq!(d.action(), ActionKind::AllowContained);
     assert_eq!(
         d.directives().containment.as_ref().unwrap().profile_id,
         ContainmentProfileRef("01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e80".parse().unwrap())
     );
     snapshot("allowed-contained", &d);
-}
 
-#[test]
-fn allow_elevated_carries_its_directive_and_always_logs() {
-    let doc = document(
-        "elevation",
-        false,
-        serde_json::json!({
-            "object_types": ["installer"],
-            "action": {
-                "type": "allow_elevated",
-                "token_profile": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e81",
-                "condition": "if_required",
-                "reason_prompt": "Why do you need this?",
-                "auth": "reauth"
-            }
-        }),
-    );
-    let d = decide(&doc).unwrap();
+    let d = decide(&document("elevation", false, json!({
+        "object_types": ["installer"],
+        "action": {
+            "type": "allow_elevated", "token_profile": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e81",
+            "condition": "if_required", "reason_prompt": "Why do you need this?", "auth": "reauth"
+        }
+    }))).unwrap();
     let e = d.directives().elevation.as_ref().unwrap();
     assert_eq!(
         e.token_profile,
         TokenProfileRef("01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e81".parse().unwrap())
     );
-    assert_eq!(e.condition, ElevationCondition::IfRequired);
-    assert_eq!(e.auth, ElevationAuth::Reauth);
-    assert_eq!(d.effects().log, LogLevel::Always);
-    assert_eq!(d.effects().upload, Upload::Immediate);
-    snapshot("allowed-elevated", &d);
-}
-
-#[test]
-fn explicit_deny_with_options_and_effects() {
-    let doc = document(
-        "blocklist",
-        false,
-        serde_json::json!({
-            "object_types": ["executable", "script.powershell"],
-            "action": {
-                "type": "deny",
-                "kill_running": true,
-                "allow_request": true,
-                "request_template": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e82"
-            },
-            "effects": {
-                "notify": "custom",
-                "notification_text": "{file} from {publisher} is blocked by {rule}.",
-                "help_url": "https://help.example/blocked",
-                "severity": "high",
-                "tags": ["lolbin", "mitre:T1218.005"]
-            }
-        }),
+    assert_eq!(
+        (e.condition, e.auth, d.effects().log, d.effects().upload),
+        (
+            ElevationCondition::IfRequired,
+            ElevationAuth::Reauth,
+            LogLevel::Always,
+            Upload::Immediate
+        )
     );
-    let d = decide(&doc).unwrap();
-    assert_eq!(d.outcome(), Outcome::Blocked);
-    assert_eq!(d.reason_code(), ReasonCode::ExplicitDeny);
-    assert!(d.directives().kill_running);
-    assert!(d.directives().request.unwrap().template.is_some());
-    assert_eq!(d.effects().notify, Notify::Custom);
-    assert_eq!(d.effects().severity, EventSeverity::High);
-    assert_eq!(d.effects().log, LogLevel::Always);
-    assert_eq!(d.effects().upload, Upload::Immediate);
-    assert_eq!(d.effects().suppress_duplicates_secs, 600);
-    snapshot("blocked", &d);
-}
+    snapshot("allowed-elevated", &d);
 
-#[test]
-fn mandatory_deny() {
-    let doc = document(
+    let d = decide(&document("blocklist", false, json!({
+        "object_types": ["executable", "script.powershell"],
+        "action": {"type": "deny", "kill_running": true, "allow_request": true, "request_template": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e82"},
+        "effects": {"notify": "custom", "notification_text": "{file} from {publisher} is blocked by {rule}.", "help_url": "https://help.example/blocked", "severity": "high", "tags": ["lolbin", "mitre:T1218.005"]}
+    }))).unwrap();
+    assert_eq!(
+        (d.outcome(), d.reason_code()),
+        (Outcome::Blocked, ReasonCode::ExplicitDeny)
+    );
+    assert!(d.directives().kill_running && d.directives().request.unwrap().template.is_some());
+    assert_eq!(
+        (
+            d.effects().notify,
+            d.effects().severity,
+            d.effects().log,
+            d.effects().upload,
+            d.effects().suppress_duplicates_secs
+        ),
+        (
+            Notify::Custom,
+            EventSeverity::High,
+            LogLevel::Always,
+            Upload::Immediate,
+            600
+        )
+    );
+    snapshot("blocked", &d);
+
+    let d = decide(&document(
         "blocklist",
         true,
-        serde_json::json!({"action": {"type": "deny"}}),
+        json!({"action": {"type": "deny"}}),
+    ))
+    .unwrap();
+    assert_eq!(
+        (
+            d.outcome(),
+            d.reason_code(),
+            d.effects().notify,
+            d.effects().severity
+        ),
+        (
+            Outcome::Blocked,
+            ReasonCode::MandatoryDeny,
+            Notify::Default,
+            EventSeverity::Medium
+        )
     );
-    let d = decide(&doc).unwrap();
-    assert_eq!(d.outcome(), Outcome::Blocked);
-    assert_eq!(d.reason_code(), ReasonCode::MandatoryDeny);
-    assert_eq!(d.effects().notify, Notify::Default);
-    assert_eq!(d.effects().severity, EventSeverity::Medium);
     snapshot("blocked-mandatory", &d);
-}
 
-#[test]
-fn implicit_deny() {
     let d = Decision::implicit_deny(TRACE);
-    assert_eq!(d.outcome(), Outcome::Blocked);
-    assert_eq!(d.would_have_been(), Outcome::Blocked);
-    assert_eq!(d.action(), ActionKind::Deny);
-    assert!(d.matched_rule().is_none());
-    assert_eq!(d.reason_code(), ReasonCode::ImplicitDenyUnknown);
-    assert_eq!(d.effects(), &Effects::default().resolve(ActionKind::Deny));
+    assert_eq!(
+        (
+            d.outcome(),
+            d.would_have_been(),
+            d.action(),
+            d.reason_code()
+        ),
+        (
+            Outcome::Blocked,
+            Outcome::Blocked,
+            ActionKind::Deny,
+            ReasonCode::ImplicitDenyUnknown
+        )
+    );
+    assert!(
+        d.matched_rule().is_none() && d.effects() == &Effects::default().resolve(ActionKind::Deny)
+    );
     snapshot("blocked-implicit", &d);
-}
 
-#[test]
-fn ignore_is_an_exclusion_that_logs_nothing() {
-    let doc = document(
+    let d = decide(&document(
         "mixed",
         false,
-        serde_json::json!({
-            "object_types": ["library"],
-            "action": {"type": "ignore"}
-        }),
+        json!({"object_types": ["library"], "action": {"type": "ignore"}}),
+    ))
+    .unwrap();
+    assert_eq!(
+        (
+            d.outcome(),
+            d.reason_code(),
+            d.effects().log,
+            d.effects().upload,
+            d.effects().suppress_duplicates_secs
+        ),
+        (
+            Outcome::Ignored,
+            ReasonCode::Exclusion,
+            LogLevel::Never,
+            Upload::LocalOnly,
+            0
+        )
     );
-    let d = decide(&doc).unwrap();
-    assert_eq!(d.outcome(), Outcome::Ignored);
-    assert_eq!(d.reason_code(), ReasonCode::Exclusion);
-    assert_eq!(d.effects().log, LogLevel::Never);
-    assert_eq!(d.effects().upload, Upload::LocalOnly);
-    assert_eq!(d.effects().suppress_duplicates_secs, 0);
     snapshot("ignored", &d);
 }
 
 #[test]
-fn non_terminal_and_disabled_rules_do_not_decide() {
+fn non_terminal_directives_shape_and_stable_names() {
     for action in [
-        serde_json::json!({"type": "audit"}),
-        serde_json::json!({"type": "defer"}),
-        serde_json::json!({"type": "trust_source", "mode": "direct", "scope_paths": ["C:\\Apps"]}),
+        json!({"type": "audit"}),
+        json!({"type": "defer"}),
+        json!({"type": "trust_source", "mode": "direct", "scope_paths": ["C:\\Apps"]}),
     ] {
-        let doc = document(
-            "mixed",
-            false,
-            serde_json::json!({"object_types": ["installer"], "action": action}),
+        assert!(
+            decide(&document(
+                "mixed",
+                false,
+                json!({"object_types": ["installer"], "action": action})
+            ))
+            .is_none(),
+            "{action}"
         );
-        assert!(decide(&doc).is_none(), "{action}");
     }
-    let doc = document(
-        "allowlist",
-        false,
-        serde_json::json!({"enabled": false, "action": {"type": "allow"}}),
+    assert!(
+        decide(&document(
+            "allowlist",
+            false,
+            json!({"enabled": false, "action": {"type": "allow"}})
+        ))
+        .is_none()
     );
-    assert!(decide(&doc).is_none());
-}
 
-#[test]
-fn directive_defaults_are_written_out() {
-    // The model leaves defaults out when written; a decision does not.
-    let d = Directives::of(&Action::AllowElevated(crate::model::ElevationDirective {
+    let d = Directives::of(&Action::AllowElevated(ElevationDirective {
         token_profile: TokenProfileRef("01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e81".parse().unwrap()),
         condition: ElevationCondition::Always,
         reason_prompt: None,
         auth: ElevationAuth::None,
     }));
-    let value = serde_json::to_value(&d).unwrap();
     assert_eq!(
-        value["elevation"],
-        serde_json::json!({
-            "token_profile": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e81",
-            "condition": "always",
-            "reason_prompt": null,
-            "auth": "none"
+        serde_json::to_value(&d).unwrap()["elevation"],
+        json!({
+            "token_profile": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e81", "condition": "always", "reason_prompt": null, "auth": "none"
         })
     );
     let doc = document(
         "trust",
         false,
-        serde_json::json!({
-            "object_types": ["installer"],
-            "action": {"type": "trust_source", "mode": "direct", "scope_paths": ["C:\\Apps"]}
-        }),
+        json!({"object_types": ["installer"], "action": {"type": "trust_source", "mode": "direct", "scope_paths": ["C:\\Apps"]}}),
     );
-    let set = &doc.rule_sets[0];
-    let rule = &set.rules[0];
+    let (set, rule) = (&doc.rule_sets[0], &doc.rule_sets[0].rules[0]);
     let Action::TrustSource(t) = &rule.action else {
-        panic!("not a trust source");
+        panic!("not a trust source")
     };
-    let grant = TrustGrant::new(RuleRef::new(&doc.policy, set, rule), t);
-    let value = serde_json::to_value(&grant).unwrap();
-    assert_eq!(value["tag_output"], false);
-    assert_eq!(value["mode"], "direct");
-    assert_eq!(value["scope_paths"], serde_json::json!(["C:\\Apps"]));
-    assert_eq!(value["rule"]["display_id"], serde_json::Value::Null);
-}
+    let v = serde_json::to_value(TrustGrant::new(RuleRef::new(&doc.policy, set, rule), t)).unwrap();
+    assert_eq!(
+        (
+            &v["tag_output"],
+            &v["mode"],
+            &v["scope_paths"],
+            &v["rule"]["display_id"]
+        ),
+        (
+            &json!(false),
+            &json!("direct"),
+            &json!(["C:\\Apps"]),
+            &Value::Null
+        )
+    );
 
-#[test]
-fn every_field_is_always_present() {
-    // A consumer can rely on the shape: absent values are `null`, never
-    // missing keys.
-    let d = Decision::implicit_deny(TRACE);
-    let value = serde_json::to_value(&d).unwrap();
-    let keys: Vec<&str> = value
+    let value = serde_json::to_value(Decision::implicit_deny(TRACE)).unwrap();
+    let mut keys: Vec<&str> = value
         .as_object()
         .unwrap()
         .keys()
@@ -323,13 +308,14 @@ fn every_field_is_always_present() {
         "unknown",
         "trace_id",
     ];
-    let mut sorted = keys.clone();
-    sorted.sort_unstable();
+    keys.sort_unstable();
     expected.sort_unstable();
-    assert_eq!(sorted, expected);
-    assert!(value["matched_rule"].is_null());
-    assert!(value["unknown"].is_null());
-    assert_eq!(value["trace_id"], "0f1e2d3c4b5a69788796a5b4c3d2e1f0");
+    assert_eq!(keys, expected);
+    assert!(
+        value["matched_rule"].is_null()
+            && value["unknown"].is_null()
+            && value["trace_id"] == "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+    );
     for key in [
         "containment",
         "elevation",
@@ -340,29 +326,26 @@ fn every_field_is_always_present() {
     ] {
         assert!(value["directives"].get(key).is_some(), "{key}");
     }
-}
 
-#[test]
-fn enum_names_are_stable() {
-    let names = |values: &[serde_json::Value]| -> Vec<String> {
-        values
-            .iter()
+    let as_strs = |vals: Vec<Value>| {
+        vals.into_iter()
             .map(|v| v.as_str().unwrap().to_owned())
-            .collect()
+            .collect::<Vec<_>>()
     };
-    let outcomes: Vec<_> = [
-        Outcome::Allowed,
-        Outcome::Blocked,
-        Outcome::AllowedAudit,
-        Outcome::AllowedOverride,
-        Outcome::Ignored,
-        Outcome::PendingUser,
-    ]
-    .iter()
-    .map(|o| serde_json::to_value(o).unwrap())
-    .collect();
     assert_eq!(
-        names(&outcomes),
+        as_strs(
+            [
+                Outcome::Allowed,
+                Outcome::Blocked,
+                Outcome::AllowedAudit,
+                Outcome::AllowedOverride,
+                Outcome::Ignored,
+                Outcome::PendingUser
+            ]
+            .iter()
+            .map(|o| serde_json::to_value(o).unwrap())
+            .collect()
+        ),
         [
             "allowed",
             "blocked",
@@ -372,26 +355,27 @@ fn enum_names_are_stable() {
             "pending_user"
         ]
     );
-    let reasons: Vec<_> = [
-        ReasonCode::ExplicitAllow,
-        ReasonCode::ExplicitDeny,
-        ReasonCode::MandatoryDeny,
-        ReasonCode::ImplicitDenyUnknown,
-        ReasonCode::AuditModeWouldBlock,
-        ReasonCode::OverrideSession,
-        ReasonCode::Exclusion,
-        ReasonCode::UnknownRestricted,
-        ReasonCode::UnknownPrompt,
-        ReasonCode::UnknownDetected,
-        ReasonCode::UnknownAllowed,
-        ReasonCode::RestrictUnavailable,
-        ReasonCode::SelfAllow,
-    ]
-    .iter()
-    .map(|r| serde_json::to_value(r).unwrap())
-    .collect();
     assert_eq!(
-        names(&reasons),
+        as_strs(
+            [
+                ReasonCode::ExplicitAllow,
+                ReasonCode::ExplicitDeny,
+                ReasonCode::MandatoryDeny,
+                ReasonCode::ImplicitDenyUnknown,
+                ReasonCode::AuditModeWouldBlock,
+                ReasonCode::OverrideSession,
+                ReasonCode::Exclusion,
+                ReasonCode::UnknownRestricted,
+                ReasonCode::UnknownPrompt,
+                ReasonCode::UnknownDetected,
+                ReasonCode::UnknownAllowed,
+                ReasonCode::RestrictUnavailable,
+                ReasonCode::SelfAllow,
+            ]
+            .iter()
+            .map(|r| serde_json::to_value(r).unwrap())
+            .collect()
+        ),
         [
             "explicit_allow",
             "explicit_deny",
@@ -405,13 +389,9 @@ fn enum_names_are_stable() {
             "unknown_detected",
             "unknown_allowed",
             "restrict_unavailable",
-            "self_allow"
+            "self_allow",
         ]
     );
-}
-
-#[test]
-fn display_ids_keep_their_digits() {
     for text in ["R-000001", "R-123456789012", "R-000000"] {
         assert_eq!(DisplayId::parse(text).unwrap().to_string(), text);
     }
@@ -425,32 +405,28 @@ fn display_ids_keep_their_digits() {
     ] {
         assert!(DisplayId::parse(text).is_none(), "{text}");
     }
-}
 
-#[test]
-fn rule_refs_are_small_and_copy() {
     fn assert_copy<T: Copy>() {}
     assert_copy::<RuleRef>();
-    // Three 16-byte IDs, a revision and the display ID.
     assert!(core::mem::size_of::<RuleRef>() <= 80);
-}
 
-#[test]
-fn directives_of_each_action() {
     let d = Directives::of(&Action::Deny(DenyOptions {
         kill_running: false,
         allow_request: true,
         request_template: None,
         ..DenyOptions::default()
     }));
-    assert_eq!(d.request, Some(RequestDirective { template: None }));
-    assert!(!d.kill_running);
-    // A trust source does not decide; the pipeline adds its grant (#35).
-    let t = Directives::of(&Action::TrustSource(crate::model::TrustSourceDirective {
-        mode: TrustMode::Direct,
-        scope_paths: vec!["C:\\A".to_owned()],
-        tag_output: false,
-    }));
-    assert_eq!(t, Directives::default());
+    assert_eq!(
+        (d.request, d.kill_running),
+        (Some(RequestDirective { template: None }), false)
+    );
+    assert_eq!(
+        Directives::of(&Action::TrustSource(TrustSourceDirective {
+            mode: TrustMode::Direct,
+            scope_paths: vec!["C:\\A".to_owned()],
+            tag_output: false
+        })),
+        Directives::default()
+    );
     assert_eq!(Directives::of(&Action::Allow {}), Directives::default());
 }

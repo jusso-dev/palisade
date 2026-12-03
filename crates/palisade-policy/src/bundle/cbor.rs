@@ -1,31 +1,11 @@
-//! Canonical CBOR for policy bundles (#43).
-//!
-//! This is the subset of CBOR (RFC 8949) that bundles use, in the core
-//! deterministic encoding of RFC 8949 §4.2:
-//!
-//! - integers, lengths and counts in their shortest form;
-//! - definite lengths only;
-//! - map keys sorted bytewise by their encoded form, with no duplicates;
-//! - no floating point, no tags, and no simple values other than `false`,
-//!   `true` and `null`;
-//! - text strings are valid UTF-8 in Unicode Normalization Form C.
-//!
-//! The encoder can only write canonical bytes: a [`Map`] keeps its entries
-//! sorted and unique, and [`encode`] refuses text that is not NFC and
-//! nesting the decoder would refuse. The decoder ([`decode`]) is strict: it
-//! rejects every input that is not exactly what [`encode`] writes for the
-//! value it reads, so `encode(decode(b)) == b` for every `b` it accepts. It
-//! is safe on untrusted input: it never panics, checks every declared
-//! length against the bytes that remain before it allocates, and bounds the
-//! input size, the nesting depth and the number of items ([`Limits`]).
+//! Canonical CBOR (RFC 8949 §4.2 subset) for policy bundles (#43).
 
 use core::cmp::Ordering;
 use core::fmt;
 
 use unicode_normalization::is_nfc;
 
-/// Deepest nesting of arrays and maps. A value that is not an array or a
-/// map has depth 0, and `[[]]` has depth 2.
+/// Deepest nesting of arrays and maps (`[[]]` has depth 2).
 pub const MAX_DEPTH: usize = 64;
 
 /// One CBOR data item.
@@ -37,7 +17,7 @@ pub enum Value {
     Nint(u64),
     /// A byte string (major type 2).
     Bytes(Vec<u8>),
-    /// A text string (major type 3). [`encode`] requires NFC.
+    /// A text string (major type 3); [`encode`] requires NFC.
     Text(String),
     /// An array (major type 4).
     Array(Vec<Self>),
@@ -54,13 +34,11 @@ impl Value {
     #[must_use]
     pub const fn int(n: i64) -> Self {
         if n < 0 {
-            // `-1 - n` for a negative `n` is `!n` reinterpreted, and fits.
             Self::Nint((!n).cast_unsigned())
         } else {
             Self::Uint(n.cast_unsigned())
         }
     }
-
     /// The value as an `i64`, if it is an integer that fits.
     #[must_use]
     pub fn as_i64(&self) -> Option<i64> {
@@ -72,20 +50,14 @@ impl Value {
     }
 }
 
-/// A map whose entries are sorted by the encoded form of their keys, with
-/// no two keys alike.
+/// A map with entries sorted bytewise by encoded key and no duplicates.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Map {
     entries: Vec<(Value, Value)>,
 }
 
 impl Map {
-    /// Builds a map from entries in any order.
-    ///
-    /// # Errors
-    ///
-    /// [`EncodeError::DuplicateKey`] if two keys encode alike, or the error
-    /// of a key that cannot be encoded.
+    /// Builds a canonical map from entries in any order.
     pub fn new(entries: Vec<(Value, Value)>) -> Result<Self, EncodeError> {
         let mut keyed = entries
             .into_iter()
@@ -99,31 +71,26 @@ impl Map {
             entries: keyed.into_iter().map(|(_, k, v)| (k, v)).collect(),
         })
     }
-
     /// The entries, in canonical order.
     #[must_use]
     pub fn entries(&self) -> &[(Value, Value)] {
         &self.entries
     }
-
     /// The entries, in canonical order.
     #[must_use]
     pub fn into_entries(self) -> Vec<(Value, Value)> {
         self.entries
     }
-
-    /// The value of `key`, if the map has it.
+    /// The value of `key`, if present.
     #[must_use]
     pub fn get(&self, key: &Value) -> Option<&Value> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
-
     /// The number of entries.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
-
     /// Whether the map has no entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -155,11 +122,6 @@ impl fmt::Display for EncodeError {
 impl std::error::Error for EncodeError {}
 
 /// Writes the canonical encoding of `value`.
-///
-/// # Errors
-///
-/// [`EncodeError`] if a text string is not NFC, or the value nests deeper
-/// than [`MAX_DEPTH`].
 pub fn encode(value: &Value) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::new();
     write(&mut out, value, 0)?;
@@ -167,6 +129,7 @@ pub fn encode(value: &Value) -> Result<Vec<u8>, EncodeError> {
 }
 
 fn write(out: &mut Vec<u8>, value: &Value, depth: usize) -> Result<(), EncodeError> {
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     match value {
         Value::Uint(n) => head(out, 0, *n),
         Value::Nint(n) => head(out, 1, *n),
@@ -182,39 +145,30 @@ fn write(out: &mut Vec<u8>, value: &Value, depth: usize) -> Result<(), EncodeErr
             out.extend_from_slice(s.as_bytes());
         }
         Value::Array(items) => {
-            let depth = deeper(depth).ok_or(EncodeError::TooDeep)?;
+            if depth + 1 > MAX_DEPTH {
+                return Err(EncodeError::TooDeep);
+            }
             head(out, 4, count(items.len()));
             for item in items {
-                write(out, item, depth)?;
+                write(out, item, depth + 1)?;
             }
         }
         Value::Map(map) => {
-            let depth = deeper(depth).ok_or(EncodeError::TooDeep)?;
+            if depth + 1 > MAX_DEPTH {
+                return Err(EncodeError::TooDeep);
+            }
             head(out, 5, count(map.len()));
             for (k, v) in &map.entries {
-                write(out, k, depth)?;
-                write(out, v, depth)?;
+                write(out, k, depth + 1)?;
+                write(out, v, depth + 1)?;
             }
         }
-        Value::Bool(false) => out.push(0xf4),
-        Value::Bool(true) => out.push(0xf5),
+        Value::Bool(b) => out.push(if *b { 0xf5 } else { 0xf4 }),
         Value::Null => out.push(0xf6),
     }
     Ok(())
 }
 
-/// A length as a CBOR argument. `usize` is at most 64 bits on every
-/// supported target.
-fn count(n: usize) -> u64 {
-    u64::try_from(n).unwrap_or(u64::MAX)
-}
-
-fn deeper(depth: usize) -> Option<usize> {
-    let depth = depth + 1;
-    (depth <= MAX_DEPTH).then_some(depth)
-}
-
-/// Writes an initial byte and its argument in the shortest form.
 fn head(out: &mut Vec<u8>, major: u8, arg: u64) {
     let m = major << 5;
     if let Ok(b) = u8::try_from(arg) {
@@ -275,8 +229,7 @@ pub struct DecodeError {
 pub enum DecodeErrorKind {
     /// The input is larger than [`Limits::max_bytes`].
     TooLarge,
-    /// The input ends inside a data item, or a length is longer than what
-    /// remains.
+    /// The input ends inside a data item, or a length exceeds remaining bytes.
     Truncated,
     /// Bytes follow the data item.
     TrailingBytes,
@@ -308,22 +261,23 @@ pub enum DecodeErrorKind {
 
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use DecodeErrorKind as K;
         let what = match self.kind {
-            DecodeErrorKind::TooLarge => "the input is too large",
-            DecodeErrorKind::Truncated => "the input ends inside a data item",
-            DecodeErrorKind::TrailingBytes => "bytes follow the data item",
-            DecodeErrorKind::NonCanonical => "a number is not in its shortest form",
-            DecodeErrorKind::Indefinite => "an indefinite length is not allowed",
-            DecodeErrorKind::Reserved => "reserved additional information",
-            DecodeErrorKind::Float => "floating point is not allowed",
-            DecodeErrorKind::Tag => "tags are not allowed",
-            DecodeErrorKind::Simple => "only the simple values false, true and null are allowed",
-            DecodeErrorKind::InvalidUtf8 => "a text string is not valid UTF-8",
-            DecodeErrorKind::NotNfc => "a text string is not in Unicode Normalization Form C",
-            DecodeErrorKind::DuplicateKey => "a map key is repeated",
-            DecodeErrorKind::UnsortedKeys => "map keys are not in canonical order",
-            DecodeErrorKind::TooDeep => "arrays and maps nest too deep",
-            DecodeErrorKind::TooManyItems => "too many data items",
+            K::TooLarge => "the input is too large",
+            K::Truncated => "the input ends inside a data item",
+            K::TrailingBytes => "bytes follow the data item",
+            K::NonCanonical => "a number is not in its shortest form",
+            K::Indefinite => "an indefinite length is not allowed",
+            K::Reserved => "reserved additional information",
+            K::Float => "floating point is not allowed",
+            K::Tag => "tags are not allowed",
+            K::Simple => "only the simple values false, true and null are allowed",
+            K::InvalidUtf8 => "a text string is not valid UTF-8",
+            K::NotNfc => "a text string is not in Unicode Normalization Form C",
+            K::DuplicateKey => "a map key is repeated",
+            K::UnsortedKeys => "map keys are not in canonical order",
+            K::TooDeep => "arrays and maps nest too deep",
+            K::TooManyItems => "too many data items",
         };
         write!(f, "{what} (at byte {})", self.offset)
     }
@@ -331,46 +285,25 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Reads one canonical data item that fills `bytes`, within
-/// [`Limits::DEFAULT`].
-///
-/// # Errors
-///
-/// [`DecodeError`] for any input that is not the canonical encoding of a
-/// value, or that exceeds the limits.
+/// Reads one canonical data item that fills `bytes`, within [`Limits::DEFAULT`].
 pub fn decode(bytes: &[u8]) -> Result<Value, DecodeError> {
     decode_with_limits(bytes, &Limits::DEFAULT)
 }
 
 /// Reads one canonical data item that fills `bytes`, within `limits`.
-///
-/// # Errors
-///
-/// As [`decode`].
 pub fn decode_with_limits(bytes: &[u8], limits: &Limits) -> Result<Value, DecodeError> {
     let (value, used) = decode_prefix(bytes, limits)?;
     if used == bytes.len() {
         Ok(value)
     } else {
-        Err(DecodeError {
-            offset: used,
-            kind: DecodeErrorKind::TrailingBytes,
-        })
+        fail(used, DecodeErrorKind::TrailingBytes)
     }
 }
 
-/// Reads the canonical data item at the start of `bytes`, and returns it
-/// with the number of bytes it took. Nothing after it is read.
-///
-/// # Errors
-///
-/// As [`decode`], except that bytes after the item are not an error.
+/// Reads the canonical data item at the start of `bytes`, returning it and bytes consumed.
 pub fn decode_prefix(bytes: &[u8], limits: &Limits) -> Result<(Value, usize), DecodeError> {
     if bytes.len() > limits.max_bytes {
-        return Err(DecodeError {
-            offset: 0,
-            kind: DecodeErrorKind::TooLarge,
-        });
+        return fail(0, DecodeErrorKind::TooLarge);
     }
     let mut reader = Reader {
         bytes,
@@ -394,12 +327,8 @@ const fn fail<T>(offset: usize, kind: DecodeErrorKind) -> Result<T, DecodeError>
 }
 
 impl<'a> Reader<'a> {
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.pos
-    }
-
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
-        if n > self.remaining() {
+        if n > self.bytes.len() - self.pos {
             return fail(self.pos, DecodeErrorKind::Truncated);
         }
         let out = &self.bytes[self.pos..self.pos + n];
@@ -413,8 +342,6 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    /// The argument of the item that starts at `start`, which must be in
-    /// its shortest form.
     fn argument(&mut self, start: usize, info: u8) -> Result<u64, DecodeError> {
         let (n, min) = match info {
             0..=23 => return Ok(u64::from(info)),
@@ -432,12 +359,14 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// A length or count whose items take at least `unit` bytes each, so it
-    /// can be checked against what remains before anything is allocated.
     fn length(&mut self, start: usize, info: u8, unit: usize) -> Result<usize, DecodeError> {
-        let n = self.argument(start, info)?;
-        match usize::try_from(n) {
-            Ok(n) if n.checked_mul(unit).is_some_and(|b| b <= self.remaining()) => Ok(n),
+        match usize::try_from(self.argument(start, info)?) {
+            Ok(n)
+                if n.checked_mul(unit)
+                    .is_some_and(|b| b <= self.bytes.len() - self.pos) =>
+            {
+                Ok(n)
+            }
             _ => fail(start, DecodeErrorKind::Truncated),
         }
     }
@@ -452,14 +381,15 @@ impl<'a> Reader<'a> {
     }
 
     fn value(&mut self, depth: usize) -> Result<Value, DecodeError> {
+        use DecodeErrorKind as K;
         let start = self.pos;
         let Some(&initial) = self.bytes.get(start) else {
-            return fail(start, DecodeErrorKind::Truncated);
+            return fail(start, K::Truncated);
         };
         self.pos += 1;
         self.items += 1;
         if self.items > self.limits.max_items {
-            return fail(start, DecodeErrorKind::TooManyItems);
+            return fail(start, K::TooManyItems);
         }
         let (major, info) = (initial >> 5, initial & 0x1f);
         Ok(match major {
@@ -472,18 +402,15 @@ impl<'a> Reader<'a> {
             3 => {
                 let n = self.length(start, info, 1)?;
                 let Ok(text) = core::str::from_utf8(self.take(n)?) else {
-                    return fail(start, DecodeErrorKind::InvalidUtf8);
+                    return fail(start, K::InvalidUtf8);
                 };
                 if !is_nfc(text) {
-                    return fail(start, DecodeErrorKind::NotNfc);
+                    return fail(start, K::NotNfc);
                 }
                 Value::Text(text.to_owned())
             }
             4 => {
-                let depth = self.deeper(start, depth)?;
-                let n = self.length(start, info, 1)?;
-                // The count is bounded by the input, not by memory: grow as
-                // items arrive.
+                let (depth, n) = (self.deeper(start, depth)?, self.length(start, info, 1)?);
                 let mut items = Vec::with_capacity(n.min(1024));
                 for _ in 0..n {
                     items.push(self.value(depth)?);
@@ -491,40 +418,34 @@ impl<'a> Reader<'a> {
                 Value::Array(items)
             }
             5 => {
-                let depth = self.deeper(start, depth)?;
-                let n = self.length(start, info, 2)?;
+                let (depth, n) = (self.deeper(start, depth)?, self.length(start, info, 2)?);
                 let mut entries = Vec::with_capacity(n.min(1024));
-                let mut previous: Option<(usize, usize)> = None;
+                let mut prev: Option<(usize, usize)> = None;
                 for _ in 0..n {
-                    let key_start = self.pos;
+                    let ks = self.pos;
                     let key = self.value(depth)?;
-                    let key_end = self.pos;
-                    if let Some((a, b)) = previous {
-                        match self.bytes[a..b].cmp(&self.bytes[key_start..key_end]) {
+                    let ke = self.pos;
+                    if let Some((a, b)) = prev {
+                        match self.bytes[a..b].cmp(&self.bytes[ks..ke]) {
                             Ordering::Less => {}
-                            Ordering::Equal => {
-                                return fail(key_start, DecodeErrorKind::DuplicateKey);
-                            }
-                            Ordering::Greater => {
-                                return fail(key_start, DecodeErrorKind::UnsortedKeys);
-                            }
+                            Ordering::Equal => return fail(ks, K::DuplicateKey),
+                            Ordering::Greater => return fail(ks, K::UnsortedKeys),
                         }
                     }
-                    previous = Some((key_start, key_end));
-                    let value = self.value(depth)?;
-                    entries.push((key, value));
+                    prev = Some((ks, ke));
+                    entries.push((key, self.value(depth)?));
                 }
                 Value::Map(Map { entries })
             }
-            6 => return fail(start, DecodeErrorKind::Tag),
+            6 => return fail(start, K::Tag),
             _ => match info {
                 20 => Value::Bool(false),
                 21 => Value::Bool(true),
                 22 => Value::Null,
-                25..=27 => return fail(start, DecodeErrorKind::Float),
-                28..=30 => return fail(start, DecodeErrorKind::Reserved),
-                31 => return fail(start, DecodeErrorKind::Indefinite),
-                _ => return fail(start, DecodeErrorKind::Simple),
+                25..=27 => return fail(start, K::Float),
+                28..=30 => return fail(start, K::Reserved),
+                31 => return fail(start, K::Indefinite),
+                _ => return fail(start, K::Simple),
             },
         })
     }

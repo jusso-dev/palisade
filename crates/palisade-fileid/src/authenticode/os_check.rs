@@ -1,51 +1,4 @@
-//! Comparing this crate's signature results with the OS trust-verification
-//! API (#48).
-//!
-//! The Windows backend (`palisade_fileid::win::trust`, behind the `os-trust`
-//! feature) asks the OS to verify a file's embedded signatures, one call
-//! per signature, and records each result code as an [`OsSignatureResult`].
-//! [`cross_check`] then pairs every OS result with the signature in a
-//! [`SignatureReport`] that the OS looked at, and records whether the two
-//! agree. Everything here is pure, so it is tested on every OS.
-//!
-//! # Never an override
-//!
-//! The comparison is a **diagnostic**. [`cross_check`] takes the report by
-//! shared reference and returns a separate [`CrossCheck`]; nothing in this
-//! crate reads a [`CrossCheck`] to change a verdict. Policy decides from the
-//! Rust result, and a disagreement is something to log and investigate.
-//!
-//! # What is compared
-//!
-//! [`SignatureStatus::Valid`] means the signature is cryptographically
-//! sound and signs this file. It does not mean the signer is trusted. The
-//! OS result folds chain trust in, so an OS result is reduced to the same
-//! question before comparing ([`OsVerdict`]):
-//!
-//! - success, or a certificate chain or policy failure that the OS reports
-//!   only after the file digest and the signature have verified (an
-//!   untrusted root, an expired or revoked certificate, a wrong usage), is
-//!   **accepted**: the signature is intact;
-//! - a digest or signature failure, a missing signer certificate, an
-//!   unknown algorithm or a malformed message or certificate is
-//!   **rejected**, and "no signature" is its own verdict;
-//! - any other code is **unclassified**, and its comparison is
-//!   [`Outcome::NotComparable`]. That is not an agreement:
-//!   [`CrossCheck::agrees`] is false while any comparison is not
-//!   comparable, and [`CrossCheck::not_comparable`] lists them.
-//!
-//! The OS reads only the first embedded signature (index 0) and the
-//! signatures nested directly in it (indexes 1 and up, its "secondary"
-//! signatures). Signatures in a later certificate table entry, or nested
-//! more deeply, are not compared.
-//!
-//! This crate is stricter than the OS in places, by design: an image whose
-//! layout departs from the Authenticode specification is
-//! [`SignatureStatus::NonConformantImage`], and MD5 and MD2 are never
-//! valid. Those show up as [`Outcome::OsAcceptsRustRejects`]. The opposite,
-//! [`Outcome::RustAcceptsOsRejects`], is the one that could hide a
-//! verification bug, and [`CrossCheck::rust_accepts_os_rejects`] picks it
-//! out.
+//! Diagnostic cross-check comparing Rust signature results with OS trust API verdicts (#48).
 
 #![forbid(unsafe_code)]
 
@@ -53,135 +6,107 @@ use super::signature::{
     InvalidReason, SignatureKind, SignatureReport, SignatureStatus, SigningState,
 };
 
-/// The most signatures the OS backend asks about for one file: the primary
-/// and up to this many minus one secondary signatures. The same bound as
-/// [`super::MAX_SIGNATURES`].
+/// Maximum signatures queried from the OS backend for one file.
 pub const MAX_OS_SIGNATURES: u32 = 32;
 
-/// OS result codes ([`OsSignatureResult::code`]) that [`classify`] knows.
-/// Each is the 32-bit `HRESULT` the OS trust API returns, as unsigned bits.
-pub mod code {
-    /// Success: the signature verified and its chain is trusted.
-    pub const S_OK: u32 = 0;
-    /// `TRUST_E_NOSIGNATURE`: no signature was found.
-    pub const TRUST_E_NOSIGNATURE: u32 = 0x800B_0100;
-    /// `TRUST_E_BAD_DIGEST`: the file's digest does not match the one the
-    /// signature signs.
-    pub const TRUST_E_BAD_DIGEST: u32 = 0x8009_6010;
-    /// `TRUST_E_NO_SIGNER_CERT`: the signer certificate is missing.
-    pub const TRUST_E_NO_SIGNER_CERT: u32 = 0x8009_6002;
-    /// `TRUST_E_MALFORMED_SIGNATURE`: the signature is malformed.
-    pub const TRUST_E_MALFORMED_SIGNATURE: u32 = 0x8009_6011;
-    /// `CRYPT_E_HASH_VALUE`: the `messageDigest` attribute does not match.
-    pub const CRYPT_E_HASH_VALUE: u32 = 0x8009_1007;
-    /// `NTE_BAD_SIGNATURE`: the signature value does not verify.
-    pub const NTE_BAD_SIGNATURE: u32 = 0x8009_0006;
-    /// `CRYPT_E_BAD_MSG`: the message cannot be decoded.
-    pub const CRYPT_E_BAD_MSG: u32 = 0x8009_200D;
-    /// `CRYPT_E_BAD_ENCODE`.
-    pub const CRYPT_E_BAD_ENCODE: u32 = 0x8009_2002;
-    /// `CRYPT_E_UNKNOWN_ALGO`.
-    pub const CRYPT_E_UNKNOWN_ALGO: u32 = 0x8009_1002;
-    /// `CRYPT_E_INVALID_MSG_TYPE`.
-    pub const CRYPT_E_INVALID_MSG_TYPE: u32 = 0x8009_1004;
-    /// `CRYPT_E_UNEXPECTED_ENCODING`.
-    pub const CRYPT_E_UNEXPECTED_ENCODING: u32 = 0x8009_1005;
-    /// `CRYPT_E_AUTH_ATTR_MISSING`.
-    pub const CRYPT_E_AUTH_ATTR_MISSING: u32 = 0x8009_1006;
-    /// `CRYPT_E_SIGNER_NOT_FOUND`.
-    pub const CRYPT_E_SIGNER_NOT_FOUND: u32 = 0x8009_100E;
-    /// `CRYPT_E_ATTRIBUTES_MISSING`.
-    pub const CRYPT_E_ATTRIBUTES_MISSING: u32 = 0x8009_100F;
-    /// `CRYPT_E_UNEXPECTED_MSG_TYPE`.
-    pub const CRYPT_E_UNEXPECTED_MSG_TYPE: u32 = 0x8009_200A;
-    /// `CRYPT_E_NO_SIGNER`.
-    pub const CRYPT_E_NO_SIGNER: u32 = 0x8009_200E;
-    /// `NTE_BAD_DATA`.
-    pub const NTE_BAD_DATA: u32 = 0x8009_0005;
-    /// `NTE_BAD_ALGID`.
-    pub const NTE_BAD_ALGID: u32 = 0x8009_0008;
-    /// `NTE_BAD_PUBLIC_KEY`.
-    pub const NTE_BAD_PUBLIC_KEY: u32 = 0x8009_0015;
-    /// `CERT_E_MALFORMED`: a certificate cannot be decoded.
-    pub const CERT_E_MALFORMED: u32 = 0x800B_0108;
-    /// `DIGSIG_E_ENCODE`.
-    pub const DIGSIG_E_ENCODE: u32 = 0x800B_0005;
-    /// `DIGSIG_E_DECODE`.
-    pub const DIGSIG_E_DECODE: u32 = 0x800B_0006;
-    /// `DIGSIG_E_EXTENSIBILITY`.
-    pub const DIGSIG_E_EXTENSIBILITY: u32 = 0x800B_0007;
-    /// `DIGSIG_E_CRYPTO`.
-    pub const DIGSIG_E_CRYPTO: u32 = 0x800B_0008;
-    /// The first `CRYPT_E_ASN1_*` code: ASN.1 decoding errors.
-    pub const CRYPT_E_ASN1_FIRST: u32 = 0x8009_3100;
-    /// The last `CRYPT_E_ASN1_*` code (`CRYPT_E_ASN1_EXTENDED` and
-    /// `CRYPT_E_ASN1_NOEOD` are `0x8009_3201` and `0x8009_3202`).
-    pub const CRYPT_E_ASN1_LAST: u32 = 0x8009_32FF;
-    /// `TRUST_E_TIME_STAMP`: a timestamp could not be verified.
-    pub const TRUST_E_TIME_STAMP: u32 = 0x8009_6005;
-    /// `TRUST_E_COUNTER_SIGNER`: a countersignature is invalid.
-    pub const TRUST_E_COUNTER_SIGNER: u32 = 0x8009_6003;
-    /// `CERT_E_EXPIRED`.
-    pub const CERT_E_EXPIRED: u32 = 0x800B_0101;
-    /// `CERT_E_VALIDITYPERIODNESTING`.
-    pub const CERT_E_VALIDITYPERIODNESTING: u32 = 0x800B_0102;
-    /// `CERT_E_PURPOSE`.
-    pub const CERT_E_PURPOSE: u32 = 0x800B_0106;
-    /// `CERT_E_UNTRUSTEDROOT`: the chain ends in an untrusted root.
-    pub const CERT_E_UNTRUSTEDROOT: u32 = 0x800B_0109;
-    /// `CERT_E_CHAINING`: no chain could be built to a root.
-    pub const CERT_E_CHAINING: u32 = 0x800B_010A;
-    /// `CERT_E_REVOKED`.
-    pub const CERT_E_REVOKED: u32 = 0x800B_010C;
-    /// `CERT_E_UNTRUSTEDTESTROOT`.
-    pub const CERT_E_UNTRUSTEDTESTROOT: u32 = 0x800B_010D;
-    /// `CERT_E_REVOCATION_FAILURE`.
-    pub const CERT_E_REVOCATION_FAILURE: u32 = 0x800B_010E;
-    /// `CERT_E_WRONG_USAGE`.
-    pub const CERT_E_WRONG_USAGE: u32 = 0x800B_0110;
-    /// `TRUST_E_EXPLICIT_DISTRUST`.
-    pub const TRUST_E_EXPLICIT_DISTRUST: u32 = 0x800B_0111;
-    /// `CERT_E_UNTRUSTEDCA`.
-    pub const CERT_E_UNTRUSTEDCA: u32 = 0x800B_0112;
-    /// `TRUST_E_CERT_SIGNATURE`: a certificate's signature in the chain does
-    /// not verify.
-    pub const TRUST_E_CERT_SIGNATURE: u32 = 0x8009_6004;
-    /// `TRUST_E_BASIC_CONSTRAINTS`.
-    pub const TRUST_E_BASIC_CONSTRAINTS: u32 = 0x8009_6019;
-    /// `CRYPT_E_REVOKED`.
-    pub const CRYPT_E_REVOKED: u32 = 0x8009_2010;
-    /// `CRYPT_E_NO_REVOCATION_CHECK`.
-    pub const CRYPT_E_NO_REVOCATION_CHECK: u32 = 0x8009_2012;
-    /// `CRYPT_E_REVOCATION_OFFLINE`.
-    pub const CRYPT_E_REVOCATION_OFFLINE: u32 = 0x8009_2013;
+macro_rules! define_codes {
+    (
+        broken: [ $( $b_name:ident = $b_val:expr ),* $(,)? ],
+        chain: [ $( $c_name:ident = $c_val:expr ),* $(,)? ],
+    ) => {
+        /// OS `HRESULT` codes (unsigned bits) known to [`classify`].
+        pub mod code {
+            /// Success: signature verified and chain trusted.
+            pub const S_OK: u32 = 0;
+            /// `TRUST_E_NOSIGNATURE`.
+            pub const TRUST_E_NOSIGNATURE: u32 = 0x800B_0100;
+            /// First `CRYPT_E_ASN1_*` code.
+            pub const CRYPT_E_ASN1_FIRST: u32 = 0x8009_3100;
+            /// Last `CRYPT_E_ASN1_*` code.
+            pub const CRYPT_E_ASN1_LAST: u32 = 0x8009_32FF;
+            $( #[doc = concat!("`", stringify!($b_name), "`.")] pub const $b_name: u32 = $b_val; )*
+            $( #[doc = concat!("`", stringify!($c_name), "`.")] pub const $c_name: u32 = $c_val; )*
+        }
+
+        /// Classifies an OS trust-verification result code.
+        #[must_use]
+        pub const fn classify(code: u32) -> OsVerdict {
+            match code {
+                code::S_OK => OsVerdict::Trusted,
+                code::TRUST_E_NOSIGNATURE => OsVerdict::NoSignature,
+                $( code::$b_name )|* | code::CRYPT_E_ASN1_FIRST..=code::CRYPT_E_ASN1_LAST => OsVerdict::Broken,
+                $( code::$c_name )|* => OsVerdict::ChainNotTrusted,
+                _ => OsVerdict::Unclassified,
+            }
+        }
+    };
 }
 
-/// What an OS result code says about the signature itself.
+define_codes! {
+    broken: [
+        TRUST_E_BAD_DIGEST = 0x8009_6010,
+        TRUST_E_NO_SIGNER_CERT = 0x8009_6002,
+        TRUST_E_MALFORMED_SIGNATURE = 0x8009_6011,
+        CRYPT_E_HASH_VALUE = 0x8009_1007,
+        NTE_BAD_SIGNATURE = 0x8009_0006,
+        CRYPT_E_BAD_MSG = 0x8009_200D,
+        CRYPT_E_BAD_ENCODE = 0x8009_2002,
+        CRYPT_E_UNKNOWN_ALGO = 0x8009_1002,
+        CRYPT_E_INVALID_MSG_TYPE = 0x8009_1004,
+        CRYPT_E_UNEXPECTED_ENCODING = 0x8009_1005,
+        CRYPT_E_AUTH_ATTR_MISSING = 0x8009_1006,
+        CRYPT_E_SIGNER_NOT_FOUND = 0x8009_100E,
+        CRYPT_E_ATTRIBUTES_MISSING = 0x8009_100F,
+        CRYPT_E_UNEXPECTED_MSG_TYPE = 0x8009_200A,
+        CRYPT_E_NO_SIGNER = 0x8009_200E,
+        NTE_BAD_DATA = 0x8009_0005,
+        NTE_BAD_ALGID = 0x8009_0008,
+        NTE_BAD_PUBLIC_KEY = 0x8009_0015,
+        CERT_E_MALFORMED = 0x800B_0108,
+        DIGSIG_E_ENCODE = 0x800B_0005,
+        DIGSIG_E_DECODE = 0x800B_0006,
+        DIGSIG_E_EXTENSIBILITY = 0x800B_0007,
+        DIGSIG_E_CRYPTO = 0x800B_0008,
+    ],
+    chain: [
+        TRUST_E_TIME_STAMP = 0x8009_6005,
+        TRUST_E_COUNTER_SIGNER = 0x8009_6003,
+        CERT_E_EXPIRED = 0x800B_0101,
+        CERT_E_VALIDITYPERIODNESTING = 0x800B_0102,
+        CERT_E_PURPOSE = 0x800B_0106,
+        CERT_E_UNTRUSTEDROOT = 0x800B_0109,
+        CERT_E_CHAINING = 0x800B_010A,
+        CERT_E_REVOKED = 0x800B_010C,
+        CERT_E_UNTRUSTEDTESTROOT = 0x800B_010D,
+        CERT_E_REVOCATION_FAILURE = 0x800B_010E,
+        CERT_E_WRONG_USAGE = 0x800B_0110,
+        TRUST_E_EXPLICIT_DISTRUST = 0x800B_0111,
+        CERT_E_UNTRUSTEDCA = 0x800B_0112,
+        TRUST_E_CERT_SIGNATURE = 0x8009_6004,
+        TRUST_E_BASIC_CONSTRAINTS = 0x8009_6019,
+        CRYPT_E_REVOKED = 0x8009_2010,
+        CRYPT_E_NO_REVOCATION_CHECK = 0x8009_2012,
+        CRYPT_E_REVOCATION_OFFLINE = 0x8009_2013,
+    ],
+}
+
+/// What an OS result code indicates about the signature itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OsVerdict {
-    /// The signature verified and the OS trusts its chain.
+    /// Signature verified and OS trusts its chain.
     Trusted,
-    /// The signature verified, but the OS does not trust its certificate
-    /// chain, rejected it on policy (an untrusted root, an expired or
-    /// revoked certificate, a wrong usage), or could not verify its
-    /// timestamp. The OS checks the file digest and the signature before
-    /// the chain and the countersignatures, and reports their failures
-    /// first, so the signature itself is intact. ([`super::SignatureStatus`]
-    /// does not cover chains or timestamps either.)
+    /// Signature intact, but OS rejected its chain, policy, or timestamp.
     ChainNotTrusted,
-    /// The file digest, the `messageDigest` attribute or the signature
-    /// value does not verify, the signer certificate is missing, an
-    /// algorithm is unknown, or the message or a certificate is malformed.
+    /// Digest, signature, algorithm, certificate, or encoding failed.
     Broken,
-    /// The OS found no signature.
+    /// OS found no signature.
     NoSignature,
-    /// A code this module does not classify.
+    /// Unclassified OS result code.
     Unclassified,
 }
 
 impl OsVerdict {
-    /// Whether the OS found the signature intact (`Some(true)`), not intact
-    /// or absent (`Some(false)`), or the code says neither (`None`).
+    /// `Some(true)` if intact, `Some(false)` if broken/absent, `None` if unclassified.
     #[must_use]
     pub const fn accepts(self) -> Option<bool> {
         match self {
@@ -192,65 +117,12 @@ impl OsVerdict {
     }
 }
 
-/// Classifies an OS trust-verification result code.
-#[must_use]
-pub const fn classify(code: u32) -> OsVerdict {
-    match code {
-        code::S_OK => OsVerdict::Trusted,
-        code::TRUST_E_NOSIGNATURE => OsVerdict::NoSignature,
-        code::TRUST_E_BAD_DIGEST
-        | code::TRUST_E_NO_SIGNER_CERT
-        | code::TRUST_E_MALFORMED_SIGNATURE
-        | code::CRYPT_E_HASH_VALUE
-        | code::NTE_BAD_SIGNATURE
-        | code::CRYPT_E_BAD_MSG
-        | code::CRYPT_E_BAD_ENCODE
-        | code::CRYPT_E_UNKNOWN_ALGO
-        | code::CRYPT_E_INVALID_MSG_TYPE
-        | code::CRYPT_E_UNEXPECTED_ENCODING
-        | code::CRYPT_E_AUTH_ATTR_MISSING
-        | code::CRYPT_E_SIGNER_NOT_FOUND
-        | code::CRYPT_E_ATTRIBUTES_MISSING
-        | code::CRYPT_E_UNEXPECTED_MSG_TYPE
-        | code::CRYPT_E_NO_SIGNER
-        | code::NTE_BAD_DATA
-        | code::NTE_BAD_ALGID
-        | code::NTE_BAD_PUBLIC_KEY
-        | code::CERT_E_MALFORMED
-        | code::DIGSIG_E_ENCODE
-        | code::DIGSIG_E_DECODE
-        | code::DIGSIG_E_EXTENSIBILITY
-        | code::DIGSIG_E_CRYPTO
-        | code::CRYPT_E_ASN1_FIRST..=code::CRYPT_E_ASN1_LAST => OsVerdict::Broken,
-        code::CERT_E_EXPIRED
-        | code::CERT_E_VALIDITYPERIODNESTING
-        | code::CERT_E_PURPOSE
-        | code::CERT_E_UNTRUSTEDROOT
-        | code::CERT_E_CHAINING
-        | code::CERT_E_REVOKED
-        | code::CERT_E_UNTRUSTEDTESTROOT
-        | code::CERT_E_REVOCATION_FAILURE
-        | code::CERT_E_WRONG_USAGE
-        | code::TRUST_E_EXPLICIT_DISTRUST
-        | code::CERT_E_UNTRUSTEDCA
-        | code::TRUST_E_CERT_SIGNATURE
-        | code::TRUST_E_BASIC_CONSTRAINTS
-        | code::CRYPT_E_REVOKED
-        | code::CRYPT_E_NO_REVOCATION_CHECK
-        | code::CRYPT_E_REVOCATION_OFFLINE
-        | code::TRUST_E_TIME_STAMP
-        | code::TRUST_E_COUNTER_SIGNER => OsVerdict::ChainNotTrusted,
-        _ => OsVerdict::Unclassified,
-    }
-}
-
-/// The OS result for one signature.
+/// OS result for one signature index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OsSignatureResult {
-    /// The OS signature index: 0 for the primary signature, 1 and up for
-    /// the signatures nested directly in it.
+    /// OS signature index (0 primary, 1+ direct secondary).
     pub index: u32,
-    /// The result code, as the unsigned bits of the `HRESULT`.
+    /// Unsigned `HRESULT` bits.
     pub code: u32,
 }
 
@@ -262,103 +134,83 @@ impl OsSignatureResult {
     }
 }
 
-/// What the OS reported for one file.
+/// OS trust results for one file.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OsTrustResult {
-    /// One result per signature the OS was asked about, by index. Index 0
-    /// is always present when the OS was asked at all.
+    /// Per-signature OS results by index.
     pub signatures: Vec<OsSignatureResult>,
-    /// How many secondary (nested) signatures the OS said the primary has.
+    /// Number of secondary signatures reported by the OS.
     pub secondary_count: u32,
-    /// The OS reported more secondary signatures than
-    /// [`MAX_OS_SIGNATURES`] allows, so the rest were not asked about.
+    /// Whether the secondary signature count exceeded [`MAX_OS_SIGNATURES`].
     pub truncated: bool,
 }
 
-/// How one OS result compares with the Rust result for the same signature.
+/// Comparison outcome for one signature index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Outcome {
-    /// Both accept the signature, or both reject it, or both find none:
-    /// an unsigned file, or (at index 0) a certificate table this crate
-    /// could not read and the OS rejected.
+    /// Both sides agree on validity or absence.
     Agree,
-    /// The OS finds the signature intact and this crate does not: expected
-    /// for the stricter checks described in the module documentation, and
-    /// otherwise worth investigating.
+    /// OS accepts the signature while Rust rejects it.
     OsAcceptsRustRejects,
-    /// This crate finds the signature valid and the OS does not. This could
-    /// hide a verification bug.
+    /// Rust accepts the signature while OS rejects it.
     RustAcceptsOsRejects,
-    /// The OS reported a signature (intact or broken) that has no
-    /// counterpart in the report.
+    /// OS reported a signature absent from the Rust report.
     OnlyOs,
-    /// The report has a signature the OS should have seen, at an index the
-    /// OS did not report.
+    /// Rust reported a signature absent from the OS results.
     OnlyRust,
-    /// The OS code is unclassified, so nothing can be said. This is not an
-    /// agreement; see [`CrossCheck::not_comparable`].
+    /// OS code is unclassified.
     NotComparable,
 }
 
-/// One compared pair.
+/// One compared pair at an OS signature index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comparison {
-    /// The OS signature index.
+    /// OS signature index.
     pub os_index: u32,
-    /// The index of the matching signature in
-    /// [`SignatureReport::signatures`], if there is one.
+    /// Matching index in [`SignatureReport::signatures`], if present.
     pub signature: Option<usize>,
-    /// The Rust status of that signature.
+    /// Rust signature status, if present.
     pub rust_status: Option<SignatureStatus>,
-    /// The OS result, if the OS reported this index.
+    /// OS signature result, if present.
     pub os: Option<OsSignatureResult>,
-    /// The outcome.
+    /// Comparison outcome.
     pub outcome: Outcome,
 }
 
-/// The result of [`cross_check`]. It is a diagnostic only; see the module
-/// documentation.
+/// Diagnostic result of [`cross_check`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CrossCheck {
-    /// One entry per OS signature index that either side has, in index
-    /// order.
+    /// Per-index comparisons in index order.
     pub comparisons: Vec<Comparison>,
-    /// The number of secondary signatures in the report (signatures nested
-    /// directly in the primary), to compare with
-    /// [`OsTrustResult::secondary_count`].
+    /// Count of direct secondary signatures in the Rust report.
     pub rust_secondary_count: usize,
-    /// The OS and the report disagree on how many secondary signatures
-    /// there are.
+    /// Whether OS and Rust secondary signature counts disagree.
     pub secondary_count_differs: bool,
 }
 
 impl CrossCheck {
-    /// Whether every comparison is [`Outcome::Agree`] and the secondary
-    /// counts match. A comparison that is [`Outcome::NotComparable`] makes
-    /// this false: an OS code nobody classified is not evidence of
-    /// agreement.
+    /// Whether every comparison is [`Outcome::Agree`] and secondary counts match.
     #[must_use]
     pub fn agrees(&self) -> bool {
         !self.secondary_count_differs
             && self.comparisons.iter().all(|c| c.outcome == Outcome::Agree)
     }
 
-    /// The comparisons where the two sides reach different answers. Those
-    /// that cannot be compared are in [`Self::not_comparable`] instead.
+    /// Comparisons where OS and Rust disagree.
     pub fn disagreements(&self) -> impl Iterator<Item = &Comparison> {
         self.comparisons
             .iter()
             .filter(|c| !matches!(c.outcome, Outcome::Agree | Outcome::NotComparable))
     }
 
-    /// The comparisons whose OS code is unclassified.
+    /// Comparisons with an unclassified OS code.
     pub fn not_comparable(&self) -> impl Iterator<Item = &Comparison> {
         self.comparisons
             .iter()
             .filter(|c| c.outcome == Outcome::NotComparable)
     }
 
-    /// The comparisons where this crate accepts a signature the OS rejects.
+    /// Comparisons where Rust accepts a signature the OS rejects.
     pub fn rust_accepts_os_rejects(&self) -> impl Iterator<Item = &Comparison> {
         self.comparisons
             .iter()
@@ -366,9 +218,6 @@ impl CrossCheck {
     }
 }
 
-/// The signatures of `report` the OS reads, by OS index: the first
-/// embedded signature, then the signatures nested directly in it, in
-/// order.
 fn os_view(report: &SignatureReport) -> Vec<usize> {
     let Some(primary) = report
         .signatures
@@ -389,8 +238,6 @@ fn os_view(report: &SignatureReport) -> Vec<usize> {
     view
 }
 
-/// Whether this crate found the certificate table unreadable, with no
-/// signature in it read.
 fn table_unreadable(report: &SignatureReport) -> bool {
     matches!(
         report.signing_state,
@@ -398,29 +245,23 @@ fn table_unreadable(report: &SignatureReport) -> bool {
     )
 }
 
-/// Compares the OS results for a file with the report this crate produced
-/// for the same file. The report is not changed.
-///
-/// OS indexes 0 to [`MAX_OS_SIGNATURES`] minus one are compared; a result
-/// at a larger index (which the Windows backend never asks for) is
-/// ignored, so a crafted result cannot make the loop long.
+/// Compares OS verification results with `report` without modifying `report`.
 #[must_use]
 pub fn cross_check(report: &SignatureReport, os: &OsTrustResult) -> CrossCheck {
     let view = os_view(report);
     let rust_secondary_count = view.len().saturating_sub(1);
+    let os_unsigned = os
+        .signatures
+        .iter()
+        .find(|r| r.index == 0)
+        .is_some_and(|r| r.verdict() == OsVerdict::NoSignature);
     let mut out = CrossCheck {
         comparisons: Vec::new(),
         rust_secondary_count,
-        secondary_count_differs: false,
+        secondary_count_differs: !os_unsigned
+            && !os.truncated
+            && usize::try_from(os.secondary_count).ok() != Some(rust_secondary_count),
     };
-    let os_primary = os.signatures.iter().find(|r| r.index == 0);
-    // The OS reports "no signature" at index 0 for an unsigned file. Its
-    // secondary count is then meaningless.
-    let os_unsigned = os_primary.is_some_and(|r| r.verdict() == OsVerdict::NoSignature);
-    out.secondary_count_differs = !os_unsigned
-        && !os.truncated
-        && usize::try_from(os.secondary_count).ok() != Some(rust_secondary_count);
-
     let os_max = os.signatures.iter().map(|r| r.index).max();
     let rust_max = u32::try_from(view.len())
         .ok()
@@ -441,11 +282,7 @@ pub fn cross_check(report: &SignatureReport, os: &OsTrustResult) -> CrossCheck {
             (None, None) => continue,
             (Some(_), None) => Outcome::OnlyRust,
             (None, Some(r)) => match r.verdict() {
-                // Neither side has a signature here.
                 OsVerdict::NoSignature => Outcome::Agree,
-                // The OS found and rejected a signature this crate did not
-                // read. Only at index 0, and only when this crate also
-                // rejected the certificate table, do the two agree.
                 OsVerdict::Broken if os_index == 0 && table_unreadable(report) => Outcome::Agree,
                 OsVerdict::Broken | OsVerdict::Trusted | OsVerdict::ChainNotTrusted => {
                     Outcome::OnlyOs
@@ -476,38 +313,17 @@ pub fn cross_check(report: &SignatureReport, os: &OsTrustResult) -> CrossCheck {
 mod tests {
     use super::*;
     use crate::authenticode::{
-        AuthenticodeStatus, BadSignature, DigestAlgorithm, SignatureCheck, SignatureInfo,
-        SigningState,
+        AuthenticodeStatus, BadSignature, CertificateTableError, DigestAlgorithm, ObjectId,
+        SignatureError, SignatureInfo, SigningState,
     };
 
     fn sig(kind: SignatureKind, parent: Option<usize>, status: SignatureStatus) -> SignatureInfo {
-        SignatureInfo {
-            index: 0,
-            total: 0,
-            kind,
-            entry: 0,
-            parent,
-            depth: u8::from(parent.is_some()),
-            digest_alg: None,
-            signed_image_digest: None,
-            signer_digest_alg: None,
-            sig_alg: None,
-            key_alg: None,
-            key_bits: None,
-            digest_match: None,
-            signature_valid: SignatureCheck::NotChecked,
-            status,
-            signer: None,
-            untrusted_signer_attrs: false,
-            signer_id: None,
-            certs_in_blob: Vec::new(),
-            pe_image_flags: None,
-            page_hashes: None,
-            timestamp_tokens: Vec::new(),
-            signature_value: Vec::new(),
-            os_ci_issues: Vec::new(),
-            warnings: Vec::new(),
-        }
+        let mut s = crate::authenticode::verify::blank(status);
+        s.kind = kind;
+        s.parent = parent;
+        s.depth = u8::from(parent.is_some());
+        s.os_ci_issues.clear();
+        s
     }
 
     fn report(signatures: Vec<SignatureInfo>) -> SignatureReport {
@@ -534,172 +350,157 @@ mod tests {
         }
     }
 
-    fn outcomes(check: &CrossCheck) -> Vec<Outcome> {
-        check.comparisons.iter().map(|c| c.outcome).collect()
+    fn outcomes(c: &CrossCheck) -> Vec<Outcome> {
+        c.comparisons.iter().map(|c| c.outcome).collect()
     }
 
     #[test]
     fn classification() {
-        assert_eq!(classify(code::S_OK), OsVerdict::Trusted);
-        assert_eq!(
-            classify(code::CERT_E_UNTRUSTEDROOT),
-            OsVerdict::ChainNotTrusted
-        );
-        assert_eq!(classify(code::CERT_E_EXPIRED), OsVerdict::ChainNotTrusted);
-        assert_eq!(classify(code::TRUST_E_BAD_DIGEST), OsVerdict::Broken);
-        assert_eq!(classify(code::NTE_BAD_SIGNATURE), OsVerdict::Broken);
-        assert_eq!(classify(0x8009_3102), OsVerdict::Broken);
-        assert_eq!(classify(code::TRUST_E_NOSIGNATURE), OsVerdict::NoSignature);
-        assert_eq!(
-            classify(0x8009_3201),
-            OsVerdict::Broken,
-            "CRYPT_E_ASN1_EXTENDED"
-        );
-        assert_eq!(
-            classify(0x8009_3202),
-            OsVerdict::Broken,
-            "CRYPT_E_ASN1_NOEOD"
-        );
-        assert_eq!(classify(code::CERT_E_MALFORMED), OsVerdict::Broken);
-        assert_eq!(classify(code::NTE_BAD_ALGID), OsVerdict::Broken);
-        assert_eq!(classify(code::CRYPT_E_NO_SIGNER), OsVerdict::Broken);
-        assert_eq!(classify(code::DIGSIG_E_CRYPTO), OsVerdict::Broken);
-        assert_eq!(
-            classify(code::TRUST_E_TIME_STAMP),
-            OsVerdict::ChainNotTrusted
-        );
-        // E_FAIL, TRUST_E_SUBJECT_NOT_TRUSTED, TRUST_E_SUBJECT_FORM_UNKNOWN
-        // and CRYPT_E_FILE_ERROR say nothing about the signature.
-        for unknown in [0x8000_4005, 0x800B_0004, 0x800B_0003, 0x8009_2003] {
-            assert_eq!(classify(unknown), OsVerdict::Unclassified, "{unknown:#x}");
+        for (c, v) in [
+            (code::S_OK, OsVerdict::Trusted),
+            (code::CERT_E_UNTRUSTEDROOT, OsVerdict::ChainNotTrusted),
+            (code::CERT_E_EXPIRED, OsVerdict::ChainNotTrusted),
+            (code::TRUST_E_TIME_STAMP, OsVerdict::ChainNotTrusted),
+            (code::TRUST_E_BAD_DIGEST, OsVerdict::Broken),
+            (code::NTE_BAD_SIGNATURE, OsVerdict::Broken),
+            (0x8009_3102, OsVerdict::Broken),
+            (0x8009_3201, OsVerdict::Broken),
+            (0x8009_3202, OsVerdict::Broken),
+            (code::CERT_E_MALFORMED, OsVerdict::Broken),
+            (code::NTE_BAD_ALGID, OsVerdict::Broken),
+            (code::CRYPT_E_NO_SIGNER, OsVerdict::Broken),
+            (code::DIGSIG_E_CRYPTO, OsVerdict::Broken),
+            (code::TRUST_E_NOSIGNATURE, OsVerdict::NoSignature),
+            (0x8000_4005, OsVerdict::Unclassified),
+            (0x800B_0004, OsVerdict::Unclassified),
+            (0x800B_0003, OsVerdict::Unclassified),
+            (0x8009_2003, OsVerdict::Unclassified),
+        ] {
+            assert_eq!(classify(c), v, "{c:#x}");
         }
-        assert_eq!(OsVerdict::Trusted.accepts(), Some(true));
-        assert_eq!(OsVerdict::ChainNotTrusted.accepts(), Some(true));
-        assert_eq!(OsVerdict::Broken.accepts(), Some(false));
-        assert_eq!(OsVerdict::NoSignature.accepts(), Some(false));
-        assert_eq!(OsVerdict::Unclassified.accepts(), None);
+        for (v, a) in [
+            (OsVerdict::Trusted, Some(true)),
+            (OsVerdict::ChainNotTrusted, Some(true)),
+            (OsVerdict::Broken, Some(false)),
+            (OsVerdict::NoSignature, Some(false)),
+            (OsVerdict::Unclassified, None),
+        ] {
+            assert_eq!(v.accepts(), a);
+        }
     }
 
     #[test]
-    fn unsigned_file_agrees() {
-        let r = report(Vec::new());
-        let check = cross_check(&r, &os(&[code::TRUST_E_NOSIGNATURE], 0));
-        assert_eq!(outcomes(&check), [Outcome::Agree]);
-        assert!(check.agrees());
-        // The OS sees a signature the report does not have.
-        let check = cross_check(&r, &os(&[code::CERT_E_UNTRUSTEDROOT], 0));
-        assert_eq!(outcomes(&check), [Outcome::OnlyOs]);
-        assert!(!check.agrees());
-        // Nothing asked, nothing compared.
-        let check = cross_check(&r, &OsTrustResult::default());
-        assert!(check.comparisons.is_empty());
-        assert!(check.agrees());
-    }
+    fn unsigned_and_dual_signed_comparisons() {
+        let empty = report(Vec::new());
+        let c = cross_check(&empty, &os(&[code::TRUST_E_NOSIGNATURE], 0));
+        assert_eq!(outcomes(&c), [Outcome::Agree]);
+        assert!(c.agrees());
+        let c = cross_check(&empty, &os(&[code::CERT_E_UNTRUSTEDROOT], 0));
+        assert_eq!(outcomes(&c), [Outcome::OnlyOs]);
+        assert!(!c.agrees());
+        let c = cross_check(&empty, &OsTrustResult::default());
+        assert!(c.comparisons.is_empty() && c.agrees());
 
-    #[test]
-    fn dual_signed_agreement_and_disagreements() {
-        let r = report(vec![
+        let dual = report(vec![
             sig(SignatureKind::Embedded, None, SignatureStatus::Valid),
             sig(SignatureKind::Nested, Some(0), SignatureStatus::Valid),
         ]);
-        let check = cross_check(
-            &r,
-            &os(&[code::CERT_E_UNTRUSTEDROOT, code::CERT_E_UNTRUSTEDROOT], 1),
-        );
-        assert_eq!(outcomes(&check), [Outcome::Agree, Outcome::Agree]);
-        assert_eq!(check.comparisons[1].signature, Some(1));
-        assert!(check.agrees());
+        let c = cross_check(&dual, &os(&[code::CERT_E_UNTRUSTEDROOT; 2], 1));
+        assert_eq!(outcomes(&c), [Outcome::Agree, Outcome::Agree]);
+        assert_eq!(c.comparisons[1].signature, Some(1));
+        assert!(c.agrees());
 
-        // The OS says the nested one is broken: a dangerous disagreement.
-        let check = cross_check(&r, &os(&[code::S_OK, code::TRUST_E_BAD_DIGEST], 1));
+        let c = cross_check(&dual, &os(&[code::S_OK, code::TRUST_E_BAD_DIGEST], 1));
         assert_eq!(
-            outcomes(&check),
+            outcomes(&c),
             [Outcome::Agree, Outcome::RustAcceptsOsRejects]
         );
-        assert_eq!(check.rust_accepts_os_rejects().count(), 1);
-        assert!(!check.agrees());
+        assert_eq!(c.rust_accepts_os_rejects().count(), 1);
+        assert!(!c.agrees());
 
-        // The OS counts no secondary signature.
-        let check = cross_check(&r, &os(&[code::S_OK], 0));
-        assert!(check.secondary_count_differs);
-        assert_eq!(outcomes(&check), [Outcome::Agree, Outcome::OnlyRust]);
+        let c = cross_check(&dual, &os(&[code::S_OK], 0));
+        assert!(c.secondary_count_differs);
+        assert_eq!(outcomes(&c), [Outcome::Agree, Outcome::OnlyRust]);
     }
 
     #[test]
-    fn rust_stricter_and_unclassified() {
-        let r = report(vec![sig(
-            SignatureKind::Embedded,
-            None,
-            SignatureStatus::NonConformantImage,
-        )]);
-        let check = cross_check(&r, &os(&[code::S_OK], 0));
-        assert_eq!(outcomes(&check), [Outcome::OsAcceptsRustRejects]);
-        assert_eq!(check.disagreements().count(), 1);
-        assert_eq!(check.rust_accepts_os_rejects().count(), 0);
+    fn rust_stricter_unclassified_and_only_os() {
+        let c = cross_check(
+            &report(vec![sig(
+                SignatureKind::Embedded,
+                None,
+                SignatureStatus::NonConformantImage,
+            )]),
+            &os(&[code::S_OK], 0),
+        );
+        assert_eq!(outcomes(&c), [Outcome::OsAcceptsRustRejects]);
+        assert_eq!(
+            (
+                c.disagreements().count(),
+                c.rust_accepts_os_rejects().count()
+            ),
+            (1, 0)
+        );
 
-        let r = report(vec![sig(
+        let bad = report(vec![sig(
             SignatureKind::Embedded,
             None,
             SignatureStatus::BadSignature(BadSignature::SignatureInvalid),
         )]);
-        let check = cross_check(&r, &os(&[code::NTE_BAD_SIGNATURE], 0));
-        assert_eq!(outcomes(&check), [Outcome::Agree]);
-        let check = cross_check(&r, &os(&[0x8000_4005], 0));
-        assert_eq!(outcomes(&check), [Outcome::NotComparable]);
-        // Not comparable is not agreement, and not a disagreement either.
-        assert!(!check.agrees());
-        assert_eq!(check.disagreements().count(), 0);
-        assert_eq!(check.not_comparable().count(), 1);
+        assert_eq!(
+            outcomes(&cross_check(&bad, &os(&[code::NTE_BAD_SIGNATURE], 0))),
+            [Outcome::Agree]
+        );
+        let u = cross_check(&bad, &os(&[0x8000_4005], 0));
+        assert_eq!(outcomes(&u), [Outcome::NotComparable]);
+        assert!(!u.agrees() && u.disagreements().count() == 0 && u.not_comparable().count() == 1);
 
-        let r = report(vec![sig(
+        let weak = report(vec![sig(
             SignatureKind::Embedded,
             None,
             SignatureStatus::WeakAlgorithm(DigestAlgorithm::Md5),
         )]);
-        let check = cross_check(&r, &os(&[code::TRUST_E_BAD_DIGEST], 0));
-        assert_eq!(outcomes(&check), [Outcome::Agree]);
-    }
+        assert_eq!(
+            outcomes(&cross_check(&weak, &os(&[code::TRUST_E_BAD_DIGEST], 0))),
+            [Outcome::Agree]
+        );
 
-    #[test]
-    fn a_signature_only_the_os_found_is_never_an_agreement() {
-        // This crate saw no table; the OS found and rejected a signature.
-        let r = report(Vec::new());
-        let check = cross_check(&r, &os(&[code::TRUST_E_BAD_DIGEST], 0));
-        assert_eq!(outcomes(&check), [Outcome::OnlyOs]);
-        assert!(!check.agrees());
-        // This crate found the table unreadable, and the OS rejected it.
+        let c = cross_check(&report(Vec::new()), &os(&[code::TRUST_E_BAD_DIGEST], 0));
+        assert_eq!(outcomes(&c), [Outcome::OnlyOs]);
+        assert!(!c.agrees());
+
         let mut unreadable = report(Vec::new());
         unreadable.signing_state = SigningState::Invalid(InvalidReason::CertificateTable(
-            crate::authenticode::CertificateTableError::Malformed { offset: 0 },
+            CertificateTableError::Malformed { offset: 0 },
         ));
-        let check = cross_check(&unreadable, &os(&[code::TRUST_E_BAD_DIGEST], 0));
-        assert_eq!(outcomes(&check), [Outcome::Agree]);
-        // The OS found and rejected a nested signature this crate missed.
-        let r = report(vec![sig(
+        assert_eq!(
+            outcomes(&cross_check(
+                &unreadable,
+                &os(&[code::TRUST_E_BAD_DIGEST], 0)
+            )),
+            [Outcome::Agree]
+        );
+
+        let mal = report(vec![sig(
             SignatureKind::Embedded,
             None,
-            SignatureStatus::Malformed(crate::authenticode::SignatureError::NotSignedData(
-                crate::authenticode::ObjectId::from_der(&[1]),
-            )),
+            SignatureStatus::Malformed(SignatureError::NotSignedData(ObjectId::from_der(&[1]))),
         )]);
-        let check = cross_check(
-            &r,
+        let c = cross_check(
+            &mal,
             &os(&[code::TRUST_E_BAD_DIGEST, code::NTE_BAD_SIGNATURE], 1),
         );
-        assert_eq!(outcomes(&check), [Outcome::Agree, Outcome::OnlyOs]);
-        assert!(check.secondary_count_differs);
-        // The same with the OS count truncated: still not an agreement.
-        let mut truncated = os(&[code::TRUST_E_BAD_DIGEST, code::NTE_BAD_SIGNATURE], 40);
-        truncated.truncated = true;
-        let check = cross_check(&r, &truncated);
-        assert!(!check.secondary_count_differs);
-        assert!(!check.agrees());
+        assert_eq!(outcomes(&c), [Outcome::Agree, Outcome::OnlyOs]);
+        assert!(c.secondary_count_differs);
+
+        let mut trunc = os(&[code::TRUST_E_BAD_DIGEST, code::NTE_BAD_SIGNATURE], 40);
+        trunc.truncated = true;
+        let c = cross_check(&mal, &trunc);
+        assert!(!c.secondary_count_differs && !c.agrees());
     }
 
     #[test]
-    fn only_the_signatures_the_os_reads_are_compared() {
-        // A second table entry and a doubly nested signature are invisible
-        // to the OS; the secondary count covers only direct children.
+    fn os_view_bounds_and_truncation() {
         let mut second = sig(SignatureKind::Embedded, None, SignatureStatus::Valid);
         second.entry = 1;
         let r = report(vec![
@@ -708,26 +509,24 @@ mod tests {
             sig(SignatureKind::Nested, Some(1), SignatureStatus::Valid),
             second,
         ]);
-        let check = cross_check(&r, &os(&[code::S_OK, code::S_OK], 1));
-        assert_eq!(check.rust_secondary_count, 1);
-        assert!(!check.secondary_count_differs);
-        assert_eq!(outcomes(&check), [Outcome::Agree, Outcome::Agree]);
-        assert!(check.agrees());
-    }
+        let c = cross_check(&r, &os(&[code::S_OK, code::S_OK], 1));
+        assert_eq!(c.rust_secondary_count, 1);
+        assert!(
+            !c.secondary_count_differs
+                && c.agrees()
+                && outcomes(&c) == [Outcome::Agree, Outcome::Agree]
+        );
 
-    #[test]
-    fn truncated_os_results_do_not_flag_the_count() {
-        let r = report(vec![sig(
+        let single = report(vec![sig(
             SignatureKind::Embedded,
             None,
             SignatureStatus::Valid,
         )]);
-        let mut result = os(&[code::S_OK], 100);
-        result.truncated = true;
-        let check = cross_check(&r, &result);
-        assert!(!check.secondary_count_differs);
-        // A huge OS index is never iterated past the bound.
-        let result = OsTrustResult {
+        let mut res = os(&[code::S_OK], 100);
+        res.truncated = true;
+        assert!(!cross_check(&single, &res).secondary_count_differs);
+
+        let huge = OsTrustResult {
             signatures: vec![
                 OsSignatureResult {
                     index: 0,
@@ -741,11 +540,6 @@ mod tests {
             secondary_count: 0,
             truncated: false,
         };
-        let check = cross_check(&r, &result);
-        assert_eq!(
-            check.comparisons.len(),
-            1,
-            "indexes past the bound are not compared"
-        );
+        assert_eq!(cross_check(&single, &huge).comparisons.len(), 1);
     }
 }

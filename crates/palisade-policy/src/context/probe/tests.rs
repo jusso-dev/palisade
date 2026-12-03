@@ -1,10 +1,10 @@
 //! Probed context (#329).
 
 use super::*;
-use crate::model::Operator;
+use crate::model::{Cadence, CostClass, Operator};
 
 #[test]
-fn targets_have_one_canonical_form() {
+fn canonical_targets_table_dedup_and_user_control() {
     for (field, raw, canonical) in [
         (Field::EnvVar, "Path", "PATH"),
         (
@@ -29,6 +29,10 @@ fn targets_have_one_canonical_form() {
             "{raw}"
         );
     }
+    let (long, long_env) = (
+        "A".repeat(crate::model::limits::MAX_VALUE_BYTES + 1),
+        "A".repeat(256),
+    );
     for (field, raw) in [
         (Field::EnvVar, ""),
         (Field::EnvVar, "A=B"),
@@ -41,16 +45,12 @@ fn targets_have_one_canonical_form() {
         (Field::FsFile, r"%TEMP%\x"),
         (Field::FsFile, r"C:\x.txt:stream"),
         (Field::UserSid, "x"),
+        (Field::FsFile, long.as_str()),
+        (Field::EnvVar, long_env.as_str()),
     ] {
         assert!(canonical_target(field, raw).is_err(), "{field:?} {raw:?}");
     }
-    let long = "A".repeat(crate::model::limits::MAX_VALUE_BYTES + 1);
-    assert!(canonical_target(Field::FsFile, &long).is_err());
-    assert!(canonical_target(Field::EnvVar, &"A".repeat(256)).is_err());
-}
 
-#[test]
-fn the_table_is_keyed_by_canonical_target() {
     let mut probes = Probes::default();
     assert!(probes.is_empty());
     assert!(probes.insert(
@@ -59,26 +59,25 @@ fn the_table_is_keyed_by_canonical_target() {
         Some("Enabled"),
         Probe::Number(1)
     ));
-    assert!(!probes.insert(Field::UserSid, "x", None, Probe::Present));
-    assert!(!probes.insert(Field::FsFile, "relative", None, Probe::Present));
+    assert!(
+        !probes.insert(Field::UserSid, "x", None, Probe::Present)
+            && !probes.insert(Field::FsFile, "relative", None, Probe::Present)
+    );
     assert_eq!(
         probes.get(Field::RegValue, r"hklm\SOFTWARE\x", Some("enabled")),
         Some(&Probe::Number(1))
     );
-    // Another value name, or the default value, is another probe.
     assert_eq!(probes.get(Field::RegValue, r"HKLM\Software\X", None), None);
-    // `value_name` only means something on `reg.value`.
-    let probes = Probes::EMPTY.with(Field::EnvVar, "path", Some("ignored"), Probe::Absent);
+    let env = Probes::EMPTY.with(Field::EnvVar, "path", Some("ignored"), Probe::Absent);
     assert_eq!(
-        probes.get(Field::EnvVar, "PATH", None),
-        Some(&Probe::Absent)
+        (
+            env.get(Field::EnvVar, "PATH", None),
+            env.iter().count(),
+            probe_key(Field::UserSid, "x", None)
+        ),
+        (Some(&Probe::Absent), 1, None)
     );
-    assert_eq!(probes.iter().count(), 1);
-    assert_eq!(probe_key(Field::UserSid, "x", None), None);
-}
 
-#[test]
-fn probe_targets_lists_each_target_once() {
     let c = |field, target: &str| {
         Match::Criterion(Criterion::probe(
             field,
@@ -101,10 +100,9 @@ fn probe_targets_lists_each_target_once() {
     let tree = Match::All(vec![
         c(Field::RegKey, r"HKLM\Software\A"),
         Match::Not(Box::new(c(Field::RegKey, r"hklm\software\a"))),
-        // One file with two cadences: the more frequent one is kept.
-        cold(r"C:\flag", crate::model::Cadence::OnPolicyChange),
-        cold(r"c:\FLAG", crate::model::Cadence::OncePerSession),
-        cold(r"C:\flag", crate::model::Cadence::OncePerBoot),
+        cold(r"C:\flag", Cadence::OnPolicyChange),
+        cold(r"c:\FLAG", Cadence::OncePerSession),
+        cold(r"C:\flag", Cadence::OncePerBoot),
         c(Field::FsFile, "not a path"),
         Match::Criterion(Criterion::new(
             Field::UserSid,
@@ -112,34 +110,26 @@ fn probe_targets_lists_each_target_once() {
             ["S-1-5-18"],
         )),
     ]);
-    let targets = probe_targets([&tree]);
     assert_eq!(
-        targets,
+        probe_targets([&tree]),
         [
             ProbeTarget {
                 field: Field::RegKey,
                 target: r"HKLM\software\a".to_owned(),
                 value_name: None,
-                cost: crate::model::CostClass::Warm,
-                cadence: None,
+                cost: CostClass::Warm,
+                cadence: None
             },
             ProbeTarget {
                 field: Field::FsFile,
                 target: r"C:\FLAG".to_owned(),
                 value_name: None,
-                cost: crate::model::CostClass::Cold,
-                cadence: Some(crate::model::Cadence::OncePerSession),
+                cost: CostClass::Cold,
+                cadence: Some(Cadence::OncePerSession)
             },
         ]
     );
-}
 
-#[test]
-fn only_the_machine_hive_is_not_user_controlled() {
-    let c = |field, target: Option<&str>| Criterion {
-        target: target.map(str::to_owned),
-        ..Criterion::new(field, Operator::Exists, Vec::<String>::new())
-    };
     for (field, target, user) in [
         (Field::EnvVar, Some("PATH"), true),
         (Field::FsFile, Some(r"C:\Windows\x"), true),
@@ -153,10 +143,10 @@ fn only_the_machine_hive_is_not_user_controlled() {
         (Field::RegKey, None, true),
         (Field::UserSid, None, false),
     ] {
-        assert_eq!(
-            is_user_controlled(&c(field, target)),
-            user,
-            "{field:?} {target:?}"
-        );
+        let crit = Criterion {
+            target: target.map(str::to_owned),
+            ..Criterion::new(field, Operator::Exists, Vec::<String>::new())
+        };
+        assert_eq!(is_user_controlled(&crit), user, "{field:?} {target:?}");
     }
 }

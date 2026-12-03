@@ -1,19 +1,18 @@
-//! Catalog lookup settings (#51): whether lookups run, which sources they
-//! use, and which paths they skip.
+//! Catalog lookup settings (#51): enablement, source scope, and excluded paths.
 
 #![forbid(unsafe_code)]
 
 use super::store::CatalogSource;
 use crate::fsctx::NormalizedPath;
 
-/// Which catalog sources a lookup uses.
+/// Which catalog sources a lookup queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CatalogScope {
     /// The OS catalog store only.
     System,
     /// The OS catalog store and the driver store.
     SystemAndDriverStore,
-    /// Both, and catalogs delivered with policy (the default).
+    /// System, driver store, and policy-delivered catalogs (default).
     #[default]
     All,
 }
@@ -34,18 +33,14 @@ impl CatalogScope {
     }
 }
 
-/// The catalog lookup settings, from policy.
+/// Policy-controlled catalog lookup settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogSettings {
-    /// Whether catalog lookups run at all. Default `true`.
+    /// Whether catalog lookups run at all (default `true`).
     pub catalog_lookup_enabled: bool,
-    /// Which sources a lookup uses. Default [`CatalogScope::All`].
+    /// Which catalog sources a lookup uses (default [`CatalogScope::All`]).
     pub catalog_scope: CatalogScope,
-    /// Paths under which no lookup runs, for performance (normalised, so a
-    /// path cannot dodge an entry by being spelt differently). A skipped
-    /// lookup is reported as [`LookupSkipped::PathExcluded`], to be logged:
-    /// the file is then judged without catalog signatures, never as
-    /// catalog-signed.
+    /// Normalised path prefixes skipped and reported as [`LookupSkipped::PathExcluded`].
     pub skip_catalog_for_paths: Vec<NormalizedPath>,
 }
 
@@ -59,32 +54,29 @@ impl Default for CatalogSettings {
     }
 }
 
-/// Why a lookup did not run.
+/// Why a catalog lookup did not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LookupSkipped {
-    /// [`CatalogSettings::catalog_lookup_enabled`] is off.
+    /// [`CatalogSettings::catalog_lookup_enabled`] is false.
     Disabled,
-    /// The file is under this [`CatalogSettings::skip_catalog_for_paths`]
-    /// entry (its index).
+    /// The file is under the [`CatalogSettings::skip_catalog_for_paths`] entry at this index.
     PathExcluded(usize),
 }
 
-/// The outcome of a lookup under [`CatalogSettings`].
+/// Outcome of a lookup governed by [`CatalogSettings`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogLookup<T> {
     /// The lookup ran.
     Done(T),
     /// The lookup did not run; the file is judged without catalogs.
     Skipped(LookupSkipped),
-    /// The index is still being built and holds no match: whether a
-    /// catalog lists the file is not known yet. Policy must treat this as
-    /// indeterminate, never as "not catalog-signed" (#51, E02).
+    /// The index is still building and found no match; policy must treat this as unknown.
     Indeterminate,
 }
 
 impl<T> CatalogLookup<T> {
-    /// The result, if the lookup ran and gave one.
+    /// Returns the inner result if the lookup ran.
     pub fn done(self) -> Option<T> {
         match self {
             Self::Done(t) => Some(t),
@@ -94,8 +86,7 @@ impl<T> CatalogLookup<T> {
 }
 
 impl CatalogSettings {
-    /// Why a lookup for a file at `path` would not run, if it would not.
-    /// With no path, only [`Self::catalog_lookup_enabled`] applies.
+    /// Returns why a lookup at `path` would be skipped, if at all.
     #[must_use]
     pub fn skip_reason(&self, path: Option<&NormalizedPath>) -> Option<LookupSkipped> {
         if !self.catalog_lookup_enabled {
@@ -104,11 +95,10 @@ impl CatalogSettings {
         let path = path?;
         self.skip_catalog_for_paths
             .iter()
-            .position(|prefix| path.starts_with(prefix))
+            .position(|p| path.starts_with(p))
             .map(LookupSkipped::PathExcluded)
     }
 
-    /// Runs `lookup` unless these settings skip it.
     pub(crate) fn gate<T>(
         &self,
         path: Option<&NormalizedPath>,

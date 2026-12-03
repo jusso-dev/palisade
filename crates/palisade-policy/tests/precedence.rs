@@ -1,23 +1,4 @@
-//! The precedence conformance suite (#35).
-//!
-//! Every file in `tests/precedence/` describes rule sets, one object, and
-//! the decision expected under each of the five precedence models. One
-//! fixture is checked under every model, so the differences between the
-//! models are visible side by side. The format:
-//!
-//! - `description`: what the case shows.
-//! - `rule_sets`: rule sets as in a policy document, without IDs. Rules are
-//!   named, and the expected decision refers to them by name. The suite
-//!   gives rule set `i` and rule `j` (counting over the whole file) fixed
-//!   IDs, so rule IDs grow in file order.
-//! - `object`: the object's type and facts (see [`Object`]).
-//! - `expect`: one entry per model, with optional `options`, and the
-//!   expected `outcome`, `reason`, deciding `rule` (absent for the implicit
-//!   deny), `overridden` rules, `annotations` and `trust_sources`. The lists
-//!   are compared without order; the decision itself sorts them by rule ID.
-//!
-//! Each document is read with the strict JSON reader and validated, so a
-//! fixture can only describe a policy a real author could write.
+//! Precedence conformance suite (#35): checks `tests/precedence/*.yaml` under all five models.
 
 #![allow(clippy::unwrap_used)]
 
@@ -35,6 +16,7 @@ use palisade_policy::facts::{
     ObjectFacts, PathFact, PathVariables, SignatureSource, SignerFact, SignerStatus,
 };
 use palisade_policy::model::{Field, PolicyDocument};
+use palisade_policy::unknown::VolumeKind;
 use serde::Deserialize;
 
 const MODELS: [&str; 5] = [
@@ -54,23 +36,18 @@ struct Fixture {
     expect: Vec<Expect>,
 }
 
-/// The object a fixture decides. Every fact not given is unknown.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Object {
-    /// The object type, as in `object_types`.
     #[serde(rename = "type")]
     object_type: String,
     sha256: Option<String>,
-    /// The publisher of one valid embedded signature.
     publisher: Option<String>,
     path: Option<String>,
-    /// Whether users can write the path. Unknown if absent.
     user_writable: Option<bool>,
     file_version: Option<String>,
     product_name: Option<String>,
     original_filename: Option<String>,
-    /// The groups in the user's token.
     user_groups: Option<Vec<String>>,
 }
 
@@ -95,26 +72,23 @@ fn uuid(group: &str, n: usize) -> String {
     format!("01936b2e-{n:04x}-7b3d-9f21-0a1b2c3d{group}")
 }
 
-/// The policy document of a fixture under one model, with IDs filled in,
-/// and the rule names by rule ID.
 fn document(f: &Fixture, e: &Expect) -> (PolicyDocument, BTreeMap<String, String>) {
-    let mut names = BTreeMap::new();
-    let mut rule_number = 0usize;
-    let mut sets = Vec::new();
+    let (mut names, mut rule_number, mut sets) = (BTreeMap::new(), 0usize, Vec::new());
     for (i, set) in f.rule_sets.iter().enumerate() {
         let mut set = set.clone();
         let object = set.as_object_mut().unwrap();
         object.insert("id".into(), uuid("4e60", i).into());
-        let rules = object
+        for rule in object
             .get_mut("rules")
             .and_then(serde_json::Value::as_array_mut)
-            .unwrap();
-        for rule in rules {
+            .unwrap()
+        {
             let id = uuid("4e61", rule_number);
             rule_number += 1;
-            let name = rule["name"].as_str().unwrap().to_owned();
             assert!(
-                names.insert(id.clone(), name).is_none(),
+                names
+                    .insert(id.clone(), rule["name"].as_str().unwrap().to_owned())
+                    .is_none(),
                 "duplicate rule ID"
             );
             rule.as_object_mut().unwrap().insert("id".into(), id.into());
@@ -124,12 +98,9 @@ fn document(f: &Fixture, e: &Expect) -> (PolicyDocument, BTreeMap<String, String
     let json = serde_json::json!({
         "schema_version": "1.0.0",
         "policy": {
-            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f",
-            "name": "Conformance",
-            "revision": 1,
-            "mode": "enforce",
-            "precedence_model": e.model,
-            "precedence_options": e.options,
+            "id": "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f", "name": "Conformance",
+            "revision": 1, "mode": "enforce",
+            "precedence_model": e.model, "precedence_options": e.options,
             "rule_sets": (0..f.rule_sets.len()).map(|i| uuid("4e60", i)).collect::<Vec<_>>(),
         },
         "rule_sets": sets,
@@ -152,9 +123,8 @@ fn facts(o: &Object) -> ObjectFacts {
     if let Some(path) = &o.path {
         let mut fact = PathFact::new(path, &VolumeMap::new());
         fact.user_writable = o.user_writable;
-        // A path an allow may trust is on a fixed local volume (#328).
         if o.user_writable == Some(false) {
-            fact.volume = Some(palisade_policy::unknown::VolumeKind::Fixed);
+            fact.volume = Some(VolumeKind::Fixed);
         }
         facts.path = Some(fact);
     }
@@ -171,10 +141,10 @@ fn facts(o: &Object) -> ObjectFacts {
     facts
 }
 
-fn names(refs: &[RuleRef], names: &BTreeMap<String, String>) -> Vec<String> {
-    let mut out: Vec<String> = refs
+fn names(refs: &[RuleRef], map: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out: Vec<_> = refs
         .iter()
-        .map(|r| names[&r.rule_id.to_string()].clone())
+        .map(|r| map[&r.rule_id.to_string()].clone())
         .collect();
     out.sort();
     out
@@ -200,9 +170,11 @@ fn check(path: &Path) {
             path.display()
         );
     }
-    let object_type: ObjectType = f.object.object_type.parse().unwrap();
-    let facts = facts(&f.object);
-    let variables = PathVariables::new();
+    let (object_type, facts, variables) = (
+        f.object.object_type.parse::<ObjectType>().unwrap(),
+        facts(&f.object),
+        PathVariables::new(),
+    );
     let mut context = EvaluationContext::new();
     context.user.groups.clone_from(&f.object.user_groups);
     for e in &f.expect {
@@ -221,12 +193,17 @@ fn check(path: &Path) {
             TraceId([0; 16]),
         );
         let json = serde_json::to_value(&d).unwrap();
-        assert_eq!(json["outcome"], e.outcome.as_str(), "{at}");
-        assert_eq!(json["reason_code"], e.reason.as_str(), "{at}");
-        let rule = d
-            .matched_rule()
-            .map(|r| rule_names[&r.rule_id.to_string()].clone());
-        assert_eq!(rule, e.rule, "{at}");
+        assert_eq!(
+            (json["outcome"].as_str(), json["reason_code"].as_str()),
+            (Some(e.outcome.as_str()), Some(e.reason.as_str())),
+            "{at}"
+        );
+        assert_eq!(
+            d.matched_rule()
+                .map(|r| rule_names[&r.rule_id.to_string()].clone()),
+            e.rule,
+            "{at}"
+        );
         assert_eq!(
             names(d.overridden(), &rule_names),
             sorted(&e.overridden),

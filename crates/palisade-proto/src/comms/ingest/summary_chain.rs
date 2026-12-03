@@ -1,7 +1,4 @@
-//! Negotiated summary batches. Each row carries a bit mask in v1 field order
-//! and the raw JSON values of its present fields. A null value in the
-//! prev_hash slot references the SHA-256 of the preceding reconstructed row.
-//! Each batch stands alone, including retries starting mid-segment.
+//! Negotiated summary batches.
 
 use std::collections::BTreeMap;
 
@@ -65,9 +62,7 @@ const FIELDS: [&str; 42] = [
     "local_ts",
 ];
 
-/// Encode canonical spool payloads when hash references shrink the batch.
-/// The original batch digest binds reconstructed bytes, field order and all
-/// literal links, including gaps caused by interleaved priority delivery.
+/// Encode canonical spool payloads when hash references shrink the batch. The original batch digest binds reconstructed bytes, field order and all literal links, including gaps caused by interleaved priority delivery.
 #[must_use]
 pub fn encode(events: &[&[u8]]) -> Option<Vec<u8>> {
     if !(2..=MAX_BATCH_EVENTS).contains(&events.len()) {
@@ -185,10 +180,6 @@ struct Batch<'a> {
 }
 
 /// Recover the original batch for the normal ingestion and acknowledgement path.
-///
-/// # Errors
-///
-/// Rejects invalid references, digest mismatches and oversized expanded bodies.
 pub fn expand(body: &[u8]) -> Result<Vec<u8>, WireError> {
     if body.len() > MAX_EVENTS_BODY {
         return Err(WireError::TooLarge);

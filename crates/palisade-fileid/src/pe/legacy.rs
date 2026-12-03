@@ -1,69 +1,12 @@
 //! Identity of 16-bit NE and 32-bit LE / LX executables (#45).
-//!
-//! These older `MZ` formats have no version resource that the OS reads, but
-//! they name themselves. [`parse`] reads:
-//!
-//! - the **module name**, the first entry of the resident name table;
-//! - the **module description**, the first entry of the non-resident name
-//!   table;
-//! - the format and target operating system, which are the minimal identity
-//!   returned when the names cannot be read.
-//!
-//! Each name table entry is a length byte, then that many bytes of
-//! single-byte text, then an ordinal. A length byte of zero ends the table,
-//! so an empty table means the name is absent.
-//!
-//! The input is untrusted, and the parser fails conservative:
-//!
-//! - Every read is bounds-checked, and all offset arithmetic is checked. A
-//!   name is at most 255 bytes, because its length is one byte, so nothing
-//!   is allocated from a size the file declares.
-//! - A name is reported only if it lies wholly inside the file and, where
-//!   the header gives the table's length, inside the table. Otherwise it is
-//!   absent, with a [`LegacyWarning`].
-//! - The text is in a code page that the file does not name. Printable
-//!   ASCII is kept as it is. Any other byte becomes U+FFFD and
-//!   [`LegacyName::non_ascii`] is set, so a rule can never match a guessed
-//!   decoding. The exact bytes are kept in [`LegacyName::raw`].
-//! - An LE or LX header that declares big-endian byte or word order is
-//!   identified, but its names are not read.
-//!
-//! [`parse`] fails with a [`LegacyError`] only when the file is not one of
-//! these formats.
 
 #![forbid(unsafe_code)]
 
 use super::read::{bytes, to_u64, to_usize, u8_at, u16_at, u32_at};
 use super::{MAX_E_LFANEW, NormalizedName};
 
-/// Where `e_lfanew` is in the DOS header.
 const E_LFANEW_AT: usize = 0x3c;
-/// The DOS header is this long.
 const DOS_HEADER_LEN: usize = 0x40;
-
-/// NE header fields, relative to the header.
-mod ne {
-    /// The fields read end here.
-    pub const LEN: usize = 0x40;
-    pub const NON_RESIDENT_SIZE: usize = 0x20;
-    pub const RESIDENT_NAMES: usize = 0x26;
-    /// An absolute file offset.
-    pub const NON_RESIDENT_NAMES: usize = 0x2c;
-    pub const TARGET_OS: usize = 0x36;
-}
-
-/// LE and LX header fields, relative to the header.
-mod lx {
-    /// The fields read end here.
-    pub const LEN: usize = 0x90;
-    pub const BYTE_ORDER: usize = 0x02;
-    pub const WORD_ORDER: usize = 0x03;
-    pub const TARGET_OS: usize = 0x0a;
-    pub const RESIDENT_NAMES: usize = 0x58;
-    /// An absolute file offset.
-    pub const NON_RESIDENT_NAMES: usize = 0x88;
-    pub const NON_RESIDENT_SIZE: usize = 0x8c;
-}
 
 /// The format of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,19 +97,18 @@ pub enum NameKind {
     Description,
 }
 
-/// Why something was not read. The result is still returned.
+/// Why something was not read; the result is still returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LegacyWarning {
     /// The file ends inside the header: only the format is known.
     HeaderTruncated,
-    /// An LE or LX header declares big-endian byte or word order. Its names
-    /// are not read.
+    /// An LE or LX header declares big-endian byte or word order.
     BigEndian,
     /// The name table starts outside the file.
     TableOutOfBounds(NameKind),
     /// The name runs past the end of the file.
     NameTruncated(NameKind),
-    /// The name runs past the table length that the header declares.
+    /// The name runs past the table length declared by the header.
     NameOutsideTable(NameKind),
 }
 
@@ -194,32 +136,20 @@ pub enum LegacyError {
     TooSmall,
     /// The input does not start with `MZ`.
     NoDosSignature,
-    /// `e_lfanew` is above [`MAX_E_LFANEW`] or leaves no room for a
-    /// signature.
+    /// `e_lfanew` is above [`MAX_E_LFANEW`] or leaves no room for a signature.
     LfanewOutOfRange(u32),
     /// There is no `NE`, `LE` or `LX` signature at `e_lfanew`.
     NoSignature,
 }
 
-impl core::fmt::Display for LegacyError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::TooSmall => f.write_str("input is smaller than a DOS header"),
-            Self::NoDosSignature => f.write_str("missing MZ signature"),
-            Self::LfanewOutOfRange(v) => write!(f, "e_lfanew {v:#x} is out of range"),
-            Self::NoSignature => f.write_str("no NE, LE or LX signature"),
-        }
-    }
-}
+crate::impl_display_error!(LegacyError => {
+    Self::TooSmall => "input is smaller than a DOS header";
+    Self::NoDosSignature => "missing MZ signature";
+    Self::LfanewOutOfRange(v) => "e_lfanew {v:#x} is out of range";
+    Self::NoSignature => "no NE, LE or LX signature";
+});
 
-impl std::error::Error for LegacyError {}
-
-/// Reads the identity of an NE, LE or LX file. See the module
-/// documentation.
-///
-/// # Errors
-///
-/// [`LegacyError`] if `data` is not an NE, LE or LX file.
+/// Reads the identity of an NE, LE or LX file.
 pub fn parse(data: &[u8]) -> Result<LegacyInfo, LegacyError> {
     if data.len() < DOS_HEADER_LEN {
         return Err(LegacyError::TooSmall);
@@ -246,77 +176,53 @@ pub fn parse(data: &[u8]) -> Result<LegacyInfo, LegacyError> {
         description: None,
         warnings: Vec::new(),
     };
-    let len = match format {
-        LegacyFormat::Ne => ne::LEN,
-        LegacyFormat::Le | LegacyFormat::Lx => lx::LEN,
+    let len = if format == LegacyFormat::Ne {
+        0x40
+    } else {
+        0x90
     };
-    let Some(header) = bytes(data, at, len) else {
+    let Some(h) = bytes(data, at, len) else {
         info.warnings.push(LegacyWarning::HeaderTruncated);
         return Ok(info);
     };
-    match format {
-        LegacyFormat::Ne => read_ne(data, at, header, &mut info),
-        LegacyFormat::Le | LegacyFormat::Lx => read_lx(data, at, header, &mut info),
-    }
-    Ok(info)
-}
-
-/// The header fields used. `header` holds at least [`ne::LEN`] bytes, so the
-/// field reads cannot fail; a failed one reads as zero (absent).
-fn read_ne(data: &[u8], at: usize, header: &[u8], info: &mut LegacyInfo) {
-    info.target_os = Some(TargetOs::of(u16::from(
-        u8_at(header, ne::TARGET_OS).unwrap_or(0),
-    )));
-    let resident = u16_at(header, ne::RESIDENT_NAMES).unwrap_or(0);
-    // A resident table offset of zero points at the header itself, which
-    // is not a name table.
-    if resident != 0 {
-        let start = at.checked_add(usize::from(resident));
-        info.module_name = name(data, start, None, NameKind::ModuleName, info);
-    }
-    let non_resident = u32_at(header, ne::NON_RESIDENT_NAMES).unwrap_or(0);
-    let size = u16_at(header, ne::NON_RESIDENT_SIZE).unwrap_or(0);
-    if non_resident != 0 && size != 0 {
-        info.description = name(
-            data,
-            to_usize(non_resident),
-            Some(usize::from(size)),
-            NameKind::Description,
-            info,
-        );
-    }
-}
-
-/// As [`read_ne`], for LE and LX: `header` holds at least [`lx::LEN`] bytes.
-fn read_lx(data: &[u8], at: usize, header: &[u8], info: &mut LegacyInfo) {
-    info.target_os = Some(TargetOs::of(u16_at(header, lx::TARGET_OS).unwrap_or(0)));
-    let byte_order = u8_at(header, lx::BYTE_ORDER).unwrap_or(1);
-    let word_order = u8_at(header, lx::WORD_ORDER).unwrap_or(1);
-    if byte_order != 0 || word_order != 0 {
-        info.warnings.push(LegacyWarning::BigEndian);
-        return;
-    }
-    let resident = u32_at(header, lx::RESIDENT_NAMES).unwrap_or(0);
+    let (resident, non_resident, size) = match format {
+        LegacyFormat::Ne => {
+            info.target_os = Some(TargetOs::of(u16::from(u8_at(h, 0x36).unwrap_or(0))));
+            (
+                u32::from(u16_at(h, 0x26).unwrap_or(0)),
+                u32_at(h, 0x2c).unwrap_or(0),
+                u32::from(u16_at(h, 0x20).unwrap_or(0)),
+            )
+        }
+        LegacyFormat::Le | LegacyFormat::Lx => {
+            info.target_os = Some(TargetOs::of(u16_at(h, 0x0a).unwrap_or(0)));
+            if u8_at(h, 0x02).unwrap_or(1) != 0 || u8_at(h, 0x03).unwrap_or(1) != 0 {
+                info.warnings.push(LegacyWarning::BigEndian);
+                return Ok(info);
+            }
+            (
+                u32_at(h, 0x58).unwrap_or(0),
+                u32_at(h, 0x88).unwrap_or(0),
+                u32_at(h, 0x8c).unwrap_or(0),
+            )
+        }
+    };
     if resident != 0 {
         let start = to_usize(resident).and_then(|r| at.checked_add(r));
-        info.module_name = name(data, start, None, NameKind::ModuleName, info);
+        info.module_name = name(data, start, None, NameKind::ModuleName, &mut info);
     }
-    let non_resident = u32_at(header, lx::NON_RESIDENT_NAMES).unwrap_or(0);
-    let size = u32_at(header, lx::NON_RESIDENT_SIZE).unwrap_or(0);
     if non_resident != 0 && size != 0 {
         info.description = name(
             data,
             to_usize(non_resident),
             to_usize(size),
             NameKind::Description,
-            info,
+            &mut info,
         );
     }
+    Ok(info)
 }
 
-/// The first entry of the name table at `start`, which is `table_len` bytes
-/// long if the header says. `None`, with a warning, if it cannot be read;
-/// `None` alone if the table is empty.
 fn name(
     data: &[u8],
     start: Option<usize>,

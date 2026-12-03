@@ -1,37 +1,4 @@
-//! osquery import (#73, owner decision 2026-11-28): results from the
-//! `file`, `hash`, `authenticode`, `processes` and `programs` tables, or
-//! joins of them, run by an osquery deployment next to Palisade. osquery
-//! is never part of the agent; live queries are #370.
-//!
-//! Two shapes are read:
-//!
-//! - **The JSON logger's results**: one JSON object per line, either an
-//!   event-format result (`"columns": {...}` with `"action": "added"`), a
-//!   snapshot (`"snapshot": [{...}, ...]`), or a batch
-//!   (`"diffResults": {"added": [...], "removed": [...]}`). The device is
-//!   `hostIdentifier`, the time `unixTime`. Removed rows are skipped.
-//! - **An `osqueryi --json` export**: a JSON array of row objects. It names
-//!   no device or time; the uploader may give the device name.
-//!
-//! Each row is read by its columns, whatever table or join produced it:
-//!
-//! - `sha256` (the `hash` table) gives the file's SHA-256; `sha1` is kept
-//!   as evidence only, and `md5` is ignored. A row needs a SHA-256 to be an
-//!   item, directly or through another row for the same device and path
-//!   in the same upload.
-//! - `path` (with `directory` and `filename` as a fallback) gives the path.
-//! - `subject_name`, `issuer_name` and `result` (the `authenticode` table)
-//!   give the reported signer, kept only when `result` is `trusted`. osquery
-//!   reports the OS's verdict; Palisade never takes it as a trusted signer.
-//! - `pid` or `cmdline` (the `processes` table) mark the file as having
-//!   run ([`Action::Allowed`]); otherwise it was seen ([`Action::Observed`]).
-//! - A row with `name` and no path or hash, and with one of `version`,
-//!   `publisher`, `install_location` or `identifying_number`, is a software
-//!   record (the `programs` table): kept as an [`InstalledProgram`].
-//!
-//! Values are osquery's text (numbers are accepted where the logger is set
-//! to write them). Nested values, a row with more than [`MAX_COLUMNS`]
-//! columns or a line longer than [`MAX_LINE`] are rejected.
+//! osquery import (#73): results from `file`, `hash`, `authenticode`, `processes` and `programs` tables.
 
 use std::collections::BTreeMap;
 
@@ -48,7 +15,6 @@ pub const MAX_LINE: usize = 4 * 1024 * 1024;
 /// The most columns in a row.
 pub const MAX_COLUMNS: usize = 256;
 
-/// One row, with its context.
 struct Row {
     at: u64,
     device: Option<String>,
@@ -78,8 +44,7 @@ fn columns(v: &Value) -> Result<BTreeMap<String, String>, String> {
 }
 
 fn unix_time(m: &Map<String, Value>) -> Option<Timestamp> {
-    let v = m.get("unixTime")?;
-    let secs = match v {
+    let secs = match m.get("unixTime")? {
         Value::Number(n) => n.as_i64()?,
         Value::String(s) => s.trim().parse().ok()?,
         _ => return None,
@@ -87,18 +52,13 @@ fn unix_time(m: &Map<String, Value>) -> Option<Timestamp> {
     Timestamp::from_unix_micros(secs.checked_mul(1_000_000)?)
 }
 
-/// Folds the rows of one logger line into `acc`.
 fn logger_line(line: &[u8], at: u64, out: &mut Outcome, limits: &Limits, acc: &mut Acc<'_>) {
     let v: Value = match serde_json::from_slice(line) {
         Ok(v) => v,
-        Err(e) => {
-            out.reject(limits, at, format!("not JSON: {e}"));
-            return;
-        }
+        Err(e) => return out.reject(limits, at, format!("not JSON: {e}")),
     };
     let Value::Object(m) = &v else {
-        out.reject(limits, at, "not a result object");
-        return;
+        return out.reject(limits, at, "not a result object");
     };
     let device = m
         .get("hostIdentifier")
@@ -126,14 +86,10 @@ fn logger_line(line: &[u8], at: u64, out: &mut Outcome, limits: &Limits, acc: &m
             push(cols, out);
         }
     } else if let Some(Value::Array(snapshot)) = m.get("snapshot") {
-        for r in snapshot {
-            push(r, out);
-        }
+        snapshot.iter().for_each(|r| push(r, out));
     } else if let Some(Value::Object(diff)) = m.get("diffResults") {
         if let Some(Value::Array(added)) = diff.get("added") {
-            for r in added {
-                push(r, out);
-            }
+            added.iter().for_each(|r| push(r, out));
         }
         if let Some(Value::Array(removed)) = diff.get("removed") {
             out.skipped = out
@@ -145,16 +101,12 @@ fn logger_line(line: &[u8], at: u64, out: &mut Outcome, limits: &Limits, acc: &m
     }
 }
 
-/// The facts gathered for one device and path.
 #[derive(Default)]
 struct Facts {
     first_at: u64,
     item: Option<DiscoveryItem>,
 }
 
-/// Rows folded as they are read: rows about the same file on the same
-/// device (a `hash` row and an `authenticode` row, say) are one item, and
-/// rows with no path stand alone. No row is kept once it is folded.
 struct Acc<'a> {
     device: Option<&'a str>,
     by: BTreeMap<(Option<String>, String), Facts>,
@@ -202,7 +154,6 @@ fn merge(into: &mut DiscoveryItem, from: DiscoveryItem) {
     into.process_path = into.process_path.take().or(from.process_path);
 }
 
-/// One row as an item, a program, or why it is neither.
 enum Read {
     Item(Box<DiscoveryItem>),
     Program(InstalledProgram),
@@ -214,15 +165,13 @@ fn read_row(r: &Row, device: Option<&str>) -> Result<Read, String> {
         Some(d) => bounded("hostIdentifier", d, MAX_NAME_CHARS)?,
         None => None,
     };
-    let path = bounded("path", get("path"), MAX_PATH_CHARS)?;
-    let path = match path {
+    let path = match bounded("path", get("path"), MAX_PATH_CHARS)? {
         Some(p) => Some(p),
         None => join_path(
             bounded("directory", get("directory"), MAX_PATH_CHARS)?.as_deref(),
             bounded("filename", get("filename"), MAX_NAME_CHARS)?.as_deref(),
         ),
     };
-    // The folder and the name each fit; joined, they may not.
     if path
         .as_ref()
         .is_some_and(|p| p.chars().count() > MAX_PATH_CHARS)
@@ -232,10 +181,9 @@ fn read_row(r: &Row, device: Option<&str>) -> Result<Read, String> {
         ));
     }
     let sha256 = digest("sha256", get("sha256"))?;
-    let has_name = text(get("name")).is_some();
     if path.is_none()
         && sha256.is_none()
-        && has_name
+        && text(get("name")).is_some()
         && [
             "version",
             "publisher",
@@ -277,13 +225,7 @@ fn read_row(r: &Row, device: Option<&str>) -> Result<Read, String> {
     Ok(Read::Item(Box::new(it)))
 }
 
-/// Imports osquery results. `device` names the device for rows that do
-/// not (an `osqueryi --json` export).
-///
-/// # Errors
-///
-/// [`ImportError`] when the upload is too large, or is an array that is
-/// not JSON.
+/// Imports osquery results.
 pub fn import(data: &[u8], device: Option<&str>, limits: Limits) -> Result<Outcome, ImportError> {
     check_size(data, &limits)?;
     let mut out = Outcome::default();
@@ -294,9 +236,9 @@ pub fn import(data: &[u8], device: Option<&str>, limits: Limits) -> Result<Outco
     };
     let trimmed = data.trim_ascii_start();
     if trimmed.starts_with(b"[") {
-        let v: Value = serde_json::from_slice(trimmed)
-            .map_err(|e| ImportError::Format(format!("not an osquery JSON export: {e}")))?;
-        let Value::Array(list) = v else {
+        let Value::Array(list) = serde_json::from_slice(trimmed)
+            .map_err(|e| ImportError::Format(format!("not an osquery JSON export: {e}")))?
+        else {
             return Err(ImportError::Format("not an osquery JSON export".to_owned()));
         };
         for (i, r) in list.iter().enumerate() {
@@ -328,13 +270,11 @@ pub fn import(data: &[u8], device: Option<&str>, limits: Limits) -> Result<Outco
                     at,
                     format!("a line is longer than {MAX_LINE} bytes"),
                 );
-                continue;
+            } else {
+                logger_line(line, at, &mut out, &limits, &mut acc);
             }
-            logger_line(line, at, &mut out, &limits, &mut acc);
         }
     }
-    // A later row can give an earlier one its sha256, so the check waits
-    // until every row is folded.
     let mut items: Vec<(u64, DiscoveryItem)> = acc
         .by
         .into_values()
@@ -359,7 +299,6 @@ pub fn import(data: &[u8], device: Option<&str>, limits: Limits) -> Result<Outco
 #[cfg(test)]
 mod tests {
     #![allow(clippy::indexing_slicing)]
-
     use super::*;
 
     fn sha(c: char) -> String {
@@ -367,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn an_osqueryi_export_of_a_join_imports() {
+    fn osqueryi_and_logger_merge_import() {
         let json = format!(
             r#"[{{"path":"C:\\Tools\\tool.exe","sha256":"{}","sha1":"{}","subject_name":"Example Publisher","issuer_name":"Example CA","result":"trusted"}},
                 {{"path":"C:\\Tools\\other.exe","sha256":"{}","result":"untrusted","subject_name":"Fake"}}]"#,
@@ -376,99 +315,104 @@ mod tests {
             sha('b'),
         );
         let out = import(json.as_bytes(), Some("HOST-9"), Limits::DEFAULT).unwrap();
-        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
-        assert_eq!(out.items.len(), 2);
+        assert!(out.rejected.is_empty() && out.items.len() == 2);
         let it = &out.items[0];
-        assert_eq!(it.source, DiscoverySource::Osquery);
-        assert_eq!(it.action, Action::Observed);
-        assert_eq!(it.device_name.as_deref(), Some("HOST-9"));
-        assert_eq!(it.sha256.unwrap().to_string(), "a".repeat(64));
-        assert_eq!(it.signer.publisher.as_deref(), Some("Example Publisher"));
-        assert!(it.time.is_none());
-        // An untrusted verdict's names are not kept.
-        assert!(out.items[1].signer.is_empty());
-    }
-
-    #[test]
-    fn logger_results_merge_tables_by_path() {
-        let lines = [
-            format!(
-                r#"{{"name":"hashes","hostIdentifier":"host-1","unixTime":1764000000,"action":"added","columns":{{"path":"C:\\a.exe","sha256":"{}"}}}}"#,
-                sha('c')
+        assert_eq!(
+            (
+                it.source,
+                it.action,
+                it.device_name.as_deref(),
+                it.signer.publisher.as_deref()
             ),
-            r#"{"name":"sigs","hostIdentifier":"host-1","unixTime":"1764000001","snapshot":[{"path":"c:\\A.EXE","result":"trusted","subject_name":"P","issuer_name":"I"}]}"#.to_owned(),
-            r#"{"name":"procs","hostIdentifier":"host-1","unixTime":1764000002,"diffResults":{"added":[{"pid":"42","path":"C:\\a.exe","cmdline":"a.exe /x"}],"removed":[{"pid":"1"}]}}"#.to_owned(),
-            r#"{"name":"gone","hostIdentifier":"host-1","action":"removed","columns":{"path":"C:\\b.exe"}}"#.to_owned(),
-            r#"{"name":"apps","hostIdentifier":"host-1","snapshot":[{"name":"Example App","version":"1.0","publisher":"Example"}]}"#.to_owned(),
-        ];
-        let out = import(lines.join("\n").as_bytes(), None, Limits::DEFAULT).unwrap();
-        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
-        assert_eq!(out.items.len(), 1);
-        let it = &out.items[0];
-        assert_eq!(it.action, Action::Allowed);
-        assert_eq!(it.device_name.as_deref(), Some("host-1"));
-        assert_eq!(it.signer.publisher.as_deref(), Some("P"));
-        assert_eq!(it.time.unwrap().unix_micros(), 1_764_000_002_000_000);
-        assert_eq!(out.skipped, 2);
-        assert_eq!(out.programs.len(), 1);
-        assert_eq!(out.programs[0].name, "Example App");
-    }
+            (
+                DiscoverySource::Osquery,
+                Action::Observed,
+                Some("HOST-9"),
+                Some("Example Publisher")
+            )
+        );
+        assert_eq!(it.sha256.unwrap().to_string(), "a".repeat(64));
+        assert!(it.time.is_none() && out.items[1].signer.is_empty());
 
-    #[test]
-    fn bad_rows_are_rejected_with_reasons() {
         let lines = [
-            "not json".to_owned(),
-            "[1]".to_owned(),
-            r#"{"hostIdentifier":"h"}"#.to_owned(),
-            r#"{"columns":{"path":{"nested":1}}}"#.to_owned(),
-            r#"{"columns":{"path":"C:\\x.exe","sha1":"1111111111111111111111111111111111111111"}}"#
-                .to_owned(),
-            r#"{"columns":{"sha256":"zz"}}"#.to_owned(),
-            r#"{"columns":{"pid":"3"}}"#.to_owned(),
+            format!(r#"{{"name":"hashes","hostIdentifier":"host-1","unixTime":1764000000,"action":"added","columns":{{"path":"C:\\a.exe","sha256":"{}"}}}}"#, sha('c')),
+            r#"{"name":"sigs","hostIdentifier":"host-1","unixTime":"1764000001","snapshot":[{"path":"c:\\A.EXE","result":"trusted","subject_name":"P","issuer_name":"I"}]}"#.into(),
+            r#"{"name":"procs","hostIdentifier":"host-1","unixTime":1764000002,"diffResults":{"added":[{"pid":"42","path":"C:\\a.exe","cmdline":"a.exe /x"}],"removed":[{"pid":"1"}]}}"#.into(),
+            r#"{"name":"gone","hostIdentifier":"host-1","action":"removed","columns":{"path":"C:\\b.exe"}}"#.into(),
+            r#"{"name":"apps","hostIdentifier":"host-1","snapshot":[{"name":"Example App","version":"1.0","publisher":"Example"}]}"#.into(),
         ];
         let out = import(lines.join("\n").as_bytes(), None, Limits::DEFAULT).unwrap();
-        assert!(out.items.is_empty());
-        let reasons: Vec<&str> = out.rejected.iter().map(|r| r.reason.as_str()).collect();
-        assert_eq!(reasons.len(), 7, "{reasons:?}");
-        assert!(reasons[0].contains("not JSON"));
-        assert!(reasons[1].contains("not a result"));
-        assert!(reasons[2].contains("no columns"));
-        assert!(reasons[3].contains("not a value"));
-        assert!(reasons[4].contains("sha256"));
-        assert!(reasons[5].contains("names no file"));
-        assert!(reasons[6].contains("sha1 alone"));
+        assert!(out.rejected.is_empty() && out.items.len() == 1);
+        let it = &out.items[0];
+        assert_eq!(
+            (
+                it.action,
+                it.device_name.as_deref(),
+                it.signer.publisher.as_deref()
+            ),
+            (Action::Allowed, Some("host-1"), Some("P"))
+        );
+        assert_eq!(
+            (
+                it.time.unwrap().unix_micros(),
+                out.skipped,
+                out.programs.len(),
+                out.programs[0].name.as_str()
+            ),
+            (1_764_000_002_000_000, 2, 1, "Example App")
+        );
     }
 
     #[test]
-    fn a_joined_fallback_path_is_bounded() {
-        let row = |dir_len: usize| {
+    fn rejects_bad_rows_caps_paths_merges_in_order_and_enforces_limits() {
+        let lines = [
+            "not json",
+            "[1]",
+            r#"{"hostIdentifier":"h"}"#,
+            r#"{"columns":{"path":{"nested":1}}}"#,
+            r#"{"columns":{"path":"C:\\x.exe","sha1":"1111111111111111111111111111111111111111"}}"#,
+            r#"{"columns":{"sha256":"zz"}}"#,
+            r#"{"columns":{"pid":"3"}}"#,
+        ];
+        let out = import(lines.join("\n").as_bytes(), None, Limits::DEFAULT).unwrap();
+        assert!(out.items.is_empty() && out.rejected.len() == 7);
+        for (i, needle) in [
+            "not JSON",
+            "not a result",
+            "no columns",
+            "not a value",
+            "sha256",
+            "names no file",
+            "sha1 alone",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                out.rejected[i].reason.contains(needle),
+                "{:?}",
+                out.rejected[i]
+            );
+        }
+
+        let row = |n| {
             format!(
                 r#"[{{"directory":"C:\\{}","filename":"a.exe","sha256":"{}"}}]"#,
-                "d".repeat(dir_len),
+                "d".repeat(n),
                 sha('a')
             )
         };
-        // `C:\` + dir + `\` + `a.exe`: exactly the cap is kept.
-        let fits = MAX_PATH_CHARS - 3 - 1 - 5;
-        let out = import(row(fits).as_bytes(), None, Limits::DEFAULT).unwrap();
-        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
-        assert_eq!(
-            out.items[0].path.as_ref().unwrap().chars().count(),
-            MAX_PATH_CHARS
-        );
-        let out = import(row(fits + 1).as_bytes(), None, Limits::DEFAULT).unwrap();
-        assert!(out.items.is_empty());
+        let fits = MAX_PATH_CHARS - 9;
+        let ok = import(row(fits).as_bytes(), None, Limits::DEFAULT).unwrap();
         assert!(
-            out.rejected[0].reason.contains("path"),
-            "{:?}",
-            out.rejected
+            ok.rejected.is_empty()
+                && ok.items[0].path.as_ref().unwrap().chars().count() == MAX_PATH_CHARS
         );
-    }
+        let too_long = import(row(fits + 1).as_bytes(), None, Limits::DEFAULT).unwrap();
+        assert!(too_long.items.is_empty() && too_long.rejected[0].reason.contains("path"));
 
-    #[test]
-    fn a_later_row_gives_an_earlier_one_its_hash_in_first_row_order() {
-        let lines = [
-            r#"{"hostIdentifier":"h","columns":{"path":"C:\\b.exe","pid":"1"}}"#.to_owned(),
+        let ordered = [
+            r#"{"hostIdentifier":"h","columns":{"path":"C:\\b.exe","pid":"1"}}"#.into(),
             format!(
                 r#"{{"hostIdentifier":"h","columns":{{"path":"C:\\a.exe","sha256":"{}"}}}}"#,
                 sha('a')
@@ -478,9 +422,8 @@ mod tests {
                 sha('b')
             ),
         ];
-        let out = import(lines.join("\n").as_bytes(), None, Limits::DEFAULT).unwrap();
-        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
-        let got: Vec<(String, Action)> = out
+        let out = import(ordered.join("\n").as_bytes(), None, Limits::DEFAULT).unwrap();
+        let got: Vec<_> = out
             .items
             .iter()
             .map(|i| (i.sha256.unwrap().to_string(), i.action))
@@ -489,22 +432,24 @@ mod tests {
             got,
             [(sha('b'), Action::Allowed), (sha('a'), Action::Observed)]
         );
-    }
 
-    #[test]
-    fn a_bad_export_is_refused_and_limits_hold() {
         assert!(import(b"[1,", None, Limits::DEFAULT).is_err());
         let wide: String = (0..=MAX_COLUMNS)
             .map(|i| format!("\"c{i}\":\"x\""))
             .collect::<Vec<_>>()
             .join(",");
-        let out = import(format!("[{{{wide}}}]").as_bytes(), None, Limits::DEFAULT).unwrap();
-        assert!(out.rejected[0].reason.contains("columns"));
-        let rows: Vec<String> = ['1', '2', '3']
+        assert!(
+            import(format!("[{{{wide}}}]").as_bytes(), None, Limits::DEFAULT)
+                .unwrap()
+                .rejected[0]
+                .reason
+                .contains("columns")
+        );
+        let rows: Vec<_> = ['1', '2', '3']
             .iter()
             .map(|c| format!(r#"{{"path":"C:\\{c}.exe","sha256":"{}"}}"#, sha(*c)))
             .collect();
-        let out = import(
+        let cap = import(
             format!("[{}]", rows.join(",")).as_bytes(),
             None,
             Limits {
@@ -513,8 +458,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(out.items.len(), 2);
-        assert!(out.truncated);
+        assert!(cap.items.len() == 2 && cap.truncated);
         assert_eq!(
             import(
                 b"[]",
