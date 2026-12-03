@@ -716,10 +716,6 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: cargo xtask test-summary "vm-hosted $ARCH" target/vm-results/hosted/junit.xml
-      - name: Compare Audit predictions with observed Enforce launches (#71)
-        if: matrix.arch == 'x64' && github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'audit-enforce-pilot')
-        shell: pwsh
-        run: ./.github/scripts/hosted-audit-enforce-parity.ps1
 
   # Code signing, end to end, with throwaway certificates made on the runner
   # and deleted afterwards (#24): the packages built with every executable
@@ -777,7 +773,7 @@ jobs:
               '["appx","commit","rollback"]' || '["appx"]') }}
     runs-on: windows-latest
     # Each selected trial cold-builds N, N+1 and a dev server, then observes the rollout.
-    timeout-minutes: ${{ matrix.trial == 'appx' && 60 || 120 }}
+    timeout-minutes: ${{ matrix.trial == 'appx' && !(github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'audit-enforce-pilot')) && 60 || 120 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -793,6 +789,11 @@ jobs:
           PALISADE_INSTALL_TEST_PACKAGE: "1"
       - run: cargo test -p palisade-fileid --features os-trust --locked --lib win::package_manager -- --nocapture
         if: matrix.trial == 'appx'
+      # The APPX tests exercise Windows package APIs without provisioning the agent.
+      - name: Compare Audit predictions with observed Enforce launches (#71)
+        if: matrix.trial == 'appx' && github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'audit-enforce-pilot')
+        shell: pwsh
+        run: ./.github/scripts/hosted-audit-enforce-parity.ps1
       - name: Build signed releases and exercise installed update
         if: matrix.trial != 'appx'
         shell: pwsh

@@ -1,4 +1,4 @@
-# Run after the regular package suite uninstalls on the disposable x64 CI runner.
+# Run on an x64 APPX test guest with no previous Palisade service installation.
 # Keep raw harness diagnostics local. Emit the same scrubbed report to the log and job summary.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -6,7 +6,11 @@ $summary = $env:GITHUB_STEP_SUMMARY
 $out = Join-Path $env:RUNNER_TEMP 'audit-enforce-parity'
 New-Item -ItemType Directory -Path $out | Out-Null
 $env:GITHUB_STEP_SUMMARY = Join-Path $out 'harness-summary.md'
-cargo xtask vm hosted --current target/dist/current --next target/dist/next --disposable --scenario audit-enforce-parity --out $out *> "$out/harness.log"
+# This scenario installs one release and switches its signed policy in place.
+$package = Join-Path $out 'package'
+cargo xtask dist --msi --sign none --out $package
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo xtask vm hosted --current $package --next $package --disposable --scenario audit-enforce-parity --out $out *> "$out/harness.log"
 $trialExit = $LASTEXITCODE
 $junit = Join-Path $out 'junit.xml'
 if (Test-Path -LiteralPath $junit) {

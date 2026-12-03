@@ -355,9 +355,9 @@ remains unmeasured. [Pinned pilot archives](https://github.com/jusso-dev/palisad
 [hosted ETW fixture](../crates/palisade-agent/src/telemetry/windows/tests.rs).
 
 For CI, apply `audit-enforce-pilot` before marking the PR ready or pushing its
-next revision. Adding the label alone does not start CI. After the regular
-hosted suite uninstalls, the x64 package job reuses both MSIs with a fresh
-dev server and enrolment. The job summary shows each fixture's prediction,
+next revision. Adding the label alone does not start CI. The x64 APPX test job
+builds one MSI on a guest with no previous agent installation. The pilot enrols
+once and switches the signed policy on that installation. The job summary shows each fixture's prediction,
 observed outcome, unknowns and both directions of mismatch. Detailed JSON
 stays on the disposable runner. A missing report or failed trial fails the job.
 
