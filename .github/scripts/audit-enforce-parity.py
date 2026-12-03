@@ -7,6 +7,7 @@ import json
 import ntpath
 import os
 from pathlib import Path
+from urllib.error import HTTPError
 import shutil
 import subprocess
 import sys
@@ -177,6 +178,7 @@ def qualify(args, work):
     rows = {role: {"audit": "unknown", "enforce": "unknown"} for role in FIXTURES}
     report = {"device": args.device, "files": files, "phases": phases, "observations": rows,
               "event_upload_wait_seconds": UPLOAD_WAIT_SECONDS}
+    stage = "copy fixtures"
     try:
         for role, name in FIXTURES.items():
             source = args.pal.with_name(name)
@@ -186,13 +188,18 @@ def qualify(args, work):
         for revision, mode in enumerate(("audit", "enforce"), 1):
             document = policy_for(files, mode, revision)
             phase = phases[mode] = {"document": document, "attempts": {}}
+            stage = f"activate the {mode.title()} policy"
             phase["receipt"] = publish_and_wait(args, document, required_mode=mode)
             for role, file in files.items():
+                stage = f"launch the {role} fixture in {mode.title()}"
                 phase["attempts"][role] = launch(file)
             # Let post-start decisions drain under the policy that produced the launches.
             time.sleep(UPLOAD_WAIT_SECONDS)
     except Exception as error:
         report["trial_error"] = str(error)
+        report["interrupted_stage"] = stage
+        if isinstance(error, HTTPError):
+            report["http_status"] = error.code
         raise
     finally:
         events = []
@@ -211,6 +218,11 @@ def qualify(args, work):
         report["score"] = score(rows)
         args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
         markdown = public_summary(rows, phases, report["score"])
+        if "interrupted_stage" in report:
+            markdown += f"The trial stopped while attempting to {report['interrupted_stage']}."
+            if "http_status" in report:
+                markdown += f" Server returned HTTP {report['http_status']}."
+            markdown += "\n"
         args.out.with_suffix(".md").write_text(markdown, encoding="utf-8")
         print(markdown, flush=True)
     return report["score"]["qualified"]

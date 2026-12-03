@@ -127,6 +127,7 @@ class AuditEnforceParity(unittest.TestCase):
             self.assertFalse(report["score"]["qualified"])
             summary = args.out.with_suffix(".md").read_text(encoding="utf-8")
             self.assertIn("Unknown pairs: deny, allow.", summary)
+            self.assertIn("The trial stopped while attempting to activate the Enforce policy.", summary)
             self.assertNotIn("activation failed", summary)
 
     def test_paired_launches_report_observed_miss_and_extra_block(self):
