@@ -23,24 +23,7 @@ $anchors = (Get-Item -LiteralPath "$corpus/roots").FullName
 $roots = @{system32=[Environment]::SystemDirectory;program_files=[Environment]::GetFolderPath('ProgramFiles')}
 $catalogs = Join-Path $roots.system32 'CatRoot'
 if (Test-Path -LiteralPath "$corpus/catroot") { $catalogs = (Get-Item "$corpus/catroot").FullName }
-# The retained process handle identifies even a short-lived child without a PID lookup.
-Add-Type -TypeDefinition @'
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class PilotProcess {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    private static extern bool QueryFullProcessImageNameW(SafeHandle process, uint flags,
-                                                         StringBuilder path, ref int size);
-    public static string Image(SafeHandle process) {
-        int size = 32768;
-        var path = new StringBuilder(size);
-        if (!QueryFullProcessImageNameW(process, 0, path, ref size))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        return path.ToString();
-    }
-}
-'@
+Add-Type -Path (Join-Path $PSScriptRoot 'HostedPilotProcess.cs')
 $plan = 'crates/palisade-server/tests/fixtures/recommend/hosted-cohort.json'
 $cohort = Get-Content -LiteralPath $plan -Raw -Encoding utf8 | ConvertFrom-Json
 $locks = [Collections.Generic.List[IO.Stream]]::new()
@@ -48,6 +31,8 @@ $native = [ordered]@{}
 $paths = [ordered]@{}
 $events = [Collections.Generic.List[object]]::new()
 $list = [IO.Path]::GetTempFileName()
+$priorDotnetOptOut = $env:DOTNET_CLI_TELEMETRY_OPTOUT
+$priorPwshOptOut = $env:POWERSHELL_TELEMETRY_OPTOUT
 try {
     foreach ($image in $cohort.images) {
         $path = (Get-Item -LiteralPath (Join-Path $roots[$image.root] $image.path)).FullName
@@ -74,29 +59,20 @@ try {
         $paths[$image.path] = $path
     }
 
+    $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+    $env:POWERSHELL_TELEMETRY_OPTOUT = '1'
     foreach ($phase in 'training','held_out') {
         foreach ($image in $cohort.images) {
             $path = $paths[$image.path]
             for ($i = 0; $i -lt $image.$phase; $i++) {
-                $start = [Diagnostics.ProcessStartInfo]::new($path, $image.arguments)
-                $start.UseShellExecute = $false
-                $start.WorkingDirectory = [IO.Path]::GetDirectoryName($path)
-                $start.EnvironmentVariables['DOTNET_CLI_TELEMETRY_OPTOUT'] = '1'
-                $start.EnvironmentVariables['POWERSHELL_TELEMETRY_OPTOUT'] = '1'
-                $start.RedirectStandardOutput = $true
-                $process = [Diagnostics.Process]::Start($start)
                 try {
-                    $processPath = [PilotProcess]::Image($process.SafeHandle)
-                    if ($processPath -ne $path) { throw "Unexpected launched image for $($image.path)." }
-                    $time = $process.StartTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ')
-                    $discard = $process.StandardOutput.ReadToEndAsync()
-                    if (!$process.WaitForExit(30000)) { $process.Kill(); throw 'Timed out waiting for declared launch.' }
-                    $null = $discard.GetAwaiter().GetResult()
-                    if ($process.ExitCode -ne 0) { throw "Declared launch failed: $($image.path)" }
-                    $events.Add(@{image=$image.path; phase=$phase; pid=$process.Id
-                        process_path=$processPath; time=$time
-                        sha256=$native[$image.path].sha256})
-                } finally { $process.Dispose() }
+                    $launch = [HostedPilotProcess]::Observe($path, $image.arguments)
+                } catch {
+                    throw "Pilot launch $phase/$($image.path) attempt $($i + 1) failed: $($_.Exception.GetBaseException().Message)"
+                }
+                $events.Add(@{image=$image.path; phase=$phase; pid=$launch.Id
+                    process_path=$launch.ImagePath; time=$launch.StartUtc.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ')
+                    sha256=$native[$image.path].sha256})
             }
         }
     }
@@ -145,6 +121,8 @@ try {
         Write-Output "recommend-sha256: $((Get-FileHash $OutputFile).Hash.ToLowerInvariant())"
     }
 } finally {
+    $env:DOTNET_CLI_TELEMETRY_OPTOUT = $priorDotnetOptOut
+    $env:POWERSHELL_TELEMETRY_OPTOUT = $priorPwshOptOut
     foreach ($stream in $locks) { $stream.Dispose() }
     [IO.File]::Delete($list)
 }
