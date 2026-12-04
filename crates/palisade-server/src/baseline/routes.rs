@@ -876,6 +876,15 @@ async fn execute(s: &DevBaselines, d: &Definition) -> Result<drift::Run, Refusal
         )
     };
     let run = match d.reference {
+        ReferenceSpec::None => evaluate(
+            Vec::new(),
+            Filter {
+                exclude_user_profiles: false,
+                exclude_temp: false,
+                ..Filter::default()
+            },
+            false,
+        ),
         ReferenceSpec::Baseline { id: capture } => {
             let baseline = Arc::new(
                 s.store
@@ -911,12 +920,7 @@ async fn execute(s: &DevBaselines, d: &Definition) -> Result<drift::Run, Refusal
                 ));
             };
             let filter = Filter::default();
-            let entries: Vec<_> = inv
-                .files
-                .iter()
-                .map(super::Entry::from_file)
-                .filter(|e| filter.keeps(e))
-                .collect();
+            let entries = super::reference_entries(inv, &filter);
             evaluate(entries, filter, inv.partial)
         }
         ReferenceSpec::Consensus { percent } => {

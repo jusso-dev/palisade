@@ -69,8 +69,11 @@ pub fn evidence(b: &Baseline) -> (Evidence, Application) {
             kind: Some(e.kind),
             // An imported entry never has one; re-checked here.
             publisher: e.signer.clone().filter(|_| b.source.agent_collected()),
-            signer_product: e.product.clone().filter(|_| e.signer.is_some()),
-            product_name: e.product.clone(),
+            signer_product: e
+                .product
+                .clone()
+                .filter(|_| e.signer.is_some() && b.source.agent_collected()),
+            product_name: e.resource_product().map(str::to_owned),
             file_version: e.version.clone(),
             masquerade: e.masquerade,
             ..FileFacts::default()

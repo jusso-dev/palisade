@@ -487,10 +487,7 @@ pub fn compile_trust_source(
         // version-resource value; when the file has no version-resource
         // `ProductName` (`version_product == Some("")`), fall back to SHA-256
         // so the file is never blocked.
-        let eval_product = match entry.version_product.as_deref() {
-            Some(vp) => (!vp.trim().is_empty()).then_some(vp),
-            None => entry.product.as_deref().filter(|p| !p.trim().is_empty()),
-        };
+        let eval_product = entry.resource_product().filter(|p| !p.trim().is_empty());
         if entry.kind != FileKind::Driver
             && let (Some(signer), Some(product)) = (&entry.signer, eval_product)
             && !signer.trim().is_empty()

@@ -1333,18 +1333,25 @@ them.
   version. Paths are normalised with variables (`%system32%`, `%windir%`, `%programfiles%`,
   `%programdata%`, `%public%`, `%userprofile%`, `%appdata%`, `%localappdata%`, `%temp%`); a folder
   filter such as `C:\Windows` still covers `%system32%`. By default the capture filter leaves out
-  user profiles and temporary folders. A file seen at two locations is two entries, each with its
-  own writability, and a run that enforcement blocked does not count as executed. An offline scan
+  user profiles and temporary folders. Each physical location retains its own volume and writability
+  evidence. If copies share a template path and hash, the capture records a writable or non-fixed
+  location if any copy has one. Enforcement-blocked runs do not count as executions. An offline scan
   with rejected entries is a partial baseline. The baseline and its two preset reports are stored
   together or not at all, and a capture that loses a race for a version takes the next one.
 - **Drift**: a device or group is compared with a baseline, another device, or the group's
-  consensus (files on at least 90% of its devices). The results are `added`, `changed` (same path,
+  consensus (files on at least 90% of its devices). Use `"reference": {"kind":"none"}` in
+  a development report definition to list the target inventory against an empty reference.
+  This includes profile and temp folders and applies the report's explicit filters.
+  The results are `added`, `changed` (same path,
   other content), `missing` and `moved`. Each one has both identities and a severity: an unsigned
   program, library, script or driver that appears in the Windows or program-files folders, or
   anything that looks like a masquerade, is `critical`. The metrics are `drift`, `weighted_drift`
   (by kind: driver 10, exe 5, dll 3, script 3, installer 2, other 1) and `risk_drift` (unsigned,
   user-writable, masquerade, executed). Matching is by content, by location, or by both. Filters
-  cover kind, executed only, removals, change type, signed state and paths. Two baselines can be
+  cover kind, executed only, removals, change type, signed state, approval and paths.
+  Set `options.filters.approved_state` to `true` or `false` to filter both findings and execution
+  mismatches. Saved reports use reference matches for approval. With an empty reference,
+  every observed entry is unapproved by that reference. Two baselines can be
   diffed to see what an image update changes; files outside the newer capture's filter are never
   reported missing. Results can be viewed by device, by file or by
   application (#72). For the latest stored run, request

@@ -554,6 +554,47 @@ fn every_location_of_a_file_is_kept_with_its_own_writability() {
 }
 
 #[test]
+fn observed_inventory_keeps_drive_facts_and_capture_combines_template_copies() {
+    let mut ev = crate::apps::Evidence::default();
+    for (path, fixed, writable) in [
+        (r"C:\Windows\tool.exe", Some(true), Some(false)),
+        (r"D:\Windows\tool.exe", None, None),
+        (r"e:/windows/TOOL.EXE", Some(true), Some(false)),
+        (r"E:\Windows\tool.exe", Some(false), Some(true)),
+    ] {
+        let mut s = sighting(1, path, writable);
+        s.fixed_volume = fixed;
+        ev.add_sighting(sha(1), s);
+    }
+    let mut i = device_inventory(device(1), None, None, &[], &ev, &|_| None);
+    let locations: Vec<_> = i
+        .files
+        .iter()
+        .map(|f| (f.fixed_volume, f.user_writable))
+        .collect();
+    assert_eq!(
+        locations,
+        [
+            (Some(true), Some(false)),
+            (None, None),
+            (Some(false), Some(true))
+        ]
+    );
+    let m = meta("capture");
+    let filter = Filter::default();
+    let capture_locations = |inventory: &Inventory| {
+        let b = capture(&cap(&m, &filter, BaselineSource::DeviceSnapshot), inventory).unwrap();
+        assert_eq!(b.entries.len(), 1);
+        (b.entries[0].fixed_volume, b.entries[0].user_writable)
+    };
+    assert_eq!(capture_locations(&i), (Some(false), Some(true)));
+    i.files.reverse();
+    assert_eq!(capture_locations(&i), (Some(false), Some(true)));
+    i.files.remove(0);
+    assert_eq!(capture_locations(&i), (None, None));
+}
+
+#[test]
 fn an_enforced_block_is_not_an_execution() {
     use crate::apps::evidence::Execution;
     let mut ev = crate::apps::Evidence::default();
@@ -1402,6 +1443,54 @@ async fn dev_routes_import_list_diff_and_recommend() {
     )
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn no_reference_reports_target_inventory_with_only_explicit_filters() {
+    let d = dev();
+    let app = d.routes.clone().routes();
+    for n in 1..=2 {
+        enrol(&d.devices, n, tenant());
+        observe(
+            &d.repo,
+            n,
+            1,
+            r"C:\Users\alice\AppData\Local\Temp\tool.exe",
+            Rec::pe(sha(1), "exe"),
+        );
+        observe(
+            &d.repo,
+            n,
+            2,
+            r"C:\Windows\other.dll",
+            Rec::pe(sha(2), "dll"),
+        );
+    }
+    let (s, report, _) = call(
+        &app,
+        post(
+            "/dev/v1/drift/reports",
+            serde_json::json!({
+                "name": "Observed executables",
+                "target": {"kind":"devices", "devices":[device(1)]},
+                "reference": {"kind":"none"},
+                "options": {"filters":{"kinds":["exe"]}}
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{report}");
+    let id = report["id"].as_str().unwrap();
+    let (s, run, _) = call(&app, post(&format!("/dev/v1/drift/reports/{id}/run"), "")).await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    assert_eq!(run["reference_entries"], 0);
+    assert_eq!(run["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(run["devices"][0]["added"], 1);
+    assert_eq!(
+        run["devices"][0]["findings"][0]["current"]["path"],
+        r"%temp%\tool.exe"
+    );
 }
 
 #[tokio::test]

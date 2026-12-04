@@ -228,10 +228,19 @@ pub fn allows_with_context(
         return false;
     };
     let facts = object_facts(f, path);
+    allows_object(evaluator, object_type, &facts, context)
+}
+
+pub(crate) fn allows_object(
+    evaluator: &Evaluator<'_>,
+    object_type: ObjectType,
+    facts: &ObjectFacts,
+    context: &EvaluationContext,
+) -> bool {
     let variables = PathVariables::default();
     let subject = Subject {
         object_type,
-        facts: &facts,
+        facts,
         variables: &variables,
         context,
     };

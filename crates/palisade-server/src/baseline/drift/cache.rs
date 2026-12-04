@@ -119,8 +119,7 @@ struct RawRecord {
 
 #[derive(Clone, Debug, Default)]
 struct BucketState {
-    /// Physical keys contributing to this `(norm_path, sha256)` bucket, kept in
-    /// sorted order so the representative `Entry` is deterministic.
+    /// Physical keys contributing to this report bucket.
     members: BTreeSet<String>,
     /// Count of members with `executed == true`.
     executed_count: usize,
@@ -630,13 +629,18 @@ impl DriftCache {
         let Some(state) = dev.buckets.get(bkey) else {
             return;
         };
-        let Some(rep_pkey) = state.members.iter().next() else {
+        let mut members = state.members.iter().filter_map(|key| dev.raw.get(key));
+        let Some(first) = members.next() else {
             return;
         };
-        let Some(rep_rec) = dev.raw.get(rep_pkey) else {
-            return;
+        let mut representative = super::CurrentCopy {
+            entry: first.entry.clone(),
+            raw_path: first.file.path.as_deref(),
         };
-        let e = &rep_rec.entry;
+        for member in members {
+            representative.include(&member.entry, member.file.path.as_deref());
+        }
+        let e = &representative.entry;
         let executed = state.executed_count > 0;
         let blocked = state.blocked_count > 0;
 
@@ -711,6 +715,7 @@ impl DriftCache {
         }
 
         if let Some(f) = raw_finding
+            && self.options.filters.accepts_approval(approved)
             && self.options.filters.keeps(&f)
         {
             dev.record_finding_added(&f);
@@ -787,6 +792,7 @@ impl DriftCache {
         };
         if gone
             && let Some(f) = finding(Change::Missing, None, Some(r.clone()), false, &self.options)
+            && self.options.filters.accepts_approval(true)
             && self.options.filters.keeps(&f)
         {
             dev.record_finding_added(&f);
