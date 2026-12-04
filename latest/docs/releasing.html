@@ -36,10 +36,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-dc34a481.js";
+            window.path_to_searchindex_js = "../searchindex-6529c444.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-d860302a.js"></script>
+        <script src="../toc-2c340688.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -224,7 +224,7 @@ published only after <code>verify</code> passes.</p>
 <tr><td><code>sign</code></td><td>windows-latest</td><td><code>release-signing</code> environment</td><td>After a reviewer approves: signs every executable, builds each architecture's package from the <strong>signed</strong> executables (<code>dist --from</code>, which first checks they are this version's), signs each package, signs the <a href="#update-manifest">update manifests</a>, writes <code>SHA256SUMS</code> over the final files and signs it; replaces the unsigned files in the draft</td></tr>
 <tr><td><code>verify</code></td><td>windows-latest (x64), windows-11-arm (ARM64)</td><td>none</td><td>Checks <code>SHA256SUMS</code>, then each architecture's package, on its own architecture's runner, and every executable <strong>inside</strong> it (unpacked with an administrative install) with the OS signing tool's default policy, every signature, SHA-256, and an RFC 3161 timestamp, and the architecture's <a href="#update-manifest">update manifest</a> and the package it names. Any unsigned, invalid or untimestamped file fails the release</td></tr>
 <tr><td><code>provenance</code></td><td>ubuntu-latest</td><td>none</td><td>Checks the SBOMs and attests build provenance and the SBOMs (#18, #226); see <a href="#provenance">Provenance</a></td></tr>
-<tr><td><code>publish</code></td><td>ubuntu-latest</td><td>none</td><td>The <code>CHANGELOG.md</code> section as release notes, the pre-release flag for <code>-alpha</code>, <code>-beta</code> and <code>-rc</code>, and publishes the draft</td></tr>
+<tr><td><code>publish</code></td><td>ubuntu-latest</td><td>none</td><td>The <code>CHANGELOG.md</code> section as release notes, followed by the <a href="code-signing-policy.html">code signing policy</a> section from <code>packaging/sign/release-notes-code-signing.md</code>, the pre-release flag for <code>-alpha</code>, <code>-beta</code> and <code>-rc</code>, and publishes the draft</td></tr>
 </tbody>
 </table>
 </div>
@@ -796,7 +796,7 @@ and verify the detached checksum signature as described under
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="../docs/dependencies.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="../docs/code-signing-policy.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -810,7 +810,7 @@ and verify the detached checksum signature as described under
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="../docs/dependencies.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="../docs/code-signing-policy.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

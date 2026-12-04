@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-dc34a481.js";
+            window.path_to_searchindex_js = "searchindex-6529c444.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-d860302a.js"></script>
+        <script src="toc-2c340688.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -8589,6 +8589,8 @@ cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
 <ul>
 <li><a href="#contributing-to-palisade">CONTRIBUTING.md</a>: development setup, coding standards, tests and pull requests</li>
 <li><a href="#security-policy">SECURITY.md</a>: how to report a vulnerability privately</li>
+<li><a href="#privacy-policy-1">PRIVACY.md</a>: what data Palisade handles and where it can go</li>
+<li><a href="#code-signing-policy-1">docs/code-signing-policy.md</a>: how releases are signed, and by whom</li>
 <li><a href="#palisade-threat-model-and-security-architecture">docs/security/threat-model.md</a>: STRIDE threat model, attack trees and residual risks</li>
 <li><a href="#support">SUPPORT.md</a>: where to ask questions, and what support to expect</li>
 <li><a href="#contributor-covenant-code-of-conduct">CODE_OF_CONDUCT.md</a>: Contributor Covenant 2.1</li>
@@ -8601,6 +8603,16 @@ cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
 <li><a href="#naming-and-terminology">docs/NAMING.md</a>: vendor-neutral terminology</li>
 <li><a href="#architecture-decision-records">docs/adr/</a>: architecture decision records, and the process for proposing one</li>
 </ul>
+<h2 id="code-signing-policy"><a class="header" href="#code-signing-policy">Code signing policy</a></h2>
+<p>Free code signing provided by SignPath.io, certificate by SignPath Foundation.</p>
+<p>Status: Palisade is applying to the <a href="https://signpath.org">SignPath Foundation</a> programme. Until that is approved, no release file is signed with the SignPath Foundation certificate, and the <code>main-snapshot</code> pre-release is unsigned by design.</p>
+<ul>
+<li><strong>What is signed:</strong> Palisade's own user-mode executables (<code>palisade-agent.exe</code>, <code>palisade-tray.exe</code>, <code>pal.exe</code>) and the x64 and ARM64 MSI packages, built from this repository in GitHub Actions. The optional kernel-mode driver and the Linux server binary are not covered.</li>
+<li><strong>Team roles:</strong> committers, reviewers and approvers are <a href="https://github.com/jusso-dev">Justin Middler</a> (the only maintainer). Some commits are co-authored with AI coding assistants and Dependabot, and Justin reviews and merges every change. Every signing request is approved manually. All team members use multi-factor authentication on GitHub and SignPath.</li>
+<li><strong>Privacy policy:</strong> this program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Palisade has no telemetry. See <a href="#privacy-policy-1">PRIVACY.md</a>.</li>
+<li><strong>System changes:</strong> Palisade is an application control product, so installing it adds a Windows service and tray application, and its policy engine changes what may run when the operator turns on enforcement. It starts in audit mode, which blocks nothing. Uninstall it from Settings, Apps, or with <code>msiexec /x</code> (an enrolled agent needs the unlock token from its management server).</li>
+</ul>
+<p>The full policy is in <a href="#code-signing-policy-1">docs/code-signing-policy.md</a>.</p>
 <h2 id="disclaimer"><a class="header" href="#disclaimer">Disclaimer</a></h2>
 <p>This software is provided as-is for educational purposes, without warranty of any kind. It is not a supported product, comes with no support commitment, and is not intended to replace commercial or enterprise security solutions.</p>
 <h2 id="license"><a class="header" href="#license">License</a></h2>
@@ -23421,7 +23433,7 @@ published only after <code>verify</code> passes.</p>
 <tr><td><code>sign</code></td><td>windows-latest</td><td><code>release-signing</code> environment</td><td>After a reviewer approves: signs every executable, builds each architecture's package from the <strong>signed</strong> executables (<code>dist --from</code>, which first checks they are this version's), signs each package, signs the <a href="#update-manifest">update manifests</a>, writes <code>SHA256SUMS</code> over the final files and signs it; replaces the unsigned files in the draft</td></tr>
 <tr><td><code>verify</code></td><td>windows-latest (x64), windows-11-arm (ARM64)</td><td>none</td><td>Checks <code>SHA256SUMS</code>, then each architecture's package, on its own architecture's runner, and every executable <strong>inside</strong> it (unpacked with an administrative install) with the OS signing tool's default policy, every signature, SHA-256, and an RFC 3161 timestamp, and the architecture's <a href="#update-manifest">update manifest</a> and the package it names. Any unsigned, invalid or untimestamped file fails the release</td></tr>
 <tr><td><code>provenance</code></td><td>ubuntu-latest</td><td>none</td><td>Checks the SBOMs and attests build provenance and the SBOMs (#18, #226); see <a href="#provenance">Provenance</a></td></tr>
-<tr><td><code>publish</code></td><td>ubuntu-latest</td><td>none</td><td>The <code>CHANGELOG.md</code> section as release notes, the pre-release flag for <code>-alpha</code>, <code>-beta</code> and <code>-rc</code>, and publishes the draft</td></tr>
+<tr><td><code>publish</code></td><td>ubuntu-latest</td><td>none</td><td>The <code>CHANGELOG.md</code> section as release notes, followed by the <a href="#code-signing-policy-1">code signing policy</a> section from <code>packaging/sign/release-notes-code-signing.md</code>, the pre-release flag for <code>-alpha</code>, <code>-beta</code> and <code>-rc</code>, and publishes the draft</td></tr>
 </tbody>
 </table>
 </div>
@@ -23984,6 +23996,97 @@ and verify the detached checksum signature as described under
 </ul>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/releasing.md"><code>docs/releasing.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="code-signing-policy-1"><a class="header" href="#code-signing-policy-1">Code signing policy</a></h1>
+<p>Free code signing provided by <a href="https://signpath.io">SignPath.io</a>, certificate by <a href="https://signpath.org">SignPath Foundation</a>.</p>
+<p>This page is the code signing policy for Palisade. It is also summarised in the
+<a href="#code-signing-policy">README</a> and in the notes of every GitHub Release.</p>
+<h2 id="status"><a class="header" href="#status">Status</a></h2>
+<p>Palisade is applying to the SignPath Foundation's free programme for open source projects. Until
+that application is approved, <strong>no Palisade file is signed with the SignPath Foundation
+certificate</strong>, and the <code>main-snapshot</code> pre-release is unsigned by design. This section is updated
+when the first signed release is published. See <a href="#code-signing">releasing.md</a> for how
+the release pipeline signs files.</p>
+<h2 id="what-is-signed"><a class="header" href="#what-is-signed">What is signed</a></h2>
+<p>Only Palisade's own user-mode binaries and installers, built from this repository in GitHub Actions
+on GitHub-hosted runners:</p>
+<ul>
+<li><code>palisade-agent.exe</code>, <code>palisade-tray.exe</code> and <code>pal.exe</code> (x64 and ARM64);</li>
+<li>the <code>Palisade-&lt;version&gt;-x64.msi</code> and <code>Palisade-&lt;version&gt;-arm64.msi</code> packages.</li>
+</ul>
+<p>Not covered by SignPath: the optional kernel-mode driver (<code>palisade-driver</code>) and the Linux server
+binary. Third-party files are never signed with this certificate.</p>
+<h2 id="team-roles"><a class="header" href="#team-roles">Team roles</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Role</th><th>Who</th></tr>
+</thead>
+<tbody>
+<tr><td>Committers and reviewers</td><td><a href="https://github.com/jusso-dev">Justin Middler</a></td></tr>
+<tr><td>Approvers</td><td><a href="https://github.com/jusso-dev">Justin Middler</a></td></tr>
+</tbody>
+</table>
+</div>
+<p>Palisade has one maintainer. Every change reaches <code>main</code> through a pull request. Most commits are
+co-authored with AI coding assistants, credited in <code>Co-authored-by</code> trailers, and Dependabot
+(<code>dependabot[bot]</code>) opens pull requests too. None of them holds a signing role, and Justin
+Middler reviews and merges every change.
+Every signing request is approved manually by an Approver before a file is signed. Release tags
+are annotated and signed by the maintainer (see <a href="#versioning">releasing.md</a>).</p>
+<p>Palisade requires multi-factor authentication for every team member on both GitHub and SignPath.</p>
+<h2 id="privacy-policy"><a class="header" href="#privacy-policy">Privacy policy</a></h2>
+<p>This program will not transfer any information to other networked systems unless specifically
+requested by the user or the person installing or operating it.</p>
+<p>Palisade has no telemetry, analytics, crash upload or update check that reports to the Palisade
+project or to any third party. The agent contacts only the management server, relays and proxy
+that the person installing or operating it configures. The full policy is in
+<a href="#privacy-policy-1">PRIVACY.md</a>.</p>
+<h2 id="system-changes"><a class="header" href="#system-changes">System changes</a></h2>
+<p>Palisade is an application control product, so installing and running it changes the system on
+purpose. The installer installs a Windows service, a tray application and the <code>pal</code> command line
+tool. The agent starts in <code>audit</code> mode by default, which records what would be allowed or blocked
+without blocking anything. Compiling and applying Windows application control policy happens only
+when the operator turns on enforcement. Uninstall Palisade from Settings, Apps, or with
+<code>msiexec /x</code>. For an agent enrolled with a management server, removal is deliberately protected
+and needs the unlock token from that server (see
+<a href="#stop-and-uninstall-protection">packaging.md</a>).</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/code-signing-policy.md"><code>docs/code-signing-policy.md</code></a> on GitHub.</small></p>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="privacy-policy-1"><a class="header" href="#privacy-policy-1">Privacy policy</a></h1>
+<p>Palisade is an open source application control project for Windows. This page says what data
+Palisade handles and where it can go. It applies to the Palisade software built from this
+repository.</p>
+<h2 id="short-version"><a class="header" href="#short-version">Short version</a></h2>
+<p>This program will not transfer any information to other networked systems unless specifically
+requested by the user or the person installing or operating it.</p>
+<p>The Palisade project does not run any service that receives data from Palisade. There is no
+telemetry, analytics, crash upload, advertising or update check that reports to the project or to
+any third party.</p>
+<h2 id="what-stays-on-the-machine"><a class="header" href="#what-stays-on-the-machine">What stays on the machine</a></h2>
+<p>By default the agent works locally. It reads the files and processes it is asked to assess, writes
+its policy, decision logs, event logs and file inventory on the machine, and does not send them
+anywhere.</p>
+<h2 id="what-can-leave-the-machine-and-only-when-an-operator-sets-it-up"><a class="header" href="#what-can-leave-the-machine-and-only-when-an-operator-sets-it-up">What can leave the machine, and only when an operator sets it up</a></h2>
+<p>An administrator can enrol the agent with a Palisade management server that they run themselves
+(<code>SERVER_URL</code> and related installer properties, see <a href="#packaging">docs/packaging.md</a>). The
+agent then sends data to that server, over HTTPS, and to any relay or proxy the administrator
+configures. Depending on the configuration, that data covers device identity and the agent
+version, events (for example allow and block decisions, with file paths, hashes and signer
+details), file inventory, and requests and approvals. The <code>TELEMETRYLEVEL</code> setting
+(<code>minimal</code>, <code>standard</code> or <code>full</code>) controls how much event detail is sent. The administrator who
+runs the server controls and is responsible for that data.</p>
+<p>The same applies to any other destination the administrator configures, such as an event
+collector. Palisade connects to nothing else.</p>
+<h2 id="files-and-downloads"><a class="header" href="#files-and-downloads">Files and downloads</a></h2>
+<p>Palisade releases and snapshot builds are published on GitHub. GitHub's own privacy statement
+applies to downloading them. The project does not add tracking to downloads.</p>
+<h2 id="questions-and-reports"><a class="header" href="#questions-and-reports">Questions and reports</a></h2>
+<p>Ask a question in <a href="https://github.com/jusso-dev/palisade/discussions">GitHub Discussions</a>. Report
+a privacy or security problem privately, as described in <a href="#security-policy">SECURITY.md</a>.</p>
+<hr>
+<p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/PRIVACY.md"><code>PRIVACY.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="dependencies-and-supply-chain"><a class="header" href="#dependencies-and-supply-chain">Dependencies and supply chain</a></h1>
 <p>Third-party crates make up most of the code that Palisade's privileged Windows service trusts. A

@@ -36,10 +36,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-dc34a481.js";
+            window.path_to_searchindex_js = "searchindex-6529c444.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-d860302a.js"></script>
+        <script src="toc-2c340688.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -274,6 +274,8 @@ cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
 <ul>
 <li><a href="CONTRIBUTING.html">CONTRIBUTING.md</a>: development setup, coding standards, tests and pull requests</li>
 <li><a href="SECURITY.html">SECURITY.md</a>: how to report a vulnerability privately</li>
+<li><a href="PRIVACY.html">PRIVACY.md</a>: what data Palisade handles and where it can go</li>
+<li><a href="docs/code-signing-policy.html">docs/code-signing-policy.md</a>: how releases are signed, and by whom</li>
 <li><a href="docs/security/threat-model.html">docs/security/threat-model.md</a>: STRIDE threat model, attack trees and residual risks</li>
 <li><a href="SUPPORT.html">SUPPORT.md</a>: where to ask questions, and what support to expect</li>
 <li><a href="CODE_OF_CONDUCT.html">CODE_OF_CONDUCT.md</a>: Contributor Covenant 2.1</li>
@@ -286,6 +288,16 @@ cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
 <li><a href="docs/NAMING.html">docs/NAMING.md</a>: vendor-neutral terminology</li>
 <li><a href="docs/adr/index.html">docs/adr/</a>: architecture decision records, and the process for proposing one</li>
 </ul>
+<h2 id="code-signing-policy"><a class="header" href="#code-signing-policy">Code signing policy</a></h2>
+<p>Free code signing provided by SignPath.io, certificate by SignPath Foundation.</p>
+<p>Status: Palisade is applying to the <a href="https://signpath.org">SignPath Foundation</a> programme. Until that is approved, no release file is signed with the SignPath Foundation certificate, and the <code>main-snapshot</code> pre-release is unsigned by design.</p>
+<ul>
+<li><strong>What is signed:</strong> Palisade's own user-mode executables (<code>palisade-agent.exe</code>, <code>palisade-tray.exe</code>, <code>pal.exe</code>) and the x64 and ARM64 MSI packages, built from this repository in GitHub Actions. The optional kernel-mode driver and the Linux server binary are not covered.</li>
+<li><strong>Team roles:</strong> committers, reviewers and approvers are <a href="https://github.com/jusso-dev">Justin Middler</a> (the only maintainer). Some commits are co-authored with AI coding assistants and Dependabot, and Justin reviews and merges every change. Every signing request is approved manually. All team members use multi-factor authentication on GitHub and SignPath.</li>
+<li><strong>Privacy policy:</strong> this program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Palisade has no telemetry. See <a href="PRIVACY.html">PRIVACY.md</a>.</li>
+<li><strong>System changes:</strong> Palisade is an application control product, so installing it adds a Windows service and tray application, and its policy engine changes what may run when the operator turns on enforcement. It starts in audit mode, which blocks nothing. Uninstall it from Settings, Apps, or with <code>msiexec /x</code> (an enrolled agent needs the unlock token from its management server).</li>
+</ul>
+<p>The full policy is in <a href="docs/code-signing-policy.html">docs/code-signing-policy.md</a>.</p>
 <h2 id="disclaimer"><a class="header" href="#disclaimer">Disclaimer</a></h2>
 <p>This software is provided as-is for educational purposes, without warranty of any kind. It is not a supported product, comes with no support commitment, and is not intended to replace commercial or enterprise security solutions.</p>
 <h2 id="license"><a class="header" href="#license">License</a></h2>
