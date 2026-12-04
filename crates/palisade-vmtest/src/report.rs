@@ -100,6 +100,13 @@ pub fn write_scenario_junit_xml(suite_name: &str, results: &[ScenarioRunResult])
     out
 }
 
+fn markdown_cell(input: &str) -> String {
+    input
+        .replace('|', "\\|")
+        .replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+}
+
 /// Renders a Markdown summary table for scenario results (`scenario × os × arch`).
 #[must_use]
 pub fn write_scenario_markdown(suite_name: &str, results: &[ScenarioRunResult]) -> String {
@@ -133,7 +140,7 @@ pub fn write_scenario_markdown(suite_name: &str, results: &[ScenarioRunResult]) 
             ScenarioStatus::Error(why) => ("**error**", why.clone()),
             ScenarioStatus::Skipped(why) => ("skipped", why.clone()),
         };
-        let clean = detail.replace('|', "\\|").replace('\n', " ");
+        let clean = markdown_cell(&detail);
         let _ = writeln!(
             out,
             "| `{}` | `{}` | `{}` | {label} | {:.2} | {clean} |",
@@ -230,7 +237,7 @@ pub fn write_matrix_markdown(report: &MatrixReport) -> String {
             MatrixCellStatus::Error => "**ERROR**",
             MatrixCellStatus::Skipped => "SKIP",
         };
-        let detail = cell.detail.replace('|', "\\|").replace('\n', " ");
+        let detail = markdown_cell(&cell.detail);
         let _ = writeln!(
             out,
             "| `{}` | `{}` | `{}` | `{}` | `{obs}` | {st} | {detail} |",
@@ -362,4 +369,73 @@ pub fn write_html_matrix_report(report: &MatrixReport) -> String {
 
     html.push_str("</tbody>\n</table>\n</div>\n</body>\n</html>\n");
     html
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::backend::VmArch;
+    use crate::matrix::{MatrixCellResult, MatrixCellStatus, MatrixProfile, MatrixReport};
+    use crate::runner::{ScenarioRunResult, ScenarioStatus};
+    use crate::scenario::ExpectedOutcome;
+
+    use super::{write_matrix_markdown, write_scenario_markdown};
+
+    #[test]
+    fn scenario_markdown_normalizes_line_endings_and_escapes_pipes() {
+        let results = vec![ScenarioRunResult {
+            scenario: "cr-detail".to_owned(),
+            os: "win11-24h2".to_owned(),
+            arch: VmArch::X64,
+            status: ScenarioStatus::Failed("first\rsecond\r\nthird\nfourth|fifth".to_owned()),
+            seconds: 1.25,
+            evidence_dir: PathBuf::from("evidence"),
+            kept_vm: false,
+        }];
+
+        let md = write_scenario_markdown("suite", &results);
+        assert!(
+            md.contains("| first second third fourth\\|fifth |"),
+            "unexpected markdown:\n{md}"
+        );
+        assert!(
+            !md.contains('\r'),
+            "markdown must not contain raw CR:\n{md}"
+        );
+    }
+
+    #[test]
+    fn matrix_markdown_normalizes_line_endings_and_escapes_pipes() {
+        let report = MatrixReport {
+            profile: MatrixProfile::E8Ml2,
+            os: "win11-24h2".to_owned(),
+            arch: VmArch::X64,
+            seconds: 0.5,
+            locations: Vec::new(),
+            cells: vec![MatrixCellResult {
+                extension: ".exe".to_owned(),
+                category: "executable".to_owned(),
+                launcher: "direct".to_owned(),
+                location_id: "temp".to_owned(),
+                location_label: "%TEMP%".to_owned(),
+                target_path: r"C:\Temp\a.exe".to_owned(),
+                expected: ExpectedOutcome::Blocked,
+                observed: Some(ExpectedOutcome::Allowed),
+                status: MatrixCellStatus::UnexpectedAllow,
+                detail: "line1\rline2\r\nline3\nline4|pipe".to_owned(),
+            }],
+            discovered_writable_paths: Vec::new(),
+        };
+
+        let md = write_matrix_markdown(&report);
+        assert!(
+            md.contains("| line1 line2 line3 line4\\|pipe |"),
+            "unexpected markdown:\n{md}"
+        );
+        assert!(
+            !md.contains('\r'),
+            "markdown must not contain raw CR:\n{md}"
+        );
+    }
 }
