@@ -208,7 +208,7 @@
 <a href=#208 id=208 data-nosnippet>208</a></span><span class="kw">pub fn </span>write_matrix_markdown(report: <span class="kw-2">&amp;</span>MatrixReport) -&gt; String {
 <a href=#209 id=209 data-nosnippet>209</a>    <span class="kw">let </span><span class="kw-2">mut </span>out = <span class="macro">format!</span>(
 <a href=#210 id=210 data-nosnippet>210</a>        <span class="string">"### Essential Eight Matrix — `{}` (`{}` / `{}`)\n\n\
-<a href=#211 id=211 data-nosnippet>211</a>         Cells: **{}** | Passed: **{}** | Unexpected Allows: **{}** | Failed: **{}** | Errors: **{}** | Skipped: **{}**\n\n\
+<a href=#211 id=211 data-nosnippet>211</a>         Cells: **{}** | Passed: **{}** | Unexpected Allows: **{}** | Other Failures: **{}** | Errors: **{}** | Skipped: **{}**\n\n\
 <a href=#212 id=212 data-nosnippet>212</a>         | File Type | Launcher | Location | Expected | Observed | Status | Detail |\n\
 <a href=#213 id=213 data-nosnippet>213</a>         |---|---|---|---|---|---|---|\n"</span>,
 <a href=#214 id=214 data-nosnippet>214</a>        report.profile,
@@ -217,7 +217,7 @@
 <a href=#217 id=217 data-nosnippet>217</a>        report.cells.len(),
 <a href=#218 id=218 data-nosnippet>218</a>        report.passed(),
 <a href=#219 id=219 data-nosnippet>219</a>        report.unexpected_allows(),
-<a href=#220 id=220 data-nosnippet>220</a>        report.failed(),
+<a href=#220 id=220 data-nosnippet>220</a>        report.other_failures(),
 <a href=#221 id=221 data-nosnippet>221</a>        report.errors(),
 <a href=#222 id=222 data-nosnippet>222</a>        report.skipped(),
 <a href=#223 id=223 data-nosnippet>223</a>    );
@@ -296,7 +296,7 @@
 <a href=#296 id=296 data-nosnippet>296</a>&lt;div class="summary"&gt;
 <a href=#297 id=297 data-nosnippet>297</a>  &lt;span class="badge b-pass"&gt;Passed: {passed}&lt;/span&gt;
 <a href=#298 id=298 data-nosnippet>298</a>  &lt;span class="badge b-unexp"&gt;Unexpected Allows: {unexp}&lt;/span&gt;
-<a href=#299 id=299 data-nosnippet>299</a>  &lt;span class="badge b-fail"&gt;Failed: {failed}&lt;/span&gt;
+<a href=#299 id=299 data-nosnippet>299</a>  &lt;span class="badge b-fail"&gt;Other Failures: {other_failures}&lt;/span&gt;
 <a href=#300 id=300 data-nosnippet>300</a>  &lt;span class="badge b-err"&gt;Launcher Errors: {errors}&lt;/span&gt;
 <a href=#301 id=301 data-nosnippet>301</a>  &lt;span class="badge b-skip"&gt;Skipped: {skipped}&lt;/span&gt;
 <a href=#302 id=302 data-nosnippet>302</a>&lt;/div&gt;
@@ -313,7 +313,7 @@
 <a href=#313 id=313 data-nosnippet>313</a>        secs = report.seconds,
 <a href=#314 id=314 data-nosnippet>314</a>        passed = report.passed(),
 <a href=#315 id=315 data-nosnippet>315</a>        unexp = report.unexpected_allows(),
-<a href=#316 id=316 data-nosnippet>316</a>        failed = report.failed(),
+<a href=#316 id=316 data-nosnippet>316</a>        other_failures = report.other_failures(),
 <a href=#317 id=317 data-nosnippet>317</a>        errors = report.errors(),
 <a href=#318 id=318 data-nosnippet>318</a>        skipped = report.skipped(),
 <a href=#319 id=319 data-nosnippet>319</a>    );
