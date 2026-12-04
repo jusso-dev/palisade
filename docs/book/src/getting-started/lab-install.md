@@ -46,11 +46,14 @@ machine-readable comparison. The candidate contains one rule:
 
 ## Inspect a telemetry export
 
-To inspect an existing CSV export offline, supply its path to the discovery CLI.
-The output lists imported items and per-file counts for rejected and skipped rows.
+Import the [sample CSV](../../../examples/simulation/lab-telemetry.csv) to inspect two synthetic
+observations offline. The output lists the reported device, path, action and hash for each item.
+It also counts rejected and skipped rows.
 
 ```sh
-cargo run --locked -p palisade-cli -- discover import-csv telemetry.csv --out discovery.json
+cargo run --locked -p palisade-cli -- discover import-csv docs/examples/simulation/lab-telemetry.csv --out discovery.json
 ```
 
-For native Windows event collection, see the [Windows lab harness](../../../testing.md#windows-integration-harness).
+Substitute your own export to inspect it. Use `--profile` with a JSON column mapping when your
+export uses different headers. For native Windows event collection, see the
+[Windows lab harness](../../../testing.md#windows-integration-harness).
