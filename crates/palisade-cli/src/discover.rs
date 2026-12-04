@@ -1,4 +1,4 @@
-//! `pal discover`: import offline discovery artefacts (EVTX logs) into a
+//! `pal discover`: import offline discovery artefacts (EVTX logs and CSV telemetry) into a
 //! structured discovery bundle or upload them to `palisade-server` (#73).
 
 use std::ffi::OsString;
@@ -9,7 +9,7 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
 use clap::{Args, Subcommand};
 use palisade_proto::discovery::{
-    DiscoveryItem, DiscoverySource, Limits, Outcome, evtx, read_bounded,
+    DiscoveryItem, DiscoverySource, ImportError, Limits, Outcome, csv, evtx, read_bounded,
 };
 use palisade_proto::events::Uuid7;
 use palisade_proto::mapping::MappingSet;
@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::output::escape;
 
-/// Schema identifier emitted for local `pal discover import-evtx` bundles.
+/// Schema identifier emitted for local discovery import bundles.
 pub const DISCOVERY_BUNDLE_SCHEMA: &str = "palisade.discovery-bundle.v1";
 
 /// Subcommands under `pal discover`.
@@ -28,14 +28,22 @@ pub enum Command {
     /// Parse one or more exported `.evtx` files with the pure-Rust EVTX reader
     /// and shared event decoders, emitting a structured discovery bundle or
     /// uploading them to `palisade-server`.
-    ImportEvtx(ImportEvtxArgs),
+    ImportEvtx(ImportArgs),
+    /// Import endpoint telemetry CSV with the built-in or a custom column profile.
+    ImportCsv {
+        #[command(flatten)]
+        args: ImportArgs,
+        /// JSON column mapping file, e.g. {"columns":{"When":"timestamp","What":"action_type","Hash":"sha256"}}.
+        #[arg(long, value_name = "JSON")]
+        profile: Option<PathBuf>,
+    },
 }
 
-/// Arguments for `pal discover import-evtx`.
+/// Arguments shared by discovery imports.
 #[derive(Debug, Args)]
-pub struct ImportEvtxArgs {
-    /// One or more `.evtx` files to import.
-    #[arg(required = true, value_name = "EVTX_FILE")]
+pub struct ImportArgs {
+    /// One or more files to import.
+    #[arg(required = true, value_name = "FILE")]
     pub files: Vec<PathBuf>,
     /// Write the structured discovery bundle JSON to this path instead of stdout.
     #[arg(long, value_name = "PATH", conflicts_with = "server")]
@@ -49,7 +57,7 @@ pub struct ImportEvtxArgs {
     /// Maximum number of discovery items accepted per input file.
     #[arg(long, default_value_t = Limits::DEFAULT.max_items, value_name = "COUNT")]
     pub max_items: usize,
-    /// Upload each validated `.evtx` file to this `palisade-server` HTTPS origin
+    /// Upload each validated input file to this `palisade-server` HTTPS origin
     /// instead of writing a local discovery bundle.
     #[arg(long, value_name = "HTTPS_ORIGIN")]
     pub server: Option<String>,
@@ -76,25 +84,59 @@ pub struct ImportEvtxArgs {
 
 /// Executes `pal discover`.
 pub fn run(command: Command) -> ExitCode {
-    match command {
-        Command::ImportEvtx(args) => match run_import_evtx(&args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(msg) => {
-                eprintln!("pal discover import-evtx: {}", escape(&msg));
-                ExitCode::FAILURE
-            }
-        },
+    let (name, result) = match command {
+        Command::ImportEvtx(args) => ("import-evtx", run_import_evtx(&args)),
+        Command::ImportCsv { args, profile } => {
+            ("import-csv", run_import_csv(&args, profile.as_deref()))
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("pal discover {name}: {}", escape(&msg));
+            ExitCode::FAILURE
+        }
     }
 }
 
 struct ParsedFile {
-    path: PathBuf,
+    upload: Option<UploadCopy>,
     file_name: String,
     bytes_len: usize,
     outcome: Outcome,
 }
 
-fn limits_for(args: &ImportEvtxArgs) -> Result<Limits, String> {
+/// Keep the bytes validated by the parser until curl opens the request body.
+struct UploadCopy(PathBuf);
+
+impl UploadCopy {
+    fn stage(bytes: &[u8]) -> io::Result<Self> {
+        use std::hash::{BuildHasher as _, RandomState};
+
+        let suffix = RandomState::new().hash_one(std::process::id());
+        let path = std::env::temp_dir().join(format!("pal-discovery-{suffix:016x}.upload"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        let copy = Self(path);
+        let result = file.write_all(bytes);
+        drop(file);
+        result.map(|()| copy)
+    }
+}
+
+impl Drop for UploadCopy {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn limits_for(args: &ImportArgs) -> Result<Limits, String> {
     if args.max_bytes == 0 {
         return Err("--max-bytes must be greater than zero".to_owned());
     }
@@ -108,10 +150,12 @@ fn limits_for(args: &ImportEvtxArgs) -> Result<Limits, String> {
     })
 }
 
-fn parse_evtx_files(args: &ImportEvtxArgs) -> Result<Vec<ParsedFile>, String> {
+fn parse_files(
+    args: &ImportArgs,
+    source: DiscoverySource,
+    parse: impl Fn(&[u8], Limits) -> Result<Outcome, ImportError>,
+) -> Result<Vec<ParsedFile>, String> {
     let limits = limits_for(args)?;
-    let mappings = MappingSet::builtin()
-        .map_err(|e| format!("built-in event mappings failed to load: {e}"))?;
     let fallback_device = args
         .device
         .as_deref()
@@ -129,8 +173,7 @@ fn parse_evtx_files(args: &ImportEvtxArgs) -> Result<Vec<ParsedFile>, String> {
         }
         let bytes = read_bounded(file, &limits).map_err(|e| format!("{}: {e}", path.display()))?;
         let bytes_len = bytes.len();
-        let mut outcome = evtx::import(&bytes, &mappings, limits)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut outcome = parse(&bytes, limits).map_err(|e| format!("{}: {e}", path.display()))?;
         if let Some(dev) = fallback_device {
             for item in &mut outcome.items {
                 if item.device_name.is_none() {
@@ -142,10 +185,20 @@ fn parse_evtx_files(args: &ImportEvtxArgs) -> Result<Vec<ParsedFile>, String> {
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("import.evtx")
-            .to_owned();
+            .map_or_else(|| format!("import.{}", source.as_str()), str::to_owned);
+        let upload = if args.server.is_some() {
+            if source == DiscoverySource::Csv && outcome.truncated {
+                return Err(format!(
+                    "{}: incomplete CSV import; inspect the local bundle before uploading",
+                    path.display()
+                ));
+            }
+            Some(UploadCopy::stage(&bytes).map_err(|e| format!("cannot stage upload: {e}"))?)
+        } else {
+            None
+        };
         parsed.push(ParsedFile {
-            path: path.clone(),
+            upload,
             file_name,
             bytes_len,
             outcome,
@@ -154,7 +207,7 @@ fn parse_evtx_files(args: &ImportEvtxArgs) -> Result<Vec<ParsedFile>, String> {
     Ok(parsed)
 }
 
-fn build_bundle(parsed: &[ParsedFile]) -> Value {
+fn build_bundle(source: DiscoverySource, parsed: &[ParsedFile]) -> Value {
     let mut total_imported: u64 = 0;
     let mut total_skipped: u64 = 0;
     let mut total_rejected: u64 = 0;
@@ -181,7 +234,7 @@ fn build_bundle(parsed: &[ParsedFile]) -> Value {
 
     json!({
         "schema": DISCOVERY_BUNDLE_SCHEMA,
-        "source": DiscoverySource::Evtx.as_str(),
+        "source": source.as_str(),
         "summary": {
             "files": parsed.len(),
             "imported": total_imported,
@@ -257,6 +310,7 @@ fn encode_query_component(input: &str) -> String {
 
 fn build_upload_url(
     base: &str,
+    source: DiscoverySource,
     group: Option<Uuid7>,
     file_name: &str,
     device: Option<&str>,
@@ -266,7 +320,8 @@ fn build_upload_url(
         None => format!("{base}/dev/v1/discovery/imports"),
     };
     let mut url = format!(
-        "{route}?source=evtx&file_name={}",
+        "{route}?source={}&file_name={}",
+        source.as_str(),
         encode_query_component(file_name)
     );
     if let Some(dev) = device.map(str::trim).filter(|s| !s.is_empty()) {
@@ -276,12 +331,13 @@ fn build_upload_url(
     url
 }
 
-fn upload_evtx_file(
+fn upload_file(
     url: &str,
     path: &Path,
     token: Option<&Zeroizing<String>>,
     ca: Option<&Path>,
     uploader: Option<&str>,
+    profile: Option<&str>,
 ) -> Result<Value, String> {
     let canonical = path
         .canonicalize()
@@ -314,6 +370,10 @@ fn upload_evtx_file(
         }
         curl.arg("--header")
             .arg(format!("X-Palisade-Uploader: {who}"));
+    }
+    if let Some(profile) = profile {
+        curl.arg("--header")
+            .arg(format!("X-Palisade-Csv-Profile: {profile}"));
     }
     if token.is_some() {
         curl.args(["--header", "@-"]);
@@ -354,12 +414,20 @@ fn upload_evtx_file(
         .map_err(|e| format!("cannot read upload response: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        return Err(if detail.is_empty() {
-            format!("upload of {} failed ({})", path.display(), output.status)
-        } else {
-            format!("upload of {} failed: {detail}", path.display())
-        });
+        let problem = serde_json::from_slice::<Value>(&output.stdout).ok();
+        let detail = problem
+            .as_ref()
+            .and_then(|p| p["detail"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| stderr.trim());
+        if token.is_some_and(|s| detail.contains(s.as_str())) {
+            return Err("the server response contained a credential".into());
+        }
+        return Err(format!(
+            "upload failed ({}): {}",
+            output.status,
+            detail.chars().take(1024).collect::<String>()
+        ));
     }
     let data: Value = serde_json::from_slice(&output.stdout)
         .map_err(|_| format!("server returned non-JSON response for {}", path.display()))?;
@@ -371,8 +439,65 @@ fn upload_evtx_file(
     Ok(data)
 }
 
-fn run_import_evtx(args: &ImportEvtxArgs) -> Result<(), String> {
-    let parsed = parse_evtx_files(args)?;
+fn run_import_evtx(args: &ImportArgs) -> Result<(), String> {
+    let mappings = MappingSet::builtin()
+        .map_err(|e| format!("built-in event mappings failed to load: {e}"))?;
+    let parsed = parse_files(args, DiscoverySource::Evtx, |bytes, limits| {
+        evtx::import(bytes, &mappings, limits)
+    })?;
+    finish_import(args, DiscoverySource::Evtx, &parsed, None)
+}
+
+/// Encode a validated mapping as one ASCII HTTP header, including non-ASCII column names.
+fn csv_header(raw: &str) -> Result<String, String> {
+    let json: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let mut header = String::new();
+    for c in json.to_string().chars() {
+        if c.is_ascii_graphic() || c == ' ' {
+            header.push(c);
+        } else {
+            use std::fmt::Write as _;
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(header, "\\u{unit:04x}");
+            }
+        }
+    }
+    if header.len() > 64 * 1024 {
+        return Err("encoded profile exceeds the server's 64 KiB limit".into());
+    }
+    Ok(header)
+}
+
+fn run_import_csv(args: &ImportArgs, profile_path: Option<&Path>) -> Result<(), String> {
+    let (profile, header) = match profile_path {
+        None => (csv::Profile::builtin(), None),
+        Some(path) => {
+            let mut raw = String::new();
+            File::open(path)
+                .and_then(|f| f.take(64 * 1024 + 1).read_to_string(&mut raw))
+                .map_err(|e| format!("cannot read profile {}: {e}", path.display()))?;
+            // Validate the original JSON first, including duplicate mappings.
+            let profile = csv::Profile::from_json(&raw)?;
+            let wire = if args.server.is_some() {
+                Some(csv_header(&raw)?)
+            } else {
+                None
+            };
+            (profile, wire)
+        }
+    };
+    let parsed = parse_files(args, DiscoverySource::Csv, |bytes, limits| {
+        csv::import(bytes, &profile, limits)
+    })?;
+    finish_import(args, DiscoverySource::Csv, &parsed, header.as_deref())
+}
+
+fn finish_import(
+    args: &ImportArgs,
+    source: DiscoverySource,
+    parsed: &[ParsedFile],
+    profile: Option<&str>,
+) -> Result<(), String> {
     let total_imported: usize = parsed.iter().map(|f| f.outcome.items.len()).sum();
     let total_skipped: u64 = parsed.iter().map(|f| f.outcome.skipped).sum();
     let total_rejected: u64 = parsed.iter().map(|f| f.outcome.rejected_total).sum();
@@ -385,29 +510,52 @@ fn run_import_evtx(args: &ImportEvtxArgs) -> Result<(), String> {
             .map(read_bearer_token)
             .transpose()?;
         let mut uploads = Vec::with_capacity(parsed.len());
-        for entry in &parsed {
-            let url = build_upload_url(base, args.group, &entry.file_name, args.device.as_deref());
-            let response = upload_evtx_file(
+        let report = |receipts: &[Value]| {
+            json!({
+                "source": source.as_str(),
+                "uploaded": receipts.len(),
+                "uploads": receipts,
+            })
+        };
+        for entry in parsed {
+            let url = build_upload_url(
+                base,
+                source,
+                args.group,
+                &entry.file_name,
+                args.device.as_deref(),
+            );
+            let sent = upload_file(
                 &url,
-                &entry.path,
+                &entry
+                    .upload
+                    .as_ref()
+                    .ok_or("validated upload unavailable")?
+                    .0,
                 token.as_ref(),
                 args.ca.as_deref(),
                 args.uploader.as_deref(),
-            )?;
+                profile,
+            );
+            let response = match sent {
+                Ok(response) => response,
+                Err(e) => {
+                    if !uploads.is_empty() {
+                        write_json_output(None, &report(&uploads))?;
+                    }
+                    return Err(format!("{}: {e}", entry.file_name));
+                }
+            };
             uploads.push(json!({
                 "file": entry.file_name,
                 "response": response,
             }));
         }
-        let report = json!({
-            "source": DiscoverySource::Evtx.as_str(),
-            "uploaded": uploads.len(),
-            "uploads": uploads,
-        });
-        write_json_output(None, &report)?;
+        write_json_output(None, &report(&uploads))?;
         eprintln!(
-            "Uploaded {} EVTX file(s) ({} item(s) validated, {} skipped, {} rejected).",
+            "Uploaded {} {} file(s) ({} item(s) validated, {} skipped, {} rejected).",
             parsed.len(),
+            source.as_str().to_ascii_uppercase(),
             total_imported,
             total_skipped,
             total_rejected,
@@ -415,12 +563,13 @@ fn run_import_evtx(args: &ImportEvtxArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    let bundle = build_bundle(&parsed);
+    let bundle = build_bundle(source, parsed);
     write_json_output(args.out.as_deref(), &bundle)?;
     eprintln!(
-        "Imported {} item(s) from {} EVTX file(s) ({} skipped, {} rejected).",
+        "Imported {} item(s) from {} {} file(s) ({} skipped, {} rejected).",
         total_imported,
         parsed.len(),
+        source.as_str().to_ascii_uppercase(),
         total_skipped,
         total_rejected,
     );
@@ -436,8 +585,8 @@ mod tests {
             .join("../palisade-proto/tests/fixtures/native-import/installer-client.evtx")
     }
 
-    fn base_args(files: Vec<PathBuf>) -> ImportEvtxArgs {
-        ImportEvtxArgs {
+    fn base_args(files: Vec<PathBuf>) -> ImportArgs {
+        ImportArgs {
             files,
             out: None,
             device: None,
@@ -451,6 +600,13 @@ mod tests {
         }
     }
 
+    fn parse_evtx_files(args: &ImportArgs) -> Result<Vec<ParsedFile>, String> {
+        let mappings = MappingSet::builtin().unwrap();
+        parse_files(args, DiscoverySource::Evtx, |bytes, limits| {
+            evtx::import(bytes, &mappings, limits)
+        })
+    }
+
     #[test]
     fn imports_real_evtx_fixture_into_structured_bundle() {
         let fixture = fixture_path();
@@ -459,7 +615,7 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert!(parsed[0].outcome.items.len() >= 200);
 
-        let bundle = build_bundle(&parsed);
+        let bundle = build_bundle(DiscoverySource::Evtx, &parsed);
         assert_eq!(bundle["schema"], DISCOVERY_BUNDLE_SCHEMA);
         assert_eq!(bundle["source"], "evtx");
         assert_eq!(bundle["summary"]["files"], 1);
@@ -517,9 +673,65 @@ mod tests {
     }
 
     #[test]
+    fn csv_bundle_preserves_mapped_fields_and_rejection_lines() {
+        let input = UploadCopy::stage(
+            format!(
+                "Quoi,Quand,Identité\nObserved,2026-11-24T03:15:22Z,{}\nObserved,invalid,bad\n",
+                "ab".repeat(32)
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mapping = r#"{ "columns": { "Quand": "timestamp", "Quoi": "action_type", "Identité": "sha256" } }"#;
+        let profile = UploadCopy::stage(mapping.as_bytes()).unwrap();
+        let output = UploadCopy::stage(b"").unwrap();
+        let mut args = base_args(vec![input.0.clone()]);
+        args.device = Some("workstation".into());
+        args.out = Some(output.0.clone());
+        run_import_csv(&args, Some(&profile.0)).unwrap();
+        let bundle: Value = serde_json::from_slice(&fs::read(&output.0).unwrap()).unwrap();
+        assert_eq!(bundle["source"], "csv");
+        assert_eq!(bundle["items"][0]["sha256"], "ab".repeat(32));
+        assert_eq!(bundle["items"][0]["device_name"], "workstation");
+        assert_eq!(bundle["files"][0]["rejected_sample"][0]["at"], 3);
+        assert_eq!(bundle["summary"]["rejected"], 1);
+        let header = csv_header(mapping).unwrap();
+        assert!(header.is_ascii() && !header.contains(['\n', '\r']));
+        assert_eq!(
+            csv::Profile::from_json(&header),
+            csv::Profile::from_json(mapping)
+        );
+    }
+
+    #[test]
+    fn csv_upload_uses_validated_bytes_and_refuses_truncated_files() {
+        let data = format!(
+            "Timestamp,ActionType,SHA256\n2026-11-24T03:15:22Z,Observed,{}\n",
+            "ab".repeat(32)
+        );
+        let original = UploadCopy::stage(data.as_bytes()).unwrap();
+        let mut args = base_args(vec![original.0.clone()]);
+        args.server = Some("https://localhost".into());
+        let parse = |bytes: &[u8], limits| csv::import(bytes, &csv::Profile::builtin(), limits);
+        let files = parse_files(&args, DiscoverySource::Csv, parse).unwrap();
+        fs::write(&original.0, b"changed after validation").unwrap();
+        assert_eq!(
+            fs::read(&files[0].upload.as_ref().unwrap().0).unwrap(),
+            data.as_bytes()
+        );
+
+        fs::write(&original.0, format!("{data}malformed\"cell\nmore data\n")).unwrap();
+        let error = parse_files(&args, DiscoverySource::Csv, parse)
+            .err()
+            .unwrap();
+        assert!(error.contains("incomplete CSV import"), "{error}");
+    }
+
+    #[test]
     fn upload_url_encodes_query_parameters() {
         let url = build_upload_url(
             "https://palisade.example:8443",
+            DiscoverySource::Evtx,
             None,
             "Code Integrity 01.evtx",
             Some("WKSTN 01"),

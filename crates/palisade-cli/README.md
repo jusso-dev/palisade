@@ -174,6 +174,20 @@ Unstable and not published. Anything may change. The JSON form of
 
 ## Offline discovery
 
+`pal discover import-csv telemetry.csv --out discovery.json` validates the export locally.
+The JSON bundle lists accepted items and reports rejected rows with their line numbers and
+reasons. The built-in column mapping requires `Timestamp`, `ActionType` and either
+`SHA256` or `AuthenticodeHash`. Supply a custom JSON mapping with `--profile mapping.json`,
+for example `{"columns":{"When":"timestamp","Action":"action_type","Digest":"sha256"}}`.
+
+To upload the same checked input to a running development server, replace `--out` with
+`--server https://localhost:8443 --ca <dev-dir>/root.crt`. The server returns its import
+ID, counts and rejected rows for each file. For the authenticated group endpoint, also pass
+`--group <uuid> --token-file <path>` using an operator token with `inbox:write`.
+The CLI checks every input before the first upload. If the parser leaves input unread,
+inspect the local bundle's `truncated` flag and diagnostic before retrying the upload.
+If a later file fails to upload, stdout contains the receipts for the files already accepted.
+
 `pal scan C:\Apps --out image.palscan` writes a zstd-compressed inventory signed
 with a fresh Ed25519 key generated in memory. It prints the archive SHA-256 and
 the public key's SHA-256 fingerprint on standard error. Carry the fingerprint
