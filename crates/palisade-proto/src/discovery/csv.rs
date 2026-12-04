@@ -80,7 +80,48 @@ pub struct Profile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileJson {
+    #[serde(deserialize_with = "read_columns")]
     columns: BTreeMap<String, Field>,
+}
+
+fn read_columns<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Field>, D::Error> {
+    struct Columns;
+
+    impl<'de> serde::de::Visitor<'de> for Columns {
+        type Value = BTreeMap<String, Field>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a mapping from CSV column names to discovery fields")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut columns = BTreeMap::new();
+            let mut fields = std::collections::BTreeSet::new();
+            while let Some((name, field)) = map.next_entry::<String, Field>()? {
+                if columns
+                    .insert(name.trim().to_ascii_lowercase(), field)
+                    .is_some()
+                {
+                    return Err(serde::de::Error::custom(format!(
+                        "column {name:?} is named twice"
+                    )));
+                }
+                if !fields.insert(field) {
+                    return Err(serde::de::Error::custom(format!(
+                        "two columns map to {field:?}"
+                    )));
+                }
+            }
+            Ok(columns)
+        }
+    }
+
+    deserializer.deserialize_map(Columns)
 }
 
 impl Profile {
@@ -102,17 +143,7 @@ impl Profile {
         }
         let p: ProfileJson =
             serde_json::from_str(text).map_err(|e| format!("not a column profile: {e}"))?;
-        let mut columns = BTreeMap::new();
-        let mut fields = std::collections::BTreeSet::new();
-        for (c, f) in p.columns {
-            if !fields.insert(f) {
-                return Err(format!("two columns map to {f:?}"));
-            }
-            if columns.insert(c.trim().to_ascii_lowercase(), f).is_some() {
-                return Err(format!("column {c:?} is named twice"));
-            }
-        }
-        Ok(Self { columns })
+        Ok(Self { columns: p.columns })
     }
 }
 
@@ -598,6 +629,7 @@ mod tests {
         for bad in [
             r#"{"columns": {"a": "sha256", "b": "sha256"}}"#,
             r#"{"columns": {"a": "sha256", "A": "sha1"}}"#,
+            r#"{"columns": {"Hash": "sha256", "Hash": "authenticode_hash"}}"#,
             r#"{"columns": {"a": "nope"}}"#,
             &"x".repeat(70_000),
         ] {
