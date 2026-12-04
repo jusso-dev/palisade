@@ -151,7 +151,11 @@ pub enum Command {
     Fuzz(FuzzArgs),
     /// Start a development server, run the fake agent against it (enrol, check in, upload its
     /// events) and check every event arrived; Linux and macOS (#334)
-    E2e,
+    E2e {
+        /// Save the verified event stream to a new JSONL file for policy replay.
+        #[arg(long, value_name = "PATH")]
+        events_out: Option<PathBuf>,
+    },
     /// The Windows integration test harness (#26, docs/testing.md#windows-integration-harness)
     #[command(subcommand)]
     Vm(VmCommand),

@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/jusso-dev/palisade/main/schemas/policy/v1.json
+# Offline audit lab. This hash belongs to the simulated endpoint's example tool.
+schema_version: "1.0.0"
+policy:
+  id: 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f
+  name: Audit lab with example tool approved
+  revision: 2
+  mode: audit
+  rule_sets: [01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60]
+rule_sets:
+  - id: 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60
+    name: Lab applications
+    kind: allowlist
+    rules:
+      - id: 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e61
+        name: Allow the simulated example tool
+        object_types: [executable]
+        match:
+          criterion:
+            field: hash.sha256
+            operator: equals
+            values: [a22e0bf46ea69845e31d4a72dcf0135d71147fab836ea5d1af90ba50d501ae56]
+        action: {type: allow}

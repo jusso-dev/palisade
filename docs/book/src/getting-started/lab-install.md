@@ -17,14 +17,40 @@ cargo test --workspace --exclude palisade-driver
 The full build instructions, for Windows and other platforms, are in the
 [README](../../../../README.md#building).
 
-## The VM lab
+## Collect and replay a sample
 
-> **Planned.** The Windows VM integration test harness is
-> [#26](https://github.com/jusso-dev/palisade/issues/26) (milestone M1).
+On Linux or macOS, start a throwaway development server and enrol a simulated endpoint.
+The command checks delivery and saves the server's event stream. It stops the server and
+removes the lab credentials when it finishes. Give it a new filename each time.
 
-The harness will create a disposable Windows virtual machine from a local hypervisor, install the
-agent from the MSI ([#22](https://github.com/jusso-dev/palisade/issues/22)), enrol it with a local
-server, run benign test executables and scripts, and reset the VM afterwards. Until it lands
-there is no supported way to install the agent: the agent binary runs in the foreground with
-`palisade-agent --console` (see the [CLI reference](../reference/generated/cli.md)), but does not
-enforce anything yet.
+```sh
+cargo xtask e2e --events-out lab-events.jsonl
+```
+
+Replay those events against the minimal audit policy and a candidate that approves one tool.
+The report shows the audit outcome, what enforcement would have done, and whether the
+candidate changes that decision. The commands evaluate the policies locally.
+
+```sh
+cargo run --locked -p palisade-cli -- policy validate docs/examples/policies/minimal.yaml
+cargo run --locked -p palisade-cli -- policy test --policy docs/examples/policies/minimal.yaml --candidate docs/examples/policies/lab-tool.yaml --events lab-events.jsonl
+```
+
+The sample contains five file decisions. The candidate allows the simulated example tool
+by hash. The other four still hit the implicit deny in audit mode. Add `--json` for a
+machine-readable comparison. The candidate contains one rule:
+
+```yaml
+{{#include ../../../examples/policies/lab-tool.yaml}}
+```
+
+## Inspect a telemetry export
+
+To inspect an existing CSV export offline, supply its path to the discovery CLI.
+The output lists imported items and per-file counts for rejected and skipped rows.
+
+```sh
+cargo run --locked -p palisade-cli -- discover import-csv telemetry.csv --out discovery.json
+```
+
+For native Windows event collection, see the [Windows lab harness](../../../testing.md#windows-integration-harness).

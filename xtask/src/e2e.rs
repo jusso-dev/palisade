@@ -12,7 +12,7 @@
 //! link the server (ADR 0003), so this is the only test that drives both
 //! real halves of the protocol together.
 
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -159,17 +159,33 @@ fn build(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// Runs the whole check. Returns a summary line.
-pub fn run(root: &Path) -> Result<String, String> {
+pub fn run(root: &Path, events_out: Option<&Path>) -> Result<String, String> {
     let bin = build(root)?;
-    let dir = std::env::temp_dir().join(format!("palisade-e2e-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let result = run_in(&bin, &dir);
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    let mut temp = tempfile::Builder::new();
+    temp.prefix("palisade-e2e-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        temp.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = temp
+        .tempdir()
+        .map_err(|e| format!("cannot create lab directory: {e}"))?;
+    run_in(&bin, dir.path(), events_out)
 }
 
-fn run_in(bin: &Path, dir: &Path) -> Result<String, String> {
+fn save_events(path: &Path, text: &str) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(text.as_bytes())?;
+    file.persist_noclobber(path)?;
+    Ok(())
+}
+
+fn run_in(bin: &Path, dir: &Path, events_out: Option<&Path>) -> Result<String, String> {
     let (admin, agent_port) = free_ports()?;
     let mut child = Command::new(bin.join("palisade-server"))
         .arg("dev-server")
@@ -238,9 +254,15 @@ fn run_in(bin: &Path, dir: &Path) -> Result<String, String> {
                     "the events name {stored_device}, the agent enrolled as {device}"
                 ));
             }
-            return Ok(format!(
+            let mut summary = format!(
                 "e2e: the fake agent enrolled as {device} and the dev server stored all {stored} events"
-            ));
+            );
+            if let Some(path) = events_out {
+                save_events(path, &text)
+                    .map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+                summary.push_str(&format!("\nSaved events to {}", path.display()));
+            }
+            return Ok(summary);
         }
         if !last.contains("cannot connect") {
             break;
@@ -254,6 +276,15 @@ fn run_in(bin: &Path, dir: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_keeps_existing_recordings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        save_events(&path, "first\n").unwrap();
+        assert!(save_events(&path, "second\n").is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "first\n");
+    }
 
     #[test]
     fn the_banner_is_read_from_the_dev_server_output() {

@@ -198,7 +198,7 @@ fn main() -> ExitCode {
         C::Fuzz(args) => run_fuzz(&args.to_words()),
         C::Vm(command) => run_vm(command),
         C::GenFileidFixtures(args) => gen_fileid_fixtures(&args),
-        C::E2e => match e2e::run(&workspace_root()) {
+        C::E2e { events_out } => match e2e::run(&workspace_root(), events_out.as_deref()) {
             Ok(summary) => {
                 println!("{summary}");
                 ExitCode::SUCCESS

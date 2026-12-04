@@ -4,8 +4,11 @@ expression: help_for(&path)
 ---
 Start a development server, run the fake agent against it (enrol, check in, upload its events) and check every event arrived; Linux and macOS (#334)
 
-Usage: cargo xtask e2e
+Usage: cargo xtask e2e [OPTIONS]
 
 Options:
+      --events-out <PATH>
+          Save the verified event stream to a new JSONL file for policy replay
+
   -h, --help
           Print help

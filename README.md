@@ -63,6 +63,20 @@ The project is pre-alpha. Each milestone links to its issues and acceptance crit
 | [M5 Integrations & Policy-as-Code](https://github.com/jusso-dev/palisade/milestone/6) | SIEM, ITSM, identity, CLI, GitOps, CI/CD | Not started |
 | [M6 Compliance & Advanced](https://github.com/jusso-dev/palisade/milestone/7) | Essential Eight reporting, application containment, driver, change control | Not started |
 
+## Try an audit run
+
+On Linux or macOS, run these commands from the checkout with the pinned Rust toolchain.
+The first command enrols a simulated endpoint with a temporary local server and saves the
+events the server received. The second shows which file decisions change when you approve the example tool.
+
+```sh
+cargo xtask e2e --events-out lab-events.jsonl
+cargo run --locked -p palisade-cli -- policy test --policy docs/examples/policies/minimal.yaml --candidate docs/examples/policies/lab-tool.yaml --events lab-events.jsonl
+```
+
+Choose a fresh output filename for each run. See the [lab guide](docs/book/src/getting-started/lab-install.md)
+to compare a candidate policy or import your own CSV.
+
 ## Building
 
 The Cargo workspace holds one crate per component under `crates/`, plus `xtask` for repository checks. Each crate's README gives its purpose, allowed dependencies and platform support. Windows-only crates build as stubs on other platforms, so the whole workspace builds and tests anywhere.
@@ -94,8 +108,6 @@ cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
 ```
 
 Every check CI runs, and how to run it locally: [docs/ci.md](docs/ci.md). Before opening a pull request, read [CONTRIBUTING.md](CONTRIBUTING.md).
-
-A quick start that installs Palisade on a disposable Windows virtual machine arrives with the VM test harness ([#26](https://github.com/jusso-dev/palisade/issues/26)).
 
 ## Documentation and project policies
 
