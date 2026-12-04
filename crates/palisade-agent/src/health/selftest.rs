@@ -436,6 +436,9 @@ impl SelftestProbe for LocalSelftestProbe {
     }
 
     fn spool_rw(&self) -> CheckOutcome {
+        use std::io::{Read as _, Seek as _, Write as _};
+
+        const PAYLOAD: &[u8] = b"palisade-spool-selftest-v1\n";
         let dir = match &self.spool_dir {
             Some(d) => d,
             None => {
@@ -447,17 +450,35 @@ impl SelftestProbe for LocalSelftestProbe {
         if let Err(e) = std::fs::create_dir_all(dir) {
             return CheckOutcome::fail(format!("cannot create spool dir: {}", e.kind()));
         }
-        let probe_path = dir.join(format!(".selftest-{}.tmp", std::process::id()));
-        const PAYLOAD: &[u8] = b"palisade-spool-selftest-v1\n";
-        if let Err(e) = std::fs::write(&probe_path, PAYLOAD) {
-            return CheckOutcome::fail(format!("spool write failed: {}", e.kind()));
+        // Daily, update and on-demand self-tests can use the same spool concurrently.
+        let mut nonce = [0; 16];
+        if crate::comms::tls::provider()
+            .secure_random
+            .fill(&mut nonce)
+            .is_err()
+        {
+            return CheckOutcome::fail("cannot choose a unique spool probe name");
         }
-        let read_back = std::fs::read(&probe_path);
-        let _ = std::fs::remove_file(&probe_path);
-        match read_back {
-            Ok(bytes) if bytes == PAYLOAD => CheckOutcome::ok("spool read/write verified"),
-            Ok(_) => CheckOutcome::fail("spool read-back content mismatch"),
-            Err(e) => CheckOutcome::fail(format!("spool read failed: {}", e.kind())),
+        let probe_path = dir.join(format!(".selftest-{:032x}.tmp", u128::from_be_bytes(nonce)));
+        let mut file = match std::fs::File::create_new(&probe_path) {
+            Ok(file) => file,
+            Err(e) => {
+                return CheckOutcome::fail(format!("spool probe creation failed: {}", e.kind()));
+            }
+        };
+        let mut bytes = [0; PAYLOAD.len()];
+        let result = file
+            .write_all(PAYLOAD)
+            .and_then(|()| file.rewind())
+            .and_then(|()| file.read_exact(&mut bytes));
+        drop(file);
+        if let Err(e) = std::fs::remove_file(&probe_path) {
+            return CheckOutcome::fail(format!("spool probe cleanup failed: {}", e.kind()));
+        }
+        match result {
+            Ok(()) if bytes.as_slice() == PAYLOAD => CheckOutcome::ok("spool read/write verified"),
+            Ok(()) => CheckOutcome::fail("spool read-back content mismatch"),
+            Err(e) => CheckOutcome::fail(format!("spool read/write failed: {}", e.kind())),
         }
     }
 
@@ -618,6 +639,30 @@ mod tests {
         let fail_report = run(&fail_probe, &clock);
         assert_eq!(fail_report.overall, CheckStatus::Fail);
         assert_eq!(fail_report.exit_code(), EXIT_FAIL);
+    }
+
+    #[test]
+    fn concurrent_spool_probes_preserve_existing_files_and_clean_up() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("palisade-spool-selftest-{pid}"));
+        let spool = dir.join("spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        let existing = spool.join(format!(".selftest-{pid}.tmp"));
+        std::fs::write(&existing, b"existing probe").unwrap();
+
+        let probe = LocalSelftestProbe::offline(None, Some(dir.clone()), None);
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    assert_eq!(probe.spool_rw().status, CheckStatus::Ok);
+                });
+            }
+        });
+        assert_eq!(std::fs::read(&existing).unwrap(), b"existing probe");
+        assert_eq!(std::fs::read_dir(spool).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
