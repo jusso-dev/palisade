@@ -423,9 +423,15 @@ fn run_local(args: &TestArgs) -> Result<(), String> {
             policy.document().policy.revision
         ));
     }
-    let candidate_doc = match &args.candidate {
-        Some(path) => Some(load_policy(path)?.0.document().clone()),
-        None => None,
+    let (candidate_policy, candidate_sets) = match &args.candidate {
+        Some(path) => {
+            let (candidate, sets) = load_policy(path)?;
+            let resolved = Candidate::Document(Box::new(candidate.document().clone()))
+                .resolve(&policy)
+                .map_err(|e| format!("candidate policy cannot be used: {e}"))?;
+            (Some(resolved), sets)
+        }
+        None => (None, None),
     };
 
     let object_type = parse_object_type(&args.object_type)?;
@@ -516,13 +522,14 @@ fn run_local(args: &TestArgs) -> Result<(), String> {
     };
     let sim = Simulator::with_library(&policy, library)
         .map_err(|e| format!("policy does not compile: {e:?}"))?;
-    let candidate_policy = candidate_doc
-        .map(|doc| Candidate::Document(Box::new(doc)).resolve(&policy))
-        .transpose()
-        .map_err(|e| format!("candidate policy cannot be used: {e}"))?;
+    // A document-only draft uses the current library. A bundle carries its own resolved sets.
+    let candidate_library: &dyn palisade_policy::scope::ScopeLibrary = match &candidate_sets {
+        Some(sets) => sets,
+        None => library,
+    };
     let candidate_sim = candidate_policy
         .as_ref()
-        .map(|p| Simulator::with_library(p, library))
+        .map(|p| Simulator::with_library(p, candidate_library))
         .transpose()
         .map_err(|e| format!("candidate policy does not compile: {e:?}"))?;
 
