@@ -125,7 +125,10 @@ pub struct EventPipeline<C> {
     #[cfg(test)]
     pub(crate) before_file_append: Option<fn()>,
     #[cfg(windows)]
-    native_path: Option<(PathBuf, crate::config::EventLogConfig)>,
+    native_path: Option<(
+        PathBuf,
+        tokio::sync::watch::Receiver<crate::config::LoadedConfig>,
+    )>,
     uploader: Arc<dyn Uploader>,
     intake: Intake,
     outlet: Arc<Mutex<Outlet>>,
@@ -202,7 +205,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
     pub(crate) fn with_native_channels(
         mut self,
         enabled: bool,
-        config: crate::config::EventLogConfig,
+        config: tokio::sync::watch::Receiver<crate::config::LoadedConfig>,
     ) -> Self {
         self.native_path = self
             .dir

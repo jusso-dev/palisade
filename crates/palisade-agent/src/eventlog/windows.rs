@@ -168,6 +168,22 @@ impl Collection {
         let sub = Subscription::start(channel, saved.as_deref(), history, callback)?;
         Ok(Active { state, _sub: sub })
     }
+
+    fn set_powershell_operational(&mut self, enabled: bool) {
+        if self.config.powershell_operational == enabled {
+            return;
+        }
+        self.config.powershell_operational = enabled;
+        if !enabled {
+            // Stop callbacks even if enumeration fails. An operator opt-out
+            // does not count as a channel interruption.
+            self.active.retain(|name, _| {
+                super::spec_for(name).is_none_or(|spec| spec.source != super::Source::PowerShell)
+            });
+        }
+        self.next_scan = Instant::now();
+    }
+
     fn refresh(&mut self) -> io::Result<Option<String>> {
         let now = Instant::now();
         if now < self.next_scan {
@@ -245,7 +261,7 @@ impl Collection {
 /// Used only with a successfully opened disk spool. Initialization and replay
 /// take place on the sole spool writer before any upload or unrelated append.
 pub(crate) struct Runtime {
-    config: crate::config::EventLogConfig,
+    config: tokio::sync::watch::Receiver<crate::config::LoadedConfig>,
     path: PathBuf,
     uploader: Arc<dyn Uploader>,
     intake: Intake,
@@ -256,7 +272,7 @@ pub(crate) struct Runtime {
 impl Runtime {
     pub(crate) fn new(
         path: PathBuf,
-        config: crate::config::EventLogConfig,
+        config: tokio::sync::watch::Receiver<crate::config::LoadedConfig>,
         uploader: Arc<dyn Uploader>,
         intake: Intake,
     ) -> Self {
@@ -289,10 +305,13 @@ impl Runtime {
         if Instant::now() < self.next {
             return Ok(self.status.clone());
         }
-        if self.inner.is_none() {
+        let settings = self.config.borrow().config.eventlog;
+        if let Some(collection) = &mut self.inner {
+            collection.set_powershell_operational(settings.powershell_operational);
+        } else {
             self.inner = Some(Collection::new(
                 &self.path,
-                self.config,
+                settings,
                 Arc::clone(&self.uploader),
             )?);
         }
@@ -401,6 +420,27 @@ mod tests {
             &missing,
             &io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.cast_signed())
         ));
+
+        // Exercise teardown with real callback handles even on images without a
+        // PowerShell channel. Only the registry key identifies the subscription
+        // to the collection during opt-out.
+        collection.set_powershell_operational(true);
+        let powershell = collection.subscribe("System").unwrap();
+        let gate = Arc::clone(&powershell.state);
+        collection
+            .active
+            .insert("PowerShellCore/Operational".into(), powershell);
+        collection.set_powershell_operational(false);
+        assert!(lock(&gate).closed);
+        assert!(!collection.active.contains_key("PowerShellCore/Operational"));
+        assert!(
+            !collection
+                .db
+                .losses()
+                .unwrap()
+                .iter()
+                .any(|(reason, _)| reason == "native subscription interruptions")
+        );
 
         // Use the built-in System log so the interruption test also runs on
         // a minimal image without either of the two policy providers.

@@ -264,6 +264,62 @@ fn a_decision_survives_restart_until_its_zero_signature_companion_arrives() {
 }
 
 #[test]
+fn powershell_parts_survive_restart_and_project_one_complete_block() {
+    const PS: &str = "PowerShellCore/Operational";
+    let part = |record_id, number, text| {
+        format!(
+            r#"<Event xmlns="{EVENT_NS}"><System><EventID>4104</EventID><EventRecordID>{record_id}</EventRecordID><Channel>{PS}</Channel><TimeCreated SystemTime="2026-11-24T03:15:22Z"/></System><EventData><Data Name="ScriptBlockId">11111111-2222-3333-4444-555555555555</Data><Data Name="MessageNumber">{number}</Data><Data Name="MessageTotal">2</Data><Data Name="ScriptBlockText">{text}</Data><Data Name="Path">C:\audit.ps1</Data></EventData></Event>"#
+        )
+    };
+    let files = Files::new();
+    let mut journal = files.journal();
+    let second = part(1, 2, "'done'");
+    let mut first = frame(&second, "mark1", owner(1));
+    first.channel = PS;
+    journal.capture(&first).unwrap();
+    let now = first.received + 5_000_000;
+    assert!(journal.next_group(now).unwrap().is_none());
+    assert!(
+        journal
+            .next_group(first.received + 30_000_000)
+            .unwrap()
+            .is_some()
+    );
+    drop(journal);
+    let mut journal = files.journal();
+    let first_part = part(2, 1, "Write-Output ");
+    let mut last = frame(&first_part, "mark2", owner(1));
+    last.channel = PS;
+    last.received = now;
+    journal.capture(&last).unwrap();
+    let mut pipeline = files.pipeline();
+    let (mut envelopes, _) = intake::channel(1, 1);
+    journal
+        .pump(
+            &mut pipeline,
+            &mut Ingest::new().unwrap(),
+            &mut envelopes,
+            now,
+            250,
+            || false,
+        )
+        .unwrap();
+    let pending = pipeline
+        .spool_mut()
+        .pending(Class::Info, None, 2, usize::MAX)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let event = Event::from_json(std::str::from_utf8(&pending[0].payload).unwrap()).unwrap();
+    let script = event.script.unwrap();
+    assert_eq!(script.text.unwrap().as_str(), "Write-Output 'done'");
+    assert_eq!(
+        script.content_sha256,
+        Some(palisade_proto::secrets::sha256_hex(b"Write-Output 'done'"))
+    );
+    assert_eq!((rows(&journal, "raw"), rows(&journal, "outbox")), (0, 0));
+}
+
+#[test]
 fn source_and_ownership_are_bound_to_protected_xml() {
     let files = Files::new();
     let mut j = files.journal();

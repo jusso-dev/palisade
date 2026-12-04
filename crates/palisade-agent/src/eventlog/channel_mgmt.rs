@@ -488,9 +488,8 @@ mod tests {
         // 1. Apply default 64 MiB + ci_verbose = true.
         let mut mgr = ChannelManager::load(&state_file).unwrap();
         let cfg = EventLogConfig {
-            backfill_days: 7,
             ci_verbose: true,
-            ci_channel_min_size_mb: 64,
+            ..Default::default()
         };
         let r1 = mgr.apply(&backend, &cfg).unwrap();
         assert_eq!(r1.enabled_changed, vec![(VERB.to_owned(), true)]);
@@ -564,9 +563,8 @@ mod tests {
         let backend = MockChannelBackend::with(&[(OP, true, 128 * MIB)]);
         let mut mgr = ChannelManager::default();
         let cfg = EventLogConfig {
-            backfill_days: 7,
             ci_verbose: true,
-            ci_channel_min_size_mb: 64,
+            ..Default::default()
         };
         let report = mgr.apply(&backend, &cfg).unwrap();
         assert!(report.resized.is_empty());

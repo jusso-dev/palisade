@@ -11,6 +11,9 @@ use palisade_proto::mapping::Record;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::ingest::{Context, EnvelopeSource, EventSink, Ingest};
+use super::script_block::{
+    DEFAULT_SCRIPT_WAIT_MICROS, EVENT_SCRIPT_BLOCK, MAX_PARTS, ScriptBlockAssembler,
+};
 use super::{Source, decode, spec_for};
 use crate::pipeline::core::{EventOwner, Pipeline};
 use crate::pipeline::segment::StoredRecord;
@@ -351,6 +354,27 @@ impl Journal {
                     }
                     record_id = record.record_id.and_then(|id| i64::try_from(id).ok());
                     let activity = match record.event_id {
+                        EVENT_SCRIPT_BLOCK
+                            if spec_for(frame.channel)
+                                .is_some_and(|spec| spec.source == Source::PowerShell)
+                                && record
+                                    .fields
+                                    .get("MessageTotal")
+                                    .and_then(|total| total.trim().parse::<usize>().ok())
+                                    .is_some_and(|total| (2..=MAX_PARTS).contains(&total)) =>
+                        {
+                            record
+                                .fields
+                                .get("ScriptBlockId")
+                                .map(|id| id.trim())
+                                .filter(|id| !id.is_empty())
+                                .map(|id| {
+                                    format!(
+                                        "script/{}",
+                                        palisade_proto::secrets::sha256_hex(id.as_bytes())
+                                    )
+                                })
+                        }
                         3076 | 3077 | 3089 | 8028 | 8029 | 8038 => {
                             record.activity_id.map(|v| v.to_string())
                         }
@@ -413,23 +437,35 @@ impl Journal {
     }
 
     fn next_group(&self, now: i64) -> io::Result<Option<Group>> {
+        let script_wait = i64::try_from(DEFAULT_SCRIPT_WAIT_MICROS).map_err(err)?;
         let mut q = self
             .db
             .prepare(
-                "SELECT id,channel,activity,tenant,device,received FROM raw ORDER BY (activity IS NOT NULL AND received>?1 AND received<=?2),id LIMIT 1",
+                "SELECT id,channel,activity,tenant,device,received FROM raw
+                 ORDER BY CASE
+                   WHEN received<=?2 AND activity GLOB 'script/*' AND received>?3 THEN 2
+                   WHEN received<=?2 AND activity IS NOT NULL AND received>?1 THEN 1
+                   ELSE 0 END,id LIMIT 1",
             )
             .map_err(err)?;
         let Some((id, channel, activity, tenant, device, first)) = q
-            .query_row(params![now.saturating_sub(WAIT_US), now], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            })
+            .query_row(
+                params![
+                    now.saturating_sub(WAIT_US),
+                    now,
+                    now.saturating_sub(script_wait)
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                },
+            )
             .optional()
             .map_err(err)?
         else {
@@ -442,9 +478,13 @@ impl Journal {
             tenant: TenantId(tenant.parse().map_err(err)?),
             device: HostId(device.parse().map_err(err)?),
         };
-        // Every live companion has its full two seconds, including across process restarts.
-        let still_waiting =
-            activity.is_some() && now >= first && now.saturating_sub(first) < WAIT_US;
+        let wait = if source == Source::PowerShell {
+            script_wait
+        } else {
+            WAIT_US
+        };
+        // Retain pending companions through restarts until their source-specific deadline.
+        let still_waiting = activity.is_some() && now >= first && now.saturating_sub(first) < wait;
         let mut q = self
             .db
             .prepare(
@@ -461,7 +501,7 @@ impl Journal {
                 tenant,
                 device,
                 first,
-                first.saturating_add(WAIT_US - 1),
+                first.saturating_add(wait - 1),
                 GROUP_LIMIT
             ])
             .map_err(err)?;
@@ -481,7 +521,18 @@ impl Journal {
                     .unprotect(&sealed, &raw_purpose(&channel, owner, received))?,
             ));
         }
-        if still_waiting {
+        if still_waiting && source == Source::PowerShell {
+            let mut probe = ScriptBlockAssembler::with_default_wait();
+            for (received, xml) in &group.records {
+                probe.push(
+                    decode::decode(xml).map_err(err)?.record,
+                    u64::try_from(*received).unwrap_or(0),
+                );
+            }
+            if probe.pending() != 0 {
+                return Ok(None);
+            }
+        } else if still_waiting {
             let pairing = if source == Source::CodeIntegrity {
                 super::correlate::CODE_INTEGRITY
             } else {

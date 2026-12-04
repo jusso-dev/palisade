@@ -52,6 +52,11 @@ pub const CHANNEL_SUFFIXES: &[ChannelSpec] = &[
         optional: true,
     },
     ChannelSpec {
+        suffix: "PowerShellCore/Operational",
+        source: Source::PowerShell,
+        optional: true,
+    },
+    ChannelSpec {
         suffix: "PowerShellCore/Analytic",
         source: Source::PowerShell,
         optional: true,

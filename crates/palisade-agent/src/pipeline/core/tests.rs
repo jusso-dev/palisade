@@ -629,6 +629,57 @@ fn redaction_strips_secrets_hashes_usernames_and_drops_selected_fields() {
 }
 
 #[test]
+fn native_powershell_context_obeys_redaction_and_privacy_drops() {
+    use crate::pipeline::filter::DropField;
+    let mut event = Event::from_json(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../palisade-proto/tests/fixtures/mappings/ps_4103.expected.json"
+    )))
+    .unwrap();
+    event
+        .native
+        .as_mut()
+        .unwrap()
+        .diagnostics
+        .as_mut()
+        .unwrap()
+        .context_info = Some(
+        "HostApplication=powershell.exe password=fixture-value policy-sample"
+            .parse()
+            .unwrap(),
+    );
+    let mut pipeline = pipeline(&MemoryStorage::default());
+    for (drop, hash_usernames) in [
+        (None, false),
+        (Some(DropField::ScriptText), false),
+        (Some(DropField::ProcessCmdline), false),
+        (Some(DropField::UserName), false),
+        (None, true),
+    ] {
+        pipeline.set_redaction(
+            RedactionProfile::new(
+                &["policy-sample"],
+                hash_usernames,
+                String::new(),
+                drop.into_iter().collect(),
+            )
+            .unwrap(),
+        );
+        let record = pipeline.prepare_native(event.clone(), 0).unwrap().unwrap();
+        let stored = Event::from_json(std::str::from_utf8(&record.payload).unwrap()).unwrap();
+        let context = stored.native.unwrap().diagnostics.unwrap().context_info;
+        if drop.is_none() && !hash_usernames {
+            let text = context.unwrap();
+            assert!(text.as_str().contains("HostApplication=powershell.exe"));
+            assert!(!text.as_str().contains("fixture-value"));
+            assert!(!text.as_str().contains("policy-sample"));
+        } else {
+            assert!(context.is_none());
+        }
+    }
+}
+
+#[test]
 fn event_filter_per_rule_log_allowed_and_rule_hit_counts() {
     use palisade_proto::events::{PolicyId, PolicyRef, RuleId, Sha256Hex};
 
