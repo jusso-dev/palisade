@@ -71,6 +71,31 @@ These logs include flat SHA-1 and SHA-256 per file, plus the agreement count
 for MD5 from osquery. The additional flat digests, fixed-version presence bit
 and isolated version strings are recorded by subsequent native collections.
 
+## Installed Windows parity for #331
+
+On 3 December 2026, the installed `pal.exe` passed `corpus-check` on both
+architectures at commit `7174777d`. Counts below come from the package job
+logs. The `Record per-file OS reference fixtures` step contains the native
+values for each path. [x64 job](https://github.com/jusso-dev/palisade/actions/runs/47196517997/job/144577369968)
+and [ARM64 job](https://github.com/jusso-dev/palisade/actions/runs/47196517997/job/144577369776).
+
+| Comparison | x64 | ARM64 |
+| --- | ---: | ---: |
+| Paths compared / distinct SHA-256 digests | 552 / 547 | 552 / 548 |
+| Flat MD5, SHA-1, SHA-256, SHA-384 and SHA-512 matched | 552 | 552 |
+| Authenticode and page hashes matched for both SHA-1 and SHA-256 | 491 | 491 |
+| Signer TBS hash matched the OS-selected certificate | 545 | 541 |
+| File and product version quads matched / absent on both sides | 478 / 74 | 478 / 74 |
+| MSIs with all six installer properties matched | 20 | 20 |
+| Signed Store framework packages with matching family and verified signature | 1 | 1 |
+
+On each runner, `pal fileid inspect "$env:WINDIR\System32\notepad.exe" --json` matched both
+native Authenticode hashes and the Windows-selected catalog signer thumbprint.
+The Store framework also reached the trusted state with the exported machine
+roots. The comparisons recorded zero gated failures. Informational results
+included two signature-kind differences on x64 and stricter trust decisions on
+two x64 MSIs and one ARM64 MSI.
+
 ## TrustSource replay
 
 The server regression selects every distinct EXE, DLL and SYS row whose native PE product
