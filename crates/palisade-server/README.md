@@ -1199,7 +1199,9 @@ cap and a fuzz target:
   documented column set (`Timestamp`, `DeviceId`, `DeviceName`, `ActionType`, `FileName`,
   `FolderPath`, `SHA1`, `SHA256`, `IssuerName`, `IssuerTBSHash`, `PublisherName`,
   `PublisherTBSHash`, `AuthenticodeHash`, `PolicyId`, `PolicyName`). Columns can come in any
-  order, values are strict, and rejected rows are reported with reasons.
+  order, values are strict, and rejected rows are reported with reasons. If broken CSV syntax
+  makes the next row boundary uncertain, parsing stops. The import reports `truncated: true`
+  when input remains unread.
 - **osquery**: `file`, `hash`, `authenticode`, `processes` and `programs` results (or joins of
   them), as JSON logger output or an `osqueryi --json` export. osquery is never part of the agent
   (#370).

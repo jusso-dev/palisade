@@ -120,7 +120,7 @@ pub struct Import {
     pub rejected_total: u64,
     /// Rows skipped, including unrelated events and unused signature companions.
     pub skipped: u64,
-    /// The item limit stopped the read.
+    /// The import stopped early, leaving input unread or items beyond the limit.
     pub truncated: bool,
     /// The offline scanner reported incomplete coverage (distinct from server truncation).
     #[serde(default)]
@@ -179,7 +179,7 @@ pub struct ImportSummary {
     pub rejected: u64,
     /// Rows skipped.
     pub skipped: u64,
-    /// Whether the item limit stopped the read.
+    /// Whether the import stopped early with unread input or items beyond the limit.
     pub truncated: bool,
     /// Whether the offline scanner reported incomplete coverage.
     #[serde(default)]

@@ -364,6 +364,7 @@ pub fn import(data: &[u8], profile: &Profile, limits: Limits) -> Result<Outcome,
                 if e.recoverable {
                     continue;
                 }
+                out.truncated = rows.at < data.len();
                 break;
             }
         };
@@ -607,6 +608,21 @@ mod tests {
         ))
         .unwrap();
         assert!(out.items.is_empty() && out.rejected_total == 1 && out.rejected[0].at == 2);
+        assert!(!out.truncated);
+    }
+
+    #[test]
+    fn a_broken_row_before_more_data_marks_the_import_incomplete() {
+        let out = import_builtin(&format!(
+            "{HEADER}\n{}\ninvalid\"cell\n{}\n",
+            good_row(),
+            good_row()
+        ))
+        .unwrap();
+        assert_eq!(out.items.len(), 1);
+        assert_eq!(out.rejected_total, 1);
+        assert_eq!(out.rejected[0].at, 3);
+        assert!(out.truncated);
     }
 
     #[test]
