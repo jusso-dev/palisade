@@ -19,7 +19,9 @@ def emit(**fields):
 
 
 def census(roots):
-    roots = [p.resolve(strict=True) for p in roots]
+    # Resolve parent aliases for overlap detection. Keep the final component
+    # for lstat so an explicit link or junction is skipped just like a child.
+    roots = [Path(os.path.normpath(p.parent.resolve(strict=True) / p.name)) for p in roots]
     if any(a == b or a in b.parents or b in a.parents
            for i, a in enumerate(roots) for b in roots[i + 1:]):
         raise ValueError("supply disjoint roots")
