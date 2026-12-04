@@ -18,6 +18,7 @@ mod os_ids;
 mod output;
 mod pki;
 mod policy;
+mod policy_validate;
 mod recommend;
 mod scan;
 mod unlock;
@@ -41,7 +42,7 @@ enum Command {
         #[command(subcommand)]
         command: fileid::Command,
     },
-    /// Import offline discovery artefacts such as exported EVTX logs.
+    /// Import offline discovery artefacts from EVTX logs or endpoint telemetry CSV.
     Discover {
         #[command(subcommand)]
         command: discover::Command,
@@ -488,6 +489,14 @@ struct ExplainArgs {
 
 #[derive(Debug, Subcommand)]
 enum PolicyCommand {
+    /// Validate a local YAML or JSON policy with the policy engine, including rule references and schema version.
+    Validate {
+        /// Policy source file.
+        file: PathBuf,
+        /// Emit machine-readable findings.
+        #[arg(long)]
+        json: bool,
+    },
     /// Verify and activate a signed policy bundle on the enrolled device.
     Import {
         /// Signed policy envelope.
@@ -813,6 +822,9 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Capture { command } => capture::run(command),
         Command::Fileid { command } => fileid::run(command),
+        Command::Policy {
+            command: PolicyCommand::Validate { file, json },
+        } => policy_validate::run(&file, json),
         Command::Policy {
             command: PolicyCommand::Import { bundle, config },
         } => agent_command("--policy-import", Some(bundle), config, false, None).unwrap_or_else(

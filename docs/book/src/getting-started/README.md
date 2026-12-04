@@ -1,8 +1,8 @@
 # Getting started
 
-Palisade is not usable as a product yet (see the [Introduction](../introduction.md)). What you can
-do today is build it, write and validate policies, and run the policy engine's tests and examples.
+Start with a local audit run. A simulated endpoint enrols, checks in, and uploads events to a
+development server. You can inspect its decisions, compare policies, or import a telemetry export.
 
-- [Lab install](lab-install.md): build from source, and the planned disposable-VM lab.
+- [Lab install](lab-install.md) covers building from source, collecting a sample, and replaying it.
 - [Your first policy](first-policy.md): write a policy, validate it, and plan the audit-to-enforce
   rollout.

@@ -30,7 +30,7 @@ enum Reputation {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct Filters {
+pub(crate) struct Filters {
     view: View,
     status: Option<Status>,
     kind: Option<Kind>,
@@ -50,7 +50,7 @@ pub(super) struct Filters {
 }
 
 impl Filters {
-    pub(super) fn parse(query: Option<&str>) -> Result<Self, String> {
+    pub(crate) fn parse(query: Option<&str>) -> Result<Self, String> {
         let mut values = Map::new();
         for (key, value) in crate::discovery::routes::query(query) {
             if value.is_empty() {
@@ -144,7 +144,9 @@ impl Filters {
                 .is_none_or(|v| i.dimensions.users.contains(v))
     }
 
-    pub(super) fn response(&self, items: Vec<Item>) -> Value {
+    pub(crate) fn response(&self, mut items: Vec<Item>) -> Value {
+        items.retain(|item| self.matches(item));
+        super::rank(&mut items);
         let mut groups: BTreeMap<String, Vec<Uuid7>> = BTreeMap::new();
         let mut unreported = Vec::new();
         let mut selectable = Vec::new();

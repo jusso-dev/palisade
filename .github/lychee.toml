@@ -1,0 +1,7 @@
+# The font licence links to this site. Its server accepts a crawler ID with a contact URL.
+[hosts."www.adobe.com"]
+headers = { "User-Agent" = "PalisadeDocs/1.0 (+https://github.com/jusso-dev/palisade)" }
+
+# The ASD site closes the HTTP/2 stream for user agents containing a URL.
+[hosts."www.cyber.gov.au"]
+headers = { "User-Agent" = "PalisadeDocs/1.0" }

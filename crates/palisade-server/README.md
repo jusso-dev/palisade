@@ -964,6 +964,9 @@ The JSON report counts executions from enrolled `/v1/events` uploads by UTC day,
 device, group and tenant-salted user pseudonym. Only events recorded for the
 requested group on its current unrevoked devices contribute. An exact upload
 retry counts once. A Summary contributes its count on its last observed day.
+Location totals use the path carried by the decision envelope. FirstSeen counters
+and audit repeats can group identical hashes from multiple paths under one exemplar.
+Older Summary producers could also merge different normalised paths sharing a raw path.
 `boundary_occurrences` counts occurrences in aggregates overlapping a window
 edge, including aggregates whose last observation falls outside the window.
 The launch total includes the aggregate only if its last observation is inside.
@@ -1144,8 +1147,10 @@ by the caller:
   the published policy and surviving copies. Inventory evidence records no executions.
   These live alerts use the development ingest path and process-local history.
 - **Software meters** by hash, publisher and product, application, or file name (optionally under
-  a directory). Reports include executions by day, user, device and enrolled group, unique
-  users and peak daily users. The JSON field `peak_concurrent_users` counts distinct SIDs
+  a directory). File name meters count launches at each decision's normalised path (or its
+  reported path when no normalised path was recorded). Pathless launches still count in
+  matching hash, product and application meters. Reports include executions by day, user, device
+  and enrolled group, unique users and peak daily users. The JSON field `peak_concurrent_users` counts distinct SIDs
   whose observed process lifetimes overlap inside `[from, until)`. Each SID counts once
   across processes and devices. The meter pairs synchronised `process.created` and
   `process.exited` events by tenant, device and process instance (PID plus creation time).
@@ -1199,7 +1204,9 @@ cap and a fuzz target:
   documented column set (`Timestamp`, `DeviceId`, `DeviceName`, `ActionType`, `FileName`,
   `FolderPath`, `SHA1`, `SHA256`, `IssuerName`, `IssuerTBSHash`, `PublisherName`,
   `PublisherTBSHash`, `AuthenticodeHash`, `PolicyId`, `PolicyName`). Columns can come in any
-  order, values are strict, and rejected rows are reported with reasons.
+  order, values are strict, and rejected rows are reported with reasons. If broken CSV syntax
+  makes the next row boundary uncertain, parsing stops. The import reports `truncated: true`
+  when input remains unread.
 - **osquery**: `file`, `hash`, `authenticode`, `processes` and `programs` results (or joins of
   them), as JSON logger output or an `osqueryi --json` export. osquery is never part of the agent
   (#370).
@@ -1294,6 +1301,19 @@ database snapshot and commits item revisions and audit history together.
 Incomplete evidence returns 409. Group readiness uses the same projection
 when saving its immutable report. [Production coverage fixture](../../docs/testing.md#production-group-triage-coverage-79-71).
 
+Production operators can read the committed, ranked items with
+`GET /api/v1/groups/{group}/inbox` using `inbox:group_read:{group}` or
+`inbox:tenant_read`. For example, `?status=open&view=file` groups the open
+items by file. An empty group returns an empty list. A group above 10,000
+stored items returns 409 because a partial list could hide higher-priority items.
+With a published policy and completed device inventory, refresh the group using a write token,
+then list the results with a read token. Supply the same admin HTTPS origin and CA for both.
+
+```sh
+pal inbox --server "$ADMIN_ORIGIN" --ca admin-ca.pem --token-file write.token refresh --group "$GROUP"
+pal inbox --server "$ADMIN_ORIGIN" --ca admin-ca.pem --token-file read.token list --group "$GROUP" --status open --view file
+```
+
 Submit `{"items":["<item-id>"],"action":{"type":"open_ticket"},"reason":"Investigate installation"}`
 to `POST /api/v1/inbox/actions` with an `inbox:write` bearer. Add `"preview":true`
 to inspect the request before saving. Each accepted item returns status 202 and
@@ -1326,18 +1346,25 @@ them.
   version. Paths are normalised with variables (`%system32%`, `%windir%`, `%programfiles%`,
   `%programdata%`, `%public%`, `%userprofile%`, `%appdata%`, `%localappdata%`, `%temp%`); a folder
   filter such as `C:\Windows` still covers `%system32%`. By default the capture filter leaves out
-  user profiles and temporary folders. A file seen at two locations is two entries, each with its
-  own writability, and a run that enforcement blocked does not count as executed. An offline scan
+  user profiles and temporary folders. Each physical location retains its own volume and writability
+  evidence. If copies share a template path and hash, the capture records a writable or non-fixed
+  location if any copy has one. Enforcement-blocked runs do not count as executions. An offline scan
   with rejected entries is a partial baseline. The baseline and its two preset reports are stored
   together or not at all, and a capture that loses a race for a version takes the next one.
 - **Drift**: a device or group is compared with a baseline, another device, or the group's
-  consensus (files on at least 90% of its devices). The results are `added`, `changed` (same path,
+  consensus (files on at least 90% of its devices). Use `"reference": {"kind":"none"}` in
+  a development report definition to list the target inventory against an empty reference.
+  This includes profile and temp folders and applies the report's explicit filters.
+  The results are `added`, `changed` (same path,
   other content), `missing` and `moved`. Each one has both identities and a severity: an unsigned
   program, library, script or driver that appears in the Windows or program-files folders, or
   anything that looks like a masquerade, is `critical`. The metrics are `drift`, `weighted_drift`
   (by kind: driver 10, exe 5, dll 3, script 3, installer 2, other 1) and `risk_drift` (unsigned,
   user-writable, masquerade, executed). Matching is by content, by location, or by both. Filters
-  cover kind, executed only, removals, change type, signed state and paths. Two baselines can be
+  cover kind, executed only, removals, change type, signed state, approval and paths.
+  Set `options.filters.approved_state` to `true` or `false` to filter both findings and execution
+  mismatches. Saved reports use reference matches for approval. With an empty reference,
+  every observed entry is unapproved by that reference. Two baselines can be
   diffed to see what an image update changes; files outside the newer capture's filter are never
   reported missing. Results can be viewed by device, by file or by
   application (#72). For the latest stored run, request
@@ -1422,8 +1449,11 @@ optional per-device or total thresholds. This example runs daily and records an 
 
 GET the assignment to read its `scheduled_report` definition. GET
 `/api/v1/groups/{group}/baseline/scheduled/latest` with the same read scope for the latest run
-(404 until the first commit). The run covers the group's unrevoked devices, using their last
-committed inventory generation. Devices still awaiting a complete upload have partial results.
+(404 until the first commit). The default response and `?view=device` return the stored run as
+JSON. Use `?view=csv` to download one row per device finding, or `?view=pdf` to download
+the report with device coverage, findings and threshold alerts. The run covers the group's
+unrevoked devices, using their last committed inventory generation. Devices still awaiting a
+complete upload have partial results.
 Threshold crossings appear in the run and server log. Repeating the PUT preserves the report
 and its cadence. Changing its baseline, cadence or thresholds starts a fresh report. Omit
 `schedule` and `thresholds` on PUT, or DELETE the assignment, to stop scheduling. The database

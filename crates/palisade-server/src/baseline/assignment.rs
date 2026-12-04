@@ -533,8 +533,9 @@ async fn remove(
 async fn latest(
     State(api): State<Api>,
     Path(group): Path<Uuid7>,
+    RawQuery(raw): RawQuery,
     headers: HeaderMap,
-) -> Result<Json<Value>, Problem> {
+) -> Result<Response, Problem> {
     let caller = api.caller(&headers, group, "read")?;
     let tenant = uuid(caller.tenant.0);
     let mut tx = api
@@ -553,6 +554,36 @@ async fn latest(
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
-    run.map(Json)
-        .ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))
+    let value: Value = run.ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))?;
+    let query = super::routes::query(raw.as_deref());
+    let view = query.get("view").map_or("device", String::as_str);
+    match view {
+        "device" => return Ok(Json(value).into_response()),
+        "csv" | "pdf" => {}
+        _ => {
+            return Err(detailed_problem(
+                StatusCode::BAD_REQUEST,
+                "`view` is device, csv or pdf",
+            ));
+        }
+    }
+    let run = serde_json::from_value(value).map_err(|e| db_error(DbError(e.to_string())))?;
+    if view == "pdf" {
+        return super::pdf::saved(run).await;
+    }
+    let csv = tokio::task::spawn_blocking(move || super::drift::csv(&run))
+        .await
+        .map_err(|_| detailed_problem(StatusCode::INTERNAL_SERVER_ERROR, "CSV rendering failed"))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"baseline-drift.csv\"",
+            ),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        csv,
+    )
+        .into_response())
 }

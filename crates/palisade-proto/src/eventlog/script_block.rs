@@ -96,6 +96,12 @@ impl ScriptBlockAssembler {
         Self::new(DEFAULT_SCRIPT_WAIT_MICROS)
     }
 
+    /// Number of multipart blocks still waiting for fragments.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Counters for evictions, timeouts, malformed part numbers, and truncations.
     #[must_use]
     pub const fn stats(&self) -> ScriptBlockStats {
@@ -123,7 +129,13 @@ impl ScriptBlockAssembler {
             .filter(|s| !s.is_empty());
 
         match (block_id, number, total) {
-            (_, _, None) | (_, Some(1), Some(1)) => out.push(self.finalize_single(record, false)),
+            (_, None, None)
+                if !record.fields.contains_key("MessageNumber")
+                    && !record.fields.contains_key("MessageTotal") =>
+            {
+                out.push(self.finalize_single(record, false));
+            }
+            (_, Some(1), Some(1)) => out.push(self.finalize_single(record, false)),
             (Some(id), Some(num), Some(tot)) if tot <= MAX_PARTS && num <= tot => {
                 let id_owned = id.to_owned();
                 if self.pending.get(&id_owned).is_some_and(|e| e.total != tot) {
@@ -137,11 +149,7 @@ impl ScriptBlockAssembler {
                 {
                     out.push(evicted);
                 }
-                let text = record
-                    .fields
-                    .get("ScriptBlockText")
-                    .cloned()
-                    .unwrap_or_default();
+                let text = record.fields.get("ScriptBlockText").cloned();
                 let deadline = now.saturating_add(self.wait);
                 let is_new = !self.pending.contains_key(&id_owned);
                 let entry = self
@@ -161,7 +169,9 @@ impl ScriptBlockAssembler {
                 if num == 1 {
                     entry.base = record;
                 }
-                if !entry.parts.contains_key(&num) {
+                if let Some(text) = text
+                    && !entry.parts.contains_key(&num)
+                {
                     if entry.total_bytes.saturating_add(text.len()) <= MAX_ASSEMBLED_BYTES {
                         entry.total_bytes = entry.total_bytes.saturating_add(text.len());
                         entry.parts.insert(num, text);
@@ -228,12 +238,7 @@ impl ScriptBlockAssembler {
         None
     }
 
-    fn finish_text(
-        &mut self,
-        mut record: Record,
-        text: String,
-        incomplete: bool,
-    ) -> AssembledScriptBlock {
+    fn finish_text(&mut self, mut record: Record, text: String) -> AssembledScriptBlock {
         let hash = sha256_hex(text.as_bytes());
         let truncated = if text.chars().count() > MAX_SCRIPT_TEXT_CHARS {
             record.fields.insert(
@@ -249,15 +254,15 @@ impl ScriptBlockAssembler {
         AssembledScriptBlock {
             record,
             content_sha256: Some(hash),
-            incomplete,
+            incomplete: false,
             truncated,
         }
     }
 
     fn finalize_single(&mut self, mut record: Record, incomplete: bool) -> AssembledScriptBlock {
-        match record.fields.remove("ScriptBlockText") {
-            Some(text) => self.finish_text(record, text, incomplete),
-            None => AssembledScriptBlock {
+        match (record.fields.remove("ScriptBlockText"), incomplete) {
+            (Some(text), false) => self.finish_text(record, text),
+            _ => AssembledScriptBlock {
                 record,
                 content_sha256: None,
                 incomplete,
@@ -271,11 +276,16 @@ impl ScriptBlockAssembler {
         pending: PendingBlock,
         incomplete: bool,
     ) -> AssembledScriptBlock {
+        if incomplete {
+            // The canonical event has no partial-script marker. Keep metadata,
+            // and never attribute a fragment or its hash to the whole script.
+            return self.finalize_single(pending.base, true);
+        }
         let mut combined = String::with_capacity(pending.total_bytes);
         for part in pending.parts.values() {
             combined.push_str(part);
         }
-        self.finish_text(pending.base, combined, incomplete)
+        self.finish_text(pending.base, combined)
     }
 }
 
@@ -350,11 +360,16 @@ mod tests {
         assert!(asm.expire(1_099).is_empty());
         let expired = asm.expire(1_100);
         assert!(expired.len() == 1 && expired[0].incomplete && asm.stats().timed_out == 1);
+        assert!(expired[0].content_sha256.is_none());
+        assert!(!expired[0].record.fields.contains_key("ScriptBlockText"));
+        assert_eq!(expired[0].record.fields["Path"], r"C:\Scripts\deploy.ps1");
 
         let mut asm = ScriptBlockAssembler::new(10_000);
         assert!(asm.push(block_part("m", 1, 2, "part1"), 100).is_empty());
         let bad = asm.push(block_part("m", 3, 3, "part3"), 150);
         assert!(bad.len() == 1 && bad[0].incomplete && asm.stats().malformed == 1);
+        assert!(bad[0].content_sha256.is_none());
+        assert!(!bad[0].record.fields.contains_key("ScriptBlockText"));
         let ok = asm.push(block_part("m", 2, 2, "part2"), 200);
         assert!(
             ok.len() == 1
@@ -362,5 +377,31 @@ mod tests {
                 && ok[0].record.fields["ScriptBlockText"] == "part1part2"
                 && asm.order.is_empty()
         );
+    }
+
+    #[test]
+    fn incomplete_or_malformed_fragments_never_supply_a_whole_script_identity() {
+        let mut asm = ScriptBlockAssembler::with_default_wait();
+        let oversized = block_part("large", 1, 2, &"x".repeat(MAX_ASSEMBLED_BYTES + 1));
+        let mut malformed = block_part("bad-total", 1, 2, "fragment");
+        malformed
+            .fields
+            .insert("MessageTotal".into(), "invalid".into());
+        let mut missing = block_part("missing-text", 1, 2, "unused");
+        missing.fields.remove("ScriptBlockText");
+        assert!(asm.push(missing, 0).is_empty());
+        assert!(
+            asm.push(block_part("missing-text", 2, 2, "tail"), 1)
+                .is_empty()
+        );
+        let mut blocks = asm.flush();
+        blocks.extend(asm.push(oversized, 2));
+        blocks.extend(asm.push(malformed, 3));
+        assert_eq!(blocks.len(), 3);
+        for block in blocks {
+            assert!(block.incomplete);
+            assert!(block.content_sha256.is_none());
+            assert!(!block.record.fields.contains_key("ScriptBlockText"));
+        }
     }
 }

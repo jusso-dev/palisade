@@ -177,6 +177,10 @@ pub struct Filters {
     pub changes: BTreeSet<Change>,
     /// Only signed (`Some(true)`) or unsigned (`Some(false)`) files.
     pub signed: Option<bool>,
+    /// Select approved or unapproved entries, using the same approval source
+    /// as the execution mismatch report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_state: Option<bool>,
     /// Only files under one of these paths.
     pub path_prefixes: Vec<String>,
     /// Never files under one of these paths.
@@ -191,6 +195,7 @@ impl Default for Filters {
             include_removals: true,
             changes: BTreeSet::new(),
             signed: None,
+            approved_state: None,
             path_prefixes: Vec::new(),
             exclude_paths: Vec::new(),
         }
@@ -198,20 +203,19 @@ impl Default for Filters {
 }
 
 impl Filters {
+    fn accepts_approval(&self, approved: bool) -> bool {
+        self.approved_state.is_none_or(|wanted| wanted == approved)
+    }
+
     fn keeps(&self, f: &Finding) -> bool {
         let e = f.current.as_ref().or(f.reference.as_ref());
         let Some(e) = e else {
             return false;
         };
-        let path = e.path.as_deref();
-        (self.kinds.is_empty() || self.kinds.contains(&e.kind))
+        entry_matches_filters(e, self)
             && (!self.executed_only || f.executed)
             && (self.include_removals || f.change != Change::Missing)
             && (self.changes.is_empty() || self.changes.contains(&f.change))
-            && self.signed.is_none_or(|s| s == e.signer.is_some())
-            && (self.path_prefixes.is_empty()
-                || path.is_some_and(|p| self.path_prefixes.iter().any(|x| path_under(p, x))))
-            && !path.is_some_and(|p| self.exclude_paths.iter().any(|x| path_under(p, x)))
     }
 }
 
@@ -483,24 +487,35 @@ fn entry_matches_filters(e: &Entry, filters: &Filters) -> bool {
         && !path.is_some_and(|p| filters.exclude_paths.iter().any(|x| path_under(p, x)))
 }
 
-fn entry_policy_approved(policy: &Evaluator<'_>, e: &Entry) -> bool {
-    let product = e
-        .version_product
-        .as_deref()
-        .or(e.product.as_deref())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+fn entry_policy_approved(policy: &Evaluator<'_>, e: &Entry, physical_path: Option<&str>) -> bool {
+    use crate::recommend::draft;
+    use palisade_core::path::VolumeMap;
+    use palisade_policy::facts::PathFact;
+    use palisade_policy::unknown::VolumeKind;
     let facts = FileFacts {
         sha256: Some(e.sha256),
         kind: Some(e.kind),
         script_kind: e.script_kind.clone(),
         publisher: e.signer.clone(),
-        product_name: product,
+        product_name: e.resource_product().map(str::to_owned),
         file_version: e.version.clone(),
         masquerade: e.masquerade,
         ..FileFacts::default()
     };
-    crate::recommend::draft::allows(policy, &facts, e.path.as_deref())
+    let Some(kind) = draft::object_type(&facts) else {
+        return false;
+    };
+    let mut object = draft::object_facts(&facts, None);
+    object.path = physical_path.map(|path| {
+        let mut fact = PathFact::new(path, &VolumeMap::default());
+        fact.user_writable = e.user_writable;
+        fact.volume = e
+            .fixed_volume
+            .filter(|fixed| *fixed)
+            .map(|_| VolumeKind::Fixed);
+        fact
+    });
+    draft::allows_object(policy, kind, &object, &Default::default())
 }
 
 pub(crate) fn entry_exec_mismatches(
@@ -510,7 +525,10 @@ pub(crate) fn entry_exec_mismatches(
     approved: bool,
     o: &Options,
 ) -> Vec<ExecMismatch> {
-    if (o.filters.executed_only && !executed) || !entry_matches_filters(e, &o.filters) {
+    if (o.filters.executed_only && !executed)
+        || !o.filters.accepts_approval(approved)
+        || !entry_matches_filters(e, &o.filters)
+    {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -578,6 +596,32 @@ pub(crate) fn sort_exec_mismatches(out: &mut [ExecMismatch]) {
     });
 }
 
+// Keep one deterministic location for a content-only bucket. Within that
+// location, every physical copy contributes its fixed-volume and ACL evidence.
+// The raw path breaks ties between otherwise identical template paths.
+struct CurrentCopy<'a> {
+    entry: Entry,
+    raw_path: Option<&'a str>,
+}
+
+impl<'a> CurrentCopy<'a> {
+    fn include(&mut self, entry: &Entry, raw_path: Option<&'a str>) {
+        let same_location = entry.path == self.entry.path;
+        let rank = (entry.path.is_none(), &entry.path, raw_path);
+        let prior = (self.entry.path.is_none(), &self.entry.path, self.raw_path);
+        if rank < prior {
+            let mut next = entry.clone();
+            if same_location {
+                next.merge_location(&self.entry);
+            }
+            self.entry = next;
+            self.raw_path = raw_path;
+        } else if same_location {
+            self.entry.merge_location(entry);
+        }
+    }
+}
+
 /// [`compare`], looking for missing files only among the reference's
 /// entries `scope` keeps (when the device's side was itself captured with
 /// a filter, files outside it were never looked for).
@@ -592,18 +636,49 @@ fn compare_in(
     // The device's files, as entries, through the capture's filter.
     // One per path and hash (per hash when matching by content only);
     // executed / blocked if any copy ran / was blocked.
-    let mut by: BTreeMap<(Option<String>, Sha256Hex), (Entry, bool, bool)> = BTreeMap::new();
+    let mut by: BTreeMap<(Option<String>, Sha256Hex), (CurrentCopy<'_>, bool, bool)> =
+        BTreeMap::new();
+    let mut cur_hashes = BTreeSet::new();
+    let mut cur_paths = BTreeSet::new();
+    let mut policy_mismatches = BTreeMap::new();
     for f in &inventory.files {
         let e = Entry::from_file(f);
         if reference.filter.keeps(&e) {
             let path = e.path.clone().filter(|_| !content_only);
-            let slot = by.entry((path, e.sha256)).or_insert((e, false, false));
-            slot.1 |= f.executed;
-            slot.2 |= f.blocked;
+            // Presence is independent of report filters. Otherwise filtering
+            // out a changed file could make its reference look missing.
+            cur_hashes.insert(e.sha256);
+            if let Some(path) = &path {
+                cur_paths.insert(path.clone());
+            }
+            let raw_path = f.path.as_deref();
+            if let Some(eval) = policy {
+                // Path rules can give two copies of the same bytes opposite
+                // decisions. Assess execution evidence at its own location.
+                let approved = entry_policy_approved(eval, &e, raw_path);
+                if !o.filters.accepts_approval(approved) {
+                    continue;
+                }
+                for mismatch in entry_exec_mismatches(&e, f.executed, f.blocked, approved, o) {
+                    policy_mismatches
+                        .entry((e.path.clone(), e.sha256, mismatch.kind))
+                        .and_modify(|old: &mut ExecMismatch| {
+                            old.executed |= mismatch.executed;
+                            old.entry.merge_location(&mismatch.entry);
+                            old.severity = old.severity.max(mismatch.severity);
+                        })
+                        .or_insert(mismatch);
+                }
+            }
+            by.entry((path, e.sha256))
+                .and_modify(|(copy, executed, blocked)| {
+                    copy.include(&e, raw_path);
+                    *executed |= f.executed;
+                    *blocked |= f.blocked;
+                })
+                .or_insert((CurrentCopy { entry: e, raw_path }, f.executed, f.blocked));
         }
     }
-    let current: Vec<(Entry, bool, bool)> = by.into_values().collect();
-
     // The first reference entry of each hash, for moved files.
     let ref_by_hash: BTreeMap<Sha256Hex, &Entry> =
         reference.entries.iter().fold(BTreeMap::new(), |mut m, e| {
@@ -617,20 +692,13 @@ fn compare_in(
             }
             m
         });
-    let cur_hashes: BTreeSet<Sha256Hex> = current.iter().map(|(e, _, _)| e.sha256).collect();
-    let cur_paths: BTreeMap<&str, Vec<Sha256Hex>> =
-        current.iter().fold(BTreeMap::new(), |mut m, (e, _, _)| {
-            if let Some(p) = e.path.as_deref() {
-                m.entry(p).or_insert_with(Vec::new).push(e.sha256);
-            }
-            m
-        });
     let by_path = o.match_by != MatchBy::Content;
     let by_content = o.match_by != MatchBy::Location;
 
     let mut out: Vec<Finding> = Vec::new();
-    let mut exec_mismatch: Vec<ExecMismatch> = Vec::new();
-    for (e, executed, blocked) in &current {
+    let mut exec_mismatch: Vec<_> = policy_mismatches.into_values().collect();
+    for (copy, executed, blocked) in by.into_values() {
+        let e = &copy.entry;
         let at_path = e
             .path
             .as_deref()
@@ -643,24 +711,26 @@ fn compare_in(
                 Change::Changed,
                 Some(e.clone()),
                 list.first().map(|r| (*r).clone()),
-                *executed,
+                executed,
                 o,
             ),
             Some(None) if by_content && ref_by_hash.contains_key(&e.sha256) => {
                 let from = ref_by_hash.get(&e.sha256).map(|r| (*r).clone());
-                finding(Change::Moved, Some(e.clone()), from, *executed, o)
+                finding(Change::Moved, Some(e.clone()), from, executed, o)
             }
-            Some(None) => finding(Change::Added, Some(e.clone()), None, *executed, o),
+            Some(None) => finding(Change::Added, Some(e.clone()), None, executed, o),
             // No path, or content only.
             None if ref_by_hash.contains_key(&e.sha256) => None,
-            None => finding(Change::Added, Some(e.clone()), None, *executed, o),
+            None => finding(Change::Added, Some(e.clone()), None, executed, o),
         };
-        let approved = match policy {
-            Some(eval) => entry_policy_approved(eval, e),
-            None => f.is_none(),
-        };
-        exec_mismatch.extend(entry_exec_mismatches(e, *executed, *blocked, approved, o));
-        out.extend(f);
+        if policy.is_none() {
+            let approved = f.is_none();
+            exec_mismatch.extend(entry_exec_mismatches(e, executed, blocked, approved, o));
+            if !o.filters.accepts_approval(approved) {
+                continue;
+            }
+        }
+        out.extend(f.filter(|f| o.filters.keeps(f)));
     }
     let missing_unknown = inventory.partial;
     if !missing_unknown {
@@ -674,7 +744,7 @@ fn compare_in(
                 .path
                 .as_deref()
                 .filter(|_| by_path)
-                .map(|p| cur_paths.contains_key(p));
+                .map(|p| cur_paths.contains(p));
             let gone = match path_here {
                 // The path holds other content: reported as changed.
                 Some(true) => false,
@@ -682,12 +752,29 @@ fn compare_in(
                 Some(false) => !by_content || !cur_hashes.contains(&r.sha256),
                 None => !cur_hashes.contains(&r.sha256),
             };
-            if gone && (!content_only || gone_hashes.insert(r.sha256)) {
-                out.extend(finding(Change::Missing, None, Some(r.clone()), false, o));
+            if gone {
+                // Missing entries belong to the reference. An explicit policy
+                // can still deny them independently of inventory membership.
+                if o.filters.approved_state.is_some_and(|wanted| {
+                    policy.is_none_or(|eval| entry_policy_approved(eval, r, r.path.as_deref()))
+                        != wanted
+                }) {
+                    continue;
+                }
+                if content_only && gone_hashes.contains(&r.sha256) {
+                    continue;
+                }
+                if let Some(f) = finding(Change::Missing, None, Some(r.clone()), false, o)
+                    .filter(|f| o.filters.keeps(f))
+                {
+                    if content_only {
+                        gone_hashes.insert(r.sha256);
+                    }
+                    out.push(f);
+                }
             }
         }
     }
-    out.retain(|f| o.filters.keeps(f));
     sort_findings(&mut out);
     sort_exec_mismatches(&mut exec_mismatch);
     let count = |c: Change| out.iter().filter(|f| f.change == c).count() as u64;
@@ -730,8 +817,10 @@ pub fn as_inventory(b: &Baseline) -> Inventory {
                 facts: crate::apps::FileFacts {
                     sha256: Some(e.sha256),
                     kind: Some(e.kind),
+                    script_kind: e.script_kind.clone(),
                     publisher: e.signer.clone(),
-                    product_name: e.product.clone(),
+                    signer_product: e.version_product.as_ref().and(e.product.clone()),
+                    product_name: e.resource_product().map(str::to_owned),
                     file_version: e.version.clone(),
                     masquerade: e.masquerade,
                     ..crate::apps::FileFacts::default()
@@ -785,9 +874,12 @@ pub fn consensus(inventories: &[Inventory], percent: u8) -> Vec<Entry> {
         for f in &inv.files {
             let e = Entry::from_file(f);
             let key = (e.path.clone(), e.sha256);
-            if seen.insert(key.clone()) {
-                count.entry(key).or_insert((0, e)).0 += 1;
-            }
+            let first_on_device = seen.insert(key.clone());
+            let (devices, _) = count
+                .entry(key)
+                .and_modify(|(_, prior)| prior.merge_location(&e))
+                .or_insert((0, e));
+            *devices += usize::from(first_on_device);
         }
     }
     count
@@ -835,6 +927,8 @@ impl Target {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReferenceSpec {
+    /// An empty reference. Lists current inventory additions within report filters.
+    None,
     /// A stored baseline.
     Baseline {
         /// Its ID.
@@ -1331,7 +1425,8 @@ pub fn by_application(run: &Run, apps: &[Application]) -> Vec<AppDrift> {
 
 fn csv_field(s: &str) -> String {
     // A leading formula character is neutralised for spreadsheets.
-    let s = if s.starts_with(['=', '+', '-', '@']) {
+    let s = if s.starts_with(['\t', '\r', '\n']) || s.trim_start().starts_with(['=', '+', '-', '@'])
+    {
         format!("'{s}")
     } else {
         s.to_owned()

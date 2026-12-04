@@ -239,6 +239,10 @@ fn key_of(event: &Event, allowed: Option<AllowedMode>) -> Key {
         if f.hashes.sha256.is_none() || allowed == Some(AllowedMode::Summary) {
             text(f.path.as_ref()).hash(&mut h);
         }
+        if allowed == Some(AllowedMode::Summary) {
+            // A relative or absent raw path can resolve to different locations.
+            text(f.path_normalised.as_ref()).hash(&mut h);
+        }
         text(f.package_name.as_ref()).hash(&mut h);
     }
     if let Some(s) = &event.script {

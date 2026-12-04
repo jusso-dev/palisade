@@ -112,10 +112,15 @@ pub fn decode(text: &[u8]) -> Result<Decoded, DecodeError> {
         if fields.len() == MAX_RECORD_FIELDS {
             return Err(DecodeError::TooManyFields);
         }
-        if fields
-            .insert(name.clone(), value.trim().to_owned())
-            .is_some()
-        {
+        // Event 4104 may split a script at whitespace. Preserve fragment bytes for
+        // reassembly and its content hash.
+        let value =
+            if event_id == super::script_block::EVENT_SCRIPT_BLOCK && name == "ScriptBlockText" {
+                value
+            } else {
+                value.trim()
+            };
+        if fields.insert(name.clone(), value.to_owned()).is_some() {
             return Err(DecodeError::Field(name, "repeated"));
         }
         Ok(())

@@ -264,6 +264,181 @@ fn a_decision_survives_restart_until_its_zero_signature_companion_arrives() {
 }
 
 #[test]
+fn powershell_parts_survive_restart_and_project_one_complete_block() {
+    const PS: &str = "PowerShellCore/Operational";
+    let part = |record_id, number, text| {
+        format!(
+            r#"<Event xmlns="{EVENT_NS}"><System><EventID>4104</EventID><EventRecordID>{record_id}</EventRecordID><Channel>{PS}</Channel><TimeCreated SystemTime="2026-11-24T03:15:22Z"/></System><EventData><Data Name="ScriptBlockId">11111111-2222-3333-4444-555555555555</Data><Data Name="MessageNumber">{number}</Data><Data Name="MessageTotal">2</Data><Data Name="ScriptBlockText">{text}</Data><Data Name="Path">C:\audit.ps1</Data></EventData></Event>"#
+        )
+    };
+    let files = Files::new();
+    let mut journal = files.journal();
+    let second = part(1, 2, "'done'");
+    let mut first = frame(&second, "mark1", owner(1));
+    first.channel = PS;
+    journal.capture(&first).unwrap();
+    let now = first.received + 5_000_000;
+    assert!(journal.next_group(now).unwrap().is_none());
+    assert!(
+        journal
+            .next_group(first.received + 30_000_000)
+            .unwrap()
+            .is_some()
+    );
+    drop(journal);
+    let mut journal = files.journal();
+    let first_part = part(2, 1, "Write-Output ");
+    let mut last = frame(&first_part, "mark2", owner(1));
+    last.channel = PS;
+    last.received = now;
+    journal.capture(&last).unwrap();
+    let mut pipeline = files.pipeline();
+    let (mut envelopes, _) = intake::channel(1, 1);
+    journal
+        .pump(
+            &mut pipeline,
+            &mut Ingest::new().unwrap(),
+            &mut envelopes,
+            now,
+            250,
+            || false,
+        )
+        .unwrap();
+    let pending = pipeline
+        .spool_mut()
+        .pending(Class::Info, None, 2, usize::MAX)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let event = Event::from_json(std::str::from_utf8(&pending[0].payload).unwrap()).unwrap();
+    let script = event.script.unwrap();
+    assert_eq!(script.text.unwrap().as_str(), "Write-Output 'done'");
+    assert_eq!(
+        script.content_sha256,
+        Some(palisade_proto::secrets::sha256_hex(b"Write-Output 'done'"))
+    );
+    assert_eq!((rows(&journal, "raw"), rows(&journal, "outbox")), (0, 0));
+}
+
+#[test]
+fn repeated_powershell_fragments_do_not_displace_completing_part() {
+    const PS: &str = "PowerShellCore/Operational";
+    let part = |record_id, number, total, text: &str| {
+        format!(
+            r#"<Event xmlns="{EVENT_NS}"><System><EventID>4104</EventID><EventRecordID>{record_id}</EventRecordID><Channel>{PS}</Channel><TimeCreated SystemTime="2026-11-24T03:15:22Z"/></System><EventData><Data Name="ScriptBlockId">aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee</Data><Data Name="MessageNumber">{number}</Data><Data Name="MessageTotal">{total}</Data><Data Name="ScriptBlockText">{text}</Data><Data Name="Path">C:\large.ps1</Data></EventData></Event>"#
+        )
+    };
+    let files = Files::new();
+    let mut journal = files.journal();
+    let mut record_id = 1u64;
+    let mut expected = String::new();
+    for number in 1..=255 {
+        let text = format!("p{number};");
+        expected.push_str(&text);
+        let body = part(record_id, number, 256, &text);
+        let mark = format!("m{record_id}");
+        let mut obs = frame(&body, &mark, owner(1));
+        obs.channel = PS;
+        journal.capture(&obs).unwrap();
+        record_id += 1;
+        if number == 1 {
+            // Two repeated deliveries of part 1 with distinct EventRecordIDs push
+            // the completing part 256 past raw row 256.
+            for _ in 0..2 {
+                let dup = part(record_id, 1, 256, &text);
+                let mark = format!("m{record_id}");
+                let mut obs = frame(&dup, &mark, owner(1));
+                obs.channel = PS;
+                journal.capture(&obs).unwrap();
+                record_id += 1;
+            }
+        }
+    }
+    let final_text = "p256;";
+    expected.push_str(final_text);
+    let body = part(record_id, 256, 256, final_text);
+    let mark = format!("m{record_id}");
+    let mut last = frame(&body, &mark, owner(1));
+    last.channel = PS;
+    journal.capture(&last).unwrap();
+    assert_eq!(rows(&journal, "raw"), 258);
+
+    let mut pipeline = files.pipeline();
+    let (mut envelopes, _) = intake::channel(1, 1);
+    journal
+        .pump(
+            &mut pipeline,
+            &mut Ingest::new().unwrap(),
+            &mut envelopes,
+            last.received,
+            250,
+            || false,
+        )
+        .unwrap();
+    let pending = pipeline
+        .spool_mut()
+        .pending(Class::Info, None, 2, usize::MAX)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let event = Event::from_json(std::str::from_utf8(&pending[0].payload).unwrap()).unwrap();
+    let script = event.script.unwrap();
+    assert_eq!(script.text.unwrap().as_str(), expected);
+    assert_eq!(
+        script.content_sha256,
+        Some(palisade_proto::secrets::sha256_hex(expected.as_bytes()))
+    );
+    assert_eq!((rows(&journal, "raw"), rows(&journal, "outbox")), (0, 0));
+}
+
+#[test]
+fn incomplete_powershell_block_does_not_defer_complete_block() {
+    const PS: &str = "PowerShellCore/Operational";
+    let part = |record_id, block_id, number, text| {
+        format!(
+            r#"<Event xmlns="{EVENT_NS}"><System><EventID>4104</EventID><EventRecordID>{record_id}</EventRecordID><Channel>{PS}</Channel><TimeCreated SystemTime="2026-11-24T03:15:22Z"/></System><EventData><Data Name="ScriptBlockId">{block_id}</Data><Data Name="MessageNumber">{number}</Data><Data Name="MessageTotal">2</Data><Data Name="ScriptBlockText">{text}</Data><Data Name="Path">C:\audit.ps1</Data></EventData></Event>"#
+        )
+    };
+    let files = Files::new();
+    let mut journal = files.journal();
+    let incomplete_a = part(1, "11111111-1111-1111-1111-111111111111", 1, "pending-a");
+    let complete_b1 = part(2, "22222222-2222-2222-2222-222222222222", 1, "Write-Host ");
+    let complete_b2 = part(3, "22222222-2222-2222-2222-222222222222", 2, "'ready'");
+    let mut now = 0;
+    for (idx, body) in (0i64..).zip([&incomplete_a, &complete_b1, &complete_b2]) {
+        let mark = format!("m{}", idx + 1);
+        let mut obs = frame(body, &mark, owner(1));
+        obs.channel = PS;
+        obs.received += idx;
+        now = obs.received;
+        journal.capture(&obs).unwrap();
+    }
+
+    let mut pipeline = files.pipeline();
+    let (mut envelopes, _) = intake::channel(1, 1);
+    journal
+        .pump(
+            &mut pipeline,
+            &mut Ingest::new().unwrap(),
+            &mut envelopes,
+            now,
+            250,
+            || false,
+        )
+        .unwrap();
+    let pending = pipeline
+        .spool_mut()
+        .pending(Class::Info, None, 2, usize::MAX)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let event = Event::from_json(std::str::from_utf8(&pending[0].payload).unwrap()).unwrap();
+    assert_eq!(
+        event.script.unwrap().text.unwrap().as_str(),
+        "Write-Host 'ready'"
+    );
+    // Incomplete group A remains in raw until its second fragment arrives or expires.
+    assert_eq!((rows(&journal, "raw"), rows(&journal, "outbox")), (1, 0));
+}
+
+#[test]
 fn source_and_ownership_are_bound_to_protected_xml() {
     let files = Files::new();
     let mut j = files.journal();

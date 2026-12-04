@@ -194,10 +194,13 @@ impl PlatformCollector for LocalPlatformCollector {
     fn store_stats(&self) -> Result<StoreStats, String> {
         let mut stats = StoreStats::default();
         if let Some(dir) = &self.data_dir {
-            let db = dir.join("inventory.sqlite3");
-            if let Ok(meta) = std::fs::metadata(&db) {
+            use crate::inventory::store::sqlite::{diagnostic_path, stats_at};
+            if let Some(db) = diagnostic_path(dir).map_err(|e| e.kind().to_string())? {
                 stats.inventory_db_present = true;
-                stats.inventory_db_bytes = meta.len();
+                stats.inventory_db_bytes = std::fs::metadata(&db)
+                    .map_err(|e| e.kind().to_string())?
+                    .len();
+                stats.inventory_entries = stats_at(&db).map_err(|e| e.kind().to_string())?.entries;
             }
             let spool = dir.join("spool");
             if let Ok(entries) = std::fs::read_dir(&spool) {

@@ -22,6 +22,7 @@ Usage: palisade-agent (--console | --service) [--config <path>]
        palisade-agent --unlock-stop=<token> | --unlock-uninstall=<token> | --unlock-downgrade=<token>
        palisade-agent --deregister-uninstall | --purge-data
        palisade-agent --status [--json] | --show-config [--json] [--config <path>]
+       palisade-agent --inventory-stats [--json]
        palisade-agent --selftest [--json] [--config <path>]
        palisade-agent --explain <file|pid> [--user <sid>] [--json] [--config <path>]
        palisade-agent --policy-import <bundle> [--config <path>]
@@ -72,6 +73,8 @@ Modes:
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
+  --inventory-stats  Count inventory entries by state, journal cursors and
+                     scans in progress in the committed local store.
   --selftest         Run agent self-tests (ETW, Code Integrity, policy vectors,
                      spool R/W, store integrity, server reachability, cert).
   --explain <file|pid>
@@ -131,6 +134,8 @@ pub enum Mode {
     PurgeData,
     /// Print the health snapshot (#67).
     Status,
+    /// Read aggregate inventory counts without opening the service writer.
+    InventoryStats,
     /// Print the effective configuration, redacted (#67).
     ShowConfig,
     /// Run on-demand agent self-tests (#67).
@@ -185,7 +190,7 @@ pub struct Args {
     pub bundle: Option<PathBuf>,
     /// User identity for a hypothetical file explanation.
     pub user: Option<Sid>,
-    /// Format status, show-config, selftest, explain or enrol output as JSON.
+    /// Format a diagnostic or enrolment command as JSON.
     pub json: bool,
     /// Options for [`Mode::Enrol`].
     pub enrol: EnrolCliArgs,
@@ -319,6 +324,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
                 set_path(&mut bundle, "--import-config", args.next())?;
             }
             Some("--status") => set_mode(&mut mode, Mode::Status)?,
+            Some("--inventory-stats") => set_mode(&mut mode, Mode::InventoryStats)?,
             Some("--show-config") => set_mode(&mut mode, Mode::ShowConfig)?,
             Some("--selftest") => set_mode(&mut mode, Mode::Selftest)?,
             Some("--explain") => {
@@ -475,6 +481,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             Mode::Explain
                 | Mode::ExplainPid(_)
                 | Mode::Status
+                | Mode::InventoryStats
                 | Mode::Enrol
                 | Mode::ShowConfig
                 | Mode::Selftest
@@ -504,6 +511,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         && matches!(
             mode,
             Mode::Simulate
+                | Mode::InventoryStats
                 | Mode::SealImage
                 | Mode::ImportConfig
                 | Mode::DeregisterUninstall
@@ -852,6 +860,17 @@ mod tests {
     #[test]
     fn admin_modes() {
         assert_eq!(parse_strs(&["--status"]).unwrap(), only(Mode::Status));
+        assert_eq!(
+            parse_strs(&["--inventory-stats", "--json"]).unwrap(),
+            Args {
+                json: true,
+                ..only(Mode::InventoryStats)
+            }
+        );
+        assert_eq!(
+            parse_strs(&["--inventory-stats", "--config", "a.toml"]),
+            Err(CliError::WrongMode("--config"))
+        );
         assert_eq!(
             parse_strs(&["--show-config", "--config", "a.toml"]).unwrap(),
             Args {

@@ -36,6 +36,9 @@ enum Status {
 
 #[derive(Debug, Args)]
 struct List {
+    /// Read the persisted inbox for this group on the production admin listener.
+    #[arg(long)]
+    group: Option<Uuid7>,
     #[arg(long)]
     status: Option<Status>,
     /// Group rows by application, file, publisher, device or user.
@@ -47,12 +50,19 @@ struct List {
     /// Load filters and grouping from a saved JSON view. Flags override saved fields.
     #[arg(long)]
     view_file: Option<PathBuf>,
-    /// Save this successful query to a new JSON file.
+    /// Save filters and grouping to a new JSON file. Supply --group separately on each run.
     #[arg(long)]
     save_view: Option<PathBuf>,
 }
 
 impl List {
+    fn path(&self) -> String {
+        self.group.map_or_else(
+            || "/api/v1/inbox".into(),
+            |g| format!("/api/v1/groups/{g}/inbox"),
+        )
+    }
+
     fn parameters(&self) -> Result<BTreeMap<String, String>, String> {
         let mut parameters: BTreeMap<String, String> = match &self.view_file {
             Some(path) => serde_json::from_reader(File::open(path).map_err(|e| e.to_string())?)
@@ -90,6 +100,12 @@ impl List {
 
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// Refresh the group's inbox from its current published policy and inventory.
+    Refresh {
+        /// Production device group UUID.
+        #[arg(long)]
+        group: Uuid7,
+    },
     /// List inbox items, ordered by priority.
     List(List),
     /// Report policy coverage for the configured group or all enrolled groups.
@@ -149,7 +165,11 @@ impl Inbox {
             curl.arg("--cacert").arg(ca);
         }
         let mut saved_view = None;
-        let suffix = match &self.action {
+        let path = match &self.action {
+            Action::Refresh { group } => {
+                curl.args(["--request", "POST"]);
+                format!("/api/v1/groups/{group}/inbox/refresh")
+            }
             Action::List(list) => {
                 let parameters = list.parameters()?;
                 curl.arg("--get");
@@ -157,13 +177,13 @@ impl Inbox {
                     curl.arg("--data-urlencode").arg(format!("{key}={value}"));
                 }
                 saved_view = list.save_view.as_ref().map(|path| (path, parameters));
-                String::new()
+                list.path()
             }
-            Action::Trend { tenant: true } => "/tenant-trend".into(),
-            Action::Trend { tenant: false } => "/trend".into(),
-            Action::Coverage { tenant: true } => "/tenant-coverage".into(),
-            Action::Coverage { tenant: false } => "/coverage".into(),
-            Action::Show { id } => format!("/{id}"),
+            Action::Trend { tenant: true } => "/api/v1/inbox/tenant-trend".into(),
+            Action::Trend { tenant: false } => "/api/v1/inbox/trend".into(),
+            Action::Coverage { tenant: true } => "/api/v1/inbox/tenant-coverage".into(),
+            Action::Coverage { tenant: false } => "/api/v1/inbox/coverage".into(),
+            Action::Show { id } => format!("/api/v1/inbox/{id}"),
             Action::Act { bulk_file } => {
                 let body = bulk_file
                     .canonicalize()
@@ -176,12 +196,12 @@ impl Inbox {
                     "--data-binary",
                 ])
                 .arg(file_arg);
-                "/actions".into()
+                "/api/v1/inbox/actions".into()
             }
         };
         let mut child = curl
             .arg("--url")
-            .arg(format!("{base}/api/v1/inbox{suffix}"))
+            .arg(format!("{base}{path}"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -212,6 +232,9 @@ impl Inbox {
             return Err("the response contained a credential".into());
         }
         let valid = match self.action {
+            Action::Refresh { .. } => {
+                data["coverage"].is_object() && data["opened"].is_u64() && data["resolved"].is_u64()
+            }
             Action::List(_) => data["items"].is_array(),
             Action::Trend { .. } => data["days"].is_object(),
             Action::Coverage { .. } => data["apps_detected"].is_u64(),
@@ -295,6 +318,34 @@ fn read_token(path: &Path, stdin: impl io::Read) -> Result<Zeroizing<String>, St
 mod tests {
     use super::*;
     use palisade_proto::secrets::token::GeneratedToken;
+
+    #[test]
+    fn list_targets_the_production_group_only_when_selected_explicitly() {
+        use clap::Parser as _;
+
+        let group = "01952dec-b174-7000-8000-000000000001";
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["pal", "inbox", "--token-file", "-", "list"];
+            args.extend_from_slice(extra);
+            let crate::Command::Inbox(Inbox {
+                action: Action::List(list),
+                ..
+            }) = crate::Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected inbox list")
+            };
+            list
+        };
+        let list = parse(&["--filter", &format!("group={group}")]);
+        assert_eq!(list.path(), "/api/v1/inbox");
+        assert_eq!(list.parameters().unwrap()["group"], group);
+        let list = parse(&["--group", group, "--status", "open"]);
+        assert_eq!(list.path(), format!("/api/v1/groups/{group}/inbox"));
+        assert_eq!(
+            list.parameters().unwrap(),
+            BTreeMap::from([("status".into(), "open".into())])
+        );
+    }
 
     #[test]
     fn reads_valid_token_from_stdin_and_never_leaks_on_error() {

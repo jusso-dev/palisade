@@ -24,6 +24,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import stat
 import struct
 import sys
 import uuid
@@ -303,10 +304,10 @@ def entry_to_dict(
         out["version"] = version
     if size is not None:
         out["size"] = size
-    if fixed_volume is not None:
-        out["fixed_volume"] = fixed_volume
-    if user_writable is not None:
-        out["user_writable"] = user_writable
+    # Reserve canonical field order while merging physical copies. Unknown
+    # location facts are omitted from the final signed entries.
+    out["fixed_volume"] = fixed_volume
+    out["user_writable"] = user_writable
     out["masquerade"] = masquerade
     return out
 
@@ -433,34 +434,38 @@ def collect_entries(
     by_key: dict[tuple[str | None, str], dict[str, Any]] = {}
     root_resolved = root.resolve()
 
-    rel_files: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
-        dirnames.sort()
-        filenames.sort()
-        cur = Path(dirpath)
-        for fname in filenames:
-            full = cur / fname
-            if full.is_symlink() or not full.is_file():
-                continue
-            rel_files.append(full.relative_to(root_resolved))
+    def excluded(path: str) -> bool:
+        return (
+            (exclude_user_profiles and in_user_profile(path))
+            or (exclude_temp and in_temp(path))
+            or (exclude_data and _below(path, "%programdata%") is not None)
+        )
 
-    rel_files.sort(key=lambda p: p.as_posix().lower())
+    # Every included subtree must be readable before we sign a complete baseline.
+    files: list[tuple[Path, str]] = []
+    pending = [root_resolved]
+    while pending:
+        directory = pending.pop()
+        for full in directory.iterdir():
+            rel = full.relative_to(root_resolved)
+            norm = normalise_path(f"{prefix}\\{rel.as_posix()}")
+            if excluded(norm):
+                continue
+            info = full.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                if os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT:
+                    continue
+                if not excluded(norm + "\\"):
+                    pending.append(full)
+            elif stat.S_ISREG(info.st_mode):
+                files.append((rel, norm))
+
+    files.sort(key=lambda item: (item[0].as_posix().lower(), item[0].as_posix()))
 
     agent_collected = source in ("device_snapshot", "template_image")
 
-    for rel in rel_files:
+    for rel, norm in files:
         full = root_resolved / rel
-        rel_win = "\\".join(rel.parts)
-        raw_path = f"{prefix}\\{rel_win}"
-        norm = normalise_path(raw_path)
-
-        if exclude_user_profiles and in_user_profile(norm):
-            continue
-        if exclude_temp and in_temp(norm):
-            continue
-        if exclude_data and _below(norm, "%programdata%") is not None:
-            continue
-
         digest_hex, size = sha256_file(full)
         kind, script_kind = kind_from_path(norm)
 
@@ -500,8 +505,16 @@ def collect_entries(
         key = (norm, digest_hex)
         if key not in by_key:
             by_key[key] = entry
+        else:
+            prior = by_key[key]
+            for field, unsafe in (("fixed_volume", False), ("user_writable", True)):
+                if prior[field] != entry[field]:
+                    prior[field] = unsafe if unsafe in (prior[field], entry[field]) else None
 
-    return [by_key[k] for k in sorted(by_key.keys())]
+    return [
+        {field: value for field, value in by_key[key].items() if value is not None}
+        for key in sorted(by_key)
+    ]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -619,15 +632,19 @@ def main(argv: list[str] | None = None) -> int:
     exclude_temp = not args.include_temp
     exclude_data = bool(args.exclude_data)
 
-    entries = collect_entries(
-        root=args.root,
-        path_prefix=args.path_prefix,
-        exclude_user_profiles=exclude_user_profiles,
-        exclude_temp=exclude_temp,
-        exclude_data=exclude_data,
-        metadata=metadata,
-        source=args.source,
-    )
+    try:
+        entries = collect_entries(
+            root=args.root,
+            path_prefix=args.path_prefix,
+            exclude_user_profiles=exclude_user_profiles,
+            exclude_temp=exclude_temp,
+            exclude_data=exclude_data,
+            metadata=metadata,
+            source=args.source,
+        )
+    except OSError as exc:
+        print(f"error: incomplete reference baseline: {exc}", file=sys.stderr)
+        return 1
     if not entries:
         print("error: no files remained after filtering", file=sys.stderr)
         return 1

@@ -377,6 +377,15 @@ fn replaying_events_recorded_under_the_same_revision_reproduces_them() {
     let events = [event(&good), event(&allowed), event(&wrong), event(&other)];
     let r = analyse(&request(&p, &[1]), &events).unwrap();
     assert_eq!(r.replay_mismatches, 1);
+
+    // Distinct policies can share a revision. Older events may omit the policy ID.
+    for (id, expected) in [(Some(set_id(99).parse().unwrap()), 0), (None, 1)] {
+        let mut recorded = event(&wrong);
+        recorded.policy.as_mut().unwrap().id = id;
+        let report = analyse(&request(&p, &[1]), &[recorded]).unwrap();
+        assert_eq!(report.totals.events, 1);
+        assert_eq!(report.replay_mismatches, expected);
+    }
 }
 
 #[test]

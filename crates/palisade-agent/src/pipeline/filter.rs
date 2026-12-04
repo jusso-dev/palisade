@@ -202,6 +202,18 @@ impl RedactionProfile {
             }
         }
 
+        if let Some(diagnostics) = event.native.as_mut().and_then(|n| n.diagnostics.as_mut())
+            && let Some(context) = diagnostics.context_info.as_ref()
+        {
+            // PowerShell's opaque host context can repeat the command line,
+            // user and machine fields. Retain it only when none need removal.
+            diagnostics.context_info = if self.hash_usernames || !self.drop_fields.is_empty() {
+                None
+            } else {
+                redact_long_text(&self.redactor, context.as_str())
+            };
+        }
+
         if self.drop_fields.contains(&DropField::HostName) {
             event.host.name = None;
         }

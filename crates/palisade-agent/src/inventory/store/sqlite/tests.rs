@@ -22,6 +22,84 @@ impl Drop for TestDb {
 }
 
 #[test]
+fn diagnostics_read_committed_counts_from_the_installed_or_legacy_inventory() {
+    let temp = TestDb::new("diagnostics");
+    assert_eq!(diagnostic_stats(&temp.0).unwrap(), None);
+    assert!(!temp.path().exists());
+    let legacy = SqliteStore::open(&temp.path()).unwrap();
+    assert_eq!(diagnostic_stats(&temp.0).unwrap().unwrap().entries, 0);
+
+    let installed = temp.0.join("inventory");
+    fs::create_dir(&installed).unwrap();
+    let path = installed.join("inventory.sqlite3");
+    let mut store = SqliteStore::open(&path).unwrap();
+    let states = [
+        EntryState::Present,
+        EntryState::Deleted,
+        EntryState::Unreadable,
+        EntryState::Deferred,
+    ];
+    for (id, state) in (1u8..).zip(states) {
+        let mut entry = InvEntry::new(
+            EntryKey {
+                volume_serial: 1,
+                file_id: [id; 16],
+            },
+            format!("private-file-{id}.exe"),
+            UtcTime(0),
+            Discovery::InitialScan,
+        );
+        entry.state = state;
+        store.put(entry).unwrap();
+    }
+    let cursor = JournalCursor {
+        journal_id: 2,
+        next_usn: 5,
+    };
+    store.set_cursor(1, cursor).unwrap();
+    store
+        .set_checkpoint(
+            2,
+            Some(ScanCheckpoint {
+                reconcile: false,
+                next_reference: 3,
+                start: cursor,
+                files_seen: 1,
+            }),
+        )
+        .unwrap();
+    store
+        .remove(&EntryKey {
+            volume_serial: 1,
+            file_id: [1; 16],
+        })
+        .unwrap();
+    let stats = diagnostic_stats(&temp.0).unwrap().unwrap();
+    assert_eq!(
+        stats,
+        InventoryStats {
+            entries: 4,
+            present: 1,
+            deleted: 1,
+            unreadable: 1,
+            deferred: 1,
+            journal_cursors: 1,
+            scans_in_progress: 1
+        }
+    );
+    let platform = crate::admin::bundle_collect::LocalPlatformCollector {
+        data_dir: Some(temp.0.clone()),
+    };
+    let bundle = crate::admin::bundle_collect::PlatformCollector::store_stats(&platform).unwrap();
+    assert_eq!(bundle.inventory_entries, 4);
+    drop(store);
+    drop(legacy);
+    // A damaged current database must not be masked by a healthy legacy one.
+    fs::write(path, b"unreadable inventory").unwrap();
+    assert!(diagnostic_stats(&temp.0).is_err());
+}
+
+#[test]
 fn committed_entries_and_positions_reopen_together() {
     let temp = TestDb::new("commit");
     let path = temp.path();

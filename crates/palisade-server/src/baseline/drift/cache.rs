@@ -79,6 +79,9 @@ struct ReferenceIndex {
     entries: Vec<Entry>,
     /// First reference entry index for each content hash.
     first_by_hash: BTreeMap<Sha256Hex, usize>,
+    /// First reference entry index for each content hash whose missing finding
+    /// passes scope and report filters (used under `MatchBy::Content`).
+    first_missing_by_hash: BTreeMap<Sha256Hex, usize>,
     /// All reference entry indices for each content hash.
     by_hash: BTreeMap<Sha256Hex, Vec<usize>>,
     /// All reference entry indices for each normalised path.
@@ -86,13 +89,22 @@ struct ReferenceIndex {
 }
 
 impl ReferenceIndex {
-    fn new(entries: &[Entry], filter: Filter) -> Self {
+    fn new(entries: &[Entry], filter: Filter, options: &Options) -> Self {
         let owned: Vec<Entry> = entries.to_vec();
         let mut first_by_hash = BTreeMap::new();
+        let mut first_missing_by_hash = BTreeMap::new();
         let mut by_hash: BTreeMap<Sha256Hex, Vec<usize>> = BTreeMap::new();
         let mut by_path: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (idx, e) in owned.iter().enumerate() {
             first_by_hash.entry(e.sha256).or_insert(idx);
+            if !first_missing_by_hash.contains_key(&e.sha256)
+                && filter.keeps(e)
+                && options.filters.accepts_approval(true)
+                && finding(Change::Missing, None, Some(e.clone()), false, options)
+                    .is_some_and(|f| options.filters.keeps(&f))
+            {
+                first_missing_by_hash.insert(e.sha256, idx);
+            }
             by_hash.entry(e.sha256).or_default().push(idx);
             if let Some(p) = &e.path {
                 by_path.entry(p.clone()).or_default().push(idx);
@@ -102,6 +114,7 @@ impl ReferenceIndex {
             filter,
             entries: owned,
             first_by_hash,
+            first_missing_by_hash,
             by_hash,
             by_path,
         }
@@ -119,8 +132,7 @@ struct RawRecord {
 
 #[derive(Clone, Debug, Default)]
 struct BucketState {
-    /// Physical keys contributing to this `(norm_path, sha256)` bucket, kept in
-    /// sorted order so the representative `Entry` is deterministic.
+    /// Physical keys contributing to this report bucket.
     members: BTreeSet<String>,
     /// Count of members with `executed == true`.
     executed_count: usize,
@@ -248,8 +260,9 @@ impl DriftCache {
     /// Builds a cache against `reference_entries` and `filter` with `options`.
     #[must_use]
     pub fn new(reference_entries: &[Entry], filter: Filter, options: Options) -> Self {
+        let reference = ReferenceIndex::new(reference_entries, filter, &options);
         Self {
-            reference: ReferenceIndex::new(reference_entries, filter),
+            reference,
             options,
             devices: BTreeMap::new(),
         }
@@ -630,13 +643,18 @@ impl DriftCache {
         let Some(state) = dev.buckets.get(bkey) else {
             return;
         };
-        let Some(rep_pkey) = state.members.iter().next() else {
+        let mut members = state.members.iter().filter_map(|key| dev.raw.get(key));
+        let Some(first) = members.next() else {
             return;
         };
-        let Some(rep_rec) = dev.raw.get(rep_pkey) else {
-            return;
+        let mut representative = super::CurrentCopy {
+            entry: first.entry.clone(),
+            raw_path: first.file.path.as_deref(),
         };
-        let e = &rep_rec.entry;
+        for member in members {
+            representative.include(&member.entry, member.file.path.as_deref());
+        }
+        let e = &representative.entry;
         let executed = state.executed_count > 0;
         let blocked = state.blocked_count > 0;
 
@@ -711,6 +729,7 @@ impl DriftCache {
         }
 
         if let Some(f) = raw_finding
+            && self.options.filters.accepts_approval(approved)
             && self.options.filters.keeps(&f)
         {
             dev.record_finding_added(&f);
@@ -725,7 +744,7 @@ impl DriftCache {
         }
         let content_only = self.options.match_by == MatchBy::Content;
         if content_only {
-            for &idx in self.reference.first_by_hash.values() {
+            for &idx in self.reference.first_missing_by_hash.values() {
                 self.reconcile_missing_idx(dev, idx);
             }
         } else {
@@ -745,7 +764,7 @@ impl DriftCache {
         let mut candidate_idxs = BTreeSet::new();
         if content_only {
             for h in dirty_hashes {
-                if let Some(&idx) = self.reference.first_by_hash.get(h) {
+                if let Some(&idx) = self.reference.first_missing_by_hash.get(h) {
                     candidate_idxs.insert(idx);
                 }
             }
@@ -773,6 +792,9 @@ impl DriftCache {
         let Some(r) = self.reference.entries.get(idx) else {
             return;
         };
+        if !self.reference.filter.keeps(r) {
+            return;
+        }
         let by_path = self.options.match_by != MatchBy::Content;
         let by_content = self.options.match_by != MatchBy::Location;
         let path_here = r
@@ -787,6 +809,7 @@ impl DriftCache {
         };
         if gone
             && let Some(f) = finding(Change::Missing, None, Some(r.clone()), false, &self.options)
+            && self.options.filters.accepts_approval(true)
             && self.options.filters.keeps(&f)
         {
             dev.record_finding_added(&f);

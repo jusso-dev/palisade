@@ -751,7 +751,18 @@ fn meter_files(
     }
 }
 
-pub(crate) fn file_name_matcher(name: &str, directory: Option<&str>) -> impl Fn(&str) -> bool {
+impl MeterTarget {
+    pub(crate) fn path_matcher(&self) -> Option<impl Fn(&str) -> bool> {
+        match self {
+            Self::FileName { name, directory } => {
+                Some(file_name_matcher(name, directory.as_deref()))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn file_name_matcher(name: &str, directory: Option<&str>) -> impl Fn(&str) -> bool {
     let name = name.to_lowercase();
     let normalize = |path: &str| path.to_lowercase().replace('/', "\\");
     let directory = directory.map(|dir| normalize(dir.trim_end_matches(['\\', '/'])));
@@ -778,12 +789,7 @@ fn observed_peak(
     from: Timestamp,
     until: Timestamp,
 ) -> Option<usize> {
-    let path_filter = match target {
-        MeterTarget::FileName { name, directory } => {
-            Some(file_name_matcher(name, directory.as_deref()))
-        }
-        _ => None,
-    };
+    let path_filter = target.path_matcher();
     let mut endpoints = Vec::new();
     for (start, end) in evidence.lifetimes.intervals() {
         let (left, right) = (from.max(start.at), until.min(end));
@@ -849,13 +855,22 @@ pub(crate) fn meter_for_files(
     let mut r = MeterReport::default();
     let mut users = BTreeSet::new();
     let mut daily: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    let matches_path = target.path_matcher();
     for x in evidence
         .executions
         .iter()
-        .filter(|x| !x.prevented && !x.load && files.contains(&x.sha256))
+        .filter(|x| !x.prevented && !x.load)
     {
         let (first, last, count) = x.observations();
         if from >= until || first >= until || last < from {
+            continue;
+        }
+        if let Some(matches) = &matches_path {
+            if !x.path.as_deref().is_some_and(matches) {
+                continue;
+            }
+            files.insert(x.sha256);
+        } else if !files.contains(&x.sha256) {
             continue;
         }
         if first < from || last >= until {

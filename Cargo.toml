@@ -120,6 +120,8 @@ sha2 = { version = "0.11.0", default-features = false }
 smallvec = { version = "1.16.6", default-features = false, features = ["serde"] }
 socket2 = { version = "0.6.5", default-features = false }
 sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-ring-native-roots", "uuid"] }
+# Disposable lab directories and no-clobber event exports in xtask.
+tempfile = "3.27.0"
 # Certificate validity times for `rcgen` (#224), behind `palisade-proto`'s
 # `issuance` feature. Already in the tree through `rcgen`.
 time = { version = "0.3.55", default-features = false }

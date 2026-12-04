@@ -225,6 +225,46 @@ async fn signed_window(
     Ok((window, published, bundle))
 }
 
+/// Read the last committed group inbox without recomputing policy coverage.
+pub(super) async fn list_inbox(
+    State((svc, tokens)): State<(Arc<EnrolService>, Arc<dyn TokenStore>)>,
+    Path(group): Path<Uuid7>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    use crate::inbox::{
+        Filters,
+        store::{MAX_LIST, PgInbox},
+    };
+
+    let tenant = authorized_tenant(
+        tokens.as_ref(),
+        &headers,
+        group,
+        svc.clock.now(),
+        "inbox",
+        "read",
+    )?;
+    let filters = Filters::parse(query.as_deref())
+        .map_err(|e| Problem::for_status(StatusCode::BAD_REQUEST).with_detail(e))?;
+    let DeviceStore::Postgres(pg) = &svc.store else {
+        return Err(Problem::for_status(StatusCode::SERVICE_UNAVAILABLE));
+    };
+    let items = PgInbox::new(pg.db.clone())
+        .group_items(tenant, group)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| Problem::for_status(StatusCode::NOT_FOUND))?;
+    if items.len() > MAX_LIST {
+        return Err(
+            Problem::for_status(StatusCode::CONFLICT).with_detail(format!(
+                "group inbox exceeds the {MAX_LIST}-item listing limit"
+            )),
+        );
+    }
+    Ok(Json(filters.response(items)))
+}
+
 /// Materialise current rule-based triage using the same snapshot as group readiness.
 pub(super) async fn refresh_inbox(
     State((svc, tokens)): State<(Arc<EnrolService>, Arc<dyn TokenStore>)>,

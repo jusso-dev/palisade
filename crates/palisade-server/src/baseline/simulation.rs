@@ -107,13 +107,10 @@ fn snapshot(index: usize, e: &Entry) -> Option<FactsSnapshot> {
     let object_type = entry_object_type(e)?;
     let mut facts = SnapshotFacts::default();
     facts.values.insert(Field::HashSha256, e.sha256.to_string());
-    if let Some(product) = e
-        .version_product
-        .as_ref()
-        .or(e.product.as_ref())
-        .filter(|s| !s.is_empty())
-    {
-        facts.values.insert(Field::MetaProductName, product.clone());
+    if let Some(product) = e.resource_product() {
+        facts
+            .values
+            .insert(Field::MetaProductName, product.to_owned());
     }
     facts.signers = e.signer.as_ref().map(|publisher| {
         vec![SnapshotSigner {

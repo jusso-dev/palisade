@@ -1205,11 +1205,17 @@ mod tests {
         ] {
             let host = HostId(uuid(seq));
             enrol(&state.store, tenant, group, host);
+            let normalised_path = if seq == 1 {
+                r"C:\Tools\tool.exe"
+            } else {
+                r"C:\Other\tool.exe"
+            };
             let e = event(
                 "exec.decision",
                 0,
                 json!({"event_id":uuid(10+seq), "tenant_id":tenant, "host":{"id":host},
-                    "ts":"2026-11-30T11:30:00.000000Z","file":{"hashes":{"sha256":hash}},
+                    "ts":"2026-11-30T11:30:00.000000Z","file":{"hashes":{"sha256":hash},
+                        "path":r"C:\Other\tool.exe","path_normalised":normalised_path},
                     "aggregate":{"kind":"summary","count":count,"window_secs":300,
                         "first_seen":"2026-11-30T11:29:00.000000Z","last_seen":"2026-11-30T11:30:00.000000Z"}
                 }),
@@ -1278,6 +1284,16 @@ mod tests {
         .await;
         assert_eq!(scoped["executions"], 4);
         assert_eq!(scoped["by_device"], json!({uuid(1).to_string():4}));
+        let (status, named) = json_request(
+            &router,
+            "POST",
+            "/dev/v1/analytics/meter",
+            json!({"target":{"by":"file_name","name":"tool.exe","directory":"c:/Tools"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(named["executions"], 4);
+        assert_eq!(named["by_group"], json!({home.to_string():4}));
 
         let policy = super::super::tests::hygiene_doc();
         let rule = policy.rule_sets[0].rules[0].id;

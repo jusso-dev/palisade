@@ -26,6 +26,7 @@ fn run(ev: &mut Evidence, sha: Sha256Hex, dev: u32, secs: i64, user: &str) {
         user: Some(user.to_owned()),
         blocked: false,
         prevented: false,
+        path: None,
         aggregate: None,
     });
 }
@@ -345,6 +346,8 @@ fn filename_meter_matches_windows_subtrees_across_separator_styles() {
         (2, "C:/Tools/bin/app.exe"),
         (3, r"C:\Tools-old\app.exe"),
         (4, r"C:\Tools\other.exe"),
+        (1, r"C:\Tools-old\app.exe"),
+        (1, r"C:\Tools\other.exe"),
     ] {
         ev.add_event(&crate::apps::fixture::event(
             "exec.decision",
@@ -352,6 +355,12 @@ fn filename_meter_matches_windows_subtrees_across_separator_styles() {
             json!({"file": {"hashes": {"sha256": sha(id)}, "path": path}, "ts": at(1)}),
         ));
     }
+    // Older execution evidence has no recorded decision path. The inventory
+    // sighting for its hash cannot place the launch in either directory.
+    let mut historical = serde_json::to_value(&ev.executions[0]).unwrap();
+    historical.as_object_mut().unwrap().remove("path");
+    ev.executions
+        .push(serde_json::from_value(historical).unwrap());
     for directory in ["c:/TOOLS/", r"C:\Tools"] {
         let report = meter(
             &MeterTarget::FileName {
@@ -366,6 +375,17 @@ fn filename_meter_matches_windows_subtrees_across_separator_styles() {
         assert_eq!(report.files, [sha(1), sha(2)]);
         assert_eq!(report.executions, 2);
     }
+    assert_eq!(
+        meter(
+            &MeterTarget::Hash { sha256: sha(1) },
+            &ev,
+            &[],
+            at(0),
+            now()
+        )
+        .executions,
+        4,
+    );
 }
 
 #[test]

@@ -204,6 +204,51 @@ impl PgInbox {
         Self { db }
     }
 
+    /// A missing or foreign group is distinct from a visible group with no triage rows.
+    pub(crate) async fn group_items(
+        &self,
+        tenant: TenantId,
+        group: Uuid7,
+    ) -> Result<Option<Vec<Item>>, StoreError> {
+        let mut tx = self.db.tenant_snapshot(&scope(tenant)).await?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM palisade.computer_group WHERE tenant_id=$1 AND id=$2)",
+        )
+        .bind(uuid(tenant.0))
+        .bind(uuid(group))
+        .fetch_one(tx.conn())
+        .await?;
+        let items = if exists {
+            Some(Self::items_in(&mut tx, GroupFilter::Is(Some(group)), MAX_LIST + 1).await?)
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(items)
+    }
+
+    async fn items_in(
+        tx: &mut crate::db::TenantTx,
+        group: GroupFilter,
+        limit: usize,
+    ) -> Result<Vec<Item>, StoreError> {
+        let (any, g) = match group {
+            GroupFilter::Any => (true, None),
+            GroupFilter::Is(g) => (false, g.map(uuid)),
+        };
+        let rows: Vec<(serde_json::Value, i64)> = sqlx::query_as(
+            "SELECT item, revision FROM palisade.inbox_item
+             WHERE $1 OR group_id IS NOT DISTINCT FROM $2
+             ORDER BY group_id NULLS FIRST, key LIMIT $3",
+        )
+        .bind(any)
+        .bind(g)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(tx.conn())
+        .await?;
+        rows.into_iter().map(|(v, r)| item_of(v, r)).collect()
+    }
+
     /// Write triage and audit in the same transaction as the inventory projection.
     pub(crate) async fn commit_in(
         tx: &mut crate::db::TenantTx,
@@ -312,23 +357,10 @@ impl InboxStore for PgInbox {
         group: GroupFilter,
     ) -> BoxFuture<'_, Result<Vec<Item>, StoreError>> {
         Box::pin(async move {
-            let (any, g) = match group {
-                GroupFilter::Any => (true, None),
-                GroupFilter::Is(g) => (false, g.map(uuid)),
-            };
             let mut tx = self.db.tenant_tx(&scope(tenant)).await?;
-            let rows: Vec<(serde_json::Value, i64)> = sqlx::query_as(
-                "SELECT item, revision FROM palisade.inbox_item
-                 WHERE $1 OR group_id IS NOT DISTINCT FROM $2
-                 ORDER BY group_id NULLS FIRST, key LIMIT $3",
-            )
-            .bind(any)
-            .bind(g)
-            .bind(i64::try_from(MAX_LIST).unwrap_or(i64::MAX))
-            .fetch_all(tx.conn())
-            .await?;
+            let items = Self::items_in(&mut tx, group, MAX_LIST).await?;
             tx.commit().await?;
-            rows.into_iter().map(|(v, r)| item_of(v, r)).collect()
+            Ok(items)
         })
     }
 

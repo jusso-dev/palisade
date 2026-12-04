@@ -128,6 +128,62 @@ fn duplicate_copies_count_once_and_run_if_any_ran() {
 }
 
 #[test]
+fn current_aliases_merge_location_risk_and_recalculate_after_removal() {
+    let mut safe = file(9, r"C:\Windows\x.exe", FileKind::Exe);
+    safe.fixed_volume = Some(true);
+    safe.user_writable = Some(false);
+    let mut alias = file(9, r"E:\Windows\x.exe", FileKind::Exe);
+    alias.fixed_volume = Some(false);
+    alias.user_writable = Some(true);
+    alias.executed = true;
+    let mut other = alias.clone();
+    other.path = Some(r"D:\Tools\x.exe".into());
+    other.executed = false;
+    for match_by in [MatchBy::ContentAndLocation, MatchBy::Content] {
+        let options = Options {
+            match_by,
+            ..Options::default()
+        };
+        let mut inventory = inv(1, vec![other.clone(), alias.clone(), safe.clone()]);
+        let mut cache = DriftCache::new(&[], Filter::default(), options.clone());
+        cache.seed_device(&inventory);
+        let report = run(&[], &inventory, &options);
+        inventory.files.reverse();
+        assert_eq!(report, run(&[], &inventory, &options));
+        assert_eq!(cache.device_drift(inventory.device).unwrap(), report);
+        let flags = |report: &DeviceDrift| {
+            let finding = report
+                .findings
+                .iter()
+                .find(|f| f.entry().unwrap().path.as_deref() == Some(r"%windir%\x.exe"))
+                .unwrap();
+            let e = finding.entry().unwrap();
+            (e.fixed_volume, e.user_writable, finding.executed)
+        };
+        assert_eq!(flags(&report), (Some(false), Some(true), true));
+        for removed in [&alias, &safe] {
+            let path = removed.path.clone().unwrap();
+            inventory.files.retain(|file| file.path != removed.path);
+            cache
+                .apply_deltas(inventory.device, &[DriftDelta::Removed { path }])
+                .unwrap();
+            let report = run(&[], &inventory, &options);
+            assert_eq!(cache.device_drift(inventory.device).unwrap(), report);
+            if removed == &alias {
+                // The remaining writable D:\Tools copy is a distinct location.
+                assert_eq!(flags(&report), (Some(true), Some(false), false));
+            } else {
+                assert_eq!(report.findings.len(), 1);
+                assert_eq!(
+                    report.findings[0].entry().unwrap(),
+                    &Entry::from_file(&other)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn an_unchanged_device_has_no_drift() {
     let d = run(&entries(&base()), &inv(1, base()), &Options::default());
     assert!(d.findings.is_empty());
@@ -754,6 +810,9 @@ fn views_by_file_and_application_and_csv() {
     // Commas are quoted; nothing starts with a formula character.
     assert!(text.contains(r#""c:\t\=cmd,\x.exe""#));
     assert_eq!(csv_field("=1+1"), "'=1+1");
+    assert_eq!(csv_field("  =1+1"), "'  =1+1");
+    assert_eq!(csv_field("\tvalue"), "'\tvalue");
+    assert_eq!(csv_field("\nvalue"), "\"'\nvalue\"");
     assert_eq!(csv_field("a\"b"), "\"a\"\"b\"");
     assert_eq!(csv_field("plain"), "plain");
 }
@@ -1148,6 +1207,111 @@ fn unverified_baseline_guardrail_g020_applies_tenant_settings() {
     assert_eq!(strict_g20.severity, guard::Severity::Block);
 }
 
+fn allow_executable(
+    field: palisade_policy::model::Field,
+    value: &str,
+) -> palisade_policy::model::Rule {
+    palisade_policy::model::Rule {
+        id: palisade_policy::model::RuleId(uuid(0x3001)),
+        display_id: None,
+        name: "Allow matching executable".to_owned(),
+        description: None,
+        enabled: true,
+        activates_at: None,
+        expires_at: None,
+        on_expire: palisade_policy::model::OnExpire::default(),
+        object_types: vec![palisade_policy::model::ObjectType::Executable],
+        match_: crate::recommend::draft::equals_chunks(field, &[value.to_owned()])
+            .pop()
+            .unwrap(),
+        catch_all: false,
+        attribute: false,
+        action: palisade_policy::model::Action::Allow {},
+        effects: palisade_policy::model::Effects::default(),
+        order: None,
+        priority: None,
+        enforcement_override: palisade_policy::model::EnforcementOverride::default(),
+        scope: None,
+        metadata: palisade_policy::model::RuleMetadata::default(),
+    }
+}
+
+#[test]
+fn drift_policy_path_approval_requires_observed_fixed_volume_and_safe_acl() {
+    let rule = allow_executable(palisade_policy::model::Field::PathFull, r"C:\Tools\app.exe");
+    let policy = crate::recommend::draft::validate(&[rule]).unwrap();
+    let eval = Evaluator::new(&policy).unwrap();
+    let mut app = file(1, r"C:\Tools\app.exe", FileKind::Exe);
+    app.executed = true;
+    for (fixed, writable, approved) in [
+        (Some(true), Some(false), true),
+        (Some(true), Some(true), false),
+        (Some(false), Some(false), false),
+        (None, Some(false), false),
+        (Some(true), None, false),
+    ] {
+        app.fixed_volume = fixed;
+        app.user_writable = writable;
+        let d = compare_with_policy(
+            Reference {
+                entries: &[],
+                filter: &Filter::default(),
+            },
+            &inv(1, vec![app.clone()]),
+            Some(&eval),
+            &Options::default(),
+        );
+        assert_eq!(
+            d.exec_mismatch.is_empty(),
+            approved,
+            "{fixed:?} {writable:?}"
+        );
+    }
+}
+
+#[test]
+fn policy_replay_checks_each_physical_copy_before_template_paths_collapse() {
+    let rule = allow_executable(
+        palisade_policy::model::Field::PathFull,
+        r"C:\Windows\app.exe",
+    );
+    let policy = crate::recommend::draft::validate(&[rule]).unwrap();
+    let eval = Evaluator::new(&policy).unwrap();
+    let mut allowed = file(1, r"C:\Windows\app.exe", FileKind::Exe);
+    allowed.fixed_volume = Some(true);
+    allowed.user_writable = Some(false);
+    allowed.blocked = true;
+    let mut denied = allowed.clone();
+    denied.path = Some(r"D:\Windows\app.exe".into());
+    denied.blocked = false;
+    denied.executed = true;
+    let inventory = inv(1, vec![allowed, denied]);
+    let reference = entries(&inventory.files[..1]);
+    for approved in [true, false] {
+        let options = Options {
+            match_by: MatchBy::Content,
+            filters: Filters {
+                approved_state: Some(approved),
+                ..Filters::default()
+            },
+            ..Options::default()
+        };
+        let d = compare_with_policy(
+            Reference {
+                entries: &reference,
+                filter: &Filter::default(),
+            },
+            &inventory,
+            Some(&eval),
+            &options,
+        );
+        assert!(d.findings.is_empty());
+        assert_eq!(d.exec_mismatch.len(), 1);
+        assert_eq!(d.exec_mismatch[0].approved, approved);
+        assert_eq!(d.exec_mismatch[0].executed, !approved);
+    }
+}
+
 #[test]
 fn exec_mismatch_detects_unapproved_executions_and_blocked_approvals() {
     let reference = entries(&base());
@@ -1183,41 +1347,22 @@ fn exec_mismatch_detects_unapproved_executions_and_blocked_approvals() {
     assert!(d.exec_mismatch[1].approved);
 
     // Policy-backed comparison: a policy that only allows sha(99) flips both verdicts.
-    let allow_rule = palisade_policy::model::Rule {
-        id: palisade_policy::model::RuleId(uuid(0x3001)),
-        display_id: None,
-        name: "Allow rogue".to_owned(),
-        description: None,
-        enabled: true,
-        activates_at: None,
-        expires_at: None,
-        on_expire: palisade_policy::model::OnExpire::default(),
-        object_types: vec![palisade_policy::model::ObjectType::Executable],
-        match_: crate::recommend::draft::equals_chunks(
-            palisade_policy::model::Field::HashSha256,
-            &[sha(99).to_string()],
-        )
-        .pop()
-        .unwrap(),
-        catch_all: false,
-        attribute: false,
-        action: palisade_policy::model::Action::Allow {},
-        effects: palisade_policy::model::Effects::default(),
-        order: None,
-        priority: None,
-        enforcement_override: palisade_policy::model::EnforcementOverride::default(),
-        scope: None,
-        metadata: palisade_policy::model::RuleMetadata::default(),
-    };
+    let allow_rule = allow_executable(
+        palisade_policy::model::Field::HashSha256,
+        &sha(99).to_string(),
+    );
     let validated = crate::recommend::draft::validate(&[allow_rule]).unwrap();
     let evaluator = palisade_policy::evaluate::Evaluator::new(&validated).unwrap();
     let f = Filter::default();
+    // One missing baseline entry is also denied by this policy.
+    files.retain(|file| file.sha256 != sha(3));
+    let device_inventory = inv(1, files);
     let dp = compare_with_policy(
         Reference {
             entries: &reference,
             filter: &f,
         },
-        &inv(1, files),
+        &device_inventory,
         Some(&evaluator),
         &Options::default(),
     );
@@ -1228,6 +1373,56 @@ fn exec_mismatch_detects_unapproved_executions_and_blocked_approvals() {
         ExecMismatchKind::ExecutedNotApproved
     );
     assert_eq!(dp.exec_mismatch[0].entry.sha256, sha(1));
+    for approved in [false, true] {
+        let options = Options {
+            filters: Filters {
+                approved_state: Some(approved),
+                ..Filters::default()
+            },
+            ..Options::default()
+        };
+        let filtered = compare_with_policy(
+            Reference {
+                entries: &reference,
+                filter: &f,
+            },
+            &device_inventory,
+            Some(&evaluator),
+            &options,
+        );
+        if approved {
+            assert_eq!(changes(&filtered), [(Change::Added, sha(99))]);
+            assert!(filtered.exec_mismatch.is_empty());
+        } else {
+            assert_eq!(filtered.missing, 1);
+            assert_eq!(filtered.added, 1);
+            assert_eq!(filtered.exec_mismatch, dp.exec_mismatch);
+        }
+    }
+}
+
+#[test]
+fn baseline_replay_preserves_script_language_and_version_resource_product() {
+    let mut script = signed(file(1, r"C:\Tools\run", FileKind::Script), "Publisher");
+    script.facts.script_kind = Some("power_shell".into());
+    let mut exe = signed(file(2, r"C:\Tools\tool.exe", FileKind::Exe), "Publisher");
+    exe.facts.signer_product = Some("Signed suite".into());
+    exe.facts.product_name = Some("Installed product".into());
+    let mut signer_only = signed(file(3, r"C:\Tools\other.exe", FileKind::Exe), "Publisher");
+    signer_only.facts.product_name = None;
+    let b = baseline(0x10, 1, &[script, exe, signer_only]);
+    let replayed = as_inventory(&b);
+    assert_eq!(entries(&replayed.files), b.entries);
+    let (evidence, _) = source::evidence(&b);
+    assert_eq!(
+        evidence.files[&sha(2)].product_name.as_deref(),
+        Some("Installed product")
+    );
+    assert_eq!(
+        evidence.files[&sha(2)].signer_product.as_deref(),
+        Some("Signed suite")
+    );
+    assert_eq!(evidence.files[&sha(3)].product_name, None);
 }
 
 #[test]
@@ -1265,6 +1460,20 @@ fn incremental_drift_cache_matches_full_recomputation_across_all_modes() {
     };
 
     let configs = [
+        Options {
+            filters: Filters {
+                approved_state: Some(true),
+                ..Filters::default()
+            },
+            ..Options::default()
+        },
+        Options {
+            filters: Filters {
+                approved_state: Some(false),
+                ..Filters::default()
+            },
+            ..Options::default()
+        },
         Options {
             match_by: MatchBy::ContentAndLocation,
             ..Options::default()
@@ -1402,4 +1611,65 @@ fn arch_checked_drift_and_implicit_baseline_capture() {
     assert_eq!(implicit.arch.as_deref(), Some("amd64"));
     assert!(implicit.tags.contains(&"implicit".to_owned()));
     assert_eq!(implicit.entries.len(), base().len());
+}
+
+#[test]
+fn content_only_missing_applies_filters_before_deduplicating_hash() {
+    let filter = Filter::default();
+    let ref_files = vec![
+        file(77, r"C:\Windows\a.exe", FileKind::Exe),
+        file(77, r"D:\Tools\a.exe", FileKind::Exe),
+        file(77, r"D:\Tools\b.exe", FileKind::Exe),
+    ];
+    let b = baseline(0x20, 1, &ref_files);
+    let ref_view = Reference {
+        entries: &b.entries,
+        filter: &filter,
+    };
+    let options = Options {
+        match_by: MatchBy::Content,
+        filters: Filters {
+            path_prefixes: vec![r"D:\Tools".to_owned()],
+            ..Filters::default()
+        },
+        ..Options::default()
+    };
+    let empty_inv = inv(1, vec![]);
+    let expected = compare(ref_view, &empty_inv, &options);
+    assert_eq!(expected.missing, 1);
+    assert_eq!(expected.findings.len(), 1);
+    assert_eq!(expected.findings[0].change, Change::Missing);
+    assert_eq!(
+        expected.findings[0]
+            .reference
+            .as_ref()
+            .and_then(|e| e.path.as_deref()),
+        Some(r"d:\tools\a.exe")
+    );
+
+    let mut cache = DriftCache::new(&b.entries, filter, options.clone());
+    cache.seed_device(&empty_inv);
+    assert_eq!(cache.device_drift(device(1)).unwrap(), expected);
+
+    // Adding the content hash clears the missing finding; removing it restores it.
+    cache
+        .apply_deltas(
+            device(1),
+            &[DriftDelta::present(file(
+                77,
+                r"E:\Apps\a.exe",
+                FileKind::Exe,
+            ))],
+        )
+        .unwrap();
+    assert_eq!(cache.device_drift(device(1)).unwrap().missing, 0);
+    cache
+        .apply_deltas(
+            device(1),
+            &[DriftDelta::Removed {
+                path: r"E:\Apps\a.exe".to_owned(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(cache.device_drift(device(1)).unwrap(), expected);
 }

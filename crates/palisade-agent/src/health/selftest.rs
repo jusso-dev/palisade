@@ -486,8 +486,13 @@ impl SelftestProbe for LocalSelftestProbe {
         let Some(dir) = &self.data_dir else {
             return CheckOutcome::warn("no local data directory configured");
         };
-        let inv_db = dir.join("inventory.sqlite3");
-        if inv_db.exists() {
+        let inv_db = match crate::inventory::store::sqlite::diagnostic_path(dir) {
+            Ok(path) => path,
+            Err(e) => {
+                return CheckOutcome::fail(format!("cannot inspect inventory store: {}", e.kind()));
+            }
+        };
+        if let Some(inv_db) = inv_db {
             match rusqlite::Connection::open_with_flags(
                 &inv_db,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -500,20 +505,18 @@ impl SelftestProbe for LocalSelftestProbe {
                         Ok(res) if res.eq_ignore_ascii_case("ok") => {
                             return CheckOutcome::ok("inventory store quick_check ok");
                         }
-                        Ok(other) => {
-                            return CheckOutcome::fail(format!(
-                                "inventory store integrity error: {other}"
-                            ));
+                        Ok(_) => {
+                            return CheckOutcome::fail(
+                                "inventory store quick_check reported damage",
+                            );
                         }
-                        Err(e) => {
-                            return CheckOutcome::fail(format!(
-                                "inventory store integrity query failed: {e}"
-                            ));
+                        Err(_) => {
+                            return CheckOutcome::fail("inventory store integrity query failed");
                         }
                     }
                 }
-                Err(e) => {
-                    return CheckOutcome::fail(format!("cannot open inventory store: {e}"));
+                Err(_) => {
+                    return CheckOutcome::fail("cannot open inventory store for integrity check");
                 }
             }
         }
@@ -721,8 +724,14 @@ mod tests {
         assert_eq!(by_name("store_integrity"), CheckStatus::Ok);
         assert_eq!(by_name("server_reachability"), CheckStatus::Ok);
 
-        // Corrupt SQLite database fails store_integrity cleanly.
-        std::fs::write(&db_path, b"not a sqlite database").unwrap();
+        // The installed store takes priority over an accessible legacy store.
+        let installed = dir.0.join("inventory");
+        std::fs::create_dir(&installed).unwrap();
+        std::fs::write(
+            installed.join("inventory.sqlite3"),
+            b"not a sqlite database",
+        )
+        .unwrap();
         assert_eq!(probe.store_integrity().status, CheckStatus::Fail);
     }
 

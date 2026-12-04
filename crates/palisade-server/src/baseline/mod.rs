@@ -184,6 +184,29 @@ impl InventoryFile {
 }
 
 impl Entry {
+    /// The PE version-resource ProductName used by the policy evaluator.
+    fn resource_product(&self) -> Option<&str> {
+        self.version_product
+            .as_deref()
+            .or(self.product.as_deref())
+            .filter(|p| !p.is_empty())
+    }
+
+    // Template paths can alias physical copies. Claim a safe location only
+    // when every copy attests it. A single observed risk survives aggregation.
+    fn merge_location(&mut self, other: &Self) {
+        self.fixed_volume = match (self.fixed_volume, other.fixed_volume) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        };
+        self.user_writable = match (self.user_writable, other.user_writable) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        };
+    }
+
     /// The entry for one inventory file.
     #[must_use]
     pub fn from_file(f: &InventoryFile) -> Self {
@@ -734,6 +757,22 @@ pub fn digest(entries: &[Entry]) -> Sha256Hex {
     Sha256Hex::from_bytes(h.finalize().into())
 }
 
+// A device used directly as a reference has the same entries as its capture.
+fn reference_entries(inventory: &Inventory, filter: &Filter) -> Vec<Entry> {
+    let mut by: BTreeMap<(Option<String>, Sha256Hex), Entry> = BTreeMap::new();
+    for e in inventory
+        .files
+        .iter()
+        .map(Entry::from_file)
+        .filter(|e| filter.keeps(e))
+    {
+        by.entry((e.path.clone(), e.sha256))
+            .and_modify(|prior| prior.merge_location(&e))
+            .or_insert(e);
+    }
+    by.into_values().collect()
+}
+
 /// Builds a baseline from `inventory`: each file through the filter, one
 /// entry per hash and path, sorted.
 ///
@@ -760,13 +799,7 @@ pub fn capture(c: &Capture<'_>, inventory: &Inventory) -> Result<Baseline, Basel
     if inventory.files.len() > MAX_ENTRIES {
         return Err(BaselineError::TooLarge(inventory.files.len()));
     }
-    let mut by: BTreeMap<(Option<String>, Sha256Hex), Entry> = BTreeMap::new();
-    for e in inventory.files.iter().map(Entry::from_file) {
-        if c.filter.keeps(&e) {
-            by.entry((e.path.clone(), e.sha256)).or_insert(e);
-        }
-    }
-    let entries: Vec<Entry> = by.into_values().collect();
+    let entries = reference_entries(inventory, c.filter);
     if entries.is_empty() {
         return Err(BaselineError::Empty);
     }
@@ -891,9 +924,9 @@ pub fn device_inventory(
 ) -> Inventory {
     // The identity facts, once per hash.
     let mut known: BTreeMap<Sha256Hex, InventoryFile> = BTreeMap::new();
-    // One record per hash and location (the normalised path).
+    // Keep physical paths distinct until capture applies cross-device variables.
     let mut files: BTreeMap<(Sha256Hex, Option<String>), InventoryFile> = BTreeMap::new();
-    let mut add = |sha: Sha256Hex, path: Option<String>, writable: Option<bool>| {
+    let mut add = |sha: Sha256Hex, path: Option<String>, writable, fixed| {
         let base = known.entry(sha).or_insert_with(|| {
             let mut f = InventoryFile::new(sha);
             if let Some(c) = identity(&sha) {
@@ -905,15 +938,22 @@ pub fn device_inventory(
             f.facts.sha256 = Some(sha);
             f
         });
-        let key = (sha, path.as_deref().map(normalise_path));
+        let key = (
+            sha,
+            path.as_deref()
+                .map(crate::enrol::inventory::device_path_key),
+        );
         let f = files.entry(key).or_insert_with(|| InventoryFile {
             path,
             ..base.clone()
         });
-        // The same location seen again: what it says about writability
-        // fills a gap, never another location's.
-        if f.user_writable.is_none() {
+        // At one physical location, known evidence fills a gap. Retain the
+        // observed risk if sources disagree about that location.
+        if f.user_writable.is_none() || writable == Some(true) {
             f.user_writable = writable;
+        }
+        if f.fixed_volume.is_none() || fixed == Some(false) {
+            f.fixed_volume = fixed;
         }
     };
     for (sha, o) in observed {
@@ -921,16 +961,17 @@ pub fn device_inventory(
             *sha,
             o.path.as_ref().map(|p| p.as_str().to_owned()),
             o.user_writable,
+            None,
         );
     }
     for (sha, list) in &evidence.sightings {
         for s in list.iter().filter(|s| s.device == device) {
-            add(*sha, s.path.clone(), s.user_writable);
+            add(*sha, s.path.clone(), s.user_writable, s.fixed_volume);
         }
     }
     let mine = || evidence.executions.iter().filter(|x| x.device == device);
     for x in mine() {
-        add(x.sha256, None, None);
+        add(x.sha256, None, None, None);
     }
     let ran: BTreeSet<Sha256Hex> = mine().filter(|x| !x.prevented).map(|x| x.sha256).collect();
     let blocked: BTreeSet<Sha256Hex> = mine().filter(|x| x.blocked).map(|x| x.sha256).collect();

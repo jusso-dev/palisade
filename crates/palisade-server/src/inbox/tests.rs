@@ -521,6 +521,7 @@ fn signals_from_propagation_lookback_and_masquerade_raise_the_kind_and_score() {
         user: None,
         blocked: true,
         prevented: false,
+        path: None,
         aggregate: None,
     });
     let a = apps(&ev);
@@ -875,6 +876,7 @@ fn snoozes_and_ignores_end_and_ignores_reopen_on_change() {
             user: None,
             blocked: false,
             prevented: false,
+            path: None,
             aggregate: None,
         });
     }

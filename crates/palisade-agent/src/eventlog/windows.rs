@@ -168,6 +168,23 @@ impl Collection {
         let sub = Subscription::start(channel, saved.as_deref(), history, callback)?;
         Ok(Active { state, _sub: sub })
     }
+
+    fn apply_settings(&mut self, settings: crate::config::EventLogConfig) {
+        self.config.backfill_days = settings.backfill_days;
+        if self.config.powershell_operational == settings.powershell_operational {
+            return;
+        }
+        self.config.powershell_operational = settings.powershell_operational;
+        if !settings.powershell_operational {
+            // Stop callbacks even if enumeration fails. An operator opt-out
+            // does not count as a channel interruption.
+            self.active.retain(|name, _| {
+                super::spec_for(name).is_none_or(|spec| spec.source != super::Source::PowerShell)
+            });
+        }
+        self.next_scan = Instant::now();
+    }
+
     fn refresh(&mut self) -> io::Result<Option<String>> {
         let now = Instant::now();
         if now < self.next_scan {
@@ -245,7 +262,7 @@ impl Collection {
 /// Used only with a successfully opened disk spool. Initialization and replay
 /// take place on the sole spool writer before any upload or unrelated append.
 pub(crate) struct Runtime {
-    config: crate::config::EventLogConfig,
+    config: tokio::sync::watch::Receiver<crate::config::LoadedConfig>,
     path: PathBuf,
     uploader: Arc<dyn Uploader>,
     intake: Intake,
@@ -256,7 +273,7 @@ pub(crate) struct Runtime {
 impl Runtime {
     pub(crate) fn new(
         path: PathBuf,
-        config: crate::config::EventLogConfig,
+        config: tokio::sync::watch::Receiver<crate::config::LoadedConfig>,
         uploader: Arc<dyn Uploader>,
         intake: Intake,
     ) -> Self {
@@ -289,10 +306,13 @@ impl Runtime {
         if Instant::now() < self.next {
             return Ok(self.status.clone());
         }
-        if self.inner.is_none() {
+        let settings = self.config.borrow().config.eventlog;
+        if let Some(collection) = &mut self.inner {
+            collection.apply_settings(settings);
+        } else {
             self.inner = Some(Collection::new(
                 &self.path,
-                self.config,
+                settings,
                 Arc::clone(&self.uploader),
             )?);
         }
@@ -401,6 +421,37 @@ mod tests {
             &missing,
             &io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.cast_signed())
         ));
+
+        // Exercise teardown with real callback handles even on images without a
+        // PowerShell channel. Only the registry key identifies the subscription
+        // to the collection during opt-out.
+        let mut reloaded = crate::config::EventLogConfig {
+            backfill_days: 3,
+            powershell_operational: true,
+            ..Default::default()
+        };
+        collection.apply_settings(reloaded);
+        assert_eq!(collection.config.backfill_days, 3);
+        reloaded.backfill_days = 0;
+        collection.apply_settings(reloaded);
+        assert_eq!(collection.config.backfill_days, 0);
+        let powershell = collection.subscribe("System").unwrap();
+        let gate = Arc::clone(&powershell.state);
+        collection
+            .active
+            .insert("PowerShellCore/Operational".into(), powershell);
+        reloaded.powershell_operational = false;
+        collection.apply_settings(reloaded);
+        assert!(lock(&gate).closed);
+        assert!(!collection.active.contains_key("PowerShellCore/Operational"));
+        assert!(
+            !collection
+                .db
+                .losses()
+                .unwrap()
+                .iter()
+                .any(|(reason, _)| reason == "native subscription interruptions")
+        );
 
         // Use the built-in System log so the interruption test also runs on
         // a minimal image without either of the two policy providers.

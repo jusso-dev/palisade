@@ -163,6 +163,46 @@ fn grouped_checkpoints_keep_hashed_paths_and_accounts_distinct() {
 }
 
 #[test]
+fn summary_separates_normalised_paths_while_first_seen_counts_by_hash() {
+    for (allowed, expected_tuples) in [(AllowedMode::Summary, 2), (AllowedMode::FirstSeen, 1)] {
+        let mut agg = Aggregator::new(AggregateSettings {
+            allowed,
+            ..AggregateSettings::default()
+        });
+        let mut sent = Vec::new();
+        for (sec, directory) in [(0, "Tools"), (1, "Other"), (2, "Tools")] {
+            let mut event = exec(Outcome::Allowed, sec, "tool.exe");
+            let file = event.file.as_mut().unwrap();
+            file.hashes.sha256 = Some(palisade_proto::events::Sha256Hex::from_bytes([1; 32]));
+            file.path_normalised = Some(format!(r"C:\{directory}\tool.exe").parse().unwrap());
+            if let Disposition::Forward(first) = agg.offer(event, false) {
+                sent.push(*first);
+            }
+        }
+        assert_eq!(agg.open_tuples(), expected_tuples);
+        sent.extend(agg.flush_all());
+        assert_eq!(count(&sent), 3);
+        if allowed == AllowedMode::Summary {
+            let counts: std::collections::BTreeMap<_, _> = sent
+                .iter()
+                .map(|event| {
+                    let path = event
+                        .file
+                        .as_ref()
+                        .unwrap()
+                        .path_normalised
+                        .as_ref()
+                        .unwrap();
+                    (path.as_str(), event.aggregate.as_ref().unwrap().count.get())
+                })
+                .collect();
+            assert_eq!(counts[r"C:\Tools\tool.exe"], 2);
+            assert_eq!(counts[r"C:\Other\tool.exe"], 1);
+        }
+    }
+}
+
+#[test]
 fn daily_summaries_keep_late_arrivals_on_their_observed_day() {
     let mut agg = Aggregator::new(AggregateSettings::default());
     let midnight = 1_700_006_400_000_000;

@@ -1,0 +1,3 @@
+Timestamp,DeviceName,ActionType,FileName,FolderPath,SHA256
+2026-01-15T09:00:00Z,lab-workstation,AppControlCodeIntegrityPolicyAudited,tool.exe,C:\Program Files\Example,a22e0bf46ea69845e31d4a72dcf0135d71147fab836ea5d1af90ba50d501ae56
+2026-01-15T09:01:00Z,lab-workstation,AppControlCodeIntegrityPolicyBlocked,setup.exe,C:\Users\alice\Downloads,e99de49c34c554b92bca44c2edb8798ac01c0da9ba83d12e82ccc9779c9067b0

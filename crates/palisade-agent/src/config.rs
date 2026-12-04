@@ -264,6 +264,8 @@ pub struct EventLogConfig {
     /// channel (`*-Windows-CodeIntegrity/Verbose`). Original state is recorded
     /// so uninstall or policy disable restores it (#58).
     pub ci_verbose: bool,
+    /// Subscribe to installed PowerShell operational logs, which can contain script text.
+    pub powershell_operational: bool,
     /// Minimum maximum-size (in MiB) enforced on Code Integrity channels to
     /// prevent wrap-around loss; 0 disables automatic channel resizing (#58).
     pub ci_channel_min_size_mb: u32,
@@ -273,6 +275,7 @@ impl Default for EventLogConfig {
         Self {
             backfill_days: 7,
             ci_verbose: false,
+            powershell_operational: false,
             ci_channel_min_size_mb: DEFAULT_CI_CHANNEL_MIN_SIZE_MB,
         }
     }
@@ -412,6 +415,8 @@ pub struct EventLogLayer {
     pub backfill_days: Option<u16>,
     /// Whether to enable the Code Integrity Verbose channel (#58).
     pub ci_verbose: Option<bool>,
+    /// Whether to collect records from installed PowerShell operational logs.
+    pub powershell_operational: Option<bool>,
     /// Minimum Code Integrity channel max size in MiB (#58).
     pub ci_channel_min_size_mb: Option<u32>,
 }
@@ -497,6 +502,10 @@ impl ConfigLayer {
             if let Some(verbose) = eventlog.ci_verbose {
                 config.eventlog.ci_verbose = verbose;
                 set("eventlog.ci_verbose");
+            }
+            if let Some(enabled) = eventlog.powershell_operational {
+                config.eventlog.powershell_operational = enabled;
+                set("eventlog.powershell_operational");
             }
             if let Some(min_mb) = eventlog.ci_channel_min_size_mb {
                 config.eventlog.ci_channel_min_size_mb = min_mb;

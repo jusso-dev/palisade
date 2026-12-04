@@ -263,7 +263,7 @@ pub struct Outcome {
     pub rejected_total: u64,
     /// Records that contribute no item, including unrelated events, orphan or duplicate signature companions, other tables and `removed` results.
     pub skipped: u64,
-    /// [`Limits::max_items`] stopped the read: later rows were not read.
+    /// The import stopped early, leaving input unread or items beyond the limit.
     pub truncated: bool,
 }
 

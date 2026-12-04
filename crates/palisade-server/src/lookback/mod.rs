@@ -302,8 +302,8 @@ pub struct Report {
     pub by_class: BTreeMap<String, Totals>,
     /// Events whose facts could not be read, not counted above.
     pub unreplayable: u64,
-    /// Events recorded under the same policy revision whose replayed
-    /// outcome differs from the recorded one.
+    /// Events whose recorded and replayed outcomes differ for the same revision.
+    /// A recorded policy ID, when present, must also match.
     pub replay_mismatches: u64,
     /// The items with the most would-blocks, then blocks.
     pub top_items: Vec<Item>,
@@ -507,7 +507,7 @@ fn analyse_pages<B: AsRef<[Event]>>(
         let page = page?;
         scratch.begin_page()?;
         let mut snapshots = Vec::new();
-        let mut revisions = Vec::new();
+        let mut same_revision = Vec::new();
         for e in page.as_ref() {
             let t = replay::event_secs(e);
             if t < from || t >= until || !req.devices.contains(&e.host.id) {
@@ -517,13 +517,15 @@ fn analyse_pages<B: AsRef<[Event]>>(
                 && let Some(s) = replay::snapshot(e)
             {
                 snapshots.push(s);
-                revisions.push(e.policy.as_ref().and_then(|p| p.version));
+                same_revision.push(e.policy.as_ref().is_some_and(|p| {
+                    p.version == Some(doc.revision) && p.id.is_none_or(|id| id == doc.id)
+                }));
             }
         }
         let decisions = sim
             .replay_batch(&snapshots, candidate_sim.as_ref())
             .map_err(|e| AnalysisError::Policy(e.to_string()))?;
-        for ((s, revision), result) in snapshots.iter().zip(revisions).zip(decisions) {
+        for ((s, same_revision), result) in snapshots.iter().zip(same_revision).zip(decisions) {
             let Ok(result) = result else {
                 unreplayable += 1;
                 continue;
@@ -568,7 +570,7 @@ fn analyse_pages<B: AsRef<[Event]>>(
             day.allowed_by_rule += u64::from(by_rule);
             dev.allowed_by_rule += u64::from(by_rule);
             allowed_by_rule += u64::from(by_rule);
-            if revision == Some(doc.revision)
+            if same_revision
                 && let Some(r) = s.recorded
                 && r.outcome != SimOutcome::of(d.as_ref())
             {

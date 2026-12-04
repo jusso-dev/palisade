@@ -870,6 +870,7 @@ fn incremental_regrouping_matches_full_and_reuses_unaffected_components() {
                 user: Some("S-1-5-21-1-1001".into()),
                 blocked: false,
                 prevented: false,
+                path: None,
                 aggregate: None,
             });
             ev_c.executions.push(crate::apps::evidence::Execution {
@@ -881,6 +882,7 @@ fn incremental_regrouping_matches_full_and_reuses_unaffected_components() {
                 user: None,
                 blocked: false,
                 prevented: false,
+                path: None,
                 aggregate: None,
             });
         }

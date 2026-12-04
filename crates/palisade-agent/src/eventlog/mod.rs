@@ -52,6 +52,9 @@ fn capture_channels_for<'a>(
     let mut issues = Vec::new();
     for spec in CHANNEL_SUFFIXES.iter().filter(|s| {
         s.source == Source::RuleCollection
+            || (config.powershell_operational
+                && s.source == Source::PowerShell
+                && s.suffix.ends_with("/Operational"))
             || (s.source == Source::CodeIntegrity && (!s.optional || config.ci_verbose))
     }) {
         let mut matches = names.iter().filter(|n| spec_for(n) == Some(spec));
@@ -76,6 +79,21 @@ fn capture_channels(names: &[String]) -> (Vec<&str>, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn powershell_operational_capture_requires_opt_in() {
+        let installed = [
+            "X-Windows-PowerShell/Operational".to_string(),
+            "PowerShellCore/Operational".to_string(),
+            "PowerShellCore/Analytic".to_string(),
+        ];
+        assert!(super::capture_channels(&installed).0.is_empty());
+        let config =
+            crate::config::AgentConfig::from_toml("[eventlog]\npowershell_operational=true")
+                .unwrap();
+        let (active, _) = super::capture_channels_for(&installed, &config.eventlog);
+        assert_eq!(active, [&installed[0], &installed[1]]);
+    }
+
     #[test]
     fn startup_accepts_installed_server_channels_and_reports_missing_required_ones() {
         let names = vec![

@@ -474,7 +474,7 @@ fn with_events(
     .with_server_time(server_time_rx)
     .with_time_sync(Arc::new(crate::platform::OsTimeSync));
     #[cfg(windows)]
-    let events = events.with_native_channels(monitor_os, loaded.config.eventlog);
+    let events = events.with_native_channels(monitor_os, config.subscribe());
     let events = Arc::new(events);
     // Not enrolled until #62: the first-install policy, and every bundle
     // refused. Enrolment supplies the target, store and record key.

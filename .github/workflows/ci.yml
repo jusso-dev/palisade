@@ -574,6 +574,7 @@ jobs:
       - run: python3 -I -B .github/scripts/test_offline_capture.py
       - run: python3 -I -B .github/scripts/test_audit_enforce_parity.py
       - run: python3 -I -B .github/scripts/test_installed_update.py
+      - run: python3 -I -B -m unittest discover -s scripts
       # ADR format, numbering, supersession links and index (docs/adr/PROCESS.md).
       - run: cargo xtask adr lint
 

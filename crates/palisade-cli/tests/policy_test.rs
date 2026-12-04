@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use palisade_policy::bundle::compile::{Compiled, Source, compile};
@@ -16,6 +16,45 @@ use serde_json::{Value, json};
 const ALLOWED: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const UNKNOWN: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const DENIED: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+#[test]
+fn validate_reports_located_findings_and_scriptable_exit_codes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (file, status, code) in [
+        ("../../docs/examples/policies/minimal.yaml", 0, None),
+        (
+            "../palisade-policy/tests/fixtures/valid/workstation-baseline.json",
+            0,
+            None,
+        ),
+        (
+            "../palisade-policy/tests/fixtures/yaml/rejected/future-major.yaml",
+            8,
+            Some("unsupported_schema_version"),
+        ),
+        (
+            "../palisade-policy/tests/fixtures/yaml/invalid/unknown-rule-set.yaml",
+            8,
+            Some("unknown_rule_set"),
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pal"))
+            .args(["policy", "validate", "--json"])
+            .arg(root.join(file))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{file}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["valid"], status == 0);
+        if let Some(code) = code {
+            let findings = report["findings"].as_array().unwrap();
+            assert!(findings.iter().any(|f| f["code"] == code
+                && f["severity"] == "error"
+                && f["line"].as_u64().unwrap_or(0) > 0
+                && f["pointer"].is_string()));
+        }
+    }
+}
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("pal-policy-test-{label}-{}", std::process::id()));

@@ -444,6 +444,7 @@ fn reproducible_reference_baseline_script_is_deterministic_and_verifies() {
     fs::create_dir_all(&tmp_dir).unwrap();
     let image_root = tmp_dir.join("image-root");
     fs::create_dir_all(image_root.join("Windows/System32/drivers")).unwrap();
+    fs::create_dir_all(image_root.join("Windows/SysWOW64")).unwrap();
     fs::create_dir_all(image_root.join("Windows/Temp")).unwrap();
     fs::create_dir_all(image_root.join("Program Files/Acme")).unwrap();
     fs::create_dir_all(image_root.join("Users/alice")).unwrap();
@@ -457,6 +458,11 @@ fn reproducible_reference_baseline_script_is_deterministic_and_verifies() {
     fs::write(
         image_root.join("Windows/System32/kernel32.dll"),
         b"synthetic-kernel32-payload-v1\n",
+    )
+    .unwrap();
+    fs::copy(
+        image_root.join("Windows/System32/kernel32.dll"),
+        image_root.join("Windows/SysWOW64/kernel32.dll"),
     )
     .unwrap();
     fs::write(
@@ -500,9 +506,11 @@ fn reproducible_reference_baseline_script_is_deterministic_and_verifies() {
             "Windows/System32/kernel32.dll": {
                 "signer": "OS Vendor Corp",
                 "product": "Core Operating System",
-                "version": "10.0.26100.1",
-                "fixed_volume": true,
-                "user_writable": false
+                "version": "10.0.26100.1"
+            },
+            "Windows/SysWOW64/kernel32.dll": {
+                "fixed_volume": false,
+                "user_writable": true
             }
         })
         .to_string(),
@@ -586,7 +594,7 @@ fn reproducible_reference_baseline_script_is_deterministic_and_verifies() {
     assert_eq!(verified.arch.as_deref(), Some("x64"));
     assert_eq!(verified.tags, vec!["community", "reference"]);
     assert_eq!(verified.digest, digest(&verified.entries));
-    // 5 kept files (Users/alice and Windows/Temp excluded).
+    // Two excluded trees and one pair of identical copies under %system32%.
     assert_eq!(verified.entries.len(), 5);
     let paths: Vec<&str> = verified
         .entries
@@ -610,6 +618,13 @@ fn reproducible_reference_baseline_script_is_deterministic_and_verifies() {
         .unwrap();
     assert_eq!(cmd.signer.as_deref(), Some("OS Vendor Corp"));
     assert_eq!(cmd.product.as_deref(), Some("Core Operating System"));
+    let dll = verified
+        .entries
+        .iter()
+        .find(|e| e.path.as_deref() == Some(r"%system32%\kernel32.dll"))
+        .unwrap();
+    assert_eq!(dll.fixed_volume, Some(false));
+    assert_eq!(dll.user_writable, Some(true));
     let script_entry = verified
         .entries
         .iter()
@@ -741,6 +756,7 @@ async fn incremental_drift_cache_matches_inventory_batch_recomputation() {
             user: None,
             blocked: false,
             prevented: false,
+            path: None,
             aggregate: None,
         });
     let snap_after = inv_store.snapshot(tenant, device).unwrap();

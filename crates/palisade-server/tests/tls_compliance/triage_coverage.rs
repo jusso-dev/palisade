@@ -78,6 +78,8 @@ async fn group_triage_coverage_reaches_four_decided_subjects_in_saved_readiness(
         .unwrap();
 
     let writer = token(&stack, tenant, format!("inbox:group_write:{group}"));
+    let reader = token(&stack, tenant, format!("inbox:group_read:{group}"));
+    let tenant_reader = token(&stack, tenant, "inbox:tenant_read".into());
     let recorder = token(&stack, tenant, format!("readiness:group_write:{group}"));
     let foreign_writer = token(&stack, foreign, "inbox:tenant_write".into());
     let api = async |g, suffix: &str, grant: Option<&str>| {
@@ -86,6 +88,29 @@ async fn group_triage_coverage_reaches_four_decided_subjects_in_saved_readiness(
             .await
             .unwrap()
     };
+    let list = async |g, query: &str, grant: Option<&str>| {
+        let req = http_req(
+            "GET",
+            &format!("/api/v1/groups/{g}/inbox{query}"),
+            grant,
+            None,
+        );
+        send(default_client(&keys.root_der, None), admin, &req)
+            .await
+            .unwrap()
+    };
+    assert_eq!(list(group, "", None).await.status, 401);
+    assert_eq!(list(group, "", Some(&writer)).await.status, 403);
+    assert_eq!(list(sibling, "", Some(&reader)).await.status, 403);
+    assert_eq!(list(away, "", Some(&tenant_reader)).await.status, 404);
+    assert_eq!(
+        list(sibling, "", Some(&tenant_reader)).await.json()["items"],
+        json!([])
+    );
+    assert_eq!(
+        list(group, "?unknown=true", Some(&reader)).await.status,
+        400
+    );
     let refresh = async || api(group, "inbox/refresh", Some(&writer)).await;
     let save = async || {
         let r = api(group, "readiness/reports", Some(&recorder)).await;
@@ -223,10 +248,9 @@ async fn group_triage_coverage_reaches_four_decided_subjects_in_saved_readiness(
     assert_eq!(first["opened"], 2);
     let inbox = PgInbox::new(db.clone());
     let group_rows = async || {
-        inbox
-            .items(tenant, inbox::store::GroupFilter::Is(Some(group)))
-            .await
-            .unwrap()
+        let response = list(group, "", Some(&reader)).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        serde_json::from_value::<Vec<inbox::Item>>(response.json()["items"].clone()).unwrap()
     };
     // Only the standalone Delta file is shared with peers. The foreign copy
     // must never contribute, and sibling device identities stay out of this row.
@@ -239,6 +263,20 @@ async fn group_triage_coverage_reaches_four_decided_subjects_in_saved_readiness(
             .unwrap()
     };
     let one = delta_item().await;
+    let view = list(
+        group,
+        &format!("?view=file&status=open&hash={}", hashes[4]),
+        Some(&reader),
+    )
+    .await;
+    assert_eq!(view.status, 200);
+    let view = view.json();
+    assert_eq!(view["items"], json!([one]));
+    assert_eq!(view["groups"][&hashes[4]], json!([one.id]));
+    assert_eq!(
+        list(sibling, "", Some(&tenant_reader)).await.json()["items"],
+        json!([])
+    );
     assert_eq!(one.signals.rarity.rare, Some(true));
     assert_eq!(one.signals.rarity.singleton, Some(true));
     let put =
@@ -306,6 +344,7 @@ async fn group_triage_coverage_reaches_four_decided_subjects_in_saved_readiness(
             .collect::<Vec<_>>(),
         [delta_row.id]
     );
+    assert_eq!(after[0].id, delta_row.id);
     let partial = save().await;
     let counts = |n| json!({(device.0.to_string()):n});
     assert_eq!(partial["report"]["inbox_coverage"], first["coverage"]);
@@ -345,6 +384,10 @@ async fn group_triage_coverage_reaches_four_decided_subjects_in_saved_readiness(
     check_coverage(&final_refresh["coverage"], group, 4, 2, 5, 100.0);
     assert_eq!(final_refresh["resolved"], 2);
     assert_eq!(refresh().await.json()["resolved"], 0);
+    assert_eq!(
+        list(group, "?status=open", Some(&reader)).await.json()["items"],
+        json!([])
+    );
     let rows = group_rows().await;
     assert_eq!(rows.len(), 2);
     for row in rows {

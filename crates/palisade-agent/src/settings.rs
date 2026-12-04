@@ -403,6 +403,10 @@ fn file_sources(base: &LoadedConfig) -> Vec<&'static str> {
         "eventlog.ci_verbose",
     );
     check(
+        c.eventlog.powershell_operational != d.eventlog.powershell_operational,
+        "eventlog.powershell_operational",
+    );
+    check(
         c.eventlog.ci_channel_min_size_mb != d.eventlog.ci_channel_min_size_mb,
         "eventlog.ci_channel_min_size_mb",
     );
@@ -534,6 +538,10 @@ impl Effective {
                 c.eventlog.backfill_days.to_string(),
             ),
             ("eventlog.ci_verbose", c.eventlog.ci_verbose.to_string()),
+            (
+                "eventlog.powershell_operational",
+                c.eventlog.powershell_operational.to_string(),
+            ),
             (
                 "eventlog.ci_channel_min_size_mb",
                 c.eventlog.ci_channel_min_size_mb.to_string(),

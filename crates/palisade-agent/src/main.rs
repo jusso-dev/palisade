@@ -37,6 +37,7 @@ fn main() -> ExitCode {
         Mode::Simulate => simulate(&args),
         Mode::Enrol => enrol_cmd(&args),
         Mode::Status => status(args.json),
+        Mode::InventoryStats => inventory_stats(args.json),
         Mode::ShowConfig => show_config(&args),
         Mode::Selftest => selftest_cmd(&args),
         Mode::Explain | Mode::ExplainPid(_) => explain_cmd(&args),
@@ -327,6 +328,43 @@ fn status(json: bool) -> ExitCode {
         print!("{text}");
     }
     ExitCode::from(code)
+}
+
+/// Read the persisted scan state without listing paths or starting the service.
+fn inventory_stats(json: bool) -> ExitCode {
+    use palisade_agent::inventory::store::sqlite::diagnostic_stats;
+    let result = palisade_agent::health::data_dir(|k| std::env::var(k).ok())
+        .map_or(Ok(None), |dir| diagnostic_stats(&dir));
+    if json {
+        println!(
+            "{}",
+            serde_json::json!(result.as_ref().ok().and_then(Option::as_ref))
+        );
+    }
+    let stats = match result {
+        Ok(Some(stats)) => stats,
+        Ok(None) => {
+            eprintln!("palisade-agent: no local inventory database");
+            return ExitCode::from(palisade_agent::admin::EXIT_UNKNOWN);
+        }
+        Err(error) => {
+            eprintln!(
+                "palisade-agent: cannot read inventory statistics ({})",
+                error.kind()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    if !json {
+        println!("inventory entries: {}", stats.entries);
+        println!("  present:         {}", stats.present);
+        println!("  deleted:         {}", stats.deleted);
+        println!("  unreadable:      {}", stats.unreadable);
+        println!("  deferred:        {}", stats.deferred);
+        println!("journal cursors:   {}", stats.journal_cursors);
+        println!("scans in progress: {}", stats.scans_in_progress);
+    }
+    ExitCode::SUCCESS
 }
 
 /// Loads the configuration for an admin command, without starting logging.

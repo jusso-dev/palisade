@@ -1,6 +1,6 @@
 //! Durable handoff between native channel bookmarks and the canonical event spool.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,6 +11,9 @@ use palisade_proto::mapping::Record;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::ingest::{Context, EnvelopeSource, EventSink, Ingest};
+use super::script_block::{
+    DEFAULT_SCRIPT_WAIT_MICROS, EVENT_SCRIPT_BLOCK, MAX_PARTS, ScriptBlockAssembler,
+};
 use super::{Source, decode, spec_for};
 use crate::pipeline::core::{EventOwner, Pipeline};
 use crate::pipeline::segment::StoredRecord;
@@ -351,6 +354,27 @@ impl Journal {
                     }
                     record_id = record.record_id.and_then(|id| i64::try_from(id).ok());
                     let activity = match record.event_id {
+                        EVENT_SCRIPT_BLOCK
+                            if spec_for(frame.channel)
+                                .is_some_and(|spec| spec.source == Source::PowerShell)
+                                && record
+                                    .fields
+                                    .get("MessageTotal")
+                                    .and_then(|total| total.trim().parse::<usize>().ok())
+                                    .is_some_and(|total| (2..=MAX_PARTS).contains(&total)) =>
+                        {
+                            record
+                                .fields
+                                .get("ScriptBlockId")
+                                .map(|id| id.trim())
+                                .filter(|id| !id.is_empty())
+                                .map(|id| {
+                                    format!(
+                                        "script/{}",
+                                        palisade_proto::secrets::sha256_hex(id.as_bytes())
+                                    )
+                                })
+                        }
                         3076 | 3077 | 3089 | 8028 | 8029 | 8038 => {
                             record.activity_id.map(|v| v.to_string())
                         }
@@ -413,95 +437,161 @@ impl Journal {
     }
 
     fn next_group(&self, now: i64) -> io::Result<Option<Group>> {
-        let mut q = self
+        let script_wait = i64::try_from(DEFAULT_SCRIPT_WAIT_MICROS).map_err(err)?;
+        let mut candidates_stmt = self
             .db
             .prepare(
-                "SELECT id,channel,activity,tenant,device,received FROM raw ORDER BY (activity IS NOT NULL AND received>?1 AND received<=?2),id LIMIT 1",
+                "SELECT id,channel,activity,tenant,device,received FROM raw
+                 ORDER BY CASE
+                   WHEN received<=?2 AND activity GLOB 'script/*' AND received>?3 THEN 2
+                   WHEN received<=?2 AND activity IS NOT NULL AND received>?1 THEN 1
+                   ELSE 0 END,id",
             )
             .map_err(err)?;
-        let Some((id, channel, activity, tenant, device, first)) = q
-            .query_row(params![now.saturating_sub(WAIT_US), now], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            })
-            .optional()
-            .map_err(err)?
-        else {
-            return Ok(None);
-        };
-        let source = spec_for(&channel)
-            .ok_or_else(|| io::Error::other("invalid journal channel"))?
-            .source;
-        let owner = EventOwner {
-            tenant: TenantId(tenant.parse().map_err(err)?),
-            device: HostId(device.parse().map_err(err)?),
-        };
-        // Every live companion has its full two seconds, including across process restarts.
-        let still_waiting =
-            activity.is_some() && now >= first && now.saturating_sub(first) < WAIT_US;
-        let mut q = self
-            .db
-            .prepare(
-                "SELECT id,received,body FROM raw WHERE id=?1 OR
-            (channel=?2 AND activity=?3 AND tenant=?4 AND device=?5 AND received BETWEEN ?6 AND ?7)
-            ORDER BY id LIMIT ?8",
-            )
-            .map_err(err)?;
-        let mut rows = q
+        let mut candidates = candidates_stmt
             .query(params![
-                id,
-                channel,
-                activity,
-                tenant,
-                device,
-                first,
-                first.saturating_add(WAIT_US - 1),
-                GROUP_LIMIT
+                now.saturating_sub(WAIT_US),
+                now,
+                now.saturating_sub(script_wait)
             ])
             .map_err(err)?;
-        let mut group = Group {
-            ids: Vec::new(),
-            records: Vec::new(),
-            source,
-            owner,
-        };
-        while let Some(row) = rows.next().map_err(err)? {
-            let sealed: Vec<u8> = row.get(2).map_err(err)?;
-            group.ids.push(row.get(0).map_err(err)?);
-            let received = row.get(1).map_err(err)?;
-            group.records.push((
-                received,
-                self.protector
-                    .unprotect(&sealed, &raw_purpose(&channel, owner, received))?,
-            ));
-        }
-        if still_waiting {
-            let pairing = if source == Source::CodeIntegrity {
-                super::correlate::CODE_INTEGRITY
-            } else {
-                super::correlate::SCRIPT_HOSTS
+        let mut deferred_ids = BTreeSet::new();
+        while let Some(candidate) = candidates.next().map_err(err)? {
+            let id: i64 = candidate.get(0).map_err(err)?;
+            if deferred_ids.contains(&id) {
+                continue;
+            }
+            let channel: String = candidate.get(1).map_err(err)?;
+            let activity: Option<String> = candidate.get(2).map_err(err)?;
+            let tenant: String = candidate.get(3).map_err(err)?;
+            let device: String = candidate.get(4).map_err(err)?;
+            let first: i64 = candidate.get(5).map_err(err)?;
+            let source = spec_for(&channel)
+                .ok_or_else(|| io::Error::other("invalid journal channel"))?
+                .source;
+            let owner = EventOwner {
+                tenant: TenantId(tenant.parse().map_err(err)?),
+                device: HostId(device.parse().map_err(err)?),
             };
-            let mut probe =
-                super::correlate::Correlator::new(pairing, super::correlate::DEFAULT_WAIT);
-            let mut ready = false;
-            for (received, xml) in &group.records {
-                let record = decode::decode(xml).map_err(err)?.record;
-                ready |= probe
-                    .push(record, u64::try_from(*received).unwrap_or(0))
-                    .iter()
-                    .any(|g| !g.incomplete);
+            let wait = if source == Source::PowerShell {
+                script_wait
+            } else {
+                WAIT_US
+            };
+            // Retain pending companions through restarts until their source-specific deadline.
+            let still_waiting =
+                activity.is_some() && now >= first && now.saturating_sub(first) < wait;
+            let powershell_script = source == Source::PowerShell && activity.is_some();
+            let sql_limit = if powershell_script { -1 } else { GROUP_LIMIT };
+            let mut q = self
+                .db
+                .prepare(
+                    "SELECT id,received,body FROM raw WHERE id=?1 OR
+                (channel=?2 AND activity=?3 AND tenant=?4 AND device=?5 AND received BETWEEN ?6 AND ?7)
+                ORDER BY id LIMIT ?8",
+                )
+                .map_err(err)?;
+            let mut rows = q
+                .query(params![
+                    id,
+                    channel,
+                    activity,
+                    tenant,
+                    device,
+                    first,
+                    first.saturating_add(wait - 1),
+                    sql_limit
+                ])
+                .map_err(err)?;
+            let mut group = Group {
+                ids: Vec::new(),
+                records: Vec::new(),
+                source,
+                owner,
+            };
+            let mut seen_parts = BTreeSet::new();
+            let mut expected_total: Option<usize> = None;
+            let mut kept = 0i64;
+            while let Some(row) = rows.next().map_err(err)? {
+                let row_id: i64 = row.get(0).map_err(err)?;
+                let received: i64 = row.get(1).map_err(err)?;
+                let sealed: Vec<u8> = row.get(2).map_err(err)?;
+                let xml = self
+                    .protector
+                    .unprotect(&sealed, &raw_purpose(&channel, owner, received))?;
+                if powershell_script {
+                    let record = decode::decode(&xml).map_err(err)?.record;
+                    let part_key = (record.event_id == EVENT_SCRIPT_BLOCK)
+                        .then(|| {
+                            let num = record
+                                .fields
+                                .get("MessageNumber")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .filter(|&v| v > 0)?;
+                            let tot = record
+                                .fields
+                                .get("MessageTotal")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .filter(|&v| (2..=MAX_PARTS).contains(&v) && num <= v)?;
+                            record
+                                .fields
+                                .contains_key("ScriptBlockText")
+                                .then_some((tot, num))
+                        })
+                        .flatten();
+                    if let Some((tot, num)) = part_key {
+                        let total = *expected_total.get_or_insert(tot);
+                        if tot == total && !seen_parts.insert(num) {
+                            // Repeated fragments for an already-collected part do not
+                            // count toward GROUP_LIMIT and are removed with the group.
+                            group.ids.push(row_id);
+                            continue;
+                        }
+                    }
+                    if kept >= GROUP_LIMIT {
+                        break;
+                    }
+                    kept += 1;
+                }
+                group.ids.push(row_id);
+                group.records.push((received, xml));
             }
-            if !ready || probe.pending() != 0 {
-                return Ok(None);
+            if still_waiting && source == Source::PowerShell {
+                let mut probe = ScriptBlockAssembler::with_default_wait();
+                for (received, xml) in &group.records {
+                    probe.push(
+                        decode::decode(xml).map_err(err)?.record,
+                        u64::try_from(*received).unwrap_or(0),
+                    );
+                }
+                if probe.pending() != 0 {
+                    deferred_ids.extend(group.ids);
+                    continue;
+                }
+            } else if still_waiting {
+                let pairing = if source == Source::CodeIntegrity {
+                    super::correlate::CODE_INTEGRITY
+                } else {
+                    super::correlate::SCRIPT_HOSTS
+                };
+                let mut probe =
+                    super::correlate::Correlator::new(pairing, super::correlate::DEFAULT_WAIT);
+                let mut ready = false;
+                for (received, xml) in &group.records {
+                    let record = decode::decode(xml).map_err(err)?.record;
+                    ready |= probe
+                        .push(record, u64::try_from(*received).unwrap_or(0))
+                        .iter()
+                        .any(|g| !g.incomplete);
+                }
+                if !ready || probe.pending() != 0 {
+                    deferred_ids.extend(group.ids);
+                    continue;
+                }
             }
+            return Ok(Some(group));
         }
-        Ok(Some(group))
+        Ok(None)
     }
 
     fn project(
