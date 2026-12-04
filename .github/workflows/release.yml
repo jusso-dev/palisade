@@ -523,6 +523,8 @@ jobs:
           PRERELEASE: ${{ needs.check-tag.outputs.prerelease }}
         run: |
           cargo xtask release notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+          # Every release page carries the code signing policy section.
+          { echo; cat packaging/sign/release-notes-code-signing.md; } >> "$RUNNER_TEMP/notes.md"
           latest=true
           [ "$PRERELEASE" = true ] && latest=false
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --notes-file "$RUNNER_TEMP/notes.md" --prerelease="$PRERELEASE" --latest="$latest"

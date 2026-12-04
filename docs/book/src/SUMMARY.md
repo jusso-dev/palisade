@@ -204,6 +204,8 @@
     - [Continuous integration](../../ci.md)
     - [Packaging](../../packaging.md)
     - [Releasing](../../releasing.md)
+    - [Code signing policy](../../code-signing-policy.md)
+    - [Privacy policy](../../../PRIVACY.md)
     - [Dependencies](../../dependencies.md)
     - [Repository settings](../../repo-settings.md)
     - [Code of conduct](../../../CODE_OF_CONDUCT.md)

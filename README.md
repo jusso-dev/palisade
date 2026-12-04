@@ -103,6 +103,8 @@ The documentation site, <https://jusso-dev.github.io/palisade/>, brings all of t
 
 - [CONTRIBUTING.md](CONTRIBUTING.md): development setup, coding standards, tests and pull requests
 - [SECURITY.md](SECURITY.md): how to report a vulnerability privately
+- [PRIVACY.md](PRIVACY.md): what data Palisade handles and where it can go
+- [docs/code-signing-policy.md](docs/code-signing-policy.md): how releases are signed, and by whom
 - [docs/security/threat-model.md](docs/security/threat-model.md): STRIDE threat model, attack trees and residual risks
 - [SUPPORT.md](SUPPORT.md): where to ask questions, and what support to expect
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): Contributor Covenant 2.1
@@ -114,6 +116,19 @@ The documentation site, <https://jusso-dev.github.io/palisade/>, brings all of t
 - [docs/repo-settings.md](docs/repo-settings.md): the repository settings the project relies on
 - [docs/NAMING.md](docs/NAMING.md): vendor-neutral terminology
 - [docs/adr/](docs/adr/README.md): architecture decision records, and the process for proposing one
+
+## Code signing policy
+
+Free code signing provided by SignPath.io, certificate by SignPath Foundation.
+
+Status: Palisade is applying to the [SignPath Foundation](https://signpath.org) programme. Until that is approved, no release file is signed with the SignPath Foundation certificate, and the `main-snapshot` pre-release is unsigned by design.
+
+- **What is signed:** Palisade's own user-mode executables (`palisade-agent.exe`, `palisade-tray.exe`, `pal.exe`) and the x64 and ARM64 MSI packages, built from this repository in GitHub Actions. The optional kernel-mode driver and the Linux server binary are not covered.
+- **Team roles:** committers, reviewers and approvers are [Justin Middler](https://github.com/jusso-dev) (the only maintainer). Some commits are co-authored with AI coding assistants and Dependabot, and Justin reviews and merges every change. Every signing request is approved manually. All team members use multi-factor authentication on GitHub and SignPath.
+- **Privacy policy:** this program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Palisade has no telemetry. See [PRIVACY.md](PRIVACY.md).
+- **System changes:** Palisade is an application control product, so installing it adds a Windows service and tray application, and its policy engine changes what may run when the operator turns on enforcement. It starts in audit mode, which blocks nothing. Uninstall it from Settings, Apps, or with `msiexec /x` (an enrolled agent needs the unlock token from its management server).
+
+The full policy is in [docs/code-signing-policy.md](docs/code-signing-policy.md).
 
 ## Disclaimer
 
