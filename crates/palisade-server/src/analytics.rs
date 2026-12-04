@@ -753,11 +753,12 @@ fn meter_files(
 
 pub(crate) fn file_name_matcher(name: &str, directory: Option<&str>) -> impl Fn(&str) -> bool {
     let name = name.to_lowercase();
-    let directory = directory.map(|dir| dir.trim_end_matches(['\\', '/']).to_lowercase());
+    let normalize = |path: &str| path.to_lowercase().replace('/', "\\");
+    let directory = directory.map(|dir| normalize(dir.trim_end_matches(['\\', '/'])));
     move |path| {
-        let path = path.to_lowercase();
+        let path = normalize(path);
         let (folder, file) = path
-            .rsplit_once(['\\', '/'])
+            .rsplit_once('\\')
             .map_or((None, path.as_str()), |(dir, file)| (Some(dir), file));
         file == name
             && directory.as_ref().is_none_or(|dir| {
