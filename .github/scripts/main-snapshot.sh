@@ -36,11 +36,24 @@ warning="Unsigned, untested snapshot builds of the main branch. They are not rel
 
 notes_updating() {
   printf '%s\n\nBeing updated to %s by %s.\n' "$warning" "$sha" "$run_url"
+  if [ -f "$policy_file" ]; then
+    printf '\n'
+    cat "$policy_file"
+  fi
 }
+
+# The code signing policy section every release page carries (SignPath
+# Foundation requires it on the download page). One file, shared with the
+# release workflow's publish job.
+policy_file=${SNAPSHOT_POLICY:-packaging/sign/release-notes-code-signing.md}
 
 notes_done() {
   printf '%s\n\nCommit: %s\nBuilt by: %s\n\nEach file name starts with the first 12 characters of the commit. Each `.msi` has a `.msi.sha256` file with its SHA-256 checksum.\n' \
     "$warning" "$sha" "$run_url"
+  if [ -f "$policy_file" ]; then
+    printf '\n'
+    cat "$policy_file"
+  fi
 }
 
 # 0 if the release exists, 1 if GitHub says it does not, and the script

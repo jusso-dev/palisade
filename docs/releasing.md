@@ -38,7 +38,7 @@ published only after `verify` passes.
 | `sign` | windows-latest | `release-signing` environment | After a reviewer approves: signs every executable, builds each architecture's package from the **signed** executables (`dist --from`, which first checks they are this version's), signs each package, signs the [update manifests](#update-manifest), writes `SHA256SUMS` over the final files and signs it; replaces the unsigned files in the draft |
 | `verify` | windows-latest (x64), windows-11-arm (ARM64) | none | Checks `SHA256SUMS`, then each architecture's package, on its own architecture's runner, and every executable **inside** it (unpacked with an administrative install) with the OS signing tool's default policy, every signature, SHA-256, and an RFC 3161 timestamp, and the architecture's [update manifest](#update-manifest) and the package it names. Any unsigned, invalid or untimestamped file fails the release |
 | `provenance` | ubuntu-latest | none | Checks the SBOMs and attests build provenance and the SBOMs (#18, #226); see [Provenance](#provenance) |
-| `publish` | ubuntu-latest | none | The `CHANGELOG.md` section as release notes, the pre-release flag for `-alpha`, `-beta` and `-rc`, and publishes the draft |
+| `publish` | ubuntu-latest | none | The `CHANGELOG.md` section as release notes, followed by the [code signing policy](code-signing-policy.md) section from `packaging/sign/release-notes-code-signing.md`, the pre-release flag for `-alpha`, `-beta` and `-rc`, and publishes the draft |
 
 Only `check-tag`, `build`, `server`, `sign` and `publish` can write to releases
 (`contents: write`), only `sign` sees a secret, only `provenance` can mint an OIDC token or
