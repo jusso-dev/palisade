@@ -82,7 +82,7 @@ mod tests {
     #[test]
     fn powershell_operational_capture_requires_opt_in() {
         let installed = [
-            "Microsoft-Windows-PowerShell/Operational".to_string(),
+            "X-Windows-PowerShell/Operational".to_string(),
             "PowerShellCore/Operational".to_string(),
             "PowerShellCore/Analytic".to_string(),
         ];

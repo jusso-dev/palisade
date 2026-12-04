@@ -303,6 +303,13 @@ pub const STEPS: &[Step] = &[
             "python3 -I -B .github/scripts/test_installed_update.py",
         )
     },
+    Step {
+        only_on: Some("unix"),
+        ..step(
+            "runner-guard",
+            "python3 -I -B -m unittest discover -s scripts",
+        )
+    },
     step("doc-checks", "cargo xtask threat-coverage"),
     // `package` installs a service and writes to HKLM, so its smoke test
     // stays on the CI runner; locally only the packages are built.
