@@ -169,12 +169,13 @@ impl Collection {
         Ok(Active { state, _sub: sub })
     }
 
-    fn set_powershell_operational(&mut self, enabled: bool) {
-        if self.config.powershell_operational == enabled {
+    fn apply_settings(&mut self, settings: crate::config::EventLogConfig) {
+        self.config.backfill_days = settings.backfill_days;
+        if self.config.powershell_operational == settings.powershell_operational {
             return;
         }
-        self.config.powershell_operational = enabled;
-        if !enabled {
+        self.config.powershell_operational = settings.powershell_operational;
+        if !settings.powershell_operational {
             // Stop callbacks even if enumeration fails. An operator opt-out
             // does not count as a channel interruption.
             self.active.retain(|name, _| {
@@ -307,7 +308,7 @@ impl Runtime {
         }
         let settings = self.config.borrow().config.eventlog;
         if let Some(collection) = &mut self.inner {
-            collection.set_powershell_operational(settings.powershell_operational);
+            collection.apply_settings(settings);
         } else {
             self.inner = Some(Collection::new(
                 &self.path,
@@ -424,13 +425,23 @@ mod tests {
         // Exercise teardown with real callback handles even on images without a
         // PowerShell channel. Only the registry key identifies the subscription
         // to the collection during opt-out.
-        collection.set_powershell_operational(true);
+        let mut reloaded = crate::config::EventLogConfig {
+            backfill_days: 3,
+            powershell_operational: true,
+            ..Default::default()
+        };
+        collection.apply_settings(reloaded);
+        assert_eq!(collection.config.backfill_days, 3);
+        reloaded.backfill_days = 0;
+        collection.apply_settings(reloaded);
+        assert_eq!(collection.config.backfill_days, 0);
         let powershell = collection.subscribe("System").unwrap();
         let gate = Arc::clone(&powershell.state);
         collection
             .active
             .insert("PowerShellCore/Operational".into(), powershell);
-        collection.set_powershell_operational(false);
+        reloaded.powershell_operational = false;
+        collection.apply_settings(reloaded);
         assert!(lock(&gate).closed);
         assert!(!collection.active.contains_key("PowerShellCore/Operational"));
         assert!(

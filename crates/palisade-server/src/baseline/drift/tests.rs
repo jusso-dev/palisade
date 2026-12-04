@@ -1612,3 +1612,64 @@ fn arch_checked_drift_and_implicit_baseline_capture() {
     assert!(implicit.tags.contains(&"implicit".to_owned()));
     assert_eq!(implicit.entries.len(), base().len());
 }
+
+#[test]
+fn content_only_missing_applies_filters_before_deduplicating_hash() {
+    let filter = Filter::default();
+    let ref_files = vec![
+        file(77, r"C:\Windows\a.exe", FileKind::Exe),
+        file(77, r"D:\Tools\a.exe", FileKind::Exe),
+        file(77, r"D:\Tools\b.exe", FileKind::Exe),
+    ];
+    let b = baseline(0x20, 1, &ref_files);
+    let ref_view = Reference {
+        entries: &b.entries,
+        filter: &filter,
+    };
+    let options = Options {
+        match_by: MatchBy::Content,
+        filters: Filters {
+            path_prefixes: vec![r"D:\Tools".to_owned()],
+            ..Filters::default()
+        },
+        ..Options::default()
+    };
+    let empty_inv = inv(1, vec![]);
+    let expected = compare(ref_view, &empty_inv, &options);
+    assert_eq!(expected.missing, 1);
+    assert_eq!(expected.findings.len(), 1);
+    assert_eq!(expected.findings[0].change, Change::Missing);
+    assert_eq!(
+        expected.findings[0]
+            .reference
+            .as_ref()
+            .and_then(|e| e.path.as_deref()),
+        Some(r"d:\tools\a.exe")
+    );
+
+    let mut cache = DriftCache::new(&b.entries, filter, options.clone());
+    cache.seed_device(&empty_inv);
+    assert_eq!(cache.device_drift(device(1)).unwrap(), expected);
+
+    // Adding the content hash clears the missing finding; removing it restores it.
+    cache
+        .apply_deltas(
+            device(1),
+            &[DriftDelta::present(file(
+                77,
+                r"E:\Apps\a.exe",
+                FileKind::Exe,
+            ))],
+        )
+        .unwrap();
+    assert_eq!(cache.device_drift(device(1)).unwrap().missing, 0);
+    cache
+        .apply_deltas(
+            device(1),
+            &[DriftDelta::Removed {
+                path: r"E:\Apps\a.exe".to_owned(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(cache.device_drift(device(1)).unwrap(), expected);
+}

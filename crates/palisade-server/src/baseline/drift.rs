@@ -761,13 +761,17 @@ fn compare_in(
                 }) {
                     continue;
                 }
-                if content_only && !gone_hashes.insert(r.sha256) {
+                if content_only && gone_hashes.contains(&r.sha256) {
                     continue;
                 }
-                out.extend(
-                    finding(Change::Missing, None, Some(r.clone()), false, o)
-                        .filter(|f| o.filters.keeps(f)),
-                );
+                if let Some(f) = finding(Change::Missing, None, Some(r.clone()), false, o)
+                    .filter(|f| o.filters.keeps(f))
+                {
+                    if content_only {
+                        gone_hashes.insert(r.sha256);
+                    }
+                    out.push(f);
+                }
             }
         }
     }
