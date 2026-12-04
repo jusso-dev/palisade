@@ -200,7 +200,7 @@ async fn production_group_meter_reads_enrolled_summaries_after_restart() {
     let hash = json!({"by":"hash","sha256":primary});
     let window = (day - 5, day + 4);
     let product = json!({"by":"product","publisher":"Fixture Vendor","product":"Editor"});
-    let filename = json!({"by":"file_name","name":"EDITOR.exe","directory":r"c:\Apps"});
+    let filename = json!({"by":"file_name","name":"EDITOR.exe","directory":"c:/Apps"});
     let app = json!({"by":"application","id":id(82)});
     let foreign_app = json!({"by":"application","id":id(83)});
     let unknown = read(&keys, admin, group, Some(&grant), window, &hash, "").await;

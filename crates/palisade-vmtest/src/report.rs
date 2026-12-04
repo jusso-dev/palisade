@@ -208,7 +208,7 @@ pub fn write_matrix_junit_xml(report: &MatrixReport) -> String {
 pub fn write_matrix_markdown(report: &MatrixReport) -> String {
     let mut out = format!(
         "### Essential Eight Matrix — `{}` (`{}` / `{}`)\n\n\
-         Cells: **{}** | Passed: **{}** | Unexpected Allows: **{}** | Failed: **{}** | Errors: **{}** | Skipped: **{}**\n\n\
+         Cells: **{}** | Passed: **{}** | Unexpected Allows: **{}** | Other Failures: **{}** | Errors: **{}** | Skipped: **{}**\n\n\
          | File Type | Launcher | Location | Expected | Observed | Status | Detail |\n\
          |---|---|---|---|---|---|---|\n",
         report.profile,
@@ -217,7 +217,7 @@ pub fn write_matrix_markdown(report: &MatrixReport) -> String {
         report.cells.len(),
         report.passed(),
         report.unexpected_allows(),
-        report.failed(),
+        report.other_failures(),
         report.errors(),
         report.skipped(),
     );
@@ -296,7 +296,7 @@ pub fn write_html_matrix_report(report: &MatrixReport) -> String {
 <div class="summary">
   <span class="badge b-pass">Passed: {passed}</span>
   <span class="badge b-unexp">Unexpected Allows: {unexp}</span>
-  <span class="badge b-fail">Failed: {failed}</span>
+  <span class="badge b-fail">Other Failures: {other_failures}</span>
   <span class="badge b-err">Launcher Errors: {errors}</span>
   <span class="badge b-skip">Skipped: {skipped}</span>
 </div>
@@ -313,7 +313,7 @@ pub fn write_html_matrix_report(report: &MatrixReport) -> String {
         secs = report.seconds,
         passed = report.passed(),
         unexp = report.unexpected_allows(),
-        failed = report.failed(),
+        other_failures = report.other_failures(),
         errors = report.errors(),
         skipped = report.skipped(),
     );

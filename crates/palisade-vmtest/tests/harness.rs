@@ -623,6 +623,15 @@ fn e8_matrix_covers_all_16_types_and_locations_and_passes_self_test_without_pali
     let html = write_html_matrix_report(&leaky_report);
     assert!(junit.contains("e8-matrix.e8-ml2.win11-24h2.x64"));
     assert!(junit.contains("UNEXPECTED ALLOW"));
+    let unexpected = leaky_report.unexpected_allows();
+    assert_eq!(leaky_report.failed(), unexpected);
+    assert_eq!(junit.matches("<failure ").count(), unexpected);
+    assert!(junit.contains(&format!("failures=\"{unexpected}\"")));
+    assert!(md.contains(&format!(
+        "Unexpected Allows: **{unexpected}** | Other Failures: **0**"
+    )));
+    assert!(html.contains(&format!("Unexpected Allows: {unexpected}</span>")));
+    assert!(html.contains("Other Failures: 0</span>"));
     assert!(md.contains("**UNEXPECTED ALLOW**"));
     assert!(html.contains("<!DOCTYPE html>"));
     assert!(html.contains("unexpected-allow"));

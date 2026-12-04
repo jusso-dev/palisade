@@ -1178,23 +1178,6 @@ async fn rescan_capture(
         Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
     };
     let changes: Vec<RescanLine> = rescan(&before, &now_capture);
-    if csv {
-        return (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/csv; charset=utf-8")],
-            rescan_csv(&changes),
-        )
-            .into_response();
-    }
-
-    let count = |st: RescanStatus| changes.iter().filter(|c| c.status == st).count();
-    let summary = json!({
-        "unchanged": count(RescanStatus::Unchanged),
-        "changed": count(RescanStatus::Changed),
-        "missing": count(RescanStatus::Missing),
-        "new": count(RescanStatus::New),
-    });
-
     let now = s.clock.now();
     let updated_app = if apply {
         let Some(dev_id) = new_uuid7(now) else {
@@ -1241,6 +1224,22 @@ async fn rescan_capture(
         None
     };
 
+    if csv {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/csv; charset=utf-8")],
+            rescan_csv(&changes),
+        )
+            .into_response();
+    }
+
+    let count = |st: RescanStatus| changes.iter().filter(|c| c.status == st).count();
+    let summary = json!({
+        "unchanged": count(RescanStatus::Unchanged),
+        "changed": count(RescanStatus::Changed),
+        "missing": count(RescanStatus::Missing),
+        "new": count(RescanStatus::New),
+    });
     (
         StatusCode::OK,
         axum::Json(json!({

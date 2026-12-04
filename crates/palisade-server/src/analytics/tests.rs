@@ -338,6 +338,37 @@ fn meters_count_executions_users_and_peaks() {
 }
 
 #[test]
+fn filename_meter_matches_windows_subtrees_across_separator_styles() {
+    let mut ev = Evidence::default();
+    for (id, path) in [
+        (1, r"C:\Tools\app.exe"),
+        (2, "C:/Tools/bin/app.exe"),
+        (3, r"C:\Tools-old\app.exe"),
+        (4, r"C:\Tools\other.exe"),
+    ] {
+        ev.add_event(&crate::apps::fixture::event(
+            "exec.decision",
+            1,
+            json!({"file": {"hashes": {"sha256": sha(id)}, "path": path}, "ts": at(1)}),
+        ));
+    }
+    for directory in ["c:/TOOLS/", r"C:\Tools"] {
+        let report = meter(
+            &MeterTarget::FileName {
+                name: "APP.EXE".into(),
+                directory: Some(directory.into()),
+            },
+            &ev,
+            &[],
+            at(0),
+            now(),
+        );
+        assert_eq!(report.files, [sha(1), sha(2)]);
+        assert_eq!(report.executions, 2);
+    }
+}
+
+#[test]
 fn historical_meter_reports_have_unknown_concurrency() {
     let report: MeterReport = serde_json::from_value(serde_json::json!({
         "files": [], "executions": 10, "unique_users": 3, "peak_daily_users": 3,

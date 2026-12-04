@@ -282,12 +282,12 @@ pub fn run_vm_matrix(args: &MatrixArgs) -> Result<bool, String> {
     fs::write(report_dir.join("matrix.html"), html)
         .map_err(|e| format!("cannot write matrix.html: {e}"))?;
     println!(
-        "E8 matrix `{}` ({os}/{arch}): {} cells, {} passed, {} unexpected allows, {} failed, {} errors, {} skipped",
+        "E8 matrix `{}` ({os}/{arch}): {} cells, {} passed, {} unexpected allows, {} other failures, {} errors, {} skipped",
         report.profile,
         report.cells.len(),
         report.passed(),
         report.unexpected_allows(),
-        report.failed(),
+        report.other_failures(),
         report.errors(),
         report.skipped()
     );
