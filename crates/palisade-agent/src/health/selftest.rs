@@ -552,6 +552,30 @@ mod tests {
     use super::*;
     use palisade_core::platform::{MonotonicTime, UtcTime};
 
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let mut nonce = [0; 16];
+            crate::comms::tls::provider()
+                .secure_random
+                .fill(&mut nonce)
+                .unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "palisade-selftest-{:032x}",
+                u128::from_be_bytes(nonce)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     struct FixedClock(i64);
     impl Clock for FixedClock {
         fn now_utc(&self) -> UtcTime {
@@ -644,13 +668,13 @@ mod tests {
     #[test]
     fn concurrent_spool_probes_preserve_existing_files_and_clean_up() {
         let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("palisade-spool-selftest-{pid}"));
-        let spool = dir.join("spool");
+        let dir = TestDir::new();
+        let spool = dir.0.join("spool");
         std::fs::create_dir_all(&spool).unwrap();
         let existing = spool.join(format!(".selftest-{pid}.tmp"));
         std::fs::write(&existing, b"existing probe").unwrap();
 
-        let probe = LocalSelftestProbe::offline(None, Some(dir.clone()), None);
+        let probe = LocalSelftestProbe::offline(None, Some(dir.0.clone()), None);
         let barrier = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -662,15 +686,12 @@ mod tests {
         });
         assert_eq!(std::fs::read(&existing).unwrap(), b"existing probe");
         assert_eq!(std::fs::read_dir(spool).unwrap().count(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn local_probe_verifies_policy_spool_and_sqlite_store() {
-        let dir = std::env::temp_dir().join(format!("palisade-selftest-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("inventory.sqlite3");
+        let dir = TestDir::new();
+        let db_path = dir.0.join("inventory.sqlite3");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", [])
             .unwrap();
@@ -682,7 +703,7 @@ mod tests {
         ));
         let probe = LocalSelftestProbe::offline(
             Some(cache),
-            Some(dir.clone()),
+            Some(dir.0.clone()),
             Some("https://palisade.example:8443".into()),
         );
         let clock = FixedClock(1_800_000_000_000_000);
@@ -703,8 +724,6 @@ mod tests {
         // Corrupt SQLite database fails store_integrity cleanly.
         std::fs::write(&db_path, b"not a sqlite database").unwrap();
         assert_eq!(probe.store_integrity().status, CheckStatus::Fail);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
