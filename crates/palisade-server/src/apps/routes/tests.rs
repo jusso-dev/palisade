@@ -373,25 +373,44 @@ async fn apps_crud_edit_dependencies_and_capture_rescan_routes() {
     assert_eq!(rescanned["summary"]["unchanged"], 1);
     assert!(rescanned["application"].is_object());
 
-    // CSV format export
-    let csv_resp = router
-        .clone()
-        .oneshot(json_req(
-            "POST",
-            &format!("/dev/v1/apps/{cap_app_id}/captures/rescan?format=csv"),
-            serde_json::to_value(&cap2).unwrap(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(csv_resp.status(), StatusCode::OK);
-    let csv_body = String::from_utf8(
-        axum::body::to_bytes(csv_resp.into_body(), 1 << 20)
+    // A later patch restores the original executable. Export it before and during apply.
+    let cap3 = CaptureFile {
+        captured_at: at(70),
+        ..cap1
+    };
+    let changed_row = format!(r"changed,bin\lob.exe,{},{}", sha(22), sha(20));
+    for query in ["format=csv", "format=csv&apply=true"] {
+        let csv_resp = router
+            .clone()
+            .oneshot(json_req(
+                "POST",
+                &format!("/dev/v1/apps/{cap_app_id}/captures/rescan?{query}"),
+                serde_json::to_value(&cap3).unwrap(),
+            ))
             .await
-            .unwrap()
-            .to_vec(),
+            .unwrap();
+        assert_eq!(csv_resp.status(), StatusCode::OK);
+        let csv_body = String::from_utf8(
+            axum::body::to_bytes(csv_resp.into_body(), 1 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(csv_body.starts_with("status,path,before_sha256,after_sha256\r\n"));
+        assert!(csv_body.lines().any(|line| line == changed_row));
+    }
+    let (st, preview) = send_json(
+        &router,
+        json_req(
+            "POST",
+            &format!("/dev/v1/apps/{cap_app_id}/captures/rescan"),
+            serde_json::to_value(&cap3).unwrap(),
+        ),
     )
-    .unwrap();
-    assert!(csv_body.starts_with("status,path,before_sha256,after_sha256\r\n"));
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(preview["summary"]["unchanged"], 2);
 
     // 10. Authenticated admin routes enforce bearer tokens & scopes
     let tokens = Arc::new(MemoryTokenStore::default());
