@@ -810,7 +810,7 @@ async fn list(State(s): State<DevInbox>, RawQuery(q): RawQuery) -> Response {
         Ok(filters) => filters,
         Err(e) => return problem(StatusCode::BAD_REQUEST, e),
     };
-    let mut items = match s
+    let items = match s
         .inbox
         .items(s.tenant, GroupFilter::Is(Some(s.group)))
         .await
@@ -818,8 +818,6 @@ async fn list(State(s): State<DevInbox>, RawQuery(q): RawQuery) -> Response {
         Ok(i) => i,
         Err(e) => return store_error(&e),
     };
-    items.retain(|i| filters.matches(i));
-    super::rank(&mut items);
     axum::Json(filters.response(items)).into_response()
 }
 

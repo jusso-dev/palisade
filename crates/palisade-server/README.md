@@ -1301,6 +1301,19 @@ database snapshot and commits item revisions and audit history together.
 Incomplete evidence returns 409. Group readiness uses the same projection
 when saving its immutable report. [Production coverage fixture](../../docs/testing.md#production-group-triage-coverage-79-71).
 
+Production operators can read the committed, ranked items with
+`GET /api/v1/groups/{group}/inbox` using `inbox:group_read:{group}` or
+`inbox:tenant_read`. For example, `?status=open&view=file` groups the open
+items by file. An empty group returns an empty list. A group above 10,000
+stored items returns 409 because a partial list could hide higher-priority items.
+With a published policy and completed device inventory, refresh the group using a write token,
+then list the results with a read token. Supply the same admin HTTPS origin and CA for both.
+
+```sh
+pal inbox --server "$ADMIN_ORIGIN" --ca admin-ca.pem --token-file write.token refresh --group "$GROUP"
+pal inbox --server "$ADMIN_ORIGIN" --ca admin-ca.pem --token-file read.token list --group "$GROUP" --status open --view file
+```
+
 Submit `{"items":["<item-id>"],"action":{"type":"open_ticket"},"reason":"Investigate installation"}`
 to `POST /api/v1/inbox/actions` with an `inbox:write` bearer. Add `"preview":true`
 to inspect the request before saving. Each accepted item returns status 202 and

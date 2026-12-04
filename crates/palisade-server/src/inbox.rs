@@ -52,6 +52,7 @@ pub mod score;
 pub mod store;
 mod tenant;
 mod views;
+pub(crate) use views::Filters;
 
 use std::collections::{BTreeMap, BTreeSet};
 
