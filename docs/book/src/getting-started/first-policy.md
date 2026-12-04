@@ -18,16 +18,16 @@ Then add an allowlist rule set with hash, publisher and path rules, as in the
 
 ## Validate it
 
-The policy engine's tests check every example in `docs/examples/policies/` against the committed
-schema, load it, and run full validation, which reports every finding with a code, a JSON Pointer
-and a line and column:
+Run the policy engine's validator on your YAML or JSON file. It checks the policy model,
+schema version and rule references. Findings identify the field and its location in the file.
 
 ```sh
-cargo test -p palisade-policy --test yaml
+cargo run --locked -p palisade-cli -- policy validate docs/examples/policies/minimal.yaml
 ```
 
-To check your own file the same way, add it to `docs/examples/policies/` and run that test. A
-`pal policy validate` command arrives with the CLI ([#189](https://github.com/jusso-dev/palisade/issues/189)).
+Replace the filename to validate your own policy. Add `--json` for structured findings.
+A valid file exits with status 0, an invalid policy exits with status 8, and a file read
+error exits with status 1. Warnings remain visible on a successful run.
 
 ## From audit to enforce
 
