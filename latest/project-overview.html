@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-6529c444.js";
+            window.path_to_searchindex_js = "searchindex-7d0e7b76.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2c340688.js"></script>
@@ -250,6 +250,15 @@
 </tbody>
 </table>
 </div>
+<h2 id="try-an-audit-run"><a class="header" href="#try-an-audit-run">Try an audit run</a></h2>
+<p>On Linux or macOS, run these commands from the checkout with the pinned Rust toolchain.
+The first command enrols a simulated endpoint with a temporary local server and saves the
+events the server received. The second shows which file decisions change when you approve the example tool.</p>
+<pre><code class="language-sh">cargo xtask e2e --events-out lab-events.jsonl
+cargo run --locked -p palisade-cli -- policy test --policy docs/examples/policies/minimal.yaml --candidate docs/examples/policies/lab-tool.yaml --events lab-events.jsonl
+</code></pre>
+<p>Choose a fresh output filename for each run. See the <a href="docs/book/src/getting-started/lab-install.html">lab guide</a>
+to compare a candidate policy or import your own CSV.</p>
 <h2 id="building"><a class="header" href="#building">Building</a></h2>
 <p>The Cargo workspace holds one crate per component under <code>crates/</code>, plus <code>xtask</code> for repository checks. Each crate's README gives its purpose, allowed dependencies and platform support. Windows-only crates build as stubs on other platforms, so the whole workspace builds and tests anywhere.</p>
 <p>You need <a href="https://rustup.rs">rustup</a> and Git. The toolchain is pinned in <code>rust-toolchain.toml</code>, and rustup installs it on the first <code>cargo</code> command.</p>
@@ -268,7 +277,6 @@ cargo xtask help       # repository checks
 cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
 </code></pre>
 <p>Every check CI runs, and how to run it locally: <a href="docs/ci.html">docs/ci.md</a>. Before opening a pull request, read <a href="CONTRIBUTING.html">CONTRIBUTING.md</a>.</p>
-<p>A quick start that installs Palisade on a disposable Windows virtual machine arrives with the VM test harness (<a href="https://github.com/jusso-dev/palisade/issues/26">#26</a>).</p>
 <h2 id="documentation-and-project-policies"><a class="header" href="#documentation-and-project-policies">Documentation and project policies</a></h2>
 <p>The documentation site, <a href="https://jusso-dev.github.io/palisade/">https://jusso-dev.github.io/palisade/</a>, brings all of these together with the concepts, the policy, event and CLI reference, and the Essential Eight mapping. It is built from this repository by <code>cargo xtask docs</code> (<a href="docs/ci.html#documentation-site">docs/ci.md</a>).</p>
 <ul>

@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-6529c444.js";
+            window.path_to_searchindex_js = "../../searchindex-7d0e7b76.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2c340688.js"></script>
@@ -334,6 +334,18 @@ certificate must match the selected key. The feature is off by default.</li>
 <p>Unstable and not published. Anything may change. The JSON form of
 <code>inspect</code> follows the <code>fileid.v1</code> evolution rules: fields are only added.</p>
 <h2 id="offline-discovery"><a class="header" href="#offline-discovery">Offline discovery</a></h2>
+<p><code>pal discover import-csv telemetry.csv --out discovery.json</code> validates the export locally.
+The JSON bundle lists accepted items and reports rejected rows with their line numbers and
+reasons. The built-in column mapping requires <code>Timestamp</code>, <code>ActionType</code> and either
+<code>SHA256</code> or <code>AuthenticodeHash</code>. Supply a custom JSON mapping with <code>--profile mapping.json</code>,
+for example <code>{"columns":{"When":"timestamp","Action":"action_type","Digest":"sha256"}}</code>.</p>
+<p>To upload the same checked input to a running development server, replace <code>--out</code> with
+<code>--server https://localhost:8443 --ca &lt;dev-dir&gt;/root.crt</code>. The server returns its import
+ID, counts and rejected rows for each file. For the authenticated group endpoint, also pass
+<code>--group &lt;uuid&gt; --token-file &lt;path&gt;</code> using an operator token with <code>inbox:write</code>.
+The CLI checks every input before the first upload. If the parser leaves input unread,
+inspect the local bundle's <code>truncated</code> flag and diagnostic before retrying the upload.
+If a later file fails to upload, stdout contains the receipts for the files already accepted.</p>
 <p><code>pal scan C:\Apps --out image.palscan</code> writes a zstd-compressed inventory signed
 with a fresh Ed25519 key generated in memory. It prints the archive SHA-256 and
 the public key's SHA-256 fingerprint on standard error. Carry the fingerprint

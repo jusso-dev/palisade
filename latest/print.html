@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-6529c444.js";
+            window.path_to_searchindex_js = "searchindex-7d0e7b76.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2c340688.js"></script>
@@ -1578,10 +1578,10 @@ native evidence and the CLI's observed identity for later independent labelling.
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/catalogue/README.md"><code>docs/examples/catalogue/README.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="getting-started"><a class="header" href="#getting-started">Getting started</a></h1>
-<p>Palisade is not usable as a product yet (see the <a href="#introduction">Introduction</a>). What you can
-do today is build it, write and validate policies, and run the policy engine's tests and examples.</p>
+<p>Start with a local audit run. A simulated endpoint enrols, checks in, and uploads events to a
+development server. You can inspect its decisions, compare policies, or import a telemetry export.</p>
 <ul>
-<li><a href="#lab-install">Lab install</a>: build from source, and the planned disposable-VM lab.</li>
+<li><a href="#lab-install">Lab install</a> covers building from source, collecting a sample, and replaying it.</li>
 <li><a href="#your-first-policy">Your first policy</a>: write a policy, validate it, and plan the audit-to-enforce
 rollout.</li>
 </ul>
@@ -1602,17 +1602,54 @@ cargo test --workspace --exclude palisade-driver
 </code></pre>
 <p>The full build instructions, for Windows and other platforms, are in the
 <a href="#building">README</a>.</p>
-<h2 id="the-vm-lab"><a class="header" href="#the-vm-lab">The VM lab</a></h2>
-<blockquote>
-<p><strong>Planned.</strong> The Windows VM integration test harness is
-<a href="https://github.com/jusso-dev/palisade/issues/26">#26</a> (milestone M1).</p>
-</blockquote>
-<p>The harness will create a disposable Windows virtual machine from a local hypervisor, install the
-agent from the MSI (<a href="https://github.com/jusso-dev/palisade/issues/22">#22</a>), enrol it with a local
-server, run benign test executables and scripts, and reset the VM afterwards. Until it lands
-there is no supported way to install the agent: the agent binary runs in the foreground with
-<code>palisade-agent --console</code> (see the <a href="#cli-reference">CLI reference</a>), but does not
-enforce anything yet.</p>
+<h2 id="collect-and-replay-a-sample"><a class="header" href="#collect-and-replay-a-sample">Collect and replay a sample</a></h2>
+<p>On Linux or macOS, start a throwaway development server and enrol a simulated endpoint.
+The command checks delivery and saves the server's event stream. It stops the server and
+removes the lab credentials when it finishes. Give it a new filename each time.</p>
+<pre><code class="language-sh">cargo xtask e2e --events-out lab-events.jsonl
+</code></pre>
+<p>Replay those events against the minimal audit policy and a candidate that approves one tool.
+The report shows the audit outcome, what enforcement would have done, and whether the
+candidate changes that decision. The commands evaluate the policies locally.</p>
+<pre><code class="language-sh">cargo run --locked -p palisade-cli -- policy validate docs/examples/policies/minimal.yaml
+cargo run --locked -p palisade-cli -- policy test --policy docs/examples/policies/minimal.yaml --candidate docs/examples/policies/lab-tool.yaml --events lab-events.jsonl
+</code></pre>
+<p>The sample contains five file decisions. The candidate allows the simulated example tool
+by hash. The other four still hit the implicit deny in audit mode. Add <code>--json</code> for a
+machine-readable comparison. The candidate contains one rule:</p>
+<pre><code class="language-yaml"># yaml-language-server: $schema=https://raw.githubusercontent.com/jusso-dev/palisade/main/schemas/policy/v1.json
+# Offline audit lab. This hash belongs to the simulated endpoint's example tool.
+schema_version: "1.0.0"
+policy:
+  id: 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f
+  name: Audit lab with example tool approved
+  revision: 2
+  mode: audit
+  rule_sets: [01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60]
+rule_sets:
+  - id: 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e60
+    name: Lab applications
+    kind: allowlist
+    rules:
+      - id: 01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e61
+        name: Allow the simulated example tool
+        object_types: [executable]
+        match:
+          criterion:
+            field: hash.sha256
+            operator: equals
+            values: [a22e0bf46ea69845e31d4a72dcf0135d71147fab836ea5d1af90ba50d501ae56]
+        action: {type: allow}
+</code></pre>
+<h2 id="inspect-a-telemetry-export"><a class="header" href="#inspect-a-telemetry-export">Inspect a telemetry export</a></h2>
+<p>Import the <a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/simulation/lab-telemetry.csv">sample CSV</a> to inspect two synthetic
+observations offline. The output lists the reported device, path, action and hash for each item.
+It also counts rejected and skipped rows.</p>
+<pre><code class="language-sh">cargo run --locked -p palisade-cli -- discover import-csv docs/examples/simulation/lab-telemetry.csv --out discovery.json
+</code></pre>
+<p>Substitute your own export to inspect it. Use <code>--profile</code> with a JSON column mapping when your
+export uses different headers. For native Windows event collection, see the
+<a href="#windows-integration-harness">Windows lab harness</a>.</p>
 <hr>
 <p><small>Source: <a href="https://github.com/jusso-dev/palisade/blob/main/docs/book/src/getting-started/lab-install.md"><code>docs/book/src/getting-started/lab-install.md</code></a> on GitHub.</small></p>
 <div style="break-before: page; page-break-before: always;"></div>
@@ -1868,13 +1905,13 @@ policy:
 <p>Then add an allowlist rule set with hash, publisher and path rules, as in the
 <a href="#identities">workstation baseline</a>.</p>
 <h2 id="validate-it"><a class="header" href="#validate-it">Validate it</a></h2>
-<p>The policy engine's tests check every example in <code>docs/examples/policies/</code> against the committed
-schema, load it, and run full validation, which reports every finding with a code, a JSON Pointer
-and a line and column:</p>
-<pre><code class="language-sh">cargo test -p palisade-policy --test yaml
+<p>Run the policy engine's validator on your YAML or JSON file. It checks the policy model,
+schema version and rule references. Findings identify the field and its location in the file.</p>
+<pre><code class="language-sh">cargo run --locked -p palisade-cli -- policy validate docs/examples/policies/minimal.yaml
 </code></pre>
-<p>To check your own file the same way, add it to <code>docs/examples/policies/</code> and run that test. A
-<code>pal policy validate</code> command arrives with the CLI (<a href="https://github.com/jusso-dev/palisade/issues/189">#189</a>).</p>
+<p>Replace the filename to validate your own policy. Add <code>--json</code> for structured findings.
+A valid file exits with status 0, an invalid policy exits with status 8, and a file read
+error exits with status 1. Warnings remain visible on a successful run.</p>
 <h2 id="from-audit-to-enforce"><a class="header" href="#from-audit-to-enforce">From audit to enforce</a></h2>
 <ol>
 <li><strong>Audit.</strong> Deploy in <code>audit</code> mode. Every decision is logged, and what enforce mode would block
@@ -1982,6 +2019,7 @@ document.</p>
 <li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/domain-controller-baseline.yaml"><code>domain-controller-baseline.yaml</code></a>: Domain Controller baseline (#68): recommended performance exclusions for dedicated Active Directory database and SYSVOL staging paths, plus hash/signer-pinned logon scripts. Never blanket path-allow SYSVOL or NETLOGON, and never exclude them from execution control.</li>
 <li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/finance-workstations.yaml"><code>finance-workstations.yaml</code></a>: Finance workstations: allow one line-of-business suite by publisher, product and minimum version, and keep PowerShell in audit while scripts are reviewed. <code>signer.publisher</code> is the signer's common name (the <code>CN</code> of the leaf certificate's subject), not the whole distinguished name.</li>
 <li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/first-match.yaml"><code>first-match.yaml</code></a>: A firewall-style policy: rules are ordered, and the first rule that matches and does not defer decides (#35). Curated rule sets come first (curated_first, the default). The mandatory blocklist is checked before every ordered rule, whatever its order.</li>
+<li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/lab-tool.yaml"><code>lab-tool.yaml</code></a>: Offline audit lab. This hash belongs to the simulated endpoint's example tool.</li>
 <li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/minimal.yaml"><code>minimal.yaml</code></a>: The smallest valid policy: no rule sets, so nothing is allowed and every file is reported (audit mode) by the implicit deny.</li>
 <li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/rule-lifecycle.yaml"><code>rule-lifecycle.yaml</code></a>: Rule lifecycle and governance (#40). Governance mode is on, so every allow carries a justification and a review date, and the exception (a path allow for a vendor tool) also carries an expiry within a year, an approver and a risk rating. A temporary deny becomes an audit rule when it expires, so its matches are still recorded.</li>
 <li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/scoped-rules.yaml"><code>scoped-rules.yaml</code></a>: Rule scoping: who, where and when a rule applies. Scopes narrow a rule; they never identify the object, which is the match tree's job, and they never widen a rule. A rule applies only when the policy's scope, its rule set's assignment scopes and its own scope all match.</li>
@@ -7143,6 +7181,7 @@ Options:
        palisade-agent --unlock-stop=&lt;token&gt; | --unlock-uninstall=&lt;token&gt; | --unlock-downgrade=&lt;token&gt;
        palisade-agent --deregister-uninstall | --purge-data
        palisade-agent --status [--json] | --show-config [--json] [--config &lt;path&gt;]
+       palisade-agent --inventory-stats [--json]
        palisade-agent --selftest [--json] [--config &lt;path&gt;]
        palisade-agent --explain &lt;file|pid&gt; [--user &lt;sid&gt;] [--json] [--config &lt;path&gt;]
        palisade-agent --policy-import &lt;bundle&gt; [--config &lt;path&gt;]
@@ -7193,6 +7232,8 @@ Modes:
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
+  --inventory-stats  Count inventory entries by state, journal cursors and
+                     scans in progress in the committed local store.
   --selftest         Run agent self-tests (ETW, Code Integrity, policy vectors,
                      spool R/W, store integrity, server reachability, cert).
   --explain &lt;file|pid&gt;
@@ -7224,7 +7265,7 @@ Usage: pal &lt;COMMAND&gt;
 
 Commands:
   fileid     Inspect file identities: hashes, signatures, version information and the masquerade assessment
-  discover   Import offline discovery artefacts such as exported EVTX logs
+  discover   Import offline discovery artefacts from EVTX logs or endpoint telemetry CSV
   capture    Capture a running process or folder/share into a `palisade.capture.v1` file
   scan       Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
   explain    Explain the active policy decision for a file and record its redacted trace
@@ -7376,12 +7417,13 @@ Options:
   -h, --help             Print help
 </code></pre>
 <h2 id="pal-discover"><a class="header" href="#pal-discover"><code>pal discover</code></a></h2>
-<pre><code class="language-text">Import offline discovery artefacts such as exported EVTX logs
+<pre><code class="language-text">Import offline discovery artefacts from EVTX logs or endpoint telemetry CSV
 
 Usage: pal discover &lt;COMMAND&gt;
 
 Commands:
   import-evtx  Parse one or more exported `.evtx` files with the pure-Rust EVTX reader and shared event decoders, emitting a structured discovery bundle or uploading them to `palisade-server`
+  import-csv   Import endpoint telemetry CSV with the built-in or a custom column profile
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -7390,21 +7432,42 @@ Options:
 <h2 id="pal-discover-import-evtx"><a class="header" href="#pal-discover-import-evtx"><code>pal discover import-evtx</code></a></h2>
 <pre><code class="language-text">Parse one or more exported `.evtx` files with the pure-Rust EVTX reader and shared event decoders, emitting a structured discovery bundle or uploading them to `palisade-server`
 
-Usage: pal discover import-evtx [OPTIONS] &lt;EVTX_FILE&gt;...
+Usage: pal discover import-evtx [OPTIONS] &lt;FILE&gt;...
 
 Arguments:
-  &lt;EVTX_FILE&gt;...  One or more `.evtx` files to import
+  &lt;FILE&gt;...  One or more files to import
 
 Options:
       --out &lt;PATH&gt;             Write the structured discovery bundle JSON to this path instead of stdout
       --device &lt;NAME&gt;          Fallback device name for records that do not carry a computer name
       --max-bytes &lt;BYTES&gt;      Maximum size in bytes accepted for a single input file (default: 2 GiB) [default: 2147483648]
       --max-items &lt;COUNT&gt;      Maximum number of discovery items accepted per input file [default: 1000000]
-      --server &lt;HTTPS_ORIGIN&gt;  Upload each validated `.evtx` file to this `palisade-server` HTTPS origin instead of writing a local discovery bundle
+      --server &lt;HTTPS_ORIGIN&gt;  Upload each validated input file to this `palisade-server` HTTPS origin instead of writing a local discovery bundle
       --group &lt;UUID&gt;           Target device group UUID on the server (`/api/v1/groups/{group}/discovery/imports`). Requires `--server` and `--token-file`
       --token-file &lt;PATH&gt;      Private file containing the operator bearer token for `--server`
       --ca &lt;PEM&gt;               PEM CA certificate for a private HTTPS server listener
       --uploader &lt;NAME&gt;        Optional uploader label sent on `X-Palisade-Uploader` when using the development discovery route (without `--group`)
+  -h, --help                   Print help
+</code></pre>
+<h2 id="pal-discover-import-csv"><a class="header" href="#pal-discover-import-csv"><code>pal discover import-csv</code></a></h2>
+<pre><code class="language-text">Import endpoint telemetry CSV with the built-in or a custom column profile
+
+Usage: pal discover import-csv [OPTIONS] &lt;FILE&gt;...
+
+Arguments:
+  &lt;FILE&gt;...  One or more files to import
+
+Options:
+      --out &lt;PATH&gt;             Write the structured discovery bundle JSON to this path instead of stdout
+      --device &lt;NAME&gt;          Fallback device name for records that do not carry a computer name
+      --max-bytes &lt;BYTES&gt;      Maximum size in bytes accepted for a single input file (default: 2 GiB) [default: 2147483648]
+      --max-items &lt;COUNT&gt;      Maximum number of discovery items accepted per input file [default: 1000000]
+      --server &lt;HTTPS_ORIGIN&gt;  Upload each validated input file to this `palisade-server` HTTPS origin instead of writing a local discovery bundle
+      --group &lt;UUID&gt;           Target device group UUID on the server (`/api/v1/groups/{group}/discovery/imports`). Requires `--server` and `--token-file`
+      --token-file &lt;PATH&gt;      Private file containing the operator bearer token for `--server`
+      --ca &lt;PEM&gt;               PEM CA certificate for a private HTTPS server listener
+      --uploader &lt;NAME&gt;        Optional uploader label sent on `X-Palisade-Uploader` when using the development discovery route (without `--group`)
+      --profile &lt;JSON&gt;         JSON column mapping file, e.g. {"columns":{"When":"timestamp","What":"action_type","Hash":"sha256"}}
   -h, --help                   Print help
 </code></pre>
 <h2 id="pal-capture"><a class="header" href="#pal-capture"><code>pal capture</code></a></h2>
@@ -7812,9 +7875,10 @@ Options:
 Usage: pal policy &lt;COMMAND&gt;
 
 Commands:
-  import  Verify and activate a signed policy bundle on the enrolled device
-  test    Evaluate events, file hashes, or paths against a policy with full decision traces
-  help    Print this message or the help of the given subcommand(s)
+  validate  Validate a local YAML or JSON policy with the policy engine, including rule references and schema version
+  import    Verify and activate a signed policy bundle on the enrolled device
+  test      Evaluate events, file hashes, or paths against a policy with full decision traces
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -7830,6 +7894,18 @@ Arguments:
 Options:
       --config &lt;CONFIG&gt;  Agent install-time configuration
   -h, --help             Print help
+</code></pre>
+<h2 id="pal-policy-validate"><a class="header" href="#pal-policy-validate"><code>pal policy validate</code></a></h2>
+<pre><code class="language-text">Validate a local YAML or JSON policy with the policy engine, including rule references and schema version
+
+Usage: pal policy validate [OPTIONS] &lt;FILE&gt;
+
+Arguments:
+  &lt;FILE&gt;  Policy source file
+
+Options:
+      --json  Emit machine-readable findings
+  -h, --help  Print help
 </code></pre>
 <h2 id="pal-policy-test"><a class="header" href="#pal-policy-test"><code>pal policy test</code></a></h2>
 <pre><code class="language-text">Evaluate events, file hashes, or paths against a policy with full decision traces
@@ -7856,6 +7932,53 @@ Options:
       --var &lt;NAME=VALUE&gt;           Path variable binding as `NAME=VALUE` (repeatable, for example `--var PROGRAMFILES=C:\Program Files`)
       --json                       Print structured JSON with per-item decisions, full decision traces, and `unsimulatable` rule warnings
   -h, --help                       Print help
+</code></pre>
+<h2 id="pal-inbox"><a class="header" href="#pal-inbox"><code>pal inbox</code></a></h2>
+<pre><code class="language-text">List, inspect and triage applications on the admin listener
+
+Usage: pal inbox [OPTIONS] --token-file &lt;TOKEN_FILE&gt; &lt;COMMAND&gt;
+
+Commands:
+  refresh   Refresh the group's inbox from its current published policy and inventory
+  list      List inbox items, ordered by priority
+  coverage  Report policy coverage for the configured group or all enrolled groups
+  trend     Replay the last 30 days under each group's published policy, by UTC day
+  show      Show an item's evidence, history and linked reviews
+  act       Submit an action for one or more items and print every result
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --server &lt;SERVER&gt;          HTTPS origin of the admin listener [default: https://localhost:8443]
+      --token-file &lt;TOKEN_FILE&gt;  Private file containing the operator's bearer token, or - to read from stdin
+      --ca &lt;CA&gt;                  PEM CA for a private admin listener. Defaults to system trust
+  -h, --help                     Print help
+</code></pre>
+<h2 id="pal-inbox-refresh"><a class="header" href="#pal-inbox-refresh"><code>pal inbox refresh</code></a></h2>
+<pre><code class="language-text">Refresh the group's inbox from its current published policy and inventory
+
+Usage: pal inbox --token-file &lt;TOKEN_FILE&gt; refresh [OPTIONS] --group &lt;GROUP&gt;
+
+Options:
+      --group &lt;GROUP&gt;    Production device group UUID
+      --server &lt;SERVER&gt;  HTTPS origin of the admin listener [default: https://localhost:8443]
+      --ca &lt;CA&gt;          PEM CA for a private admin listener. Defaults to system trust
+  -h, --help             Print help
+</code></pre>
+<h2 id="pal-inbox-list"><a class="header" href="#pal-inbox-list"><code>pal inbox list</code></a></h2>
+<pre><code class="language-text">List inbox items, ordered by priority
+
+Usage: pal inbox --token-file &lt;TOKEN_FILE&gt; list [OPTIONS]
+
+Options:
+      --group &lt;GROUP&gt;          Read the persisted inbox for this group on the production admin listener
+      --server &lt;SERVER&gt;        HTTPS origin of the admin listener [default: https://localhost:8443]
+      --status &lt;STATUS&gt;        [possible values: open, awaiting_policy, snoozed, ignored, resolved]
+      --ca &lt;CA&gt;                PEM CA for a private admin listener. Defaults to system trust
+      --view &lt;VIEW&gt;            Group rows by application, file, publisher, device or user [possible values: application, file, publisher, device, user]
+      --filter &lt;FIELD=VALUE&gt;   Match a field (e.g. --filter signed=true --filter kind=would_block)
+      --view-file &lt;VIEW_FILE&gt;  Load filters and grouping from a saved JSON view. Flags override saved fields
+      --save-view &lt;SAVE_VIEW&gt;  Save filters and grouping to a new JSON file. Supply --group separately on each run
+  -h, --help                   Print help
 </code></pre>
 <h2 id="pal-scan"><a class="header" href="#pal-scan"><code>pal scan</code></a></h2>
 <pre><code class="language-text">Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
@@ -8565,6 +8688,15 @@ gRPC, Postgres, Essential Eight, ASD, ISM.</p>
 </tbody>
 </table>
 </div>
+<h2 id="try-an-audit-run"><a class="header" href="#try-an-audit-run">Try an audit run</a></h2>
+<p>On Linux or macOS, run these commands from the checkout with the pinned Rust toolchain.
+The first command enrols a simulated endpoint with a temporary local server and saves the
+events the server received. The second shows which file decisions change when you approve the example tool.</p>
+<pre><code class="language-sh">cargo xtask e2e --events-out lab-events.jsonl
+cargo run --locked -p palisade-cli -- policy test --policy docs/examples/policies/minimal.yaml --candidate docs/examples/policies/lab-tool.yaml --events lab-events.jsonl
+</code></pre>
+<p>Choose a fresh output filename for each run. See the <a href="#lab-install">lab guide</a>
+to compare a candidate policy or import your own CSV.</p>
 <h2 id="building"><a class="header" href="#building">Building</a></h2>
 <p>The Cargo workspace holds one crate per component under <code>crates/</code>, plus <code>xtask</code> for repository checks. Each crate's README gives its purpose, allowed dependencies and platform support. Windows-only crates build as stubs on other platforms, so the whole workspace builds and tests anywhere.</p>
 <p>You need <a href="https://rustup.rs">rustup</a> and Git. The toolchain is pinned in <code>rust-toolchain.toml</code>, and rustup installs it on the first <code>cargo</code> command.</p>
@@ -8583,7 +8715,6 @@ cargo xtask help       # repository checks
 cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
 </code></pre>
 <p>Every check CI runs, and how to run it locally: <a href="#continuous-integration">docs/ci.md</a>. Before opening a pull request, read <a href="#contributing-to-palisade">CONTRIBUTING.md</a>.</p>
-<p>A quick start that installs Palisade on a disposable Windows virtual machine arrives with the VM test harness (<a href="https://github.com/jusso-dev/palisade/issues/26">#26</a>).</p>
 <h2 id="documentation-and-project-policies"><a class="header" href="#documentation-and-project-policies">Documentation and project policies</a></h2>
 <p>The documentation site, <a href="https://jusso-dev.github.io/palisade/">https://jusso-dev.github.io/palisade/</a>, brings all of these together with the concepts, the policy, event and CLI reference, and the Essential Eight mapping. It is built from this repository by <code>cargo xtask docs</code> (<a href="#documentation-site">docs/ci.md</a>).</p>
 <ul>
@@ -10549,6 +10680,7 @@ excluded from migration. MSI proxy credentials retain their existing DPAPI prote
 <li>Check-in: the agent sends a coarse health summary on every check-in. It sends the first available detailed report as a full snapshot, then versioned deltas. A server resync request triggers another full snapshot. Diagnostics redact credentials and native-policy paths before transport or snapshot storage. Subsystems read the agent's health through <code>SubsystemContext::health_report</code>.</li>
 <li>Subsystem (<code>health::subsystem::HealthSubsystem</code>, non-critical): checks every 60 s, logs <code>health.changed</code> when the summary or protection changes, asks the comms loop for a priority check-in when it gets worse (no more often than every 5 s, and never inside a failed round's backoff or <code>Retry-After</code> wait), and rewrites <code>health.json</code> in the data directory (<code>PALISADE_DATA_DIR</code>, or <code>%ProgramData%\Palisade\data</code> on Windows; none elsewhere).</li>
 <li>Admin commands (<code>admin</code>): the existing CLI commands read the on-disk snapshots. <code>--status</code> prints the snapshot and exits 0 healthy, 1 degraded, 3 unhealthy or unprotected, 4 unknown (no snapshot, or one older than three minutes). <code>--status --json</code> returns the same exit code and a redacted snapshot. A missing or unreadable snapshot is <code>null</code>. <code>--show-config</code> prints the file-layer configuration through <code>Effective::render</code> (secret settings <code>&lt;redacted&gt;</code>) and the server settings with the registration code redacted and the server and proxy URLs shown only as the agent parses them, so credentials in either are never shown. <code>pal agent diag collect --out &lt;path&gt;</code> invokes <code>palisade-agent --support-bundle &lt;path&gt;</code> to write an encrypted archive. Supply <code>--encrypt-key &lt;public-key-file&gt;</code> or enter a passphrase of at least 12 characters at the hidden prompt. Automation can use <code>--password-file &lt;path&gt;</code> or <code>--password-file -</code> for stdin.</li>
+<li><code>palisade-agent --inventory-stats</code> reads committed counts while the service runs or after it stops. It shows present, deleted, unreadable and deferred entries, volumes with a journal cursor, and volumes with a saved scan checkpoint. Add <code>--json</code> for automation. Exit codes are 0 for success, 4 before the inventory exists, and 1 if it cannot be read. On failure the JSON output is <code>null</code>. The output contains no file paths, hashes or volume IDs.</li>
 <li><code>--explain &lt;file&gt; [--json]</code> evaluates the file against the active policy and includes up to five matching recent decisions. A support bundle includes retained, redacted decision traces in <code>decision-traces.jsonl</code>. Structured redaction preserves JSON syntax and replaces credential values, including nested objects. The manifest identifies unreadable inputs by error category. Collection limits the combined file contents, including the manifest, to 200,000,000 bytes. Versions, configuration, health and decision traces take priority, followed by logs from newest to oldest. A log must fit before and after redaction. The manifest names whole files omitted for size.</li>
 <li>The service can raise logging for one subsystem from an active signed policy. Under <code>policy.settings.advanced</code>, set <code>diagnostics.subsystem</code> to <code>clock</code>, <code>comms</code>, <code>health</code>, <code>inventory</code>, <code>perf</code>, <code>pipeline</code>, <code>policy_cache</code> or <code>telemetry</code>, and set <code>diagnostics.start_unix_secs</code> to the absolute UTC start in seconds. <code>diagnostics.level</code> defaults to <code>debug</code> and also accepts <code>trace</code>. <code>diagnostics.duration_secs</code> defaults to 3,600 and accepts 1–86,400. At the deadline, the service uses the latest configured level. Replacing the policy removes its window. After a restart or power resume, the service waits for an authenticated check-in to establish UTC before it applies a window. During a disconnection, elapsed monotonic time continues to bound it.</li>
 <li>The Windows SCM service exposes <code>\\.\pipe\palisade.agent.v1</code> for local diagnostics (#220). Local interactive clients can request the coarse agent state. Subsystem names, check results and restart counts require an elevated administrator or SYSTEM calling from the installed <code>pal.exe</code>. The service verifies SHA-2 Authenticode signatures against its own installed signing key and holds the verified CLI file open without write or delete sharing. Unsigned installations serve coarse status only.</li>
@@ -10581,6 +10713,7 @@ excluded from migration. MSI proxy credentials retain their existing DPAPI prote
 </ul>
 <p>On a Windows host with the OS policy management tool and retained 3099 records, <code>cargo test -p palisade-agent --test eventlog native_policy_activation_inventory -- --ignored --nocapture</code> compares decoded activation GUIDs with the active OS policy list. Set <code>PALISADE_TEST_NATIVE_POLICY_XML</code> to the deployed XML revision and run the ignored <code>native_activation_options_match_deployed_xml</code> test in that suite to compare seven named 3099 options by policy GUID. The portable XML test uses the repository’s synthetic 3099 fixture.</p>
 <p>The Windows service enumerates channel names by suffix and subscribes to the operational code integrity and available legacy rule-collection channels. Set <code>eventlog.backfill_days</code> in the agent configuration to choose the first-start history. The default reads seven days. Zero subscribes to future events. A strict per-channel bookmark then resumes delivery. An optional rule-collection channel can disappear between discovery and subscription without preventing startup. An interruption of a previously live channel is counted once, and the monitor retries discovery every five seconds. Access and other subscription failures remain visible in health. The Server Core package smoke records the number of registered MSI and Script channels. When that count is zero it checks service startup, the native journal and pipeline health. A stale bookmark triggers a retained-history scan. A bounded replay index recognizes the most recent 65,536 record fingerprints across channels.</p>
+<p>Set <code>powershell_operational = true</code> under <code>[eventlog]</code> to collect existing Windows PowerShell and PowerShell Core operational logs. Collection defaults to off. To stop new collection, set it to <code>false</code> in the effective configuration. After editing the local configuration, send the Windows service a <code>PARAMCHANGE</code> control or restart the service. Records already committed to the journal continue through the spool. The journal retains multipart event 4104 fragments across restarts and waits up to 30 seconds for missing parts. Complete blocks carry a content hash and script text subject to the configured redaction profile. Incomplete blocks retain their metadata and omit text and hash. Free-form PowerShell host context receives the command-line redaction patterns and is omitted when username hashing or any field drop is active. To omit script text from outgoing events, include <code>script.text</code> in the policy's <code>settings.events.drop_fields</code>.</p>
 <p>The service commits rendered XML and its bookmark in the same SQLite transaction in <code>%ProgramData%\Palisade\eventlog.sqlite3</code>. Machine-bound protection seals XML and mapped events. A 64 MiB backlog pauses the affected subscription. Collection resumes from its last committed bookmark. Health reports interruptions, unavailable channel record IDs, malformed records, incomplete signature groups and spool loss. A prepared record retains its exact sequence, bytes and hash across a crash between segment sync and journal acknowledgement. The native path flushes summary-mode allowed records individually. Each record retains its captured owner. Historical records that predate the current credential binding use the unenrolled identity.</p>
 <p>The portable restart test injects faults before bookmark commit and after segment sync. The Windows unit suite also resubscribes from a real System log bookmark. The unsigned-binary audit-policy test, live process-tree enrichment, optional verbose and analytic channel configuration, channel-size management and binary policy-header parsing remain tracked in #58.</p>
 <p>The opt-in restart qualification replays 242 records from a Windows evaluation client's MSI and Script channel. It closes the SQLite journal and segment spool between decision 235 and companion 236, reopens both, and replays records 230–235 before continuing. A loopback server receives 234 allowed decisions and four audited installer decisions over enrolled mTLS. Each expected source record ID appears once. The four audits retain their Authenticode and catalog digests. Two companions lack a count and index, and two report one signature with empty signer fields. The journal counts two incomplete groups and two invalid companions. <a href="https://github.com/jusso-dev/palisade/blob/main/crates/palisade-proto/tests/fixtures/native-import/README.md">Fixture and independent verification</a></p>
@@ -11639,6 +11772,9 @@ for one row with totals and concurrency coverage.</p>
 device, group and tenant-salted user pseudonym. Only events recorded for the
 requested group on its current unrevoked devices contribute. An exact upload
 retry counts once. A Summary contributes its count on its last observed day.
+Location totals use the path carried by the decision envelope. FirstSeen counters
+and audit repeats can group identical hashes from multiple paths under one exemplar.
+Older Summary producers could also merge different normalised paths sharing a raw path.
 <code>boundary_occurrences</code> counts occurrences in aggregates overlapping a window
 edge, including aggregates whose last observation falls outside the window.
 The launch total includes the aggregate only if its last observation is inside.
@@ -11802,8 +11938,10 @@ its accepted repository identity triggers a fresh check against current membersh
 the published policy and surviving copies. Inventory evidence records no executions.
 These live alerts use the development ingest path and process-local history.</li>
 <li><strong>Software meters</strong> by hash, publisher and product, application, or file name (optionally under
-a directory). Reports include executions by day, user, device and enrolled group, unique
-users and peak daily users. The JSON field <code>peak_concurrent_users</code> counts distinct SIDs
+a directory). File name meters count launches at each decision's normalised path (or its
+reported path when no normalised path was recorded). Pathless launches still count in
+matching hash, product and application meters. Reports include executions by day, user, device
+and enrolled group, unique users and peak daily users. The JSON field <code>peak_concurrent_users</code> counts distinct SIDs
 whose observed process lifetimes overlap inside <code>[from, until)</code>. Each SID counts once
 across processes and devices. The meter pairs synchronised <code>process.created</code> and
 <code>process.exited</code> events by tenant, device and process instance (PID plus creation time).
@@ -11859,7 +11997,9 @@ decoder, 3076/3077 ↔ 3089 correlation and mapping files as the agent (#58).</l
 documented column set (<code>Timestamp</code>, <code>DeviceId</code>, <code>DeviceName</code>, <code>ActionType</code>, <code>FileName</code>,
 <code>FolderPath</code>, <code>SHA1</code>, <code>SHA256</code>, <code>IssuerName</code>, <code>IssuerTBSHash</code>, <code>PublisherName</code>,
 <code>PublisherTBSHash</code>, <code>AuthenticodeHash</code>, <code>PolicyId</code>, <code>PolicyName</code>). Columns can come in any
-order, values are strict, and rejected rows are reported with reasons.</li>
+order, values are strict, and rejected rows are reported with reasons. If broken CSV syntax
+makes the next row boundary uncertain, parsing stops. The import reports <code>truncated: true</code>
+when input remains unread.</li>
 <li><strong>osquery</strong>: <code>file</code>, <code>hash</code>, <code>authenticode</code>, <code>processes</code> and <code>programs</code> results (or joins of
 them), as JSON logger output or an <code>osqueryi --json</code> export. osquery is never part of the agent
 (#370).</li>
@@ -11950,6 +12090,16 @@ active membership, completed device inventories and file identities in one
 database snapshot and commits item revisions and audit history together.
 Incomplete evidence returns 409. Group readiness uses the same projection
 when saving its immutable report. <a href="#production-group-triage-coverage-79-71">Production coverage fixture</a>.</p>
+<p>Production operators can read the committed, ranked items with
+<code>GET /api/v1/groups/{group}/inbox</code> using <code>inbox:group_read:{group}</code> or
+<code>inbox:tenant_read</code>. For example, <code>?status=open&amp;view=file</code> groups the open
+items by file. An empty group returns an empty list. A group above 10,000
+stored items returns 409 because a partial list could hide higher-priority items.
+With a published policy and completed device inventory, refresh the group using a write token,
+then list the results with a read token. Supply the same admin HTTPS origin and CA for both.</p>
+<pre><code class="language-sh">pal inbox --server "$ADMIN_ORIGIN" --ca admin-ca.pem --token-file write.token refresh --group "$GROUP"
+pal inbox --server "$ADMIN_ORIGIN" --ca admin-ca.pem --token-file read.token list --group "$GROUP" --status open --view file
+</code></pre>
 <p>Submit <code>{"items":["&lt;item-id&gt;"],"action":{"type":"open_ticket"},"reason":"Investigate installation"}</code>
 to <code>POST /api/v1/inbox/actions</code> with an <code>inbox:write</code> bearer. Add <code>"preview":true</code>
 to inspect the request before saving. Each accepted item returns status 202 and
@@ -11979,18 +12129,25 @@ them.</p>
 version. Paths are normalised with variables (<code>%system32%</code>, <code>%windir%</code>, <code>%programfiles%</code>,
 <code>%programdata%</code>, <code>%public%</code>, <code>%userprofile%</code>, <code>%appdata%</code>, <code>%localappdata%</code>, <code>%temp%</code>); a folder
 filter such as <code>C:\Windows</code> still covers <code>%system32%</code>. By default the capture filter leaves out
-user profiles and temporary folders. A file seen at two locations is two entries, each with its
-own writability, and a run that enforcement blocked does not count as executed. An offline scan
+user profiles and temporary folders. Each physical location retains its own volume and writability
+evidence. If copies share a template path and hash, the capture records a writable or non-fixed
+location if any copy has one. Enforcement-blocked runs do not count as executions. An offline scan
 with rejected entries is a partial baseline. The baseline and its two preset reports are stored
 together or not at all, and a capture that loses a race for a version takes the next one.</li>
 <li><strong>Drift</strong>: a device or group is compared with a baseline, another device, or the group's
-consensus (files on at least 90% of its devices). The results are <code>added</code>, <code>changed</code> (same path,
+consensus (files on at least 90% of its devices). Use <code>"reference": {"kind":"none"}</code> in
+a development report definition to list the target inventory against an empty reference.
+This includes profile and temp folders and applies the report's explicit filters.
+The results are <code>added</code>, <code>changed</code> (same path,
 other content), <code>missing</code> and <code>moved</code>. Each one has both identities and a severity: an unsigned
 program, library, script or driver that appears in the Windows or program-files folders, or
 anything that looks like a masquerade, is <code>critical</code>. The metrics are <code>drift</code>, <code>weighted_drift</code>
 (by kind: driver 10, exe 5, dll 3, script 3, installer 2, other 1) and <code>risk_drift</code> (unsigned,
 user-writable, masquerade, executed). Matching is by content, by location, or by both. Filters
-cover kind, executed only, removals, change type, signed state and paths. Two baselines can be
+cover kind, executed only, removals, change type, signed state, approval and paths.
+Set <code>options.filters.approved_state</code> to <code>true</code> or <code>false</code> to filter both findings and execution
+mismatches. Saved reports use reference matches for approval. With an empty reference,
+every observed entry is unapproved by that reference. Two baselines can be
 diffed to see what an image update changes; files outside the newer capture's filter are never
 reported missing. Results can be viewed by device, by file or by
 application (#72). For the latest stored run, request
@@ -12062,8 +12219,11 @@ optional per-device or total thresholds. This example runs daily and records an 
 </code></pre>
 <p>GET the assignment to read its <code>scheduled_report</code> definition. GET
 <code>/api/v1/groups/{group}/baseline/scheduled/latest</code> with the same read scope for the latest run
-(404 until the first commit). The run covers the group's unrevoked devices, using their last
-committed inventory generation. Devices still awaiting a complete upload have partial results.
+(404 until the first commit). The default response and <code>?view=device</code> return the stored run as
+JSON. Use <code>?view=csv</code> to download one row per device finding, or <code>?view=pdf</code> to download
+the report with device coverage, findings and threshold alerts. The run covers the group's
+unrevoked devices, using their last committed inventory generation. Devices still awaiting a
+complete upload have partial results.
 Threshold crossings appear in the run and server log. Repeating the PUT preserves the report
 and its cadence. Changing its baseline, cadence or thresholds starts a fresh report. Omit
 <code>schedule</code> and <code>thresholds</code> on PUT, or DELETE the assignment, to stop scheduling. The database
@@ -12413,6 +12573,18 @@ certificate must match the selected key. The feature is off by default.</li>
 <p>Unstable and not published. Anything may change. The JSON form of
 <code>inspect</code> follows the <code>fileid.v1</code> evolution rules: fields are only added.</p>
 <h2 id="offline-discovery"><a class="header" href="#offline-discovery">Offline discovery</a></h2>
+<p><code>pal discover import-csv telemetry.csv --out discovery.json</code> validates the export locally.
+The JSON bundle lists accepted items and reports rejected rows with their line numbers and
+reasons. The built-in column mapping requires <code>Timestamp</code>, <code>ActionType</code> and either
+<code>SHA256</code> or <code>AuthenticodeHash</code>. Supply a custom JSON mapping with <code>--profile mapping.json</code>,
+for example <code>{"columns":{"When":"timestamp","Action":"action_type","Digest":"sha256"}}</code>.</p>
+<p>To upload the same checked input to a running development server, replace <code>--out</code> with
+<code>--server https://localhost:8443 --ca &lt;dev-dir&gt;/root.crt</code>. The server returns its import
+ID, counts and rejected rows for each file. For the authenticated group endpoint, also pass
+<code>--group &lt;uuid&gt; --token-file &lt;path&gt;</code> using an operator token with <code>inbox:write</code>.
+The CLI checks every input before the first upload. If the parser leaves input unread,
+inspect the local bundle's <code>truncated</code> flag and diagnostic before retrying the upload.
+If a later file fails to upload, stdout contains the receipts for the files already accepted.</p>
 <p><code>pal scan C:\Apps --out image.palscan</code> writes a zstd-compressed inventory signed
 with a fresh Ed25519 key generated in memory. It prints the archive SHA-256 and
 the public key's SHA-256 fingerprint on standard error. Carry the fingerprint

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["SqliteStore"]};
+window.SIDEBAR_ITEMS = {"fn":["diagnostic_stats"],"struct":["InventoryStats","SqliteStore"]};

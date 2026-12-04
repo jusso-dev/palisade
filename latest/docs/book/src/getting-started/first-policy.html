@@ -36,7 +36,7 @@
             const path_to_root = "../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../searchindex-6529c444.js";
+            window.path_to_searchindex_js = "../../../../searchindex-7d0e7b76.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../../toc-2c340688.js"></script>
@@ -206,13 +206,13 @@ policy:
 <p>Then add an allowlist rule set with hash, publisher and path rules, as in the
 <a href="../concepts/identities.html">workstation baseline</a>.</p>
 <h2 id="validate-it"><a class="header" href="#validate-it">Validate it</a></h2>
-<p>The policy engine's tests check every example in <code>docs/examples/policies/</code> against the committed
-schema, load it, and run full validation, which reports every finding with a code, a JSON Pointer
-and a line and column:</p>
-<pre><code class="language-sh">cargo test -p palisade-policy --test yaml
+<p>Run the policy engine's validator on your YAML or JSON file. It checks the policy model,
+schema version and rule references. Findings identify the field and its location in the file.</p>
+<pre><code class="language-sh">cargo run --locked -p palisade-cli -- policy validate docs/examples/policies/minimal.yaml
 </code></pre>
-<p>To check your own file the same way, add it to <code>docs/examples/policies/</code> and run that test. A
-<code>pal policy validate</code> command arrives with the CLI (<a href="https://github.com/jusso-dev/palisade/issues/189">#189</a>).</p>
+<p>Replace the filename to validate your own policy. Add <code>--json</code> for structured findings.
+A valid file exits with status 0, an invalid policy exits with status 8, and a file read
+error exits with status 1. Warnings remain visible on a successful run.</p>
 <h2 id="from-audit-to-enforce"><a class="header" href="#from-audit-to-enforce">From audit to enforce</a></h2>
 <ol>
 <li><strong>Audit.</strong> Deploy in <code>audit</code> mode. Every decision is logged, and what enforce mode would block

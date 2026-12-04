@@ -302,8 +302,8 @@
 <a href=#302 id=302 data-nosnippet>302</a>    </span><span class="kw">pub </span>by_class: BTreeMap&lt;String, Totals&gt;,
 <a href=#303 id=303 data-nosnippet>303</a>    <span class="doccomment">/// Events whose facts could not be read, not counted above.
 <a href=#304 id=304 data-nosnippet>304</a>    </span><span class="kw">pub </span>unreplayable: u64,
-<a href=#305 id=305 data-nosnippet>305</a>    <span class="doccomment">/// Events recorded under the same policy revision whose replayed
-<a href=#306 id=306 data-nosnippet>306</a>    /// outcome differs from the recorded one.
+<a href=#305 id=305 data-nosnippet>305</a>    <span class="doccomment">/// Events whose recorded and replayed outcomes differ for the same revision.
+<a href=#306 id=306 data-nosnippet>306</a>    /// A recorded policy ID, when present, must also match.
 <a href=#307 id=307 data-nosnippet>307</a>    </span><span class="kw">pub </span>replay_mismatches: u64,
 <a href=#308 id=308 data-nosnippet>308</a>    <span class="doccomment">/// The items with the most would-blocks, then blocks.
 <a href=#309 id=309 data-nosnippet>309</a>    </span><span class="kw">pub </span>top_items: Vec&lt;Item&gt;,
@@ -507,7 +507,7 @@
 <a href=#507 id=507 data-nosnippet>507</a>        <span class="kw">let </span>page = page<span class="question-mark">?</span>;
 <a href=#508 id=508 data-nosnippet>508</a>        scratch.begin_page()<span class="question-mark">?</span>;
 <a href=#509 id=509 data-nosnippet>509</a>        <span class="kw">let </span><span class="kw-2">mut </span>snapshots = Vec::new();
-<a href=#510 id=510 data-nosnippet>510</a>        <span class="kw">let </span><span class="kw-2">mut </span>revisions = Vec::new();
+<a href=#510 id=510 data-nosnippet>510</a>        <span class="kw">let </span><span class="kw-2">mut </span>same_revision = Vec::new();
 <a href=#511 id=511 data-nosnippet>511</a>        <span class="kw">for </span>e <span class="kw">in </span>page.as_ref() {
 <a href=#512 id=512 data-nosnippet>512</a>            <span class="kw">let </span>t = replay::event_secs(e);
 <a href=#513 id=513 data-nosnippet>513</a>            <span class="kw">if </span>t &lt; from || t &gt;= until || !req.devices.contains(<span class="kw-2">&amp;</span>e.host.id) {
@@ -517,214 +517,216 @@
 <a href=#517 id=517 data-nosnippet>517</a>                </span>&amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(s) = replay::snapshot(e)
 <a href=#518 id=518 data-nosnippet>518</a>            {
 <a href=#519 id=519 data-nosnippet>519</a>                snapshots.push(s);
-<a href=#520 id=520 data-nosnippet>520</a>                revisions.push(e.policy.as_ref().and_then(|p| p.version));
-<a href=#521 id=521 data-nosnippet>521</a>            }
-<a href=#522 id=522 data-nosnippet>522</a>        }
-<a href=#523 id=523 data-nosnippet>523</a>        <span class="kw">let </span>decisions = sim
-<a href=#524 id=524 data-nosnippet>524</a>            .replay_batch(<span class="kw-2">&amp;</span>snapshots, candidate_sim.as_ref())
-<a href=#525 id=525 data-nosnippet>525</a>            .map_err(|e| AnalysisError::Policy(e.to_string()))<span class="question-mark">?</span>;
-<a href=#526 id=526 data-nosnippet>526</a>        <span class="kw">for </span>((s, revision), result) <span class="kw">in </span>snapshots.iter().zip(revisions).zip(decisions) {
-<a href=#527 id=527 data-nosnippet>527</a>            <span class="kw">let </span><span class="prelude-val">Ok</span>(result) = result <span class="kw">else </span>{
-<a href=#528 id=528 data-nosnippet>528</a>                unreplayable += <span class="number">1</span>;
-<a href=#529 id=529 data-nosnippet>529</a>                <span class="kw">continue</span>;
-<a href=#530 id=530 data-nosnippet>530</a>            };
-<a href=#531 id=531 data-nosnippet>531</a>            <span class="kw">if </span>totals.events &gt;= MAX_REPLAY_EVENTS <span class="kw">as </span>u64 {
-<a href=#532 id=532 data-nosnippet>532</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(AnalysisError::TooManyEvents(MAX_REPLAY_EVENTS + <span class="number">1</span>));
-<a href=#533 id=533 data-nosnippet>533</a>            }
-<a href=#534 id=534 data-nosnippet>534</a>            fidelity_acc.tally(<span class="kw-2">&amp;</span>fidelity, s);
-<a href=#535 id=535 data-nosnippet>535</a>            <span class="kw">if </span>candidate_sim.is_some() {
-<a href=#536 id=536 data-nosnippet>536</a>                summary.record(result.change);
-<a href=#537 id=537 data-nosnippet>537</a>                <span class="kw">let </span>list = <span class="kw">match </span>result.change {
-<a href=#538 id=538 data-nosnippet>538</a>                    Change::NewlyBlocked =&gt; <span class="prelude-val">Some</span>(<span class="kw-2">&amp;mut </span>newly_blocked),
-<a href=#539 id=539 data-nosnippet>539</a>                    Change::NewlyAllowed =&gt; <span class="prelude-val">Some</span>(<span class="kw-2">&amp;mut </span>newly_allowed),
-<a href=#540 id=540 data-nosnippet>540</a>                    <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#541 id=541 data-nosnippet>541</a>                };
-<a href=#542 id=542 data-nosnippet>542</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(list) = list {
-<a href=#543 id=543 data-nosnippet>543</a>                    list.insert(item_key(s));
-<a href=#544 id=544 data-nosnippet>544</a>                    <span class="kw">if </span>list.len() &gt; MAX_DIFF_ITEMS {
-<a href=#545 id=545 data-nosnippet>545</a>                        list.pop_last();
-<a href=#546 id=546 data-nosnippet>546</a>                    }
-<a href=#547 id=547 data-nosnippet>547</a>                }
-<a href=#548 id=548 data-nosnippet>548</a>            }
-<a href=#549 id=549 data-nosnippet>549</a>            <span class="kw">let </span>d = result.current;
-<a href=#550 id=550 data-nosnippet>550</a>            <span class="kw">let </span>(would, blocked) = classify(d.as_ref());
-<a href=#551 id=551 data-nosnippet>551</a>            <span class="kw">let </span>add = |t: <span class="kw-2">&amp;mut </span>Totals| {
-<a href=#552 id=552 data-nosnippet>552</a>                t.events += <span class="number">1</span>;
-<a href=#553 id=553 data-nosnippet>553</a>                t.would_block += u64::from(would);
-<a href=#554 id=554 data-nosnippet>554</a>                t.blocked += u64::from(blocked);
-<a href=#555 id=555 data-nosnippet>555</a>            };
-<a href=#556 id=556 data-nosnippet>556</a>            add(<span class="kw-2">&amp;mut </span>totals);
-<a href=#557 id=557 data-nosnippet>557</a>            add(by_class.entry(s.object_type.to_string()).or_default());
-<a href=#558 id=558 data-nosnippet>558</a>            <span class="kw">let </span>device = s.device_id.clone().unwrap_or_default();
-<a href=#559 id=559 data-nosnippet>559</a>            <span class="kw">let </span>t = s.timestamp.unwrap_or(from);
-<a href=#560 id=560 data-nosnippet>560</a>            <span class="kw">let </span>dev = devices.entry(device.clone()).or_default();
-<a href=#561 id=561 data-nosnippet>561</a>            add(<span class="kw-2">&amp;mut </span>dev.totals);
-<a href=#562 id=562 data-nosnippet>562</a>            dev.days.insert(t.div_euclid(DAY));
-<a href=#563 id=563 data-nosnippet>563</a>            <span class="kw">let </span>by_rule = d
-<a href=#564 id=564 data-nosnippet>564</a>                .as_ref()
-<a href=#565 id=565 data-nosnippet>565</a>                .is_some_and(|d| d.reason_code() == ReasonCode::ExplicitAllow);
-<a href=#566 id=566 data-nosnippet>566</a>            <span class="kw">let </span>day = by_day.entry(t.div_euclid(DAY) * DAY).or_default();
-<a href=#567 id=567 data-nosnippet>567</a>            add(<span class="kw-2">&amp;mut </span>day.totals);
-<a href=#568 id=568 data-nosnippet>568</a>            day.allowed_by_rule += u64::from(by_rule);
-<a href=#569 id=569 data-nosnippet>569</a>            dev.allowed_by_rule += u64::from(by_rule);
-<a href=#570 id=570 data-nosnippet>570</a>            allowed_by_rule += u64::from(by_rule);
-<a href=#571 id=571 data-nosnippet>571</a>            <span class="kw">if </span>revision == <span class="prelude-val">Some</span>(doc.revision)
-<a href=#572 id=572 data-nosnippet>572</a>                &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(r) = s.recorded
-<a href=#573 id=573 data-nosnippet>573</a>                &amp;&amp; r.outcome != SimOutcome::of(d.as_ref())
-<a href=#574 id=574 data-nosnippet>574</a>            {
-<a href=#575 id=575 data-nosnippet>575</a>                replay_mismatches += <span class="number">1</span>;
-<a href=#576 id=576 data-nosnippet>576</a>            }
-<a href=#577 id=577 data-nosnippet>577</a>            <span class="kw">if </span>would || blocked {
-<a href=#578 id=578 data-nosnippet>578</a>                <span class="kw">let </span>source = mode_source_of(req.policy, s, d.as_ref());
-<a href=#579 id=579 data-nosnippet>579</a>                scratch.block(s, d.as_ref(), <span class="kw-2">&amp;</span>device, t, would, source)<span class="question-mark">?</span>;
-<a href=#580 id=580 data-nosnippet>580</a>            }
-<a href=#581 id=581 data-nosnippet>581</a>        }
-<a href=#582 id=582 data-nosnippet>582</a>        scratch.commit_page()<span class="question-mark">?</span>;
-<a href=#583 id=583 data-nosnippet>583</a>    }
-<a href=#584 id=584 data-nosnippet>584</a>
-<a href=#585 id=585 data-nosnippet>585</a>    <span class="kw">let </span>unresolved_by_id: BTreeMap&lt;String, u64&gt; = req
-<a href=#586 id=586 data-nosnippet>586</a>        .unresolved_triage_by_device
-<a href=#587 id=587 data-nosnippet>587</a>        .iter()
-<a href=#588 id=588 data-nosnippet>588</a>        .map(|(h, <span class="kw-2">&amp;</span>count)| (h.<span class="number">0</span>.to_string(), count))
-<a href=#589 id=589 data-nosnippet>589</a>        .collect();
-<a href=#590 id=590 data-nosnippet>590</a>
-<a href=#591 id=591 data-nosnippet>591</a>    <span class="kw">let </span>devices_without_events: Vec&lt;String&gt; = req
-<a href=#592 id=592 data-nosnippet>592</a>        .devices
-<a href=#593 id=593 data-nosnippet>593</a>        .iter()
-<a href=#594 id=594 data-nosnippet>594</a>        .map(|d| d.<span class="number">0</span>.to_string())
-<a href=#595 id=595 data-nosnippet>595</a>        .filter(|d| !devices.contains_key(d))
-<a href=#596 id=596 data-nosnippet>596</a>        .collect();
-<a href=#597 id=597 data-nosnippet>597</a>    <span class="kw">let </span>device_reports = device_reports(devices, <span class="kw-2">&amp;</span>req.params, <span class="kw-2">&amp;</span>unresolved_by_id, <span class="kw-2">&amp;</span>scratch)<span class="question-mark">?</span>;
-<a href=#598 id=598 data-nosnippet>598</a>    <span class="kw">let </span>devices_ready = device_reports.iter().filter(|d| d.ready).count() <span class="kw">as </span>u64;
-<a href=#599 id=599 data-nosnippet>599</a>    <span class="kw">let </span>devices_insufficient_data = device_reports
-<a href=#600 id=600 data-nosnippet>600</a>        .iter()
-<a href=#601 id=601 data-nosnippet>601</a>        .filter(|d| d.reasons.contains(<span class="kw-2">&amp;</span>NotReady::InsufficientData))
-<a href=#602 id=602 data-nosnippet>602</a>        .count() <span class="kw">as </span>u64
-<a href=#603 id=603 data-nosnippet>603</a>        + devices_without_events.len() <span class="kw">as </span>u64;
-<a href=#604 id=604 data-nosnippet>604</a>    <span class="kw">let </span>candidate = candidate_policy.as_ref().map(|p| CandidateDiff {
-<a href=#605 id=605 data-nosnippet>605</a>        revision: <span class="prelude-val">Some</span>(p.document().policy.revision),
-<a href=#606 id=606 data-nosnippet>606</a>        newly_blocked: newly_blocked.into_iter().collect(),
-<a href=#607 id=607 data-nosnippet>607</a>        newly_allowed: newly_allowed.into_iter().collect(),
-<a href=#608 id=608 data-nosnippet>608</a>        summary,
-<a href=#609 id=609 data-nosnippet>609</a>    });
-<a href=#610 id=610 data-nosnippet>610</a>    <span class="prelude-val">Ok</span>(Report {
-<a href=#611 id=611 data-nosnippet>611</a>        policy: (doc.id.to_string(), doc.revision),
-<a href=#612 id=612 data-nosnippet>612</a>        window: (from, until),
-<a href=#613 id=613 data-nosnippet>613</a>        params: req.params,
-<a href=#614 id=614 data-nosnippet>614</a>        totals,
-<a href=#615 id=615 data-nosnippet>615</a>        by_day,
-<a href=#616 id=616 data-nosnippet>616</a>        by_class,
-<a href=#617 id=617 data-nosnippet>617</a>        unreplayable,
-<a href=#618 id=618 data-nosnippet>618</a>        replay_mismatches,
-<a href=#619 id=619 data-nosnippet>619</a>        by_publisher: scratch.groups(<span class="bool-val">true</span>)<span class="question-mark">?</span>,
-<a href=#620 id=620 data-nosnippet>620</a>        by_directory: scratch.groups(<span class="bool-val">false</span>)<span class="question-mark">?</span>,
-<a href=#621 id=621 data-nosnippet>621</a>        top_items: scratch.top_items()<span class="question-mark">?</span>,
-<a href=#622 id=622 data-nosnippet>622</a>        ready_share: share(devices_ready, req.devices.len() <span class="kw">as </span>u64),
-<a href=#623 id=623 data-nosnippet>623</a>        coverage: share(allowed_by_rule, totals.events),
-<a href=#624 id=624 data-nosnippet>624</a>        inbox_coverage: req.inbox_coverage.clone(),
-<a href=#625 id=625 data-nosnippet>625</a>        devices: device_reports,
-<a href=#626 id=626 data-nosnippet>626</a>        devices_without_events,
-<a href=#627 id=627 data-nosnippet>627</a>        devices_ready,
-<a href=#628 id=628 data-nosnippet>628</a>        devices_insufficient_data,
-<a href=#629 id=629 data-nosnippet>629</a>        candidate,
-<a href=#630 id=630 data-nosnippet>630</a>        unsimulatable_rules: fidelity_acc.finish(<span class="kw-2">&amp;</span>fidelity),
-<a href=#631 id=631 data-nosnippet>631</a>    })
-<a href=#632 id=632 data-nosnippet>632</a>}
-<a href=#633 id=633 data-nosnippet>633</a>
-<a href=#634 id=634 data-nosnippet>634</a><span class="doccomment">/// `(would_block, blocked)` for one decision. A disabled device decides
-<a href=#635 id=635 data-nosnippet>635</a>/// nothing: neither.
-<a href=#636 id=636 data-nosnippet>636</a></span><span class="kw">fn </span>classify(d: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Decision&gt;) -&gt; (bool, bool) {
-<a href=#637 id=637 data-nosnippet>637</a>    <span class="kw">match </span>d {
-<a href=#638 id=638 data-nosnippet>638</a>        <span class="prelude-val">Some</span>(d) <span class="kw">if </span>d.outcome() == Outcome::AllowedAudit &amp;&amp; d.would_have_been().stops() =&gt; {
-<a href=#639 id=639 data-nosnippet>639</a>            (<span class="bool-val">true</span>, <span class="bool-val">false</span>)
-<a href=#640 id=640 data-nosnippet>640</a>        }
-<a href=#641 id=641 data-nosnippet>641</a>        <span class="prelude-val">Some</span>(d) <span class="kw">if </span>d.outcome().stops() =&gt; (<span class="bool-val">false</span>, <span class="bool-val">true</span>),
-<a href=#642 id=642 data-nosnippet>642</a>        <span class="kw">_ </span>=&gt; (<span class="bool-val">false</span>, <span class="bool-val">false</span>),
-<a href=#643 id=643 data-nosnippet>643</a>    }
-<a href=#644 id=644 data-nosnippet>644</a>}
-<a href=#645 id=645 data-nosnippet>645</a>
-<a href=#646 id=646 data-nosnippet>646</a><span class="doccomment">/// The item's key: its SHA-256, else its path (case-folded), else its
-<a href=#647 id=647 data-nosnippet>647</a>/// event, so items without an identity are never merged.
-<a href=#648 id=648 data-nosnippet>648</a></span><span class="kw">fn </span>item_key(s: <span class="kw-2">&amp;</span>FactsSnapshot) -&gt; String {
-<a href=#649 id=649 data-nosnippet>649</a>    <span class="kw">use </span>palisade_policy::model::Field;
-<a href=#650 id=650 data-nosnippet>650</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(h) = s.facts.values.get(<span class="kw-2">&amp;</span>Field::HashSha256) {
-<a href=#651 id=651 data-nosnippet>651</a>        <span class="kw">return </span><span class="macro">format!</span>(<span class="string">"sha256:{}"</span>, h.to_ascii_lowercase());
-<a href=#652 id=652 data-nosnippet>652</a>    }
-<a href=#653 id=653 data-nosnippet>653</a>    <span class="kw">match </span><span class="kw-2">&amp;</span>s.facts.path {
-<a href=#654 id=654 data-nosnippet>654</a>        <span class="prelude-val">Some</span>(p) =&gt; <span class="macro">format!</span>(<span class="string">"path:{}"</span>, p.path.to_lowercase()),
-<a href=#655 id=655 data-nosnippet>655</a>        <span class="prelude-val">None </span>=&gt; <span class="macro">format!</span>(<span class="string">"event:{}"</span>, s.event_id),
-<a href=#656 id=656 data-nosnippet>656</a>    }
-<a href=#657 id=657 data-nosnippet>657</a>}
-<a href=#658 id=658 data-nosnippet>658</a>
-<a href=#659 id=659 data-nosnippet>659</a><span class="kw">fn </span>publisher(s: <span class="kw-2">&amp;</span>FactsSnapshot) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
-<a href=#660 id=660 data-nosnippet>660</a>    s.facts
-<a href=#661 id=661 data-nosnippet>661</a>        .signers
-<a href=#662 id=662 data-nosnippet>662</a>        .as_ref()<span class="question-mark">?
-<a href=#663 id=663 data-nosnippet>663</a>        </span>.first()<span class="question-mark">?
-<a href=#664 id=664 data-nosnippet>664</a>        </span>.publisher
-<a href=#665 id=665 data-nosnippet>665</a>        .clone()
-<a href=#666 id=666 data-nosnippet>666</a>        .filter(|p| !p.is_empty())
-<a href=#667 id=667 data-nosnippet>667</a>}
-<a href=#668 id=668 data-nosnippet>668</a>
-<a href=#669 id=669 data-nosnippet>669</a><span class="attr">#[expect(
-<a href=#670 id=670 data-nosnippet>670</a>    clippy::cast_precision_loss,
-<a href=#671 id=671 data-nosnippet>671</a>    reason = <span class="string">"a share for display; counts far below 2^52"
-<a href=#672 id=672 data-nosnippet>672</a></span>)]
-<a href=#673 id=673 data-nosnippet>673</a></span><span class="kw">fn </span>share(part: u64, whole: u64) -&gt; f64 {
-<a href=#674 id=674 data-nosnippet>674</a>    <span class="kw">if </span>whole == <span class="number">0 </span>{
-<a href=#675 id=675 data-nosnippet>675</a>        <span class="number">0.0
-<a href=#676 id=676 data-nosnippet>676</a>    </span>} <span class="kw">else </span>{
-<a href=#677 id=677 data-nosnippet>677</a>        part <span class="kw">as </span>f64 / whole <span class="kw">as </span>f64
-<a href=#678 id=678 data-nosnippet>678</a>    }
-<a href=#679 id=679 data-nosnippet>679</a>}
-<a href=#680 id=680 data-nosnippet>680</a>
-<a href=#681 id=681 data-nosnippet>681</a><span class="kw">fn </span>device_reports(
-<a href=#682 id=682 data-nosnippet>682</a>    devices: BTreeMap&lt;String, DeviceTally&gt;,
-<a href=#683 id=683 data-nosnippet>683</a>    params: <span class="kw-2">&amp;</span>ReadinessParams,
-<a href=#684 id=684 data-nosnippet>684</a>    unresolved_triage: <span class="kw-2">&amp;</span>BTreeMap&lt;String, u64&gt;,
-<a href=#685 id=685 data-nosnippet>685</a>    scratch: <span class="kw-2">&amp;</span>scratch::Scratch,
-<a href=#686 id=686 data-nosnippet>686</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;DeviceReport&gt;, AnalysisError&gt; {
-<a href=#687 id=687 data-nosnippet>687</a>    devices
-<a href=#688 id=688 data-nosnippet>688</a>        .into_iter()
-<a href=#689 id=689 data-nosnippet>689</a>        .map(|(device_id, d)| {
-<a href=#690 id=690 data-nosnippet>690</a>            <span class="kw">let </span>days = u32::try_from(d.days.len()).unwrap_or(u32::MAX);
-<a href=#691 id=691 data-nosnippet>691</a>            <span class="kw">let </span>(distinct, top_blockers) = scratch.blockers(<span class="kw-2">&amp;</span>device_id)<span class="question-mark">?</span>;
-<a href=#692 id=692 data-nosnippet>692</a>            <span class="kw">let </span>unresolved = unresolved_triage.get(<span class="kw-2">&amp;</span>device_id).copied().unwrap_or(<span class="number">0</span>);
-<a href=#693 id=693 data-nosnippet>693</a>            <span class="kw">let </span><span class="kw-2">mut </span>reasons = Vec::new();
-<a href=#694 id=694 data-nosnippet>694</a>            <span class="kw">if </span>days &lt; params.min_observation_days {
-<a href=#695 id=695 data-nosnippet>695</a>                reasons.push(NotReady::InsufficientData);
-<a href=#696 id=696 data-nosnippet>696</a>            }
-<a href=#697 id=697 data-nosnippet>697</a>            <span class="comment">// Integer comparisons: an average above the limit is a total
-<a href=#698 id=698 data-nosnippet>698</a>            // above limit × days.
-<a href=#699 id=699 data-nosnippet>699</a>            </span><span class="kw">let </span>max = |per_day: u32| u64::from(per_day).saturating_mul(u64::from(days.max(<span class="number">1</span>)));
-<a href=#700 id=700 data-nosnippet>700</a>            <span class="kw">if </span>d.totals.would_block &gt; max(params.max_would_blocks_per_device_per_day) {
-<a href=#701 id=701 data-nosnippet>701</a>                reasons.push(NotReady::TooManyWouldBlocks);
-<a href=#702 id=702 data-nosnippet>702</a>            }
-<a href=#703 id=703 data-nosnippet>703</a>            <span class="kw">if </span>distinct &gt; max(params.max_distinct_new_items_per_day) {
-<a href=#704 id=704 data-nosnippet>704</a>                reasons.push(NotReady::TooManyNewItems);
-<a href=#705 id=705 data-nosnippet>705</a>            }
-<a href=#706 id=706 data-nosnippet>706</a>            <span class="kw">if </span>params
-<a href=#707 id=707 data-nosnippet>707</a>                .max_unresolved_triage_items
-<a href=#708 id=708 data-nosnippet>708</a>                .is_some_and(|limit| unresolved &gt; limit)
-<a href=#709 id=709 data-nosnippet>709</a>            {
-<a href=#710 id=710 data-nosnippet>710</a>                reasons.push(NotReady::UnresolvedTriageItems);
-<a href=#711 id=711 data-nosnippet>711</a>            }
-<a href=#712 id=712 data-nosnippet>712</a>            <span class="prelude-val">Ok</span>(DeviceReport {
-<a href=#713 id=713 data-nosnippet>713</a>                device_id,
-<a href=#714 id=714 data-nosnippet>714</a>                totals: d.totals,
-<a href=#715 id=715 data-nosnippet>715</a>                observation_days: days,
-<a href=#716 id=716 data-nosnippet>716</a>                would_block_per_day: share(d.totals.would_block, u64::from(days)),
-<a href=#717 id=717 data-nosnippet>717</a>                distinct_items: distinct,
-<a href=#718 id=718 data-nosnippet>718</a>                coverage: share(d.allowed_by_rule, d.totals.events),
-<a href=#719 id=719 data-nosnippet>719</a>                top_blockers,
-<a href=#720 id=720 data-nosnippet>720</a>                unresolved_triage_items: unresolved,
-<a href=#721 id=721 data-nosnippet>721</a>                ready: reasons.is_empty(),
-<a href=#722 id=722 data-nosnippet>722</a>                reasons,
-<a href=#723 id=723 data-nosnippet>723</a>            })
-<a href=#724 id=724 data-nosnippet>724</a>        })
-<a href=#725 id=725 data-nosnippet>725</a>        .collect()
-<a href=#726 id=726 data-nosnippet>726</a>}
-<a href=#727 id=727 data-nosnippet>727</a>
-<a href=#728 id=728 data-nosnippet>728</a><span class="attr">#[cfg(test)]
-<a href=#729 id=729 data-nosnippet>729</a></span><span class="kw">mod </span>tests;
+<a href=#520 id=520 data-nosnippet>520</a>                same_revision.push(e.policy.as_ref().is_some_and(|p| {
+<a href=#521 id=521 data-nosnippet>521</a>                    p.version == <span class="prelude-val">Some</span>(doc.revision) &amp;&amp; p.id.is_none_or(|id| id == doc.id)
+<a href=#522 id=522 data-nosnippet>522</a>                }));
+<a href=#523 id=523 data-nosnippet>523</a>            }
+<a href=#524 id=524 data-nosnippet>524</a>        }
+<a href=#525 id=525 data-nosnippet>525</a>        <span class="kw">let </span>decisions = sim
+<a href=#526 id=526 data-nosnippet>526</a>            .replay_batch(<span class="kw-2">&amp;</span>snapshots, candidate_sim.as_ref())
+<a href=#527 id=527 data-nosnippet>527</a>            .map_err(|e| AnalysisError::Policy(e.to_string()))<span class="question-mark">?</span>;
+<a href=#528 id=528 data-nosnippet>528</a>        <span class="kw">for </span>((s, same_revision), result) <span class="kw">in </span>snapshots.iter().zip(same_revision).zip(decisions) {
+<a href=#529 id=529 data-nosnippet>529</a>            <span class="kw">let </span><span class="prelude-val">Ok</span>(result) = result <span class="kw">else </span>{
+<a href=#530 id=530 data-nosnippet>530</a>                unreplayable += <span class="number">1</span>;
+<a href=#531 id=531 data-nosnippet>531</a>                <span class="kw">continue</span>;
+<a href=#532 id=532 data-nosnippet>532</a>            };
+<a href=#533 id=533 data-nosnippet>533</a>            <span class="kw">if </span>totals.events &gt;= MAX_REPLAY_EVENTS <span class="kw">as </span>u64 {
+<a href=#534 id=534 data-nosnippet>534</a>                <span class="kw">return </span><span class="prelude-val">Err</span>(AnalysisError::TooManyEvents(MAX_REPLAY_EVENTS + <span class="number">1</span>));
+<a href=#535 id=535 data-nosnippet>535</a>            }
+<a href=#536 id=536 data-nosnippet>536</a>            fidelity_acc.tally(<span class="kw-2">&amp;</span>fidelity, s);
+<a href=#537 id=537 data-nosnippet>537</a>            <span class="kw">if </span>candidate_sim.is_some() {
+<a href=#538 id=538 data-nosnippet>538</a>                summary.record(result.change);
+<a href=#539 id=539 data-nosnippet>539</a>                <span class="kw">let </span>list = <span class="kw">match </span>result.change {
+<a href=#540 id=540 data-nosnippet>540</a>                    Change::NewlyBlocked =&gt; <span class="prelude-val">Some</span>(<span class="kw-2">&amp;mut </span>newly_blocked),
+<a href=#541 id=541 data-nosnippet>541</a>                    Change::NewlyAllowed =&gt; <span class="prelude-val">Some</span>(<span class="kw-2">&amp;mut </span>newly_allowed),
+<a href=#542 id=542 data-nosnippet>542</a>                    <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#543 id=543 data-nosnippet>543</a>                };
+<a href=#544 id=544 data-nosnippet>544</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(list) = list {
+<a href=#545 id=545 data-nosnippet>545</a>                    list.insert(item_key(s));
+<a href=#546 id=546 data-nosnippet>546</a>                    <span class="kw">if </span>list.len() &gt; MAX_DIFF_ITEMS {
+<a href=#547 id=547 data-nosnippet>547</a>                        list.pop_last();
+<a href=#548 id=548 data-nosnippet>548</a>                    }
+<a href=#549 id=549 data-nosnippet>549</a>                }
+<a href=#550 id=550 data-nosnippet>550</a>            }
+<a href=#551 id=551 data-nosnippet>551</a>            <span class="kw">let </span>d = result.current;
+<a href=#552 id=552 data-nosnippet>552</a>            <span class="kw">let </span>(would, blocked) = classify(d.as_ref());
+<a href=#553 id=553 data-nosnippet>553</a>            <span class="kw">let </span>add = |t: <span class="kw-2">&amp;mut </span>Totals| {
+<a href=#554 id=554 data-nosnippet>554</a>                t.events += <span class="number">1</span>;
+<a href=#555 id=555 data-nosnippet>555</a>                t.would_block += u64::from(would);
+<a href=#556 id=556 data-nosnippet>556</a>                t.blocked += u64::from(blocked);
+<a href=#557 id=557 data-nosnippet>557</a>            };
+<a href=#558 id=558 data-nosnippet>558</a>            add(<span class="kw-2">&amp;mut </span>totals);
+<a href=#559 id=559 data-nosnippet>559</a>            add(by_class.entry(s.object_type.to_string()).or_default());
+<a href=#560 id=560 data-nosnippet>560</a>            <span class="kw">let </span>device = s.device_id.clone().unwrap_or_default();
+<a href=#561 id=561 data-nosnippet>561</a>            <span class="kw">let </span>t = s.timestamp.unwrap_or(from);
+<a href=#562 id=562 data-nosnippet>562</a>            <span class="kw">let </span>dev = devices.entry(device.clone()).or_default();
+<a href=#563 id=563 data-nosnippet>563</a>            add(<span class="kw-2">&amp;mut </span>dev.totals);
+<a href=#564 id=564 data-nosnippet>564</a>            dev.days.insert(t.div_euclid(DAY));
+<a href=#565 id=565 data-nosnippet>565</a>            <span class="kw">let </span>by_rule = d
+<a href=#566 id=566 data-nosnippet>566</a>                .as_ref()
+<a href=#567 id=567 data-nosnippet>567</a>                .is_some_and(|d| d.reason_code() == ReasonCode::ExplicitAllow);
+<a href=#568 id=568 data-nosnippet>568</a>            <span class="kw">let </span>day = by_day.entry(t.div_euclid(DAY) * DAY).or_default();
+<a href=#569 id=569 data-nosnippet>569</a>            add(<span class="kw-2">&amp;mut </span>day.totals);
+<a href=#570 id=570 data-nosnippet>570</a>            day.allowed_by_rule += u64::from(by_rule);
+<a href=#571 id=571 data-nosnippet>571</a>            dev.allowed_by_rule += u64::from(by_rule);
+<a href=#572 id=572 data-nosnippet>572</a>            allowed_by_rule += u64::from(by_rule);
+<a href=#573 id=573 data-nosnippet>573</a>            <span class="kw">if </span>same_revision
+<a href=#574 id=574 data-nosnippet>574</a>                &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(r) = s.recorded
+<a href=#575 id=575 data-nosnippet>575</a>                &amp;&amp; r.outcome != SimOutcome::of(d.as_ref())
+<a href=#576 id=576 data-nosnippet>576</a>            {
+<a href=#577 id=577 data-nosnippet>577</a>                replay_mismatches += <span class="number">1</span>;
+<a href=#578 id=578 data-nosnippet>578</a>            }
+<a href=#579 id=579 data-nosnippet>579</a>            <span class="kw">if </span>would || blocked {
+<a href=#580 id=580 data-nosnippet>580</a>                <span class="kw">let </span>source = mode_source_of(req.policy, s, d.as_ref());
+<a href=#581 id=581 data-nosnippet>581</a>                scratch.block(s, d.as_ref(), <span class="kw-2">&amp;</span>device, t, would, source)<span class="question-mark">?</span>;
+<a href=#582 id=582 data-nosnippet>582</a>            }
+<a href=#583 id=583 data-nosnippet>583</a>        }
+<a href=#584 id=584 data-nosnippet>584</a>        scratch.commit_page()<span class="question-mark">?</span>;
+<a href=#585 id=585 data-nosnippet>585</a>    }
+<a href=#586 id=586 data-nosnippet>586</a>
+<a href=#587 id=587 data-nosnippet>587</a>    <span class="kw">let </span>unresolved_by_id: BTreeMap&lt;String, u64&gt; = req
+<a href=#588 id=588 data-nosnippet>588</a>        .unresolved_triage_by_device
+<a href=#589 id=589 data-nosnippet>589</a>        .iter()
+<a href=#590 id=590 data-nosnippet>590</a>        .map(|(h, <span class="kw-2">&amp;</span>count)| (h.<span class="number">0</span>.to_string(), count))
+<a href=#591 id=591 data-nosnippet>591</a>        .collect();
+<a href=#592 id=592 data-nosnippet>592</a>
+<a href=#593 id=593 data-nosnippet>593</a>    <span class="kw">let </span>devices_without_events: Vec&lt;String&gt; = req
+<a href=#594 id=594 data-nosnippet>594</a>        .devices
+<a href=#595 id=595 data-nosnippet>595</a>        .iter()
+<a href=#596 id=596 data-nosnippet>596</a>        .map(|d| d.<span class="number">0</span>.to_string())
+<a href=#597 id=597 data-nosnippet>597</a>        .filter(|d| !devices.contains_key(d))
+<a href=#598 id=598 data-nosnippet>598</a>        .collect();
+<a href=#599 id=599 data-nosnippet>599</a>    <span class="kw">let </span>device_reports = device_reports(devices, <span class="kw-2">&amp;</span>req.params, <span class="kw-2">&amp;</span>unresolved_by_id, <span class="kw-2">&amp;</span>scratch)<span class="question-mark">?</span>;
+<a href=#600 id=600 data-nosnippet>600</a>    <span class="kw">let </span>devices_ready = device_reports.iter().filter(|d| d.ready).count() <span class="kw">as </span>u64;
+<a href=#601 id=601 data-nosnippet>601</a>    <span class="kw">let </span>devices_insufficient_data = device_reports
+<a href=#602 id=602 data-nosnippet>602</a>        .iter()
+<a href=#603 id=603 data-nosnippet>603</a>        .filter(|d| d.reasons.contains(<span class="kw-2">&amp;</span>NotReady::InsufficientData))
+<a href=#604 id=604 data-nosnippet>604</a>        .count() <span class="kw">as </span>u64
+<a href=#605 id=605 data-nosnippet>605</a>        + devices_without_events.len() <span class="kw">as </span>u64;
+<a href=#606 id=606 data-nosnippet>606</a>    <span class="kw">let </span>candidate = candidate_policy.as_ref().map(|p| CandidateDiff {
+<a href=#607 id=607 data-nosnippet>607</a>        revision: <span class="prelude-val">Some</span>(p.document().policy.revision),
+<a href=#608 id=608 data-nosnippet>608</a>        newly_blocked: newly_blocked.into_iter().collect(),
+<a href=#609 id=609 data-nosnippet>609</a>        newly_allowed: newly_allowed.into_iter().collect(),
+<a href=#610 id=610 data-nosnippet>610</a>        summary,
+<a href=#611 id=611 data-nosnippet>611</a>    });
+<a href=#612 id=612 data-nosnippet>612</a>    <span class="prelude-val">Ok</span>(Report {
+<a href=#613 id=613 data-nosnippet>613</a>        policy: (doc.id.to_string(), doc.revision),
+<a href=#614 id=614 data-nosnippet>614</a>        window: (from, until),
+<a href=#615 id=615 data-nosnippet>615</a>        params: req.params,
+<a href=#616 id=616 data-nosnippet>616</a>        totals,
+<a href=#617 id=617 data-nosnippet>617</a>        by_day,
+<a href=#618 id=618 data-nosnippet>618</a>        by_class,
+<a href=#619 id=619 data-nosnippet>619</a>        unreplayable,
+<a href=#620 id=620 data-nosnippet>620</a>        replay_mismatches,
+<a href=#621 id=621 data-nosnippet>621</a>        by_publisher: scratch.groups(<span class="bool-val">true</span>)<span class="question-mark">?</span>,
+<a href=#622 id=622 data-nosnippet>622</a>        by_directory: scratch.groups(<span class="bool-val">false</span>)<span class="question-mark">?</span>,
+<a href=#623 id=623 data-nosnippet>623</a>        top_items: scratch.top_items()<span class="question-mark">?</span>,
+<a href=#624 id=624 data-nosnippet>624</a>        ready_share: share(devices_ready, req.devices.len() <span class="kw">as </span>u64),
+<a href=#625 id=625 data-nosnippet>625</a>        coverage: share(allowed_by_rule, totals.events),
+<a href=#626 id=626 data-nosnippet>626</a>        inbox_coverage: req.inbox_coverage.clone(),
+<a href=#627 id=627 data-nosnippet>627</a>        devices: device_reports,
+<a href=#628 id=628 data-nosnippet>628</a>        devices_without_events,
+<a href=#629 id=629 data-nosnippet>629</a>        devices_ready,
+<a href=#630 id=630 data-nosnippet>630</a>        devices_insufficient_data,
+<a href=#631 id=631 data-nosnippet>631</a>        candidate,
+<a href=#632 id=632 data-nosnippet>632</a>        unsimulatable_rules: fidelity_acc.finish(<span class="kw-2">&amp;</span>fidelity),
+<a href=#633 id=633 data-nosnippet>633</a>    })
+<a href=#634 id=634 data-nosnippet>634</a>}
+<a href=#635 id=635 data-nosnippet>635</a>
+<a href=#636 id=636 data-nosnippet>636</a><span class="doccomment">/// `(would_block, blocked)` for one decision. A disabled device decides
+<a href=#637 id=637 data-nosnippet>637</a>/// nothing: neither.
+<a href=#638 id=638 data-nosnippet>638</a></span><span class="kw">fn </span>classify(d: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Decision&gt;) -&gt; (bool, bool) {
+<a href=#639 id=639 data-nosnippet>639</a>    <span class="kw">match </span>d {
+<a href=#640 id=640 data-nosnippet>640</a>        <span class="prelude-val">Some</span>(d) <span class="kw">if </span>d.outcome() == Outcome::AllowedAudit &amp;&amp; d.would_have_been().stops() =&gt; {
+<a href=#641 id=641 data-nosnippet>641</a>            (<span class="bool-val">true</span>, <span class="bool-val">false</span>)
+<a href=#642 id=642 data-nosnippet>642</a>        }
+<a href=#643 id=643 data-nosnippet>643</a>        <span class="prelude-val">Some</span>(d) <span class="kw">if </span>d.outcome().stops() =&gt; (<span class="bool-val">false</span>, <span class="bool-val">true</span>),
+<a href=#644 id=644 data-nosnippet>644</a>        <span class="kw">_ </span>=&gt; (<span class="bool-val">false</span>, <span class="bool-val">false</span>),
+<a href=#645 id=645 data-nosnippet>645</a>    }
+<a href=#646 id=646 data-nosnippet>646</a>}
+<a href=#647 id=647 data-nosnippet>647</a>
+<a href=#648 id=648 data-nosnippet>648</a><span class="doccomment">/// The item's key: its SHA-256, else its path (case-folded), else its
+<a href=#649 id=649 data-nosnippet>649</a>/// event, so items without an identity are never merged.
+<a href=#650 id=650 data-nosnippet>650</a></span><span class="kw">fn </span>item_key(s: <span class="kw-2">&amp;</span>FactsSnapshot) -&gt; String {
+<a href=#651 id=651 data-nosnippet>651</a>    <span class="kw">use </span>palisade_policy::model::Field;
+<a href=#652 id=652 data-nosnippet>652</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(h) = s.facts.values.get(<span class="kw-2">&amp;</span>Field::HashSha256) {
+<a href=#653 id=653 data-nosnippet>653</a>        <span class="kw">return </span><span class="macro">format!</span>(<span class="string">"sha256:{}"</span>, h.to_ascii_lowercase());
+<a href=#654 id=654 data-nosnippet>654</a>    }
+<a href=#655 id=655 data-nosnippet>655</a>    <span class="kw">match </span><span class="kw-2">&amp;</span>s.facts.path {
+<a href=#656 id=656 data-nosnippet>656</a>        <span class="prelude-val">Some</span>(p) =&gt; <span class="macro">format!</span>(<span class="string">"path:{}"</span>, p.path.to_lowercase()),
+<a href=#657 id=657 data-nosnippet>657</a>        <span class="prelude-val">None </span>=&gt; <span class="macro">format!</span>(<span class="string">"event:{}"</span>, s.event_id),
+<a href=#658 id=658 data-nosnippet>658</a>    }
+<a href=#659 id=659 data-nosnippet>659</a>}
+<a href=#660 id=660 data-nosnippet>660</a>
+<a href=#661 id=661 data-nosnippet>661</a><span class="kw">fn </span>publisher(s: <span class="kw-2">&amp;</span>FactsSnapshot) -&gt; <span class="prelude-ty">Option</span>&lt;String&gt; {
+<a href=#662 id=662 data-nosnippet>662</a>    s.facts
+<a href=#663 id=663 data-nosnippet>663</a>        .signers
+<a href=#664 id=664 data-nosnippet>664</a>        .as_ref()<span class="question-mark">?
+<a href=#665 id=665 data-nosnippet>665</a>        </span>.first()<span class="question-mark">?
+<a href=#666 id=666 data-nosnippet>666</a>        </span>.publisher
+<a href=#667 id=667 data-nosnippet>667</a>        .clone()
+<a href=#668 id=668 data-nosnippet>668</a>        .filter(|p| !p.is_empty())
+<a href=#669 id=669 data-nosnippet>669</a>}
+<a href=#670 id=670 data-nosnippet>670</a>
+<a href=#671 id=671 data-nosnippet>671</a><span class="attr">#[expect(
+<a href=#672 id=672 data-nosnippet>672</a>    clippy::cast_precision_loss,
+<a href=#673 id=673 data-nosnippet>673</a>    reason = <span class="string">"a share for display; counts far below 2^52"
+<a href=#674 id=674 data-nosnippet>674</a></span>)]
+<a href=#675 id=675 data-nosnippet>675</a></span><span class="kw">fn </span>share(part: u64, whole: u64) -&gt; f64 {
+<a href=#676 id=676 data-nosnippet>676</a>    <span class="kw">if </span>whole == <span class="number">0 </span>{
+<a href=#677 id=677 data-nosnippet>677</a>        <span class="number">0.0
+<a href=#678 id=678 data-nosnippet>678</a>    </span>} <span class="kw">else </span>{
+<a href=#679 id=679 data-nosnippet>679</a>        part <span class="kw">as </span>f64 / whole <span class="kw">as </span>f64
+<a href=#680 id=680 data-nosnippet>680</a>    }
+<a href=#681 id=681 data-nosnippet>681</a>}
+<a href=#682 id=682 data-nosnippet>682</a>
+<a href=#683 id=683 data-nosnippet>683</a><span class="kw">fn </span>device_reports(
+<a href=#684 id=684 data-nosnippet>684</a>    devices: BTreeMap&lt;String, DeviceTally&gt;,
+<a href=#685 id=685 data-nosnippet>685</a>    params: <span class="kw-2">&amp;</span>ReadinessParams,
+<a href=#686 id=686 data-nosnippet>686</a>    unresolved_triage: <span class="kw-2">&amp;</span>BTreeMap&lt;String, u64&gt;,
+<a href=#687 id=687 data-nosnippet>687</a>    scratch: <span class="kw-2">&amp;</span>scratch::Scratch,
+<a href=#688 id=688 data-nosnippet>688</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;DeviceReport&gt;, AnalysisError&gt; {
+<a href=#689 id=689 data-nosnippet>689</a>    devices
+<a href=#690 id=690 data-nosnippet>690</a>        .into_iter()
+<a href=#691 id=691 data-nosnippet>691</a>        .map(|(device_id, d)| {
+<a href=#692 id=692 data-nosnippet>692</a>            <span class="kw">let </span>days = u32::try_from(d.days.len()).unwrap_or(u32::MAX);
+<a href=#693 id=693 data-nosnippet>693</a>            <span class="kw">let </span>(distinct, top_blockers) = scratch.blockers(<span class="kw-2">&amp;</span>device_id)<span class="question-mark">?</span>;
+<a href=#694 id=694 data-nosnippet>694</a>            <span class="kw">let </span>unresolved = unresolved_triage.get(<span class="kw-2">&amp;</span>device_id).copied().unwrap_or(<span class="number">0</span>);
+<a href=#695 id=695 data-nosnippet>695</a>            <span class="kw">let </span><span class="kw-2">mut </span>reasons = Vec::new();
+<a href=#696 id=696 data-nosnippet>696</a>            <span class="kw">if </span>days &lt; params.min_observation_days {
+<a href=#697 id=697 data-nosnippet>697</a>                reasons.push(NotReady::InsufficientData);
+<a href=#698 id=698 data-nosnippet>698</a>            }
+<a href=#699 id=699 data-nosnippet>699</a>            <span class="comment">// Integer comparisons: an average above the limit is a total
+<a href=#700 id=700 data-nosnippet>700</a>            // above limit × days.
+<a href=#701 id=701 data-nosnippet>701</a>            </span><span class="kw">let </span>max = |per_day: u32| u64::from(per_day).saturating_mul(u64::from(days.max(<span class="number">1</span>)));
+<a href=#702 id=702 data-nosnippet>702</a>            <span class="kw">if </span>d.totals.would_block &gt; max(params.max_would_blocks_per_device_per_day) {
+<a href=#703 id=703 data-nosnippet>703</a>                reasons.push(NotReady::TooManyWouldBlocks);
+<a href=#704 id=704 data-nosnippet>704</a>            }
+<a href=#705 id=705 data-nosnippet>705</a>            <span class="kw">if </span>distinct &gt; max(params.max_distinct_new_items_per_day) {
+<a href=#706 id=706 data-nosnippet>706</a>                reasons.push(NotReady::TooManyNewItems);
+<a href=#707 id=707 data-nosnippet>707</a>            }
+<a href=#708 id=708 data-nosnippet>708</a>            <span class="kw">if </span>params
+<a href=#709 id=709 data-nosnippet>709</a>                .max_unresolved_triage_items
+<a href=#710 id=710 data-nosnippet>710</a>                .is_some_and(|limit| unresolved &gt; limit)
+<a href=#711 id=711 data-nosnippet>711</a>            {
+<a href=#712 id=712 data-nosnippet>712</a>                reasons.push(NotReady::UnresolvedTriageItems);
+<a href=#713 id=713 data-nosnippet>713</a>            }
+<a href=#714 id=714 data-nosnippet>714</a>            <span class="prelude-val">Ok</span>(DeviceReport {
+<a href=#715 id=715 data-nosnippet>715</a>                device_id,
+<a href=#716 id=716 data-nosnippet>716</a>                totals: d.totals,
+<a href=#717 id=717 data-nosnippet>717</a>                observation_days: days,
+<a href=#718 id=718 data-nosnippet>718</a>                would_block_per_day: share(d.totals.would_block, u64::from(days)),
+<a href=#719 id=719 data-nosnippet>719</a>                distinct_items: distinct,
+<a href=#720 id=720 data-nosnippet>720</a>                coverage: share(d.allowed_by_rule, d.totals.events),
+<a href=#721 id=721 data-nosnippet>721</a>                top_blockers,
+<a href=#722 id=722 data-nosnippet>722</a>                unresolved_triage_items: unresolved,
+<a href=#723 id=723 data-nosnippet>723</a>                ready: reasons.is_empty(),
+<a href=#724 id=724 data-nosnippet>724</a>                reasons,
+<a href=#725 id=725 data-nosnippet>725</a>            })
+<a href=#726 id=726 data-nosnippet>726</a>        })
+<a href=#727 id=727 data-nosnippet>727</a>        .collect()
+<a href=#728 id=728 data-nosnippet>728</a>}
+<a href=#729 id=729 data-nosnippet>729</a>
+<a href=#730 id=730 data-nosnippet>730</a><span class="attr">#[cfg(test)]
+<a href=#731 id=731 data-nosnippet>731</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>

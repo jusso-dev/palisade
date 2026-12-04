@@ -263,7 +263,7 @@
 <a href=#263 id=263 data-nosnippet>263</a>    </span><span class="kw">pub </span>rejected_total: u64,
 <a href=#264 id=264 data-nosnippet>264</a>    <span class="doccomment">/// Records that contribute no item, including unrelated events, orphan or duplicate signature companions, other tables and `removed` results.
 <a href=#265 id=265 data-nosnippet>265</a>    </span><span class="kw">pub </span>skipped: u64,
-<a href=#266 id=266 data-nosnippet>266</a>    <span class="doccomment">/// [`Limits::max_items`] stopped the read: later rows were not read.
+<a href=#266 id=266 data-nosnippet>266</a>    <span class="doccomment">/// The import stopped early, leaving input unread or items beyond the limit.
 <a href=#267 id=267 data-nosnippet>267</a>    </span><span class="kw">pub </span>truncated: bool,
 <a href=#268 id=268 data-nosnippet>268</a>}
 <a href=#269 id=269 data-nosnippet>269</a>

@@ -36,7 +36,7 @@
             const path_to_root = "../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../searchindex-6529c444.js";
+            window.path_to_searchindex_js = "../../../../../searchindex-7d0e7b76.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../../../toc-2c340688.js"></script>
@@ -370,6 +370,7 @@ Options:
        palisade-agent --unlock-stop=&lt;token&gt; | --unlock-uninstall=&lt;token&gt; | --unlock-downgrade=&lt;token&gt;
        palisade-agent --deregister-uninstall | --purge-data
        palisade-agent --status [--json] | --show-config [--json] [--config &lt;path&gt;]
+       palisade-agent --inventory-stats [--json]
        palisade-agent --selftest [--json] [--config &lt;path&gt;]
        palisade-agent --explain &lt;file|pid&gt; [--user &lt;sid&gt;] [--json] [--config &lt;path&gt;]
        palisade-agent --policy-import &lt;bundle&gt; [--config &lt;path&gt;]
@@ -420,6 +421,8 @@ Modes:
                      minute) and exit 0 healthy, 1 degraded, 3 unhealthy
                      or unprotected, 4 unknown (no recent check).
   --show-config      Print the effective configuration, secrets redacted.
+  --inventory-stats  Count inventory entries by state, journal cursors and
+                     scans in progress in the committed local store.
   --selftest         Run agent self-tests (ETW, Code Integrity, policy vectors,
                      spool R/W, store integrity, server reachability, cert).
   --explain &lt;file|pid&gt;
@@ -451,7 +454,7 @@ Usage: pal &lt;COMMAND&gt;
 
 Commands:
   fileid     Inspect file identities: hashes, signatures, version information and the masquerade assessment
-  discover   Import offline discovery artefacts such as exported EVTX logs
+  discover   Import offline discovery artefacts from EVTX logs or endpoint telemetry CSV
   capture    Capture a running process or folder/share into a `palisade.capture.v1` file
   scan       Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory
   explain    Explain the active policy decision for a file and record its redacted trace
@@ -603,12 +606,13 @@ Options:
   -h, --help             Print help
 </code></pre>
 <h2 id="pal-discover"><a class="header" href="#pal-discover"><code>pal discover</code></a></h2>
-<pre><code class="language-text">Import offline discovery artefacts such as exported EVTX logs
+<pre><code class="language-text">Import offline discovery artefacts from EVTX logs or endpoint telemetry CSV
 
 Usage: pal discover &lt;COMMAND&gt;
 
 Commands:
   import-evtx  Parse one or more exported `.evtx` files with the pure-Rust EVTX reader and shared event decoders, emitting a structured discovery bundle or uploading them to `palisade-server`
+  import-csv   Import endpoint telemetry CSV with the built-in or a custom column profile
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -617,21 +621,42 @@ Options:
 <h2 id="pal-discover-import-evtx"><a class="header" href="#pal-discover-import-evtx"><code>pal discover import-evtx</code></a></h2>
 <pre><code class="language-text">Parse one or more exported `.evtx` files with the pure-Rust EVTX reader and shared event decoders, emitting a structured discovery bundle or uploading them to `palisade-server`
 
-Usage: pal discover import-evtx [OPTIONS] &lt;EVTX_FILE&gt;...
+Usage: pal discover import-evtx [OPTIONS] &lt;FILE&gt;...
 
 Arguments:
-  &lt;EVTX_FILE&gt;...  One or more `.evtx` files to import
+  &lt;FILE&gt;...  One or more files to import
 
 Options:
       --out &lt;PATH&gt;             Write the structured discovery bundle JSON to this path instead of stdout
       --device &lt;NAME&gt;          Fallback device name for records that do not carry a computer name
       --max-bytes &lt;BYTES&gt;      Maximum size in bytes accepted for a single input file (default: 2 GiB) [default: 2147483648]
       --max-items &lt;COUNT&gt;      Maximum number of discovery items accepted per input file [default: 1000000]
-      --server &lt;HTTPS_ORIGIN&gt;  Upload each validated `.evtx` file to this `palisade-server` HTTPS origin instead of writing a local discovery bundle
+      --server &lt;HTTPS_ORIGIN&gt;  Upload each validated input file to this `palisade-server` HTTPS origin instead of writing a local discovery bundle
       --group &lt;UUID&gt;           Target device group UUID on the server (`/api/v1/groups/{group}/discovery/imports`). Requires `--server` and `--token-file`
       --token-file &lt;PATH&gt;      Private file containing the operator bearer token for `--server`
       --ca &lt;PEM&gt;               PEM CA certificate for a private HTTPS server listener
       --uploader &lt;NAME&gt;        Optional uploader label sent on `X-Palisade-Uploader` when using the development discovery route (without `--group`)
+  -h, --help                   Print help
+</code></pre>
+<h2 id="pal-discover-import-csv"><a class="header" href="#pal-discover-import-csv"><code>pal discover import-csv</code></a></h2>
+<pre><code class="language-text">Import endpoint telemetry CSV with the built-in or a custom column profile
+
+Usage: pal discover import-csv [OPTIONS] &lt;FILE&gt;...
+
+Arguments:
+  &lt;FILE&gt;...  One or more files to import
+
+Options:
+      --out &lt;PATH&gt;             Write the structured discovery bundle JSON to this path instead of stdout
+      --device &lt;NAME&gt;          Fallback device name for records that do not carry a computer name
+      --max-bytes &lt;BYTES&gt;      Maximum size in bytes accepted for a single input file (default: 2 GiB) [default: 2147483648]
+      --max-items &lt;COUNT&gt;      Maximum number of discovery items accepted per input file [default: 1000000]
+      --server &lt;HTTPS_ORIGIN&gt;  Upload each validated input file to this `palisade-server` HTTPS origin instead of writing a local discovery bundle
+      --group &lt;UUID&gt;           Target device group UUID on the server (`/api/v1/groups/{group}/discovery/imports`). Requires `--server` and `--token-file`
+      --token-file &lt;PATH&gt;      Private file containing the operator bearer token for `--server`
+      --ca &lt;PEM&gt;               PEM CA certificate for a private HTTPS server listener
+      --uploader &lt;NAME&gt;        Optional uploader label sent on `X-Palisade-Uploader` when using the development discovery route (without `--group`)
+      --profile &lt;JSON&gt;         JSON column mapping file, e.g. {"columns":{"When":"timestamp","What":"action_type","Hash":"sha256"}}
   -h, --help                   Print help
 </code></pre>
 <h2 id="pal-capture"><a class="header" href="#pal-capture"><code>pal capture</code></a></h2>
@@ -1039,9 +1064,10 @@ Options:
 Usage: pal policy &lt;COMMAND&gt;
 
 Commands:
-  import  Verify and activate a signed policy bundle on the enrolled device
-  test    Evaluate events, file hashes, or paths against a policy with full decision traces
-  help    Print this message or the help of the given subcommand(s)
+  validate  Validate a local YAML or JSON policy with the policy engine, including rule references and schema version
+  import    Verify and activate a signed policy bundle on the enrolled device
+  test      Evaluate events, file hashes, or paths against a policy with full decision traces
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -1057,6 +1083,18 @@ Arguments:
 Options:
       --config &lt;CONFIG&gt;  Agent install-time configuration
   -h, --help             Print help
+</code></pre>
+<h2 id="pal-policy-validate"><a class="header" href="#pal-policy-validate"><code>pal policy validate</code></a></h2>
+<pre><code class="language-text">Validate a local YAML or JSON policy with the policy engine, including rule references and schema version
+
+Usage: pal policy validate [OPTIONS] &lt;FILE&gt;
+
+Arguments:
+  &lt;FILE&gt;  Policy source file
+
+Options:
+      --json  Emit machine-readable findings
+  -h, --help  Print help
 </code></pre>
 <h2 id="pal-policy-test"><a class="header" href="#pal-policy-test"><code>pal policy test</code></a></h2>
 <pre><code class="language-text">Evaluate events, file hashes, or paths against a policy with full decision traces
@@ -1083,6 +1121,53 @@ Options:
       --var &lt;NAME=VALUE&gt;           Path variable binding as `NAME=VALUE` (repeatable, for example `--var PROGRAMFILES=C:\Program Files`)
       --json                       Print structured JSON with per-item decisions, full decision traces, and `unsimulatable` rule warnings
   -h, --help                       Print help
+</code></pre>
+<h2 id="pal-inbox"><a class="header" href="#pal-inbox"><code>pal inbox</code></a></h2>
+<pre><code class="language-text">List, inspect and triage applications on the admin listener
+
+Usage: pal inbox [OPTIONS] --token-file &lt;TOKEN_FILE&gt; &lt;COMMAND&gt;
+
+Commands:
+  refresh   Refresh the group's inbox from its current published policy and inventory
+  list      List inbox items, ordered by priority
+  coverage  Report policy coverage for the configured group or all enrolled groups
+  trend     Replay the last 30 days under each group's published policy, by UTC day
+  show      Show an item's evidence, history and linked reviews
+  act       Submit an action for one or more items and print every result
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --server &lt;SERVER&gt;          HTTPS origin of the admin listener [default: https://localhost:8443]
+      --token-file &lt;TOKEN_FILE&gt;  Private file containing the operator's bearer token, or - to read from stdin
+      --ca &lt;CA&gt;                  PEM CA for a private admin listener. Defaults to system trust
+  -h, --help                     Print help
+</code></pre>
+<h2 id="pal-inbox-refresh"><a class="header" href="#pal-inbox-refresh"><code>pal inbox refresh</code></a></h2>
+<pre><code class="language-text">Refresh the group's inbox from its current published policy and inventory
+
+Usage: pal inbox --token-file &lt;TOKEN_FILE&gt; refresh [OPTIONS] --group &lt;GROUP&gt;
+
+Options:
+      --group &lt;GROUP&gt;    Production device group UUID
+      --server &lt;SERVER&gt;  HTTPS origin of the admin listener [default: https://localhost:8443]
+      --ca &lt;CA&gt;          PEM CA for a private admin listener. Defaults to system trust
+  -h, --help             Print help
+</code></pre>
+<h2 id="pal-inbox-list"><a class="header" href="#pal-inbox-list"><code>pal inbox list</code></a></h2>
+<pre><code class="language-text">List inbox items, ordered by priority
+
+Usage: pal inbox --token-file &lt;TOKEN_FILE&gt; list [OPTIONS]
+
+Options:
+      --group &lt;GROUP&gt;          Read the persisted inbox for this group on the production admin listener
+      --server &lt;SERVER&gt;        HTTPS origin of the admin listener [default: https://localhost:8443]
+      --status &lt;STATUS&gt;        [possible values: open, awaiting_policy, snoozed, ignored, resolved]
+      --ca &lt;CA&gt;                PEM CA for a private admin listener. Defaults to system trust
+      --view &lt;VIEW&gt;            Group rows by application, file, publisher, device or user [possible values: application, file, publisher, device, user]
+      --filter &lt;FIELD=VALUE&gt;   Match a field (e.g. --filter signed=true --filter kind=would_block)
+      --view-file &lt;VIEW_FILE&gt;  Load filters and grouping from a saved JSON view. Flags override saved fields
+      --save-view &lt;SAVE_VIEW&gt;  Save filters and grouping to a new JSON file. Supply --group separately on each run
+  -h, --help                   Print help
 </code></pre>
 <h2 id="pal-scan"><a class="header" href="#pal-scan"><code>pal scan</code></a></h2>
 <pre><code class="language-text">Scan local files or directories for air-gapped discovery. Use --out scan.palscan to sign and compress the inventory

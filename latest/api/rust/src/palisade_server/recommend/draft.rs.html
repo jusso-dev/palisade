@@ -228,13 +228,22 @@
 <a href=#228 id=228 data-nosnippet>228</a>        <span class="kw">return </span><span class="bool-val">false</span>;
 <a href=#229 id=229 data-nosnippet>229</a>    };
 <a href=#230 id=230 data-nosnippet>230</a>    <span class="kw">let </span>facts = object_facts(f, path);
-<a href=#231 id=231 data-nosnippet>231</a>    <span class="kw">let </span>variables = PathVariables::default();
-<a href=#232 id=232 data-nosnippet>232</a>    <span class="kw">let </span>subject = Subject {
-<a href=#233 id=233 data-nosnippet>233</a>        object_type,
-<a href=#234 id=234 data-nosnippet>234</a>        facts: <span class="kw-2">&amp;</span>facts,
-<a href=#235 id=235 data-nosnippet>235</a>        variables: <span class="kw-2">&amp;</span>variables,
-<a href=#236 id=236 data-nosnippet>236</a>        context,
-<a href=#237 id=237 data-nosnippet>237</a>    };
-<a href=#238 id=238 data-nosnippet>238</a>    evaluator.evaluate(<span class="kw-2">&amp;</span>subject, TraceId([<span class="number">0</span>; <span class="number">16</span>])).outcome() == Outcome::Allowed
-<a href=#239 id=239 data-nosnippet>239</a>}
+<a href=#231 id=231 data-nosnippet>231</a>    allows_object(evaluator, object_type, <span class="kw-2">&amp;</span>facts, context)
+<a href=#232 id=232 data-nosnippet>232</a>}
+<a href=#233 id=233 data-nosnippet>233</a>
+<a href=#234 id=234 data-nosnippet>234</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>allows_object(
+<a href=#235 id=235 data-nosnippet>235</a>    evaluator: <span class="kw-2">&amp;</span>Evaluator&lt;<span class="lifetime">'_</span>&gt;,
+<a href=#236 id=236 data-nosnippet>236</a>    object_type: ObjectType,
+<a href=#237 id=237 data-nosnippet>237</a>    facts: <span class="kw-2">&amp;</span>ObjectFacts,
+<a href=#238 id=238 data-nosnippet>238</a>    context: <span class="kw-2">&amp;</span>EvaluationContext,
+<a href=#239 id=239 data-nosnippet>239</a>) -&gt; bool {
+<a href=#240 id=240 data-nosnippet>240</a>    <span class="kw">let </span>variables = PathVariables::default();
+<a href=#241 id=241 data-nosnippet>241</a>    <span class="kw">let </span>subject = Subject {
+<a href=#242 id=242 data-nosnippet>242</a>        object_type,
+<a href=#243 id=243 data-nosnippet>243</a>        facts,
+<a href=#244 id=244 data-nosnippet>244</a>        variables: <span class="kw-2">&amp;</span>variables,
+<a href=#245 id=245 data-nosnippet>245</a>        context,
+<a href=#246 id=246 data-nosnippet>246</a>    };
+<a href=#247 id=247 data-nosnippet>247</a>    evaluator.evaluate(<span class="kw-2">&amp;</span>subject, TraceId([<span class="number">0</span>; <span class="number">16</span>])).outcome() == Outcome::Allowed
+<a href=#248 id=248 data-nosnippet>248</a>}
 </code></pre></div></section></main></body></html>

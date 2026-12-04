@@ -36,7 +36,7 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-6529c444.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-7d0e7b76.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../../../../toc-2c340688.js"></script>
@@ -275,6 +275,7 @@
 <li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/domain-controller-baseline.yaml"><code>domain-controller-baseline.yaml</code></a>: Domain Controller baseline (#68): recommended performance exclusions for dedicated Active Directory database and SYSVOL staging paths, plus hash/signer-pinned logon scripts. Never blanket path-allow SYSVOL or NETLOGON, and never exclude them from execution control.</li>
 <li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/finance-workstations.yaml"><code>finance-workstations.yaml</code></a>: Finance workstations: allow one line-of-business suite by publisher, product and minimum version, and keep PowerShell in audit while scripts are reviewed. <code>signer.publisher</code> is the signer's common name (the <code>CN</code> of the leaf certificate's subject), not the whole distinguished name.</li>
 <li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/first-match.yaml"><code>first-match.yaml</code></a>: A firewall-style policy: rules are ordered, and the first rule that matches and does not defer decides (#35). Curated rule sets come first (curated_first, the default). The mandatory blocklist is checked before every ordered rule, whatever its order.</li>
+<li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/lab-tool.yaml"><code>lab-tool.yaml</code></a>: Offline audit lab. This hash belongs to the simulated endpoint's example tool.</li>
 <li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/minimal.yaml"><code>minimal.yaml</code></a>: The smallest valid policy: no rule sets, so nothing is allowed and every file is reported (audit mode) by the implicit deny.</li>
 <li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/rule-lifecycle.yaml"><code>rule-lifecycle.yaml</code></a>: Rule lifecycle and governance (#40). Governance mode is on, so every allow carries a justification and a review date, and the exception (a path allow for a vendor tool) also carries an expiry within a year, an approver and a risk rating. A temporary deny becomes an audit rule when it expires, so its matches are still recorded.</li>
 <li><a href="https://github.com/jusso-dev/palisade/blob/main/docs/examples/policies/scoped-rules.yaml"><code>scoped-rules.yaml</code></a>: Rule scoping: who, where and when a rule applies. Scopes narrow a rule; they never identify the object, which is the match tree's job, and they never widen a rule. A rule applies only when the policy's scope, its rule set's assignment scopes and its own scope all match.</li>

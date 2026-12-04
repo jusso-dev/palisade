@@ -264,861 +264,870 @@
 <a href=#264 id=264 data-nosnippet>264</a>    /// channel (`*-Windows-CodeIntegrity/Verbose`). Original state is recorded
 <a href=#265 id=265 data-nosnippet>265</a>    /// so uninstall or policy disable restores it (#58).
 <a href=#266 id=266 data-nosnippet>266</a>    </span><span class="kw">pub </span>ci_verbose: bool,
-<a href=#267 id=267 data-nosnippet>267</a>    <span class="doccomment">/// Minimum maximum-size (in MiB) enforced on Code Integrity channels to
-<a href=#268 id=268 data-nosnippet>268</a>    /// prevent wrap-around loss; 0 disables automatic channel resizing (#58).
-<a href=#269 id=269 data-nosnippet>269</a>    </span><span class="kw">pub </span>ci_channel_min_size_mb: u32,
-<a href=#270 id=270 data-nosnippet>270</a>}
-<a href=#271 id=271 data-nosnippet>271</a><span class="kw">impl </span>Default <span class="kw">for </span>EventLogConfig {
-<a href=#272 id=272 data-nosnippet>272</a>    <span class="kw">fn </span>default() -&gt; <span class="self">Self </span>{
-<a href=#273 id=273 data-nosnippet>273</a>        <span class="self">Self </span>{
-<a href=#274 id=274 data-nosnippet>274</a>            backfill_days: <span class="number">7</span>,
-<a href=#275 id=275 data-nosnippet>275</a>            ci_verbose: <span class="bool-val">false</span>,
-<a href=#276 id=276 data-nosnippet>276</a>            ci_channel_min_size_mb: DEFAULT_CI_CHANNEL_MIN_SIZE_MB,
-<a href=#277 id=277 data-nosnippet>277</a>        }
-<a href=#278 id=278 data-nosnippet>278</a>    }
-<a href=#279 id=279 data-nosnippet>279</a>}
-<a href=#280 id=280 data-nosnippet>280</a>
-<a href=#281 id=281 data-nosnippet>281</a><span class="doccomment">/// Cryptographic policy settings (`[crypto]`, #223).
-<a href=#282 id=282 data-nosnippet>282</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-<a href=#283 id=283 data-nosnippet>283</a>#[serde(default, deny_unknown_fields)]
-<a href=#284 id=284 data-nosnippet>284</a></span><span class="kw">pub struct </span>CryptoConfig {
-<a href=#285 id=285 data-nosnippet>285</a>    <span class="doccomment">/// TLS cipher suite &amp; key exchange profile (`default` or `asd-strict`).
-<a href=#286 id=286 data-nosnippet>286</a>    </span><span class="kw">pub </span>profile: <span class="kw">crate</span>::comms::tls::CryptoProfile,
-<a href=#287 id=287 data-nosnippet>287</a>}
-<a href=#288 id=288 data-nosnippet>288</a>
-<a href=#289 id=289 data-nosnippet>289</a><span class="doccomment">/// Transport verification settings (`[transport]`, #223).
-<a href=#290 id=290 data-nosnippet>290</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-<a href=#291 id=291 data-nosnippet>291</a>#[serde(default, deny_unknown_fields)]
-<a href=#292 id=292 data-nosnippet>292</a></span><span class="kw">pub struct </span>TransportConfig {
-<a href=#293 id=293 data-nosnippet>293</a>    <span class="doccomment">/// Server certificate trust mode (`pinned` or `pinned+os`).
-<a href=#294 id=294 data-nosnippet>294</a>    </span><span class="kw">pub </span>trust: <span class="kw">crate</span>::comms::tls::TrustMode,
-<a href=#295 id=295 data-nosnippet>295</a>}
-<a href=#296 id=296 data-nosnippet>296</a>
-<a href=#297 id=297 data-nosnippet>297</a><span class="doccomment">/// Inventory scanning settings (#60, #68).
-<a href=#298 id=298 data-nosnippet>298</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-<a href=#299 id=299 data-nosnippet>299</a>#[serde(default, deny_unknown_fields)]
-<a href=#300 id=300 data-nosnippet>300</a></span><span class="kw">pub struct </span>InventoryConfig {
-<a href=#301 id=301 data-nosnippet>301</a>    <span class="doccomment">/// Include Hyper-V Cluster Shared Volumes (CSV, classified as `OtherFixed`)
-<a href=#302 id=302 data-nosnippet>302</a>    /// during inventory scans. Off by default so failover clusters are not
-<a href=#303 id=303 data-nosnippet>303</a>    /// disturbed unless opted in.
-<a href=#304 id=304 data-nosnippet>304</a>    </span><span class="kw">pub </span>scan_cluster_shared_volumes: bool,
-<a href=#305 id=305 data-nosnippet>305</a>}
-<a href=#306 id=306 data-nosnippet>306</a>
-<a href=#307 id=307 data-nosnippet>307</a><span class="doccomment">/// Install-time public recipient for diagnostics from a single enrolled tenant.
-<a href=#308 id=308 data-nosnippet>308</a></span><span class="attr">#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
-<a href=#309 id=309 data-nosnippet>309</a>#[serde(deny_unknown_fields)]
-<a href=#310 id=310 data-nosnippet>310</a></span><span class="kw">pub struct </span>SupportBundleRecipient {
-<a href=#311 id=311 data-nosnippet>311</a>    <span class="doccomment">/// Tenant assigned at enrolment.
-<a href=#312 id=312 data-nosnippet>312</a>    </span><span class="kw">pub </span>tenant: palisade_proto::events::TenantId,
-<a href=#313 id=313 data-nosnippet>313</a>    <span class="doccomment">/// Tenant X25519 support public key.
-<a href=#314 id=314 data-nosnippet>314</a>    </span><span class="kw">pub </span>public_key: palisade_proto::support_bundle::SupportPublicKey,
-<a href=#315 id=315 data-nosnippet>315</a>}
-<a href=#316 id=316 data-nosnippet>316</a>
-<a href=#317 id=317 data-nosnippet>317</a><span class="doccomment">/// The effective agent configuration.
-<a href=#318 id=318 data-nosnippet>318</a></span><span class="attr">#[derive(Debug, Clone, PartialEq, Eq, Default)]
-<a href=#319 id=319 data-nosnippet>319</a></span><span class="kw">pub struct </span>AgentConfig {
-<a href=#320 id=320 data-nosnippet>320</a>    <span class="doccomment">/// Install-time recipient for server-requested support bundles.
-<a href=#321 id=321 data-nosnippet>321</a>    </span><span class="kw">pub </span>support_bundle: <span class="prelude-ty">Option</span>&lt;SupportBundleRecipient&gt;,
-<a href=#322 id=322 data-nosnippet>322</a>    <span class="doccomment">/// Air-gapped / offline installation (`offline = true`, #57). When set,
-<a href=#323 id=323 data-nosnippet>323</a>    /// the agent runs unmanaged against its local signed policy cache without
-<a href=#324 id=324 data-nosnippet>324</a>    /// contacting a management server.
-<a href=#325 id=325 data-nosnippet>325</a>    </span><span class="kw">pub </span>offline: bool,
-<a href=#326 id=326 data-nosnippet>326</a>    <span class="doccomment">/// Telemetry upload verbosity beyond policy requirements (`TELEMETRYLEVEL`).
-<a href=#327 id=327 data-nosnippet>327</a>    </span><span class="kw">pub </span>telemetry_level: TelemetryLevel,
-<a href=#328 id=328 data-nosnippet>328</a>    <span class="doccomment">/// Native event-channel capture on this host.
-<a href=#329 id=329 data-nosnippet>329</a>    </span><span class="kw">pub </span>eventlog: EventLogConfig,
-<a href=#330 id=330 data-nosnippet>330</a>    <span class="doccomment">/// Inventory scanning settings (#60, #68).
-<a href=#331 id=331 data-nosnippet>331</a>    </span><span class="kw">pub </span>inventory: InventoryConfig,
-<a href=#332 id=332 data-nosnippet>332</a>    <span class="doccomment">/// Policy cache settings.
-<a href=#333 id=333 data-nosnippet>333</a>    </span><span class="kw">pub </span>policy: PolicyConfig,
-<a href=#334 id=334 data-nosnippet>334</a>    <span class="doccomment">/// Cached policy read protection.
-<a href=#335 id=335 data-nosnippet>335</a>    </span><span class="kw">pub </span>tamper: TamperConfig,
-<a href=#336 id=336 data-nosnippet>336</a>    <span class="doccomment">/// Cryptographic profile (`default` | `asd-strict`, #223).
-<a href=#337 id=337 data-nosnippet>337</a>    </span><span class="kw">pub </span>crypto: CryptoConfig,
-<a href=#338 id=338 data-nosnippet>338</a>    <span class="doccomment">/// Transport trust verification mode (`pinned` | `pinned+os`, #223).
-<a href=#339 id=339 data-nosnippet>339</a>    </span><span class="kw">pub </span>transport: TransportConfig,
-<a href=#340 id=340 data-nosnippet>340</a>    <span class="doccomment">/// See [`FailMode`].
-<a href=#341 id=341 data-nosnippet>341</a>    </span><span class="kw">pub </span>fail_mode: FailMode,
-<a href=#342 id=342 data-nosnippet>342</a>    <span class="doccomment">/// See [`SafeModeBehaviour`].
-<a href=#343 id=343 data-nosnippet>343</a>    </span><span class="kw">pub </span>safe_mode_behaviour: SafeModeBehaviour,
-<a href=#344 id=344 data-nosnippet>344</a>    <span class="doccomment">/// Async runtime sizing.
-<a href=#345 id=345 data-nosnippet>345</a>    </span><span class="kw">pub </span>runtime: RuntimeConfig,
-<a href=#346 id=346 data-nosnippet>346</a>    <span class="doccomment">/// Log level.
-<a href=#347 id=347 data-nosnippet>347</a>    </span><span class="kw">pub </span>log_level: LogLevel,
-<a href=#348 id=348 data-nosnippet>348</a>    <span class="doccomment">/// Log file rotation.
-<a href=#349 id=349 data-nosnippet>349</a>    </span><span class="kw">pub </span>log_files: LogFiles,
-<a href=#350 id=350 data-nosnippet>350</a>    <span class="doccomment">/// Whether this device is designated as a packaging/capture station (#72)
-<a href=#351 id=351 data-nosnippet>351</a>    /// that may run live install-capture sessions.
-<a href=#352 id=352 data-nosnippet>352</a>    </span><span class="kw">pub </span>capture_station: bool,
-<a href=#353 id=353 data-nosnippet>353</a>}
-<a href=#354 id=354 data-nosnippet>354</a>
-<a href=#355 id=355 data-nosnippet>355</a><span class="doccomment">/// One configuration layer: the install-time file, the policy-delivered
-<a href=#356 id=356 data-nosnippet>356</a>/// agent settings or the local overrides (see [`crate::settings`]). Every
-<a href=#357 id=357 data-nosnippet>357</a>/// field is optional and, when set, overrides the layers below.
-<a href=#358 id=358 data-nosnippet>358</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-<a href=#359 id=359 data-nosnippet>359</a>#[serde(deny_unknown_fields)]
-<a href=#360 id=360 data-nosnippet>360</a></span><span class="kw">pub struct </span>ConfigLayer {
-<a href=#361 id=361 data-nosnippet>361</a>    <span class="doccomment">/// Install-time recipient for server-requested support bundles.
-<a href=#362 id=362 data-nosnippet>362</a>    </span><span class="kw">pub </span>support_bundle: <span class="prelude-ty">Option</span>&lt;SupportBundleRecipient&gt;,
-<a href=#363 id=363 data-nosnippet>363</a>    <span class="doccomment">/// Air-gapped / offline mode (`offline = true`, install-time only).
-<a href=#364 id=364 data-nosnippet>364</a>    </span><span class="kw">pub </span>offline: <span class="prelude-ty">Option</span>&lt;bool&gt;,
-<a href=#365 id=365 data-nosnippet>365</a>    <span class="doccomment">/// `telemetry_level`.
-<a href=#366 id=366 data-nosnippet>366</a>    </span><span class="kw">pub </span>telemetry_level: <span class="prelude-ty">Option</span>&lt;TelemetryLevel&gt;,
-<a href=#367 id=367 data-nosnippet>367</a>    <span class="doccomment">/// First-start backfill for native event-channel capture.
-<a href=#368 id=368 data-nosnippet>368</a>    </span><span class="kw">pub </span>eventlog: <span class="prelude-ty">Option</span>&lt;EventLogLayer&gt;,
-<a href=#369 id=369 data-nosnippet>369</a>    <span class="doccomment">/// `[inventory]`.
-<a href=#370 id=370 data-nosnippet>370</a>    </span><span class="kw">pub </span>inventory: <span class="prelude-ty">Option</span>&lt;InventoryLayer&gt;,
-<a href=#371 id=371 data-nosnippet>371</a>    <span class="doccomment">/// `[policy]`.
-<a href=#372 id=372 data-nosnippet>372</a>    </span><span class="kw">pub </span>policy: <span class="prelude-ty">Option</span>&lt;PolicyLayer&gt;,
-<a href=#373 id=373 data-nosnippet>373</a>    <span class="doccomment">/// `[tamper]`.
-<a href=#374 id=374 data-nosnippet>374</a>    </span><span class="kw">pub </span>tamper: <span class="prelude-ty">Option</span>&lt;TamperLayer&gt;,
-<a href=#375 id=375 data-nosnippet>375</a>    <span class="doccomment">/// `[crypto]`.
-<a href=#376 id=376 data-nosnippet>376</a>    </span><span class="kw">pub </span>crypto: <span class="prelude-ty">Option</span>&lt;CryptoLayer&gt;,
-<a href=#377 id=377 data-nosnippet>377</a>    <span class="doccomment">/// `[transport]`.
-<a href=#378 id=378 data-nosnippet>378</a>    </span><span class="kw">pub </span>transport: <span class="prelude-ty">Option</span>&lt;TransportLayer&gt;,
-<a href=#379 id=379 data-nosnippet>379</a>    <span class="doccomment">/// `fail_mode`.
-<a href=#380 id=380 data-nosnippet>380</a>    </span><span class="kw">pub </span>fail_mode: <span class="prelude-ty">Option</span>&lt;FailMode&gt;,
-<a href=#381 id=381 data-nosnippet>381</a>    <span class="doccomment">/// `safe_mode_behaviour`.
-<a href=#382 id=382 data-nosnippet>382</a>    </span><span class="kw">pub </span>safe_mode_behaviour: <span class="prelude-ty">Option</span>&lt;SafeModeBehaviour&gt;,
-<a href=#383 id=383 data-nosnippet>383</a>    <span class="doccomment">/// `[runtime]`.
-<a href=#384 id=384 data-nosnippet>384</a>    </span><span class="kw">pub </span>runtime: <span class="prelude-ty">Option</span>&lt;RuntimeLayer&gt;,
-<a href=#385 id=385 data-nosnippet>385</a>    <span class="doccomment">/// `[log]`.
-<a href=#386 id=386 data-nosnippet>386</a>    </span><span class="kw">pub </span>log: <span class="prelude-ty">Option</span>&lt;LogLayer&gt;,
-<a href=#387 id=387 data-nosnippet>387</a>    <span class="doccomment">/// `capture_station`.
-<a href=#388 id=388 data-nosnippet>388</a>    </span><span class="kw">pub </span>capture_station: <span class="prelude-ty">Option</span>&lt;bool&gt;,
-<a href=#389 id=389 data-nosnippet>389</a>}
-<a href=#390 id=390 data-nosnippet>390</a>
-<a href=#391 id=391 data-nosnippet>391</a><span class="doccomment">/// Optional settings from the `[crypto]` table (#223).
-<a href=#392 id=392 data-nosnippet>392</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-<a href=#393 id=393 data-nosnippet>393</a>#[serde(deny_unknown_fields)]
-<a href=#394 id=394 data-nosnippet>394</a></span><span class="kw">pub struct </span>CryptoLayer {
-<a href=#395 id=395 data-nosnippet>395</a>    <span class="doccomment">/// `crypto.profile`.
-<a href=#396 id=396 data-nosnippet>396</a>    </span><span class="kw">pub </span>profile: <span class="prelude-ty">Option</span>&lt;<span class="kw">crate</span>::comms::tls::CryptoProfile&gt;,
-<a href=#397 id=397 data-nosnippet>397</a>}
-<a href=#398 id=398 data-nosnippet>398</a>
-<a href=#399 id=399 data-nosnippet>399</a><span class="doccomment">/// Optional settings from the `[transport]` table (#223).
-<a href=#400 id=400 data-nosnippet>400</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-<a href=#401 id=401 data-nosnippet>401</a>#[serde(deny_unknown_fields)]
-<a href=#402 id=402 data-nosnippet>402</a></span><span class="kw">pub struct </span>TransportLayer {
-<a href=#403 id=403 data-nosnippet>403</a>    <span class="doccomment">/// `transport.trust`.
-<a href=#404 id=404 data-nosnippet>404</a>    </span><span class="kw">pub </span>trust: <span class="prelude-ty">Option</span>&lt;<span class="kw">crate</span>::comms::tls::TrustMode&gt;,
-<a href=#405 id=405 data-nosnippet>405</a>}
-<a href=#406 id=406 data-nosnippet>406</a>
-<a href=#407 id=407 data-nosnippet>407</a><span class="doccomment">/// Optional settings from the `[eventlog]` table.
-<a href=#408 id=408 data-nosnippet>408</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-<a href=#409 id=409 data-nosnippet>409</a>#[serde(deny_unknown_fields)]
-<a href=#410 id=410 data-nosnippet>410</a></span><span class="kw">pub struct </span>EventLogLayer {
-<a href=#411 id=411 data-nosnippet>411</a>    <span class="doccomment">/// Days of retained events to read before subscribing to future events.
-<a href=#412 id=412 data-nosnippet>412</a>    </span><span class="kw">pub </span>backfill_days: <span class="prelude-ty">Option</span>&lt;u16&gt;,
-<a href=#413 id=413 data-nosnippet>413</a>    <span class="doccomment">/// Whether to enable the Code Integrity Verbose channel (#58).
-<a href=#414 id=414 data-nosnippet>414</a>    </span><span class="kw">pub </span>ci_verbose: <span class="prelude-ty">Option</span>&lt;bool&gt;,
-<a href=#415 id=415 data-nosnippet>415</a>    <span class="doccomment">/// Minimum Code Integrity channel max size in MiB (#58).
-<a href=#416 id=416 data-nosnippet>416</a>    </span><span class="kw">pub </span>ci_channel_min_size_mb: <span class="prelude-ty">Option</span>&lt;u32&gt;,
-<a href=#417 id=417 data-nosnippet>417</a>}
-<a href=#418 id=418 data-nosnippet>418</a>
-<a href=#419 id=419 data-nosnippet>419</a><span class="doccomment">/// Optional settings from the `[inventory]` table (#68).
-<a href=#420 id=420 data-nosnippet>420</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-<a href=#421 id=421 data-nosnippet>421</a>#[serde(deny_unknown_fields)]
-<a href=#422 id=422 data-nosnippet>422</a></span><span class="kw">pub struct </span>InventoryLayer {
-<a href=#423 id=423 data-nosnippet>423</a>    <span class="doccomment">/// Include Hyper-V Cluster Shared Volumes (`OtherFixed`) in inventory scans.
-<a href=#424 id=424 data-nosnippet>424</a>    </span><span class="kw">pub </span>scan_cluster_shared_volumes: <span class="prelude-ty">Option</span>&lt;bool&gt;,
-<a href=#425 id=425 data-nosnippet>425</a>}
-<a href=#426 id=426 data-nosnippet>426</a>
-<a href=#427 id=427 data-nosnippet>427</a><span class="doccomment">/// The install-time `[policy]` table.
-<a href=#428 id=428 data-nosnippet>428</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-<a href=#429 id=429 data-nosnippet>429</a>#[serde(deny_unknown_fields)]
-<a href=#430 id=430 data-nosnippet>430</a></span><span class="kw">pub struct </span>PolicyLayer {
-<a href=#431 id=431 data-nosnippet>431</a>    <span class="doccomment">/// The pre-execution enforcement strategy installed on this device.
-<a href=#432 id=432 data-nosnippet>432</a>    </span><span class="kw">pub </span>enforcement_strategy: <span class="prelude-ty">Option</span>&lt;<span class="kw">crate</span>::policy_cache::Enforcement&gt;,
-<a href=#433 id=433 data-nosnippet>433</a>    <span class="doccomment">/// Requested signature policy.
-<a href=#434 id=434 data-nosnippet>434</a>    </span><span class="kw">pub </span>signature_mode: <span class="prelude-ty">Option</span>&lt;palisade_proto::policy_bundle::SignatureMode&gt;,
-<a href=#435 id=435 data-nosnippet>435</a>    <span class="doccomment">/// Seconds between full integrity checks.
-<a href=#436 id=436 data-nosnippet>436</a>    </span><span class="kw">pub </span>reverify_interval_secs: <span class="prelude-ty">Option</span>&lt;u32&gt;,
-<a href=#437 id=437 data-nosnippet>437</a>    <span class="doccomment">/// Seconds without a confirmed current policy before reporting staleness.
-<a href=#438 id=438 data-nosnippet>438</a>    </span><span class="kw">pub </span>stale_after_secs: <span class="prelude-ty">Option</span>&lt;u32&gt;,
-<a href=#439 id=439 data-nosnippet>439</a>}
-<a href=#440 id=440 data-nosnippet>440</a>
-<a href=#441 id=441 data-nosnippet>441</a><span class="doccomment">/// The `[tamper]` table.
-<a href=#442 id=442 data-nosnippet>442</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-<a href=#443 id=443 data-nosnippet>443</a>#[serde(deny_unknown_fields)]
-<a href=#444 id=444 data-nosnippet>444</a></span><span class="kw">pub struct </span>TamperLayer {
-<a href=#445 id=445 data-nosnippet>445</a>    <span class="doccomment">/// Tamper protection level (`off | minimal | moderate | strong`).
-<a href=#446 id=446 data-nosnippet>446</a>    </span><span class="kw">pub </span>level: <span class="prelude-ty">Option</span>&lt;palisade_policy::model::TamperLevel&gt;,
-<a href=#447 id=447 data-nosnippet>447</a>    <span class="doccomment">/// Protection level for cached policy and configuration reads (`0 | 1 | 2`).
-<a href=#448 id=448 data-nosnippet>448</a>    </span><span class="kw">pub </span>config_read_level: <span class="prelude-ty">Option</span>&lt;u8&gt;,
-<a href=#449 id=449 data-nosnippet>449</a>}
-<a href=#450 id=450 data-nosnippet>450</a>
-<a href=#451 id=451 data-nosnippet>451</a><span class="doccomment">/// The `[runtime]` table of a [`ConfigLayer`].
-<a href=#452 id=452 data-nosnippet>452</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-<a href=#453 id=453 data-nosnippet>453</a>#[serde(deny_unknown_fields)]
-<a href=#454 id=454 data-nosnippet>454</a></span><span class="kw">pub struct </span>RuntimeLayer {
-<a href=#455 id=455 data-nosnippet>455</a>    <span class="doccomment">/// `runtime.worker_threads`.
-<a href=#456 id=456 data-nosnippet>456</a>    </span><span class="kw">pub </span>worker_threads: <span class="prelude-ty">Option</span>&lt;usize&gt;,
-<a href=#457 id=457 data-nosnippet>457</a>    <span class="doccomment">/// `runtime.max_blocking_threads`.
-<a href=#458 id=458 data-nosnippet>458</a>    </span><span class="kw">pub </span>max_blocking_threads: <span class="prelude-ty">Option</span>&lt;usize&gt;,
-<a href=#459 id=459 data-nosnippet>459</a>}
-<a href=#460 id=460 data-nosnippet>460</a>
-<a href=#461 id=461 data-nosnippet>461</a><span class="doccomment">/// The `[log]` table of a [`ConfigLayer`].
-<a href=#462 id=462 data-nosnippet>462</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-<a href=#463 id=463 data-nosnippet>463</a>#[serde(deny_unknown_fields)]
-<a href=#464 id=464 data-nosnippet>464</a></span><span class="kw">pub struct </span>LogLayer {
-<a href=#465 id=465 data-nosnippet>465</a>    <span class="doccomment">/// `log.level`.
-<a href=#466 id=466 data-nosnippet>466</a>    </span><span class="kw">pub </span>level: <span class="prelude-ty">Option</span>&lt;LogLevel&gt;,
-<a href=#467 id=467 data-nosnippet>467</a>    <span class="doccomment">/// `log.files`.
-<a href=#468 id=468 data-nosnippet>468</a>    </span><span class="kw">pub </span>files: <span class="prelude-ty">Option</span>&lt;usize&gt;,
-<a href=#469 id=469 data-nosnippet>469</a>    <span class="doccomment">/// `log.file_size_mib`.
-<a href=#470 id=470 data-nosnippet>470</a>    </span><span class="kw">pub </span>file_size_mib: <span class="prelude-ty">Option</span>&lt;u64&gt;,
-<a href=#471 id=471 data-nosnippet>471</a>}
-<a href=#472 id=472 data-nosnippet>472</a>
-<a href=#473 id=473 data-nosnippet>473</a><span class="kw">impl </span>ConfigLayer {
-<a href=#474 id=474 data-nosnippet>474</a>    <span class="doccomment">/// Parses a layer from strict TOML: unknown keys and wrong types are
-<a href=#475 id=475 data-nosnippet>475</a>    /// errors. Ranges are checked once the layer is applied.
-<a href=#476 id=476 data-nosnippet>476</a>    </span><span class="kw">pub fn </span>from_toml(source: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, ConfigError&gt; {
-<a href=#477 id=477 data-nosnippet>477</a>        toml::from_str(source)
-<a href=#478 id=478 data-nosnippet>478</a>            .map_err(|e| ConfigError::new(ConfigErrorKind::Parse(e.message().to_owned())))
-<a href=#479 id=479 data-nosnippet>479</a>    }
-<a href=#480 id=480 data-nosnippet>480</a>
-<a href=#481 id=481 data-nosnippet>481</a>    <span class="doccomment">/// Overlays the fields this layer sets onto `config`, calling `set` with
-<a href=#482 id=482 data-nosnippet>482</a>    /// the dotted key of each one.
-<a href=#483 id=483 data-nosnippet>483</a>    </span><span class="kw">pub fn </span>apply(<span class="kw-2">&amp;</span><span class="self">self</span>, config: <span class="kw-2">&amp;mut </span>AgentConfig, <span class="kw-2">mut </span>set: <span class="kw">impl </span>FnMut(<span class="kw-2">&amp;</span><span class="lifetime">'static </span>str)) {
-<a href=#484 id=484 data-nosnippet>484</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(offline) = <span class="self">self</span>.offline {
-<a href=#485 id=485 data-nosnippet>485</a>            config.offline = offline;
-<a href=#486 id=486 data-nosnippet>486</a>            set(<span class="string">"offline"</span>);
-<a href=#487 id=487 data-nosnippet>487</a>        }
-<a href=#488 id=488 data-nosnippet>488</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(level) = <span class="self">self</span>.telemetry_level {
-<a href=#489 id=489 data-nosnippet>489</a>            config.telemetry_level = level;
-<a href=#490 id=490 data-nosnippet>490</a>            set(<span class="string">"telemetry_level"</span>);
-<a href=#491 id=491 data-nosnippet>491</a>        }
-<a href=#492 id=492 data-nosnippet>492</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(eventlog) = <span class="kw-2">&amp;</span><span class="self">self</span>.eventlog {
-<a href=#493 id=493 data-nosnippet>493</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(days) = eventlog.backfill_days {
-<a href=#494 id=494 data-nosnippet>494</a>                config.eventlog.backfill_days = days;
-<a href=#495 id=495 data-nosnippet>495</a>                set(<span class="string">"eventlog.backfill_days"</span>);
-<a href=#496 id=496 data-nosnippet>496</a>            }
-<a href=#497 id=497 data-nosnippet>497</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(verbose) = eventlog.ci_verbose {
-<a href=#498 id=498 data-nosnippet>498</a>                config.eventlog.ci_verbose = verbose;
-<a href=#499 id=499 data-nosnippet>499</a>                set(<span class="string">"eventlog.ci_verbose"</span>);
-<a href=#500 id=500 data-nosnippet>500</a>            }
-<a href=#501 id=501 data-nosnippet>501</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(min_mb) = eventlog.ci_channel_min_size_mb {
-<a href=#502 id=502 data-nosnippet>502</a>                config.eventlog.ci_channel_min_size_mb = min_mb;
-<a href=#503 id=503 data-nosnippet>503</a>                set(<span class="string">"eventlog.ci_channel_min_size_mb"</span>);
-<a href=#504 id=504 data-nosnippet>504</a>            }
-<a href=#505 id=505 data-nosnippet>505</a>        }
-<a href=#506 id=506 data-nosnippet>506</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(scan_csv) = <span class="self">self
-<a href=#507 id=507 data-nosnippet>507</a>            </span>.inventory
-<a href=#508 id=508 data-nosnippet>508</a>            .as_ref()
-<a href=#509 id=509 data-nosnippet>509</a>            .and_then(|s| s.scan_cluster_shared_volumes)
-<a href=#510 id=510 data-nosnippet>510</a>        {
-<a href=#511 id=511 data-nosnippet>511</a>            config.inventory.scan_cluster_shared_volumes = scan_csv;
-<a href=#512 id=512 data-nosnippet>512</a>            set(<span class="string">"inventory.scan_cluster_shared_volumes"</span>);
-<a href=#513 id=513 data-nosnippet>513</a>        }
-<a href=#514 id=514 data-nosnippet>514</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(policy) = <span class="kw-2">&amp;</span><span class="self">self</span>.policy {
-<a href=#515 id=515 data-nosnippet>515</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(strategy) = policy.enforcement_strategy {
-<a href=#516 id=516 data-nosnippet>516</a>                config.policy.enforcement_strategy = strategy;
-<a href=#517 id=517 data-nosnippet>517</a>                set(<span class="string">"policy.enforcement_strategy"</span>);
-<a href=#518 id=518 data-nosnippet>518</a>            }
-<a href=#519 id=519 data-nosnippet>519</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(mode) = policy.signature_mode {
-<a href=#520 id=520 data-nosnippet>520</a>                config.policy.signature_mode = mode;
-<a href=#521 id=521 data-nosnippet>521</a>                set(<span class="string">"policy.signature_mode"</span>);
-<a href=#522 id=522 data-nosnippet>522</a>            }
-<a href=#523 id=523 data-nosnippet>523</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(secs) = policy.stale_after_secs {
-<a href=#524 id=524 data-nosnippet>524</a>                config.policy.stale_after_secs = secs;
-<a href=#525 id=525 data-nosnippet>525</a>                set(<span class="string">"policy.stale_after_secs"</span>);
-<a href=#526 id=526 data-nosnippet>526</a>            }
-<a href=#527 id=527 data-nosnippet>527</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(secs) = policy.reverify_interval_secs {
-<a href=#528 id=528 data-nosnippet>528</a>                config.policy.reverify_interval_secs = secs;
-<a href=#529 id=529 data-nosnippet>529</a>                set(<span class="string">"policy.reverify_interval_secs"</span>);
-<a href=#530 id=530 data-nosnippet>530</a>            }
-<a href=#531 id=531 data-nosnippet>531</a>        }
-<a href=#532 id=532 data-nosnippet>532</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(tamper) = <span class="kw-2">&amp;</span><span class="self">self</span>.tamper {
-<a href=#533 id=533 data-nosnippet>533</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(level) = tamper.level {
-<a href=#534 id=534 data-nosnippet>534</a>                config.tamper.level = level;
-<a href=#535 id=535 data-nosnippet>535</a>                set(<span class="string">"tamper.level"</span>);
-<a href=#536 id=536 data-nosnippet>536</a>            }
-<a href=#537 id=537 data-nosnippet>537</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(read_level) = tamper.config_read_level {
-<a href=#538 id=538 data-nosnippet>538</a>                config.tamper.config_read_level = read_level;
-<a href=#539 id=539 data-nosnippet>539</a>                set(<span class="string">"tamper.config_read_level"</span>);
-<a href=#540 id=540 data-nosnippet>540</a>            }
-<a href=#541 id=541 data-nosnippet>541</a>        }
-<a href=#542 id=542 data-nosnippet>542</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(profile) = <span class="self">self</span>.crypto.as_ref().and_then(|c| c.profile) {
-<a href=#543 id=543 data-nosnippet>543</a>            config.crypto.profile = profile;
-<a href=#544 id=544 data-nosnippet>544</a>            set(<span class="string">"crypto.profile"</span>);
-<a href=#545 id=545 data-nosnippet>545</a>        }
-<a href=#546 id=546 data-nosnippet>546</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(trust) = <span class="self">self</span>.transport.as_ref().and_then(|t| t.trust) {
-<a href=#547 id=547 data-nosnippet>547</a>            config.transport.trust = trust;
-<a href=#548 id=548 data-nosnippet>548</a>            set(<span class="string">"transport.trust"</span>);
-<a href=#549 id=549 data-nosnippet>549</a>        }
-<a href=#550 id=550 data-nosnippet>550</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = <span class="self">self</span>.fail_mode {
-<a href=#551 id=551 data-nosnippet>551</a>            config.fail_mode = v;
-<a href=#552 id=552 data-nosnippet>552</a>            set(<span class="string">"fail_mode"</span>);
-<a href=#553 id=553 data-nosnippet>553</a>        }
-<a href=#554 id=554 data-nosnippet>554</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = <span class="self">self</span>.safe_mode_behaviour {
-<a href=#555 id=555 data-nosnippet>555</a>            config.safe_mode_behaviour = v;
-<a href=#556 id=556 data-nosnippet>556</a>            set(<span class="string">"safe_mode_behaviour"</span>);
-<a href=#557 id=557 data-nosnippet>557</a>        }
-<a href=#558 id=558 data-nosnippet>558</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(runtime) = <span class="kw-2">&amp;</span><span class="self">self</span>.runtime {
-<a href=#559 id=559 data-nosnippet>559</a>            <span class="kw">if </span>runtime.worker_threads.is_some() {
-<a href=#560 id=560 data-nosnippet>560</a>                config.runtime.worker_threads = runtime.worker_threads;
-<a href=#561 id=561 data-nosnippet>561</a>                set(<span class="string">"runtime.worker_threads"</span>);
-<a href=#562 id=562 data-nosnippet>562</a>            }
-<a href=#563 id=563 data-nosnippet>563</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = runtime.max_blocking_threads {
-<a href=#564 id=564 data-nosnippet>564</a>                config.runtime.max_blocking_threads = v;
-<a href=#565 id=565 data-nosnippet>565</a>                set(<span class="string">"runtime.max_blocking_threads"</span>);
-<a href=#566 id=566 data-nosnippet>566</a>            }
-<a href=#567 id=567 data-nosnippet>567</a>        }
-<a href=#568 id=568 data-nosnippet>568</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(log) = <span class="kw-2">&amp;</span><span class="self">self</span>.log {
-<a href=#569 id=569 data-nosnippet>569</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(level) = log.level {
-<a href=#570 id=570 data-nosnippet>570</a>                config.log_level = level;
-<a href=#571 id=571 data-nosnippet>571</a>                set(<span class="string">"log.level"</span>);
-<a href=#572 id=572 data-nosnippet>572</a>            }
-<a href=#573 id=573 data-nosnippet>573</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = log.files {
-<a href=#574 id=574 data-nosnippet>574</a>                config.log_files.files = v;
-<a href=#575 id=575 data-nosnippet>575</a>                set(<span class="string">"log.files"</span>);
-<a href=#576 id=576 data-nosnippet>576</a>            }
-<a href=#577 id=577 data-nosnippet>577</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = log.file_size_mib {
-<a href=#578 id=578 data-nosnippet>578</a>                config.log_files.file_size_mib = v;
-<a href=#579 id=579 data-nosnippet>579</a>                set(<span class="string">"log.file_size_mib"</span>);
-<a href=#580 id=580 data-nosnippet>580</a>            }
-<a href=#581 id=581 data-nosnippet>581</a>        }
-<a href=#582 id=582 data-nosnippet>582</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(capture_station) = <span class="self">self</span>.capture_station {
-<a href=#583 id=583 data-nosnippet>583</a>            config.capture_station = capture_station;
-<a href=#584 id=584 data-nosnippet>584</a>            set(<span class="string">"capture_station"</span>);
-<a href=#585 id=585 data-nosnippet>585</a>        }
-<a href=#586 id=586 data-nosnippet>586</a>    }
-<a href=#587 id=587 data-nosnippet>587</a>}
-<a href=#588 id=588 data-nosnippet>588</a>
-<a href=#589 id=589 data-nosnippet>589</a><span class="kw">impl </span>AgentConfig {
-<a href=#590 id=590 data-nosnippet>590</a>    <span class="doccomment">/// Built-in defaults overlaid with the TOML document `source`.
-<a href=#591 id=591 data-nosnippet>591</a>    </span><span class="kw">pub fn </span>from_toml(source: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, ConfigError&gt; {
-<a href=#592 id=592 data-nosnippet>592</a>        <span class="kw">let </span><span class="kw-2">mut </span>layer = ConfigLayer::from_toml(source)<span class="question-mark">?</span>;
-<a href=#593 id=593 data-nosnippet>593</a>        <span class="comment">// Only the install-time file sets the pin. Policy and overrides use apply().
-<a href=#594 id=594 data-nosnippet>594</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>config = <span class="self">Self </span>{
-<a href=#595 id=595 data-nosnippet>595</a>            support_bundle: layer.support_bundle.take(),
-<a href=#596 id=596 data-nosnippet>596</a>            ..<span class="self">Self</span>::default()
-<a href=#597 id=597 data-nosnippet>597</a>        };
-<a href=#598 id=598 data-nosnippet>598</a>        layer.apply(<span class="kw-2">&amp;mut </span>config, |<span class="kw">_</span>| {});
-<a href=#599 id=599 data-nosnippet>599</a>        config.validate()<span class="question-mark">?</span>;
-<a href=#600 id=600 data-nosnippet>600</a>        <span class="prelude-val">Ok</span>(config)
-<a href=#601 id=601 data-nosnippet>601</a>    }
-<a href=#602 id=602 data-nosnippet>602</a>
-<a href=#603 id=603 data-nosnippet>603</a>    <span class="doccomment">/// Checks value ranges.
-<a href=#604 id=604 data-nosnippet>604</a>    </span><span class="kw">pub fn </span>validate(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;(), ConfigError&gt; {
-<a href=#605 id=605 data-nosnippet>605</a>        <span class="kw">if </span><span class="self">self</span>.policy.stale_after_secs == <span class="number">0 </span>{
-<a href=#606 id=606 data-nosnippet>606</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::Invalid {
-<a href=#607 id=607 data-nosnippet>607</a>                field: <span class="string">"policy.stale_after_secs"</span>,
-<a href=#608 id=608 data-nosnippet>608</a>                message: <span class="string">"must be positive"</span>.to_owned(),
-<a href=#609 id=609 data-nosnippet>609</a>            }));
-<a href=#610 id=610 data-nosnippet>610</a>        }
-<a href=#611 id=611 data-nosnippet>611</a>        <span class="kw">if </span><span class="self">self</span>.policy.reverify_interval_secs == <span class="number">0 </span>{
-<a href=#612 id=612 data-nosnippet>612</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::Invalid {
-<a href=#613 id=613 data-nosnippet>613</a>                field: <span class="string">"policy.reverify_interval_secs"</span>,
-<a href=#614 id=614 data-nosnippet>614</a>                message: <span class="string">"must be positive"</span>.to_owned(),
-<a href=#615 id=615 data-nosnippet>615</a>            }));
-<a href=#616 id=616 data-nosnippet>616</a>        }
-<a href=#617 id=617 data-nosnippet>617</a>        <span class="kw">if </span><span class="self">self</span>.eventlog.ci_channel_min_size_mb &gt; MAX_CI_CHANNEL_MIN_SIZE_MB {
-<a href=#618 id=618 data-nosnippet>618</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::Invalid {
-<a href=#619 id=619 data-nosnippet>619</a>                field: <span class="string">"eventlog.ci_channel_min_size_mb"</span>,
-<a href=#620 id=620 data-nosnippet>620</a>                message: <span class="macro">format!</span>(
-<a href=#621 id=621 data-nosnippet>621</a>                    <span class="string">"must be at most {MAX_CI_CHANNEL_MIN_SIZE_MB}, got {}"</span>,
-<a href=#622 id=622 data-nosnippet>622</a>                    <span class="self">self</span>.eventlog.ci_channel_min_size_mb
-<a href=#623 id=623 data-nosnippet>623</a>                ),
+<a href=#267 id=267 data-nosnippet>267</a>    <span class="doccomment">/// Subscribe to installed PowerShell operational logs, which can contain script text.
+<a href=#268 id=268 data-nosnippet>268</a>    </span><span class="kw">pub </span>powershell_operational: bool,
+<a href=#269 id=269 data-nosnippet>269</a>    <span class="doccomment">/// Minimum maximum-size (in MiB) enforced on Code Integrity channels to
+<a href=#270 id=270 data-nosnippet>270</a>    /// prevent wrap-around loss; 0 disables automatic channel resizing (#58).
+<a href=#271 id=271 data-nosnippet>271</a>    </span><span class="kw">pub </span>ci_channel_min_size_mb: u32,
+<a href=#272 id=272 data-nosnippet>272</a>}
+<a href=#273 id=273 data-nosnippet>273</a><span class="kw">impl </span>Default <span class="kw">for </span>EventLogConfig {
+<a href=#274 id=274 data-nosnippet>274</a>    <span class="kw">fn </span>default() -&gt; <span class="self">Self </span>{
+<a href=#275 id=275 data-nosnippet>275</a>        <span class="self">Self </span>{
+<a href=#276 id=276 data-nosnippet>276</a>            backfill_days: <span class="number">7</span>,
+<a href=#277 id=277 data-nosnippet>277</a>            ci_verbose: <span class="bool-val">false</span>,
+<a href=#278 id=278 data-nosnippet>278</a>            powershell_operational: <span class="bool-val">false</span>,
+<a href=#279 id=279 data-nosnippet>279</a>            ci_channel_min_size_mb: DEFAULT_CI_CHANNEL_MIN_SIZE_MB,
+<a href=#280 id=280 data-nosnippet>280</a>        }
+<a href=#281 id=281 data-nosnippet>281</a>    }
+<a href=#282 id=282 data-nosnippet>282</a>}
+<a href=#283 id=283 data-nosnippet>283</a>
+<a href=#284 id=284 data-nosnippet>284</a><span class="doccomment">/// Cryptographic policy settings (`[crypto]`, #223).
+<a href=#285 id=285 data-nosnippet>285</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+<a href=#286 id=286 data-nosnippet>286</a>#[serde(default, deny_unknown_fields)]
+<a href=#287 id=287 data-nosnippet>287</a></span><span class="kw">pub struct </span>CryptoConfig {
+<a href=#288 id=288 data-nosnippet>288</a>    <span class="doccomment">/// TLS cipher suite &amp; key exchange profile (`default` or `asd-strict`).
+<a href=#289 id=289 data-nosnippet>289</a>    </span><span class="kw">pub </span>profile: <span class="kw">crate</span>::comms::tls::CryptoProfile,
+<a href=#290 id=290 data-nosnippet>290</a>}
+<a href=#291 id=291 data-nosnippet>291</a>
+<a href=#292 id=292 data-nosnippet>292</a><span class="doccomment">/// Transport verification settings (`[transport]`, #223).
+<a href=#293 id=293 data-nosnippet>293</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+<a href=#294 id=294 data-nosnippet>294</a>#[serde(default, deny_unknown_fields)]
+<a href=#295 id=295 data-nosnippet>295</a></span><span class="kw">pub struct </span>TransportConfig {
+<a href=#296 id=296 data-nosnippet>296</a>    <span class="doccomment">/// Server certificate trust mode (`pinned` or `pinned+os`).
+<a href=#297 id=297 data-nosnippet>297</a>    </span><span class="kw">pub </span>trust: <span class="kw">crate</span>::comms::tls::TrustMode,
+<a href=#298 id=298 data-nosnippet>298</a>}
+<a href=#299 id=299 data-nosnippet>299</a>
+<a href=#300 id=300 data-nosnippet>300</a><span class="doccomment">/// Inventory scanning settings (#60, #68).
+<a href=#301 id=301 data-nosnippet>301</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+<a href=#302 id=302 data-nosnippet>302</a>#[serde(default, deny_unknown_fields)]
+<a href=#303 id=303 data-nosnippet>303</a></span><span class="kw">pub struct </span>InventoryConfig {
+<a href=#304 id=304 data-nosnippet>304</a>    <span class="doccomment">/// Include Hyper-V Cluster Shared Volumes (CSV, classified as `OtherFixed`)
+<a href=#305 id=305 data-nosnippet>305</a>    /// during inventory scans. Off by default so failover clusters are not
+<a href=#306 id=306 data-nosnippet>306</a>    /// disturbed unless opted in.
+<a href=#307 id=307 data-nosnippet>307</a>    </span><span class="kw">pub </span>scan_cluster_shared_volumes: bool,
+<a href=#308 id=308 data-nosnippet>308</a>}
+<a href=#309 id=309 data-nosnippet>309</a>
+<a href=#310 id=310 data-nosnippet>310</a><span class="doccomment">/// Install-time public recipient for diagnostics from a single enrolled tenant.
+<a href=#311 id=311 data-nosnippet>311</a></span><span class="attr">#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+<a href=#312 id=312 data-nosnippet>312</a>#[serde(deny_unknown_fields)]
+<a href=#313 id=313 data-nosnippet>313</a></span><span class="kw">pub struct </span>SupportBundleRecipient {
+<a href=#314 id=314 data-nosnippet>314</a>    <span class="doccomment">/// Tenant assigned at enrolment.
+<a href=#315 id=315 data-nosnippet>315</a>    </span><span class="kw">pub </span>tenant: palisade_proto::events::TenantId,
+<a href=#316 id=316 data-nosnippet>316</a>    <span class="doccomment">/// Tenant X25519 support public key.
+<a href=#317 id=317 data-nosnippet>317</a>    </span><span class="kw">pub </span>public_key: palisade_proto::support_bundle::SupportPublicKey,
+<a href=#318 id=318 data-nosnippet>318</a>}
+<a href=#319 id=319 data-nosnippet>319</a>
+<a href=#320 id=320 data-nosnippet>320</a><span class="doccomment">/// The effective agent configuration.
+<a href=#321 id=321 data-nosnippet>321</a></span><span class="attr">#[derive(Debug, Clone, PartialEq, Eq, Default)]
+<a href=#322 id=322 data-nosnippet>322</a></span><span class="kw">pub struct </span>AgentConfig {
+<a href=#323 id=323 data-nosnippet>323</a>    <span class="doccomment">/// Install-time recipient for server-requested support bundles.
+<a href=#324 id=324 data-nosnippet>324</a>    </span><span class="kw">pub </span>support_bundle: <span class="prelude-ty">Option</span>&lt;SupportBundleRecipient&gt;,
+<a href=#325 id=325 data-nosnippet>325</a>    <span class="doccomment">/// Air-gapped / offline installation (`offline = true`, #57). When set,
+<a href=#326 id=326 data-nosnippet>326</a>    /// the agent runs unmanaged against its local signed policy cache without
+<a href=#327 id=327 data-nosnippet>327</a>    /// contacting a management server.
+<a href=#328 id=328 data-nosnippet>328</a>    </span><span class="kw">pub </span>offline: bool,
+<a href=#329 id=329 data-nosnippet>329</a>    <span class="doccomment">/// Telemetry upload verbosity beyond policy requirements (`TELEMETRYLEVEL`).
+<a href=#330 id=330 data-nosnippet>330</a>    </span><span class="kw">pub </span>telemetry_level: TelemetryLevel,
+<a href=#331 id=331 data-nosnippet>331</a>    <span class="doccomment">/// Native event-channel capture on this host.
+<a href=#332 id=332 data-nosnippet>332</a>    </span><span class="kw">pub </span>eventlog: EventLogConfig,
+<a href=#333 id=333 data-nosnippet>333</a>    <span class="doccomment">/// Inventory scanning settings (#60, #68).
+<a href=#334 id=334 data-nosnippet>334</a>    </span><span class="kw">pub </span>inventory: InventoryConfig,
+<a href=#335 id=335 data-nosnippet>335</a>    <span class="doccomment">/// Policy cache settings.
+<a href=#336 id=336 data-nosnippet>336</a>    </span><span class="kw">pub </span>policy: PolicyConfig,
+<a href=#337 id=337 data-nosnippet>337</a>    <span class="doccomment">/// Cached policy read protection.
+<a href=#338 id=338 data-nosnippet>338</a>    </span><span class="kw">pub </span>tamper: TamperConfig,
+<a href=#339 id=339 data-nosnippet>339</a>    <span class="doccomment">/// Cryptographic profile (`default` | `asd-strict`, #223).
+<a href=#340 id=340 data-nosnippet>340</a>    </span><span class="kw">pub </span>crypto: CryptoConfig,
+<a href=#341 id=341 data-nosnippet>341</a>    <span class="doccomment">/// Transport trust verification mode (`pinned` | `pinned+os`, #223).
+<a href=#342 id=342 data-nosnippet>342</a>    </span><span class="kw">pub </span>transport: TransportConfig,
+<a href=#343 id=343 data-nosnippet>343</a>    <span class="doccomment">/// See [`FailMode`].
+<a href=#344 id=344 data-nosnippet>344</a>    </span><span class="kw">pub </span>fail_mode: FailMode,
+<a href=#345 id=345 data-nosnippet>345</a>    <span class="doccomment">/// See [`SafeModeBehaviour`].
+<a href=#346 id=346 data-nosnippet>346</a>    </span><span class="kw">pub </span>safe_mode_behaviour: SafeModeBehaviour,
+<a href=#347 id=347 data-nosnippet>347</a>    <span class="doccomment">/// Async runtime sizing.
+<a href=#348 id=348 data-nosnippet>348</a>    </span><span class="kw">pub </span>runtime: RuntimeConfig,
+<a href=#349 id=349 data-nosnippet>349</a>    <span class="doccomment">/// Log level.
+<a href=#350 id=350 data-nosnippet>350</a>    </span><span class="kw">pub </span>log_level: LogLevel,
+<a href=#351 id=351 data-nosnippet>351</a>    <span class="doccomment">/// Log file rotation.
+<a href=#352 id=352 data-nosnippet>352</a>    </span><span class="kw">pub </span>log_files: LogFiles,
+<a href=#353 id=353 data-nosnippet>353</a>    <span class="doccomment">/// Whether this device is designated as a packaging/capture station (#72)
+<a href=#354 id=354 data-nosnippet>354</a>    /// that may run live install-capture sessions.
+<a href=#355 id=355 data-nosnippet>355</a>    </span><span class="kw">pub </span>capture_station: bool,
+<a href=#356 id=356 data-nosnippet>356</a>}
+<a href=#357 id=357 data-nosnippet>357</a>
+<a href=#358 id=358 data-nosnippet>358</a><span class="doccomment">/// One configuration layer: the install-time file, the policy-delivered
+<a href=#359 id=359 data-nosnippet>359</a>/// agent settings or the local overrides (see [`crate::settings`]). Every
+<a href=#360 id=360 data-nosnippet>360</a>/// field is optional and, when set, overrides the layers below.
+<a href=#361 id=361 data-nosnippet>361</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+<a href=#362 id=362 data-nosnippet>362</a>#[serde(deny_unknown_fields)]
+<a href=#363 id=363 data-nosnippet>363</a></span><span class="kw">pub struct </span>ConfigLayer {
+<a href=#364 id=364 data-nosnippet>364</a>    <span class="doccomment">/// Install-time recipient for server-requested support bundles.
+<a href=#365 id=365 data-nosnippet>365</a>    </span><span class="kw">pub </span>support_bundle: <span class="prelude-ty">Option</span>&lt;SupportBundleRecipient&gt;,
+<a href=#366 id=366 data-nosnippet>366</a>    <span class="doccomment">/// Air-gapped / offline mode (`offline = true`, install-time only).
+<a href=#367 id=367 data-nosnippet>367</a>    </span><span class="kw">pub </span>offline: <span class="prelude-ty">Option</span>&lt;bool&gt;,
+<a href=#368 id=368 data-nosnippet>368</a>    <span class="doccomment">/// `telemetry_level`.
+<a href=#369 id=369 data-nosnippet>369</a>    </span><span class="kw">pub </span>telemetry_level: <span class="prelude-ty">Option</span>&lt;TelemetryLevel&gt;,
+<a href=#370 id=370 data-nosnippet>370</a>    <span class="doccomment">/// First-start backfill for native event-channel capture.
+<a href=#371 id=371 data-nosnippet>371</a>    </span><span class="kw">pub </span>eventlog: <span class="prelude-ty">Option</span>&lt;EventLogLayer&gt;,
+<a href=#372 id=372 data-nosnippet>372</a>    <span class="doccomment">/// `[inventory]`.
+<a href=#373 id=373 data-nosnippet>373</a>    </span><span class="kw">pub </span>inventory: <span class="prelude-ty">Option</span>&lt;InventoryLayer&gt;,
+<a href=#374 id=374 data-nosnippet>374</a>    <span class="doccomment">/// `[policy]`.
+<a href=#375 id=375 data-nosnippet>375</a>    </span><span class="kw">pub </span>policy: <span class="prelude-ty">Option</span>&lt;PolicyLayer&gt;,
+<a href=#376 id=376 data-nosnippet>376</a>    <span class="doccomment">/// `[tamper]`.
+<a href=#377 id=377 data-nosnippet>377</a>    </span><span class="kw">pub </span>tamper: <span class="prelude-ty">Option</span>&lt;TamperLayer&gt;,
+<a href=#378 id=378 data-nosnippet>378</a>    <span class="doccomment">/// `[crypto]`.
+<a href=#379 id=379 data-nosnippet>379</a>    </span><span class="kw">pub </span>crypto: <span class="prelude-ty">Option</span>&lt;CryptoLayer&gt;,
+<a href=#380 id=380 data-nosnippet>380</a>    <span class="doccomment">/// `[transport]`.
+<a href=#381 id=381 data-nosnippet>381</a>    </span><span class="kw">pub </span>transport: <span class="prelude-ty">Option</span>&lt;TransportLayer&gt;,
+<a href=#382 id=382 data-nosnippet>382</a>    <span class="doccomment">/// `fail_mode`.
+<a href=#383 id=383 data-nosnippet>383</a>    </span><span class="kw">pub </span>fail_mode: <span class="prelude-ty">Option</span>&lt;FailMode&gt;,
+<a href=#384 id=384 data-nosnippet>384</a>    <span class="doccomment">/// `safe_mode_behaviour`.
+<a href=#385 id=385 data-nosnippet>385</a>    </span><span class="kw">pub </span>safe_mode_behaviour: <span class="prelude-ty">Option</span>&lt;SafeModeBehaviour&gt;,
+<a href=#386 id=386 data-nosnippet>386</a>    <span class="doccomment">/// `[runtime]`.
+<a href=#387 id=387 data-nosnippet>387</a>    </span><span class="kw">pub </span>runtime: <span class="prelude-ty">Option</span>&lt;RuntimeLayer&gt;,
+<a href=#388 id=388 data-nosnippet>388</a>    <span class="doccomment">/// `[log]`.
+<a href=#389 id=389 data-nosnippet>389</a>    </span><span class="kw">pub </span>log: <span class="prelude-ty">Option</span>&lt;LogLayer&gt;,
+<a href=#390 id=390 data-nosnippet>390</a>    <span class="doccomment">/// `capture_station`.
+<a href=#391 id=391 data-nosnippet>391</a>    </span><span class="kw">pub </span>capture_station: <span class="prelude-ty">Option</span>&lt;bool&gt;,
+<a href=#392 id=392 data-nosnippet>392</a>}
+<a href=#393 id=393 data-nosnippet>393</a>
+<a href=#394 id=394 data-nosnippet>394</a><span class="doccomment">/// Optional settings from the `[crypto]` table (#223).
+<a href=#395 id=395 data-nosnippet>395</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+<a href=#396 id=396 data-nosnippet>396</a>#[serde(deny_unknown_fields)]
+<a href=#397 id=397 data-nosnippet>397</a></span><span class="kw">pub struct </span>CryptoLayer {
+<a href=#398 id=398 data-nosnippet>398</a>    <span class="doccomment">/// `crypto.profile`.
+<a href=#399 id=399 data-nosnippet>399</a>    </span><span class="kw">pub </span>profile: <span class="prelude-ty">Option</span>&lt;<span class="kw">crate</span>::comms::tls::CryptoProfile&gt;,
+<a href=#400 id=400 data-nosnippet>400</a>}
+<a href=#401 id=401 data-nosnippet>401</a>
+<a href=#402 id=402 data-nosnippet>402</a><span class="doccomment">/// Optional settings from the `[transport]` table (#223).
+<a href=#403 id=403 data-nosnippet>403</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+<a href=#404 id=404 data-nosnippet>404</a>#[serde(deny_unknown_fields)]
+<a href=#405 id=405 data-nosnippet>405</a></span><span class="kw">pub struct </span>TransportLayer {
+<a href=#406 id=406 data-nosnippet>406</a>    <span class="doccomment">/// `transport.trust`.
+<a href=#407 id=407 data-nosnippet>407</a>    </span><span class="kw">pub </span>trust: <span class="prelude-ty">Option</span>&lt;<span class="kw">crate</span>::comms::tls::TrustMode&gt;,
+<a href=#408 id=408 data-nosnippet>408</a>}
+<a href=#409 id=409 data-nosnippet>409</a>
+<a href=#410 id=410 data-nosnippet>410</a><span class="doccomment">/// Optional settings from the `[eventlog]` table.
+<a href=#411 id=411 data-nosnippet>411</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+<a href=#412 id=412 data-nosnippet>412</a>#[serde(deny_unknown_fields)]
+<a href=#413 id=413 data-nosnippet>413</a></span><span class="kw">pub struct </span>EventLogLayer {
+<a href=#414 id=414 data-nosnippet>414</a>    <span class="doccomment">/// Days of retained events to read before subscribing to future events.
+<a href=#415 id=415 data-nosnippet>415</a>    </span><span class="kw">pub </span>backfill_days: <span class="prelude-ty">Option</span>&lt;u16&gt;,
+<a href=#416 id=416 data-nosnippet>416</a>    <span class="doccomment">/// Whether to enable the Code Integrity Verbose channel (#58).
+<a href=#417 id=417 data-nosnippet>417</a>    </span><span class="kw">pub </span>ci_verbose: <span class="prelude-ty">Option</span>&lt;bool&gt;,
+<a href=#418 id=418 data-nosnippet>418</a>    <span class="doccomment">/// Whether to collect records from installed PowerShell operational logs.
+<a href=#419 id=419 data-nosnippet>419</a>    </span><span class="kw">pub </span>powershell_operational: <span class="prelude-ty">Option</span>&lt;bool&gt;,
+<a href=#420 id=420 data-nosnippet>420</a>    <span class="doccomment">/// Minimum Code Integrity channel max size in MiB (#58).
+<a href=#421 id=421 data-nosnippet>421</a>    </span><span class="kw">pub </span>ci_channel_min_size_mb: <span class="prelude-ty">Option</span>&lt;u32&gt;,
+<a href=#422 id=422 data-nosnippet>422</a>}
+<a href=#423 id=423 data-nosnippet>423</a>
+<a href=#424 id=424 data-nosnippet>424</a><span class="doccomment">/// Optional settings from the `[inventory]` table (#68).
+<a href=#425 id=425 data-nosnippet>425</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+<a href=#426 id=426 data-nosnippet>426</a>#[serde(deny_unknown_fields)]
+<a href=#427 id=427 data-nosnippet>427</a></span><span class="kw">pub struct </span>InventoryLayer {
+<a href=#428 id=428 data-nosnippet>428</a>    <span class="doccomment">/// Include Hyper-V Cluster Shared Volumes (`OtherFixed`) in inventory scans.
+<a href=#429 id=429 data-nosnippet>429</a>    </span><span class="kw">pub </span>scan_cluster_shared_volumes: <span class="prelude-ty">Option</span>&lt;bool&gt;,
+<a href=#430 id=430 data-nosnippet>430</a>}
+<a href=#431 id=431 data-nosnippet>431</a>
+<a href=#432 id=432 data-nosnippet>432</a><span class="doccomment">/// The install-time `[policy]` table.
+<a href=#433 id=433 data-nosnippet>433</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+<a href=#434 id=434 data-nosnippet>434</a>#[serde(deny_unknown_fields)]
+<a href=#435 id=435 data-nosnippet>435</a></span><span class="kw">pub struct </span>PolicyLayer {
+<a href=#436 id=436 data-nosnippet>436</a>    <span class="doccomment">/// The pre-execution enforcement strategy installed on this device.
+<a href=#437 id=437 data-nosnippet>437</a>    </span><span class="kw">pub </span>enforcement_strategy: <span class="prelude-ty">Option</span>&lt;<span class="kw">crate</span>::policy_cache::Enforcement&gt;,
+<a href=#438 id=438 data-nosnippet>438</a>    <span class="doccomment">/// Requested signature policy.
+<a href=#439 id=439 data-nosnippet>439</a>    </span><span class="kw">pub </span>signature_mode: <span class="prelude-ty">Option</span>&lt;palisade_proto::policy_bundle::SignatureMode&gt;,
+<a href=#440 id=440 data-nosnippet>440</a>    <span class="doccomment">/// Seconds between full integrity checks.
+<a href=#441 id=441 data-nosnippet>441</a>    </span><span class="kw">pub </span>reverify_interval_secs: <span class="prelude-ty">Option</span>&lt;u32&gt;,
+<a href=#442 id=442 data-nosnippet>442</a>    <span class="doccomment">/// Seconds without a confirmed current policy before reporting staleness.
+<a href=#443 id=443 data-nosnippet>443</a>    </span><span class="kw">pub </span>stale_after_secs: <span class="prelude-ty">Option</span>&lt;u32&gt;,
+<a href=#444 id=444 data-nosnippet>444</a>}
+<a href=#445 id=445 data-nosnippet>445</a>
+<a href=#446 id=446 data-nosnippet>446</a><span class="doccomment">/// The `[tamper]` table.
+<a href=#447 id=447 data-nosnippet>447</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+<a href=#448 id=448 data-nosnippet>448</a>#[serde(deny_unknown_fields)]
+<a href=#449 id=449 data-nosnippet>449</a></span><span class="kw">pub struct </span>TamperLayer {
+<a href=#450 id=450 data-nosnippet>450</a>    <span class="doccomment">/// Tamper protection level (`off | minimal | moderate | strong`).
+<a href=#451 id=451 data-nosnippet>451</a>    </span><span class="kw">pub </span>level: <span class="prelude-ty">Option</span>&lt;palisade_policy::model::TamperLevel&gt;,
+<a href=#452 id=452 data-nosnippet>452</a>    <span class="doccomment">/// Protection level for cached policy and configuration reads (`0 | 1 | 2`).
+<a href=#453 id=453 data-nosnippet>453</a>    </span><span class="kw">pub </span>config_read_level: <span class="prelude-ty">Option</span>&lt;u8&gt;,
+<a href=#454 id=454 data-nosnippet>454</a>}
+<a href=#455 id=455 data-nosnippet>455</a>
+<a href=#456 id=456 data-nosnippet>456</a><span class="doccomment">/// The `[runtime]` table of a [`ConfigLayer`].
+<a href=#457 id=457 data-nosnippet>457</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+<a href=#458 id=458 data-nosnippet>458</a>#[serde(deny_unknown_fields)]
+<a href=#459 id=459 data-nosnippet>459</a></span><span class="kw">pub struct </span>RuntimeLayer {
+<a href=#460 id=460 data-nosnippet>460</a>    <span class="doccomment">/// `runtime.worker_threads`.
+<a href=#461 id=461 data-nosnippet>461</a>    </span><span class="kw">pub </span>worker_threads: <span class="prelude-ty">Option</span>&lt;usize&gt;,
+<a href=#462 id=462 data-nosnippet>462</a>    <span class="doccomment">/// `runtime.max_blocking_threads`.
+<a href=#463 id=463 data-nosnippet>463</a>    </span><span class="kw">pub </span>max_blocking_threads: <span class="prelude-ty">Option</span>&lt;usize&gt;,
+<a href=#464 id=464 data-nosnippet>464</a>}
+<a href=#465 id=465 data-nosnippet>465</a>
+<a href=#466 id=466 data-nosnippet>466</a><span class="doccomment">/// The `[log]` table of a [`ConfigLayer`].
+<a href=#467 id=467 data-nosnippet>467</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+<a href=#468 id=468 data-nosnippet>468</a>#[serde(deny_unknown_fields)]
+<a href=#469 id=469 data-nosnippet>469</a></span><span class="kw">pub struct </span>LogLayer {
+<a href=#470 id=470 data-nosnippet>470</a>    <span class="doccomment">/// `log.level`.
+<a href=#471 id=471 data-nosnippet>471</a>    </span><span class="kw">pub </span>level: <span class="prelude-ty">Option</span>&lt;LogLevel&gt;,
+<a href=#472 id=472 data-nosnippet>472</a>    <span class="doccomment">/// `log.files`.
+<a href=#473 id=473 data-nosnippet>473</a>    </span><span class="kw">pub </span>files: <span class="prelude-ty">Option</span>&lt;usize&gt;,
+<a href=#474 id=474 data-nosnippet>474</a>    <span class="doccomment">/// `log.file_size_mib`.
+<a href=#475 id=475 data-nosnippet>475</a>    </span><span class="kw">pub </span>file_size_mib: <span class="prelude-ty">Option</span>&lt;u64&gt;,
+<a href=#476 id=476 data-nosnippet>476</a>}
+<a href=#477 id=477 data-nosnippet>477</a>
+<a href=#478 id=478 data-nosnippet>478</a><span class="kw">impl </span>ConfigLayer {
+<a href=#479 id=479 data-nosnippet>479</a>    <span class="doccomment">/// Parses a layer from strict TOML: unknown keys and wrong types are
+<a href=#480 id=480 data-nosnippet>480</a>    /// errors. Ranges are checked once the layer is applied.
+<a href=#481 id=481 data-nosnippet>481</a>    </span><span class="kw">pub fn </span>from_toml(source: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, ConfigError&gt; {
+<a href=#482 id=482 data-nosnippet>482</a>        toml::from_str(source)
+<a href=#483 id=483 data-nosnippet>483</a>            .map_err(|e| ConfigError::new(ConfigErrorKind::Parse(e.message().to_owned())))
+<a href=#484 id=484 data-nosnippet>484</a>    }
+<a href=#485 id=485 data-nosnippet>485</a>
+<a href=#486 id=486 data-nosnippet>486</a>    <span class="doccomment">/// Overlays the fields this layer sets onto `config`, calling `set` with
+<a href=#487 id=487 data-nosnippet>487</a>    /// the dotted key of each one.
+<a href=#488 id=488 data-nosnippet>488</a>    </span><span class="kw">pub fn </span>apply(<span class="kw-2">&amp;</span><span class="self">self</span>, config: <span class="kw-2">&amp;mut </span>AgentConfig, <span class="kw-2">mut </span>set: <span class="kw">impl </span>FnMut(<span class="kw-2">&amp;</span><span class="lifetime">'static </span>str)) {
+<a href=#489 id=489 data-nosnippet>489</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(offline) = <span class="self">self</span>.offline {
+<a href=#490 id=490 data-nosnippet>490</a>            config.offline = offline;
+<a href=#491 id=491 data-nosnippet>491</a>            set(<span class="string">"offline"</span>);
+<a href=#492 id=492 data-nosnippet>492</a>        }
+<a href=#493 id=493 data-nosnippet>493</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(level) = <span class="self">self</span>.telemetry_level {
+<a href=#494 id=494 data-nosnippet>494</a>            config.telemetry_level = level;
+<a href=#495 id=495 data-nosnippet>495</a>            set(<span class="string">"telemetry_level"</span>);
+<a href=#496 id=496 data-nosnippet>496</a>        }
+<a href=#497 id=497 data-nosnippet>497</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(eventlog) = <span class="kw-2">&amp;</span><span class="self">self</span>.eventlog {
+<a href=#498 id=498 data-nosnippet>498</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(days) = eventlog.backfill_days {
+<a href=#499 id=499 data-nosnippet>499</a>                config.eventlog.backfill_days = days;
+<a href=#500 id=500 data-nosnippet>500</a>                set(<span class="string">"eventlog.backfill_days"</span>);
+<a href=#501 id=501 data-nosnippet>501</a>            }
+<a href=#502 id=502 data-nosnippet>502</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(verbose) = eventlog.ci_verbose {
+<a href=#503 id=503 data-nosnippet>503</a>                config.eventlog.ci_verbose = verbose;
+<a href=#504 id=504 data-nosnippet>504</a>                set(<span class="string">"eventlog.ci_verbose"</span>);
+<a href=#505 id=505 data-nosnippet>505</a>            }
+<a href=#506 id=506 data-nosnippet>506</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(enabled) = eventlog.powershell_operational {
+<a href=#507 id=507 data-nosnippet>507</a>                config.eventlog.powershell_operational = enabled;
+<a href=#508 id=508 data-nosnippet>508</a>                set(<span class="string">"eventlog.powershell_operational"</span>);
+<a href=#509 id=509 data-nosnippet>509</a>            }
+<a href=#510 id=510 data-nosnippet>510</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(min_mb) = eventlog.ci_channel_min_size_mb {
+<a href=#511 id=511 data-nosnippet>511</a>                config.eventlog.ci_channel_min_size_mb = min_mb;
+<a href=#512 id=512 data-nosnippet>512</a>                set(<span class="string">"eventlog.ci_channel_min_size_mb"</span>);
+<a href=#513 id=513 data-nosnippet>513</a>            }
+<a href=#514 id=514 data-nosnippet>514</a>        }
+<a href=#515 id=515 data-nosnippet>515</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(scan_csv) = <span class="self">self
+<a href=#516 id=516 data-nosnippet>516</a>            </span>.inventory
+<a href=#517 id=517 data-nosnippet>517</a>            .as_ref()
+<a href=#518 id=518 data-nosnippet>518</a>            .and_then(|s| s.scan_cluster_shared_volumes)
+<a href=#519 id=519 data-nosnippet>519</a>        {
+<a href=#520 id=520 data-nosnippet>520</a>            config.inventory.scan_cluster_shared_volumes = scan_csv;
+<a href=#521 id=521 data-nosnippet>521</a>            set(<span class="string">"inventory.scan_cluster_shared_volumes"</span>);
+<a href=#522 id=522 data-nosnippet>522</a>        }
+<a href=#523 id=523 data-nosnippet>523</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(policy) = <span class="kw-2">&amp;</span><span class="self">self</span>.policy {
+<a href=#524 id=524 data-nosnippet>524</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(strategy) = policy.enforcement_strategy {
+<a href=#525 id=525 data-nosnippet>525</a>                config.policy.enforcement_strategy = strategy;
+<a href=#526 id=526 data-nosnippet>526</a>                set(<span class="string">"policy.enforcement_strategy"</span>);
+<a href=#527 id=527 data-nosnippet>527</a>            }
+<a href=#528 id=528 data-nosnippet>528</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(mode) = policy.signature_mode {
+<a href=#529 id=529 data-nosnippet>529</a>                config.policy.signature_mode = mode;
+<a href=#530 id=530 data-nosnippet>530</a>                set(<span class="string">"policy.signature_mode"</span>);
+<a href=#531 id=531 data-nosnippet>531</a>            }
+<a href=#532 id=532 data-nosnippet>532</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(secs) = policy.stale_after_secs {
+<a href=#533 id=533 data-nosnippet>533</a>                config.policy.stale_after_secs = secs;
+<a href=#534 id=534 data-nosnippet>534</a>                set(<span class="string">"policy.stale_after_secs"</span>);
+<a href=#535 id=535 data-nosnippet>535</a>            }
+<a href=#536 id=536 data-nosnippet>536</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(secs) = policy.reverify_interval_secs {
+<a href=#537 id=537 data-nosnippet>537</a>                config.policy.reverify_interval_secs = secs;
+<a href=#538 id=538 data-nosnippet>538</a>                set(<span class="string">"policy.reverify_interval_secs"</span>);
+<a href=#539 id=539 data-nosnippet>539</a>            }
+<a href=#540 id=540 data-nosnippet>540</a>        }
+<a href=#541 id=541 data-nosnippet>541</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(tamper) = <span class="kw-2">&amp;</span><span class="self">self</span>.tamper {
+<a href=#542 id=542 data-nosnippet>542</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(level) = tamper.level {
+<a href=#543 id=543 data-nosnippet>543</a>                config.tamper.level = level;
+<a href=#544 id=544 data-nosnippet>544</a>                set(<span class="string">"tamper.level"</span>);
+<a href=#545 id=545 data-nosnippet>545</a>            }
+<a href=#546 id=546 data-nosnippet>546</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(read_level) = tamper.config_read_level {
+<a href=#547 id=547 data-nosnippet>547</a>                config.tamper.config_read_level = read_level;
+<a href=#548 id=548 data-nosnippet>548</a>                set(<span class="string">"tamper.config_read_level"</span>);
+<a href=#549 id=549 data-nosnippet>549</a>            }
+<a href=#550 id=550 data-nosnippet>550</a>        }
+<a href=#551 id=551 data-nosnippet>551</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(profile) = <span class="self">self</span>.crypto.as_ref().and_then(|c| c.profile) {
+<a href=#552 id=552 data-nosnippet>552</a>            config.crypto.profile = profile;
+<a href=#553 id=553 data-nosnippet>553</a>            set(<span class="string">"crypto.profile"</span>);
+<a href=#554 id=554 data-nosnippet>554</a>        }
+<a href=#555 id=555 data-nosnippet>555</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(trust) = <span class="self">self</span>.transport.as_ref().and_then(|t| t.trust) {
+<a href=#556 id=556 data-nosnippet>556</a>            config.transport.trust = trust;
+<a href=#557 id=557 data-nosnippet>557</a>            set(<span class="string">"transport.trust"</span>);
+<a href=#558 id=558 data-nosnippet>558</a>        }
+<a href=#559 id=559 data-nosnippet>559</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = <span class="self">self</span>.fail_mode {
+<a href=#560 id=560 data-nosnippet>560</a>            config.fail_mode = v;
+<a href=#561 id=561 data-nosnippet>561</a>            set(<span class="string">"fail_mode"</span>);
+<a href=#562 id=562 data-nosnippet>562</a>        }
+<a href=#563 id=563 data-nosnippet>563</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = <span class="self">self</span>.safe_mode_behaviour {
+<a href=#564 id=564 data-nosnippet>564</a>            config.safe_mode_behaviour = v;
+<a href=#565 id=565 data-nosnippet>565</a>            set(<span class="string">"safe_mode_behaviour"</span>);
+<a href=#566 id=566 data-nosnippet>566</a>        }
+<a href=#567 id=567 data-nosnippet>567</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(runtime) = <span class="kw-2">&amp;</span><span class="self">self</span>.runtime {
+<a href=#568 id=568 data-nosnippet>568</a>            <span class="kw">if </span>runtime.worker_threads.is_some() {
+<a href=#569 id=569 data-nosnippet>569</a>                config.runtime.worker_threads = runtime.worker_threads;
+<a href=#570 id=570 data-nosnippet>570</a>                set(<span class="string">"runtime.worker_threads"</span>);
+<a href=#571 id=571 data-nosnippet>571</a>            }
+<a href=#572 id=572 data-nosnippet>572</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = runtime.max_blocking_threads {
+<a href=#573 id=573 data-nosnippet>573</a>                config.runtime.max_blocking_threads = v;
+<a href=#574 id=574 data-nosnippet>574</a>                set(<span class="string">"runtime.max_blocking_threads"</span>);
+<a href=#575 id=575 data-nosnippet>575</a>            }
+<a href=#576 id=576 data-nosnippet>576</a>        }
+<a href=#577 id=577 data-nosnippet>577</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(log) = <span class="kw-2">&amp;</span><span class="self">self</span>.log {
+<a href=#578 id=578 data-nosnippet>578</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(level) = log.level {
+<a href=#579 id=579 data-nosnippet>579</a>                config.log_level = level;
+<a href=#580 id=580 data-nosnippet>580</a>                set(<span class="string">"log.level"</span>);
+<a href=#581 id=581 data-nosnippet>581</a>            }
+<a href=#582 id=582 data-nosnippet>582</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = log.files {
+<a href=#583 id=583 data-nosnippet>583</a>                config.log_files.files = v;
+<a href=#584 id=584 data-nosnippet>584</a>                set(<span class="string">"log.files"</span>);
+<a href=#585 id=585 data-nosnippet>585</a>            }
+<a href=#586 id=586 data-nosnippet>586</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(v) = log.file_size_mib {
+<a href=#587 id=587 data-nosnippet>587</a>                config.log_files.file_size_mib = v;
+<a href=#588 id=588 data-nosnippet>588</a>                set(<span class="string">"log.file_size_mib"</span>);
+<a href=#589 id=589 data-nosnippet>589</a>            }
+<a href=#590 id=590 data-nosnippet>590</a>        }
+<a href=#591 id=591 data-nosnippet>591</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(capture_station) = <span class="self">self</span>.capture_station {
+<a href=#592 id=592 data-nosnippet>592</a>            config.capture_station = capture_station;
+<a href=#593 id=593 data-nosnippet>593</a>            set(<span class="string">"capture_station"</span>);
+<a href=#594 id=594 data-nosnippet>594</a>        }
+<a href=#595 id=595 data-nosnippet>595</a>    }
+<a href=#596 id=596 data-nosnippet>596</a>}
+<a href=#597 id=597 data-nosnippet>597</a>
+<a href=#598 id=598 data-nosnippet>598</a><span class="kw">impl </span>AgentConfig {
+<a href=#599 id=599 data-nosnippet>599</a>    <span class="doccomment">/// Built-in defaults overlaid with the TOML document `source`.
+<a href=#600 id=600 data-nosnippet>600</a>    </span><span class="kw">pub fn </span>from_toml(source: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, ConfigError&gt; {
+<a href=#601 id=601 data-nosnippet>601</a>        <span class="kw">let </span><span class="kw-2">mut </span>layer = ConfigLayer::from_toml(source)<span class="question-mark">?</span>;
+<a href=#602 id=602 data-nosnippet>602</a>        <span class="comment">// Only the install-time file sets the pin. Policy and overrides use apply().
+<a href=#603 id=603 data-nosnippet>603</a>        </span><span class="kw">let </span><span class="kw-2">mut </span>config = <span class="self">Self </span>{
+<a href=#604 id=604 data-nosnippet>604</a>            support_bundle: layer.support_bundle.take(),
+<a href=#605 id=605 data-nosnippet>605</a>            ..<span class="self">Self</span>::default()
+<a href=#606 id=606 data-nosnippet>606</a>        };
+<a href=#607 id=607 data-nosnippet>607</a>        layer.apply(<span class="kw-2">&amp;mut </span>config, |<span class="kw">_</span>| {});
+<a href=#608 id=608 data-nosnippet>608</a>        config.validate()<span class="question-mark">?</span>;
+<a href=#609 id=609 data-nosnippet>609</a>        <span class="prelude-val">Ok</span>(config)
+<a href=#610 id=610 data-nosnippet>610</a>    }
+<a href=#611 id=611 data-nosnippet>611</a>
+<a href=#612 id=612 data-nosnippet>612</a>    <span class="doccomment">/// Checks value ranges.
+<a href=#613 id=613 data-nosnippet>613</a>    </span><span class="kw">pub fn </span>validate(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;(), ConfigError&gt; {
+<a href=#614 id=614 data-nosnippet>614</a>        <span class="kw">if </span><span class="self">self</span>.policy.stale_after_secs == <span class="number">0 </span>{
+<a href=#615 id=615 data-nosnippet>615</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::Invalid {
+<a href=#616 id=616 data-nosnippet>616</a>                field: <span class="string">"policy.stale_after_secs"</span>,
+<a href=#617 id=617 data-nosnippet>617</a>                message: <span class="string">"must be positive"</span>.to_owned(),
+<a href=#618 id=618 data-nosnippet>618</a>            }));
+<a href=#619 id=619 data-nosnippet>619</a>        }
+<a href=#620 id=620 data-nosnippet>620</a>        <span class="kw">if </span><span class="self">self</span>.policy.reverify_interval_secs == <span class="number">0 </span>{
+<a href=#621 id=621 data-nosnippet>621</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::Invalid {
+<a href=#622 id=622 data-nosnippet>622</a>                field: <span class="string">"policy.reverify_interval_secs"</span>,
+<a href=#623 id=623 data-nosnippet>623</a>                message: <span class="string">"must be positive"</span>.to_owned(),
 <a href=#624 id=624 data-nosnippet>624</a>            }));
 <a href=#625 id=625 data-nosnippet>625</a>        }
-<a href=#626 id=626 data-nosnippet>626</a>        <span class="kw">if </span><span class="self">self</span>.tamper.config_read_level &gt; <span class="number">2 </span>{
+<a href=#626 id=626 data-nosnippet>626</a>        <span class="kw">if </span><span class="self">self</span>.eventlog.ci_channel_min_size_mb &gt; MAX_CI_CHANNEL_MIN_SIZE_MB {
 <a href=#627 id=627 data-nosnippet>627</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::Invalid {
-<a href=#628 id=628 data-nosnippet>628</a>                field: <span class="string">"tamper.config_read_level"</span>,
-<a href=#629 id=629 data-nosnippet>629</a>                message: <span class="string">"must be 0, 1 or 2"</span>.to_owned(),
-<a href=#630 id=630 data-nosnippet>630</a>            }));
-<a href=#631 id=631 data-nosnippet>631</a>        }
-<a href=#632 id=632 data-nosnippet>632</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(n) = <span class="self">self</span>.runtime.worker_threads {
-<a href=#633 id=633 data-nosnippet>633</a>            check_range(<span class="string">"runtime.worker_threads"</span>, n, MAX_WORKER_THREADS)<span class="question-mark">?</span>;
+<a href=#628 id=628 data-nosnippet>628</a>                field: <span class="string">"eventlog.ci_channel_min_size_mb"</span>,
+<a href=#629 id=629 data-nosnippet>629</a>                message: <span class="macro">format!</span>(
+<a href=#630 id=630 data-nosnippet>630</a>                    <span class="string">"must be at most {MAX_CI_CHANNEL_MIN_SIZE_MB}, got {}"</span>,
+<a href=#631 id=631 data-nosnippet>631</a>                    <span class="self">self</span>.eventlog.ci_channel_min_size_mb
+<a href=#632 id=632 data-nosnippet>632</a>                ),
+<a href=#633 id=633 data-nosnippet>633</a>            }));
 <a href=#634 id=634 data-nosnippet>634</a>        }
-<a href=#635 id=635 data-nosnippet>635</a>        check_range(
-<a href=#636 id=636 data-nosnippet>636</a>            <span class="string">"runtime.max_blocking_threads"</span>,
-<a href=#637 id=637 data-nosnippet>637</a>            <span class="self">self</span>.runtime.max_blocking_threads,
-<a href=#638 id=638 data-nosnippet>638</a>            MAX_BLOCKING_THREADS,
-<a href=#639 id=639 data-nosnippet>639</a>        )<span class="question-mark">?</span>;
-<a href=#640 id=640 data-nosnippet>640</a>        check_range(<span class="string">"log.files"</span>, <span class="self">self</span>.log_files.files, MAX_LOG_FILES)<span class="question-mark">?</span>;
-<a href=#641 id=641 data-nosnippet>641</a>        check_range(
-<a href=#642 id=642 data-nosnippet>642</a>            <span class="string">"log.file_size_mib"</span>,
-<a href=#643 id=643 data-nosnippet>643</a>            usize::try_from(<span class="self">self</span>.log_files.file_size_mib).unwrap_or(usize::MAX),
-<a href=#644 id=644 data-nosnippet>644</a>            usize::try_from(MAX_LOG_FILE_MIB).unwrap_or(usize::MAX),
-<a href=#645 id=645 data-nosnippet>645</a>        )
-<a href=#646 id=646 data-nosnippet>646</a>    }
-<a href=#647 id=647 data-nosnippet>647</a>}
-<a href=#648 id=648 data-nosnippet>648</a>
-<a href=#649 id=649 data-nosnippet>649</a><span class="kw">fn </span>check_range(field: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str, value: usize, max: usize) -&gt; <span class="prelude-ty">Result</span>&lt;(), ConfigError&gt; {
-<a href=#650 id=650 data-nosnippet>650</a>    <span class="kw">if </span>(<span class="number">1</span>..=max).contains(<span class="kw-2">&amp;</span>value) {
-<a href=#651 id=651 data-nosnippet>651</a>        <span class="prelude-val">Ok</span>(())
-<a href=#652 id=652 data-nosnippet>652</a>    } <span class="kw">else </span>{
-<a href=#653 id=653 data-nosnippet>653</a>        <span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::Invalid {
-<a href=#654 id=654 data-nosnippet>654</a>            field,
-<a href=#655 id=655 data-nosnippet>655</a>            message: <span class="macro">format!</span>(<span class="string">"must be between 1 and {max}, got {value}"</span>),
-<a href=#656 id=656 data-nosnippet>656</a>        }))
-<a href=#657 id=657 data-nosnippet>657</a>    }
-<a href=#658 id=658 data-nosnippet>658</a>}
-<a href=#659 id=659 data-nosnippet>659</a>
-<a href=#660 id=660 data-nosnippet>660</a><span class="doccomment">/// A configuration and where it came from.
-<a href=#661 id=661 data-nosnippet>661</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq)]
-<a href=#662 id=662 data-nosnippet>662</a></span><span class="kw">pub struct </span>LoadedConfig {
-<a href=#663 id=663 data-nosnippet>663</a>    <span class="doccomment">/// The effective configuration.
-<a href=#664 id=664 data-nosnippet>664</a>    </span><span class="kw">pub </span>config: AgentConfig,
-<a href=#665 id=665 data-nosnippet>665</a>    <span class="doccomment">/// The file it was read from, or `None` for built-in defaults only.
-<a href=#666 id=666 data-nosnippet>666</a>    </span><span class="kw">pub </span>source: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#635 id=635 data-nosnippet>635</a>        <span class="kw">if </span><span class="self">self</span>.tamper.config_read_level &gt; <span class="number">2 </span>{
+<a href=#636 id=636 data-nosnippet>636</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::Invalid {
+<a href=#637 id=637 data-nosnippet>637</a>                field: <span class="string">"tamper.config_read_level"</span>,
+<a href=#638 id=638 data-nosnippet>638</a>                message: <span class="string">"must be 0, 1 or 2"</span>.to_owned(),
+<a href=#639 id=639 data-nosnippet>639</a>            }));
+<a href=#640 id=640 data-nosnippet>640</a>        }
+<a href=#641 id=641 data-nosnippet>641</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(n) = <span class="self">self</span>.runtime.worker_threads {
+<a href=#642 id=642 data-nosnippet>642</a>            check_range(<span class="string">"runtime.worker_threads"</span>, n, MAX_WORKER_THREADS)<span class="question-mark">?</span>;
+<a href=#643 id=643 data-nosnippet>643</a>        }
+<a href=#644 id=644 data-nosnippet>644</a>        check_range(
+<a href=#645 id=645 data-nosnippet>645</a>            <span class="string">"runtime.max_blocking_threads"</span>,
+<a href=#646 id=646 data-nosnippet>646</a>            <span class="self">self</span>.runtime.max_blocking_threads,
+<a href=#647 id=647 data-nosnippet>647</a>            MAX_BLOCKING_THREADS,
+<a href=#648 id=648 data-nosnippet>648</a>        )<span class="question-mark">?</span>;
+<a href=#649 id=649 data-nosnippet>649</a>        check_range(<span class="string">"log.files"</span>, <span class="self">self</span>.log_files.files, MAX_LOG_FILES)<span class="question-mark">?</span>;
+<a href=#650 id=650 data-nosnippet>650</a>        check_range(
+<a href=#651 id=651 data-nosnippet>651</a>            <span class="string">"log.file_size_mib"</span>,
+<a href=#652 id=652 data-nosnippet>652</a>            usize::try_from(<span class="self">self</span>.log_files.file_size_mib).unwrap_or(usize::MAX),
+<a href=#653 id=653 data-nosnippet>653</a>            usize::try_from(MAX_LOG_FILE_MIB).unwrap_or(usize::MAX),
+<a href=#654 id=654 data-nosnippet>654</a>        )
+<a href=#655 id=655 data-nosnippet>655</a>    }
+<a href=#656 id=656 data-nosnippet>656</a>}
+<a href=#657 id=657 data-nosnippet>657</a>
+<a href=#658 id=658 data-nosnippet>658</a><span class="kw">fn </span>check_range(field: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str, value: usize, max: usize) -&gt; <span class="prelude-ty">Result</span>&lt;(), ConfigError&gt; {
+<a href=#659 id=659 data-nosnippet>659</a>    <span class="kw">if </span>(<span class="number">1</span>..=max).contains(<span class="kw-2">&amp;</span>value) {
+<a href=#660 id=660 data-nosnippet>660</a>        <span class="prelude-val">Ok</span>(())
+<a href=#661 id=661 data-nosnippet>661</a>    } <span class="kw">else </span>{
+<a href=#662 id=662 data-nosnippet>662</a>        <span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::Invalid {
+<a href=#663 id=663 data-nosnippet>663</a>            field,
+<a href=#664 id=664 data-nosnippet>664</a>            message: <span class="macro">format!</span>(<span class="string">"must be between 1 and {max}, got {value}"</span>),
+<a href=#665 id=665 data-nosnippet>665</a>        }))
+<a href=#666 id=666 data-nosnippet>666</a>    }
 <a href=#667 id=667 data-nosnippet>667</a>}
 <a href=#668 id=668 data-nosnippet>668</a>
-<a href=#669 id=669 data-nosnippet>669</a><span class="doccomment">/// The log directory on Windows: `%ProgramData%\Palisade\logs`, created
-<a href=#670 id=670 data-nosnippet>670</a>/// and ACLed by the installer. `None` on other OSes, where the agent logs to
-<a href=#671 id=671 data-nosnippet>671</a>/// standard error only. The same rules for `ProgramData` apply as for
-<a href=#672 id=672 data-nosnippet>672</a>/// [`default_path`].
-<a href=#673 id=673 data-nosnippet>673</a></span><span class="kw">pub fn </span>log_dir() -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;PathBuf&gt;, ConfigError&gt; {
-<a href=#674 id=674 data-nosnippet>674</a>    <span class="prelude-val">Ok</span>(default_path()<span class="question-mark">?</span>.and_then(|p| p.parent().map(|dir| dir.join(<span class="string">"logs"</span>))))
-<a href=#675 id=675 data-nosnippet>675</a>}
-<a href=#676 id=676 data-nosnippet>676</a>
-<a href=#677 id=677 data-nosnippet>677</a><span class="doccomment">/// The local-override file on Windows:
-<a href=#678 id=678 data-nosnippet>678</a>/// `%ProgramData%\Palisade\overrides.toml`. `None` on other OSes. It is
-<a href=#679 id=679 data-nosnippet>679</a>/// read only while the policy allows local overrides (see
-<a href=#680 id=680 data-nosnippet>680</a>/// [`crate::settings`]).
-<a href=#681 id=681 data-nosnippet>681</a></span><span class="kw">pub fn </span>overrides_path() -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;PathBuf&gt;, ConfigError&gt; {
-<a href=#682 id=682 data-nosnippet>682</a>    <span class="prelude-val">Ok</span>(default_path()<span class="question-mark">?</span>.and_then(|p| p.parent().map(|dir| dir.join(<span class="string">"overrides.toml"</span>))))
-<a href=#683 id=683 data-nosnippet>683</a>}
-<a href=#684 id=684 data-nosnippet>684</a>
-<a href=#685 id=685 data-nosnippet>685</a><span class="doccomment">/// The install-time configuration path on Windows:
-<a href=#686 id=686 data-nosnippet>686</a>/// `%ProgramData%\Palisade\agent.toml`. `None` on other OSes.
-<a href=#687 id=687 data-nosnippet>687</a>///
-<a href=#688 id=688 data-nosnippet>688</a>/// On Windows, `ProgramData` must be set to an absolute path. An unset,
-<a href=#689 id=689 data-nosnippet>689</a>/// empty or relative value is an error rather than a reason to skip the
-<a href=#690 id=690 data-nosnippet>690</a>/// file, so a changed environment can neither point the agent at a file
-<a href=#691 id=691 data-nosnippet>691</a>/// relative to its working directory nor make it skip the install-time file
-<a href=#692 id=692 data-nosnippet>692</a>/// and run on weaker defaults.
-<a href=#693 id=693 data-nosnippet>693</a></span><span class="kw">pub fn </span>default_path() -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;PathBuf&gt;, ConfigError&gt; {
-<a href=#694 id=694 data-nosnippet>694</a>    <span class="kw">if </span><span class="macro">cfg!</span>(windows) {
-<a href=#695 id=695 data-nosnippet>695</a>        install_path(std::env::var_os(<span class="string">"ProgramData"</span>).as_deref()).map(<span class="prelude-val">Some</span>)
-<a href=#696 id=696 data-nosnippet>696</a>    } <span class="kw">else </span>{
-<a href=#697 id=697 data-nosnippet>697</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>)
-<a href=#698 id=698 data-nosnippet>698</a>    }
-<a href=#699 id=699 data-nosnippet>699</a>}
-<a href=#700 id=700 data-nosnippet>700</a>
-<a href=#701 id=701 data-nosnippet>701</a><span class="doccomment">/// `&lt;program_data&gt;\Palisade\agent.toml`, if `program_data` is an absolute
-<a href=#702 id=702 data-nosnippet>702</a>/// path.
-<a href=#703 id=703 data-nosnippet>703</a></span><span class="kw">pub fn </span>install_path(program_data: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>OsStr&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;PathBuf, ConfigError&gt; {
-<a href=#704 id=704 data-nosnippet>704</a>    <span class="kw">let </span>dir = Path::new(program_data.unwrap_or_default());
-<a href=#705 id=705 data-nosnippet>705</a>    <span class="kw">if </span>dir.as_os_str().is_empty() {
-<a href=#706 id=706 data-nosnippet>706</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::NoInstallDir(
-<a href=#707 id=707 data-nosnippet>707</a>            <span class="string">"ProgramData is not set"</span>.to_owned(),
-<a href=#708 id=708 data-nosnippet>708</a>        )));
-<a href=#709 id=709 data-nosnippet>709</a>    }
-<a href=#710 id=710 data-nosnippet>710</a>    <span class="kw">if </span>!dir.is_absolute() {
-<a href=#711 id=711 data-nosnippet>711</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::NoInstallDir(<span class="macro">format!</span>(
-<a href=#712 id=712 data-nosnippet>712</a>            <span class="string">"ProgramData is not an absolute path: {}"</span>,
-<a href=#713 id=713 data-nosnippet>713</a>            dir.display()
-<a href=#714 id=714 data-nosnippet>714</a>        ))));
-<a href=#715 id=715 data-nosnippet>715</a>    }
-<a href=#716 id=716 data-nosnippet>716</a>    <span class="prelude-val">Ok</span>(dir.join(<span class="string">"Palisade"</span>).join(<span class="string">"agent.toml"</span>))
-<a href=#717 id=717 data-nosnippet>717</a>}
-<a href=#718 id=718 data-nosnippet>718</a>
-<a href=#719 id=719 data-nosnippet>719</a><span class="doccomment">/// Loads the configuration.
-<a href=#720 id=720 data-nosnippet>720</a>///
-<a href=#721 id=721 data-nosnippet>721</a>/// An `explicit` path (from `--config`) must exist. Otherwise the
-<a href=#722 id=722 data-nosnippet>722</a>/// [`default_path`] is used if it exists, and built-in defaults if not
-<a href=#723 id=723 data-nosnippet>723</a>/// (first install, before the installer has written the file).
-<a href=#724 id=724 data-nosnippet>724</a></span><span class="kw">pub fn </span>load(explicit: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Path&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;LoadedConfig, ConfigError&gt; {
-<a href=#725 id=725 data-nosnippet>725</a>    <span class="kw">let </span>(path, required) = <span class="kw">match </span>explicit {
-<a href=#726 id=726 data-nosnippet>726</a>        <span class="prelude-val">Some</span>(path) =&gt; (path.to_path_buf(), <span class="bool-val">true</span>),
-<a href=#727 id=727 data-nosnippet>727</a>        <span class="prelude-val">None </span>=&gt; <span class="kw">match </span>default_path()<span class="question-mark">? </span>{
-<a href=#728 id=728 data-nosnippet>728</a>            <span class="prelude-val">Some</span>(path) =&gt; (path, <span class="bool-val">false</span>),
-<a href=#729 id=729 data-nosnippet>729</a>            <span class="prelude-val">None </span>=&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(defaults()),
-<a href=#730 id=730 data-nosnippet>730</a>        },
-<a href=#731 id=731 data-nosnippet>731</a>    };
-<a href=#732 id=732 data-nosnippet>732</a>    <span class="kw">match </span>read_limited(<span class="kw-2">&amp;</span>path) {
-<a href=#733 id=733 data-nosnippet>733</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(text)) =&gt; AgentConfig::from_toml(<span class="kw-2">&amp;</span>text)
-<a href=#734 id=734 data-nosnippet>734</a>            .map(|config| LoadedConfig {
-<a href=#735 id=735 data-nosnippet>735</a>                config,
-<a href=#736 id=736 data-nosnippet>736</a>                source: <span class="prelude-val">Some</span>(path.clone()),
-<a href=#737 id=737 data-nosnippet>737</a>            })
-<a href=#738 id=738 data-nosnippet>738</a>            .map_err(|e| e.at(<span class="kw-2">&amp;</span>path)),
-<a href=#739 id=739 data-nosnippet>739</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>) <span class="kw">if </span>!required =&gt; <span class="prelude-val">Ok</span>(defaults()),
-<a href=#740 id=740 data-nosnippet>740</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>) =&gt; <span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::Io(io::Error::from(
-<a href=#741 id=741 data-nosnippet>741</a>            io::ErrorKind::NotFound,
-<a href=#742 id=742 data-nosnippet>742</a>        )))
-<a href=#743 id=743 data-nosnippet>743</a>        .at(<span class="kw-2">&amp;</span>path)),
-<a href=#744 id=744 data-nosnippet>744</a>        <span class="prelude-val">Err</span>(e) =&gt; <span class="prelude-val">Err</span>(e.at(<span class="kw-2">&amp;</span>path)),
-<a href=#745 id=745 data-nosnippet>745</a>    }
-<a href=#746 id=746 data-nosnippet>746</a>}
-<a href=#747 id=747 data-nosnippet>747</a>
-<a href=#748 id=748 data-nosnippet>748</a><span class="kw">fn </span>defaults() -&gt; LoadedConfig {
-<a href=#749 id=749 data-nosnippet>749</a>    LoadedConfig {
-<a href=#750 id=750 data-nosnippet>750</a>        config: AgentConfig::default(),
-<a href=#751 id=751 data-nosnippet>751</a>        source: <span class="prelude-val">None</span>,
-<a href=#752 id=752 data-nosnippet>752</a>    }
-<a href=#753 id=753 data-nosnippet>753</a>}
-<a href=#754 id=754 data-nosnippet>754</a>
-<a href=#755 id=755 data-nosnippet>755</a><span class="doccomment">/// Reads a UTF-8 file of at most [`MAX_CONFIG_BYTES`]. A missing file is
-<a href=#756 id=756 data-nosnippet>756</a>/// `Ok(None)`.
-<a href=#757 id=757 data-nosnippet>757</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>read_limited(path: <span class="kw-2">&amp;</span>Path) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;String&gt;, ConfigError&gt; {
-<a href=#758 id=758 data-nosnippet>758</a>    <span class="kw">let </span>file = <span class="kw">match </span>File::open(path) {
-<a href=#759 id=759 data-nosnippet>759</a>        <span class="prelude-val">Ok</span>(file) =&gt; file,
-<a href=#760 id=760 data-nosnippet>760</a>        <span class="prelude-val">Err</span>(e) <span class="kw">if </span>e.kind() == io::ErrorKind::NotFound =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>),
-<a href=#761 id=761 data-nosnippet>761</a>        <span class="prelude-val">Err</span>(e) =&gt; <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::Io(e))),
-<a href=#762 id=762 data-nosnippet>762</a>    };
-<a href=#763 id=763 data-nosnippet>763</a>    <span class="kw">let </span><span class="kw-2">mut </span>bytes = Vec::new();
-<a href=#764 id=764 data-nosnippet>764</a>    file.take(MAX_CONFIG_BYTES + <span class="number">1</span>)
-<a href=#765 id=765 data-nosnippet>765</a>        .read_to_end(<span class="kw-2">&amp;mut </span>bytes)
-<a href=#766 id=766 data-nosnippet>766</a>        .map_err(|e| ConfigError::new(ConfigErrorKind::Io(e)))<span class="question-mark">?</span>;
-<a href=#767 id=767 data-nosnippet>767</a>    <span class="kw">if </span>u64::try_from(bytes.len()).unwrap_or(u64::MAX) &gt; MAX_CONFIG_BYTES {
-<a href=#768 id=768 data-nosnippet>768</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::TooLarge {
-<a href=#769 id=769 data-nosnippet>769</a>            limit: MAX_CONFIG_BYTES,
-<a href=#770 id=770 data-nosnippet>770</a>        }));
-<a href=#771 id=771 data-nosnippet>771</a>    }
-<a href=#772 id=772 data-nosnippet>772</a>    String::from_utf8(bytes)
-<a href=#773 id=773 data-nosnippet>773</a>        .map(<span class="prelude-val">Some</span>)
-<a href=#774 id=774 data-nosnippet>774</a>        .map_err(|<span class="kw">_</span>| ConfigError::new(ConfigErrorKind::NotUtf8))
-<a href=#775 id=775 data-nosnippet>775</a>}
-<a href=#776 id=776 data-nosnippet>776</a>
-<a href=#777 id=777 data-nosnippet>777</a><span class="doccomment">/// A configuration that could not be loaded.
-<a href=#778 id=778 data-nosnippet>778</a></span><span class="attr">#[derive(Debug)]
-<a href=#779 id=779 data-nosnippet>779</a></span><span class="kw">pub struct </span>ConfigError {
-<a href=#780 id=780 data-nosnippet>780</a>    path: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
-<a href=#781 id=781 data-nosnippet>781</a>    kind: ConfigErrorKind,
-<a href=#782 id=782 data-nosnippet>782</a>}
-<a href=#783 id=783 data-nosnippet>783</a>
-<a href=#784 id=784 data-nosnippet>784</a><span class="doccomment">/// What went wrong while loading a configuration.
-<a href=#785 id=785 data-nosnippet>785</a></span><span class="attr">#[derive(Debug)]
-<a href=#786 id=786 data-nosnippet>786</a></span><span class="kw">pub enum </span>ConfigErrorKind {
-<a href=#787 id=787 data-nosnippet>787</a>    <span class="doccomment">/// The file could not be opened or read.
-<a href=#788 id=788 data-nosnippet>788</a>    </span>Io(io::Error),
-<a href=#789 id=789 data-nosnippet>789</a>    <span class="doccomment">/// The file is larger than the limit.
-<a href=#790 id=790 data-nosnippet>790</a>    </span>TooLarge {
-<a href=#791 id=791 data-nosnippet>791</a>        <span class="doccomment">/// The limit in bytes.
-<a href=#792 id=792 data-nosnippet>792</a>        </span>limit: u64,
-<a href=#793 id=793 data-nosnippet>793</a>    },
-<a href=#794 id=794 data-nosnippet>794</a>    <span class="doccomment">/// The file is not UTF-8.
-<a href=#795 id=795 data-nosnippet>795</a>    </span>NotUtf8,
-<a href=#796 id=796 data-nosnippet>796</a>    <span class="doccomment">/// The file is not valid TOML, has an unknown key or a wrong type.
-<a href=#797 id=797 data-nosnippet>797</a>    </span>Parse(String),
-<a href=#798 id=798 data-nosnippet>798</a>    <span class="doccomment">/// The install-time configuration directory cannot be determined.
-<a href=#799 id=799 data-nosnippet>799</a>    </span>NoInstallDir(String),
-<a href=#800 id=800 data-nosnippet>800</a>    <span class="doccomment">/// A value is out of range.
-<a href=#801 id=801 data-nosnippet>801</a>    </span>Invalid {
-<a href=#802 id=802 data-nosnippet>802</a>        <span class="doccomment">/// The dotted key.
-<a href=#803 id=803 data-nosnippet>803</a>        </span>field: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str,
-<a href=#804 id=804 data-nosnippet>804</a>        <span class="doccomment">/// Why it is invalid.
-<a href=#805 id=805 data-nosnippet>805</a>        </span>message: String,
-<a href=#806 id=806 data-nosnippet>806</a>    },
-<a href=#807 id=807 data-nosnippet>807</a>}
-<a href=#808 id=808 data-nosnippet>808</a>
-<a href=#809 id=809 data-nosnippet>809</a><span class="kw">impl </span>ConfigError {
-<a href=#810 id=810 data-nosnippet>810</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>new(kind: ConfigErrorKind) -&gt; <span class="self">Self </span>{
-<a href=#811 id=811 data-nosnippet>811</a>        <span class="self">Self </span>{ path: <span class="prelude-val">None</span>, kind }
-<a href=#812 id=812 data-nosnippet>812</a>    }
-<a href=#813 id=813 data-nosnippet>813</a>
-<a href=#814 id=814 data-nosnippet>814</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>at(<span class="kw-2">mut </span><span class="self">self</span>, path: <span class="kw-2">&amp;</span>Path) -&gt; <span class="self">Self </span>{
-<a href=#815 id=815 data-nosnippet>815</a>        <span class="self">self</span>.path = <span class="prelude-val">Some</span>(path.to_path_buf());
-<a href=#816 id=816 data-nosnippet>816</a>        <span class="self">self
-<a href=#817 id=817 data-nosnippet>817</a>    </span>}
-<a href=#818 id=818 data-nosnippet>818</a>
-<a href=#819 id=819 data-nosnippet>819</a>    <span class="doccomment">/// The file the error refers to, if any.
-<a href=#820 id=820 data-nosnippet>820</a>    </span><span class="kw">pub fn </span>path(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Path&gt; {
-<a href=#821 id=821 data-nosnippet>821</a>        <span class="self">self</span>.path.as_deref()
-<a href=#822 id=822 data-nosnippet>822</a>    }
-<a href=#823 id=823 data-nosnippet>823</a>
-<a href=#824 id=824 data-nosnippet>824</a>    <span class="doccomment">/// What went wrong.
-<a href=#825 id=825 data-nosnippet>825</a>    </span><span class="kw">pub fn </span>kind(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>ConfigErrorKind {
-<a href=#826 id=826 data-nosnippet>826</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.kind
-<a href=#827 id=827 data-nosnippet>827</a>    }
-<a href=#828 id=828 data-nosnippet>828</a>}
-<a href=#829 id=829 data-nosnippet>829</a>
-<a href=#830 id=830 data-nosnippet>830</a><span class="kw">impl </span>fmt::Display <span class="kw">for </span>ConfigError {
-<a href=#831 id=831 data-nosnippet>831</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; fmt::Result {
-<a href=#832 id=832 data-nosnippet>832</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(path) = <span class="kw-2">&amp;</span><span class="self">self</span>.path {
-<a href=#833 id=833 data-nosnippet>833</a>            <span class="macro">write!</span>(f, <span class="string">"{}: "</span>, path.display())<span class="question-mark">?</span>;
-<a href=#834 id=834 data-nosnippet>834</a>        }
-<a href=#835 id=835 data-nosnippet>835</a>        <span class="kw">match </span><span class="kw-2">&amp;</span><span class="self">self</span>.kind {
-<a href=#836 id=836 data-nosnippet>836</a>            ConfigErrorKind::Io(e) =&gt; <span class="macro">write!</span>(f, <span class="string">"cannot read configuration: {e}"</span>),
-<a href=#837 id=837 data-nosnippet>837</a>            ConfigErrorKind::TooLarge { limit } =&gt; {
-<a href=#838 id=838 data-nosnippet>838</a>                <span class="macro">write!</span>(f, <span class="string">"configuration is larger than {limit} bytes"</span>)
-<a href=#839 id=839 data-nosnippet>839</a>            }
-<a href=#840 id=840 data-nosnippet>840</a>            ConfigErrorKind::NotUtf8 =&gt; f.write_str(<span class="string">"configuration is not valid UTF-8"</span>),
-<a href=#841 id=841 data-nosnippet>841</a>            ConfigErrorKind::Parse(message) =&gt; <span class="macro">write!</span>(f, <span class="string">"invalid configuration: {message}"</span>),
-<a href=#842 id=842 data-nosnippet>842</a>            ConfigErrorKind::NoInstallDir(message) =&gt; {
-<a href=#843 id=843 data-nosnippet>843</a>                <span class="macro">write!</span>(f, <span class="string">"cannot locate the configuration file: {message}"</span>)
-<a href=#844 id=844 data-nosnippet>844</a>            }
-<a href=#845 id=845 data-nosnippet>845</a>            ConfigErrorKind::Invalid { field, message } =&gt; <span class="macro">write!</span>(f, <span class="string">"{field} {message}"</span>),
-<a href=#846 id=846 data-nosnippet>846</a>        }
-<a href=#847 id=847 data-nosnippet>847</a>    }
-<a href=#848 id=848 data-nosnippet>848</a>}
-<a href=#849 id=849 data-nosnippet>849</a>
-<a href=#850 id=850 data-nosnippet>850</a><span class="kw">impl </span>std::error::Error <span class="kw">for </span>ConfigError {
-<a href=#851 id=851 data-nosnippet>851</a>    <span class="kw">fn </span>source(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>(<span class="kw">dyn </span>std::error::Error + <span class="lifetime">'static</span>)&gt; {
-<a href=#852 id=852 data-nosnippet>852</a>        <span class="kw">match </span><span class="kw-2">&amp;</span><span class="self">self</span>.kind {
-<a href=#853 id=853 data-nosnippet>853</a>            ConfigErrorKind::Io(e) =&gt; <span class="prelude-val">Some</span>(e),
-<a href=#854 id=854 data-nosnippet>854</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#669 id=669 data-nosnippet>669</a><span class="doccomment">/// A configuration and where it came from.
+<a href=#670 id=670 data-nosnippet>670</a></span><span class="attr">#[derive(Debug, Clone, Default, PartialEq, Eq)]
+<a href=#671 id=671 data-nosnippet>671</a></span><span class="kw">pub struct </span>LoadedConfig {
+<a href=#672 id=672 data-nosnippet>672</a>    <span class="doccomment">/// The effective configuration.
+<a href=#673 id=673 data-nosnippet>673</a>    </span><span class="kw">pub </span>config: AgentConfig,
+<a href=#674 id=674 data-nosnippet>674</a>    <span class="doccomment">/// The file it was read from, or `None` for built-in defaults only.
+<a href=#675 id=675 data-nosnippet>675</a>    </span><span class="kw">pub </span>source: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#676 id=676 data-nosnippet>676</a>}
+<a href=#677 id=677 data-nosnippet>677</a>
+<a href=#678 id=678 data-nosnippet>678</a><span class="doccomment">/// The log directory on Windows: `%ProgramData%\Palisade\logs`, created
+<a href=#679 id=679 data-nosnippet>679</a>/// and ACLed by the installer. `None` on other OSes, where the agent logs to
+<a href=#680 id=680 data-nosnippet>680</a>/// standard error only. The same rules for `ProgramData` apply as for
+<a href=#681 id=681 data-nosnippet>681</a>/// [`default_path`].
+<a href=#682 id=682 data-nosnippet>682</a></span><span class="kw">pub fn </span>log_dir() -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;PathBuf&gt;, ConfigError&gt; {
+<a href=#683 id=683 data-nosnippet>683</a>    <span class="prelude-val">Ok</span>(default_path()<span class="question-mark">?</span>.and_then(|p| p.parent().map(|dir| dir.join(<span class="string">"logs"</span>))))
+<a href=#684 id=684 data-nosnippet>684</a>}
+<a href=#685 id=685 data-nosnippet>685</a>
+<a href=#686 id=686 data-nosnippet>686</a><span class="doccomment">/// The local-override file on Windows:
+<a href=#687 id=687 data-nosnippet>687</a>/// `%ProgramData%\Palisade\overrides.toml`. `None` on other OSes. It is
+<a href=#688 id=688 data-nosnippet>688</a>/// read only while the policy allows local overrides (see
+<a href=#689 id=689 data-nosnippet>689</a>/// [`crate::settings`]).
+<a href=#690 id=690 data-nosnippet>690</a></span><span class="kw">pub fn </span>overrides_path() -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;PathBuf&gt;, ConfigError&gt; {
+<a href=#691 id=691 data-nosnippet>691</a>    <span class="prelude-val">Ok</span>(default_path()<span class="question-mark">?</span>.and_then(|p| p.parent().map(|dir| dir.join(<span class="string">"overrides.toml"</span>))))
+<a href=#692 id=692 data-nosnippet>692</a>}
+<a href=#693 id=693 data-nosnippet>693</a>
+<a href=#694 id=694 data-nosnippet>694</a><span class="doccomment">/// The install-time configuration path on Windows:
+<a href=#695 id=695 data-nosnippet>695</a>/// `%ProgramData%\Palisade\agent.toml`. `None` on other OSes.
+<a href=#696 id=696 data-nosnippet>696</a>///
+<a href=#697 id=697 data-nosnippet>697</a>/// On Windows, `ProgramData` must be set to an absolute path. An unset,
+<a href=#698 id=698 data-nosnippet>698</a>/// empty or relative value is an error rather than a reason to skip the
+<a href=#699 id=699 data-nosnippet>699</a>/// file, so a changed environment can neither point the agent at a file
+<a href=#700 id=700 data-nosnippet>700</a>/// relative to its working directory nor make it skip the install-time file
+<a href=#701 id=701 data-nosnippet>701</a>/// and run on weaker defaults.
+<a href=#702 id=702 data-nosnippet>702</a></span><span class="kw">pub fn </span>default_path() -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;PathBuf&gt;, ConfigError&gt; {
+<a href=#703 id=703 data-nosnippet>703</a>    <span class="kw">if </span><span class="macro">cfg!</span>(windows) {
+<a href=#704 id=704 data-nosnippet>704</a>        install_path(std::env::var_os(<span class="string">"ProgramData"</span>).as_deref()).map(<span class="prelude-val">Some</span>)
+<a href=#705 id=705 data-nosnippet>705</a>    } <span class="kw">else </span>{
+<a href=#706 id=706 data-nosnippet>706</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>)
+<a href=#707 id=707 data-nosnippet>707</a>    }
+<a href=#708 id=708 data-nosnippet>708</a>}
+<a href=#709 id=709 data-nosnippet>709</a>
+<a href=#710 id=710 data-nosnippet>710</a><span class="doccomment">/// `&lt;program_data&gt;\Palisade\agent.toml`, if `program_data` is an absolute
+<a href=#711 id=711 data-nosnippet>711</a>/// path.
+<a href=#712 id=712 data-nosnippet>712</a></span><span class="kw">pub fn </span>install_path(program_data: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>OsStr&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;PathBuf, ConfigError&gt; {
+<a href=#713 id=713 data-nosnippet>713</a>    <span class="kw">let </span>dir = Path::new(program_data.unwrap_or_default());
+<a href=#714 id=714 data-nosnippet>714</a>    <span class="kw">if </span>dir.as_os_str().is_empty() {
+<a href=#715 id=715 data-nosnippet>715</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::NoInstallDir(
+<a href=#716 id=716 data-nosnippet>716</a>            <span class="string">"ProgramData is not set"</span>.to_owned(),
+<a href=#717 id=717 data-nosnippet>717</a>        )));
+<a href=#718 id=718 data-nosnippet>718</a>    }
+<a href=#719 id=719 data-nosnippet>719</a>    <span class="kw">if </span>!dir.is_absolute() {
+<a href=#720 id=720 data-nosnippet>720</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::NoInstallDir(<span class="macro">format!</span>(
+<a href=#721 id=721 data-nosnippet>721</a>            <span class="string">"ProgramData is not an absolute path: {}"</span>,
+<a href=#722 id=722 data-nosnippet>722</a>            dir.display()
+<a href=#723 id=723 data-nosnippet>723</a>        ))));
+<a href=#724 id=724 data-nosnippet>724</a>    }
+<a href=#725 id=725 data-nosnippet>725</a>    <span class="prelude-val">Ok</span>(dir.join(<span class="string">"Palisade"</span>).join(<span class="string">"agent.toml"</span>))
+<a href=#726 id=726 data-nosnippet>726</a>}
+<a href=#727 id=727 data-nosnippet>727</a>
+<a href=#728 id=728 data-nosnippet>728</a><span class="doccomment">/// Loads the configuration.
+<a href=#729 id=729 data-nosnippet>729</a>///
+<a href=#730 id=730 data-nosnippet>730</a>/// An `explicit` path (from `--config`) must exist. Otherwise the
+<a href=#731 id=731 data-nosnippet>731</a>/// [`default_path`] is used if it exists, and built-in defaults if not
+<a href=#732 id=732 data-nosnippet>732</a>/// (first install, before the installer has written the file).
+<a href=#733 id=733 data-nosnippet>733</a></span><span class="kw">pub fn </span>load(explicit: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Path&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;LoadedConfig, ConfigError&gt; {
+<a href=#734 id=734 data-nosnippet>734</a>    <span class="kw">let </span>(path, required) = <span class="kw">match </span>explicit {
+<a href=#735 id=735 data-nosnippet>735</a>        <span class="prelude-val">Some</span>(path) =&gt; (path.to_path_buf(), <span class="bool-val">true</span>),
+<a href=#736 id=736 data-nosnippet>736</a>        <span class="prelude-val">None </span>=&gt; <span class="kw">match </span>default_path()<span class="question-mark">? </span>{
+<a href=#737 id=737 data-nosnippet>737</a>            <span class="prelude-val">Some</span>(path) =&gt; (path, <span class="bool-val">false</span>),
+<a href=#738 id=738 data-nosnippet>738</a>            <span class="prelude-val">None </span>=&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(defaults()),
+<a href=#739 id=739 data-nosnippet>739</a>        },
+<a href=#740 id=740 data-nosnippet>740</a>    };
+<a href=#741 id=741 data-nosnippet>741</a>    <span class="kw">match </span>read_limited(<span class="kw-2">&amp;</span>path) {
+<a href=#742 id=742 data-nosnippet>742</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(text)) =&gt; AgentConfig::from_toml(<span class="kw-2">&amp;</span>text)
+<a href=#743 id=743 data-nosnippet>743</a>            .map(|config| LoadedConfig {
+<a href=#744 id=744 data-nosnippet>744</a>                config,
+<a href=#745 id=745 data-nosnippet>745</a>                source: <span class="prelude-val">Some</span>(path.clone()),
+<a href=#746 id=746 data-nosnippet>746</a>            })
+<a href=#747 id=747 data-nosnippet>747</a>            .map_err(|e| e.at(<span class="kw-2">&amp;</span>path)),
+<a href=#748 id=748 data-nosnippet>748</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>) <span class="kw">if </span>!required =&gt; <span class="prelude-val">Ok</span>(defaults()),
+<a href=#749 id=749 data-nosnippet>749</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>) =&gt; <span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::Io(io::Error::from(
+<a href=#750 id=750 data-nosnippet>750</a>            io::ErrorKind::NotFound,
+<a href=#751 id=751 data-nosnippet>751</a>        )))
+<a href=#752 id=752 data-nosnippet>752</a>        .at(<span class="kw-2">&amp;</span>path)),
+<a href=#753 id=753 data-nosnippet>753</a>        <span class="prelude-val">Err</span>(e) =&gt; <span class="prelude-val">Err</span>(e.at(<span class="kw-2">&amp;</span>path)),
+<a href=#754 id=754 data-nosnippet>754</a>    }
+<a href=#755 id=755 data-nosnippet>755</a>}
+<a href=#756 id=756 data-nosnippet>756</a>
+<a href=#757 id=757 data-nosnippet>757</a><span class="kw">fn </span>defaults() -&gt; LoadedConfig {
+<a href=#758 id=758 data-nosnippet>758</a>    LoadedConfig {
+<a href=#759 id=759 data-nosnippet>759</a>        config: AgentConfig::default(),
+<a href=#760 id=760 data-nosnippet>760</a>        source: <span class="prelude-val">None</span>,
+<a href=#761 id=761 data-nosnippet>761</a>    }
+<a href=#762 id=762 data-nosnippet>762</a>}
+<a href=#763 id=763 data-nosnippet>763</a>
+<a href=#764 id=764 data-nosnippet>764</a><span class="doccomment">/// Reads a UTF-8 file of at most [`MAX_CONFIG_BYTES`]. A missing file is
+<a href=#765 id=765 data-nosnippet>765</a>/// `Ok(None)`.
+<a href=#766 id=766 data-nosnippet>766</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>read_limited(path: <span class="kw-2">&amp;</span>Path) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;String&gt;, ConfigError&gt; {
+<a href=#767 id=767 data-nosnippet>767</a>    <span class="kw">let </span>file = <span class="kw">match </span>File::open(path) {
+<a href=#768 id=768 data-nosnippet>768</a>        <span class="prelude-val">Ok</span>(file) =&gt; file,
+<a href=#769 id=769 data-nosnippet>769</a>        <span class="prelude-val">Err</span>(e) <span class="kw">if </span>e.kind() == io::ErrorKind::NotFound =&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>),
+<a href=#770 id=770 data-nosnippet>770</a>        <span class="prelude-val">Err</span>(e) =&gt; <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::Io(e))),
+<a href=#771 id=771 data-nosnippet>771</a>    };
+<a href=#772 id=772 data-nosnippet>772</a>    <span class="kw">let </span><span class="kw-2">mut </span>bytes = Vec::new();
+<a href=#773 id=773 data-nosnippet>773</a>    file.take(MAX_CONFIG_BYTES + <span class="number">1</span>)
+<a href=#774 id=774 data-nosnippet>774</a>        .read_to_end(<span class="kw-2">&amp;mut </span>bytes)
+<a href=#775 id=775 data-nosnippet>775</a>        .map_err(|e| ConfigError::new(ConfigErrorKind::Io(e)))<span class="question-mark">?</span>;
+<a href=#776 id=776 data-nosnippet>776</a>    <span class="kw">if </span>u64::try_from(bytes.len()).unwrap_or(u64::MAX) &gt; MAX_CONFIG_BYTES {
+<a href=#777 id=777 data-nosnippet>777</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(ConfigError::new(ConfigErrorKind::TooLarge {
+<a href=#778 id=778 data-nosnippet>778</a>            limit: MAX_CONFIG_BYTES,
+<a href=#779 id=779 data-nosnippet>779</a>        }));
+<a href=#780 id=780 data-nosnippet>780</a>    }
+<a href=#781 id=781 data-nosnippet>781</a>    String::from_utf8(bytes)
+<a href=#782 id=782 data-nosnippet>782</a>        .map(<span class="prelude-val">Some</span>)
+<a href=#783 id=783 data-nosnippet>783</a>        .map_err(|<span class="kw">_</span>| ConfigError::new(ConfigErrorKind::NotUtf8))
+<a href=#784 id=784 data-nosnippet>784</a>}
+<a href=#785 id=785 data-nosnippet>785</a>
+<a href=#786 id=786 data-nosnippet>786</a><span class="doccomment">/// A configuration that could not be loaded.
+<a href=#787 id=787 data-nosnippet>787</a></span><span class="attr">#[derive(Debug)]
+<a href=#788 id=788 data-nosnippet>788</a></span><span class="kw">pub struct </span>ConfigError {
+<a href=#789 id=789 data-nosnippet>789</a>    path: <span class="prelude-ty">Option</span>&lt;PathBuf&gt;,
+<a href=#790 id=790 data-nosnippet>790</a>    kind: ConfigErrorKind,
+<a href=#791 id=791 data-nosnippet>791</a>}
+<a href=#792 id=792 data-nosnippet>792</a>
+<a href=#793 id=793 data-nosnippet>793</a><span class="doccomment">/// What went wrong while loading a configuration.
+<a href=#794 id=794 data-nosnippet>794</a></span><span class="attr">#[derive(Debug)]
+<a href=#795 id=795 data-nosnippet>795</a></span><span class="kw">pub enum </span>ConfigErrorKind {
+<a href=#796 id=796 data-nosnippet>796</a>    <span class="doccomment">/// The file could not be opened or read.
+<a href=#797 id=797 data-nosnippet>797</a>    </span>Io(io::Error),
+<a href=#798 id=798 data-nosnippet>798</a>    <span class="doccomment">/// The file is larger than the limit.
+<a href=#799 id=799 data-nosnippet>799</a>    </span>TooLarge {
+<a href=#800 id=800 data-nosnippet>800</a>        <span class="doccomment">/// The limit in bytes.
+<a href=#801 id=801 data-nosnippet>801</a>        </span>limit: u64,
+<a href=#802 id=802 data-nosnippet>802</a>    },
+<a href=#803 id=803 data-nosnippet>803</a>    <span class="doccomment">/// The file is not UTF-8.
+<a href=#804 id=804 data-nosnippet>804</a>    </span>NotUtf8,
+<a href=#805 id=805 data-nosnippet>805</a>    <span class="doccomment">/// The file is not valid TOML, has an unknown key or a wrong type.
+<a href=#806 id=806 data-nosnippet>806</a>    </span>Parse(String),
+<a href=#807 id=807 data-nosnippet>807</a>    <span class="doccomment">/// The install-time configuration directory cannot be determined.
+<a href=#808 id=808 data-nosnippet>808</a>    </span>NoInstallDir(String),
+<a href=#809 id=809 data-nosnippet>809</a>    <span class="doccomment">/// A value is out of range.
+<a href=#810 id=810 data-nosnippet>810</a>    </span>Invalid {
+<a href=#811 id=811 data-nosnippet>811</a>        <span class="doccomment">/// The dotted key.
+<a href=#812 id=812 data-nosnippet>812</a>        </span>field: <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str,
+<a href=#813 id=813 data-nosnippet>813</a>        <span class="doccomment">/// Why it is invalid.
+<a href=#814 id=814 data-nosnippet>814</a>        </span>message: String,
+<a href=#815 id=815 data-nosnippet>815</a>    },
+<a href=#816 id=816 data-nosnippet>816</a>}
+<a href=#817 id=817 data-nosnippet>817</a>
+<a href=#818 id=818 data-nosnippet>818</a><span class="kw">impl </span>ConfigError {
+<a href=#819 id=819 data-nosnippet>819</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>new(kind: ConfigErrorKind) -&gt; <span class="self">Self </span>{
+<a href=#820 id=820 data-nosnippet>820</a>        <span class="self">Self </span>{ path: <span class="prelude-val">None</span>, kind }
+<a href=#821 id=821 data-nosnippet>821</a>    }
+<a href=#822 id=822 data-nosnippet>822</a>
+<a href=#823 id=823 data-nosnippet>823</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>at(<span class="kw-2">mut </span><span class="self">self</span>, path: <span class="kw-2">&amp;</span>Path) -&gt; <span class="self">Self </span>{
+<a href=#824 id=824 data-nosnippet>824</a>        <span class="self">self</span>.path = <span class="prelude-val">Some</span>(path.to_path_buf());
+<a href=#825 id=825 data-nosnippet>825</a>        <span class="self">self
+<a href=#826 id=826 data-nosnippet>826</a>    </span>}
+<a href=#827 id=827 data-nosnippet>827</a>
+<a href=#828 id=828 data-nosnippet>828</a>    <span class="doccomment">/// The file the error refers to, if any.
+<a href=#829 id=829 data-nosnippet>829</a>    </span><span class="kw">pub fn </span>path(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Path&gt; {
+<a href=#830 id=830 data-nosnippet>830</a>        <span class="self">self</span>.path.as_deref()
+<a href=#831 id=831 data-nosnippet>831</a>    }
+<a href=#832 id=832 data-nosnippet>832</a>
+<a href=#833 id=833 data-nosnippet>833</a>    <span class="doccomment">/// What went wrong.
+<a href=#834 id=834 data-nosnippet>834</a>    </span><span class="kw">pub fn </span>kind(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>ConfigErrorKind {
+<a href=#835 id=835 data-nosnippet>835</a>        <span class="kw-2">&amp;</span><span class="self">self</span>.kind
+<a href=#836 id=836 data-nosnippet>836</a>    }
+<a href=#837 id=837 data-nosnippet>837</a>}
+<a href=#838 id=838 data-nosnippet>838</a>
+<a href=#839 id=839 data-nosnippet>839</a><span class="kw">impl </span>fmt::Display <span class="kw">for </span>ConfigError {
+<a href=#840 id=840 data-nosnippet>840</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter&lt;<span class="lifetime">'_</span>&gt;) -&gt; fmt::Result {
+<a href=#841 id=841 data-nosnippet>841</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(path) = <span class="kw-2">&amp;</span><span class="self">self</span>.path {
+<a href=#842 id=842 data-nosnippet>842</a>            <span class="macro">write!</span>(f, <span class="string">"{}: "</span>, path.display())<span class="question-mark">?</span>;
+<a href=#843 id=843 data-nosnippet>843</a>        }
+<a href=#844 id=844 data-nosnippet>844</a>        <span class="kw">match </span><span class="kw-2">&amp;</span><span class="self">self</span>.kind {
+<a href=#845 id=845 data-nosnippet>845</a>            ConfigErrorKind::Io(e) =&gt; <span class="macro">write!</span>(f, <span class="string">"cannot read configuration: {e}"</span>),
+<a href=#846 id=846 data-nosnippet>846</a>            ConfigErrorKind::TooLarge { limit } =&gt; {
+<a href=#847 id=847 data-nosnippet>847</a>                <span class="macro">write!</span>(f, <span class="string">"configuration is larger than {limit} bytes"</span>)
+<a href=#848 id=848 data-nosnippet>848</a>            }
+<a href=#849 id=849 data-nosnippet>849</a>            ConfigErrorKind::NotUtf8 =&gt; f.write_str(<span class="string">"configuration is not valid UTF-8"</span>),
+<a href=#850 id=850 data-nosnippet>850</a>            ConfigErrorKind::Parse(message) =&gt; <span class="macro">write!</span>(f, <span class="string">"invalid configuration: {message}"</span>),
+<a href=#851 id=851 data-nosnippet>851</a>            ConfigErrorKind::NoInstallDir(message) =&gt; {
+<a href=#852 id=852 data-nosnippet>852</a>                <span class="macro">write!</span>(f, <span class="string">"cannot locate the configuration file: {message}"</span>)
+<a href=#853 id=853 data-nosnippet>853</a>            }
+<a href=#854 id=854 data-nosnippet>854</a>            ConfigErrorKind::Invalid { field, message } =&gt; <span class="macro">write!</span>(f, <span class="string">"{field} {message}"</span>),
 <a href=#855 id=855 data-nosnippet>855</a>        }
 <a href=#856 id=856 data-nosnippet>856</a>    }
 <a href=#857 id=857 data-nosnippet>857</a>}
 <a href=#858 id=858 data-nosnippet>858</a>
-<a href=#859 id=859 data-nosnippet>859</a><span class="attr">#[cfg(test)]
-<a href=#860 id=860 data-nosnippet>860</a></span><span class="kw">mod </span>tests {
-<a href=#861 id=861 data-nosnippet>861</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#862 id=862 data-nosnippet>862</a>
-<a href=#863 id=863 data-nosnippet>863</a>    <span class="attr">#[test]
-<a href=#864 id=864 data-nosnippet>864</a>    </span><span class="kw">fn </span>empty_file_is_the_defaults() {
-<a href=#865 id=865 data-nosnippet>865</a>        <span class="kw">let </span>config = AgentConfig::from_toml(<span class="string">""</span>).unwrap();
-<a href=#866 id=866 data-nosnippet>866</a>        <span class="macro">assert_eq!</span>(config, AgentConfig::default());
-<a href=#867 id=867 data-nosnippet>867</a>        <span class="macro">assert_eq!</span>(config.fail_mode, FailMode::FailOpen);
-<a href=#868 id=868 data-nosnippet>868</a>        <span class="macro">assert_eq!</span>(config.safe_mode_behaviour, SafeModeBehaviour::AuditOnly);
-<a href=#869 id=869 data-nosnippet>869</a>        <span class="macro">assert_eq!</span>(config.log_level, LogLevel::Info);
-<a href=#870 id=870 data-nosnippet>870</a>        <span class="macro">assert_eq!</span>(config.log_files.files, <span class="number">10</span>);
-<a href=#871 id=871 data-nosnippet>871</a>        <span class="macro">assert_eq!</span>(config.log_files.max_bytes(), <span class="number">10 </span>* <span class="number">1024 </span>* <span class="number">1024</span>);
-<a href=#872 id=872 data-nosnippet>872</a>        <span class="macro">assert_eq!</span>(config.runtime.worker_threads, <span class="prelude-val">None</span>);
-<a href=#873 id=873 data-nosnippet>873</a>        <span class="macro">assert_eq!</span>(
-<a href=#874 id=874 data-nosnippet>874</a>            config.runtime.max_blocking_threads,
-<a href=#875 id=875 data-nosnippet>875</a>            DEFAULT_BLOCKING_THREADS
-<a href=#876 id=876 data-nosnippet>876</a>        );
-<a href=#877 id=877 data-nosnippet>877</a>        <span class="macro">assert!</span>(!config.capture_station);
-<a href=#878 id=878 data-nosnippet>878</a>    }
-<a href=#879 id=879 data-nosnippet>879</a>
-<a href=#880 id=880 data-nosnippet>880</a>    <span class="attr">#[test]
-<a href=#881 id=881 data-nosnippet>881</a>    </span><span class="kw">fn </span>capture_station_flag_is_parsed() {
-<a href=#882 id=882 data-nosnippet>882</a>        <span class="kw">let </span>cfg = AgentConfig::from_toml(<span class="string">"capture_station = true\n"</span>).unwrap();
-<a href=#883 id=883 data-nosnippet>883</a>        <span class="macro">assert!</span>(cfg.capture_station);
-<a href=#884 id=884 data-nosnippet>884</a>    }
-<a href=#885 id=885 data-nosnippet>885</a>
-<a href=#886 id=886 data-nosnippet>886</a>    <span class="attr">#[test]
-<a href=#887 id=887 data-nosnippet>887</a>    </span><span class="kw">fn </span>file_values_override_defaults() {
-<a href=#888 id=888 data-nosnippet>888</a>        <span class="kw">let </span>config = AgentConfig::from_toml(
-<a href=#889 id=889 data-nosnippet>889</a>            <span class="string">r#"
-<a href=#890 id=890 data-nosnippet>890</a>            fail_mode = "fail_closed"
-<a href=#891 id=891 data-nosnippet>891</a>            safe_mode_behaviour = "enforce_cached"
-<a href=#892 id=892 data-nosnippet>892</a>            [runtime]
-<a href=#893 id=893 data-nosnippet>893</a>            worker_threads = 2
-<a href=#894 id=894 data-nosnippet>894</a>            max_blocking_threads = 16
-<a href=#895 id=895 data-nosnippet>895</a>            [log]
-<a href=#896 id=896 data-nosnippet>896</a>            level = "debug"
-<a href=#897 id=897 data-nosnippet>897</a>            files = 3
-<a href=#898 id=898 data-nosnippet>898</a>            file_size_mib = 1
-<a href=#899 id=899 data-nosnippet>899</a>            "#</span>,
-<a href=#900 id=900 data-nosnippet>900</a>        )
-<a href=#901 id=901 data-nosnippet>901</a>        .unwrap();
-<a href=#902 id=902 data-nosnippet>902</a>        <span class="macro">assert_eq!</span>(config.fail_mode, FailMode::FailClosed);
-<a href=#903 id=903 data-nosnippet>903</a>        <span class="macro">assert_eq!</span>(config.safe_mode_behaviour, SafeModeBehaviour::EnforceCached);
-<a href=#904 id=904 data-nosnippet>904</a>        <span class="macro">assert_eq!</span>(config.runtime.worker_threads, <span class="prelude-val">Some</span>(<span class="number">2</span>));
-<a href=#905 id=905 data-nosnippet>905</a>        <span class="macro">assert_eq!</span>(config.runtime.max_blocking_threads, <span class="number">16</span>);
-<a href=#906 id=906 data-nosnippet>906</a>        <span class="macro">assert_eq!</span>(config.log_level, LogLevel::Debug);
-<a href=#907 id=907 data-nosnippet>907</a>        <span class="macro">assert_eq!</span>(
-<a href=#908 id=908 data-nosnippet>908</a>            config.log_files,
-<a href=#909 id=909 data-nosnippet>909</a>            LogFiles {
-<a href=#910 id=910 data-nosnippet>910</a>                files: <span class="number">3</span>,
-<a href=#911 id=911 data-nosnippet>911</a>                file_size_mib: <span class="number">1
-<a href=#912 id=912 data-nosnippet>912</a>            </span>}
-<a href=#913 id=913 data-nosnippet>913</a>        );
-<a href=#914 id=914 data-nosnippet>914</a>        <span class="macro">assert_eq!</span>(config.log_files.max_bytes(), <span class="number">1024 </span>* <span class="number">1024</span>);
-<a href=#915 id=915 data-nosnippet>915</a>        <span class="macro">assert!</span>(!config.inventory.scan_cluster_shared_volumes);
-<a href=#916 id=916 data-nosnippet>916</a>    }
-<a href=#917 id=917 data-nosnippet>917</a>
-<a href=#918 id=918 data-nosnippet>918</a>    <span class="attr">#[test]
-<a href=#919 id=919 data-nosnippet>919</a>    </span><span class="kw">fn </span>inventory_cluster_shared_volumes_setting_parses() {
-<a href=#920 id=920 data-nosnippet>920</a>        <span class="macro">assert!</span>(!AgentConfig::default().inventory.scan_cluster_shared_volumes);
-<a href=#921 id=921 data-nosnippet>921</a>        <span class="kw">let </span>cfg =
-<a href=#922 id=922 data-nosnippet>922</a>            AgentConfig::from_toml(<span class="string">"[inventory]\nscan_cluster_shared_volumes = true\n"</span>).unwrap();
-<a href=#923 id=923 data-nosnippet>923</a>        <span class="macro">assert!</span>(cfg.inventory.scan_cluster_shared_volumes);
-<a href=#924 id=924 data-nosnippet>924</a>    }
-<a href=#925 id=925 data-nosnippet>925</a>
-<a href=#926 id=926 data-nosnippet>926</a>    <span class="attr">#[test]
-<a href=#927 id=927 data-nosnippet>927</a>    </span><span class="kw">fn </span>partial_tables_keep_other_defaults() {
-<a href=#928 id=928 data-nosnippet>928</a>        <span class="kw">let </span>config = AgentConfig::from_toml(<span class="string">"[runtime]\nworker_threads = 3\n"</span>).unwrap();
-<a href=#929 id=929 data-nosnippet>929</a>        <span class="macro">assert_eq!</span>(config.runtime.worker_threads, <span class="prelude-val">Some</span>(<span class="number">3</span>));
-<a href=#930 id=930 data-nosnippet>930</a>        <span class="macro">assert_eq!</span>(
-<a href=#931 id=931 data-nosnippet>931</a>            config.runtime.max_blocking_threads,
-<a href=#932 id=932 data-nosnippet>932</a>            DEFAULT_BLOCKING_THREADS
-<a href=#933 id=933 data-nosnippet>933</a>        );
-<a href=#934 id=934 data-nosnippet>934</a>        <span class="macro">assert_eq!</span>(config.fail_mode, FailMode::FailOpen);
-<a href=#935 id=935 data-nosnippet>935</a>    }
-<a href=#936 id=936 data-nosnippet>936</a>
-<a href=#937 id=937 data-nosnippet>937</a>    <span class="attr">#[test]
-<a href=#938 id=938 data-nosnippet>938</a>    </span><span class="kw">fn </span>unknown_keys_and_bad_values_are_rejected() {
-<a href=#939 id=939 data-nosnippet>939</a>        <span class="kw">for </span>source <span class="kw">in </span>[
-<a href=#940 id=940 data-nosnippet>940</a>            <span class="string">"fail_mod = \"fail_open\""</span>,
-<a href=#941 id=941 data-nosnippet>941</a>            <span class="string">"fail_mode = \"open\""</span>,
-<a href=#942 id=942 data-nosnippet>942</a>            <span class="string">"fail_mode = 1"</span>,
-<a href=#943 id=943 data-nosnippet>943</a>            <span class="string">"[runtime]\nworkers = 2"</span>,
-<a href=#944 id=944 data-nosnippet>944</a>            <span class="string">"[runtime]\nworker_threads = -1"</span>,
-<a href=#945 id=945 data-nosnippet>945</a>            <span class="string">"[log]\nlevel = \"loud\""</span>,
-<a href=#946 id=946 data-nosnippet>946</a>            <span class="string">"[extra]"</span>,
-<a href=#947 id=947 data-nosnippet>947</a>            <span class="string">"not toml"</span>,
-<a href=#948 id=948 data-nosnippet>948</a>        ] {
-<a href=#949 id=949 data-nosnippet>949</a>            <span class="kw">let </span>err = AgentConfig::from_toml(source).unwrap_err();
-<a href=#950 id=950 data-nosnippet>950</a>            <span class="macro">assert!</span>(
-<a href=#951 id=951 data-nosnippet>951</a>                <span class="macro">matches!</span>(err.kind(), ConfigErrorKind::Parse(<span class="kw">_</span>)),
-<a href=#952 id=952 data-nosnippet>952</a>                <span class="string">"{source:?} gave {err}"
-<a href=#953 id=953 data-nosnippet>953</a>            </span>);
-<a href=#954 id=954 data-nosnippet>954</a>        }
-<a href=#955 id=955 data-nosnippet>955</a>    }
-<a href=#956 id=956 data-nosnippet>956</a>
-<a href=#957 id=957 data-nosnippet>957</a>    <span class="attr">#[test]
-<a href=#958 id=958 data-nosnippet>958</a>    </span><span class="kw">fn </span>boot_config_selects_cache_protection_and_bounds_the_interval() {
-<a href=#959 id=959 data-nosnippet>959</a>        <span class="kw">use </span><span class="kw">crate</span>::policy_cache::Enforcement;
-<a href=#960 id=960 data-nosnippet>960</a>        <span class="kw">use </span>palisade_proto::policy_bundle::SignatureMode;
-<a href=#961 id=961 data-nosnippet>961</a>        <span class="kw">let </span>cfg = AgentConfig::from_toml(<span class="string">"[tamper]\nconfig_read_level = 2\n[policy]\nsignature_mode = 'warn'\nreverify_interval_secs = 17\nenforcement_strategy = 'native_only'"</span>).unwrap();
-<a href=#962 id=962 data-nosnippet>962</a>        <span class="macro">assert_eq!</span>(cfg.tamper.config_read_level, <span class="number">2</span>);
-<a href=#963 id=963 data-nosnippet>963</a>        <span class="macro">assert_eq!</span>(cfg.policy.enforcement_strategy, Enforcement::NativeOnly);
-<a href=#964 id=964 data-nosnippet>964</a>        <span class="macro">assert_eq!</span>(cfg.policy.reverify_interval_secs, <span class="number">17</span>);
-<a href=#965 id=965 data-nosnippet>965</a>        <span class="macro">assert_eq!</span>(cfg.policy.signature_mode, SignatureMode::Warn);
-<a href=#966 id=966 data-nosnippet>966</a>        <span class="macro">assert_eq!</span>(
-<a href=#967 id=967 data-nosnippet>967</a>            cfg.policy.effective_mode().mode(),
-<a href=#968 id=968 data-nosnippet>968</a>            <span class="kw">if </span><span class="macro">cfg!</span>(all(debug_assertions, feature = <span class="string">"test-util"</span>)) {
-<a href=#969 id=969 data-nosnippet>969</a>                SignatureMode::Warn
-<a href=#970 id=970 data-nosnippet>970</a>            } <span class="kw">else </span>{
-<a href=#971 id=971 data-nosnippet>971</a>                SignatureMode::Enforce
-<a href=#972 id=972 data-nosnippet>972</a>            }
-<a href=#973 id=973 data-nosnippet>973</a>        );
-<a href=#974 id=974 data-nosnippet>974</a>        <span class="macro">assert!</span>(AgentConfig::from_toml(<span class="string">"[policy]\nreverify_interval_secs = 0"</span>).is_err());
-<a href=#975 id=975 data-nosnippet>975</a>    }
-<a href=#976 id=976 data-nosnippet>976</a>
-<a href=#977 id=977 data-nosnippet>977</a>    <span class="attr">#[test]
-<a href=#978 id=978 data-nosnippet>978</a>    </span><span class="kw">fn </span>out_of_range_values_are_rejected() {
-<a href=#979 id=979 data-nosnippet>979</a>        <span class="kw">for </span>(source, field) <span class="kw">in </span>[
-<a href=#980 id=980 data-nosnippet>980</a>            (<span class="string">"[runtime]\nworker_threads = 0"</span>, <span class="string">"runtime.worker_threads"</span>),
-<a href=#981 id=981 data-nosnippet>981</a>            (<span class="string">"[runtime]\nworker_threads = 65"</span>, <span class="string">"runtime.worker_threads"</span>),
-<a href=#982 id=982 data-nosnippet>982</a>            (
-<a href=#983 id=983 data-nosnippet>983</a>                <span class="string">"[runtime]\nmax_blocking_threads = 0"</span>,
-<a href=#984 id=984 data-nosnippet>984</a>                <span class="string">"runtime.max_blocking_threads"</span>,
-<a href=#985 id=985 data-nosnippet>985</a>            ),
-<a href=#986 id=986 data-nosnippet>986</a>            (
-<a href=#987 id=987 data-nosnippet>987</a>                <span class="string">"[runtime]\nmax_blocking_threads = 257"</span>,
-<a href=#988 id=988 data-nosnippet>988</a>                <span class="string">"runtime.max_blocking_threads"</span>,
-<a href=#989 id=989 data-nosnippet>989</a>            ),
-<a href=#990 id=990 data-nosnippet>990</a>            (
-<a href=#991 id=991 data-nosnippet>991</a>                <span class="string">"[tamper]\nconfig_read_level = 3"</span>,
-<a href=#992 id=992 data-nosnippet>992</a>                <span class="string">"tamper.config_read_level"</span>,
-<a href=#993 id=993 data-nosnippet>993</a>            ),
-<a href=#994 id=994 data-nosnippet>994</a>            (<span class="string">"[log]\nfiles = 0"</span>, <span class="string">"log.files"</span>),
-<a href=#995 id=995 data-nosnippet>995</a>            (<span class="string">"[log]\nfiles = 101"</span>, <span class="string">"log.files"</span>),
-<a href=#996 id=996 data-nosnippet>996</a>            (<span class="string">"[log]\nfile_size_mib = 0"</span>, <span class="string">"log.file_size_mib"</span>),
-<a href=#997 id=997 data-nosnippet>997</a>            (<span class="string">"[log]\nfile_size_mib = 1025"</span>, <span class="string">"log.file_size_mib"</span>),
-<a href=#998 id=998 data-nosnippet>998</a>        ] {
-<a href=#999 id=999 data-nosnippet>999</a>            <span class="kw">let </span>err = AgentConfig::from_toml(source).unwrap_err();
-<a href=#1000 id=1000 data-nosnippet>1000</a>            <span class="macro">assert!</span>(
-<a href=#1001 id=1001 data-nosnippet>1001</a>                <span class="macro">matches!</span>(err.kind(), ConfigErrorKind::Invalid { field: f, .. } <span class="kw">if </span><span class="kw-2">*</span>f == field),
-<a href=#1002 id=1002 data-nosnippet>1002</a>                <span class="string">"{source:?} gave {err}"
-<a href=#1003 id=1003 data-nosnippet>1003</a>            </span>);
-<a href=#1004 id=1004 data-nosnippet>1004</a>        }
-<a href=#1005 id=1005 data-nosnippet>1005</a>        <span class="macro">assert!</span>(AgentConfig::from_toml(<span class="string">"[runtime]\nworker_threads = 64"</span>).is_ok());
-<a href=#1006 id=1006 data-nosnippet>1006</a>    }
-<a href=#1007 id=1007 data-nosnippet>1007</a>
-<a href=#1008 id=1008 data-nosnippet>1008</a>    <span class="attr">#[test]
-<a href=#1009 id=1009 data-nosnippet>1009</a>    </span><span class="kw">fn </span>default_worker_count_is_min_four_cores() {
-<a href=#1010 id=1010 data-nosnippet>1010</a>        <span class="kw">let </span>runtime = RuntimeConfig::default();
-<a href=#1011 id=1011 data-nosnippet>1011</a>        <span class="macro">assert_eq!</span>(runtime.effective_worker_threads(<span class="number">1</span>), <span class="number">1</span>);
-<a href=#1012 id=1012 data-nosnippet>1012</a>        <span class="macro">assert_eq!</span>(runtime.effective_worker_threads(<span class="number">3</span>), <span class="number">3</span>);
-<a href=#1013 id=1013 data-nosnippet>1013</a>        <span class="macro">assert_eq!</span>(runtime.effective_worker_threads(<span class="number">32</span>), <span class="number">4</span>);
-<a href=#1014 id=1014 data-nosnippet>1014</a>        <span class="macro">assert_eq!</span>(runtime.effective_worker_threads(<span class="number">0</span>), <span class="number">1</span>);
-<a href=#1015 id=1015 data-nosnippet>1015</a>        <span class="kw">let </span>fixed = RuntimeConfig {
-<a href=#1016 id=1016 data-nosnippet>1016</a>            worker_threads: <span class="prelude-val">Some</span>(<span class="number">8</span>),
-<a href=#1017 id=1017 data-nosnippet>1017</a>            ..RuntimeConfig::default()
-<a href=#1018 id=1018 data-nosnippet>1018</a>        };
-<a href=#1019 id=1019 data-nosnippet>1019</a>        <span class="macro">assert_eq!</span>(fixed.effective_worker_threads(<span class="number">2</span>), <span class="number">8</span>);
-<a href=#1020 id=1020 data-nosnippet>1020</a>    }
-<a href=#1021 id=1021 data-nosnippet>1021</a>
-<a href=#1022 id=1022 data-nosnippet>1022</a>    <span class="kw">struct </span>TempDir(PathBuf);
-<a href=#1023 id=1023 data-nosnippet>1023</a>
-<a href=#1024 id=1024 data-nosnippet>1024</a>    <span class="kw">impl </span>TempDir {
-<a href=#1025 id=1025 data-nosnippet>1025</a>        <span class="kw">fn </span>new(tag: <span class="kw-2">&amp;</span>str) -&gt; <span class="self">Self </span>{
-<a href=#1026 id=1026 data-nosnippet>1026</a>            <span class="kw">let </span>dir = std::env::temp_dir().join(<span class="macro">format!</span>(
-<a href=#1027 id=1027 data-nosnippet>1027</a>                <span class="string">"palisade-agent-config-{tag}-{}"</span>,
-<a href=#1028 id=1028 data-nosnippet>1028</a>                std::process::id()
-<a href=#1029 id=1029 data-nosnippet>1029</a>            ));
-<a href=#1030 id=1030 data-nosnippet>1030</a>            std::fs::create_dir_all(<span class="kw-2">&amp;</span>dir).unwrap();
-<a href=#1031 id=1031 data-nosnippet>1031</a>            <span class="self">Self</span>(dir)
-<a href=#1032 id=1032 data-nosnippet>1032</a>        }
-<a href=#1033 id=1033 data-nosnippet>1033</a>    }
-<a href=#1034 id=1034 data-nosnippet>1034</a>
-<a href=#1035 id=1035 data-nosnippet>1035</a>    <span class="kw">impl </span>Drop <span class="kw">for </span>TempDir {
-<a href=#1036 id=1036 data-nosnippet>1036</a>        <span class="kw">fn </span>drop(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
-<a href=#1037 id=1037 data-nosnippet>1037</a>            <span class="kw">let _ </span>= std::fs::remove_dir_all(<span class="kw-2">&amp;</span><span class="self">self</span>.<span class="number">0</span>);
-<a href=#1038 id=1038 data-nosnippet>1038</a>        }
-<a href=#1039 id=1039 data-nosnippet>1039</a>    }
-<a href=#1040 id=1040 data-nosnippet>1040</a>
-<a href=#1041 id=1041 data-nosnippet>1041</a>    <span class="attr">#[test]
-<a href=#1042 id=1042 data-nosnippet>1042</a>    </span><span class="kw">fn </span>load_reads_an_explicit_file() {
-<a href=#1043 id=1043 data-nosnippet>1043</a>        <span class="kw">let </span>dir = TempDir::new(<span class="string">"explicit"</span>);
-<a href=#1044 id=1044 data-nosnippet>1044</a>        <span class="kw">let </span>path = dir.<span class="number">0</span>.join(<span class="string">"agent.toml"</span>);
-<a href=#1045 id=1045 data-nosnippet>1045</a>        std::fs::write(<span class="kw-2">&amp;</span>path, <span class="string">"fail_mode = \"fail_closed\"\n"</span>).unwrap();
-<a href=#1046 id=1046 data-nosnippet>1046</a>        <span class="kw">let </span>loaded = load(<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>path)).unwrap();
-<a href=#1047 id=1047 data-nosnippet>1047</a>        <span class="macro">assert_eq!</span>(loaded.source.as_deref(), <span class="prelude-val">Some</span>(path.as_path()));
-<a href=#1048 id=1048 data-nosnippet>1048</a>        <span class="macro">assert_eq!</span>(loaded.config.fail_mode, FailMode::FailClosed);
-<a href=#1049 id=1049 data-nosnippet>1049</a>    }
-<a href=#1050 id=1050 data-nosnippet>1050</a>
-<a href=#1051 id=1051 data-nosnippet>1051</a>    <span class="attr">#[test]
-<a href=#1052 id=1052 data-nosnippet>1052</a>    </span><span class="kw">fn </span>explicit_file_must_exist() {
-<a href=#1053 id=1053 data-nosnippet>1053</a>        <span class="kw">let </span>dir = TempDir::new(<span class="string">"missing"</span>);
-<a href=#1054 id=1054 data-nosnippet>1054</a>        <span class="kw">let </span>path = dir.<span class="number">0</span>.join(<span class="string">"absent.toml"</span>);
-<a href=#1055 id=1055 data-nosnippet>1055</a>        <span class="kw">let </span>err = load(<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>path)).unwrap_err();
-<a href=#1056 id=1056 data-nosnippet>1056</a>        <span class="macro">assert_eq!</span>(err.path(), <span class="prelude-val">Some</span>(path.as_path()));
-<a href=#1057 id=1057 data-nosnippet>1057</a>        <span class="macro">assert!</span>(
-<a href=#1058 id=1058 data-nosnippet>1058</a>            <span class="macro">matches!</span>(err.kind(), ConfigErrorKind::Io(e) <span class="kw">if </span>e.kind() == io::ErrorKind::NotFound)
-<a href=#1059 id=1059 data-nosnippet>1059</a>        );
-<a href=#1060 id=1060 data-nosnippet>1060</a>    }
-<a href=#1061 id=1061 data-nosnippet>1061</a>
-<a href=#1062 id=1062 data-nosnippet>1062</a>    <span class="attr">#[test]
-<a href=#1063 id=1063 data-nosnippet>1063</a>    </span><span class="kw">fn </span>invalid_file_is_an_error_not_defaults() {
-<a href=#1064 id=1064 data-nosnippet>1064</a>        <span class="kw">let </span>dir = TempDir::new(<span class="string">"invalid"</span>);
-<a href=#1065 id=1065 data-nosnippet>1065</a>        <span class="kw">let </span>path = dir.<span class="number">0</span>.join(<span class="string">"agent.toml"</span>);
-<a href=#1066 id=1066 data-nosnippet>1066</a>        std::fs::write(<span class="kw-2">&amp;</span>path, <span class="string">"fail_mode = \"sometimes\"\n"</span>).unwrap();
-<a href=#1067 id=1067 data-nosnippet>1067</a>        <span class="kw">let </span>err = load(<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>path)).unwrap_err();
-<a href=#1068 id=1068 data-nosnippet>1068</a>        <span class="macro">assert!</span>(err.to_string().starts_with(<span class="kw-2">&amp;</span>path.display().to_string()));
-<a href=#1069 id=1069 data-nosnippet>1069</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(err.kind(), ConfigErrorKind::Parse(<span class="kw">_</span>)));
-<a href=#1070 id=1070 data-nosnippet>1070</a>    }
-<a href=#1071 id=1071 data-nosnippet>1071</a>
-<a href=#1072 id=1072 data-nosnippet>1072</a>    <span class="attr">#[test]
-<a href=#1073 id=1073 data-nosnippet>1073</a>    </span><span class="kw">fn </span>oversized_and_non_utf8_files_are_rejected() {
-<a href=#1074 id=1074 data-nosnippet>1074</a>        <span class="kw">let </span>dir = TempDir::new(<span class="string">"limits"</span>);
-<a href=#1075 id=1075 data-nosnippet>1075</a>        <span class="kw">let </span>big = dir.<span class="number">0</span>.join(<span class="string">"big.toml"</span>);
-<a href=#1076 id=1076 data-nosnippet>1076</a>        <span class="kw">let </span>limit = usize::try_from(MAX_CONFIG_BYTES).unwrap();
-<a href=#1077 id=1077 data-nosnippet>1077</a>        std::fs::write(<span class="kw-2">&amp;</span>big, <span class="string">"#"</span>.repeat(limit + <span class="number">1</span>)).unwrap();
-<a href=#1078 id=1078 data-nosnippet>1078</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#1079 id=1079 data-nosnippet>1079</a>            load(<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>big)).unwrap_err().kind(),
-<a href=#1080 id=1080 data-nosnippet>1080</a>            ConfigErrorKind::TooLarge { .. }
-<a href=#1081 id=1081 data-nosnippet>1081</a>        ));
-<a href=#1082 id=1082 data-nosnippet>1082</a>        <span class="kw">let </span>exact = dir.<span class="number">0</span>.join(<span class="string">"exact.toml"</span>);
-<a href=#1083 id=1083 data-nosnippet>1083</a>        std::fs::write(<span class="kw-2">&amp;</span>exact, <span class="string">"#"</span>.repeat(limit)).unwrap();
-<a href=#1084 id=1084 data-nosnippet>1084</a>        <span class="macro">assert!</span>(load(<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>exact)).is_ok());
-<a href=#1085 id=1085 data-nosnippet>1085</a>        <span class="kw">let </span>binary = dir.<span class="number">0</span>.join(<span class="string">"binary.toml"</span>);
-<a href=#1086 id=1086 data-nosnippet>1086</a>        std::fs::write(<span class="kw-2">&amp;</span>binary, [<span class="number">0xff</span>, <span class="number">0xfe</span>, <span class="number">0x00</span>]).unwrap();
+<a href=#859 id=859 data-nosnippet>859</a><span class="kw">impl </span>std::error::Error <span class="kw">for </span>ConfigError {
+<a href=#860 id=860 data-nosnippet>860</a>    <span class="kw">fn </span>source(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>(<span class="kw">dyn </span>std::error::Error + <span class="lifetime">'static</span>)&gt; {
+<a href=#861 id=861 data-nosnippet>861</a>        <span class="kw">match </span><span class="kw-2">&amp;</span><span class="self">self</span>.kind {
+<a href=#862 id=862 data-nosnippet>862</a>            ConfigErrorKind::Io(e) =&gt; <span class="prelude-val">Some</span>(e),
+<a href=#863 id=863 data-nosnippet>863</a>            <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#864 id=864 data-nosnippet>864</a>        }
+<a href=#865 id=865 data-nosnippet>865</a>    }
+<a href=#866 id=866 data-nosnippet>866</a>}
+<a href=#867 id=867 data-nosnippet>867</a>
+<a href=#868 id=868 data-nosnippet>868</a><span class="attr">#[cfg(test)]
+<a href=#869 id=869 data-nosnippet>869</a></span><span class="kw">mod </span>tests {
+<a href=#870 id=870 data-nosnippet>870</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#871 id=871 data-nosnippet>871</a>
+<a href=#872 id=872 data-nosnippet>872</a>    <span class="attr">#[test]
+<a href=#873 id=873 data-nosnippet>873</a>    </span><span class="kw">fn </span>empty_file_is_the_defaults() {
+<a href=#874 id=874 data-nosnippet>874</a>        <span class="kw">let </span>config = AgentConfig::from_toml(<span class="string">""</span>).unwrap();
+<a href=#875 id=875 data-nosnippet>875</a>        <span class="macro">assert_eq!</span>(config, AgentConfig::default());
+<a href=#876 id=876 data-nosnippet>876</a>        <span class="macro">assert_eq!</span>(config.fail_mode, FailMode::FailOpen);
+<a href=#877 id=877 data-nosnippet>877</a>        <span class="macro">assert_eq!</span>(config.safe_mode_behaviour, SafeModeBehaviour::AuditOnly);
+<a href=#878 id=878 data-nosnippet>878</a>        <span class="macro">assert_eq!</span>(config.log_level, LogLevel::Info);
+<a href=#879 id=879 data-nosnippet>879</a>        <span class="macro">assert_eq!</span>(config.log_files.files, <span class="number">10</span>);
+<a href=#880 id=880 data-nosnippet>880</a>        <span class="macro">assert_eq!</span>(config.log_files.max_bytes(), <span class="number">10 </span>* <span class="number">1024 </span>* <span class="number">1024</span>);
+<a href=#881 id=881 data-nosnippet>881</a>        <span class="macro">assert_eq!</span>(config.runtime.worker_threads, <span class="prelude-val">None</span>);
+<a href=#882 id=882 data-nosnippet>882</a>        <span class="macro">assert_eq!</span>(
+<a href=#883 id=883 data-nosnippet>883</a>            config.runtime.max_blocking_threads,
+<a href=#884 id=884 data-nosnippet>884</a>            DEFAULT_BLOCKING_THREADS
+<a href=#885 id=885 data-nosnippet>885</a>        );
+<a href=#886 id=886 data-nosnippet>886</a>        <span class="macro">assert!</span>(!config.capture_station);
+<a href=#887 id=887 data-nosnippet>887</a>    }
+<a href=#888 id=888 data-nosnippet>888</a>
+<a href=#889 id=889 data-nosnippet>889</a>    <span class="attr">#[test]
+<a href=#890 id=890 data-nosnippet>890</a>    </span><span class="kw">fn </span>capture_station_flag_is_parsed() {
+<a href=#891 id=891 data-nosnippet>891</a>        <span class="kw">let </span>cfg = AgentConfig::from_toml(<span class="string">"capture_station = true\n"</span>).unwrap();
+<a href=#892 id=892 data-nosnippet>892</a>        <span class="macro">assert!</span>(cfg.capture_station);
+<a href=#893 id=893 data-nosnippet>893</a>    }
+<a href=#894 id=894 data-nosnippet>894</a>
+<a href=#895 id=895 data-nosnippet>895</a>    <span class="attr">#[test]
+<a href=#896 id=896 data-nosnippet>896</a>    </span><span class="kw">fn </span>file_values_override_defaults() {
+<a href=#897 id=897 data-nosnippet>897</a>        <span class="kw">let </span>config = AgentConfig::from_toml(
+<a href=#898 id=898 data-nosnippet>898</a>            <span class="string">r#"
+<a href=#899 id=899 data-nosnippet>899</a>            fail_mode = "fail_closed"
+<a href=#900 id=900 data-nosnippet>900</a>            safe_mode_behaviour = "enforce_cached"
+<a href=#901 id=901 data-nosnippet>901</a>            [runtime]
+<a href=#902 id=902 data-nosnippet>902</a>            worker_threads = 2
+<a href=#903 id=903 data-nosnippet>903</a>            max_blocking_threads = 16
+<a href=#904 id=904 data-nosnippet>904</a>            [log]
+<a href=#905 id=905 data-nosnippet>905</a>            level = "debug"
+<a href=#906 id=906 data-nosnippet>906</a>            files = 3
+<a href=#907 id=907 data-nosnippet>907</a>            file_size_mib = 1
+<a href=#908 id=908 data-nosnippet>908</a>            "#</span>,
+<a href=#909 id=909 data-nosnippet>909</a>        )
+<a href=#910 id=910 data-nosnippet>910</a>        .unwrap();
+<a href=#911 id=911 data-nosnippet>911</a>        <span class="macro">assert_eq!</span>(config.fail_mode, FailMode::FailClosed);
+<a href=#912 id=912 data-nosnippet>912</a>        <span class="macro">assert_eq!</span>(config.safe_mode_behaviour, SafeModeBehaviour::EnforceCached);
+<a href=#913 id=913 data-nosnippet>913</a>        <span class="macro">assert_eq!</span>(config.runtime.worker_threads, <span class="prelude-val">Some</span>(<span class="number">2</span>));
+<a href=#914 id=914 data-nosnippet>914</a>        <span class="macro">assert_eq!</span>(config.runtime.max_blocking_threads, <span class="number">16</span>);
+<a href=#915 id=915 data-nosnippet>915</a>        <span class="macro">assert_eq!</span>(config.log_level, LogLevel::Debug);
+<a href=#916 id=916 data-nosnippet>916</a>        <span class="macro">assert_eq!</span>(
+<a href=#917 id=917 data-nosnippet>917</a>            config.log_files,
+<a href=#918 id=918 data-nosnippet>918</a>            LogFiles {
+<a href=#919 id=919 data-nosnippet>919</a>                files: <span class="number">3</span>,
+<a href=#920 id=920 data-nosnippet>920</a>                file_size_mib: <span class="number">1
+<a href=#921 id=921 data-nosnippet>921</a>            </span>}
+<a href=#922 id=922 data-nosnippet>922</a>        );
+<a href=#923 id=923 data-nosnippet>923</a>        <span class="macro">assert_eq!</span>(config.log_files.max_bytes(), <span class="number">1024 </span>* <span class="number">1024</span>);
+<a href=#924 id=924 data-nosnippet>924</a>        <span class="macro">assert!</span>(!config.inventory.scan_cluster_shared_volumes);
+<a href=#925 id=925 data-nosnippet>925</a>    }
+<a href=#926 id=926 data-nosnippet>926</a>
+<a href=#927 id=927 data-nosnippet>927</a>    <span class="attr">#[test]
+<a href=#928 id=928 data-nosnippet>928</a>    </span><span class="kw">fn </span>inventory_cluster_shared_volumes_setting_parses() {
+<a href=#929 id=929 data-nosnippet>929</a>        <span class="macro">assert!</span>(!AgentConfig::default().inventory.scan_cluster_shared_volumes);
+<a href=#930 id=930 data-nosnippet>930</a>        <span class="kw">let </span>cfg =
+<a href=#931 id=931 data-nosnippet>931</a>            AgentConfig::from_toml(<span class="string">"[inventory]\nscan_cluster_shared_volumes = true\n"</span>).unwrap();
+<a href=#932 id=932 data-nosnippet>932</a>        <span class="macro">assert!</span>(cfg.inventory.scan_cluster_shared_volumes);
+<a href=#933 id=933 data-nosnippet>933</a>    }
+<a href=#934 id=934 data-nosnippet>934</a>
+<a href=#935 id=935 data-nosnippet>935</a>    <span class="attr">#[test]
+<a href=#936 id=936 data-nosnippet>936</a>    </span><span class="kw">fn </span>partial_tables_keep_other_defaults() {
+<a href=#937 id=937 data-nosnippet>937</a>        <span class="kw">let </span>config = AgentConfig::from_toml(<span class="string">"[runtime]\nworker_threads = 3\n"</span>).unwrap();
+<a href=#938 id=938 data-nosnippet>938</a>        <span class="macro">assert_eq!</span>(config.runtime.worker_threads, <span class="prelude-val">Some</span>(<span class="number">3</span>));
+<a href=#939 id=939 data-nosnippet>939</a>        <span class="macro">assert_eq!</span>(
+<a href=#940 id=940 data-nosnippet>940</a>            config.runtime.max_blocking_threads,
+<a href=#941 id=941 data-nosnippet>941</a>            DEFAULT_BLOCKING_THREADS
+<a href=#942 id=942 data-nosnippet>942</a>        );
+<a href=#943 id=943 data-nosnippet>943</a>        <span class="macro">assert_eq!</span>(config.fail_mode, FailMode::FailOpen);
+<a href=#944 id=944 data-nosnippet>944</a>    }
+<a href=#945 id=945 data-nosnippet>945</a>
+<a href=#946 id=946 data-nosnippet>946</a>    <span class="attr">#[test]
+<a href=#947 id=947 data-nosnippet>947</a>    </span><span class="kw">fn </span>unknown_keys_and_bad_values_are_rejected() {
+<a href=#948 id=948 data-nosnippet>948</a>        <span class="kw">for </span>source <span class="kw">in </span>[
+<a href=#949 id=949 data-nosnippet>949</a>            <span class="string">"fail_mod = \"fail_open\""</span>,
+<a href=#950 id=950 data-nosnippet>950</a>            <span class="string">"fail_mode = \"open\""</span>,
+<a href=#951 id=951 data-nosnippet>951</a>            <span class="string">"fail_mode = 1"</span>,
+<a href=#952 id=952 data-nosnippet>952</a>            <span class="string">"[runtime]\nworkers = 2"</span>,
+<a href=#953 id=953 data-nosnippet>953</a>            <span class="string">"[runtime]\nworker_threads = -1"</span>,
+<a href=#954 id=954 data-nosnippet>954</a>            <span class="string">"[log]\nlevel = \"loud\""</span>,
+<a href=#955 id=955 data-nosnippet>955</a>            <span class="string">"[extra]"</span>,
+<a href=#956 id=956 data-nosnippet>956</a>            <span class="string">"not toml"</span>,
+<a href=#957 id=957 data-nosnippet>957</a>        ] {
+<a href=#958 id=958 data-nosnippet>958</a>            <span class="kw">let </span>err = AgentConfig::from_toml(source).unwrap_err();
+<a href=#959 id=959 data-nosnippet>959</a>            <span class="macro">assert!</span>(
+<a href=#960 id=960 data-nosnippet>960</a>                <span class="macro">matches!</span>(err.kind(), ConfigErrorKind::Parse(<span class="kw">_</span>)),
+<a href=#961 id=961 data-nosnippet>961</a>                <span class="string">"{source:?} gave {err}"
+<a href=#962 id=962 data-nosnippet>962</a>            </span>);
+<a href=#963 id=963 data-nosnippet>963</a>        }
+<a href=#964 id=964 data-nosnippet>964</a>    }
+<a href=#965 id=965 data-nosnippet>965</a>
+<a href=#966 id=966 data-nosnippet>966</a>    <span class="attr">#[test]
+<a href=#967 id=967 data-nosnippet>967</a>    </span><span class="kw">fn </span>boot_config_selects_cache_protection_and_bounds_the_interval() {
+<a href=#968 id=968 data-nosnippet>968</a>        <span class="kw">use </span><span class="kw">crate</span>::policy_cache::Enforcement;
+<a href=#969 id=969 data-nosnippet>969</a>        <span class="kw">use </span>palisade_proto::policy_bundle::SignatureMode;
+<a href=#970 id=970 data-nosnippet>970</a>        <span class="kw">let </span>cfg = AgentConfig::from_toml(<span class="string">"[tamper]\nconfig_read_level = 2\n[policy]\nsignature_mode = 'warn'\nreverify_interval_secs = 17\nenforcement_strategy = 'native_only'"</span>).unwrap();
+<a href=#971 id=971 data-nosnippet>971</a>        <span class="macro">assert_eq!</span>(cfg.tamper.config_read_level, <span class="number">2</span>);
+<a href=#972 id=972 data-nosnippet>972</a>        <span class="macro">assert_eq!</span>(cfg.policy.enforcement_strategy, Enforcement::NativeOnly);
+<a href=#973 id=973 data-nosnippet>973</a>        <span class="macro">assert_eq!</span>(cfg.policy.reverify_interval_secs, <span class="number">17</span>);
+<a href=#974 id=974 data-nosnippet>974</a>        <span class="macro">assert_eq!</span>(cfg.policy.signature_mode, SignatureMode::Warn);
+<a href=#975 id=975 data-nosnippet>975</a>        <span class="macro">assert_eq!</span>(
+<a href=#976 id=976 data-nosnippet>976</a>            cfg.policy.effective_mode().mode(),
+<a href=#977 id=977 data-nosnippet>977</a>            <span class="kw">if </span><span class="macro">cfg!</span>(all(debug_assertions, feature = <span class="string">"test-util"</span>)) {
+<a href=#978 id=978 data-nosnippet>978</a>                SignatureMode::Warn
+<a href=#979 id=979 data-nosnippet>979</a>            } <span class="kw">else </span>{
+<a href=#980 id=980 data-nosnippet>980</a>                SignatureMode::Enforce
+<a href=#981 id=981 data-nosnippet>981</a>            }
+<a href=#982 id=982 data-nosnippet>982</a>        );
+<a href=#983 id=983 data-nosnippet>983</a>        <span class="macro">assert!</span>(AgentConfig::from_toml(<span class="string">"[policy]\nreverify_interval_secs = 0"</span>).is_err());
+<a href=#984 id=984 data-nosnippet>984</a>    }
+<a href=#985 id=985 data-nosnippet>985</a>
+<a href=#986 id=986 data-nosnippet>986</a>    <span class="attr">#[test]
+<a href=#987 id=987 data-nosnippet>987</a>    </span><span class="kw">fn </span>out_of_range_values_are_rejected() {
+<a href=#988 id=988 data-nosnippet>988</a>        <span class="kw">for </span>(source, field) <span class="kw">in </span>[
+<a href=#989 id=989 data-nosnippet>989</a>            (<span class="string">"[runtime]\nworker_threads = 0"</span>, <span class="string">"runtime.worker_threads"</span>),
+<a href=#990 id=990 data-nosnippet>990</a>            (<span class="string">"[runtime]\nworker_threads = 65"</span>, <span class="string">"runtime.worker_threads"</span>),
+<a href=#991 id=991 data-nosnippet>991</a>            (
+<a href=#992 id=992 data-nosnippet>992</a>                <span class="string">"[runtime]\nmax_blocking_threads = 0"</span>,
+<a href=#993 id=993 data-nosnippet>993</a>                <span class="string">"runtime.max_blocking_threads"</span>,
+<a href=#994 id=994 data-nosnippet>994</a>            ),
+<a href=#995 id=995 data-nosnippet>995</a>            (
+<a href=#996 id=996 data-nosnippet>996</a>                <span class="string">"[runtime]\nmax_blocking_threads = 257"</span>,
+<a href=#997 id=997 data-nosnippet>997</a>                <span class="string">"runtime.max_blocking_threads"</span>,
+<a href=#998 id=998 data-nosnippet>998</a>            ),
+<a href=#999 id=999 data-nosnippet>999</a>            (
+<a href=#1000 id=1000 data-nosnippet>1000</a>                <span class="string">"[tamper]\nconfig_read_level = 3"</span>,
+<a href=#1001 id=1001 data-nosnippet>1001</a>                <span class="string">"tamper.config_read_level"</span>,
+<a href=#1002 id=1002 data-nosnippet>1002</a>            ),
+<a href=#1003 id=1003 data-nosnippet>1003</a>            (<span class="string">"[log]\nfiles = 0"</span>, <span class="string">"log.files"</span>),
+<a href=#1004 id=1004 data-nosnippet>1004</a>            (<span class="string">"[log]\nfiles = 101"</span>, <span class="string">"log.files"</span>),
+<a href=#1005 id=1005 data-nosnippet>1005</a>            (<span class="string">"[log]\nfile_size_mib = 0"</span>, <span class="string">"log.file_size_mib"</span>),
+<a href=#1006 id=1006 data-nosnippet>1006</a>            (<span class="string">"[log]\nfile_size_mib = 1025"</span>, <span class="string">"log.file_size_mib"</span>),
+<a href=#1007 id=1007 data-nosnippet>1007</a>        ] {
+<a href=#1008 id=1008 data-nosnippet>1008</a>            <span class="kw">let </span>err = AgentConfig::from_toml(source).unwrap_err();
+<a href=#1009 id=1009 data-nosnippet>1009</a>            <span class="macro">assert!</span>(
+<a href=#1010 id=1010 data-nosnippet>1010</a>                <span class="macro">matches!</span>(err.kind(), ConfigErrorKind::Invalid { field: f, .. } <span class="kw">if </span><span class="kw-2">*</span>f == field),
+<a href=#1011 id=1011 data-nosnippet>1011</a>                <span class="string">"{source:?} gave {err}"
+<a href=#1012 id=1012 data-nosnippet>1012</a>            </span>);
+<a href=#1013 id=1013 data-nosnippet>1013</a>        }
+<a href=#1014 id=1014 data-nosnippet>1014</a>        <span class="macro">assert!</span>(AgentConfig::from_toml(<span class="string">"[runtime]\nworker_threads = 64"</span>).is_ok());
+<a href=#1015 id=1015 data-nosnippet>1015</a>    }
+<a href=#1016 id=1016 data-nosnippet>1016</a>
+<a href=#1017 id=1017 data-nosnippet>1017</a>    <span class="attr">#[test]
+<a href=#1018 id=1018 data-nosnippet>1018</a>    </span><span class="kw">fn </span>default_worker_count_is_min_four_cores() {
+<a href=#1019 id=1019 data-nosnippet>1019</a>        <span class="kw">let </span>runtime = RuntimeConfig::default();
+<a href=#1020 id=1020 data-nosnippet>1020</a>        <span class="macro">assert_eq!</span>(runtime.effective_worker_threads(<span class="number">1</span>), <span class="number">1</span>);
+<a href=#1021 id=1021 data-nosnippet>1021</a>        <span class="macro">assert_eq!</span>(runtime.effective_worker_threads(<span class="number">3</span>), <span class="number">3</span>);
+<a href=#1022 id=1022 data-nosnippet>1022</a>        <span class="macro">assert_eq!</span>(runtime.effective_worker_threads(<span class="number">32</span>), <span class="number">4</span>);
+<a href=#1023 id=1023 data-nosnippet>1023</a>        <span class="macro">assert_eq!</span>(runtime.effective_worker_threads(<span class="number">0</span>), <span class="number">1</span>);
+<a href=#1024 id=1024 data-nosnippet>1024</a>        <span class="kw">let </span>fixed = RuntimeConfig {
+<a href=#1025 id=1025 data-nosnippet>1025</a>            worker_threads: <span class="prelude-val">Some</span>(<span class="number">8</span>),
+<a href=#1026 id=1026 data-nosnippet>1026</a>            ..RuntimeConfig::default()
+<a href=#1027 id=1027 data-nosnippet>1027</a>        };
+<a href=#1028 id=1028 data-nosnippet>1028</a>        <span class="macro">assert_eq!</span>(fixed.effective_worker_threads(<span class="number">2</span>), <span class="number">8</span>);
+<a href=#1029 id=1029 data-nosnippet>1029</a>    }
+<a href=#1030 id=1030 data-nosnippet>1030</a>
+<a href=#1031 id=1031 data-nosnippet>1031</a>    <span class="kw">struct </span>TempDir(PathBuf);
+<a href=#1032 id=1032 data-nosnippet>1032</a>
+<a href=#1033 id=1033 data-nosnippet>1033</a>    <span class="kw">impl </span>TempDir {
+<a href=#1034 id=1034 data-nosnippet>1034</a>        <span class="kw">fn </span>new(tag: <span class="kw-2">&amp;</span>str) -&gt; <span class="self">Self </span>{
+<a href=#1035 id=1035 data-nosnippet>1035</a>            <span class="kw">let </span>dir = std::env::temp_dir().join(<span class="macro">format!</span>(
+<a href=#1036 id=1036 data-nosnippet>1036</a>                <span class="string">"palisade-agent-config-{tag}-{}"</span>,
+<a href=#1037 id=1037 data-nosnippet>1037</a>                std::process::id()
+<a href=#1038 id=1038 data-nosnippet>1038</a>            ));
+<a href=#1039 id=1039 data-nosnippet>1039</a>            std::fs::create_dir_all(<span class="kw-2">&amp;</span>dir).unwrap();
+<a href=#1040 id=1040 data-nosnippet>1040</a>            <span class="self">Self</span>(dir)
+<a href=#1041 id=1041 data-nosnippet>1041</a>        }
+<a href=#1042 id=1042 data-nosnippet>1042</a>    }
+<a href=#1043 id=1043 data-nosnippet>1043</a>
+<a href=#1044 id=1044 data-nosnippet>1044</a>    <span class="kw">impl </span>Drop <span class="kw">for </span>TempDir {
+<a href=#1045 id=1045 data-nosnippet>1045</a>        <span class="kw">fn </span>drop(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
+<a href=#1046 id=1046 data-nosnippet>1046</a>            <span class="kw">let _ </span>= std::fs::remove_dir_all(<span class="kw-2">&amp;</span><span class="self">self</span>.<span class="number">0</span>);
+<a href=#1047 id=1047 data-nosnippet>1047</a>        }
+<a href=#1048 id=1048 data-nosnippet>1048</a>    }
+<a href=#1049 id=1049 data-nosnippet>1049</a>
+<a href=#1050 id=1050 data-nosnippet>1050</a>    <span class="attr">#[test]
+<a href=#1051 id=1051 data-nosnippet>1051</a>    </span><span class="kw">fn </span>load_reads_an_explicit_file() {
+<a href=#1052 id=1052 data-nosnippet>1052</a>        <span class="kw">let </span>dir = TempDir::new(<span class="string">"explicit"</span>);
+<a href=#1053 id=1053 data-nosnippet>1053</a>        <span class="kw">let </span>path = dir.<span class="number">0</span>.join(<span class="string">"agent.toml"</span>);
+<a href=#1054 id=1054 data-nosnippet>1054</a>        std::fs::write(<span class="kw-2">&amp;</span>path, <span class="string">"fail_mode = \"fail_closed\"\n"</span>).unwrap();
+<a href=#1055 id=1055 data-nosnippet>1055</a>        <span class="kw">let </span>loaded = load(<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>path)).unwrap();
+<a href=#1056 id=1056 data-nosnippet>1056</a>        <span class="macro">assert_eq!</span>(loaded.source.as_deref(), <span class="prelude-val">Some</span>(path.as_path()));
+<a href=#1057 id=1057 data-nosnippet>1057</a>        <span class="macro">assert_eq!</span>(loaded.config.fail_mode, FailMode::FailClosed);
+<a href=#1058 id=1058 data-nosnippet>1058</a>    }
+<a href=#1059 id=1059 data-nosnippet>1059</a>
+<a href=#1060 id=1060 data-nosnippet>1060</a>    <span class="attr">#[test]
+<a href=#1061 id=1061 data-nosnippet>1061</a>    </span><span class="kw">fn </span>explicit_file_must_exist() {
+<a href=#1062 id=1062 data-nosnippet>1062</a>        <span class="kw">let </span>dir = TempDir::new(<span class="string">"missing"</span>);
+<a href=#1063 id=1063 data-nosnippet>1063</a>        <span class="kw">let </span>path = dir.<span class="number">0</span>.join(<span class="string">"absent.toml"</span>);
+<a href=#1064 id=1064 data-nosnippet>1064</a>        <span class="kw">let </span>err = load(<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>path)).unwrap_err();
+<a href=#1065 id=1065 data-nosnippet>1065</a>        <span class="macro">assert_eq!</span>(err.path(), <span class="prelude-val">Some</span>(path.as_path()));
+<a href=#1066 id=1066 data-nosnippet>1066</a>        <span class="macro">assert!</span>(
+<a href=#1067 id=1067 data-nosnippet>1067</a>            <span class="macro">matches!</span>(err.kind(), ConfigErrorKind::Io(e) <span class="kw">if </span>e.kind() == io::ErrorKind::NotFound)
+<a href=#1068 id=1068 data-nosnippet>1068</a>        );
+<a href=#1069 id=1069 data-nosnippet>1069</a>    }
+<a href=#1070 id=1070 data-nosnippet>1070</a>
+<a href=#1071 id=1071 data-nosnippet>1071</a>    <span class="attr">#[test]
+<a href=#1072 id=1072 data-nosnippet>1072</a>    </span><span class="kw">fn </span>invalid_file_is_an_error_not_defaults() {
+<a href=#1073 id=1073 data-nosnippet>1073</a>        <span class="kw">let </span>dir = TempDir::new(<span class="string">"invalid"</span>);
+<a href=#1074 id=1074 data-nosnippet>1074</a>        <span class="kw">let </span>path = dir.<span class="number">0</span>.join(<span class="string">"agent.toml"</span>);
+<a href=#1075 id=1075 data-nosnippet>1075</a>        std::fs::write(<span class="kw-2">&amp;</span>path, <span class="string">"fail_mode = \"sometimes\"\n"</span>).unwrap();
+<a href=#1076 id=1076 data-nosnippet>1076</a>        <span class="kw">let </span>err = load(<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>path)).unwrap_err();
+<a href=#1077 id=1077 data-nosnippet>1077</a>        <span class="macro">assert!</span>(err.to_string().starts_with(<span class="kw-2">&amp;</span>path.display().to_string()));
+<a href=#1078 id=1078 data-nosnippet>1078</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(err.kind(), ConfigErrorKind::Parse(<span class="kw">_</span>)));
+<a href=#1079 id=1079 data-nosnippet>1079</a>    }
+<a href=#1080 id=1080 data-nosnippet>1080</a>
+<a href=#1081 id=1081 data-nosnippet>1081</a>    <span class="attr">#[test]
+<a href=#1082 id=1082 data-nosnippet>1082</a>    </span><span class="kw">fn </span>oversized_and_non_utf8_files_are_rejected() {
+<a href=#1083 id=1083 data-nosnippet>1083</a>        <span class="kw">let </span>dir = TempDir::new(<span class="string">"limits"</span>);
+<a href=#1084 id=1084 data-nosnippet>1084</a>        <span class="kw">let </span>big = dir.<span class="number">0</span>.join(<span class="string">"big.toml"</span>);
+<a href=#1085 id=1085 data-nosnippet>1085</a>        <span class="kw">let </span>limit = usize::try_from(MAX_CONFIG_BYTES).unwrap();
+<a href=#1086 id=1086 data-nosnippet>1086</a>        std::fs::write(<span class="kw-2">&amp;</span>big, <span class="string">"#"</span>.repeat(limit + <span class="number">1</span>)).unwrap();
 <a href=#1087 id=1087 data-nosnippet>1087</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
-<a href=#1088 id=1088 data-nosnippet>1088</a>            load(<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>binary)).unwrap_err().kind(),
-<a href=#1089 id=1089 data-nosnippet>1089</a>            ConfigErrorKind::NotUtf8
+<a href=#1088 id=1088 data-nosnippet>1088</a>            load(<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>big)).unwrap_err().kind(),
+<a href=#1089 id=1089 data-nosnippet>1089</a>            ConfigErrorKind::TooLarge { .. }
 <a href=#1090 id=1090 data-nosnippet>1090</a>        ));
-<a href=#1091 id=1091 data-nosnippet>1091</a>    }
-<a href=#1092 id=1092 data-nosnippet>1092</a>
-<a href=#1093 id=1093 data-nosnippet>1093</a>    <span class="attr">#[cfg(not(windows))]
-<a href=#1094 id=1094 data-nosnippet>1094</a>    #[test]
-<a href=#1095 id=1095 data-nosnippet>1095</a>    </span><span class="kw">fn </span>no_default_path_off_windows() {
-<a href=#1096 id=1096 data-nosnippet>1096</a>        <span class="macro">assert_eq!</span>(default_path().unwrap(), <span class="prelude-val">None</span>);
-<a href=#1097 id=1097 data-nosnippet>1097</a>        <span class="macro">assert_eq!</span>(log_dir().unwrap(), <span class="prelude-val">None</span>);
-<a href=#1098 id=1098 data-nosnippet>1098</a>        <span class="macro">assert_eq!</span>(overrides_path().unwrap(), <span class="prelude-val">None</span>);
-<a href=#1099 id=1099 data-nosnippet>1099</a>        <span class="macro">assert_eq!</span>(load(<span class="prelude-val">None</span>).unwrap(), defaults());
+<a href=#1091 id=1091 data-nosnippet>1091</a>        <span class="kw">let </span>exact = dir.<span class="number">0</span>.join(<span class="string">"exact.toml"</span>);
+<a href=#1092 id=1092 data-nosnippet>1092</a>        std::fs::write(<span class="kw-2">&amp;</span>exact, <span class="string">"#"</span>.repeat(limit)).unwrap();
+<a href=#1093 id=1093 data-nosnippet>1093</a>        <span class="macro">assert!</span>(load(<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>exact)).is_ok());
+<a href=#1094 id=1094 data-nosnippet>1094</a>        <span class="kw">let </span>binary = dir.<span class="number">0</span>.join(<span class="string">"binary.toml"</span>);
+<a href=#1095 id=1095 data-nosnippet>1095</a>        std::fs::write(<span class="kw-2">&amp;</span>binary, [<span class="number">0xff</span>, <span class="number">0xfe</span>, <span class="number">0x00</span>]).unwrap();
+<a href=#1096 id=1096 data-nosnippet>1096</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(
+<a href=#1097 id=1097 data-nosnippet>1097</a>            load(<span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>binary)).unwrap_err().kind(),
+<a href=#1098 id=1098 data-nosnippet>1098</a>            ConfigErrorKind::NotUtf8
+<a href=#1099 id=1099 data-nosnippet>1099</a>        ));
 <a href=#1100 id=1100 data-nosnippet>1100</a>    }
 <a href=#1101 id=1101 data-nosnippet>1101</a>
-<a href=#1102 id=1102 data-nosnippet>1102</a>    <span class="attr">#[test]
-<a href=#1103 id=1103 data-nosnippet>1103</a>    </span><span class="kw">fn </span>install_path_requires_an_absolute_program_data() {
-<a href=#1104 id=1104 data-nosnippet>1104</a>        <span class="kw">for </span>bad <span class="kw">in </span>[<span class="prelude-val">None</span>, <span class="prelude-val">Some</span>(<span class="string">""</span>), <span class="prelude-val">Some</span>(<span class="string">"ProgramData"</span>), <span class="prelude-val">Some</span>(<span class="string">"./ProgramData"</span>)] {
-<a href=#1105 id=1105 data-nosnippet>1105</a>            <span class="kw">let </span>err = install_path(bad.map(OsStr::new)).unwrap_err();
-<a href=#1106 id=1106 data-nosnippet>1106</a>            <span class="macro">assert!</span>(
-<a href=#1107 id=1107 data-nosnippet>1107</a>                <span class="macro">matches!</span>(err.kind(), ConfigErrorKind::NoInstallDir(<span class="kw">_</span>)),
-<a href=#1108 id=1108 data-nosnippet>1108</a>                <span class="string">"{bad:?} gave {err}"
-<a href=#1109 id=1109 data-nosnippet>1109</a>            </span>);
-<a href=#1110 id=1110 data-nosnippet>1110</a>        }
-<a href=#1111 id=1111 data-nosnippet>1111</a>        <span class="comment">// Drive-relative and root-relative paths are not absolute on Windows.
-<a href=#1112 id=1112 data-nosnippet>1112</a>        </span><span class="attr">#[cfg(windows)]
-<a href=#1113 id=1113 data-nosnippet>1113</a>        </span><span class="kw">for </span>bad <span class="kw">in </span>[<span class="string">"\\ProgramData"</span>, <span class="string">"C:ProgramData"</span>] {
-<a href=#1114 id=1114 data-nosnippet>1114</a>            <span class="macro">assert!</span>(install_path(<span class="prelude-val">Some</span>(OsStr::new(bad))).is_err(), <span class="string">"{bad}"</span>);
-<a href=#1115 id=1115 data-nosnippet>1115</a>        }
-<a href=#1116 id=1116 data-nosnippet>1116</a>        <span class="kw">let </span>base = std::env::temp_dir();
-<a href=#1117 id=1117 data-nosnippet>1117</a>        <span class="macro">assert!</span>(base.is_absolute());
-<a href=#1118 id=1118 data-nosnippet>1118</a>        <span class="macro">assert_eq!</span>(
-<a href=#1119 id=1119 data-nosnippet>1119</a>            install_path(<span class="prelude-val">Some</span>(base.as_os_str())).unwrap(),
-<a href=#1120 id=1120 data-nosnippet>1120</a>            base.join(<span class="string">"Palisade"</span>).join(<span class="string">"agent.toml"</span>)
-<a href=#1121 id=1121 data-nosnippet>1121</a>        );
-<a href=#1122 id=1122 data-nosnippet>1122</a>    }
-<a href=#1123 id=1123 data-nosnippet>1123</a>}
+<a href=#1102 id=1102 data-nosnippet>1102</a>    <span class="attr">#[cfg(not(windows))]
+<a href=#1103 id=1103 data-nosnippet>1103</a>    #[test]
+<a href=#1104 id=1104 data-nosnippet>1104</a>    </span><span class="kw">fn </span>no_default_path_off_windows() {
+<a href=#1105 id=1105 data-nosnippet>1105</a>        <span class="macro">assert_eq!</span>(default_path().unwrap(), <span class="prelude-val">None</span>);
+<a href=#1106 id=1106 data-nosnippet>1106</a>        <span class="macro">assert_eq!</span>(log_dir().unwrap(), <span class="prelude-val">None</span>);
+<a href=#1107 id=1107 data-nosnippet>1107</a>        <span class="macro">assert_eq!</span>(overrides_path().unwrap(), <span class="prelude-val">None</span>);
+<a href=#1108 id=1108 data-nosnippet>1108</a>        <span class="macro">assert_eq!</span>(load(<span class="prelude-val">None</span>).unwrap(), defaults());
+<a href=#1109 id=1109 data-nosnippet>1109</a>    }
+<a href=#1110 id=1110 data-nosnippet>1110</a>
+<a href=#1111 id=1111 data-nosnippet>1111</a>    <span class="attr">#[test]
+<a href=#1112 id=1112 data-nosnippet>1112</a>    </span><span class="kw">fn </span>install_path_requires_an_absolute_program_data() {
+<a href=#1113 id=1113 data-nosnippet>1113</a>        <span class="kw">for </span>bad <span class="kw">in </span>[<span class="prelude-val">None</span>, <span class="prelude-val">Some</span>(<span class="string">""</span>), <span class="prelude-val">Some</span>(<span class="string">"ProgramData"</span>), <span class="prelude-val">Some</span>(<span class="string">"./ProgramData"</span>)] {
+<a href=#1114 id=1114 data-nosnippet>1114</a>            <span class="kw">let </span>err = install_path(bad.map(OsStr::new)).unwrap_err();
+<a href=#1115 id=1115 data-nosnippet>1115</a>            <span class="macro">assert!</span>(
+<a href=#1116 id=1116 data-nosnippet>1116</a>                <span class="macro">matches!</span>(err.kind(), ConfigErrorKind::NoInstallDir(<span class="kw">_</span>)),
+<a href=#1117 id=1117 data-nosnippet>1117</a>                <span class="string">"{bad:?} gave {err}"
+<a href=#1118 id=1118 data-nosnippet>1118</a>            </span>);
+<a href=#1119 id=1119 data-nosnippet>1119</a>        }
+<a href=#1120 id=1120 data-nosnippet>1120</a>        <span class="comment">// Drive-relative and root-relative paths are not absolute on Windows.
+<a href=#1121 id=1121 data-nosnippet>1121</a>        </span><span class="attr">#[cfg(windows)]
+<a href=#1122 id=1122 data-nosnippet>1122</a>        </span><span class="kw">for </span>bad <span class="kw">in </span>[<span class="string">"\\ProgramData"</span>, <span class="string">"C:ProgramData"</span>] {
+<a href=#1123 id=1123 data-nosnippet>1123</a>            <span class="macro">assert!</span>(install_path(<span class="prelude-val">Some</span>(OsStr::new(bad))).is_err(), <span class="string">"{bad}"</span>);
+<a href=#1124 id=1124 data-nosnippet>1124</a>        }
+<a href=#1125 id=1125 data-nosnippet>1125</a>        <span class="kw">let </span>base = std::env::temp_dir();
+<a href=#1126 id=1126 data-nosnippet>1126</a>        <span class="macro">assert!</span>(base.is_absolute());
+<a href=#1127 id=1127 data-nosnippet>1127</a>        <span class="macro">assert_eq!</span>(
+<a href=#1128 id=1128 data-nosnippet>1128</a>            install_path(<span class="prelude-val">Some</span>(base.as_os_str())).unwrap(),
+<a href=#1129 id=1129 data-nosnippet>1129</a>            base.join(<span class="string">"Palisade"</span>).join(<span class="string">"agent.toml"</span>)
+<a href=#1130 id=1130 data-nosnippet>1130</a>        );
+<a href=#1131 id=1131 data-nosnippet>1131</a>    }
+<a href=#1132 id=1132 data-nosnippet>1132</a>}
 </code></pre></div></section></main></body></html>

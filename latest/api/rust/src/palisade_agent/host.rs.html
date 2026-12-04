@@ -474,7 +474,7 @@
 <a href=#474 id=474 data-nosnippet>474</a>    .with_server_time(server_time_rx)
 <a href=#475 id=475 data-nosnippet>475</a>    .with_time_sync(Arc::new(<span class="kw">crate</span>::platform::OsTimeSync));
 <a href=#476 id=476 data-nosnippet>476</a>    <span class="attr">#[cfg(windows)]
-<a href=#477 id=477 data-nosnippet>477</a>    </span><span class="kw">let </span>events = events.with_native_channels(monitor_os, loaded.config.eventlog);
+<a href=#477 id=477 data-nosnippet>477</a>    </span><span class="kw">let </span>events = events.with_native_channels(monitor_os, config.subscribe());
 <a href=#478 id=478 data-nosnippet>478</a>    <span class="kw">let </span>events = Arc::new(events);
 <a href=#479 id=479 data-nosnippet>479</a>    <span class="comment">// Not enrolled until #62: the first-install policy, and every bundle
 <a href=#480 id=480 data-nosnippet>480</a>    // refused. Enrolment supplies the target, store and record key.
