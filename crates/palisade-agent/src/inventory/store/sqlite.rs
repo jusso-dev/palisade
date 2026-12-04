@@ -70,6 +70,97 @@ const MIGRATE_V1_TO_V2: &str = "
 pub(super) const SCHEMA_VERSION: u32 = 2;
 const APPLICATION_ID: u32 = 0x5049_4e56;
 
+/// Locate the current inventory or an earlier installation's root-level store.
+/// A failure to inspect the current store must remain visible to diagnostics.
+pub(crate) fn diagnostic_path(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    for path in [
+        dir.join("inventory/inventory.sqlite3"),
+        dir.join("inventory.sqlite3"),
+    ] {
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => return Ok(Some(path)),
+            Ok(_) => return Err(std::io::Error::other("inventory store is not a file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+/// Committed inventory counts. Contains no per-file or per-volume identifiers.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct InventoryStats {
+    /// Total inventory rows, including retained tombstones.
+    pub entries: u64,
+    /// Entries observed as present.
+    pub present: u64,
+    /// Retained deletion records.
+    pub deleted: u64,
+    /// Entries the scanner could not read.
+    pub unreadable: u64,
+    /// Entries whose inspection was deferred.
+    pub deferred: u64,
+    /// Volumes with a saved change-journal cursor.
+    pub journal_cursors: u64,
+    /// Volumes with a saved scan checkpoint.
+    pub scans_in_progress: u64,
+}
+
+/// Read committed counts from the installed inventory, including a live store's WAL.
+/// Returns `None` when neither supported database location exists.
+///
+/// # Errors
+///
+/// Returns an error for an inaccessible, unrecognised or unreadable inventory.
+pub fn diagnostic_stats(dir: &Path) -> std::io::Result<Option<InventoryStats>> {
+    let Some(path) = diagnostic_path(dir)? else {
+        return Ok(None);
+    };
+    stats_at(&path).map(Some)
+}
+
+pub(crate) fn stats_at(path: &Path) -> std::io::Result<InventoryStats> {
+    let sqlite_error = |_| std::io::Error::other("cannot read inventory database");
+    let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(sqlite_error)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF")
+        .map_err(sqlite_error)?;
+    let tx = db.transaction().map_err(sqlite_error)?;
+    let app: u32 = tx
+        .query_row("PRAGMA application_id", [], |r| r.get(0))
+        .map_err(sqlite_error)?;
+    let version: u32 = tx
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(sqlite_error)?;
+    if app != APPLICATION_ID || !matches!(version, 1 | SCHEMA_VERSION) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsupported inventory database",
+        ));
+    }
+    tx.query_row(
+        "SELECT count(*), count(*) FILTER (WHERE state=0), count(*) FILTER (WHERE state=1),
+                count(*) FILTER (WHERE state=2), count(*) FILTER (WHERE state=3),
+                (SELECT count(cursor) FROM positions), (SELECT count(checkpoint) FROM positions)
+         FROM files",
+        [],
+        |r| {
+            // SQLite COUNT is a nonnegative signed 64-bit integer.
+            let count = |column: usize| r.get::<_, i64>(column).map(i64::cast_unsigned);
+            Ok(InventoryStats {
+                entries: count(0)?,
+                present: count(1)?,
+                deleted: count(2)?,
+                unreadable: count(3)?,
+                deferred: count(4)?,
+                journal_cursors: count(5)?,
+                scans_in_progress: count(6)?,
+            })
+        },
+    )
+    .map_err(sqlite_error)
+}
+
 fn err(e: impl std::fmt::Display) -> StoreError {
     StoreError(format!("inventory database: {e}"))
 }
