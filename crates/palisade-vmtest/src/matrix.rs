@@ -510,14 +510,15 @@ impl MatrixReport {
     /// Count of cells that failed (including unexpected allows).
     #[must_use]
     pub fn failed(&self) -> usize {
+        self.unexpected_allows() + self.other_failures()
+    }
+
+    /// Count of failed cells outside the separately reported unexpected allows.
+    #[must_use]
+    pub fn other_failures(&self) -> usize {
         self.cells
             .iter()
-            .filter(|c| {
-                matches!(
-                    c.status,
-                    MatrixCellStatus::Fail | MatrixCellStatus::UnexpectedAllow
-                )
-            })
+            .filter(|c| c.status == MatrixCellStatus::Fail)
             .count()
     }
 
