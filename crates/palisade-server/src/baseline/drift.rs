@@ -510,7 +510,7 @@ pub(crate) fn entry_exec_mismatches(
     approved: bool,
     o: &Options,
 ) -> Vec<ExecMismatch> {
-    if !entry_matches_filters(e, &o.filters) {
+    if (o.filters.executed_only && !executed) || !entry_matches_filters(e, &o.filters) {
         return Vec::new();
     }
     let mut out = Vec::new();

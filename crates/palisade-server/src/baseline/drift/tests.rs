@@ -1231,6 +1231,31 @@ fn exec_mismatch_detects_unapproved_executions_and_blocked_approvals() {
 }
 
 #[test]
+fn executed_only_filters_blocked_approvals_by_observed_execution() {
+    let mut blocked = file(1, r"C:\Tools\blocked.exe", FileKind::Exe);
+    blocked.blocked = true;
+    let mut both = file(2, r"C:\Tools\both.exe", FileKind::Exe);
+    both.blocked = true;
+    both.executed = true;
+    let inventory = inv(1, vec![blocked, both]);
+    let reference = entries(&inventory.files);
+    let options = Options {
+        filters: Filters {
+            executed_only: true,
+            ..Filters::default()
+        },
+        ..Options::default()
+    };
+    let result = run(&reference, &inventory, &options);
+    assert_eq!(result.exec_mismatch.len(), 1);
+    assert_eq!(
+        result.exec_mismatch[0].kind,
+        ExecMismatchKind::ApprovedButBlocked
+    );
+    assert_eq!(result.exec_mismatch[0].entry.sha256, sha(2));
+}
+
+#[test]
 fn incremental_drift_cache_matches_full_recomputation_across_all_modes() {
     let reference = entries(&base());
     let filter = Filter::default();
