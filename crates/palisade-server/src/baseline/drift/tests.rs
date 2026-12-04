@@ -754,6 +754,9 @@ fn views_by_file_and_application_and_csv() {
     // Commas are quoted; nothing starts with a formula character.
     assert!(text.contains(r#""c:\t\=cmd,\x.exe""#));
     assert_eq!(csv_field("=1+1"), "'=1+1");
+    assert_eq!(csv_field("  =1+1"), "'  =1+1");
+    assert_eq!(csv_field("\tvalue"), "'\tvalue");
+    assert_eq!(csv_field("\nvalue"), "\"'\nvalue\"");
     assert_eq!(csv_field("a\"b"), "\"a\"\"b\"");
     assert_eq!(csv_field("plain"), "plain");
 }

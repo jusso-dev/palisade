@@ -215,6 +215,52 @@ async fn production_scheduled_drift_uses_one_committed_group_snapshot_per_due_ru
     assert_eq!(first["devices"][1]["missing_unknown"], true);
     assert_eq!(first["partial"], true);
     assert_eq!(first["alerts"][0]["value"], 1);
+    let export = async |view: &str, token: Option<&str>| {
+        let request = http_req("GET", &format!("{latest}?view={view}"), token, None);
+        send(tls.clone(), admin, &request).await.unwrap()
+    };
+    let read_token = Some(reader.token.expose().as_str());
+    assert_eq!(export("device", read_token).await.json(), first);
+    assert_eq!(export("xls", read_token).await.status, 400);
+    let wrong_scope = issue(
+        &stack,
+        tenant,
+        vec![format!("baseline:group_read:{foreign_group}")],
+    );
+    for (view, mime) in [
+        ("csv", "text/csv; charset=utf-8"),
+        ("pdf", "application/pdf"),
+    ] {
+        let reply = export(view, read_token).await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header("content-type").as_deref(), Some(mime));
+        assert_eq!(
+            reply.header("content-disposition").unwrap(),
+            format!("attachment; filename=\"baseline-drift.{view}\"")
+        );
+        assert_eq!(
+            reply.header("cache-control").as_deref(),
+            Some("private, no-store")
+        );
+        if view == "csv" {
+            assert!(reply.body.starts_with("device,device_name,change,"));
+            assert_eq!(reply.body.lines().count(), 2);
+            assert!(reply.body.contains(&device.0.to_string()));
+            assert!(reply.body.contains(&"11".repeat(32)));
+        } else {
+            assert!(reply.body.starts_with("%PDF-"));
+            assert!(reply.body.trim_end().ends_with("%%EOF"));
+        }
+        assert_eq!(export(view, None).await.status, 401);
+        assert_eq!(
+            export(view, Some(wrong_scope.token.expose())).await.status,
+            403
+        );
+        assert_eq!(
+            export(view, Some(outsider.token.expose())).await.status,
+            404
+        );
+    }
     assert_eq!(
         send(
             tls.clone(),

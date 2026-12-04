@@ -1331,7 +1331,8 @@ pub fn by_application(run: &Run, apps: &[Application]) -> Vec<AppDrift> {
 
 fn csv_field(s: &str) -> String {
     // A leading formula character is neutralised for spreadsheets.
-    let s = if s.starts_with(['=', '+', '-', '@']) {
+    let s = if s.starts_with(['\t', '\r', '\n']) || s.trim_start().starts_with(['=', '+', '-', '@'])
+    {
         format!("'{s}")
     } else {
         s.to_owned()

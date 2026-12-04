@@ -1429,8 +1429,11 @@ optional per-device or total thresholds. This example runs daily and records an 
 
 GET the assignment to read its `scheduled_report` definition. GET
 `/api/v1/groups/{group}/baseline/scheduled/latest` with the same read scope for the latest run
-(404 until the first commit). The run covers the group's unrevoked devices, using their last
-committed inventory generation. Devices still awaiting a complete upload have partial results.
+(404 until the first commit). The default response and `?view=device` return the stored run as
+JSON. Use `?view=csv` to download one row per device finding, or `?view=pdf` to download
+the report with device coverage, findings and threshold alerts. The run covers the group's
+unrevoked devices, using their last committed inventory generation. Devices still awaiting a
+complete upload have partial results.
 Threshold crossings appear in the run and server log. Repeating the PUT preserves the report
 and its cadence. Changing its baseline, cadence or thresholds starts a fresh report. Omit
 `schedule` and `thresholds` on PUT, or DELETE the assignment, to stop scheduling. The database
