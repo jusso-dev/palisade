@@ -15,7 +15,7 @@ use tokio_stream::StreamExt;
 use super::{DeviceStore, EnrolService, PgEnrolStore, readiness::authorized_tenant};
 use crate::{
     analytics::{
-        MeterTarget, file_name_matcher, meter_for_files,
+        MeterTarget, meter_for_files,
         routes::{MeterFormat, pseudonymise_meter},
     },
     apps::{
@@ -138,12 +138,7 @@ async fn journal_evidence(
     .fetch(tx.conn());
     let mut evidence = Evidence::default();
     let mut files = BTreeSet::new();
-    let path_match = match &req.target {
-        MeterTarget::FileName { name, directory } => {
-            Some(file_name_matcher(name, directory.as_deref()))
-        }
-        _ => None,
-    };
+    let path_match = req.target.path_matcher();
     while let Some((device, raw)) = rows.try_next().await.map_err(unavailable)? {
         charge(budget, raw.len())?;
         let event = Event::from_json(&raw).map_err(|_| unavailable("invalid stored event"))?;
@@ -173,11 +168,7 @@ async fn journal_evidence(
                 continue;
             }
             if let Some(matches) = &path_match {
-                let path = event
-                    .file
-                    .as_ref()
-                    .and_then(|file| file.path_normalised.as_ref().or(file.path.as_ref()));
-                if !path.is_some_and(|path| matches(path.as_str())) {
+                if !execution.path.as_deref().is_some_and(matches) {
                     continue;
                 }
                 files.insert(execution.sha256);

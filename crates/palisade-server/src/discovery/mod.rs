@@ -486,6 +486,7 @@ pub fn merge<'a>(
                 user: it.user.clone(),
                 blocked: matches!(it.action, Action::Audited | Action::Blocked),
                 prevented: it.action == Action::Blocked,
+                path: it.path.clone(),
                 aggregate: None,
             });
         }

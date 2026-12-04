@@ -741,6 +741,7 @@ async fn incremental_drift_cache_matches_inventory_batch_recomputation() {
             user: None,
             blocked: false,
             prevented: false,
+            path: None,
             aggregate: None,
         });
     let snap_after = inv_store.snapshot(tenant, device).unwrap();

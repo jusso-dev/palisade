@@ -449,6 +449,7 @@ fn device_inventory_merges_observations_and_events() {
         user: None,
         blocked: false,
         prevented: false,
+        path: None,
         aggregate: None,
     });
     ev.executions.push(Execution {
@@ -460,6 +461,7 @@ fn device_inventory_merges_observations_and_events() {
         user: None,
         blocked: false,
         prevented: false,
+        path: None,
         aggregate: None,
     });
     ev.files.insert(
@@ -564,6 +566,7 @@ fn an_enforced_block_is_not_an_execution() {
         user: None,
         blocked,
         prevented,
+        path: None,
         aggregate: None,
     };
     for n in 1..=3 {

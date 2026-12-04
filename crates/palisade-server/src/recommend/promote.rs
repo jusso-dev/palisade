@@ -496,6 +496,7 @@ mod tests {
                 user: Some("S-1-5-21-1-1".to_owned()),
                 blocked: false,
                 prevented: false,
+                path: None,
                 aggregate: None,
             });
         }

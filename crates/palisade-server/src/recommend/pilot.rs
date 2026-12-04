@@ -173,6 +173,7 @@ fn observed_windows_process_start_coverage() {
             user: None,
             blocked: false,
             prevented: false,
+            path: None,
             aggregate: None,
         });
         ev.add_sighting(
@@ -333,6 +334,7 @@ fn synthetic_pilot_achieves_coverage_and_signed_publisher_product_targets() {
             user: Some(format!("S-1-5-21-1-{dev}")),
             blocked: false,
             prevented: false,
+            path: None,
             aggregate: None,
         });
     };

@@ -964,6 +964,9 @@ The JSON report counts executions from enrolled `/v1/events` uploads by UTC day,
 device, group and tenant-salted user pseudonym. Only events recorded for the
 requested group on its current unrevoked devices contribute. An exact upload
 retry counts once. A Summary contributes its count on its last observed day.
+Location totals use the path carried by the decision envelope. FirstSeen counters
+and audit repeats can group identical hashes from multiple paths under one exemplar.
+Older Summary producers could also merge different normalised paths sharing a raw path.
 `boundary_occurrences` counts occurrences in aggregates overlapping a window
 edge, including aggregates whose last observation falls outside the window.
 The launch total includes the aggregate only if its last observation is inside.
@@ -1144,8 +1147,10 @@ by the caller:
   the published policy and surviving copies. Inventory evidence records no executions.
   These live alerts use the development ingest path and process-local history.
 - **Software meters** by hash, publisher and product, application, or file name (optionally under
-  a directory). Reports include executions by day, user, device and enrolled group, unique
-  users and peak daily users. The JSON field `peak_concurrent_users` counts distinct SIDs
+  a directory). File name meters count launches at each decision's normalised path (or its
+  reported path when no normalised path was recorded). Pathless launches still count in
+  matching hash, product and application meters. Reports include executions by day, user, device
+  and enrolled group, unique users and peak daily users. The JSON field `peak_concurrent_users` counts distinct SIDs
   whose observed process lifetimes overlap inside `[from, until)`. Each SID counts once
   across processes and devices. The meter pairs synchronised `process.created` and
   `process.exited` events by tenant, device and process instance (PID plus creation time).

@@ -346,6 +346,9 @@ pub struct Execution {
     pub at: Timestamp,
     /// The file that ran or loaded.
     pub sha256: Sha256Hex,
+    /// Path reported for this decision, preferring the normalised path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// `true` for a module load into `host`, `false` for a process start.
     pub load: bool,
     /// For a load, the process image it loaded into; for a start, the
@@ -406,6 +409,11 @@ impl Execution {
                 device: e.host.id,
                 at: e.ts,
                 sha256,
+                path: file
+                    .path_normalised
+                    .as_ref()
+                    .or(file.path.as_ref())
+                    .map(|path| path.as_str().to_owned()),
                 load,
                 host,
                 user: e
