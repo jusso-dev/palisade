@@ -761,7 +761,7 @@ fn hypervisor_backends_enforce_network_isolation_no_shared_folders_and_missing_t
     assert!(ps.contains("-Differencing"));
     assert!(ps.contains("Set-VMFirmware"));
 
-    // Virtualization backend: ARM64-only, no virtio-fs shared folders, actionable install hint.
+    // Virtualization backend: ARM64-only, no virtio-fs shared folders, per-VM socket path.
     let vz = VirtualizationBackend::with_config(VirtualizationConfig {
         helper_bin: "definitely-missing-vfkit".to_owned(),
         ..VirtualizationConfig::default()
@@ -770,10 +770,117 @@ fn hypervisor_backends_enforce_network_isolation_no_shared_folders_and_missing_t
     let vz_joined = vz_args.join(" ");
     assert!(!vz_joined.contains("virtio-fs"));
     assert!(vz_joined.contains("unixSocketPath"));
+    assert!(
+        !vz_joined.contains("/tmp/palisade-vm-isolated.sock"),
+        "socket path must be per-VM, not hardcoded in /tmp: {vz_joined}"
+    );
+    assert!(vz_joined.contains("iso-check-net.sock"));
+    let spec2 = VmSpec::isolated(
+        "iso-check-2",
+        "win11-24h2",
+        VmArch::Arm64,
+        dir.join("base.qcow2"),
+        dir.clone(),
+    );
+    let vz_args2 = vz.build_launch_args(&spec2, &dir.join("clone2.img"), &dir.join("efi2.nvram"));
+    assert_ne!(vz_args, vz_args2);
     let vz_x64_err = vz.check_prerequisites(VmArch::X64).unwrap_err();
     assert!(matches!(vz_x64_err, VmError::InvalidInput(_)));
     let vz_missing = vz.check_prerequisites(VmArch::Arm64).unwrap_err();
     assert!(matches!(vz_missing, VmError::ToolMissing { .. }));
+
+    // QEMU unattended provisioning attaches ISO and seed media read-only with egress blocked.
+    let seed_dir = dir.join("unattend-seed");
+    fs::create_dir_all(&seed_dir).unwrap();
+    let base_disk = dir.join("base.qcow2");
+    let eval_iso = dir.join("eval.iso");
+    let prov_req = palisade_vmtest::backend::ProvisionRequest {
+        spec: &spec,
+        base_disk: &base_disk,
+        iso_path: &eval_iso,
+        unattend_seed_dir: &seed_dir,
+        unattend_media: None,
+        base_snapshot: "clean",
+    };
+    let prov_args = qemu.build_provision_args(&prov_req, &dir.join("mon.sock"), 2222, false);
+    let prov_joined = prov_args.join(" ");
+    assert!(prov_joined.contains("eval.iso,media=cdrom,readonly=on"));
+    assert!(prov_joined.contains("fat:ro:"));
+    assert!(prov_joined.contains("restrict=on"));
+    assert!(!prov_joined.contains("virtio-9p"));
+
+    // QEMU SSH key auth + WinRM HTTPS transport argument construction.
+    let key_path = dir.join("test-id_ed25519");
+    let qemu_keyed = QemuKvmBackend::with_config(QemuConfig {
+        ssh_identity_file: Some(key_path.clone()),
+        ..QemuConfig::default()
+    });
+    let ssh_handle = palisade_vmtest::backend::VmHandle {
+        id: "vm1".to_owned(),
+        os: "win11-24h2".to_owned(),
+        arch: VmArch::X64,
+        overlay_disk: dir.join("vm1.qcow2"),
+        work_dir: dir.clone(),
+        transport_port: 2222,
+        transport: palisade_vmtest::backend::TransportKind::OpenSsh,
+        slow_emulation: false,
+    };
+    let req = palisade_vmtest::backend::ExecRequest::new(
+        "whoami",
+        Vec::new(),
+        palisade_vmtest::backend::ExecAs::PalAdmin,
+    );
+    let ssh_args = qemu_keyed.build_ssh_args(&ssh_handle, &req);
+    assert!(ssh_args.contains(&"IdentitiesOnly=yes".to_owned()));
+    assert!(ssh_args.contains(&key_path.display().to_string()));
+
+    let winrm_handle = palisade_vmtest::backend::VmHandle {
+        transport_port: 5986,
+        transport: palisade_vmtest::backend::TransportKind::WinRmHttps,
+        ..ssh_handle
+    };
+    let winrm_args = qemu_keyed.build_winrm_args(&winrm_handle, &req);
+    let winrm_joined = winrm_args.join(" ");
+    assert!(winrm_joined.contains("-UseSSL"));
+    assert!(winrm_joined.contains("-Port 5986"));
+
+    #[cfg(unix)]
+    {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let sock_path = PathBuf::from(format!("/tmp/pal-hmp-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = std::thread::spawn(move || {
+            for expected in ["savevm clean\n", "loadvm clean\n"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 128];
+                let n = stream.read(&mut buf).unwrap();
+                assert_eq!(&buf[..n], expected.as_bytes());
+                stream.write_all(b"(qemu) \n").unwrap();
+            }
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 128];
+            let _ = stream.read(&mut buf).unwrap();
+            stream
+                .write_all(b"Error: snapshot not found\n(qemu) ")
+                .unwrap();
+        });
+        assert!(
+            QemuKvmBackend::send_hmp_command(&sock_path, "savevm clean")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            QemuKvmBackend::send_hmp_command(&sock_path, "loadvm clean")
+                .unwrap()
+                .is_some()
+        );
+        assert!(QemuKvmBackend::send_hmp_command(&sock_path, "loadvm missing").is_err());
+        server.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

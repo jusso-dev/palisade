@@ -12,12 +12,16 @@
 //!   with a documented slow-mode note.
 
 use std::fs;
+#[cfg(unix)]
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
+use std::time::Duration;
 
 use crate::backend::{
-    ExecOutput, ExecRequest, NetworkMode, Screenshot, TransportKind, VmArch, VmBackend, VmHandle,
-    VmSpec, find_executable,
+    ExecOutput, ExecRequest, NetworkMode, ProvisionRequest, Screenshot, TransportKind, VmArch,
+    VmBackend, VmHandle, VmSpec, find_executable,
 };
 use crate::error::{Result, VmError};
 
@@ -37,6 +41,12 @@ pub struct QemuConfig {
     pub ssh_bin: String,
     /// Path to the OpenSSH copy binary (`scp`).
     pub scp_bin: String,
+    /// Optional SSH private key used for non-interactive `BatchMode=yes` guest auth.
+    pub ssh_identity_file: Option<PathBuf>,
+    /// PowerShell binary used for WinRM HTTPS transport (`pwsh` on Linux/macOS).
+    pub winrm_bin: String,
+    /// Base virtual disk size in GiB for unattended image provisioning.
+    pub base_disk_gib: u32,
     /// Whether to allow TCG software fallback when KVM is unavailable.
     pub allow_tcg_fallback: bool,
     /// Optional OVMF UEFI firmware code path for x64.
@@ -53,6 +63,9 @@ impl Default for QemuConfig {
             qemu_arm64: "qemu-system-aarch64".to_owned(),
             ssh_bin: "ssh".to_owned(),
             scp_bin: "scp".to_owned(),
+            ssh_identity_file: None,
+            winrm_bin: "pwsh".to_owned(),
+            base_disk_gib: 60,
             allow_tcg_fallback: true,
             ovmf_x64: PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
             aavmf_arm64: PathBuf::from("/usr/share/AAVMF/AAVMF_CODE.fd"),
@@ -195,6 +208,209 @@ impl QemuKvmBackend {
         ]);
 
         args
+    }
+
+    /// Builds QEMU launch arguments for unattended base-image provisioning (#26),
+    /// attaching the evaluation ISO and read-only unattended answer media while
+    /// preserving strict network isolation (`restrict=on`) and zero host shares.
+    #[must_use]
+    pub fn build_provision_args(
+        &self,
+        req: &ProvisionRequest<'_>,
+        monitor_socket: &Path,
+        transport_port: u16,
+        use_kvm: bool,
+    ) -> Vec<String> {
+        let mut args = self.build_launch_args(
+            req.spec,
+            req.base_disk,
+            monitor_socket,
+            transport_port,
+            use_kvm,
+        );
+        // Attach the evaluation installation ISO read-only.
+        args.extend([
+            "-drive".to_owned(),
+            format!("file={},media=cdrom,readonly=on", req.iso_path.display()),
+        ]);
+        // Attach the unattended answer media (generated ISO or FAT floppy/directory).
+        let unattend_media = req.unattend_media.unwrap_or(req.unattend_seed_dir);
+        let unattend_drive = if unattend_media.is_dir() {
+            format!(
+                "file=fat:ro:{},format=raw,readonly=on,if=none,id=unattend",
+                unattend_media.display()
+            )
+        } else {
+            format!("file={},media=cdrom,readonly=on", unattend_media.display())
+        };
+        if unattend_media.is_dir() {
+            args.extend([
+                "-drive".to_owned(),
+                unattend_drive,
+                "-device".to_owned(),
+                "usb-ehci,id=ehci".to_owned(),
+                "-device".to_owned(),
+                "usb-storage,bus=ehci.0,drive=unattend".to_owned(),
+            ]);
+        } else {
+            args.extend(["-drive".to_owned(), unattend_drive]);
+        }
+        args.extend(["-boot".to_owned(), "order=dc".to_owned()]);
+        args
+    }
+
+    fn resolved_identity_file(&self, vm: &VmHandle) -> Option<PathBuf> {
+        if let Some(ref key) = self.config.ssh_identity_file {
+            return Some(key.clone());
+        }
+        let local_key = vm.work_dir.join("id_ed25519");
+        local_key.is_file().then_some(local_key)
+    }
+
+    /// Builds OpenSSH arguments for executing `request` against `vm`, including
+    /// `-i <identity>` + `IdentitiesOnly=yes` when a key is configured (#26).
+    #[must_use]
+    pub fn build_ssh_args(&self, vm: &VmHandle, request: &ExecRequest) -> Vec<String> {
+        let mut remote_cmd = request.command.clone();
+        for arg in &request.args {
+            remote_cmd.push(' ');
+            remote_cmd.push_str(arg);
+        }
+        let user = Self::ssh_user_for(request.run_as);
+        let mut args = vec![
+            "-o".to_owned(),
+            "BatchMode=yes".to_owned(),
+            "-o".to_owned(),
+            "StrictHostKeyChecking=no".to_owned(),
+            "-o".to_owned(),
+            "UserKnownHostsFile=/dev/null".to_owned(),
+            "-o".to_owned(),
+            format!("ConnectTimeout={}", request.timeout_secs.min(60)),
+        ];
+        if let Some(key) = self.resolved_identity_file(vm) {
+            args.extend([
+                "-o".to_owned(),
+                "IdentitiesOnly=yes".to_owned(),
+                "-i".to_owned(),
+                key.display().to_string(),
+            ]);
+        }
+        args.extend([
+            "-p".to_owned(),
+            vm.transport_port.to_string(),
+            format!("{user}@127.0.0.1"),
+            remote_cmd,
+        ]);
+        args
+    }
+
+    /// Builds PowerShell WinRM-over-HTTPS arguments for `TransportKind::WinRmHttps` (#26).
+    #[must_use]
+    pub fn build_winrm_args(&self, vm: &VmHandle, request: &ExecRequest) -> Vec<String> {
+        let mut remote_cmd = request.command.clone();
+        for arg in &request.args {
+            remote_cmd.push(' ');
+            remote_cmd.push_str(arg);
+        }
+        let user = Self::ssh_user_for(request.run_as);
+        let escaped_cmd = remote_cmd.replace('\'', "''");
+        let script = format!(
+            "$opt = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck; \
+             Invoke-Command -ComputerName 127.0.0.1 -Port {} -UseSSL -UserName '{}' \
+             -SessionOption $opt -ScriptBlock {{ & cmd.exe /c '{}' }}",
+            vm.transport_port, user, escaped_cmd
+        );
+        vec![
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            script,
+        ]
+    }
+
+    fn build_scp_common_args(&self, vm: &VmHandle) -> Vec<String> {
+        let mut args = vec![
+            "-O".to_owned(),
+            "-o".to_owned(),
+            "BatchMode=yes".to_owned(),
+            "-o".to_owned(),
+            "StrictHostKeyChecking=no".to_owned(),
+            "-o".to_owned(),
+            "UserKnownHostsFile=/dev/null".to_owned(),
+        ];
+        if let Some(key) = self.resolved_identity_file(vm) {
+            args.extend([
+                "-o".to_owned(),
+                "IdentitiesOnly=yes".to_owned(),
+                "-i".to_owned(),
+                key.display().to_string(),
+            ]);
+        }
+        args.extend(["-P".to_owned(), vm.transport_port.to_string()]);
+        args
+    }
+
+    /// Sends a single command to a running QEMU HMP Unix monitor socket (#26).
+    ///
+    /// Returns `Ok(Some(reply))` when the monitor socket is live and answered,
+    /// `Ok(None)` when the socket does not exist (VM is stopped), or an error
+    /// if the live monitor reports a failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError::Backend`] on socket write failure or HMP error output.
+    #[cfg(unix)]
+    pub fn send_hmp_command(monitor_socket: &Path, command: &str) -> Result<Option<String>> {
+        use std::os::unix::net::UnixStream;
+
+        if !monitor_socket.exists() {
+            return Ok(None);
+        }
+        let Ok(mut stream) = UnixStream::connect(monitor_socket) else {
+            return Ok(None);
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        stream
+            .write_all(format!("{command}\n").as_bytes())
+            .map_err(|e| VmError::backend("qemu-kvm", "hmp", format!("write `{command}`: {e}")))?;
+        let mut buf = [0u8; 4096];
+        let mut reply = String::new();
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    reply.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if reply.contains("(qemu)") || reply.contains('\n') {
+                        break;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) => {
+                    return Err(VmError::backend(
+                        "qemu-kvm",
+                        "hmp",
+                        format!("read `{command}`: {e}"),
+                    ));
+                }
+            }
+        }
+        if reply.to_ascii_lowercase().contains("error:") {
+            return Err(VmError::backend("qemu-kvm", "hmp", reply.trim().to_owned()));
+        }
+        Ok(Some(reply))
+    }
+
+    #[cfg(not(unix))]
+    pub fn send_hmp_command(_monitor_socket: &Path, _command: &str) -> Result<Option<String>> {
+        Ok(None)
     }
 
     fn pid_file(vm: &VmHandle) -> PathBuf {
@@ -379,6 +595,10 @@ impl VmBackend for QemuKvmBackend {
     }
 
     fn snapshot(&self, vm: &VmHandle, name: &str) -> Result<()> {
+        let monitor = Self::monitor_socket(vm);
+        if Self::send_hmp_command(&monitor, &format!("savevm {name}"))?.is_some() {
+            return Ok(());
+        }
         let args = vec![
             "snapshot".to_owned(),
             "-c".to_owned(),
@@ -390,6 +610,10 @@ impl VmBackend for QemuKvmBackend {
     }
 
     fn revert(&self, vm: &VmHandle, name: &str) -> Result<()> {
+        let monitor = Self::monitor_socket(vm);
+        if Self::send_hmp_command(&monitor, &format!("loadvm {name}"))?.is_some() {
+            return Ok(());
+        }
         let args = vec![
             "snapshot".to_owned(),
             "-a".to_owned(),
@@ -401,34 +625,22 @@ impl VmBackend for QemuKvmBackend {
     }
 
     fn exec(&self, vm: &VmHandle, request: &ExecRequest) -> Result<ExecOutput> {
-        let mut remote_cmd = request.command.clone();
-        for arg in &request.args {
-            remote_cmd.push(' ');
-            remote_cmd.push_str(arg);
-        }
-        let user = Self::ssh_user_for(request.run_as);
-        let output = Command::new(&self.config.ssh_bin)
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-o",
-                &format!("ConnectTimeout={}", request.timeout_secs.min(60)),
-                "-p",
-                &vm.transport_port.to_string(),
-                &format!("{user}@127.0.0.1"),
-                &remote_cmd,
-            ])
+        let (bin, args, hint) = match vm.transport {
+            TransportKind::OpenSsh => (
+                &self.config.ssh_bin,
+                self.build_ssh_args(vm, request),
+                "Install OpenSSH client (`openssh-client`)",
+            ),
+            TransportKind::WinRmHttps => (
+                &self.config.winrm_bin,
+                self.build_winrm_args(vm, request),
+                "Install PowerShell (`pwsh`) for WinRM HTTPS guest transport",
+            ),
+        };
+        let output = Command::new(bin)
+            .args(&args)
             .output()
-            .map_err(|e| {
-                VmError::tool_missing(
-                    &self.config.ssh_bin,
-                    format!("Install OpenSSH client (`openssh-client`): {e}"),
-                )
-            })?;
+            .map_err(|e| VmError::tool_missing(bin, format!("{hint}: {e}")))?;
         Ok(ExecOutput {
             exit_code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -443,20 +655,13 @@ impl VmBackend for QemuKvmBackend {
                 host_path.display()
             )));
         }
+        let mut args = self.build_scp_common_args(vm);
+        args.extend([
+            host_path.display().to_string(),
+            format!("paladmin@127.0.0.1:{guest_path}"),
+        ]);
         let output = Command::new(&self.config.scp_bin)
-            .args([
-                "-O",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-P",
-                &vm.transport_port.to_string(),
-                &host_path.display().to_string(),
-                &format!("paladmin@127.0.0.1:{guest_path}"),
-            ])
+            .args(&args)
             .output()
             .map_err(|e| {
                 VmError::tool_missing(
@@ -479,20 +684,13 @@ impl VmBackend for QemuKvmBackend {
             fs::create_dir_all(parent)
                 .map_err(|e| VmError::io(format!("creating {}", parent.display()), e))?;
         }
+        let mut args = self.build_scp_common_args(vm);
+        args.extend([
+            format!("paladmin@127.0.0.1:{guest_path}"),
+            host_path.display().to_string(),
+        ]);
         let output = Command::new(&self.config.scp_bin)
-            .args([
-                "-O",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-P",
-                &vm.transport_port.to_string(),
-                &format!("paladmin@127.0.0.1:{guest_path}"),
-                &host_path.display().to_string(),
-            ])
+            .args(&args)
             .output()
             .map_err(|e| {
                 VmError::tool_missing(
@@ -529,6 +727,8 @@ impl VmBackend for QemuKvmBackend {
 
     fn screenshot(&self, vm: &VmHandle) -> Result<Option<Screenshot>> {
         let shot_path = vm.work_dir.join(format!("{}-failure.ppm", vm.id));
+        let monitor = Self::monitor_socket(vm);
+        let _ = Self::send_hmp_command(&monitor, &format!("screendump {}", shot_path.display()));
         if shot_path.exists() {
             let bytes = fs::read(&shot_path)
                 .map_err(|e| VmError::io(format!("reading {}", shot_path.display()), e))?;
@@ -538,6 +738,70 @@ impl VmBackend for QemuKvmBackend {
             }));
         }
         Ok(None)
+    }
+
+    fn provision_base_image(&self, req: &ProvisionRequest<'_>) -> Result<()> {
+        self.check_prerequisites(req.spec.arch)?;
+        fs::create_dir_all(&req.spec.work_dir).map_err(|e| {
+            VmError::io(
+                format!(
+                    "creating provision work dir {}",
+                    req.spec.work_dir.display()
+                ),
+                e,
+            )
+        })?;
+        if !req.base_disk.exists() {
+            let create_args = vec![
+                "create".to_owned(),
+                "-f".to_owned(),
+                "qcow2".to_owned(),
+                req.base_disk.display().to_string(),
+                format!("{}G", self.config.base_disk_gib.max(20)),
+            ];
+            self.run_qemu_img(&create_args, "provision_create_disk")?;
+        }
+        let transport_port = if req.spec.host_port == 0 {
+            allocate_loopback_port()?
+        } else {
+            req.spec.host_port
+        };
+        let monitor = req
+            .spec
+            .work_dir
+            .join(format!("{}.provision.monitor.sock", req.spec.name));
+        let pid_file = req
+            .spec
+            .work_dir
+            .join(format!("{}.provision.pid", req.spec.name));
+        let use_kvm = Self::kvm_available_for(req.spec.arch);
+        let mut args = self.build_provision_args(req, &monitor, transport_port, use_kvm);
+        args.extend(["-pidfile".to_owned(), pid_file.display().to_string()]);
+        let output = Command::new(self.qemu_binary(req.spec.arch))
+            .args(&args)
+            .output()
+            .map_err(|e| VmError::backend(self.name(), "provision_start", e.to_string()))?;
+        if !output.status.success() {
+            return Err(VmError::backend(
+                self.name(),
+                "provision_start",
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
+        }
+        let vm = VmHandle {
+            id: format!("{}.provision", req.spec.name),
+            os: req.spec.os.clone(),
+            arch: req.spec.arch,
+            overlay_disk: req.base_disk.to_path_buf(),
+            work_dir: req.spec.work_dir.clone(),
+            transport_port,
+            transport: req.spec.transport,
+            slow_emulation: !use_kvm,
+        };
+        let snap_res = self.snapshot(&vm, req.base_snapshot);
+        let _ = self.stop(&vm);
+        let _ = fs::remove_file(&monitor);
+        snap_res
     }
 }
 

@@ -638,12 +638,23 @@ impl ImageStore {
             .map_err(|e| VmError::io(format!("writing {}", unattend_path.display()), e))?;
         let autounattend_sha256 = sha256_bytes(xml.as_bytes());
 
-        // Provision the base disk and capture the `clean` snapshot.
-        let disk_path = image_dir.join("base.qcow2");
-        if !disk_path.exists() {
-            fs::write(&disk_path, b"PALISADE-VM-BASE-DISK-V1\n")
-                .map_err(|e| VmError::io(format!("initialising {}", disk_path.display()), e))?;
+        // Stage the unattended answer media directory (autounattend.xml + optional test CA).
+        let seed_dir = image_dir.join("unattend-seed");
+        fs::create_dir_all(&seed_dir)
+            .map_err(|e| VmError::io(format!("creating seed dir {}", seed_dir.display()), e))?;
+        fs::write(seed_dir.join("autounattend.xml"), &xml).map_err(|e| {
+            VmError::io(
+                format!("writing {}", seed_dir.join("autounattend.xml").display()),
+                e,
+            )
+        })?;
+        if let Some(ref ca) = config.test_ca_cert_path {
+            fs::copy(ca, seed_dir.join("palisade-test-ca.crt"))
+                .map_err(|e| VmError::io(format!("copying test CA {}", ca.display()), e))?;
         }
+
+        // Provision the base disk and capture the `clean` snapshot through the backend.
+        let disk_path = image_dir.join("base.qcow2");
         let mut spec = VmSpec::isolated(
             format!("build-{name}"),
             config.os.as_str(),
@@ -654,11 +665,15 @@ impl ImageStore {
         spec.secure_boot = !config.test_signing;
         spec.credentials_file = Some(credentials_path.clone());
 
-        let vm = backend.create(&spec)?;
-        backend.start(&vm)?;
-        backend.snapshot(&vm, "clean")?;
-        backend.stop(&vm)?;
-        backend.destroy(&vm)?;
+        let provision = crate::backend::ProvisionRequest {
+            spec: &spec,
+            base_disk: &disk_path,
+            iso_path: &config.iso_path,
+            unattend_seed_dir: &seed_dir,
+            unattend_media: None,
+            base_snapshot: "clean",
+        };
+        backend.provision_base_image(&provision)?;
 
         let disk_sha256 = sha256_file(&disk_path)?;
         let manifest = ImageManifest {

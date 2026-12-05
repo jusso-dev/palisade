@@ -17,7 +17,9 @@
 
   Every signature uses a SHA-256 file digest. With PALISADE_TSA_URLS set
   (space-separated), an RFC 3161 SHA-256 timestamp is added from the first
-  server that answers; -RequireTimestamp makes it mandatory.
+  server that answers; -RequireTimestamp makes it mandatory. Pass -Append
+  during certificate rollover to dual-sign (/as) without overwriting the
+  existing signature or its timestamp (#226).
 
   -Action verify checks the file with the OS signing tool's default
   Authenticode policy (/pa) and every signature (/all), that the signing
@@ -34,7 +36,10 @@ param(
   [string] $Path,
   # Sign: fail unless a timestamp server answers. Verify: fail unless the
   # signature is timestamped.
-  [switch] $RequireTimestamp
+  [switch] $RequireTimestamp,
+  # Sign: append a nested dual-signature (/as) for certificate rollover,
+  # preserving any existing signature and RFC 3161 timestamp.
+  [switch] $Append
 )
 
 Set-StrictMode -Version Latest
@@ -68,10 +73,14 @@ function Run([string] $Tool, [string[]] $Arguments) {
 }
 
 # Signs with the certificate whose thumbprint is given, trying each timestamp
-# server in turn.
-function SignWith([string] $Thumbprint, [bool] $TimestampRequired) {
+# server in turn. When $AppendSignature is set, passes /as to append a dual
+# signature during certificate rollover without disturbing the primary timestamp.
+function SignWith([string] $Thumbprint, [bool] $TimestampRequired, [bool] $AppendSignature) {
   $tool = SignTool
   $base = @('sign', '/fd', 'SHA256', '/sha1', $Thumbprint, '/s', 'My')
+  if ($AppendSignature) {
+    $base += '/as'
+  }
   $urls = TsaUrls
   if ($urls.Count -eq 0) {
     if ($TimestampRequired) { throw 'PALISADE_TSA_URLS is required for this signer' }
@@ -114,7 +123,7 @@ switch ($Action) {
         Export-Certificate -Cert $root -FilePath (Join-Path ([IO.Path]::GetTempPath()) 'palisade-test-root.cer') | Out-Null
         Write-Host "sign: created the throwaway test CA ($($root.Thumbprint)) and leaf ($($leaf.Thumbprint))"
       }
-      SignWith $leaf.Thumbprint $RequireTimestamp.IsPresent
+      SignWith $leaf.Thumbprint $RequireTimestamp.IsPresent $Append.IsPresent
     } else {
       if (-not $env:PALISADE_SIGN_PFX_BASE64 -or -not $env:PALISADE_SIGN_PFX_PASSWORD) {
         throw 'PALISADE_SIGN_PFX_BASE64 and PALISADE_SIGN_PFX_PASSWORD must be set'
@@ -135,7 +144,7 @@ switch ($Action) {
         $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
         $cert = @($cert | Where-Object HasPrivateKey) | Select-Object -First 1
         if (-not $cert) { throw 'the PFX has no certificate with a private key' }
-        SignWith $cert.Thumbprint $RequireTimestamp.IsPresent
+        SignWith $cert.Thumbprint $RequireTimestamp.IsPresent $Append.IsPresent
       } finally {
         if ($cert) { Remove-Item -Path "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey -ErrorAction SilentlyContinue }
         Remove-Item -Recurse -Force -Path $dir -ErrorAction SilentlyContinue

@@ -399,6 +399,48 @@ pub trait VmBackend: Send + Sync {
     fn screenshot(&self, _vm: &VmHandle) -> Result<Option<Screenshot>> {
         Ok(None)
     }
+
+    /// Provisions a base disk image from an evaluation installation ISO and
+    /// unattended answer media (`autounattend.xml` + optional test CA), then
+    /// captures the `clean` base snapshot (#26).
+    ///
+    /// The default implementation supports fast deterministic test backends
+    /// (such as [`MockVmBackend`]); real hypervisors override this to allocate
+    /// a real virtual disk and boot unattended installation media.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if disk creation, unattended boot, or snapshot capture fails.
+    fn provision_base_image(&self, req: &ProvisionRequest<'_>) -> Result<()> {
+        if !req.base_disk.exists() {
+            std::fs::write(req.base_disk, b"PALISADE-VM-BASE-DISK-V1\n").map_err(|e| {
+                crate::error::VmError::io(format!("initialising {}", req.base_disk.display()), e)
+            })?;
+        }
+        let vm = self.create(req.spec)?;
+        self.start(&vm)?;
+        self.snapshot(&vm, req.base_snapshot)?;
+        self.stop(&vm)?;
+        self.destroy(&vm)?;
+        Ok(())
+    }
+}
+
+/// Inputs required to provision a disposable base VM image (#26).
+#[derive(Debug)]
+pub struct ProvisionRequest<'a> {
+    /// Target VM specification (architecture, memory, secure boot, work dir).
+    pub spec: &'a VmSpec,
+    /// Path where the base disk image (for example `base.qcow2`) will be written.
+    pub base_disk: &'a Path,
+    /// Host path to the user-supplied OS evaluation installation ISO.
+    pub iso_path: &'a Path,
+    /// Staging directory containing `autounattend.xml` and optional test CA cert.
+    pub unattend_seed_dir: &'a Path,
+    /// Optional generated unattended ISO or FAT floppy image ready to attach.
+    pub unattend_media: Option<&'a Path>,
+    /// Name of the clean snapshot to capture once provisioning completes.
+    pub base_snapshot: &'a str,
 }
 
 /// Checks whether an executable exists on `PATH` (or as a direct path).
