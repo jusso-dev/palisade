@@ -895,7 +895,7 @@ impl UnlockService {
         }
     }
 
-    /// Attaches a PostgreSQL [`Database`] so all unlock tokens, group stop-code
+    /// Attaches a PostgreSQL [`crate::db::Database`] so all unlock tokens, group stop-code
     /// hashes, escrowed daily secrets, pending lockout resets, pending release
     /// commands, and audit logs persist across server restarts (#222).
     #[must_use]
