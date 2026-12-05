@@ -582,6 +582,14 @@ impl Subsystem for CommsSubsystem {
                 }
             };
             check_in.health = Some(health);
+            let offline_sub = Arc::clone(&self);
+            check_in.on_offline_change = Some(Box::new(move |elapsed| match elapsed {
+                Some(duration) => offline_sub.set_health(Health::Degraded(format!(
+                    "offline for {}s",
+                    duration.as_secs()
+                ))),
+                None => offline_sub.set_health(Health::Healthy),
+            }));
             self.set_health(Health::Healthy);
             let this = Arc::clone(&self);
             let last = run(

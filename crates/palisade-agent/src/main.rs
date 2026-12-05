@@ -91,7 +91,7 @@ fn unlock(_: &cli::Args, _: palisade_proto::pki::unlock::Operation) -> ExitCode 
     ExitCode::FAILURE
 }
 
-/// `--relay`: runs the forwarding and signed-artefact caching relay until Ctrl-C / SIGTERM (#62).
+/// `--relay`: runs the allowlisted HTTP `CONNECT` forwarding relay until Ctrl-C / SIGTERM (#62).
 fn relay_cmd(args: &cli::Args) -> ExitCode {
     let Some(bind) = args.relay.bind else {
         return ExitCode::from(2);

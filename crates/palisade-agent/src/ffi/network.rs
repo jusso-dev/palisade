@@ -71,6 +71,7 @@ pub(crate) fn adapter_macs() -> Vec<String> {
             GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
             GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
         },
+        NetworkManagement::Ndis::IfOperStatusUp,
         Networking::WinSock::AF_UNSPEC,
     };
 
@@ -125,7 +126,10 @@ pub(crate) fn adapter_macs() -> Vec<String> {
         // SAFETY: `ptr` is verified to lie inside `buf` with enough room for
         // `IP_ADAPTER_ADDRESSES_LH` initialized by `GetAdaptersAddresses`.
         let entry = unsafe { &*ptr };
-        if entry.IfType != IF_TYPE_SOFTWARE_LOOPBACK && entry.PhysicalAddressLength == 6 {
+        if entry.OperStatus == IfOperStatusUp
+            && entry.IfType != IF_TYPE_SOFTWARE_LOOPBACK
+            && entry.PhysicalAddressLength == 6
+        {
             let b = &entry.PhysicalAddress[..6];
             if b.iter().any(|&x| x != 0) {
                 let formatted = format!(

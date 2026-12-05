@@ -4878,15 +4878,17 @@ fn resolve_config_uses_installed_msi_settings_and_ignores_pinless_server_url() {
 #[tokio::test]
 async fn load_or_enrol_consumes_dpapi_stashed_token_and_loads_proxy_auth() {
     let env = start("STASHED12345").await;
-    let dir = data_dir("dpapi-stashed-enrol");
-    std::fs::create_dir_all(&dir).unwrap();
+    let root_dir = data_dir("dpapi-stashed-enrol");
+    let nested_data = root_dir.join("data");
+    std::fs::create_dir_all(&nested_data).unwrap();
     let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
 
-    // Stash enroll.token.dpapi and proxy.auth.dpapi using the same protector.
+    // Stash enroll.token.dpapi and proxy.auth.dpapi in the parent install root
+    // (%ProgramData%\Palisade) while data_dir points to ...\Palisade\data.
     let sealed_tok = machine
         .protect(b"STASHED12345", crate::bootstrap::TOKEN_PURPOSE)
         .unwrap();
-    std::fs::write(dir.join(crate::bootstrap::PROTECTED_FILE), sealed_tok).unwrap();
+    std::fs::write(root_dir.join(crate::bootstrap::PROTECTED_FILE), &sealed_tok).unwrap();
     let creds = crate::bootstrap::ProxyCredentials::parse("svc-user:super-pass").unwrap();
     let sealed_proxy = machine
         .protect(
@@ -4899,12 +4901,16 @@ async fn load_or_enrol_consumes_dpapi_stashed_token_and_loads_proxy_auth() {
             crate::bootstrap::PROXY_AUTH_PURPOSE,
         )
         .unwrap();
-    std::fs::write(dir.join(crate::bootstrap::PROXY_AUTH_FILE), sealed_proxy).unwrap();
+    std::fs::write(
+        root_dir.join(crate::bootstrap::PROXY_AUTH_FILE),
+        sealed_proxy,
+    )
+    .unwrap();
 
     let endpoint =
         Endpoint::parse(&format!("https://localhost:{}", env.enrol_addr.port())).unwrap();
     let config = CommsConfig {
-        data_dir: dir.clone(),
+        data_dir: nested_data.clone(),
         enrol: None,
         bootstrap: Some((endpoint, env.server.pki.pin())),
         proxy: None,
@@ -4924,8 +4930,23 @@ async fn load_or_enrol_consumes_dpapi_stashed_token_and_loads_proxy_auth() {
     .unwrap();
     assert!(identity.enrolled_at_secs > Some(0));
     assert!(
-        !dir.join(crate::bootstrap::PROTECTED_FILE).exists(),
-        "enroll.token.dpapi must be consumed after enrolment"
+        !root_dir.join(crate::bootstrap::PROTECTED_FILE).exists(),
+        "enroll.token.dpapi must be consumed from parent bootstrap dir after enrolment"
+    );
+
+    // Also verify recovered already-enrolled startup cleans up any leftover token.
+    std::fs::write(root_dir.join(crate::bootstrap::PROTECTED_FILE), &sealed_tok).unwrap();
+    let _ = load_or_enrol(
+        &config,
+        Box::new(machine.clone()),
+        device_facts("stashed-host").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !root_dir.join(crate::bootstrap::PROTECTED_FILE).exists(),
+        "stale enroll.token.dpapi must be consumed on recovered already-enrolled startup"
     );
 
     // Verify Basic proxy header encoding uses the stashed credentials.
@@ -4935,7 +4956,7 @@ async fn load_or_enrol_consumes_dpapi_stashed_token_and_loads_proxy_auth() {
         proxy.authorization.as_deref(),
         Some("Basic c3ZjLXVzZXI6c3VwZXItcGFzcw==")
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&root_dir);
 }
 
 #[test]

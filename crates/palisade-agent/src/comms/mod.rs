@@ -353,17 +353,20 @@ impl std::error::Error for StartError {}
 /// Hardware and network identity facts reported at enrolment and check-in (#57, #223).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceHardwareFacts {
-    /// SMBIOS / hardware configuration UUID.
+    /// Windows hardware-configuration UUID (`SYSTEM\HardwareConfig\LastConfig`
+    /// or `HwProfileGuid`), reported in the wire `smbios_uuid` field without
+    /// requiring unsafe WMI/SMBIOS kernel-table FFI.
     pub smbios_uuid: Option<Text<64>>,
     /// Hardware serial or motherboard product identifier.
     pub serial: Option<Text<128>>,
-    /// Active non-loopback hardware MAC addresses (`aa:bb:cc:dd:ee:ff`).
+    /// Active (`IfOperStatusUp`) non-loopback hardware MAC addresses (`aa:bb:cc:dd:ee:ff`).
     pub macs:
         palisade_proto::events::BoundedVec<Text<17>, { palisade_proto::comms::MAX_ADDRESSES }>,
 }
 
-/// Collects SMBIOS UUID, system serial, and active MAC addresses from the OS
-/// (using `registry` when provided so tests can exercise it portably) (#57, #223).
+/// Collects the Windows hardware-configuration UUID, BIOS serial, and active
+/// MAC addresses from the OS (using `registry` when provided so tests can
+/// exercise it portably) (#57, #223).
 #[must_use]
 pub fn collect_hardware_facts(
     registry: Option<&dyn palisade_core::platform::Registry>,
@@ -512,6 +515,51 @@ pub async fn load_or_enrol(
     load_or_enrol_with_store(config, store, facts, now, &provider).await
 }
 
+/// Candidate directories where MSI / bootstrap custom actions stash
+/// DPAPI-protected enrolment and proxy secrets: `data_dir` itself plus its
+/// parent when `data_dir` is the default `...\Palisade\data` subdirectory (#57).
+fn bootstrap_dirs(data_dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut dirs = vec![data_dir.to_path_buf()];
+    if data_dir.file_name().is_some_and(|n| n == "data")
+        && let Some(parent) = data_dir.parent()
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs
+}
+
+fn load_bootstrap_token(
+    protector: &dyn Protector,
+    data_dir: &std::path::Path,
+) -> std::io::Result<Option<crate::bootstrap::EnrollToken>> {
+    for dir in bootstrap_dirs(data_dir) {
+        if let Some(tok) = crate::bootstrap::load_token(protector, &dir)? {
+            return Ok(Some(tok));
+        }
+    }
+    Ok(None)
+}
+
+fn consume_bootstrap_tokens(data_dir: &std::path::Path) {
+    for dir in bootstrap_dirs(data_dir) {
+        if let Err(error) = crate::bootstrap::consume_token(&dir) {
+            tracing::warn!(%error, dir = %dir.display(), "could not delete consumed enrolment token file");
+        }
+    }
+}
+
+fn load_bootstrap_proxy_credentials(
+    protector: &dyn Protector,
+    data_dir: &std::path::Path,
+) -> std::io::Result<Option<crate::bootstrap::ProxyCredentials>> {
+    for dir in bootstrap_dirs(data_dir) {
+        if let Some(creds) = crate::bootstrap::load_proxy_credentials(protector, &dir)? {
+            return Ok(Some(creds));
+        }
+    }
+    Ok(None)
+}
+
 async fn load_or_enrol_with_store(
     config: &CommsConfig,
     store: IdentityStore,
@@ -541,13 +589,14 @@ async fn load_or_enrol_with_store(
     };
     if let Some(identity) = store.prepare_enrol().map_err(StartError::Identity)? {
         store.finish_enrol().map_err(StartError::Identity)?;
+        consume_bootstrap_tokens(&config.data_dir);
         return Ok((identity, store));
     }
     let mut enrol = match config.enrol.clone() {
         Some(e) => e,
         None => {
             let (server, ca_pin) = config.bootstrap.clone().ok_or(StartError::NotEnrolled)?;
-            let token = crate::bootstrap::load_token(store.protector.as_ref(), &config.data_dir)
+            let token = load_bootstrap_token(store.protector.as_ref(), &config.data_dir)
                 .map_err(StartError::Identity)?
                 .ok_or(StartError::NotEnrolled)?;
             EnrolConfig {
@@ -568,7 +617,7 @@ async fn load_or_enrol_with_store(
     if let Some(proxy) = enrol.proxy.as_mut()
         && proxy.authorization.is_none()
         && let Ok(Some(creds)) =
-            crate::bootstrap::load_proxy_credentials(store.protector.as_ref(), &config.data_dir)
+            load_bootstrap_proxy_credentials(store.protector.as_ref(), &config.data_dir)
     {
         proxy.with_basic_auth(&creds);
     }
@@ -597,9 +646,7 @@ async fn load_or_enrol_with_store(
         tracing::warn!(%error, "policy seed unavailable; preserving the issued clone identity");
     }
     store.finish_enrol().map_err(StartError::Identity)?;
-    if let Err(error) = crate::bootstrap::consume_token(&config.data_dir) {
-        tracing::warn!(%error, "could not delete consumed enrolment token file");
-    }
+    consume_bootstrap_tokens(&config.data_dir);
     tracing::info!(
         event = "enrol.succeeded",
         device = %identity.device.0,
@@ -713,7 +760,7 @@ fn context_with_environment(
     if let Some(proxy) = effective_config.proxy.as_mut()
         && proxy.authorization.is_none()
         && let Ok(Some(creds)) =
-            crate::bootstrap::load_proxy_credentials(store.protector.as_ref(), &config.data_dir)
+            load_bootstrap_proxy_credentials(store.protector.as_ref(), &config.data_dir)
     {
         proxy.with_basic_auth(&creds);
     }
@@ -781,17 +828,18 @@ fn context_with_environment(
         )))),
         command_replay,
         on_replay_save: Some(Box::new(move |cache, now| {
-            if let Ok(bytes) = serde_json::to_vec(&cache.snapshot(now))
-                && let Ok(sealed) = replay_store
-                    .protector
-                    .protect(&bytes, b"palisade-command-replay-v1")
-            {
-                let tmp = replay_path.with_extension("tmp");
-                if std::fs::write(&tmp, sealed).is_ok() {
-                    let _ = std::fs::rename(&tmp, &replay_path);
-                }
-            }
+            let bytes = serde_json::to_vec(&cache.snapshot(now))
+                .map_err(|e| format!("serialize replay cache: {e}"))?;
+            let sealed = replay_store
+                .protector
+                .protect(&bytes, b"palisade-command-replay-v1")
+                .map_err(|e| format!("seal replay cache: {e}"))?;
+            let tmp = replay_path.with_extension("tmp");
+            std::fs::write(&tmp, sealed).map_err(|e| format!("write replay temp file: {e}"))?;
+            std::fs::rename(&tmp, &replay_path).map_err(|e| format!("rename replay file: {e}"))?;
+            Ok(())
         })),
+        on_offline_change: None,
         on_command: None,
         hardware_facts,
         last_successful_checkin: None,
@@ -799,6 +847,7 @@ fn context_with_environment(
         pending_emergency_refresh: false,
         pending_rapid_duration_s: None,
         pending_force_checkin: false,
+        force_renew: false,
         current_leaf_der: identity.chain.first().cloned(),
         client_cert: Some(shared_cert),
         pending_key: identity.pending_key.clone(),
@@ -913,6 +962,9 @@ pub async fn run(
 
         let wait = match &round {
             Round::Ok { interval: i, .. } => {
+                if let Some(cb) = &ctx.on_offline_change {
+                    cb(None);
+                }
                 failures = 0;
                 interval = *i;
                 if rapid_until.is_some_and(|until| until > tokio::time::Instant::now()) {
@@ -927,6 +979,9 @@ pub async fn run(
             }
             Round::Retry { reason, after } => {
                 tracing::warn!(reason, failures, "check-in failed");
+                if let Some(cb) = &ctx.on_offline_change {
+                    cb(ctx.offline_exceeded());
+                }
                 let backoff = checkin::backoff(failures, interval, checkin::random_unit());
                 failures = failures.saturating_add(1);
                 after.map_or(backoff, |a| a.max(backoff))

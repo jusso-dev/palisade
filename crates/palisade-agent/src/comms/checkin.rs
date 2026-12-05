@@ -89,8 +89,14 @@ pub type RenewSink = Box<dyn Fn(&[Vec<u8>], &Pkcs8) -> std::io::Result<()> + Sen
 pub type ServerTimeSink = Box<dyn Fn(Timestamp) + Send + Sync>;
 
 /// Persists the signed command replay cache whenever a verified command is
-/// recorded (#62).
-pub type ReplaySaveSink = Box<dyn Fn(&CommandReplayCache, Timestamp) + Send + Sync>;
+/// recorded (#62). Returning `Err` aborts execution of that command so a
+/// command is never run without durable replay protection.
+pub type ReplaySaveSink =
+    Box<dyn Fn(&CommandReplayCache, Timestamp) -> Result<(), String> + Send + Sync>;
+
+/// Notified when prolonged-offline status changes (`Some(elapsed)` when
+/// exceeding `comms.offline_threshold_s`, `None` after a successful check-in).
+pub type OfflineChangeSink = Box<dyn Fn(Option<Duration>) + Send + Sync>;
 
 /// Notified for each cryptographically verified signed server command (#62).
 pub type CommandSink = Box<dyn Fn(&CommandPayload) + Send + Sync>;
@@ -181,9 +187,11 @@ pub struct CheckInContext {
     pub command_replay: CommandReplayCache,
     /// Persists [`Self::command_replay`] across restarts (#62).
     pub on_replay_save: Option<ReplaySaveSink>,
+    /// Notified when prolonged offline threshold is exceeded or cleared (#62).
+    pub on_offline_change: Option<OfflineChangeSink>,
     /// Optional observer invoked for each verified signed server command (#62).
     pub on_command: Option<CommandSink>,
-    /// Cached hardware facts (SMBIOS UUID, serial, MACs) reported on check-in (#57, #223).
+    /// Cached hardware facts (hardware UUID, serial, MACs) reported on check-in (#57, #223).
     pub hardware_facts: super::DeviceHardwareFacts,
     /// Monotonic instant of the most recent successful authenticated check-in (#62).
     pub(super) last_successful_checkin: Option<std::time::Instant>,
@@ -191,6 +199,8 @@ pub struct CheckInContext {
     pub(super) pending_emergency_refresh: bool,
     pub(super) pending_rapid_duration_s: Option<u32>,
     pub(super) pending_force_checkin: bool,
+    /// Forces an immediate device certificate/key rotation on the next renewal pass (#62).
+    pub(super) force_renew: bool,
     /// The currently active leaf certificate DER bytes, checked for 2/3-lifetime
     /// renewal (#223, #224).
     pub current_leaf_der: Option<Vec<u8>>,
@@ -883,7 +893,8 @@ impl CheckInContext {
     /// its validity period has elapsed (#223, #224). Returns `true` if a new
     /// certificate was issued and activated.
     pub async fn maybe_renew(&mut self, now: Timestamp) -> bool {
-        if self.pending_key.is_none()
+        if !self.force_renew
+            && self.pending_key.is_none()
             && !self
                 .current_leaf_der
                 .as_ref()
@@ -892,7 +903,10 @@ impl CheckInContext {
             return false;
         }
         match self.renew(now).await {
-            Ok(()) => true,
+            Ok(()) => {
+                self.force_renew = false;
+                true
+            }
             Err(outcome) => {
                 tracing::warn!(?outcome, "certificate renewal failed");
                 false
@@ -1248,30 +1262,68 @@ impl CheckInContext {
             match envelope.verify(&trust, tenant, device, now, SkewTolerance::DEFAULT) {
                 Ok(payload) => match self.command_replay.check_and_record(&payload, now) {
                     Ok(()) => {
-                        if let Some(save) = &self.on_replay_save {
-                            save(&self.command_replay, now);
+                        if let Some(save) = &self.on_replay_save
+                            && let Err(error) = save(&self.command_replay, now)
+                        {
+                            tracing::error!(
+                                event = "comms.command.replay_persist_failed",
+                                command_id = %payload.command_id,
+                                %error,
+                                "refusing to execute command because replay state could not be persisted"
+                            );
+                            acks.push(CommandAck {
+                                command_id: payload.command_id,
+                                status: CommandAckStatus::Failed,
+                                acknowledged_at: now,
+                                detail: Text::new("replay state persistence failed").ok(),
+                            });
+                            continue;
                         }
+                        let mut status = CommandAckStatus::Executed;
                         match &payload.action {
-                            CommandAction::ForceCheckIn
-                            | CommandAction::CollectDiagnostics
-                            | CommandAction::RefreshGroups
+                            CommandAction::ForceCheckIn | CommandAction::CollectDiagnostics => {
+                                self.pending_force_checkin = true;
+                            }
+                            CommandAction::RotateCredentials => {
+                                self.force_renew = true;
+                                self.pending_force_checkin = true;
+                            }
+                            CommandAction::RefreshGroups
                             | CommandAction::ReEvaluateCerts
-                            | CommandAction::RotateCredentials
                             | CommandAction::Restart
                             | CommandAction::Update => {
                                 self.pending_force_checkin = true;
+                                if self.on_command.is_none() {
+                                    status = CommandAckStatus::Accepted;
+                                }
                             }
                             CommandAction::RescanInventory => {
-                                self.pending_inventory_pull = Some(None);
+                                if let Some(inv) = self.inventory.as_mut() {
+                                    inv.request_pull(None);
+                                } else {
+                                    self.pending_inventory_pull = Some(None);
+                                }
                             }
                             CommandAction::SetLogLevel { level, duration_s } => {
-                                tracing::info!(
-                                    event = "comms.command.set_log_level",
-                                    level = level.as_str(),
-                                    duration_s = ?duration_s,
-                                    "received signed set_log_level command"
-                                );
-                                self.pending_force_checkin = true;
+                                let parsed = match level.as_str() {
+                                    "error" => Some(crate::config::LogLevel::Error),
+                                    "warn" => Some(crate::config::LogLevel::Warn),
+                                    "info" => Some(crate::config::LogLevel::Info),
+                                    "debug" => Some(crate::config::LogLevel::Debug),
+                                    "trace" => Some(crate::config::LogLevel::Trace),
+                                    _ => None,
+                                };
+                                if let Some(lvl) = parsed {
+                                    crate::host::set_log_level(lvl);
+                                    tracing::info!(
+                                        event = "comms.command.set_log_level",
+                                        level = level.as_str(),
+                                        duration_s = ?duration_s,
+                                        "applied signed set_log_level command"
+                                    );
+                                } else {
+                                    status = CommandAckStatus::Failed;
+                                }
                             }
                             CommandAction::RefreshPolicy { emergency } => {
                                 if *emergency {
@@ -1291,11 +1343,12 @@ impl CheckInContext {
                         tracing::info!(
                             event = "comms.command.executed",
                             command_id = %payload.command_id,
-                            "verified signed server command executed"
+                            ?status,
+                            "verified signed server command handled"
                         );
                         acks.push(CommandAck {
                             command_id: payload.command_id,
-                            status: CommandAckStatus::Executed,
+                            status,
                             acknowledged_at: now,
                             detail: None,
                         });

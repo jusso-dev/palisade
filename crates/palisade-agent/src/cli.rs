@@ -366,7 +366,10 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
                     .ok()
                     .filter(|&p| p > 0)
                     .ok_or(CliError::InvalidValue("--upstream"))?;
-                if host.is_empty() {
+                if host.is_empty()
+                    || host.contains(['/', '@', '?', '#'])
+                    || rustls::pki_types::ServerName::try_from(host.to_owned()).is_err()
+                {
                     return Err(CliError::InvalidValue("--upstream"));
                 }
                 relay
@@ -1165,6 +1168,10 @@ mod tests {
         );
         assert_eq!(
             parse_strs(&["--relay", "--upstream", "bad-spec"]),
+            Err(CliError::InvalidValue("--upstream"))
+        );
+        assert_eq!(
+            parse_strs(&["--relay", "--upstream", "bad host:443=127.0.0.1:9443"]),
             Err(CliError::InvalidValue("--upstream"))
         );
         assert_eq!(
