@@ -422,7 +422,6 @@ pub(crate) fn check_debugger() -> crate::tamper::process::DebuggerStatus {
 /// Blocks on a single change notification for directory `path` using
 /// `ReadDirectoryChangesW` (#220). Intended to be run on a dedicated blocking
 /// thread feeding `WatchTrigger::DirectoryChanged`.
-#[allow(dead_code)]
 pub(crate) fn watch_directory_once(path: &std::path::Path) -> io::Result<()> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
@@ -485,7 +484,6 @@ pub(crate) fn watch_directory_once(path: &std::path::Path) -> io::Result<()> {
 /// Blocks on a single change notification for `HKLM\<subkey>` using
 /// `RegNotifyChangeKeyValue` (#220). Intended to be run on a dedicated blocking
 /// thread feeding `WatchTrigger::RegistryKeyChanged`.
-#[allow(dead_code)]
 pub(crate) fn watch_registry_key_once(subkey: &str) -> io::Result<()> {
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
@@ -513,6 +511,59 @@ pub(crate) fn watch_registry_key_once(subkey: &str) -> io::Result<()> {
     // SAFETY: `key` was opened by `RegOpenKeyExW` above and is closed once here.
     unsafe { RegCloseKey(key) };
     win32(notify_status)
+}
+
+/// Restores `service_name`'s start type to `SERVICE_AUTO_START` without
+/// altering its binary path, dependencies, account, or display name (#220).
+pub(crate) fn set_service_auto_start(service_name: &str) -> io::Result<()> {
+    use windows_sys::Win32::System::Services::{
+        ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
+        SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_NO_CHANGE,
+    };
+
+    let wide_name = wide(service_name)?;
+    // SAFETY: Null machine/database names select the local active SCM database.
+    let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `scm` is a valid non-null `SC_HANDLE` and `wide_name` is
+    // NUL-terminated UTF-16.
+    let svc = unsafe { OpenServiceW(scm, wide_name.as_ptr(), SERVICE_CHANGE_CONFIG) };
+    if svc.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: `scm` was opened above and is closed once here.
+        unsafe { CloseServiceHandle(scm) };
+        return Err(err);
+    }
+    // SAFETY: `svc` is a valid `SC_HANDLE` with `SERVICE_CHANGE_CONFIG`;
+    // `SERVICE_NO_CHANGE` and null pointers leave every field other than
+    // `dwStartType` unchanged per Win32 documentation.
+    let ok = unsafe {
+        ChangeServiceConfigW(
+            svc,
+            SERVICE_NO_CHANGE,
+            SERVICE_AUTO_START,
+            SERVICE_NO_CHANGE,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    let err = (ok == 0).then(io::Error::last_os_error);
+    // SAFETY: Both handles were opened above and are closed once here.
+    unsafe {
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Replaces the named object's DACL with the one in `sddl`, and its owner

@@ -78,7 +78,7 @@ use palisade_proto::{
 use tokio::sync::watch;
 
 use crate::control::TamperGuard;
-pub use events::{TamperEvent, TamperEventKind, TamperSink};
+pub use events::{SwappableTamperSink, TamperEvent, TamperEventKind, TamperSink};
 pub use state::{State, StateStore};
 pub use subsystem::{GuardSubsystem, HARDEN_INTERVAL, Hardener, SESSION_CHECK_INTERVAL};
 
@@ -108,6 +108,7 @@ pub struct Guard {
     store: StateStore,
     clock: Arc<dyn Clock + Send + Sync>,
     events: Arc<dyn TamperSink>,
+    swappable_sink: Option<Arc<SwappableTamperSink>>,
     running: Mutex<Option<Running>>,
     /// Nonces already claimed by this run. Replaying a service signal cannot
     /// reopen one, even if its end could not be written.
@@ -152,6 +153,7 @@ impl Guard {
             store,
             clock,
             events,
+            swappable_sink: None,
             running: Mutex::new(None),
             taken: Mutex::new(Vec::new()),
             base: Mutex::new(None),
@@ -161,6 +163,43 @@ impl Guard {
             config_read_level: std::sync::atomic::AtomicU8::new(1),
             initial_floor,
         }
+    }
+
+    /// A locked guard over `store` backed by a [`SwappableTamperSink`] so early
+    /// startup tamper events are buffered and drained into the live
+    /// [`crate::pipeline::subsystem::EventPipeline`] once [`Self::attach_sink`]
+    /// is called (#220).
+    pub fn buffered(
+        store: StateStore,
+        clock: Arc<dyn Clock + Send + Sync>,
+        initial_floor: i64,
+    ) -> Self {
+        let swappable = Arc::new(SwappableTamperSink::default());
+        Self {
+            store,
+            clock,
+            events: Arc::clone(&swappable) as Arc<dyn TamperSink>,
+            swappable_sink: Some(swappable),
+            running: Mutex::new(None),
+            taken: Mutex::new(Vec::new()),
+            base: Mutex::new(None),
+            started: AtomicBool::new(false),
+            stop: watch::channel(false).0,
+            level: Mutex::new(palisade_policy::model::TamperLevel::Moderate),
+            config_read_level: std::sync::atomic::AtomicU8::new(1),
+            initial_floor,
+        }
+    }
+
+    /// Attaches a live [`TamperSink`] (such as `EventPipeline::tamper_sink()`)
+    /// if this guard was constructed with [`Self::buffered`], draining any
+    /// startup tamper events already queued (#220).
+    pub fn attach_sink(&self, sink: Arc<dyn TamperSink>) -> bool {
+        let Some(swappable) = &self.swappable_sink else {
+            return false;
+        };
+        swappable.attach(sink);
+        true
     }
 
     /// The currently active tamper protection level.

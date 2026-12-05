@@ -435,7 +435,7 @@ impl Subsystem for ConfigSubsystem {
 /// The service and console select the platform inventory in [`agent_supervisor_with`].
 pub fn builtin_subsystems(loaded: &LoadedConfig) -> Vec<Arc<dyn Subsystem>> {
     let inventory = InventorySubsystem::new(Default::default(), Arc::new(NoVolumes));
-    with_events(loaded, None, inventory, false, None, |_| Vec::new())
+    with_events(loaded, None, inventory, false, None, |_, _| Vec::new())
 }
 
 /// The service and console use the platform inventory and attach the OS monitor
@@ -446,7 +446,10 @@ fn with_events(
     inventory: InventorySubsystem,
     monitor_os: bool,
     guard: Option<Arc<crate::tamper::Guard>>,
-    extra: impl FnOnce(&Arc<crate::policy_cache::PolicyCache>) -> Vec<Arc<dyn Subsystem>>,
+    extra: impl FnOnce(
+        &Arc<crate::policy_cache::PolicyCache>,
+        watch::Receiver<LoadedConfig>,
+    ) -> Vec<Arc<dyn Subsystem>>,
 ) -> Vec<Arc<dyn Subsystem>> {
     let config = Arc::new(ConfigSubsystem::new(loaded.clone()));
     let clock = Arc::new(ClockMonitor::new(SystemClock));
@@ -476,6 +479,10 @@ fn with_events(
     #[cfg(windows)]
     let events = events.with_native_channels(monitor_os, config.subscribe());
     let events = Arc::new(events);
+    if let Some(g) = &guard {
+        let _ = g.attach_sink(Arc::new(events.tamper_sink()));
+    }
+    let extra_config_rx = config.subscribe();
     // Not enrolled until #62: the first-install policy, and every bundle
     // refused. Enrolment supplies the target, store and record key.
     let cache = crate::policy_cache::PolicyCache::unenrolled(
@@ -641,7 +648,7 @@ fn with_events(
             tracing::error!(error = %e, "server communication is misconfigured; it stays off")
         }
     }
-    subsystems.extend(extra(&cache));
+    subsystems.extend(extra(&cache, extra_config_rx));
     subsystems
 }
 
@@ -776,13 +783,16 @@ pub fn agent_supervisor_with_guard(
     extra: Vec<Arc<dyn Subsystem>>,
     guard: Option<Arc<crate::tamper::Guard>>,
 ) -> Result<Supervisor, SupervisorError> {
-    agent_supervisor_with_cache(loaded, guard, |_| extra)
+    agent_supervisor_with_cache(loaded, guard, |_, _| extra)
 }
 
 pub(crate) fn agent_supervisor_with_cache(
     loaded: &LoadedConfig,
     guard: Option<Arc<crate::tamper::Guard>>,
-    extra: impl FnOnce(&Arc<crate::policy_cache::PolicyCache>) -> Vec<Arc<dyn Subsystem>>,
+    extra: impl FnOnce(
+        &Arc<crate::policy_cache::PolicyCache>,
+        watch::Receiver<LoadedConfig>,
+    ) -> Vec<Arc<dyn Subsystem>>,
 ) -> Result<Supervisor, SupervisorError> {
     let spool_dir = crate::pipeline::subsystem::spool_dir().unwrap_or_else(|e| {
         tracing::error!(error = %e, "no spool directory; events are kept in memory");

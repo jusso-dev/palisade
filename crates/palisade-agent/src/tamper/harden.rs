@@ -302,10 +302,11 @@ impl ServiceSettings {
 /// One service setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceSetting {
-    /// The start type. Reported, not repaired: changing it rewrites the
-    /// whole configuration, including the command line.
+    /// The start type. Repaired via `ChangeServiceConfigW` with
+    /// `SERVICE_NO_CHANGE` for all other fields (#220).
     StartType,
-    /// The account. Reported, not repaired, for the same reason.
+    /// The account. Reported, not repaired: changing it requires rewriting
+    /// credentials and restarting the service.
     Account,
     /// The service SID type. Repaired.
     SidType,
@@ -320,7 +321,7 @@ impl ServiceSetting {
     pub const fn repairable(self) -> bool {
         matches!(
             self,
-            Self::SidType | Self::FailureActions | Self::NonCrashFailures
+            Self::StartType | Self::SidType | Self::FailureActions | Self::NonCrashFailures
         )
     }
 }
@@ -570,7 +571,7 @@ mod tests {
         );
         assert_eq!(
             d.iter().map(|s| s.repairable()).collect::<Vec<_>>(),
-            [false, false, true, true, true]
+            [true, false, true, true, true]
         );
         assert!(d.iter().all(|s| !s.to_string().is_empty()));
     }

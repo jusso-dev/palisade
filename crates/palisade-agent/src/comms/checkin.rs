@@ -690,6 +690,7 @@ impl CheckInContext {
             if let Err(e) = guard.anchor(reply.server_time.unix_micros()) {
                 tracing::warn!(error = %e, "could not anchor tamper guard floor to server time");
             }
+            let _ = guard.check_clock_skew(300);
             let nonces: Vec<[u8; 16]> = reply
                 .revoked_unlock_nonces
                 .iter()

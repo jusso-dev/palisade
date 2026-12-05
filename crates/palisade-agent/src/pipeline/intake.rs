@@ -19,12 +19,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
 use palisade_proto::events::{
-    Event, EventType, Labels, ModeChange, ModeChangeCause, Outcome, PolicyRef, Text, Timestamp,
+    Event, EventType, LabelKey, Labels, ModeChange, ModeChangeCause, Name, Outcome, PolicyRef,
+    Text, Timestamp,
 };
 use palisade_proto::mapping::Envelope;
 use palisade_proto::policy_bundle::select::{Finding, Load};
@@ -36,6 +38,7 @@ use super::upload::Uploader;
 use crate::eventlog::ingest::{EnvelopeSource, EventSink};
 use crate::mode::{ModeCause, ModeEvent, ModeEventSink};
 use crate::policy_cache::{Detail, PolicyEvent, PolicyEventSink, Tamper};
+use crate::tamper::{TamperEvent, TamperEventKind, TamperSink};
 use crate::telemetry::output::{TelemetryEvent, TelemetrySink, start_with_ancestry};
 use crate::telemetry::tree::ProcInfo;
 use palisade_core::platform::ProcessKey;
@@ -478,6 +481,216 @@ impl ModeEventSink for ModeSink {
             .and_then(seconds_timestamp)
             .unwrap_or_else(|| timestamp(self.clock.now_micros()));
         let Some(e) = mode_event(&event, ts) else {
+            return false;
+        };
+        self.intake.offer(e)
+    }
+}
+
+/// The tamper guard's sink (#220): converts each [`TamperEvent`] into a
+/// canonical `agent.tamper` priority event and offers it to the pipeline.
+#[derive(Clone, Debug)]
+pub struct TamperPipelineSink {
+    intake: Intake,
+}
+
+impl TamperPipelineSink {
+    /// A tamper sink offering `agent.tamper` events to `intake`.
+    #[must_use]
+    pub const fn new(intake: Intake) -> Self {
+        Self { intake }
+    }
+}
+
+/// The canonical `agent.tamper` form of a [`TamperEvent`] (#220, #222).
+#[must_use]
+pub fn tamper_event(event: &TamperEvent) -> Option<Event> {
+    let (action, outcome, description) = match event.kind {
+        TamperEventKind::MaintenanceStarted { .. } => (
+            "maintenance_start",
+            Outcome::Allowed,
+            "An authorised break-glass maintenance session started.",
+        ),
+        TamperEventKind::MaintenanceEnded { .. } => (
+            "maintenance_end",
+            Outcome::Info,
+            "A break-glass maintenance session ended.",
+        ),
+        TamperEventKind::UnlockRejected(_) => (
+            "unlock_reject",
+            Outcome::Blocked,
+            "A break-glass unlock credential was rejected.",
+        ),
+        TamperEventKind::ReplayRejected => (
+            "unlock_replay",
+            Outcome::Blocked,
+            "A previously redeemed break-glass unlock token was replayed and rejected.",
+        ),
+        TamperEventKind::UninstallBlocked => (
+            "uninstall_block",
+            Outcome::Blocked,
+            "An unauthorised agent uninstall attempt was blocked.",
+        ),
+        TamperEventKind::Detected { repaired: true, .. } => (
+            "tamper_repair",
+            Outcome::Info,
+            "A protected agent object was modified and automatically repaired.",
+        ),
+        TamperEventKind::Detected {
+            repaired: false, ..
+        } => (
+            "tamper_detect",
+            Outcome::Info,
+            "A protected agent object was modified and could not be repaired.",
+        ),
+        TamperEventKind::CliLockedOut { .. } => (
+            "cli_lockout",
+            Outcome::Blocked,
+            "Local break-glass CLI verification was locked out after repeated failures.",
+        ),
+        TamperEventKind::DailyCodeUsed { .. } => (
+            "daily_code_unlock",
+            Outcome::Allowed,
+            "An offline daily break-glass code was redeemed.",
+        ),
+        TamperEventKind::GroupStopCodeUsed { .. } => (
+            "stop_code_unlock",
+            Outcome::Allowed,
+            "A per-group stop or uninstall code was redeemed.",
+        ),
+        TamperEventKind::CliPasswordUsed { .. } => (
+            "cli_password_unlock",
+            Outcome::Allowed,
+            "A local break-glass CLI password was redeemed.",
+        ),
+        TamperEventKind::RevokedTokenRejected => (
+            "unlock_revoked",
+            Outcome::Blocked,
+            "A server-revoked break-glass unlock token was rejected.",
+        ),
+        TamperEventKind::OperationAuthorized { .. } => (
+            "operation_allow",
+            Outcome::Allowed,
+            "A protected agent operation was authorised.",
+        ),
+        TamperEventKind::OperationDenied { .. } => (
+            "operation_deny",
+            Outcome::Blocked,
+            "A protected agent operation was denied.",
+        ),
+        TamperEventKind::CliAuthFailed { .. } => (
+            "cli_auth_fail",
+            Outcome::Blocked,
+            "A local break-glass CLI authentication attempt failed.",
+        ),
+        TamperEventKind::CliLockoutCleared => (
+            "cli_lockout_clear",
+            Outcome::Info,
+            "Local break-glass CLI lockout was cleared remotely.",
+        ),
+        TamperEventKind::DeviceReleased => (
+            "device_release",
+            Outcome::Allowed,
+            "A signed server device release command was verified and stored.",
+        ),
+        TamperEventKind::BinaryIntegrityFailed { .. } => (
+            "binary_integrity",
+            Outcome::Info,
+            "Agent binary self-integrity verification failed.",
+        ),
+        TamperEventKind::FileRestored { .. } => (
+            "file_restore",
+            Outcome::Info,
+            "A tampered agent file was restored from the protected backup.",
+        ),
+        TamperEventKind::ServiceRevived { .. } => (
+            "service_revive",
+            Outcome::Info,
+            "A stopped or unresponsive agent service was revived by its peer.",
+        ),
+        TamperEventKind::BootSafeMode { .. } => (
+            "boot_safe_mode",
+            Outcome::Info,
+            "Windows started in Safe Mode.",
+        ),
+        TamperEventKind::LevelChanged { .. } => (
+            "level_change",
+            Outcome::Info,
+            "The active tamper protection level changed.",
+        ),
+        TamperEventKind::EventLogCleared { .. } => (
+            "eventlog_clear",
+            Outcome::Info,
+            "A Windows security or agent event log channel was cleared.",
+        ),
+        TamperEventKind::DebuggerDetected { .. } => (
+            "debugger_detect",
+            Outcome::Info,
+            "A debugger was detected attached to the agent process.",
+        ),
+        TamperEventKind::ClockSkew { .. } => (
+            "clock_skew",
+            Outcome::Info,
+            "System wall clock diverged from trusted time beyond the tamper threshold.",
+        ),
+    };
+    let mut e = new_event(
+        event.event_type(),
+        outcome,
+        action,
+        description,
+        timestamp(event.at),
+    )?;
+    let mut map = BTreeMap::new();
+    let mut insert_label = |key: &str, value: &str| {
+        if let (Ok(k), Ok(v)) = (key.parse::<LabelKey>(), Name::new(value)) {
+            map.insert(k, v);
+        }
+    };
+    insert_label("tamper.subtype", event.kind.name());
+    match event.kind {
+        TamperEventKind::Detected { object, repaired } => {
+            insert_label("tamper.object", &format!("{object:?}").to_ascii_lowercase());
+            insert_label("tamper.repaired", if repaired { "true" } else { "false" });
+        }
+        TamperEventKind::EventLogCleared { event_id } => {
+            insert_label("tamper.event_id", &event_id.to_string());
+        }
+        TamperEventKind::ClockSkew { skew_secs } => {
+            insert_label("tamper.skew_secs", &skew_secs.to_string());
+        }
+        TamperEventKind::DebuggerDetected { remote } => {
+            insert_label("tamper.remote", if remote { "true" } else { "false" });
+        }
+        TamperEventKind::LevelChanged {
+            from,
+            to,
+            reboot_required,
+        } => {
+            insert_label("tamper.from", from.as_str());
+            insert_label("tamper.to", to.as_str());
+            insert_label(
+                "tamper.reboot_required",
+                if reboot_required { "true" } else { "false" },
+            );
+        }
+        _ => {}
+    }
+    if let Ok(labels) = Labels::new(map) {
+        e.labels = labels;
+    }
+    Some(e)
+}
+
+impl TamperSink for TamperPipelineSink {
+    fn emit(&self, event: TamperEvent) -> bool {
+        tracing::warn!(
+            event = event.event_type().as_str(),
+            subtype = event.kind.name(),
+            detail = ?event.kind,
+            "tamper event"
+        );
+        let Some(e) = tamper_event(&event) else {
             return false;
         };
         self.intake.offer(e)

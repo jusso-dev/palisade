@@ -380,6 +380,13 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
         intake::ModeSink::new(self.intake(), Box::new(ClockAdapter(self.clock.clone())))
     }
 
+    /// A tamper-event sink offering `agent.tamper` priority events to this
+    /// pipeline (#220, #222).
+    #[must_use]
+    pub fn tamper_sink(&self) -> intake::TamperPipelineSink {
+        intake::TamperPipelineSink::new(self.intake())
+    }
+
     /// The pipeline's counters.
     #[must_use]
     pub fn stats(&self) -> (PipelineStats, SpoolStats) {

@@ -294,3 +294,112 @@ fn mode_events_become_canonical_policy_mode_changed_events() {
     assert_eq!(second.ts.unix_micros(), Fixed.now_micros());
     assert_eq!(second.validate(), Ok(()));
 }
+
+#[test]
+fn tamper_events_map_to_priority_canonical_events() {
+    use crate::boot::BootMode;
+    use crate::tamper::events::{
+        EndReason, IntegrityFailureReason, Object, RestoreKind, RevivalReason, RevivedService,
+        SwappableTamperSink,
+    };
+    use palisade_policy::model::TamperLevel;
+    use palisade_proto::events::LabelKey;
+    use palisade_proto::pki::unlock::Rejection;
+
+    let kinds = [
+        TamperEventKind::MaintenanceStarted { ops: 1 },
+        TamperEventKind::MaintenanceEnded {
+            ops: 1,
+            reason: EndReason::Expired,
+        },
+        TamperEventKind::UnlockRejected(Some(Rejection::BadSignature)),
+        TamperEventKind::ReplayRejected,
+        TamperEventKind::UninstallBlocked,
+        TamperEventKind::Detected {
+            object: Object::Service,
+            repaired: true,
+        },
+        TamperEventKind::Detected {
+            object: Object::Registry,
+            repaired: false,
+        },
+        TamperEventKind::CliLockedOut {
+            failures: 5,
+            duration_secs: 900,
+        },
+        TamperEventKind::DailyCodeUsed { ops: 1 },
+        TamperEventKind::GroupStopCodeUsed { ops: 2 },
+        TamperEventKind::CliPasswordUsed { ops: 4 },
+        TamperEventKind::RevokedTokenRejected,
+        TamperEventKind::OperationAuthorized { op: 1 },
+        TamperEventKind::OperationDenied { op: 2 },
+        TamperEventKind::CliAuthFailed { op: 1 },
+        TamperEventKind::CliLockoutCleared,
+        TamperEventKind::DeviceReleased,
+        TamperEventKind::BinaryIntegrityFailed {
+            reason: IntegrityFailureReason::HashMismatch,
+        },
+        TamperEventKind::FileRestored {
+            kind: RestoreKind::Binary,
+        },
+        TamperEventKind::ServiceRevived {
+            service: RevivedService::Watchdog,
+            reason: RevivalReason::StoppedUnauthorized,
+        },
+        TamperEventKind::BootSafeMode {
+            mode: BootMode::SafeNetwork,
+        },
+        TamperEventKind::LevelChanged {
+            from: TamperLevel::Moderate,
+            to: TamperLevel::Strong,
+            reboot_required: true,
+        },
+        TamperEventKind::EventLogCleared { event_id: 1102 },
+        TamperEventKind::DebuggerDetected { remote: true },
+        TamperEventKind::ClockSkew { skew_secs: -600 },
+    ];
+    let subtype_key: LabelKey = "tamper.subtype".parse().unwrap();
+    for kind in kinds {
+        let te = TamperEvent {
+            kind,
+            at: Fixed.now_micros(),
+        };
+        let e = tamper_event(&te).unwrap();
+        assert_eq!(e.event_type, EventType::AgentTamper);
+        assert_eq!(e.validate(), Ok(()), "{kind:?}");
+        assert_eq!(classify(&e), Class::Security, "{kind:?}");
+        assert_eq!(
+            e.labels.as_map().get(&subtype_key).map(Name::as_str),
+            Some(kind.name())
+        );
+    }
+
+    // SwappableTamperSink buffers startup tamper events and drains them into
+    // TamperPipelineSink on attach, then forwards subsequent events live.
+    let swappable = SwappableTamperSink::default();
+    assert!(swappable.emit(TamperEvent {
+        kind: TamperEventKind::BootSafeMode {
+            mode: BootMode::SafeMinimal,
+        },
+        at: Fixed.now_micros(),
+    }));
+    let (intake, outlet) = channel(4, 1);
+    swappable.attach(Arc::new(TamperPipelineSink::new(intake)));
+    assert!(swappable.emit(TamperEvent {
+        kind: TamperEventKind::ClockSkew { skew_secs: 420 },
+        at: Fixed.now_micros() + 1_000,
+    }));
+
+    let first = outlet.recv(Duration::ZERO).unwrap();
+    assert_eq!(first.event_type, EventType::AgentTamper);
+    assert_eq!(
+        first.labels.as_map().get(&subtype_key).map(Name::as_str),
+        Some("tamper.boot.safe_mode")
+    );
+    let second = outlet.recv(Duration::ZERO).unwrap();
+    assert_eq!(second.event_type, EventType::AgentTamper);
+    assert_eq!(
+        second.labels.as_map().get(&subtype_key).map(Name::as_str),
+        Some("tamper.clock.skew")
+    );
+}

@@ -12,7 +12,8 @@ use windows_service::{
 
 use super::{
     Guard, GuardSubsystem, StateStore, UNLOCK_CONTROL,
-    events::BoundedTamperSink,
+    checks::{TamperWatcher, WatchTrigger},
+    integrity::{BinaryRecord, IntegrityChecker, SignatureVerifier, sha256_file},
     unlock_cli::{Outcome, TokenText, enrolled_device, unlock},
 };
 use crate::{control::TamperGuard, platform::SystemClock, policy_cache::protect::Dpapi};
@@ -88,12 +89,7 @@ pub fn service_guard() -> Option<ServiceGuard> {
             return Some((locked, None, None));
         }
     };
-    let guard = Arc::new(Guard::new(
-        store,
-        Arc::new(SystemClock),
-        Arc::new(BoundedTamperSink::default()),
-        initial_floor,
-    ));
+    let guard = Arc::new(Guard::buffered(store, Arc::new(SystemClock), initial_floor));
     // Before the service reports itself running, which is when the
     // command-line unlock starts signalling it: a session opened from here
     // on is this run's, and one opened before is ended (never resumed). If
@@ -167,15 +163,167 @@ pub fn service_guard() -> Option<ServiceGuard> {
         guard.events.as_ref(),
         guard.clock.as_ref(),
     );
+    let mut subsystem = GuardSubsystem::new(Arc::clone(&guard))
+        .with_hardener(hardener)
+        .with_process_hardening(Arc::new(super::process::WindowsProcessHardening));
+    if let Some(checker) = build_integrity_checker(&dir) {
+        subsystem = subsystem.with_integrity_checker(checker);
+    }
+    let (watch_tx, watch_rx) = tokio::sync::mpsc::channel(32);
+    WindowsTamperWatcher::new(install_dir()).start(watch_tx);
+    subsystem = subsystem.with_watch_triggers(watch_rx);
     Some((
-        guard.clone(),
-        Some(Arc::clone(&guard)),
-        Some(
-            GuardSubsystem::new(guard)
-                .with_hardener(hardener)
-                .with_process_hardening(Arc::new(super::process::WindowsProcessHardening)),
-        ),
+        Arc::clone(&guard) as Arc<dyn TamperGuard>,
+        Some(guard),
+        Some(subsystem),
     ))
+}
+
+struct WindowsSignatureVerifier;
+
+impl SignatureVerifier for WindowsSignatureVerifier {
+    fn verify_publisher(
+        &self,
+        path: &std::path::Path,
+        expected_publisher: &str,
+    ) -> std::io::Result<bool> {
+        let file = std::fs::File::open(path)?;
+        Ok(crate::policy_cache::builtin::signed_image(&file, true)
+            .is_some_and(|(_, signer)| signer == expected_publisher))
+    }
+}
+
+fn install_dir() -> Option<PathBuf> {
+    let custom_install =
+        crate::bootstrap::InstallSettings::read(&crate::platform::windows::WindowsRegistry)
+            .ok()
+            .and_then(|(s, _)| s.install_dir)
+            .map(PathBuf::from);
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    if dir
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("Palisade"))
+        || custom_install.as_deref().is_some_and(|c| c == dir)
+    {
+        Some(dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn build_integrity_checker(data_dir: &std::path::Path) -> Option<Arc<IntegrityChecker>> {
+    let dir = install_dir()?;
+    let required_publisher = std::env::current_exe()
+        .ok()
+        .and_then(|exe| std::fs::File::open(exe).ok())
+        .and_then(|file| crate::policy_cache::builtin::signed_image(&file, true))
+        .map(|(_, signer)| signer);
+    let backup_dir = data_dir.join("backup");
+    let backup_ready = std::fs::create_dir_all(&backup_dir).is_ok();
+    let mut manifest = Vec::new();
+    for name in [
+        "palisade-agent.exe",
+        "palisade-watchdog.exe",
+        "palisade-updater.exe",
+        "palisade-tray.exe",
+        "pal.exe",
+    ] {
+        let path = dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(sha256) = sha256_file(&path) else {
+            continue;
+        };
+        if backup_ready {
+            let backup_path = backup_dir.join(name);
+            let backup_matches = sha256_file(&backup_path).is_ok_and(|d| d == sha256);
+            if !backup_matches {
+                let _ = std::fs::copy(&path, &backup_path);
+            }
+        }
+        manifest.push(BinaryRecord {
+            name: name.to_owned(),
+            sha256,
+            required_publisher: required_publisher.clone(),
+        });
+    }
+    if manifest.is_empty() {
+        return None;
+    }
+    let mut checker = IntegrityChecker::new(dir, manifest);
+    if backup_ready {
+        checker = checker.with_backup_dir(backup_dir);
+    }
+    if required_publisher.is_some() {
+        checker = checker.with_verifier(Box::new(WindowsSignatureVerifier));
+    }
+    Some(Arc::new(checker))
+}
+
+struct WindowsTamperWatcher {
+    install_dir: Option<PathBuf>,
+}
+
+impl WindowsTamperWatcher {
+    const fn new(install_dir: Option<PathBuf>) -> Self {
+        Self { install_dir }
+    }
+}
+
+impl TamperWatcher for WindowsTamperWatcher {
+    fn start(&self, tx: tokio::sync::mpsc::Sender<WatchTrigger>) {
+        if let Some(dir) = self.install_dir.clone() {
+            let tx = tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("palisade-dir-watch".into())
+                .spawn(move || {
+                    while !tx.is_closed() {
+                        match security::watch_directory_once(&dir) {
+                            Ok(()) => {
+                                if tx
+                                    .blocking_send(WatchTrigger::DirectoryChanged(dir.clone()))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                std::thread::sleep(std::time::Duration::from_secs(5));
+                            }
+                        }
+                    }
+                });
+        }
+        for key in [
+            crate::bootstrap::SETTINGS_KEY,
+            r"SYSTEM\CurrentControlSet\Services\PalisadeAgent",
+            r"SYSTEM\CurrentControlSet\Services\PalisadeWatchdog",
+        ] {
+            let tx = tx.clone();
+            let key = key.to_owned();
+            let _ = std::thread::Builder::new()
+                .name("palisade-reg-watch".into())
+                .spawn(move || {
+                    while !tx.is_closed() {
+                        match security::watch_registry_key_once(&key) {
+                            Ok(()) => {
+                                if tx
+                                    .blocking_send(WatchTrigger::RegistryKeyChanged(key.clone()))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                std::thread::sleep(std::time::Duration::from_secs(5));
+                            }
+                        }
+                    }
+                });
+        }
+    }
 }
 
 /// `--unlock-stop=<token>` / `--unlock-uninstall=<token>`.
@@ -436,7 +584,7 @@ pub fn verify_and_repair(
             continue;
         };
         for setting in actual.differences() {
-            let repaired = setting.repairable() && repair_setting(&service, setting).is_ok();
+            let repaired = setting.repairable() && repair_setting(name, &service, setting);
             report(
                 super::events::Object::Service,
                 name,
@@ -500,35 +648,41 @@ fn service_settings(name: &str) -> Option<(ServiceSettings, windows_service::ser
 }
 
 fn repair_setting(
+    name: &str,
     service: &windows_service::service::Service,
     setting: ServiceSetting,
-) -> windows_service::Result<()> {
+) -> bool {
     use std::time::Duration;
     use windows_service::service::{
         ServiceAction, ServiceActionType, ServiceFailureActions, ServiceFailureResetPeriod,
         ServiceSidType,
     };
     match setting {
-        ServiceSetting::SidType => {
-            service.set_config_service_sid_info(ServiceSidType::Unrestricted)
-        }
-        ServiceSetting::FailureActions => service.update_failure_actions(ServiceFailureActions {
-            reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(u64::from(
-                super::harden::RESET_SECS,
-            ))),
-            reboot_msg: None,
-            command: None,
-            actions: Some(
-                super::harden::RESTART_DELAYS_MS
-                    .iter()
-                    .map(|ms| ServiceAction {
-                        action_type: ServiceActionType::Restart,
-                        delay: Duration::from_millis(u64::from(*ms)),
-                    })
-                    .collect(),
-            ),
-        }),
-        ServiceSetting::NonCrashFailures => service.set_failure_actions_on_non_crash_failures(true),
-        ServiceSetting::StartType | ServiceSetting::Account => Ok(()),
+        ServiceSetting::StartType => security::set_service_auto_start(name).is_ok(),
+        ServiceSetting::SidType => service
+            .set_config_service_sid_info(ServiceSidType::Unrestricted)
+            .is_ok(),
+        ServiceSetting::FailureActions => service
+            .update_failure_actions(ServiceFailureActions {
+                reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(u64::from(
+                    super::harden::RESET_SECS,
+                ))),
+                reboot_msg: None,
+                command: None,
+                actions: Some(
+                    super::harden::RESTART_DELAYS_MS
+                        .iter()
+                        .map(|ms| ServiceAction {
+                            action_type: ServiceActionType::Restart,
+                            delay: Duration::from_millis(u64::from(*ms)),
+                        })
+                        .collect(),
+                ),
+            })
+            .is_ok(),
+        ServiceSetting::NonCrashFailures => service
+            .set_failure_actions_on_non_crash_failures(true)
+            .is_ok(),
+        ServiceSetting::Account => false,
     }
 }

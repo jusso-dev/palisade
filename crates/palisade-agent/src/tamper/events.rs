@@ -16,7 +16,7 @@ use std::{
     collections::VecDeque,
     fmt,
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -406,5 +406,128 @@ impl TamperSink for BoundedTamperSink {
         }
         queue.push_back(event);
         true
+    }
+}
+
+#[derive(Debug)]
+struct SwappableState {
+    buffer: VecDeque<TamperEvent>,
+    downstream: Option<Arc<dyn TamperSink>>,
+}
+
+/// A [`TamperSink`] that buffers events in memory during early service startup
+/// (before the [`crate::pipeline::subsystem::EventPipeline`] exists) and then
+/// drains buffered events and forwards all subsequent events live once
+/// [`Self::attach`] is called (#220).
+#[derive(Debug)]
+pub struct SwappableTamperSink {
+    state: Mutex<SwappableState>,
+    capacity: usize,
+    dropped: AtomicU64,
+}
+
+impl SwappableTamperSink {
+    /// A swappable sink buffering at most `capacity` startup events (at least 1).
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            state: Mutex::new(SwappableState {
+                buffer: VecDeque::with_capacity(capacity.min(1024)),
+                downstream: None,
+            }),
+            capacity,
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// Attaches `sink`, immediately forwarding any buffered startup events in
+    /// FIFO order and routing all future [`TamperSink::emit`] calls to `sink`.
+    pub fn attach(&self, sink: Arc<dyn TamperSink>) {
+        let pending: Vec<TamperEvent> = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.downstream = Some(Arc::clone(&sink));
+            state.buffer.drain(..).collect()
+        };
+        for event in pending {
+            let _ = sink.emit(event);
+        }
+    }
+
+    /// How many startup events were dropped before a downstream sink was attached.
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for SwappableTamperSink {
+    fn default() -> Self {
+        Self::new(BoundedTamperSink::DEFAULT_CAPACITY)
+    }
+}
+
+impl TamperSink for SwappableTamperSink {
+    fn emit(&self, event: TamperEvent) -> bool {
+        let downstream = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(sink) = &state.downstream {
+                Some(Arc::clone(sink))
+            } else {
+                tracing::warn!(
+                    event = event.event_type().as_str(),
+                    subtype = event.kind.name(),
+                    detail = ?event.kind,
+                    "tamper event (buffered)"
+                );
+                if state.buffer.len() >= self.capacity {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                state.buffer.push_back(event);
+                return true;
+            }
+        };
+        match downstream {
+            Some(sink) => sink.emit(event),
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swappable_sink_buffers_drains_and_forwards_live() {
+        let swappable = SwappableTamperSink::new(2);
+        let first = TamperEvent {
+            kind: TamperEventKind::UninstallBlocked,
+            at: 100,
+        };
+        let second = TamperEvent {
+            kind: TamperEventKind::ReplayRejected,
+            at: 200,
+        };
+        let overflow = TamperEvent {
+            kind: TamperEventKind::ClockSkew { skew_secs: 900 },
+            at: 300,
+        };
+        assert!(swappable.emit(first));
+        assert!(swappable.emit(second));
+        assert!(!swappable.emit(overflow));
+        assert_eq!(swappable.dropped(), 1);
+
+        let downstream = Arc::new(BoundedTamperSink::default());
+        swappable.attach(Arc::clone(&downstream) as Arc<dyn TamperSink>);
+        let live = TamperEvent {
+            kind: TamperEventKind::DebuggerDetected { remote: true },
+            at: 400,
+        };
+        assert!(swappable.emit(live));
+
+        let seen = downstream.drain();
+        assert_eq!(seen, vec![first, second, live]);
     }
 }
