@@ -345,6 +345,25 @@ impl ChannelManager {
         Ok(report)
     }
 
+    /// Loads persisted channel state from `state_path`, restores every channel
+    /// Palisade modified via `backend`, and saves/removes the state file (#58).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if loading or persisting the state file fails.
+    pub fn restore_saved(
+        state_path: &Path,
+        backend: &dyn ChannelConfigBackend,
+    ) -> io::Result<ChannelRestoreReport> {
+        let mut mgr = Self::load(state_path)?;
+        if mgr.state.records.is_empty() {
+            return Ok(ChannelRestoreReport::default());
+        }
+        let report = mgr.restore_all(backend)?;
+        mgr.save(state_path)?;
+        Ok(report)
+    }
+
     fn ensure_min_size(
         &mut self,
         backend: &dyn ChannelConfigBackend,
@@ -571,5 +590,36 @@ mod tests {
         assert!(report.enabled_changed.is_empty());
         assert_eq!(report.warnings.len(), 1);
         assert!(mgr.state().records.is_empty());
+    }
+
+    #[test]
+    fn restore_saved_restores_modified_channels_and_cleans_up_state_file() {
+        let dir =
+            std::env::temp_dir().join(format!("palisade-chan-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_file = dir.join("channel-state.json");
+        let backend = MockChannelBackend::with(&[(OP, true, MIB), (VERB, false, MIB)]);
+        let mut mgr = ChannelManager::default();
+        let cfg = EventLogConfig {
+            ci_verbose: true,
+            ci_channel_min_size_mb: 64,
+            ..Default::default()
+        };
+        mgr.apply(&backend, &cfg).unwrap();
+        mgr.save(&state_file).unwrap();
+        assert!(state_file.exists());
+
+        let restored = ChannelManager::restore_saved(&state_file, &backend).unwrap();
+        assert!(restored.failed.is_empty());
+        assert_eq!(restored.restored.len(), 2);
+        assert!(!state_file.exists());
+        assert_eq!(
+            backend.get(VERB).unwrap(),
+            ChannelConfig {
+                enabled: false,
+                max_size_bytes: MIB
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

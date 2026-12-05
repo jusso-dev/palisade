@@ -11,7 +11,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -740,6 +740,149 @@ pub fn spawn_tls_listener(
     })
 }
 
+/// Running inbound syslog listeners started by [`start_syslog_listeners`] (#207).
+pub struct SyslogRuntime {
+    ingestor: Arc<SyslogIngestor>,
+    shutdown: watch::Sender<bool>,
+    handles: Vec<JoinHandle<()>>,
+    udp_addr: Option<SocketAddr>,
+    tcp_addr: Option<SocketAddr>,
+    tls_addr: Option<SocketAddr>,
+}
+
+impl std::fmt::Debug for SyslogRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyslogRuntime")
+            .field("udp_addr", &self.udp_addr)
+            .field("tcp_addr", &self.tcp_addr)
+            .field("tls_addr", &self.tls_addr)
+            .field("listeners", &self.handles.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SyslogRuntime {
+    /// Returns the shared [`SyslogIngestor`] backing these listeners.
+    #[must_use]
+    pub const fn ingestor(&self) -> &Arc<SyslogIngestor> {
+        &self.ingestor
+    }
+
+    /// Bound UDP address, if enabled.
+    #[must_use]
+    pub const fn udp_addr(&self) -> Option<SocketAddr> {
+        self.udp_addr
+    }
+
+    /// Bound TCP address, if enabled.
+    #[must_use]
+    pub const fn tcp_addr(&self) -> Option<SocketAddr> {
+        self.tcp_addr
+    }
+
+    /// Bound TLS (RFC 5425) address, if enabled.
+    #[must_use]
+    pub const fn tls_addr(&self) -> Option<SocketAddr> {
+        self.tls_addr
+    }
+
+    /// Signals every syslog listener to stop accepting frames and waits for
+    /// their tasks to finish cleanly.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown.send(true);
+        for handle in self.handles {
+            let _ = handle.await;
+        }
+    }
+}
+
+/// Binds and spawns every configured UDP, TCP, and TLS (RFC 5425) inbound
+/// syslog listener from `[syslog]` settings (#207).
+///
+/// # Errors
+///
+/// Returns an error message if any configured socket cannot be bound or the
+/// TLS acceptor cannot be built.
+pub async fn start_syslog_listeners(
+    cfg: &crate::config::SyslogSettings,
+    tls: &crate::config::TlsSettings,
+    store: Arc<dyn EventStore>,
+    clock: Arc<dyn Clock + Send + Sync>,
+) -> Result<SyslogRuntime, String> {
+    let listener_cfg = cfg.listener_config()?;
+    let tls_acceptor = if cfg.tls.is_some() {
+        Some(build_syslog_tls_acceptor(&SyslogTlsConfig {
+            tls: tls.clone(),
+            client_ca_file: cfg.tls_client_ca_file.clone(),
+        })?)
+    } else {
+        None
+    };
+    let udp_socket = match cfg.udp {
+        Some(addr) => Some(
+            UdpSocket::bind(addr)
+                .await
+                .map_err(|e| format!("cannot bind syslog UDP listener {addr}: {e}"))?,
+        ),
+        None => None,
+    };
+    let tcp_listener = match cfg.tcp {
+        Some(addr) => Some(
+            TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("cannot bind syslog TCP listener {addr}: {e}"))?,
+        ),
+        None => None,
+    };
+    let tls_listener = match cfg.tls {
+        Some(addr) => Some(
+            TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("cannot bind syslog TLS listener {addr}: {e}"))?,
+        ),
+        None => None,
+    };
+
+    let ingestor = Arc::new(SyslogIngestor::new(listener_cfg, store, clock));
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let mut handles = Vec::new();
+    let udp_addr = udp_socket.as_ref().and_then(|s| s.local_addr().ok());
+    let tcp_addr = tcp_listener.as_ref().and_then(|l| l.local_addr().ok());
+    let tls_addr = tls_listener.as_ref().and_then(|l| l.local_addr().ok());
+
+    if let Some(socket) = udp_socket {
+        handles.push(spawn_udp_listener(
+            socket,
+            Arc::clone(&ingestor),
+            shutdown_rx.clone(),
+        ));
+    }
+    if let Some(listener) = tcp_listener {
+        handles.push(spawn_tcp_listener(
+            listener,
+            Arc::clone(&ingestor),
+            shutdown_rx.clone(),
+        ));
+    }
+    if let (Some(listener), Some(acceptor)) = (tls_listener, tls_acceptor) {
+        handles.push(spawn_tls_listener(
+            listener,
+            acceptor,
+            Arc::clone(&ingestor),
+            shutdown_rx,
+        ));
+    }
+
+    Ok(SyslogRuntime {
+        ingestor,
+        shutdown,
+        handles,
+        udp_addr,
+        tcp_addr,
+        tls_addr,
+    })
+}
+
 async fn serve_stream<R: AsyncBufRead + Unpin>(
     mut reader: R,
     peer_ip: IpAddr,
@@ -1375,5 +1518,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(events.events().len(), 1);
         assert_eq!(ingestor.stats().dropped_tls_auth, 2);
+    }
+
+    #[tokio::test]
+    async fn start_syslog_listeners_binds_udp_and_tcp_and_shuts_down_cleanly() {
+        let events = Arc::new(MemoryEvents::default());
+        let settings = crate::config::SyslogSettings {
+            tenant: TenantId(uuid(99)),
+            collector_host_id: HostId(uuid(100)),
+            allowlist: vec!["127.0.0.1/32".to_owned()],
+            rate_limit_per_sec: 100,
+            max_message_bytes: MAX_SYSLOG_BYTES,
+            max_connections: 16,
+            idle_timeout: Duration::from_secs(5),
+            output_file: None,
+            udp: Some("127.0.0.1:0".parse().unwrap()),
+            tcp: Some("127.0.0.1:0".parse().unwrap()),
+            tls: None,
+            tls_client_ca_file: None,
+            allowed_client_cns: Vec::new(),
+        };
+        let dummy_tls = crate::config::TlsSettings {
+            cert_file: PathBuf::from("unused.pem"),
+            key_file: PathBuf::from("unused.key"),
+            min_version: crate::config::TlsVersion::Tls13,
+            profile: crate::config::CryptoProfile::Default,
+        };
+        let rt = start_syslog_listeners(
+            &settings,
+            &dummy_tls,
+            Arc::clone(&events) as Arc<dyn EventStore>,
+            Arc::new(FixedClock(
+                Timestamp::from_unix_micros(1_764_000_000_000_000).unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+        let udp_addr = rt.udp_addr().unwrap();
+        let tcp_addr = rt.tcp_addr().unwrap();
+
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender
+            .send_to(SAMPLE_CEF.as_bytes(), udp_addr)
+            .await
+            .unwrap();
+
+        let mut tcp = tokio::net::TcpStream::connect(tcp_addr).await.unwrap();
+        use tokio::io::AsyncWriteExt as _;
+        tcp.write_all(format!("{SAMPLE_CEF}\n").as_bytes())
+            .await
+            .unwrap();
+        tcp.shutdown().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rt.ingestor().stats().stored < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        rt.shutdown().await;
+        assert_eq!(events.events().len(), 2);
     }
 }
