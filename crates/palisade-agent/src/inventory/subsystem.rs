@@ -322,41 +322,26 @@ impl InventorySubsystem {
     }
 
     /// Discards all inherited inventory entries, journal cursors, and scan
-    /// checkpoints so the next worker pass performs a fresh baseline scan (#68).
-    pub fn discard_inherited_inventory(&self) -> usize {
+    /// checkpoints across every volume (including volumes with saved positions
+    /// but zero entries) so the next worker pass performs a fresh baseline scan
+    /// (#68).
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`super::store::StoreError`] from resetting the store.
+    pub fn discard_inherited_inventory(&self) -> Result<usize, super::store::StoreError> {
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut keys = Vec::new();
-        let mut volumes = std::collections::BTreeSet::new();
-        let mut after = None;
-        while let Ok(page) = store.entries_after(after.as_ref(), 1024) {
-            if page.is_empty() {
-                break;
-            }
-            for entry in &page {
-                volumes.insert(entry.key.volume_serial);
-                keys.push(entry.key);
-            }
-            after = page.last().map(|e| e.key);
-        }
-        let mut removed = 0;
-        for key in &keys {
-            if store.remove(key).is_ok() {
-                removed += 1;
-            }
-        }
-        for serial in volumes {
-            let _ = store.clear_cursor(serial);
-            let _ = store.set_checkpoint(serial, None);
-        }
+        let removed = store.reset()?;
         self.baseline_complete.store(false, Ordering::Release);
-        removed
+        Ok(removed)
     }
 
     /// Applies [`Self::with_clone_mode`] during clone boot startup (#68).
     ///
-    /// Under [`crate::config::CloneInventoryMode::FullRescan`], discards the
-    /// inherited template inventory and clears `pending_marker` so the worker
-    /// runs a fresh full baseline scan instead of inheriting template entries.
+    /// Under [`crate::config::CloneInventoryMode::FullRescan`], resets the
+    /// inherited template inventory store (entries, cursors, and checkpoints)
+    /// and clears `pending_marker` only if the reset succeeds, preserving the
+    /// marker for retry on store failure.
     pub fn apply_clone_mode(&self, pending_marker: Option<&std::path::Path>) -> usize {
         if self.clone_mode != crate::config::CloneInventoryMode::FullRescan {
             return 0;
@@ -364,7 +349,16 @@ impl InventorySubsystem {
         let Some(marker) = pending_marker else {
             return 0;
         };
-        let discarded = self.discard_inherited_inventory();
+        let discarded = match self.discard_inherited_inventory() {
+            Ok(discarded) => discarded,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "clone_mode=full_rescan failed to reset inherited inventory; keeping pending marker for retry"
+                );
+                return 0;
+            }
+        };
         if let Err(err) = std::fs::remove_file(marker)
             && err.kind() != std::io::ErrorKind::NotFound
         {
@@ -1645,6 +1639,24 @@ mod tests {
                     },
                 )
                 .unwrap();
+            // Saved cursor and checkpoint on an empty volume (no entries) must
+            // also be cleared by reset().
+            let empty_vol_cursor = JournalCursor {
+                journal_id: 2,
+                next_usn: 7,
+            };
+            store.set_cursor(99, empty_vol_cursor).unwrap();
+            store
+                .set_checkpoint(
+                    99,
+                    Some(crate::inventory::store::ScanCheckpoint {
+                        reconcile: false,
+                        next_reference: 3,
+                        start: empty_vol_cursor,
+                        files_seen: 0,
+                    }),
+                )
+                .unwrap();
         }
         sub.baseline_complete.store(true, Ordering::Release);
 
@@ -1659,6 +1671,8 @@ mod tests {
         assert_eq!(sub.len(), 0);
         assert!(!sub.baseline_complete.load(Ordering::Acquire));
         assert!(sub.store.lock().unwrap().cursor(7).unwrap().is_none());
+        assert!(sub.store.lock().unwrap().cursor(99).unwrap().is_none());
+        assert!(sub.store.lock().unwrap().checkpoint(99).unwrap().is_none());
         assert!(!marker.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

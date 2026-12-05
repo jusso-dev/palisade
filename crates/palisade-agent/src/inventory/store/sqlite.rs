@@ -560,4 +560,15 @@ impl InventoryStore for SqliteStore {
         }
         Ok(n)
     }
+
+    fn reset(&mut self) -> Result<usize, StoreError> {
+        let removed = self.len()?;
+        self.db.execute("DELETE FROM files", []).map_err(err)?;
+        self.db
+            .execute("DELETE FROM directories", [])
+            .map_err(err)?;
+        self.db.execute("DELETE FROM positions", []).map_err(err)?;
+        self.commit()?;
+        Ok(removed)
+    }
 }

@@ -573,10 +573,32 @@ impl InventorySync {
                     }
                 }
                 crate::config::CloneInventoryMode::DeltaOnly => {
+                    // Commit an empty snapshot generation on the server so
+                    // subsequent BatchKind::Delta uploads are accepted without
+                    // triggering a full-baseline resync, while adopting the
+                    // inherited template files locally as the baseline so only
+                    // post-boot changes upload (#68).
+                    let batch = InventoryBatch {
+                        generation: self.generation,
+                        seq: 1,
+                        kind: BatchKind::Snapshot { final_batch: true },
+                        entries: BoundedVec::default(),
+                    };
+                    let reply = transport.post_batch(&batch).await?;
+                    outcome.batches_sent += 1;
+                    if reply.resync_required
+                        || reply.generation != self.generation
+                        || !reply.complete
+                    {
+                        self.generation = self.generation.max(reply.generation).saturating_add(1);
+                        self.next_seq = 1;
+                        outcome.complete = false;
+                        return Ok(outcome);
+                    }
                     if let Some((_, baseline)) = self.template.take() {
                         self.synced = baseline;
                         self.snapshot_complete = true;
-                        self.next_seq = 2;
+                        self.next_seq = reply.acked_seq.saturating_add(1);
                         self.last_full_sync = Some(now);
                         outcome.complete = true;
                     }
@@ -1610,19 +1632,24 @@ mod tests {
         use crate::config::CloneInventoryMode;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        struct CountingSeedTransport {
-            inner: FakeTransport,
+        // Enforce the real server invariant: BatchKind::Delta is rejected with
+        // resync_required unless a complete snapshot/seed committed for the
+        // same generation (`palisade-server/src/enrol/inventory.rs`).
+        struct StrictServerTransport {
+            calls: Mutex<Vec<InventoryBatch>>,
             seed_calls: AtomicUsize,
+            active_gen: Mutex<Option<(u64, u64)>>,
         }
-        impl CountingSeedTransport {
+        impl StrictServerTransport {
             fn new() -> Self {
                 Self {
-                    inner: FakeTransport::new(),
+                    calls: Mutex::new(Vec::new()),
                     seed_calls: AtomicUsize::new(0),
+                    active_gen: Mutex::new(None),
                 }
             }
         }
-        impl InventoryTransport for CountingSeedTransport {
+        impl InventoryTransport for StrictServerTransport {
             fn seed_template<'a>(
                 &'a self,
                 _offer: &'a TemplateInventory,
@@ -1635,7 +1662,39 @@ mod tests {
                 batch: &'a InventoryBatch,
             ) -> Pin<Box<dyn Future<Output = Result<InventoryReply, String>> + Send + 'a>>
             {
-                self.inner.post_batch(batch)
+                self.calls.lock().unwrap().push(batch.clone());
+                let mut active = self.active_gen.lock().unwrap();
+                let reply = match batch.kind {
+                    BatchKind::Snapshot { final_batch } => {
+                        if final_batch {
+                            *active = Some((batch.generation, batch.seq));
+                        }
+                        InventoryReply {
+                            generation: batch.generation,
+                            acked_seq: batch.seq,
+                            complete: final_batch,
+                            resync_required: false,
+                        }
+                    }
+                    BatchKind::Delta => match *active {
+                        Some((g, _)) if g == batch.generation => {
+                            *active = Some((g, batch.seq));
+                            InventoryReply {
+                                generation: g,
+                                acked_seq: batch.seq,
+                                complete: true,
+                                resync_required: false,
+                            }
+                        }
+                        other => InventoryReply {
+                            generation: other.map_or(0, |(g, _)| g),
+                            acked_seq: other.map_or(0, |(_, s)| s),
+                            complete: other.is_some(),
+                            resync_required: true,
+                        },
+                    },
+                };
+                Box::pin(async move { Ok(reply) })
             }
         }
 
@@ -1649,10 +1708,11 @@ mod tests {
             item(r"C:\App\added.exe", 2),
         ];
 
-        // DeltaOnly: adopts template baseline locally without calling seed_template
-        // or uploading a full snapshot, then uploads ONLY the post-boot addition.
+        // DeltaOnly: commits an empty final snapshot generation without
+        // uploading inherited template files, then sends ONLY the post-boot
+        // delta, which the strict server accepts without resync.
         let delta_source = Arc::new(FakeSource::with_items(after_boot.clone()));
-        let delta_transport = CountingSeedTransport::new();
+        let delta_transport = StrictServerTransport::new();
         let mut delta_sync = InventorySync::new(delta_source)
             .with_clone_mode(CloneInventoryMode::DeltaOnly)
             .with_template(baseline.clone());
@@ -1663,26 +1723,31 @@ mod tests {
         assert!(delta_out.complete);
         assert_eq!(delta_transport.seed_calls.load(Ordering::Relaxed), 0);
         {
-            let delta_calls = delta_transport.inner.calls.lock().unwrap();
-            assert_eq!(delta_calls.len(), 1);
-            assert_eq!(delta_calls[0].kind, BatchKind::Delta);
-            assert_eq!(delta_calls[0].entries.as_slice().len(), 1);
+            let delta_calls = delta_transport.calls.lock().unwrap();
+            assert_eq!(delta_calls.len(), 2);
             assert_eq!(
-                delta_calls[0].entries.as_slice()[0].path.as_str(),
+                delta_calls[0].kind,
+                BatchKind::Snapshot { final_batch: true }
+            );
+            assert!(delta_calls[0].entries.as_slice().is_empty());
+            assert_eq!(delta_calls[1].kind, BatchKind::Delta);
+            assert_eq!(delta_calls[1].entries.as_slice().len(), 1);
+            assert_eq!(
+                delta_calls[1].entries.as_slice()[0].path.as_str(),
                 r"C:\App\added.exe"
             );
         }
 
         // FullRescan: ignores template seeding and uploads a complete snapshot.
         let full_source = Arc::new(FakeSource::with_items(after_boot));
-        let full_transport = CountingSeedTransport::new();
+        let full_transport = StrictServerTransport::new();
         let mut full_sync = InventorySync::new(full_source)
             .with_clone_mode(CloneInventoryMode::FullRescan)
             .with_template(baseline);
         let full_out = full_sync.sync(&full_transport, ts(), false).await.unwrap();
         assert!(full_out.complete);
         assert_eq!(full_transport.seed_calls.load(Ordering::Relaxed), 0);
-        let full_calls = full_transport.inner.calls.lock().unwrap();
+        let full_calls = full_transport.calls.lock().unwrap();
         assert_eq!(full_calls.len(), 1);
         assert_eq!(
             full_calls[0].kind,
