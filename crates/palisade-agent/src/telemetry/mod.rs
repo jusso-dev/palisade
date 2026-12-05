@@ -64,11 +64,14 @@ pub(crate) fn evaluating_monitor(
     intake: crate::pipeline::intake::Intake,
     cache: Arc<crate::policy_cache::PolicyCache>,
     mode: Arc<crate::mode::ModeController>,
+    inventory: Arc<crate::inventory::subsystem::InventorySubsystem>,
 ) -> windows::EtwProcessMonitor {
     use crate::platform::SystemClock;
 
     let clock: Arc<dyn palisade_core::platform::Clock + Send + Sync> = Arc::new(SystemClock);
-    let identifier = Arc::new(eval::FsFileIdentifier::new(Arc::clone(&clock)));
+    let identifier = Arc::new(
+        eval::FsFileIdentifier::new(Arc::clone(&clock)).with_policy_cache(Arc::clone(&cache)),
+    );
     let learning = Arc::new(crate::learning::LearningRecorder::new(
         Arc::new(intake.clone()),
         crate::learning::Limits::default(),
@@ -78,18 +81,24 @@ pub(crate) fn evaluating_monitor(
     );
     let learning_source = Arc::clone(&learning);
     mode.set_learned_source(Arc::new(move || learning_source.learned_candidates()));
-    let evaluator = eval::ExecutionEvaluator::new(
-        cache,
-        identifier,
-        clock,
-        windows::volume_map(),
-        windows::learning_path_variables(),
-    )
-    .with_mode(mode)
-    .with_learning(learning)
-    .with_user_folders(Arc::new(crate::platform::windows::user_folder_resolver()));
+    let evaluator = Arc::new(
+        eval::ExecutionEvaluator::new(
+            cache,
+            identifier,
+            clock,
+            windows::volume_map(),
+            windows::learning_path_variables(),
+        )
+        .with_mode(mode)
+        .with_learning(learning)
+        .with_inventory_observer(Arc::clone(&inventory) as Arc<dyn eval::InventoryObserver>)
+        .with_user_folders(Arc::new(crate::platform::windows::user_folder_resolver())),
+    );
+    inventory.attach_catalog_sink(
+        Arc::clone(&evaluator) as Arc<dyn crate::inventory::engine::CatalogChangeSink>
+    );
     windows::EtwProcessMonitor::new(
-        Arc::new(eval::EvaluatingSink::new(Arc::new(evaluator), intake)),
+        Arc::new(eval::EvaluatingSink::new(evaluator, intake)),
         settings,
     )
 }

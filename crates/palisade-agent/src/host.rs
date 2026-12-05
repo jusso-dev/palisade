@@ -569,6 +569,7 @@ fn with_events(
             events.intake(),
             Arc::clone(&cache),
             Arc::clone(&mode_controller),
+            Arc::clone(&inventory),
         ));
         let live = Arc::clone(&monitor);
         selftest_probe.etw_hook = Some(Arc::new(move || live.etw_liveness()));

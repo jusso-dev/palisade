@@ -2275,3 +2275,250 @@ fn masquerading_process_and_its_children_and_modules_are_refused_by_learning() {
     );
     assert!(learning.learned_candidates().is_empty());
 }
+
+#[test]
+fn image_mismatch_fires_on_pe_header_disagreement_and_dll_untrusted_only_filters_trusted_allowed() {
+    use palisade_agent::telemetry::monitor::DllEvents;
+    use palisade_policy::model::{ControlLevel, ObjectType};
+
+    let rsa_p7 = fixture("rsa2048-sha256.p7");
+    let signed_pe = signed_image(&rsa_p7);
+    let root = embedded_root(&rsa_p7);
+    let unsigned_pe = PeBuilder::default().build();
+    let rsa_leaf_spki = extract_certificates(&signed_pe, CertSelection::All)
+        .unwrap()
+        .certificates
+        .into_iter()
+        .find(|c| c.is_signer)
+        .unwrap()
+        .cert
+        .spki_sha256
+        .to_string();
+
+    let app_path = r"C:\Apps\app.exe";
+    let trusted_dll = r"C:\Apps\trusted.dll";
+    let unsigned_dll = r"C:\Apps\unsigned.dll";
+
+    let mut id = SyntheticFileIdentifier::new();
+    id.add(app_path, unsigned_pe.clone(), None);
+    id.add(trusted_dll, signed_pe, Some(root));
+    id.add(unsigned_dll, unsigned_pe, None);
+
+    // Allow trusted signed libraries by leaf SPKI (requires Tier::Trust so
+    // `id.trusted_signer()` is populated); unsigned libraries remain audited.
+    let mut spki_crit = criterion(
+        PolicyField::SignerSpkiSha256,
+        Operator::Equals,
+        &[rsa_leaf_spki.as_str()],
+    );
+    if let palisade_policy::model::Match::Criterion(ref mut c) = spki_crit {
+        c.signer = Some(Box::new(SignerOptions {
+            position: Some(TbsPosition::Leaf),
+            ..SignerOptions::default()
+        }));
+    }
+    let mut doc = PolicyBuilder::new()
+        .rule_set(
+            RuleSetBuilder::allowlist(1)
+                .rule(RuleBuilder::allow(7, spki_crit).object_types(&[ObjectType::Library])),
+        )
+        .build();
+    doc.policy.mode = Mode::Audit;
+    doc.policy.settings.dll_control = ControlLevel::Audit;
+    let dir = TempDir::new("dll-untrusted-only");
+    let cache = activate_policy(dir.path(), doc, 2);
+
+    let eval = ExecutionEvaluator::new(
+        cache,
+        Arc::new(id),
+        Arc::new(TestClock {
+            utc: Y2030_MICROS,
+            mono: AtomicU64::new(0),
+        }),
+        VolumeMap::new(),
+        PathVariables::new(),
+    )
+    .with_dll_events(DllEvents::UntrustedOnly);
+
+    // Start app.exe with recorded PE checksum & timestamp.
+    let mut proc = proc_info(501, app_path);
+    proc.image_checksum = Some(0x1111);
+    proc.time_date_stamp = Some(0x2222);
+    let proc_key = proc.key;
+    let _ = eval.evaluate_event(&TelemetryEvent::ProcessStart {
+        process: Box::new(proc),
+        ancestry: Vec::new(),
+    });
+
+    // Same path, different PE checksum -> triggers ImageMismatch tamper event.
+    let mismatch_out = eval.evaluate_event(&TelemetryEvent::ImageLoad(ImageLoad {
+        process: Some(proc_key),
+        user: None,
+        kind: ImageKind::Executable,
+        image_path: app_path.to_owned(),
+        image_path_normalised: Some(app_path.to_owned()),
+        base: 0x0040_0000,
+        size: 4096,
+        checksum: 0x9999,
+        time_date_stamp: 0x2222,
+        time: UtcTime(Y2030_MICROS + 100),
+    }));
+    assert_eq!(eval.counters().image_mismatches.load(Ordering::Relaxed), 1);
+    assert!(mismatch_out.events.iter().any(|e| {
+        e.event_type == EventType::AgentTamper && e.action.as_str() == "image_mismatch"
+    }));
+
+    // Trusted, policy-allowed DLL is suppressed under UntrustedOnly.
+    let trusted_out = eval.evaluate_event(&TelemetryEvent::ImageLoad(ImageLoad {
+        process: Some(proc_key),
+        user: None,
+        kind: ImageKind::Library,
+        image_path: trusted_dll.to_owned(),
+        image_path_normalised: Some(trusted_dll.to_owned()),
+        base: 0x1000,
+        size: 4096,
+        checksum: 1,
+        time_date_stamp: 2,
+        time: UtcTime(Y2030_MICROS + 200),
+    }));
+    assert_eq!(
+        trusted_out.decision.as_ref().map(|d| d.outcome()),
+        Some(palisade_policy::decision::Outcome::Allowed)
+    );
+    assert!(
+        !trusted_out
+            .events
+            .iter()
+            .any(|e| e.event_type == EventType::LibraryDecision),
+        "trusted allowed library must be suppressed under UntrustedOnly"
+    );
+
+    // Unsigned / untrusted DLL IS emitted under UntrustedOnly (ADR 0018).
+    let unsigned_out = eval.evaluate_event(&TelemetryEvent::ImageLoad(ImageLoad {
+        process: Some(proc_key),
+        user: None,
+        kind: ImageKind::Library,
+        image_path: unsigned_dll.to_owned(),
+        image_path_normalised: Some(unsigned_dll.to_owned()),
+        base: 0x2000,
+        size: 4096,
+        checksum: 3,
+        time_date_stamp: 4,
+        time: UtcTime(Y2030_MICROS + 300),
+    }));
+    assert!(
+        unsigned_out
+            .events
+            .iter()
+            .any(|e| e.event_type == EventType::LibraryDecision),
+        "untrusted library must be emitted under UntrustedOnly"
+    );
+}
+
+#[test]
+fn inventory_observer_and_catalog_sink_wire_executions_writers_policy_eval_and_cache_invalidation()
+{
+    use palisade_agent::inventory::engine::{CatalogChange, CatalogChangeKind, CatalogChangeSink};
+    use palisade_agent::inventory::entry::{PolicyEvalSummary, WriterProcess};
+    use palisade_agent::telemetry::eval::InventoryObserver;
+    use palisade_agent::telemetry::output::{FileActivity, FileOperation};
+
+    #[derive(Default)]
+    struct RecordingInventory {
+        executions: std::sync::Mutex<Vec<(String, UtcTime)>>,
+        writers: std::sync::Mutex<Vec<(String, WriterProcess)>>,
+        evals: std::sync::Mutex<Vec<(String, PolicyEvalSummary)>>,
+    }
+
+    impl InventoryObserver for RecordingInventory {
+        fn on_execution(&self, path: &str, at: UtcTime) {
+            self.executions.lock().unwrap().push((path.to_owned(), at));
+        }
+
+        fn on_writer(&self, path: &str, writer: &WriterProcess) {
+            self.writers
+                .lock()
+                .unwrap()
+                .push((path.to_owned(), writer.clone()));
+        }
+
+        fn on_policy_eval(&self, path: &str, eval: &PolicyEvalSummary) {
+            self.evals
+                .lock()
+                .unwrap()
+                .push((path.to_owned(), eval.clone()));
+        }
+    }
+
+    let app_path = r"C:\Apps\installer.exe";
+    let dropped_path = r"C:\Apps\payload.dll";
+    let pe = PeBuilder::default().build();
+    let mut id = SyntheticFileIdentifier::new();
+    id.add(app_path, pe, None);
+
+    let mut doc = PolicyBuilder::new().build();
+    doc.policy.mode = Mode::Audit;
+    let dir = TempDir::new("inventory-observer");
+    let cache = activate_policy(dir.path(), doc, 5);
+    let observer = Arc::new(RecordingInventory::default());
+
+    let eval = ExecutionEvaluator::new(
+        cache,
+        Arc::new(id),
+        Arc::new(TestClock {
+            utc: Y2030_MICROS,
+            mono: AtomicU64::new(0),
+        }),
+        VolumeMap::new(),
+        PathVariables::new(),
+    )
+    .with_inventory_observer(Arc::clone(&observer) as Arc<dyn InventoryObserver>);
+
+    let proc = proc_info(701, app_path);
+    let proc_key = proc.key;
+    let _ = eval.evaluate_event(&TelemetryEvent::ProcessStart {
+        process: Box::new(proc),
+        ancestry: Vec::new(),
+    });
+
+    // Identity cache now has an entry; catalog change invalidates it.
+    assert_eq!(eval.cache_stats().2, 1);
+    eval.on_catalog_change(CatalogChange {
+        path: r"C:\Windows\System32\CatRoot\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}\test.cat".into(),
+        kind: CatalogChangeKind::Modified,
+    });
+    assert_eq!(eval.cache_stats().2, 0);
+
+    // Kernel-File write event joins writer provenance onto inventory observer.
+    let _ = eval.evaluate_event(&TelemetryEvent::FileActivity(FileActivity {
+        operation: FileOperation::Write,
+        writer: Some(proc_key),
+        writer_pid: proc_key.pid,
+        writer_image: Some(app_path.to_owned()),
+        path: dropped_path.to_owned(),
+        path_normalised: Some(dropped_path.to_owned()),
+        previous_path: None,
+        previous_path_normalised: None,
+        io_size: Some(4096),
+        time: UtcTime(Y2030_MICROS + 500),
+    }));
+
+    assert_eq!(
+        observer.executions.lock().unwrap().as_slice(),
+        &[(app_path.to_owned(), proc_key.created)]
+    );
+    let evals = observer.evals.lock().unwrap();
+    assert_eq!(evals.len(), 1);
+    assert_eq!(evals[0].0, app_path);
+    assert_eq!(evals[0].1.policy_version, 5);
+
+    let writers = observer.writers.lock().unwrap();
+    assert_eq!(writers.len(), 1);
+    assert_eq!(writers[0].0, dropped_path);
+    assert_eq!(writers[0].1.pid, 701);
+    assert_eq!(writers[0].1.image_path, app_path);
+    assert_eq!(
+        writers[0].1.user_sid.as_deref(),
+        Some("S-1-5-21-1-2-3-1001")
+    );
+}

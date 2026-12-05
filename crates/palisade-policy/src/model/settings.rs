@@ -722,6 +722,31 @@ impl ScanPriority {
     }
 }
 
+/// Which volumes the file inventory scans (`inventory.volumes`, #60).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeScope {
+    /// The volume holding the Windows directory only.
+    OsOnly,
+    /// Every fixed volume.
+    #[default]
+    AllFixed,
+    /// Every fixed and removable volume.
+    AllFixedAndRemovable,
+    /// Only the volumes listed in `inventory.custom_volumes`.
+    Custom,
+}
+
+impl VolumeScope {
+    fn is_all_fixed(&self) -> bool {
+        *self == Self::AllFixed
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 default_struct!(
     /// Policy-delivered inventory scanning settings (#60, #68).
     pub struct InventorySettings [derive_default] {
@@ -730,6 +755,33 @@ default_struct!(
         scan_priority: ScanPriority,
         #[doc = "Include Hyper-V Cluster Shared Volumes (CSV, classified as `OtherFixed`)\nduring inventory scans (#68). Disabled by default so Hyper-V failover\nclusters are not disturbed unless explicitly opted in."]
         scan_cluster_shared_volumes: bool,
+        /// Which volumes the file inventory scans (#60).
+        #[schemars(extend("default" = "all_fixed"))] #[serde(skip_serializing_if = "VolumeScope::is_all_fixed")]
+        volumes: VolumeScope,
+        /// Volume roots or GUID paths to scan when `volumes` is `custom` (#60).
+        #[schemars(length(max = 64), inner(length(min = 1, max = 260)))] #[serde(skip_serializing_if = "Vec::is_empty")]
+        custom_volumes: Vec<String>,
+        /// Explicit UNC network paths to include in inventory scans (#60). Empty (off) by default.
+        #[schemars(length(max = 64), inner(length(min = 2, max = 512)))] #[serde(skip_serializing_if = "Vec::is_empty")]
+        network_paths: Vec<String>,
+        /// Include archive formats (ZIP, CAB, 7z, RAR) as inventory candidates (#60).
+        #[serde(skip_serializing_if = "is_false")]
+        include_archives: bool,
+        /// Additional path prefixes excluded from inventory scans (#60).
+        #[schemars(length(max = 128), inner(length(min = 1, max = 512)))] #[serde(skip_serializing_if = "Vec::is_empty")]
+        exclude_paths: Vec<String>,
+        /// Count OS-vendor-signed files under `\Windows` locally without uploading each individually (#60).
+        #[serde(skip_serializing_if = "is_false")]
+        skip_os_vendor_signed_in_windir: bool,
+        /// Maximum file size in bytes to hash during inventory scans; omitted uses the agent default (4 GiB) (#60).
+        #[schemars(range(min = 1024))] #[serde(skip_serializing_if = "Option::is_none")]
+        max_file_size_for_hash: Option<u64>,
+        /// Scan NTFS alternate data streams (`true` by default when omitted) (#60).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ads_scan: Option<bool>,
+        /// Sniff unknown file extensions in user-writable locations (`true` by default when omitted) (#60).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sniff_unknown_extensions: Option<bool>,
     }
 );
 
@@ -1451,6 +1503,15 @@ mod comms_tests {
             doc.policy.settings.inventory = Some(InventorySettings {
                 scan_priority: ScanPriority::High,
                 scan_cluster_shared_volumes: true,
+                volumes: VolumeScope::AllFixedAndRemovable,
+                custom_volumes: vec![r"D:\".into()],
+                network_paths: vec![r"\\files\share".into()],
+                include_archives: true,
+                exclude_paths: vec![r"\Temp".into()],
+                skip_os_vendor_signed_in_windir: true,
+                max_file_size_for_hash: Some(64 << 20),
+                ads_scan: Some(false),
+                sniff_unknown_extensions: Some(false),
             });
             doc.policy.settings.vdi = Some(VdiSettings {
                 non_persistent: true,

@@ -39,18 +39,18 @@ const SCHEMA: &str = "
         fixed INTEGER, writable INTEGER, state INTEGER NOT NULL, deleted_at INTEGER, stale INTEGER NOT NULL,
         exec_count_7d INTEGER NOT NULL DEFAULT 0, writer BLOB, software_id TEXT,
         location_class INTEGER, suppressed_upload INTEGER NOT NULL DEFAULT 0,
-        aged_out INTEGER NOT NULL DEFAULT 0,
+        aged_out INTEGER NOT NULL DEFAULT 0, policy_eval BLOB,
         PRIMARY KEY(volume, file_id)
     ) WITHOUT ROWID;
     CREATE INDEX retention ON files(deleted_at) WHERE deleted_at IS NOT NULL;
     CREATE VIEW inventory AS SELECT volume, file_id, prefix || name AS path,
         history, identity, first_seen, modified, executed, discovery, existing_install,
         fixed, writable, state, deleted_at, stale,
-        exec_count_7d, writer, software_id, location_class, suppressed_upload, aged_out
+        exec_count_7d, writer, software_id, location_class, suppressed_upload, aged_out, policy_eval
         FROM files JOIN directories ON directories.id = files.directory;
     CREATE TABLE positions(volume BLOB PRIMARY KEY, cursor BLOB, checkpoint BLOB) WITHOUT ROWID;
     PRAGMA application_id=0x50494e56;
-    PRAGMA user_version=2;";
+    PRAGMA user_version=3;";
 
 const MIGRATE_V1_TO_V2: &str = "
     ALTER TABLE files ADD COLUMN exec_count_7d INTEGER NOT NULL DEFAULT 0;
@@ -67,7 +67,17 @@ const MIGRATE_V1_TO_V2: &str = "
         FROM files JOIN directories ON directories.id = files.directory;
     PRAGMA user_version=2;";
 
-pub(super) const SCHEMA_VERSION: u32 = 2;
+const MIGRATE_V2_TO_V3: &str = "
+    ALTER TABLE files ADD COLUMN policy_eval BLOB;
+    DROP VIEW inventory;
+    CREATE VIEW inventory AS SELECT volume, file_id, prefix || name AS path,
+        history, identity, first_seen, modified, executed, discovery, existing_install,
+        fixed, writable, state, deleted_at, stale,
+        exec_count_7d, writer, software_id, location_class, suppressed_upload, aged_out, policy_eval
+        FROM files JOIN directories ON directories.id = files.directory;
+    PRAGMA user_version=3;";
+
+pub(super) const SCHEMA_VERSION: u32 = 3;
 const APPLICATION_ID: u32 = 0x5049_4e56;
 
 /// Locate the current inventory or an earlier installation's root-level store.
@@ -132,7 +142,7 @@ pub(crate) fn stats_at(path: &Path) -> std::io::Result<InventoryStats> {
     let version: u32 = tx
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(sqlite_error)?;
-    if app != APPLICATION_ID || !matches!(version, 1 | SCHEMA_VERSION) {
+    if app != APPLICATION_ID || !matches!(version, 1 | 2 | SCHEMA_VERSION) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "unsupported inventory database",
@@ -256,6 +266,7 @@ fn entry(row: &Row<'_>) -> rusqlite::Result<InvEntry> {
         stale: row.get(14)?,
         suppressed_from_upload: row.get(19)?,
         aged_out: row.get(20)?,
+        policy_eval: decode(row, 21)?,
     })
 }
 
@@ -296,7 +307,7 @@ impl SqliteStore {
                     return Err(err("the file contains another database"));
                 }
             }
-            1 | SCHEMA_VERSION if id == APPLICATION_ID => {}
+            1 | 2 | SCHEMA_VERSION if id == APPLICATION_ID => {}
             _ => return Err(err(format!("unsupported schema version {version}"))),
         }
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
@@ -308,6 +319,11 @@ impl SqliteStore {
         } else if version == 1 {
             db.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
             db.execute_batch(MIGRATE_V1_TO_V2).map_err(err)?;
+            db.execute_batch(MIGRATE_V2_TO_V3).map_err(err)?;
+            db.execute_batch("COMMIT").map_err(err)?;
+        } else if version == 2 {
+            db.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
+            db.execute_batch(MIGRATE_V2_TO_V3).map_err(err)?;
             db.execute_batch("COMMIT").map_err(err)?;
         }
         db.execute_batch("BEGIN").map_err(err)?;
@@ -390,17 +406,23 @@ impl InventoryStore for SqliteStore {
             .map(serde_json::to_vec)
             .transpose()
             .map_err(err)?;
+        let policy_eval = e
+            .policy_eval
+            .as_ref()
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(err)?;
         let location_class = e.location_class.map(encode_location_class);
         self.db
             .execute("INSERT OR IGNORE INTO directories(prefix) VALUES(?)", [dir])
             .map_err(err)?;
         self.db.execute(
-            "INSERT OR REPLACE INTO files VALUES(?1,?2,(SELECT id FROM directories WHERE prefix=?3),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+            "INSERT OR REPLACE INTO files VALUES(?1,?2,(SELECT id FROM directories WHERE prefix=?3),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
             params![e.key.volume_serial.to_be_bytes(), e.key.file_id, dir, name, history, identity,
                 e.first_seen.0, e.last_modified.map(|t|t.0), e.last_executed.map(|t|t.0),
                 discovery, e.existing_at_install, e.fixed_volume, e.user_writable_location, state,
                 e.deleted_at.map(|t|t.0), e.stale, e.exec_count_7d, writer, e.software_id,
-                location_class, e.suppressed_from_upload, e.aged_out]).map_err(err)?;
+                location_class, e.suppressed_from_upload, e.aged_out, policy_eval]).map_err(err)?;
         Ok(())
     }
 
