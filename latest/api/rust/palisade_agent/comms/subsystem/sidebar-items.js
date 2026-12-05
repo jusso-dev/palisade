@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["CommsSubsystem"],"type":["CommandHandler","DeviceIdentityHook","ProtectorFactory"]};
+window.SIDEBAR_ITEMS = {"struct":["CommsStatusSnapshot","CommsSubsystem"],"type":["CommandHandler","DeviceIdentityHook","ProtectorFactory"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["InventoryFiles"]};
+window.SIDEBAR_ITEMS = {"struct":["InventoryFiles","InventoryMatch"]};
