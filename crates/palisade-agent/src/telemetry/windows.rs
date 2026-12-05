@@ -260,7 +260,7 @@ impl Enricher for OsEnricher {
     }
 }
 
-pub(super) fn volume_map() -> VolumeMap {
+pub(crate) fn volume_map() -> VolumeMap {
     let mut map = VolumeMap::new();
     for letter in 'A'..='Z' {
         if let Some(device) = snapshot::drive_device(letter) {
