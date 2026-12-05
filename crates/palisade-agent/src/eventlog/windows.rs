@@ -380,6 +380,7 @@ mod tests {
             utc()
         ));
         std::fs::create_dir(&root).unwrap();
+        let (intake, _outlet) = crate::pipeline::intake::channel(4, 4);
         let mut collection = Collection::new(
             &root.join("journal.db"),
             crate::config::EventLogConfig {
@@ -387,6 +388,7 @@ mod tests {
                 ..Default::default()
             },
             Arc::new(LiveEventUploader::new()),
+            intake,
         )
         .unwrap();
         let prefix = format!("Palisade-{}-Missing", std::process::id());
