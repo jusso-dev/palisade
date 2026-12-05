@@ -1138,37 +1138,53 @@ async fn enrol(
             count
         }
     };
-    let daily_code_secret = match (svc.unlock.get(), escrowed_device_secret) {
-        (Some(unlock), Some(secret)) => {
-            if let Err(e) =
-                unlock.escrow_device_daily_secret(record.tenant, device, device.0, secret)
-            {
-                tracing::error!(
-                    error = %e,
-                    device = %device.0,
-                    "failed to store device-escrowed daily-code secret at enrolment"
-                );
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-            None
-        }
-        (Some(unlock), None) => {
-            match unlock.enroll_device_daily_secret(record.tenant, device, device.0) {
-                Ok(secret) => match Base64::new(secret.as_bytes().to_vec()) {
-                    Ok(encoded) => Some(encoded),
-                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                },
-                Err(e) => {
+    let daily_code_secret = {
+        let pg_tx = match &mut transaction {
+            Admission::Postgres(tx) => Some(tx),
+            Admission::Local(_) => None,
+        };
+        match (svc.unlock.get(), escrowed_device_secret) {
+            (Some(unlock), Some(secret)) => {
+                if let Err(e) = unlock
+                    .escrow_device_daily_secret_in_tx(
+                        record.tenant,
+                        device,
+                        device.0,
+                        secret,
+                        pg_tx,
+                    )
+                    .await
+                {
                     tracing::error!(
                         error = %e,
                         device = %device.0,
-                        "failed to escrow per-device daily-code secret at enrolment"
+                        "failed to store device-escrowed daily-code secret at enrolment"
                     );
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
+                None
             }
+            (Some(unlock), None) => {
+                match unlock
+                    .enroll_device_daily_secret_in_tx(record.tenant, device, device.0, pg_tx)
+                    .await
+                {
+                    Ok(secret) => match Base64::new(secret.as_bytes().to_vec()) {
+                        Ok(encoded) => Some(encoded),
+                        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    },
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            device = %device.0,
+                            "failed to escrow per-device daily-code secret at enrolment"
+                        );
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                }
+            }
+            (None, _) => None,
         }
-        (None, _) => None,
     };
     let mut chain = vec![cert.der().to_vec()];
     chain.extend(svc.authority.chain());
@@ -1726,13 +1742,22 @@ async fn check_in(
             {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            if let Some(reset_id) = report.confirmed_cli_lockout_reset {
-                let _ = unlock.confirm_cli_lockout_reset(device.tenant, device.device, reset_id);
+            if let Some(reset_id) = report.confirmed_cli_lockout_reset
+                && unlock
+                    .confirm_cli_lockout_reset(device.tenant, device.device, reset_id)
+                    .await
+                    .is_err()
+            {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             if let Some(nonce_b64) = &report.confirmed_release_nonce
                 && let Ok(nonce) = <[u8; 16]>::try_from(nonce_b64.as_bytes())
+                && unlock
+                    .confirm_release_command(device.tenant, device.device, &nonce)
+                    .await
+                    .is_err()
             {
-                let _ = unlock.confirm_release_command(device.tenant, device.device, &nonce);
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             let Ok(pending) = unlock
                 .pending_revocations(device.tenant, device.device)
@@ -1745,10 +1770,19 @@ async fn check_in(
                 .take(comms::MAX_UNLOCK_REVOCATIONS)
                 .filter_map(|n| Base64::new(n.to_vec()).ok())
                 .collect();
-            let reset = unlock.pending_cli_lockout_reset(device.tenant, device.device);
-            let release = unlock
+            let Ok(reset) = unlock
+                .pending_cli_lockout_reset(device.tenant, device.device)
+                .await
+            else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            let Ok(release_bytes) = unlock
                 .pending_release_command(device.tenant, device.device)
-                .and_then(|bytes| Base64::new(bytes).ok());
+                .await
+            else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            let release = release_bytes.and_then(|bytes| Base64::new(bytes).ok());
             (BoundedVec::new(pending).unwrap_or_default(), reset, release)
         } else {
             (BoundedVec::default(), None, None)

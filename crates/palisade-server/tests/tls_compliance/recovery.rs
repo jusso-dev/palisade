@@ -241,6 +241,7 @@ async fn enrolled_recovery_retry_survives_process_restart_and_revocation() {
     assert_eq!(
         actions,
         [
+            "daily_secret_enrolled",
             "token_issued",
             "token_revoked",
             "token_revocation_confirmed"

@@ -4470,3 +4470,6 @@ mod group_enforcement;
 
 #[path = "postgres/authored_match.rs"]
 mod authored_match;
+
+#[path = "postgres/unlock_store.rs"]
+mod unlock_store;

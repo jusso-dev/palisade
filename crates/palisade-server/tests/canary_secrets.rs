@@ -291,7 +291,7 @@ async fn canary_secrets_never_leak_into_logs_api_errors_or_db_dumps() {
     }
     .routes();
 
-    // POST stop code via HTTP API.
+    // POST stop code via HTTP API (plaintext is never stored or escrowed).
     let set_resp = app
         .clone()
         .oneshot(
@@ -306,7 +306,6 @@ async fn canary_secrets_never_leak_into_logs_api_errors_or_db_dumps() {
                 .body(Body::from(
                     json!({
                         "code": STOP_CODE_CANARY,
-                        "escrow_for_reveal": true,
                     })
                     .to_string(),
                 ))
@@ -352,7 +351,7 @@ async fn canary_secrets_never_leak_into_logs_api_errors_or_db_dumps() {
     assert!(get_body.contains(REDACTED_CODE), "{get_body}");
     assert_no_canary("GET stop-code API response", &get_body, &canaries);
 
-    // Unprivileged reveal attempt must fail 403 and leak no canary.
+    // Unprivileged metadata request must fail 403 and leak no canary.
     let denied_resp = app
         .clone()
         .oneshot(
@@ -377,6 +376,48 @@ async fn canary_secrets_never_leak_into_logs_api_errors_or_db_dumps() {
     )
     .unwrap();
     assert_no_canary("403 reveal error response", &denied_body, &canaries);
+
+    // Even a privileged agent.stopcode.read request returns hash metadata only
+    // and NEVER leaks stop-code plaintext (#222).
+    let read_tok = tokens
+        .issue(
+            CreateTokenRequest {
+                tenant,
+                env: "prod".to_owned(),
+                scopes: vec![palisade_server::unlock::PERM_STOPCODE_READ.to_owned()],
+                description: "stopcode-read".to_owned(),
+                created_by: admin.to_string(),
+                expires_at: None,
+            },
+            fixed_now(),
+        )
+        .unwrap();
+    let priv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/groups/{group}/stop-code?reveal=true"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", read_tok.token.expose()),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(priv_resp.status(), StatusCode::OK);
+    let priv_body = String::from_utf8(
+        to_bytes(priv_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(priv_body.contains(REDACTED_CODE), "{priv_body}");
+    assert!(priv_body.contains("hash_metadata"), "{priv_body}");
+    assert_no_canary("privileged stop-code API response", &priv_body, &canaries);
 
     // Invalid bearer token returns 401 and leaks no token bytes.
     let unauth_resp = app
@@ -403,16 +444,14 @@ async fn canary_secrets_never_leak_into_logs_api_errors_or_db_dumps() {
     .unwrap();
     assert_no_canary("401 unauthorized response", &unauth_body, &canaries);
 
-    // 5. DB dump inspection: stored Argon2id hash, escrowed ciphertext, token
-    //    records, and envelope-encrypted DB columns (before and after KEK rotation).
+    // 5. DB dump inspection: stored Argon2id hash, token records, and
+    //    envelope-encrypted DB columns (before and after KEK rotation).
     let stored_stop = store.get_group_stop_code(tenant, group).unwrap();
     assert!(matches!(
         stored_stop.hash.algorithm(),
         HashAlgorithm::Argon2id(_)
     ));
     let stop_hash_encoded = stored_stop.hash.to_encoded();
-    let escrowed_bytes = stored_stop.escrowed.as_ref().unwrap().encode();
-    let escrowed_b64 = base64::engine::general_purpose::STANDARD.encode(&escrowed_bytes);
 
     let row_ctx = RowContext {
         tenant_id: tenant,
@@ -434,14 +473,11 @@ async fn canary_secrets_never_leak_into_logs_api_errors_or_db_dumps() {
     let db_dump = format!(
         "stop_hash={stop_hash_encoded}\n\
          stop_debug={stored_stop:?}\n\
-         stop_escrow_b64={escrowed_b64}\n\
-         stop_escrow_lossy={}\n\
          col_v1_b64={col_dump_v1}\n\
          col_v2_b64={col_dump_v2}\n\
          col_v2_lossy={}\n\
          tokens={token_summaries:?}\n\
          issued_debug={write_tok:?} {audit_tok:?}\n",
-        String::from_utf8_lossy(&escrowed_bytes),
         String::from_utf8_lossy(&rewrapped_col.encode()),
     );
     assert_no_canary("DB dump", &db_dump, &canaries);

@@ -1123,6 +1123,7 @@ async fn exercise_production_lifecycle(pg: Option<&pg_fixture::Fixture>) {
             "verify escrow match".to_owned(),
             None,
         )
+        .await
         .unwrap();
     let local_code = DailyCode::derive(&device_secret, day, ops);
     assert_eq!(DailyCode::parse(server_code.expose()).unwrap(), local_code);

@@ -3114,6 +3114,7 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
             "incident recovery".to_owned(),
             None,
         )
+        .await
         .unwrap();
     assert_eq!(server_day, day);
     assert_eq!(server_code.expose().as_str(), local_code.to_text());
@@ -3232,6 +3233,7 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
             admin_id,
             "helpdesk verified".to_owned(),
         )
+        .await
         .unwrap();
     let issued_release = env
         .dev
@@ -3243,6 +3245,7 @@ async fn certificate_renewal_rotates_mtls_and_unlock_wiring_flows_over_checkin()
             "device decommissioned".to_owned(),
             Some(3600),
         )
+        .await
         .unwrap();
 
     let r = send(
