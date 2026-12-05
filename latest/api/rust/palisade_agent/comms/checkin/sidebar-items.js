@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["DEFAULT_INTERVAL","MAX_POLICY_BYTES","MIN_NUDGE_GAP"],"enum":["Round"],"fn":["backoff","cellular","jittered","needs_renewal","random_unit"],"struct":["CheckInContext"],"type":["CommandSink","RenewSink","ServerTimeSink","TrustSink"]};
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_INTERVAL","MAX_POLICY_BYTES","MIN_NUDGE_GAP"],"enum":["Round"],"fn":["backoff","cellular","jittered","needs_renewal","random_unit"],"struct":["CheckInContext"],"type":["CommandSink","OfflineChangeSink","RenewSink","ReplaySaveSink","ServerTimeSink","TrustSink"]};

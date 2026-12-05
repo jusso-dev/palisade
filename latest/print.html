@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-95c1b862.js";
+            window.path_to_searchindex_js = "searchindex-f86136b1.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2c340688.js"></script>
@@ -2270,6 +2270,7 @@ using the check-in interval advertised by the server.</p>
 <tr><td><code>inventory_upload_interval_s</code></td><td>integer</td><td>no</td><td><code>300</code></td><td>1 to 86400; format <code>uint32</code></td><td>1.0.0</td><td>Seconds between scheduled inventory reconciliations.</td></tr>
 <tr><td><code>jitter_pct</code></td><td>integer</td><td>no</td><td><code>20</code></td><td>0 to 100; format <code>uint8</code></td><td>1.0.0</td><td>Percentage of the interval added or subtracted independently on each device.</td></tr>
 <tr><td><code>max_upload_kbps</code></td><td>integer</td><td>no</td><td><code>0</code></td><td>at least 0; format <code>uint32</code></td><td>1.0.0</td><td>Per-device upload bandwidth in decimal kilobits per second, zero for unlimited.</td></tr>
+<tr><td><code>offline_threshold_s</code></td><td>integer</td><td>no</td><td><code>86400</code></td><td>60 to 2592000; format <code>uint32</code></td><td>1.0.0</td><td>Seconds without a successful server check-in before flagging prolonged offline state (#62).</td></tr>
 <tr><td><code>on_metered</code></td><td><a href="#meteredpolicy"><code>MeteredPolicy</code></a></td><td>no</td><td><code>"normal"</code></td><td></td><td>1.0.0</td><td>What to do when the platform reports a metered connection.</td></tr>
 <tr><td><code>pac_url</code></td><td>string</td><td>no</td><td></td><td>at most 2048 characters</td><td>1.0.0</td><td>Optional HTTPS PAC script resolved by the Windows machine proxy service for each destination.</td></tr>
 <tr><td><code>policy_apply_window</code></td><td><a href="#policyapplywindow"><code>PolicyApplyWindow</code></a></td><td>no</td><td></td><td></td><td>1.0.0</td><td>When non-emergency policy updates activate after verification (#62).</td></tr>
@@ -7172,6 +7173,7 @@ Options:
 </code></pre>
 <h2 id="palisade-agent"><a class="header" href="#palisade-agent"><code>palisade-agent</code></a></h2>
 <pre><code class="language-text">Usage: palisade-agent (--console | --service) [--config &lt;path&gt;]
+       palisade-agent --relay --bind &lt;addr&gt; --upstream &lt;host:port=ip:port&gt; [--upstream ...]
        palisade-agent --enrol --server &lt;url&gt; --code-file &lt;path|-&gt; [--ca-pin &lt;pin&gt;] [--trust &lt;mode&gt;] [--crypto-profile &lt;profile&gt;] [--data-dir &lt;path&gt;] [--config &lt;path&gt;] [--json]
        palisade-agent --simulate [--scenario &lt;path&gt;]
        palisade-agent --stash-enroll-token=&lt;token&gt;
