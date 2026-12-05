@@ -55,6 +55,27 @@ pub type DeviceIdentityHook = Arc<
         + Sync,
 >;
 
+/// Point-in-time server communications status exposed to `palctl comms status`
+/// and the health subsystem (#67).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CommsStatusSnapshot {
+    /// Active server endpoint URL, if configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Whether the push stream is currently connected.
+    pub push_connected: bool,
+    /// Whether the last observed check-in/connection state is healthy.
+    pub healthy: bool,
+    /// Human-readable status detail when degraded or unhealthy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Timestamp of the last successful server contact, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_success: Option<Timestamp>,
+    /// Consecutive or recent communication failures observed since startup.
+    pub failures: u64,
+}
+
 /// The comms subsystem.
 pub struct CommsSubsystem {
     #[cfg(windows)]
@@ -87,6 +108,7 @@ pub struct CommsSubsystem {
     command_handler: Option<CommandHandler>,
     on_device_identity: Option<DeviceIdentityHook>,
     health: Mutex<Health>,
+    status: Arc<Mutex<CommsStatusSnapshot>>,
 }
 
 impl std::fmt::Debug for CommsSubsystem {
@@ -110,6 +132,11 @@ impl CommsSubsystem {
         clock: Arc<dyn Clock + Send + Sync>,
         hostname: String,
     ) -> Self {
+        let initial_endpoint = config
+            .enrol
+            .as_ref()
+            .map(|e| e.server.to_string())
+            .or_else(|| config.bootstrap.as_ref().map(|(e, _)| e.to_string()));
         Self {
             #[cfg(windows)]
             native: None,
@@ -137,7 +164,30 @@ impl CommsSubsystem {
             command_handler: None,
             on_device_identity: None,
             health: Mutex::new(Health::Degraded("not checked in yet".into())),
+            status: Arc::new(Mutex::new(CommsStatusSnapshot {
+                endpoint: initial_endpoint,
+                push_connected: false,
+                healthy: false,
+                detail: Some("not checked in yet".to_owned()),
+                last_success: None,
+                failures: 0,
+            })),
         }
+    }
+
+    /// Current communications status snapshot for `palctl comms status` (#67).
+    #[must_use]
+    pub fn status_snapshot(&self) -> CommsStatusSnapshot {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Shared handle to the live communications status snapshot (#67).
+    #[must_use]
+    pub fn status_handle(&self) -> Arc<Mutex<CommsStatusSnapshot>> {
+        Arc::clone(&self.status)
     }
 
     /// The subsystem with this platform's protector (machine-scope DPAPI on
@@ -366,6 +416,24 @@ impl CommsSubsystem {
     }
 
     fn set_health(&self, health: Health) {
+        {
+            let mut st = self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &health {
+                Health::Healthy => {
+                    st.healthy = true;
+                    st.detail = None;
+                    st.last_success = Some(self.now());
+                }
+                Health::Degraded(msg) | Health::Unhealthy(msg) => {
+                    st.healthy = false;
+                    st.detail = Some(msg.clone());
+                    st.failures = st.failures.saturating_add(1);
+                }
+            }
+        }
         *self
             .health
             .lock()

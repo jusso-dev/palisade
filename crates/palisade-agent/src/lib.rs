@@ -23,7 +23,7 @@ pub mod host;
 pub mod image;
 pub mod inventory;
 #[cfg(any(windows, test))]
-mod ipc;
+pub(crate) mod ipc;
 pub mod learning;
 pub mod lifecycle;
 pub mod logfile;

@@ -670,6 +670,74 @@ impl PolicyCache {
         self.current().hit_report(now)
     }
 
+    /// Non-destructive snapshot of the active policy's per-rule hit counters
+    /// (for local diagnostics `palctl rules counters`, #67).
+    #[must_use]
+    pub fn snapshot_current_hits(&self, now: Timestamp) -> HitReport {
+        let active = self.current();
+        let mut report = active.counters.snapshot(policy_timestamp(now));
+        if let Some(hash) = active.bundle_sha256() {
+            report.bundle_hash = Some(hash.to_string());
+        }
+        report
+    }
+
+    /// Rolls the running policy engine back to the verified `previous` (LKG)
+    /// bundle on disk after operator break-glass authorisation (#67).
+    ///
+    /// Keeps the persisted anti-rollback floor intact so rollback cannot be
+    /// abused to downgrade the trust floor; marks the running load as
+    /// [`Load::Previous`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when the cache is unenrolled, no verified
+    /// `previous` bundle exists, or compilation fails.
+    pub fn rollback_to_previous(&self, now: Timestamp) -> Result<u64, String> {
+        let setup = self
+            .setup
+            .get()
+            .ok_or_else(|| "policy cache is not enrolled".to_owned())?;
+        let mut locked = self.lock();
+        let _transaction = setup
+            .store
+            .transaction()
+            .map_err(|e| format!("policy store lock failed: {e}"))?;
+        let bytes = setup
+            .store
+            .read(CacheFile::Previous)
+            .map_err(|e| format!("could not read previous policy bundle: {e}"))?
+            .ok_or_else(|| "no previous policy bundle is cached".to_owned())?;
+        let mut candidate = Candidate::from_bytes(Arc::from(bytes), setup, now, setup.mode);
+        let palisade_proto::policy_bundle::Examined::Parsed {
+            meta,
+            signature_valid,
+            agent_supported,
+            schema_supported,
+        } = candidate.examination.examined
+        else {
+            return Err("previous policy bundle is unreadable".to_owned());
+        };
+        if !signature_valid || !agent_supported || !schema_supported || meta.target != setup.target
+        {
+            return Err("previous policy bundle failed verification".to_owned());
+        }
+        let compiled = candidate
+            .compile(self.engine, setup.facts.baseline.as_ref())
+            .map_err(|()| "previous policy bundle failed to compile".to_owned())?;
+        let next = compiled.into_active(Load::Previous(meta), candidate.clone_file());
+        let prev = self.active.swap(Arc::new(next));
+        if let Some(final_report) = prev.hit_report(now) {
+            if locked.pending_hits.len() >= MAX_PENDING_HIT_REPORTS {
+                locked.pending_hits.pop_front();
+            }
+            locked.pending_hits.push_back(final_report);
+        }
+        drop(locked);
+        self.emit(Detail::Finding(Finding::LkgLoaded));
+        Ok(meta.version)
+    }
+
     /// Periodic rule-hit upload interval from active policy governance
     /// (`counter_report_hours`, default 24 hours; #40, #63).
     #[must_use]

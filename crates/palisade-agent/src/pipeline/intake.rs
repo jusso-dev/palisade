@@ -154,6 +154,50 @@ impl Intake {
     pub fn unmapped(&self) -> u64 {
         self.shared.unmapped.load(Ordering::Relaxed)
     }
+
+    /// Records a mutating local admin IPC command as a canonical
+    /// `admin.action` event in the priority pipeline queue (#67).
+    pub fn record_admin_action(
+        &self,
+        verb: &str,
+        tier: palisade_proto::local::AccessTier,
+        outcome: palisade_proto::local::Outcome,
+        now: Timestamp,
+    ) -> bool {
+        let ev_outcome = if outcome == palisade_proto::local::Outcome::Ok {
+            Outcome::Allowed
+        } else {
+            Outcome::Blocked
+        };
+        let summary = format!("Local admin IPC command `{verb}` ({outcome:?}).");
+        let Some(mut event) = new_event(EventType::AdminAction, ev_outcome, verb, &summary, now)
+        else {
+            return false;
+        };
+        event.admin = Some(palisade_proto::events::Admin {
+            channel: Some(palisade_proto::events::AdminChannel::Cli),
+            object_type: "agent".parse::<palisade_proto::events::Token>().ok(),
+            object_id: Name::new(verb).ok(),
+            ..Default::default()
+        });
+        let tier_label = match tier {
+            palisade_proto::local::AccessTier::Interactive => "interactive",
+            palisade_proto::local::AccessTier::Admin => "admin",
+            palisade_proto::local::AccessTier::System => "system",
+        };
+        let outcome_label = format!("{outcome:?}").to_ascii_lowercase();
+        let mut labels = BTreeMap::new();
+        if let (Ok(k), Ok(v)) = ("ipc_tier".parse::<LabelKey>(), Text::new(tier_label)) {
+            labels.insert(k, v);
+        }
+        if let (Ok(k), Ok(v)) = ("ipc_outcome".parse::<LabelKey>(), Text::new(outcome_label)) {
+            labels.insert(k, v);
+        }
+        if let Ok(bounded) = Labels::new(labels) {
+            event.labels = bounded;
+        }
+        self.offer(event)
+    }
 }
 
 impl Outlet {

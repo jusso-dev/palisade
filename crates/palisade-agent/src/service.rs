@@ -327,7 +327,7 @@ fn run(
     let supervisor = match host::agent_supervisor_with_cache(
         &loaded,
         guard_handle.clone(),
-        |cache, config_rx| {
+        |cache, config_rx, admin_runtime| {
             let mut extra: Vec<Arc<dyn crate::subsystem::Subsystem>> = tamper
                 .into_iter()
                 .map(|t| {
@@ -335,10 +335,10 @@ fn run(
                         as Arc<dyn crate::subsystem::Subsystem>
                 })
                 .collect();
-            extra.push(Arc::new(crate::ipc::windows::Diagnostics::new(
-                guard_handle,
-                Arc::clone(cache),
-            )));
+            extra.push(Arc::new(
+                crate::ipc::windows::Diagnostics::new(guard_handle, Arc::clone(cache))
+                    .with_runtime(admin_runtime),
+            ));
             extra
         },
     ) {

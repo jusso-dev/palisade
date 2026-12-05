@@ -181,12 +181,54 @@ impl PlatformCollector for LocalPlatformCollector {
     }
 
     fn system_info(&self) -> Result<SystemDiagnostics, String> {
+        let etw_sessions = crate::perf::coexistence::platform_etw_probe()
+            .snapshot()
+            .map(|snap| {
+                let mut sessions = vec![format!(
+                    "active_sessions={}/{}",
+                    snap.active_sessions, snap.max_sessions
+                )];
+                if snap.palisade_session_active {
+                    sessions.push("palisade-etw".to_owned());
+                }
+                if snap.kernel_logger_active {
+                    sessions.push("NT Kernel Logger".to_owned());
+                }
+                sessions
+            })
+            .unwrap_or_default();
+        #[cfg(windows)]
+        let (os_build, hotfixes) = {
+            use palisade_core::platform::{Hive, Registry, RegistryValue};
+            let reg = crate::platform::windows::WindowsRegistry;
+            let key = crate::profile::os_ids::CURRENT_VERSION;
+            let product = match reg.value(Hive::LocalMachine, key, "ProductName") {
+                Ok(Some(RegistryValue::String(s))) if !s.trim().is_empty() => s.trim().to_owned(),
+                _ => std::env::consts::OS.to_owned(),
+            };
+            let build = match reg.value(Hive::LocalMachine, key, "CurrentBuildNumber") {
+                Ok(Some(RegistryValue::String(s))) => s.trim().to_owned(),
+                _ => String::new(),
+            };
+            let ubr = match reg.value(Hive::LocalMachine, key, "UBR") {
+                Ok(Some(RegistryValue::Dword(v))) => format!(".{v}"),
+                _ => String::new(),
+            };
+            let os_str = if build.is_empty() {
+                product
+            } else {
+                format!("{product} (Build {build}{ubr})")
+            };
+            (os_str, Vec::new())
+        };
+        #[cfg(not(windows))]
+        let (os_build, hotfixes) = (std::env::consts::OS.to_owned(), Vec::new());
         Ok(SystemDiagnostics {
-            os_build: std::env::consts::OS.to_owned(),
+            os_build,
             arch: std::env::consts::ARCH.to_owned(),
-            hotfixes: Vec::new(),
+            hotfixes,
             security_products: Vec::new(),
-            etw_sessions: Vec::new(),
+            etw_sessions,
             filter_drivers: Vec::new(),
         })
     }
@@ -201,6 +243,12 @@ impl PlatformCollector for LocalPlatformCollector {
                     .map_err(|e| e.kind().to_string())?
                     .len();
                 stats.inventory_entries = stats_at(&db).map_err(|e| e.kind().to_string())?.entries;
+            }
+            let now = crate::policy_cache::clamp_now(&crate::platform::SystemClock);
+            if let Ok(traces) =
+                crate::policy_cache::trace_store::DecisionTraceStore::load_from_file(dir, now)
+            {
+                stats.decision_traces = u64::try_from(traces.len()).unwrap_or(u64::MAX);
             }
             let spool = dir.join("spool");
             if let Ok(entries) = std::fs::read_dir(&spool) {
@@ -217,14 +265,71 @@ impl PlatformCollector for LocalPlatformCollector {
     }
 
     fn perf_counters(&self) -> Result<PerfCounters, String> {
-        Ok(PerfCounters::default())
+        #[cfg(windows)]
+        {
+            let sample = crate::ffi::resource_sample(self.data_dir.as_deref());
+            Ok(PerfCounters {
+                cpu_avg_5m_tenths: 0,
+                rss_bytes: sample.memory_bytes.unwrap_or(0),
+                handle_count: 0,
+                disk_free_bytes: sample.free_disk_bytes.unwrap_or(0),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let mut counters = PerfCounters::default();
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                for line in status.lines() {
+                    if let Some(rest) = line.strip_prefix("VmRSS:")
+                        && let Some(kb) = rest
+                            .split_whitespace()
+                            .next()
+                            .and_then(|n| n.parse::<u64>().ok())
+                    {
+                        counters.rss_bytes = kb.saturating_mul(1024);
+                    }
+                }
+            }
+            if let Ok(fds) = std::fs::read_dir("/proc/self/fd") {
+                counters.handle_count = u64::try_from(fds.count()).unwrap_or(u64::MAX);
+            }
+            Ok(counters)
+        }
     }
 
     fn native_policies(&self) -> Result<Option<String>, String> {
-        Ok(None)
+        let Some(dir) = &self.data_dir else {
+            return Ok(None);
+        };
+        let Ok(Some(snapshot)) = crate::health::read_snapshot(dir) else {
+            return Ok(None);
+        };
+        let Some(native) = snapshot.detail.native_policies else {
+            return Ok(None);
+        };
+        serde_json::to_string_pretty(&native)
+            .map(Some)
+            .map_err(|e| e.to_string())
     }
 
     fn policy_section(&self, include_policy: bool) -> Result<PolicyBundleSection, String> {
+        let now = crate::policy_cache::clamp_now(&crate::platform::SystemClock);
+        if let Ok(cache) = crate::admin::open_local_policy_cache(self.data_dir.as_deref(), now) {
+            let status = cache.status(now);
+            let active = cache.current();
+            let rules = if include_policy {
+                serde_json::to_value(&active.policy().policy().document().rule_sets).ok()
+            } else {
+                None
+            };
+            return Ok(PolicyBundleSection {
+                version: active.policy_version(),
+                bundle_sha256: active.bundle_sha256().map(|h| h.to_string()),
+                mode: format!("{:?}", status.mode).to_ascii_lowercase(),
+                rules_included: include_policy,
+                rules,
+            });
+        }
         Ok(PolicyBundleSection {
             version: 0,
             bundle_sha256: None,

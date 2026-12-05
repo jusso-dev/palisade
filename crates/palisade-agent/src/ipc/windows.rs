@@ -173,10 +173,18 @@ async fn serve(
                 })
             }),
             admin_action: Box::new(|req| {
-                let data_dir = crate::health::data_dir(|k| std::env::var(k).ok());
-                super::handle_admin_action(req, data_dir.as_deref())
+                let mut rt = diagnostics.runtime.clone();
+                if rt.data_dir.is_none() {
+                    rt.data_dir = crate::health::data_dir(|k| std::env::var(k).ok());
+                }
+                if rt.policy_cache.is_none() {
+                    rt.policy_cache = Some(Arc::clone(&diagnostics.cache));
+                }
+                tokio::task::block_in_place(|| super::handle_admin_action_with_runtime(req, &rt))
             }),
-            audit: Box::new(|_record| {}),
+            audit: Box::new(|record| {
+                diagnostics.runtime.record_audit(record);
+            }),
         };
         dispatch(&request, caller, hooks)
     } else {
@@ -195,6 +203,7 @@ async fn serve(
 pub(crate) struct Diagnostics {
     cache: Arc<crate::policy_cache::PolicyCache>,
     guard: Option<Arc<crate::tamper::Guard>>,
+    runtime: super::AdminRuntime,
 }
 
 impl Diagnostics {
@@ -202,7 +211,22 @@ impl Diagnostics {
         guard: Option<Arc<crate::tamper::Guard>>,
         cache: Arc<crate::policy_cache::PolicyCache>,
     ) -> Self {
-        Self { guard, cache }
+        Self {
+            guard,
+            runtime: super::AdminRuntime {
+                policy_cache: Some(Arc::clone(&cache)),
+                ..super::AdminRuntime::default()
+            },
+            cache,
+        }
+    }
+
+    pub(crate) fn with_runtime(mut self, mut runtime: super::AdminRuntime) -> Self {
+        if runtime.policy_cache.is_none() {
+            runtime.policy_cache = Some(Arc::clone(&self.cache));
+        }
+        self.runtime = runtime;
+        self
     }
 
     fn enrollment(

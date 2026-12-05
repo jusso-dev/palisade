@@ -329,6 +329,13 @@ impl GroupCache {
         self.entries.remove(&normalise_sid(user_sid)).is_some()
     }
 
+    /// Removes all cached user group memberships (used by `palctl groups refresh`, #67).
+    pub fn clear(&mut self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        count
+    }
+
     /// Removes entries older than `max_age_micros` at monotonic time `now_micros`.
     pub fn prune_older_than(&mut self, now_micros: u64, max_age_micros: u64) -> usize {
         let before = self.entries.len();

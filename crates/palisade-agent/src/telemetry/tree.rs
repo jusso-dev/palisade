@@ -256,6 +256,27 @@ pub fn key_text(key: ProcessKey) -> String {
     key.to_string()
 }
 
+/// Serializable process snapshot returned by `palctl processes` (#67).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ProcessSnapshot {
+    /// OS process identifier.
+    pub pid: u32,
+    /// Parent process identifier.
+    pub parent_pid: u32,
+    /// Stable `<pid>-<created>` process key.
+    pub process_key: String,
+    /// Full image path.
+    pub image_path: String,
+    /// Captured command line, if available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_line: Option<String>,
+    /// Whether the process has not exited yet.
+    pub alive: bool,
+    /// Ancestor process keys (immediate parent first), populated when `tree = true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestry: Vec<String>,
+}
+
 /// The process tree.
 #[derive(Debug)]
 pub struct ProcessTree {
@@ -321,6 +342,33 @@ impl ProcessTree {
     #[must_use]
     pub const fn rejected(&self) -> u64 {
         self.rejected
+    }
+
+    /// Snapshot of currently tracked processes for local diagnostics (`palctl processes`, #67).
+    #[must_use]
+    pub fn snapshot(&self, include_tree: bool, limit: usize) -> Vec<ProcessSnapshot> {
+        let mut procs: Vec<&ProcInfo> = self.procs.values().collect();
+        procs.sort_by_key(|p| (p.key.pid, p.key.created));
+        procs
+            .into_iter()
+            .take(limit)
+            .map(|p| {
+                let ancestry = if include_tree {
+                    self.ancestry(p.key).into_iter().map(key_text).collect()
+                } else {
+                    Vec::new()
+                };
+                ProcessSnapshot {
+                    pid: p.key.pid,
+                    parent_pid: p.parent_pid,
+                    process_key: p.process_key(),
+                    image_path: p.image_path.clone(),
+                    command_line: p.command_line.text().map(str::to_owned),
+                    alive: p.end_time.is_none(),
+                    ancestry,
+                }
+            })
+            .collect()
     }
 
     /// The process `key`.
