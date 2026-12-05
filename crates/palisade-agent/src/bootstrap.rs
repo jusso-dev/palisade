@@ -978,6 +978,28 @@ pub fn run_purge_data() -> std::process::ExitCode {
         eprintln!("palisade-agent: cannot find the data folder (ProgramData)");
         return std::process::ExitCode::FAILURE;
     };
+    let state_path = dir.join("channel-state.json");
+    match crate::eventlog::channel_mgmt::ChannelManager::restore_saved(
+        &state_path,
+        &crate::eventlog::channel_mgmt::WindowsChannelConfigBackend,
+    ) {
+        Ok(report) if report.failed.is_empty() => {}
+        Ok(report) => {
+            eprintln!(
+                "palisade-agent: incomplete pre-install event-log channel restoration ({} failed); preserving {} for retry",
+                report.failed.len(),
+                state_path.display()
+            );
+            return std::process::ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!(
+                "palisade-agent: could not restore pre-install event-log channel state ({e}); preserving {} for retry",
+                state_path.display()
+            );
+            return std::process::ExitCode::FAILURE;
+        }
+    }
     match purge_data_dir(&dir) {
         Ok(report) => {
             println!(

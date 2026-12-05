@@ -148,6 +148,10 @@ pub struct EventPipeline<C> {
     time_sync: Option<Arc<dyn TimeSync + Send + Sync>>,
     policy_cache: Arc<OnceLock<Arc<PolicyCache>>>,
     device_signer: Arc<Mutex<Option<DeviceSigningIdentity>>>,
+    #[cfg(windows)]
+    process_tree: Arc<OnceLock<Arc<std::sync::RwLock<crate::telemetry::tree::ProcessTree>>>>,
+    #[cfg(windows)]
+    decision_feed: Arc<crate::eventlog::ingest::EngineDecisionFeed>,
     local_sink: Option<Arc<dyn LocalEventSink>>,
     spool_protector: Option<Arc<dyn Protector>>,
     first_seen_ever_full: bool,
@@ -191,6 +195,10 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
             time_sync: None,
             policy_cache: Arc::new(OnceLock::new()),
             device_signer: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            process_tree: Arc::new(OnceLock::new()),
+            #[cfg(windows)]
+            decision_feed: Arc::new(crate::eventlog::ingest::EngineDecisionFeed::default()),
             local_sink: None,
             spool_protector: None,
             first_seen_ever_full: false,
@@ -334,6 +342,25 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
             device,
             key,
         });
+    }
+
+    /// Attaches the live process monitor's [`crate::telemetry::tree::ProcessTree`]
+    /// so Windows OS event-log records are enriched with process key, ancestry,
+    /// and command line (#58).
+    #[cfg(windows)]
+    pub(crate) fn attach_process_tree(
+        &self,
+        tree: Arc<std::sync::RwLock<crate::telemetry::tree::ProcessTree>>,
+    ) {
+        let _ = self.process_tree.set(tree);
+    }
+
+    /// Returns the bounded feed into which [`crate::telemetry::eval::ExecutionEvaluator`]
+    /// records engine decisions for ±2 s OS-native duplicate suppression (#207).
+    #[cfg(windows)]
+    #[must_use]
+    pub(crate) fn engine_decision_feed(&self) -> Arc<crate::eventlog::ingest::EngineDecisionFeed> {
+        Arc::clone(&self.decision_feed)
     }
 
     /// Explicitly marks this host as a non-persistent VDI session so logoff
@@ -1228,6 +1255,8 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                             config,
                             Arc::clone(&self.uploader),
                             self.intake(),
+                            Arc::clone(&self.process_tree),
+                            Arc::clone(&self.decision_feed),
                         )
                     });
             if !recovery.damaged.is_empty() {

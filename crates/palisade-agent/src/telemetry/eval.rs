@@ -586,6 +586,7 @@ pub struct ExecutionEvaluator {
     volumes: VolumeMap,
     variables: PathVariables,
     user_folders: Option<Arc<dyn UserFolderResolver>>,
+    decision_feed: Option<Arc<crate::eventlog::ingest::EngineDecisionFeed>>,
     cache: Mutex<IdentityCache>,
     processes: Mutex<BTreeMap<ProcessKey, TrackedProcess>>,
     file_writers: Mutex<WriterTracker>,
@@ -622,6 +623,7 @@ impl ExecutionEvaluator {
             volumes,
             variables,
             user_folders: None,
+            decision_feed: None,
             cache: Mutex::new(IdentityCache::new(DEFAULT_IDENTITY_CACHE_CAPACITY)),
             processes: Mutex::new(BTreeMap::new()),
             file_writers: Mutex::new(WriterTracker::default()),
@@ -660,6 +662,17 @@ impl ExecutionEvaluator {
     #[must_use]
     pub fn with_user_folders(mut self, resolver: Arc<dyn UserFolderResolver>) -> Self {
         self.user_folders = Some(resolver);
+        self
+    }
+
+    /// Forwards Palisade execution/library/driver decisions `(pid, sha256, ts)`
+    /// into the OS event-log ingestor's duplicate-suppression window (#207).
+    #[must_use]
+    pub fn with_decision_feed(
+        mut self,
+        feed: Arc<crate::eventlog::ingest::EngineDecisionFeed>,
+    ) -> Self {
+        self.decision_feed = Some(feed);
         self
     }
 
@@ -1831,7 +1844,25 @@ impl TelemetrySink for EvaluatingSink {
             all_ok &= TelemetrySink::offer(&self.intake, event);
         }
         for ev in output.events {
+            // Capture suppression metadata before moving `ev` into intake so
+            // OS-duplicate suppression keys are recorded only after intake
+            // accepts the engine decision (#58).
+            let decision_key = matches!(
+                ev.event_type,
+                EventType::ExecDecision | EventType::LibraryDecision | EventType::DriverDecision
+            )
+            .then(|| {
+                let pid = ev.process.as_ref()?.pid?;
+                let sha256 = ev.file.as_ref()?.hashes.sha256?;
+                Some((pid, sha256, ev.ts.unix_micros()))
+            })
+            .flatten();
             if self.intake.offer(ev) {
+                if let (Some(feed), Some((pid, sha256, ts))) =
+                    (&self.evaluator.decision_feed, decision_key)
+                {
+                    feed.record(pid, sha256, ts);
+                }
                 self.evaluator
                     .counters
                     .emitted

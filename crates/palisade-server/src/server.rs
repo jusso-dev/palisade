@@ -213,6 +213,31 @@ pub fn placement_warnings(config: &Config, host: &[HostAddr]) -> Vec<String> {
             );
         }
     }
+    if let Some(syslog) = &config.syslog {
+        for (transport, addr) in [
+            ("udp", syslog.udp),
+            ("tcp", syslog.tcp),
+            ("tls", syslog.tls),
+        ] {
+            let Some(addr) = addr else {
+                continue;
+            };
+            if addr.ip().is_unspecified() {
+                out.push(format!(
+                    "syslog.{transport}: binds every interface ({}) under deployment.profile = \"overlay\"; bind the overlay address instead",
+                    addr.ip()
+                ));
+            }
+            let bound = BTreeSet::from([addr]);
+            let public = public_addrs(&bound, host);
+            if !public.is_empty() {
+                out.push(format!(
+                    "syslog.{transport}: reachable on public address(es) {} under deployment.profile = \"overlay\"",
+                    join_ips(&public)
+                ));
+            }
+        }
+    }
     out
 }
 
@@ -917,5 +942,44 @@ mod tests {
         let w = placement_warnings(&c, &host()[..2]);
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].contains("interface overlay0 has no address now"));
+    }
+
+    #[test]
+    fn overlay_profile_flags_wildcard_and_public_syslog_listeners() {
+        let mut c = config("overlay", "100.64.0.7", "127.0.0.1");
+        c.syslog = Some(crate::config::SyslogSettings {
+            tenant: palisade_proto::events::TenantId(
+                "01950000-0000-7000-8000-000000000001".parse().unwrap(),
+            ),
+            collector_host_id: palisade_proto::events::HostId(
+                "01950000-0000-7000-8000-000000000002".parse().unwrap(),
+            ),
+            allowlist: vec!["10.0.0.0/8".into()],
+            rate_limit_per_sec: 100,
+            max_message_bytes: palisade_proto::syslog::MAX_SYSLOG_BYTES,
+            max_connections: 16,
+            idle_timeout: std::time::Duration::from_secs(60),
+            output_file: std::path::PathBuf::from("syslog.jsonl"),
+            udp: Some("0.0.0.0:5514".parse().unwrap()),
+            tcp: Some("8.8.4.4:5514".parse().unwrap()),
+            tls: Some("100.64.0.7:6514".parse().unwrap()),
+            tls_client_ca_file: None,
+            allowed_client_cns: Vec::new(),
+        });
+        let w = placement_warnings(&c, &host());
+        let joined = w.join("\n");
+        assert!(
+            joined.contains("syslog.udp: binds every interface"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("syslog.udp: reachable on public address(es) 8.8.4.4"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("syslog.tcp: reachable on public address(es) 8.8.4.4"),
+            "{joined}"
+        );
+        assert!(!joined.contains("syslog.tls"), "{joined}");
     }
 }

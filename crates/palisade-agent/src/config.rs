@@ -272,6 +272,14 @@ pub struct EventLogConfig {
     pub ci_verbose: bool,
     /// Subscribe to installed PowerShell operational logs, which can contain script text.
     pub powershell_operational: bool,
+    /// Subscribe to `PowerShellCore/Analytic` (event 16387 constrained-language audit, #58/#207).
+    pub powershell_analytic: bool,
+    /// Subscribe to the Windows `Security` log (4688/4624/4625/4648/4672/account & group changes/4719/1102, #207).
+    pub security_log: bool,
+    /// Subscribe to the Windows `System` log (104 log clear, 7045 service install, 7040 start type, #207).
+    pub system_log: bool,
+    /// Keep OS-native decision events alongside matching Palisade engine decisions instead of suppressing duplicates (#207).
+    pub keep_os_duplicates: bool,
     /// Minimum maximum-size (in MiB) enforced on Code Integrity channels to
     /// prevent wrap-around loss; 0 disables automatic channel resizing (#58).
     pub ci_channel_min_size_mb: u32,
@@ -282,6 +290,10 @@ impl Default for EventLogConfig {
             backfill_days: 7,
             ci_verbose: false,
             powershell_operational: false,
+            powershell_analytic: false,
+            security_log: false,
+            system_log: false,
+            keep_os_duplicates: false,
             ci_channel_min_size_mb: DEFAULT_CI_CHANNEL_MIN_SIZE_MB,
         }
     }
@@ -469,6 +481,14 @@ pub struct EventLogLayer {
     pub ci_verbose: Option<bool>,
     /// Whether to collect records from installed PowerShell operational logs.
     pub powershell_operational: Option<bool>,
+    /// Whether to collect `PowerShellCore/Analytic` constrained-language audit events (#58/#207).
+    pub powershell_analytic: Option<bool>,
+    /// Whether to collect Windows `Security` log events (#207).
+    pub security_log: Option<bool>,
+    /// Whether to collect Windows `System` log events (#207).
+    pub system_log: Option<bool>,
+    /// Whether to retain OS-native decisions duplicating Palisade engine decisions (#207).
+    pub keep_os_duplicates: Option<bool>,
     /// Minimum Code Integrity channel max size in MiB (#58).
     pub ci_channel_min_size_mb: Option<u32>,
 }
@@ -558,6 +578,22 @@ impl ConfigLayer {
             if let Some(enabled) = eventlog.powershell_operational {
                 config.eventlog.powershell_operational = enabled;
                 set("eventlog.powershell_operational");
+            }
+            if let Some(enabled) = eventlog.powershell_analytic {
+                config.eventlog.powershell_analytic = enabled;
+                set("eventlog.powershell_analytic");
+            }
+            if let Some(enabled) = eventlog.security_log {
+                config.eventlog.security_log = enabled;
+                set("eventlog.security_log");
+            }
+            if let Some(enabled) = eventlog.system_log {
+                config.eventlog.system_log = enabled;
+                set("eventlog.system_log");
+            }
+            if let Some(keep) = eventlog.keep_os_duplicates {
+                config.eventlog.keep_os_duplicates = keep;
+                set("eventlog.keep_os_duplicates");
             }
             if let Some(min_mb) = eventlog.ci_channel_min_size_mb {
                 config.eventlog.ci_channel_min_size_mb = min_mb;

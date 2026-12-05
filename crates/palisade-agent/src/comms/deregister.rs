@@ -188,7 +188,10 @@ pub fn run_deregister_uninstall() -> std::process::ExitCode {
         DEREGISTER_TIMEOUT,
     ));
     match outcome {
-        DeregisterOutcome::NotEnrolled => ExitCode::SUCCESS,
+        DeregisterOutcome::NotEnrolled => {
+            restore_eventlog_channels(&data_dir);
+            ExitCode::SUCCESS
+        }
         DeregisterOutcome::Unauthorized => {
             eprintln!(
                 "palisade-agent: deregistration refused: no active authorised uninstall session"
@@ -196,14 +199,17 @@ pub fn run_deregister_uninstall() -> std::process::ExitCode {
             ExitCode::FAILURE
         }
         DeregisterOutcome::Deregistered => {
+            restore_eventlog_channels(&data_dir);
             println!("palisade-agent: device deregistered from management server");
             ExitCode::SUCCESS
         }
         DeregisterOutcome::AlreadyRevoked => {
+            restore_eventlog_channels(&data_dir);
             println!("palisade-agent: device was already deregistered on management server");
             ExitCode::SUCCESS
         }
         DeregisterOutcome::OfflineOrFailed(reason) => {
+            restore_eventlog_channels(&data_dir);
             eprintln!(
                 "palisade-agent: best-effort deregistration skipped ({reason}); continuing uninstall"
             );
@@ -234,4 +240,37 @@ fn configured_proxy(data_dir: &Path) -> Option<Proxy> {
         proxy.authorization = Some(creds.basic_header().to_string());
     }
     Some(proxy)
+}
+
+/// Best-effort restore of pre-Palisade OS Code Integrity event-log channel
+/// enablement and max-size settings during uninstall (#58).
+#[cfg(windows)]
+fn restore_eventlog_channels(data_dir: &Path) {
+    let install_root = crate::config::default_path()
+        .ok()
+        .flatten()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| data_dir.to_path_buf());
+    let state_path = install_root.join("channel-state.json");
+    match crate::eventlog::channel_mgmt::ChannelManager::restore_saved(
+        &state_path,
+        &crate::eventlog::channel_mgmt::WindowsChannelConfigBackend,
+    ) {
+        Ok(report) => {
+            if !report.restored.is_empty() {
+                println!(
+                    "palisade-agent: restored {} event-log channel(s) to pre-install settings",
+                    report.restored.len()
+                );
+            }
+            for (channel, reason) in &report.failed {
+                eprintln!(
+                    "palisade-agent: could not restore event-log channel `{channel}`: {reason}"
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("palisade-agent: could not restore pre-install event-log channel state: {e}");
+        }
+    }
 }

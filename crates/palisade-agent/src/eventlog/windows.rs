@@ -4,7 +4,8 @@ use super::{
     capture_channels_for,
     channel_mgmt::{ChannelManager, WindowsChannelConfigBackend},
     correlate::{DEFAULT_RATE, RateLimiter},
-    ingest::{Ingest, LagMonitor, LagSample},
+    enrich::FileIdEnricher,
+    ingest::{EngineDecisionFeed, Ingest, LagMonitor, LagSample},
     journal::{Journal, Observation},
 };
 use crate::ffi::eventlog::{self, Record, Subscription};
@@ -69,6 +70,7 @@ struct Capture {
 }
 
 struct Collection {
+    state_path: PathBuf,
     config: crate::config::EventLogConfig,
     db: Journal,
     capture: Arc<Mutex<Capture>>,
@@ -78,6 +80,7 @@ struct Collection {
     status: Option<String>,
     ingest: Ingest,
     lag: LagMonitor,
+    enricher: Arc<FileIdEnricher>,
 }
 impl Collection {
     fn new(
@@ -87,26 +90,18 @@ impl Collection {
         intake: Intake,
     ) -> io::Result<Self> {
         let state_path = path.with_file_name("channel-state.json");
-        match ChannelManager::load(&state_path) {
-            Ok(mut mgr) => match mgr.apply(&WindowsChannelConfigBackend, &config) {
-                Ok(report) => {
-                    for warning in &report.warnings {
-                        tracing::warn!(warning = %warning, "event-log channel configuration warning");
-                    }
-                    if let Err(e) = mgr.save(&state_path) {
-                        tracing::warn!(error = %e, "could not persist pre-Palisade channel state");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "could not apply CI event-log channel settings");
-                }
-            },
-            Err(e) => {
-                tracing::warn!(error = %e, "could not load pre-Palisade channel state");
-            }
-        }
+        Self::apply_channel_config(&state_path, &config);
+        let enricher = Arc::new(
+            FileIdEnricher::new(Arc::new(crate::platform::SystemClock))
+                .with_volume_map(crate::telemetry::windows::volume_map()),
+        );
         let tamper_sink = Arc::new(crate::pipeline::intake::TamperPipelineSink::new(intake));
+        let mut ingest = Ingest::new()
+            .map_err(io::Error::other)?
+            .with_tamper_sink(tamper_sink);
+        ingest.set_keep_os_duplicates(config.keep_os_duplicates);
         Ok(Self {
+            state_path,
             config,
             db: open(path)?,
             capture: Arc::new(Mutex::new(Capture {
@@ -118,11 +113,31 @@ impl Collection {
             active: BTreeMap::new(),
             next_scan: Instant::now(),
             status: None,
-            ingest: Ingest::new()
-                .map_err(io::Error::other)?
-                .with_tamper_sink(tamper_sink),
+            ingest,
             lag: LagMonitor::default(),
+            enricher,
         })
+    }
+
+    fn apply_channel_config(state_path: &Path, config: &crate::config::EventLogConfig) {
+        match ChannelManager::load(state_path) {
+            Ok(mut mgr) => match mgr.apply(&WindowsChannelConfigBackend, config) {
+                Ok(report) => {
+                    for warning in &report.warnings {
+                        tracing::warn!(warning = %warning, "event-log channel configuration warning");
+                    }
+                    if let Err(e) = mgr.save(state_path) {
+                        tracing::warn!(error = %e, "could not persist pre-Palisade channel state");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not apply CI event-log channel settings");
+                }
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "could not load pre-Palisade channel state");
+            }
+        }
     }
     fn subscribe(&self, channel: &str) -> io::Result<Active> {
         let (saved, history) = {
@@ -175,17 +190,49 @@ impl Collection {
 
     fn apply_settings(&mut self, settings: crate::config::EventLogConfig) {
         self.config.backfill_days = settings.backfill_days;
-        if self.config.powershell_operational == settings.powershell_operational {
+        self.config.keep_os_duplicates = settings.keep_os_duplicates;
+        self.ingest
+            .set_keep_os_duplicates(settings.keep_os_duplicates);
+
+        let ci_changed = self.config.ci_verbose != settings.ci_verbose
+            || self.config.ci_channel_min_size_mb != settings.ci_channel_min_size_mb;
+        let channels_changed = ci_changed
+            || self.config.powershell_operational != settings.powershell_operational
+            || self.config.powershell_analytic != settings.powershell_analytic
+            || self.config.security_log != settings.security_log
+            || self.config.system_log != settings.system_log;
+        if !channels_changed {
             return;
         }
+        self.config.ci_verbose = settings.ci_verbose;
+        self.config.ci_channel_min_size_mb = settings.ci_channel_min_size_mb;
         self.config.powershell_operational = settings.powershell_operational;
-        if !settings.powershell_operational {
-            // Stop callbacks even if enumeration fails. An operator opt-out
-            // does not count as a channel interruption.
-            self.active.retain(|name, _| {
-                super::spec_for(name).is_none_or(|spec| spec.source != super::Source::PowerShell)
-            });
+        self.config.powershell_analytic = settings.powershell_analytic;
+        self.config.security_log = settings.security_log;
+        self.config.system_log = settings.system_log;
+        if ci_changed {
+            Self::apply_channel_config(&self.state_path, &self.config);
         }
+        // Stop callbacks for channels disabled by policy/config. An operator
+        // opt-out does not count as a channel interruption.
+        self.active.retain(|name, _| {
+            let Some(spec) = super::spec_for(name) else {
+                return true;
+            };
+            match spec.source {
+                super::Source::CodeIntegrity => !spec.optional || self.config.ci_verbose,
+                super::Source::RuleCollection => true,
+                super::Source::PowerShell if spec.suffix.ends_with("/Operational") => {
+                    self.config.powershell_operational
+                }
+                super::Source::PowerShell if spec.suffix.ends_with("/Analytic") => {
+                    self.config.powershell_analytic
+                }
+                super::Source::PowerShell => false,
+                super::Source::Security => self.config.security_log,
+                super::Source::System => self.config.system_log,
+            }
+        });
         self.next_scan = Instant::now();
     }
 
@@ -270,6 +317,9 @@ pub(crate) struct Runtime {
     path: PathBuf,
     uploader: Arc<dyn Uploader>,
     intake: Intake,
+    process_tree:
+        Arc<std::sync::OnceLock<Arc<std::sync::RwLock<crate::telemetry::tree::ProcessTree>>>>,
+    decision_feed: Arc<EngineDecisionFeed>,
     inner: Option<Collection>,
     next: Instant,
     status: Option<String>,
@@ -280,12 +330,18 @@ impl Runtime {
         config: tokio::sync::watch::Receiver<crate::config::LoadedConfig>,
         uploader: Arc<dyn Uploader>,
         intake: Intake,
+        process_tree: Arc<
+            std::sync::OnceLock<Arc<std::sync::RwLock<crate::telemetry::tree::ProcessTree>>>,
+        >,
+        decision_feed: Arc<EngineDecisionFeed>,
     ) -> Self {
         Self {
             config,
             path,
             uploader,
             intake,
+            process_tree,
+            decision_feed,
             inner: None,
             next: Instant::now(),
             status: None,
@@ -325,11 +381,18 @@ impl Runtime {
             .inner
             .as_mut()
             .ok_or_else(|| io::Error::other("native collection not initialized"))?;
+        self.decision_feed.drain_into(&mut c.ingest);
         self.status = c.refresh().unwrap_or_else(|e| Some(e.to_string()));
-        if let Err(e) = c.db.pump(
+        let tree_guard = self
+            .process_tree
+            .get()
+            .map(|t| t.read().unwrap_or_else(PoisonError::into_inner));
+        if let Err(e) = c.db.pump_with_enrichment(
             pipeline,
             &mut c.ingest,
             &mut self.intake,
+            tree_guard.as_deref(),
+            Some(c.enricher.as_ref()),
             utc,
             mono,
             &stopping,
