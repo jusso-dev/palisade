@@ -18,6 +18,7 @@ mod os_ids;
 mod output;
 mod pki;
 mod policy;
+mod policy_lint;
 mod policy_validate;
 mod recommend;
 mod scan;
@@ -497,6 +498,8 @@ enum PolicyCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Lint a local YAML or JSON policy with static analysis and rule guardrails (G001-G011).
+    Lint(policy_lint::LintArgs),
     /// Verify and activate a signed policy bundle on the enrolled device.
     Import {
         /// Signed policy envelope.
@@ -825,6 +828,9 @@ fn main() -> ExitCode {
         Command::Policy {
             command: PolicyCommand::Validate { file, json },
         } => policy_validate::run(&file, json),
+        Command::Policy {
+            command: PolicyCommand::Lint(args),
+        } => policy_lint::run(args),
         Command::Policy {
             command: PolicyCommand::Import { bundle, config },
         } => agent_command("--policy-import", Some(bundle), config, false, None).unwrap_or_else(

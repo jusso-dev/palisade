@@ -4473,3 +4473,6 @@ mod authored_match;
 
 #[path = "postgres/unlock_store.rs"]
 mod unlock_store;
+
+#[path = "postgres/prod_admin_routes.rs"]
+mod prod_admin_routes;

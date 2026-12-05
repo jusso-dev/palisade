@@ -250,6 +250,7 @@ pub struct Server {
     database: bool,
     learning_worker: Option<crate::enrol::learning_daily::Worker>,
     drift_worker: Option<crate::baseline::scheduled::Worker>,
+    recommend_worker: Option<crate::recommend::production::Worker>,
 }
 
 impl Server {
@@ -264,6 +265,7 @@ impl Server {
             database: false,
             drift_worker: None,
             learning_worker: None,
+            recommend_worker: None,
         }
     }
 
@@ -298,6 +300,14 @@ impl Server {
 
     pub(crate) fn with_drift_worker(mut self, worker: crate::baseline::scheduled::Worker) -> Self {
         self.drift_worker = Some(worker);
+        self
+    }
+
+    pub(crate) fn with_recommend_worker(
+        mut self,
+        worker: crate::recommend::production::Worker,
+    ) -> Self {
+        self.recommend_worker = Some(worker);
         self
     }
 
@@ -350,6 +360,25 @@ impl Server {
                     _ = shutdown.changed() => {},
                 }
             });
+        }
+        if let Some(worker) = self.recommend_worker
+            && let Some(enrol) = &self.config.enrol
+        {
+            let mut tenants = enrol.drift_scheduler_tenants.clone();
+            for &t in &enrol.learning_scheduler_tenants {
+                if !tenants.contains(&t) {
+                    tenants.push(t);
+                }
+            }
+            if !tenants.is_empty() {
+                let mut shutdown = phase_rx.clone();
+                supervisors.spawn(async move {
+                    tokio::select! {
+                        () = worker.run(&tenants) => {},
+                        _ = shutdown.changed() => {},
+                    }
+                });
+            }
         }
         for settings in self.config.listeners.clone() {
             let Some(tls) = self.prepared.tls.get(&settings.kind).cloned() else {

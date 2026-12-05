@@ -330,7 +330,7 @@ pub struct Coverage {
 }
 
 impl Coverage {
-    pub(super) fn update_percentages(&mut self) {
+    pub(crate) fn update_percentages(&mut self) {
         self.coverage_pct = pct(usize64(self.apps_decided), usize64(self.apps_detected));
         self.executions_covered_pct = pct(self.executions_allowed, self.executions);
         self.executions_decided_pct = pct(self.executions_decided, self.executions);

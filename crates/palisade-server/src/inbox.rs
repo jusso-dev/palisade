@@ -409,6 +409,12 @@ pub struct Item {
     /// First ticket request for this item, retained across refreshes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_request: Option<TicketRequest>,
+    /// Target application ID assigned via `add_to_application` triage (#79).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_application: Option<Uuid7>,
+    /// Requested scoped learning window expiry (#70, #79).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learning_window_until: Option<Timestamp>,
     /// How it was resolved.
     pub resolution: Option<Resolution>,
     /// The stored revision: 0 until first saved.
@@ -447,6 +453,8 @@ impl Item {
             decision: None,
             retrieval: None,
             ticket_request: None,
+            target_application: None,
+            learning_window_until: None,
             resolution: None,
             revision: 0,
         };
@@ -537,6 +545,21 @@ pub enum Action {
     RequestFile(Retrieval),
     /// Recorded a local request for an ITSM ticket.
     TicketRequested,
+    /// Assigned the item's files to an existing application (#79).
+    AddToApplication {
+        /// Target application identifier.
+        application_id: Uuid7,
+        /// Optional human-readable target application name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        application_name: Option<String>,
+    },
+    /// Requested a scoped learning window for additional evidence (#70, #79).
+    StartLearningWindow {
+        /// Requested duration in hours (1..=720).
+        duration_hours: u32,
+        /// Computed window expiration timestamp.
+        expires_at: Timestamp,
+    },
     /// Reopened by a person.
     Reopen,
 }
@@ -938,6 +961,19 @@ pub enum Triage {
         /// Who.
         to: Option<String>,
     },
+    /// Associate this item with an existing application (#79).
+    AddToApplication {
+        /// Target application ID.
+        application_id: Uuid7,
+        /// Optional target application display name.
+        #[serde(default)]
+        application_name: Option<String>,
+    },
+    /// Request a scoped learning window for this item's scope (#70, #79).
+    StartLearningWindow {
+        /// Window duration in hours (1 to 720).
+        duration_hours: u32,
+    },
     /// Reopen an ignored or snoozed item.
     Reopen,
 }
@@ -1009,6 +1045,44 @@ pub fn act(
             };
             next.assignee.clone_from(&to);
             Action::Assign { to }
+        }
+        Triage::AddToApplication {
+            application_id,
+            application_name,
+        } => {
+            if from == Status::Resolved {
+                return Err(refuse("add_to_application"));
+            }
+            check_reason(reason, false)?;
+            let application_name = application_name
+                .map(|n| n.trim().to_owned())
+                .filter(|n| !n.is_empty());
+            next.target_application = Some(application_id);
+            Action::AddToApplication {
+                application_id,
+                application_name,
+            }
+        }
+        Triage::StartLearningWindow { duration_hours } => {
+            if from == Status::Resolved {
+                return Err(refuse("start_learning_window"));
+            }
+            check_reason(reason, false)?;
+            if !(1..=720).contains(&duration_hours) {
+                return Err(TriageError::Until(
+                    "learning window duration_hours must be between 1 and 720".to_owned(),
+                ));
+            }
+            let delta = i64::from(duration_hours).saturating_mul(3_600 * 1_000_000);
+            let expires_at = Timestamp::from_unix_micros(now.unix_micros().saturating_add(delta))
+                .ok_or_else(|| {
+                TriageError::Until("learning window expiry out of range".to_owned())
+            })?;
+            next.learning_window_until = Some(expires_at);
+            Action::StartLearningWindow {
+                duration_hours,
+                expires_at,
+            }
         }
         Triage::Reopen => {
             if !matches!(from, Status::Snoozed | Status::Ignored) {

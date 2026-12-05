@@ -72,6 +72,30 @@ pub(super) fn routes(service: Arc<EnrolService>, tokens: Arc<dyn TokenStore>) ->
                 post(super::readiness::refresh_inbox),
             )
             .route(
+                "/api/v1/groups/{group}/inbox/actions",
+                post(super::readiness::act_inbox),
+            )
+            .route(
+                "/api/v1/groups/{group}/inbox/coverage",
+                get(super::readiness::group_inbox_coverage),
+            )
+            .route(
+                "/api/v1/groups/{group}/inbox/trend",
+                get(super::readiness::group_inbox_trend),
+            )
+            .route(
+                "/api/v1/groups/{group}/inbox/{id}",
+                get(super::readiness::get_inbox_item),
+            )
+            .route(
+                "/api/v1/inbox/tenant-coverage",
+                get(super::readiness::tenant_inbox_coverage),
+            )
+            .route(
+                "/api/v1/inbox/tenant-trend",
+                get(super::readiness::tenant_inbox_trend),
+            )
+            .route(
                 "/api/v1/groups/{group}/analytics/files/{sha256}",
                 get(super::file_metrics::report),
             )
@@ -117,7 +141,24 @@ pub(super) fn routes(service: Arc<EnrolService>, tokens: Arc<dyn TokenStore>) ->
             )
             .route(
                 "/api/v1/groups/{group}/readiness/reports",
-                post(super::readiness::collect),
+                get(super::readiness::list_reports).post(super::readiness::collect),
+            )
+            .route("/api/v1/readiness/{id}", get(super::readiness::get_report))
+            .route(
+                "/api/v1/readiness/{id}/items",
+                get(super::readiness::report_items),
+            )
+            .route(
+                "/api/v1/readiness/{id}/export.csv",
+                get(super::readiness::export_report_csv),
+            )
+            .route(
+                "/api/v1/groups/{group}/events",
+                get(super::readiness::query_group_events),
+            )
+            .route(
+                "/api/v1/groups/{group}/policy/test",
+                post(super::readiness::test_group_policy),
             )
     } else {
         policy
