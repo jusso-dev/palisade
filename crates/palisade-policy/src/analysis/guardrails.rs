@@ -560,3 +560,553 @@ fn check_path_value(
         ));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const POLICY: &str = "01936b2e-8c4a-7b3d-9f21-0a1b2c3d4e5f";
+    const SET_A: &str = "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0001";
+    const SET_B: &str = "01936b2e-8c4a-7b3d-9f21-0a1b2c3d0002";
+
+    fn rid(n: u32) -> String {
+        format!("01936b2e-{n:04x}-7b3d-9f21-0a1b2c3d4e61")
+    }
+
+    fn sha256(ch: char) -> String {
+        std::iter::repeat_n(ch, 64).collect()
+    }
+
+    fn crit(field: &str, op: &str, values: &[&str]) -> Value {
+        json!({"criterion": {"field": field, "operator": op, "values": values}})
+    }
+
+    fn rule_json(n: u32, tree: Value, action: &str, object_types: Option<&[&str]>) -> Value {
+        let mut obj = json!({
+            "id": rid(n),
+            "name": format!("R{n}"),
+            "match": tree,
+            "action": {"type": action},
+        });
+        if let Some(types) = object_types {
+            obj.as_object_mut()
+                .unwrap()
+                .insert("object_types".to_owned(), json!(types));
+        }
+        obj
+    }
+
+    fn doc_with_sets(sets: Vec<(&str, Vec<Value>)>) -> PolicyDocument {
+        let ids: Vec<&str> = sets.iter().map(|(id, _)| *id).collect();
+        let rule_sets: Vec<Value> = sets
+            .into_iter()
+            .map(|(id, rules)| {
+                json!({
+                    "id": id,
+                    "name": format!("Set {id}"),
+                    "kind": "allowlist",
+                    "rules": rules,
+                })
+            })
+            .collect();
+        PolicyDocument::from_json(
+            &json!({
+                "schema_version": "1.0.0",
+                "policy": {
+                    "id": POLICY,
+                    "name": "Guardrails Test",
+                    "revision": 1,
+                    "mode": "enforce",
+                    "rule_sets": ids,
+                },
+                "rule_sets": rule_sets,
+            })
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    fn single_rule(tree: Value, action: &str, object_types: Option<&[&str]>) -> Rule {
+        let doc = doc_with_sets(vec![(
+            SET_A,
+            vec![rule_json(1, tree, action, object_types)],
+        )]);
+        doc.rule_sets[0].rules[0].clone()
+    }
+
+    fn ids(findings: &[RuleGuardFinding]) -> Vec<RuleGuardId> {
+        findings.iter().map(|f| f.id).collect()
+    }
+
+    #[test]
+    fn guard_ids_have_expected_codes_and_default_severities() {
+        let expected = [
+            (
+                RuleGuardId::UserWritablePath,
+                "G001",
+                RuleGuardSeverity::Block,
+            ),
+            (RuleGuardId::BroadPath, "G002", RuleGuardSeverity::Block),
+            (
+                RuleGuardId::ShellOrInterpreterParent,
+                "G003",
+                RuleGuardSeverity::Block,
+            ),
+            (RuleGuardId::NameOnly, "G004", RuleGuardSeverity::Block),
+            (RuleGuardId::BarePublisher, "G005", RuleGuardSeverity::Hold),
+            (
+                RuleGuardId::RestrictedPublisher,
+                "G005b",
+                RuleGuardSeverity::Block,
+            ),
+            (RuleGuardId::WeakHash, "G009", RuleGuardSeverity::Block),
+            (
+                RuleGuardId::RevokedOrExpiredSigner,
+                "G010",
+                RuleGuardSeverity::Hold,
+            ),
+            (RuleGuardId::KernelPath, "G011", RuleGuardSeverity::Block),
+        ];
+        for (id, code, sev) in expected {
+            assert_eq!(id.code(), code);
+            assert_eq!(id.default_severity(), sev);
+        }
+    }
+
+    #[test]
+    fn blocked_parent_detection_handles_exact_stems_wildcards_and_benign() {
+        let settings = RuleGuardSettings::default();
+        let blocked = &settings.blocked_parents;
+        assert!(is_blocked_parent("", blocked));
+        assert!(is_blocked_parent("   ", blocked));
+        assert!(is_blocked_parent("*", blocked));
+        assert!(is_blocked_parent("*.exe", blocked));
+        assert!(is_blocked_parent("???", blocked));
+        assert!(is_blocked_parent("cmd.exe", blocked));
+        assert!(is_blocked_parent(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.EXE",
+            blocked
+        ));
+        assert!(is_blocked_parent("/usr/bin/python3", blocked));
+        assert!(is_blocked_parent("power*.exe", blocked));
+        assert!(is_blocked_parent("pyth?n.exe", blocked));
+        assert!(!is_blocked_parent(
+            r"C:\Program Files\Acme\Updater\acme-update.exe",
+            blocked
+        ));
+        assert!(!is_blocked_parent("acme-service.exe", blocked));
+    }
+
+    #[test]
+    fn deny_rules_skip_identity_guardrails() {
+        let rule = single_rule(crit("path.file_name", "equals", &["bad.exe"]), "deny", None);
+        assert!(check_rule_static(&rule, &RuleGuardSettings::default()).is_empty());
+    }
+
+    #[test]
+    fn weak_identity_and_weak_hash_guardrails_fire() {
+        let settings = RuleGuardSettings::default();
+
+        let name_only = single_rule(
+            crit("path.file_name", "equals", &["app.exe"]),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&name_only, &settings)),
+            vec![RuleGuardId::NameOnly]
+        );
+
+        let negated_only = single_rule(
+            json!({"not": crit("hash.sha256", "equals", &[&sha256('a')])}),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&negated_only, &settings)),
+            vec![RuleGuardId::NameOnly]
+        );
+
+        let weak_hash = single_rule(
+            crit("hash.sha1", "equals", &[&"a".repeat(40)]),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&weak_hash, &settings)),
+            vec![RuleGuardId::WeakHash]
+        );
+    }
+
+    #[test]
+    fn path_guardrails_cover_kernel_writable_broad_and_unc_shares() {
+        let mut settings = RuleGuardSettings::default();
+        settings
+            .writable_dirs
+            .push(r"C:\Opt\Shared\Drop".to_owned());
+        settings
+            .trusted_shares
+            .push(r"\\fileserver\approved".to_owned());
+
+        // Safe deep executable path produces no findings.
+        let safe = single_rule(
+            crit(
+                "path.full",
+                "equals",
+                &[r"C:\Program Files\Acme\App\tool.exe"],
+            ),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert!(check_rule_static(&safe, &settings).is_empty());
+
+        // Path rule applying to drivers triggers G011.
+        let kernel = single_rule(
+            crit(
+                "path.full",
+                "equals",
+                &[r"C:\Program Files\Acme\App\drv.sys"],
+            ),
+            "allow",
+            None,
+        );
+        assert_eq!(
+            ids(&check_rule_static(&kernel, &settings)),
+            vec![RuleGuardId::KernelPath]
+        );
+
+        // Known writable directory triggers G001.
+        let user_writable = single_rule(
+            crit("path.full", "equals", &[r"C:\Users\alice\AppData\tool.exe"]),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&user_writable, &settings)),
+            vec![RuleGuardId::UserWritablePath]
+        );
+
+        // Directory rule covering a configured writable subdir triggers G001 + G002 (shallow).
+        let covers_writable = single_rule(
+            crit("path.directory", "starts_with", &[r"C:\Opt\Shared"]),
+            "allow",
+            Some(&["executable"]),
+        );
+        let f = ids(&check_rule_static(&covers_writable, &settings));
+        assert!(f.contains(&RuleGuardId::UserWritablePath));
+        assert!(f.contains(&RuleGuardId::BroadPath));
+
+        // Relative or regex paths fail literal_prefix and trigger G002.
+        let relative = single_rule(
+            crit("path.full", "equals", &[r"relative\tool.exe"]),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&relative, &settings)),
+            vec![RuleGuardId::BroadPath]
+        );
+
+        let regex_path = single_rule(
+            crit("path.full", "regex", &[r"^C:\\Program Files\\.*$"]),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&regex_path, &settings)),
+            vec![RuleGuardId::BroadPath]
+        );
+
+        // Wildcard near root triggers G002.
+        let shallow_wild = single_rule(
+            crit("path.full", "wildcard", &[r"C:\Program Files\*"]),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&shallow_wild, &settings)),
+            vec![RuleGuardId::BroadPath]
+        );
+
+        // Untrusted UNC share triggers G002; trusted UNC share at sufficient depth passes.
+        let untrusted_unc = single_rule(
+            crit(
+                "path.full",
+                "equals",
+                &[r"\\untrusted\share\dept\app\tool.exe"],
+            ),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&untrusted_unc, &settings)),
+            vec![RuleGuardId::BroadPath]
+        );
+
+        let trusted_unc = single_rule(
+            crit(
+                "path.full",
+                "equals",
+                &[r"\\fileserver\approved\dept\app\tool.exe"],
+            ),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert!(check_rule_static(&trusted_unc, &settings).is_empty());
+    }
+
+    #[test]
+    fn publisher_guardrails_cover_bare_broad_restricted_product_and_revoked() {
+        let mut settings = RuleGuardSettings::default();
+        settings
+            .broad_trust_publishers
+            .insert("Trusted Corp".to_owned());
+        settings
+            .restricted_publishers
+            .insert("Microsoft Corporation".to_owned());
+        settings
+            .revoked_publishers
+            .insert("Compromised Ltd".to_owned());
+
+        // Bare publisher -> G005 Hold.
+        let bare = single_rule(
+            crit("signer.publisher", "equals", &["Acme Corp"]),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&bare, &settings)),
+            vec![RuleGuardId::BarePublisher]
+        );
+
+        // Broad-trust publisher -> clean.
+        let broad = single_rule(
+            crit("signer.publisher", "equals", &["trusted corp"]),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert!(check_rule_static(&broad, &settings).is_empty());
+
+        // Restricted publisher without product -> G005b Block.
+        let restricted = single_rule(
+            crit("signer.publisher", "equals", &["Microsoft Corporation"]),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&restricted, &settings)),
+            vec![RuleGuardId::RestrictedPublisher]
+        );
+
+        // Publisher + product in All -> clean.
+        let with_product = single_rule(
+            json!({"all": [
+                crit("signer.publisher", "equals", &["Microsoft Corporation"]),
+                crit("meta.product_name", "equals", &["Visual Studio"]),
+            ]}),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert!(check_rule_static(&with_product, &settings).is_empty());
+
+        // Publisher + Any where every branch constrains product -> clean.
+        let any_product = single_rule(
+            json!({"all": [
+                crit("signer.publisher", "equals", &["Acme Corp"]),
+                {"any": [
+                    crit("meta.product_name", "equals", &["Widget"]),
+                    crit("package.family_name", "equals", &["Acme.Widget_123"]),
+                ]},
+            ]}),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert!(check_rule_static(&any_product, &settings).is_empty());
+
+        // Installer-only rule with msi.product_code -> clean.
+        let installer_product = single_rule(
+            json!({"all": [
+                crit("signer.publisher", "equals", &["Acme Corp"]),
+                crit("msi.product_code", "equals", &["{11111111-2222-3333-4444-555555555555}"]),
+            ]}),
+            "allow",
+            Some(&["installer"]),
+        );
+        assert!(check_rule_static(&installer_product, &settings).is_empty());
+
+        // Negated product criterion does NOT satisfy requires_product.
+        let negated_product = single_rule(
+            json!({"all": [
+                crit("signer.publisher", "equals", &["Acme Corp"]),
+                {"not": crit("meta.product_name", "equals", &["Other"])},
+            ]}),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&negated_product, &settings)),
+            vec![RuleGuardId::BarePublisher]
+        );
+
+        // Revoked publisher with product still triggers G010.
+        let revoked = single_rule(
+            json!({"all": [
+                crit("signer.publisher", "equals", &["compromised ltd"]),
+                crit("meta.product_name", "equals", &["Tool"]),
+            ]}),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&revoked, &settings)),
+            vec![RuleGuardId::RevokedOrExpiredSigner]
+        );
+    }
+
+    #[test]
+    fn ancestor_guardrails_cover_parent_grandparent_negation_wildcards_and_hashes() {
+        let settings = RuleGuardSettings::default();
+        let strong = crit("hash.sha256", "equals", &[&sha256('b')]);
+
+        // Direct blocked parent file name -> G003.
+        let blocked_parent = single_rule(
+            json!({"all": [
+                strong,
+                crit("parent.file_name", "equals", &["powershell.exe"]),
+            ]}),
+            "allow",
+            Some(&["executable"]),
+        );
+        let findings = check_rule_static(&blocked_parent, &settings);
+        assert_eq!(ids(&findings), vec![RuleGuardId::ShellOrInterpreterParent]);
+        assert!(findings[0].message.contains("parent trust"));
+
+        // Direct blocked grandparent path -> G003.
+        let blocked_gp = single_rule(
+            json!({"all": [
+                strong,
+                crit("grandparent.path", "equals", &[r"C:\Windows\System32\cmd.exe"]),
+            ]}),
+            "allow",
+            Some(&["executable"]),
+        );
+        let findings = check_rule_static(&blocked_gp, &settings);
+        assert_eq!(ids(&findings), vec![RuleGuardId::ShellOrInterpreterParent]);
+        assert!(findings[0].message.contains("grandparent trust"));
+
+        // Double negation (`not(parent.file_name not_equals cmd.exe)`) is positive trust -> G003.
+        let double_neg = single_rule(
+            json!({"all": [
+                strong,
+                {"not": crit("parent.file_name", "not_equals", &["cmd.exe"])},
+            ]}),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&double_neg, &settings)),
+            vec![RuleGuardId::ShellOrInterpreterParent]
+        );
+
+        // Wildcard in executable image of parent.path is unbounded -> G003.
+        let unbounded_wild = single_rule(
+            json!({"all": [
+                strong,
+                crit("parent.path", "wildcard", &[r"C:\Program Files\Acme\*.exe"]),
+            ]}),
+            "allow",
+            Some(&["executable"]),
+        );
+        let findings = check_rule_static(&unbounded_wild, &settings);
+        assert_eq!(ids(&findings), vec![RuleGuardId::ShellOrInterpreterParent]);
+        assert!(findings[0].message.contains("does not bound"));
+
+        // starts_with on parent.path is also unbounded -> G003.
+        let unbounded_sw = single_rule(
+            json!({"all": [
+                strong,
+                crit("parent.path", "starts_with", &[r"C:\Program Files\Acme\"]),
+            ]}),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&unbounded_sw, &settings)),
+            vec![RuleGuardId::ShellOrInterpreterParent]
+        );
+
+        // Wildcard in directory only with bounded benign exe -> clean.
+        let bounded_wild = single_rule(
+            json!({"all": [
+                strong,
+                crit("parent.path", "wildcard", &[r"C:\Program Files\*\acme-launcher.exe"]),
+            ]}),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert!(check_rule_static(&bounded_wild, &settings).is_empty());
+
+        // Malformed parent SHA-256 -> G003.
+        let bad_hash = single_rule(
+            json!({"all": [
+                strong,
+                crit("parent.hash_sha256", "equals", &["not-a-sha256"]),
+            ]}),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert_eq!(
+            ids(&check_rule_static(&bad_hash, &settings)),
+            vec![RuleGuardId::ShellOrInterpreterParent]
+        );
+
+        // Valid exact grandparent SHA-256 -> clean.
+        let good_gp_hash = single_rule(
+            json!({"all": [
+                strong,
+                crit("grandparent.hash_sha256", "equals", &[&sha256('c')]),
+            ]}),
+            "allow",
+            Some(&["executable"]),
+        );
+        assert!(check_rule_static(&good_gp_hash, &settings).is_empty());
+    }
+
+    #[test]
+    fn lint_document_populates_rule_set_ids_and_sorts_deterministically() {
+        let doc = doc_with_sets(vec![
+            (
+                SET_B,
+                vec![rule_json(
+                    2,
+                    crit("hash.sha1", "equals", &[&"a".repeat(40)]),
+                    "allow",
+                    Some(&["executable"]),
+                )],
+            ),
+            (
+                SET_A,
+                vec![rule_json(
+                    1,
+                    crit("path.file_name", "equals", &["x.exe"]),
+                    "allow",
+                    Some(&["executable"]),
+                )],
+            ),
+        ]);
+        let findings = lint_document(&doc, &RuleGuardSettings::default());
+        assert_eq!(findings.len(), 2);
+        assert_eq!(
+            findings[0].rule_set_id.map(|id| id.to_string()),
+            Some(SET_A.to_owned())
+        );
+        assert_eq!(findings[0].id, RuleGuardId::NameOnly);
+        assert_eq!(
+            findings[1].rule_set_id.map(|id| id.to_string()),
+            Some(SET_B.to_owned())
+        );
+        assert_eq!(findings[1].id, RuleGuardId::WeakHash);
+    }
+}
