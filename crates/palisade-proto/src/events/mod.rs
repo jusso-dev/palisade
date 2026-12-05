@@ -2346,6 +2346,24 @@ impl ChainReset {
         previous_seq: Option<u64>,
         ts: Timestamp,
     ) -> Result<Self, crate::pki::SignerError> {
+        Self::sign_with(key, tenant, device, seq, reason, previous_seq, ts)
+    }
+
+    /// Signs a chain-reset attestation with any [`crate::pki::leaf_key::DeviceSigner`]
+    /// (software [`crate::pki::leaf_key::LeafKey`] or hardware TPM 2.0 key, #63).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::pki::SignerError`] if the device key fails to sign.
+    pub fn sign_with(
+        key: &dyn crate::pki::leaf_key::DeviceSigner,
+        tenant: TenantId,
+        device: HostId,
+        seq: u64,
+        reason: Token,
+        previous_seq: Option<u64>,
+        ts: Timestamp,
+    ) -> Result<Self, crate::pki::SignerError> {
         let payload = Self::signing_payload(tenant, device, seq, &reason, previous_seq, ts);
         let raw_sig = key.sign_chain_reset(&payload)?;
         let sig_arr: [u8; 96] = raw_sig

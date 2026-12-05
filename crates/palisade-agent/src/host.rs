@@ -468,7 +468,7 @@ fn with_events(
                 live_uploader.clone(),
             ))
         });
-    let events = crate::pipeline::subsystem::EventPipeline::new(
+    let mut events = crate::pipeline::subsystem::EventPipeline::new(
         SystemClock,
         spool_dir.clone(),
         Arc::new(live_uploader.clone()),
@@ -476,6 +476,55 @@ fn with_events(
     .with_clock_jumps(clock.subscribe())
     .with_server_time(server_time_rx)
     .with_time_sync(Arc::new(crate::platform::OsTimeSync));
+    #[cfg(windows)]
+    if monitor_os && loaded.config.tamper.config_read_level == 2 {
+        events = events.with_spool_protector(Arc::from(crate::policy_cache::protect::platform()));
+    }
+    if loaded.config.local_events.enabled {
+        let sink_dir = loaded
+            .config
+            .local_events
+            .dir
+            .clone()
+            .or_else(|| {
+                spool_dir
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .map(|p| p.join("events"))
+            })
+            .or_else(|| {
+                crate::config::log_dir()
+                    .ok()
+                    .flatten()
+                    .and_then(|d| d.parent().map(|p| p.join("events")))
+            });
+        match sink_dir {
+            Some(dir) => {
+                let sink_cfg = crate::pipeline::file_sink::FileSinkConfig {
+                    dir: dir.clone(),
+                    max_files: loaded.config.local_events.max_files,
+                    max_file_bytes: loaded.config.local_events.max_file_bytes,
+                };
+                match crate::pipeline::file_sink::FileSink::open(sink_cfg) {
+                    Ok(sink) => {
+                        events = events.with_local_sink(Arc::new(sink));
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            dir = %dir.display(),
+                            "cannot open local_events file sink; continuing without local JSONL mirror"
+                        );
+                    }
+                }
+            }
+            None => {
+                tracing::warn!(
+                    "local_events.enabled = true but no output directory is configured or derivable"
+                );
+            }
+        }
+    }
     #[cfg(windows)]
     let events = events.with_native_channels(monitor_os, config.subscribe());
     let events = Arc::new(events);
@@ -601,6 +650,7 @@ fn with_events(
     } else {
         health
     });
+    let events_for_comms = Arc::clone(&events);
     let mut subsystems: Vec<Arc<dyn Subsystem>> = vec![
         config,
         clock,
@@ -630,6 +680,9 @@ fn with_events(
                 )
                 .with_enrolling_cache(Arc::clone(&cache))
                 .with_event_uploader(live_uploader)
+                .with_device_identity(Arc::new(move |tenant, device, key| {
+                    events_for_comms.attach_device_signer(tenant, device, key);
+                }))
                 .with_server_time(Arc::new(move |ts| {
                     diagnostics.server_time(ts, std::time::Instant::now());
                     let _ = server_time_tx.send(Some(ts));

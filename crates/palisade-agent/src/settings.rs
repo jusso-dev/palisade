@@ -109,6 +109,7 @@ struct PolicySettingsToml {
     tamper: Option<crate::config::TamperLayer>,
     runtime: Option<crate::config::RuntimeLayer>,
     log: Option<crate::config::LogLayer>,
+    local_events: Option<crate::config::LocalEventsLayer>,
 }
 
 impl PolicySettings {
@@ -168,6 +169,7 @@ impl PolicySettings {
                 safe_mode_behaviour: parsed.safe_mode_behaviour,
                 runtime: parsed.runtime,
                 log: parsed.log,
+                local_events: parsed.local_events,
                 capture_station: None,
             },
             allow_local_overrides: parsed.allow_local_overrides,
@@ -554,6 +556,15 @@ impl Effective {
             ("log.level", format!("{:?}", c.log_level)),
             ("log.files", c.log_files.files.to_string()),
             ("log.file_size_mib", c.log_files.file_size_mib.to_string()),
+            ("local_events.enabled", c.local_events.enabled.to_string()),
+            (
+                "local_events.max_files",
+                c.local_events.max_files.to_string(),
+            ),
+            (
+                "local_events.max_file_bytes",
+                c.local_events.max_file_bytes.to_string(),
+            ),
         ];
         let mut out = String::new();
         for (key, value) in rows {

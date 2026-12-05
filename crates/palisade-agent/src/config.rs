@@ -48,6 +48,12 @@ pub const DEFAULT_BLOCKING_THREADS: usize = 8;
 pub const DEFAULT_CI_CHANNEL_MIN_SIZE_MB: u32 = 64;
 /// Upper bound for `eventlog.ci_channel_min_size_mb` (4 GiB).
 pub const MAX_CI_CHANNEL_MIN_SIZE_MB: u32 = 4096;
+/// Upper bound for `local_events.max_files` (#197).
+pub const MAX_LOCAL_EVENT_FILES: usize = 100;
+/// Lower bound for `local_events.max_file_bytes` (1 KiB, #197).
+pub const MIN_LOCAL_EVENT_FILE_BYTES: u64 = 1024;
+/// Upper bound for `local_events.max_file_bytes` (1 GiB, #197).
+pub const MAX_LOCAL_EVENT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// What enforcement components do when the decision engine is unavailable.
 ///
@@ -297,6 +303,48 @@ pub struct TransportConfig {
     pub trust: crate::comms::tls::TrustMode,
 }
 
+/// Local rotating JSON-lines event sink settings (`[local_events]`, #197).
+///
+/// When enabled, every kept canonical event is mirrored to rotated
+/// `events.jsonl*` files independent of management-server reachability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalEventsConfig {
+    /// Whether the local rotating JSON-lines event sink is enabled. Default `false`.
+    pub enabled: bool,
+    /// Optional explicit output directory. When `None`, defaults to
+    /// `<install-dir>\events` (sibling of the spool/log directories).
+    pub dir: Option<PathBuf>,
+    /// Maximum number of rotated files kept, including the active file (default 10).
+    pub max_files: usize,
+    /// Maximum size of each file in bytes before rotating (default 50 MiB).
+    pub max_file_bytes: u64,
+}
+
+impl Default for LocalEventsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: None,
+            max_files: crate::pipeline::file_sink::DEFAULT_FILE_SINK_FILES,
+            max_file_bytes: crate::pipeline::file_sink::DEFAULT_FILE_SINK_BYTES,
+        }
+    }
+}
+
+/// Optional settings from the `[local_events]` table (#197).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalEventsLayer {
+    /// `local_events.enabled`.
+    pub enabled: Option<bool>,
+    /// `local_events.dir`.
+    pub dir: Option<PathBuf>,
+    /// `local_events.max_files`.
+    pub max_files: Option<usize>,
+    /// `local_events.max_file_bytes`.
+    pub max_file_bytes: Option<u64>,
+}
+
 /// Inventory scanning settings (#60, #68).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -350,6 +398,8 @@ pub struct AgentConfig {
     pub log_level: LogLevel,
     /// Log file rotation.
     pub log_files: LogFiles,
+    /// Local rotating JSON-lines event sink (`[local_events]`, #197).
+    pub local_events: LocalEventsConfig,
     /// Whether this device is designated as a packaging/capture station (#72)
     /// that may run live install-capture sessions.
     pub capture_station: bool,
@@ -387,6 +437,8 @@ pub struct ConfigLayer {
     pub runtime: Option<RuntimeLayer>,
     /// `[log]`.
     pub log: Option<LogLayer>,
+    /// `[local_events]` (#197).
+    pub local_events: Option<LocalEventsLayer>,
     /// `capture_station`.
     pub capture_station: Option<bool>,
 }
@@ -588,6 +640,24 @@ impl ConfigLayer {
                 set("log.file_size_mib");
             }
         }
+        if let Some(local_events) = &self.local_events {
+            if let Some(enabled) = local_events.enabled {
+                config.local_events.enabled = enabled;
+                set("local_events.enabled");
+            }
+            if let Some(dir) = &local_events.dir {
+                config.local_events.dir = Some(dir.clone());
+                set("local_events.dir");
+            }
+            if let Some(max_files) = local_events.max_files {
+                config.local_events.max_files = max_files;
+                set("local_events.max_files");
+            }
+            if let Some(max_file_bytes) = local_events.max_file_bytes {
+                config.local_events.max_file_bytes = max_file_bytes;
+                set("local_events.max_file_bytes");
+            }
+        }
         if let Some(capture_station) = self.capture_station {
             config.capture_station = capture_station;
             set("capture_station");
@@ -651,7 +721,24 @@ impl AgentConfig {
             "log.file_size_mib",
             usize::try_from(self.log_files.file_size_mib).unwrap_or(usize::MAX),
             usize::try_from(MAX_LOG_FILE_MIB).unwrap_or(usize::MAX),
-        )
+        )?;
+        check_range(
+            "local_events.max_files",
+            self.local_events.max_files,
+            MAX_LOCAL_EVENT_FILES,
+        )?;
+        if !(MIN_LOCAL_EVENT_FILE_BYTES..=MAX_LOCAL_EVENT_FILE_BYTES)
+            .contains(&self.local_events.max_file_bytes)
+        {
+            return Err(ConfigError::new(ConfigErrorKind::Invalid {
+                field: "local_events.max_file_bytes",
+                message: format!(
+                    "must be between {MIN_LOCAL_EVENT_FILE_BYTES} and {MAX_LOCAL_EVENT_FILE_BYTES}, got {}",
+                    self.local_events.max_file_bytes
+                ),
+            }));
+        }
+        Ok(())
     }
 }
 
@@ -1128,5 +1215,68 @@ mod tests {
             install_path(Some(base.as_os_str())).unwrap(),
             base.join("Palisade").join("agent.toml")
         );
+    }
+
+    #[test]
+    fn local_events_config_parses_and_validates_bounds() {
+        let defaults = AgentConfig::default();
+        assert!(!defaults.local_events.enabled);
+        assert_eq!(defaults.local_events.dir, None);
+        assert_eq!(
+            defaults.local_events.max_files,
+            crate::pipeline::file_sink::DEFAULT_FILE_SINK_FILES
+        );
+        assert_eq!(
+            defaults.local_events.max_file_bytes,
+            crate::pipeline::file_sink::DEFAULT_FILE_SINK_BYTES
+        );
+
+        let parsed = AgentConfig::from_toml(
+            r#"
+            [local_events]
+            enabled = true
+            dir = "/var/log/palisade-events"
+            max_files = 5
+            max_file_bytes = 65536
+            "#,
+        )
+        .unwrap();
+        assert!(parsed.local_events.enabled);
+        assert_eq!(
+            parsed.local_events.dir,
+            Some(PathBuf::from("/var/log/palisade-events"))
+        );
+        assert_eq!(parsed.local_events.max_files, 5);
+        assert_eq!(parsed.local_events.max_file_bytes, 65_536);
+
+        let bad_files = AgentConfig::from_toml(
+            r#"
+            [local_events]
+            max_files = 0
+            "#,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            bad_files.kind(),
+            ConfigErrorKind::Invalid {
+                field: "local_events.max_files",
+                ..
+            }
+        ));
+
+        let bad_bytes = AgentConfig::from_toml(
+            r#"
+            [local_events]
+            max_file_bytes = 512
+            "#,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            bad_bytes.kind(),
+            ConfigErrorKind::Invalid {
+                field: "local_events.max_file_bytes",
+                ..
+            }
+        ));
     }
 }
