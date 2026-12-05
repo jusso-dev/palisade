@@ -193,6 +193,14 @@ impl BoundedPathMap {
     }
 }
 
+/// Request channel carrying `(include_tree, reply_tx)` for live IPC process
+/// snapshots (`palctl processes`, #67).
+#[cfg(windows)]
+pub(super) type ProcessSnapshotRequest = (
+    bool,
+    std::sync::mpsc::SyncSender<Vec<super::tree::ProcessSnapshot>>,
+);
+
 /// The process monitor.
 pub struct ProcessMonitor<S: TelemetrySink> {
     tree: ProcessTree,
@@ -202,6 +210,8 @@ pub struct ProcessMonitor<S: TelemetrySink> {
     sink: S,
     counters: Arc<Counters>,
     post_start: Option<Arc<dyn PostStartAction>>,
+    #[cfg(windows)]
+    snapshot_requests: Option<std::sync::mpsc::Receiver<ProcessSnapshotRequest>>,
     file_objects: BoundedPathMap,
     file_keys: BoundedPathMap,
     reported_write_layout: bool,
@@ -232,6 +242,8 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             sink,
             counters,
             post_start: None,
+            #[cfg(windows)]
+            snapshot_requests: None,
             file_objects: BoundedPathMap::default(),
             file_keys: BoundedPathMap::default(),
             reported_write_layout: false,
@@ -326,6 +338,25 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         }
     }
 
+    /// Attaches a request receiver answered with live [`ProcessTree::snapshot`]
+    /// results from the monitor worker thread (#67).
+    #[cfg(windows)]
+    pub(super) fn set_snapshot_requests(
+        &mut self,
+        rx: std::sync::mpsc::Receiver<ProcessSnapshotRequest>,
+    ) {
+        self.snapshot_requests = Some(rx);
+    }
+
+    #[cfg(windows)]
+    fn drain_snapshot_requests(&self) {
+        if let Some(req_rx) = &self.snapshot_requests {
+            while let Ok((include_tree, reply)) = req_rx.try_recv() {
+                let _ = reply.send(self.tree.snapshot(include_tree, 512));
+            }
+        }
+    }
+
     /// Consumes the ETW queue until the producer closes after its final flush.
     #[cfg(any(windows, test))]
     pub(super) fn run_queue(
@@ -338,8 +369,18 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         use palisade_core::platform::Clock;
         use std::sync::mpsc::RecvTimeoutError;
 
+        #[cfg(windows)]
+        let poll = if self.snapshot_requests.is_some() {
+            tick.min(std::time::Duration::from_millis(200))
+        } else {
+            tick
+        };
+        #[cfg(not(windows))]
+        let poll = tick;
         loop {
-            match rx.recv_timeout(tick) {
+            #[cfg(windows)]
+            self.drain_snapshot_requests();
+            match rx.recv_timeout(poll) {
                 Ok(_) if ctx.stop_deadline().is_some() => {
                     // ControlTrace stops the producer after its final flush. Count
                     // everything left without starting another enrichment or file hash.
@@ -354,6 +395,8 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+            #[cfg(windows)]
+            self.drain_snapshot_requests();
             self.tick(crate::platform::SystemClock.now_utc());
         }
     }

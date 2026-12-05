@@ -29,6 +29,34 @@ impl DirectorySnapshot {
     const MAX_BYTES: u64 = 8 * 1024 * 1024;
     const FILE: &str = "directory-groups.sealed";
 
+    /// Number of cached user entries in this snapshot.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether this snapshot holds no cached users.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Clears the persisted directory snapshot file on disk (#67).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store lock cannot be acquired or the file
+    /// cannot be removed.
+    pub fn clear(dir: &std::path::Path) -> std::io::Result<()> {
+        let _lock = super::store::exclusive(dir, "directory-groups.lock")?;
+        let path = dir.join(Self::FILE);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Loads the last successful directory sync.
     ///
     /// # Errors

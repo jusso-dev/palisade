@@ -773,6 +773,8 @@ fn with_events(
         health,
     ];
     #[cfg(windows)]
+    let admin_monitor = monitor.clone();
+    #[cfg(windows)]
     if let Some(monitor) = monitor {
         subsystems.push(monitor);
     }
@@ -837,6 +839,26 @@ fn with_events(
     }
     #[cfg(any(windows, test))]
     {
+        #[cfg(windows)]
+        let processes = admin_monitor.as_ref().map(|m| {
+            let m = Arc::clone(m);
+            Arc::new(move |tree: bool| m.snapshot_processes(tree))
+                as Arc<
+                    dyn Fn(bool) -> Option<Vec<crate::telemetry::tree::ProcessSnapshot>>
+                        + Send
+                        + Sync,
+                >
+        });
+        #[cfg(not(windows))]
+        let processes = None;
+        #[cfg(windows)]
+        let on_groups_refresh = admin_monitor.as_ref().map(|m| {
+            let m = Arc::clone(m);
+            Arc::new(move || m.refresh_directory_groups())
+                as Arc<dyn Fn() -> Result<usize, String> + Send + Sync>
+        });
+        #[cfg(not(windows))]
+        let on_groups_refresh = None;
         let admin_runtime = crate::ipc::AdminRuntime {
             data_dir,
             policy_cache: Some(Arc::clone(&cache)),
@@ -851,10 +873,10 @@ fn with_events(
                 })
                     as Arc<dyn Fn() -> crate::comms::subsystem::CommsStatusSnapshot + Send + Sync>
             }),
-            processes: None,
-            group_cache: Some(Arc::new(std::sync::Mutex::new(
-                crate::policy_cache::group_cache::GroupCache::default(),
-            ))),
+            processes,
+            on_groups_refresh,
+            #[cfg(test)]
+            group_cache: None,
             intake: Some(admin_intake),
             config: Some(loaded.clone()),
             on_cache_flush: None,

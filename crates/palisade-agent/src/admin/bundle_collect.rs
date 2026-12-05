@@ -422,12 +422,12 @@ pub struct CollectedBundle {
 }
 
 /// Per-bundle deterministic PII pseudonymiser (usernames, SIDs, command lines).
-struct PiiPseudonymiser {
+pub(crate) struct PiiPseudonymiser {
     salt: [u8; 16],
 }
 
 impl PiiPseudonymiser {
-    fn new(now: Timestamp) -> Self {
+    pub(crate) fn new(now: Timestamp) -> Self {
         let mut h = Sha256::new();
         h.update(b"palisade-bundle-pii-v1\0");
         h.update(now.unix_micros().to_be_bytes());
@@ -520,11 +520,43 @@ impl PiiPseudonymiser {
     }
 }
 
-fn scrub_string(redactor: &Redactor, pii: Option<&PiiPseudonymiser>, text: &str) -> String {
+pub(crate) fn scrub_string(
+    redactor: &Redactor,
+    pii: Option<&PiiPseudonymiser>,
+    text: &str,
+) -> String {
     let secret_free = redact(redactor, text);
     match pii {
         Some(p) => p.scrub_text(&secret_free),
         None => secret_free,
+    }
+}
+
+pub(crate) fn scrub_json_value(
+    value: &mut serde_json::Value,
+    redactor: &Redactor,
+    pii: Option<&PiiPseudonymiser>,
+) {
+    crate::policy_cache::trace_store::redact_json_value(value, redactor);
+    if let Some(p) = pii {
+        scrub_json_pii(value, p);
+    }
+}
+
+fn scrub_json_pii(value: &mut serde_json::Value, pii: &PiiPseudonymiser) {
+    match value {
+        serde_json::Value::String(s) => *s = pii.scrub_text(s),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                scrub_json_pii(item, pii);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                scrub_json_pii(val, pii);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -606,14 +638,17 @@ pub fn collect_encrypted_bundle(
     // 2. Policy metadata (rule bodies only when include_policy = true).
     match collector.policy_section(options.include_policy) {
         Ok(section) => {
-            if let Ok(json) = serde_json::to_string_pretty(&section) {
-                push_entry(
-                    "policy_meta.json",
-                    scrub_string(&r, pii.as_ref(), &json).into_bytes(),
-                    &mut entries,
-                    &mut skipped,
-                    &mut used_bytes,
-                );
+            if let Ok(mut value) = serde_json::to_value(&section) {
+                scrub_json_value(&mut value, &r, pii.as_ref());
+                if let Ok(json) = serde_json::to_string_pretty(&value) {
+                    push_entry(
+                        "policy_meta.json",
+                        json.into_bytes(),
+                        &mut entries,
+                        &mut skipped,
+                        &mut used_bytes,
+                    );
+                }
             }
         }
         Err(why) => skipped.push(format!("policy_meta.json: {}", redact(&r, &why))),
@@ -1139,6 +1174,61 @@ mod tests {
             open_entries_with_passphrase(&pass_bundle.bytes, "correct-horse-battery-staple")
                 .unwrap();
         assert!(opened_pass.iter().any(|e| e.name == "MANIFEST.txt"));
+
+        // Quoted credentials inside rule strings are redacted BEFORE JSON serialization.
+        struct QuotedRuleSecretCollector;
+        impl PlatformCollector for QuotedRuleSecretCollector {
+            fn evtx_24h(&self) -> Result<Vec<EvtxSummaryEntry>, String> {
+                Ok(Vec::new())
+            }
+            fn system_info(&self) -> Result<SystemDiagnostics, String> {
+                Ok(SystemDiagnostics::default())
+            }
+            fn store_stats(&self) -> Result<StoreStats, String> {
+                Ok(StoreStats::default())
+            }
+            fn perf_counters(&self) -> Result<PerfCounters, String> {
+                Ok(PerfCounters::default())
+            }
+            fn native_policies(&self) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn policy_section(&self, include_policy: bool) -> Result<PolicyBundleSection, String> {
+                Ok(PolicyBundleSection {
+                    version: 1,
+                    bundle_sha256: None,
+                    mode: "audit".into(),
+                    rules_included: include_policy,
+                    rules: include_policy.then(|| {
+                        serde_json::json!([
+                            { "id": "rule-cmd", "cmdline": "tool.exe --password \"prefix SECRET_SUFFIX_42\"" }
+                        ])
+                    }),
+                })
+            }
+            fn capture_etl(&self, _duration_secs: u32) -> Result<Option<Vec<u8>>, String> {
+                Ok(None)
+            }
+        }
+        let mut pol_opts = EncryptedBundleOptions::for_public_key(server_secret.public_key());
+        pol_opts.include_policy = true;
+        pol_opts.redact_pii = true;
+        let pol_bundle =
+            collect_encrypted_bundle(&inputs, &QuotedRuleSecretCollector, &pol_opts, &clock, env)
+                .unwrap();
+        let pol_entries = open_entries_with_secret_key(&pol_bundle.bytes, &server_secret).unwrap();
+        let pol_meta = pol_entries
+            .iter()
+            .find(|e| e.name == "policy_meta.json")
+            .unwrap();
+        let pol_text = String::from_utf8_lossy(&pol_meta.data);
+        assert!(
+            !pol_text.contains("SECRET_SUFFIX_42"),
+            "quoted credential suffix leaked into policy_meta.json: {pol_text}"
+        );
+        // Output remains valid JSON.
+        let parsed: serde_json::Value = serde_json::from_str(&pol_text).unwrap();
+        assert_eq!(parsed["rules_included"], true);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

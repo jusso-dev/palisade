@@ -253,10 +253,12 @@ pub(crate) struct CacheFlushReport {
 
 type CommsStatusHook =
     std::sync::Arc<dyn Fn() -> crate::comms::subsystem::CommsStatusSnapshot + Send + Sync>;
-type ProcessSnapshotHook =
-    std::sync::Arc<dyn Fn(bool) -> Vec<crate::telemetry::tree::ProcessSnapshot> + Send + Sync>;
+type ProcessSnapshotHook = std::sync::Arc<
+    dyn Fn(bool) -> Option<Vec<crate::telemetry::tree::ProcessSnapshot>> + Send + Sync,
+>;
 type CacheFlushHook = std::sync::Arc<dyn Fn(bool, bool) -> CacheFlushReport + Send + Sync>;
 type ServiceRestartHook = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+type GroupsRefreshHook = std::sync::Arc<dyn Fn() -> Result<usize, String> + Send + Sync>;
 
 /// Live subsystem handles wired into local admin IPC dispatch (#67).
 #[derive(Clone, Default)]
@@ -268,6 +270,8 @@ pub(crate) struct AdminRuntime {
     pub nudge: Option<std::sync::Arc<tokio::sync::Notify>>,
     pub comms_status: Option<CommsStatusHook>,
     pub processes: Option<ProcessSnapshotHook>,
+    pub on_groups_refresh: Option<GroupsRefreshHook>,
+    #[cfg(test)]
     pub group_cache:
         Option<std::sync::Arc<std::sync::Mutex<crate::policy_cache::group_cache::GroupCache>>>,
     pub intake: Option<crate::pipeline::intake::Intake>,
@@ -276,7 +280,12 @@ pub(crate) struct AdminRuntime {
     pub on_service_restart: Option<ServiceRestartHook>,
 }
 
+/// Durable fallback JSONL file name used if the in-memory priority event
+/// intake queue is full or closed when recording a mutating admin IPC action.
+const ADMIN_AUDIT_FALLBACK_FILE: &str = "admin-audit-fallback.jsonl";
+
 impl AdminRuntime {
+    #[cfg(test)]
     pub(crate) fn with_data_dir(data_dir: Option<&std::path::Path>) -> Self {
         Self {
             data_dir: data_dir.map(std::path::Path::to_path_buf),
@@ -285,9 +294,40 @@ impl AdminRuntime {
     }
 
     pub(crate) fn record_audit(&self, record: AdminAuditRecord) {
-        if let Some(intake) = &self.intake {
-            let now = crate::policy_cache::clamp_now(&crate::platform::SystemClock);
-            let _ = intake.record_admin_action(record.verb, record.tier, record.outcome, now);
+        let now = crate::policy_cache::clamp_now(&crate::platform::SystemClock);
+        let accepted = self.intake.as_ref().is_some_and(|intake| {
+            intake.record_admin_action(record.verb, record.tier, record.outcome, now)
+        });
+        if accepted {
+            return;
+        }
+        // Durable fallback so a full/closed intake queue never silently drops
+        // a canonical admin.action audit record (#67).
+        if let Some(dir) = &self.data_dir {
+            let line = serde_json::json!({
+                "timestamp_us": now.unix_micros(),
+                "event_type": "admin.action",
+                "verb": record.verb,
+                "tier": format!("{:?}", record.tier),
+                "outcome": format!("{:?}", record.outcome),
+            })
+            .to_string();
+            let path = dir.join(ADMIN_AUDIT_FALLBACK_FILE);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                use std::io::Write as _;
+                let _ = writeln!(file, "{line}");
+                let _ = file.sync_data();
+            } else {
+                tracing::error!(
+                    verb = record.verb,
+                    path = %path.display(),
+                    "failed to persist admin.action audit fallback after intake refusal"
+                );
+            }
         }
     }
 }
@@ -338,8 +378,8 @@ fn flush_on_disk_caches(
     report
 }
 
-/// Default handler for `#67` structured JSON IPC admin verbs, usable both by
-/// the Windows service pipe listener and portable tests.
+/// Default handler for `#67` structured JSON IPC admin verbs for portable tests.
+#[cfg(test)]
 pub(crate) fn handle_admin_action(
     request: &Request,
     data_dir: Option<&std::path::Path>,
@@ -503,11 +543,9 @@ pub(crate) fn handle_admin_action_with_runtime(
             .to_string())
         }
         Request::Processes { tree } => {
-            let processes = runtime
-                .processes
-                .as_ref()
-                .map(|hook| hook(*tree))
-                .unwrap_or_default();
+            let Some(processes) = runtime.processes.as_ref().and_then(|hook| hook(*tree)) else {
+                return Err(Outcome::Unavailable);
+            };
             Ok(serde_json::json!({
                 "tree": tree,
                 "count": processes.len(),
@@ -697,10 +735,19 @@ pub(crate) fn handle_admin_action_with_runtime(
             let diag_dir = dir.join("diagnostics");
             let _ = std::fs::create_dir_all(&diag_dir);
             let stamp = now.unix_micros().max(0);
-            if let Some(pk) = std::env::var("PALISADE_SUPPORT_PUBLIC_KEY")
-                .ok()
-                .and_then(|v| palisade_proto::support_bundle::SupportPublicKey::parse_text(&v).ok())
-            {
+            let recipient_pk = match std::env::var("PALISADE_SUPPORT_PUBLIC_KEY") {
+                Ok(raw) if !raw.trim().is_empty() => {
+                    let pk = palisade_proto::support_bundle::SupportPublicKey::parse_text(&raw)
+                        .map_err(|_| Outcome::InvalidRequest)?;
+                    Some(pk)
+                }
+                _ => loaded
+                    .config
+                    .support_bundle
+                    .as_ref()
+                    .map(|pin| pin.public_key),
+            };
+            if let Some(pk) = recipient_pk {
                 let mut opts =
                     crate::admin::bundle_collect::EncryptedBundleOptions::for_public_key(pk);
                 opts.include_policy = *include_policy;
@@ -733,7 +780,10 @@ pub(crate) fn handle_admin_action_with_runtime(
                 .to_string());
             }
             let out_dir = diag_dir.join(format!("support-{stamp}"));
-            let report = crate::admin::support_bundle(&out_dir, &inputs, |k| std::env::var(k).ok())
+            let report =
+                crate::admin::support_bundle_with_options(&out_dir, &inputs, *redact_pii, |k| {
+                    std::env::var(k).ok()
+                })
                 .map_err(|_| Outcome::Unavailable)?;
             Ok(serde_json::json!({
                 "status": "collected",
@@ -753,19 +803,34 @@ pub(crate) fn handle_admin_action_with_runtime(
                 .on_service_restart
                 .as_ref()
                 .is_some_and(|hook| hook());
+            if !accepted {
+                return Err(Outcome::Unavailable);
+            }
             Ok(serde_json::json!({
                 "status": "restart_requested",
-                "accepted": accepted,
+                "accepted": true,
             })
             .to_string())
         }
         Request::GroupsRefresh { .. } => {
-            let cleared_entries = runtime.group_cache.as_ref().map_or(0, |cache| {
-                cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear()
-            });
+            let cleared_entries = if let Some(hook) = &runtime.on_groups_refresh {
+                hook().map_err(|_| Outcome::Unavailable)?
+            } else {
+                #[cfg(test)]
+                {
+                    let Some(cache) = &runtime.group_cache else {
+                        return Err(Outcome::Unavailable);
+                    };
+                    cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear()
+                }
+                #[cfg(not(test))]
+                {
+                    return Err(Outcome::Unavailable);
+                }
+            };
             Ok(serde_json::json!({
                 "status": "refresh_requested",
                 "cleared_entries": cleared_entries,
@@ -1140,8 +1205,9 @@ pub(crate) mod tests {
                 failures: 0,
             })),
             processes: Some(Arc::new(move |with_tree| {
-                tree.lock().unwrap().snapshot(with_tree, 32)
+                Some(tree.lock().unwrap().snapshot(with_tree, 32))
             })),
+            on_groups_refresh: None,
             group_cache: Some(Arc::clone(&gcache)),
             intake: Some(intake_tx),
             config: Some(crate::config::LoadedConfig::default()),
@@ -1333,5 +1399,105 @@ pub(crate) mod tests {
         assert!(pol.rules_included);
         let _perf = collector.perf_counters().unwrap();
         let _sys = collector.system_info().unwrap();
+
+        // Missing hooks report Unavailable instead of faking empty/success results.
+        let bare = AdminRuntime::with_data_dir(Some(&tmp.0));
+        assert_eq!(
+            handle_admin_action_with_runtime(&Request::Processes { tree: false }, &bare),
+            Err(Outcome::Unavailable)
+        );
+        assert_eq!(
+            handle_admin_action_with_runtime(
+                &Request::ServiceRestart {
+                    auth_code: "ok".into(),
+                },
+                &bare,
+            ),
+            Err(Outcome::Unavailable)
+        );
+        assert_eq!(
+            handle_admin_action_with_runtime(
+                &Request::GroupsRefresh {
+                    auth_code: "ok".into(),
+                },
+                &bare,
+            ),
+            Err(Outcome::Unavailable)
+        );
+
+        // Full priority intake queue falls back durably to admin-audit-fallback.jsonl.
+        let (full_tx, _full_rx) = intake::channel(1, 1);
+        let fallback_rt = AdminRuntime {
+            data_dir: Some(tmp.0.clone()),
+            intake: Some(full_tx),
+            ..AdminRuntime::default()
+        };
+        fallback_rt.record_audit(AdminAuditRecord {
+            verb: "cache_flush",
+            tier: AccessTier::Admin,
+            mutating: true,
+            outcome: Outcome::Ok,
+        });
+        fallback_rt.record_audit(AdminAuditRecord {
+            verb: "service_restart",
+            tier: AccessTier::Admin,
+            mutating: true,
+            outcome: Outcome::Ok,
+        });
+        let fallback_text = std::fs::read_to_string(tmp.0.join(ADMIN_AUDIT_FALLBACK_FILE)).unwrap();
+        assert!(fallback_text.contains("\"service_restart\""));
+
+        // Pinned support recipient in LoadedConfig encrypts local DiagCollect output.
+        let sk = palisade_proto::support_bundle::SupportSecretKey::generate().unwrap();
+        let mut cfg = crate::config::LoadedConfig::default();
+        cfg.config.support_bundle = Some(crate::config::SupportBundleRecipient {
+            tenant: palisade_proto::events::TenantId(
+                "01950000-0000-7000-8000-000000000001".parse().unwrap(),
+            ),
+            public_key: sk.public_key(),
+        });
+        let encrypted_rt = AdminRuntime {
+            data_dir: Some(tmp.0.clone()),
+            config: Some(cfg),
+            ..AdminRuntime::default()
+        };
+        let enc_diag: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(
+                &Request::DiagCollect {
+                    etl: false,
+                    duration_secs: 30,
+                    include_policy: false,
+                    redact_pii: true,
+                    auth_code: "ok".into(),
+                },
+                &encrypted_rt,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(enc_diag["encrypted"], true);
+        assert!(enc_diag["path"].as_str().unwrap().ends_with(".plsb"));
+
+        // Directory-mode DiagCollect honours redact_pii on usernames & SIDs.
+        let log_dir = tmp.0.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log_path = crate::logfile::RotatingFile::path(&log_dir, 0);
+        let log_name = log_path.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::write(
+            &log_path,
+            r"user C:\Users\alice\app.exe sid S-1-5-21-100-200-300-1001",
+        )
+        .unwrap();
+        let pii_out = tmp.0.join("pii-dir-bundle");
+        let pii_inputs = crate::admin::BundleInputs {
+            loaded: &crate::config::LoadedConfig::default(),
+            data_dir: Some(tmp.0.clone()),
+            log_dir: Some(log_dir),
+            log_files: 1,
+        };
+        crate::admin::support_bundle_with_options(&pii_out, &pii_inputs, true, |_| None).unwrap();
+        let scrubbed_log = std::fs::read_to_string(pii_out.join("logs").join(log_name)).unwrap();
+        assert!(!scrubbed_log.contains("alice"));
+        assert!(!scrubbed_log.contains("S-1-5-21-100-200-300-1001"));
     }
 }

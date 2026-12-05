@@ -411,7 +411,7 @@ fn bundle_limit_counts_redacted_utf8_and_manifest_and_keeps_newest_first() {
     };
     let collect = |dir: &str, limit| {
         let out = root.join(dir);
-        let bundle = collect_bundle(&out, &inputs, |_| None, limit).unwrap();
+        let bundle = collect_bundle(&out, &inputs, false, |_| None, limit).unwrap();
         let written = bundle
             .files
             .iter()

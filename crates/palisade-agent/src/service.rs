@@ -143,6 +143,7 @@ fn service_main() {
     };
     let gate = Arc::new(StatusGate::new(*guard.stop_permission().borrow()));
     let (tx, rx) = mpsc::unbounded_channel();
+    let restart_tx = tx.clone();
     let handler_gate = Arc::clone(&gate);
     let handler = move |control| {
         let message = match control {
@@ -198,7 +199,15 @@ fn service_main() {
         0,
     );
     let exit = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        run(&reporter, &gate, guard.as_ref(), guard_handle, tamper, rx)
+        run(
+            &reporter,
+            &gate,
+            guard.as_ref(),
+            guard_handle,
+            tamper,
+            restart_tx,
+            rx,
+        )
     }))
     .unwrap_or(EXIT_PANICKED);
     set_exit(if exit == 0 {
@@ -309,6 +318,7 @@ fn run(
     guard: &dyn control::TamperGuard,
     guard_handle: Option<Arc<crate::tamper::Guard>>,
     tamper: Option<crate::tamper::GuardSubsystem>,
+    restart_tx: mpsc::UnboundedSender<Control>,
     rx: mpsc::UnboundedReceiver<Control>,
 ) -> u32 {
     let Some(args) = ARGS.get() else {
@@ -327,7 +337,11 @@ fn run(
     let supervisor = match host::agent_supervisor_with_cache(
         &loaded,
         guard_handle.clone(),
-        |cache, config_rx, admin_runtime| {
+        |cache, config_rx, mut admin_runtime| {
+            let tx = restart_tx.clone();
+            admin_runtime.on_service_restart = Some(Arc::new(move || {
+                tx.send(Control::Stop(StopRequest::REQUESTED)).is_ok()
+            }));
             let mut extra: Vec<Arc<dyn crate::subsystem::Subsystem>> = tamper
                 .into_iter()
                 .map(|t| {

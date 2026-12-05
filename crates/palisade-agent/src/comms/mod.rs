@@ -841,6 +841,8 @@ fn context_with_environment(
         })),
         on_offline_change: None,
         on_command: None,
+        on_push_state: None,
+        on_endpoint_change: None,
         hardware_facts,
         last_successful_checkin: None,
         deferred_policy: None,
@@ -929,6 +931,9 @@ pub async fn run(
     let mut failures = 0u32;
     loop {
         let round = ctx.round(now()).await;
+        if let Some(cb) = &ctx.on_endpoint_change {
+            cb(ctx.client.active_endpoint());
+        }
         let nudgeable = matches!(round, Round::Ok { .. });
         if nudgeable {
             let wanted = (ctx.client.supports_push()
@@ -936,12 +941,16 @@ pub async fn run(
             .then(|| (ctx.anchor.trust_version(), ctx.certificate_generation));
             if wanted != stream_trust {
                 streams.shutdown().await;
+                if let Some(cb) = &ctx.on_push_state {
+                    cb(false);
+                }
                 if wanted.is_some() {
                     streams.spawn(push::listen(
                         ctx.client.clone(),
                         ctx.cache.clone(),
                         nudge.clone(),
                         rapid.clone(),
+                        ctx.on_push_state.clone(),
                     ));
                 }
                 stream_trust = wanted;

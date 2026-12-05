@@ -677,6 +677,27 @@ impl Subsystem for CommsSubsystem {
                 }
             };
             check_in.health = Some(health);
+            {
+                let mut st = self
+                    .status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.endpoint = Some(check_in.client.active_endpoint());
+            }
+            let push_status = Arc::clone(&self.status);
+            check_in.on_push_state = Some(Arc::new(move |connected| {
+                push_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push_connected = connected;
+            }));
+            let endpoint_status = Arc::clone(&self.status);
+            check_in.on_endpoint_change = Some(Arc::new(move |endpoint| {
+                endpoint_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .endpoint = Some(endpoint);
+            }));
             let offline_sub = Arc::clone(&self);
             check_in.on_offline_change = Some(Box::new(move |elapsed| match elapsed {
                 Some(duration) => offline_sub.set_health(Health::Degraded(format!(
@@ -696,6 +717,10 @@ impl Subsystem for CommsSubsystem {
                 self.nudge.clone(),
             )
             .await;
+            self.status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push_connected = false;
             if last == Round::Rejected {
                 if let Some(uploader) = &self.event_uploader {
                     uploader.detach();

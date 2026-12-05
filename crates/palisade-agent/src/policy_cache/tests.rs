@@ -2421,3 +2421,52 @@ fn bridged_facts_decide_through_the_active_policy() {
     let early = crate::facts::from_identity(&stat, &VolumeMap::new());
     assert!(matches!(ask(&early), Outcome::NeedFacts(_)));
 }
+
+#[test]
+fn rollback_handles_redelivery_and_keeps_previous_consistent_on_next_activation() {
+    let dir = TempDir::new("rollback-invariants");
+    let (c, _) = started(dir.path());
+    let b1 = signed(1);
+    let b2 = signed(2);
+    let b3 = signed(3);
+
+    c.activate(&b1, ts(T0)).unwrap();
+    c.activate(&b2, ts(T0)).unwrap();
+    assert_eq!(version(&c), 2);
+
+    // Roll back in-memory to v1 while on-disk Active remains v2.
+    assert_eq!(c.rollback_to_previous(ts(T0)).unwrap(), 1);
+    assert_eq!(version(&c), 1);
+
+    // Redelivering v2 must reinstate v2 instead of falsely returning AlreadyCurrent while v1 runs.
+    assert!(matches!(
+        c.activate(&b2, ts(T0)).unwrap(),
+        Activated::Activated(meta) if meta.version == 2
+    ));
+    assert_eq!(version(&c), 2);
+    // A second delivery while v2 IS running is idempotent AlreadyCurrent.
+    assert_eq!(c.activate(&b2, ts(T0)).unwrap(), Activated::AlreadyCurrent);
+
+    // Roll back to v1 again, then activate v3: CacheFile::Previous must hold v2
+    // (matching the anti-rollback record's fallback version), NOT rolled-back v1.
+    assert_eq!(c.rollback_to_previous(ts(T0)).unwrap(), 1);
+    assert_eq!(version(&c), 1);
+    assert!(matches!(
+        c.activate(&b3, ts(T0)).unwrap(),
+        Activated::Activated(meta) if meta.version == 3
+    ));
+    assert_eq!(version(&c), 3);
+    assert_eq!(
+        store(dir.path())
+            .read(CacheFile::Previous)
+            .unwrap()
+            .unwrap(),
+        b2
+    );
+    assert_eq!(
+        record_of(dir.path()).record(),
+        Record::new(target(), 3, Some(2)).unwrap()
+    );
+    assert_eq!(c.rollback_to_previous(ts(T0)).unwrap(), 2);
+    assert_eq!(version(&c), 2);
+}
