@@ -201,6 +201,12 @@ fn sqlite_persists_enriched_m1_fields() {
     item.location_class = Some(LocationClass::Removable);
     item.suppressed_from_upload = true;
     item.aged_out = true;
+    item.policy_eval = Some(crate::inventory::entry::PolicyEvalSummary {
+        policy_version: 7,
+        outcome: "allowed".into(),
+        rule_id: Some("00000000-0000-0000-0000-000000000001".into()),
+        evaluated_at_micros: 120,
+    });
 
     {
         let mut store = SqliteStore::open(&path).unwrap();
@@ -217,4 +223,82 @@ fn sqlite_persists_enriched_m1_fields() {
     }
     let reopened = SqliteStore::open(&path).unwrap();
     assert_eq!(reopened.get(&key).unwrap(), Some(item));
+}
+
+#[test]
+fn sqlite_migrates_v2_database_to_v3_with_policy_eval() {
+    use crate::inventory::entry::PolicyEvalSummary;
+
+    let temp = TestDb::new("migrate-v2-v3");
+    let path = temp.path();
+    let v2_schema = "
+        CREATE TABLE directories(id INTEGER PRIMARY KEY, prefix TEXT NOT NULL UNIQUE);
+        CREATE TABLE files(
+            volume BLOB NOT NULL, file_id BLOB NOT NULL, directory INTEGER NOT NULL REFERENCES directories(id),
+            name TEXT NOT NULL, history BLOB, identity BLOB, first_seen INTEGER NOT NULL,
+            modified INTEGER, executed INTEGER, discovery INTEGER NOT NULL, existing_install INTEGER NOT NULL,
+            fixed INTEGER, writable INTEGER, state INTEGER NOT NULL, deleted_at INTEGER, stale INTEGER NOT NULL,
+            exec_count_7d INTEGER NOT NULL DEFAULT 0, writer BLOB, software_id TEXT,
+            location_class INTEGER, suppressed_upload INTEGER NOT NULL DEFAULT 0,
+            aged_out INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(volume, file_id)
+        ) WITHOUT ROWID;
+        CREATE VIEW inventory AS SELECT volume, file_id, prefix || name AS path,
+            history, identity, first_seen, modified, executed, discovery, existing_install,
+            fixed, writable, state, deleted_at, stale,
+            exec_count_7d, writer, software_id, location_class, suppressed_upload, aged_out
+            FROM files JOIN directories ON directories.id = files.directory;
+        CREATE TABLE positions(volume BLOB PRIMARY KEY, cursor BLOB, checkpoint BLOB) WITHOUT ROWID;
+        PRAGMA application_id=0x50494e56;
+        PRAGMA user_version=2;";
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(v2_schema).unwrap();
+        db.execute(
+            "INSERT INTO directories(id, prefix) VALUES(1, 'C:\\Apps\\')",
+            [],
+        )
+        .unwrap();
+        let vol = 9u64.to_be_bytes();
+        let fid = [3u8; 16];
+        db.execute(
+            "INSERT INTO files VALUES(?1,?2,1,'legacy.exe',NULL,NULL,50,NULL,NULL,0,1,1,0,0,NULL,0,2,NULL,NULL,0,0,0)",
+            params![vol, fid],
+        )
+        .unwrap();
+    }
+
+    let key = EntryKey {
+        volume_serial: 9,
+        file_id: [3; 16],
+    };
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        let mut existing = store.get(&key).unwrap().unwrap();
+        assert_eq!(existing.path, r"C:\Apps\legacy.exe");
+        assert_eq!(existing.exec_count_7d, 2);
+        assert_eq!(existing.policy_eval, None);
+        existing.set_policy_eval(PolicyEvalSummary {
+            policy_version: 3,
+            outcome: "allowed_audit".into(),
+            rule_id: None,
+            evaluated_at_micros: 99,
+        });
+        store.put(existing).unwrap();
+        store
+            .set_cursor(
+                9,
+                JournalCursor {
+                    journal_id: 1,
+                    next_usn: 1,
+                },
+            )
+            .unwrap();
+    }
+    let reopened = SqliteStore::open(&path).unwrap();
+    let migrated = reopened.get(&key).unwrap().unwrap();
+    assert_eq!(
+        migrated.policy_eval.as_ref().map(|e| e.outcome.as_str()),
+        Some("allowed_audit")
+    );
 }

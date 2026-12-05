@@ -53,11 +53,14 @@ use palisade_proto::events::{
     Sha256Hex, TerminalSessionKind, Timestamp, User,
 };
 
+use super::monitor::{DllEvents, MonitorSettings};
 use super::output::{
     FileActivity, FileOperation, ImageKind, ImageLoad, TelemetryEvent, TelemetrySink,
     start_with_ancestry,
 };
 use crate::facts::{admin_sids_from_policy, from_identity};
+use crate::inventory::entry::{PolicyEvalSummary, WriterProcess};
+use crate::inventory::subsystem::InventorySubsystem;
 use crate::learning::{LearningRecorder, Observation, Observed, PolicyView};
 use crate::mode::{ModeController, TrustedTime};
 use crate::pipeline::core::new_event;
@@ -115,6 +118,7 @@ pub trait FileIdentifier: Send + Sync + fmt::Debug {
 /// Production [`FileIdentifier`] calling [`palisade_fileid::identity::identify`].
 pub struct FsFileIdentifier {
     clock: Arc<dyn Clock + Send + Sync>,
+    policy_cache: Option<Arc<PolicyCache>>,
     code_trust: TrustConfig,
     tsa_trust: TrustConfig,
     revocation: RevocationSet,
@@ -135,6 +139,7 @@ impl FsFileIdentifier {
     pub fn new(clock: Arc<dyn Clock + Send + Sync>) -> Self {
         Self {
             clock,
+            policy_cache: None,
             code_trust: TrustConfig::default(),
             tsa_trust: TrustConfig::default(),
             revocation: RevocationSet::default(),
@@ -143,8 +148,43 @@ impl FsFileIdentifier {
         }
     }
 
-    fn context<'a>(&'a self, now_secs: i64, admin_sids: &'a AdminSids) -> IdentityContext<'a> {
-        IdentityContext {
+    /// Reads offline `file_signing` trust anchors and CRLs from `cache` on
+    /// every identification (#55, #61).
+    #[must_use]
+    pub fn with_policy_cache(mut self, cache: Arc<PolicyCache>) -> Self {
+        self.policy_cache = Some(cache);
+        self
+    }
+
+    fn resolve_with<T>(
+        &self,
+        now_secs: i64,
+        admin_sids: &AdminSids,
+        f: impl FnOnce(&IdentityContext<'_>) -> T,
+    ) -> T {
+        if let Some(cache) = &self.policy_cache {
+            let active = cache.current();
+            if let Some(sig) = active.file_signing.as_deref() {
+                let ctx = IdentityContext {
+                    code_trust: &sig.trust,
+                    tsa_trust: &sig.tsa_trust,
+                    catalogs: None,
+                    revocation: &sig.revocation,
+                    validity: &sig.policy,
+                    now: now_secs,
+                    clock_floor: None,
+                    protected: &self.protected,
+                    known_folders: None,
+                    flat_algorithms: AlgorithmSet::default(),
+                    hash_options: HashOptions::default(),
+                    max_in_memory: MAX_IN_MEMORY,
+                    content_rules: None,
+                    admin_sids: Some(admin_sids),
+                };
+                return f(&ctx);
+            }
+        }
+        let ctx = IdentityContext {
             code_trust: &self.code_trust,
             tsa_trust: &self.tsa_trust,
             catalogs: None,
@@ -159,15 +199,17 @@ impl FsFileIdentifier {
             max_in_memory: MAX_IN_MEMORY,
             content_rules: None,
             admin_sids: Some(admin_sids),
-        }
+        };
+        f(&ctx)
     }
 }
 
 impl FileIdentifier for FsFileIdentifier {
     fn identify(&self, path: &str, tiers: Tiers, admin_sids: &AdminSids) -> Option<FileIdentity> {
         let now_secs = self.clock.now_utc().0.div_euclid(1_000_000);
-        let ctx = self.context(now_secs, admin_sids);
-        identify(Path::new(path), tiers, &ctx).ok()
+        self.resolve_with(now_secs, admin_sids, |ctx| {
+            identify(Path::new(path), tiers, ctx).ok()
+        })
     }
 
     #[cfg(windows)]
@@ -193,8 +235,10 @@ impl FileIdentifier for FsFileIdentifier {
         if &WinStamps.stamp(&file).ok()? != expected {
             return None;
         }
-        let ctx = self.context(self.clock.now_utc().0.div_euclid(1_000_000), admin_sids);
-        let id = identify_open(Path::new(path), &mut file, tiers, &ctx).ok()?;
+        let now_secs = self.clock.now_utc().0.div_euclid(1_000_000);
+        let id = self.resolve_with(now_secs, admin_sids, |ctx| {
+            identify_open(Path::new(path), &mut file, tiers, ctx).ok()
+        })?;
         (&WinStamps.stamp(&file).ok()? == expected).then_some(id)
     }
 }
@@ -305,6 +349,13 @@ impl IdentityCache {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Evicts all cached entries (for example when catalog files change or
+    /// under memory pressure).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
     }
 }
 
@@ -457,6 +508,10 @@ struct TrackedProcess {
     image_path: Arc<str>,
     /// Opened image's final path for scoped process-tree matching.
     learning_path: Option<Arc<str>>,
+    /// PE header checksum observed at process start, for `ImageMismatch` (#59).
+    image_checksum: Option<u32>,
+    /// PE header timestamp observed at process start, for `ImageMismatch` (#59).
+    time_date_stamp: Option<u32>,
     process_context: ProcessContext,
     is_service_account: Option<bool>,
     ancestors: Vec<Arc<str>>,
@@ -467,6 +522,45 @@ struct TrackedProcess {
     /// True when this process or a tracked ancestor had a masquerade score at
     /// or above [`MASQUERADE_THRESHOLD`] (#55, #69).
     masquerading: bool,
+}
+
+/// Receives live execution, file-writer, and policy-evaluation updates from
+/// [`ExecutionEvaluator`] so the file inventory (#60) stays joined with ETW
+/// telemetry (#59).
+pub trait InventoryObserver: Send + Sync {
+    /// Records an observed execution of `path` at `at`.
+    fn on_execution(&self, path: &str, at: UtcTime);
+
+    /// Records the process that wrote or created `path`.
+    fn on_writer(&self, path: &str, writer: &WriterProcess);
+
+    /// Records the latest policy evaluation outcome for `path`.
+    fn on_policy_eval(&self, path: &str, eval: &PolicyEvalSummary);
+}
+
+impl InventoryObserver for InventorySubsystem {
+    fn on_execution(&self, path: &str, at: UtcTime) {
+        let _ = self.record_execution(path, at);
+    }
+
+    fn on_writer(&self, path: &str, writer: &WriterProcess) {
+        let _ = self.record_writer(path, writer);
+    }
+
+    fn on_policy_eval(&self, path: &str, eval: &PolicyEvalSummary) {
+        let _ = self.record_policy_eval(path, eval);
+    }
+}
+
+impl crate::inventory::engine::CatalogChangeSink for ExecutionEvaluator {
+    fn on_catalog_change(&self, change: crate::inventory::engine::CatalogChange) {
+        tracing::info!(
+            path = %change.path,
+            kind = ?change.kind,
+            "catalog change observed; invalidating execution identity cache"
+        );
+        self.invalidate_identity_cache();
+    }
 }
 
 /// Result of evaluating one [`TelemetryEvent`].
@@ -581,6 +675,8 @@ pub struct ExecutionEvaluator {
     mode: Option<Arc<ModeController>>,
     trusted_time: Option<Arc<TrustedTime>>,
     learning: Option<Arc<LearningRecorder>>,
+    inventory: Option<Arc<dyn InventoryObserver>>,
+    dll_events: Option<DllEvents>,
     identifier: Arc<dyn FileIdentifier>,
     clock: Arc<dyn Clock + Send + Sync>,
     volumes: VolumeMap,
@@ -618,6 +714,8 @@ impl ExecutionEvaluator {
             mode: None,
             trusted_time: None,
             learning: None,
+            inventory: None,
+            dll_events: None,
             identifier,
             clock,
             volumes,
@@ -631,6 +729,32 @@ impl ExecutionEvaluator {
             trace_seq: AtomicU64::new(1),
             counters: EvalCounters::default(),
         }
+    }
+
+    /// Attaches an [`InventoryObserver`] so executions, file writers, and
+    /// policy verdicts join onto inventory records (#59, #60).
+    #[must_use]
+    pub fn with_inventory_observer(mut self, observer: Arc<dyn InventoryObserver>) -> Self {
+        self.inventory = Some(observer);
+        self
+    }
+
+    /// Overrides the library event emission filter (`DllEvents::None`,
+    /// `DllEvents::UntrustedOnly`, or `DllEvents::All`) (#59). When omitted,
+    /// the filter follows active policy `settings.dll_control`.
+    #[must_use]
+    pub const fn with_dll_events(mut self, dll_events: DllEvents) -> Self {
+        self.dll_events = Some(dll_events);
+        self
+    }
+
+    /// Clears the in-memory identity cache (for example when catalog files
+    /// change in `CatRoot`/`CatRoot2`, #51, #60).
+    pub fn invalidate_identity_cache(&self) {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Attaches a [`ModeController`] so evaluation uses its live [`DeviceState`].
@@ -956,6 +1080,8 @@ impl ExecutionEvaluator {
             TrackedProcess {
                 image_path: Arc::from(path),
                 learning_path,
+                image_checksum: process.image_checksum,
+                time_date_stamp: process.time_date_stamp,
                 process_context: context.process,
                 is_service_account: context.user.is_service_account,
                 ancestors,
@@ -966,6 +1092,19 @@ impl ExecutionEvaluator {
                 masquerading,
             },
         );
+
+        if let Some(observer) = &self.inventory {
+            observer.on_execution(path, process.key.created);
+            if let Some(dec) = &decision {
+                let eval = PolicyEvalSummary {
+                    policy_version: active.policy_version(),
+                    outcome: format!("{:?}", dec.outcome()).to_ascii_lowercase(),
+                    rule_id: dec.matched_rule().map(|r| r.rule_id.to_string()),
+                    evaluated_at_micros: process.key.created.0,
+                };
+                observer.on_policy_eval(path, &eval);
+            }
+        }
 
         if let Some(dec) = decision
             && let Some(mut ev) = build_decision_event(
@@ -1063,6 +1202,30 @@ impl ExecutionEvaluator {
             return EvalOutput::default();
         }
         drop(writers);
+        if let Some(observer) = &self.inventory
+            && matches!(
+                activity.operation,
+                FileOperation::Create | FileOperation::Write
+            )
+            && let Some(key) = writer
+            && let Some(writer_image) = activity.writer_image.as_ref()
+        {
+            let user_sid = self
+                .processes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .and_then(|p| p.token.user_sid.clone());
+            observer.on_writer(
+                path,
+                &WriterProcess {
+                    pid: key.pid,
+                    created_micros: key.created.0,
+                    image_path: writer_image.clone(),
+                    user_sid,
+                },
+            );
+        }
         // Kernel-File Create includes ordinary read opens. Rename identifies
         // the mover, which need not be the process that wrote the bytes.
         if activity.operation != FileOperation::Write
@@ -1092,28 +1255,43 @@ impl ExecutionEvaluator {
                 .cloned()
         });
 
-        // #59 image-hijack detection: an Executable image load whose path
-        // disagrees with the process's recorded start image path.
+        // #59 image-hijack detection: an Executable image load whose path or
+        // PE header checksum/timestamp disagrees with the process's start record.
         if load.kind == ImageKind::Executable
             && let Some(ref proc_rec) = tracked
-            && !proc_rec.image_path.eq_ignore_ascii_case(path)
         {
-            self.counters
-                .image_mismatches
-                .fetch_add(1, Ordering::Relaxed);
-            let msg = format!(
-                "Loaded executable image `{path}` disagrees with process start image `{}`.",
-                proc_rec.image_path
-            );
-            if let Some(mut ev) = new_event(
-                EventType::AgentTamper,
-                EventOutcome::Info,
-                "image_mismatch",
-                &msg,
-                at,
-            ) {
-                ev.user = load.user.as_deref().cloned();
-                out.events.push(ev);
+            let path_mismatch = !proc_rec.image_path.eq_ignore_ascii_case(path);
+            let checksum_mismatch = proc_rec
+                .image_checksum
+                .is_some_and(|c| c != 0 && load.checksum != 0 && c != load.checksum);
+            let timestamp_mismatch = proc_rec
+                .time_date_stamp
+                .is_some_and(|t| t != 0 && load.time_date_stamp != 0 && t != load.time_date_stamp);
+            if path_mismatch || checksum_mismatch || timestamp_mismatch {
+                self.counters
+                    .image_mismatches
+                    .fetch_add(1, Ordering::Relaxed);
+                let msg = if path_mismatch {
+                    format!(
+                        "Loaded executable image `{path}` disagrees with process start image `{}`.",
+                        proc_rec.image_path
+                    )
+                } else {
+                    format!(
+                        "Loaded executable image `{path}` PE header (checksum={:#x}, timestamp={:#x}) disagrees with process start record.",
+                        load.checksum, load.time_date_stamp
+                    )
+                };
+                if let Some(mut ev) = new_event(
+                    EventType::AgentTamper,
+                    EventOutcome::Info,
+                    "image_mismatch",
+                    &msg,
+                    at,
+                ) {
+                    ev.user = load.user.as_deref().cloned();
+                    out.events.push(ev);
+                }
             }
         }
 
@@ -1208,7 +1386,35 @@ impl ExecutionEvaluator {
             );
         }
 
-        if let Some(ref dec) = decision
+        let emit_decision = if load.kind == ImageKind::Library {
+            let mode = self.dll_events.unwrap_or_else(|| {
+                MonitorSettings::from_policy(&snap.policy().document().policy.settings).dll_events
+            });
+            match mode {
+                DllEvents::None => false,
+                DllEvents::All => true,
+                DllEvents::UntrustedOnly => {
+                    // Fail closed (ADR 0018): suppress a library decision ONLY
+                    // when policy explicitly allowed it AND the file carries a
+                    // verified trusted signature without masquerade signals.
+                    let allowed = decision
+                        .as_ref()
+                        .is_some_and(|d| d.outcome() == PolicyOutcome::Allowed);
+                    let trusted_sig = identity
+                        .as_ref()
+                        .is_some_and(|id| id.trusted_signer().is_some());
+                    let clean_masquerade = identity
+                        .as_ref()
+                        .is_none_or(|id| id.masquerade.score < MASQUERADE_THRESHOLD);
+                    !(allowed && trusted_sig && clean_masquerade)
+                }
+            }
+        } else {
+            true
+        };
+
+        if emit_decision
+            && let Some(ref dec) = decision
             && let Some(mut ev) = build_decision_event(
                 event_type,
                 object_type,

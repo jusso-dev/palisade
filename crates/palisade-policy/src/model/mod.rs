@@ -41,6 +41,7 @@ pub use settings::{
     LogonGraceSettings, MeteredPolicy, PolicyApplyWindow, PolicySettings, ScanPriority,
     TamperLevel, TamperSettings, TimeZoneBasis, UiSettings, UninstallSettings, UpdateMode,
     UpdateRestartPolicy, UpdateSettings, UpdateTarget, UpdateWindow, VdiIdentityMode, VdiSettings,
+    VolumeScope,
 };
 pub use tree::{
     Cadence, CostClass, Criterion, Field, FieldClass, MAX_KEY_BITS, MAX_SIGNATURE_INDEX, Match,

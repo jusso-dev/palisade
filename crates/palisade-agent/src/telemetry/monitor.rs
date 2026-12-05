@@ -161,6 +161,8 @@ pub struct SnapshotProcess {
     pub is_service: Option<bool>,
     /// Service name(s) hosted by this process (from the SCM PID map).
     pub service_name: Option<String>,
+    /// Loaded module paths enumerated at startup (#59).
+    pub loaded_modules: Vec<String>,
 }
 
 /// Bounded map from kernel pointer (`FileObject` or `FileKey`) to NT path.
@@ -310,6 +312,11 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             info.package_full_name = r.package_full_name;
             info.protection = r.protection;
             info.is_protected = r.protection.map(|pr| pr.is_protected());
+            info.loaded_modules = p
+                .loaded_modules
+                .into_iter()
+                .map(|m| self.normalise(&m).unwrap_or(m))
+                .collect();
             if let Some(token) = p.token {
                 info.logon_id = token.logon_id;
                 info.session_id = token.session_id;
@@ -712,17 +719,34 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         let process = (!image.is_kernel())
             .then(|| self.tree.alive_at(image.pid, image.timestamp))
             .flatten();
-        let kind = if image.is_kernel() {
-            ImageKind::Driver
-        } else if process.is_some_and(|p| p.image_path.eq_ignore_ascii_case(&image.image_name)) {
-            ImageKind::Executable
+        let same_path =
+            process.is_some_and(|p| p.image_path.eq_ignore_ascii_case(&image.image_name));
+        let is_exe_ext = image
+            .image_name
+            .get(image.image_name.len().saturating_sub(4)..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe"));
+        let header_mismatch = process.is_some_and(|p| {
+            p.image_checksum
+                .is_some_and(|c| c != 0 && image.checksum != 0 && c != image.checksum)
+                || p.time_date_stamp.is_some_and(|t| {
+                    t != 0 && image.time_date_stamp != 0 && t != image.time_date_stamp
+                })
+        });
+        let (kind, emit) = if image.is_kernel() {
+            (ImageKind::Driver, true)
+        } else if same_path {
+            // Normal main-image loads are covered by ProcessStart; emit only
+            // when the loaded PE header disagrees with the start record (#59).
+            (ImageKind::Executable, header_mismatch)
+        } else if is_exe_ext && process.is_some() {
+            // A different executable image loaded into an existing process:
+            // emit so ExecutionEvaluator detects image hijack / mismatch (#59).
+            (ImageKind::Executable, true)
         } else {
-            ImageKind::Library
-        };
-        let emit = match kind {
-            ImageKind::Driver => true,
-            ImageKind::Executable => false,
-            ImageKind::Library => self.settings.dll_events != DllEvents::None,
+            (
+                ImageKind::Library,
+                self.settings.dll_events != DllEvents::None,
+            )
         };
         if !emit {
             return;
@@ -947,6 +971,7 @@ mod tests {
             }),
             is_service: None,
             service_name: None,
+            loaded_modules: Vec::new(),
         }
     }
 
@@ -1332,5 +1357,93 @@ mod tests {
         }
         m.tick(UtcTime(i64::MAX));
         assert!(shared.read().unwrap().get(key(42, 10)).is_none());
+    }
+
+    #[test]
+    fn snapshot_stores_normalised_loaded_modules() {
+        let sink = Collect::default();
+        let mut m = monitor(&sink, MonitorSettings::default());
+        let mut s = snap(42, 10, None);
+        s.loaded_modules = vec![
+            r"\Device\HarddiskVolume3\Windows\System32\ntdll.dll".into(),
+            r"C:\Apps\plugin.dll".into(),
+        ];
+        m.snapshot(vec![s]);
+        let p = m.tree().get(key(42, 10)).unwrap();
+        assert_eq!(
+            p.loaded_modules,
+            vec![
+                r"C:\Windows\System32\ntdll.dll".to_owned(),
+                r"C:\Apps\plugin.dll".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn image_load_emits_executable_on_path_or_pe_header_mismatch() {
+        let sink = Collect::default();
+        let mut m = monitor(&sink, MonitorSettings::default());
+        let e = NoEnrichment;
+        let mut ps = start(50, 100, 1, 1);
+        ps.image_name = r"\Device\HarddiskVolume3\Apps\app.exe".into();
+        ps.image_checksum = Some(0x1111);
+        ps.time_date_stamp = Some(0x2222);
+        m.handle_decoded(KernelEvent::ProcessStart(ps), &e);
+        sink.0.lock().unwrap().clear();
+
+        // Matching main executable with matching PE headers stays suppressed.
+        m.handle_decoded(
+            KernelEvent::ImageLoad(ImageEvent {
+                pid: 50,
+                base: 0x0040_0000,
+                default_base: 0x0040_0000,
+                size: 4096,
+                checksum: 0x1111,
+                time_date_stamp: 0x2222,
+                timestamp: UtcTime(101),
+                image_name: r"\Device\HarddiskVolume3\Apps\app.exe".into(),
+            }),
+            &e,
+        );
+        assert!(sink.0.lock().unwrap().is_empty());
+
+        // Same path but mismatching checksum emits ImageKind::Executable.
+        m.handle_decoded(
+            KernelEvent::ImageLoad(ImageEvent {
+                pid: 50,
+                base: 0x0040_0000,
+                default_base: 0x0040_0000,
+                size: 4096,
+                checksum: 0x9999,
+                time_date_stamp: 0x2222,
+                timestamp: UtcTime(102),
+                image_name: r"\Device\HarddiskVolume3\Apps\app.exe".into(),
+            }),
+            &e,
+        );
+        // Different .exe loaded into the same process emits ImageKind::Executable.
+        m.handle_decoded(
+            KernelEvent::ImageLoad(ImageEvent {
+                pid: 50,
+                base: 0x0050_0000,
+                default_base: 0x0050_0000,
+                size: 4096,
+                checksum: 0x3333,
+                time_date_stamp: 0x4444,
+                timestamp: UtcTime(103),
+                image_name: r"\Device\HarddiskVolume3\Temp\hollow.exe".into(),
+            }),
+            &e,
+        );
+
+        let events = sink.0.lock().unwrap().clone();
+        assert_eq!(events.len(), 2);
+        for ev in events {
+            let TelemetryEvent::ImageLoad(load) = ev else {
+                panic!("expected ImageLoad, got {ev:?}");
+            };
+            assert_eq!(load.kind, ImageKind::Executable);
+            assert_eq!(load.process, Some(key(50, 100)));
+        }
     }
 }

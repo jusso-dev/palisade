@@ -668,6 +668,7 @@ fn with_events(
             Arc::clone(&cache),
             Arc::clone(&mode_controller),
             events.engine_decision_feed(),
+            Arc::clone(&inventory),
         ));
         events.attach_process_tree(monitor.shared_tree());
         let live = Arc::clone(&monitor);

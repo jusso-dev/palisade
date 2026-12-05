@@ -2175,6 +2175,56 @@
       "additionalProperties": false,
       "description": "Policy-delivered inventory scanning settings (#60, #68).",
       "properties": {
+        "ads_scan": {
+          "description": "Scan NTFS alternate data streams (`true` by default when omitted) (#60).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "custom_volumes": {
+          "description": "Volume roots or GUID paths to scan when `volumes` is `custom` (#60).",
+          "items": {
+            "maxLength": 260,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "exclude_paths": {
+          "description": "Additional path prefixes excluded from inventory scans (#60).",
+          "items": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 128,
+          "type": "array"
+        },
+        "include_archives": {
+          "description": "Include archive formats (ZIP, CAB, 7z, RAR) as inventory candidates (#60).",
+          "type": "boolean"
+        },
+        "max_file_size_for_hash": {
+          "description": "Maximum file size in bytes to hash during inventory scans; omitted uses the agent default (4 GiB) (#60).",
+          "format": "uint64",
+          "minimum": 1024,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "network_paths": {
+          "description": "Explicit UNC network paths to include in inventory scans (#60). Empty (off) by default.",
+          "items": {
+            "maxLength": 512,
+            "minLength": 2,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
         "scan_cluster_shared_volumes": {
           "default": false,
           "description": "Include Hyper-V Cluster Shared Volumes (CSV, classified as `OtherFixed`)\nduring inventory scans (#68). Disabled by default so Hyper-V failover\nclusters are not disturbed unless explicitly opted in.",
@@ -2184,6 +2234,22 @@
           "$ref": "#/$defs/ScanPriority",
           "default": "low",
           "description": "Initial scan priority. All levels follow the same foreground pauses and CPU and I/O caps."
+        },
+        "skip_os_vendor_signed_in_windir": {
+          "description": "Count OS-vendor-signed files under `\\Windows` locally without uploading each individually (#60).",
+          "type": "boolean"
+        },
+        "sniff_unknown_extensions": {
+          "description": "Sniff unknown file extensions in user-writable locations (`true` by default when omitted) (#60).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "volumes": {
+          "$ref": "#/$defs/VolumeScope",
+          "default": "all_fixed",
+          "description": "Which volumes the file inventory scans (#60)."
         }
       },
       "type": "object"
@@ -6130,6 +6196,31 @@
         }
       },
       "type": "object"
+    },
+    "VolumeScope": {
+      "description": "Which volumes the file inventory scans (`inventory.volumes`, #60).",
+      "oneOf": [
+        {
+          "const": "os_only",
+          "description": "The volume holding the Windows directory only.",
+          "type": "string"
+        },
+        {
+          "const": "all_fixed",
+          "description": "Every fixed volume.",
+          "type": "string"
+        },
+        {
+          "const": "all_fixed_and_removable",
+          "description": "Every fixed and removable volume.",
+          "type": "string"
+        },
+        {
+          "const": "custom",
+          "description": "Only the volumes listed in `inventory.custom_volumes`.",
+          "type": "string"
+        }
+      ]
     },
     "Weekday": {
       "description": "A day of the week.",

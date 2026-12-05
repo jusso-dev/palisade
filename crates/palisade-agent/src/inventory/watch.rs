@@ -11,20 +11,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use palisade_core::platform::Clock as _;
 use palisade_fileid::fsctx::fold_case;
 use palisade_fileid::fsctx::ntfs::JournalData;
 use palisade_fileid::fsctx::volume::LocationClass;
-use palisade_fileid::identity::{IdentityContext, Tier, Tiers, identify};
+use palisade_fileid::identity::{Tier, Tiers, identify};
 use sha2::{Digest as _, Sha256};
 
+use super::ResolvedIdentityEnv;
 use super::engine::{Identified, Identifier, Listed, SourceError, VolumeSource};
 use super::entry::{EntryKey, IdentitySummary};
 use super::store::JournalCursor;
 use super::track::{Change, ChangeFlags};
 use crate::platform::SystemClock;
+use crate::policy_cache::PolicyCache;
 
 /// Maximum depth walked when enumerating a directory tree (cycle guard).
 const MAX_WALK_DEPTH: usize = 128;
@@ -563,6 +566,7 @@ impl VolumeSource for DirectoryVolumeSource {
 pub struct PathIdentifier {
     root: String,
     paths_by_id: BTreeMap<[u8; 16], String>,
+    policy_cache: Option<Arc<PolicyCache>>,
 }
 
 impl PathIdentifier {
@@ -572,7 +576,16 @@ impl PathIdentifier {
         Self {
             root: root.into(),
             paths_by_id: BTreeMap::new(),
+            policy_cache: None,
         }
+    }
+
+    /// Attaches a [`PolicyCache`] so trust anchors, admin SIDs, and hash size
+    /// limits come from the active signed policy (#60, #61).
+    #[must_use]
+    pub fn with_policy_cache(mut self, cache: Option<Arc<PolicyCache>>) -> Self {
+        self.policy_cache = cache;
+        self
     }
 
     /// Records the path for `file_id` so [`Identifier::identify`] can locate it.
@@ -601,7 +614,11 @@ impl Identifier for PathIdentifier {
         if !p.exists() {
             return Identified::Gone;
         }
-        let ctx = IdentityContext::untrusted(SystemClock.now_utc().unix_secs());
+        let env = ResolvedIdentityEnv::from_cache(
+            self.policy_cache.as_deref(),
+            SystemClock.now_utc().unix_secs(),
+        );
+        let ctx = env.context();
         let tiers = Tiers::only(Tier::Classify)
             .union(Tiers::only(Tier::Hash))
             .union(Tiers::only(Tier::Trust))
