@@ -60,6 +60,26 @@ pub enum CommandAction {
         /// The repository command to dispatch locally.
         command: RepoCommand,
     },
+    /// Trigger an incremental or full local file inventory rescan (#60, #62).
+    RescanInventory,
+    /// Temporarily adjust the agent log verbosity (#62, #67).
+    SetLogLevel {
+        /// Target log level (`error`, `warn`, `info`, `debug`, `trace`).
+        level: Text<16>,
+        /// Optional duration in seconds before reverting (1..=86400).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_s: Option<u32>,
+    },
+    /// Refresh AD / local group membership caches (#62).
+    RefreshGroups,
+    /// Re-evaluate certificate trust and CRL/AIA status against the active trust set (#62, #224).
+    ReEvaluateCerts,
+    /// Trigger an immediate device mTLS certificate/credential rotation (#62, #224).
+    RotateCredentials,
+    /// Request a graceful agent service restart (#62).
+    Restart,
+    /// Check for and stage a pending agent self-update (#62, #66).
+    Update,
 }
 
 /// The exact payload signed inside a [`CommandEnvelope`].
@@ -108,6 +128,23 @@ impl CommandPayload {
             && (duration_s == 0 || duration_s > MAX_RAPID_CHECKIN_DURATION_S)
         {
             return Err(CommandRejection::Malformed);
+        }
+        if let CommandAction::SetLogLevel {
+            ref level,
+            duration_s,
+        } = self.action
+        {
+            if !matches!(
+                level.as_str(),
+                "error" | "warn" | "info" | "debug" | "trace"
+            ) {
+                return Err(CommandRejection::Malformed);
+            }
+            if let Some(secs) = duration_s
+                && (secs == 0 || secs > 86_400)
+            {
+                return Err(CommandRejection::Malformed);
+            }
         }
         Ok(())
     }
@@ -362,6 +399,17 @@ pub struct CommandAckReceipt {
     pub unknown: u32,
 }
 
+/// Serializable snapshot of [`CommandReplayCache`] for durable persistence
+/// across agent restarts (#62).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandReplaySnapshot {
+    /// Active `(command_id, expires_at)` pairs.
+    pub by_id: Vec<(Uuid7, Timestamp)>,
+    /// Active `(nonce, expires_at)` pairs.
+    pub by_nonce: Vec<(Base64<16>, Timestamp)>,
+}
+
 /// Bounded in-memory replay cache for verified signed commands.
 #[derive(Clone, Debug, Default)]
 pub struct CommandReplayCache {
@@ -374,6 +422,42 @@ impl CommandReplayCache {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Exports non-expired entries for durable persistence across restarts (#62).
+    #[must_use]
+    pub fn snapshot(&self, now: Timestamp) -> CommandReplaySnapshot {
+        let by_id = self
+            .by_id
+            .iter()
+            .filter(|(_, exp)| exp.unix_micros() > now.unix_micros())
+            .map(|(id, exp)| (*id, *exp))
+            .collect();
+        let by_nonce = self
+            .by_nonce
+            .iter()
+            .filter(|(_, exp)| exp.unix_micros() > now.unix_micros())
+            .filter_map(|(nonce, exp)| Base64::new(nonce.to_vec()).ok().map(|b| (b, *exp)))
+            .collect();
+        CommandReplaySnapshot { by_id, by_nonce }
+    }
+
+    /// Restores persisted non-expired replay entries into this cache (#62).
+    pub fn restore(&mut self, snapshot: CommandReplaySnapshot, now: Timestamp) {
+        self.prune(now);
+        for (id, exp) in snapshot.by_id {
+            if exp.unix_micros() > now.unix_micros() && self.by_id.len() < MAX_REPLAY_ENTRIES {
+                self.by_id.insert(id, exp);
+            }
+        }
+        for (nonce_b64, exp) in snapshot.by_nonce {
+            if exp.unix_micros() > now.unix_micros()
+                && self.by_nonce.len() < MAX_REPLAY_ENTRIES
+                && let Ok(nonce) = <[u8; 16]>::try_from(nonce_b64.as_bytes())
+            {
+                self.by_nonce.insert(nonce, exp);
+            }
+        }
     }
 
     /// Removes entries whose `expires_at <= now`.
@@ -564,6 +648,92 @@ mod tests {
         assert_eq!(
             wrong_domain.verify(&trust, tenant, device, now, SkewTolerance::DEFAULT),
             Err(CommandRejection::BadSignature)
+        );
+    }
+
+    #[test]
+    fn replay_cache_snapshot_restore_and_new_command_actions() {
+        let now = ts(1_750_000_000);
+        let mut cache = CommandReplayCache::new();
+        let make = |id: &str, nonce_byte: u8, exp: i64, action: CommandAction| CommandPayload {
+            version: COMMAND_FORMAT_VERSION,
+            command_id: uuid(id),
+            tenant_id: TenantId(uuid("019a0000-0000-7000-8000-000000000001")),
+            device_id: HostId(uuid("019a0000-0000-7000-8000-000000000002")),
+            issued_at: now,
+            expires_at: ts(exp),
+            nonce: Base64::new(vec![nonce_byte; 16]).unwrap(),
+            action,
+        };
+        let active = make(
+            "019a0000-0000-7000-8000-000000000201",
+            1,
+            1_750_003_600,
+            CommandAction::RescanInventory,
+        );
+        let expiring = make(
+            "019a0000-0000-7000-8000-000000000202",
+            2,
+            1_750_000_060,
+            CommandAction::RotateCredentials,
+        );
+        cache.check_and_record(&active, now).unwrap();
+        cache.check_and_record(&expiring, now).unwrap();
+
+        let snap = cache.snapshot(now);
+        let encoded = serde_json::to_vec(&snap).unwrap();
+        let decoded: CommandReplaySnapshot = serde_json::from_slice(&encoded).unwrap();
+
+        let mut restored = CommandReplayCache::new();
+        restored.restore(decoded, ts(1_750_000_100));
+        assert_eq!(
+            restored.check_and_record(&active, ts(1_750_000_100)),
+            Err(CommandRejection::Replayed)
+        );
+        // The already-expired entry was pruned on restore.
+        let reused = make(
+            "019a0000-0000-7000-8000-000000000202",
+            2,
+            1_750_003_600,
+            CommandAction::RefreshGroups,
+        );
+        restored
+            .check_and_record(&reused, ts(1_750_000_100))
+            .unwrap();
+
+        for valid in [
+            CommandAction::RescanInventory,
+            CommandAction::SetLogLevel {
+                level: Text::new("debug").unwrap(),
+                duration_s: Some(300),
+            },
+            CommandAction::RefreshGroups,
+            CommandAction::ReEvaluateCerts,
+            CommandAction::RotateCredentials,
+            CommandAction::Restart,
+            CommandAction::Update,
+        ] {
+            let p = make(
+                "019a0000-0000-7000-8000-000000000203",
+                3,
+                1_750_003_600,
+                valid,
+            );
+            assert!(p.validate_structure().is_ok());
+        }
+
+        let bad_level = make(
+            "019a0000-0000-7000-8000-000000000204",
+            4,
+            1_750_003_600,
+            CommandAction::SetLogLevel {
+                level: Text::new("verbose").unwrap(),
+                duration_s: Some(60),
+            },
+        );
+        assert_eq!(
+            bad_level.validate_structure(),
+            Err(CommandRejection::Malformed)
         );
     }
 }

@@ -20,6 +20,7 @@ Appears at: `/policy/settings/comms`.
 | `inventory_upload_interval_s` | integer | no | `300` | 1 to 86400; format `uint32` | 1.0.0 | Seconds between scheduled inventory reconciliations. |
 | `jitter_pct` | integer | no | `20` | 0 to 100; format `uint8` | 1.0.0 | Percentage of the interval added or subtracted independently on each device. |
 | `max_upload_kbps` | integer | no | `0` | at least 0; format `uint32` | 1.0.0 | Per-device upload bandwidth in decimal kilobits per second, zero for unlimited. |
+| `offline_threshold_s` | integer | no | `86400` | 60 to 2592000; format `uint32` | 1.0.0 | Seconds without a successful server check-in before flagging prolonged offline state (#62). |
 | `on_metered` | [`MeteredPolicy`](types.md#meteredpolicy) | no | `"normal"` |  | 1.0.0 | What to do when the platform reports a metered connection. |
 | `pac_url` | string | no |  | at most 2048 characters | 1.0.0 | Optional HTTPS PAC script resolved by the Windows machine proxy service for each destination. |
 | `policy_apply_window` | [`PolicyApplyWindow`](policy-apply-window.md) | no |  |  | 1.0.0 | When non-emergency policy updates activate after verification (#62). |
