@@ -20,7 +20,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use palisade_core::path::VolumeMap;
 use palisade_core::platform::{ProcessInfo, ProcessKey, SessionKind};
