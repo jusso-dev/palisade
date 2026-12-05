@@ -26,6 +26,9 @@ const ENROL_DOMAIN: &[u8] = b"palisade-enrol-v1\0";
 /// Domain separator for renewal proof of possession (matches `palisade-proto`).
 #[cfg(windows)]
 const RENEW_DOMAIN: &[u8] = b"palisade-renew-v1\0";
+/// Domain separator for signed `agent.chain_reset` attestations (matches `palisade-proto`).
+#[cfg(windows)]
+const CHAIN_RESET_DOMAIN: &[u8] = b"palisade-chain-reset-v1\0";
 
 /// Non-secret reference to a persisted hardware-protected device key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +220,18 @@ impl DeviceSigner for HardwareDeviceKey {
         }
     }
 
+    fn sign_chain_reset(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        #[cfg(windows)]
+        {
+            self.sign_domain(CHAIN_RESET_DOMAIN, payload)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = payload;
+            Err(SignerError::Failed("TPM 2.0 CNG signing requires Windows"))
+        }
+    }
+
     fn sign_tls(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
         #[cfg(windows)]
         {
@@ -325,6 +340,10 @@ pub(crate) mod tests {
             self.0.sign_renewal(payload)
         }
 
+        fn sign_chain_reset(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+            self.0.sign_chain_reset(payload)
+        }
+
         fn sign_tls(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
             self.0.sign_tls(message)
         }
@@ -400,6 +419,13 @@ pub(crate) mod tests {
             provisioned.key.public_key(),
             b"payload",
             &sig,
+        )
+        .unwrap();
+        let reset_sig = provisioned.key.sign_chain_reset(b"reset-payload").unwrap();
+        palisade_proto::pki::leaf_key::verify_chain_reset(
+            provisioned.key.public_key(),
+            b"reset-payload",
+            &reset_sig,
         )
         .unwrap();
         assert!(provisioned.key.sign_tls(b"handshake").is_ok());

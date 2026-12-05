@@ -126,6 +126,8 @@ pub trait DeviceSigner: Send + Sync + fmt::Debug {
     fn sign_enrolment(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError>;
     /// Signs a renewal proof of possession (`r ‖ s` over [`Domain::Renew`]).
     fn sign_renewal(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError>;
+    /// Signs a chain-reset attestation payload (`r ‖ s` over [`Domain::ChainReset`], #63).
+    fn sign_chain_reset(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError>;
     /// Signs a TLS handshake message as a DER `ECDSA-Sig-Value` over SHA-384.
     fn sign_tls(&self, message: &[u8]) -> Result<Vec<u8>, SignerError>;
 }
@@ -139,6 +141,9 @@ impl DeviceSigner for LeafKey {
     }
     fn sign_renewal(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
         Self::sign_renewal(self, payload)
+    }
+    fn sign_chain_reset(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        Self::sign_chain_reset(self, payload)
     }
     fn sign_tls(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
         Self::sign_tls(self, message)
@@ -154,6 +159,9 @@ impl<T: DeviceSigner + ?Sized> DeviceSigner for std::sync::Arc<T> {
     }
     fn sign_renewal(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
         (**self).sign_renewal(payload)
+    }
+    fn sign_chain_reset(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        (**self).sign_chain_reset(payload)
     }
     fn sign_tls(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
         (**self).sign_tls(message)

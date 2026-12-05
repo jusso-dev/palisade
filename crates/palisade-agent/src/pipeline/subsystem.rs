@@ -21,7 +21,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use palisade_core::platform::{Clock, ErrorKind, TimeSync};
-use palisade_proto::events::{Sha256Hex, Timestamp};
+use palisade_proto::events::{HostId, Sha256Hex, TenantId, Timestamp};
+use palisade_proto::pki::leaf_key::DeviceSigner;
 use tokio::sync::{broadcast, oneshot, watch};
 
 use super::core::{ClockState, Identity, Pipeline, PipelineSettings, PipelineStats};
@@ -115,6 +116,15 @@ struct Status {
     logoff_flushes: u64,
 }
 
+/// Enrolled device identity and signing key used for automatic signed
+/// `agent.chain_reset` attestations (#63, #197).
+#[derive(Clone)]
+struct DeviceSigningIdentity {
+    tenant: TenantId,
+    device: HostId,
+    key: Arc<dyn DeviceSigner>,
+}
+
 /// The `event-pipeline` subsystem.
 pub struct EventPipeline<C> {
     clock: C,
@@ -137,6 +147,7 @@ pub struct EventPipeline<C> {
     server_time: Option<tokio::sync::watch::Receiver<Option<Timestamp>>>,
     time_sync: Option<Arc<dyn TimeSync + Send + Sync>>,
     policy_cache: Arc<OnceLock<Arc<PolicyCache>>>,
+    device_signer: Arc<Mutex<Option<DeviceSigningIdentity>>>,
     local_sink: Option<Arc<dyn LocalEventSink>>,
     spool_protector: Option<Arc<dyn Protector>>,
     first_seen_ever_full: bool,
@@ -179,6 +190,7 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
             server_time: None,
             time_sync: None,
             policy_cache: Arc::new(OnceLock::new()),
+            device_signer: Arc::new(Mutex::new(None)),
             local_sink: None,
             spool_protector: None,
             first_seen_ever_full: false,
@@ -303,6 +315,25 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> EventPipeline<C
     /// the cache itself is constructed with [`EventPipeline::policy_sink`]).
     pub fn attach_policy_cache(&self, cache: Arc<PolicyCache>) {
         let _ = self.policy_cache.set(cache);
+    }
+
+    /// Supplies the enrolled device identity and signing key so the pipeline
+    /// automatically signs an `agent.chain_reset` attestation when initialising
+    /// a fresh or damaged event spool (#63, #197).
+    pub fn attach_device_signer(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        key: Arc<dyn DeviceSigner>,
+    ) {
+        *self
+            .device_signer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(DeviceSigningIdentity {
+            tenant,
+            device,
+            key,
+        });
     }
 
     /// Explicitly marks this host as a non-persistent VDI session so logoff
@@ -581,6 +612,8 @@ struct Worker<C> {
     last_time_sync: Option<u64>,
     policy_cache: Arc<OnceLock<Arc<PolicyCache>>>,
     last_policy_applied: Option<(u64, Option<Sha256Hex>)>,
+    device_signer: Arc<Mutex<Option<DeviceSigningIdentity>>>,
+    pending_chain_reset: Option<(&'static str, Option<u64>)>,
     #[cfg(windows)]
     native: Option<crate::eventlog::windows::Runtime>,
 }
@@ -868,6 +901,35 @@ impl<C: Clock> Worker<C> {
                 .event_owner()
                 .unwrap_or(super::core::EventOwner::UNENROLLED),
         );
+        self.maybe_emit_chain_reset(now_ts(&self.clock), self.clock.monotonic().0);
+    }
+
+    fn maybe_emit_chain_reset(&mut self, now: Timestamp, mono: u64) {
+        let Some((reason, previous_seq)) = self.pending_chain_reset else {
+            return;
+        };
+        let signer = self
+            .device_signer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(signer) = signer else {
+            return;
+        };
+        self.pending_chain_reset = None;
+        self.pipeline.set_owner(super::core::EventOwner {
+            tenant: signer.tenant,
+            device: signer.device,
+        });
+        if let Err(error) = self.pipeline.emit_chain_reset_with(
+            reason,
+            previous_seq,
+            signer.key.as_ref(),
+            now,
+            mono,
+        ) {
+            tracing::warn!(%error, reason, "failed to emit signed agent.chain_reset attestation");
+        }
     }
 
     fn tick(&mut self, mono: u64) {
@@ -1194,6 +1256,13 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
             if let Some(sink) = &self.local_sink {
                 pipeline = pipeline.with_local_sink(Arc::clone(sink));
             }
+            let pending_chain_reset = if recovery.state == StateStatus::Damaged {
+                Some(("spool_damaged", recovery.head.map(|(seq, _)| seq)))
+            } else if pipeline.chainer_head().is_none() {
+                Some(("initial_start", None))
+            } else {
+                None
+            };
             let (stop, stopping) = tokio::sync::watch::channel(false);
             let (flush_tx, flush_rx) = mpsc::sync_channel::<FlushRequest>(4);
             let worker = Worker {
@@ -1217,6 +1286,8 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                 last_time_sync: None,
                 policy_cache: Arc::clone(&self.policy_cache),
                 last_policy_applied: None,
+                device_signer: Arc::clone(&self.device_signer),
+                pending_chain_reset,
                 #[cfg(windows)]
                 native,
             };
@@ -1937,6 +2008,133 @@ mod tests {
 
         let _ = stop_tx.send(Some(tokio::time::Instant::now()));
         handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enrolled_signer_auto_emits_verifiable_chain_reset_on_fresh_spool_only() {
+        use palisade_proto::events::{Event, EventType, HostId, TenantId, Uuid7};
+        use palisade_proto::pki::leaf_key::LeafKey;
+
+        #[derive(Debug, Default)]
+        struct CaptureSink(Mutex<Vec<Event>>);
+
+        impl LocalEventSink for CaptureSink {
+            fn write_event(&self, canonical_json: &[u8]) -> std::io::Result<()> {
+                let ev: Event = serde_json::from_slice(canonical_json)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(ev);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("palisade-chain-reset-auto-{}", std::process::id(),));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (leaf_key, _pkcs8) = LeafKey::generate().unwrap();
+        let pub_key = leaf_key.public_key().clone();
+        let signer: Arc<dyn DeviceSigner> = Arc::new(leaf_key);
+        let tenant = TenantId(
+            "01950000-0000-7000-8000-000000000001"
+                .parse::<Uuid7>()
+                .unwrap(),
+        );
+        let device = HostId(
+            "01950000-0000-7000-8000-000000000002"
+                .parse::<Uuid7>()
+                .unwrap(),
+        );
+
+        // First run on a fresh spool: attaching the device signer emits a
+        // verifiable `agent.chain_reset` with reason "initial_start".
+        let sink1 = Arc::new(CaptureSink::default());
+        let clock1 = FixedTestClock {
+            utc: 1_764_000_000_000_000,
+            mono: Arc::new(std::sync::atomic::AtomicU64::new(1_000_000)),
+        };
+        let pipeline1 = Arc::new(
+            EventPipeline::new(clock1, Some(dir.clone()), Arc::new(OfflineUploader))
+                .with_local_sink(Arc::clone(&sink1) as Arc<dyn LocalEventSink>),
+        );
+        let (ready_tx, mut ready_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(None);
+        let (host_tx, _host_rx) = broadcast::channel(8);
+        let ctx = SubsystemContext::new("event-pipeline", ready_tx, stop_rx, host_tx);
+        let handle = tokio::spawn(Arc::clone(&pipeline1).run(ctx));
+        ready_rx.wait_for(|&r| r).await.unwrap();
+
+        pipeline1.attach_device_signer(tenant, device, Arc::clone(&signer));
+        let reset_event = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                {
+                    let guard = sink1.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(ev) = guard
+                        .iter()
+                        .find(|e| e.event_type == EventType::AgentChainReset)
+                    {
+                        return ev.clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fresh spool with attached signer must emit agent.chain_reset");
+
+        let reset = reset_event
+            .agent
+            .as_ref()
+            .and_then(|a| a.chain_reset.as_ref())
+            .expect("agent.chain_reset payload must be populated");
+        assert_eq!(reset.reason.as_str(), "initial_start");
+        assert_eq!(reset.previous_seq, None);
+        assert_eq!(reset_event.tenant_id, tenant);
+        assert_eq!(reset_event.host.id, device);
+        assert!(reset.verify(
+            &pub_key,
+            reset_event.tenant_id,
+            reset_event.host.id,
+            reset_event.seq,
+            reset_event.ts,
+        ));
+
+        let _ = stop_tx.send(Some(tokio::time::Instant::now()));
+        handle.await.unwrap().unwrap();
+
+        // Second run reopening the intact spool: must NOT emit a duplicate reset.
+        let sink2 = Arc::new(CaptureSink::default());
+        let clock2 = FixedTestClock {
+            utc: 1_764_000_010_000_000,
+            mono: Arc::new(std::sync::atomic::AtomicU64::new(2_000_000)),
+        };
+        let pipeline2 = Arc::new(
+            EventPipeline::new(clock2, Some(dir.clone()), Arc::new(OfflineUploader))
+                .with_local_sink(Arc::clone(&sink2) as Arc<dyn LocalEventSink>),
+        );
+        pipeline2.attach_device_signer(tenant, device, signer);
+        let (ready_tx2, mut ready_rx2) = watch::channel(false);
+        let (stop_tx2, stop_rx2) = watch::channel(None);
+        let (host_tx2, _host_rx2) = broadcast::channel(8);
+        let ctx2 = SubsystemContext::new("event-pipeline", ready_tx2, stop_rx2, host_tx2);
+        let handle2 = tokio::spawn(Arc::clone(&pipeline2).run(ctx2));
+        ready_rx2.wait_for(|&r| r).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = stop_tx2.send(Some(tokio::time::Instant::now()));
+        handle2.await.unwrap().unwrap();
+
+        let captured2 = sink2.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            captured2
+                .iter()
+                .all(|e| e.event_type != EventType::AgentChainReset),
+            "intact spool restart must not emit a duplicate chain reset"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -625,6 +625,19 @@ impl Pipeline {
         healthy
     }
 
+    /// The current hash-chain head `(seq, digest)`, or `None` if no event has
+    /// been chained yet.
+    #[must_use]
+    pub const fn chainer_head(&self) -> Option<(u64, [u8; 32])> {
+        self.chainer.head()
+    }
+
+    /// The identity currently stamped on pipeline-generated events.
+    #[must_use]
+    pub const fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
     /// Emits a signed `agent.chain_reset` attestation event (#63, #197) when
     /// initialising a fresh hash chain (for example after reinstall or spool
     /// reset). The signature binds `(tenant, device, seq, reason, previous_seq, ts)`
@@ -642,6 +655,25 @@ impl Pipeline {
         now: Timestamp,
         monotonic: u64,
     ) -> Result<(), String> {
+        self.emit_chain_reset_with(reason, previous_seq, key, now, monotonic)
+    }
+
+    /// Emits a signed `agent.chain_reset` attestation event (#63, #197) using
+    /// any [`palisade_proto::pki::leaf_key::DeviceSigner`] (software [`LeafKey`]
+    /// or hardware TPM 2.0 key).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if `reason` is not a valid token, if signing
+    /// fails, or if the event cannot be constructed.
+    pub fn emit_chain_reset_with(
+        &mut self,
+        reason: &str,
+        previous_seq: Option<u64>,
+        key: &dyn palisade_proto::pki::leaf_key::DeviceSigner,
+        now: Timestamp,
+        monotonic: u64,
+    ) -> Result<(), String> {
         let reason_token: Token = reason
             .parse()
             .map_err(|e| format!("invalid chain_reset reason '{reason}': {e}"))?;
@@ -654,7 +686,7 @@ impl Pipeline {
             .agent_event(EventType::AgentChainReset, now, &desc, AgentInfo::default())
             .ok_or_else(|| "failed to build agent.chain_reset event".to_owned())?;
         let mut event = self.envelope(base, monotonic);
-        let reset = ChainReset::sign(
+        let reset = ChainReset::sign_with(
             key,
             event.tenant_id,
             event.host.id,

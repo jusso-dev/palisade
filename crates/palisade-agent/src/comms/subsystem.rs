@@ -41,6 +41,17 @@ pub type ProtectorFactory = Box<dyn Fn() -> std::io::Result<Box<dyn Protector>> 
 pub type CommandHandler =
     Arc<dyn Fn(&palisade_proto::comms::commands::CommandPayload) + Send + Sync>;
 
+/// Observer invoked once the enrolled device identity and signing key are loaded
+/// or provisioned (#63, #197).
+pub type DeviceIdentityHook = Arc<
+    dyn Fn(
+            palisade_proto::events::TenantId,
+            palisade_proto::events::HostId,
+            Arc<dyn palisade_proto::pki::leaf_key::DeviceSigner>,
+        ) + Send
+        + Sync,
+>;
+
 /// The comms subsystem.
 pub struct CommsSubsystem {
     #[cfg(windows)]
@@ -71,6 +82,7 @@ pub struct CommsSubsystem {
     role_detector: Arc<dyn crate::profile::ServerRoleDetector>,
     network_monitor: Option<Arc<dyn NetworkMonitor>>,
     command_handler: Option<CommandHandler>,
+    on_device_identity: Option<DeviceIdentityHook>,
     health: Mutex<Health>,
 }
 
@@ -120,6 +132,7 @@ impl CommsSubsystem {
             role_detector: Arc::new(crate::profile::PlatformServerRoleDetector),
             network_monitor: None,
             command_handler: None,
+            on_device_identity: None,
             health: Mutex::new(Health::Degraded("not checked in yet".into())),
         }
     }
@@ -300,6 +313,15 @@ impl CommsSubsystem {
         self
     }
 
+    /// Notifies `hook` once enrolment or sealed-identity load provides the
+    /// device's tenant ID, host ID, and live [`palisade_proto::pki::leaf_key::DeviceSigner`]
+    /// (#63, #197).
+    #[must_use]
+    pub fn with_device_identity(mut self, hook: DeviceIdentityHook) -> Self {
+        self.on_device_identity = Some(hook);
+        self
+    }
+
     #[cfg(windows)]
     pub(crate) fn with_native(
         mut self,
@@ -454,6 +476,11 @@ impl CommsSubsystem {
         ctx.configure_uploads();
         if let Some(uploader) = &self.event_uploader {
             uploader.attach(ctx.client.clone(), tokio::runtime::Handle::current());
+        }
+        if let Some(hook) = &self.on_device_identity {
+            let key = Arc::clone(&identity.key);
+            let signer: Arc<dyn palisade_proto::pki::leaf_key::DeviceSigner> = key;
+            hook(identity.tenant, identity.device, signer);
         }
         if let Some(repo) = ctx.repo.as_mut() {
             if let Some(files) = self.files.clone() {
