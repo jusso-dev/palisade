@@ -251,6 +251,7 @@ pub struct Server {
     learning_worker: Option<crate::enrol::learning_daily::Worker>,
     drift_worker: Option<crate::baseline::scheduled::Worker>,
     recommend_worker: Option<crate::recommend::production::Worker>,
+    catalogue_worker: Option<crate::catalogue::channel::Worker>,
 }
 
 impl Server {
@@ -266,6 +267,7 @@ impl Server {
             drift_worker: None,
             learning_worker: None,
             recommend_worker: None,
+            catalogue_worker: None,
         }
     }
 
@@ -308,6 +310,14 @@ impl Server {
         worker: crate::recommend::production::Worker,
     ) -> Self {
         self.recommend_worker = Some(worker);
+        self
+    }
+
+    pub(crate) fn with_catalogue_worker(
+        mut self,
+        worker: crate::catalogue::channel::Worker,
+    ) -> Self {
+        self.catalogue_worker = Some(worker);
         self
     }
 
@@ -379,6 +389,19 @@ impl Server {
                     }
                 });
             }
+        }
+        if let Some(worker) = self.catalogue_worker
+            && let Some(enrol) = &self.config.enrol
+            && !enrol.catalogue_refresh_tenants.is_empty()
+        {
+            let tenants = enrol.catalogue_refresh_tenants.clone();
+            let mut shutdown = phase_rx.clone();
+            supervisors.spawn(async move {
+                tokio::select! {
+                    () = worker.run(&tenants) => {},
+                    _ = shutdown.changed() => {},
+                }
+            });
         }
         for settings in self.config.listeners.clone() {
             let Some(tls) = self.prepared.tls.get(&settings.kind).cloned() else {

@@ -102,3 +102,27 @@ pub(crate) async fn run(store: Arc<Store>, tenant: TenantId, keys: Vec<PublicKey
         }
     }
 }
+
+/// Multi-tenant daily catalogue refresh worker mounted by production `serve` (#78).
+pub(crate) struct Worker {
+    pub(crate) store: Arc<Store>,
+    pub(crate) keys: Vec<PublicKey>,
+    pub(crate) url: String,
+}
+
+impl Worker {
+    pub(crate) async fn run(self, tenants: &[TenantId]) {
+        let mut daily = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+        daily.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            daily.tick().await;
+            for &tenant in tenants {
+                let url = self.url.clone();
+                if let Err(e) = refresh(&self.store, tenant, &self.keys, move || fetch(&url)).await
+                {
+                    tracing::warn!(tenant = %tenant.0, error = %e, "catalogue refresh failed");
+                }
+            }
+        }
+    }
+}

@@ -499,9 +499,10 @@ Import offline discovery artefacts from EVTX logs or endpoint telemetry CSV
 Usage: pal discover <COMMAND>
 
 Commands:
-  import-evtx  Parse one or more exported `.evtx` files with the pure-Rust EVTX reader and shared event decoders, emitting a structured discovery bundle or uploading them to `palisade-server`
-  import-csv   Import endpoint telemetry CSV with the built-in or a custom column profile
-  help         Print this message or the help of the given subcommand(s)
+  import-evtx     Parse one or more exported `.evtx` files with the pure-Rust EVTX reader and shared event decoders, emitting a structured discovery bundle or uploading them to `palisade-server`
+  import-csv      Import endpoint telemetry CSV with the built-in or a custom column profile
+  import-osquery  Import osquery JSON logger output or `osqueryi --json` exports
+  help            Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -583,6 +584,7 @@ Arguments:
 Options:
       --name <NAME>  Application name recorded in the capture file (defaults to the image name)
       --out <OUT>    Write the capture JSON to this file instead of standard output
+      --sign         Wrap the capture in a signed `palisade.signed-capture.v1` envelope with an ephemeral Ed25519 key and print its SPKI SHA-256 pin to stderr
   -h, --help         Print help
 ```
 
@@ -601,6 +603,8 @@ Options:
           Application name recorded in the capture file (defaults to the folder name)
       --out <OUT>
           Write the capture JSON to this file instead of standard output
+      --sign
+          Wrap the capture in a signed `palisade.signed-capture.v1` envelope with an ephemeral Ed25519 key and print its SPKI SHA-256 pin to stderr
       --flat
           Scan only files directly in PATH without descending into subdirectories
       --deep-crawl

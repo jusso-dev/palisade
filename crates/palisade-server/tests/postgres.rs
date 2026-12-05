@@ -4476,3 +4476,6 @@ mod unlock_store;
 
 #[path = "postgres/prod_admin_routes.rs"]
 mod prod_admin_routes;
+
+#[path = "postgres/prod_discovery_learning_apps_catalogue.rs"]
+mod prod_discovery_learning_apps_catalogue;

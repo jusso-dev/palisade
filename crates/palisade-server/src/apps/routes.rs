@@ -1096,8 +1096,24 @@ fn store_captured_identity(
     );
 }
 
-async fn import_capture(State(s): State<DevApps>, body: axum::body::Bytes) -> Response {
-    let capture = match CaptureFile::parse(&body) {
+async fn import_capture(
+    State(s): State<DevApps>,
+    RawQuery(raw): RawQuery,
+    body: axum::body::Bytes,
+) -> Response {
+    let params = crate::discovery::routes::query(raw.as_deref());
+    let key_pin = match params
+        .iter()
+        .find(|(k, _)| k == "key_sha256")
+        .map(|(_, v)| v.as_str())
+    {
+        Some(raw_pin) => match raw_pin.parse::<Sha256Hex>() {
+            Ok(pin) => Some(pin),
+            Err(_) => return problem(StatusCode::BAD_REQUEST, "invalid key_sha256 parameter"),
+        },
+        None => None,
+    };
+    let (capture, signer_key) = match CaptureFile::parse_with_key(&body, key_pin) {
         Ok(c) => c,
         Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
     };
@@ -1143,6 +1159,7 @@ async fn import_capture(State(s): State<DevApps>, body: axum::body::Bytes) -> Re
         axum::Json(json!({
             "application": app_view(app, now),
             "duplicates": duplicates,
+            "signer_key_sha256": signer_key,
         })),
     )
         .into_response()

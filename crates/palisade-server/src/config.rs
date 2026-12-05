@@ -101,6 +101,9 @@ struct RawEnrol {
     operator_tokens_file: Option<PathBuf>,
     drift_scheduler_tenants: Vec<String>,
     learning_scheduler_tenants: Vec<String>,
+    catalogue_key_files: Vec<PathBuf>,
+    catalogue_refresh_url: Option<String>,
+    catalogue_refresh_tenants: Vec<String>,
     cert_days: Option<u16>,
     checkin_interval_s: Option<u32>,
     allow_reenrol_on_expiry: Option<bool>,
@@ -460,6 +463,12 @@ pub struct EnrolConfig {
     pub drift_scheduler_tenants: Vec<palisade_proto::events::TenantId>,
     /// Tenant scopes this node polls for Daily learning review.
     pub learning_scheduler_tenants: Vec<palisade_proto::events::TenantId>,
+    /// Optional P-384 SPKI DER public key files verifying signed catalogue releases (#78).
+    pub catalogue_key_files: Vec<PathBuf>,
+    /// Optional HTTPS URL for daily signed catalogue release refresh (#78).
+    pub catalogue_refresh_url: Option<String>,
+    /// Tenant scopes this node polls for daily signed catalogue refresh (#78).
+    pub catalogue_refresh_tenants: Vec<palisade_proto::events::TenantId>,
     /// Enrolment lifecycle and check-in settings.
     pub settings: crate::enrol::EnrolSettings,
 }
@@ -672,7 +681,7 @@ fn apply_env(
         ["TLS", "MIN_VERSION"] => raw.tls.min_version = text(),
         ["TLS", "PROFILE"] => raw.tls.profile = text(),
         ["ENROL", key] => {
-            const KEYS: [&str; 21] = [
+            const KEYS: [&str; 23] = [
                 "ROOT_CERT_FILE",
                 "ISSUING_CERT_FILE",
                 "ISSUING_KEY_FILE",
@@ -694,6 +703,8 @@ fn apply_env(
                 "AUTO_QUARANTINE_DUPLICATES",
                 "STALE_AFTER_DAYS",
                 "DELETE_STALE_AFTER_DAYS",
+                "CATALOGUE_REFRESH_URL",
+                "CATALOGUE_REFRESH_TENANTS",
             ];
             if !KEYS.contains(key) {
                 warnings.push(format!("ignoring unknown environment variable {name}"));
@@ -712,11 +723,13 @@ fn apply_env(
                 "ROLLOUT_STATE_FILE" => enrol.rollout_state_file = path(),
                 "ESCROW_KEK_FILE" => enrol.escrow_kek_file = path(),
                 "OPERATOR_TOKENS_FILE" => enrol.operator_tokens_file = path(),
-                "DRIFT_SCHEDULER_TENANTS" | "LEARNING_SCHEDULER_TENANTS" => {
-                    let list = if *key == "DRIFT_SCHEDULER_TENANTS" {
-                        &mut enrol.drift_scheduler_tenants
-                    } else {
-                        &mut enrol.learning_scheduler_tenants
+                "DRIFT_SCHEDULER_TENANTS"
+                | "LEARNING_SCHEDULER_TENANTS"
+                | "CATALOGUE_REFRESH_TENANTS" => {
+                    let list = match *key {
+                        "DRIFT_SCHEDULER_TENANTS" => &mut enrol.drift_scheduler_tenants,
+                        "LEARNING_SCHEDULER_TENANTS" => &mut enrol.learning_scheduler_tenants,
+                        _ => &mut enrol.catalogue_refresh_tenants,
                     };
                     *list = value
                         .split(',')
@@ -725,6 +738,7 @@ fn apply_env(
                         .map(str::to_owned)
                         .collect();
                 }
+                "CATALOGUE_REFRESH_URL" => enrol.catalogue_refresh_url = text(),
                 "CERT_DAYS" => set_env_int(&mut enrol.cert_days, name, value, errors),
                 "CHECKIN_INTERVAL_S" => {
                     set_env_int(&mut enrol.checkin_interval_s, name, value, errors);
@@ -1479,6 +1493,25 @@ fn validate_enrol(
         scheduler_tenants("drift_scheduler_tenants", raw.drift_scheduler_tenants);
     let learning_scheduler_tenants =
         scheduler_tenants("learning_scheduler_tenants", raw.learning_scheduler_tenants);
+    let catalogue_refresh_tenants =
+        scheduler_tenants("catalogue_refresh_tenants", raw.catalogue_refresh_tenants);
+    let catalogue_key_files = raw
+        .catalogue_key_files
+        .into_iter()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| resolve_path(base, p))
+        .collect();
+    let catalogue_refresh_url = raw.catalogue_refresh_url.and_then(|u| {
+        let trimmed = u.trim();
+        if trimmed.is_empty() {
+            None
+        } else if !trimmed.starts_with("https://") {
+            errors.push("enrol.catalogue_refresh_url: must use an https:// URL".into());
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    });
 
     if errors.len() != start {
         return None;
@@ -1497,6 +1530,9 @@ fn validate_enrol(
         operator_tokens_file,
         drift_scheduler_tenants,
         learning_scheduler_tenants,
+        catalogue_key_files,
+        catalogue_refresh_url,
+        catalogue_refresh_tenants,
         settings: crate::enrol::EnrolSettings {
             cert_days,
             checkin_interval_s,
@@ -1806,6 +1842,8 @@ impl EnrolConfig {
             "pepper_file": secret(&self.pepper_file),
             "drift_scheduler_tenants": self.drift_scheduler_tenants,
             "learning_scheduler_tenants": self.learning_scheduler_tenants,
+            "catalogue_key_files": self.catalogue_key_files,
+            "catalogue_refresh_tenants": self.catalogue_refresh_tenants,
             "cert_days": self.settings.cert_days,
             "checkin_interval_s": self.settings.checkin_interval_s,
             "allow_reenrol_on_expiry": self.settings.allow_reenrol_on_expiry,

@@ -424,3 +424,271 @@ async fn recommendations(State(s): State<DevDiscovery>) -> Response {
         ),
     }
 }
+
+/// Production Postgres-backed discovery import routes (#73).
+#[derive(Clone)]
+pub struct ProductionDiscovery {
+    /// Postgres import store (`palisade.discovery_import`, RLS).
+    pub imports: Arc<super::store::PgImports>,
+    /// Database handle for file-identity existence checks.
+    pub db: crate::db::Database,
+    /// Admin bearer-token verifier.
+    pub tokens: Arc<dyn TokenStore>,
+    /// Server clock for upload timestamps and token expiry.
+    pub clock: Arc<dyn Clock + Send + Sync>,
+    /// Built-in OS event mappings for EVTX imports.
+    pub mappings: Arc<MappingSet>,
+    /// Import size and item limits.
+    pub limits: Limits,
+}
+
+impl std::fmt::Debug for ProductionDiscovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProductionDiscovery")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProductionDiscovery {
+    /// Mounts the authenticated `/api/v1/groups/{group}/discovery/*` routes.
+    pub fn routes(self) -> Router {
+        Router::new()
+            .route(
+                "/api/v1/groups/{group}/discovery/imports",
+                get(prod_list)
+                    .post(prod_upload)
+                    .layer(DefaultBodyLimit::disable()),
+            )
+            .route(
+                "/api/v1/groups/{group}/discovery/imports/{id}",
+                get(prod_one),
+            )
+            .route("/api/v1/groups/{group}/discovery/files", get(prod_files))
+            .with_state(self)
+    }
+
+    fn authorize(
+        &self,
+        headers: &HeaderMap,
+        group: Uuid7,
+        write: bool,
+    ) -> Result<VerifiedToken, StatusCode> {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let caller = self
+            .tokens
+            .verify_authorization_header(auth, None, self.clock.now())
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        let tenant_ok =
+            caller.has_scope("inbox:write") || (!write && caller.has_scope("inbox:read"));
+        let group_ok = caller.has_scope(&format!("inbox:group_write:{group}"))
+            || (!write && caller.has_scope(&format!("inbox:group_read:{group}")));
+        if !(tenant_ok || group_ok) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(caller)
+    }
+}
+
+async fn prod_upload(
+    State(s): State<ProductionDiscovery>,
+    Path(group_str): Path<String>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let Ok(group) = group_str.parse::<Uuid7>() else {
+        return problem(StatusCode::BAD_REQUEST, "invalid group ID");
+    };
+    let caller = match s.authorize(&headers, group, true) {
+        Ok(c) => c,
+        Err(status) => return status.into_response(),
+    };
+    let q = query(raw.as_deref());
+    let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let Some(source) = get("source").as_deref().and_then(DiscoverySource::parse) else {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "`source` must be evtx, csv, osquery, offline_scan or forwarded",
+        );
+    };
+    let Some(file_name) = get("file_name") else {
+        return problem(StatusCode::BAD_REQUEST, "`file_name` is required");
+    };
+    let header_val = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
+    let profile = match header_val("x-palisade-csv-profile") {
+        Some(p) if source == DiscoverySource::Csv => match Profile::from_json(p) {
+            Ok(p) => Some(p),
+            Err(e) => return problem(StatusCode::BAD_REQUEST, e),
+        },
+        Some(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "a column profile applies to CSV uploads only",
+            );
+        }
+        None => None,
+    };
+    let device = get("device");
+    let scan_key_sha256 = match get("scan_key_sha256")
+        .map(|pin| pin.parse::<Sha256Hex>())
+        .transpose()
+    {
+        Ok(pin) => pin,
+        Err(_) => return problem(StatusCode::BAD_REQUEST, "invalid scan_key_sha256"),
+    };
+    let body = match read_body_bounded(&headers, body, s.limits.max_bytes).await {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
+    let at = s.clock.now();
+    let Some(id) = new_id(at) else {
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, "no import ID");
+    };
+    let uploaded_by = caller.created_by.clone();
+    let (mappings, limits) = (Arc::clone(&s.mappings), s.limits);
+    let imported = tokio::task::spawn_blocking(move || {
+        let up = Upload {
+            id,
+            source,
+            file_name: &file_name,
+            uploaded_by: &uploaded_by,
+            at,
+            device_name: device.as_deref(),
+            csv_profile: profile.as_ref(),
+            scan_key_sha256,
+        };
+        run(&up, &body, &mappings, limits)
+    })
+    .await;
+    let mut imported = match imported {
+        Ok(Ok(i)) => i,
+        Ok(Err(ImportError::TooLarge(n))) => {
+            return problem(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("{n} bytes is over the import limit"),
+            );
+        }
+        Ok(Err(e)) => return problem(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, "the import failed"),
+    };
+    imported.group = Some(group);
+    if let Err(e) = s.imports.save(caller.tenant, &imported).await {
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, e.0);
+    }
+    tracing::info!(
+        import = %imported.id,
+        group = %group,
+        source = imported.source.as_str(),
+        uploaded_by = %imported.uploaded_by,
+        bytes = imported.bytes,
+        items = imported.items.len(),
+        rejected = imported.rejected_total,
+        "production discovery import stored"
+    );
+    (
+        StatusCode::CREATED,
+        axum::Json(json!({
+            "import": imported.summary(),
+            "rejected": imported.rejected,
+            "programs": imported.programs.len(),
+        })),
+    )
+        .into_response()
+}
+
+async fn prod_list(
+    State(s): State<ProductionDiscovery>,
+    Path(group_str): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(group) = group_str.parse::<Uuid7>() else {
+        return problem(StatusCode::BAD_REQUEST, "invalid group ID");
+    };
+    let caller = match s.authorize(&headers, group, false) {
+        Ok(c) => c,
+        Err(status) => return status.into_response(),
+    };
+    match s.imports.list(caller.tenant, super::store::MAX_LIST).await {
+        Ok(list) => {
+            let scoped: Vec<_> = list
+                .into_iter()
+                .filter(|item| item.group == Some(group))
+                .collect();
+            axum::Json(json!({ "imports": scoped })).into_response()
+        }
+        Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, e.0),
+    }
+}
+
+async fn prod_one(
+    State(s): State<ProductionDiscovery>,
+    Path((group_str, id_str)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(group) = group_str.parse::<Uuid7>() else {
+        return problem(StatusCode::BAD_REQUEST, "invalid group ID");
+    };
+    let caller = match s.authorize(&headers, group, false) {
+        Ok(c) => c,
+        Err(status) => return status.into_response(),
+    };
+    let Ok(id) = id_str.parse::<Uuid7>() else {
+        return problem(StatusCode::BAD_REQUEST, "the ID is not a UUIDv7");
+    };
+    match s.imports.get(caller.tenant, id).await {
+        Ok(Some(i)) if i.group == Some(group) => axum::Json(i).into_response(),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, e.0),
+    }
+}
+
+async fn prod_files(
+    State(s): State<ProductionDiscovery>,
+    Path(group_str): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(group) = group_str.parse::<Uuid7>() else {
+        return problem(StatusCode::BAD_REQUEST, "invalid group ID");
+    };
+    let caller = match s.authorize(&headers, group, false) {
+        Ok(c) => c,
+        Err(status) => return status.into_response(),
+    };
+    let items = match s.imports.group_items(caller.tenant, group).await {
+        Ok(i) => i,
+        Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, e.0),
+    };
+    let shas: Vec<Vec<u8>> = items
+        .iter()
+        .filter_map(|i| i.sha256.map(|h| h.as_bytes().to_vec()))
+        .collect();
+    let mut known_set: BTreeSet<Sha256Hex> = BTreeSet::new();
+    if !shas.is_empty() {
+        let tenant_uuid = sqlx::types::Uuid::from_bytes(*caller.tenant.0.as_bytes());
+        if let Ok(mut tx) =
+            s.db.tenant_tx(&crate::db::TenantScope::one(tenant_uuid))
+                .await
+        {
+            if let Ok(rows) = sqlx::query_as::<_, (Vec<u8>,)>(
+                "SELECT sha256 FROM palisade.file_identity
+                 WHERE tenant_id = $1 AND sha256 = ANY($2)",
+            )
+            .bind(tenant_uuid)
+            .bind(&shas)
+            .fetch_all(tx.conn())
+            .await
+            {
+                for (raw_sha,) in rows {
+                    if let Ok(arr) = <[u8; 32]>::try_from(raw_sha) {
+                        known_set.insert(Sha256Hex::from_bytes(arr));
+                    }
+                }
+            }
+            let _ = tx.commit().await;
+        }
+    }
+    axum::Json(json!({ "files": files(&items, &|sha| known_set.contains(sha)) })).into_response()
+}

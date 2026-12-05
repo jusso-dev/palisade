@@ -185,36 +185,36 @@ impl LearningRoutes {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateWindowRequest {
-    scope: WindowScope,
-    target: LearningTarget,
+pub(super) struct CreateWindowRequest {
+    pub(super) scope: WindowScope,
+    pub(super) target: LearningTarget,
     #[serde(default)]
-    learning_scope: LearningScope,
+    pub(super) learning_scope: LearningScope,
     #[serde(default)]
-    policy_revision: Option<u64>,
-    duration_secs: u32,
+    pub(super) policy_revision: Option<u64>,
+    pub(super) duration_secs: u32,
     #[serde(default)]
-    arm_window_secs: Option<u32>,
-    reason: String,
+    pub(super) arm_window_secs: Option<u32>,
+    pub(super) reason: String,
     #[serde(default)]
-    ticket_ref: Option<String>,
+    pub(super) ticket_ref: Option<String>,
     #[serde(default)]
-    permit_user_end: bool,
+    pub(super) permit_user_end: bool,
     #[serde(default)]
-    notify_user: bool,
+    pub(super) notify_user: bool,
     #[serde(default)]
-    denied_location_exceptions: DeniedLocationExceptionConfig,
+    pub(super) denied_location_exceptions: DeniedLocationExceptionConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct EndWindowRequest {
+pub(super) struct EndWindowRequest {
     /// True when the closure was requested by an end user (requires
     /// `window.permit_user_end == true`).
-    ended_by_user: bool,
+    pub(super) ended_by_user: bool,
 }
 
-fn can_read_window(caller: &VerifiedToken, window: &LearningWindow) -> bool {
+pub(super) fn can_read_window(caller: &VerifiedToken, window: &LearningWindow) -> bool {
     if caller.has_scope(TENANT_READ) || caller.has_scope(TENANT_WRITE) {
         return true;
     }
@@ -223,7 +223,7 @@ fn can_read_window(caller: &VerifiedToken, window: &LearningWindow) -> bool {
     })
 }
 
-fn can_write_scope(caller: &VerifiedToken, scope: &WindowScope) -> bool {
+pub(super) fn can_write_scope(caller: &VerifiedToken, scope: &WindowScope) -> bool {
     if caller.has_scope(TENANT_WRITE) {
         return true;
     }
@@ -232,7 +232,7 @@ fn can_write_scope(caller: &VerifiedToken, scope: &WindowScope) -> bool {
         .is_some_and(|g| caller.has_scope(&group_write_scope(g)))
 }
 
-fn caller_principal(caller: &VerifiedToken) -> String {
+pub(super) fn caller_principal(caller: &VerifiedToken) -> String {
     let trimmed = caller.created_by.trim();
     if trimmed.is_empty() {
         caller.id.clone()
@@ -359,13 +359,13 @@ async fn http_create_window(
 }
 
 #[derive(Default)]
-struct ListQuery {
-    status: Option<WindowStatus>,
-    group_id: Option<Uuid7>,
+pub(super) struct ListQuery {
+    pub(super) status: Option<WindowStatus>,
+    pub(super) group_id: Option<Uuid7>,
 }
 
 impl ListQuery {
-    fn parse(raw: &str) -> Option<Self> {
+    pub(super) fn parse(raw: &str) -> Option<Self> {
         let mut out = Self::default();
         if raw.is_empty() {
             return Some(out);
@@ -568,7 +568,7 @@ async fn http_get_report(
     }
 }
 
-fn store_err(err: StoreError) -> Response {
+pub(super) fn store_err(err: StoreError) -> Response {
     match err {
         StoreError::NotFound => problem(StatusCode::NOT_FOUND, "learning window not found"),
         StoreError::Conflict(msg) => problem(StatusCode::CONFLICT, msg),
@@ -585,20 +585,20 @@ fn store_err(err: StoreError) -> Response {
     }
 }
 
-fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
+pub(super) fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
     let mut p = Problem::for_status(status);
     p.detail = detail.into();
     p.into_response()
 }
 
-fn no_store_json(status: StatusCode, body: serde_json::Value) -> Response {
+pub(super) fn no_store_json(status: StatusCode, body: serde_json::Value) -> Response {
     let mut resp = (status, Json(body)).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
-fn new_uuid7(now: Timestamp) -> Option<Uuid7> {
+pub(super) fn new_uuid7(now: Timestamp) -> Option<Uuid7> {
     let mut b = [0u8; 16];
     crate::tls::fill_random(&mut b).ok()?;
     let ms = u64::try_from(now.unix_micros().div_euclid(1_000)).ok()?;
@@ -608,7 +608,7 @@ fn new_uuid7(now: Timestamp) -> Option<Uuid7> {
     Uuid7::from_bytes(b)
 }
 
-fn bump_uuid(id: Uuid7) -> Uuid7 {
+pub(super) fn bump_uuid(id: Uuid7) -> Uuid7 {
     let mut b = *id.as_bytes();
     for slot in b[9..16].iter_mut().rev() {
         let (next, overflow) = slot.overflowing_add(1);

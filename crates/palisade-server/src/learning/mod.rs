@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod close_review;
+pub mod production;
 pub mod routes;
 pub mod store;
 #[cfg(test)]
