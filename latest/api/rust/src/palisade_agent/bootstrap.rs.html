@@ -978,46 +978,68 @@
 <a href=#978 id=978 data-nosnippet>978</a>        <span class="macro">eprintln!</span>(<span class="string">"palisade-agent: cannot find the data folder (ProgramData)"</span>);
 <a href=#979 id=979 data-nosnippet>979</a>        <span class="kw">return </span>std::process::ExitCode::FAILURE;
 <a href=#980 id=980 data-nosnippet>980</a>    };
-<a href=#981 id=981 data-nosnippet>981</a>    <span class="kw">match </span>purge_data_dir(<span class="kw-2">&amp;</span>dir) {
-<a href=#982 id=982 data-nosnippet>982</a>        <span class="prelude-val">Ok</span>(report) =&gt; {
-<a href=#983 id=983 data-nosnippet>983</a>            <span class="macro">println!</span>(
-<a href=#984 id=984 data-nosnippet>984</a>                <span class="string">"palisade-agent: purged {} files and {} folders from {}"</span>,
-<a href=#985 id=985 data-nosnippet>985</a>                report.files_removed,
-<a href=#986 id=986 data-nosnippet>986</a>                report.dirs_removed,
-<a href=#987 id=987 data-nosnippet>987</a>                dir.display()
-<a href=#988 id=988 data-nosnippet>988</a>            );
-<a href=#989 id=989 data-nosnippet>989</a>            std::process::ExitCode::SUCCESS
-<a href=#990 id=990 data-nosnippet>990</a>        }
-<a href=#991 id=991 data-nosnippet>991</a>        <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#992 id=992 data-nosnippet>992</a>            <span class="macro">eprintln!</span>(<span class="string">"palisade-agent: cannot purge the data folder: {e}"</span>);
-<a href=#993 id=993 data-nosnippet>993</a>            std::process::ExitCode::FAILURE
+<a href=#981 id=981 data-nosnippet>981</a>    <span class="kw">let </span>state_path = dir.join(<span class="string">"channel-state.json"</span>);
+<a href=#982 id=982 data-nosnippet>982</a>    <span class="kw">match </span><span class="kw">crate</span>::eventlog::channel_mgmt::ChannelManager::restore_saved(
+<a href=#983 id=983 data-nosnippet>983</a>        <span class="kw-2">&amp;</span>state_path,
+<a href=#984 id=984 data-nosnippet>984</a>        <span class="kw-2">&amp;</span><span class="kw">crate</span>::eventlog::channel_mgmt::WindowsChannelConfigBackend,
+<a href=#985 id=985 data-nosnippet>985</a>    ) {
+<a href=#986 id=986 data-nosnippet>986</a>        <span class="prelude-val">Ok</span>(report) <span class="kw">if </span>report.failed.is_empty() =&gt; {}
+<a href=#987 id=987 data-nosnippet>987</a>        <span class="prelude-val">Ok</span>(report) =&gt; {
+<a href=#988 id=988 data-nosnippet>988</a>            <span class="macro">eprintln!</span>(
+<a href=#989 id=989 data-nosnippet>989</a>                <span class="string">"palisade-agent: incomplete pre-install event-log channel restoration ({} failed); preserving {} for retry"</span>,
+<a href=#990 id=990 data-nosnippet>990</a>                report.failed.len(),
+<a href=#991 id=991 data-nosnippet>991</a>                state_path.display()
+<a href=#992 id=992 data-nosnippet>992</a>            );
+<a href=#993 id=993 data-nosnippet>993</a>            <span class="kw">return </span>std::process::ExitCode::FAILURE;
 <a href=#994 id=994 data-nosnippet>994</a>        }
-<a href=#995 id=995 data-nosnippet>995</a>    }
-<a href=#996 id=996 data-nosnippet>996</a>}
-<a href=#997 id=997 data-nosnippet>997</a>
-<a href=#998 id=998 data-nosnippet>998</a><span class="doccomment">/// At start-up: takes over a handoff file (see the module docs) and logs
-<a href=#999 id=999 data-nosnippet>999</a>/// what happened, never the token. A failure is logged and does not stop
-<a href=#1000 id=1000 data-nosnippet>1000</a>/// the agent; the file is tried again at the next start.
-<a href=#1001 id=1001 data-nosnippet>1001</a></span><span class="attr">#[cfg(windows)]
-<a href=#1002 id=1002 data-nosnippet>1002</a></span><span class="kw">pub fn </span>on_start() {
-<a href=#1003 id=1003 data-nosnippet>1003</a>    <span class="kw">let </span><span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(path)) = <span class="kw">crate</span>::config::default_path() <span class="kw">else </span>{
-<a href=#1004 id=1004 data-nosnippet>1004</a>        <span class="kw">return</span>;
-<a href=#1005 id=1005 data-nosnippet>1005</a>    };
-<a href=#1006 id=1006 data-nosnippet>1006</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(dir) = path.parent() <span class="kw">else </span>{
-<a href=#1007 id=1007 data-nosnippet>1007</a>        <span class="kw">return</span>;
-<a href=#1008 id=1008 data-nosnippet>1008</a>    };
-<a href=#1009 id=1009 data-nosnippet>1009</a>    <span class="kw">match </span>take_handoff(
-<a href=#1010 id=1010 data-nosnippet>1010</a>        <span class="kw-2">&amp;</span><span class="kw">crate</span>::platform::windows::WindowsFileSystem,
-<a href=#1011 id=1011 data-nosnippet>1011</a>        <span class="kw-2">&amp;</span><span class="kw">crate</span>::policy_cache::protect::Dpapi,
-<a href=#1012 id=1012 data-nosnippet>1012</a>        dir,
-<a href=#1013 id=1013 data-nosnippet>1013</a>    ) {
-<a href=#1014 id=1014 data-nosnippet>1014</a>        <span class="prelude-val">Ok</span>(Handoff::Absent) =&gt; {}
-<a href=#1015 id=1015 data-nosnippet>1015</a>        <span class="prelude-val">Ok</span>(Handoff::Stored) =&gt; <span class="macro">tracing::info!</span>(<span class="string">"enrolment token taken over from the handoff file"</span>),
-<a href=#1016 id=1016 data-nosnippet>1016</a>        <span class="prelude-val">Ok</span>(Handoff::Refused(problem)) =&gt; <span class="macro">tracing::warn!</span>(%problem, <span class="string">"enrolment token refused"</span>),
-<a href=#1017 id=1017 data-nosnippet>1017</a>        <span class="prelude-val">Err</span>(e) =&gt; <span class="macro">tracing::error!</span>(error = %e, <span class="string">"cannot store the enrolment token; will retry"</span>),
-<a href=#1018 id=1018 data-nosnippet>1018</a>    }
-<a href=#1019 id=1019 data-nosnippet>1019</a>}
-<a href=#1020 id=1020 data-nosnippet>1020</a>
-<a href=#1021 id=1021 data-nosnippet>1021</a><span class="attr">#[cfg(test)]
-<a href=#1022 id=1022 data-nosnippet>1022</a></span><span class="kw">mod </span>tests;
+<a href=#995 id=995 data-nosnippet>995</a>        <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#996 id=996 data-nosnippet>996</a>            <span class="macro">eprintln!</span>(
+<a href=#997 id=997 data-nosnippet>997</a>                <span class="string">"palisade-agent: could not restore pre-install event-log channel state ({e}); preserving {} for retry"</span>,
+<a href=#998 id=998 data-nosnippet>998</a>                state_path.display()
+<a href=#999 id=999 data-nosnippet>999</a>            );
+<a href=#1000 id=1000 data-nosnippet>1000</a>            <span class="kw">return </span>std::process::ExitCode::FAILURE;
+<a href=#1001 id=1001 data-nosnippet>1001</a>        }
+<a href=#1002 id=1002 data-nosnippet>1002</a>    }
+<a href=#1003 id=1003 data-nosnippet>1003</a>    <span class="kw">match </span>purge_data_dir(<span class="kw-2">&amp;</span>dir) {
+<a href=#1004 id=1004 data-nosnippet>1004</a>        <span class="prelude-val">Ok</span>(report) =&gt; {
+<a href=#1005 id=1005 data-nosnippet>1005</a>            <span class="macro">println!</span>(
+<a href=#1006 id=1006 data-nosnippet>1006</a>                <span class="string">"palisade-agent: purged {} files and {} folders from {}"</span>,
+<a href=#1007 id=1007 data-nosnippet>1007</a>                report.files_removed,
+<a href=#1008 id=1008 data-nosnippet>1008</a>                report.dirs_removed,
+<a href=#1009 id=1009 data-nosnippet>1009</a>                dir.display()
+<a href=#1010 id=1010 data-nosnippet>1010</a>            );
+<a href=#1011 id=1011 data-nosnippet>1011</a>            std::process::ExitCode::SUCCESS
+<a href=#1012 id=1012 data-nosnippet>1012</a>        }
+<a href=#1013 id=1013 data-nosnippet>1013</a>        <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#1014 id=1014 data-nosnippet>1014</a>            <span class="macro">eprintln!</span>(<span class="string">"palisade-agent: cannot purge the data folder: {e}"</span>);
+<a href=#1015 id=1015 data-nosnippet>1015</a>            std::process::ExitCode::FAILURE
+<a href=#1016 id=1016 data-nosnippet>1016</a>        }
+<a href=#1017 id=1017 data-nosnippet>1017</a>    }
+<a href=#1018 id=1018 data-nosnippet>1018</a>}
+<a href=#1019 id=1019 data-nosnippet>1019</a>
+<a href=#1020 id=1020 data-nosnippet>1020</a><span class="doccomment">/// At start-up: takes over a handoff file (see the module docs) and logs
+<a href=#1021 id=1021 data-nosnippet>1021</a>/// what happened, never the token. A failure is logged and does not stop
+<a href=#1022 id=1022 data-nosnippet>1022</a>/// the agent; the file is tried again at the next start.
+<a href=#1023 id=1023 data-nosnippet>1023</a></span><span class="attr">#[cfg(windows)]
+<a href=#1024 id=1024 data-nosnippet>1024</a></span><span class="kw">pub fn </span>on_start() {
+<a href=#1025 id=1025 data-nosnippet>1025</a>    <span class="kw">let </span><span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(path)) = <span class="kw">crate</span>::config::default_path() <span class="kw">else </span>{
+<a href=#1026 id=1026 data-nosnippet>1026</a>        <span class="kw">return</span>;
+<a href=#1027 id=1027 data-nosnippet>1027</a>    };
+<a href=#1028 id=1028 data-nosnippet>1028</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(dir) = path.parent() <span class="kw">else </span>{
+<a href=#1029 id=1029 data-nosnippet>1029</a>        <span class="kw">return</span>;
+<a href=#1030 id=1030 data-nosnippet>1030</a>    };
+<a href=#1031 id=1031 data-nosnippet>1031</a>    <span class="kw">match </span>take_handoff(
+<a href=#1032 id=1032 data-nosnippet>1032</a>        <span class="kw-2">&amp;</span><span class="kw">crate</span>::platform::windows::WindowsFileSystem,
+<a href=#1033 id=1033 data-nosnippet>1033</a>        <span class="kw-2">&amp;</span><span class="kw">crate</span>::policy_cache::protect::Dpapi,
+<a href=#1034 id=1034 data-nosnippet>1034</a>        dir,
+<a href=#1035 id=1035 data-nosnippet>1035</a>    ) {
+<a href=#1036 id=1036 data-nosnippet>1036</a>        <span class="prelude-val">Ok</span>(Handoff::Absent) =&gt; {}
+<a href=#1037 id=1037 data-nosnippet>1037</a>        <span class="prelude-val">Ok</span>(Handoff::Stored) =&gt; <span class="macro">tracing::info!</span>(<span class="string">"enrolment token taken over from the handoff file"</span>),
+<a href=#1038 id=1038 data-nosnippet>1038</a>        <span class="prelude-val">Ok</span>(Handoff::Refused(problem)) =&gt; <span class="macro">tracing::warn!</span>(%problem, <span class="string">"enrolment token refused"</span>),
+<a href=#1039 id=1039 data-nosnippet>1039</a>        <span class="prelude-val">Err</span>(e) =&gt; <span class="macro">tracing::error!</span>(error = %e, <span class="string">"cannot store the enrolment token; will retry"</span>),
+<a href=#1040 id=1040 data-nosnippet>1040</a>    }
+<a href=#1041 id=1041 data-nosnippet>1041</a>}
+<a href=#1042 id=1042 data-nosnippet>1042</a>
+<a href=#1043 id=1043 data-nosnippet>1043</a><span class="attr">#[cfg(test)]
+<a href=#1044 id=1044 data-nosnippet>1044</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>
