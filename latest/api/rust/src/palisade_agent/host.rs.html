@@ -435,7 +435,7 @@
 <a href=#435 id=435 data-nosnippet>435</a>/// The service and console select the platform inventory in [`agent_supervisor_with`].
 <a href=#436 id=436 data-nosnippet>436</a></span><span class="kw">pub fn </span>builtin_subsystems(loaded: <span class="kw-2">&amp;</span>LoadedConfig) -&gt; Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt; {
 <a href=#437 id=437 data-nosnippet>437</a>    <span class="kw">let </span>inventory = InventorySubsystem::new(Default::default(), Arc::new(NoVolumes));
-<a href=#438 id=438 data-nosnippet>438</a>    with_events(loaded, <span class="prelude-val">None</span>, inventory, <span class="bool-val">false</span>, <span class="prelude-val">None</span>, |<span class="kw">_</span>| Vec::new())
+<a href=#438 id=438 data-nosnippet>438</a>    with_events(loaded, <span class="prelude-val">None</span>, inventory, <span class="bool-val">false</span>, <span class="prelude-val">None</span>, |<span class="kw">_</span>, <span class="kw">_</span>| Vec::new())
 <a href=#439 id=439 data-nosnippet>439</a>}
 <a href=#440 id=440 data-nosnippet>440</a>
 <a href=#441 id=441 data-nosnippet>441</a><span class="doccomment">/// The service and console use the platform inventory and attach the OS monitor
@@ -446,515 +446,525 @@
 <a href=#446 id=446 data-nosnippet>446</a>    inventory: InventorySubsystem,
 <a href=#447 id=447 data-nosnippet>447</a>    monitor_os: bool,
 <a href=#448 id=448 data-nosnippet>448</a>    guard: <span class="prelude-ty">Option</span>&lt;Arc&lt;<span class="kw">crate</span>::tamper::Guard&gt;&gt;,
-<a href=#449 id=449 data-nosnippet>449</a>    extra: <span class="kw">impl </span>FnOnce(<span class="kw-2">&amp;</span>Arc&lt;<span class="kw">crate</span>::policy_cache::PolicyCache&gt;) -&gt; Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt;,
-<a href=#450 id=450 data-nosnippet>450</a>) -&gt; Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt; {
-<a href=#451 id=451 data-nosnippet>451</a>    <span class="kw">let </span>config = Arc::new(ConfigSubsystem::new(loaded.clone()));
-<a href=#452 id=452 data-nosnippet>452</a>    <span class="kw">let </span>clock = Arc::new(ClockMonitor::new(SystemClock));
-<a href=#453 id=453 data-nosnippet>453</a>    <span class="comment">// Live uploader bridge (#62, #63): stays offline (spooling locally) until
-<a href=#454 id=454 data-nosnippet>454</a>    // CommsSubsystem enrols/loads the device identity and attaches its mTLS client.
-<a href=#455 id=455 data-nosnippet>455</a>    </span><span class="kw">let </span>live_uploader = <span class="kw">crate</span>::comms::events::LiveEventUploader::new();
-<a href=#456 id=456 data-nosnippet>456</a>    <span class="kw">let </span>(server_time_tx, server_time_rx) = watch::channel(<span class="prelude-val">None</span>);
-<a href=#457 id=457 data-nosnippet>457</a>    <span class="attr">#[cfg(windows)]
-<a href=#458 id=458 data-nosnippet>458</a>    </span><span class="kw">let </span>native = spool_dir
-<a href=#459 id=459 data-nosnippet>459</a>        .as_deref()
-<a href=#460 id=460 data-nosnippet>460</a>        .and_then(std::path::Path::parent)
-<a href=#461 id=461 data-nosnippet>461</a>        .filter(|<span class="kw">_</span>| monitor_os)
-<a href=#462 id=462 data-nosnippet>462</a>        .map(|p| {
-<a href=#463 id=463 data-nosnippet>463</a>            Arc::new(<span class="kw">crate</span>::eventlog::reconcile::windows::Probe::new(
-<a href=#464 id=464 data-nosnippet>464</a>                p.join(<span class="string">"eventlog.sqlite3"</span>),
-<a href=#465 id=465 data-nosnippet>465</a>                live_uploader.clone(),
-<a href=#466 id=466 data-nosnippet>466</a>            ))
-<a href=#467 id=467 data-nosnippet>467</a>        });
-<a href=#468 id=468 data-nosnippet>468</a>    <span class="kw">let </span>events = <span class="kw">crate</span>::pipeline::subsystem::EventPipeline::new(
-<a href=#469 id=469 data-nosnippet>469</a>        SystemClock,
-<a href=#470 id=470 data-nosnippet>470</a>        spool_dir.clone(),
-<a href=#471 id=471 data-nosnippet>471</a>        Arc::new(live_uploader.clone()),
-<a href=#472 id=472 data-nosnippet>472</a>    )
-<a href=#473 id=473 data-nosnippet>473</a>    .with_clock_jumps(clock.subscribe())
-<a href=#474 id=474 data-nosnippet>474</a>    .with_server_time(server_time_rx)
-<a href=#475 id=475 data-nosnippet>475</a>    .with_time_sync(Arc::new(<span class="kw">crate</span>::platform::OsTimeSync));
-<a href=#476 id=476 data-nosnippet>476</a>    <span class="attr">#[cfg(windows)]
-<a href=#477 id=477 data-nosnippet>477</a>    </span><span class="kw">let </span>events = events.with_native_channels(monitor_os, config.subscribe());
-<a href=#478 id=478 data-nosnippet>478</a>    <span class="kw">let </span>events = Arc::new(events);
-<a href=#479 id=479 data-nosnippet>479</a>    <span class="comment">// Not enrolled until #62: the first-install policy, and every bundle
-<a href=#480 id=480 data-nosnippet>480</a>    // refused. Enrolment supplies the target, store and record key.
-<a href=#481 id=481 data-nosnippet>481</a>    </span><span class="kw">let </span>cache = <span class="kw">crate</span>::policy_cache::PolicyCache::unenrolled(
-<a href=#482 id=482 data-nosnippet>482</a>        palisade_policy::engine::EngineConfig::default(),
-<a href=#483 id=483 data-nosnippet>483</a>        Arc::new(events.policy_sink()),
-<a href=#484 id=484 data-nosnippet>484</a>    );
-<a href=#485 id=485 data-nosnippet>485</a>    <span class="attr">#[cfg(windows)]
-<a href=#486 id=486 data-nosnippet>486</a>    </span><span class="kw">let </span>cache = cache.with_signature_notice(|version| {
-<a href=#487 id=487 data-nosnippet>487</a>        <span class="kw">use </span>palisade_core::platform::{NOTIFICATION_KEY, UNSIGNED_POLICY_VALUE};
-<a href=#488 id=488 data-nosnippet>488</a>        <span class="kw">let </span>result = windows_registry::LOCAL_MACHINE
-<a href=#489 id=489 data-nosnippet>489</a>            .create(NOTIFICATION_KEY)
-<a href=#490 id=490 data-nosnippet>490</a>            .and_then(|key| key.set_u64(UNSIGNED_POLICY_VALUE, version.unwrap_or(<span class="number">0</span>)));
-<a href=#491 id=491 data-nosnippet>491</a>        <span class="kw">if let </span><span class="prelude-val">Err</span>(error) = result {
-<a href=#492 id=492 data-nosnippet>492</a>            <span class="macro">tracing::warn!</span>(%error, <span class="string">"could not update the policy signature warning"</span>);
-<a href=#493 id=493 data-nosnippet>493</a>        }
-<a href=#494 id=494 data-nosnippet>494</a>    });
-<a href=#495 id=495 data-nosnippet>495</a>    <span class="kw">let </span>cache = Arc::new(cache);
-<a href=#496 id=496 data-nosnippet>496</a>    events.attach_policy_cache(Arc::clone(<span class="kw-2">&amp;</span>cache));
-<a href=#497 id=497 data-nosnippet>497</a>    config.attach_policy_cache(Arc::clone(<span class="kw-2">&amp;</span>cache));
-<a href=#498 id=498 data-nosnippet>498</a>    <span class="kw">let </span>diagnostics = Arc::new(diagnostics::DebugSource::new(<span class="kw-2">&amp;</span>cache));
-<a href=#499 id=499 data-nosnippet>499</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(filter) = LOG_LEVEL.get() {
-<a href=#500 id=500 data-nosnippet>500</a>        filter.attach(Arc::clone(<span class="kw-2">&amp;</span>diagnostics));
-<a href=#501 id=501 data-nosnippet>501</a>    }
-<a href=#502 id=502 data-nosnippet>502</a>    <span class="kw">let </span>comms = <span class="kw">crate</span>::comms::host_config(
-<a href=#503 id=503 data-nosnippet>503</a>        <span class="kw-2">&amp;</span>loaded.config,
-<a href=#504 id=504 data-nosnippet>504</a>        <span class="kw-2">&amp;</span>|k| std::env::var(k).ok(),
-<a href=#505 id=505 data-nosnippet>505</a>        <span class="kw-2">&amp;</span><span class="kw">crate</span>::comms::installed_transport,
-<a href=#506 id=506 data-nosnippet>506</a>    );
-<a href=#507 id=507 data-nosnippet>507</a>    <span class="kw">let </span>data_dir = <span class="kw">crate</span>::health::data_dir(|k| std::env::var(k).ok());
-<a href=#508 id=508 data-nosnippet>508</a>    <span class="kw">let </span><span class="kw-2">mut </span>policy =
-<a href=#509 id=509 data-nosnippet>509</a>        <span class="kw">crate</span>::policy_cache::PolicyCacheSubsystem::new(Arc::clone(<span class="kw-2">&amp;</span>cache), Arc::new(SystemClock))
-<a href=#510 id=510 data-nosnippet>510</a>            .with_reverify_interval(std::time::Duration::from_secs(u64::from(
-<a href=#511 id=511 data-nosnippet>511</a>                loaded.config.policy.reverify_interval_secs,
-<a href=#512 id=512 data-nosnippet>512</a>            )));
-<a href=#513 id=513 data-nosnippet>513</a>    <span class="comment">// Resource budgets (#65, #446): the device class from the platform profile
-<a href=#514 id=514 data-nosnippet>514</a>    // (#68) picks the defaults; the policy cache overrides them and supplies
-<a href=#515 id=515 data-nosnippet>515</a>    // validated performance exclusions.
-<a href=#516 id=516 data-nosnippet>516</a>    </span><span class="kw">let </span>profile = <span class="kw">crate</span>::profile::Profile::current();
-<a href=#517 id=517 data-nosnippet>517</a>    <span class="kw">let </span>resources = Arc::new(
-<a href=#518 id=518 data-nosnippet>518</a>        <span class="kw">crate</span>::perf::governor::ResourceGovernor::for_platform(profile.device_class())
-<a href=#519 id=519 data-nosnippet>519</a>            .with_policy_cache(Arc::clone(<span class="kw-2">&amp;</span>cache)),
-<a href=#520 id=520 data-nosnippet>520</a>    );
-<a href=#521 id=521 data-nosnippet>521</a>    <span class="kw">let </span>inventory = Arc::new(
-<a href=#522 id=522 data-nosnippet>522</a>        inventory
-<a href=#523 id=523 data-nosnippet>523</a>            .with_scan_cluster_shared_volumes(loaded.config.inventory.scan_cluster_shared_volumes)
-<a href=#524 id=524 data-nosnippet>524</a>            .with_policy_cache(Arc::clone(<span class="kw-2">&amp;</span>cache))
-<a href=#525 id=525 data-nosnippet>525</a>            .with_live_budgets(
-<a href=#526 id=526 data-nosnippet>526</a>                resources.decision(),
-<a href=#527 id=527 data-nosnippet>527</a>                resources.io_bytes_per_sec(),
-<a href=#528 id=528 data-nosnippet>528</a>                resources.exclusions(),
-<a href=#529 id=529 data-nosnippet>529</a>            ),
-<a href=#530 id=530 data-nosnippet>530</a>    );
-<a href=#531 id=531 data-nosnippet>531</a>    <span class="comment">// The device's mode over time (#69, #447), from the running policy.
-<a href=#532 id=532 data-nosnippet>532</a>    </span><span class="kw">let </span>mode_controller = Arc::new(
-<a href=#533 id=533 data-nosnippet>533</a>        <span class="kw">crate</span>::mode::ModeController::new(Arc::new(SystemClock), Arc::new(events.mode_sink()))
-<a href=#534 id=534 data-nosnippet>534</a>            .with_baseline_flag(inventory.baseline_complete()),
-<a href=#535 id=535 data-nosnippet>535</a>    );
-<a href=#536 id=536 data-nosnippet>536</a>    <span class="kw">if </span>!<span class="macro">matches!</span>(<span class="kw-2">&amp;</span>comms, <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(<span class="kw">_</span>)))
-<a href=#537 id=537 data-nosnippet>537</a>        &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(dir) = <span class="kw-2">&amp;</span>data_dir
-<a href=#538 id=538 data-nosnippet>538</a>    {
-<a href=#539 id=539 data-nosnippet>539</a>        policy = policy
-<a href=#540 id=540 data-nosnippet>540</a>            .with_offline_store(dir.clone(), loaded.config.clone())
-<a href=#541 id=541 data-nosnippet>541</a>            .with_offline_mode(mode_controller.clone());
-<a href=#542 id=542 data-nosnippet>542</a>    }
-<a href=#543 id=543 data-nosnippet>543</a>    <span class="kw">let </span>policy = Arc::new(policy);
-<a href=#544 id=544 data-nosnippet>544</a>    <span class="kw">let </span>existing_files = inventory.files();
-<a href=#545 id=545 data-nosnippet>545</a>    mode_controller.set_existing_at_install_source(Arc::new(<span class="kw">move </span>|| {
-<a href=#546 id=546 data-nosnippet>546</a>        existing_files.existing_at_install_candidates()
-<a href=#547 id=547 data-nosnippet>547</a>    }));
-<a href=#548 id=548 data-nosnippet>548</a>    <span class="kw">let </span>mode = Arc::new(<span class="kw">crate</span>::mode::ModeSubsystem::new(
-<a href=#549 id=549 data-nosnippet>549</a>        Arc::clone(<span class="kw-2">&amp;</span>mode_controller),
-<a href=#550 id=550 data-nosnippet>550</a>        Arc::clone(<span class="kw-2">&amp;</span>cache),
-<a href=#551 id=551 data-nosnippet>551</a>    ));
-<a href=#552 id=552 data-nosnippet>552</a>    <span class="kw">let </span>nudge = Arc::new(tokio::sync::Notify::new());
-<a href=#553 id=553 data-nosnippet>553</a>    <span class="kw">let </span><span class="kw-2">mut </span>selftest_probe = <span class="kw">crate</span>::health::selftest::LocalSelftestProbe::offline(
-<a href=#554 id=554 data-nosnippet>554</a>        <span class="prelude-val">Some</span>(Arc::clone(<span class="kw-2">&amp;</span>cache)),
-<a href=#555 id=555 data-nosnippet>555</a>        data_dir.clone(),
-<a href=#556 id=556 data-nosnippet>556</a>        std::env::var(<span class="string">"PALISADE_SERVER"</span>).ok(),
-<a href=#557 id=557 data-nosnippet>557</a>    );
-<a href=#558 id=558 data-nosnippet>558</a>    selftest_probe.spool_dir = spool_dir;
-<a href=#559 id=559 data-nosnippet>559</a>    <span class="attr">#[cfg(windows)]
-<a href=#560 id=560 data-nosnippet>560</a>    </span><span class="kw">let </span>monitor = monitor_os.then(|| {
-<a href=#561 id=561 data-nosnippet>561</a>        <span class="kw">let </span>monitor = Arc::new(<span class="kw">crate</span>::telemetry::evaluating_monitor(
-<a href=#562 id=562 data-nosnippet>562</a>            events.intake(),
-<a href=#563 id=563 data-nosnippet>563</a>            Arc::clone(<span class="kw-2">&amp;</span>cache),
-<a href=#564 id=564 data-nosnippet>564</a>            Arc::clone(<span class="kw-2">&amp;</span>mode_controller),
-<a href=#565 id=565 data-nosnippet>565</a>        ));
-<a href=#566 id=566 data-nosnippet>566</a>        <span class="kw">let </span>live = Arc::clone(<span class="kw-2">&amp;</span>monitor);
-<a href=#567 id=567 data-nosnippet>567</a>        selftest_probe.etw_hook = <span class="prelude-val">Some</span>(Arc::new(<span class="kw">move </span>|| live.etw_liveness()));
-<a href=#568 id=568 data-nosnippet>568</a>        monitor
-<a href=#569 id=569 data-nosnippet>569</a>    });
-<a href=#570 id=570 data-nosnippet>570</a>    <span class="kw">let </span>health = <span class="kw">crate</span>::health::subsystem::HealthSubsystem::new(
-<a href=#571 id=571 data-nosnippet>571</a>        <span class="prelude-val">Some</span>(Arc::clone(<span class="kw-2">&amp;</span>cache)),
-<a href=#572 id=572 data-nosnippet>572</a>        Arc::new(SystemClock),
-<a href=#573 id=573 data-nosnippet>573</a>        data_dir,
-<a href=#574 id=574 data-nosnippet>574</a>        Arc::clone(<span class="kw-2">&amp;</span>nudge),
-<a href=#575 id=575 data-nosnippet>575</a>    )
-<a href=#576 id=576 data-nosnippet>576</a>    .with_selftest_probe(Arc::new(selftest_probe));
-<a href=#577 id=577 data-nosnippet>577</a>    <span class="attr">#[cfg(windows)]
-<a href=#578 id=578 data-nosnippet>578</a>    </span><span class="kw">let </span>health = {
-<a href=#579 id=579 data-nosnippet>579</a>        <span class="kw">let </span>eventlog_cfg = loaded.config.eventlog;
-<a href=#580 id=580 data-nosnippet>580</a>        <span class="kw">let </span>audit_checker: <span class="kw">crate</span>::eventlog::audit_check::AuditConfigChecker = Arc::new(<span class="kw">move </span>|| {
-<a href=#581 id=581 data-nosnippet>581</a>            <span class="kw">crate</span>::eventlog::audit_check::evaluate_audit_config(
-<a href=#582 id=582 data-nosnippet>582</a>                <span class="kw-2">&amp;</span><span class="kw">crate</span>::eventlog::audit_check::WindowsAuditPolicyReader,
-<a href=#583 id=583 data-nosnippet>583</a>                <span class="kw-2">&amp;</span><span class="kw">crate</span>::platform::windows::WindowsRegistry,
-<a href=#584 id=584 data-nosnippet>584</a>                <span class="kw-2">&amp;</span><span class="kw">crate</span>::eventlog::channel_mgmt::WindowsChannelConfigBackend,
-<a href=#585 id=585 data-nosnippet>585</a>                <span class="kw-2">&amp;</span>eventlog_cfg,
-<a href=#586 id=586 data-nosnippet>586</a>            )
-<a href=#587 id=587 data-nosnippet>587</a>        });
-<a href=#588 id=588 data-nosnippet>588</a>        health
-<a href=#589 id=589 data-nosnippet>589</a>            .with_native(native.clone())
-<a href=#590 id=590 data-nosnippet>590</a>            .with_audit_check(audit_checker)
-<a href=#591 id=591 data-nosnippet>591</a>    };
-<a href=#592 id=592 data-nosnippet>592</a>    <span class="kw">let </span>health = Arc::new(<span class="kw">if </span>monitor_os {
-<a href=#593 id=593 data-nosnippet>593</a>        health.watch_update_journal()
-<a href=#594 id=594 data-nosnippet>594</a>    } <span class="kw">else </span>{
+<a href=#449 id=449 data-nosnippet>449</a>    extra: <span class="kw">impl </span>FnOnce(
+<a href=#450 id=450 data-nosnippet>450</a>        <span class="kw-2">&amp;</span>Arc&lt;<span class="kw">crate</span>::policy_cache::PolicyCache&gt;,
+<a href=#451 id=451 data-nosnippet>451</a>        watch::Receiver&lt;LoadedConfig&gt;,
+<a href=#452 id=452 data-nosnippet>452</a>    ) -&gt; Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt;,
+<a href=#453 id=453 data-nosnippet>453</a>) -&gt; Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt; {
+<a href=#454 id=454 data-nosnippet>454</a>    <span class="kw">let </span>config = Arc::new(ConfigSubsystem::new(loaded.clone()));
+<a href=#455 id=455 data-nosnippet>455</a>    <span class="kw">let </span>clock = Arc::new(ClockMonitor::new(SystemClock));
+<a href=#456 id=456 data-nosnippet>456</a>    <span class="comment">// Live uploader bridge (#62, #63): stays offline (spooling locally) until
+<a href=#457 id=457 data-nosnippet>457</a>    // CommsSubsystem enrols/loads the device identity and attaches its mTLS client.
+<a href=#458 id=458 data-nosnippet>458</a>    </span><span class="kw">let </span>live_uploader = <span class="kw">crate</span>::comms::events::LiveEventUploader::new();
+<a href=#459 id=459 data-nosnippet>459</a>    <span class="kw">let </span>(server_time_tx, server_time_rx) = watch::channel(<span class="prelude-val">None</span>);
+<a href=#460 id=460 data-nosnippet>460</a>    <span class="attr">#[cfg(windows)]
+<a href=#461 id=461 data-nosnippet>461</a>    </span><span class="kw">let </span>native = spool_dir
+<a href=#462 id=462 data-nosnippet>462</a>        .as_deref()
+<a href=#463 id=463 data-nosnippet>463</a>        .and_then(std::path::Path::parent)
+<a href=#464 id=464 data-nosnippet>464</a>        .filter(|<span class="kw">_</span>| monitor_os)
+<a href=#465 id=465 data-nosnippet>465</a>        .map(|p| {
+<a href=#466 id=466 data-nosnippet>466</a>            Arc::new(<span class="kw">crate</span>::eventlog::reconcile::windows::Probe::new(
+<a href=#467 id=467 data-nosnippet>467</a>                p.join(<span class="string">"eventlog.sqlite3"</span>),
+<a href=#468 id=468 data-nosnippet>468</a>                live_uploader.clone(),
+<a href=#469 id=469 data-nosnippet>469</a>            ))
+<a href=#470 id=470 data-nosnippet>470</a>        });
+<a href=#471 id=471 data-nosnippet>471</a>    <span class="kw">let </span>events = <span class="kw">crate</span>::pipeline::subsystem::EventPipeline::new(
+<a href=#472 id=472 data-nosnippet>472</a>        SystemClock,
+<a href=#473 id=473 data-nosnippet>473</a>        spool_dir.clone(),
+<a href=#474 id=474 data-nosnippet>474</a>        Arc::new(live_uploader.clone()),
+<a href=#475 id=475 data-nosnippet>475</a>    )
+<a href=#476 id=476 data-nosnippet>476</a>    .with_clock_jumps(clock.subscribe())
+<a href=#477 id=477 data-nosnippet>477</a>    .with_server_time(server_time_rx)
+<a href=#478 id=478 data-nosnippet>478</a>    .with_time_sync(Arc::new(<span class="kw">crate</span>::platform::OsTimeSync));
+<a href=#479 id=479 data-nosnippet>479</a>    <span class="attr">#[cfg(windows)]
+<a href=#480 id=480 data-nosnippet>480</a>    </span><span class="kw">let </span>events = events.with_native_channels(monitor_os, config.subscribe());
+<a href=#481 id=481 data-nosnippet>481</a>    <span class="kw">let </span>events = Arc::new(events);
+<a href=#482 id=482 data-nosnippet>482</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(g) = <span class="kw-2">&amp;</span>guard {
+<a href=#483 id=483 data-nosnippet>483</a>        <span class="kw">let _ </span>= g.attach_sink(Arc::new(events.tamper_sink()));
+<a href=#484 id=484 data-nosnippet>484</a>    }
+<a href=#485 id=485 data-nosnippet>485</a>    <span class="kw">let </span>extra_config_rx = config.subscribe();
+<a href=#486 id=486 data-nosnippet>486</a>    <span class="comment">// Not enrolled until #62: the first-install policy, and every bundle
+<a href=#487 id=487 data-nosnippet>487</a>    // refused. Enrolment supplies the target, store and record key.
+<a href=#488 id=488 data-nosnippet>488</a>    </span><span class="kw">let </span>cache = <span class="kw">crate</span>::policy_cache::PolicyCache::unenrolled(
+<a href=#489 id=489 data-nosnippet>489</a>        palisade_policy::engine::EngineConfig::default(),
+<a href=#490 id=490 data-nosnippet>490</a>        Arc::new(events.policy_sink()),
+<a href=#491 id=491 data-nosnippet>491</a>    );
+<a href=#492 id=492 data-nosnippet>492</a>    <span class="attr">#[cfg(windows)]
+<a href=#493 id=493 data-nosnippet>493</a>    </span><span class="kw">let </span>cache = cache.with_signature_notice(|version| {
+<a href=#494 id=494 data-nosnippet>494</a>        <span class="kw">use </span>palisade_core::platform::{NOTIFICATION_KEY, UNSIGNED_POLICY_VALUE};
+<a href=#495 id=495 data-nosnippet>495</a>        <span class="kw">let </span>result = windows_registry::LOCAL_MACHINE
+<a href=#496 id=496 data-nosnippet>496</a>            .create(NOTIFICATION_KEY)
+<a href=#497 id=497 data-nosnippet>497</a>            .and_then(|key| key.set_u64(UNSIGNED_POLICY_VALUE, version.unwrap_or(<span class="number">0</span>)));
+<a href=#498 id=498 data-nosnippet>498</a>        <span class="kw">if let </span><span class="prelude-val">Err</span>(error) = result {
+<a href=#499 id=499 data-nosnippet>499</a>            <span class="macro">tracing::warn!</span>(%error, <span class="string">"could not update the policy signature warning"</span>);
+<a href=#500 id=500 data-nosnippet>500</a>        }
+<a href=#501 id=501 data-nosnippet>501</a>    });
+<a href=#502 id=502 data-nosnippet>502</a>    <span class="kw">let </span>cache = Arc::new(cache);
+<a href=#503 id=503 data-nosnippet>503</a>    events.attach_policy_cache(Arc::clone(<span class="kw-2">&amp;</span>cache));
+<a href=#504 id=504 data-nosnippet>504</a>    config.attach_policy_cache(Arc::clone(<span class="kw-2">&amp;</span>cache));
+<a href=#505 id=505 data-nosnippet>505</a>    <span class="kw">let </span>diagnostics = Arc::new(diagnostics::DebugSource::new(<span class="kw-2">&amp;</span>cache));
+<a href=#506 id=506 data-nosnippet>506</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(filter) = LOG_LEVEL.get() {
+<a href=#507 id=507 data-nosnippet>507</a>        filter.attach(Arc::clone(<span class="kw-2">&amp;</span>diagnostics));
+<a href=#508 id=508 data-nosnippet>508</a>    }
+<a href=#509 id=509 data-nosnippet>509</a>    <span class="kw">let </span>comms = <span class="kw">crate</span>::comms::host_config(
+<a href=#510 id=510 data-nosnippet>510</a>        <span class="kw-2">&amp;</span>loaded.config,
+<a href=#511 id=511 data-nosnippet>511</a>        <span class="kw-2">&amp;</span>|k| std::env::var(k).ok(),
+<a href=#512 id=512 data-nosnippet>512</a>        <span class="kw-2">&amp;</span><span class="kw">crate</span>::comms::installed_transport,
+<a href=#513 id=513 data-nosnippet>513</a>    );
+<a href=#514 id=514 data-nosnippet>514</a>    <span class="kw">let </span>data_dir = <span class="kw">crate</span>::health::data_dir(|k| std::env::var(k).ok());
+<a href=#515 id=515 data-nosnippet>515</a>    <span class="kw">let </span><span class="kw-2">mut </span>policy =
+<a href=#516 id=516 data-nosnippet>516</a>        <span class="kw">crate</span>::policy_cache::PolicyCacheSubsystem::new(Arc::clone(<span class="kw-2">&amp;</span>cache), Arc::new(SystemClock))
+<a href=#517 id=517 data-nosnippet>517</a>            .with_reverify_interval(std::time::Duration::from_secs(u64::from(
+<a href=#518 id=518 data-nosnippet>518</a>                loaded.config.policy.reverify_interval_secs,
+<a href=#519 id=519 data-nosnippet>519</a>            )));
+<a href=#520 id=520 data-nosnippet>520</a>    <span class="comment">// Resource budgets (#65, #446): the device class from the platform profile
+<a href=#521 id=521 data-nosnippet>521</a>    // (#68) picks the defaults; the policy cache overrides them and supplies
+<a href=#522 id=522 data-nosnippet>522</a>    // validated performance exclusions.
+<a href=#523 id=523 data-nosnippet>523</a>    </span><span class="kw">let </span>profile = <span class="kw">crate</span>::profile::Profile::current();
+<a href=#524 id=524 data-nosnippet>524</a>    <span class="kw">let </span>resources = Arc::new(
+<a href=#525 id=525 data-nosnippet>525</a>        <span class="kw">crate</span>::perf::governor::ResourceGovernor::for_platform(profile.device_class())
+<a href=#526 id=526 data-nosnippet>526</a>            .with_policy_cache(Arc::clone(<span class="kw-2">&amp;</span>cache)),
+<a href=#527 id=527 data-nosnippet>527</a>    );
+<a href=#528 id=528 data-nosnippet>528</a>    <span class="kw">let </span>inventory = Arc::new(
+<a href=#529 id=529 data-nosnippet>529</a>        inventory
+<a href=#530 id=530 data-nosnippet>530</a>            .with_scan_cluster_shared_volumes(loaded.config.inventory.scan_cluster_shared_volumes)
+<a href=#531 id=531 data-nosnippet>531</a>            .with_policy_cache(Arc::clone(<span class="kw-2">&amp;</span>cache))
+<a href=#532 id=532 data-nosnippet>532</a>            .with_live_budgets(
+<a href=#533 id=533 data-nosnippet>533</a>                resources.decision(),
+<a href=#534 id=534 data-nosnippet>534</a>                resources.io_bytes_per_sec(),
+<a href=#535 id=535 data-nosnippet>535</a>                resources.exclusions(),
+<a href=#536 id=536 data-nosnippet>536</a>            ),
+<a href=#537 id=537 data-nosnippet>537</a>    );
+<a href=#538 id=538 data-nosnippet>538</a>    <span class="comment">// The device's mode over time (#69, #447), from the running policy.
+<a href=#539 id=539 data-nosnippet>539</a>    </span><span class="kw">let </span>mode_controller = Arc::new(
+<a href=#540 id=540 data-nosnippet>540</a>        <span class="kw">crate</span>::mode::ModeController::new(Arc::new(SystemClock), Arc::new(events.mode_sink()))
+<a href=#541 id=541 data-nosnippet>541</a>            .with_baseline_flag(inventory.baseline_complete()),
+<a href=#542 id=542 data-nosnippet>542</a>    );
+<a href=#543 id=543 data-nosnippet>543</a>    <span class="kw">if </span>!<span class="macro">matches!</span>(<span class="kw-2">&amp;</span>comms, <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(<span class="kw">_</span>)))
+<a href=#544 id=544 data-nosnippet>544</a>        &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(dir) = <span class="kw-2">&amp;</span>data_dir
+<a href=#545 id=545 data-nosnippet>545</a>    {
+<a href=#546 id=546 data-nosnippet>546</a>        policy = policy
+<a href=#547 id=547 data-nosnippet>547</a>            .with_offline_store(dir.clone(), loaded.config.clone())
+<a href=#548 id=548 data-nosnippet>548</a>            .with_offline_mode(mode_controller.clone());
+<a href=#549 id=549 data-nosnippet>549</a>    }
+<a href=#550 id=550 data-nosnippet>550</a>    <span class="kw">let </span>policy = Arc::new(policy);
+<a href=#551 id=551 data-nosnippet>551</a>    <span class="kw">let </span>existing_files = inventory.files();
+<a href=#552 id=552 data-nosnippet>552</a>    mode_controller.set_existing_at_install_source(Arc::new(<span class="kw">move </span>|| {
+<a href=#553 id=553 data-nosnippet>553</a>        existing_files.existing_at_install_candidates()
+<a href=#554 id=554 data-nosnippet>554</a>    }));
+<a href=#555 id=555 data-nosnippet>555</a>    <span class="kw">let </span>mode = Arc::new(<span class="kw">crate</span>::mode::ModeSubsystem::new(
+<a href=#556 id=556 data-nosnippet>556</a>        Arc::clone(<span class="kw-2">&amp;</span>mode_controller),
+<a href=#557 id=557 data-nosnippet>557</a>        Arc::clone(<span class="kw-2">&amp;</span>cache),
+<a href=#558 id=558 data-nosnippet>558</a>    ));
+<a href=#559 id=559 data-nosnippet>559</a>    <span class="kw">let </span>nudge = Arc::new(tokio::sync::Notify::new());
+<a href=#560 id=560 data-nosnippet>560</a>    <span class="kw">let </span><span class="kw-2">mut </span>selftest_probe = <span class="kw">crate</span>::health::selftest::LocalSelftestProbe::offline(
+<a href=#561 id=561 data-nosnippet>561</a>        <span class="prelude-val">Some</span>(Arc::clone(<span class="kw-2">&amp;</span>cache)),
+<a href=#562 id=562 data-nosnippet>562</a>        data_dir.clone(),
+<a href=#563 id=563 data-nosnippet>563</a>        std::env::var(<span class="string">"PALISADE_SERVER"</span>).ok(),
+<a href=#564 id=564 data-nosnippet>564</a>    );
+<a href=#565 id=565 data-nosnippet>565</a>    selftest_probe.spool_dir = spool_dir;
+<a href=#566 id=566 data-nosnippet>566</a>    <span class="attr">#[cfg(windows)]
+<a href=#567 id=567 data-nosnippet>567</a>    </span><span class="kw">let </span>monitor = monitor_os.then(|| {
+<a href=#568 id=568 data-nosnippet>568</a>        <span class="kw">let </span>monitor = Arc::new(<span class="kw">crate</span>::telemetry::evaluating_monitor(
+<a href=#569 id=569 data-nosnippet>569</a>            events.intake(),
+<a href=#570 id=570 data-nosnippet>570</a>            Arc::clone(<span class="kw-2">&amp;</span>cache),
+<a href=#571 id=571 data-nosnippet>571</a>            Arc::clone(<span class="kw-2">&amp;</span>mode_controller),
+<a href=#572 id=572 data-nosnippet>572</a>        ));
+<a href=#573 id=573 data-nosnippet>573</a>        <span class="kw">let </span>live = Arc::clone(<span class="kw-2">&amp;</span>monitor);
+<a href=#574 id=574 data-nosnippet>574</a>        selftest_probe.etw_hook = <span class="prelude-val">Some</span>(Arc::new(<span class="kw">move </span>|| live.etw_liveness()));
+<a href=#575 id=575 data-nosnippet>575</a>        monitor
+<a href=#576 id=576 data-nosnippet>576</a>    });
+<a href=#577 id=577 data-nosnippet>577</a>    <span class="kw">let </span>health = <span class="kw">crate</span>::health::subsystem::HealthSubsystem::new(
+<a href=#578 id=578 data-nosnippet>578</a>        <span class="prelude-val">Some</span>(Arc::clone(<span class="kw-2">&amp;</span>cache)),
+<a href=#579 id=579 data-nosnippet>579</a>        Arc::new(SystemClock),
+<a href=#580 id=580 data-nosnippet>580</a>        data_dir,
+<a href=#581 id=581 data-nosnippet>581</a>        Arc::clone(<span class="kw-2">&amp;</span>nudge),
+<a href=#582 id=582 data-nosnippet>582</a>    )
+<a href=#583 id=583 data-nosnippet>583</a>    .with_selftest_probe(Arc::new(selftest_probe));
+<a href=#584 id=584 data-nosnippet>584</a>    <span class="attr">#[cfg(windows)]
+<a href=#585 id=585 data-nosnippet>585</a>    </span><span class="kw">let </span>health = {
+<a href=#586 id=586 data-nosnippet>586</a>        <span class="kw">let </span>eventlog_cfg = loaded.config.eventlog;
+<a href=#587 id=587 data-nosnippet>587</a>        <span class="kw">let </span>audit_checker: <span class="kw">crate</span>::eventlog::audit_check::AuditConfigChecker = Arc::new(<span class="kw">move </span>|| {
+<a href=#588 id=588 data-nosnippet>588</a>            <span class="kw">crate</span>::eventlog::audit_check::evaluate_audit_config(
+<a href=#589 id=589 data-nosnippet>589</a>                <span class="kw-2">&amp;</span><span class="kw">crate</span>::eventlog::audit_check::WindowsAuditPolicyReader,
+<a href=#590 id=590 data-nosnippet>590</a>                <span class="kw-2">&amp;</span><span class="kw">crate</span>::platform::windows::WindowsRegistry,
+<a href=#591 id=591 data-nosnippet>591</a>                <span class="kw-2">&amp;</span><span class="kw">crate</span>::eventlog::channel_mgmt::WindowsChannelConfigBackend,
+<a href=#592 id=592 data-nosnippet>592</a>                <span class="kw-2">&amp;</span>eventlog_cfg,
+<a href=#593 id=593 data-nosnippet>593</a>            )
+<a href=#594 id=594 data-nosnippet>594</a>        });
 <a href=#595 id=595 data-nosnippet>595</a>        health
-<a href=#596 id=596 data-nosnippet>596</a>    });
-<a href=#597 id=597 data-nosnippet>597</a>    <span class="kw">let </span><span class="kw-2">mut </span>subsystems: Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt; = <span class="macro">vec!</span>[
-<a href=#598 id=598 data-nosnippet>598</a>        config,
-<a href=#599 id=599 data-nosnippet>599</a>        clock,
-<a href=#600 id=600 data-nosnippet>600</a>        events,
-<a href=#601 id=601 data-nosnippet>601</a>        resources,
-<a href=#602 id=602 data-nosnippet>602</a>        inventory.clone(),
-<a href=#603 id=603 data-nosnippet>603</a>        policy,
-<a href=#604 id=604 data-nosnippet>604</a>        mode,
-<a href=#605 id=605 data-nosnippet>605</a>        health,
-<a href=#606 id=606 data-nosnippet>606</a>    ];
-<a href=#607 id=607 data-nosnippet>607</a>    <span class="attr">#[cfg(windows)]
-<a href=#608 id=608 data-nosnippet>608</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(monitor) = monitor {
-<a href=#609 id=609 data-nosnippet>609</a>        subsystems.push(monitor);
-<a href=#610 id=610 data-nosnippet>610</a>    }
-<a href=#611 id=611 data-nosnippet>611</a>    <span class="comment">// A configuration error disables comms while other subsystems keep running.
-<a href=#612 id=612 data-nosnippet>612</a>    </span><span class="kw">match </span>comms {
-<a href=#613 id=613 data-nosnippet>613</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(c)) =&gt; {
-<a href=#614 id=614 data-nosnippet>614</a>            <span class="kw">let </span>files = Arc::new(inventory.files());
-<a href=#615 id=615 data-nosnippet>615</a>            <span class="kw">let </span>comms = <span class="kw">crate</span>::comms::subsystem::CommsSubsystem::for_platform(c)
-<a href=#616 id=616 data-nosnippet>616</a>                .with_diagnostics_config(loaded.clone())
-<a href=#617 id=617 data-nosnippet>617</a>                .with_mode(mode_controller)
-<a href=#618 id=618 data-nosnippet>618</a>                .with_files(Arc::clone(<span class="kw-2">&amp;</span>files) <span class="kw">as </span>Arc&lt;<span class="kw">dyn </span><span class="kw">crate</span>::comms::repo::FileAccess&gt;)
-<a href=#619 id=619 data-nosnippet>619</a>                .with_inventory(files)
-<a href=#620 id=620 data-nosnippet>620</a>                .with_cache_protection(
-<a href=#621 id=621 data-nosnippet>621</a>                    loaded.config.tamper.config_read_level == <span class="number">2</span>,
-<a href=#622 id=622 data-nosnippet>622</a>                    loaded.config.policy,
-<a href=#623 id=623 data-nosnippet>623</a>                )
-<a href=#624 id=624 data-nosnippet>624</a>                .with_enrolling_cache(Arc::clone(<span class="kw-2">&amp;</span>cache))
-<a href=#625 id=625 data-nosnippet>625</a>                .with_event_uploader(live_uploader)
-<a href=#626 id=626 data-nosnippet>626</a>                .with_server_time(Arc::new(<span class="kw">move </span>|ts| {
-<a href=#627 id=627 data-nosnippet>627</a>                    diagnostics.server_time(ts, std::time::Instant::now());
-<a href=#628 id=628 data-nosnippet>628</a>                    <span class="kw">let _ </span>= server_time_tx.send(<span class="prelude-val">Some</span>(ts));
-<a href=#629 id=629 data-nosnippet>629</a>                }))
-<a href=#630 id=630 data-nosnippet>630</a>                .nudged_by(nudge);
-<a href=#631 id=631 data-nosnippet>631</a>            <span class="kw">let </span>comms = <span class="kw">match </span>guard {
-<a href=#632 id=632 data-nosnippet>632</a>                <span class="prelude-val">Some</span>(g) =&gt; comms.with_guard(g),
-<a href=#633 id=633 data-nosnippet>633</a>                <span class="prelude-val">None </span>=&gt; comms,
-<a href=#634 id=634 data-nosnippet>634</a>            };
-<a href=#635 id=635 data-nosnippet>635</a>            <span class="attr">#[cfg(windows)]
-<a href=#636 id=636 data-nosnippet>636</a>            </span><span class="kw">let </span>comms = comms.with_native(native);
-<a href=#637 id=637 data-nosnippet>637</a>            subsystems.push(Arc::new(comms));
-<a href=#638 id=638 data-nosnippet>638</a>        }
-<a href=#639 id=639 data-nosnippet>639</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>) =&gt; {}
-<a href=#640 id=640 data-nosnippet>640</a>        <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#641 id=641 data-nosnippet>641</a>            <span class="macro">tracing::error!</span>(error = %e, <span class="string">"server communication is misconfigured; it stays off"</span>)
-<a href=#642 id=642 data-nosnippet>642</a>        }
-<a href=#643 id=643 data-nosnippet>643</a>    }
-<a href=#644 id=644 data-nosnippet>644</a>    subsystems.extend(extra(<span class="kw-2">&amp;</span>cache));
-<a href=#645 id=645 data-nosnippet>645</a>    subsystems
-<a href=#646 id=646 data-nosnippet>646</a>}
-<a href=#647 id=647 data-nosnippet>647</a>
-<a href=#648 id=648 data-nosnippet>648</a><span class="doccomment">/// Starts `supervisor`, runs until `stop` resolves, then shuts down within the
-<a href=#649 id=649 data-nosnippet>649</a>/// requested budget. `on_started` runs once supervision has begun.
-<a href=#650 id=650 data-nosnippet>650</a></span><span class="kw">pub async fn </span>run_until(
-<a href=#651 id=651 data-nosnippet>651</a>    supervisor: Supervisor,
-<a href=#652 id=652 data-nosnippet>652</a>    on_started: <span class="kw">impl </span>FnOnce(),
-<a href=#653 id=653 data-nosnippet>653</a>    stop: <span class="kw">impl </span>Future&lt;Output = StopRequest&gt;,
-<a href=#654 id=654 data-nosnippet>654</a>) -&gt; (StopRequest, ShutdownReport) {
-<a href=#655 id=655 data-nosnippet>655</a>    <span class="macro">tracing::info!</span>(order = <span class="question-mark">?</span>supervisor.start_order(), <span class="string">"starting subsystems"</span>);
-<a href=#656 id=656 data-nosnippet>656</a>    <span class="kw">let </span>handle = supervisor.start();
-<a href=#657 id=657 data-nosnippet>657</a>    on_started();
-<a href=#658 id=658 data-nosnippet>658</a>    <span class="kw">let </span>request = stop.<span class="kw">await</span>;
-<a href=#659 id=659 data-nosnippet>659</a>    <span class="macro">tracing::info!</span>(reason = <span class="question-mark">?</span>request.reason, budget = <span class="question-mark">?</span>request.budget, <span class="string">"stopping"</span>);
-<a href=#660 id=660 data-nosnippet>660</a>    <span class="kw">let </span>report = handle.shutdown(request.budget).<span class="kw">await</span>;
-<a href=#661 id=661 data-nosnippet>661</a>    <span class="kw">for </span>(name, outcome) <span class="kw">in </span><span class="kw-2">&amp;</span>report.outcomes {
-<a href=#662 id=662 data-nosnippet>662</a>        <span class="macro">tracing::info!</span>(subsystem = name, <span class="question-mark">?</span>outcome, <span class="string">"subsystem stopped"</span>);
-<a href=#663 id=663 data-nosnippet>663</a>    }
-<a href=#664 id=664 data-nosnippet>664</a>    (request, report)
-<a href=#665 id=665 data-nosnippet>665</a>}
-<a href=#666 id=666 data-nosnippet>666</a>
-<a href=#667 id=667 data-nosnippet>667</a><span class="doccomment">/// Serves the controls the service control handler sends, until a stop.
-<a href=#668 id=668 data-nosnippet>668</a>///
-<a href=#669 id=669 data-nosnippet>669</a>/// [`Control::Event`]s are published to the subsystems through `events`.
-<a href=#670 id=670 data-nosnippet>670</a>/// Every change of the `guard`'s stop permission, and its value at the
-<a href=#671 id=671 data-nosnippet>671</a>/// start, is passed to `on_permission`, which re-reports the accepted
-<a href=#672 id=672 data-nosnippet>672</a>/// controls. A guard that goes away leaves the last permission in place.
-<a href=#673 id=673 data-nosnippet>673</a>/// Returns the stop request, or a [`StopReason::ChannelClosed`] stop if the
-<a href=#674 id=674 data-nosnippet>674</a>/// handler has gone away.
-<a href=#675 id=675 data-nosnippet>675</a></span><span class="kw">pub async fn </span>serve_controls(
-<a href=#676 id=676 data-nosnippet>676</a>    <span class="kw-2">mut </span>controls: mpsc::UnboundedReceiver&lt;Control&gt;,
-<a href=#677 id=677 data-nosnippet>677</a>    events: HostEvents,
-<a href=#678 id=678 data-nosnippet>678</a>    guard: <span class="kw-2">&amp;</span><span class="kw">dyn </span>TamperGuard,
-<a href=#679 id=679 data-nosnippet>679</a>    <span class="kw-2">mut </span>on_permission: <span class="kw">impl </span>FnMut(bool),
-<a href=#680 id=680 data-nosnippet>680</a>) -&gt; StopRequest {
-<a href=#681 id=681 data-nosnippet>681</a>    <span class="kw">let </span><span class="kw-2">mut </span>permission = guard.stop_permission();
-<a href=#682 id=682 data-nosnippet>682</a>    on_permission(<span class="kw-2">*</span>permission.borrow_and_update());
-<a href=#683 id=683 data-nosnippet>683</a>    <span class="kw">let </span><span class="kw-2">mut </span>guard_open = <span class="bool-val">true</span>;
-<a href=#684 id=684 data-nosnippet>684</a>    <span class="kw">loop </span>{
-<a href=#685 id=685 data-nosnippet>685</a>        <span class="macro">tokio::select!</span> {
-<a href=#686 id=686 data-nosnippet>686</a>            control = controls.recv() =&gt; <span class="kw">match </span>control {
-<a href=#687 id=687 data-nosnippet>687</a>                <span class="prelude-val">Some</span>(Control::Stop(request)) =&gt; <span class="kw">return </span>request,
-<a href=#688 id=688 data-nosnippet>688</a>                <span class="prelude-val">Some</span>(Control::Event(event)) =&gt; {
-<a href=#689 id=689 data-nosnippet>689</a>                    events.publish(event);
-<a href=#690 id=690 data-nosnippet>690</a>                }
-<a href=#691 id=691 data-nosnippet>691</a>                <span class="prelude-val">None </span>=&gt; {
-<a href=#692 id=692 data-nosnippet>692</a>                    <span class="kw">return </span>StopRequest {
-<a href=#693 id=693 data-nosnippet>693</a>                        reason: StopReason::ChannelClosed,
-<a href=#694 id=694 data-nosnippet>694</a>                        budget: STOP_BUDGET,
-<a href=#695 id=695 data-nosnippet>695</a>                    };
-<a href=#696 id=696 data-nosnippet>696</a>                }
-<a href=#697 id=697 data-nosnippet>697</a>            },
-<a href=#698 id=698 data-nosnippet>698</a>            changed = permission.changed(), <span class="kw">if </span>guard_open =&gt; {
-<a href=#699 id=699 data-nosnippet>699</a>                <span class="kw">if </span>changed.is_ok() {
-<a href=#700 id=700 data-nosnippet>700</a>                    <span class="kw">let </span>allowed = <span class="kw-2">*</span>permission.borrow_and_update();
-<a href=#701 id=701 data-nosnippet>701</a>                    <span class="macro">tracing::info!</span>(allowed, <span class="string">"service stop permission changed"</span>);
-<a href=#702 id=702 data-nosnippet>702</a>                    on_permission(allowed);
-<a href=#703 id=703 data-nosnippet>703</a>                } <span class="kw">else </span>{
-<a href=#704 id=704 data-nosnippet>704</a>                    <span class="macro">tracing::warn!</span>(<span class="string">"the tamper guard has gone away; keeping the last stop permission"</span>);
-<a href=#705 id=705 data-nosnippet>705</a>                    guard_open = <span class="bool-val">false</span>;
-<a href=#706 id=706 data-nosnippet>706</a>                }
-<a href=#707 id=707 data-nosnippet>707</a>            }
-<a href=#708 id=708 data-nosnippet>708</a>        }
-<a href=#709 id=709 data-nosnippet>709</a>    }
-<a href=#710 id=710 data-nosnippet>710</a>}
-<a href=#711 id=711 data-nosnippet>711</a>
-<a href=#712 id=712 data-nosnippet>712</a><span class="doccomment">/// Grace period for blocking-pool threads after the supervisor has stopped.
-<a href=#713 id=713 data-nosnippet>713</a></span><span class="kw">pub const </span>RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(<span class="number">1</span>);
-<a href=#714 id=714 data-nosnippet>714</a>
-<a href=#715 id=715 data-nosnippet>715</a><span class="doccomment">/// Shuts the runtime down without waiting indefinitely for blocking-pool
-<a href=#716 id=716 data-nosnippet>716</a>/// work that outlived its subsystem.
-<a href=#717 id=717 data-nosnippet>717</a></span><span class="kw">pub fn </span>finish_runtime(runtime: Runtime) {
-<a href=#718 id=718 data-nosnippet>718</a>    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
-<a href=#719 id=719 data-nosnippet>719</a>}
-<a href=#720 id=720 data-nosnippet>720</a>
-<a href=#721 id=721 data-nosnippet>721</a><span class="doccomment">/// The default supervisor for a loaded configuration, with the boot mode
-<a href=#722 id=722 data-nosnippet>722</a>/// of the running system ([`boot::current`]).
-<a href=#723 id=723 data-nosnippet>723</a></span><span class="kw">pub fn </span>supervisor(loaded: <span class="kw-2">&amp;</span>LoadedConfig) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
-<a href=#724 id=724 data-nosnippet>724</a>    supervisor_for(loaded, boot::current())
-<a href=#725 id=725 data-nosnippet>725</a>}
-<a href=#726 id=726 data-nosnippet>726</a>
-<a href=#727 id=727 data-nosnippet>727</a><span class="doccomment">/// The default supervisor for a loaded configuration and a boot mode. In a
-<a href=#728 id=728 data-nosnippet>728</a>/// safe-mode boot the agent reports [`AgentState::SafeMode`](crate::lifecycle::AgentState::SafeMode),
-<a href=#729 id=729 data-nosnippet>729</a>/// and enforcement applies the configured
-<a href=#730 id=730 data-nosnippet>730</a>/// [`SafeModeBehaviour`](crate::config::SafeModeBehaviour).
-<a href=#731 id=731 data-nosnippet>731</a></span><span class="kw">pub fn </span>supervisor_for(
-<a href=#732 id=732 data-nosnippet>732</a>    loaded: <span class="kw-2">&amp;</span>LoadedConfig,
-<a href=#733 id=733 data-nosnippet>733</a>    boot_mode: BootMode,
-<a href=#734 id=734 data-nosnippet>734</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
-<a href=#735 id=735 data-nosnippet>735</a>    supervisor_with(builtin_subsystems(loaded), loaded, boot_mode)
-<a href=#736 id=736 data-nosnippet>736</a>}
-<a href=#737 id=737 data-nosnippet>737</a>
-<a href=#738 id=738 data-nosnippet>738</a><span class="kw">fn </span>supervisor_with(
-<a href=#739 id=739 data-nosnippet>739</a>    subsystems: Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt;,
-<a href=#740 id=740 data-nosnippet>740</a>    loaded: <span class="kw-2">&amp;</span>LoadedConfig,
-<a href=#741 id=741 data-nosnippet>741</a>    boot_mode: BootMode,
-<a href=#742 id=742 data-nosnippet>742</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
-<a href=#743 id=743 data-nosnippet>743</a>    <span class="kw">if </span>boot_mode.is_safe() {
-<a href=#744 id=744 data-nosnippet>744</a>        <span class="macro">tracing::warn!</span>(
-<a href=#745 id=745 data-nosnippet>745</a>            <span class="question-mark">?</span>boot_mode,
-<a href=#746 id=746 data-nosnippet>746</a>            behaviour = <span class="question-mark">?</span>loaded.config.safe_mode_behaviour,
-<a href=#747 id=747 data-nosnippet>747</a>            <span class="string">"Windows was started in safe mode"
-<a href=#748 id=748 data-nosnippet>748</a>        </span>);
-<a href=#749 id=749 data-nosnippet>749</a>    }
-<a href=#750 id=750 data-nosnippet>750</a>    <span class="prelude-val">Ok</span>(Supervisor::new(subsystems, RestartPolicy::default())<span class="question-mark">?</span>.safe_mode(boot_mode.is_safe()))
-<a href=#751 id=751 data-nosnippet>751</a>}
-<a href=#752 id=752 data-nosnippet>752</a>
-<a href=#753 id=753 data-nosnippet>753</a><span class="doccomment">/// The supervisor the console and service runs use: [`supervisor`]'s
-<a href=#754 id=754 data-nosnippet>754</a>/// subsystems plus the ones that read the OS, such as the process monitor
-<a href=#755 id=755 data-nosnippet>755</a>/// (#59). Kept apart from [`supervisor`] so tests never start the
-<a href=#756 id=756 data-nosnippet>756</a>/// machine-wide trace session.
-<a href=#757 id=757 data-nosnippet>757</a></span><span class="kw">pub fn </span>agent_supervisor(loaded: <span class="kw-2">&amp;</span>LoadedConfig) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
-<a href=#758 id=758 data-nosnippet>758</a>    agent_supervisor_with(loaded, Vec::new())
-<a href=#759 id=759 data-nosnippet>759</a>}
-<a href=#760 id=760 data-nosnippet>760</a>
-<a href=#761 id=761 data-nosnippet>761</a><span class="doccomment">/// [`agent_supervisor`] plus `extra` subsystems the caller built, such as
-<a href=#762 id=762 data-nosnippet>762</a>/// the service's tamper guard (#220).
-<a href=#763 id=763 data-nosnippet>763</a></span><span class="kw">pub fn </span>agent_supervisor_with(
-<a href=#764 id=764 data-nosnippet>764</a>    loaded: <span class="kw-2">&amp;</span>LoadedConfig,
-<a href=#765 id=765 data-nosnippet>765</a>    extra: Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt;,
-<a href=#766 id=766 data-nosnippet>766</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
-<a href=#767 id=767 data-nosnippet>767</a>    agent_supervisor_with_guard(loaded, extra, <span class="prelude-val">None</span>)
-<a href=#768 id=768 data-nosnippet>768</a>}
-<a href=#769 id=769 data-nosnippet>769</a>
-<a href=#770 id=770 data-nosnippet>770</a><span class="doccomment">/// [`agent_supervisor_with`], also wiring the concrete break-glass tamper
-<a href=#771 id=771 data-nosnippet>771</a>/// [`crate::tamper::Guard`] into [`crate::comms::subsystem::CommsSubsystem`]
-<a href=#772 id=772 data-nosnippet>772</a>/// so check-ins anchor trusted time, propagate unlock revocations, apply remote
-<a href=#773 id=773 data-nosnippet>773</a>/// CLI lockout resets, and verify signed release commands (#222).
-<a href=#774 id=774 data-nosnippet>774</a></span><span class="kw">pub fn </span>agent_supervisor_with_guard(
-<a href=#775 id=775 data-nosnippet>775</a>    loaded: <span class="kw-2">&amp;</span>LoadedConfig,
-<a href=#776 id=776 data-nosnippet>776</a>    extra: Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt;,
-<a href=#777 id=777 data-nosnippet>777</a>    guard: <span class="prelude-ty">Option</span>&lt;Arc&lt;<span class="kw">crate</span>::tamper::Guard&gt;&gt;,
-<a href=#778 id=778 data-nosnippet>778</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
-<a href=#779 id=779 data-nosnippet>779</a>    agent_supervisor_with_cache(loaded, guard, |<span class="kw">_</span>| extra)
-<a href=#780 id=780 data-nosnippet>780</a>}
-<a href=#781 id=781 data-nosnippet>781</a>
-<a href=#782 id=782 data-nosnippet>782</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>agent_supervisor_with_cache(
-<a href=#783 id=783 data-nosnippet>783</a>    loaded: <span class="kw-2">&amp;</span>LoadedConfig,
+<a href=#596 id=596 data-nosnippet>596</a>            .with_native(native.clone())
+<a href=#597 id=597 data-nosnippet>597</a>            .with_audit_check(audit_checker)
+<a href=#598 id=598 data-nosnippet>598</a>    };
+<a href=#599 id=599 data-nosnippet>599</a>    <span class="kw">let </span>health = Arc::new(<span class="kw">if </span>monitor_os {
+<a href=#600 id=600 data-nosnippet>600</a>        health.watch_update_journal()
+<a href=#601 id=601 data-nosnippet>601</a>    } <span class="kw">else </span>{
+<a href=#602 id=602 data-nosnippet>602</a>        health
+<a href=#603 id=603 data-nosnippet>603</a>    });
+<a href=#604 id=604 data-nosnippet>604</a>    <span class="kw">let </span><span class="kw-2">mut </span>subsystems: Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt; = <span class="macro">vec!</span>[
+<a href=#605 id=605 data-nosnippet>605</a>        config,
+<a href=#606 id=606 data-nosnippet>606</a>        clock,
+<a href=#607 id=607 data-nosnippet>607</a>        events,
+<a href=#608 id=608 data-nosnippet>608</a>        resources,
+<a href=#609 id=609 data-nosnippet>609</a>        inventory.clone(),
+<a href=#610 id=610 data-nosnippet>610</a>        policy,
+<a href=#611 id=611 data-nosnippet>611</a>        mode,
+<a href=#612 id=612 data-nosnippet>612</a>        health,
+<a href=#613 id=613 data-nosnippet>613</a>    ];
+<a href=#614 id=614 data-nosnippet>614</a>    <span class="attr">#[cfg(windows)]
+<a href=#615 id=615 data-nosnippet>615</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(monitor) = monitor {
+<a href=#616 id=616 data-nosnippet>616</a>        subsystems.push(monitor);
+<a href=#617 id=617 data-nosnippet>617</a>    }
+<a href=#618 id=618 data-nosnippet>618</a>    <span class="comment">// A configuration error disables comms while other subsystems keep running.
+<a href=#619 id=619 data-nosnippet>619</a>    </span><span class="kw">match </span>comms {
+<a href=#620 id=620 data-nosnippet>620</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(c)) =&gt; {
+<a href=#621 id=621 data-nosnippet>621</a>            <span class="kw">let </span>files = Arc::new(inventory.files());
+<a href=#622 id=622 data-nosnippet>622</a>            <span class="kw">let </span>comms = <span class="kw">crate</span>::comms::subsystem::CommsSubsystem::for_platform(c)
+<a href=#623 id=623 data-nosnippet>623</a>                .with_diagnostics_config(loaded.clone())
+<a href=#624 id=624 data-nosnippet>624</a>                .with_mode(mode_controller)
+<a href=#625 id=625 data-nosnippet>625</a>                .with_files(Arc::clone(<span class="kw-2">&amp;</span>files) <span class="kw">as </span>Arc&lt;<span class="kw">dyn </span><span class="kw">crate</span>::comms::repo::FileAccess&gt;)
+<a href=#626 id=626 data-nosnippet>626</a>                .with_inventory(files)
+<a href=#627 id=627 data-nosnippet>627</a>                .with_cache_protection(
+<a href=#628 id=628 data-nosnippet>628</a>                    loaded.config.tamper.config_read_level == <span class="number">2</span>,
+<a href=#629 id=629 data-nosnippet>629</a>                    loaded.config.policy,
+<a href=#630 id=630 data-nosnippet>630</a>                )
+<a href=#631 id=631 data-nosnippet>631</a>                .with_enrolling_cache(Arc::clone(<span class="kw-2">&amp;</span>cache))
+<a href=#632 id=632 data-nosnippet>632</a>                .with_event_uploader(live_uploader)
+<a href=#633 id=633 data-nosnippet>633</a>                .with_server_time(Arc::new(<span class="kw">move </span>|ts| {
+<a href=#634 id=634 data-nosnippet>634</a>                    diagnostics.server_time(ts, std::time::Instant::now());
+<a href=#635 id=635 data-nosnippet>635</a>                    <span class="kw">let _ </span>= server_time_tx.send(<span class="prelude-val">Some</span>(ts));
+<a href=#636 id=636 data-nosnippet>636</a>                }))
+<a href=#637 id=637 data-nosnippet>637</a>                .nudged_by(nudge);
+<a href=#638 id=638 data-nosnippet>638</a>            <span class="kw">let </span>comms = <span class="kw">match </span>guard {
+<a href=#639 id=639 data-nosnippet>639</a>                <span class="prelude-val">Some</span>(g) =&gt; comms.with_guard(g),
+<a href=#640 id=640 data-nosnippet>640</a>                <span class="prelude-val">None </span>=&gt; comms,
+<a href=#641 id=641 data-nosnippet>641</a>            };
+<a href=#642 id=642 data-nosnippet>642</a>            <span class="attr">#[cfg(windows)]
+<a href=#643 id=643 data-nosnippet>643</a>            </span><span class="kw">let </span>comms = comms.with_native(native);
+<a href=#644 id=644 data-nosnippet>644</a>            subsystems.push(Arc::new(comms));
+<a href=#645 id=645 data-nosnippet>645</a>        }
+<a href=#646 id=646 data-nosnippet>646</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>) =&gt; {}
+<a href=#647 id=647 data-nosnippet>647</a>        <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#648 id=648 data-nosnippet>648</a>            <span class="macro">tracing::error!</span>(error = %e, <span class="string">"server communication is misconfigured; it stays off"</span>)
+<a href=#649 id=649 data-nosnippet>649</a>        }
+<a href=#650 id=650 data-nosnippet>650</a>    }
+<a href=#651 id=651 data-nosnippet>651</a>    subsystems.extend(extra(<span class="kw-2">&amp;</span>cache, extra_config_rx));
+<a href=#652 id=652 data-nosnippet>652</a>    subsystems
+<a href=#653 id=653 data-nosnippet>653</a>}
+<a href=#654 id=654 data-nosnippet>654</a>
+<a href=#655 id=655 data-nosnippet>655</a><span class="doccomment">/// Starts `supervisor`, runs until `stop` resolves, then shuts down within the
+<a href=#656 id=656 data-nosnippet>656</a>/// requested budget. `on_started` runs once supervision has begun.
+<a href=#657 id=657 data-nosnippet>657</a></span><span class="kw">pub async fn </span>run_until(
+<a href=#658 id=658 data-nosnippet>658</a>    supervisor: Supervisor,
+<a href=#659 id=659 data-nosnippet>659</a>    on_started: <span class="kw">impl </span>FnOnce(),
+<a href=#660 id=660 data-nosnippet>660</a>    stop: <span class="kw">impl </span>Future&lt;Output = StopRequest&gt;,
+<a href=#661 id=661 data-nosnippet>661</a>) -&gt; (StopRequest, ShutdownReport) {
+<a href=#662 id=662 data-nosnippet>662</a>    <span class="macro">tracing::info!</span>(order = <span class="question-mark">?</span>supervisor.start_order(), <span class="string">"starting subsystems"</span>);
+<a href=#663 id=663 data-nosnippet>663</a>    <span class="kw">let </span>handle = supervisor.start();
+<a href=#664 id=664 data-nosnippet>664</a>    on_started();
+<a href=#665 id=665 data-nosnippet>665</a>    <span class="kw">let </span>request = stop.<span class="kw">await</span>;
+<a href=#666 id=666 data-nosnippet>666</a>    <span class="macro">tracing::info!</span>(reason = <span class="question-mark">?</span>request.reason, budget = <span class="question-mark">?</span>request.budget, <span class="string">"stopping"</span>);
+<a href=#667 id=667 data-nosnippet>667</a>    <span class="kw">let </span>report = handle.shutdown(request.budget).<span class="kw">await</span>;
+<a href=#668 id=668 data-nosnippet>668</a>    <span class="kw">for </span>(name, outcome) <span class="kw">in </span><span class="kw-2">&amp;</span>report.outcomes {
+<a href=#669 id=669 data-nosnippet>669</a>        <span class="macro">tracing::info!</span>(subsystem = name, <span class="question-mark">?</span>outcome, <span class="string">"subsystem stopped"</span>);
+<a href=#670 id=670 data-nosnippet>670</a>    }
+<a href=#671 id=671 data-nosnippet>671</a>    (request, report)
+<a href=#672 id=672 data-nosnippet>672</a>}
+<a href=#673 id=673 data-nosnippet>673</a>
+<a href=#674 id=674 data-nosnippet>674</a><span class="doccomment">/// Serves the controls the service control handler sends, until a stop.
+<a href=#675 id=675 data-nosnippet>675</a>///
+<a href=#676 id=676 data-nosnippet>676</a>/// [`Control::Event`]s are published to the subsystems through `events`.
+<a href=#677 id=677 data-nosnippet>677</a>/// Every change of the `guard`'s stop permission, and its value at the
+<a href=#678 id=678 data-nosnippet>678</a>/// start, is passed to `on_permission`, which re-reports the accepted
+<a href=#679 id=679 data-nosnippet>679</a>/// controls. A guard that goes away leaves the last permission in place.
+<a href=#680 id=680 data-nosnippet>680</a>/// Returns the stop request, or a [`StopReason::ChannelClosed`] stop if the
+<a href=#681 id=681 data-nosnippet>681</a>/// handler has gone away.
+<a href=#682 id=682 data-nosnippet>682</a></span><span class="kw">pub async fn </span>serve_controls(
+<a href=#683 id=683 data-nosnippet>683</a>    <span class="kw-2">mut </span>controls: mpsc::UnboundedReceiver&lt;Control&gt;,
+<a href=#684 id=684 data-nosnippet>684</a>    events: HostEvents,
+<a href=#685 id=685 data-nosnippet>685</a>    guard: <span class="kw-2">&amp;</span><span class="kw">dyn </span>TamperGuard,
+<a href=#686 id=686 data-nosnippet>686</a>    <span class="kw-2">mut </span>on_permission: <span class="kw">impl </span>FnMut(bool),
+<a href=#687 id=687 data-nosnippet>687</a>) -&gt; StopRequest {
+<a href=#688 id=688 data-nosnippet>688</a>    <span class="kw">let </span><span class="kw-2">mut </span>permission = guard.stop_permission();
+<a href=#689 id=689 data-nosnippet>689</a>    on_permission(<span class="kw-2">*</span>permission.borrow_and_update());
+<a href=#690 id=690 data-nosnippet>690</a>    <span class="kw">let </span><span class="kw-2">mut </span>guard_open = <span class="bool-val">true</span>;
+<a href=#691 id=691 data-nosnippet>691</a>    <span class="kw">loop </span>{
+<a href=#692 id=692 data-nosnippet>692</a>        <span class="macro">tokio::select!</span> {
+<a href=#693 id=693 data-nosnippet>693</a>            control = controls.recv() =&gt; <span class="kw">match </span>control {
+<a href=#694 id=694 data-nosnippet>694</a>                <span class="prelude-val">Some</span>(Control::Stop(request)) =&gt; <span class="kw">return </span>request,
+<a href=#695 id=695 data-nosnippet>695</a>                <span class="prelude-val">Some</span>(Control::Event(event)) =&gt; {
+<a href=#696 id=696 data-nosnippet>696</a>                    events.publish(event);
+<a href=#697 id=697 data-nosnippet>697</a>                }
+<a href=#698 id=698 data-nosnippet>698</a>                <span class="prelude-val">None </span>=&gt; {
+<a href=#699 id=699 data-nosnippet>699</a>                    <span class="kw">return </span>StopRequest {
+<a href=#700 id=700 data-nosnippet>700</a>                        reason: StopReason::ChannelClosed,
+<a href=#701 id=701 data-nosnippet>701</a>                        budget: STOP_BUDGET,
+<a href=#702 id=702 data-nosnippet>702</a>                    };
+<a href=#703 id=703 data-nosnippet>703</a>                }
+<a href=#704 id=704 data-nosnippet>704</a>            },
+<a href=#705 id=705 data-nosnippet>705</a>            changed = permission.changed(), <span class="kw">if </span>guard_open =&gt; {
+<a href=#706 id=706 data-nosnippet>706</a>                <span class="kw">if </span>changed.is_ok() {
+<a href=#707 id=707 data-nosnippet>707</a>                    <span class="kw">let </span>allowed = <span class="kw-2">*</span>permission.borrow_and_update();
+<a href=#708 id=708 data-nosnippet>708</a>                    <span class="macro">tracing::info!</span>(allowed, <span class="string">"service stop permission changed"</span>);
+<a href=#709 id=709 data-nosnippet>709</a>                    on_permission(allowed);
+<a href=#710 id=710 data-nosnippet>710</a>                } <span class="kw">else </span>{
+<a href=#711 id=711 data-nosnippet>711</a>                    <span class="macro">tracing::warn!</span>(<span class="string">"the tamper guard has gone away; keeping the last stop permission"</span>);
+<a href=#712 id=712 data-nosnippet>712</a>                    guard_open = <span class="bool-val">false</span>;
+<a href=#713 id=713 data-nosnippet>713</a>                }
+<a href=#714 id=714 data-nosnippet>714</a>            }
+<a href=#715 id=715 data-nosnippet>715</a>        }
+<a href=#716 id=716 data-nosnippet>716</a>    }
+<a href=#717 id=717 data-nosnippet>717</a>}
+<a href=#718 id=718 data-nosnippet>718</a>
+<a href=#719 id=719 data-nosnippet>719</a><span class="doccomment">/// Grace period for blocking-pool threads after the supervisor has stopped.
+<a href=#720 id=720 data-nosnippet>720</a></span><span class="kw">pub const </span>RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(<span class="number">1</span>);
+<a href=#721 id=721 data-nosnippet>721</a>
+<a href=#722 id=722 data-nosnippet>722</a><span class="doccomment">/// Shuts the runtime down without waiting indefinitely for blocking-pool
+<a href=#723 id=723 data-nosnippet>723</a>/// work that outlived its subsystem.
+<a href=#724 id=724 data-nosnippet>724</a></span><span class="kw">pub fn </span>finish_runtime(runtime: Runtime) {
+<a href=#725 id=725 data-nosnippet>725</a>    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
+<a href=#726 id=726 data-nosnippet>726</a>}
+<a href=#727 id=727 data-nosnippet>727</a>
+<a href=#728 id=728 data-nosnippet>728</a><span class="doccomment">/// The default supervisor for a loaded configuration, with the boot mode
+<a href=#729 id=729 data-nosnippet>729</a>/// of the running system ([`boot::current`]).
+<a href=#730 id=730 data-nosnippet>730</a></span><span class="kw">pub fn </span>supervisor(loaded: <span class="kw-2">&amp;</span>LoadedConfig) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
+<a href=#731 id=731 data-nosnippet>731</a>    supervisor_for(loaded, boot::current())
+<a href=#732 id=732 data-nosnippet>732</a>}
+<a href=#733 id=733 data-nosnippet>733</a>
+<a href=#734 id=734 data-nosnippet>734</a><span class="doccomment">/// The default supervisor for a loaded configuration and a boot mode. In a
+<a href=#735 id=735 data-nosnippet>735</a>/// safe-mode boot the agent reports [`AgentState::SafeMode`](crate::lifecycle::AgentState::SafeMode),
+<a href=#736 id=736 data-nosnippet>736</a>/// and enforcement applies the configured
+<a href=#737 id=737 data-nosnippet>737</a>/// [`SafeModeBehaviour`](crate::config::SafeModeBehaviour).
+<a href=#738 id=738 data-nosnippet>738</a></span><span class="kw">pub fn </span>supervisor_for(
+<a href=#739 id=739 data-nosnippet>739</a>    loaded: <span class="kw-2">&amp;</span>LoadedConfig,
+<a href=#740 id=740 data-nosnippet>740</a>    boot_mode: BootMode,
+<a href=#741 id=741 data-nosnippet>741</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
+<a href=#742 id=742 data-nosnippet>742</a>    supervisor_with(builtin_subsystems(loaded), loaded, boot_mode)
+<a href=#743 id=743 data-nosnippet>743</a>}
+<a href=#744 id=744 data-nosnippet>744</a>
+<a href=#745 id=745 data-nosnippet>745</a><span class="kw">fn </span>supervisor_with(
+<a href=#746 id=746 data-nosnippet>746</a>    subsystems: Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt;,
+<a href=#747 id=747 data-nosnippet>747</a>    loaded: <span class="kw-2">&amp;</span>LoadedConfig,
+<a href=#748 id=748 data-nosnippet>748</a>    boot_mode: BootMode,
+<a href=#749 id=749 data-nosnippet>749</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
+<a href=#750 id=750 data-nosnippet>750</a>    <span class="kw">if </span>boot_mode.is_safe() {
+<a href=#751 id=751 data-nosnippet>751</a>        <span class="macro">tracing::warn!</span>(
+<a href=#752 id=752 data-nosnippet>752</a>            <span class="question-mark">?</span>boot_mode,
+<a href=#753 id=753 data-nosnippet>753</a>            behaviour = <span class="question-mark">?</span>loaded.config.safe_mode_behaviour,
+<a href=#754 id=754 data-nosnippet>754</a>            <span class="string">"Windows was started in safe mode"
+<a href=#755 id=755 data-nosnippet>755</a>        </span>);
+<a href=#756 id=756 data-nosnippet>756</a>    }
+<a href=#757 id=757 data-nosnippet>757</a>    <span class="prelude-val">Ok</span>(Supervisor::new(subsystems, RestartPolicy::default())<span class="question-mark">?</span>.safe_mode(boot_mode.is_safe()))
+<a href=#758 id=758 data-nosnippet>758</a>}
+<a href=#759 id=759 data-nosnippet>759</a>
+<a href=#760 id=760 data-nosnippet>760</a><span class="doccomment">/// The supervisor the console and service runs use: [`supervisor`]'s
+<a href=#761 id=761 data-nosnippet>761</a>/// subsystems plus the ones that read the OS, such as the process monitor
+<a href=#762 id=762 data-nosnippet>762</a>/// (#59). Kept apart from [`supervisor`] so tests never start the
+<a href=#763 id=763 data-nosnippet>763</a>/// machine-wide trace session.
+<a href=#764 id=764 data-nosnippet>764</a></span><span class="kw">pub fn </span>agent_supervisor(loaded: <span class="kw-2">&amp;</span>LoadedConfig) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
+<a href=#765 id=765 data-nosnippet>765</a>    agent_supervisor_with(loaded, Vec::new())
+<a href=#766 id=766 data-nosnippet>766</a>}
+<a href=#767 id=767 data-nosnippet>767</a>
+<a href=#768 id=768 data-nosnippet>768</a><span class="doccomment">/// [`agent_supervisor`] plus `extra` subsystems the caller built, such as
+<a href=#769 id=769 data-nosnippet>769</a>/// the service's tamper guard (#220).
+<a href=#770 id=770 data-nosnippet>770</a></span><span class="kw">pub fn </span>agent_supervisor_with(
+<a href=#771 id=771 data-nosnippet>771</a>    loaded: <span class="kw-2">&amp;</span>LoadedConfig,
+<a href=#772 id=772 data-nosnippet>772</a>    extra: Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt;,
+<a href=#773 id=773 data-nosnippet>773</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
+<a href=#774 id=774 data-nosnippet>774</a>    agent_supervisor_with_guard(loaded, extra, <span class="prelude-val">None</span>)
+<a href=#775 id=775 data-nosnippet>775</a>}
+<a href=#776 id=776 data-nosnippet>776</a>
+<a href=#777 id=777 data-nosnippet>777</a><span class="doccomment">/// [`agent_supervisor_with`], also wiring the concrete break-glass tamper
+<a href=#778 id=778 data-nosnippet>778</a>/// [`crate::tamper::Guard`] into [`crate::comms::subsystem::CommsSubsystem`]
+<a href=#779 id=779 data-nosnippet>779</a>/// so check-ins anchor trusted time, propagate unlock revocations, apply remote
+<a href=#780 id=780 data-nosnippet>780</a>/// CLI lockout resets, and verify signed release commands (#222).
+<a href=#781 id=781 data-nosnippet>781</a></span><span class="kw">pub fn </span>agent_supervisor_with_guard(
+<a href=#782 id=782 data-nosnippet>782</a>    loaded: <span class="kw-2">&amp;</span>LoadedConfig,
+<a href=#783 id=783 data-nosnippet>783</a>    extra: Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt;,
 <a href=#784 id=784 data-nosnippet>784</a>    guard: <span class="prelude-ty">Option</span>&lt;Arc&lt;<span class="kw">crate</span>::tamper::Guard&gt;&gt;,
-<a href=#785 id=785 data-nosnippet>785</a>    extra: <span class="kw">impl </span>FnOnce(<span class="kw-2">&amp;</span>Arc&lt;<span class="kw">crate</span>::policy_cache::PolicyCache&gt;) -&gt; Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt;,
-<a href=#786 id=786 data-nosnippet>786</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
-<a href=#787 id=787 data-nosnippet>787</a>    <span class="kw">let </span>spool_dir = <span class="kw">crate</span>::pipeline::subsystem::spool_dir().unwrap_or_else(|e| {
-<a href=#788 id=788 data-nosnippet>788</a>        <span class="macro">tracing::error!</span>(error = %e, <span class="string">"no spool directory; events are kept in memory"</span>);
-<a href=#789 id=789 data-nosnippet>789</a>        <span class="prelude-val">None
-<a href=#790 id=790 data-nosnippet>790</a>    </span>});
-<a href=#791 id=791 data-nosnippet>791</a>    <span class="kw">let </span>subsystems = with_events(
-<a href=#792 id=792 data-nosnippet>792</a>        loaded,
-<a href=#793 id=793 data-nosnippet>793</a>        spool_dir,
-<a href=#794 id=794 data-nosnippet>794</a>        InventorySubsystem::for_platform(),
-<a href=#795 id=795 data-nosnippet>795</a>        <span class="bool-val">true</span>,
-<a href=#796 id=796 data-nosnippet>796</a>        guard,
-<a href=#797 id=797 data-nosnippet>797</a>        extra,
-<a href=#798 id=798 data-nosnippet>798</a>    );
-<a href=#799 id=799 data-nosnippet>799</a>    supervisor_with(subsystems, loaded, boot::current())
-<a href=#800 id=800 data-nosnippet>800</a>}
-<a href=#801 id=801 data-nosnippet>801</a>
-<a href=#802 id=802 data-nosnippet>802</a><span class="doccomment">/// Console stop signals: Ctrl-C everywhere, and `SIGTERM` on Unix.
-<a href=#803 id=803 data-nosnippet>803</a>///
-<a href=#804 id=804 data-nosnippet>804</a>/// The OS handlers are installed by [`ConsoleSignals::register`], not when
-<a href=#805 id=805 data-nosnippet>805</a>/// [`ConsoleSignals::recv`] is first polled. Register before starting the
-<a href=#806 id=806 data-nosnippet>806</a>/// supervisor, so a signal sent as soon as the agent reports `Running` is
-<a href=#807 id=807 data-nosnippet>807</a>/// already caught rather than killing the process.
-<a href=#808 id=808 data-nosnippet>808</a></span><span class="attr">#[derive(Debug)]
-<a href=#809 id=809 data-nosnippet>809</a></span><span class="kw">pub struct </span>ConsoleSignals {
-<a href=#810 id=810 data-nosnippet>810</a>    <span class="attr">#[cfg(unix)]
-<a href=#811 id=811 data-nosnippet>811</a>    </span>interrupt: tokio::signal::unix::Signal,
-<a href=#812 id=812 data-nosnippet>812</a>    <span class="attr">#[cfg(unix)]
-<a href=#813 id=813 data-nosnippet>813</a>    </span>terminate: tokio::signal::unix::Signal,
-<a href=#814 id=814 data-nosnippet>814</a>    <span class="attr">#[cfg(windows)]
-<a href=#815 id=815 data-nosnippet>815</a>    </span>ctrl_c: tokio::signal::windows::CtrlC,
-<a href=#816 id=816 data-nosnippet>816</a>}
-<a href=#817 id=817 data-nosnippet>817</a>
-<a href=#818 id=818 data-nosnippet>818</a><span class="kw">impl </span>ConsoleSignals {
-<a href=#819 id=819 data-nosnippet>819</a>    <span class="doccomment">/// Installs the handlers. Must be called inside a tokio runtime.
-<a href=#820 id=820 data-nosnippet>820</a>    </span><span class="kw">pub fn </span>register() -&gt; io::Result&lt;<span class="self">Self</span>&gt; {
-<a href=#821 id=821 data-nosnippet>821</a>        <span class="attr">#[cfg(unix)]
-<a href=#822 id=822 data-nosnippet>822</a>        </span>{
-<a href=#823 id=823 data-nosnippet>823</a>            <span class="kw">use </span>tokio::signal::unix::{SignalKind, signal};
-<a href=#824 id=824 data-nosnippet>824</a>            <span class="prelude-val">Ok</span>(<span class="self">Self </span>{
-<a href=#825 id=825 data-nosnippet>825</a>                interrupt: signal(SignalKind::interrupt())<span class="question-mark">?</span>,
-<a href=#826 id=826 data-nosnippet>826</a>                terminate: signal(SignalKind::terminate())<span class="question-mark">?</span>,
-<a href=#827 id=827 data-nosnippet>827</a>            })
-<a href=#828 id=828 data-nosnippet>828</a>        }
-<a href=#829 id=829 data-nosnippet>829</a>        <span class="attr">#[cfg(windows)]
-<a href=#830 id=830 data-nosnippet>830</a>        </span>{
-<a href=#831 id=831 data-nosnippet>831</a>            <span class="prelude-val">Ok</span>(<span class="self">Self </span>{
-<a href=#832 id=832 data-nosnippet>832</a>                ctrl_c: tokio::signal::windows::ctrl_c()<span class="question-mark">?</span>,
-<a href=#833 id=833 data-nosnippet>833</a>            })
-<a href=#834 id=834 data-nosnippet>834</a>        }
-<a href=#835 id=835 data-nosnippet>835</a>    }
-<a href=#836 id=836 data-nosnippet>836</a>
-<a href=#837 id=837 data-nosnippet>837</a>    <span class="doccomment">/// Resolves on the first signal.
-<a href=#838 id=838 data-nosnippet>838</a>    </span><span class="kw">pub async fn </span>recv(<span class="kw-2">mut </span><span class="self">self</span>) -&gt; StopRequest {
-<a href=#839 id=839 data-nosnippet>839</a>        <span class="attr">#[cfg(unix)]
-<a href=#840 id=840 data-nosnippet>840</a>        </span><span class="macro">tokio::select!</span> {
-<a href=#841 id=841 data-nosnippet>841</a>            <span class="kw">_ </span>= <span class="self">self</span>.interrupt.recv() =&gt; {}
-<a href=#842 id=842 data-nosnippet>842</a>            <span class="kw">_ </span>= <span class="self">self</span>.terminate.recv() =&gt; {}
-<a href=#843 id=843 data-nosnippet>843</a>        }
-<a href=#844 id=844 data-nosnippet>844</a>        <span class="attr">#[cfg(windows)]
-<a href=#845 id=845 data-nosnippet>845</a>        </span><span class="self">self</span>.ctrl_c.recv().<span class="kw">await</span>;
-<a href=#846 id=846 data-nosnippet>846</a>        StopRequest::REQUESTED
-<a href=#847 id=847 data-nosnippet>847</a>    }
-<a href=#848 id=848 data-nosnippet>848</a>}
-<a href=#849 id=849 data-nosnippet>849</a>
-<a href=#850 id=850 data-nosnippet>850</a><span class="doccomment">/// Applies MSI install-time settings (`SKIP_ENROLL`, `LOGLEVEL`,
-<a href=#851 id=851 data-nosnippet>851</a>/// `TELEMETRYLEVEL`) when no install-time `agent.toml` file overrides them.
-<a href=#852 id=852 data-nosnippet>852</a></span><span class="kw">pub fn </span>apply_install_settings(
-<a href=#853 id=853 data-nosnippet>853</a>    loaded: <span class="kw-2">&amp;mut </span>LoadedConfig,
-<a href=#854 id=854 data-nosnippet>854</a>    settings: <span class="kw-2">&amp;</span><span class="kw">crate</span>::bootstrap::InstallSettings,
-<a href=#855 id=855 data-nosnippet>855</a>) {
-<a href=#856 id=856 data-nosnippet>856</a>    <span class="kw">if </span>loaded.source.is_some() {
-<a href=#857 id=857 data-nosnippet>857</a>        <span class="kw">return</span>;
-<a href=#858 id=858 data-nosnippet>858</a>    }
-<a href=#859 id=859 data-nosnippet>859</a>    <span class="kw">if </span>settings.skip_enroll {
-<a href=#860 id=860 data-nosnippet>860</a>        loaded.config.offline = <span class="bool-val">true</span>;
-<a href=#861 id=861 data-nosnippet>861</a>    }
-<a href=#862 id=862 data-nosnippet>862</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(level) = settings.log_level {
-<a href=#863 id=863 data-nosnippet>863</a>        loaded.config.log_level = level;
-<a href=#864 id=864 data-nosnippet>864</a>    }
-<a href=#865 id=865 data-nosnippet>865</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(telemetry) = settings.telemetry_level {
-<a href=#866 id=866 data-nosnippet>866</a>        loaded.config.telemetry_level = telemetry;
-<a href=#867 id=867 data-nosnippet>867</a>    }
-<a href=#868 id=868 data-nosnippet>868</a>}
-<a href=#869 id=869 data-nosnippet>869</a>
-<a href=#870 id=870 data-nosnippet>870</a><span class="doccomment">/// Loads configuration and starts logging. Errors are printed to standard
-<a href=#871 id=871 data-nosnippet>871</a>/// error, since logging may not be set up yet.
-<a href=#872 id=872 data-nosnippet>872</a></span><span class="kw">pub fn </span>prepare(args: <span class="kw-2">&amp;</span>Args) -&gt; <span class="prelude-ty">Result</span>&lt;LoadedConfig, ExitCode&gt; {
-<a href=#873 id=873 data-nosnippet>873</a>    <span class="kw">match </span>config::load(args.config.as_deref()) {
-<a href=#874 id=874 data-nosnippet>874</a>        <span class="prelude-val">Ok</span>(loaded) =&gt; {
-<a href=#875 id=875 data-nosnippet>875</a>            <span class="attr">#[cfg(windows)]
-<a href=#876 id=876 data-nosnippet>876</a>            </span><span class="kw">let </span>loaded = {
-<a href=#877 id=877 data-nosnippet>877</a>                <span class="kw">let </span><span class="kw-2">mut </span>loaded = loaded;
-<a href=#878 id=878 data-nosnippet>878</a>                <span class="kw">if </span>loaded.source.is_none()
-<a href=#879 id=879 data-nosnippet>879</a>                    &amp;&amp; <span class="kw">let </span><span class="prelude-val">Ok</span>((settings, <span class="kw">_</span>)) = <span class="kw">crate</span>::bootstrap::InstallSettings::read(
-<a href=#880 id=880 data-nosnippet>880</a>                        <span class="kw-2">&amp;</span><span class="kw">crate</span>::platform::windows::WindowsRegistry,
-<a href=#881 id=881 data-nosnippet>881</a>                    )
-<a href=#882 id=882 data-nosnippet>882</a>                {
-<a href=#883 id=883 data-nosnippet>883</a>                    apply_install_settings(<span class="kw-2">&amp;mut </span>loaded, <span class="kw-2">&amp;</span>settings);
-<a href=#884 id=884 data-nosnippet>884</a>                }
-<a href=#885 id=885 data-nosnippet>885</a>                loaded
-<a href=#886 id=886 data-nosnippet>886</a>            };
-<a href=#887 id=887 data-nosnippet>887</a>            init_logging(
-<a href=#888 id=888 data-nosnippet>888</a>                loaded.config.log_level,
-<a href=#889 id=889 data-nosnippet>889</a>                open_log_file(loaded.config.log_files),
-<a href=#890 id=890 data-nosnippet>890</a>            );
-<a href=#891 id=891 data-nosnippet>891</a>            install_panic_hook();
-<a href=#892 id=892 data-nosnippet>892</a>            <span class="kw">crate</span>::tamper::memory::harden_process_crash_dumps();
-<a href=#893 id=893 data-nosnippet>893</a>            <span class="prelude-val">Ok</span>(loaded)
-<a href=#894 id=894 data-nosnippet>894</a>        }
-<a href=#895 id=895 data-nosnippet>895</a>        <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#896 id=896 data-nosnippet>896</a>            <span class="macro">eprintln!</span>(<span class="string">"palisade-agent: {e}"</span>);
-<a href=#897 id=897 data-nosnippet>897</a>            <span class="prelude-val">Err</span>(ExitCode::FAILURE)
-<a href=#898 id=898 data-nosnippet>898</a>        }
-<a href=#899 id=899 data-nosnippet>899</a>    }
-<a href=#900 id=900 data-nosnippet>900</a>}
-<a href=#901 id=901 data-nosnippet>901</a>
-<a href=#902 id=902 data-nosnippet>902</a><span class="doccomment">/// `--console`: runs in the foreground on any OS until Ctrl-C.
-<a href=#903 id=903 data-nosnippet>903</a></span><span class="kw">pub fn </span>run_console(args: <span class="kw-2">&amp;</span>Args) -&gt; ExitCode {
-<a href=#904 id=904 data-nosnippet>904</a>    <span class="kw">let </span>loaded = <span class="kw">match </span>prepare(args) {
-<a href=#905 id=905 data-nosnippet>905</a>        <span class="prelude-val">Ok</span>(loaded) =&gt; loaded,
-<a href=#906 id=906 data-nosnippet>906</a>        <span class="prelude-val">Err</span>(code) =&gt; <span class="kw">return </span>code,
-<a href=#907 id=907 data-nosnippet>907</a>    };
-<a href=#908 id=908 data-nosnippet>908</a>    <span class="attr">#[cfg(windows)]
-<a href=#909 id=909 data-nosnippet>909</a>    </span><span class="kw">match </span><span class="kw">crate</span>::update::journal::store_at_boot() {
-<a href=#910 id=910 data-nosnippet>910</a>        <span class="prelude-val">Ok</span>((<span class="kw">_</span>, <span class="kw">crate</span>::update::journal::StoreBoot::RecoverFirst)) =&gt; {
-<a href=#911 id=911 data-nosnippet>911</a>            <span class="macro">tracing::error!</span>(<span class="string">"store rollback in progress; recover before starting the console"</span>);
-<a href=#912 id=912 data-nosnippet>912</a>            <span class="kw">return </span>ExitCode::FAILURE;
-<a href=#913 id=913 data-nosnippet>913</a>        }
-<a href=#914 id=914 data-nosnippet>914</a>        <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; {}
-<a href=#915 id=915 data-nosnippet>915</a>        <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#916 id=916 data-nosnippet>916</a>            <span class="macro">tracing::error!</span>(error = %e, <span class="string">"cannot check store rollback phase"</span>);
-<a href=#917 id=917 data-nosnippet>917</a>            <span class="kw">return </span>ExitCode::FAILURE;
-<a href=#918 id=918 data-nosnippet>918</a>        }
-<a href=#919 id=919 data-nosnippet>919</a>    }
-<a href=#920 id=920 data-nosnippet>920</a>    <span class="kw">let </span>supervisor = <span class="kw">match </span>agent_supervisor(<span class="kw-2">&amp;</span>loaded) {
-<a href=#921 id=921 data-nosnippet>921</a>        <span class="prelude-val">Ok</span>(supervisor) =&gt; supervisor,
-<a href=#922 id=922 data-nosnippet>922</a>        <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#923 id=923 data-nosnippet>923</a>            <span class="macro">tracing::error!</span>(error = %e, <span class="string">"invalid subsystem set"</span>);
-<a href=#924 id=924 data-nosnippet>924</a>            <span class="kw">return </span>ExitCode::FAILURE;
-<a href=#925 id=925 data-nosnippet>925</a>        }
-<a href=#926 id=926 data-nosnippet>926</a>    };
-<a href=#927 id=927 data-nosnippet>927</a>    <span class="kw">let </span>runtime = <span class="kw">match </span>build_runtime(<span class="kw-2">&amp;</span>loaded.config.runtime) {
-<a href=#928 id=928 data-nosnippet>928</a>        <span class="prelude-val">Ok</span>(runtime) =&gt; runtime,
-<a href=#929 id=929 data-nosnippet>929</a>        <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#930 id=930 data-nosnippet>930</a>            <span class="macro">tracing::error!</span>(error = %e, <span class="string">"cannot start the async runtime"</span>);
-<a href=#931 id=931 data-nosnippet>931</a>            <span class="kw">return </span>ExitCode::FAILURE;
-<a href=#932 id=932 data-nosnippet>932</a>        }
-<a href=#933 id=933 data-nosnippet>933</a>    };
-<a href=#934 id=934 data-nosnippet>934</a>    <span class="kw">let </span>outcome = runtime.block_on(<span class="kw">async </span>{
-<a href=#935 id=935 data-nosnippet>935</a>        <span class="kw">let </span>signals = ConsoleSignals::register()<span class="question-mark">?</span>;
-<a href=#936 id=936 data-nosnippet>936</a>        <span class="prelude-val">Ok</span>::&lt;<span class="kw">_</span>, io::Error&gt;(
-<a href=#937 id=937 data-nosnippet>937</a>            run_until(
-<a href=#938 id=938 data-nosnippet>938</a>                supervisor,
-<a href=#939 id=939 data-nosnippet>939</a>                || <span class="macro">tracing::info!</span>(<span class="string">"running in console mode; press Ctrl-C to stop"</span>),
-<a href=#940 id=940 data-nosnippet>940</a>                signals.recv(),
-<a href=#941 id=941 data-nosnippet>941</a>            )
-<a href=#942 id=942 data-nosnippet>942</a>            .<span class="kw">await</span>,
-<a href=#943 id=943 data-nosnippet>943</a>        )
-<a href=#944 id=944 data-nosnippet>944</a>    });
-<a href=#945 id=945 data-nosnippet>945</a>    <span class="kw">let </span>report = <span class="kw">match </span>outcome {
-<a href=#946 id=946 data-nosnippet>946</a>        <span class="prelude-val">Ok</span>((<span class="kw">_</span>, report)) =&gt; report,
-<a href=#947 id=947 data-nosnippet>947</a>        <span class="prelude-val">Err</span>(e) =&gt; {
-<a href=#948 id=948 data-nosnippet>948</a>            <span class="macro">tracing::error!</span>(error = %e, <span class="string">"cannot listen for Ctrl-C"</span>);
-<a href=#949 id=949 data-nosnippet>949</a>            finish_runtime(runtime);
-<a href=#950 id=950 data-nosnippet>950</a>            <span class="kw">return </span>ExitCode::FAILURE;
-<a href=#951 id=951 data-nosnippet>951</a>        }
-<a href=#952 id=952 data-nosnippet>952</a>    };
-<a href=#953 id=953 data-nosnippet>953</a>    finish_runtime(runtime);
-<a href=#954 id=954 data-nosnippet>954</a>    <span class="kw">if </span>report.is_clean() {
-<a href=#955 id=955 data-nosnippet>955</a>        ExitCode::SUCCESS
-<a href=#956 id=956 data-nosnippet>956</a>    } <span class="kw">else </span>{
-<a href=#957 id=957 data-nosnippet>957</a>        ExitCode::FAILURE
-<a href=#958 id=958 data-nosnippet>958</a>    }
-<a href=#959 id=959 data-nosnippet>959</a>}
+<a href=#785 id=785 data-nosnippet>785</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
+<a href=#786 id=786 data-nosnippet>786</a>    agent_supervisor_with_cache(loaded, guard, |<span class="kw">_</span>, <span class="kw">_</span>| extra)
+<a href=#787 id=787 data-nosnippet>787</a>}
+<a href=#788 id=788 data-nosnippet>788</a>
+<a href=#789 id=789 data-nosnippet>789</a><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>agent_supervisor_with_cache(
+<a href=#790 id=790 data-nosnippet>790</a>    loaded: <span class="kw-2">&amp;</span>LoadedConfig,
+<a href=#791 id=791 data-nosnippet>791</a>    guard: <span class="prelude-ty">Option</span>&lt;Arc&lt;<span class="kw">crate</span>::tamper::Guard&gt;&gt;,
+<a href=#792 id=792 data-nosnippet>792</a>    extra: <span class="kw">impl </span>FnOnce(
+<a href=#793 id=793 data-nosnippet>793</a>        <span class="kw-2">&amp;</span>Arc&lt;<span class="kw">crate</span>::policy_cache::PolicyCache&gt;,
+<a href=#794 id=794 data-nosnippet>794</a>        watch::Receiver&lt;LoadedConfig&gt;,
+<a href=#795 id=795 data-nosnippet>795</a>    ) -&gt; Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt;,
+<a href=#796 id=796 data-nosnippet>796</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Supervisor, SupervisorError&gt; {
+<a href=#797 id=797 data-nosnippet>797</a>    <span class="kw">let </span>spool_dir = <span class="kw">crate</span>::pipeline::subsystem::spool_dir().unwrap_or_else(|e| {
+<a href=#798 id=798 data-nosnippet>798</a>        <span class="macro">tracing::error!</span>(error = %e, <span class="string">"no spool directory; events are kept in memory"</span>);
+<a href=#799 id=799 data-nosnippet>799</a>        <span class="prelude-val">None
+<a href=#800 id=800 data-nosnippet>800</a>    </span>});
+<a href=#801 id=801 data-nosnippet>801</a>    <span class="kw">let </span>subsystems = with_events(
+<a href=#802 id=802 data-nosnippet>802</a>        loaded,
+<a href=#803 id=803 data-nosnippet>803</a>        spool_dir,
+<a href=#804 id=804 data-nosnippet>804</a>        InventorySubsystem::for_platform(),
+<a href=#805 id=805 data-nosnippet>805</a>        <span class="bool-val">true</span>,
+<a href=#806 id=806 data-nosnippet>806</a>        guard,
+<a href=#807 id=807 data-nosnippet>807</a>        extra,
+<a href=#808 id=808 data-nosnippet>808</a>    );
+<a href=#809 id=809 data-nosnippet>809</a>    supervisor_with(subsystems, loaded, boot::current())
+<a href=#810 id=810 data-nosnippet>810</a>}
+<a href=#811 id=811 data-nosnippet>811</a>
+<a href=#812 id=812 data-nosnippet>812</a><span class="doccomment">/// Console stop signals: Ctrl-C everywhere, and `SIGTERM` on Unix.
+<a href=#813 id=813 data-nosnippet>813</a>///
+<a href=#814 id=814 data-nosnippet>814</a>/// The OS handlers are installed by [`ConsoleSignals::register`], not when
+<a href=#815 id=815 data-nosnippet>815</a>/// [`ConsoleSignals::recv`] is first polled. Register before starting the
+<a href=#816 id=816 data-nosnippet>816</a>/// supervisor, so a signal sent as soon as the agent reports `Running` is
+<a href=#817 id=817 data-nosnippet>817</a>/// already caught rather than killing the process.
+<a href=#818 id=818 data-nosnippet>818</a></span><span class="attr">#[derive(Debug)]
+<a href=#819 id=819 data-nosnippet>819</a></span><span class="kw">pub struct </span>ConsoleSignals {
+<a href=#820 id=820 data-nosnippet>820</a>    <span class="attr">#[cfg(unix)]
+<a href=#821 id=821 data-nosnippet>821</a>    </span>interrupt: tokio::signal::unix::Signal,
+<a href=#822 id=822 data-nosnippet>822</a>    <span class="attr">#[cfg(unix)]
+<a href=#823 id=823 data-nosnippet>823</a>    </span>terminate: tokio::signal::unix::Signal,
+<a href=#824 id=824 data-nosnippet>824</a>    <span class="attr">#[cfg(windows)]
+<a href=#825 id=825 data-nosnippet>825</a>    </span>ctrl_c: tokio::signal::windows::CtrlC,
+<a href=#826 id=826 data-nosnippet>826</a>}
+<a href=#827 id=827 data-nosnippet>827</a>
+<a href=#828 id=828 data-nosnippet>828</a><span class="kw">impl </span>ConsoleSignals {
+<a href=#829 id=829 data-nosnippet>829</a>    <span class="doccomment">/// Installs the handlers. Must be called inside a tokio runtime.
+<a href=#830 id=830 data-nosnippet>830</a>    </span><span class="kw">pub fn </span>register() -&gt; io::Result&lt;<span class="self">Self</span>&gt; {
+<a href=#831 id=831 data-nosnippet>831</a>        <span class="attr">#[cfg(unix)]
+<a href=#832 id=832 data-nosnippet>832</a>        </span>{
+<a href=#833 id=833 data-nosnippet>833</a>            <span class="kw">use </span>tokio::signal::unix::{SignalKind, signal};
+<a href=#834 id=834 data-nosnippet>834</a>            <span class="prelude-val">Ok</span>(<span class="self">Self </span>{
+<a href=#835 id=835 data-nosnippet>835</a>                interrupt: signal(SignalKind::interrupt())<span class="question-mark">?</span>,
+<a href=#836 id=836 data-nosnippet>836</a>                terminate: signal(SignalKind::terminate())<span class="question-mark">?</span>,
+<a href=#837 id=837 data-nosnippet>837</a>            })
+<a href=#838 id=838 data-nosnippet>838</a>        }
+<a href=#839 id=839 data-nosnippet>839</a>        <span class="attr">#[cfg(windows)]
+<a href=#840 id=840 data-nosnippet>840</a>        </span>{
+<a href=#841 id=841 data-nosnippet>841</a>            <span class="prelude-val">Ok</span>(<span class="self">Self </span>{
+<a href=#842 id=842 data-nosnippet>842</a>                ctrl_c: tokio::signal::windows::ctrl_c()<span class="question-mark">?</span>,
+<a href=#843 id=843 data-nosnippet>843</a>            })
+<a href=#844 id=844 data-nosnippet>844</a>        }
+<a href=#845 id=845 data-nosnippet>845</a>    }
+<a href=#846 id=846 data-nosnippet>846</a>
+<a href=#847 id=847 data-nosnippet>847</a>    <span class="doccomment">/// Resolves on the first signal.
+<a href=#848 id=848 data-nosnippet>848</a>    </span><span class="kw">pub async fn </span>recv(<span class="kw-2">mut </span><span class="self">self</span>) -&gt; StopRequest {
+<a href=#849 id=849 data-nosnippet>849</a>        <span class="attr">#[cfg(unix)]
+<a href=#850 id=850 data-nosnippet>850</a>        </span><span class="macro">tokio::select!</span> {
+<a href=#851 id=851 data-nosnippet>851</a>            <span class="kw">_ </span>= <span class="self">self</span>.interrupt.recv() =&gt; {}
+<a href=#852 id=852 data-nosnippet>852</a>            <span class="kw">_ </span>= <span class="self">self</span>.terminate.recv() =&gt; {}
+<a href=#853 id=853 data-nosnippet>853</a>        }
+<a href=#854 id=854 data-nosnippet>854</a>        <span class="attr">#[cfg(windows)]
+<a href=#855 id=855 data-nosnippet>855</a>        </span><span class="self">self</span>.ctrl_c.recv().<span class="kw">await</span>;
+<a href=#856 id=856 data-nosnippet>856</a>        StopRequest::REQUESTED
+<a href=#857 id=857 data-nosnippet>857</a>    }
+<a href=#858 id=858 data-nosnippet>858</a>}
+<a href=#859 id=859 data-nosnippet>859</a>
+<a href=#860 id=860 data-nosnippet>860</a><span class="doccomment">/// Applies MSI install-time settings (`SKIP_ENROLL`, `LOGLEVEL`,
+<a href=#861 id=861 data-nosnippet>861</a>/// `TELEMETRYLEVEL`) when no install-time `agent.toml` file overrides them.
+<a href=#862 id=862 data-nosnippet>862</a></span><span class="kw">pub fn </span>apply_install_settings(
+<a href=#863 id=863 data-nosnippet>863</a>    loaded: <span class="kw-2">&amp;mut </span>LoadedConfig,
+<a href=#864 id=864 data-nosnippet>864</a>    settings: <span class="kw-2">&amp;</span><span class="kw">crate</span>::bootstrap::InstallSettings,
+<a href=#865 id=865 data-nosnippet>865</a>) {
+<a href=#866 id=866 data-nosnippet>866</a>    <span class="kw">if </span>loaded.source.is_some() {
+<a href=#867 id=867 data-nosnippet>867</a>        <span class="kw">return</span>;
+<a href=#868 id=868 data-nosnippet>868</a>    }
+<a href=#869 id=869 data-nosnippet>869</a>    <span class="kw">if </span>settings.skip_enroll {
+<a href=#870 id=870 data-nosnippet>870</a>        loaded.config.offline = <span class="bool-val">true</span>;
+<a href=#871 id=871 data-nosnippet>871</a>    }
+<a href=#872 id=872 data-nosnippet>872</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(level) = settings.log_level {
+<a href=#873 id=873 data-nosnippet>873</a>        loaded.config.log_level = level;
+<a href=#874 id=874 data-nosnippet>874</a>    }
+<a href=#875 id=875 data-nosnippet>875</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(telemetry) = settings.telemetry_level {
+<a href=#876 id=876 data-nosnippet>876</a>        loaded.config.telemetry_level = telemetry;
+<a href=#877 id=877 data-nosnippet>877</a>    }
+<a href=#878 id=878 data-nosnippet>878</a>}
+<a href=#879 id=879 data-nosnippet>879</a>
+<a href=#880 id=880 data-nosnippet>880</a><span class="doccomment">/// Loads configuration and starts logging. Errors are printed to standard
+<a href=#881 id=881 data-nosnippet>881</a>/// error, since logging may not be set up yet.
+<a href=#882 id=882 data-nosnippet>882</a></span><span class="kw">pub fn </span>prepare(args: <span class="kw-2">&amp;</span>Args) -&gt; <span class="prelude-ty">Result</span>&lt;LoadedConfig, ExitCode&gt; {
+<a href=#883 id=883 data-nosnippet>883</a>    <span class="kw">match </span>config::load(args.config.as_deref()) {
+<a href=#884 id=884 data-nosnippet>884</a>        <span class="prelude-val">Ok</span>(loaded) =&gt; {
+<a href=#885 id=885 data-nosnippet>885</a>            <span class="attr">#[cfg(windows)]
+<a href=#886 id=886 data-nosnippet>886</a>            </span><span class="kw">let </span>loaded = {
+<a href=#887 id=887 data-nosnippet>887</a>                <span class="kw">let </span><span class="kw-2">mut </span>loaded = loaded;
+<a href=#888 id=888 data-nosnippet>888</a>                <span class="kw">if </span>loaded.source.is_none()
+<a href=#889 id=889 data-nosnippet>889</a>                    &amp;&amp; <span class="kw">let </span><span class="prelude-val">Ok</span>((settings, <span class="kw">_</span>)) = <span class="kw">crate</span>::bootstrap::InstallSettings::read(
+<a href=#890 id=890 data-nosnippet>890</a>                        <span class="kw-2">&amp;</span><span class="kw">crate</span>::platform::windows::WindowsRegistry,
+<a href=#891 id=891 data-nosnippet>891</a>                    )
+<a href=#892 id=892 data-nosnippet>892</a>                {
+<a href=#893 id=893 data-nosnippet>893</a>                    apply_install_settings(<span class="kw-2">&amp;mut </span>loaded, <span class="kw-2">&amp;</span>settings);
+<a href=#894 id=894 data-nosnippet>894</a>                }
+<a href=#895 id=895 data-nosnippet>895</a>                loaded
+<a href=#896 id=896 data-nosnippet>896</a>            };
+<a href=#897 id=897 data-nosnippet>897</a>            init_logging(
+<a href=#898 id=898 data-nosnippet>898</a>                loaded.config.log_level,
+<a href=#899 id=899 data-nosnippet>899</a>                open_log_file(loaded.config.log_files),
+<a href=#900 id=900 data-nosnippet>900</a>            );
+<a href=#901 id=901 data-nosnippet>901</a>            install_panic_hook();
+<a href=#902 id=902 data-nosnippet>902</a>            <span class="kw">crate</span>::tamper::memory::harden_process_crash_dumps();
+<a href=#903 id=903 data-nosnippet>903</a>            <span class="prelude-val">Ok</span>(loaded)
+<a href=#904 id=904 data-nosnippet>904</a>        }
+<a href=#905 id=905 data-nosnippet>905</a>        <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#906 id=906 data-nosnippet>906</a>            <span class="macro">eprintln!</span>(<span class="string">"palisade-agent: {e}"</span>);
+<a href=#907 id=907 data-nosnippet>907</a>            <span class="prelude-val">Err</span>(ExitCode::FAILURE)
+<a href=#908 id=908 data-nosnippet>908</a>        }
+<a href=#909 id=909 data-nosnippet>909</a>    }
+<a href=#910 id=910 data-nosnippet>910</a>}
+<a href=#911 id=911 data-nosnippet>911</a>
+<a href=#912 id=912 data-nosnippet>912</a><span class="doccomment">/// `--console`: runs in the foreground on any OS until Ctrl-C.
+<a href=#913 id=913 data-nosnippet>913</a></span><span class="kw">pub fn </span>run_console(args: <span class="kw-2">&amp;</span>Args) -&gt; ExitCode {
+<a href=#914 id=914 data-nosnippet>914</a>    <span class="kw">let </span>loaded = <span class="kw">match </span>prepare(args) {
+<a href=#915 id=915 data-nosnippet>915</a>        <span class="prelude-val">Ok</span>(loaded) =&gt; loaded,
+<a href=#916 id=916 data-nosnippet>916</a>        <span class="prelude-val">Err</span>(code) =&gt; <span class="kw">return </span>code,
+<a href=#917 id=917 data-nosnippet>917</a>    };
+<a href=#918 id=918 data-nosnippet>918</a>    <span class="attr">#[cfg(windows)]
+<a href=#919 id=919 data-nosnippet>919</a>    </span><span class="kw">match </span><span class="kw">crate</span>::update::journal::store_at_boot() {
+<a href=#920 id=920 data-nosnippet>920</a>        <span class="prelude-val">Ok</span>((<span class="kw">_</span>, <span class="kw">crate</span>::update::journal::StoreBoot::RecoverFirst)) =&gt; {
+<a href=#921 id=921 data-nosnippet>921</a>            <span class="macro">tracing::error!</span>(<span class="string">"store rollback in progress; recover before starting the console"</span>);
+<a href=#922 id=922 data-nosnippet>922</a>            <span class="kw">return </span>ExitCode::FAILURE;
+<a href=#923 id=923 data-nosnippet>923</a>        }
+<a href=#924 id=924 data-nosnippet>924</a>        <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; {}
+<a href=#925 id=925 data-nosnippet>925</a>        <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#926 id=926 data-nosnippet>926</a>            <span class="macro">tracing::error!</span>(error = %e, <span class="string">"cannot check store rollback phase"</span>);
+<a href=#927 id=927 data-nosnippet>927</a>            <span class="kw">return </span>ExitCode::FAILURE;
+<a href=#928 id=928 data-nosnippet>928</a>        }
+<a href=#929 id=929 data-nosnippet>929</a>    }
+<a href=#930 id=930 data-nosnippet>930</a>    <span class="kw">let </span>supervisor = <span class="kw">match </span>agent_supervisor(<span class="kw-2">&amp;</span>loaded) {
+<a href=#931 id=931 data-nosnippet>931</a>        <span class="prelude-val">Ok</span>(supervisor) =&gt; supervisor,
+<a href=#932 id=932 data-nosnippet>932</a>        <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#933 id=933 data-nosnippet>933</a>            <span class="macro">tracing::error!</span>(error = %e, <span class="string">"invalid subsystem set"</span>);
+<a href=#934 id=934 data-nosnippet>934</a>            <span class="kw">return </span>ExitCode::FAILURE;
+<a href=#935 id=935 data-nosnippet>935</a>        }
+<a href=#936 id=936 data-nosnippet>936</a>    };
+<a href=#937 id=937 data-nosnippet>937</a>    <span class="kw">let </span>runtime = <span class="kw">match </span>build_runtime(<span class="kw-2">&amp;</span>loaded.config.runtime) {
+<a href=#938 id=938 data-nosnippet>938</a>        <span class="prelude-val">Ok</span>(runtime) =&gt; runtime,
+<a href=#939 id=939 data-nosnippet>939</a>        <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#940 id=940 data-nosnippet>940</a>            <span class="macro">tracing::error!</span>(error = %e, <span class="string">"cannot start the async runtime"</span>);
+<a href=#941 id=941 data-nosnippet>941</a>            <span class="kw">return </span>ExitCode::FAILURE;
+<a href=#942 id=942 data-nosnippet>942</a>        }
+<a href=#943 id=943 data-nosnippet>943</a>    };
+<a href=#944 id=944 data-nosnippet>944</a>    <span class="kw">let </span>outcome = runtime.block_on(<span class="kw">async </span>{
+<a href=#945 id=945 data-nosnippet>945</a>        <span class="kw">let </span>signals = ConsoleSignals::register()<span class="question-mark">?</span>;
+<a href=#946 id=946 data-nosnippet>946</a>        <span class="prelude-val">Ok</span>::&lt;<span class="kw">_</span>, io::Error&gt;(
+<a href=#947 id=947 data-nosnippet>947</a>            run_until(
+<a href=#948 id=948 data-nosnippet>948</a>                supervisor,
+<a href=#949 id=949 data-nosnippet>949</a>                || <span class="macro">tracing::info!</span>(<span class="string">"running in console mode; press Ctrl-C to stop"</span>),
+<a href=#950 id=950 data-nosnippet>950</a>                signals.recv(),
+<a href=#951 id=951 data-nosnippet>951</a>            )
+<a href=#952 id=952 data-nosnippet>952</a>            .<span class="kw">await</span>,
+<a href=#953 id=953 data-nosnippet>953</a>        )
+<a href=#954 id=954 data-nosnippet>954</a>    });
+<a href=#955 id=955 data-nosnippet>955</a>    <span class="kw">let </span>report = <span class="kw">match </span>outcome {
+<a href=#956 id=956 data-nosnippet>956</a>        <span class="prelude-val">Ok</span>((<span class="kw">_</span>, report)) =&gt; report,
+<a href=#957 id=957 data-nosnippet>957</a>        <span class="prelude-val">Err</span>(e) =&gt; {
+<a href=#958 id=958 data-nosnippet>958</a>            <span class="macro">tracing::error!</span>(error = %e, <span class="string">"cannot listen for Ctrl-C"</span>);
+<a href=#959 id=959 data-nosnippet>959</a>            finish_runtime(runtime);
+<a href=#960 id=960 data-nosnippet>960</a>            <span class="kw">return </span>ExitCode::FAILURE;
+<a href=#961 id=961 data-nosnippet>961</a>        }
+<a href=#962 id=962 data-nosnippet>962</a>    };
+<a href=#963 id=963 data-nosnippet>963</a>    finish_runtime(runtime);
+<a href=#964 id=964 data-nosnippet>964</a>    <span class="kw">if </span>report.is_clean() {
+<a href=#965 id=965 data-nosnippet>965</a>        ExitCode::SUCCESS
+<a href=#966 id=966 data-nosnippet>966</a>    } <span class="kw">else </span>{
+<a href=#967 id=967 data-nosnippet>967</a>        ExitCode::FAILURE
+<a href=#968 id=968 data-nosnippet>968</a>    }
+<a href=#969 id=969 data-nosnippet>969</a>}
 </code></pre></div></section></main></body></html>

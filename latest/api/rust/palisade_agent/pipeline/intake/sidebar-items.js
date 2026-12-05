@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["BULK_CAPACITY","PRIORITY_CAPACITY"],"fn":["channel","mode_event","policy_event"],"struct":["Intake","ModeSink","Outlet","PolicySink"],"trait":["WallClock"]};
+window.SIDEBAR_ITEMS = {"constant":["BULK_CAPACITY","PRIORITY_CAPACITY"],"fn":["channel","mode_event","policy_event","tamper_event"],"struct":["Intake","ModeSink","Outlet","PolicySink","TamperPipelineSink"],"trait":["WallClock"]};
