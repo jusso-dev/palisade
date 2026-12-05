@@ -10,7 +10,16 @@ Appears at: `/policy/settings/inventory`.
 
 | Field | Type | Required | Default | Constraints | Since | Description |
 |---|---|---|---|---|---|---|
+| `ads_scan` | boolean | no |  |  | 1.0.0 | Scan NTFS alternate data streams (`true` by default when omitted) (#60). |
+| `custom_volumes` | array of string | no |  | at most 64 items | 1.0.0 | Volume roots or GUID paths to scan when `volumes` is `custom` (#60). |
+| `exclude_paths` | array of string | no |  | at most 128 items | 1.0.0 | Additional path prefixes excluded from inventory scans (#60). |
+| `include_archives` | boolean | no |  |  | 1.0.0 | Include archive formats (ZIP, CAB, 7z, RAR) as inventory candidates (#60). |
+| `max_file_size_for_hash` | integer | no |  | at least 1024; format `uint64` | 1.0.0 | Maximum file size in bytes to hash during inventory scans; omitted uses the agent default (4 GiB) (#60). |
+| `network_paths` | array of string | no |  | at most 64 items | 1.0.0 | Explicit UNC network paths to include in inventory scans (#60). Empty (off) by default. |
 | `scan_cluster_shared_volumes` | boolean | no | `false` |  | 1.0.0 | Include Hyper-V Cluster Shared Volumes (CSV, classified as `OtherFixed`) during inventory scans (#68). Disabled by default so Hyper-V failover clusters are not disturbed unless explicitly opted in. |
 | `scan_priority` | [`ScanPriority`](types.md#scanpriority) | no | `"low"` |  | 1.0.0 | Initial scan priority. All levels follow the same foreground pauses and CPU and I/O caps. |
+| `skip_os_vendor_signed_in_windir` | boolean | no |  |  | 1.0.0 | Count OS-vendor-signed files under `\Windows` locally without uploading each individually (#60). |
+| `sniff_unknown_extensions` | boolean | no |  |  | 1.0.0 | Sniff unknown file extensions in user-writable locations (`true` by default when omitted) (#60). |
+| `volumes` | [`VolumeScope`](types.md#volumescope) | no | `"all_fixed"` |  | 1.0.0 | Which volumes the file inventory scans (#60). |
 
 Unknown fields are rejected.

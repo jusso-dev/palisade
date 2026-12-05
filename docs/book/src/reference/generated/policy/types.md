@@ -837,6 +837,17 @@ How the server manages device records for VDI clones (#68).
 | `reuse_by_hostname` | Clones with the same hostname reuse the existing server device record, matching pooled-desktop naming. |
 | `reuse_by_persistent_id` | Clones reuse the server device record keyed by a platform-supplied persistent identifier (registry key or environment variable). |
 
+## VolumeScope
+
+Which volumes the file inventory scans (`inventory.volumes`, #60).
+
+| Value | Meaning |
+|---|---|
+| `os_only` | The volume holding the Windows directory only. |
+| `all_fixed` | Every fixed volume. |
+| `all_fixed_and_removable` | Every fixed and removable volume. |
+| `custom` | Only the volumes listed in `inventory.custom_volumes`. |
+
 ## Weekday
 
 A day of the week.

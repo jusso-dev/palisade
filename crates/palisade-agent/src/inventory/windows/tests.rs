@@ -80,7 +80,10 @@ fn ntfs_reports_an_owned_pe_creation_write_rename_and_deletion() {
         },
         id: key.file_id,
     };
-    let mut identifier = FileidIdentifier { volume: v };
+    let mut identifier = FileidIdentifier {
+        volume: v,
+        policy_cache: None,
+    };
     let mut engine = Engine::new(&scope);
     let mut store = MemoryStore::default();
     store

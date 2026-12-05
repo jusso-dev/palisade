@@ -39,6 +39,20 @@ pub struct WriterProcess {
     pub user_sid: Option<String>,
 }
 
+/// Compact summary of the latest policy evaluation for an inventory file (#60).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct PolicyEvalSummary {
+    /// Active policy version at evaluation time.
+    pub policy_version: u64,
+    /// Policy outcome (`allowed`, `allowed_audit`, `blocked`, `pending_user`, etc.).
+    pub outcome: String,
+    /// Matched rule ID, when a rule produced the decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    /// Evaluation timestamp in UTC microseconds.
+    pub evaluated_at_micros: i64,
+}
+
 /// Identifies a file for the life of its inventory entry: the volume's
 /// serial number and the file's 128-bit ID. A rename or move within the
 /// volume keeps it; a copy, or a move to another volume, is a new file.
@@ -235,6 +249,8 @@ pub struct InvEntry {
     pub suppressed_from_upload: bool,
     /// Aged out of the uploaded active set after `age_out_days` of inactivity (#60).
     pub aged_out: bool,
+    /// Latest policy evaluation verdict observed for this file (#60).
+    pub policy_eval: Option<PolicyEvalSummary>,
 }
 
 impl InvEntry {
@@ -262,6 +278,7 @@ impl InvEntry {
             stale: true,
             suppressed_from_upload: false,
             aged_out: false,
+            policy_eval: None,
         }
     }
 
@@ -286,6 +303,11 @@ impl InvEntry {
     /// Records the process that last wrote this file (#59, #60).
     pub fn set_writer(&mut self, writer: WriterProcess) {
         self.writer = Some(writer);
+    }
+
+    /// Records the latest policy evaluation summary for this file (#60).
+    pub fn set_policy_eval(&mut self, eval: PolicyEvalSummary) {
+        self.policy_eval = Some(eval);
     }
 
     /// Whether the file counts as being in a user-writable location. Not

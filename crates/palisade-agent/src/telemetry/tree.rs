@@ -192,6 +192,8 @@ pub struct ProcInfo {
     pub image_checksum: Option<u32>,
     /// The image header time stamp, from the start event.
     pub time_date_stamp: Option<u32>,
+    /// Loaded module paths observed in the startup snapshot (#59).
+    pub loaded_modules: Vec<String>,
     /// When it exited.
     pub end_time: Option<UtcTime>,
     /// Its exit code.
@@ -230,6 +232,7 @@ impl ProcInfo {
             protection: None,
             image_checksum: None,
             time_date_stamp: None,
+            loaded_modules: Vec::new(),
             end_time: None,
             exit_code: None,
             observed_start: false,
@@ -534,6 +537,9 @@ fn merge(existing: &mut ProcInfo, new: ProcInfo) {
     existing.protection = existing.protection.or(new.protection);
     existing.image_checksum = existing.image_checksum.or(new.image_checksum);
     existing.time_date_stamp = existing.time_date_stamp.or(new.time_date_stamp);
+    if existing.loaded_modules.is_empty() && !new.loaded_modules.is_empty() {
+        existing.loaded_modules = new.loaded_modules;
+    }
 }
 
 #[cfg(test)]

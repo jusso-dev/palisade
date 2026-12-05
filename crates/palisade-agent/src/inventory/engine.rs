@@ -31,7 +31,8 @@ use palisade_fileid::fsctx::volume::LocationClass;
 use palisade_fileid::identity::ContentReadBudget;
 
 use super::entry::{
-    Discovery, EntryKey, EntryState, IdentitySummary, InvEntry, StreamSummary, WriterProcess,
+    Discovery, EntryKey, EntryState, IdentitySummary, InvEntry, PolicyEvalSummary, StreamSummary,
+    WriterProcess,
 };
 use super::scope::{Candidate, InventoryScope};
 use super::store::{InventoryStore, JournalCursor, ScanCheckpoint, StoreError};
@@ -329,6 +330,17 @@ impl Engine {
     /// Updates whether Hyper-V Cluster Shared Volumes are included in scans (#68).
     pub fn set_scan_cluster_shared_volumes(&mut self, enabled: bool) {
         self.scope.scan_cluster_shared_volumes = enabled;
+    }
+
+    /// Replaces the engine's scope settings from active policy and governor
+    /// exclusions (#60, #68).
+    pub fn apply_policy_scope(
+        &mut self,
+        base: &InventoryScope,
+        policy: Option<&palisade_policy::model::InventorySettings>,
+        extra_excludes: &[String],
+    ) {
+        self.scope.apply_policy(base, policy, extra_excludes);
     }
 
     /// Scans `source` into `store`, resuming from a saved checkpoint.
@@ -931,6 +943,39 @@ pub fn record_writer_by_path(
     writer: &WriterProcess,
 ) -> Result<usize, StoreError> {
     update_by_path(store, path, |entry| entry.set_writer(writer.clone()))
+}
+
+/// Joins a policy evaluation summary (#60) onto the entry for `key`.
+/// Returns `true` if the entry existed and was updated.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if reading or updating the store fails.
+pub fn record_policy_eval(
+    store: &mut dyn InventoryStore,
+    key: &EntryKey,
+    eval: PolicyEvalSummary,
+) -> Result<bool, StoreError> {
+    let Some(mut entry) = store.get(key)? else {
+        return Ok(false);
+    };
+    entry.set_policy_eval(eval);
+    store.put(entry)?;
+    Ok(true)
+}
+
+/// Joins a policy evaluation summary (#60) by case-insensitive path onto
+/// matching inventory entries. Returns how many entries were updated.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if reading or updating the store fails.
+pub fn record_policy_eval_by_path(
+    store: &mut dyn InventoryStore,
+    path: &str,
+    eval: &PolicyEvalSummary,
+) -> Result<usize, StoreError> {
+    update_by_path(store, path, |entry| entry.set_policy_eval(eval.clone()))
 }
 
 fn update_by_path(
