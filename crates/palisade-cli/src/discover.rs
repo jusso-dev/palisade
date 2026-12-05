@@ -9,7 +9,7 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
 use clap::{Args, Subcommand};
 use palisade_proto::discovery::{
-    DiscoveryItem, DiscoverySource, ImportError, Limits, Outcome, csv, evtx, read_bounded,
+    DiscoveryItem, DiscoverySource, ImportError, Limits, Outcome, csv, evtx, osquery, read_bounded,
 };
 use palisade_proto::events::Uuid7;
 use palisade_proto::mapping::MappingSet;
@@ -23,6 +23,10 @@ use crate::output::escape;
 pub const DISCOVERY_BUNDLE_SCHEMA: &str = "palisade.discovery-bundle.v1";
 
 /// Subcommands under `pal discover`.
+#[expect(
+    clippy::enum_variant_names,
+    reason = "clap subcommand names map to import-evtx, import-csv, and import-osquery"
+)]
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Parse one or more exported `.evtx` files with the pure-Rust EVTX reader
@@ -37,6 +41,8 @@ pub enum Command {
         #[arg(long, value_name = "JSON")]
         profile: Option<PathBuf>,
     },
+    /// Import osquery JSON logger output or `osqueryi --json` exports.
+    ImportOsquery(ImportArgs),
 }
 
 /// Arguments shared by discovery imports.
@@ -89,6 +95,7 @@ pub fn run(command: Command) -> ExitCode {
         Command::ImportCsv { args, profile } => {
             ("import-csv", run_import_csv(&args, profile.as_deref()))
         }
+        Command::ImportOsquery(args) => ("import-osquery", run_import_osquery(&args)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -490,6 +497,13 @@ fn run_import_csv(args: &ImportArgs, profile_path: Option<&Path>) -> Result<(), 
         csv::import(bytes, &profile, limits)
     })?;
     finish_import(args, DiscoverySource::Csv, &parsed, header.as_deref())
+}
+
+fn run_import_osquery(args: &ImportArgs) -> Result<(), String> {
+    let parsed = parse_files(args, DiscoverySource::Osquery, |bytes, limits| {
+        osquery::import(bytes, args.device.as_deref(), limits)
+    })?;
+    finish_import(args, DiscoverySource::Osquery, &parsed, None)
 }
 
 fn finish_import(

@@ -153,6 +153,7 @@ impl List {
             | Domain::Catalogue
             | Domain::Baseline
             | Domain::OfflineScan
+            | Domain::Capture
             | Domain::ChainReset => None,
         }
     }

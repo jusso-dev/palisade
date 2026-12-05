@@ -300,6 +300,13 @@ pub const STEPS: &[Step] = &[
         only_on: Some("unix"),
         ..step(
             "runner-guard",
+            "python3 -I -B .github/scripts/test_installer_learning.py",
+        )
+    },
+    Step {
+        only_on: Some("unix"),
+        ..step(
+            "runner-guard",
             "python3 -I -B .github/scripts/test_installed_update.py",
         )
     },

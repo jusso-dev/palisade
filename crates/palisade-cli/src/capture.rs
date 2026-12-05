@@ -31,6 +31,7 @@ use palisade_fileid::identity::{
     self, IdentityContext, ProtectedList, Tiers, identify, identify_bytes,
 };
 use palisade_proto::comms::repo::IdentityContent;
+use palisade_proto::discovery::capture::SignedCapture;
 use palisade_proto::pki::{Clock, SystemClock};
 use serde_json::{Map, Value, json};
 
@@ -66,6 +67,10 @@ pub struct ProcessCaptureArgs {
     /// Write the capture JSON to this file instead of standard output.
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// Wrap the capture in a signed `palisade.signed-capture.v1` envelope with
+    /// an ephemeral Ed25519 key and print its SPKI SHA-256 pin to stderr.
+    #[arg(long)]
+    pub sign: bool,
 }
 
 /// Arguments for `pal capture folder`.
@@ -80,6 +85,10 @@ pub struct FolderCaptureArgs {
     /// Write the capture JSON to this file instead of standard output.
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// Wrap the capture in a signed `palisade.signed-capture.v1` envelope with
+    /// an ephemeral Ed25519 key and print its SPKI SHA-256 pin to stderr.
+    #[arg(long)]
+    pub sign: bool,
     /// Scan only files directly in PATH without descending into subdirectories.
     #[arg(long)]
     pub flat: bool,
@@ -144,6 +153,7 @@ pub fn run(command: Command) -> ExitCode {
         Command::Process(args) => {
             let reader = SystemProcessReader;
             match capture_process_to_json(&args, &reader, &clock)
+                .and_then(|json| maybe_sign_output(args.sign, json))
                 .and_then(|json| write_output(args.out.as_deref(), &json))
             {
                 Ok(()) => ExitCode::SUCCESS,
@@ -155,6 +165,7 @@ pub fn run(command: Command) -> ExitCode {
         }
         Command::Folder(args) => {
             match capture_folder_to_json(&args, &clock)
+                .and_then(|json| maybe_sign_output(args.sign, json))
                 .and_then(|json| write_output(args.out.as_deref(), &json))
             {
                 Ok(()) => ExitCode::SUCCESS,
@@ -165,6 +176,17 @@ pub fn run(command: Command) -> ExitCode {
             }
         }
     }
+}
+
+fn maybe_sign_output(sign: bool, payload: Vec<u8>) -> Result<Vec<u8>, String> {
+    if !sign {
+        return Ok(payload);
+    }
+    let text =
+        String::from_utf8(payload).map_err(|e| format!("capture JSON is not valid UTF-8: {e}"))?;
+    let signed = SignedCapture::sign_ephemeral(text)?;
+    eprintln!("capture_key_sha256: {}", signed.key_sha256);
+    serde_json::to_vec_pretty(&signed).map_err(|e| format!("cannot encode signed capture: {e}"))
 }
 
 fn write_output(out: Option<&Path>, bytes: &[u8]) -> Result<(), String> {
@@ -650,6 +672,7 @@ mod tests {
             pid: 4242,
             name: Some("Payroll Client".to_owned()),
             out: None,
+            sign: false,
         };
         let bytes = capture_process_to_json(&args, &reader, &clock).unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -684,6 +707,7 @@ mod tests {
             path: dir.clone(),
             name: Some("Dist Share".to_owned()),
             out: None,
+            sign: false,
             flat: false,
             deep_crawl: true,
             max_extract_bytes: MAX_TOTAL_EXTRACTED_BYTES,

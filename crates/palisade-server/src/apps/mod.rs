@@ -39,6 +39,7 @@ pub mod folder;
 pub mod grouping;
 pub(crate) mod install;
 pub mod model;
+pub mod production;
 pub mod routes;
 pub mod session;
 pub mod store;

@@ -78,6 +78,8 @@ pub enum Domain {
     Baseline,
     /// Offline scan archive. Only the fresh key generated for that scan may sign it.
     OfflineScan,
+    /// Signed offline application capture (`palisade.signed-capture.v1`, #72).
+    Capture,
     /// A pre-generated install-time `agent.toml` bootstrap bundle (#57).
     BootstrapConfig,
     /// A signed event hash-chain initialisation or reset attestation (#63, #220).
@@ -100,6 +102,7 @@ impl Domain {
         Self::Catalogue,
         Self::Baseline,
         Self::OfflineScan,
+        Self::Capture,
         Self::BootstrapConfig,
         Self::ChainReset,
         Self::Command,
@@ -120,6 +123,7 @@ impl Domain {
             Self::Catalogue => b"palisade-catalogue-v1\0",
             Self::Baseline => b"palisade-baseline-v2\0",
             Self::OfflineScan => b"palisade-offline-scan-v1\0",
+            Self::Capture => b"palisade-capture-v1\0",
             Self::BootstrapConfig => b"palisade-bootstrap-config-v1\0",
             Self::ChainReset => b"palisade-chain-reset-v1\0",
             Self::Command => b"palisade-command-v1\0",
@@ -141,6 +145,7 @@ impl Domain {
             Self::Catalogue => "palisade-catalogue-v1",
             Self::Baseline => "palisade-baseline-v2",
             Self::OfflineScan => "palisade-offline-scan-v1",
+            Self::Capture => "palisade-capture-v1",
             Self::BootstrapConfig => "palisade-bootstrap-config-v1",
             Self::ChainReset => "palisade-chain-reset-v1",
             Self::Command => "palisade-command-v1",

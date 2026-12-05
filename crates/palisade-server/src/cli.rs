@@ -834,7 +834,7 @@ async fn serve_async(config: Config) -> ExitCode {
         ) {
             Ok(stack) => {
                 tracing::info!("production enrolment, check-in and operator routes mounted");
-                Some(stack)
+                Some(stack.with_discovery_limits(config.discovery.limits()))
             }
             Err(e) => {
                 tracing::error!(error = %e, "enrolment service start-up failed; not starting");

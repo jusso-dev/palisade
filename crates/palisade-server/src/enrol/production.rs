@@ -11,8 +11,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use palisade_proto::comms::code::Pepper;
+use palisade_proto::discovery::Limits as DiscoveryLimits;
 use palisade_proto::events::{Sha256Hex, TenantId, Timestamp, Uuid7};
-use palisade_proto::pki::{Clock, KeyPurpose, SignatureAlgorithm, SoftwareSigner};
+use palisade_proto::mapping::MappingSet;
+use palisade_proto::pki::{
+    Clock, KeyPurpose, KeyType, PublicKey, SignatureAlgorithm, SoftwareSigner,
+};
 use palisade_proto::secrets::envelope::{KekId, SoftwareKekProvider};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -43,6 +47,12 @@ pub struct ProductionEnrol {
     pub tokens: Arc<MemoryTokenStore>,
     /// Optional break-glass unlock & device-secret escrow service (#222, #223).
     pub unlock: Option<Arc<UnlockService>>,
+    /// Configured P-384 content-signing public keys verifying signed catalogues (#78).
+    pub catalogue_keys: Vec<PublicKey>,
+    /// Configured HTTPS URL for daily signed catalogue refresh (#78).
+    pub catalogue_refresh_url: String,
+    /// Discovery upload limits (#73).
+    pub discovery_limits: DiscoveryLimits,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,6 +116,11 @@ impl ProductionEnrol {
         let pepper = load_pepper(&cfg.pepper_file)?;
         let tokens = load_operator_tokens(cfg.operator_tokens_file.as_deref(), now)?;
         let unlock = load_unlock_service(cfg, Arc::clone(&clock), database)?;
+        let catalogue_keys = load_catalogue_keys(&cfg.catalogue_key_files)?;
+        let catalogue_refresh_url = cfg
+            .catalogue_refresh_url
+            .clone()
+            .unwrap_or_else(|| crate::catalogue::channel::DEFAULT_URL.to_owned());
 
         let repo = Arc::new(MemoryRepository::default());
         let service = EnrolService::with_store(
@@ -141,7 +156,18 @@ impl ProductionEnrol {
             authority,
             tokens,
             unlock,
+            catalogue_keys,
+            catalogue_refresh_url,
+            discovery_limits: DiscoveryLimits::DEFAULT,
         })
+    }
+
+    /// Overrides the discovery upload limits applied to mounted production
+    /// discovery import routes (#73).
+    #[must_use]
+    pub fn with_discovery_limits(mut self, limits: DiscoveryLimits) -> Self {
+        self.discovery_limits = limits;
+        self
     }
 
     /// Mounts production enrolment, operator management, device health,
@@ -206,7 +232,55 @@ impl ProductionEnrol {
                         self.tokens.clone(),
                         Arc::clone(&self.service.clock),
                     ),
+                )
+                .with_routes(
+                    ListenerKind::Admin,
+                    crate::learning::production::routes(
+                        pg.db.clone(),
+                        self.tokens.clone(),
+                        Arc::clone(&self.service.clock),
+                    ),
+                )
+                .with_routes(
+                    ListenerKind::Admin,
+                    crate::apps::production::routes(
+                        pg.db.clone(),
+                        self.tokens.clone(),
+                        Arc::clone(&self.service.clock),
+                    ),
                 );
+            let catalogue_store = Arc::new(crate::catalogue::store::Store::postgres(pg.db.clone()));
+            server = server.with_routes(
+                ListenerKind::Admin,
+                crate::catalogue::routes::Routes {
+                    store: Arc::clone(&catalogue_store),
+                    content_keys: self.catalogue_keys.clone(),
+                    tokens: self.tokens.clone(),
+                    clock: Arc::clone(&self.service.clock),
+                }
+                .router(),
+            );
+            if !self.catalogue_keys.is_empty() {
+                server = server.with_catalogue_worker(crate::catalogue::channel::Worker {
+                    store: catalogue_store,
+                    keys: self.catalogue_keys.clone(),
+                    url: self.catalogue_refresh_url.clone(),
+                });
+            }
+            if let Ok(mappings) = MappingSet::builtin() {
+                server = server.with_routes(
+                    ListenerKind::Admin,
+                    crate::discovery::routes::ProductionDiscovery {
+                        imports: Arc::new(crate::discovery::store::PgImports::new(pg.db.clone())),
+                        db: pg.db.clone(),
+                        tokens: self.tokens.clone(),
+                        clock: Arc::clone(&self.service.clock),
+                        mappings: Arc::new(mappings),
+                        limits: self.discovery_limits,
+                    }
+                    .routes(),
+                );
+            }
         }
         if let Some(unlock) = &self.unlock {
             server = server.with_routes(
@@ -242,7 +316,28 @@ pub fn preflight(cfg: &EnrolConfig, now: Timestamp) -> Vec<String> {
     if let Err(e) = load_operator_tokens(cfg.operator_tokens_file.as_deref(), now) {
         errors.push(format!("enrol.operator_tokens_file: {e}"));
     }
+    if let Err(e) = load_catalogue_keys(&cfg.catalogue_key_files) {
+        errors.push(format!("enrol.catalogue_key_files: {e}"));
+    }
     errors
+}
+
+fn load_catalogue_keys(paths: &[std::path::PathBuf]) -> Result<Vec<PublicKey>, String> {
+    let mut keys = Vec::with_capacity(paths.len());
+    for path in paths {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("cannot read catalogue key {}: {e}", path.display()))?;
+        let key = PublicKey::from_spki_der(&bytes)
+            .map_err(|e| format!("invalid catalogue key {}: {e}", path.display()))?;
+        if key.key_type() != KeyType::P384 {
+            return Err(format!(
+                "catalogue key {} is not a P-384 public key",
+                path.display()
+            ));
+        }
+        keys.push(key);
+    }
+    Ok(keys)
 }
 
 fn authority_files(cfg: &EnrolConfig) -> AuthorityFiles {

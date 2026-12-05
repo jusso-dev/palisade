@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod capture;
 pub mod csv;
 pub mod evtx;
 pub mod forwarded;

@@ -54,6 +54,9 @@ async fn listeners(dev: &DevServer, dir: &Path) -> (RunningServer, u16, u16) {
         authority: dev.authority.clone(),
         tokens: dev.unlock_tokens.clone(),
         unlock: None,
+        catalogue_keys: Vec::new(),
+        catalogue_refresh_url: String::new(),
+        discovery_limits: palisade_proto::discovery::Limits::DEFAULT,
     };
     let running = stack.mount(Server::new(config, prepared)).start();
     tokio::time::timeout(Duration::from_secs(5), async {

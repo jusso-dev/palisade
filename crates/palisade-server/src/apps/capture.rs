@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use palisade_proto::comms::repo::IdentityContent;
+use palisade_proto::discovery::capture::{SIGNED_CAPTURE_SCHEMA, SignedCapture};
 use palisade_proto::events::{Sha256Hex, Timestamp, Uuid7};
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +97,8 @@ pub enum CaptureError {
     HashMismatch(Sha256Hex),
     /// A bad name.
     Name(String),
+    /// Signed capture verification failed or a key pin was required for an unsigned capture.
+    Signature(String),
 }
 
 impl std::fmt::Display for CaptureError {
@@ -109,6 +112,7 @@ impl std::fmt::Display for CaptureError {
             ),
             Self::HashMismatch(s) => write!(f, "the identity of {s} names another hash"),
             Self::Name(m) => f.write_str(m),
+            Self::Signature(m) => write!(f, "capture signature verification failed: {m}"),
         }
     }
 }
@@ -116,16 +120,53 @@ impl std::fmt::Display for CaptureError {
 impl std::error::Error for CaptureError {}
 
 impl CaptureFile {
-    /// Reads and checks a capture file.
+    /// Reads and checks an unsigned `palisade.capture.v1` or signed
+    /// `palisade.signed-capture.v1` capture file.
     ///
     /// # Errors
     ///
     /// [`CaptureError`].
     pub fn parse(bytes: &[u8]) -> Result<Self, CaptureError> {
+        Self::parse_with_key(bytes, None).map(|(capture, _)| capture)
+    }
+
+    /// Reads and checks a capture file, verifying signed `palisade.signed-capture.v1`
+    /// envelopes (and enforcing `key_pin` when supplied).
+    ///
+    /// Returns the validated [`CaptureFile`] and the verified signer's SPKI SHA-256
+    /// fingerprint when the input was a signed envelope.
+    ///
+    /// # Errors
+    ///
+    /// [`CaptureError`].
+    pub fn parse_with_key(
+        bytes: &[u8],
+        key_pin: Option<Sha256Hex>,
+    ) -> Result<(Self, Option<Sha256Hex>), CaptureError> {
+        #[derive(Deserialize)]
+        struct SchemaProbe {
+            schema: Option<String>,
+        }
+        let probe: SchemaProbe =
+            serde_json::from_slice(bytes).map_err(|e| CaptureError::Malformed(e.to_string()))?;
+        if probe.schema.as_deref() == Some(SIGNED_CAPTURE_SCHEMA) {
+            let envelope: SignedCapture = serde_json::from_slice(bytes)
+                .map_err(|e| CaptureError::Malformed(e.to_string()))?;
+            let (payload, signer) = envelope.verify(key_pin).map_err(CaptureError::Signature)?;
+            let capture: Self = serde_json::from_str(payload)
+                .map_err(|e| CaptureError::Malformed(e.to_string()))?;
+            capture.check()?;
+            return Ok((capture, Some(signer)));
+        }
+        if key_pin.is_some() {
+            return Err(CaptureError::Signature(
+                "unsigned capture refused when a signing key pin is supplied".into(),
+            ));
+        }
         let c: Self =
             serde_json::from_slice(bytes).map_err(|e| CaptureError::Malformed(e.to_string()))?;
         c.check()?;
-        Ok(c)
+        Ok((c, None))
     }
 
     /// Checks a capture: the schema, the file count, the name, and that
