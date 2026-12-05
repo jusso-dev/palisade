@@ -580,14 +580,13 @@ pub(super) async fn upgrade_group_stop_code_hash(
     Ok(result.rows_affected() == 1)
 }
 
-pub(super) async fn put_device_secret(
-    db: &Database,
+pub(super) async fn put_device_secret_in_tx(
+    tx: &mut TenantTx,
     tenant: TenantId,
     device: HostId,
     sealed: &EncryptedField,
     entry: &UnlockAuditEntry,
 ) -> Result<(), UnlockError> {
-    let mut tx = begin(db, tenant).await?;
     sqlx::query(
         "INSERT INTO palisade.device_daily_secret (tenant_id, device_id, sealed)
          VALUES ($1, $2, $3)
@@ -598,7 +597,19 @@ pub(super) async fn put_device_secret(
     .bind(sealed.encode())
     .execute(tx.conn())
     .await?;
-    standard_audit(&mut tx, tenant, entry).await?;
+    standard_audit(tx, tenant, entry).await?;
+    Ok(())
+}
+
+pub(super) async fn put_device_secret(
+    db: &Database,
+    tenant: TenantId,
+    device: HostId,
+    sealed: &EncryptedField,
+    entry: &UnlockAuditEntry,
+) -> Result<(), UnlockError> {
+    let mut tx = begin(db, tenant).await?;
+    put_device_secret_in_tx(&mut tx, tenant, device, sealed, entry).await?;
     tx.commit().await?;
     Ok(())
 }

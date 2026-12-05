@@ -109,16 +109,34 @@ pub(crate) fn redeem_ipc_unlock(
     let (device, secret, policy) = enrollment(now).ok_or(Outcome::Unavailable)?;
     let credential = if UnlockToken::from_text(token).is_ok() {
         BreakGlassCredential::UnlockToken(token)
-    } else if policy.daily_code_enabled && DailyCode::parse(token).is_ok() {
+    } else if policy.stopcode_enabled
+        && policy
+            .stopcode_hash
+            .as_ref()
+            .is_some_and(|h| h.verify(token))
+    {
+        BreakGlassCredential::GroupStopCode(token)
+    } else if policy
+        .cli_password_hash
+        .as_ref()
+        .is_some_and(|h| h.verify(token))
+    {
+        BreakGlassCredential::CliPassword(token)
+    } else if policy.daily_code_enabled && secret.is_some() && DailyCode::parse(token).is_ok() {
         BreakGlassCredential::DailyCode(token)
     } else if policy.stopcode_enabled {
         BreakGlassCredential::GroupStopCode(token)
-    } else {
+    } else if policy.cli_password_hash.is_some() {
         BreakGlassCredential::CliPassword(token)
+    } else {
+        BreakGlassCredential::DailyCode(token)
     };
     guard
         .redeem_credential(credential, &device, secret.as_ref(), &policy, op)
         .map_err(|_| Outcome::Denied)?;
+    if !guard.allows(op) {
+        return Err(Outcome::Unavailable);
+    }
     Ok(format!("unlocked {}", op.label()))
 }
 
@@ -353,5 +371,42 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ok, "unlocked stop");
+    }
+
+    #[test]
+    fn ipc_unlock_disambiguates_numeric_stop_code_and_cli_password_when_all_enabled() {
+        let (_dir, guard, _signer, _unlock_kid, device) = setup_guard_and_signer();
+        // A numeric stop code matching DailyCode::parse syntax must still unlock
+        // via GroupStopCode even when daily codes are enabled without a secret.
+        let stop_hash = SecretCodeHash::hash_argon2id("12345 - 67890", FAST_ARGON2).unwrap();
+        let cli_hash = SecretCodeHash::hash_argon2id("CliBreakGlass!99", FAST_ARGON2).unwrap();
+        let policy = BreakGlassPolicy {
+            stopcode_enabled: true,
+            stopcode_hash: Some(stop_hash),
+            daily_code_enabled: true,
+            daily_code_tolerance_days: 1,
+            cli_password_hash: Some(cli_hash),
+            ..BreakGlassPolicy::default()
+        };
+        let ok = redeem_ipc_unlock(
+            UnlockOperation::Uninstall,
+            "12345 - 67890",
+            Some(&guard),
+            |_| Some((device.clone(), None, policy.clone())),
+        )
+        .unwrap();
+        assert_eq!(ok, "unlocked uninstall");
+        assert!(guard.allows(Operation::Uninstall));
+
+        // A valid CLI password must unlock Stop even when stop codes are also enabled.
+        let ok = redeem_ipc_unlock(
+            UnlockOperation::Stop,
+            "CliBreakGlass!99",
+            Some(&guard),
+            |_| Some((device.clone(), None, policy.clone())),
+        )
+        .unwrap();
+        assert_eq!(ok, "unlocked stop");
+        assert!(guard.allows(Operation::Stop));
     }
 }

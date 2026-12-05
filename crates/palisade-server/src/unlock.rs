@@ -1612,8 +1612,19 @@ impl UnlockService {
         device: HostId,
         actor: Uuid7,
     ) -> Result<DeviceSecret, UnlockError> {
+        self.enroll_device_daily_secret_in_tx(tenant, device, actor, None)
+            .await
+    }
+
+    pub(crate) async fn enroll_device_daily_secret_in_tx(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        actor: Uuid7,
+        tx: Option<&mut crate::db::TenantTx>,
+    ) -> Result<DeviceSecret, UnlockError> {
         let secret = DeviceSecret::generate().map_err(|e| UnlockError::Crypto(e.to_string()))?;
-        self.escrow_device_daily_secret(tenant, device, actor, secret.clone())
+        self.escrow_device_daily_secret_in_tx(tenant, device, actor, secret.clone(), tx)
             .await?;
         Ok(secret)
     }
@@ -1624,7 +1635,7 @@ impl UnlockService {
     /// # Errors
     ///
     /// [`UnlockError::Crypto`] if envelope encryption fails, or
-    /// [`UnlockError::Storage`] on database failure.
+    /// [`UnlockError::Storage`] on database failure or unstable production KEK.
     pub async fn escrow_device_daily_secret(
         &self,
         tenant: TenantId,
@@ -1632,6 +1643,21 @@ impl UnlockService {
         actor: Uuid7,
         secret: DeviceSecret,
     ) -> Result<(), UnlockError> {
+        self.escrow_device_daily_secret_in_tx(tenant, device, actor, secret, None)
+            .await
+    }
+
+    pub(crate) async fn escrow_device_daily_secret_in_tx(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+        actor: Uuid7,
+        secret: DeviceSecret,
+        tx: Option<&mut crate::db::TenantTx>,
+    ) -> Result<(), UnlockError> {
+        if self.recovery_store.database().is_some() {
+            self.recovery_store.require_issuance()?;
+        }
         let now = self.clock.now();
         let row_id = device.0.to_string();
         let ctx = RowContext {
@@ -1656,7 +1682,11 @@ impl UnlockService {
             ticket: None,
         };
         if let Some(db) = self.recovery_store.database() {
-            persistence::put_device_secret(db, tenant, device, &sealed, &entry).await?;
+            if let Some(tx) = tx {
+                persistence::put_device_secret_in_tx(tx, tenant, device, &sealed, &entry).await?;
+            } else {
+                persistence::put_device_secret(db, tenant, device, &sealed, &entry).await?;
+            }
         } else {
             self.store.put_device_secret(tenant, device, sealed);
             self.store.append_audit(entry);

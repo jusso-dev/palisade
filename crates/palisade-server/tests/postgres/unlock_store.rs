@@ -143,6 +143,56 @@ async fn unlock_state_persists_across_restart_and_isolates_tenants() {
 
     // Tenant B sees nothing belonging to tenant A (RLS isolation).
     assert!(svc2.list_tokens(tenant_b, None).await.unwrap().is_empty());
+    // Direct runtime-role queries without any application tenant_id filter prove
+    // PostgreSQL FORCE ROW LEVEL SECURITY blocks cross-tenant reads independently.
+    {
+        let token_uuid = sqlx::types::Uuid::from_bytes(*issued.record.id.as_bytes());
+        let tenant_b_uuid = sqlx::types::Uuid::from_bytes(*tenant_b.0.as_bytes());
+        let tenant_a_uuid = sqlx::types::Uuid::from_bytes(*tenant_a.0.as_bytes());
+        let mut tx_b = db
+            .tenant_tx(&palisade_server::db::TenantScope::one(tenant_b_uuid))
+            .await
+            .unwrap();
+        let count_b: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM palisade.unlock_token WHERE id = $1")
+                .bind(token_uuid)
+                .fetch_one(tx_b.conn())
+                .await
+                .unwrap();
+        tx_b.commit().await.unwrap();
+        assert_eq!(count_b, 0, "RLS must hide tenant A's token from tenant B");
+
+        let mut tx_a = db
+            .tenant_tx(&palisade_server::db::TenantScope::one(tenant_a_uuid))
+            .await
+            .unwrap();
+        let count_a: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM palisade.unlock_token WHERE id = $1")
+                .bind(token_uuid)
+                .fetch_one(tx_a.conn())
+                .await
+                .unwrap();
+        tx_a.commit().await.unwrap();
+        assert_eq!(count_a, 1, "RLS must expose tenant A's token to tenant A");
+    }
+    // Production DB mode with stable_kek = false must refuse persisting sealed daily secrets.
+    {
+        let unstable = UnlockService::new(
+            Arc::clone(&signer) as Arc<dyn Signer + Send + Sync>,
+            kid,
+            Arc::clone(&kek) as Arc<dyn palisade_proto::secrets::envelope::KekProvider>,
+            Arc::new(MemoryUnlockStore::default()),
+            Arc::clone(&clock),
+            policy,
+        )
+        .with_database(db.clone(), false);
+        assert!(
+            unstable
+                .enroll_device_daily_secret(tenant_a, device_a, admin_a)
+                .await
+                .is_err()
+        );
+    }
     assert!(
         svc2.group_stop_code_summary(tenant_b, group_a)
             .await
