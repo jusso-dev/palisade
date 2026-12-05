@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-7d0e7b76.js";
+            window.path_to_searchindex_js = "../../searchindex-95c1b862.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2c340688.js"></script>
@@ -491,6 +491,7 @@ signer = "Example OS Publisher"         # optional: the image's signature publis
 <h2 id="feature-flags"><a class="header" href="#feature-flags">Feature flags</a></h2>
 <ul>
 <li><code>test-util</code>: the fake agent (<code>--simulate</code>) and the <code>simulate</code> module, built on <code>palisade-core</code>'s platform mocks. For development builds only, never a release build (<a href="../../docs/workspace.html#feature-flags">docs/workspace.md</a>). Without it, <code>--simulate</code> exits with a message saying how to build it.</li>
+<li><code>fault-inject</code>: deterministic fault-injection hooks (<code>enforcement::fault_inject</code>) for supervisor panic and restart resilience tests (#56). For development and test builds only, never enabled in release builds.</li>
 </ul>
 <h2 id="stability"><a class="header" href="#stability">Stability</a></h2>
 <p>Unstable and not published. Anything may change.</p>

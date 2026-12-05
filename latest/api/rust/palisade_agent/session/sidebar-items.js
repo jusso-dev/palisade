@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["NoopSessionLauncher","SessionHelperManager","SessionProcess","SessionSubsystem"],"trait":["SessionLauncher"]};
+window.SIDEBAR_ITEMS = {"fn":["collect_session_snapshot"],"struct":["NoopSessionLauncher","SessionContextSnapshot","SessionHelperManager","SessionProcess","SessionSubsystem"],"trait":["SessionLauncher"]};
