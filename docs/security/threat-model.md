@@ -478,7 +478,7 @@ Summary by status:
 | `cli` | 8 | 8 | 0 | 0 |
 | `cache` | 11 | 10 | 1 | 0 |
 | `events` | 7 | 7 | 0 | 0 |
-| `update` | 8 | 8 | 0 | 0 |
+| `update` | 8 | 0 | 8 | 0 |
 | `api` | 12 | 11 | 1 | 0 |
 | `console` | 10 | 10 | 0 | 0 |
 | `db` | 8 | 6 | 2 | 0 |
@@ -489,7 +489,7 @@ Summary by status:
 | `script` | 8 | 8 | 0 | 0 |
 | `ci` | 11 | 6 | 5 | 0 |
 | `engine` | 16 | 8 | 8 | 0 |
-| **Total** | **178** | **157** | **21** | **0** |
+| **Total** | **178** | **149** | **29** | **0** |
 
 ### Kernel driver (`palisade-driver`, optional minifilter)
 
@@ -629,15 +629,15 @@ Agent self-update: metadata check, download, verify, stage, install, health chec
 
 | ID | STRIDE | Threat | Preconditions | Impact | Likelihood | Mitigation issue | Status | Residual risk |
 |---|---|---|---|---|---|---|---|---|
-| T-update-01 | S | A malicious server, relay or mirror serves a malicious binary as an update. | Control of a server, relay or mirror | H | M | #226 | planned | A compromise of the release signing and TUF root keys together (R-11). |
-| T-update-02 | T | Old signed metadata is replayed to roll the agent back to a vulnerable version. | Network position or mirror control | H | M | #226 | planned | None. |
-| T-update-03 | T | Metadata is withheld (freeze attack) to keep the device on a vulnerable version. | Network position or mirror control | M | M | #226 | planned | Devices stay on the current version until reachable. |
-| T-update-04 | T | The staged package is swapped between verification and installation. | Write access to the staging directory | H | L | #226, #220 | planned | None if the install reads the verified copy. |
-| T-update-05 | R | An update is installed without a record. | Any update | L | L | #66 | planned | None. |
+| T-update-01 | S | A malicious server, relay or mirror serves a malicious binary as an update. | Control of a server, relay or mirror | H | M | #226 | implemented | A compromise of the release signing and TUF root keys together (R-11). |
+| T-update-02 | T | Old signed metadata is replayed to roll the agent back to a vulnerable version. | Network position or mirror control | H | M | #226 | implemented | None. |
+| T-update-03 | T | Metadata is withheld (freeze attack) to keep the device on a vulnerable version. | Network position or mirror control | M | M | #226 | implemented | Devices stay on the current version until reachable. |
+| T-update-04 | T | The staged package is swapped between verification and installation. | Write access to the staging directory | H | L | #226, #220 | implemented | None if the install reads the verified copy. |
+| T-update-05 | R | An update is installed without a record. | Any update | L | L | #66 | implemented | None. |
 | T-update-06 | I | N/A: Release artefacts and update metadata are public by design. The only device data sent is the version, which check-in also reports. | | | | | | |
-| T-update-07 | D | An endless or oversized download exhausts disk or bandwidth. | Mirror control | M | L | #226 | planned | None known. |
-| T-update-08 | D | A faulty release breaks agents across the fleet. | A bad release | H | M | #226, #66 | planned | The first ring can be affected. |
-| T-update-09 | E | The installer runs as SYSTEM with an attacker-chosen package or custom action. | Ability to influence the package path | H | L | #226, #57 | planned | None if only verified packages from the protected directory run. |
+| T-update-07 | D | An endless or oversized download exhausts disk or bandwidth. | Mirror control | M | L | #226 | implemented | None known. |
+| T-update-08 | D | A faulty release breaks agents across the fleet. | A bad release | H | M | #226, #66 | implemented | The first ring can be affected. |
+| T-update-09 | E | The installer runs as SYSTEM with an attacker-chosen package or custom action. | Ability to influence the package path | H | L | #226, #57 | implemented | None if only verified packages from the protected directory run. |
 
 ### Server API (agent endpoints and REST API)
 
@@ -1197,14 +1197,14 @@ One row per threat, in the same order as the STRIDE tables. `N/A` rows are omitt
 | T-events-05 | Command-line redaction by default, SYSTEM-only ACL, optional encryption at rest. | #228, #220, #225 | RT-cache-01 |
 | T-events-06 | Size caps, de-duplication and summaries, tamper events exempt from de-duplication and kept first. | #63, #197 | BYP-tamper-18 |
 | T-events-07 | A clear raises a tamper event; the buffer, not the channel, is the upload source. | #220 | BYP-tamper-10 |
-| T-update-01 | TUF-style metadata chain from an offline root plus the pinned Authenticode publisher; mirrors are untrusted caches; the targets key is held only in the release job and rotated through the threshold root on compromise. | #226 | BYP-update-01 (tampered metadata), RT-ci-02 |
-| T-update-02 | Version monotonicity in metadata; a downgrade needs a signed `allow_downgrade` entry and an unlock token with the `downgrade` operation. | #226 | BYP-update-02 (rollback metadata and installer downgrade) |
-| T-update-03 | Short-lived timestamp metadata; expired metadata raises `update.metadata_stale` while enforcement continues. | #226 | BYP-update-03 |
-| T-update-04 | Stage inside the SYSTEM-only, driver-protected data directory; hold a deny-write handle on the package from verification until the installer has finished; re-verify the signature immediately before starting the installer. | #226, #220 | BYP-update-04 |
-| T-update-05 | Update events with versions, hashes and outcome; the server compares reported versions with the rollout plan. | #66 | BYP-update-01 |
-| T-update-07 | Length limits from signed metadata; downloads beyond the stated length are aborted. | #226 | BYP-update-05 |
-| T-update-08 | Rings, batch rates, automatic halt at a failure threshold, post-install health check with automatic rollback. | #226, #66 | BYP-update-06 |
-| T-update-09 | Only packages that passed metadata and signature checks, from the protected staging directory, are installed. | #226, #57 | BYP-update-04 |
+| T-update-01 | TUF-style metadata chain from an offline root plus the pinned Authenticode publisher; mirrors are untrusted caches; the targets key is held only in the release job and rotated through the threshold root on compromise. | #226 | TEST: `palisade-agent` `valid_update_and_chained_root_rotation_v1_to_v2_to_v3`, `wrong_publisher_spki_pin_and_unsigned_msi_are_rejected`; BYP-update-01 (tampered metadata), RT-ci-02 |
+| T-update-02 | Version monotonicity in metadata; a downgrade needs a signed `allow_downgrade` entry and an unlock token with the `downgrade` operation. | #226 | TEST: `palisade-agent` `rollback_and_equivocation_attacks_are_refused_across_all_roles`, `downgrade_requires_both_allow_downgrade_target_and_222_unlock_token`; BYP-update-02 (rollback metadata and installer downgrade) |
+| T-update-03 | Short-lived timestamp metadata; expired metadata raises `update.metadata_stale` while enforcement continues. | #226 | TEST: `palisade-agent` `freeze_attack_expired_timestamp_refuses_update_and_raises_metadata_stale`; BYP-update-03 |
+| T-update-04 | Stage inside the SYSTEM-only, driver-protected data directory; hold a deny-write handle on the package from verification until the installer has finished; re-verify the signature immediately before starting the installer. | #226, #220 | TEST: `palisade-agent` `hash_mismatch_and_pre_install_toctou_swap_are_rejected`; BYP-update-04 |
+| T-update-05 | Update events with versions, hashes and outcome; the server compares reported versions with the rollout plan. | #66 | TEST: `palisade-agent` `update::tests::policy_delivery_enforces_pinned_version_windows_adoption_delay_and_downgrade`; BYP-update-01 |
+| T-update-07 | Length limits from signed metadata; downloads beyond the stated length are aborted. | #226 | TEST: `palisade-agent` `endless_data_attack_on_metadata_and_artefact_is_rejected`; BYP-update-05 |
+| T-update-08 | Rings, batch rates, automatic halt at a failure threshold, post-install health check with automatic rollback. | #226, #66 | TEST: `palisade-agent` `update::tests::power_loss_recovers_each_phase_or_retains_an_unverifiable_rollback`, `update::tests::hook_chain_aborts_in_reverse_and_snapshot_detects_tampering`; BYP-update-06 |
+| T-update-09 | Only packages that passed metadata and signature checks, from the protected staging directory, are installed. | #226, #57 | TEST: `palisade-agent` `update::tests::tampered_package_and_bad_authenticode_are_refused_before_install`; BYP-update-04 |
 | T-api-01 | Non-exportable, TPM-backed key where available; clone detection by concurrent use and changed hardware facts; reseal flag clears identity on golden images; revocation is immediate. | #223 | TEST-enrol-clone (#223), RT-enrol-01 |
 | T-api-02 | Codes scoped to tenant and group, hashed with a pepper, expiry and use limits, source-address allowlist, rate limits, audit events. | #223 | TEST-enrol-code (#223) |
 | T-api-03 | Scoped, expiring tokens stored as hashes, shown once; per-tenant IP allowlist; last-used tracking. | #187, #227, #229 | TEST-api-token (#187) |
@@ -1410,3 +1410,4 @@ needs an actor this model says Palisade does not resist.
 | 0.2.0 | 2026-11-25 | Status review after the policy engine, file identity, PKI and server foundations merged. Now `implemented`, each citing tests on `main`: T-engine-05 (deny-wins default and the mandatory-deny tier), T-engine-10 (path trust needs a non-writable path), T-cache-06 (MAC-protected hash cache records), T-signer-02 (domain separation), T-signer-06 and T-ca-08 (trust sets), T-ca-05 (TLS 1.3 preferred, 1.3-only option), T-db-06 and T-db-08 (forced row-level security, runtime role checks), T-ci-06 (`save-if` rule in `check-workflows`). New threats T-engine-14 (signature, chain, timestamp and revocation verdicts) and T-engine-15 (catalog signatures), both `implemented`. Existing tests are now also cited on 13 `planned` rows (one, T-api-09, already cited one), which stay planned until the component that calls the code exists. The pull request template asks the trust-boundary question, and `cargo xtask threat-coverage` checks the tables in CI. The residual-risk register is unchanged. | Author only; independent review pending |
 | 0.2.1 | 2026-11-25 | New threat T-engine-16, `implemented` (#37): an administrator of a lower hierarchy node weakening an inherited control (suppressing a mandatory deny or blocklist, lowering a locked mode or setting, pinning an older blocklist, reordering `first_match` levels, or using another tenant's library). Hierarchy snapshots are read by the strict `dsl` reader with bounded work, under T-engine-08. | Author only; independent review pending |
 | 0.2.2 | 2026-11-25 | T-engine-08 cites the evaluation budget of #42: candidate indexes and the per-decision watchdog, under which a mandatory deny still decides. | Author only; independent review pending |
+| 0.2.3 | 2026-12-06 | Update client threats T-update-01 through T-update-05 and T-update-07 through T-update-09 move from `planned` to `implemented` (#66, #226), citing the TUF verification, TOCTOU, freeze/rollback, endless-data, publisher-pin, policy-delivery, and rollback recovery tests in `palisade-agent`. | Author only; independent review pending |

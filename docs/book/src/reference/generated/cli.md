@@ -358,6 +358,7 @@ Commands:
   diag        Collect redacted and encrypted diagnostics support bundles (mutating; audited)
   service     Control the local agent service (mutating; audited)
   groups      Manage cached AD/local group memberships (mutating; audited)
+  image       Prepare a stopped endpoint image for golden-image / VDI cloning (#68)
   help        Print this message or the help of the given subcommand(s)
 
 Options:

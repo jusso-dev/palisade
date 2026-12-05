@@ -298,6 +298,7 @@ pub struct EtwProcessMonitor {
     sink: Arc<dyn TelemetrySink>,
     settings: MonitorSettings,
     shared_tree: Arc<std::sync::RwLock<ProcessTree>>,
+    exclusions: Option<Arc<Mutex<crate::perf::exclusions::Exclusions>>>,
     live: Mutex<Option<RunningMonitor>>,
 }
 
@@ -366,6 +367,7 @@ impl EtwProcessMonitor {
                 DEFAULT_CAPACITY,
                 DEFAULT_RETENTION,
             ))),
+            exclusions: None,
             live: Mutex::default(),
         }
     }
@@ -375,6 +377,16 @@ impl EtwProcessMonitor {
     #[must_use]
     pub fn shared_tree(&self) -> Arc<std::sync::RwLock<ProcessTree>> {
         Arc::clone(&self.shared_tree)
+    }
+
+    /// Attaches live performance exclusions from the resource governor (#65).
+    #[must_use]
+    pub fn with_exclusions(
+        mut self,
+        exclusions: Arc<Mutex<crate::perf::exclusions::Exclusions>>,
+    ) -> Self {
+        self.exclusions = Some(exclusions);
+        self
     }
 
     /// Query the session opened by this monitor, including the kernel logger fallback.
@@ -483,7 +495,12 @@ impl Subsystem for EtwProcessMonitor {
             let consumer_counters = Arc::clone(&counters);
             let consumer = std::thread::Builder::new()
                 .name("palisade-etw".into())
-                .spawn(move || consumer(&active_name, tx, &consumer_counters))
+                .spawn(move || {
+                    if let Err(error) = crate::ffi::set_etw_consumer_priority() {
+                        tracing::debug!(%error, "could not raise ETW consumer thread priority");
+                    }
+                    consumer(&active_name, tx, &consumer_counters)
+                })
                 .map_err(|e| SubsystemError::new(format!("ETW consumer thread: {e}")))?;
 
             // Reconcile the shared tree before seeding a fresh snapshot so
@@ -501,6 +518,9 @@ impl Subsystem for EtwProcessMonitor {
                 Arc::clone(&counters),
             )
             .with_shared_tree(Arc::clone(&this.shared_tree));
+            if let Some(exclusions) = &this.exclusions {
+                monitor.set_exclusions(Arc::clone(exclusions));
+            }
             // The session is already running, so a process that starts
             // during the snapshot is seen by one or the other (or both,
             // and merged).

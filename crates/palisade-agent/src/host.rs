@@ -663,13 +663,16 @@ fn with_events(
     selftest_probe.spool_dir = spool_dir;
     #[cfg(windows)]
     let monitor = monitor_os.then(|| {
-        let monitor = Arc::new(crate::telemetry::evaluating_monitor(
-            events.intake(),
-            Arc::clone(&cache),
-            Arc::clone(&mode_controller),
-            events.engine_decision_feed(),
-            Arc::clone(&inventory),
-        ));
+        let monitor = Arc::new(
+            crate::telemetry::evaluating_monitor(
+                events.intake(),
+                Arc::clone(&cache),
+                Arc::clone(&mode_controller),
+                events.engine_decision_feed(),
+                Arc::clone(&inventory),
+            )
+            .with_exclusions(resources.exclusions()),
+        );
         events.attach_process_tree(monitor.shared_tree());
         let live = Arc::clone(&monitor);
         selftest_probe.etw_hook = Some(Arc::new(move || live.etw_liveness()));

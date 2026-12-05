@@ -1724,24 +1724,35 @@ pub(crate) fn resource_sample(data_dir: Option<&std::path::Path>) -> ResourceSam
     out
 }
 
+fn set_current_thread_priority(priority: i32) -> io::Result<()> {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    // SAFETY: the current-thread pseudo-handle, which needs no closing, and
+    // a valid priority constant.
+    if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Puts the calling thread in background mode (low CPU, I/O and memory
 /// priority) for background scans, or takes it out (#65).
 pub(crate) fn set_background_thread(on: bool) -> io::Result<()> {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
-        THREAD_MODE_BACKGROUND_END,
+        THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
     };
     let mode = if on {
         THREAD_MODE_BACKGROUND_BEGIN
     } else {
         THREAD_MODE_BACKGROUND_END
     };
-    // SAFETY: the current-thread pseudo-handle, which needs no closing, and
-    // a valid priority constant.
-    if unsafe { SetThreadPriority(GetCurrentThread(), mode) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    set_current_thread_priority(mode)
+}
+
+/// Raises the calling ETW consumer thread to `THREAD_PRIORITY_ABOVE_NORMAL`
+/// so real-time kernel events are drained promptly under load (#65).
+pub(crate) fn set_etw_consumer_priority() -> io::Result<()> {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
+    set_current_thread_priority(THREAD_PRIORITY_ABOVE_NORMAL)
 }
 
 /// Result of one non-blocking poll of [`DirChangeStream`].

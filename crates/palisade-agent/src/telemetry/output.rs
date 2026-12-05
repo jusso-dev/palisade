@@ -173,6 +173,8 @@ pub struct Counters {
     pub last_rejected: std::sync::Mutex<Option<(u128, u16, u8)>>,
     /// Events emitted.
     pub emitted: AtomicU64,
+    /// Process starts skipped from monitoring emission by validated performance exclusions (#65).
+    pub monitoring_excluded: AtomicU64,
 }
 
 impl Counters {

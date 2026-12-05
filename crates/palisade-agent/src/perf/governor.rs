@@ -256,8 +256,30 @@ pub struct ResourceGovernor {
     exclusions: Arc<Mutex<Exclusions>>,
     protected: Protected,
     cache: Option<Arc<PolicyCache>>,
+    on_shrink_caches: Option<Arc<dyn Fn() + Send + Sync>>,
+    shrink_triggers: AtomicU64,
+    last_sample: Mutex<Option<Sample>>,
     policy_state: Mutex<PolicyState>,
     health: Mutex<Health>,
+}
+
+/// Per-subsystem resource metrics snapshot exposed by [`ResourceGovernor`] (#65).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PerfMetricsSummary {
+    /// Most recent resident memory observation, in bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    /// Most recent free disk space observation on the data volume, in bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_disk_bytes: Option<u64>,
+    /// Number of times `shrink_caches` memory pressure triggered cache eviction.
+    pub shrink_triggers: u64,
+    /// Current I/O rate ceiling for background scans (bytes/sec).
+    pub io_bytes_per_sec: u64,
+    /// Whether background scans are currently paused by the governor.
+    pub paused: bool,
+    /// Whether memory soft-limit cache shrinking is currently active.
+    pub shrink_caches: bool,
 }
 
 impl std::fmt::Debug for ResourceGovernor {
@@ -296,6 +318,9 @@ impl ResourceGovernor {
             exclusions: Arc::new(Mutex::new(Exclusions::default())),
             protected: Protected::current(&[]),
             cache: None,
+            on_shrink_caches: None,
+            shrink_triggers: AtomicU64::new(0),
+            last_sample: Mutex::new(None),
             policy_state: Mutex::new(PolicyState {
                 etw_health: Health::Healthy,
                 ..PolicyState::default()
@@ -571,20 +596,74 @@ impl ResourceGovernor {
         }
     }
 
+    /// Attaches a cache-shrink callback invoked when memory exceeds the soft
+    /// budget (`Decision::shrink_caches`, #65).
+    #[must_use]
+    pub fn with_cache_shrinker(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_shrink_caches = Some(hook);
+        self
+    }
+
+    /// Current per-subsystem resource metrics snapshot (#65).
+    #[must_use]
+    pub fn metrics_summary(&self) -> PerfMetricsSummary {
+        let decision = self.decision.get();
+        let sample = *self
+            .last_sample
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        PerfMetricsSummary {
+            memory_bytes: sample.and_then(|s| s.memory_bytes),
+            free_disk_bytes: sample.and_then(|s| s.free_disk_bytes),
+            shrink_triggers: self.shrink_triggers.load(Ordering::Relaxed),
+            io_bytes_per_sec: self.io_bytes_per_sec.load(Ordering::Relaxed),
+            paused: matches!(decision, Decision::Pause(_)),
+            shrink_caches: matches!(
+                decision,
+                Decision::Run {
+                    shrink_caches: true,
+                    ..
+                } | Decision::Pause(PauseReason::MemoryHard)
+            ),
+        }
+    }
+
     /// Takes one sample and publishes the decision.
     pub fn sample(&self) -> Decision {
         self.sync_policy();
         let mut s = self.probe.sample();
         self.signal_probes.apply_to(&mut s);
+        *self
+            .last_sample
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(s);
         let (d, signals) = self
             .governor
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .observe(&s, self.clock.monotonic());
-        if self.decision.get() != d {
+        let prev = self.decision.get();
+        if prev != d {
             tracing::info!(decision = ?d, ?signals, "background work schedule changed");
         }
         self.decision.set(d);
+        if matches!(
+            d,
+            Decision::Run {
+                shrink_caches: true,
+                ..
+            } | Decision::Pause(PauseReason::MemoryHard)
+        ) {
+            self.shrink_triggers.fetch_add(1, Ordering::Relaxed);
+            if let Some(shrink) = &self.on_shrink_caches {
+                tracing::info!(
+                    event = "perf.shrink_caches",
+                    memory_bytes = ?s.memory_bytes,
+                    "memory above soft budget; shrinking caches"
+                );
+                shrink();
+            }
+        }
         let etw_health = self.etw_probe.snapshot().map_or(Health::Healthy, |snap| {
             EtwInteropStatus::assess(snap, self.etw_warn_headroom).to_health()
         });
@@ -1239,5 +1318,42 @@ mod tests {
         *etw.0.lock().unwrap() = Some(EtwSessionSnapshot::new(30, true, false));
         g.sample();
         assert_eq!(g.health(), Health::Healthy);
+    }
+
+    #[test]
+    fn memory_pressure_invokes_cache_shrinker_and_records_metrics_summary() {
+        struct MemProbe(u64);
+        impl Probe for MemProbe {
+            fn sample(&self) -> Sample {
+                Sample {
+                    memory_bytes: Some(self.0),
+                    free_disk_bytes: Some(8 * 1024 * 1024 * 1024),
+                    ..Sample::default()
+                }
+            }
+        }
+        let shrunk = Arc::new(AtomicU64::new(0));
+        let shrunk_ref = Arc::clone(&shrunk);
+        let g = ResourceGovernor::new(
+            ws(),
+            Arc::new(MemProbe(200 * 1024 * 1024)),
+            Arc::new(crate::platform::SystemClock),
+        )
+        .with_cache_shrinker(Arc::new(move || {
+            shrunk_ref.fetch_add(1, Ordering::Relaxed);
+        }));
+        let decision = g.sample();
+        assert!(matches!(
+            decision,
+            Decision::Run {
+                shrink_caches: true,
+                ..
+            }
+        ));
+        assert_eq!(shrunk.load(Ordering::Relaxed), 1);
+        let summary = g.metrics_summary();
+        assert_eq!(summary.shrink_triggers, 1);
+        assert!(summary.shrink_caches);
+        assert_eq!(summary.memory_bytes, Some(200 * 1024 * 1024));
     }
 }

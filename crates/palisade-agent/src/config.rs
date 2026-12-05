@@ -357,6 +357,19 @@ pub struct LocalEventsLayer {
     pub max_file_bytes: Option<u64>,
 }
 
+/// How a cloned or golden-image VM handles its inherited file inventory (#68).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloneInventoryMode {
+    /// Inherit the sealed template's baseline inventory and upload only deltas.
+    #[default]
+    InheritTemplate,
+    /// Skip template upload and track only changes observed after clone boot.
+    DeltaOnly,
+    /// Discard any inherited inventory and run a full baseline scan on first boot.
+    FullRescan,
+}
+
 /// Inventory scanning settings (#60, #68).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -365,6 +378,9 @@ pub struct InventoryConfig {
     /// during inventory scans. Off by default so failover clusters are not
     /// disturbed unless opted in.
     pub scan_cluster_shared_volumes: bool,
+    /// How a clone booted from a sealed golden image handles its inherited
+    /// inventory database (#68).
+    pub clone_mode: CloneInventoryMode,
 }
 
 /// Install-time public recipient for diagnostics from a single enrolled tenant.
