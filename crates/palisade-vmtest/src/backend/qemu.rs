@@ -408,6 +408,15 @@ impl QemuKvmBackend {
         Ok(Some(reply))
     }
 
+    /// Sends a single command to a running QEMU HMP Unix monitor socket (#26).
+    ///
+    /// Unix domain monitor sockets are unavailable on non-Unix hosts, so this
+    /// always returns `Ok(None)` so callers fall back to offline `qemu-img`
+    /// operations.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error on non-Unix hosts.
     #[cfg(not(unix))]
     pub fn send_hmp_command(_monitor_socket: &Path, _command: &str) -> Result<Option<String>> {
         Ok(None)
