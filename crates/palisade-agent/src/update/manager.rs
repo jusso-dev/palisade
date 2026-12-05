@@ -184,6 +184,7 @@ pub trait DeviceStateProbe: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultDeviceProbe;
 
+#[cfg(any(not(windows), test))]
 fn device_state(local_time: Option<(u8, u8)>) -> DeviceState {
     DeviceState {
         local_time,
