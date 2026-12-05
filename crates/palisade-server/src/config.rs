@@ -525,8 +525,8 @@ pub struct SyslogSettings {
     pub max_connections: usize,
     /// Idle timeout per TCP/TLS client connection.
     pub idle_timeout: Duration,
-    /// Optional path where accepted canonical events are appended as JSON lines.
-    pub output_file: Option<PathBuf>,
+    /// Path where accepted canonical events are appended as JSON lines.
+    pub output_file: PathBuf,
     /// Optional UDP bind address (`ip:port`).
     pub udp: Option<std::net::SocketAddr>,
     /// Optional TCP bind address (`ip:port`).
@@ -571,7 +571,7 @@ impl SyslogSettings {
             "max_message_bytes": self.max_message_bytes,
             "max_connections": self.max_connections,
             "idle_timeout_secs": self.idle_timeout.as_secs(),
-            "output_file": self.output_file.as_ref().map(|p| p.display().to_string()),
+            "output_file": self.output_file.display().to_string(),
             "udp": self.udp.map(|a| a.to_string()),
             "tcp": self.tcp.map(|a| a.to_string()),
             "tls": self.tls.map(|a| a.to_string()),
@@ -839,6 +839,62 @@ fn apply_env(
                     set_env_int(&mut enrol.stale_after_days, name, value, errors);
                 }
                 _ => set_env_int(&mut enrol.delete_stale_after_days, name, value, errors),
+            }
+        }
+        ["SYSLOG", key] => {
+            const KEYS: [&str; 13] = [
+                "TENANT",
+                "COLLECTOR_HOST_ID",
+                "ALLOWLIST",
+                "RATE_LIMIT_PER_SEC",
+                "MAX_MESSAGE_BYTES",
+                "MAX_CONNECTIONS",
+                "IDLE_TIMEOUT_SECS",
+                "OUTPUT_FILE",
+                "UDP",
+                "TCP",
+                "TLS",
+                "TLS_CLIENT_CA_FILE",
+                "ALLOWED_CLIENT_CNS",
+            ];
+            if !KEYS.contains(key) {
+                warnings.push(format!("ignoring unknown environment variable {name}"));
+                return;
+            }
+            let syslog = raw.syslog.get_or_insert_with(RawSyslog::default);
+            match *key {
+                "TENANT" => syslog.tenant = text(),
+                "COLLECTOR_HOST_ID" => syslog.collector_host_id = text(),
+                "ALLOWLIST" | "ALLOWED_CLIENT_CNS" => {
+                    let list = if *key == "ALLOWLIST" {
+                        &mut syslog.allowlist
+                    } else {
+                        &mut syslog.allowed_client_cns
+                    };
+                    *list = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+                "RATE_LIMIT_PER_SEC" => {
+                    set_env_int(&mut syslog.rate_limit_per_sec, name, value, errors);
+                }
+                "MAX_MESSAGE_BYTES" => {
+                    set_env_int(&mut syslog.max_message_bytes, name, value, errors);
+                }
+                "MAX_CONNECTIONS" => {
+                    set_env_int(&mut syslog.max_connections, name, value, errors);
+                }
+                "IDLE_TIMEOUT_SECS" => {
+                    set_env_int(&mut syslog.idle_timeout_secs, name, value, errors);
+                }
+                "OUTPUT_FILE" => syslog.output_file = path(),
+                "UDP" => syslog.udp = text(),
+                "TCP" => syslog.tcp = text(),
+                "TLS" => syslog.tls = text(),
+                _ => syslog.tls_client_ca_file = path(),
             }
         }
         ["SHUTDOWN", "GRACE_SECS"] => {
@@ -1186,7 +1242,19 @@ fn validate_syslog(
     if udp.is_none() && tcp.is_none() && tls.is_none() {
         errors.push("syslog: configure at least one of `udp`, `tcp`, or `tls`".into());
     }
-    let output_file = raw.output_file.map(|p| resolve_path(base, p));
+    if tls.is_some() && raw.tls_client_ca_file.is_none() && !raw.allowed_client_cns.is_empty() {
+        errors.push(
+            "syslog.allowed_client_cns: requires syslog.tls_client_ca_file when TLS is enabled"
+                .into(),
+        );
+    }
+    let output_file = match raw.output_file {
+        Some(p) => Some(resolve_path(base, p)),
+        None => {
+            errors.push("syslog.output_file: required durable JSONL destination path".into());
+            None
+        }
+    };
     let tls_client_ca_file = raw.tls_client_ca_file.map(|p| resolve_path(base, p));
     if errors.len() != start {
         return None;
@@ -1199,7 +1267,7 @@ fn validate_syslog(
         max_message_bytes,
         max_connections,
         idle_timeout: Duration::from_secs(idle_timeout_secs),
-        output_file,
+        output_file: output_file?,
         udp,
         tcp,
         tls,
@@ -2740,7 +2808,7 @@ mod tests {
     #[test]
     fn syslog_settings_parse_validate_and_render_effective_json() {
         let text = format!(
-            "{MINIMAL}\n[syslog]\ntenant = \"01950000-0000-7000-8000-000000000001\"\nallowlist = [\"127.0.0.1/32\", \"10.0.0.0/8\"]\nudp = \"127.0.0.1:5514\"\ntcp = \"127.0.0.1:5514\"\nrate_limit_per_sec = 250\n"
+            "{MINIMAL}\n[syslog]\ntenant = \"01950000-0000-7000-8000-000000000001\"\nallowlist = [\"127.0.0.1/32\", \"10.0.0.0/8\"]\noutput_file = \"syslog-events.jsonl\"\nudp = \"127.0.0.1:5514\"\ntcp = \"127.0.0.1:5514\"\nrate_limit_per_sec = 250\n"
         );
         let cfg = load_ok(&text, &[]).config;
         let syslog = cfg.syslog.as_ref().expect("syslog config parsed");
@@ -2749,16 +2817,49 @@ mod tests {
         assert!(syslog.udp.is_some());
         assert!(syslog.tcp.is_some());
         assert!(syslog.tls.is_none());
+        assert!(syslog.output_file.ends_with("syslog-events.jsonl"));
         let json = cfg.effective_json();
         assert_eq!(json["syslog"]["rate_limit_per_sec"], 250);
         assert_eq!(json["syslog"]["udp"], "127.0.0.1:5514");
 
-        // Missing tenant or listeners or bad CIDR are rejected.
+        // Environment variable overrides (`PALISADE_SYSLOG__*`) populate and override settings.
+        let env_cfg = load_ok(
+            MINIMAL,
+            &[
+                (
+                    "PALISADE_SYSLOG__TENANT",
+                    "01950000-0000-7000-8000-000000000001",
+                ),
+                ("PALISADE_SYSLOG__ALLOWLIST", "127.0.0.1/32,10.0.0.0/8"),
+                (
+                    "PALISADE_SYSLOG__OUTPUT_FILE",
+                    "/var/lib/palisade/syslog.jsonl",
+                ),
+                ("PALISADE_SYSLOG__UDP", "127.0.0.1:5514"),
+                ("PALISADE_SYSLOG__RATE_LIMIT_PER_SEC", "500"),
+                ("PALISADE_SYSLOG__ALLOWED_CLIENT_CNS", "fw-a,fw-b"),
+            ],
+        )
+        .config;
+        let env_syslog = env_cfg.syslog.as_ref().expect("env syslog parsed");
+        assert_eq!(env_syslog.allowlist, ["127.0.0.1/32", "10.0.0.0/8"]);
+        assert_eq!(env_syslog.rate_limit_per_sec, 500);
+        assert_eq!(env_syslog.allowed_client_cns, ["fw-a", "fw-b"]);
+        assert_eq!(
+            env_syslog.output_file,
+            PathBuf::from("/var/lib/palisade/syslog.jsonl")
+        );
+
+        // Missing tenant, output_file, listeners, or bad CIDR are rejected.
         let errs = load_err(
             &format!("{MINIMAL}\n[syslog]\nallowlist = [\"not-a-cidr\"]\n"),
             &[],
         );
         assert!(errs.iter().any(|m| m.contains("syslog.tenant")), "{errs:?}");
+        assert!(
+            errs.iter().any(|m| m.contains("syslog.output_file")),
+            "{errs:?}"
+        );
         assert!(
             errs.iter().any(|m| m.contains("syslog.allowlist")),
             "{errs:?}"
@@ -2766,6 +2867,21 @@ mod tests {
         assert!(
             errs.iter().any(|m| m.contains("at least one of `udp`")),
             "{errs:?}"
+        );
+
+        // TLS + allowed_client_cns without tls_client_ca_file is rejected.
+        let cn_errs = load_err(
+            &format!(
+                "{MINIMAL}\n[syslog]\ntenant = \"01950000-0000-7000-8000-000000000001\"\nallowlist = [\"127.0.0.1/32\"]\noutput_file = \"syslog.jsonl\"\ntls = \"127.0.0.1:6514\"\nallowed_client_cns = [\"fw-01\"]\n"
+            ),
+            &[],
+        );
+        assert!(
+            cn_errs
+                .iter()
+                .any(|m| m.contains("syslog.allowed_client_cns")
+                    && m.contains("syslog.tls_client_ca_file")),
+            "{cn_errs:?}"
         );
     }
 }

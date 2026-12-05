@@ -308,6 +308,15 @@ impl ProcessTree {
         self.procs.is_empty()
     }
 
+    /// Removes all tracked processes (used before seeding a fresh startup
+    /// snapshot on ETW monitor restart so exited processes do not linger).
+    pub fn clear(&mut self) {
+        self.procs.clear();
+        self.by_pid.clear();
+        self.by_sequence.clear();
+        self.exited.clear();
+    }
+
     /// How many processes were not recorded because the tree was full.
     #[must_use]
     pub const fn rejected(&self) -> u64 {

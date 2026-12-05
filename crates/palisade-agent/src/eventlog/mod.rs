@@ -51,13 +51,14 @@ fn capture_channels_for<'a>(
     let mut found = Vec::new();
     let mut issues = Vec::new();
     for spec in CHANNEL_SUFFIXES.iter().filter(|s| {
+        // Windows `EvtSubscribe` explicitly rejects Analytic/Debug channels
+        // (such as `PowerShellCore/Analytic`), so only Operational/Admin/Classic
+        // channels are subscribed here; Analytic channels require an ETW or
+        // file-query path and are intentionally excluded from `EvtSubscribe`.
         s.source == Source::RuleCollection
             || (config.powershell_operational
                 && s.source == Source::PowerShell
                 && s.suffix.ends_with("/Operational"))
-            || (config.powershell_analytic
-                && s.source == Source::PowerShell
-                && s.suffix.ends_with("/Analytic"))
             || (config.security_log && s.source == Source::Security)
             || (config.system_log && s.source == Source::System)
             || (s.source == Source::CodeIntegrity && (!s.optional || config.ci_verbose))
@@ -105,8 +106,12 @@ mod tests {
         )
         .unwrap();
         assert!(opt_in.eventlog.keep_os_duplicates);
+        assert!(opt_in.eventlog.powershell_analytic);
         let (all_opt_in, _) = super::capture_channels_for(&installed, &opt_in.eventlog);
-        assert_eq!(all_opt_in, [&installed[2], &installed[3], &installed[4]]);
+        // `PowerShellCore/Analytic` is excluded from `EvtSubscribe` selection
+        // because Windows `EvtSubscribe` rejects Analytic channels; Security
+        // and System remain subscribed via the standard Event Log path.
+        assert_eq!(all_opt_in, [&installed[3], &installed[4]]);
     }
 
     #[test]

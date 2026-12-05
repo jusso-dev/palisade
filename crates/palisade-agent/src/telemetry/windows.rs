@@ -484,6 +484,12 @@ impl Subsystem for EtwProcessMonitor {
                 .spawn(move || consumer(&active_name, tx, &consumer_counters))
                 .map_err(|e| SubsystemError::new(format!("ETW consumer thread: {e}")))?;
 
+            // Reconcile the shared tree before seeding a fresh snapshot so
+            // processes that exited during an ETW restart do not stay live.
+            this.shared_tree
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
             let enricher = OsEnricher::new();
             let mut monitor = ProcessMonitor::new(
                 ProcessTree::new(DEFAULT_CAPACITY, DEFAULT_RETENTION),

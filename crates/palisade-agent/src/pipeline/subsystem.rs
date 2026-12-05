@@ -1255,7 +1255,6 @@ impl<C: Clock + Clone + Send + Sync + std::fmt::Debug + 'static> Subsystem for E
                             config,
                             Arc::clone(&self.uploader),
                             self.intake(),
-                            tokio::runtime::Handle::current(),
                             Arc::clone(&self.process_tree),
                             Arc::clone(&self.decision_feed),
                         )

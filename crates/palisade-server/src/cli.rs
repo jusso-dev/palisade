@@ -855,13 +855,17 @@ async fn serve_async(config: Config) -> ExitCode {
     }
     let syslog_runtime = match &syslog_settings {
         Some(syslog_cfg) => {
-            let store: std::sync::Arc<dyn crate::enrol::EventStore> = match &syslog_cfg.output_file
-            {
-                Some(file) => {
-                    std::sync::Arc::new(crate::enrol::MemoryEvents::with_file(file.clone()))
-                }
-                None => std::sync::Arc::new(crate::enrol::MemoryEvents::default()),
-            };
+            let store: std::sync::Arc<dyn crate::enrol::EventStore> =
+                match crate::ingest::syslog::SyslogFileStore::open(syslog_cfg.output_file.clone()) {
+                    Ok(s) => std::sync::Arc::new(s),
+                    Err(e) => {
+                        tracing::error!(error = %e, "inbound syslog event store start-up failed; not starting");
+                        if let Some(db) = &database {
+                            db.close().await;
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                };
             match crate::ingest::syslog::start_syslog_listeners(
                 syslog_cfg,
                 &tls_settings,
@@ -875,6 +879,7 @@ async fn serve_async(config: Config) -> ExitCode {
                         udp = ?rt.udp_addr(),
                         tcp = ?rt.tcp_addr(),
                         tls = ?rt.tls_addr(),
+                        output_file = %syslog_cfg.output_file.display(),
                         "inbound syslog listeners started"
                     );
                     Some(rt)
@@ -918,11 +923,17 @@ async fn serve_async(config: Config) -> ExitCode {
     if let Some(w) = clock_watcher {
         w.abort();
     }
-    if let Some(syslog) = syslog_runtime {
-        syslog.shutdown().await;
-    }
+    let shutdown_all = async {
+        let syslog_fut = async {
+            if let Some(syslog) = syslog_runtime {
+                syslog.shutdown().await;
+            }
+        };
+        let ((), outcome) = tokio::join!(syslog_fut, running.shutdown());
+        outcome
+    };
     tokio::select! {
-        outcome = running.shutdown() => {
+        outcome = shutdown_all => {
             // In-flight requests have drained, so the pool can close.
             if let Some(db) = &database {
                 db.close().await;

@@ -986,11 +986,6 @@ impl ExecutionEvaluator {
             }
             ev.process = Some(start_with_ancestry(process, ancestry));
             ev.user = user.clone();
-            if let Some(feed) = &self.decision_feed
-                && let Some(sha256) = ev.file.as_ref().and_then(|f| f.hashes.sha256)
-            {
-                feed.record(process.key.pid, sha256, ev.ts.unix_micros());
-            }
             out.events.push(ev);
         }
 
@@ -1230,12 +1225,6 @@ impl ExecutionEvaluator {
                 ..Default::default()
             });
             ev.user = load.user.as_deref().cloned();
-            if let Some(feed) = &self.decision_feed
-                && let Some(key) = load.process
-                && let Some(sha256) = ev.file.as_ref().and_then(|f| f.hashes.sha256)
-            {
-                feed.record(key.pid, sha256, ev.ts.unix_micros());
-            }
             out.events.push(ev);
         }
         out.decision = decision;
@@ -1855,7 +1844,25 @@ impl TelemetrySink for EvaluatingSink {
             all_ok &= TelemetrySink::offer(&self.intake, event);
         }
         for ev in output.events {
+            // Capture suppression metadata before moving `ev` into intake so
+            // OS-duplicate suppression keys are recorded only after intake
+            // accepts the engine decision (#58).
+            let decision_key = matches!(
+                ev.event_type,
+                EventType::ExecDecision | EventType::LibraryDecision | EventType::DriverDecision
+            )
+            .then(|| {
+                let pid = ev.process.as_ref()?.pid?;
+                let sha256 = ev.file.as_ref()?.hashes.sha256?;
+                Some((pid, sha256, ev.ts.unix_micros()))
+            })
+            .flatten();
             if self.intake.offer(ev) {
+                if let (Some(feed), Some((pid, sha256, ts))) =
+                    (&self.evaluator.decision_feed, decision_key)
+                {
+                    feed.record(pid, sha256, ts);
+                }
                 self.evaluator
                     .counters
                     .emitted

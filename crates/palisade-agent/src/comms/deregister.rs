@@ -153,7 +153,6 @@ pub fn run_deregister_uninstall() -> std::process::ExitCode {
     let Ok(data_dir) = super::data_dir(|k| std::env::var(k).ok()) else {
         return ExitCode::SUCCESS;
     };
-    restore_eventlog_channels(&data_dir);
     let now_micros = crate::platform::SystemClock.now_utc().0;
     let now = Timestamp::from_unix_micros(now_micros).unwrap_or(Timestamp::MIN);
     let state_store = match StateStore::in_dir(&data_dir, crate::policy_cache::protect::platform())
@@ -189,7 +188,10 @@ pub fn run_deregister_uninstall() -> std::process::ExitCode {
         DEREGISTER_TIMEOUT,
     ));
     match outcome {
-        DeregisterOutcome::NotEnrolled => ExitCode::SUCCESS,
+        DeregisterOutcome::NotEnrolled => {
+            restore_eventlog_channels(&data_dir);
+            ExitCode::SUCCESS
+        }
         DeregisterOutcome::Unauthorized => {
             eprintln!(
                 "palisade-agent: deregistration refused: no active authorised uninstall session"
@@ -197,14 +199,17 @@ pub fn run_deregister_uninstall() -> std::process::ExitCode {
             ExitCode::FAILURE
         }
         DeregisterOutcome::Deregistered => {
+            restore_eventlog_channels(&data_dir);
             println!("palisade-agent: device deregistered from management server");
             ExitCode::SUCCESS
         }
         DeregisterOutcome::AlreadyRevoked => {
+            restore_eventlog_channels(&data_dir);
             println!("palisade-agent: device was already deregistered on management server");
             ExitCode::SUCCESS
         }
         DeregisterOutcome::OfflineOrFailed(reason) => {
+            restore_eventlog_channels(&data_dir);
             eprintln!(
                 "palisade-agent: best-effort deregistration skipped ({reason}); continuing uninstall"
             );

@@ -11,8 +11,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::io::{BufRead as _, Write as _};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -23,7 +24,7 @@ use palisade_proto::discovery::{
     forwarded::item_from_syslog_message,
 };
 use palisade_proto::events::{
-    BoundedVec, Host, HostId, LabelKey, Labels, Name, Sha256Hex, TenantId, Timestamp, Uuid7,
+    BoundedVec, Event, Host, HostId, LabelKey, Labels, Name, Sha256Hex, TenantId, Timestamp, Uuid7,
 };
 use palisade_proto::mapping::Envelope;
 use palisade_proto::pki::Clock;
@@ -35,10 +36,11 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Semaphore, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 
 use crate::enrol::EventStore;
+use crate::enrol::events::Stored;
 
 /// Default maximum concurrent TCP/TLS syslog connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
@@ -616,6 +618,189 @@ pub fn spawn_udp_listener(
     })
 }
 
+#[derive(Debug, Default)]
+struct SyslogFileState {
+    heads: BTreeMap<(TenantId, HostId), (u64, [u8; 32])>,
+    broken: Option<String>,
+}
+
+/// Durable append-only JSONL [`EventStore`] for inbound syslog events (#207).
+///
+/// Unlike [`crate::enrol::MemoryEvents`], this store retains only the latest
+/// `(seq, sha256)` chain head per `(tenant, collector)` in memory, preventing
+/// unbounded heap growth while verifying and continuing the hash chain across
+/// server restarts.
+#[derive(Debug)]
+pub struct SyslogFileStore {
+    path: PathBuf,
+    state: Mutex<SyslogFileState>,
+}
+
+impl SyslogFileStore {
+    /// Opens or creates the JSONL syslog event file at `path`, restoring and
+    /// verifying any existing hash chains so subsequent writes continue without
+    /// resetting sequence numbers or breaking `prev_hash`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if the parent directory cannot be created, an
+    /// existing file contains corrupt JSON or broken hash-chain links, or the
+    /// file cannot be opened for appending.
+    pub fn open(path: PathBuf) -> Result<Self, String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("cannot create syslog output dir {}: {e}", parent.display())
+            })?;
+        }
+        let mut heads = BTreeMap::new();
+        if path.exists() {
+            load_existing_syslog_chains(&path, &mut heads)?;
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("cannot open syslog output file {}: {e}", path.display()))?;
+        Ok(Self {
+            path,
+            state: Mutex::new(SyslogFileState {
+                heads,
+                broken: None,
+            }),
+        })
+    }
+
+    /// Path to the backing canonical JSONL file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn load_existing_syslog_chains(
+    path: &Path,
+    heads: &mut BTreeMap<(TenantId, HostId), (u64, [u8; 32])>,
+) -> Result<(), String> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("cannot read syslog output file {}: {e}", path.display()))?;
+    let reader = std::io::BufReader::new(file);
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = line_res.map_err(|e| {
+            format!(
+                "cannot read syslog output file {} line {line_no}: {e}",
+                path.display()
+            )
+        })?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let event: Event = serde_json::from_str(&line).map_err(|e| {
+            format!(
+                "corrupt syslog event in {} line {line_no}: {e}",
+                path.display()
+            )
+        })?;
+        let canonical = event.to_canonical_json().map_err(|e| {
+            format!(
+                "cannot canonicalise syslog event in {} line {line_no}: {e}",
+                path.display()
+            )
+        })?;
+        let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+        let key = (event.tenant_id, event.host.id);
+        match heads.get(&key) {
+            None => {
+                if event.seq == 0 && event.prev_hash.is_some() {
+                    return Err(format!(
+                        "corrupt syslog chain in {} line {line_no}: seq 0 carries prev_hash",
+                        path.display()
+                    ));
+                }
+            }
+            Some(&(prev_seq, prev_digest)) => {
+                let expected_seq = prev_seq.checked_add(1).ok_or_else(|| {
+                    format!(
+                        "syslog sequence overflow in {} line {line_no}",
+                        path.display()
+                    )
+                })?;
+                if event.seq != expected_seq {
+                    return Err(format!(
+                        "corrupt syslog chain in {} line {line_no}: expected seq {expected_seq}, got {}",
+                        path.display(),
+                        event.seq
+                    ));
+                }
+                let expected_prev = Sha256Hex::from_bytes(prev_digest);
+                if event.prev_hash != Some(expected_prev) {
+                    return Err(format!(
+                        "corrupt syslog chain in {} line {line_no}: prev_hash mismatch at seq {}",
+                        path.display(),
+                        event.seq
+                    ));
+                }
+            }
+        }
+        heads.insert(key, (event.seq, digest));
+    }
+    Ok(())
+}
+
+impl EventStore for SyslogFileStore {
+    fn store(&self, tenant: TenantId, device: HostId, event: &Event) -> Result<Stored, String> {
+        let mut state = lock_unpoison(&self.state);
+        if let Some(err) = &state.broken {
+            return Err(err.clone());
+        }
+        let key = (tenant, device);
+        if let Some(&(last_seq, _)) = state.heads.get(&key)
+            && event.seq <= last_seq
+        {
+            return Ok(Stored::Duplicate);
+        }
+        let canonical = event
+            .to_canonical_json()
+            .map_err(|e| format!("cannot canonicalise syslog event: {e}"))?;
+        let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| format!("cannot open {}: {e}", self.path.display()))?;
+        let before = file
+            .metadata()
+            .map_err(|e| format!("cannot stat {}: {e}", self.path.display()))?
+            .len();
+        let write_result = file
+            .write_all(canonical.as_bytes())
+            .and_then(|()| file.write_all(b"\n"))
+            .and_then(|()| file.flush());
+        if let Err(e) = write_result {
+            if let Err(rollback) = file.set_len(before) {
+                let msg = format!(
+                    "syslog file {} corrupted after write error ({e}); rollback failed: {rollback}",
+                    self.path.display()
+                );
+                state.broken = Some(msg.clone());
+                return Err(msg);
+            }
+            return Err(format!("cannot append to {}: {e}", self.path.display()));
+        }
+        state.heads.insert(key, (event.seq, digest));
+        Ok(Stored::New)
+    }
+
+    fn latest_chain_head(&self, tenant: TenantId, device: HostId) -> Option<(u64, [u8; 32])> {
+        lock_unpoison(&self.state)
+            .heads
+            .get(&(tenant, device))
+            .copied()
+    }
+}
+
 /// Spawns an async TCP syslog listener (RFC 6587 octet-counting & newline
 /// framing) until `shutdown` signals `true` or drops.
 pub fn spawn_tcp_listener(
@@ -624,13 +809,18 @@ pub fn spawn_tcp_listener(
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut connections = JoinSet::new();
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 accepted = listener.accept() => {
                     let (stream, peer) = match accepted {
                         Ok(v) => v,
@@ -652,7 +842,7 @@ pub fn spawn_tcp_listener(
                     };
                     let ing = Arc::clone(&ingestor);
                     let conn_shutdown = shutdown.clone();
-                    tokio::spawn(async move {
+                    connections.spawn(async move {
                         let _permit = permit;
                         ing.stats.active_connections.fetch_add(1, Ordering::Relaxed);
                         serve_stream(BufReader::new(stream), peer.ip(), &ing, conn_shutdown).await;
@@ -661,6 +851,8 @@ pub fn spawn_tcp_listener(
                 }
             }
         }
+        drop(listener);
+        while connections.join_next().await.is_some() {}
     })
 }
 
@@ -674,13 +866,18 @@ pub fn spawn_tls_listener(
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut connections = JoinSet::new();
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 accepted = listener.accept() => {
                     let (stream, peer) = match accepted {
                         Ok(v) => v,
@@ -702,17 +899,28 @@ pub fn spawn_tls_listener(
                     };
                     let ing = Arc::clone(&ingestor);
                     let acc = acceptor.clone();
-                    let conn_shutdown = shutdown.clone();
-                    tokio::spawn(async move {
+                    let mut conn_shutdown = shutdown.clone();
+                    connections.spawn(async move {
                         let _permit = permit;
                         ing.stats.active_connections.fetch_add(1, Ordering::Relaxed);
-                        let handshake = tokio::time::timeout(
-                            ing.config.idle_timeout,
-                            acc.accept(stream),
-                        )
-                        .await;
+                        let accept_fut =
+                            tokio::time::timeout(ing.config.idle_timeout, acc.accept(stream));
+                        tokio::pin!(accept_fut);
+                        let handshake = loop {
+                            if *conn_shutdown.borrow() {
+                                break None;
+                            }
+                            tokio::select! {
+                                changed = conn_shutdown.changed() => {
+                                    if changed.is_err() || *conn_shutdown.borrow() {
+                                        break None;
+                                    }
+                                }
+                                res = &mut accept_fut => break Some(res),
+                            }
+                        };
                         match handshake {
-                            Ok(Ok(tls_stream)) => {
+                            Some(Ok(Ok(tls_stream))) => {
                                 if !client_cert_allowed(
                                     tls_stream.get_ref().1.peer_certificates(),
                                     &ing.config.allowed_client_cns,
@@ -728,15 +936,18 @@ pub fn spawn_tls_listener(
                                     .await;
                                 }
                             }
-                            Ok(Err(_)) | Err(_) => {
+                            Some(Ok(Err(_)) | Err(_)) => {
                                 ing.stats.dropped_tls_auth.fetch_add(1, Ordering::Relaxed);
                             }
+                            None => {}
                         }
                         ing.stats.active_connections.fetch_sub(1, Ordering::Relaxed);
                     });
                 }
             }
         }
+        drop(listener);
+        while connections.join_next().await.is_some() {}
     })
 }
 
@@ -892,6 +1103,9 @@ async fn serve_stream<R: AsyncBufRead + Unpin>(
     let max_bytes = ingestor.config.effective_max_bytes();
     let idle = ingestor.config.idle_timeout;
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         let next = tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -1531,7 +1745,7 @@ mod tests {
             max_message_bytes: MAX_SYSLOG_BYTES,
             max_connections: 16,
             idle_timeout: Duration::from_secs(5),
-            output_file: None,
+            output_file: PathBuf::from("syslog-test.jsonl"),
             udp: Some("127.0.0.1:0".parse().unwrap()),
             tcp: Some("127.0.0.1:0".parse().unwrap()),
             tls: None,
@@ -1570,6 +1784,9 @@ mod tests {
             .unwrap();
         tcp.shutdown().await.unwrap();
 
+        // Keep an idle TCP connection open across shutdown to verify JoinSet draining.
+        let _idle_tcp = tokio::net::TcpStream::connect(tcp_addr).await.unwrap();
+
         tokio::time::timeout(Duration::from_secs(5), async {
             while rt.ingestor().stats().stored < 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1578,7 +1795,79 @@ mod tests {
         .await
         .unwrap();
 
-        rt.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(5), rt.shutdown())
+            .await
+            .expect("shutdown drains active connections promptly");
         assert_eq!(events.events().len(), 2);
+    }
+
+    #[test]
+    fn syslog_file_store_continues_hash_chain_across_restarts_and_rejects_corruption() {
+        let dir =
+            std::env::temp_dir().join(format!("palisade-syslog-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("syslog.jsonl");
+        let tenant = TenantId(uuid(71));
+        let host = HostId(uuid(72));
+        let clock = Arc::new(FixedClock(
+            Timestamp::from_unix_micros(1_764_000_000_000_000).unwrap(),
+        ));
+        let allowlist = CidrAllowlist::from_strs(["127.0.0.1/32"]).unwrap();
+
+        {
+            let store = Arc::new(SyslogFileStore::open(path.clone()).unwrap());
+            let ingestor = SyslogIngestor::new(
+                SyslogListenerConfig::new(tenant, host, allowlist.clone()),
+                store,
+                Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+            );
+            assert_eq!(
+                ingestor.ingest_frame(IpAddr::from([127, 0, 0, 1]), SAMPLE_CEF.as_bytes()),
+                IngestOutcome::Stored
+            );
+            assert_eq!(
+                ingestor.ingest_frame(IpAddr::from([127, 0, 0, 1]), SAMPLE_CEF.as_bytes()),
+                IngestOutcome::Stored
+            );
+        }
+
+        // Reopen on the same file: seq must continue at 2 with valid prev_hash.
+        {
+            let store = Arc::new(SyslogFileStore::open(path.clone()).unwrap());
+            assert_eq!(
+                store.latest_chain_head(tenant, host).map(|(s, _)| s),
+                Some(1)
+            );
+            let ingestor = SyslogIngestor::new(
+                SyslogListenerConfig::new(tenant, host, allowlist),
+                store,
+                clock,
+            );
+            assert_eq!(
+                ingestor.ingest_frame(IpAddr::from([127, 0, 0, 1]), SAMPLE_CEF.as_bytes()),
+                IngestOutcome::Stored
+            );
+        }
+
+        // Verify all 3 persisted events form one unbroken hash chain.
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let events: Vec<Event> = contents
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].seq, 0);
+        assert_eq!(events[1].seq, 1);
+        assert_eq!(events[2].seq, 2);
+        let report = crate::enrol::events::verify_device_chain(&events, None);
+        assert!(report.is_intact(), "{report:?}");
+
+        // Corrupt the JSONL file and confirm SyslogFileStore::open fails closed.
+        let mut corrupt = contents;
+        corrupt.push_str("{not-valid-json}\n");
+        std::fs::write(&path, corrupt).unwrap();
+        let err = SyslogFileStore::open(path).unwrap_err();
+        assert!(err.contains("corrupt syslog event"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

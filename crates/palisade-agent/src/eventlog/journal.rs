@@ -699,7 +699,7 @@ impl Journal {
         &mut self,
         pipeline: &mut Pipeline,
         mono: u64,
-        enricher: Option<&super::enrich::AsyncCiEnricher>,
+        enricher: Option<&dyn super::enrich::FileIdentityEnricher>,
     ) -> io::Result<bool> {
         let Some((id, body, prepared)) = self
             .db
@@ -734,18 +734,13 @@ impl Journal {
                 payload,
             }
         } else {
-            let mapped = event(&body, MAPPED)?;
-            let mapped = if let Some(enr) = enricher {
-                match enr.try_submit_ci(mapped) {
-                    Ok(_) => {
-                        Self::remove(self.db.transaction().map_err(err)?, id, None)?;
-                        return Ok(true);
-                    }
-                    Err(ev) => ev,
-                }
-            } else {
-                mapped
-            };
+            let mut mapped = event(&body, MAPPED)?;
+            if let Some(enr) = enricher {
+                // Enrich in place before `prepare_native` so the captured
+                // `EventOwner` (including `UNENROLLED`) is preserved and the
+                // durable outbox row is kept until `commit_native` succeeds.
+                let _ = super::enrich::enrich_ci_event_in_place(&mut mapped, enr);
+            }
             let record = match pipeline.prepare_native(mapped, mono)? {
                 Ok(r) => r,
                 Err(reason) => {
@@ -794,8 +789,8 @@ impl Journal {
     }
 
     /// Like [`Self::pump`], enriching projected records with a live
-    /// [`ProcessTree`] and routing eligible `OsCiDecision` events through
-    /// [`AsyncCiEnricher`] (#58).
+    /// [`ProcessTree`] and enriching eligible `OsCiDecision` events in place
+    /// via `enricher` before durable spool commit (#58).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pump_with_enrichment(
         &mut self,
@@ -803,7 +798,7 @@ impl Journal {
         ingest: &mut Ingest,
         envelopes: &mut dyn EnvelopeSource,
         tree: Option<&crate::telemetry::tree::ProcessTree>,
-        enricher: Option<&super::enrich::AsyncCiEnricher>,
+        enricher: Option<&dyn super::enrich::FileIdentityEnricher>,
         utc: i64,
         mono: u64,
         stopping: impl Fn() -> bool,

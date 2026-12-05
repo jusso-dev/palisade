@@ -4,7 +4,7 @@ use super::{
     capture_channels_for,
     channel_mgmt::{ChannelManager, WindowsChannelConfigBackend},
     correlate::{DEFAULT_RATE, RateLimiter},
-    enrich::{AsyncCiEnricher, DEFAULT_QUEUE_CAPACITY, FileIdEnricher},
+    enrich::FileIdEnricher,
     ingest::{EngineDecisionFeed, Ingest, LagMonitor, LagSample},
     journal::{Journal, Observation},
 };
@@ -80,7 +80,7 @@ struct Collection {
     status: Option<String>,
     ingest: Ingest,
     lag: LagMonitor,
-    enricher: Option<AsyncCiEnricher>,
+    enricher: Arc<FileIdEnricher>,
 }
 impl Collection {
     fn new(
@@ -88,23 +88,13 @@ impl Collection {
         config: crate::config::EventLogConfig,
         uploader: Arc<dyn Uploader>,
         intake: Intake,
-        runtime: Option<tokio::runtime::Handle>,
     ) -> io::Result<Self> {
         let state_path = path.with_file_name("channel-state.json");
         Self::apply_channel_config(&state_path, &config);
-        let enricher = runtime.map(|handle| {
-            let file_enricher =
-                Arc::new(FileIdEnricher::new(Arc::new(crate::platform::SystemClock)));
-            let (ci_enricher, mut out_rx) =
-                AsyncCiEnricher::spawn_on(&handle, file_enricher, DEFAULT_QUEUE_CAPACITY);
-            let forward_intake = intake.clone();
-            handle.spawn(async move {
-                while let Some(ev) = out_rx.recv().await {
-                    let _ = forward_intake.offer(ev);
-                }
-            });
-            ci_enricher
-        });
+        let enricher = Arc::new(
+            FileIdEnricher::new(Arc::new(crate::platform::SystemClock))
+                .with_volume_map(crate::telemetry::windows::volume_map()),
+        );
         let tamper_sink = Arc::new(crate::pipeline::intake::TamperPipelineSink::new(intake));
         let mut ingest = Ingest::new()
             .map_err(io::Error::other)?
@@ -327,7 +317,6 @@ pub(crate) struct Runtime {
     path: PathBuf,
     uploader: Arc<dyn Uploader>,
     intake: Intake,
-    runtime: tokio::runtime::Handle,
     process_tree:
         Arc<std::sync::OnceLock<Arc<std::sync::RwLock<crate::telemetry::tree::ProcessTree>>>>,
     decision_feed: Arc<EngineDecisionFeed>,
@@ -341,7 +330,6 @@ impl Runtime {
         config: tokio::sync::watch::Receiver<crate::config::LoadedConfig>,
         uploader: Arc<dyn Uploader>,
         intake: Intake,
-        runtime: tokio::runtime::Handle,
         process_tree: Arc<
             std::sync::OnceLock<Arc<std::sync::RwLock<crate::telemetry::tree::ProcessTree>>>,
         >,
@@ -352,7 +340,6 @@ impl Runtime {
             path,
             uploader,
             intake,
-            runtime,
             process_tree,
             decision_feed,
             inner: None,
@@ -363,7 +350,6 @@ impl Runtime {
     pub(crate) fn stop(mut self, pipeline: &mut Pipeline, mono: u64) -> io::Result<()> {
         if let Some(mut collection) = self.inner.take() {
             collection.active.clear();
-            collection.enricher.take();
             collection.db.finish_prepared(pipeline, mono)?;
         } else if self.path.try_exists()? {
             open(&self.path)?.finish_prepared(pipeline, mono)?;
@@ -389,7 +375,6 @@ impl Runtime {
                 settings,
                 Arc::clone(&self.uploader),
                 self.intake.clone(),
-                Some(self.runtime.clone()),
             )?);
         }
         let c = self
@@ -407,7 +392,7 @@ impl Runtime {
             &mut c.ingest,
             &mut self.intake,
             tree_guard.as_deref(),
-            c.enricher.as_ref(),
+            Some(c.enricher.as_ref()),
             utc,
             mono,
             &stopping,
@@ -467,7 +452,6 @@ mod tests {
             },
             Arc::new(LiveEventUploader::new()),
             intake,
-            None,
         )
         .unwrap();
         let prefix = format!("Palisade-{}-Missing", std::process::id());

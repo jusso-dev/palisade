@@ -394,6 +394,7 @@ impl BoundedIdentityCache {
 pub struct FileIdEnricher {
     clock: Arc<dyn Clock + Send + Sync>,
     tiers: Tiers,
+    volumes: palisade_core::path::VolumeMap,
     cache: Mutex<BoundedIdentityCache>,
     cache_hits: AtomicU64,
 }
@@ -425,9 +426,39 @@ impl FileIdEnricher {
         Self {
             clock,
             tiers,
+            volumes: palisade_core::path::VolumeMap::new(),
             cache: Mutex::new(BoundedIdentityCache::new(cache_capacity)),
             cache_hits: AtomicU64::new(0),
         }
+    }
+
+    /// Attaches a [`palisade_core::path::VolumeMap`] so NT device paths
+    /// (`\Device\HarddiskVolumeN\...`) from Code Integrity events are mapped
+    /// to Win32 drive paths before disk identification (#58).
+    #[must_use]
+    pub fn with_volume_map(mut self, volumes: palisade_core::path::VolumeMap) -> Self {
+        self.volumes = volumes;
+        self
+    }
+
+    /// Resolves an event file path to an OS-readable path, translating NT
+    /// device paths via `self.volumes`. Returns `Err(InvalidInput)` when an
+    /// NT device path cannot be mapped to any mounted drive.
+    fn resolve_path(&self, path: &Path) -> io::Result<PathBuf> {
+        let Some(raw) = path.to_str() else {
+            return Ok(path.to_path_buf());
+        };
+        if raw.starts_with(r"\Device\") || raw.starts_with(r"\device\") {
+            let norm = palisade_core::path::normalize_with(raw, &self.volumes);
+            if norm.kind() == palisade_core::path::PathKind::Device {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unresolvable NT device path: {raw}"),
+                ));
+            }
+            return Ok(PathBuf::from(norm.as_str()));
+        }
+        Ok(path.to_path_buf())
     }
 
     /// Number of enrichment lookups satisfied from the in-memory stamp cache.
@@ -437,8 +468,39 @@ impl FileIdEnricher {
     }
 }
 
+/// Synchronously enriches an eligible `OsCiDecision` event in place via
+/// `enricher`, preserving the event's captured owner and outbox durability (#58).
+pub fn enrich_ci_event_in_place(
+    event: &mut Event,
+    enricher: &dyn FileIdentityEnricher,
+) -> Option<MergeOutcome> {
+    if !is_ci_decision(event) {
+        return None;
+    }
+    let path_str = decision_file_path(event)?.to_owned();
+    match enricher.identify_t3(Path::new(&path_str)) {
+        Ok(Some(identity)) => {
+            let outcome = merge_file_identity(event, &identity);
+            if outcome == MergeOutcome::HashMismatch {
+                tracing::debug!(
+                    event_id = %event.event_id,
+                    "skipped CI identity enrichment due to SHA-256 mismatch (TOCTOU)"
+                );
+            }
+            Some(outcome)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::debug!(error = %e, "CI identity enrichment error; forwarding unenriched event");
+            None
+        }
+    }
+}
+
 impl FileIdentityEnricher for FileIdEnricher {
     fn identify_t3(&self, path: &Path) -> io::Result<Option<FileIdentity>> {
+        let resolved = self.resolve_path(path)?;
+        let path = resolved.as_path();
         let meta = match std::fs::metadata(path) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -898,5 +960,25 @@ mod tests {
         assert_eq!(out.source.unwrap().kind, SourceKind::OsSecurity);
         assert_eq!(enricher.stats().bypassed_non_ci, 1);
         assert_eq!(enricher.stats().enqueued, 0);
+    }
+
+    #[test]
+    fn file_id_enricher_resolves_nt_device_paths_and_rejects_unmapped_devices() {
+        let clock = Arc::new(FixedClock(1_700_000_000_000_000));
+        let mut volumes = palisade_core::path::VolumeMap::new();
+        volumes.insert(r"\Device\HarddiskVolume3", 'C');
+        let enricher = FileIdEnricher::new(clock).with_volume_map(volumes);
+
+        let mapped = enricher
+            .resolve_path(Path::new(
+                r"\Device\HarddiskVolume3\Windows\System32\cmd.exe",
+            ))
+            .unwrap();
+        assert_eq!(mapped, PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+
+        let err = enricher
+            .resolve_path(Path::new(r"\Device\HarddiskVolume99\missing.exe"))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }
