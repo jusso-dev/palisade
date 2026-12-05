@@ -2339,10 +2339,11 @@ async fn the_subsystem_enrols_checks_in_and_stops_cleanly() {
     assert!(matches!(sub.health(), Health::Degraded(_)));
     let (ctx, stop) = crate::subsystem::test_context("comms");
     let task = tokio::spawn(Arc::clone(&sub).run(ctx));
-    for _ in 0..200 {
-        if sub.health() == Health::Healthy {
-            break;
-        }
+    // Enrolment (key generation, TLS, first check-in) can take well over two
+    // seconds on slow runners such as windows-11-arm, so wait on a deadline
+    // rather than a fixed iteration count.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while sub.health() != Health::Healthy && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(sub.health(), Health::Healthy);
