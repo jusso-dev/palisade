@@ -224,9 +224,11 @@
     <Feature Id="Main" Title="Palisade" Level="1" AllowAbsent="no">
       <ComponentRef Id="InstallDirAcl" />
       <ComponentRef Id="Agent" />
+      <ComponentRef Id="SafeBootAgent" />
       <ComponentRef Id="Updater" />
 <?if $(var.Watchdog) = "yes" ?>
       <ComponentRef Id="Watchdog" />
+      <ComponentRef Id="SafeBootWatchdog" />
 <?endif?>
       <ComponentRef Id="Tray" />
       <ComponentRef Id="TrayAutostart" />
@@ -289,6 +291,13 @@
       <ServiceControl Name="PalisadeAgent" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
     </Component>
 
+    <!-- Register PalisadeAgent under SafeBoot\Minimal and SafeBoot\Network so
+         the service starts in Windows Safe Mode (#56, #220). -->
+    <Component Id="SafeBootAgent" Directory="INSTALLFOLDER" Guid="5F2A7B1C-8D4E-4C19-A6E2-3B9D1E4F7A82">
+      <RegistryValue Root="HKLM" Key="SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\PalisadeAgent" Type="string" Value="Service" KeyPath="yes" />
+      <RegistryValue Root="HKLM" Key="SYSTEM\CurrentControlSet\Control\SafeBoot\Network\PalisadeAgent" Type="string" Value="Service" />
+    </Component>
+
     <!-- Standalone self-update helper (#66): copied to a SYSTEM-only temp folder
          before applying an update so the MSI can replace installed binaries cleanly. -->
     <Component Id="Updater" Directory="INSTALLFOLDER">
@@ -331,6 +340,10 @@
         <ServiceConfig DelayedAutoStart="no" ServiceSid="unrestricted" OnInstall="yes" OnReinstall="yes" />
       </ServiceInstall>
       <ServiceControl Name="PalisadeWatchdog" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+    </Component>
+    <Component Id="SafeBootWatchdog" Directory="INSTALLFOLDER" Guid="7C4E9A3D-1B6F-4E82-B5C1-9D2A8F6E3B41">
+      <RegistryValue Root="HKLM" Key="SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\PalisadeWatchdog" Type="string" Value="Service" KeyPath="yes" />
+      <RegistryValue Root="HKLM" Key="SYSTEM\CurrentControlSet\Control\SafeBoot\Network\PalisadeWatchdog" Type="string" Value="Service" />
     </Component>
     <CustomAction Id="ConfigureWatchdogRecovery" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check"
                   ExeCommand="&quot;[System64Folder]sc.exe&quot; failure PalisadeWatchdog reset= 86400 actions= restart/1000/restart/5000/restart/30000" />

@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use palisade_core::platform::UtcTime;
 use palisade_proto::events::{
@@ -107,6 +108,7 @@ pub struct Ingest {
     recent_engine: VecDeque<EngineDecisionKey>,
     dedup_retain_micros: i64,
     keep_os_duplicates: bool,
+    tamper_sink: Option<Arc<dyn crate::tamper::TamperSink>>,
     stats: IngestStats,
 }
 
@@ -162,8 +164,18 @@ impl Ingest {
             recent_engine: VecDeque::new(),
             dedup_retain_micros,
             keep_os_duplicates: false,
+            tamper_sink: None,
             stats: IngestStats::default(),
         }
+    }
+
+    /// Attaches a tamper sink so Security 1102 and System / Palisade-Agent 104
+    /// event-log clear records also emit priority `agent.tamper`
+    /// (`tamper.eventlog.cleared`) alerts (#220).
+    #[must_use]
+    pub fn with_tamper_sink(mut self, sink: Arc<dyn crate::tamper::TamperSink>) -> Self {
+        self.tamper_sink = Some(sink);
+        self
     }
 
     /// Configures whether OS-native decisions matching a recent Palisade engine
@@ -249,6 +261,19 @@ impl Ingest {
                 return;
             }
         };
+        if let Some(tamper_sink) = &self.tamper_sink {
+            let channel = decoded.record.channel.as_deref().unwrap_or(match source {
+                Source::Security => "Security",
+                Source::System => "System",
+                Source::CodeIntegrity | Source::RuleCollection | Source::PowerShell => "",
+            });
+            let _ = crate::tamper::checks::handle_event_log_record(
+                channel,
+                decoded.record.event_id,
+                tamper_sink.as_ref(),
+                &crate::platform::SystemClock,
+            );
+        }
         if source == Source::CodeIntegrity {
             self.inventory.observe(&decoded.record);
         }
@@ -1431,6 +1456,41 @@ mod tests {
         assert_eq!(
             sink.0[1].agent.as_ref().unwrap().ingest_lag_records,
             Some(6_000)
+        );
+    }
+
+    #[test]
+    fn event_log_clear_emits_tamper_event_when_sink_attached() {
+        let tamper_sink = Arc::new(crate::tamper::events::BoundedTamperSink::default());
+        let mut ingest = Ingest::new()
+            .unwrap()
+            .with_tamper_sink(Arc::clone(&tamper_sink) as Arc<dyn crate::tamper::TamperSink>);
+        let mut env = Envelopes(0);
+        let mut out = Sink(Vec::new(), true);
+        let mut ctx = Context {
+            now: 1,
+            tree: None,
+            envelopes: &mut env,
+            sink: &mut out,
+        };
+        let sec_1102 = format!(
+            r#"<Event xmlns="{EVENT_NS}"><System><EventID>1102</EventID><EventRecordID>1</EventRecordID><Channel>Security</Channel><TimeCreated SystemTime="2026-11-24T03:15:22Z"/></System><UserData><LogFileCleared><SubjectUserName>admin</SubjectUserName></LogFileCleared></UserData></Event>"#
+        );
+        let sys_104 = format!(
+            r#"<Event xmlns="{EVENT_NS}"><System><EventID>104</EventID><EventRecordID>2</EventRecordID><Channel>System</Channel><TimeCreated SystemTime="2026-11-24T03:15:23Z"/></System><UserData><LogFileCleared><Channel>System</Channel></LogFileCleared></UserData></Event>"#
+        );
+        ingest.push(Source::Security, sec_1102.as_bytes(), &mut ctx);
+        ingest.push(Source::System, sys_104.as_bytes(), &mut ctx);
+
+        let tamper_events = tamper_sink.drain();
+        assert_eq!(tamper_events.len(), 2);
+        assert_eq!(
+            tamper_events[0].kind,
+            crate::tamper::TamperEventKind::EventLogCleared { event_id: 1102 }
+        );
+        assert_eq!(
+            tamper_events[1].kind,
+            crate::tamper::TamperEventKind::EventLogCleared { event_id: 104 }
         );
     }
 }

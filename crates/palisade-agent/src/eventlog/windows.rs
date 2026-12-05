@@ -84,6 +84,7 @@ impl Collection {
         path: &Path,
         config: crate::config::EventLogConfig,
         uploader: Arc<dyn Uploader>,
+        intake: Intake,
     ) -> io::Result<Self> {
         let state_path = path.with_file_name("channel-state.json");
         match ChannelManager::load(&state_path) {
@@ -104,6 +105,7 @@ impl Collection {
                 tracing::warn!(error = %e, "could not load pre-Palisade channel state");
             }
         }
+        let tamper_sink = Arc::new(crate::pipeline::intake::TamperPipelineSink::new(intake));
         Ok(Self {
             config,
             db: open(path)?,
@@ -116,7 +118,9 @@ impl Collection {
             active: BTreeMap::new(),
             next_scan: Instant::now(),
             status: None,
-            ingest: Ingest::new().map_err(io::Error::other)?,
+            ingest: Ingest::new()
+                .map_err(io::Error::other)?
+                .with_tamper_sink(tamper_sink),
             lag: LagMonitor::default(),
         })
     }
@@ -314,6 +318,7 @@ impl Runtime {
                 &self.path,
                 settings,
                 Arc::clone(&self.uploader),
+                self.intake.clone(),
             )?);
         }
         let c = self

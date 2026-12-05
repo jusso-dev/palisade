@@ -347,6 +347,9 @@ impl Subsystem for GuardSubsystem {
                             })
                             .await;
                         }
+                        Ok(HostEvent::TimeChange) => {
+                            let _ = self.guard.check_clock_skew(300);
+                        }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Closed) => {
                             ctx.stopped().await;

@@ -324,24 +324,30 @@ fn run(
     crate::image::on_start();
     let guard_handle =
         guard_handle.or_else(|| tamper.as_ref().map(crate::tamper::GuardSubsystem::guard));
-    let mut extra: Vec<Arc<dyn crate::subsystem::Subsystem>> = tamper
-        .into_iter()
-        .map(|t| Arc::new(t) as Arc<dyn crate::subsystem::Subsystem>)
-        .collect();
-    let supervisor =
-        match host::agent_supervisor_with_cache(&loaded, guard_handle.clone(), |cache| {
+    let supervisor = match host::agent_supervisor_with_cache(
+        &loaded,
+        guard_handle.clone(),
+        |cache, config_rx| {
+            let mut extra: Vec<Arc<dyn crate::subsystem::Subsystem>> = tamper
+                .into_iter()
+                .map(|t| {
+                    Arc::new(t.with_config_updates(config_rx.clone()))
+                        as Arc<dyn crate::subsystem::Subsystem>
+                })
+                .collect();
             extra.push(Arc::new(crate::ipc::windows::Diagnostics::new(
                 guard_handle,
                 Arc::clone(cache),
             )));
             extra
-        }) {
-            Ok(supervisor) => supervisor,
-            Err(e) => {
-                tracing::error!(error = %e, "invalid subsystem set");
-                return EXIT_START_FAILED;
-            }
-        };
+        },
+    ) {
+        Ok(supervisor) => supervisor,
+        Err(e) => {
+            tracing::error!(error = %e, "invalid subsystem set");
+            return EXIT_START_FAILED;
+        }
+    };
     let runtime = match host::build_runtime(&loaded.config.runtime) {
         Ok(runtime) => runtime,
         Err(e) => {
