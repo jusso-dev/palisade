@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_BLOCKED_PARENTS","KNOWN_WRITABLE"],"enum":["RuleGuardId","RuleGuardSeverity"],"fn":["check_rule_static","is_blocked_parent","lint_document"],"struct":["RuleGuardFinding","RuleGuardSettings"]};
