@@ -747,6 +747,14 @@ mod tests {
         assert_eq!(wxs.matches(r#"DelayedAutoStart="no""#).count(), 2);
         // No other restart timing is left anywhere in the sources.
         assert_eq!(wxs.matches("actions= ").count(), 2);
+        // Restricted RequiredPrivileges and operational event-log manifest (#56).
+        assert!(wxs.contains(r#"Id="ConfigurePrivileges""#));
+        assert!(wxs.contains("sc.exe&quot; privs PalisadeAgent SeSecurityPrivilege/"));
+        assert!(wxs.contains(r#"Id="ConfigureWatchdogPrivileges""#));
+        assert!(wxs.contains("sc.exe&quot; privs PalisadeWatchdog SeChangeNotifyPrivilege"));
+        assert!(wxs.contains(r#"Id="RegisterEventLogManifest""#));
+        assert!(wxs.contains(r#"Id="UnregisterEventLogManifest""#));
+        assert!(wxs.contains(r#"$(var.BinDir)\palisade-session.exe"#));
     }
 
     #[test]

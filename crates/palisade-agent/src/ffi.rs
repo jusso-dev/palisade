@@ -2049,6 +2049,13 @@ pub(crate) fn launch_session_helper(session_id: u32, exe: &std::path::Path) -> i
     Ok(pid)
 }
 
+/// Returns the current 26-bit Win32 logical drive bitmask (`GetLogicalDrives`,
+/// bit 0 = `A:`, ..., bit 25 = `Z:`) (#56, #60).
+pub(crate) fn logical_drives_mask() -> u32 {
+    // SAFETY: `GetLogicalDrives` takes no arguments and has no preconditions.
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

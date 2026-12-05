@@ -38,6 +38,10 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// service is still reported running (3× the 30 s snapshot interval).
 pub const HEALTH_STALE_AFTER: Duration = Duration::from_secs(90);
 
+/// Consecutive stale health ticks before the watchdog restarts an unresponsive
+/// running peer service (#56).
+pub const STALE_RESTART_THRESHOLD: u32 = 3;
+
 /// Restart-failure backoff schedule matching the SCM recovery delays (#56).
 pub const BACKOFF_DELAYS: &[Duration] = &[
     Duration::from_secs(1),
@@ -75,6 +79,15 @@ pub trait ServiceController: Send + Sync {
     ///
     /// Returns a human-readable error if the start call fails.
     fn start_service(&self, service_name: &str) -> Result<(), String>;
+
+    /// Requests the SCM to restart an unresponsive running `service_name` (#56).
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error if stopping or restarting the service fails.
+    fn restart_service(&self, service_name: &str) -> Result<(), String> {
+        self.start_service(service_name)
+    }
 }
 
 /// Outcome of one [`WatchdogEngine::tick`].
@@ -113,6 +126,14 @@ pub enum WatchdogAction {
     HealthStale {
         /// Consecutive ticks with a stale health snapshot.
         consecutive_stale_ticks: u32,
+    },
+    /// Peer service was reported `Running` with stale health for
+    /// [`STALE_RESTART_THRESHOLD`] consecutive ticks and was restarted (#56).
+    RestartedUnresponsive {
+        /// Consecutive stale ticks that triggered the restart.
+        stale_ticks: u32,
+        /// Lifetime restart count for this watchdog process.
+        total_restarts: u64,
     },
 }
 
@@ -187,19 +208,67 @@ impl WatchdogEngine {
                 WatchdogAction::PeerTransitioning(state)
             }
             PeerState::Running => {
-                self.consecutive_failures = 0;
                 if health_fresh == Some(false) {
                     self.stale_ticks = self.stale_ticks.saturating_add(1);
-                    tracing::warn!(
-                        event = "watchdog.health_stale",
-                        service = %self.target_service,
-                        consecutive_stale_ticks = self.stale_ticks,
-                        "peer service is running but its health snapshot is stale"
-                    );
-                    WatchdogAction::HealthStale {
-                        consecutive_stale_ticks: self.stale_ticks,
+                    if self.stale_ticks >= STALE_RESTART_THRESHOLD && !stop_authorized {
+                        let attempt = self.consecutive_failures.saturating_add(1);
+                        let stale_ticks = self.stale_ticks;
+                        match controller.restart_service(&self.target_service) {
+                            Ok(()) => {
+                                self.stale_ticks = 0;
+                                self.consecutive_failures = 0;
+                                self.total_restarts = self.total_restarts.saturating_add(1);
+                                tracing::error!(
+                                    event = "watchdog.peer_restarted_unresponsive",
+                                    service = %self.target_service,
+                                    stale_ticks,
+                                    total_restarts = self.total_restarts,
+                                    "restarted unresponsive peer service after consecutive stale health ticks"
+                                );
+                                WatchdogAction::RestartedUnresponsive {
+                                    stale_ticks,
+                                    total_restarts: self.total_restarts,
+                                }
+                            }
+                            Err(error) => {
+                                self.consecutive_failures = attempt;
+                                let idx = usize::try_from(attempt.saturating_sub(1))
+                                    .unwrap_or(usize::MAX)
+                                    .min(BACKOFF_DELAYS.len().saturating_sub(1));
+                                let next_backoff = BACKOFF_DELAYS
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or(Duration::from_secs(30));
+                                tracing::error!(
+                                    event = "watchdog.restart_failed",
+                                    service = %self.target_service,
+                                    attempt,
+                                    stale_ticks,
+                                    backoff_secs = next_backoff.as_secs(),
+                                    error = %error,
+                                    "failed to restart unresponsive peer service"
+                                );
+                                WatchdogAction::RestartFailed {
+                                    attempt,
+                                    next_backoff,
+                                    error,
+                                }
+                            }
+                        }
+                    } else {
+                        self.consecutive_failures = 0;
+                        tracing::warn!(
+                            event = "watchdog.health_stale",
+                            service = %self.target_service,
+                            consecutive_stale_ticks = self.stale_ticks,
+                            "peer service is running but its health snapshot is stale"
+                        );
+                        WatchdogAction::HealthStale {
+                            consecutive_stale_ticks: self.stale_ticks,
+                        }
                     }
                 } else {
+                    self.consecutive_failures = 0;
                     self.stale_ticks = 0;
                     WatchdogAction::Healthy
                 }
@@ -429,5 +498,49 @@ mod tests {
             engine.tick(&ctl, false, None),
             WatchdogAction::PeerNotInstalled
         );
+    }
+
+    #[test]
+    fn restarts_unresponsive_running_agent_after_three_stale_ticks() {
+        let ctl = FakeController::new(PeerState::Running);
+        let mut engine = WatchdogEngine::new(AGENT_SERVICE_NAME);
+
+        // Authorized stop/maintenance never restarts a stale running peer.
+        for expected in 1..=4 {
+            assert_eq!(
+                engine.tick(&ctl, true, Some(false)),
+                WatchdogAction::HealthStale {
+                    consecutive_stale_ticks: expected,
+                }
+            );
+        }
+        assert!(ctl.starts.lock().unwrap().is_empty());
+
+        // Reset via healthy tick, then trigger 3 consecutive stale ticks while protected.
+        assert_eq!(
+            engine.tick(&ctl, false, Some(true)),
+            WatchdogAction::Healthy
+        );
+        assert_eq!(
+            engine.tick(&ctl, false, Some(false)),
+            WatchdogAction::HealthStale {
+                consecutive_stale_ticks: 1
+            }
+        );
+        assert_eq!(
+            engine.tick(&ctl, false, Some(false)),
+            WatchdogAction::HealthStale {
+                consecutive_stale_ticks: 2
+            }
+        );
+        assert_eq!(
+            engine.tick(&ctl, false, Some(false)),
+            WatchdogAction::RestartedUnresponsive {
+                stale_ticks: 3,
+                total_restarts: 1,
+            }
+        );
+        assert_eq!(ctl.starts.lock().unwrap().as_slice(), [AGENT_SERVICE_NAME]);
+        assert_eq!(engine.total_restarts(), 1);
     }
 }

@@ -17,6 +17,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::{
@@ -31,6 +32,56 @@ pub struct SessionProcess {
     pub session_id: u32,
     /// Child process ID.
     pub pid: u32,
+}
+
+/// User-session context snapshot reported by `palisade-session` (#56, #65).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionContextSnapshot {
+    /// Interactive Windows session ID.
+    pub session_id: u32,
+    /// Mapped drive letters visible in this user session (`"Z:" -> "\\\\server\\share"`).
+    pub mapped_drives: BTreeMap<String, String>,
+    /// Seconds since last interactive user input, when available.
+    pub idle_secs: Option<u64>,
+    /// Whether a fullscreen or presentation application is active, when available.
+    pub presentation_active: Option<bool>,
+}
+
+/// Collects mapped network drives and user idle/presentation state for
+/// `session_id` from the calling user's context (#56).
+#[must_use]
+pub fn collect_session_snapshot(session_id: u32) -> SessionContextSnapshot {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut mapped_drives = BTreeMap::new();
+    #[cfg(windows)]
+    {
+        // Per-user persistent mapped drives live under HKCU\Network\<Letter>\RemotePath.
+        if let Ok(key) = windows_registry::CURRENT_USER.open("Network")
+            && let Ok(keys) = key.keys()
+        {
+            for letter in keys {
+                if letter.len() == 1
+                    && letter.as_bytes()[0].is_ascii_alphabetic()
+                    && let Ok(sub) = key.open(&letter)
+                    && let Ok(remote) = sub.get_string("RemotePath")
+                    && !remote.trim().is_empty()
+                {
+                    mapped_drives.insert(
+                        format!("{}:", letter.to_ascii_uppercase()),
+                        remote.trim().to_owned(),
+                    );
+                }
+            }
+        }
+    }
+    let mut sample = crate::perf::governor::Sample::default();
+    crate::perf::signals::AdaptiveSignalProbes::for_platform().apply_to(&mut sample);
+    SessionContextSnapshot {
+        session_id,
+        mapped_drives,
+        idle_secs: sample.interactive_idle.map(|d| d.as_secs()),
+        presentation_active: sample.presentation,
+    }
 }
 
 /// Platform seam for launching per-session helper processes (`WTSQueryUserToken`
@@ -312,5 +363,14 @@ mod tests {
 
         ctrl.stop();
         task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn collect_session_snapshot_populates_session_id_and_roundtrips_json() {
+        let snap = collect_session_snapshot(7);
+        assert_eq!(snap.session_id, 7);
+        let encoded = serde_json::to_string(&snap).unwrap();
+        let decoded: SessionContextSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, snap);
     }
 }

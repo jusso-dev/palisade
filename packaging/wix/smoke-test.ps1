@@ -186,22 +186,24 @@ Check ($hidden -contains 'UNLOCK_TOKEN') 'UNLOCK_TOKEN is in MsiHiddenProperties
 $rows = MsiQuery $CurrentMsi 'SELECT `FileName` FROM `File`'
 $files = @($rows | ForEach-Object { ($_ -split '\|', 2)[-1] })
 Check (@($files | Where-Object { $_ -match '\.pdb$' }).Count -eq 0) 'no PDB is packaged'
-$expectedFiles = @('palisade-agent.exe', 'palisade-updater.exe', 'palisade-tray.exe', 'pal.exe')
+$expectedFiles = @('palisade-agent.exe', 'palisade-updater.exe', 'palisade-session.exe', 'palisade-tray.exe', 'pal.exe')
 # Only the watchdog component is conditional in the package.
 $WatchdogShipped = $files -contains 'palisade-watchdog.exe'
 if ($WatchdogShipped) { $expectedFiles += 'palisade-watchdog.exe' }
-Check (@(Compare-Object $expectedFiles $files).Count -eq 0) "exactly the shipped executables are packaged ($($files -join ', '))"
+$expectedPackaged = $expectedFiles + @('Palisade-Agent.man')
+Check (@(Compare-Object $expectedPackaged $files).Count -eq 0) "exactly the shipped executables and event-log manifest are packaged ($($files -join ', '))"
 $ca = MsiQuery $CurrentMsi 'SELECT `Action` FROM `CustomAction`'
-# The service-control custom actions: recovery actions and the
-# failure-actions flag, for the agent and, when it is shipped, the watchdog.
-$serviceActions = @($ca | Where-Object { $_ -like 'Configure*Recovery*' })
+# The service-control custom actions: recovery actions, failure-actions flag,
+# and restricted RequiredPrivileges for the agent and, when shipped, the watchdog.
+$serviceActions = @($ca | Where-Object { $_ -like 'Configure*Recovery*' -or $_ -like 'Configure*Privileges' })
+$manifestActions = @('RegisterEventLogManifest', 'UnregisterEventLogManifest')
 $agentActions = @(
   'SealGoldenImage', 'ImportBootstrapConfig', 'StageOfflinePolicy',
   'StashEnrollToken', 'StashProxyAuth', 'KeepServiceTransport', 'UnlockCustomStore', 'AuthorizeRecoveryV2',
   'UnlockForUninstall', 'DeregisterOnUninstall', 'PurgeDataOnUninstall',
   'AuthorizeDowngrade', 'UnlockForUpgrade'
 )
-$types = @($ca | Where-Object { $serviceActions -notcontains $_ -and $agentActions -notcontains $_ } | ForEach-Object {
+$types = @($ca | Where-Object { $serviceActions -notcontains $_ -and $manifestActions -notcontains $_ -and $agentActions -notcontains $_ } | ForEach-Object {
   (MsiQuery $CurrentMsi "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action`` = '$_'")[0]
 })
 # Type 51 sets a property, type 35 sets a directory and type 19 shows an error
@@ -237,9 +239,9 @@ Check ($scripted.Count -eq 0) "nothing writes the install script before the old 
 $targets = @($serviceActions | ForEach-Object {
   (MsiQuery $CurrentMsi "SELECT ``Target`` FROM ``CustomAction`` WHERE ``Action`` = '$_'")[0]
 })
-$badTargets = @($targets | Where-Object { -not ($_.StartsWith('"[System64Folder]sc.exe" failure PalisadeAgent ') -or $_.StartsWith('"[System64Folder]sc.exe" failureflag PalisadeAgent ') -or $_.StartsWith('"[System64Folder]sc.exe" failure PalisadeWatchdog ') -or $_.StartsWith('"[System64Folder]sc.exe" failureflag PalisadeWatchdog ')) })
-Check ($serviceActions.Count -ge 2 -and $badTargets.Count -eq 0) "the other custom actions only run the system service-control tool on the two services ($($targets -join '; '))"
-Check (($serviceActions.Count -eq 4) -eq $WatchdogShipped) "the watchdog's recovery is set exactly when its executable is packaged ($($serviceActions -join ', '))"
+$badTargets = @($targets | Where-Object { -not ($_.StartsWith('"[System64Folder]sc.exe" failure PalisadeAgent ') -or $_.StartsWith('"[System64Folder]sc.exe" failureflag PalisadeAgent ') -or $_.StartsWith('"[System64Folder]sc.exe" privs PalisadeAgent ') -or $_.StartsWith('"[System64Folder]sc.exe" failure PalisadeWatchdog ') -or $_.StartsWith('"[System64Folder]sc.exe" failureflag PalisadeWatchdog ') -or $_.StartsWith('"[System64Folder]sc.exe" privs PalisadeWatchdog ')) })
+Check ($serviceActions.Count -ge 3 -and $badTargets.Count -eq 0) "the other custom actions only run the system service-control tool on the two services ($($targets -join '; '))"
+Check (($serviceActions.Count -eq 6) -eq $WatchdogShipped) "the watchdog's recovery and privileges are set exactly when its executable is packaged ($($serviceActions -join ', '))"
 # The enrolment token's hand-over (#57): the installed agent, deferred, as
 # SYSTEM, with its target hidden from the log (0x2000) and its exit code
 # checked.
@@ -387,6 +389,7 @@ foreach ($name in $expectedFiles) {
   $want = if ($Arch -eq 'arm64') { 0xAA64 } else { 0x8664 }
   Check ($machine -eq $want) ("$name is built for $Arch (machine 0x{0:X4})" -f $machine)
 }
+Check (Test-Path (Join-Path $InstallDir 'Palisade-Agent.man')) 'Palisade-Agent.man is installed'
 Check (@(Get-ChildItem $InstallDir -Filter '*.pdb').Count -eq 0) 'no PDB is installed'
 $version = & (Join-Path $InstallDir 'palisade-agent.exe') --version
 Check ($LASTEXITCODE -eq 0 -and $version -like 'palisade-agent *') "the agent runs natively ($version)"

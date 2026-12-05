@@ -135,6 +135,11 @@ pub const WINDOWS_BINARIES: &[Binary] = &[
         description: "Palisade agent self-update helper",
     },
     Binary {
+        package: "palisade-agent",
+        bin: "palisade-session",
+        description: "Palisade per-session interactive helper",
+    },
+    Binary {
         package: "palisade-tray",
         bin: "palisade-tray",
         description: "Palisade user notifier",

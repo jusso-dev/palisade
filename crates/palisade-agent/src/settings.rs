@@ -134,12 +134,19 @@ impl PolicySettings {
                 (k.clone(), mapped)
             })
             .collect();
+        let allow_local_overrides = matches!(
+            policy
+                .advanced
+                .get("agent.allow_local_overrides")
+                .or_else(|| policy.advanced.get("allow_local_overrides")),
+            Some(palisade_policy::model::AdvancedValue::Bool(true))
+        );
         Self {
             layer: ConfigLayer {
                 tamper,
                 ..ConfigLayer::default()
             },
-            allow_local_overrides: false,
+            allow_local_overrides,
             advanced,
         }
     }

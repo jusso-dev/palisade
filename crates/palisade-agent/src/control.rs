@@ -155,6 +155,28 @@ pub const fn decode_device_event(
     }
 }
 
+/// Computes [`VolumeChange`] transitions between two 26-bit logical-drive
+/// masks (`bit 0 = 'A'`..`bit 25 = 'Z'`) (#56, #60).
+#[must_use]
+pub fn volume_changes_between(prev_mask: u32, curr_mask: u32) -> Vec<VolumeChange> {
+    let mut out = Vec::new();
+    let added = (curr_mask & !prev_mask) & 0x03ff_ffff;
+    let removed = (prev_mask & !curr_mask) & 0x03ff_ffff;
+    if added != 0 {
+        out.push(VolumeChange::Arrival {
+            unit_mask: added,
+            flags: 0,
+        });
+    }
+    if removed != 0 {
+        out.push(VolumeChange::Removal {
+            unit_mask: removed,
+            flags: 0,
+        });
+    }
+    out
+}
+
 /// Platform-independent SCM control dispatch abstraction (#56).
 ///
 /// Translates raw extended service control codes (such as `DEVICEEVENT` from a
@@ -512,5 +534,23 @@ mod tests {
                 flags: 0,
             }))
         );
+
+        let before = (1u32 << 2) | (1u32 << 3); // C:, D:
+        let after = (1u32 << 2) | (1u32 << 4); // C:, E:
+        let diff = volume_changes_between(before, after);
+        assert_eq!(
+            diff,
+            vec![
+                VolumeChange::Arrival {
+                    unit_mask: 1u32 << 4,
+                    flags: 0,
+                },
+                VolumeChange::Removal {
+                    unit_mask: 1u32 << 3,
+                    flags: 0,
+                },
+            ]
+        );
+        assert!(volume_changes_between(before, before).is_empty());
     }
 }
