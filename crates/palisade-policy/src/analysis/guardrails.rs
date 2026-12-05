@@ -865,7 +865,7 @@ mod tests {
             .insert("Trusted Corp".to_owned());
         settings
             .restricted_publishers
-            .insert("Microsoft Corporation".to_owned());
+            .insert("Platform Vendor Corp".to_owned());
         settings
             .revoked_publishers
             .insert("Compromised Ltd".to_owned());
@@ -891,7 +891,7 @@ mod tests {
 
         // Restricted publisher without product -> G005b Block.
         let restricted = single_rule(
-            crit("signer.publisher", "equals", &["Microsoft Corporation"]),
+            crit("signer.publisher", "equals", &["Platform Vendor Corp"]),
             "allow",
             Some(&["executable"]),
         );
@@ -903,8 +903,8 @@ mod tests {
         // Publisher + product in All -> clean.
         let with_product = single_rule(
             json!({"all": [
-                crit("signer.publisher", "equals", &["Microsoft Corporation"]),
-                crit("meta.product_name", "equals", &["Visual Studio"]),
+                crit("signer.publisher", "equals", &["Platform Vendor Corp"]),
+                crit("meta.product_name", "equals", &["Studio IDE"]),
             ]}),
             "allow",
             Some(&["executable"]),
