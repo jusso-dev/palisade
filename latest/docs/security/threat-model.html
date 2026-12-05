@@ -36,7 +36,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-3adebbdd.js";
+            window.path_to_searchindex_js = "../../searchindex-08d84e0c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-2c340688.js"></script>
@@ -1064,7 +1064,7 @@ has a row in the mitigation table.</p>
 <tr><td><code>cli</code></td><td>8</td><td>8</td><td>0</td><td>0</td></tr>
 <tr><td><code>cache</code></td><td>11</td><td>10</td><td>1</td><td>0</td></tr>
 <tr><td><code>events</code></td><td>7</td><td>7</td><td>0</td><td>0</td></tr>
-<tr><td><code>update</code></td><td>8</td><td>8</td><td>0</td><td>0</td></tr>
+<tr><td><code>update</code></td><td>8</td><td>5</td><td>3</td><td>0</td></tr>
 <tr><td><code>api</code></td><td>12</td><td>11</td><td>1</td><td>0</td></tr>
 <tr><td><code>console</code></td><td>10</td><td>10</td><td>0</td><td>0</td></tr>
 <tr><td><code>db</code></td><td>8</td><td>6</td><td>2</td><td>0</td></tr>
@@ -1075,7 +1075,7 @@ has a row in the mitigation table.</p>
 <tr><td><code>script</code></td><td>8</td><td>8</td><td>0</td><td>0</td></tr>
 <tr><td><code>ci</code></td><td>11</td><td>6</td><td>5</td><td>0</td></tr>
 <tr><td><code>engine</code></td><td>16</td><td>8</td><td>8</td><td>0</td></tr>
-<tr><td><strong>Total</strong></td><td><strong>178</strong></td><td><strong>157</strong></td><td><strong>21</strong></td><td><strong>0</strong></td></tr>
+<tr><td><strong>Total</strong></td><td><strong>178</strong></td><td><strong>154</strong></td><td><strong>24</strong></td><td><strong>0</strong></td></tr>
 </tbody>
 </table>
 </div>
@@ -1251,15 +1251,15 @@ has a row in the mitigation table.</p>
 <tr><th>ID</th><th>STRIDE</th><th>Threat</th><th>Preconditions</th><th>Impact</th><th>Likelihood</th><th>Mitigation issue</th><th>Status</th><th>Residual risk</th></tr>
 </thead>
 <tbody>
-<tr><td>T-update-01</td><td>S</td><td>A malicious server, relay or mirror serves a malicious binary as an update.</td><td>Control of a server, relay or mirror</td><td>H</td><td>M</td><td>#226</td><td>planned</td><td>A compromise of the release signing and TUF root keys together (R-11).</td></tr>
-<tr><td>T-update-02</td><td>T</td><td>Old signed metadata is replayed to roll the agent back to a vulnerable version.</td><td>Network position or mirror control</td><td>H</td><td>M</td><td>#226</td><td>planned</td><td>None.</td></tr>
-<tr><td>T-update-03</td><td>T</td><td>Metadata is withheld (freeze attack) to keep the device on a vulnerable version.</td><td>Network position or mirror control</td><td>M</td><td>M</td><td>#226</td><td>planned</td><td>Devices stay on the current version until reachable.</td></tr>
-<tr><td>T-update-04</td><td>T</td><td>The staged package is swapped between verification and installation.</td><td>Write access to the staging directory</td><td>H</td><td>L</td><td>#226, #220</td><td>planned</td><td>None if the install reads the verified copy.</td></tr>
-<tr><td>T-update-05</td><td>R</td><td>An update is installed without a record.</td><td>Any update</td><td>L</td><td>L</td><td>#66</td><td>planned</td><td>None.</td></tr>
+<tr><td>T-update-01</td><td>S</td><td>A malicious server, relay or mirror serves a malicious binary as an update.</td><td>Control of a server, relay or mirror</td><td>H</td><td>M</td><td>#226</td><td>planned</td><td>TUF metadata-chain verification is implemented and unit-tested (<code>plan_tuf</code>), but production check-in currently runs <code>UpdateManager::handle_offer_at</code> (<code>SignedManifest</code> + <code>plan</code>); compromise of release signing and TUF root keys together also remains (R-11).</td></tr>
+<tr><td>T-update-02</td><td>T</td><td>Old signed metadata is replayed to roll the agent back to a vulnerable version.</td><td>Network position or mirror control</td><td>H</td><td>M</td><td>#226</td><td>planned</td><td>TUF role monotonicity and <code>allow_downgrade</code> are implemented and unit-tested (<code>plan_tuf</code>), but production check-in currently runs <code>UpdateManager::handle_offer_at</code> (<code>SignedManifest</code> + <code>plan</code>) rather than <code>plan_tuf</code>.</td></tr>
+<tr><td>T-update-03</td><td>T</td><td>Metadata is withheld (freeze attack) to keep the device on a vulnerable version.</td><td>Network position or mirror control</td><td>M</td><td>M</td><td>#226</td><td>planned</td><td><code>plan_tuf</code> emits <code>update.metadata_stale</code> on expired timestamps in tests, but production check-in currently runs <code>UpdateManager::handle_offer_at</code> (<code>SignedManifest</code> + <code>plan</code>), so freeze detection is not yet active on live check-in; devices also stay on the current version until reachable.</td></tr>
+<tr><td>T-update-04</td><td>T</td><td>The staged package is swapped between verification and installation.</td><td>Write access to the staging directory</td><td>H</td><td>L</td><td>#226, #220</td><td>planned</td><td><code>HelperLauncherInstaller</code> verifies the staged file and passes its path to <code>msiexec</code> without holding a deny-write handle across installation; a writer with staging-directory write access could still race the interval until a deny-write handle is held through install and tested.</td></tr>
+<tr><td>T-update-05</td><td>R</td><td>An update is installed without a record.</td><td>Any update</td><td>L</td><td>L</td><td>#66</td><td>planned</td><td>Local update history records package hashes, but production <code>UpdateManager</code> is not yet wired to an event sink and check-in <code>UpdateReport</code> does not carry the package hash.</td></tr>
 <tr><td>T-update-06</td><td>I</td><td>N/A: Release artefacts and update metadata are public by design. The only device data sent is the version, which check-in also reports.</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
-<tr><td>T-update-07</td><td>D</td><td>An endless or oversized download exhausts disk or bandwidth.</td><td>Mirror control</td><td>M</td><td>L</td><td>#226</td><td>planned</td><td>None known.</td></tr>
-<tr><td>T-update-08</td><td>D</td><td>A faulty release breaks agents across the fleet.</td><td>A bad release</td><td>H</td><td>M</td><td>#226, #66</td><td>planned</td><td>The first ring can be affected.</td></tr>
-<tr><td>T-update-09</td><td>E</td><td>The installer runs as SYSTEM with an attacker-chosen package or custom action.</td><td>Ability to influence the package path</td><td>H</td><td>L</td><td>#226, #57</td><td>planned</td><td>None if only verified packages from the protected directory run.</td></tr>
+<tr><td>T-update-07</td><td>D</td><td>An endless or oversized download exhausts disk or bandwidth.</td><td>Mirror control</td><td>M</td><td>L</td><td>#226</td><td>implemented</td><td>None known.</td></tr>
+<tr><td>T-update-08</td><td>D</td><td>A faulty release breaks agents across the fleet.</td><td>A bad release</td><td>H</td><td>M</td><td>#226, #66</td><td>implemented</td><td>The first ring can be affected.</td></tr>
+<tr><td>T-update-09</td><td>E</td><td>The installer runs as SYSTEM with an attacker-chosen package or custom action.</td><td>Ability to influence the package path</td><td>H</td><td>L</td><td>#226, #57</td><td>implemented</td><td>None if only verified packages from the protected directory run.</td></tr>
 </tbody>
 </table>
 </div>
@@ -2091,14 +2091,14 @@ enforcing (<a href="../adr/0012-fail-open-vs-fail-closed-defaults.html">ADR 0012
 <tr><td>T-events-05</td><td>Command-line redaction by default, SYSTEM-only ACL, optional encryption at rest.</td><td>#228, #220, #225</td><td>RT-cache-01</td></tr>
 <tr><td>T-events-06</td><td>Size caps, de-duplication and summaries, tamper events exempt from de-duplication and kept first.</td><td>#63, #197</td><td>BYP-tamper-18</td></tr>
 <tr><td>T-events-07</td><td>A clear raises a tamper event; the buffer, not the channel, is the upload source.</td><td>#220</td><td>BYP-tamper-10</td></tr>
-<tr><td>T-update-01</td><td>TUF-style metadata chain from an offline root plus the pinned Authenticode publisher; mirrors are untrusted caches; the targets key is held only in the release job and rotated through the threshold root on compromise.</td><td>#226</td><td>BYP-update-01 (tampered metadata), RT-ci-02</td></tr>
-<tr><td>T-update-02</td><td>Version monotonicity in metadata; a downgrade needs a signed <code>allow_downgrade</code> entry and an unlock token with the <code>downgrade</code> operation.</td><td>#226</td><td>BYP-update-02 (rollback metadata and installer downgrade)</td></tr>
-<tr><td>T-update-03</td><td>Short-lived timestamp metadata; expired metadata raises <code>update.metadata_stale</code> while enforcement continues.</td><td>#226</td><td>BYP-update-03</td></tr>
-<tr><td>T-update-04</td><td>Stage inside the SYSTEM-only, driver-protected data directory; hold a deny-write handle on the package from verification until the installer has finished; re-verify the signature immediately before starting the installer.</td><td>#226, #220</td><td>BYP-update-04</td></tr>
-<tr><td>T-update-05</td><td>Update events with versions, hashes and outcome; the server compares reported versions with the rollout plan.</td><td>#66</td><td>BYP-update-01</td></tr>
-<tr><td>T-update-07</td><td>Length limits from signed metadata; downloads beyond the stated length are aborted.</td><td>#226</td><td>BYP-update-05</td></tr>
-<tr><td>T-update-08</td><td>Rings, batch rates, automatic halt at a failure threshold, post-install health check with automatic rollback.</td><td>#226, #66</td><td>BYP-update-06</td></tr>
-<tr><td>T-update-09</td><td>Only packages that passed metadata and signature checks, from the protected staging directory, are installed.</td><td>#226, #57</td><td>BYP-update-04</td></tr>
+<tr><td>T-update-01</td><td>TUF-style metadata chain from an offline root plus the pinned Authenticode publisher; mirrors are untrusted caches; the targets key is held only in the release job and rotated through the threshold root on compromise.</td><td>#226</td><td>TEST: <code>palisade-agent</code> <code>valid_update_and_chained_root_rotation_v1_to_v2_to_v3</code>, <code>wrong_publisher_spki_pin_and_unsigned_msi_are_rejected</code>; BYP-update-01 (tampered metadata), RT-ci-02</td></tr>
+<tr><td>T-update-02</td><td>Version monotonicity in metadata; a downgrade needs a signed <code>allow_downgrade</code> entry and an unlock token with the <code>downgrade</code> operation.</td><td>#226</td><td>TEST: <code>palisade-agent</code> <code>rollback_and_equivocation_attacks_are_refused_across_all_roles</code>, <code>downgrade_requires_both_allow_downgrade_target_and_222_unlock_token</code>; BYP-update-02 (rollback metadata and installer downgrade)</td></tr>
+<tr><td>T-update-03</td><td>Short-lived timestamp metadata; expired metadata raises <code>update.metadata_stale</code> while enforcement continues.</td><td>#226</td><td>TEST: <code>palisade-agent</code> <code>freeze_attack_expired_timestamp_refuses_update_and_raises_metadata_stale</code>; BYP-update-03</td></tr>
+<tr><td>T-update-04</td><td>Stage inside the SYSTEM-only, driver-protected data directory; hold a deny-write handle on the package from verification until the installer has finished; re-verify the signature immediately before starting the installer.</td><td>#226, #220</td><td>TEST: <code>palisade-agent</code> <code>hash_mismatch_and_pre_install_toctou_swap_are_rejected</code>; BYP-update-04</td></tr>
+<tr><td>T-update-05</td><td>Update events with versions, hashes and outcome; the server compares reported versions with the rollout plan.</td><td>#66</td><td>TEST: <code>palisade-agent</code> <code>update::tests::local_update_history_ring_keeps_strictly_last_twenty_entries</code>; BYP-update-01</td></tr>
+<tr><td>T-update-07</td><td>Length limits from signed metadata; downloads beyond the stated length are aborted.</td><td>#226</td><td>TEST: <code>palisade-agent</code> <code>endless_data_attack_on_metadata_and_artefact_is_rejected</code>; BYP-update-05</td></tr>
+<tr><td>T-update-08</td><td>Rings, batch rates, automatic halt at a failure threshold, post-install health check with automatic rollback.</td><td>#226, #66</td><td>TEST: <code>palisade-agent</code> <code>update::tests::power_loss_recovers_each_phase_or_retains_an_unverifiable_rollback</code>, <code>update::tests::hook_chain_aborts_in_reverse_and_snapshot_detects_tampering</code>; BYP-update-06</td></tr>
+<tr><td>T-update-09</td><td>Only packages that passed metadata and signature checks, from the protected staging directory, are installed.</td><td>#226, #57</td><td>TEST: <code>palisade-agent</code> <code>update::tests::tampered_package_and_bad_authenticode_are_refused_before_install</code>; BYP-update-04</td></tr>
 <tr><td>T-api-01</td><td>Non-exportable, TPM-backed key where available; clone detection by concurrent use and changed hardware facts; reseal flag clears identity on golden images; revocation is immediate.</td><td>#223</td><td>TEST-enrol-clone (#223), RT-enrol-01</td></tr>
 <tr><td>T-api-02</td><td>Codes scoped to tenant and group, hashed with a pepper, expiry and use limits, source-address allowlist, rate limits, audit events.</td><td>#223</td><td>TEST-enrol-code (#223)</td></tr>
 <tr><td>T-api-03</td><td>Scoped, expiring tokens stored as hashes, shown once; per-tenant IP allowlist; last-used tracking.</td><td>#187, #227, #229</td><td>TEST-api-token (#187)</td></tr>
@@ -2310,6 +2310,7 @@ needs an actor this model says Palisade does not resist.</p>
 <tr><td>0.2.0</td><td>2026-11-25</td><td>Status review after the policy engine, file identity, PKI and server foundations merged. Now <code>implemented</code>, each citing tests on <code>main</code>: T-engine-05 (deny-wins default and the mandatory-deny tier), T-engine-10 (path trust needs a non-writable path), T-cache-06 (MAC-protected hash cache records), T-signer-02 (domain separation), T-signer-06 and T-ca-08 (trust sets), T-ca-05 (TLS 1.3 preferred, 1.3-only option), T-db-06 and T-db-08 (forced row-level security, runtime role checks), T-ci-06 (<code>save-if</code> rule in <code>check-workflows</code>). New threats T-engine-14 (signature, chain, timestamp and revocation verdicts) and T-engine-15 (catalog signatures), both <code>implemented</code>. Existing tests are now also cited on 13 <code>planned</code> rows (one, T-api-09, already cited one), which stay planned until the component that calls the code exists. The pull request template asks the trust-boundary question, and <code>cargo xtask threat-coverage</code> checks the tables in CI. The residual-risk register is unchanged.</td><td>Author only; independent review pending</td></tr>
 <tr><td>0.2.1</td><td>2026-11-25</td><td>New threat T-engine-16, <code>implemented</code> (#37): an administrator of a lower hierarchy node weakening an inherited control (suppressing a mandatory deny or blocklist, lowering a locked mode or setting, pinning an older blocklist, reordering <code>first_match</code> levels, or using another tenant's library). Hierarchy snapshots are read by the strict <code>dsl</code> reader with bounded work, under T-engine-08.</td><td>Author only; independent review pending</td></tr>
 <tr><td>0.2.2</td><td>2026-11-25</td><td>T-engine-08 cites the evaluation budget of #42: candidate indexes and the per-decision watchdog, under which a mandatory deny still decides.</td><td>Author only; independent review pending</td></tr>
+<tr><td>0.2.3</td><td>2026-12-06</td><td>Update client threats T-update-07 through T-update-09 move from <code>planned</code> to <code>implemented</code> (#66, #226), citing endless-data, rollback-recovery, and pre-install verification tests in <code>palisade-agent</code>. Threats T-update-01 through T-update-05 cite their library/history tests (<code>plan_tuf</code>, pre-install swap, local update history) and remain <code>planned</code> pending live check-in <code>plan_tuf</code> integration, a deny-write handle held through <code>msiexec</code>, and production update-event sink + check-in package-hash reporting.</td><td>Author only; independent review pending</td></tr>
 </tbody>
 </table>
 </div>

@@ -66,125 +66,126 @@
 <a href=#66 id=66 data-nosnippet>66</a>    mode: Arc&lt;<span class="kw">crate</span>::mode::ModeController&gt;,
 <a href=#67 id=67 data-nosnippet>67</a>    decision_feed: Arc&lt;<span class="kw">crate</span>::eventlog::ingest::EngineDecisionFeed&gt;,
 <a href=#68 id=68 data-nosnippet>68</a>    inventory: Arc&lt;<span class="kw">crate</span>::inventory::subsystem::InventorySubsystem&gt;,
-<a href=#69 id=69 data-nosnippet>69</a>) -&gt; windows::EtwProcessMonitor {
-<a href=#70 id=70 data-nosnippet>70</a>    <span class="kw">use </span><span class="kw">crate</span>::platform::SystemClock;
-<a href=#71 id=71 data-nosnippet>71</a>
-<a href=#72 id=72 data-nosnippet>72</a>    <span class="kw">let </span>clock: Arc&lt;<span class="kw">dyn </span>palisade_core::platform::Clock + Send + Sync&gt; = Arc::new(SystemClock);
-<a href=#73 id=73 data-nosnippet>73</a>    <span class="kw">let </span>identifier = Arc::new(
-<a href=#74 id=74 data-nosnippet>74</a>        eval::FsFileIdentifier::new(Arc::clone(<span class="kw-2">&amp;</span>clock)).with_policy_cache(Arc::clone(<span class="kw-2">&amp;</span>cache)),
-<a href=#75 id=75 data-nosnippet>75</a>    );
-<a href=#76 id=76 data-nosnippet>76</a>    <span class="kw">let </span>learning = Arc::new(<span class="kw">crate</span>::learning::LearningRecorder::new(
-<a href=#77 id=77 data-nosnippet>77</a>        Arc::new(intake.clone()),
-<a href=#78 id=78 data-nosnippet>78</a>        <span class="kw">crate</span>::learning::Limits::default(),
-<a href=#79 id=79 data-nosnippet>79</a>    ));
-<a href=#80 id=80 data-nosnippet>80</a>    <span class="kw">let </span>settings = monitor::MonitorSettings::from_policy(
-<a href=#81 id=81 data-nosnippet>81</a>        <span class="kw-2">&amp;</span>cache.current().policy().policy().document().policy.settings,
-<a href=#82 id=82 data-nosnippet>82</a>    );
-<a href=#83 id=83 data-nosnippet>83</a>    <span class="kw">let </span>learning_source = Arc::clone(<span class="kw-2">&amp;</span>learning);
-<a href=#84 id=84 data-nosnippet>84</a>    mode.set_learned_source(Arc::new(<span class="kw">move </span>|| learning_source.learned_candidates()));
-<a href=#85 id=85 data-nosnippet>85</a>    <span class="kw">let </span>evaluator = Arc::new(
-<a href=#86 id=86 data-nosnippet>86</a>        eval::ExecutionEvaluator::new(
-<a href=#87 id=87 data-nosnippet>87</a>            cache,
-<a href=#88 id=88 data-nosnippet>88</a>            identifier,
-<a href=#89 id=89 data-nosnippet>89</a>            clock,
-<a href=#90 id=90 data-nosnippet>90</a>            windows::volume_map(),
-<a href=#91 id=91 data-nosnippet>91</a>            windows::learning_path_variables(),
-<a href=#92 id=92 data-nosnippet>92</a>        )
-<a href=#93 id=93 data-nosnippet>93</a>        .with_mode(mode)
-<a href=#94 id=94 data-nosnippet>94</a>        .with_learning(learning)
-<a href=#95 id=95 data-nosnippet>95</a>        .with_inventory_observer(Arc::clone(<span class="kw-2">&amp;</span>inventory) <span class="kw">as </span>Arc&lt;<span class="kw">dyn </span>eval::InventoryObserver&gt;)
-<a href=#96 id=96 data-nosnippet>96</a>        .with_user_folders(Arc::new(<span class="kw">crate</span>::platform::windows::user_folder_resolver()))
-<a href=#97 id=97 data-nosnippet>97</a>        .with_decision_feed(decision_feed),
-<a href=#98 id=98 data-nosnippet>98</a>    );
-<a href=#99 id=99 data-nosnippet>99</a>    inventory.attach_catalog_sink(
-<a href=#100 id=100 data-nosnippet>100</a>        Arc::clone(<span class="kw-2">&amp;</span>evaluator) <span class="kw">as </span>Arc&lt;<span class="kw">dyn </span><span class="kw">crate</span>::inventory::engine::CatalogChangeSink&gt;
-<a href=#101 id=101 data-nosnippet>101</a>    );
-<a href=#102 id=102 data-nosnippet>102</a>    windows::EtwProcessMonitor::new(
-<a href=#103 id=103 data-nosnippet>103</a>        Arc::new(eval::EvaluatingSink::new(evaluator, intake)),
-<a href=#104 id=104 data-nosnippet>104</a>        settings,
-<a href=#105 id=105 data-nosnippet>105</a>    )
-<a href=#106 id=106 data-nosnippet>106</a>}
-<a href=#107 id=107 data-nosnippet>107</a>
-<a href=#108 id=108 data-nosnippet>108</a><span class="doccomment">/// Like [`os_subsystems`], wiring any [`output::TelemetrySink`] (such as
-<a href=#109 id=109 data-nosnippet>109</a>/// [`eval::EvaluatingSink`] for live identity resolution, policy evaluation,
-<a href=#110 id=110 data-nosnippet>110</a>/// and learning).
-<a href=#111 id=111 data-nosnippet>111</a></span><span class="attr">#[must_use]
-<a href=#112 id=112 data-nosnippet>112</a></span><span class="kw">pub fn </span>os_subsystems_with_sink(sink: Arc&lt;<span class="kw">dyn </span>output::TelemetrySink&gt;) -&gt; Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt; {
-<a href=#113 id=113 data-nosnippet>113</a>    <span class="attr">#[cfg(windows)]
-<a href=#114 id=114 data-nosnippet>114</a>    </span>{
-<a href=#115 id=115 data-nosnippet>115</a>        <span class="macro">vec!</span>[Arc::new(windows::EtwProcessMonitor::new(
-<a href=#116 id=116 data-nosnippet>116</a>            sink,
-<a href=#117 id=117 data-nosnippet>117</a>            monitor::MonitorSettings::default(),
-<a href=#118 id=118 data-nosnippet>118</a>        ))]
-<a href=#119 id=119 data-nosnippet>119</a>    }
-<a href=#120 id=120 data-nosnippet>120</a>    <span class="attr">#[cfg(not(windows))]
-<a href=#121 id=121 data-nosnippet>121</a>    </span>{
-<a href=#122 id=122 data-nosnippet>122</a>        drop(sink);
-<a href=#123 id=123 data-nosnippet>123</a>        Vec::new()
-<a href=#124 id=124 data-nosnippet>124</a>    }
-<a href=#125 id=125 data-nosnippet>125</a>}
-<a href=#126 id=126 data-nosnippet>126</a>
-<a href=#127 id=127 data-nosnippet>127</a><span class="doccomment">/// Summarizes cumulative losses for a diagnostic report. The live Windows
-<a href=#128 id=128 data-nosnippet>128</a>/// monitor uses the same categories for losses observed during its sampling interval.
-<a href=#129 id=129 data-nosnippet>129</a></span><span class="attr">#[must_use]
-<a href=#130 id=130 data-nosnippet>130</a></span><span class="kw">pub fn </span>health_of(counters: <span class="kw-2">&amp;</span>Counters, status: <span class="prelude-ty">Option</span>&lt;String&gt;) -&gt; Health {
-<a href=#131 id=131 data-nosnippet>131</a>    loss_health(loss_totals(counters), status)
-<a href=#132 id=132 data-nosnippet>132</a>}
-<a href=#133 id=133 data-nosnippet>133</a>
-<a href=#134 id=134 data-nosnippet>134</a><span class="kw">fn </span>loss_totals(c: <span class="kw-2">&amp;</span>Counters) -&gt; [u64; <span class="number">4</span>] {
-<a href=#135 id=135 data-nosnippet>135</a>    [
-<a href=#136 id=136 data-nosnippet>136</a>        Counters::get(<span class="kw-2">&amp;</span>c.os_lost),
-<a href=#137 id=137 data-nosnippet>137</a>        Counters::get(<span class="kw-2">&amp;</span>c.queue_dropped),
-<a href=#138 id=138 data-nosnippet>138</a>        Counters::get(<span class="kw-2">&amp;</span>c.decode_errors),
-<a href=#139 id=139 data-nosnippet>139</a>        Counters::get(<span class="kw-2">&amp;</span>c.dropped),
-<a href=#140 id=140 data-nosnippet>140</a>    ]
-<a href=#141 id=141 data-nosnippet>141</a>}
-<a href=#142 id=142 data-nosnippet>142</a>
-<a href=#143 id=143 data-nosnippet>143</a><span class="kw">fn </span>loss_health(totals: [u64; <span class="number">4</span>], status: <span class="prelude-ty">Option</span>&lt;String&gt;) -&gt; Health {
-<a href=#144 id=144 data-nosnippet>144</a>    <span class="kw">let </span><span class="kw-2">mut </span>reasons: Vec&lt;<span class="kw">_</span>&gt; = status.into_iter().collect();
-<a href=#145 id=145 data-nosnippet>145</a>    <span class="kw">for </span>(what, value) <span class="kw">in </span>[
-<a href=#146 id=146 data-nosnippet>146</a>        <span class="string">"events lost by the OS"</span>,
-<a href=#147 id=147 data-nosnippet>147</a>        <span class="string">"records dropped from the queue"</span>,
-<a href=#148 id=148 data-nosnippet>148</a>        <span class="string">"records not decoded"</span>,
-<a href=#149 id=149 data-nosnippet>149</a>        <span class="string">"events dropped by the sink"</span>,
-<a href=#150 id=150 data-nosnippet>150</a>    ]
-<a href=#151 id=151 data-nosnippet>151</a>    .into_iter()
-<a href=#152 id=152 data-nosnippet>152</a>    .zip(totals)
-<a href=#153 id=153 data-nosnippet>153</a>    {
-<a href=#154 id=154 data-nosnippet>154</a>        <span class="kw">if </span>value &gt; <span class="number">0 </span>{
-<a href=#155 id=155 data-nosnippet>155</a>            reasons.push(<span class="macro">format!</span>(<span class="string">"{value} {what}"</span>));
-<a href=#156 id=156 data-nosnippet>156</a>        }
-<a href=#157 id=157 data-nosnippet>157</a>    }
-<a href=#158 id=158 data-nosnippet>158</a>    <span class="kw">if </span>reasons.is_empty() {
-<a href=#159 id=159 data-nosnippet>159</a>        Health::Healthy
-<a href=#160 id=160 data-nosnippet>160</a>    } <span class="kw">else </span>{
-<a href=#161 id=161 data-nosnippet>161</a>        Health::Degraded(reasons.join(<span class="string">"; "</span>))
-<a href=#162 id=162 data-nosnippet>162</a>    }
-<a href=#163 id=163 data-nosnippet>163</a>}
-<a href=#164 id=164 data-nosnippet>164</a>
-<a href=#165 id=165 data-nosnippet>165</a><span class="attr">#[cfg(test)]
-<a href=#166 id=166 data-nosnippet>166</a></span><span class="kw">mod </span>tests {
-<a href=#167 id=167 data-nosnippet>167</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#168 id=168 data-nosnippet>168</a>
-<a href=#169 id=169 data-nosnippet>169</a>    <span class="attr">#[test]
-<a href=#170 id=170 data-nosnippet>170</a>    </span><span class="kw">fn </span>other_oses_have_no_os_subsystems() {
-<a href=#171 id=171 data-nosnippet>171</a>        <span class="kw">let </span>(intake, _outlet) = <span class="kw">crate</span>::pipeline::intake::channel(<span class="number">1</span>, <span class="number">1</span>);
-<a href=#172 id=172 data-nosnippet>172</a>        <span class="macro">assert_eq!</span>(os_subsystems(intake).len(), usize::from(<span class="macro">cfg!</span>(windows)));
-<a href=#173 id=173 data-nosnippet>173</a>    }
-<a href=#174 id=174 data-nosnippet>174</a>
-<a href=#175 id=175 data-nosnippet>175</a>    <span class="attr">#[test]
-<a href=#176 id=176 data-nosnippet>176</a>    </span><span class="kw">fn </span>health_reports_every_loss() {
-<a href=#177 id=177 data-nosnippet>177</a>        <span class="kw">let </span>c = Counters::default();
-<a href=#178 id=178 data-nosnippet>178</a>        <span class="macro">assert_eq!</span>(health_of(<span class="kw-2">&amp;</span>c, <span class="prelude-val">None</span>), Health::Healthy);
-<a href=#179 id=179 data-nosnippet>179</a>        Counters::bump(<span class="kw-2">&amp;</span>c.os_lost);
-<a href=#180 id=180 data-nosnippet>180</a>        Counters::bump(<span class="kw-2">&amp;</span>c.dropped);
-<a href=#181 id=181 data-nosnippet>181</a>        <span class="kw">let </span>Health::Degraded(why) = health_of(<span class="kw-2">&amp;</span>c, <span class="prelude-val">Some</span>(<span class="string">"query failed"</span>.into())) <span class="kw">else </span>{
-<a href=#182 id=182 data-nosnippet>182</a>            <span class="macro">panic!</span>()
-<a href=#183 id=183 data-nosnippet>183</a>        };
-<a href=#184 id=184 data-nosnippet>184</a>        <span class="macro">assert_eq!</span>(
-<a href=#185 id=185 data-nosnippet>185</a>            why,
-<a href=#186 id=186 data-nosnippet>186</a>            <span class="string">"query failed; 1 events lost by the OS; 1 events dropped by the sink"
-<a href=#187 id=187 data-nosnippet>187</a>        </span>);
-<a href=#188 id=188 data-nosnippet>188</a>    }
-<a href=#189 id=189 data-nosnippet>189</a>}
+<a href=#69 id=69 data-nosnippet>69</a>    exclusions: Arc&lt;std::sync::Mutex&lt;<span class="kw">crate</span>::perf::exclusions::Exclusions&gt;&gt;,
+<a href=#70 id=70 data-nosnippet>70</a>) -&gt; (windows::EtwProcessMonitor, Arc&lt;eval::ExecutionEvaluator&gt;) {
+<a href=#71 id=71 data-nosnippet>71</a>    <span class="kw">use </span><span class="kw">crate</span>::platform::SystemClock;
+<a href=#72 id=72 data-nosnippet>72</a>
+<a href=#73 id=73 data-nosnippet>73</a>    <span class="kw">let </span>clock: Arc&lt;<span class="kw">dyn </span>palisade_core::platform::Clock + Send + Sync&gt; = Arc::new(SystemClock);
+<a href=#74 id=74 data-nosnippet>74</a>    <span class="kw">let </span>identifier = Arc::new(
+<a href=#75 id=75 data-nosnippet>75</a>        eval::FsFileIdentifier::new(Arc::clone(<span class="kw-2">&amp;</span>clock)).with_policy_cache(Arc::clone(<span class="kw-2">&amp;</span>cache)),
+<a href=#76 id=76 data-nosnippet>76</a>    );
+<a href=#77 id=77 data-nosnippet>77</a>    <span class="kw">let </span>learning = Arc::new(<span class="kw">crate</span>::learning::LearningRecorder::new(
+<a href=#78 id=78 data-nosnippet>78</a>        Arc::new(intake.clone()),
+<a href=#79 id=79 data-nosnippet>79</a>        <span class="kw">crate</span>::learning::Limits::default(),
+<a href=#80 id=80 data-nosnippet>80</a>    ));
+<a href=#81 id=81 data-nosnippet>81</a>    <span class="kw">let </span>settings = monitor::MonitorSettings::from_policy(
+<a href=#82 id=82 data-nosnippet>82</a>        <span class="kw-2">&amp;</span>cache.current().policy().policy().document().policy.settings,
+<a href=#83 id=83 data-nosnippet>83</a>    );
+<a href=#84 id=84 data-nosnippet>84</a>    <span class="kw">let </span>learning_source = Arc::clone(<span class="kw-2">&amp;</span>learning);
+<a href=#85 id=85 data-nosnippet>85</a>    mode.set_learned_source(Arc::new(<span class="kw">move </span>|| learning_source.learned_candidates()));
+<a href=#86 id=86 data-nosnippet>86</a>    <span class="kw">let </span>evaluator = Arc::new(
+<a href=#87 id=87 data-nosnippet>87</a>        eval::ExecutionEvaluator::new(
+<a href=#88 id=88 data-nosnippet>88</a>            cache,
+<a href=#89 id=89 data-nosnippet>89</a>            identifier,
+<a href=#90 id=90 data-nosnippet>90</a>            clock,
+<a href=#91 id=91 data-nosnippet>91</a>            windows::volume_map(),
+<a href=#92 id=92 data-nosnippet>92</a>            windows::learning_path_variables(),
+<a href=#93 id=93 data-nosnippet>93</a>        )
+<a href=#94 id=94 data-nosnippet>94</a>        .with_mode(mode)
+<a href=#95 id=95 data-nosnippet>95</a>        .with_learning(learning)
+<a href=#96 id=96 data-nosnippet>96</a>        .with_inventory_observer(Arc::clone(<span class="kw-2">&amp;</span>inventory) <span class="kw">as </span>Arc&lt;<span class="kw">dyn </span>eval::InventoryObserver&gt;)
+<a href=#97 id=97 data-nosnippet>97</a>        .with_user_folders(Arc::new(<span class="kw">crate</span>::platform::windows::user_folder_resolver()))
+<a href=#98 id=98 data-nosnippet>98</a>        .with_decision_feed(decision_feed),
+<a href=#99 id=99 data-nosnippet>99</a>    );
+<a href=#100 id=100 data-nosnippet>100</a>    inventory.attach_catalog_sink(
+<a href=#101 id=101 data-nosnippet>101</a>        Arc::clone(<span class="kw-2">&amp;</span>evaluator) <span class="kw">as </span>Arc&lt;<span class="kw">dyn </span><span class="kw">crate</span>::inventory::engine::CatalogChangeSink&gt;
+<a href=#102 id=102 data-nosnippet>102</a>    );
+<a href=#103 id=103 data-nosnippet>103</a>    <span class="kw">let </span>sink = Arc::new(
+<a href=#104 id=104 data-nosnippet>104</a>        eval::EvaluatingSink::new(Arc::clone(<span class="kw-2">&amp;</span>evaluator), intake).with_exclusions(exclusions),
+<a href=#105 id=105 data-nosnippet>105</a>    );
+<a href=#106 id=106 data-nosnippet>106</a>    (windows::EtwProcessMonitor::new(sink, settings), evaluator)
+<a href=#107 id=107 data-nosnippet>107</a>}
+<a href=#108 id=108 data-nosnippet>108</a>
+<a href=#109 id=109 data-nosnippet>109</a><span class="doccomment">/// Like [`os_subsystems`], wiring any [`output::TelemetrySink`] (such as
+<a href=#110 id=110 data-nosnippet>110</a>/// [`eval::EvaluatingSink`] for live identity resolution, policy evaluation,
+<a href=#111 id=111 data-nosnippet>111</a>/// and learning).
+<a href=#112 id=112 data-nosnippet>112</a></span><span class="attr">#[must_use]
+<a href=#113 id=113 data-nosnippet>113</a></span><span class="kw">pub fn </span>os_subsystems_with_sink(sink: Arc&lt;<span class="kw">dyn </span>output::TelemetrySink&gt;) -&gt; Vec&lt;Arc&lt;<span class="kw">dyn </span>Subsystem&gt;&gt; {
+<a href=#114 id=114 data-nosnippet>114</a>    <span class="attr">#[cfg(windows)]
+<a href=#115 id=115 data-nosnippet>115</a>    </span>{
+<a href=#116 id=116 data-nosnippet>116</a>        <span class="macro">vec!</span>[Arc::new(windows::EtwProcessMonitor::new(
+<a href=#117 id=117 data-nosnippet>117</a>            sink,
+<a href=#118 id=118 data-nosnippet>118</a>            monitor::MonitorSettings::default(),
+<a href=#119 id=119 data-nosnippet>119</a>        ))]
+<a href=#120 id=120 data-nosnippet>120</a>    }
+<a href=#121 id=121 data-nosnippet>121</a>    <span class="attr">#[cfg(not(windows))]
+<a href=#122 id=122 data-nosnippet>122</a>    </span>{
+<a href=#123 id=123 data-nosnippet>123</a>        drop(sink);
+<a href=#124 id=124 data-nosnippet>124</a>        Vec::new()
+<a href=#125 id=125 data-nosnippet>125</a>    }
+<a href=#126 id=126 data-nosnippet>126</a>}
+<a href=#127 id=127 data-nosnippet>127</a>
+<a href=#128 id=128 data-nosnippet>128</a><span class="doccomment">/// Summarizes cumulative losses for a diagnostic report. The live Windows
+<a href=#129 id=129 data-nosnippet>129</a>/// monitor uses the same categories for losses observed during its sampling interval.
+<a href=#130 id=130 data-nosnippet>130</a></span><span class="attr">#[must_use]
+<a href=#131 id=131 data-nosnippet>131</a></span><span class="kw">pub fn </span>health_of(counters: <span class="kw-2">&amp;</span>Counters, status: <span class="prelude-ty">Option</span>&lt;String&gt;) -&gt; Health {
+<a href=#132 id=132 data-nosnippet>132</a>    loss_health(loss_totals(counters), status)
+<a href=#133 id=133 data-nosnippet>133</a>}
+<a href=#134 id=134 data-nosnippet>134</a>
+<a href=#135 id=135 data-nosnippet>135</a><span class="kw">fn </span>loss_totals(c: <span class="kw-2">&amp;</span>Counters) -&gt; [u64; <span class="number">4</span>] {
+<a href=#136 id=136 data-nosnippet>136</a>    [
+<a href=#137 id=137 data-nosnippet>137</a>        Counters::get(<span class="kw-2">&amp;</span>c.os_lost),
+<a href=#138 id=138 data-nosnippet>138</a>        Counters::get(<span class="kw-2">&amp;</span>c.queue_dropped),
+<a href=#139 id=139 data-nosnippet>139</a>        Counters::get(<span class="kw-2">&amp;</span>c.decode_errors),
+<a href=#140 id=140 data-nosnippet>140</a>        Counters::get(<span class="kw-2">&amp;</span>c.dropped),
+<a href=#141 id=141 data-nosnippet>141</a>    ]
+<a href=#142 id=142 data-nosnippet>142</a>}
+<a href=#143 id=143 data-nosnippet>143</a>
+<a href=#144 id=144 data-nosnippet>144</a><span class="kw">fn </span>loss_health(totals: [u64; <span class="number">4</span>], status: <span class="prelude-ty">Option</span>&lt;String&gt;) -&gt; Health {
+<a href=#145 id=145 data-nosnippet>145</a>    <span class="kw">let </span><span class="kw-2">mut </span>reasons: Vec&lt;<span class="kw">_</span>&gt; = status.into_iter().collect();
+<a href=#146 id=146 data-nosnippet>146</a>    <span class="kw">for </span>(what, value) <span class="kw">in </span>[
+<a href=#147 id=147 data-nosnippet>147</a>        <span class="string">"events lost by the OS"</span>,
+<a href=#148 id=148 data-nosnippet>148</a>        <span class="string">"records dropped from the queue"</span>,
+<a href=#149 id=149 data-nosnippet>149</a>        <span class="string">"records not decoded"</span>,
+<a href=#150 id=150 data-nosnippet>150</a>        <span class="string">"events dropped by the sink"</span>,
+<a href=#151 id=151 data-nosnippet>151</a>    ]
+<a href=#152 id=152 data-nosnippet>152</a>    .into_iter()
+<a href=#153 id=153 data-nosnippet>153</a>    .zip(totals)
+<a href=#154 id=154 data-nosnippet>154</a>    {
+<a href=#155 id=155 data-nosnippet>155</a>        <span class="kw">if </span>value &gt; <span class="number">0 </span>{
+<a href=#156 id=156 data-nosnippet>156</a>            reasons.push(<span class="macro">format!</span>(<span class="string">"{value} {what}"</span>));
+<a href=#157 id=157 data-nosnippet>157</a>        }
+<a href=#158 id=158 data-nosnippet>158</a>    }
+<a href=#159 id=159 data-nosnippet>159</a>    <span class="kw">if </span>reasons.is_empty() {
+<a href=#160 id=160 data-nosnippet>160</a>        Health::Healthy
+<a href=#161 id=161 data-nosnippet>161</a>    } <span class="kw">else </span>{
+<a href=#162 id=162 data-nosnippet>162</a>        Health::Degraded(reasons.join(<span class="string">"; "</span>))
+<a href=#163 id=163 data-nosnippet>163</a>    }
+<a href=#164 id=164 data-nosnippet>164</a>}
+<a href=#165 id=165 data-nosnippet>165</a>
+<a href=#166 id=166 data-nosnippet>166</a><span class="attr">#[cfg(test)]
+<a href=#167 id=167 data-nosnippet>167</a></span><span class="kw">mod </span>tests {
+<a href=#168 id=168 data-nosnippet>168</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#169 id=169 data-nosnippet>169</a>
+<a href=#170 id=170 data-nosnippet>170</a>    <span class="attr">#[test]
+<a href=#171 id=171 data-nosnippet>171</a>    </span><span class="kw">fn </span>other_oses_have_no_os_subsystems() {
+<a href=#172 id=172 data-nosnippet>172</a>        <span class="kw">let </span>(intake, _outlet) = <span class="kw">crate</span>::pipeline::intake::channel(<span class="number">1</span>, <span class="number">1</span>);
+<a href=#173 id=173 data-nosnippet>173</a>        <span class="macro">assert_eq!</span>(os_subsystems(intake).len(), usize::from(<span class="macro">cfg!</span>(windows)));
+<a href=#174 id=174 data-nosnippet>174</a>    }
+<a href=#175 id=175 data-nosnippet>175</a>
+<a href=#176 id=176 data-nosnippet>176</a>    <span class="attr">#[test]
+<a href=#177 id=177 data-nosnippet>177</a>    </span><span class="kw">fn </span>health_reports_every_loss() {
+<a href=#178 id=178 data-nosnippet>178</a>        <span class="kw">let </span>c = Counters::default();
+<a href=#179 id=179 data-nosnippet>179</a>        <span class="macro">assert_eq!</span>(health_of(<span class="kw-2">&amp;</span>c, <span class="prelude-val">None</span>), Health::Healthy);
+<a href=#180 id=180 data-nosnippet>180</a>        Counters::bump(<span class="kw-2">&amp;</span>c.os_lost);
+<a href=#181 id=181 data-nosnippet>181</a>        Counters::bump(<span class="kw-2">&amp;</span>c.dropped);
+<a href=#182 id=182 data-nosnippet>182</a>        <span class="kw">let </span>Health::Degraded(why) = health_of(<span class="kw-2">&amp;</span>c, <span class="prelude-val">Some</span>(<span class="string">"query failed"</span>.into())) <span class="kw">else </span>{
+<a href=#183 id=183 data-nosnippet>183</a>            <span class="macro">panic!</span>()
+<a href=#184 id=184 data-nosnippet>184</a>        };
+<a href=#185 id=185 data-nosnippet>185</a>        <span class="macro">assert_eq!</span>(
+<a href=#186 id=186 data-nosnippet>186</a>            why,
+<a href=#187 id=187 data-nosnippet>187</a>            <span class="string">"query failed; 1 events lost by the OS; 1 events dropped by the sink"
+<a href=#188 id=188 data-nosnippet>188</a>        </span>);
+<a href=#189 id=189 data-nosnippet>189</a>    }
+<a href=#190 id=190 data-nosnippet>190</a>}
 </code></pre></div></section></main></body></html>

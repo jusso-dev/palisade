@@ -606,5 +606,26 @@
 <a href=#606 id=606 data-nosnippet>606</a>        }
 <a href=#607 id=607 data-nosnippet>607</a>        <span class="prelude-val">Ok</span>(n)
 <a href=#608 id=608 data-nosnippet>608</a>    }
-<a href=#609 id=609 data-nosnippet>609</a>}
+<a href=#609 id=609 data-nosnippet>609</a>
+<a href=#610 id=610 data-nosnippet>610</a>    <span class="kw">fn </span>reset(<span class="kw-2">&amp;mut </span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;usize, StoreError&gt; {
+<a href=#611 id=611 data-nosnippet>611</a>        <span class="comment">// A prior SQLite storage error (e.g. SQLITE_FULL/SQLITE_IOERR) can
+<a href=#612 id=612 data-nosnippet>612</a>        // roll back the open transaction and return the connection to
+<a href=#613 id=613 data-nosnippet>613</a>        // autocommit mode; ensure a transaction is active before deleting so
+<a href=#614 id=614 data-nosnippet>614</a>        // retries commit cleanly (#68).
+<a href=#615 id=615 data-nosnippet>615</a>        </span><span class="kw">if </span><span class="self">self</span>.db.is_autocommit() {
+<a href=#616 id=616 data-nosnippet>616</a>            <span class="self">self</span>.db.execute_batch(<span class="string">"BEGIN"</span>).map_err(err)<span class="question-mark">?</span>;
+<a href=#617 id=617 data-nosnippet>617</a>        }
+<a href=#618 id=618 data-nosnippet>618</a>        <span class="kw">let </span>removed = <span class="self">self</span>.len()<span class="question-mark">?</span>;
+<a href=#619 id=619 data-nosnippet>619</a>        <span class="self">self</span>.db.execute(<span class="string">"DELETE FROM files"</span>, []).map_err(err)<span class="question-mark">?</span>;
+<a href=#620 id=620 data-nosnippet>620</a>        <span class="self">self</span>.db
+<a href=#621 id=621 data-nosnippet>621</a>            .execute(<span class="string">"DELETE FROM directories"</span>, [])
+<a href=#622 id=622 data-nosnippet>622</a>            .map_err(err)<span class="question-mark">?</span>;
+<a href=#623 id=623 data-nosnippet>623</a>        <span class="self">self</span>.db.execute(<span class="string">"DELETE FROM positions"</span>, []).map_err(err)<span class="question-mark">?</span>;
+<a href=#624 id=624 data-nosnippet>624</a>        <span class="self">self</span>.commit()<span class="question-mark">?</span>;
+<a href=#625 id=625 data-nosnippet>625</a>        <span class="comment">// Invalidate recovery snapshots before reporting success so recovery
+<a href=#626 id=626 data-nosnippet>626</a>        // cannot resurrect the discarded template inventory (#68).
+<a href=#627 id=627 data-nosnippet>627</a>        </span>backup::purge(<span class="kw-2">&amp;</span><span class="self">self</span>.path)<span class="question-mark">?</span>;
+<a href=#628 id=628 data-nosnippet>628</a>        <span class="prelude-val">Ok</span>(removed)
+<a href=#629 id=629 data-nosnippet>629</a>    }
+<a href=#630 id=630 data-nosnippet>630</a>}
 </code></pre></div></section></main></body></html>
