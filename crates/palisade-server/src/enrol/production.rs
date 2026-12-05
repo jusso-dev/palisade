@@ -170,6 +170,18 @@ impl ProductionEnrol {
                         Arc::clone(&self.service.clock),
                     ),
                 )
+                .with_routes(
+                    ListenerKind::Admin,
+                    crate::recommend::production::routes(
+                        pg.db.clone(),
+                        self.tokens.clone(),
+                        Arc::clone(&self.service.clock),
+                    ),
+                )
+                .with_recommend_worker(crate::recommend::production::Worker {
+                    db: pg.db.clone(),
+                    clock: Arc::clone(&self.service.clock),
+                })
                 .with_learning_worker(super::learning_daily::Worker {
                     db: pg.db.clone(),
                     authority: self.authority.clone(),

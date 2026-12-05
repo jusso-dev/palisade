@@ -440,7 +440,7 @@ impl DevRecommendations {
 
 /// Use the published scope library for both policy evaluations. An unpublished
 /// destination uses the same empty enforce policy as the review workflow.
-fn replay_proposal(
+pub(crate) fn replay_proposal(
     rec: &Recommendation,
     published: Option<&(ValidatedPolicy, BundleSets)>,
     baseline: &ValidatedPolicy,
@@ -527,7 +527,7 @@ async fn authenticate(
     }
 }
 
-fn empty_baseline_policy() -> Result<ValidatedPolicy, String> {
+pub(crate) fn empty_baseline_policy() -> Result<ValidatedPolicy, String> {
     let raw = json!({
         "schema_version": "1.0.0",
         "policy": {
@@ -560,72 +560,72 @@ fn actor_of(caller: Option<&Extension<VerifiedToken>>, headers: &HeaderMap) -> S
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct RunRequest {
-    preference: Option<String>,
-    min_executions: Option<usize>,
-    min_devices: Option<usize>,
-    min_days_observed: Option<i64>,
-    analysis_period_days: Option<i64>,
-    target_group: Option<Uuid7>,
+pub(crate) struct RunRequest {
+    pub(crate) preference: Option<String>,
+    pub(crate) min_executions: Option<usize>,
+    pub(crate) min_devices: Option<usize>,
+    pub(crate) min_days_observed: Option<i64>,
+    pub(crate) analysis_period_days: Option<i64>,
+    pub(crate) target_group: Option<Uuid7>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ActRequest {
-    action: String,
-    reason: Option<String>,
-    dismiss_scope: Option<DismissScope>,
-    rule_name: Option<String>,
-    review_by: Option<String>,
-    destination: Option<Destination>,
+pub(crate) struct ActRequest {
+    pub(crate) action: String,
+    pub(crate) reason: Option<String>,
+    pub(crate) dismiss_scope: Option<DismissScope>,
+    pub(crate) rule_name: Option<String>,
+    pub(crate) review_by: Option<String>,
+    pub(crate) destination: Option<Destination>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EditRequest {
-    rule_name: Option<String>,
-    review_by: Option<String>,
-    destination: Option<Destination>,
+pub(crate) struct EditRequest {
+    pub(crate) rule_name: Option<String>,
+    pub(crate) review_by: Option<String>,
+    pub(crate) destination: Option<Destination>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct RevertRequest {
-    reason: Option<String>,
+pub(crate) struct RevertRequest {
+    pub(crate) reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InvestigateRequest {
-    target: InvestigationTarget,
-    preference: Option<String>,
-    target_group: Option<Uuid7>,
+pub(crate) struct InvestigateRequest {
+    pub(crate) target: InvestigationTarget,
+    pub(crate) preference: Option<String>,
+    pub(crate) target_group: Option<Uuid7>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BulkPreviewRequest {
-    items: Vec<Uuid7>,
+pub(crate) struct BulkPreviewRequest {
+    pub(crate) items: Vec<Uuid7>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BulkActRequest {
-    items: Vec<Uuid7>,
-    action: String,
-    reason: Option<String>,
-    dismiss_scope: Option<DismissScope>,
-    rule_name: Option<String>,
-    review_by: Option<String>,
+pub(crate) struct BulkActRequest {
+    pub(crate) items: Vec<Uuid7>,
+    pub(crate) action: String,
+    pub(crate) reason: Option<String>,
+    pub(crate) dismiss_scope: Option<DismissScope>,
+    pub(crate) rule_name: Option<String>,
+    pub(crate) review_by: Option<String>,
 }
 
-fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
+pub(crate) fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
     let mut p = Problem::for_status(status);
     p.detail = detail.into();
     p.into_response()
 }
 
-fn parse_preference(raw: &str) -> Result<Preference, String> {
+pub(crate) fn parse_preference(raw: &str) -> Result<Preference, String> {
     match raw {
         "strongest" => Ok(Preference::Strongest),
         "update_tolerant" => Ok(Preference::UpdateTolerant),
@@ -633,7 +633,10 @@ fn parse_preference(raw: &str) -> Result<Preference, String> {
     }
 }
 
-fn parse_action(raw: &str, dismiss_scope: Option<DismissScope>) -> Result<Action, String> {
+pub(crate) fn parse_action(
+    raw: &str,
+    dismiss_scope: Option<DismissScope>,
+) -> Result<Action, String> {
     match raw {
         "approve" | "accept" => Ok(Action::Approve),
         "reject" => Ok(Action::Reject),
@@ -648,7 +651,9 @@ fn parse_action(raw: &str, dismiss_scope: Option<DismissScope>) -> Result<Action
     }
 }
 
-fn parse_review_by(raw: Option<String>) -> Result<Option<palisade_policy::model::Date>, String> {
+pub(crate) fn parse_review_by(
+    raw: Option<String>,
+) -> Result<Option<palisade_policy::model::Date>, String> {
     match raw {
         None => Ok(None),
         Some(s) => palisade_policy::model::Date::parse(&s)
@@ -748,9 +753,9 @@ async fn run_recommendations(
 }
 
 #[derive(Default)]
-struct ListFilter {
-    statuses: Vec<Status>,
-    group: Option<Uuid7>,
+pub(crate) struct ListFilter {
+    pub(crate) statuses: Vec<Status>,
+    pub(crate) group: Option<Uuid7>,
     trust_types: Vec<Identity>,
     risk: Option<RiskFilter>,
     application: Option<String>,
@@ -770,7 +775,7 @@ enum RiskBand {
 }
 
 impl ListFilter {
-    fn matches(&self, item: &Item) -> bool {
+    pub(crate) fn matches(&self, item: &Item) -> bool {
         if let Some(group) = self.group
             && item.destination.group != Some(group)
         {
@@ -1575,7 +1580,7 @@ fn percent_decode(raw: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "query parameter is not valid UTF-8".to_owned())
 }
 
-fn parse_list_filter(query: Option<&str>) -> Result<ListFilter, String> {
+pub(crate) fn parse_list_filter(query: Option<&str>) -> Result<ListFilter, String> {
     let mut filter = ListFilter::default();
     let Some(q) = query else {
         return Ok(filter);
@@ -1640,7 +1645,7 @@ fn parse_list_filter(query: Option<&str>) -> Result<ListFilter, String> {
     Ok(filter)
 }
 
-fn store_err(err: StoreError) -> Response {
+pub(crate) fn store_err(err: StoreError) -> Response {
     match err {
         StoreError::AutoApplyLimit => problem(StatusCode::CONFLICT, err.to_string()),
         StoreError::Stale(id) => problem(StatusCode::CONFLICT, format!("stale item {id}")),
@@ -1654,7 +1659,7 @@ fn store_err(err: StoreError) -> Response {
     }
 }
 
-fn new_uuid7(now: Timestamp) -> Option<Uuid7> {
+pub(crate) fn new_uuid7(now: Timestamp) -> Option<Uuid7> {
     let mut bytes = [0u8; 16];
     crate::tls::fill_random(&mut bytes).ok()?;
     let ms = u64::try_from(now.unix_micros().div_euclid(1_000))

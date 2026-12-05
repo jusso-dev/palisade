@@ -596,6 +596,8 @@ fn unresolved_triage_and_coverage_gate_enforce_transition() {
         decision: None,
         retrieval: None,
         ticket_request: None,
+        target_application: None,
+        learning_window_until: None,
         resolution: None,
         revision: 1,
     };

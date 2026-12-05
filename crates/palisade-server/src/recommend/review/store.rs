@@ -377,7 +377,7 @@ impl PgReview {
         }
     }
 
-    pub(in crate::recommend) async fn group_item(
+    pub(crate) async fn group_item(
         &self,
         tenant: TenantId,
         group: Uuid7,

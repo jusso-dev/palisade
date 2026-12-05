@@ -236,6 +236,25 @@ impl EnrolService {
         )
     }
 
+    /// A Postgres-backed service over `db`, `repo` and `authority`.
+    pub fn new_postgres(
+        db: crate::db::Database,
+        repo: Arc<dyn FileRepository>,
+        authority: Arc<Authority>,
+        pepper: code::Pepper,
+        clock: Arc<dyn Clock + Send + Sync>,
+        settings: EnrolSettings,
+    ) -> Arc<Self> {
+        Self::with_store(
+            DeviceStore::Postgres(PgEnrolStore::new(db)),
+            repo,
+            authority,
+            pepper,
+            clock,
+            settings,
+        )
+    }
+
     fn with_store(
         store: DeviceStore,
         repo: Arc<dyn FileRepository>,

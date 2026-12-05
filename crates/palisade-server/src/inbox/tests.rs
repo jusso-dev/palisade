@@ -1767,5 +1767,85 @@ fn a_held_recommendation_is_linked_only_in_its_destination_group() {
     assert_eq!(matches[0].linked.held_reviews, [reviews[0].id].into());
 }
 
+#[test]
+fn add_to_application_and_start_learning_window_record_audit_and_validate_bounds() {
+    let ev = evidence();
+    let scan = run_scan(&ev, None, at(0));
+    let mut item = refresh(
+        &[],
+        &scan,
+        &[],
+        Some(group_id()),
+        &Escalation::default(),
+        at(0),
+        &mut ids(),
+    )
+    .items
+    .remove(0);
+
+    let target_app = uuid(0x7777);
+    let e1 = act(
+        &mut item,
+        Triage::AddToApplication {
+            application_id: target_app,
+            application_name: Some("Finance Suite".to_owned()),
+        },
+        "analyst",
+        Some("group under Finance Suite"),
+        at(60),
+    )
+    .unwrap();
+    assert_eq!(item.target_application, Some(target_app));
+    assert_eq!(
+        e1.action,
+        Action::AddToApplication {
+            application_id: target_app,
+            application_name: Some("Finance Suite".to_owned()),
+        }
+    );
+
+    // Invalid duration rejected cleanly.
+    assert!(
+        act(
+            &mut item,
+            Triage::StartLearningWindow { duration_hours: 0 },
+            "analyst",
+            None,
+            at(120),
+        )
+        .is_err()
+    );
+    assert!(
+        act(
+            &mut item,
+            Triage::StartLearningWindow {
+                duration_hours: 721,
+            },
+            "analyst",
+            None,
+            at(120),
+        )
+        .is_err()
+    );
+
+    let e2 = act(
+        &mut item,
+        Triage::StartLearningWindow { duration_hours: 24 },
+        "analyst",
+        Some("gather installer evidence"),
+        at(120),
+    )
+    .unwrap();
+    let expected_until = at(120 + 24 * 3_600);
+    assert_eq!(item.learning_window_until, Some(expected_until));
+    assert_eq!(
+        e2.action,
+        Action::StartLearningWindow {
+            duration_hours: 24,
+            expires_at: expected_until,
+        }
+    );
+}
+
 #[path = "pilot.rs"]
 mod pilot;

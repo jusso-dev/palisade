@@ -32,6 +32,12 @@ fn metric(out: &mut String, section: &str, key: &str, field: &str, value: &Value
 }
 
 impl StoredReport {
+    /// Renders this immutable readiness report as RFC 4180 CSV (#71).
+    #[must_use]
+    pub fn to_csv(&self) -> Option<String> {
+        self.csv()
+    }
+
     pub(super) fn csv(&self) -> Option<String> {
         let mut out = String::from("section,key,field,value\r\n");
         let id = self.id.to_string();

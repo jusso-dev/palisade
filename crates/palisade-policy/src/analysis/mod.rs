@@ -33,6 +33,7 @@
 //!   Under `deny_wins`, an allow covered by a deny never decides, which is
 //!   reported as `shadowed` instead.
 
+pub mod guardrails;
 pub mod identity;
 pub mod subsume;
 

@@ -1060,6 +1060,7 @@ Usage: pal policy <COMMAND>
 
 Commands:
   validate  Validate a local YAML or JSON policy with the policy engine, including rule references and schema version
+  lint      Lint a local YAML or JSON policy with static analysis and rule guardrails (G001-G011)
   import    Verify and activate a signed policy bundle on the enrolled device
   test      Evaluate events, file hashes, or paths against a policy with full decision traces
   help      Print this message or the help of the given subcommand(s)

@@ -113,7 +113,7 @@ pub(crate) fn published(
     decode_published(&published).map(Some)
 }
 
-fn decode_published(
+pub(crate) fn decode_published(
     published: &crate::enrol::Published,
 ) -> Result<(ValidatedPolicy, BundleSets), String> {
     let limits = BundleLimits::DEFAULT;
@@ -431,19 +431,45 @@ async fn one(State(s): State<DevReadiness>, Path(id): Path<String>) -> Response 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SimulatedFilter {
+pub(crate) enum SimulatedFilter {
     Any,
     OnlySimulated,
     OnlyReal,
 }
 
-fn parse_simulated(value: &str) -> Option<SimulatedFilter> {
+pub(crate) fn parse_simulated(value: &str) -> Option<SimulatedFilter> {
     match value {
         "any" => Some(SimulatedFilter::Any),
         "true" => Some(SimulatedFilter::OnlySimulated),
         "false" => Some(SimulatedFilter::OnlyReal),
         _ => None,
     }
+}
+
+pub(crate) fn filter_report_items(
+    report: &StoredReport,
+    filter: SimulatedFilter,
+) -> Vec<serde_json::Value> {
+    let field = match filter {
+        SimulatedFilter::Any => None,
+        SimulatedFilter::OnlySimulated => Some("would_block"),
+        SimulatedFilter::OnlyReal => Some("blocked"),
+    };
+    let all = report
+        .report
+        .get("top_items")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    all.into_iter()
+        .filter(|i| {
+            field.is_none_or(|f| {
+                i.pointer(&format!("/totals/{f}"))
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|n| n > 0)
+            })
+        })
+        .collect()
 }
 
 async fn items(
@@ -472,31 +498,11 @@ async fn items(
             }
         }
     }
-    let field = match filter {
-        SimulatedFilter::Any => None,
-        SimulatedFilter::OnlySimulated => Some("would_block"),
-        SimulatedFilter::OnlyReal => Some("blocked"),
-    };
     let report = match fetch(s.reports.as_ref(), s.tenant, &id).await {
         Ok(r) => r,
         Err(r) => return *r,
     };
-    let all = report
-        .report
-        .get("top_items")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let items: Vec<serde_json::Value> = all
-        .into_iter()
-        .filter(|i| {
-            field.is_none_or(|f| {
-                i.pointer(&format!("/totals/{f}"))
-                    .and_then(serde_json::Value::as_u64)
-                    .is_some_and(|n| n > 0)
-            })
-        })
-        .collect();
+    let items = filter_report_items(&report, filter);
     axum::Json(json!({ "items": items })).into_response()
 }
 
@@ -593,37 +599,149 @@ async fn query_events(State(s): State<DevReadiness>, RawQuery(q): RawQuery) -> R
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PolicyTestBody {
+pub(crate) struct PolicyTestBody {
     #[serde(default)]
-    policy: Option<serde_json::Value>,
+    pub(crate) policy: Option<serde_json::Value>,
     #[serde(default)]
-    policy_version: Option<u64>,
+    pub(crate) policy_version: Option<u64>,
     #[serde(default)]
-    group: Option<Uuid7>,
+    pub(crate) group: Option<Uuid7>,
     #[serde(default)]
-    candidate: Option<serde_json::Value>,
+    pub(crate) candidate: Option<serde_json::Value>,
     #[serde(default)]
-    event_ids: Vec<Uuid7>,
+    pub(crate) event_ids: Vec<Uuid7>,
     #[serde(default)]
-    events: Vec<serde_json::Value>,
+    pub(crate) events: Vec<serde_json::Value>,
     #[serde(default)]
-    hashes: Vec<String>,
+    pub(crate) hashes: Vec<String>,
     #[serde(default)]
-    paths: Vec<String>,
+    pub(crate) paths: Vec<String>,
     #[serde(default)]
-    object_type: Option<ObjectType>,
+    pub(crate) object_type: Option<ObjectType>,
     #[serde(default)]
-    mode: Option<Mode>,
+    pub(crate) mode: Option<Mode>,
     #[serde(default)]
-    user_writable: Option<bool>,
+    pub(crate) user_writable: Option<bool>,
     #[serde(default)]
-    volume: Option<SnapshotVolume>,
+    pub(crate) volume: Option<SnapshotVolume>,
     #[serde(default)]
-    variables: BTreeMap<String, Vec<String>>,
+    pub(crate) variables: BTreeMap<String, Vec<String>>,
     #[serde(default)]
-    context: SnapshotContext,
+    pub(crate) context: SnapshotContext,
     #[serde(default)]
-    device_state: SnapshotState,
+    pub(crate) device_state: SnapshotState,
+}
+
+pub(crate) fn parse_policy_document(
+    value: &serde_json::Value,
+    name: &str,
+) -> Result<PolicyDocument, (StatusCode, String)> {
+    serde_json::from_value(value.clone()).map_err(|e| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("bad `{name}`: {e}"),
+        )
+    })
+}
+
+pub(crate) fn build_static_test_items(
+    body: &PolicyTestBody,
+) -> Result<Vec<TestItem>, (StatusCode, String)> {
+    let mut items = Vec::with_capacity(body.events.len() + body.hashes.len() + body.paths.len());
+    for (idx, raw) in body.events.iter().enumerate() {
+        let ev = Event::from_json(&raw.to_string()).map_err(|e| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("events[{idx}] is not a valid canonical event: {e}"),
+            )
+        })?;
+        let Some(snap) = replay::snapshot(&ev) else {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "events[{idx}] ({}) is not a replayable file decision",
+                    ev.event_id
+                ),
+            ));
+        };
+        items.push(TestItem {
+            kind: TestInputKind::Event,
+            input_ref: ev.event_id.to_string(),
+            snapshot: snap,
+        });
+    }
+
+    let object_type = body.object_type.unwrap_or(ObjectType::Executable);
+    let mut base_state = body.device_state;
+    if let Some(m) = body.mode {
+        base_state.mode = Some(m);
+    }
+    for (idx, hash) in body.hashes.iter().enumerate() {
+        let trimmed = hash.trim();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("hashes[{idx}] must be 64 hexadecimal SHA-256 characters"),
+            ));
+        }
+        let mut values = BTreeMap::new();
+        values.insert(Field::HashSha256, trimmed.to_ascii_lowercase());
+        items.push(TestItem {
+            kind: TestInputKind::Hash,
+            input_ref: trimmed.to_ascii_lowercase(),
+            snapshot: FactsSnapshot {
+                event_id: format!("hash:{idx}:{}", trimmed.to_ascii_lowercase()),
+                device_id: None,
+                timestamp: None,
+                object_type,
+                facts: SnapshotFacts {
+                    values,
+                    path: None,
+                    signers: None,
+                },
+                variables: body.variables.clone(),
+                context: body.context.clone(),
+                device_state: base_state,
+                recorded: None,
+            },
+        });
+    }
+
+    for (idx, raw_path) in body.paths.iter().enumerate() {
+        if raw_path.trim().is_empty() {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("paths[{idx}] must not be empty"),
+            ));
+        }
+        items.push(TestItem {
+            kind: TestInputKind::Path,
+            input_ref: raw_path.clone(),
+            snapshot: FactsSnapshot {
+                event_id: format!("path:{idx}:{raw_path}"),
+                device_id: None,
+                timestamp: None,
+                object_type,
+                facts: SnapshotFacts {
+                    values: BTreeMap::new(),
+                    path: Some(SnapshotPath {
+                        path: raw_path.clone(),
+                        alias: None,
+                        short_name_unresolved: false,
+                        fold_unknown: false,
+                        user_writable: body.user_writable,
+                        volume: body.volume,
+                    }),
+                    signers: None,
+                },
+                variables: body.variables.clone(),
+                context: body.context.clone(),
+                device_state: base_state,
+                recorded: None,
+            },
+        });
+    }
+    Ok(items)
 }
 
 async fn policy_test(State(s): State<DevReadiness>, body: Bytes) -> Response {

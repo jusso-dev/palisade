@@ -340,85 +340,9 @@ impl std::error::Error for SettingsError {}
 
 /// Default shells, script interpreters and generic launchers that `G003`
 /// refuses as parent or grandparent trust criteria (lower case).
-pub const DEFAULT_BLOCKED_PARENTS: &[&str] = &[
-    "explorer.exe",
-    "chrome.exe",
-    "msedge.exe",
-    "firefox.exe",
-    "iexplore.exe",
-    "winword.exe",
-    "excel.exe",
-    "powerpnt.exe",
-    "outlook.exe",
-    "wsmprovhost.exe",
-    "cmd.exe",
-    "powershell.exe",
-    "pwsh.exe",
-    "wscript.exe",
-    "cscript.exe",
-    "mshta.exe",
-    "rundll32.exe",
-    "regsvr32.exe",
-    "python.exe",
-    "python3.exe",
-    "pythonw.exe",
-    "node.exe",
-    "ruby.exe",
-    "perl.exe",
-    "bash.exe",
-    "sh.exe",
-    "wsl.exe",
-    "java.exe",
-    "javaw.exe",
-    "msiexec.exe",
-    "wmic.exe",
-    "schtasks.exe",
-    "svchost.exe",
-    "winrm.exe",
-    "ssh.exe",
-    "mstsc.exe",
-    "hh.exe",
-    "forfiles.exe",
-    "certutil.exe",
-    "bitsadmin.exe",
-];
-
-/// Whether `path_or_name` names (or wildcard-matches) a blocked shell,
-/// script interpreter or generic launcher (`G003`).
-#[must_use]
-pub fn is_blocked_parent(path_or_name: &str, blocked: &BTreeSet<String>) -> bool {
-    let trimmed = path_or_name.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let last = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
-    let name = palisade_policy::ops::fold(last, false);
-    if matches!(name.as_str(), "*" | "*.*" | "*.EXE" | "**") {
-        return true;
-    }
-    let stripped = name.trim_matches(['*', '?']);
-    if stripped.is_empty() {
-        return true;
-    }
-    let candidate_stem = stripped.strip_suffix(".EXE").unwrap_or(stripped);
-    let wildcard = if name.contains(['*', '?']) {
-        let Ok(pattern) = palisade_policy::scope::text::Wildcard::new(&name, false) else {
-            return true;
-        };
-        Some(pattern)
-    } else {
-        None
-    };
-    blocked.iter().any(|entry| {
-        let entry_name = palisade_policy::ops::fold(entry.trim(), false);
-        let entry_stem = entry_name.strip_suffix(".EXE").unwrap_or(&entry_name);
-        stripped == entry_name
-            || candidate_stem == entry_stem
-            || wildcard
-                .as_ref()
-                .is_some_and(|w| w.matches(entry_stem) || w.matches(&format!("{entry_stem}.exe")))
-    })
-}
+pub use palisade_policy::analysis::guardrails::{
+    DEFAULT_BLOCKED_PARENTS, KNOWN_WRITABLE, is_blocked_parent,
+};
 
 /// An organisation-defined custom guardrail expressed using the policy E02
 /// condition language and/or catalogue categories (#75).
@@ -439,33 +363,6 @@ pub struct CustomGuardrail {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub categories: Vec<crate::catalogue::Category>,
 }
-
-/// Folders users can write on a standard Windows install, below the
-/// system root or a profile. Lower case, without the drive. `G001` refuses
-/// a path rule at or under any of them. The OS's machine-keys folder under
-/// `System32` is also writable; its path names the OS publisher, which the
-/// banned-terms check keeps out of the repository, so the writable-path
-/// scanner (#54) reports it through [`Settings::writable_dirs`] instead.
-pub const KNOWN_WRITABLE: &[&str] = &[
-    r"\users",
-    r"\programdata",
-    r"\windows\temp",
-    r"\windows\tasks",
-    r"\windows\tracing",
-    r"\windows\registration\crmlog",
-    r"\windows\system32\tasks",
-    r"\windows\system32\spool\drivers\color",
-    r"\windows\system32\spool\printers",
-    r"\windows\system32\spool\servers",
-    r"\windows\system32\com\dmp",
-    r"\windows\system32\fxstmp",
-    r"\windows\syswow64\tasks",
-    r"\windows\syswow64\com\dmp",
-    r"\windows\syswow64\fxstmp",
-    r"\$recycle.bin",
-    r"\temp",
-    r"\tmp",
-];
 
 /// Folder names that hold build output (`G014`), lower case.
 const BUILD_FOLDERS: &[&str] = &["bin", "obj", "target", "node_modules", "build", "out"];
