@@ -6,10 +6,11 @@
 //!   `uninstall`, revocation with check-in delivery tracking
 //!   (`revoked_pending_checkin` → `revoked`), redemption recording, and usage
 //!   reporting.
-//! - **Mechanism B (Per-group stop/uninstall codes)**: stored as salted
-//!   [`SecretCodeHash`] digests with optional AES-256-GCM envelope escrow
-//!   ([`EncryptedField`]) for audited reveal (`agent.stopcode.read`); default
-//!   API views always return [`REDACTED_CODE`] (`"***redacted***"`).
+//! - **Mechanism B (Per-group stop/uninstall codes)**: stored **only** as
+//!   salted [`SecretCodeHash`] digests (plaintext is never stored or escrowed);
+//!   API views always return [`REDACTED_CODE`] (`"***redacted***"`), and
+//!   callers holding `agent.stopcode.read` receive hash metadata only (never
+//!   plaintext) with audit logging.
 //! - **Mechanism C (Per-device offline daily codes)**: 256-bit [`DeviceSecret`]
 //!   escrowed per device via [`EncryptedField`] and derived on demand under
 //!   `agent.unlock.dailycode.view` with mandatory reason and audit trail.
@@ -39,7 +40,8 @@ use palisade_proto::events::{HostId, TenantId, Timestamp, Uuid7};
 use palisade_proto::pki::daily_code::{DailyCode, DeviceSecret, UtcDay};
 use palisade_proto::pki::qr::QrCode;
 use palisade_proto::pki::secret_code::{
-    Argon2Params, REDACTED_CODE, SecretCodeError, SecretCodeHash, VerifyOutcome, validate_secret,
+    Argon2Params, HASH_LEN, HashAlgorithm, REDACTED_CODE, SALT_LEN, SCHEME_ARGON2ID,
+    SCHEME_PBKDF2_SHA256, SecretCodeError, SecretCodeHash, VerifyOutcome, validate_secret,
 };
 use palisade_proto::pki::unlock::recovery::{self, RecoveryRelease, RecoveryScope};
 use palisade_proto::pki::unlock::{
@@ -47,7 +49,7 @@ use palisade_proto::pki::unlock::{
     Operations, ReleaseClaims, ReleaseCommand, UnlockToken, random_nonce,
 };
 use palisade_proto::pki::{Clock, Kid, Signer};
-use palisade_proto::secrets::envelope::{EncryptedField, EnvelopeError, KekProvider, RowContext};
+use palisade_proto::secrets::envelope::{EncryptedField, KekProvider, RowContext};
 use palisade_proto::update::{AgentVersion, Arch};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -65,15 +67,13 @@ pub const PERM_UNLOCK_REVOKE: &str = "agent.unlock.revoke";
 /// Scope required to list unlock tokens, redacted stop-code metadata, and usage
 /// audit reports.
 pub const PERM_UNLOCK_AUDIT: &str = "agent.unlock.audit";
-/// Scope required to reveal an escrowed per-group stop/uninstall code.
+/// Scope required to read per-group stop-code hash metadata (never plaintext).
 pub const PERM_STOPCODE_READ: &str = "agent.stopcode.read";
 /// Scope required to set or rotate a per-group stop/uninstall code.
 pub const PERM_STOPCODE_WRITE: &str = "agent.stopcode.write";
 /// Scope required to view a device's offline daily break-glass code.
 pub const PERM_DAILYCODE_VIEW: &str = "agent.unlock.dailycode.view";
 
-const TABLE_GROUP_STOP_CODE: &str = "group_stop_code";
-const COL_GROUP_STOP_CODE: &str = "code_ciphertext";
 const TABLE_DEVICE_DAILY_SECRET: &str = "device_daily_secret";
 const COL_DEVICE_DAILY_SECRET: &str = "secret";
 
@@ -286,18 +286,16 @@ pub struct IssueTokenRequest {
     pub single_use: bool,
 }
 
-/// Stored per-group stop/uninstall code (#222 mechanism B).
+/// Stored per-group stop/uninstall code (#222 mechanism B). Plaintext is never
+/// stored or escrowed; only the salted Argon2id hash is kept.
 #[derive(Clone, Debug)]
 pub struct GroupStopCodeRecord {
     /// Owning tenant.
     pub tenant: TenantId,
     /// Target device group ID.
     pub group_id: Uuid7,
-    /// Salted hash pushed to agents in policy (plaintext never goes to agents).
+    /// Salted hash pushed to agents in policy (plaintext never stored).
     pub hash: SecretCodeHash,
-    /// Optional envelope-encrypted copy so admins with `agent.stopcode.read`
-    /// can reveal it from the console with audit logging.
-    pub escrowed: Option<EncryptedField>,
     /// Monotonically increasing rotation counter (starts at 1).
     pub version: u64,
     /// Timestamp of last rotation.
@@ -315,30 +313,72 @@ pub struct GroupStopCodeSummary {
     pub code: &'static str,
     /// Rotation version.
     pub version: u64,
-    /// Whether console reveal (escrow) is enabled for this group.
-    pub revealable: bool,
     /// Timestamp of last rotation (RFC 3339).
     pub rotated_at: String,
     /// Administrator who last rotated the code.
     pub rotated_by: String,
 }
 
-/// Revealed per-group stop code paired with metadata from the same stored
-/// record. `Debug` never prints the secret code.
-pub struct RevealedGroupStopCode {
-    /// Non-secret metadata from the same record that was decrypted.
-    pub summary: GroupStopCodeSummary,
-    /// Decrypted plaintext stop code, wiped on drop.
-    pub code: Secret<String>,
+/// Non-secret hash parameter metadata returned to callers holding
+/// `agent.stopcode.read` (#222 mechanism B). Never contains plaintext or raw
+/// salt/digest bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct StopCodeHashMetadata {
+    /// Hashing algorithm identifier (`argon2id` or `pal-pbkdf2-sha256`).
+    pub algorithm: &'static str,
+    /// Argon2id memory cost in KiB, when Argon2id is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_kib: Option<u32>,
+    /// Iteration / time-cost parameter.
+    pub iterations: u32,
+    /// Argon2id parallelism parameter, when Argon2id is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallelism: Option<u32>,
+    /// Salt length in bytes.
+    pub salt_len_bytes: usize,
+    /// Derived digest length in bytes.
+    pub digest_len_bytes: usize,
 }
 
-impl fmt::Debug for RevealedGroupStopCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RevealedGroupStopCode")
-            .field("summary", &self.summary)
-            .field("code", &REDACTED)
-            .finish()
+impl StopCodeHashMetadata {
+    fn from_hash(hash: &SecretCodeHash) -> Self {
+        match hash.algorithm() {
+            HashAlgorithm::Argon2id(p) => Self {
+                algorithm: SCHEME_ARGON2ID,
+                memory_kib: Some(p.memory_kib),
+                iterations: p.iterations,
+                parallelism: Some(p.parallelism),
+                salt_len_bytes: SALT_LEN,
+                digest_len_bytes: HASH_LEN,
+            },
+            HashAlgorithm::Pbkdf2Sha256 { iterations } => Self {
+                algorithm: SCHEME_PBKDF2_SHA256,
+                memory_kib: None,
+                iterations,
+                parallelism: None,
+                salt_len_bytes: SALT_LEN,
+                digest_len_bytes: HASH_LEN,
+            },
+        }
     }
+}
+
+/// Detailed non-secret stop-code metadata returned to `agent.stopcode.read`
+/// callers (#222). Always keeps `code` redacted; plaintext is never stored.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GroupStopCodeDetail {
+    /// Target group ID.
+    pub group_id: String,
+    /// Always [`REDACTED_CODE`] (`"***redacted***"`).
+    pub code: &'static str,
+    /// Rotation version.
+    pub version: u64,
+    /// Timestamp of last rotation (RFC 3339).
+    pub rotated_at: String,
+    /// Administrator who last rotated the code.
+    pub rotated_by: String,
+    /// Non-secret hashing algorithm and cost parameters.
+    pub hash_metadata: StopCodeHashMetadata,
 }
 
 /// Action recorded in the immutable unlock audit trail.
@@ -457,11 +497,9 @@ pub enum UnlockError {
     InvalidState(&'static str),
     /// The issuer cannot approve their own dual-approval unlock request.
     SelfApprovalForbidden,
-    /// Group stop code reveal was requested but escrow is disabled.
-    NotRevealable,
     /// Signing, hashing, or envelope-encryption failure.
     Crypto(String),
-    /// Recovery storage is unavailable or its configuration is incomplete.
+    /// Break-glass storage is unavailable or its configuration is incomplete.
     Storage,
 }
 
@@ -475,8 +513,7 @@ impl fmt::Display for UnlockError {
             Self::SelfApprovalForbidden => {
                 f.write_str("dual approval requires a different administrator than the issuer")
             }
-            Self::NotRevealable => f.write_str("group stop code escrow is not enabled for reveal"),
-            Self::Storage => f.write_str("recovery approval storage unavailable"),
+            Self::Storage => f.write_str("unlock storage unavailable"),
             Self::Crypto(msg) => write!(f, "cryptographic failure: {msg}"),
         }
     }
@@ -856,6 +893,18 @@ impl UnlockService {
             clock,
             policy,
         }
+    }
+
+    /// Attaches a PostgreSQL [`Database`] so all unlock tokens, group stop-code
+    /// hashes, escrowed daily secrets, pending lockout resets, pending release
+    /// commands, and audit logs persist across server restarts (#222).
+    #[must_use]
+    pub fn with_database(mut self, db: crate::db::Database, stable_kek: bool) -> Self {
+        self.recovery_store = RecoveryStore::Production {
+            db: Some(db),
+            stable_kek,
+        };
+        self
     }
 
     pub(crate) fn with_production_recovery(
@@ -1267,11 +1316,10 @@ impl UnlockService {
         tenant: TenantId,
         device: HostId,
     ) -> Result<Vec<[u8; 16]>, UnlockError> {
-        let mut nonces = self.store.pending_revocations(tenant, device);
         if let Some(db) = self.recovery_store.database() {
-            nonces.extend(persistence::pending(db, tenant, device).await?);
+            return persistence::pending(db, tenant, device).await;
         }
-        Ok(nonces)
+        Ok(self.store.pending_revocations(tenant, device))
     }
 
     /// Confirms that `device` received and applied revocations for `nonces`,
@@ -1283,16 +1331,16 @@ impl UnlockService {
         nonces: &[[u8; 16]],
     ) -> Result<Vec<Uuid7>, UnlockError> {
         let now = self.clock.now();
-        let mut confirmed = self.store.confirm_revocations(tenant, device, nonces);
+        if let Some(db) = self.recovery_store.database() {
+            return persistence::confirm(db, tenant, device, nonces, now).await;
+        }
+        let confirmed = self.store.confirm_revocations(tenant, device, nonces);
         for id in &confirmed {
             if let Some(rec) = self.store.get_token(tenant, *id) {
                 self.store.append_audit(
                     rec.device_audit(UnlockAuditAction::TokenRevocationConfirmed, now),
                 );
             }
-        }
-        if let Some(db) = self.recovery_store.database() {
-            confirmed.extend(persistence::confirm(db, tenant, device, nonces, now).await?);
         }
         Ok(confirmed)
     }
@@ -1305,11 +1353,11 @@ impl UnlockService {
         nonce: &[u8; 16],
     ) -> Result<Option<UnlockTokenRecord>, UnlockError> {
         let now = self.clock.now();
+        if let Some(db) = self.recovery_store.database() {
+            return persistence::mark_used(db, tenant, device, nonce, now).await;
+        }
         let Some(rec) = self.store.mark_used(tenant, device, nonce, now) else {
-            return match self.recovery_store.database() {
-                Some(db) => persistence::mark_used(db, tenant, device, nonce, now).await,
-                None => Ok(None),
-            };
+            return Ok(None);
         };
         self.store
             .append_audit(rec.device_audit(UnlockAuditAction::TokenUsed, now));
@@ -1324,11 +1372,11 @@ impl UnlockService {
         device: Option<HostId>,
     ) -> Result<Vec<UnlockTokenRecord>, UnlockError> {
         let now = self.clock.now();
-        let mut records = self.store.list_tokens(tenant, device);
-        if let Some(db) = self.recovery_store.database() {
-            records.extend(persistence::list(db, tenant, device).await?);
-            records.sort_by_key(|r| r.id);
-        }
+        let mut records = if let Some(db) = self.recovery_store.database() {
+            persistence::list(db, tenant, device).await?
+        } else {
+            self.store.list_tokens(tenant, device)
+        };
         for record in &mut records {
             record.status = record.effective_status(now);
         }
@@ -1338,11 +1386,11 @@ impl UnlockService {
     /// Builds the tenant's unlock usage and audit report.
     pub async fn usage_report(&self, tenant: TenantId) -> Result<UnlockUsageReport, UnlockError> {
         let tokens = self.list_tokens(tenant, None).await?;
-        let mut audit_log = self.store.list_audit(tenant);
-        if let Some(db) = self.recovery_store.database() {
-            audit_log.extend(persistence::audit_entries(db, tenant).await?);
-            audit_log.sort_by_key(|e| e.at.parse::<Timestamp>().ok());
-        }
+        let audit_log = if let Some(db) = self.recovery_store.database() {
+            persistence::audit_entries(db, tenant).await?
+        } else {
+            self.store.list_audit(tenant)
+        };
         let mut report = UnlockUsageReport {
             pending_approval: 0,
             active: 0,
@@ -1374,52 +1422,27 @@ impl UnlockService {
 
     /// Sets or rotates a per-group stop/uninstall code (#222 mechanism B).
     ///
-    /// Stores the salted [`SecretCodeHash`] (pushed to agents in policy). If
-    /// `escrow_for_reveal` is `true`, also seals an envelope-encrypted copy so
-    /// admins with `agent.stopcode.read` can reveal it with audit logging.
+    /// Stores **only** the salted Argon2id [`SecretCodeHash`] (pushed to agents
+    /// in policy). Plaintext is never stored, escrowed, or returned by any API.
     ///
     /// # Errors
     ///
-    /// [`UnlockError::InvalidRequest`] if the plaintext fails validation, or
-    /// [`UnlockError::Crypto`] on hashing or envelope sealing failure.
-    pub fn set_group_stop_code(
+    /// [`UnlockError::InvalidRequest`] if the plaintext fails validation,
+    /// [`UnlockError::Crypto`] on hashing failure, or [`UnlockError::Storage`]
+    /// on database failure.
+    pub async fn set_group_stop_code(
         &self,
         tenant: TenantId,
         group_id: Uuid7,
         actor: Uuid7,
         plaintext: &str,
-        escrow_for_reveal: bool,
     ) -> Result<GroupStopCodeRecord, UnlockError> {
         let now = self.clock.now();
         validate_secret(plaintext)
             .map_err(|e: SecretCodeError| UnlockError::InvalidRequest(e.to_string()))?;
         let hash = SecretCodeHash::hash_argon2id(plaintext, self.policy.stop_code_argon2)
             .map_err(|e| UnlockError::Crypto(e.to_string()))?;
-        let row_id = group_id.to_string();
-        let escrowed = if escrow_for_reveal {
-            let ctx = RowContext {
-                tenant_id: tenant,
-                table: TABLE_GROUP_STOP_CODE,
-                column: COL_GROUP_STOP_CODE,
-                row_id: &row_id,
-            };
-            Some(
-                EncryptedField::seal(&ctx, plaintext.as_bytes(), self.kek.as_ref())
-                    .map_err(|e: EnvelopeError| UnlockError::Crypto(e.to_string()))?,
-            )
-        } else {
-            None
-        };
-        let record = self.store.rotate_group_stop_code(GroupStopCodeRecord {
-            tenant,
-            group_id,
-            hash,
-            escrowed,
-            version: 0,
-            rotated_at: now,
-            rotated_by: actor,
-        });
-        self.store.append_audit(UnlockAuditEntry {
+        let entry = UnlockAuditEntry {
             at: now.to_string(),
             tenant: tenant.0.to_string(),
             actor: actor.to_string(),
@@ -1431,7 +1454,20 @@ impl UnlockService {
             ops: Vec::new(),
             reason: None,
             ticket: None,
-        });
+        };
+        let draft = GroupStopCodeRecord {
+            tenant,
+            group_id,
+            hash,
+            version: 0,
+            rotated_at: now,
+            rotated_by: actor,
+        };
+        if let Some(db) = self.recovery_store.database() {
+            return persistence::rotate_group_stop_code(db, draft, &entry).await;
+        }
+        let record = self.store.rotate_group_stop_code(draft);
+        self.store.append_audit(entry);
         Ok(record)
     }
 
@@ -1441,18 +1477,21 @@ impl UnlockService {
     ///
     /// # Errors
     ///
-    /// [`UnlockError::NotFound`] if the group has no stop code configured, or
-    /// [`UnlockError::Crypto`] if re-hashing fails.
-    pub fn verify_group_stop_code(
+    /// [`UnlockError::NotFound`] if the group has no stop code configured,
+    /// [`UnlockError::Crypto`] if re-hashing fails, or [`UnlockError::Storage`]
+    /// on database failure.
+    pub async fn verify_group_stop_code(
         &self,
         tenant: TenantId,
         group_id: Uuid7,
         candidate: &str,
     ) -> Result<bool, UnlockError> {
-        let rec = self
-            .store
-            .get_group_stop_code(tenant, group_id)
-            .ok_or(UnlockError::NotFound("group stop code"))?;
+        let rec = if let Some(db) = self.recovery_store.database() {
+            persistence::get_group_stop_code(db, tenant, group_id).await?
+        } else {
+            self.store.get_group_stop_code(tenant, group_id)
+        }
+        .ok_or(UnlockError::NotFound("group stop code"))?;
         match rec
             .hash
             .verify_and_upgrade(candidate, self.policy.stop_code_argon2)
@@ -1461,12 +1500,23 @@ impl UnlockService {
             VerifyOutcome::Invalid => Ok(false),
             VerifyOutcome::Valid => Ok(true),
             VerifyOutcome::ValidRehashed(upgraded) => {
-                let _ = self.store.upgrade_group_stop_code_hash(
-                    tenant,
-                    group_id,
-                    rec.version,
-                    upgraded,
-                );
+                if let Some(db) = self.recovery_store.database() {
+                    let _ = persistence::upgrade_group_stop_code_hash(
+                        db,
+                        tenant,
+                        group_id,
+                        rec.version,
+                        &upgraded,
+                    )
+                    .await;
+                } else {
+                    let _ = self.store.upgrade_group_stop_code_hash(
+                        tenant,
+                        group_id,
+                        rec.version,
+                        upgraded,
+                    );
+                }
                 Ok(true)
             }
         }
@@ -1477,59 +1527,51 @@ impl UnlockService {
     ///
     /// # Errors
     ///
-    /// [`UnlockError::NotFound`] if the group has no stop code configured.
-    pub fn group_stop_code_summary(
+    /// [`UnlockError::NotFound`] if the group has no stop code configured, or
+    /// [`UnlockError::Storage`] on database failure.
+    pub async fn group_stop_code_summary(
         &self,
         tenant: TenantId,
         group_id: Uuid7,
     ) -> Result<GroupStopCodeSummary, UnlockError> {
-        let rec = self
-            .store
-            .get_group_stop_code(tenant, group_id)
-            .ok_or(UnlockError::NotFound("group stop code"))?;
+        let rec = if let Some(db) = self.recovery_store.database() {
+            persistence::get_group_stop_code(db, tenant, group_id).await?
+        } else {
+            self.store.get_group_stop_code(tenant, group_id)
+        }
+        .ok_or(UnlockError::NotFound("group stop code"))?;
         Ok(GroupStopCodeSummary {
             group_id: rec.group_id.to_string(),
             code: REDACTED_CODE,
             version: rec.version,
-            revealable: rec.escrowed.is_some(),
             rotated_at: rec.rotated_at.to_string(),
             rotated_by: rec.rotated_by.to_string(),
         })
     }
 
-    /// Reveals an escrowed per-group stop code and records an audit entry,
-    /// returning both the decrypted code and metadata from the same stored
-    /// record. Callers MUST verify `agent.stopcode.read` permission first.
+    /// Returns non-secret hash parameter metadata for a per-group stop code
+    /// and records an audit entry (#222 mechanism B). Plaintext is never stored
+    /// or returned; `code` is always `"***redacted***"`. Callers MUST verify
+    /// `agent.stopcode.read` permission first.
     ///
     /// # Errors
     ///
-    /// [`UnlockError::NotFound`], [`UnlockError::NotRevealable`], or
-    /// [`UnlockError::Crypto`].
-    pub fn reveal_group_stop_code(
+    /// [`UnlockError::NotFound`] if the group has no stop code configured, or
+    /// [`UnlockError::Storage`] on database failure.
+    pub async fn read_group_stop_code_metadata(
         &self,
         tenant: TenantId,
         group_id: Uuid7,
         actor: Uuid7,
-    ) -> Result<RevealedGroupStopCode, UnlockError> {
+    ) -> Result<GroupStopCodeDetail, UnlockError> {
         let now = self.clock.now();
-        let rec = self
-            .store
-            .get_group_stop_code(tenant, group_id)
-            .ok_or(UnlockError::NotFound("group stop code"))?;
-        let sealed = rec.escrowed.as_ref().ok_or(UnlockError::NotRevealable)?;
-        let row_id = group_id.to_string();
-        let ctx = RowContext {
-            tenant_id: tenant,
-            table: TABLE_GROUP_STOP_CODE,
-            column: COL_GROUP_STOP_CODE,
-            row_id: &row_id,
-        };
-        let plain_bytes = sealed
-            .open(&ctx, self.kek.as_ref())
-            .map_err(|e| UnlockError::Crypto(e.to_string()))?;
-        let plain = String::from_utf8(plain_bytes.to_vec())
-            .map_err(|_| UnlockError::Crypto("corrupt escrowed stop code".to_owned()))?;
-        self.store.append_audit(UnlockAuditEntry {
+        let rec = if let Some(db) = self.recovery_store.database() {
+            persistence::get_group_stop_code(db, tenant, group_id).await?
+        } else {
+            self.store.get_group_stop_code(tenant, group_id)
+        }
+        .ok_or(UnlockError::NotFound("group stop code"))?;
+        let entry = UnlockAuditEntry {
             at: now.to_string(),
             tenant: tenant.0.to_string(),
             actor: actor.to_string(),
@@ -1541,17 +1583,19 @@ impl UnlockService {
             ops: Vec::new(),
             reason: None,
             ticket: None,
-        });
-        Ok(RevealedGroupStopCode {
-            summary: GroupStopCodeSummary {
-                group_id: rec.group_id.to_string(),
-                code: REDACTED_CODE,
-                version: rec.version,
-                revealable: true,
-                rotated_at: rec.rotated_at.to_string(),
-                rotated_by: rec.rotated_by.to_string(),
-            },
-            code: Secret::new(plain),
+        };
+        if let Some(db) = self.recovery_store.database() {
+            persistence::append_standard_audit(db, tenant, &entry).await?;
+        } else {
+            self.store.append_audit(entry);
+        }
+        Ok(GroupStopCodeDetail {
+            group_id: rec.group_id.to_string(),
+            code: REDACTED_CODE,
+            version: rec.version,
+            rotated_at: rec.rotated_at.to_string(),
+            rotated_by: rec.rotated_by.to_string(),
+            hash_metadata: StopCodeHashMetadata::from_hash(&rec.hash),
         })
     }
 
@@ -1560,15 +1604,17 @@ impl UnlockService {
     ///
     /// # Errors
     ///
-    /// [`UnlockError::Crypto`] if CSPRNG or envelope sealing fails.
-    pub fn enroll_device_daily_secret(
+    /// [`UnlockError::Crypto`] if CSPRNG or envelope sealing fails, or
+    /// [`UnlockError::Storage`] on database failure.
+    pub async fn enroll_device_daily_secret(
         &self,
         tenant: TenantId,
         device: HostId,
         actor: Uuid7,
     ) -> Result<DeviceSecret, UnlockError> {
         let secret = DeviceSecret::generate().map_err(|e| UnlockError::Crypto(e.to_string()))?;
-        self.escrow_device_daily_secret(tenant, device, actor, secret.clone())?;
+        self.escrow_device_daily_secret(tenant, device, actor, secret.clone())
+            .await?;
         Ok(secret)
     }
 
@@ -1577,8 +1623,9 @@ impl UnlockService {
     ///
     /// # Errors
     ///
-    /// [`UnlockError::Crypto`] if envelope encryption fails.
-    pub fn escrow_device_daily_secret(
+    /// [`UnlockError::Crypto`] if envelope encryption fails, or
+    /// [`UnlockError::Storage`] on database failure.
+    pub async fn escrow_device_daily_secret(
         &self,
         tenant: TenantId,
         device: HostId,
@@ -1595,8 +1642,7 @@ impl UnlockService {
         };
         let sealed = EncryptedField::seal(&ctx, secret.as_bytes(), self.kek.as_ref())
             .map_err(|e| UnlockError::Crypto(e.to_string()))?;
-        self.store.put_device_secret(tenant, device, sealed);
-        self.store.append_audit(UnlockAuditEntry {
+        let entry = UnlockAuditEntry {
             at: now.to_string(),
             tenant: tenant.0.to_string(),
             actor: actor.to_string(),
@@ -1608,7 +1654,13 @@ impl UnlockService {
             ops: Vec::new(),
             reason: None,
             ticket: None,
-        });
+        };
+        if let Some(db) = self.recovery_store.database() {
+            persistence::put_device_secret(db, tenant, device, &sealed, &entry).await?;
+        } else {
+            self.store.put_device_secret(tenant, device, sealed);
+            self.store.append_audit(entry);
+        }
         Ok(())
     }
 
@@ -1619,9 +1671,10 @@ impl UnlockService {
     /// # Errors
     ///
     /// [`UnlockError::InvalidRequest`], [`UnlockError::TicketRequired`],
-    /// [`UnlockError::NotFound`], or [`UnlockError::Crypto`].
+    /// [`UnlockError::NotFound`], [`UnlockError::Crypto`], or
+    /// [`UnlockError::Storage`].
     #[allow(clippy::too_many_arguments)]
-    pub fn view_daily_code(
+    pub async fn view_daily_code(
         &self,
         tenant: TenantId,
         device: HostId,
@@ -1638,10 +1691,12 @@ impl UnlockService {
             ));
         }
         validate_reason_and_ticket(&reason, ticket.as_deref(), self.policy.require_ticket)?;
-        let sealed = self
-            .store
-            .get_device_secret(tenant, device)
-            .ok_or(UnlockError::NotFound("device daily-code secret"))?;
+        let sealed = if let Some(db) = self.recovery_store.database() {
+            persistence::get_device_secret(db, tenant, device).await?
+        } else {
+            self.store.get_device_secret(tenant, device)
+        }
+        .ok_or(UnlockError::NotFound("device daily-code secret"))?;
         let row_id = device.0.to_string();
         let ctx = RowContext {
             tenant_id: tenant,
@@ -1660,7 +1715,7 @@ impl UnlockService {
         let day = day.unwrap_or_else(|| UtcDay::from_timestamp(now));
         let code = DailyCode::derive(&secret, day, ops);
 
-        self.store.append_audit(UnlockAuditEntry {
+        let entry = UnlockAuditEntry {
             at: now.to_string(),
             tenant: tenant.0.to_string(),
             actor: actor.to_string(),
@@ -1672,7 +1727,12 @@ impl UnlockService {
             ops: ops_labels(ops),
             reason: Some(reason),
             ticket,
-        });
+        };
+        if let Some(db) = self.recovery_store.database() {
+            persistence::append_standard_audit(db, tenant, &entry).await?;
+        } else {
+            self.store.append_audit(entry);
+        }
         Ok((day, Secret::new(code.to_text())))
     }
 
@@ -1681,9 +1741,10 @@ impl UnlockService {
     ///
     /// # Errors
     ///
-    /// [`UnlockError::InvalidRequest`] if `reason` is invalid, or
-    /// [`UnlockError::Crypto`] if UUID generation fails.
-    pub fn request_cli_lockout_reset(
+    /// [`UnlockError::InvalidRequest`] if `reason` is invalid,
+    /// [`UnlockError::Crypto`] if UUID generation fails, or
+    /// [`UnlockError::Storage`] on database failure.
+    pub async fn request_cli_lockout_reset(
         &self,
         tenant: TenantId,
         device: HostId,
@@ -1693,9 +1754,7 @@ impl UnlockService {
         let now = self.clock.now();
         validate_reason_and_ticket(&reason, None, false)?;
         let reset_id = new_uuid7(now)?;
-        self.store
-            .set_pending_cli_lockout_reset(tenant, device, reset_id);
-        self.store.append_audit(UnlockAuditEntry {
+        let entry = UnlockAuditEntry {
             at: now.to_string(),
             tenant: tenant.0.to_string(),
             actor: actor.to_string(),
@@ -1707,43 +1766,62 @@ impl UnlockService {
             ops: Vec::new(),
             reason: Some(reason),
             ticket: None,
-        });
+        };
+        if let Some(db) = self.recovery_store.database() {
+            persistence::set_pending_cli_lockout_reset(db, tenant, device, reset_id, &entry)
+                .await?;
+        } else {
+            self.store
+                .set_pending_cli_lockout_reset(tenant, device, reset_id);
+            self.store.append_audit(entry);
+        }
         Ok(reset_id)
     }
 
     /// Returns the pending remote CLI lockout reset ID for `(tenant, device)`.
-    #[must_use]
-    pub fn pending_cli_lockout_reset(&self, tenant: TenantId, device: HostId) -> Option<Uuid7> {
-        self.store.pending_cli_lockout_reset(tenant, device)
+    pub async fn pending_cli_lockout_reset(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+    ) -> Result<Option<Uuid7>, UnlockError> {
+        if let Some(db) = self.recovery_store.database() {
+            return persistence::pending_cli_lockout_reset(db, tenant, device).await;
+        }
+        Ok(self.store.pending_cli_lockout_reset(tenant, device))
     }
 
     /// Records check-in confirmation of a remote CLI lockout reset (#222 D).
-    pub fn confirm_cli_lockout_reset(
+    pub async fn confirm_cli_lockout_reset(
         &self,
         tenant: TenantId,
         device: HostId,
         reset_id: Uuid7,
-    ) -> bool {
+    ) -> Result<bool, UnlockError> {
+        let now = self.clock.now();
+        let entry = UnlockAuditEntry {
+            at: now.to_string(),
+            tenant: tenant.0.to_string(),
+            actor: device.0.to_string(),
+            action: UnlockAuditAction::CliLockoutResetConfirmed,
+            device: Some(device.0.to_string()),
+            group_id: None,
+            token_id: Some(reset_id.to_string()),
+            recovery: None,
+            ops: Vec::new(),
+            reason: None,
+            ticket: None,
+        };
+        if let Some(db) = self.recovery_store.database() {
+            return persistence::confirm_cli_lockout_reset(db, tenant, device, reset_id, &entry)
+                .await;
+        }
         let confirmed = self
             .store
             .confirm_cli_lockout_reset(tenant, device, reset_id);
         if confirmed {
-            let now = self.clock.now();
-            self.store.append_audit(UnlockAuditEntry {
-                at: now.to_string(),
-                tenant: tenant.0.to_string(),
-                actor: device.0.to_string(),
-                action: UnlockAuditAction::CliLockoutResetConfirmed,
-                device: Some(device.0.to_string()),
-                group_id: None,
-                token_id: Some(reset_id.to_string()),
-                recovery: None,
-                ops: Vec::new(),
-                reason: None,
-                ticket: None,
-            });
+            self.store.append_audit(entry);
         }
-        confirmed
+        Ok(confirmed)
     }
 
     /// Issues and queues a signed [`ReleaseCommand`] for `(tenant, device)`
@@ -1752,8 +1830,9 @@ impl UnlockService {
     ///
     /// # Errors
     ///
-    /// [`UnlockError::InvalidRequest`] or [`UnlockError::Crypto`].
-    pub fn issue_release_command(
+    /// [`UnlockError::InvalidRequest`], [`UnlockError::Crypto`], or
+    /// [`UnlockError::Storage`].
+    pub async fn issue_release_command(
         &self,
         tenant: TenantId,
         device: HostId,
@@ -1795,9 +1874,7 @@ impl UnlockService {
             .map_err(|e| UnlockError::Crypto(e.to_string()))?;
         let encoded = cmd.encode();
         let command_text = cmd.to_text();
-        self.store
-            .set_pending_release(tenant, device, nonce, encoded.clone());
-        self.store.append_audit(UnlockAuditEntry {
+        let entry = UnlockAuditEntry {
             at: now.to_string(),
             tenant: tenant.0.to_string(),
             actor: actor.to_string(),
@@ -1809,7 +1886,14 @@ impl UnlockService {
             ops: vec![Operation::Uninstall.label().to_owned()],
             reason: Some(reason),
             ticket: None,
-        });
+        };
+        if let Some(db) = self.recovery_store.database() {
+            persistence::set_pending_release(db, tenant, device, nonce, &encoded, &entry).await?;
+        } else {
+            self.store
+                .set_pending_release(tenant, device, nonce, encoded.clone());
+            self.store.append_audit(entry);
+        }
         Ok(IssuedReleaseCommand {
             nonce,
             issued_at: now,
@@ -1820,39 +1904,52 @@ impl UnlockService {
     }
 
     /// Returns the pending signed release command bytes for `(tenant, device)`.
-    #[must_use]
-    pub fn pending_release_command(&self, tenant: TenantId, device: HostId) -> Option<Vec<u8>> {
-        self.store
+    pub async fn pending_release_command(
+        &self,
+        tenant: TenantId,
+        device: HostId,
+    ) -> Result<Option<Vec<u8>>, UnlockError> {
+        if let Some(db) = self.recovery_store.database() {
+            return Ok(persistence::pending_release(db, tenant, device)
+                .await?
+                .map(|(_, bytes)| bytes));
+        }
+        Ok(self
+            .store
             .pending_release(tenant, device)
-            .map(|(_, bytes)| bytes)
+            .map(|(_, bytes)| bytes))
     }
 
     /// Records check-in confirmation that `device` verified and persisted the
     /// release command matching `nonce` (#222).
-    pub fn confirm_release_command(
+    pub async fn confirm_release_command(
         &self,
         tenant: TenantId,
         device: HostId,
         nonce: &[u8; 16],
-    ) -> bool {
+    ) -> Result<bool, UnlockError> {
+        let now = self.clock.now();
+        let entry = UnlockAuditEntry {
+            at: now.to_string(),
+            tenant: tenant.0.to_string(),
+            actor: device.0.to_string(),
+            action: UnlockAuditAction::DeviceReleaseConfirmed,
+            device: Some(device.0.to_string()),
+            group_id: None,
+            token_id: None,
+            recovery: None,
+            ops: vec![Operation::Uninstall.label().to_owned()],
+            reason: None,
+            ticket: None,
+        };
+        if let Some(db) = self.recovery_store.database() {
+            return persistence::confirm_release(db, tenant, device, nonce, &entry).await;
+        }
         let confirmed = self.store.confirm_release(tenant, device, nonce);
         if confirmed {
-            let now = self.clock.now();
-            self.store.append_audit(UnlockAuditEntry {
-                at: now.to_string(),
-                tenant: tenant.0.to_string(),
-                actor: device.0.to_string(),
-                action: UnlockAuditAction::DeviceReleaseConfirmed,
-                device: Some(device.0.to_string()),
-                group_id: None,
-                token_id: None,
-                recovery: None,
-                ops: vec![Operation::Uninstall.label().to_owned()],
-                reason: None,
-                ticket: None,
-            });
+            self.store.append_audit(entry);
         }
-        confirmed
+        Ok(confirmed)
     }
 }
 
@@ -2081,7 +2178,7 @@ fn unlock_err_response(err: UnlockError) -> Response {
     let status = match &err {
         UnlockError::InvalidRequest(_) | UnlockError::TicketRequired => StatusCode::BAD_REQUEST,
         UnlockError::NotFound(_) => StatusCode::NOT_FOUND,
-        UnlockError::InvalidState(_) | UnlockError::NotRevealable => StatusCode::CONFLICT,
+        UnlockError::InvalidState(_) => StatusCode::CONFLICT,
         UnlockError::SelfApprovalForbidden => StatusCode::FORBIDDEN,
         UnlockError::Storage => StatusCode::SERVICE_UNAVAILABLE,
         UnlockError::Crypto(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -2362,12 +2459,8 @@ async fn http_usage_report(State(state): State<UnlockRoutes>, headers: HeaderMap
 #[derive(Deserialize)]
 struct SetStopCodeBody {
     code: String,
-    #[serde(default = "default_escrow")]
+    #[serde(default)]
     escrow_for_reveal: bool,
-}
-
-const fn default_escrow() -> bool {
-    true
 }
 
 async fn http_set_group_stop_code(
@@ -2384,20 +2477,23 @@ async fn http_set_group_stop_code(
         Ok(id) => id,
         Err(resp) => return *resp,
     };
-    match state.service.set_group_stop_code(
-        tok.tenant,
-        group_id,
-        actor,
-        &body.code,
-        body.escrow_for_reveal,
-    ) {
+    if body.escrow_for_reveal {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "group stop code plaintext is never stored or escrowed",
+        );
+    }
+    match state
+        .service
+        .set_group_stop_code(tok.tenant, group_id, actor, &body.code)
+        .await
+    {
         Ok(rec) => (
             StatusCode::OK,
             Json(GroupStopCodeSummary {
                 group_id: rec.group_id.to_string(),
                 code: REDACTED_CODE,
                 version: rec.version,
-                revealable: rec.escrowed.is_some(),
                 rotated_at: rec.rotated_at.to_string(),
                 rotated_by: rec.rotated_by.to_string(),
             }),
@@ -2413,8 +2509,10 @@ async fn http_get_group_stop_code(
     Path(group_id): Path<String>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
-    let reveal = query_param(raw_query.as_deref(), "reveal") == Some("true");
-    let required_scope = if reveal {
+    let include_hash_metadata = query_param(raw_query.as_deref(), "include_hash_metadata")
+        == Some("true")
+        || query_param(raw_query.as_deref(), "reveal") == Some("true");
+    let required_scope = if include_hash_metadata {
         PERM_STOPCODE_READ
     } else {
         PERM_UNLOCK_AUDIT
@@ -2427,25 +2525,21 @@ async fn http_get_group_stop_code(
         Ok(id) => id,
         Err(resp) => return *resp,
     };
-    if reveal {
+    if include_hash_metadata {
         match state
             .service
-            .reveal_group_stop_code(tok.tenant, group_id, actor)
+            .read_group_stop_code_metadata(tok.tenant, group_id, actor)
+            .await
         {
-            Ok(revealed) => no_store_json(
-                StatusCode::OK,
-                json!({
-                    "group_id": revealed.summary.group_id,
-                    "code": revealed.code.expose(),
-                    "version": revealed.summary.version,
-                    "rotated_at": revealed.summary.rotated_at,
-                    "rotated_by": revealed.summary.rotated_by,
-                }),
-            ),
+            Ok(detail) => no_store_json(StatusCode::OK, json!(detail)),
             Err(err) => unlock_err_response(err),
         }
     } else {
-        match state.service.group_stop_code_summary(tok.tenant, group_id) {
+        match state
+            .service
+            .group_stop_code_summary(tok.tenant, group_id)
+            .await
+        {
             Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
             Err(err) => unlock_err_response(err),
         }
@@ -2492,15 +2586,19 @@ async fn http_view_daily_code(
         },
         None => None,
     };
-    match state.service.view_daily_code(
-        tok.tenant,
-        device,
-        actor,
-        ops,
-        day,
-        body.reason,
-        body.ticket,
-    ) {
+    match state
+        .service
+        .view_daily_code(
+            tok.tenant,
+            device,
+            actor,
+            ops,
+            day,
+            body.reason,
+            body.ticket,
+        )
+        .await
+    {
         Ok((day, code)) => no_store_json(
             StatusCode::OK,
             json!({
@@ -2536,6 +2634,7 @@ async fn http_request_cli_lockout_reset(
     match state
         .service
         .request_cli_lockout_reset(tok.tenant, device, actor, body.reason)
+        .await
     {
         Ok(reset_id) => (
             StatusCode::ACCEPTED,
@@ -2571,13 +2670,11 @@ async fn http_issue_release(
         Ok(id) => HostId(id),
         Err(resp) => return *resp,
     };
-    match state.service.issue_release_command(
-        tok.tenant,
-        device,
-        actor,
-        body.reason,
-        body.lifetime_secs,
-    ) {
+    match state
+        .service
+        .issue_release_command(tok.tenant, device, actor, body.reason, body.lifetime_secs)
+        .await
+    {
         Ok(issued) => no_store_json(
             StatusCode::CREATED,
             json!({
@@ -2890,7 +2987,8 @@ mod tests {
 
         let rec = h
             .service
-            .set_group_stop_code(h.tenant, group, admin, "ProdGroup#99!", true)
+            .set_group_stop_code(h.tenant, group, admin, "ProdGroup#99!")
+            .await
             .unwrap();
         assert_eq!(rec.version, 1);
         assert_eq!(rec.hash.algorithm(), HashAlgorithm::Argon2id(TEST_ARGON2));
@@ -2898,11 +2996,13 @@ mod tests {
         assert!(
             h.service
                 .verify_group_stop_code(h.tenant, group, "ProdGroup#99!")
+                .await
                 .unwrap()
         );
         assert!(
             !h.service
                 .verify_group_stop_code(h.tenant, group, "WrongGroup#99!")
+                .await
                 .unwrap()
         );
 
@@ -2915,7 +3015,6 @@ mod tests {
             tenant: h.tenant,
             group_id: legacy_group,
             hash: legacy_hash,
-            escrowed: None,
             version: 0,
             rotated_at: now(),
             rotated_by: admin,
@@ -2923,6 +3022,7 @@ mod tests {
         assert!(
             h.service
                 .verify_group_stop_code(h.tenant, legacy_group, "LegacyCode#42")
+                .await
                 .unwrap()
         );
         let upgraded = h
@@ -2936,35 +3036,54 @@ mod tests {
         );
         assert!(upgraded.hash.verify("LegacyCode#42"));
 
-        let summary = h.service.group_stop_code_summary(h.tenant, group).unwrap();
-        assert_eq!(summary.code, REDACTED_CODE);
-        assert!(summary.revealable);
-
-        let revealed = h
+        let summary = h
             .service
-            .reveal_group_stop_code(h.tenant, group, admin)
+            .group_stop_code_summary(h.tenant, group)
+            .await
             .unwrap();
-        assert_eq!(revealed.code.expose().as_str(), "ProdGroup#99!");
-        assert_eq!(revealed.summary.version, 1);
-        assert!(!format!("{revealed:?}").contains("ProdGroup#99!"));
+        assert_eq!(summary.code, REDACTED_CODE);
+
+        // Reading stop-code metadata with agent.stopcode.read returns hash
+        // parameters only, never plaintext (#222).
+        let detail = h
+            .service
+            .read_group_stop_code_metadata(h.tenant, group, admin)
+            .await
+            .unwrap();
+        assert_eq!(detail.code, REDACTED_CODE);
+        assert_eq!(detail.version, 1);
+        assert_eq!(detail.hash_metadata.algorithm, SCHEME_ARGON2ID);
+        assert_eq!(
+            detail.hash_metadata.memory_kib,
+            Some(TEST_ARGON2.memory_kib)
+        );
+        assert_eq!(detail.hash_metadata.iterations, TEST_ARGON2.iterations);
+        assert_eq!(
+            detail.hash_metadata.parallelism,
+            Some(TEST_ARGON2.parallelism)
+        );
+        assert!(!format!("{detail:?}").contains("ProdGroup#99!"));
 
         // Multi-operation daily code requests are rejected because agents
         // verify a single operation bit at a time.
         let device_secret = h
             .service
             .enroll_device_daily_secret(h.tenant, h.device, admin)
+            .await
             .unwrap();
         let multi_ops = Operations::new(&[Operation::Stop, Operation::Uninstall]).unwrap();
         assert!(matches!(
-            h.service.view_daily_code(
-                h.tenant,
-                h.device,
-                admin,
-                multi_ops,
-                None,
-                "Multi-op rejected".to_owned(),
-                None,
-            ),
+            h.service
+                .view_daily_code(
+                    h.tenant,
+                    h.device,
+                    admin,
+                    multi_ops,
+                    None,
+                    "Multi-op rejected".to_owned(),
+                    None,
+                )
+                .await,
             Err(UnlockError::InvalidRequest(_))
         ));
 
@@ -2981,6 +3100,7 @@ mod tests {
                 "Air-gapped host recovery".to_owned(),
                 Some("INC-900".to_owned()),
             )
+            .await
             .unwrap();
         assert_eq!(
             DailyCode::verify(&device_secret, code.expose(), day, stop_ops, 0).unwrap(),
@@ -3120,8 +3240,28 @@ mod tests {
         let body = json_body(resp).await;
         assert!(body["token"].as_str().is_some());
 
-        // Set group stop code, read redacted, then reveal with agent.stopcode.read.
+        // Requesting plaintext escrow is rejected fail-closed (#222).
         let group = uuid(30);
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/groups/{group}/stop-code"))
+                    .header(header::AUTHORIZATION, &stop_write_auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"code":"GroupSecret#42","escrow_for_reveal":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Set group stop code, read redacted, then read hash metadata with
+        // agent.stopcode.read (API never returns plaintext, #222).
         let resp = h
             .router
             .clone()
@@ -3173,12 +3313,16 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("no-store")
         );
-        assert_eq!(json_body(resp).await["code"], "GroupSecret#42");
+        let detail = json_body(resp).await;
+        assert_eq!(detail["code"], REDACTED_CODE);
+        assert_eq!(detail["hash_metadata"]["algorithm"], SCHEME_ARGON2ID);
+        assert!(!detail.to_string().contains("GroupSecret#42"));
 
         // Enroll daily secret and fetch daily code over HTTP.
         let _secret = h
             .service
             .enroll_device_daily_secret(h.tenant, h.device, uuid(10))
+            .await
             .unwrap();
         let resp = h
             .router
@@ -3413,16 +3557,23 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let reset_id: Uuid7 = v["reset_id"].as_str().unwrap().parse().unwrap();
         assert_eq!(
-            h.service.pending_cli_lockout_reset(h.tenant, h.device),
+            h.service
+                .pending_cli_lockout_reset(h.tenant, h.device)
+                .await
+                .unwrap(),
             Some(reset_id)
         );
         assert!(
             h.service
                 .confirm_cli_lockout_reset(h.tenant, h.device, reset_id)
+                .await
+                .unwrap()
         );
         assert!(
             h.service
                 .pending_cli_lockout_reset(h.tenant, h.device)
+                .await
+                .unwrap()
                 .is_none()
         );
 
@@ -3455,15 +3606,21 @@ mod tests {
         let queued = h
             .service
             .pending_release_command(h.tenant, h.device)
+            .await
+            .unwrap()
             .unwrap();
         assert_eq!(queued, parsed.encode());
         assert!(
             h.service
                 .confirm_release_command(h.tenant, h.device, &claims.nonce)
+                .await
+                .unwrap()
         );
         assert!(
             h.service
                 .pending_release_command(h.tenant, h.device)
+                .await
+                .unwrap()
                 .is_none()
         );
     }

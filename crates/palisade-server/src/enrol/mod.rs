@@ -1140,8 +1140,9 @@ async fn enrol(
     };
     let daily_code_secret = match (svc.unlock.get(), escrowed_device_secret) {
         (Some(unlock), Some(secret)) => {
-            if let Err(e) =
-                unlock.escrow_device_daily_secret(record.tenant, device, device.0, secret)
+            if let Err(e) = unlock
+                .escrow_device_daily_secret(record.tenant, device, device.0, secret)
+                .await
             {
                 tracing::error!(
                     error = %e,
@@ -1153,7 +1154,10 @@ async fn enrol(
             None
         }
         (Some(unlock), None) => {
-            match unlock.enroll_device_daily_secret(record.tenant, device, device.0) {
+            match unlock
+                .enroll_device_daily_secret(record.tenant, device, device.0)
+                .await
+            {
                 Ok(secret) => match Base64::new(secret.as_bytes().to_vec()) {
                     Ok(encoded) => Some(encoded),
                     Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -1727,12 +1731,16 @@ async fn check_in(
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             if let Some(reset_id) = report.confirmed_cli_lockout_reset {
-                let _ = unlock.confirm_cli_lockout_reset(device.tenant, device.device, reset_id);
+                let _ = unlock
+                    .confirm_cli_lockout_reset(device.tenant, device.device, reset_id)
+                    .await;
             }
             if let Some(nonce_b64) = &report.confirmed_release_nonce
                 && let Ok(nonce) = <[u8; 16]>::try_from(nonce_b64.as_bytes())
             {
-                let _ = unlock.confirm_release_command(device.tenant, device.device, &nonce);
+                let _ = unlock
+                    .confirm_release_command(device.tenant, device.device, &nonce)
+                    .await;
             }
             let Ok(pending) = unlock
                 .pending_revocations(device.tenant, device.device)
@@ -1745,10 +1753,19 @@ async fn check_in(
                 .take(comms::MAX_UNLOCK_REVOCATIONS)
                 .filter_map(|n| Base64::new(n.to_vec()).ok())
                 .collect();
-            let reset = unlock.pending_cli_lockout_reset(device.tenant, device.device);
-            let release = unlock
+            let Ok(reset) = unlock
+                .pending_cli_lockout_reset(device.tenant, device.device)
+                .await
+            else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            let Ok(release_bytes) = unlock
                 .pending_release_command(device.tenant, device.device)
-                .and_then(|bytes| Base64::new(bytes).ok());
+                .await
+            else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            let release = release_bytes.and_then(|bytes| Base64::new(bytes).ok());
             (BoundedVec::new(pending).unwrap_or_default(), reset, release)
         } else {
             (BoundedVec::default(), None, None)

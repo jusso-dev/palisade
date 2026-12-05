@@ -134,7 +134,13 @@ async fn serve(
                 })
                 .map_err(|_| Outcome::Denied)
             }),
-            unlock: Box::new(|_op, _token| Err(Outcome::Unavailable)),
+            unlock: Box::new(|op, token| {
+                tokio::task::block_in_place(|| {
+                    super::mutation::redeem_ipc_unlock(op, token, guard, |now| {
+                        diagnostics.enrollment(now)
+                    })
+                })
+            }),
             set_tamper_level: Box::new(move |level, reason| {
                 let Some(g) = guard else {
                     return Err(Outcome::Unavailable);
