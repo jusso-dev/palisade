@@ -102,4 +102,28 @@
 <a href=#102 id=102 data-nosnippet>102</a>        }
 <a href=#103 id=103 data-nosnippet>103</a>    }
 <a href=#104 id=104 data-nosnippet>104</a>}
+<a href=#105 id=105 data-nosnippet>105</a>
+<a href=#106 id=106 data-nosnippet>106</a><span class="doccomment">/// Multi-tenant daily catalogue refresh worker mounted by production `serve` (#78).
+<a href=#107 id=107 data-nosnippet>107</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">struct </span>Worker {
+<a href=#108 id=108 data-nosnippet>108</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) store: Arc&lt;Store&gt;,
+<a href=#109 id=109 data-nosnippet>109</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) keys: Vec&lt;PublicKey&gt;,
+<a href=#110 id=110 data-nosnippet>110</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) url: String,
+<a href=#111 id=111 data-nosnippet>111</a>}
+<a href=#112 id=112 data-nosnippet>112</a>
+<a href=#113 id=113 data-nosnippet>113</a><span class="kw">impl </span>Worker {
+<a href=#114 id=114 data-nosnippet>114</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">async fn </span>run(<span class="self">self</span>, tenants: <span class="kw-2">&amp;</span>[TenantId]) {
+<a href=#115 id=115 data-nosnippet>115</a>        <span class="kw">let </span><span class="kw-2">mut </span>daily = tokio::time::interval(Duration::from_secs(<span class="number">24 </span>* <span class="number">60 </span>* <span class="number">60</span>));
+<a href=#116 id=116 data-nosnippet>116</a>        daily.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+<a href=#117 id=117 data-nosnippet>117</a>        <span class="kw">loop </span>{
+<a href=#118 id=118 data-nosnippet>118</a>            daily.tick().<span class="kw">await</span>;
+<a href=#119 id=119 data-nosnippet>119</a>            <span class="kw">for </span><span class="kw-2">&amp;</span>tenant <span class="kw">in </span>tenants {
+<a href=#120 id=120 data-nosnippet>120</a>                <span class="kw">let </span>url = <span class="self">self</span>.url.clone();
+<a href=#121 id=121 data-nosnippet>121</a>                <span class="kw">if let </span><span class="prelude-val">Err</span>(e) = refresh(<span class="kw-2">&amp;</span><span class="self">self</span>.store, tenant, <span class="kw-2">&amp;</span><span class="self">self</span>.keys, <span class="kw">move </span>|| fetch(<span class="kw-2">&amp;</span>url)).<span class="kw">await
+<a href=#122 id=122 data-nosnippet>122</a>                </span>{
+<a href=#123 id=123 data-nosnippet>123</a>                    <span class="macro">tracing::warn!</span>(tenant = %tenant.<span class="number">0</span>, error = %e, <span class="string">"catalogue refresh failed"</span>);
+<a href=#124 id=124 data-nosnippet>124</a>                }
+<a href=#125 id=125 data-nosnippet>125</a>            }
+<a href=#126 id=126 data-nosnippet>126</a>        }
+<a href=#127 id=127 data-nosnippet>127</a>    }
+<a href=#128 id=128 data-nosnippet>128</a>}
 </code></pre></div></section></main></body></html>

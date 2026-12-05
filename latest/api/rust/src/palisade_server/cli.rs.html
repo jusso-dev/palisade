@@ -834,7 +834,7 @@
 <a href=#834 id=834 data-nosnippet>834</a>        ) {
 <a href=#835 id=835 data-nosnippet>835</a>            <span class="prelude-val">Ok</span>(stack) =&gt; {
 <a href=#836 id=836 data-nosnippet>836</a>                <span class="macro">tracing::info!</span>(<span class="string">"production enrolment, check-in and operator routes mounted"</span>);
-<a href=#837 id=837 data-nosnippet>837</a>                <span class="prelude-val">Some</span>(stack)
+<a href=#837 id=837 data-nosnippet>837</a>                <span class="prelude-val">Some</span>(stack.with_discovery_limits(config.discovery.limits()))
 <a href=#838 id=838 data-nosnippet>838</a>            }
 <a href=#839 id=839 data-nosnippet>839</a>            <span class="prelude-val">Err</span>(e) =&gt; {
 <a href=#840 id=840 data-nosnippet>840</a>                <span class="macro">tracing::error!</span>(error = %e, <span class="string">"enrolment service start-up failed; not starting"</span>);

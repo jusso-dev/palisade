@@ -185,36 +185,36 @@
 <a href=#185 id=185 data-nosnippet>185</a>
 <a href=#186 id=186 data-nosnippet>186</a><span class="attr">#[derive(Debug, Deserialize)]
 <a href=#187 id=187 data-nosnippet>187</a>#[serde(deny_unknown_fields)]
-<a href=#188 id=188 data-nosnippet>188</a></span><span class="kw">struct </span>CreateWindowRequest {
-<a href=#189 id=189 data-nosnippet>189</a>    scope: WindowScope,
-<a href=#190 id=190 data-nosnippet>190</a>    target: LearningTarget,
+<a href=#188 id=188 data-nosnippet>188</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">struct </span>CreateWindowRequest {
+<a href=#189 id=189 data-nosnippet>189</a>    <span class="kw">pub</span>(<span class="kw">super</span>) scope: WindowScope,
+<a href=#190 id=190 data-nosnippet>190</a>    <span class="kw">pub</span>(<span class="kw">super</span>) target: LearningTarget,
 <a href=#191 id=191 data-nosnippet>191</a>    <span class="attr">#[serde(default)]
-<a href=#192 id=192 data-nosnippet>192</a>    </span>learning_scope: LearningScope,
+<a href=#192 id=192 data-nosnippet>192</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) learning_scope: LearningScope,
 <a href=#193 id=193 data-nosnippet>193</a>    <span class="attr">#[serde(default)]
-<a href=#194 id=194 data-nosnippet>194</a>    </span>policy_revision: <span class="prelude-ty">Option</span>&lt;u64&gt;,
-<a href=#195 id=195 data-nosnippet>195</a>    duration_secs: u32,
+<a href=#194 id=194 data-nosnippet>194</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) policy_revision: <span class="prelude-ty">Option</span>&lt;u64&gt;,
+<a href=#195 id=195 data-nosnippet>195</a>    <span class="kw">pub</span>(<span class="kw">super</span>) duration_secs: u32,
 <a href=#196 id=196 data-nosnippet>196</a>    <span class="attr">#[serde(default)]
-<a href=#197 id=197 data-nosnippet>197</a>    </span>arm_window_secs: <span class="prelude-ty">Option</span>&lt;u32&gt;,
-<a href=#198 id=198 data-nosnippet>198</a>    reason: String,
+<a href=#197 id=197 data-nosnippet>197</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) arm_window_secs: <span class="prelude-ty">Option</span>&lt;u32&gt;,
+<a href=#198 id=198 data-nosnippet>198</a>    <span class="kw">pub</span>(<span class="kw">super</span>) reason: String,
 <a href=#199 id=199 data-nosnippet>199</a>    <span class="attr">#[serde(default)]
-<a href=#200 id=200 data-nosnippet>200</a>    </span>ticket_ref: <span class="prelude-ty">Option</span>&lt;String&gt;,
+<a href=#200 id=200 data-nosnippet>200</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) ticket_ref: <span class="prelude-ty">Option</span>&lt;String&gt;,
 <a href=#201 id=201 data-nosnippet>201</a>    <span class="attr">#[serde(default)]
-<a href=#202 id=202 data-nosnippet>202</a>    </span>permit_user_end: bool,
+<a href=#202 id=202 data-nosnippet>202</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) permit_user_end: bool,
 <a href=#203 id=203 data-nosnippet>203</a>    <span class="attr">#[serde(default)]
-<a href=#204 id=204 data-nosnippet>204</a>    </span>notify_user: bool,
+<a href=#204 id=204 data-nosnippet>204</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) notify_user: bool,
 <a href=#205 id=205 data-nosnippet>205</a>    <span class="attr">#[serde(default)]
-<a href=#206 id=206 data-nosnippet>206</a>    </span>denied_location_exceptions: DeniedLocationExceptionConfig,
+<a href=#206 id=206 data-nosnippet>206</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) denied_location_exceptions: DeniedLocationExceptionConfig,
 <a href=#207 id=207 data-nosnippet>207</a>}
 <a href=#208 id=208 data-nosnippet>208</a>
 <a href=#209 id=209 data-nosnippet>209</a><span class="attr">#[derive(Debug, Default, Deserialize)]
 <a href=#210 id=210 data-nosnippet>210</a>#[serde(default, deny_unknown_fields)]
-<a href=#211 id=211 data-nosnippet>211</a></span><span class="kw">struct </span>EndWindowRequest {
+<a href=#211 id=211 data-nosnippet>211</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">struct </span>EndWindowRequest {
 <a href=#212 id=212 data-nosnippet>212</a>    <span class="doccomment">/// True when the closure was requested by an end user (requires
 <a href=#213 id=213 data-nosnippet>213</a>    /// `window.permit_user_end == true`).
-<a href=#214 id=214 data-nosnippet>214</a>    </span>ended_by_user: bool,
+<a href=#214 id=214 data-nosnippet>214</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) ended_by_user: bool,
 <a href=#215 id=215 data-nosnippet>215</a>}
 <a href=#216 id=216 data-nosnippet>216</a>
-<a href=#217 id=217 data-nosnippet>217</a><span class="kw">fn </span>can_read_window(caller: <span class="kw-2">&amp;</span>VerifiedToken, window: <span class="kw-2">&amp;</span>LearningWindow) -&gt; bool {
+<a href=#217 id=217 data-nosnippet>217</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>can_read_window(caller: <span class="kw-2">&amp;</span>VerifiedToken, window: <span class="kw-2">&amp;</span>LearningWindow) -&gt; bool {
 <a href=#218 id=218 data-nosnippet>218</a>    <span class="kw">if </span>caller.has_scope(TENANT_READ) || caller.has_scope(TENANT_WRITE) {
 <a href=#219 id=219 data-nosnippet>219</a>        <span class="kw">return </span><span class="bool-val">true</span>;
 <a href=#220 id=220 data-nosnippet>220</a>    }
@@ -223,7 +223,7 @@
 <a href=#223 id=223 data-nosnippet>223</a>    })
 <a href=#224 id=224 data-nosnippet>224</a>}
 <a href=#225 id=225 data-nosnippet>225</a>
-<a href=#226 id=226 data-nosnippet>226</a><span class="kw">fn </span>can_write_scope(caller: <span class="kw-2">&amp;</span>VerifiedToken, scope: <span class="kw-2">&amp;</span>WindowScope) -&gt; bool {
+<a href=#226 id=226 data-nosnippet>226</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>can_write_scope(caller: <span class="kw-2">&amp;</span>VerifiedToken, scope: <span class="kw-2">&amp;</span>WindowScope) -&gt; bool {
 <a href=#227 id=227 data-nosnippet>227</a>    <span class="kw">if </span>caller.has_scope(TENANT_WRITE) {
 <a href=#228 id=228 data-nosnippet>228</a>        <span class="kw">return </span><span class="bool-val">true</span>;
 <a href=#229 id=229 data-nosnippet>229</a>    }
@@ -232,7 +232,7 @@
 <a href=#232 id=232 data-nosnippet>232</a>        .is_some_and(|g| caller.has_scope(<span class="kw-2">&amp;</span>group_write_scope(g)))
 <a href=#233 id=233 data-nosnippet>233</a>}
 <a href=#234 id=234 data-nosnippet>234</a>
-<a href=#235 id=235 data-nosnippet>235</a><span class="kw">fn </span>caller_principal(caller: <span class="kw-2">&amp;</span>VerifiedToken) -&gt; String {
+<a href=#235 id=235 data-nosnippet>235</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>caller_principal(caller: <span class="kw-2">&amp;</span>VerifiedToken) -&gt; String {
 <a href=#236 id=236 data-nosnippet>236</a>    <span class="kw">let </span>trimmed = caller.created_by.trim();
 <a href=#237 id=237 data-nosnippet>237</a>    <span class="kw">if </span>trimmed.is_empty() {
 <a href=#238 id=238 data-nosnippet>238</a>        caller.id.clone()
@@ -359,13 +359,13 @@
 <a href=#359 id=359 data-nosnippet>359</a>}
 <a href=#360 id=360 data-nosnippet>360</a>
 <a href=#361 id=361 data-nosnippet>361</a><span class="attr">#[derive(Default)]
-<a href=#362 id=362 data-nosnippet>362</a></span><span class="kw">struct </span>ListQuery {
-<a href=#363 id=363 data-nosnippet>363</a>    status: <span class="prelude-ty">Option</span>&lt;WindowStatus&gt;,
-<a href=#364 id=364 data-nosnippet>364</a>    group_id: <span class="prelude-ty">Option</span>&lt;Uuid7&gt;,
+<a href=#362 id=362 data-nosnippet>362</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">struct </span>ListQuery {
+<a href=#363 id=363 data-nosnippet>363</a>    <span class="kw">pub</span>(<span class="kw">super</span>) status: <span class="prelude-ty">Option</span>&lt;WindowStatus&gt;,
+<a href=#364 id=364 data-nosnippet>364</a>    <span class="kw">pub</span>(<span class="kw">super</span>) group_id: <span class="prelude-ty">Option</span>&lt;Uuid7&gt;,
 <a href=#365 id=365 data-nosnippet>365</a>}
 <a href=#366 id=366 data-nosnippet>366</a>
 <a href=#367 id=367 data-nosnippet>367</a><span class="kw">impl </span>ListQuery {
-<a href=#368 id=368 data-nosnippet>368</a>    <span class="kw">fn </span>parse(raw: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#368 id=368 data-nosnippet>368</a>    <span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>parse(raw: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="self">Self</span>&gt; {
 <a href=#369 id=369 data-nosnippet>369</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = <span class="self">Self</span>::default();
 <a href=#370 id=370 data-nosnippet>370</a>        <span class="kw">if </span>raw.is_empty() {
 <a href=#371 id=371 data-nosnippet>371</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(out);
@@ -568,7 +568,7 @@
 <a href=#568 id=568 data-nosnippet>568</a>    }
 <a href=#569 id=569 data-nosnippet>569</a>}
 <a href=#570 id=570 data-nosnippet>570</a>
-<a href=#571 id=571 data-nosnippet>571</a><span class="kw">fn </span>store_err(err: StoreError) -&gt; Response {
+<a href=#571 id=571 data-nosnippet>571</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>store_err(err: StoreError) -&gt; Response {
 <a href=#572 id=572 data-nosnippet>572</a>    <span class="kw">match </span>err {
 <a href=#573 id=573 data-nosnippet>573</a>        StoreError::NotFound =&gt; problem(StatusCode::NOT_FOUND, <span class="string">"learning window not found"</span>),
 <a href=#574 id=574 data-nosnippet>574</a>        StoreError::Conflict(msg) =&gt; problem(StatusCode::CONFLICT, msg),
@@ -585,20 +585,20 @@
 <a href=#585 id=585 data-nosnippet>585</a>    }
 <a href=#586 id=586 data-nosnippet>586</a>}
 <a href=#587 id=587 data-nosnippet>587</a>
-<a href=#588 id=588 data-nosnippet>588</a><span class="kw">fn </span>problem(status: StatusCode, detail: <span class="kw">impl </span>Into&lt;String&gt;) -&gt; Response {
+<a href=#588 id=588 data-nosnippet>588</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>problem(status: StatusCode, detail: <span class="kw">impl </span>Into&lt;String&gt;) -&gt; Response {
 <a href=#589 id=589 data-nosnippet>589</a>    <span class="kw">let </span><span class="kw-2">mut </span>p = Problem::for_status(status);
 <a href=#590 id=590 data-nosnippet>590</a>    p.detail = detail.into();
 <a href=#591 id=591 data-nosnippet>591</a>    p.into_response()
 <a href=#592 id=592 data-nosnippet>592</a>}
 <a href=#593 id=593 data-nosnippet>593</a>
-<a href=#594 id=594 data-nosnippet>594</a><span class="kw">fn </span>no_store_json(status: StatusCode, body: serde_json::Value) -&gt; Response {
+<a href=#594 id=594 data-nosnippet>594</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>no_store_json(status: StatusCode, body: serde_json::Value) -&gt; Response {
 <a href=#595 id=595 data-nosnippet>595</a>    <span class="kw">let </span><span class="kw-2">mut </span>resp = (status, Json(body)).into_response();
 <a href=#596 id=596 data-nosnippet>596</a>    resp.headers_mut()
 <a href=#597 id=597 data-nosnippet>597</a>        .insert(header::CACHE_CONTROL, HeaderValue::from_static(<span class="string">"no-store"</span>));
 <a href=#598 id=598 data-nosnippet>598</a>    resp
 <a href=#599 id=599 data-nosnippet>599</a>}
 <a href=#600 id=600 data-nosnippet>600</a>
-<a href=#601 id=601 data-nosnippet>601</a><span class="kw">fn </span>new_uuid7(now: Timestamp) -&gt; <span class="prelude-ty">Option</span>&lt;Uuid7&gt; {
+<a href=#601 id=601 data-nosnippet>601</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>new_uuid7(now: Timestamp) -&gt; <span class="prelude-ty">Option</span>&lt;Uuid7&gt; {
 <a href=#602 id=602 data-nosnippet>602</a>    <span class="kw">let </span><span class="kw-2">mut </span>b = [<span class="number">0u8</span>; <span class="number">16</span>];
 <a href=#603 id=603 data-nosnippet>603</a>    <span class="kw">crate</span>::tls::fill_random(<span class="kw-2">&amp;mut </span>b).ok()<span class="question-mark">?</span>;
 <a href=#604 id=604 data-nosnippet>604</a>    <span class="kw">let </span>ms = u64::try_from(now.unix_micros().div_euclid(<span class="number">1_000</span>)).ok()<span class="question-mark">?</span>;
@@ -608,7 +608,7 @@
 <a href=#608 id=608 data-nosnippet>608</a>    Uuid7::from_bytes(b)
 <a href=#609 id=609 data-nosnippet>609</a>}
 <a href=#610 id=610 data-nosnippet>610</a>
-<a href=#611 id=611 data-nosnippet>611</a><span class="kw">fn </span>bump_uuid(id: Uuid7) -&gt; Uuid7 {
+<a href=#611 id=611 data-nosnippet>611</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>bump_uuid(id: Uuid7) -&gt; Uuid7 {
 <a href=#612 id=612 data-nosnippet>612</a>    <span class="kw">let </span><span class="kw-2">mut </span>b = <span class="kw-2">*</span>id.as_bytes();
 <a href=#613 id=613 data-nosnippet>613</a>    <span class="kw">for </span>slot <span class="kw">in </span>b[<span class="number">9</span>..<span class="number">16</span>].iter_mut().rev() {
 <a href=#614 id=614 data-nosnippet>614</a>        <span class="kw">let </span>(next, overflow) = slot.overflowing_add(<span class="number">1</span>);
