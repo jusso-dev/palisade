@@ -199,28 +199,30 @@
 <a href=#199 id=199 data-nosnippet>199</a>    k2(<span class="number">710</span>, <span class="string">"initial_learning_hours"</span>), k2(<span class="number">711</span>, <span class="string">"wait_for_baseline"</span>), k2(<span class="number">712</span>, <span class="string">"implicit_baseline_on_enforce"</span>), k2(<span class="number">713</span>, <span class="string">"existing_at_install"</span>), k2(<span class="number">714</span>, <span class="string">"seen_during_learning"</span>),
 <a href=#200 id=200 data-nosnippet>200</a>    k2(<span class="number">715</span>, <span class="string">"auto_promote"</span>), k2(<span class="number">716</span>, <span class="string">"daily"</span>), k2(<span class="number">717</span>, <span class="string">"on_window_end"</span>), k2(<span class="number">718</span>, <span class="string">"policy_apply_window"</span>), k2(<span class="number">719</span>, <span class="string">"jitter_s"</span>),
 <a href=#201 id=201 data-nosnippet>201</a>    k2(<span class="number">720</span>, <span class="string">"scan_priority"</span>), k2(<span class="number">721</span>, <span class="string">"file_signing"</span>), k2(<span class="number">722</span>, <span class="string">"code_roots"</span>), k2(<span class="number">723</span>, <span class="string">"tsa_roots"</span>), k2(<span class="number">724</span>, <span class="string">"crls"</span>),
-<a href=#202 id=202 data-nosnippet>202</a>    k2(<span class="number">725</span>, <span class="string">"offline_threshold_s"</span>),
-<a href=#203 id=203 data-nosnippet>203</a>    k(-<span class="number">1</span>, <span class="string">"description"</span>), k(-<span class="number">2</span>, <span class="string">"hidden"</span>), k(-<span class="number">3</span>, <span class="string">"category_path"</span>), k(-<span class="number">4</span>, <span class="string">"version"</span>), k(-<span class="number">5</span>, <span class="string">"allow_child_suppress"</span>),
-<a href=#204 id=204 data-nosnippet>204</a>];
-<a href=#205 id=205 data-nosnippet>205</a>
-<a href=#206 id=206 data-nosnippet>206</a><span class="kw">static </span>BY_NAME: LazyLock&lt;BTreeMap&lt;<span class="kw-2">&amp;</span><span class="lifetime">'static </span>str, i64&gt;&gt; =
-<a href=#207 id=207 data-nosnippet>207</a>    LazyLock::new(|| KEYS.iter().map(|k| (k.name, k.id)).collect());
-<a href=#208 id=208 data-nosnippet>208</a>
-<a href=#209 id=209 data-nosnippet>209</a><span class="kw">static </span>BY_ID: LazyLock&lt;BTreeMap&lt;i64, <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str&gt;&gt; =
-<a href=#210 id=210 data-nosnippet>210</a>    LazyLock::new(|| KEYS.iter().map(|k| (k.id, k.name)).collect());
-<a href=#211 id=211 data-nosnippet>211</a>
-<a href=#212 id=212 data-nosnippet>212</a><span class="doccomment">/// The ID of a name, if it is registered.
-<a href=#213 id=213 data-nosnippet>213</a></span><span class="attr">#[must_use]
-<a href=#214 id=214 data-nosnippet>214</a></span><span class="kw">pub fn </span>id(name: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;i64&gt; {
-<a href=#215 id=215 data-nosnippet>215</a>    BY_NAME.get(name).copied()
-<a href=#216 id=216 data-nosnippet>216</a>}
-<a href=#217 id=217 data-nosnippet>217</a>
-<a href=#218 id=218 data-nosnippet>218</a><span class="doccomment">/// The name of an ID, if it is registered.
-<a href=#219 id=219 data-nosnippet>219</a></span><span class="attr">#[must_use]
-<a href=#220 id=220 data-nosnippet>220</a></span><span class="kw">pub fn </span>name(id: i64) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span><span class="lifetime">'static </span>str&gt; {
-<a href=#221 id=221 data-nosnippet>221</a>    BY_ID.get(<span class="kw-2">&amp;</span>id).copied()
-<a href=#222 id=222 data-nosnippet>222</a>}
-<a href=#223 id=223 data-nosnippet>223</a>
-<a href=#224 id=224 data-nosnippet>224</a><span class="attr">#[cfg(test)]
-<a href=#225 id=225 data-nosnippet>225</a></span><span class="kw">mod </span>tests;
+<a href=#202 id=202 data-nosnippet>202</a>    k2(<span class="number">725</span>, <span class="string">"offline_threshold_s"</span>), k2(<span class="number">726</span>, <span class="string">"volumes"</span>), k2(<span class="number">727</span>, <span class="string">"os_only"</span>), k2(<span class="number">728</span>, <span class="string">"all_fixed"</span>), k2(<span class="number">729</span>, <span class="string">"all_fixed_and_removable"</span>),
+<a href=#203 id=203 data-nosnippet>203</a>    k2(<span class="number">730</span>, <span class="string">"custom_volumes"</span>), k2(<span class="number">731</span>, <span class="string">"network_paths"</span>), k2(<span class="number">732</span>, <span class="string">"include_archives"</span>), k2(<span class="number">733</span>, <span class="string">"skip_os_vendor_signed_in_windir"</span>), k2(<span class="number">734</span>, <span class="string">"max_file_size_for_hash"</span>),
+<a href=#204 id=204 data-nosnippet>204</a>    k2(<span class="number">735</span>, <span class="string">"ads_scan"</span>), k2(<span class="number">736</span>, <span class="string">"sniff_unknown_extensions"</span>),
+<a href=#205 id=205 data-nosnippet>205</a>    k(-<span class="number">1</span>, <span class="string">"description"</span>), k(-<span class="number">2</span>, <span class="string">"hidden"</span>), k(-<span class="number">3</span>, <span class="string">"category_path"</span>), k(-<span class="number">4</span>, <span class="string">"version"</span>), k(-<span class="number">5</span>, <span class="string">"allow_child_suppress"</span>),
+<a href=#206 id=206 data-nosnippet>206</a>];
+<a href=#207 id=207 data-nosnippet>207</a>
+<a href=#208 id=208 data-nosnippet>208</a><span class="kw">static </span>BY_NAME: LazyLock&lt;BTreeMap&lt;<span class="kw-2">&amp;</span><span class="lifetime">'static </span>str, i64&gt;&gt; =
+<a href=#209 id=209 data-nosnippet>209</a>    LazyLock::new(|| KEYS.iter().map(|k| (k.name, k.id)).collect());
+<a href=#210 id=210 data-nosnippet>210</a>
+<a href=#211 id=211 data-nosnippet>211</a><span class="kw">static </span>BY_ID: LazyLock&lt;BTreeMap&lt;i64, <span class="kw-2">&amp;</span><span class="lifetime">'static </span>str&gt;&gt; =
+<a href=#212 id=212 data-nosnippet>212</a>    LazyLock::new(|| KEYS.iter().map(|k| (k.id, k.name)).collect());
+<a href=#213 id=213 data-nosnippet>213</a>
+<a href=#214 id=214 data-nosnippet>214</a><span class="doccomment">/// The ID of a name, if it is registered.
+<a href=#215 id=215 data-nosnippet>215</a></span><span class="attr">#[must_use]
+<a href=#216 id=216 data-nosnippet>216</a></span><span class="kw">pub fn </span>id(name: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;i64&gt; {
+<a href=#217 id=217 data-nosnippet>217</a>    BY_NAME.get(name).copied()
+<a href=#218 id=218 data-nosnippet>218</a>}
+<a href=#219 id=219 data-nosnippet>219</a>
+<a href=#220 id=220 data-nosnippet>220</a><span class="doccomment">/// The name of an ID, if it is registered.
+<a href=#221 id=221 data-nosnippet>221</a></span><span class="attr">#[must_use]
+<a href=#222 id=222 data-nosnippet>222</a></span><span class="kw">pub fn </span>name(id: i64) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span><span class="lifetime">'static </span>str&gt; {
+<a href=#223 id=223 data-nosnippet>223</a>    BY_ID.get(<span class="kw-2">&amp;</span>id).copied()
+<a href=#224 id=224 data-nosnippet>224</a>}
+<a href=#225 id=225 data-nosnippet>225</a>
+<a href=#226 id=226 data-nosnippet>226</a><span class="attr">#[cfg(test)]
+<a href=#227 id=227 data-nosnippet>227</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>

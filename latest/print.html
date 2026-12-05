@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-f07d6dc7.js";
+            window.path_to_searchindex_js = "searchindex-3adebbdd.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-2c340688.js"></script>
@@ -2665,8 +2665,17 @@ Roots apply only to their listed purpose. All lists are replaced together.</p>
 <tr><th>Field</th><th>Type</th><th>Required</th><th>Default</th><th>Constraints</th><th>Since</th><th>Description</th></tr>
 </thead>
 <tbody>
+<tr><td><code>ads_scan</code></td><td>boolean</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Scan NTFS alternate data streams (<code>true</code> by default when omitted) (#60).</td></tr>
+<tr><td><code>custom_volumes</code></td><td>array of string</td><td>no</td><td></td><td>at most 64 items</td><td>1.0.0</td><td>Volume roots or GUID paths to scan when <code>volumes</code> is <code>custom</code> (#60).</td></tr>
+<tr><td><code>exclude_paths</code></td><td>array of string</td><td>no</td><td></td><td>at most 128 items</td><td>1.0.0</td><td>Additional path prefixes excluded from inventory scans (#60).</td></tr>
+<tr><td><code>include_archives</code></td><td>boolean</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Include archive formats (ZIP, CAB, 7z, RAR) as inventory candidates (#60).</td></tr>
+<tr><td><code>max_file_size_for_hash</code></td><td>integer</td><td>no</td><td></td><td>at least 1024; format <code>uint64</code></td><td>1.0.0</td><td>Maximum file size in bytes to hash during inventory scans; omitted uses the agent default (4 GiB) (#60).</td></tr>
+<tr><td><code>network_paths</code></td><td>array of string</td><td>no</td><td></td><td>at most 64 items</td><td>1.0.0</td><td>Explicit UNC network paths to include in inventory scans (#60). Empty (off) by default.</td></tr>
 <tr><td><code>scan_cluster_shared_volumes</code></td><td>boolean</td><td>no</td><td><code>false</code></td><td></td><td>1.0.0</td><td>Include Hyper-V Cluster Shared Volumes (CSV, classified as <code>OtherFixed</code>) during inventory scans (#68). Disabled by default so Hyper-V failover clusters are not disturbed unless explicitly opted in.</td></tr>
 <tr><td><code>scan_priority</code></td><td><a href="#scanpriority"><code>ScanPriority</code></a></td><td>no</td><td><code>"low"</code></td><td></td><td>1.0.0</td><td>Initial scan priority. All levels follow the same foreground pauses and CPU and I/O caps.</td></tr>
+<tr><td><code>skip_os_vendor_signed_in_windir</code></td><td>boolean</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Count OS-vendor-signed files under <code>\Windows</code> locally without uploading each individually (#60).</td></tr>
+<tr><td><code>sniff_unknown_extensions</code></td><td>boolean</td><td>no</td><td></td><td></td><td>1.0.0</td><td>Sniff unknown file extensions in user-writable locations (<code>true</code> by default when omitted) (#60).</td></tr>
+<tr><td><code>volumes</code></td><td><a href="#volumescope"><code>VolumeScope</code></a></td><td>no</td><td><code>"all_fixed"</code></td><td></td><td>1.0.0</td><td>Which volumes the file inventory scans (#60).</td></tr>
 </tbody>
 </table>
 </div>
@@ -4817,6 +4826,21 @@ test must be (#31, #318).</p>
 <tr><td><code>per_clone</code></td><td>Each clone boot enrols as a new device; offline clones are cleaned up after <code>stale_after_hours</code>.</td></tr>
 <tr><td><code>reuse_by_hostname</code></td><td>Clones with the same hostname reuse the existing server device record, matching pooled-desktop naming.</td></tr>
 <tr><td><code>reuse_by_persistent_id</code></td><td>Clones reuse the server device record keyed by a platform-supplied persistent identifier (registry key or environment variable).</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="volumescope"><a class="header" href="#volumescope">VolumeScope</a></h2>
+<p>Which volumes the file inventory scans (<code>inventory.volumes</code>, #60).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>os_only</code></td><td>The volume holding the Windows directory only.</td></tr>
+<tr><td><code>all_fixed</code></td><td>Every fixed volume.</td></tr>
+<tr><td><code>all_fixed_and_removable</code></td><td>Every fixed and removable volume.</td></tr>
+<tr><td><code>custom</code></td><td>Only the volumes listed in <code>inventory.custom_volumes</code>.</td></tr>
 </tbody>
 </table>
 </div>

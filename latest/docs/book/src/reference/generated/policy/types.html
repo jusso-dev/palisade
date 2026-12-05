@@ -36,7 +36,7 @@
             const path_to_root = "../../../../../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../../../../../searchindex-f07d6dc7.js";
+            window.path_to_searchindex_js = "../../../../../../searchindex-3adebbdd.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../../../../../toc-2c340688.js"></script>
@@ -1180,6 +1180,21 @@ test must be (#31, #318).</p>
 <tr><td><code>per_clone</code></td><td>Each clone boot enrols as a new device; offline clones are cleaned up after <code>stale_after_hours</code>.</td></tr>
 <tr><td><code>reuse_by_hostname</code></td><td>Clones with the same hostname reuse the existing server device record, matching pooled-desktop naming.</td></tr>
 <tr><td><code>reuse_by_persistent_id</code></td><td>Clones reuse the server device record keyed by a platform-supplied persistent identifier (registry key or environment variable).</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="volumescope"><a class="header" href="#volumescope">VolumeScope</a></h2>
+<p>Which volumes the file inventory scans (<code>inventory.volumes</code>, #60).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>os_only</code></td><td>The volume holding the Windows directory only.</td></tr>
+<tr><td><code>all_fixed</code></td><td>Every fixed volume.</td></tr>
+<tr><td><code>all_fixed_and_removable</code></td><td>Every fixed and removable volume.</td></tr>
+<tr><td><code>custom</code></td><td>Only the volumes listed in <code>inventory.custom_volumes</code>.</td></tr>
 </tbody>
 </table>
 </div>
