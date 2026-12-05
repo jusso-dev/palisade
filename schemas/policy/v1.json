@@ -550,6 +550,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "offline_threshold_s": {
+          "default": 86400,
+          "description": "Seconds without a successful server check-in before flagging prolonged offline state (#62).",
+          "format": "uint32",
+          "maximum": 2592000,
+          "minimum": 60,
+          "type": "integer"
+        },
         "on_metered": {
           "$ref": "#/$defs/MeteredPolicy",
           "default": "normal",

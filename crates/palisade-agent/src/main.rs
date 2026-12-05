@@ -34,6 +34,7 @@ fn main() -> ExitCode {
             eprintln!("palisade-agent: --service is only available on Windows; use --console");
             ExitCode::FAILURE
         }
+        Mode::Relay => relay_cmd(&args),
         Mode::Simulate => simulate(&args),
         Mode::Enrol => enrol_cmd(&args),
         Mode::Status => status(args.json),
@@ -88,6 +89,48 @@ fn unlock(args: &cli::Args, op: palisade_proto::pki::unlock::Operation) -> ExitC
 fn unlock(_: &cli::Args, _: palisade_proto::pki::unlock::Operation) -> ExitCode {
     eprintln!("palisade-agent: --unlock-stop and --unlock-uninstall are only available on Windows");
     ExitCode::FAILURE
+}
+
+/// `--relay`: runs the forwarding and signed-artefact caching relay until Ctrl-C / SIGTERM (#62).
+fn relay_cmd(args: &cli::Args) -> ExitCode {
+    let Some(bind) = args.relay.bind else {
+        return ExitCode::from(2);
+    };
+    let loaded = match admin_config(args) {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    let runtime = match host::build_runtime(&loaded.config.runtime) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("palisade-agent: cannot start async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let config = palisade_agent::comms::relay::RelayConfig::new(bind, args.relay.upstreams.clone());
+    let result = runtime.block_on(async move {
+        let signals = host::ConsoleSignals::register()?;
+        let handle = palisade_agent::comms::relay::RelayServer::spawn(
+            config,
+            std::sync::Arc::new(palisade_agent::platform::SystemClock),
+        )
+        .await?;
+        eprintln!(
+            "palisade-agent relay listening on {}",
+            handle.endpoint_url()
+        );
+        let _ = signals.recv().await;
+        handle.shutdown().await;
+        Ok::<(), std::io::Error>(())
+    });
+    host::finish_runtime(runtime);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("palisade-agent: relay failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `--enrol`: enrols this device with the management server using a
@@ -232,6 +275,7 @@ fn enrol_cmd(args: &cli::Args) -> ExitCode {
             trust_mode,
             require_hardware_key: false,
         }),
+        bootstrap: Some((server, ca_pin)),
         proxy,
         no_proxy,
         crypto_profile,
@@ -241,7 +285,10 @@ fn enrol_cmd(args: &cli::Args) -> ExitCode {
     let hostname = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "palisade-host".to_owned());
-    let Some(facts) = palisade_agent::comms::device_facts(&hostname) else {
+    let env = palisade_agent::platform::StdEnvironment::capture();
+    let hw = palisade_agent::comms::platform_hardware_facts();
+    let Some(facts) = palisade_agent::comms::device_facts_for_platform(&hostname, &[], &env, &hw)
+    else {
         eprintln!("palisade-agent: cannot build device facts for enrolment");
         return ExitCode::FAILURE;
     };

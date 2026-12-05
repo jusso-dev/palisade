@@ -25,7 +25,10 @@ use super::events::LiveEventUploader;
 use super::inventory::{InventorySource, InventorySync};
 use super::network::NetworkMonitor;
 use super::repo::FileAccess;
-use super::{CommsConfig, StartError, context, device_facts_with_roles, load_or_enrol, run};
+use super::{
+    CommsConfig, StartError, context, device_facts_for_platform, load_or_enrol,
+    platform_hardware_facts, run,
+};
 use crate::mode::ModeController;
 use crate::policy_cache::{PolicyCache, Protector, SharedTrust};
 use crate::subsystem::{
@@ -349,8 +352,19 @@ impl CommsSubsystem {
 
     pub(super) async fn start(&self) -> Result<checkin::CheckInContext, StartError> {
         let roles = self.role_detector.detect_roles();
-        let facts = device_facts_with_roles(&self.hostname, &roles)
+        let env = crate::platform::StdEnvironment::for_check_in();
+        let hw = platform_hardware_facts();
+        let facts = device_facts_for_platform(&self.hostname, &roles, &env, &hw)
             .ok_or_else(|| StartError::BadIdentity("the device facts are invalid".to_owned()))?;
+        if !self
+            .config
+            .data_dir
+            .join(super::identity::IDENTITY_FILE)
+            .exists()
+            && (self.config.enrol.is_some() || self.config.bootstrap.is_some())
+        {
+            self.set_health(Health::Degraded("enrolling".into()));
+        }
         let protector = (self.protector)().map_err(StartError::Identity)?;
         let (identity, store) = load_or_enrol(&self.config, protector, facts, self.now()).await?;
         let mut ctx = context(

@@ -199,6 +199,7 @@ pub const KEYS: &[Key] = &[
     k2(710, "initial_learning_hours"), k2(711, "wait_for_baseline"), k2(712, "implicit_baseline_on_enforce"), k2(713, "existing_at_install"), k2(714, "seen_during_learning"),
     k2(715, "auto_promote"), k2(716, "daily"), k2(717, "on_window_end"), k2(718, "policy_apply_window"), k2(719, "jitter_s"),
     k2(720, "scan_priority"), k2(721, "file_signing"), k2(722, "code_roots"), k2(723, "tsa_roots"), k2(724, "crls"),
+    k2(725, "offline_threshold_s"),
     k(-1, "description"), k(-2, "hidden"), k(-3, "category_path"), k(-4, "version"), k(-5, "allow_child_suppress"),
 ];
 

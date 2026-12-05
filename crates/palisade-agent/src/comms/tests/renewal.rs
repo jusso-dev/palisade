@@ -184,6 +184,7 @@ async fn simulated_ten_minute_live_renewal_completes_with_zero_dropped_checkins(
     let mut config = CommsConfig {
         data_dir: data_dir("ten-min-live-renewal"),
         enrol: Some(enrol_config(&env, env.server.code, env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         crypto_profile: super::super::tls::CryptoProfile::Default,

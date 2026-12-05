@@ -28,6 +28,8 @@ use std::fmt;
 pub enum AgentState {
     /// Subsystems are being started for the first time.
     Starting,
+    /// The agent is performing initial device enrolment (#57).
+    Enrolling,
     /// Every subsystem is running.
     Running,
     /// The agent works, but some subsystems are not running, with the reasons.
@@ -55,6 +57,9 @@ impl AgentState {
                 (self, next),
                 (
                     Starting,
+                    Enrolling | Running | Degraded(_) | SafeMode | FailSafe(_) | Stopping
+                ) | (
+                    Enrolling,
                     Running | Degraded(_) | SafeMode | FailSafe(_) | Stopping
                 ) | (Running, Degraded(_) | Updating | FailSafe(_) | Stopping)
                     | (
@@ -73,6 +78,7 @@ impl fmt::Display for AgentState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Starting => f.write_str("starting"),
+            Self::Enrolling => f.write_str("enrolling"),
             Self::Running => f.write_str("running"),
             Self::Degraded(reasons) => write!(f, "degraded ({})", reasons.join("; ")),
             Self::SafeMode => f.write_str("safe mode"),
@@ -158,6 +164,7 @@ mod tests {
     fn all() -> Vec<AgentState> {
         vec![
             Starting,
+            Enrolling,
             Running,
             Degraded(vec!["a".into()]),
             SafeMode,
@@ -173,6 +180,17 @@ mod tests {
         let allowed: &[(&str, &[&str])] = &[
             (
                 "starting",
+                &[
+                    "enrolling",
+                    "running",
+                    "degraded",
+                    "safe",
+                    "fail",
+                    "stopping",
+                ],
+            ),
+            (
+                "enrolling",
                 &["running", "degraded", "safe", "fail", "stopping"],
             ),
             ("running", &["degraded", "updating", "fail", "stopping"]),
@@ -188,6 +206,7 @@ mod tests {
         ];
         let label = |s: &AgentState| match s {
             Starting => "starting",
+            Enrolling => "enrolling",
             Running => "running",
             Degraded(_) => "degraded",
             SafeMode => "safe",

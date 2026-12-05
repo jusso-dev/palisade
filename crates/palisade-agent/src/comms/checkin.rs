@@ -88,6 +88,10 @@ pub type RenewSink = Box<dyn Fn(&[Vec<u8>], &Pkcs8) -> std::io::Result<()> + Sen
 /// Notified with the authenticated server timestamp on every check-in reply.
 pub type ServerTimeSink = Box<dyn Fn(Timestamp) + Send + Sync>;
 
+/// Persists the signed command replay cache whenever a verified command is
+/// recorded (#62).
+pub type ReplaySaveSink = Box<dyn Fn(&CommandReplayCache, Timestamp) + Send + Sync>;
+
 /// Notified for each cryptographically verified signed server command (#62).
 pub type CommandSink = Box<dyn Fn(&CommandPayload) + Send + Sync>;
 
@@ -175,8 +179,14 @@ pub struct CheckInContext {
     pub network_monitor: Option<Arc<dyn NetworkMonitor>>,
     /// Replay protection cache for signed server commands (#62).
     pub command_replay: CommandReplayCache,
+    /// Persists [`Self::command_replay`] across restarts (#62).
+    pub on_replay_save: Option<ReplaySaveSink>,
     /// Optional observer invoked for each verified signed server command (#62).
     pub on_command: Option<CommandSink>,
+    /// Cached hardware facts (SMBIOS UUID, serial, MACs) reported on check-in (#57, #223).
+    pub hardware_facts: super::DeviceHardwareFacts,
+    /// Monotonic instant of the most recent successful authenticated check-in (#62).
+    pub(super) last_successful_checkin: Option<std::time::Instant>,
     pub(super) deferred_policy: Option<DeferredPolicy>,
     pub(super) pending_emergency_refresh: bool,
     pub(super) pending_rapid_duration_s: Option<u32>,
@@ -530,8 +540,8 @@ impl CheckInContext {
                 .update
                 .as_ref()
                 .and_then(crate::update::UpdateManager::pending_report),
-            smbios_uuid: None,
-            macs: BoundedVec::default(),
+            smbios_uuid: self.hardware_facts.smbios_uuid.clone(),
+            macs: self.hardware_facts.macs.clone(),
             confirmed_cli_lockout_reset: self.pending_cli_lockout_reset_ack,
             confirmed_release_nonce,
             server_roles: if minimal {
@@ -548,6 +558,16 @@ impl CheckInContext {
             },
         };
         Some((check_in, next_health_state))
+    }
+
+    /// Returns the elapsed offline duration if the agent has gone without a
+    /// successful check-in longer than `comms.offline_threshold_s` (#62).
+    #[must_use]
+    pub fn offline_exceeded(&self) -> Option<Duration> {
+        let threshold_s = self.settings().map_or(86_400, |s| s.offline_threshold_s);
+        let since = self.last_successful_checkin.unwrap_or(self.started);
+        let elapsed = since.elapsed();
+        (elapsed >= Duration::from_secs(u64::from(threshold_s))).then_some(elapsed)
     }
 
     /// Runs one check-in round at trusted time `now`.
@@ -645,6 +665,7 @@ impl CheckInContext {
             };
         };
         self.class_modes = response.class_modes;
+        self.last_successful_checkin = Some(std::time::Instant::now());
         let offer_time = self
             .update
             .as_ref()
@@ -1227,8 +1248,29 @@ impl CheckInContext {
             match envelope.verify(&trust, tenant, device, now, SkewTolerance::DEFAULT) {
                 Ok(payload) => match self.command_replay.check_and_record(&payload, now) {
                     Ok(()) => {
+                        if let Some(save) = &self.on_replay_save {
+                            save(&self.command_replay, now);
+                        }
                         match &payload.action {
-                            CommandAction::ForceCheckIn | CommandAction::CollectDiagnostics => {
+                            CommandAction::ForceCheckIn
+                            | CommandAction::CollectDiagnostics
+                            | CommandAction::RefreshGroups
+                            | CommandAction::ReEvaluateCerts
+                            | CommandAction::RotateCredentials
+                            | CommandAction::Restart
+                            | CommandAction::Update => {
+                                self.pending_force_checkin = true;
+                            }
+                            CommandAction::RescanInventory => {
+                                self.pending_inventory_pull = Some(None);
+                            }
+                            CommandAction::SetLogLevel { level, duration_s } => {
+                                tracing::info!(
+                                    event = "comms.command.set_log_level",
+                                    level = level.as_str(),
+                                    duration_s = ?duration_s,
+                                    "received signed set_log_level command"
+                                );
                                 self.pending_force_checkin = true;
                             }
                             CommandAction::RefreshPolicy { emergency } => {

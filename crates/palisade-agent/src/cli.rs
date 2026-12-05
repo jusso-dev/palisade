@@ -13,6 +13,7 @@ use crate::{
 /// Usage text printed by `--help` and after a usage error.
 pub const USAGE: &str = "\
 Usage: palisade-agent (--console | --service) [--config <path>]
+       palisade-agent --relay --bind <addr> --upstream <host:port=ip:port> [--upstream ...]
        palisade-agent --enrol --server <url> --code-file <path|-> [--ca-pin <pin>] [--trust <mode>] [--crypto-profile <profile>] [--data-dir <path>] [--config <path>] [--json]
        palisade-agent --simulate [--scenario <path>]
        palisade-agent --stash-enroll-token=<token>
@@ -106,6 +107,8 @@ pub enum Mode {
     Console,
     /// Run under the Windows service control manager.
     Service,
+    /// Run as a forwarding and signed-artefact caching relay (#62).
+    Relay,
     /// Enrol this device with a server using a code file or stdin (#223).
     Enrol,
     /// Replay a scenario on the mock platform (feature `test-util`).
@@ -168,6 +171,15 @@ pub struct EnrolCliArgs {
     pub data_dir: Option<PathBuf>,
 }
 
+/// Parameters for [`Mode::Relay`] (#62).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RelayCliArgs {
+    /// Local bind address (`--bind <ip:port>`).
+    pub bind: Option<std::net::SocketAddr>,
+    /// Allowlisted upstream management server mappings (`--upstream <host:port=ip:port>`).
+    pub upstreams: Vec<crate::comms::relay::UpstreamTarget>,
+}
+
 /// Parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
@@ -194,6 +206,8 @@ pub struct Args {
     pub json: bool,
     /// Options for [`Mode::Enrol`].
     pub enrol: EnrolCliArgs,
+    /// Options for [`Mode::Relay`].
+    pub relay: RelayCliArgs,
     /// Path to tenant X25519 support public key file (`--support-bundle`).
     pub encrypt_key: Option<PathBuf>,
     /// Path to passphrase file or `-` for stdin (`--support-bundle`, >= 12 chars).
@@ -291,6 +305,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
     let mut user = None;
     let mut json = false;
     let mut enrol = EnrolCliArgs::default();
+    let mut relay = RelayCliArgs::default();
     let mut encrypt_key = None;
     let mut password_file = None;
     let mut etl = false;
@@ -314,6 +329,54 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         match arg.to_str() {
             Some("--console") => set_mode(&mut mode, Mode::Console)?,
             Some("--service") => set_mode(&mut mode, Mode::Service)?,
+            Some("--relay") => set_mode(&mut mode, Mode::Relay)?,
+            Some("--bind") => {
+                if relay.bind.is_some() {
+                    return Err(CliError::Duplicate("--bind"));
+                }
+                let raw = args.next().ok_or(CliError::MissingValue("--bind"))?;
+                let addr = raw
+                    .to_str()
+                    .ok_or(CliError::InvalidValue("--bind"))?
+                    .parse::<std::net::SocketAddr>()
+                    .map_err(|_| CliError::InvalidValue("--bind"))?;
+                relay.bind = Some(addr);
+            }
+            Some("--upstream") => {
+                let raw = args.next().ok_or(CliError::MissingValue("--upstream"))?;
+                let text = raw.to_str().ok_or(CliError::InvalidValue("--upstream"))?;
+                let (authority, connect) = text
+                    .split_once('=')
+                    .ok_or(CliError::InvalidValue("--upstream"))?;
+                let connect_addr = connect
+                    .parse::<std::net::SocketAddr>()
+                    .map_err(|_| CliError::InvalidValue("--upstream"))?;
+                let (host, port_raw) = if let Some(v6) = authority.strip_prefix('[') {
+                    let (h, rest) = v6
+                        .split_once("]:")
+                        .ok_or(CliError::InvalidValue("--upstream"))?;
+                    (h, rest)
+                } else {
+                    authority
+                        .rsplit_once(':')
+                        .ok_or(CliError::InvalidValue("--upstream"))?
+                };
+                let port: u16 = port_raw
+                    .parse()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or(CliError::InvalidValue("--upstream"))?;
+                if host.is_empty() {
+                    return Err(CliError::InvalidValue("--upstream"));
+                }
+                relay
+                    .upstreams
+                    .push(crate::comms::relay::UpstreamTarget::new(
+                        host,
+                        port,
+                        connect_addr,
+                    ));
+            }
             Some("--enrol") => set_mode(&mut mode, Mode::Enrol)?,
             Some("--simulate") => set_mode(&mut mode, Mode::Simulate)?,
             Some("--seal-image") => set_mode(&mut mode, Mode::SealImage)?,
@@ -506,6 +569,17 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
             return Err(CliError::MissingValue("--code-file"));
         }
     }
+    if (relay.bind.is_some() || !relay.upstreams.is_empty()) && mode != Mode::Relay {
+        return Err(CliError::WrongMode("--bind"));
+    }
+    if mode == Mode::Relay {
+        if relay.bind.is_none() {
+            return Err(CliError::MissingValue("--bind"));
+        }
+        if relay.upstreams.is_empty() {
+            return Err(CliError::MissingValue("--upstream"));
+        }
+    }
     // Modes that do not read an explicit agent configuration path.
     if config.is_some()
         && matches!(
@@ -531,6 +605,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Args, CliError
         user,
         json,
         enrol,
+        relay,
         encrypt_key,
         password_file,
         etl,
@@ -664,6 +739,7 @@ fn only(mode: Mode) -> Args {
         user: None,
         json: false,
         enrol: EnrolCliArgs::default(),
+        relay: RelayCliArgs::default(),
         encrypt_key: None,
         password_file: None,
         etl: false,
@@ -1051,8 +1127,49 @@ mod tests {
             "--import-config",
             "--deregister-uninstall",
             "--purge-data",
+            "--relay",
         ] {
             assert!(USAGE.contains(flag), "USAGE missing {flag}");
         }
+    }
+
+    #[test]
+    fn relay_mode_parses_bind_and_upstreams() {
+        let parsed = parse_strs(&[
+            "--relay",
+            "--bind",
+            "127.0.0.1:8443",
+            "--upstream",
+            "palisade.example:443=127.0.0.1:9443",
+            "--upstream",
+            "[2001:db8::1]:8443=[::1]:9443",
+        ])
+        .unwrap();
+        assert_eq!(parsed.mode, Mode::Relay);
+        assert_eq!(parsed.relay.bind, Some("127.0.0.1:8443".parse().unwrap()));
+        assert_eq!(parsed.relay.upstreams.len(), 2);
+        assert_eq!(parsed.relay.upstreams[0].authority, "palisade.example:443");
+        assert_eq!(
+            parsed.relay.upstreams[0].connect_addr,
+            "127.0.0.1:9443".parse().unwrap()
+        );
+        assert_eq!(parsed.relay.upstreams[1].authority, "[2001:db8::1]:8443");
+        assert_eq!(
+            parsed.relay.upstreams[1].connect_addr,
+            "[::1]:9443".parse().unwrap()
+        );
+
+        assert_eq!(
+            parse_strs(&["--relay", "--bind", "127.0.0.1:8443"]),
+            Err(CliError::MissingValue("--upstream"))
+        );
+        assert_eq!(
+            parse_strs(&["--relay", "--upstream", "bad-spec"]),
+            Err(CliError::InvalidValue("--upstream"))
+        );
+        assert_eq!(
+            parse_strs(&["--console", "--bind", "127.0.0.1:8443"]),
+            Err(CliError::WrongMode("--bind"))
+        );
     }
 }

@@ -135,6 +135,7 @@ pub(crate) fn dispatch(
                 AgentState::FailSafe(_) => "fail_safe",
                 AgentState::Running => "running",
                 AgentState::Starting => "starting",
+                AgentState::Enrolling => "enrolling",
                 AgentState::Stopped => "stopped",
                 AgentState::Stopping => "stopping",
                 AgentState::Updating => "updating",

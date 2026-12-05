@@ -212,6 +212,7 @@ Options:
 
 ```text
 Usage: palisade-agent (--console | --service) [--config <path>]
+       palisade-agent --relay --bind <addr> --upstream <host:port=ip:port> [--upstream ...]
        palisade-agent --enrol --server <url> --code-file <path|-> [--ca-pin <pin>] [--trust <mode>] [--crypto-profile <profile>] [--data-dir <path>] [--config <path>] [--json]
        palisade-agent --simulate [--scenario <path>]
        palisade-agent --stash-enroll-token=<token>
