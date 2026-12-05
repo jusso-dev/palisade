@@ -240,12 +240,160 @@ pub(crate) fn dispatch(
     }
 }
 
-/// Default handler for `#67` structured JSON IPC admin verbs, usable both by
-/// the Windows service pipe listener and portable tests.
+/// Outcome reported by a cache flush hook (`palctl cache flush`, #67).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CacheFlushReport {
+    /// Whether hash / file-identity caches were flushed.
+    pub hash_flushed: bool,
+    /// Whether catalog caches were flushed.
+    pub catalog_flushed: bool,
+    /// Number of cache files or entries cleared.
+    pub cleared_items: u64,
+}
+
+type CommsStatusHook =
+    std::sync::Arc<dyn Fn() -> crate::comms::subsystem::CommsStatusSnapshot + Send + Sync>;
+type ProcessSnapshotHook = std::sync::Arc<
+    dyn Fn(bool) -> Option<Vec<crate::telemetry::tree::ProcessSnapshot>> + Send + Sync,
+>;
+type CacheFlushHook = std::sync::Arc<dyn Fn(bool, bool) -> CacheFlushReport + Send + Sync>;
+type ServiceRestartHook = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+type GroupsRefreshHook = std::sync::Arc<dyn Fn() -> Result<usize, String> + Send + Sync>;
+
+/// Live subsystem handles wired into local admin IPC dispatch (#67).
+#[derive(Clone, Default)]
+pub(crate) struct AdminRuntime {
+    pub data_dir: Option<std::path::PathBuf>,
+    pub policy_cache: Option<std::sync::Arc<crate::policy_cache::PolicyCache>>,
+    pub inventory: Option<std::sync::Arc<crate::inventory::subsystem::InventorySubsystem>>,
+    pub inventory_files: Option<crate::inventory::files::InventoryFiles>,
+    pub nudge: Option<std::sync::Arc<tokio::sync::Notify>>,
+    pub comms_status: Option<CommsStatusHook>,
+    pub processes: Option<ProcessSnapshotHook>,
+    pub on_groups_refresh: Option<GroupsRefreshHook>,
+    #[cfg(test)]
+    pub group_cache:
+        Option<std::sync::Arc<std::sync::Mutex<crate::policy_cache::group_cache::GroupCache>>>,
+    pub intake: Option<crate::pipeline::intake::Intake>,
+    pub config: Option<crate::config::LoadedConfig>,
+    pub on_cache_flush: Option<CacheFlushHook>,
+    pub on_service_restart: Option<ServiceRestartHook>,
+}
+
+/// Durable fallback JSONL file name used if the in-memory priority event
+/// intake queue is full or closed when recording a mutating admin IPC action.
+const ADMIN_AUDIT_FALLBACK_FILE: &str = "admin-audit-fallback.jsonl";
+
+impl AdminRuntime {
+    #[cfg(test)]
+    pub(crate) fn with_data_dir(data_dir: Option<&std::path::Path>) -> Self {
+        Self {
+            data_dir: data_dir.map(std::path::Path::to_path_buf),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn record_audit(&self, record: AdminAuditRecord) {
+        let now = crate::policy_cache::clamp_now(&crate::platform::SystemClock);
+        let accepted = self.intake.as_ref().is_some_and(|intake| {
+            intake.record_admin_action(record.verb, record.tier, record.outcome, now)
+        });
+        if accepted {
+            return;
+        }
+        // Durable fallback so a full/closed intake queue never silently drops
+        // a canonical admin.action audit record (#67).
+        if let Some(dir) = &self.data_dir {
+            let line = serde_json::json!({
+                "timestamp_us": now.unix_micros(),
+                "event_type": "admin.action",
+                "verb": record.verb,
+                "tier": format!("{:?}", record.tier),
+                "outcome": format!("{:?}", record.outcome),
+            })
+            .to_string();
+            let path = dir.join(ADMIN_AUDIT_FALLBACK_FILE);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                use std::io::Write as _;
+                let _ = writeln!(file, "{line}");
+                let _ = file.sync_data();
+            } else {
+                tracing::error!(
+                    verb = record.verb,
+                    path = %path.display(),
+                    "failed to persist admin.action audit fallback after intake refusal"
+                );
+            }
+        }
+    }
+}
+
+fn parse_consistency_level(level: u32) -> crate::inventory::consistency::ConsistencyLevel {
+    use crate::inventory::consistency::ConsistencyLevel;
+    match level {
+        0 => ConsistencyLevel::Level0,
+        1 => ConsistencyLevel::Level1,
+        2 => ConsistencyLevel::Level2,
+        3 => ConsistencyLevel::Level3,
+        _ => ConsistencyLevel::Level1,
+    }
+}
+
+fn flush_on_disk_caches(
+    data_dir: Option<&std::path::Path>,
+    hash: bool,
+    catalog: bool,
+) -> CacheFlushReport {
+    let mut report = CacheFlushReport::default();
+    let Some(dir) = data_dir else {
+        return report;
+    };
+    if hash {
+        report.hash_flushed = true;
+        for name in [
+            "hash-cache.sqlite3",
+            "hash-cache.sqlite3-wal",
+            "hash-cache.sqlite3-shm",
+            "fileid-cache.db",
+        ] {
+            let path = dir.join(name);
+            if path.is_file() && std::fs::remove_file(&path).is_ok() {
+                report.cleared_items = report.cleared_items.saturating_add(1);
+            }
+        }
+    }
+    if catalog {
+        report.catalog_flushed = true;
+        for name in ["catalog-cache.sqlite3", "catalog-cache.json"] {
+            let path = dir.join(name);
+            if path.is_file() && std::fs::remove_file(&path).is_ok() {
+                report.cleared_items = report.cleared_items.saturating_add(1);
+            }
+        }
+    }
+    report
+}
+
+/// Default handler for `#67` structured JSON IPC admin verbs for portable tests.
+#[cfg(test)]
 pub(crate) fn handle_admin_action(
     request: &Request,
     data_dir: Option<&std::path::Path>,
 ) -> Result<String, Outcome> {
+    handle_admin_action_with_runtime(request, &AdminRuntime::with_data_dir(data_dir))
+}
+
+/// Live handler for `#67` structured JSON IPC admin verbs backed by
+/// [`AdminRuntime`].
+pub(crate) fn handle_admin_action_with_runtime(
+    request: &Request,
+    runtime: &AdminRuntime,
+) -> Result<String, Outcome> {
+    let data_dir = runtime.data_dir.as_deref();
     match request {
         Request::Version => Ok(serde_json::json!({
             "agent": env!("CARGO_PKG_VERSION"),
@@ -257,9 +405,11 @@ pub(crate) fn handle_admin_action(
         Request::Selftest => {
             let clock = crate::platform::SystemClock;
             let now = crate::policy_cache::clamp_now(&clock);
-            let cache = crate::admin::open_local_policy_cache(data_dir, now)
-                .ok()
-                .map(std::sync::Arc::new);
+            let cache = runtime.policy_cache.clone().or_else(|| {
+                crate::admin::open_local_policy_cache(data_dir, now)
+                    .ok()
+                    .map(std::sync::Arc::new)
+            });
             let probe = crate::health::selftest::LocalSelftestProbe::offline(
                 cache,
                 data_dir.map(std::path::Path::to_path_buf),
@@ -274,8 +424,14 @@ pub(crate) fn handle_admin_action(
         } => {
             let clock = crate::platform::SystemClock;
             let now = crate::policy_cache::clamp_now(&clock);
-            let cache = crate::admin::open_local_policy_cache(data_dir, now)
-                .map_err(|_| Outcome::Unavailable)?;
+            let owned_cache;
+            let cache = if let Some(live) = runtime.policy_cache.as_deref() {
+                live
+            } else {
+                owned_cache = crate::admin::open_local_policy_cache(data_dir, now)
+                    .map_err(|_| Outcome::Unavailable)?;
+                &owned_cache
+            };
             let status = cache.status(now);
             let active = cache.current();
             let mut payload = serde_json::json!({
@@ -303,8 +459,14 @@ pub(crate) fn handle_admin_action(
         Request::PolicyHistory => {
             let clock = crate::platform::SystemClock;
             let now = crate::policy_cache::clamp_now(&clock);
-            let cache = crate::admin::open_local_policy_cache(data_dir, now)
-                .map_err(|_| Outcome::Unavailable)?;
+            let owned_cache;
+            let cache = if let Some(live) = runtime.policy_cache.as_deref() {
+                live
+            } else {
+                owned_cache = crate::admin::open_local_policy_cache(data_dir, now)
+                    .map_err(|_| Outcome::Unavailable)?;
+                &owned_cache
+            };
             let status = cache.status(now);
             Ok(serde_json::json!({
                 "active_version": cache.current().policy_version(),
@@ -317,16 +479,31 @@ pub(crate) fn handle_admin_action(
         Request::InventoryStats => {
             let collector = crate::admin::bundle_collect::LocalPlatformCollector {
                 data_dir: data_dir.map(std::path::Path::to_path_buf),
+                policy_cache: runtime.policy_cache.clone(),
             };
             let stats = crate::admin::bundle_collect::PlatformCollector::store_stats(&collector)
                 .map_err(|_| Outcome::Unavailable)?;
             serde_json::to_string(&stats).map_err(|_| Outcome::Unavailable)
         }
-        Request::InventoryFind { query } => Ok(serde_json::json!({
-            "query": query,
-            "matches": [],
-        })
-        .to_string()),
+        Request::InventoryFind { query } => {
+            let matches = if let Some(files) = &runtime.inventory_files {
+                files.search(query, 100)
+            } else if let Some(dir) = data_dir {
+                match crate::inventory::store::sqlite::diagnostic_path(dir) {
+                    Ok(Some(db)) => crate::inventory::store::sqlite::search_at(&db, query, 100)
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            Ok(serde_json::json!({
+                "query": query,
+                "count": matches.len(),
+                "matches": matches,
+            })
+            .to_string())
+        }
         Request::Identity { path } => {
             let clock = crate::platform::SystemClock;
             let now = crate::policy_cache::clamp_now(&clock);
@@ -366,12 +543,17 @@ pub(crate) fn handle_admin_action(
             })
             .to_string())
         }
-        Request::Processes { tree } => Ok(serde_json::json!({
-            "tree": tree,
-            "processes": [],
-        })
-        .to_string()),
+        Request::Processes { tree } => {
+            let Some(processes) = runtime.processes.as_ref().and_then(|hook| hook(*tree)) else {
+                return Err(Outcome::Unavailable);
+            };
+            Ok(encode_processes_payload(*tree, &processes))
+        }
         Request::CommsStatus => {
+            if let Some(hook) = &runtime.comms_status {
+                let snap = hook();
+                return serde_json::to_string(&snap).map_err(|_| Outcome::Unavailable);
+            }
             let endpoint = std::env::var("PALISADE_SERVER").ok().map(|v| {
                 crate::comms::transport::Endpoint::parse(&v)
                     .map(|e| e.to_string())
@@ -380,18 +562,48 @@ pub(crate) fn handle_admin_action(
             Ok(serde_json::json!({
                 "endpoint": endpoint,
                 "push_connected": false,
+                "healthy": false,
+                "failures": 0,
             })
             .to_string())
         }
-        Request::UpdateStatus => Ok(serde_json::json!({
-            "agent_version": env!("CARGO_PKG_VERSION"),
-            "state": "idle",
-        })
-        .to_string()),
-        Request::RulesCounters => Ok(serde_json::json!({
-            "counters": [],
-        })
-        .to_string()),
+        Request::UpdateStatus => {
+            if let Some(dir) = data_dir
+                && let Ok(Some(tx)) = crate::update::TransactionJournal::in_dir(dir).load()
+            {
+                return Ok(serde_json::json!({
+                    "agent_version": env!("CARGO_PKG_VERSION"),
+                    "state": format!("{:?}", tx.phase).to_ascii_lowercase(),
+                    "from_version": tx.from_version.to_string(),
+                    "to_version": tx.to_version.to_string(),
+                    "started_at": tx.started_at.to_string(),
+                })
+                .to_string());
+            }
+            Ok(serde_json::json!({
+                "agent_version": env!("CARGO_PKG_VERSION"),
+                "state": "idle",
+            })
+            .to_string())
+        }
+        Request::RulesCounters => {
+            let clock = crate::platform::SystemClock;
+            let now = crate::policy_cache::clamp_now(&clock);
+            if let Some(cache) = &runtime.policy_cache {
+                let report = cache.snapshot_current_hits(now);
+                return Ok(serde_json::json!({
+                    "policy_version": cache.current().policy_version(),
+                    "bundle_hash": report.bundle_hash,
+                    "counters": report.rules,
+                })
+                .to_string());
+            }
+            Ok(serde_json::json!({
+                "policy_version": 0,
+                "counters": [],
+            })
+            .to_string())
+        }
         Request::LogLevel {
             level,
             subsystem,
@@ -418,49 +630,285 @@ pub(crate) fn handle_admin_action(
             })
             .to_string())
         }
-        Request::CheckIn { rapid, .. } => Ok(serde_json::json!({
-            "status": "requested",
-            "rapid": rapid,
-        })
-        .to_string()),
-        Request::PolicyRollback { .. } => Ok(serde_json::json!({
-            "status": "rollback_requested",
-        })
-        .to_string()),
-        Request::InventoryRescan { level, .. } => Ok(serde_json::json!({
-            "status": "rescan_requested",
-            "level": level,
-        })
-        .to_string()),
-        Request::CacheFlush { hash, catalog, .. } => Ok(serde_json::json!({
-            "status": "flushed",
-            "hash": hash,
-            "catalog": catalog,
-        })
-        .to_string()),
+        Request::CheckIn { rapid, .. } => {
+            let notified = if let Some(nudge) = &runtime.nudge {
+                nudge.notify_one();
+                true
+            } else {
+                false
+            };
+            Ok(serde_json::json!({
+                "status": "requested",
+                "rapid": rapid,
+                "notified": notified,
+            })
+            .to_string())
+        }
+        Request::PolicyRollback { .. } => {
+            let clock = crate::platform::SystemClock;
+            let now = crate::policy_cache::clamp_now(&clock);
+            let Some(cache) = &runtime.policy_cache else {
+                return Ok(serde_json::json!({
+                    "status": "rollback_requested",
+                    "rolled_back": false,
+                })
+                .to_string());
+            };
+            match cache.rollback_to_previous(now) {
+                Ok(version) => Ok(serde_json::json!({
+                    "status": "rolled_back",
+                    "rolled_back": true,
+                    "active_version": version,
+                })
+                .to_string()),
+                Err(_) => Err(Outcome::Unavailable),
+            }
+        }
+        Request::InventoryRescan { level, .. } => {
+            let parsed = parse_consistency_level(*level);
+            let queued = if let Some(inv) = &runtime.inventory {
+                inv.request_consistency_check(crate::inventory::consistency::ConsistencyOptions {
+                    level: parsed,
+                    ..Default::default()
+                });
+                true
+            } else {
+                false
+            };
+            Ok(serde_json::json!({
+                "status": "rescan_requested",
+                "level": level,
+                "queued": queued,
+            })
+            .to_string())
+        }
+        Request::CacheFlush { hash, catalog, .. } => {
+            let report = if let Some(hook) = &runtime.on_cache_flush {
+                hook(*hash, *catalog)
+            } else {
+                flush_on_disk_caches(data_dir, *hash, *catalog)
+            };
+            Ok(serde_json::json!({
+                "status": "flushed",
+                "hash": hash,
+                "catalog": catalog,
+                "hash_flushed": report.hash_flushed,
+                "catalog_flushed": report.catalog_flushed,
+                "cleared_items": report.cleared_items,
+            })
+            .to_string())
+        }
         Request::DiagCollect {
             etl,
             duration_secs,
             include_policy,
             redact_pii,
             ..
-        } => Ok(serde_json::json!({
-            "status": "collected",
-            "etl": etl,
-            "duration_secs": duration_secs,
-            "include_policy": include_policy,
-            "redact_pii": redact_pii,
-        })
-        .to_string()),
-        Request::ServiceRestart { .. } => Ok(serde_json::json!({
-            "status": "restart_requested",
-        })
-        .to_string()),
-        Request::GroupsRefresh { .. } => Ok(serde_json::json!({
-            "status": "refresh_requested",
-        })
-        .to_string()),
+        } => {
+            let Some(dir) = data_dir else {
+                return Ok(serde_json::json!({
+                    "status": "collected",
+                    "etl": etl,
+                    "duration_secs": duration_secs,
+                    "include_policy": include_policy,
+                    "redact_pii": redact_pii,
+                })
+                .to_string());
+            };
+            let clock = crate::platform::SystemClock;
+            let now = crate::policy_cache::clamp_now(&clock);
+            let loaded = runtime.config.clone().unwrap_or_default();
+            let log_dir = crate::config::log_dir().ok().flatten();
+            let inputs = crate::admin::BundleInputs {
+                loaded: &loaded,
+                data_dir: Some(dir.to_path_buf()),
+                log_dir,
+                log_files: loaded.config.log_files.files,
+            };
+            let collector = crate::admin::bundle_collect::LocalPlatformCollector {
+                data_dir: Some(dir.to_path_buf()),
+                policy_cache: runtime.policy_cache.clone(),
+            };
+            let diag_dir = dir.join("diagnostics");
+            let _ = std::fs::create_dir_all(&diag_dir);
+            let stamp = now.unix_micros().max(0);
+            let recipient_pk = resolve_support_public_key(
+                std::env::var_os("PALISADE_SUPPORT_PUBLIC_KEY"),
+                loaded.config.support_bundle.as_ref(),
+            )?;
+            if let Some(pk) = recipient_pk {
+                let mut opts =
+                    crate::admin::bundle_collect::EncryptedBundleOptions::for_public_key(pk);
+                opts.include_policy = *include_policy;
+                opts.redact_pii = *redact_pii;
+                opts.include_etl = *etl;
+                opts.etl_duration_secs = (*duration_secs).clamp(1, 600);
+                let bundle = crate::admin::bundle_collect::collect_encrypted_bundle(
+                    &inputs,
+                    &collector,
+                    &opts,
+                    &clock,
+                    |k| std::env::var(k).ok(),
+                )
+                .map_err(|_| Outcome::Unavailable)?;
+                let out_path = diag_dir.join(format!("support-{stamp}.plsb"));
+                std::fs::write(&out_path, &bundle.bytes).map_err(|_| Outcome::Unavailable)?;
+                return Ok(serde_json::json!({
+                    "status": "collected",
+                    "encrypted": true,
+                    "path": out_path.display().to_string(),
+                    "bytes": bundle.bytes.len(),
+                    "sha256": bundle.sha256.to_string(),
+                    "files": bundle.files,
+                    "skipped": bundle.skipped,
+                    "etl": etl,
+                    "duration_secs": duration_secs,
+                    "include_policy": include_policy,
+                    "redact_pii": redact_pii,
+                })
+                .to_string());
+            }
+            let out_dir = diag_dir.join(format!("support-{stamp}"));
+            let mut report =
+                crate::admin::support_bundle_with_options(&out_dir, &inputs, *redact_pii, |k| {
+                    std::env::var(k).ok()
+                })
+                .map_err(|_| Outcome::Unavailable)?;
+            let mut etl_collected = false;
+            if *etl {
+                let dur = (*duration_secs).clamp(1, 600);
+                match crate::admin::bundle_collect::PlatformCollector::capture_etl(&collector, dur)
+                {
+                    Ok(Some(bytes)) if !bytes.is_empty() => {
+                        if std::fs::write(out_dir.join("trace.etl"), &bytes).is_ok() {
+                            report.files.push("trace.etl".to_owned());
+                            etl_collected = true;
+                        } else {
+                            report
+                                .skipped
+                                .push("trace.etl: failed writing capture".to_owned());
+                        }
+                    }
+                    Ok(_) => report
+                        .skipped
+                        .push("trace.etl: ETL capture unavailable".to_owned()),
+                    Err(e) => report.skipped.push(format!("trace.etl: {e}")),
+                }
+            }
+            Ok(serde_json::json!({
+                "status": "collected",
+                "encrypted": false,
+                "path": out_dir.display().to_string(),
+                "files": report.files,
+                "skipped": report.skipped,
+                "etl": etl_collected,
+                "duration_secs": if etl_collected { *duration_secs } else { 0 },
+                "include_policy": include_policy,
+                "redact_pii": redact_pii,
+            })
+            .to_string())
+        }
+        Request::ServiceRestart { .. } => {
+            let accepted = runtime
+                .on_service_restart
+                .as_ref()
+                .is_some_and(|hook| hook());
+            if !accepted {
+                return Err(Outcome::Unavailable);
+            }
+            Ok(serde_json::json!({
+                "status": "restart_requested",
+                "accepted": true,
+            })
+            .to_string())
+        }
+        Request::GroupsRefresh { .. } => {
+            let cleared_entries = if let Some(hook) = &runtime.on_groups_refresh {
+                hook().map_err(|_| Outcome::Unavailable)?
+            } else {
+                #[cfg(test)]
+                {
+                    let Some(cache) = &runtime.group_cache else {
+                        return Err(Outcome::Unavailable);
+                    };
+                    cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear()
+                }
+                #[cfg(not(test))]
+                {
+                    return Err(Outcome::Unavailable);
+                }
+            };
+            Ok(serde_json::json!({
+                "status": "refresh_requested",
+                "cleared_entries": cleared_entries,
+            })
+            .to_string())
+        }
         _ => Err(Outcome::InvalidRequest),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn encode_processes_payload(
+    tree: bool,
+    processes: &[crate::telemetry::tree::ProcessSnapshot],
+) -> String {
+    // Keep snapshots strictly within the IPC payload JSON limit (#67).
+    let total = processes.len();
+    let full = serde_json::json!({
+        "tree": tree,
+        "count": total,
+        "processes": processes,
+    })
+    .to_string();
+    if full.len() <= palisade_proto::local::MAX_PAYLOAD_JSON_BYTES {
+        return full;
+    }
+    // Reserve headroom for the wrapper fields (`tree`, `count`, `total_count`, `truncated`).
+    let wrapper_overhead = 128;
+    let budget = palisade_proto::local::MAX_PAYLOAD_JSON_BYTES.saturating_sub(wrapper_overhead);
+    let mut kept: Vec<&crate::telemetry::tree::ProcessSnapshot> = Vec::new();
+    let mut used = 2usize; // `[]`
+    for proc in processes {
+        let Ok(encoded) = serde_json::to_string(proc) else {
+            continue;
+        };
+        let extra = encoded.len() + usize::from(!kept.is_empty());
+        if used.saturating_add(extra) > budget {
+            break;
+        }
+        used = used.saturating_add(extra);
+        kept.push(proc);
+    }
+    serde_json::json!({
+        "tree": tree,
+        "count": kept.len(),
+        "total_count": total,
+        "truncated": true,
+        "processes": kept,
+    })
+    .to_string()
+}
+
+#[cfg(any(windows, test))]
+fn resolve_support_public_key(
+    env_value: Option<std::ffi::OsString>,
+    configured: Option<&crate::config::SupportBundleRecipient>,
+) -> Result<Option<palisade_proto::support_bundle::SupportPublicKey>, Outcome> {
+    match env_value {
+        Some(raw_os) => {
+            let raw = raw_os.into_string().map_err(|_| Outcome::InvalidRequest)?;
+            if raw.trim().is_empty() {
+                return Err(Outcome::InvalidRequest);
+            }
+            let pk = palisade_proto::support_bundle::SupportPublicKey::parse_text(&raw)
+                .map_err(|_| Outcome::InvalidRequest)?;
+            Ok(Some(pk))
+        }
+        None => Ok(configured.map(|pin| pin.public_key)),
     }
 }
 
@@ -710,5 +1158,522 @@ pub(crate) mod tests {
             frame_error_reply(&FrameError::Malformed),
             empty(Outcome::InvalidRequest)
         );
+    }
+
+    #[test]
+    fn live_admin_runtime_wires_all_ipc_verbs_and_audit_emission() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use palisade_core::platform::{ProcessKey, UtcTime};
+
+        use crate::admin::bundle_collect::{LocalPlatformCollector, PlatformCollector};
+        use crate::comms::subsystem::CommsStatusSnapshot;
+        use crate::inventory::entry::{Discovery, EntryKey, EntryState, IdentitySummary, InvEntry};
+        use crate::inventory::files::InventoryFiles;
+        use crate::inventory::store::{InventoryStore, MemoryStore};
+        use crate::inventory::subsystem::{InventorySubsystem, NoVolumes};
+        use crate::pipeline::intake;
+        use crate::policy_cache::group_cache::GroupCache;
+        use crate::policy_cache::{BoundedSink, PolicyCache};
+        use crate::telemetry::tree::{ProcInfo, ProcessTree};
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "palisade-ipc-runtime-test-{}-{}",
+            std::process::id(),
+            palisade_core::platform::Clock::now_utc(&crate::platform::SystemClock).0,
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = TempDir(dir);
+        // Seed on-disk hash + catalog cache files to verify CacheFlush.
+        std::fs::write(tmp.0.join("hash-cache.sqlite3"), b"cache").unwrap();
+        std::fs::write(tmp.0.join("catalog-cache.json"), b"{}").unwrap();
+
+        // Seed live inventory store with one entry.
+        let mut mem = MemoryStore::default();
+        let key = EntryKey {
+            volume_serial: 1,
+            file_id: [7u8; 16],
+        };
+        let mut entry = InvEntry::new(
+            key,
+            r"C:\Program Files\Example\Tool\widget.exe".to_owned(),
+            UtcTime(1_000_000),
+            Discovery::InitialScan,
+        );
+        entry.state = EntryState::Present;
+        entry.stale = false;
+        entry.identity = Some(IdentitySummary {
+            size: Some(4096),
+            sha256: Some("a".repeat(64)),
+            signer: Some("Example Vendor".to_owned()),
+            product: Some("Widget Suite".to_owned()),
+            ..IdentitySummary::default()
+        });
+        mem.put(entry).unwrap();
+        let inv_files = InventoryFiles::new(Arc::new(Mutex::new(mem)));
+
+        // Seed live ProcessTree with parent + child.
+        let mut tree = ProcessTree::new(64, Duration::from_secs(60));
+        let parent_key = ProcessKey {
+            pid: 100,
+            created: UtcTime(100),
+        };
+        let child_key = ProcessKey {
+            pid: 200,
+            created: UtcTime(200),
+        };
+        tree.insert(ProcInfo::new(
+            parent_key,
+            4,
+            r"C:\Program Files\Example\parent.exe".to_owned(),
+        ));
+        let mut child = ProcInfo::new(
+            child_key,
+            100,
+            r"C:\Program Files\Example\child.exe".to_owned(),
+        );
+        child.parent = tree.find_parent(100, None, UtcTime(200));
+        tree.insert(child);
+        let tree = Arc::new(Mutex::new(tree));
+
+        // Seed live GroupCache with one user entry.
+        let mut gcache = GroupCache::default();
+        gcache.put("S-1-5-21-100", vec!["S-1-5-32-544".to_owned()], 100);
+        let gcache = Arc::new(Mutex::new(gcache));
+
+        let cache = Arc::new(PolicyCache::unenrolled(
+            Default::default(),
+            Arc::new(BoundedSink::default()),
+        ));
+        let inv_sub = Arc::new(InventorySubsystem::new(
+            Default::default(),
+            Arc::new(NoVolumes),
+        ));
+        let nudge = Arc::new(tokio::sync::Notify::new());
+        let restart_called = Arc::new(AtomicBool::new(false));
+        let restart_flag = Arc::clone(&restart_called);
+        let (intake_tx, outlet_rx) = intake::channel(16, 16);
+
+        let runtime = AdminRuntime {
+            data_dir: Some(tmp.0.clone()),
+            policy_cache: Some(Arc::clone(&cache)),
+            inventory: Some(Arc::clone(&inv_sub)),
+            inventory_files: Some(inv_files),
+            nudge: Some(Arc::clone(&nudge)),
+            comms_status: Some(Arc::new(|| CommsStatusSnapshot {
+                endpoint: Some("https://palisade.example:8443".to_owned()),
+                push_connected: true,
+                healthy: true,
+                detail: None,
+                last_success: None,
+                failures: 0,
+            })),
+            processes: Some(Arc::new(move |with_tree| {
+                Some(tree.lock().unwrap().snapshot(with_tree, 32))
+            })),
+            on_groups_refresh: None,
+            group_cache: Some(Arc::clone(&gcache)),
+            intake: Some(intake_tx),
+            config: Some(crate::config::LoadedConfig::default()),
+            on_cache_flush: None,
+            on_service_restart: Some(Arc::new(move || {
+                restart_flag.store(true, Ordering::SeqCst);
+                true
+            })),
+        };
+
+        // InventoryFind matches by filename & SHA-256 prefix.
+        let found: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(
+                &Request::InventoryFind {
+                    query: "widget.exe".into(),
+                },
+                &runtime,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(found["count"], 1);
+        assert_eq!(found["matches"][0]["publisher"], "Example Vendor");
+
+        // Processes with tree=true returns child with parent ancestry.
+        let procs: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(&Request::Processes { tree: true }, &runtime)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(procs["count"], 2);
+        assert!(
+            procs["processes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["pid"] == 200 && !p["ancestry"].as_array().unwrap().is_empty())
+        );
+
+        // CommsStatus returns live endpoint & push_connected=true.
+        let comms: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(&Request::CommsStatus, &runtime).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(comms["endpoint"], "https://palisade.example:8443");
+        assert_eq!(comms["push_connected"], true);
+
+        // UpdateStatus returns idle when no journal exists.
+        let upd: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(&Request::UpdateStatus, &runtime).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(upd["state"], "idle");
+
+        // RulesCounters reads snapshot without failing.
+        let counters: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(&Request::RulesCounters, &runtime).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(counters["policy_version"], 0);
+
+        // CheckIn wakes nudge.
+        let checkin: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(
+                &Request::CheckIn {
+                    rapid: true,
+                    auth_code: "ok".into(),
+                },
+                &runtime,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(checkin["notified"], true);
+
+        // InventoryRescan queues consistency check.
+        let rescan: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(
+                &Request::InventoryRescan {
+                    level: 3,
+                    auth_code: "ok".into(),
+                },
+                &runtime,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rescan["queued"], true);
+
+        // CacheFlush deletes both seeded cache files.
+        let flush: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(
+                &Request::CacheFlush {
+                    hash: true,
+                    catalog: true,
+                    auth_code: "ok".into(),
+                },
+                &runtime,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(flush["cleared_items"], 2);
+        assert!(!tmp.0.join("hash-cache.sqlite3").exists());
+        assert!(!tmp.0.join("catalog-cache.json").exists());
+
+        // DiagCollect writes a real redacted support bundle.
+        let diag: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(
+                &Request::DiagCollect {
+                    etl: false,
+                    duration_secs: 30,
+                    include_policy: false,
+                    redact_pii: true,
+                    auth_code: "ok".into(),
+                },
+                &runtime,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(diag["status"], "collected");
+        assert!(std::path::Path::new(diag["path"].as_str().unwrap()).exists());
+
+        // ServiceRestart triggers callback.
+        let restart: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(
+                &Request::ServiceRestart {
+                    auth_code: "ok".into(),
+                },
+                &runtime,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restart["accepted"], true);
+        assert!(restart_called.load(Ordering::SeqCst));
+
+        // GroupsRefresh clears cached entries.
+        let groups: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(
+                &Request::GroupsRefresh {
+                    auth_code: "ok".into(),
+                },
+                &runtime,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(groups["cleared_entries"], 1);
+        assert!(gcache.lock().unwrap().is_empty());
+
+        // PolicyRollback on unenrolled cache returns Unavailable.
+        assert_eq!(
+            handle_admin_action_with_runtime(
+                &Request::PolicyRollback {
+                    auth_code: "ok".into(),
+                },
+                &runtime,
+            ),
+            Err(Outcome::Unavailable)
+        );
+
+        // record_audit emits canonical EventType::AdminAction events into Intake.
+        runtime.record_audit(AdminAuditRecord {
+            verb: "cache_flush",
+            tier: AccessTier::Admin,
+            mutating: true,
+            outcome: Outcome::Ok,
+        });
+        let ev = outlet_rx.recv(Duration::from_millis(50)).unwrap();
+        assert_eq!(
+            ev.event_type,
+            palisade_proto::events::EventType::AdminAction
+        );
+        assert_eq!(ev.outcome, palisade_proto::events::Outcome::Allowed);
+        assert_eq!(
+            ev.admin
+                .as_ref()
+                .and_then(|a| a.object_id.as_ref().map(|n| n.as_str())),
+            Some("cache_flush")
+        );
+
+        // LocalPlatformCollector reports policy section & perf counters cleanly.
+        let collector = LocalPlatformCollector {
+            data_dir: Some(tmp.0.clone()),
+            policy_cache: None,
+        };
+        let pol = collector.policy_section(true).unwrap();
+        assert!(pol.rules_included);
+        let _perf = collector.perf_counters().unwrap();
+        let _sys = collector.system_info().unwrap();
+
+        // Missing hooks report Unavailable instead of faking empty/success results.
+        let bare = AdminRuntime::with_data_dir(Some(&tmp.0));
+        assert_eq!(
+            handle_admin_action_with_runtime(&Request::Processes { tree: false }, &bare),
+            Err(Outcome::Unavailable)
+        );
+        assert_eq!(
+            handle_admin_action_with_runtime(
+                &Request::ServiceRestart {
+                    auth_code: "ok".into(),
+                },
+                &bare,
+            ),
+            Err(Outcome::Unavailable)
+        );
+        assert_eq!(
+            handle_admin_action_with_runtime(
+                &Request::GroupsRefresh {
+                    auth_code: "ok".into(),
+                },
+                &bare,
+            ),
+            Err(Outcome::Unavailable)
+        );
+
+        // Full priority intake queue falls back durably to admin-audit-fallback.jsonl.
+        let (full_tx, _full_rx) = intake::channel(1, 1);
+        let fallback_rt = AdminRuntime {
+            data_dir: Some(tmp.0.clone()),
+            intake: Some(full_tx),
+            ..AdminRuntime::default()
+        };
+        fallback_rt.record_audit(AdminAuditRecord {
+            verb: "cache_flush",
+            tier: AccessTier::Admin,
+            mutating: true,
+            outcome: Outcome::Ok,
+        });
+        fallback_rt.record_audit(AdminAuditRecord {
+            verb: "service_restart",
+            tier: AccessTier::Admin,
+            mutating: true,
+            outcome: Outcome::Ok,
+        });
+        let fallback_text = std::fs::read_to_string(tmp.0.join(ADMIN_AUDIT_FALLBACK_FILE)).unwrap();
+        assert!(fallback_text.contains("\"service_restart\""));
+
+        // Pinned support recipient in LoadedConfig encrypts local DiagCollect output.
+        let sk = palisade_proto::support_bundle::SupportSecretKey::generate().unwrap();
+        let mut cfg = crate::config::LoadedConfig::default();
+        cfg.config.support_bundle = Some(crate::config::SupportBundleRecipient {
+            tenant: palisade_proto::events::TenantId(
+                "01950000-0000-7000-8000-000000000001".parse().unwrap(),
+            ),
+            public_key: sk.public_key(),
+        });
+        let encrypted_rt = AdminRuntime {
+            data_dir: Some(tmp.0.clone()),
+            config: Some(cfg),
+            ..AdminRuntime::default()
+        };
+        let enc_diag: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(
+                &Request::DiagCollect {
+                    etl: false,
+                    duration_secs: 30,
+                    include_policy: false,
+                    redact_pii: true,
+                    auth_code: "ok".into(),
+                },
+                &encrypted_rt,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(enc_diag["encrypted"], true);
+        assert!(enc_diag["path"].as_str().unwrap().ends_with(".plsb"));
+
+        // Support recipient resolution distinguishes unset from empty/whitespace/malformed/non-UTF-8.
+        assert_eq!(resolve_support_public_key(None, None), Ok(None));
+        assert_eq!(
+            resolve_support_public_key(Some(std::ffi::OsString::from("")), None),
+            Err(Outcome::InvalidRequest)
+        );
+        assert_eq!(
+            resolve_support_public_key(Some(std::ffi::OsString::from("   \t\n")), None),
+            Err(Outcome::InvalidRequest)
+        );
+        assert_eq!(
+            resolve_support_public_key(Some(std::ffi::OsString::from("not-a-valid-key")), None),
+            Err(Outcome::InvalidRequest)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            assert_eq!(
+                resolve_support_public_key(Some(bad), None),
+                Err(Outcome::InvalidRequest)
+            );
+        }
+
+        // Directory-mode DiagCollect honours redact_pii on usernames & SIDs in both logs and health.json.
+        let health_snap = crate::health::Snapshot {
+            written_at: palisade_proto::events::Timestamp::from_unix_micros(1_700_000_000_000_000)
+                .unwrap(),
+            agent_version: "0.1.0".to_owned(),
+            detail: palisade_proto::comms::health::HealthDetail {
+                native_policies: None,
+                state: palisade_proto::comms::health::AgentStatus::Degraded,
+                protection: palisade_proto::comms::health::ProtectionStatus::AuditOnly,
+                degraded_reasons: palisade_proto::events::BoundedVec::default(),
+                subsystems: palisade_proto::events::BoundedVec::new(vec![
+                    palisade_proto::comms::health::SubsystemHealth {
+                        name: palisade_proto::comms::health::clip("monitor").unwrap(),
+                        status: palisade_proto::comms::health::CheckStatus::Warn,
+                        message: palisade_proto::comms::health::clip(
+                            r"path C:\Users\alice\app.exe",
+                        ),
+                        restarts: 0,
+                    },
+                ])
+                .unwrap(),
+                selftest: None,
+            },
+        };
+        crate::health::write_snapshot(&tmp.0, &health_snap).unwrap();
+
+        let log_dir = tmp.0.join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log_path = crate::logfile::RotatingFile::path(&log_dir, 0);
+        let log_name = log_path.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::write(
+            &log_path,
+            "user C:\\Users\\alice\\app.exe norm c:/users/alice.smith/tool.exe sid S-1-5-21-100-200-300-1001",
+        )
+        .unwrap();
+        let pii_out = tmp.0.join("pii-dir-bundle");
+        let pii_inputs = crate::admin::BundleInputs {
+            loaded: &crate::config::LoadedConfig::default(),
+            data_dir: Some(tmp.0.clone()),
+            log_dir: Some(log_dir),
+            log_files: 1,
+        };
+        crate::admin::support_bundle_with_options(&pii_out, &pii_inputs, true, |_| None).unwrap();
+        let scrubbed_log = std::fs::read_to_string(pii_out.join("logs").join(log_name)).unwrap();
+        assert!(!scrubbed_log.contains("alice"));
+        assert!(!scrubbed_log.contains("alice.smith"));
+        assert!(!scrubbed_log.contains("S-1-5-21-100-200-300-1001"));
+        let scrubbed_health = std::fs::read_to_string(pii_out.join("health.json")).unwrap();
+        assert!(
+            !scrubbed_health.contains("alice"),
+            "health.json leaked Windows profile username: {scrubbed_health}"
+        );
+
+        // Directory-mode DiagCollect with etl=true reports etl=false and records trace.etl in skipped.
+        let dir_etl: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(
+                &Request::DiagCollect {
+                    etl: true,
+                    duration_secs: 30,
+                    include_policy: false,
+                    redact_pii: true,
+                    auth_code: "ok".into(),
+                },
+                &bare,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dir_etl["encrypted"], false);
+        assert_eq!(dir_etl["etl"], false);
+        assert!(
+            dir_etl["skipped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").contains("trace.etl"))
+        );
+
+        // Large process snapshots are bounded to MAX_PAYLOAD_JSON_BYTES with explicit truncation metadata.
+        let big_procs: Vec<crate::telemetry::tree::ProcessSnapshot> = (0..512u32)
+            .map(|i| crate::telemetry::tree::ProcessSnapshot {
+                process_key: format!("{}:1000", 1000 + i),
+                pid: 1000 + i,
+                parent_pid: 4,
+                image_path: format!(
+                    r"C:\Program Files\Contoso\Subdirectory\Component{i:04}\service-worker-{i:04}.exe"
+                ),
+                command_line: Some(format!("service-worker.exe --instance {i} --config path")),
+                ancestry: vec!["4:1".to_owned(), "100:2".to_owned(), "200:3".to_owned()],
+                alive: true,
+            })
+            .collect();
+        let encoded = encode_processes_payload(true, &big_procs);
+        assert!(encoded.len() <= palisade_proto::local::MAX_PAYLOAD_JSON_BYTES);
+        let wire = Reply::json_ok(encoded.clone()).payload().unwrap();
+        let reply = Reply::from_payload(&wire, &Request::Processes { tree: true }).unwrap();
+        assert_eq!(reply.outcome, Outcome::Ok as i32);
+        let parsed: serde_json::Value = serde_json::from_str(&reply.payload_json).unwrap();
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["total_count"], 512);
+        assert!(parsed["count"].as_u64().unwrap() < 512);
     }
 }

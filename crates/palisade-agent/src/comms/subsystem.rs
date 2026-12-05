@@ -55,6 +55,27 @@ pub type DeviceIdentityHook = Arc<
         + Sync,
 >;
 
+/// Point-in-time server communications status exposed to `palctl comms status`
+/// and the health subsystem (#67).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CommsStatusSnapshot {
+    /// Active server endpoint URL, if configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Whether the push stream is currently connected.
+    pub push_connected: bool,
+    /// Whether the last observed check-in/connection state is healthy.
+    pub healthy: bool,
+    /// Human-readable status detail when degraded or unhealthy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Timestamp of the last successful server contact, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_success: Option<Timestamp>,
+    /// Consecutive or recent communication failures observed since startup.
+    pub failures: u64,
+}
+
 /// The comms subsystem.
 pub struct CommsSubsystem {
     #[cfg(windows)]
@@ -87,6 +108,7 @@ pub struct CommsSubsystem {
     command_handler: Option<CommandHandler>,
     on_device_identity: Option<DeviceIdentityHook>,
     health: Mutex<Health>,
+    status: Arc<Mutex<CommsStatusSnapshot>>,
 }
 
 impl std::fmt::Debug for CommsSubsystem {
@@ -110,6 +132,11 @@ impl CommsSubsystem {
         clock: Arc<dyn Clock + Send + Sync>,
         hostname: String,
     ) -> Self {
+        let initial_endpoint = config
+            .enrol
+            .as_ref()
+            .map(|e| e.server.to_string())
+            .or_else(|| config.bootstrap.as_ref().map(|(e, _)| e.to_string()));
         Self {
             #[cfg(windows)]
             native: None,
@@ -137,7 +164,30 @@ impl CommsSubsystem {
             command_handler: None,
             on_device_identity: None,
             health: Mutex::new(Health::Degraded("not checked in yet".into())),
+            status: Arc::new(Mutex::new(CommsStatusSnapshot {
+                endpoint: initial_endpoint,
+                push_connected: false,
+                healthy: false,
+                detail: Some("not checked in yet".to_owned()),
+                last_success: None,
+                failures: 0,
+            })),
         }
+    }
+
+    /// Current communications status snapshot for `palctl comms status` (#67).
+    #[must_use]
+    pub fn status_snapshot(&self) -> CommsStatusSnapshot {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Shared handle to the live communications status snapshot (#67).
+    #[must_use]
+    pub fn status_handle(&self) -> Arc<Mutex<CommsStatusSnapshot>> {
+        Arc::clone(&self.status)
     }
 
     /// The subsystem with this platform's protector (machine-scope DPAPI on
@@ -366,6 +416,23 @@ impl CommsSubsystem {
     }
 
     fn set_health(&self, health: Health) {
+        {
+            let mut st = self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &health {
+                Health::Healthy => {
+                    st.healthy = true;
+                    st.detail = None;
+                }
+                Health::Degraded(msg) | Health::Unhealthy(msg) => {
+                    st.healthy = false;
+                    st.detail = Some(msg.clone());
+                    st.failures = st.failures.saturating_add(1);
+                }
+            }
+        }
         *self
             .health
             .lock()
@@ -502,13 +569,21 @@ impl CommsSubsystem {
             }
             let data_dir = Some(self.config.data_dir.clone());
             let log_dir = crate::config::log_dir().ok().flatten();
+            let live_cache = self
+                .cache
+                .clone()
+                .or_else(|| self.enrolling_cache.clone())
+                .or_else(|| self.reported.clone());
             let collector = Arc::new(
                 crate::admin::bundle_collect::AgentDiagnosticsCollector::new(
                     self.diagnostics_config.clone(),
                     identity.tenant,
                     data_dir.clone(),
                     log_dir,
-                    Arc::new(crate::admin::bundle_collect::LocalPlatformCollector { data_dir }),
+                    Arc::new(crate::admin::bundle_collect::LocalPlatformCollector {
+                        data_dir,
+                        policy_cache: live_cache,
+                    }),
                     Arc::clone(&self.clock),
                     |k| std::env::var(k).ok(),
                 ),
@@ -609,6 +684,34 @@ impl Subsystem for CommsSubsystem {
                 }
             };
             check_in.health = Some(health);
+            {
+                let mut st = self
+                    .status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.endpoint = Some(check_in.client.active_endpoint());
+            }
+            let push_status = Arc::clone(&self.status);
+            check_in.on_push_state = Some(Arc::new(move |connected| {
+                push_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push_connected = connected;
+            }));
+            let endpoint_status = Arc::clone(&self.status);
+            check_in.on_endpoint_change = Some(Arc::new(move |endpoint| {
+                endpoint_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .endpoint = Some(endpoint);
+            }));
+            let success_status = Arc::clone(&self.status);
+            check_in.on_round_success = Some(Arc::new(move |ts| {
+                success_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .last_success = Some(ts);
+            }));
             let offline_sub = Arc::clone(&self);
             check_in.on_offline_change = Some(Box::new(move |elapsed| match elapsed {
                 Some(duration) => offline_sub.set_health(Health::Degraded(format!(
@@ -628,6 +731,10 @@ impl Subsystem for CommsSubsystem {
                 self.nudge.clone(),
             )
             .await;
+            self.status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push_connected = false;
             if last == Round::Rejected {
                 if let Some(uploader) = &self.event_uploader {
                     uploader.detach();

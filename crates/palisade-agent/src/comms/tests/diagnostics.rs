@@ -104,7 +104,7 @@ async fn authenticated_checkin_delivers_only_tenant_encrypted_diagnostics() {
                 identity.tenant,
                 None,
                 Some(log_dir.clone()),
-                Arc::new(LocalPlatformCollector { data_dir: None }),
+                Arc::new(LocalPlatformCollector::default()),
                 Arc::new(crate::platform::SystemClock),
                 |k| (k == "PALISADE_REGCODE").then(|| "DIAG_REGCODE_CANARY".to_owned()),
             )));

@@ -31,6 +31,81 @@ use crate::platform::{StdFileSystem, SystemClock};
 /// Entries read per page while discovering.
 const PAGE: usize = 1_000;
 
+/// One inventory entry matched by `palctl inventory find` (#67).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct InventoryMatch {
+    /// Full file path.
+    pub path: String,
+    /// Content SHA-256 hex, if hashed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Present / deleted / unreadable / deferred.
+    pub state: &'static str,
+    /// Observed file size in bytes.
+    pub size: u64,
+    /// Signing publisher, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    /// Product name metadata, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product_name: Option<String>,
+}
+
+pub(crate) fn entry_state_str(state: EntryState) -> &'static str {
+    match state {
+        EntryState::Present => "present",
+        EntryState::Deleted => "deleted",
+        EntryState::Unreadable => "unreadable",
+        EntryState::Deferred => "deferred",
+    }
+}
+
+pub(crate) fn entry_matches_query(entry: &InvEntry, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let lower = needle.to_ascii_lowercase();
+    if entry.path.to_ascii_lowercase().contains(&lower) {
+        return true;
+    }
+    if let Some(id) = entry.current_identity() {
+        if id
+            .sha256
+            .as_deref()
+            .is_some_and(|h| h.to_ascii_lowercase().starts_with(&lower))
+        {
+            return true;
+        }
+        if id
+            .signer
+            .as_deref()
+            .is_some_and(|p| p.to_ascii_lowercase().contains(&lower))
+        {
+            return true;
+        }
+        if id
+            .product
+            .as_deref()
+            .is_some_and(|p| p.to_ascii_lowercase().contains(&lower))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn entry_to_match(entry: &InvEntry) -> InventoryMatch {
+    let id = entry.current_identity();
+    InventoryMatch {
+        path: entry.path.clone(),
+        sha256: id.and_then(|i| i.sha256.clone()),
+        state: entry_state_str(entry.state),
+        size: id.and_then(|i| i.size).unwrap_or(0),
+        publisher: id.and_then(|i| i.signer.clone()),
+        product_name: id.and_then(|i| i.product.clone()),
+    }
+}
+
 /// [`FileAccess`] over the inventory store.
 #[derive(Clone)]
 pub struct InventoryFiles {
@@ -151,6 +226,34 @@ impl InventoryFiles {
                             unchanged,
                         },
                     );
+                }
+            }
+            after = Some(last);
+        }
+    }
+
+    /// Searches the live inventory store by path, file name, SHA-256 prefix,
+    /// publisher, or product name (case-insensitive, bounded by `limit`, #67).
+    #[must_use]
+    pub fn search(&self, query: &str, limit: usize) -> Vec<InventoryMatch> {
+        let cap = limit.clamp(1, 500);
+        let needle = query.trim();
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let Ok(page) = store.entries_after(after.as_ref(), PAGE) else {
+                return out;
+            };
+            let Some(last) = page.last().map(|e| e.key) else {
+                return out;
+            };
+            for e in page {
+                if entry_matches_query(&e, needle) {
+                    out.push(entry_to_match(&e));
+                    if out.len() >= cap {
+                        return out;
+                    }
                 }
             }
             after = Some(last);

@@ -171,6 +171,52 @@ pub(crate) fn stats_at(path: &Path) -> std::io::Result<InventoryStats> {
     .map_err(sqlite_error)
 }
 
+/// Searches the committed SQLite inventory database read-only for entries
+/// matching `query` by path, file name, SHA-256 prefix, publisher, or product
+/// name (`palctl inventory find`, #67).
+#[cfg(any(windows, test))]
+pub(crate) fn search_at(
+    path: &Path,
+    query: &str,
+    limit: usize,
+) -> std::io::Result<Vec<crate::inventory::files::InventoryMatch>> {
+    let cap = limit.clamp(1, 500);
+    let needle = query.trim();
+    let sqlite_error = |_| std::io::Error::other("cannot read inventory database");
+    let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(sqlite_error)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF")
+        .map_err(sqlite_error)?;
+    let tx = db.transaction().map_err(sqlite_error)?;
+    let app: u32 = tx
+        .query_row("PRAGMA application_id", [], |r| r.get(0))
+        .map_err(sqlite_error)?;
+    let version: u32 = tx
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(sqlite_error)?;
+    if app != APPLICATION_ID || !matches!(version, 1 | SCHEMA_VERSION) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsupported inventory database",
+        ));
+    }
+    let mut stmt = tx
+        .prepare("SELECT * FROM inventory ORDER BY volume, file_id")
+        .map_err(sqlite_error)?;
+    let rows = stmt.query_map([], entry).map_err(sqlite_error)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let inv = row.map_err(sqlite_error)?;
+        if crate::inventory::files::entry_matches_query(&inv, needle) {
+            out.push(crate::inventory::files::entry_to_match(&inv));
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn err(e: impl std::fmt::Display) -> StoreError {
     StoreError(format!("inventory database: {e}"))
 }

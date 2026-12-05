@@ -433,6 +433,7 @@ pub struct Client {
     event_interval_s: Arc<AtomicU32>,
     budget: Arc<UploadBudget>,
     routes: Arc<Mutex<Routes>>,
+    active_endpoint: Arc<Mutex<Option<String>>>,
     pub(super) origin: Option<palisade_proto::comms::ImageOrigin>,
     pub(super) event_owner: Option<crate::pipeline::core::EventOwner>,
 }
@@ -468,6 +469,7 @@ impl Client {
             event_interval_s: Arc::new(AtomicU32::new(30)),
             budget: Arc::default(),
             routes: Arc::default(),
+            active_endpoint: Arc::default(),
         }
     }
 
@@ -610,6 +612,17 @@ impl Client {
     #[must_use]
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
+    }
+
+    /// The endpoint most recently connected (falling back to the primary
+    /// configured endpoint when no alternate route has been chosen yet; #67).
+    #[must_use]
+    pub fn active_endpoint(&self) -> String {
+        self.active_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| self.endpoint.to_string())
     }
 
     /// Sends `method path` with `body` (JSON when given) and reads a
@@ -860,11 +873,14 @@ impl Client {
             .unwrap_or_else(|e| e.into_inner())
             .ordered();
         if routes.is_empty() {
-            return Ok((
-                self.endpoint.clone(),
-                self.connect_route(&self.endpoint, None, config.clone())
-                    .await?,
-            ));
+            let tls = self
+                .connect_route(&self.endpoint, None, config.clone())
+                .await?;
+            *self
+                .active_endpoint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(self.endpoint.to_string());
+            return Ok((self.endpoint.clone(), tls));
         }
         let mut error = TransportError::Timeout;
         for route in routes {
@@ -893,7 +909,13 @@ impl Client {
                 }
             }
             match attempt {
-                Ok(tls) => return Ok((route.server, tls)),
+                Ok(tls) => {
+                    *self
+                        .active_endpoint
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(route.server.to_string());
+                    return Ok((route.server, tls));
+                }
                 Err(TransportError::PinMismatch) => return Err(TransportError::PinMismatch),
                 Err(e) => error = e,
             }

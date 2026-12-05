@@ -169,10 +169,13 @@ pub trait PlatformCollector: Send + Sync {
 }
 
 /// Default portable [`PlatformCollector`] reading local on-disk agent state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LocalPlatformCollector {
     /// Agent data directory, if configured.
     pub data_dir: Option<PathBuf>,
+    /// Live in-memory policy cache, if available; preferred over reopening from disk
+    /// so in-memory rollbacks are reflected accurately (#67).
+    pub policy_cache: Option<std::sync::Arc<crate::policy_cache::PolicyCache>>,
 }
 
 impl PlatformCollector for LocalPlatformCollector {
@@ -181,12 +184,54 @@ impl PlatformCollector for LocalPlatformCollector {
     }
 
     fn system_info(&self) -> Result<SystemDiagnostics, String> {
+        let etw_sessions = crate::perf::coexistence::platform_etw_probe()
+            .snapshot()
+            .map(|snap| {
+                let mut sessions = vec![format!(
+                    "active_sessions={}/{}",
+                    snap.active_sessions, snap.max_sessions
+                )];
+                if snap.palisade_session_active {
+                    sessions.push("palisade-etw".to_owned());
+                }
+                if snap.kernel_logger_active {
+                    sessions.push("NT Kernel Logger".to_owned());
+                }
+                sessions
+            })
+            .unwrap_or_default();
+        #[cfg(windows)]
+        let (os_build, hotfixes) = {
+            use palisade_core::platform::{Hive, Registry, RegistryValue};
+            let reg = crate::platform::windows::WindowsRegistry;
+            let key = crate::profile::os_ids::CURRENT_VERSION;
+            let product = match reg.value(Hive::LocalMachine, key, "ProductName") {
+                Ok(Some(RegistryValue::String(s))) if !s.trim().is_empty() => s.trim().to_owned(),
+                _ => std::env::consts::OS.to_owned(),
+            };
+            let build = match reg.value(Hive::LocalMachine, key, "CurrentBuildNumber") {
+                Ok(Some(RegistryValue::String(s))) => s.trim().to_owned(),
+                _ => String::new(),
+            };
+            let ubr = match reg.value(Hive::LocalMachine, key, "UBR") {
+                Ok(Some(RegistryValue::Dword(v))) => format!(".{v}"),
+                _ => String::new(),
+            };
+            let os_str = if build.is_empty() {
+                product
+            } else {
+                format!("{product} (Build {build}{ubr})")
+            };
+            (os_str, Vec::new())
+        };
+        #[cfg(not(windows))]
+        let (os_build, hotfixes) = (std::env::consts::OS.to_owned(), Vec::new());
         Ok(SystemDiagnostics {
-            os_build: std::env::consts::OS.to_owned(),
+            os_build,
             arch: std::env::consts::ARCH.to_owned(),
-            hotfixes: Vec::new(),
+            hotfixes,
             security_products: Vec::new(),
-            etw_sessions: Vec::new(),
+            etw_sessions,
             filter_drivers: Vec::new(),
         })
     }
@@ -201,6 +246,12 @@ impl PlatformCollector for LocalPlatformCollector {
                     .map_err(|e| e.kind().to_string())?
                     .len();
                 stats.inventory_entries = stats_at(&db).map_err(|e| e.kind().to_string())?.entries;
+            }
+            let now = crate::policy_cache::clamp_now(&crate::platform::SystemClock);
+            if let Ok(traces) =
+                crate::policy_cache::trace_store::DecisionTraceStore::load_from_file(dir, now)
+            {
+                stats.decision_traces = u64::try_from(traces.len()).unwrap_or(u64::MAX);
             }
             let spool = dir.join("spool");
             if let Ok(entries) = std::fs::read_dir(&spool) {
@@ -217,14 +268,77 @@ impl PlatformCollector for LocalPlatformCollector {
     }
 
     fn perf_counters(&self) -> Result<PerfCounters, String> {
-        Ok(PerfCounters::default())
+        #[cfg(windows)]
+        {
+            let sample = crate::ffi::resource_sample(self.data_dir.as_deref());
+            Ok(PerfCounters {
+                cpu_avg_5m_tenths: 0,
+                rss_bytes: sample.memory_bytes.unwrap_or(0),
+                handle_count: 0,
+                disk_free_bytes: sample.free_disk_bytes.unwrap_or(0),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let mut counters = PerfCounters::default();
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                for line in status.lines() {
+                    if let Some(rest) = line.strip_prefix("VmRSS:")
+                        && let Some(kb) = rest
+                            .split_whitespace()
+                            .next()
+                            .and_then(|n| n.parse::<u64>().ok())
+                    {
+                        counters.rss_bytes = kb.saturating_mul(1024);
+                    }
+                }
+            }
+            if let Ok(fds) = std::fs::read_dir("/proc/self/fd") {
+                counters.handle_count = u64::try_from(fds.count()).unwrap_or(u64::MAX);
+            }
+            Ok(counters)
+        }
     }
 
     fn native_policies(&self) -> Result<Option<String>, String> {
-        Ok(None)
+        let Some(dir) = &self.data_dir else {
+            return Ok(None);
+        };
+        let Ok(Some(snapshot)) = crate::health::read_snapshot(dir) else {
+            return Ok(None);
+        };
+        let Some(native) = snapshot.detail.native_policies else {
+            return Ok(None);
+        };
+        serde_json::to_string_pretty(&native)
+            .map(Some)
+            .map_err(|e| e.to_string())
     }
 
     fn policy_section(&self, include_policy: bool) -> Result<PolicyBundleSection, String> {
+        let now = crate::policy_cache::clamp_now(&crate::platform::SystemClock);
+        let from_cache = |cache: &crate::policy_cache::PolicyCache| {
+            let status = cache.status(now);
+            let active = cache.current();
+            let rules = if include_policy {
+                serde_json::to_value(&active.policy().policy().document().rule_sets).ok()
+            } else {
+                None
+            };
+            PolicyBundleSection {
+                version: active.policy_version(),
+                bundle_sha256: active.bundle_sha256().map(|h| h.to_string()),
+                mode: format!("{:?}", status.mode).to_ascii_lowercase(),
+                rules_included: include_policy,
+                rules,
+            }
+        };
+        if let Some(live) = &self.policy_cache {
+            return Ok(from_cache(live));
+        }
+        if let Ok(cache) = crate::admin::open_local_policy_cache(self.data_dir.as_deref(), now) {
+            return Ok(from_cache(&cache));
+        }
         Ok(PolicyBundleSection {
             version: 0,
             bundle_sha256: None,
@@ -317,12 +431,12 @@ pub struct CollectedBundle {
 }
 
 /// Per-bundle deterministic PII pseudonymiser (usernames, SIDs, command lines).
-struct PiiPseudonymiser {
+pub(crate) struct PiiPseudonymiser {
     salt: [u8; 16],
 }
 
 impl PiiPseudonymiser {
-    fn new(now: Timestamp) -> Self {
+    pub(crate) fn new(now: Timestamp) -> Self {
         let mut h = Sha256::new();
         h.update(b"palisade-bundle-pii-v1\0");
         h.update(now.unix_micros().to_be_bytes());
@@ -374,14 +488,18 @@ impl PiiPseudonymiser {
 
     fn scrub_line(&self, line: &str) -> String {
         let mut s = line.to_owned();
-        // Pseudonymise Windows/Unix home directory usernames (`\Users\<name>\`, `/Users/<name>/`, `/home/<name>/`).
-        for prefix in [r"\Users\", "/Users/", "/home/"] {
+        // Pseudonymise Windows/Unix home directory usernames regardless of case or path
+        // separator (`\Users\<name>\`, `/users/<name>/`, `/Users/<name>/`, `/home/<name>/`).
+        for prefix in [r"\users\", "/users/", "/home/"] {
             let mut search_from = 0;
-            while let Some(rel) = s[search_from..].find(prefix) {
+            loop {
+                let lower = s.to_ascii_lowercase();
+                let Some(rel) = lower[search_from..].find(prefix) else {
+                    break;
+                };
                 let start = search_from + rel + prefix.len();
-                let sep = if prefix.starts_with('\\') { '\\' } else { '/' };
                 let end = s[start..]
-                    .find(|c: char| c == sep || c.is_whitespace() || matches!(c, '"' | '\'' | ','))
+                    .find(|c: char| matches!(c, '\\' | '/' | '"' | '\'' | ',') || c.is_whitespace())
                     .map_or(s.len(), |idx| start + idx);
                 if end > start {
                     let uname = &s[start..end];
@@ -415,11 +533,43 @@ impl PiiPseudonymiser {
     }
 }
 
-fn scrub_string(redactor: &Redactor, pii: Option<&PiiPseudonymiser>, text: &str) -> String {
+pub(crate) fn scrub_string(
+    redactor: &Redactor,
+    pii: Option<&PiiPseudonymiser>,
+    text: &str,
+) -> String {
     let secret_free = redact(redactor, text);
     match pii {
         Some(p) => p.scrub_text(&secret_free),
         None => secret_free,
+    }
+}
+
+pub(crate) fn scrub_json_value(
+    value: &mut serde_json::Value,
+    redactor: &Redactor,
+    pii: Option<&PiiPseudonymiser>,
+) {
+    crate::policy_cache::trace_store::redact_json_value(value, redactor);
+    if let Some(p) = pii {
+        scrub_json_pii(value, p);
+    }
+}
+
+fn scrub_json_pii(value: &mut serde_json::Value, pii: &PiiPseudonymiser) {
+    match value {
+        serde_json::Value::String(s) => *s = pii.scrub_text(s),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                scrub_json_pii(item, pii);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                scrub_json_pii(val, pii);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -501,14 +651,17 @@ pub fn collect_encrypted_bundle(
     // 2. Policy metadata (rule bodies only when include_policy = true).
     match collector.policy_section(options.include_policy) {
         Ok(section) => {
-            if let Ok(json) = serde_json::to_string_pretty(&section) {
-                push_entry(
-                    "policy_meta.json",
-                    scrub_string(&r, pii.as_ref(), &json).into_bytes(),
-                    &mut entries,
-                    &mut skipped,
-                    &mut used_bytes,
-                );
+            if let Ok(mut value) = serde_json::to_value(&section) {
+                scrub_json_value(&mut value, &r, pii.as_ref());
+                if let Ok(json) = serde_json::to_string_pretty(&value) {
+                    push_entry(
+                        "policy_meta.json",
+                        json.into_bytes(),
+                        &mut entries,
+                        &mut skipped,
+                        &mut used_bytes,
+                    );
+                }
             }
         }
         Err(why) => skipped.push(format!("policy_meta.json: {}", redact(&r, &why))),
@@ -1034,6 +1187,61 @@ mod tests {
             open_entries_with_passphrase(&pass_bundle.bytes, "correct-horse-battery-staple")
                 .unwrap();
         assert!(opened_pass.iter().any(|e| e.name == "MANIFEST.txt"));
+
+        // Quoted credentials inside rule strings are redacted BEFORE JSON serialization.
+        struct QuotedRuleSecretCollector;
+        impl PlatformCollector for QuotedRuleSecretCollector {
+            fn evtx_24h(&self) -> Result<Vec<EvtxSummaryEntry>, String> {
+                Ok(Vec::new())
+            }
+            fn system_info(&self) -> Result<SystemDiagnostics, String> {
+                Ok(SystemDiagnostics::default())
+            }
+            fn store_stats(&self) -> Result<StoreStats, String> {
+                Ok(StoreStats::default())
+            }
+            fn perf_counters(&self) -> Result<PerfCounters, String> {
+                Ok(PerfCounters::default())
+            }
+            fn native_policies(&self) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn policy_section(&self, include_policy: bool) -> Result<PolicyBundleSection, String> {
+                Ok(PolicyBundleSection {
+                    version: 1,
+                    bundle_sha256: None,
+                    mode: "audit".into(),
+                    rules_included: include_policy,
+                    rules: include_policy.then(|| {
+                        serde_json::json!([
+                            { "id": "rule-cmd", "cmdline": "tool.exe --password \"prefix SECRET_SUFFIX_42\"" }
+                        ])
+                    }),
+                })
+            }
+            fn capture_etl(&self, _duration_secs: u32) -> Result<Option<Vec<u8>>, String> {
+                Ok(None)
+            }
+        }
+        let mut pol_opts = EncryptedBundleOptions::for_public_key(server_secret.public_key());
+        pol_opts.include_policy = true;
+        pol_opts.redact_pii = true;
+        let pol_bundle =
+            collect_encrypted_bundle(&inputs, &QuotedRuleSecretCollector, &pol_opts, &clock, env)
+                .unwrap();
+        let pol_entries = open_entries_with_secret_key(&pol_bundle.bytes, &server_secret).unwrap();
+        let pol_meta = pol_entries
+            .iter()
+            .find(|e| e.name == "policy_meta.json")
+            .unwrap();
+        let pol_text = String::from_utf8_lossy(&pol_meta.data);
+        assert!(
+            !pol_text.contains("SECRET_SUFFIX_42"),
+            "quoted credential suffix leaked into policy_meta.json: {pol_text}"
+        );
+        // Output remains valid JSON.
+        let parsed: serde_json::Value = serde_json::from_str(&pol_text).unwrap();
+        assert_eq!(parsed["rules_included"], true);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

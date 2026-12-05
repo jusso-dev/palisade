@@ -20,7 +20,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use palisade_core::path::VolumeMap;
 use palisade_core::platform::{ProcessInfo, ProcessKey, SessionKind};
@@ -159,15 +159,15 @@ const QUEUE_CAPACITY: usize = 50_000;
 /// Reads command lines, tokens, and SCM service mapping through the OS.
 struct OsEnricher {
     processes: WindowsProcesses,
-    identity: WindowsIdentity,
+    identity: Arc<WindowsIdentity>,
     services: Mutex<Option<HashMap<u32, String>>>,
 }
 
 impl OsEnricher {
-    fn new() -> Self {
+    fn new(identity: Arc<WindowsIdentity>) -> Self {
         Self {
             processes: WindowsProcesses,
-            identity: WindowsIdentity::new(),
+            identity,
             services: Mutex::new(snapshot::service_pid_map().ok()),
         }
     }
@@ -298,6 +298,7 @@ pub struct EtwProcessMonitor {
     sink: Arc<dyn TelemetrySink>,
     settings: MonitorSettings,
     shared_tree: Arc<std::sync::RwLock<ProcessTree>>,
+    identity: Arc<WindowsIdentity>,
     live: Mutex<Option<RunningMonitor>>,
 }
 
@@ -306,6 +307,7 @@ struct RunningMonitor {
     consumer: std::thread::JoinHandle<io::Result<()>>,
     worker: std::thread::JoinHandle<()>,
     counters: Arc<Counters>,
+    snapshot_tx: SyncSender<super::monitor::ProcessSnapshotRequest>,
     window: HealthWindow,
     last_stimulus: Option<Instant>,
 }
@@ -366,6 +368,7 @@ impl EtwProcessMonitor {
                 DEFAULT_CAPACITY,
                 DEFAULT_RETENTION,
             ))),
+            identity: Arc::new(WindowsIdentity::new()),
             live: Mutex::default(),
         }
     }
@@ -375,6 +378,29 @@ impl EtwProcessMonitor {
     #[must_use]
     pub fn shared_tree(&self) -> Arc<std::sync::RwLock<ProcessTree>> {
         Arc::clone(&self.shared_tree)
+    }
+
+    /// Queries the live process tree maintained by this monitor (#67).
+    /// Returns `None` if the monitor is not currently running or did not reply.
+    pub(crate) fn snapshot_processes(
+        &self,
+        include_tree: bool,
+    ) -> Option<Vec<super::tree::ProcessSnapshot>> {
+        let tx = {
+            let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            live.as_ref()?.snapshot_tx.clone()
+        };
+        let (reply_tx, reply_rx) = sync_channel(1);
+        tx.try_send((include_tree, reply_tx)).ok()?;
+        reply_rx.recv_timeout(Duration::from_secs(2)).ok()
+    }
+
+    /// Refreshes the directory group memberships cached by this monitor's
+    /// [`WindowsIdentity`] provider (#67).
+    pub(crate) fn refresh_directory_groups(&self) -> Result<usize, String> {
+        self.identity
+            .refresh_directory_cache()
+            .map_err(|e| e.to_string())
     }
 
     /// Query the session opened by this monitor, including the kernel logger fallback.
@@ -492,7 +518,8 @@ impl Subsystem for EtwProcessMonitor {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
-            let enricher = OsEnricher::new();
+            let enricher = OsEnricher::new(Arc::clone(&this.identity));
+            let (snapshot_tx, snapshot_rx) = sync_channel(8);
             let mut monitor = ProcessMonitor::new(
                 ProcessTree::new(DEFAULT_CAPACITY, DEFAULT_RETENTION),
                 this.settings.clone(),
@@ -501,6 +528,7 @@ impl Subsystem for EtwProcessMonitor {
                 Arc::clone(&counters),
             )
             .with_shared_tree(Arc::clone(&this.shared_tree));
+            monitor.set_snapshot_requests(snapshot_rx);
             // The session is already running, so a process that starts
             // during the snapshot is seen by one or the other (or both,
             // and merged).
@@ -518,6 +546,7 @@ impl Subsystem for EtwProcessMonitor {
                 consumer,
                 worker,
                 counters,
+                snapshot_tx,
                 window,
                 last_stimulus: None,
             });

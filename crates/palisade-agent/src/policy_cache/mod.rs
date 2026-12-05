@@ -466,6 +466,11 @@ struct Locked {
     record: Option<Record>,
     /// [`select::Selection::loadable_active`], kept up to date.
     loadable_active: Option<BundleMeta>,
+    /// Verified bytes of the on-disk `Active` bundle corresponding to
+    /// `loadable_active` (stays pinned to `Active` even during an in-memory
+    /// rollback to `Previous`, so `copy_active_to_previous` always matches the
+    /// anti-rollback record).
+    active_file: Option<Arc<[u8]>>,
     /// When a bundle was last received or confirmed current. Startup uses
     /// the running bundle's `generated_at`, which is no later than when it
     /// was received, so staleness is never reported late.
@@ -532,6 +537,7 @@ impl PolicyCache {
                 storage_failure: None,
                 record: None,
                 loadable_active: None,
+                active_file: None,
                 last_received: None,
                 last_rejection: None,
                 advertised: None,
@@ -668,6 +674,75 @@ impl PolicyCache {
     /// while running a built-in policy. Empty reports establish observation coverage.
     pub fn report_current_hits(&self, now: Timestamp) -> Option<HitReport> {
         self.current().hit_report(now)
+    }
+
+    /// Non-destructive snapshot of the active policy's per-rule hit counters
+    /// (for local diagnostics `palctl rules counters`, #67).
+    #[must_use]
+    pub fn snapshot_current_hits(&self, now: Timestamp) -> HitReport {
+        let active = self.current();
+        let mut report = active.counters.snapshot(policy_timestamp(now));
+        if let Some(hash) = active.bundle_sha256() {
+            report.bundle_hash = Some(hash.to_string());
+        }
+        report
+    }
+
+    /// Rolls the running policy engine back to the verified `previous` (LKG)
+    /// bundle on disk after operator break-glass authorisation (#67).
+    ///
+    /// Keeps the persisted anti-rollback floor intact so rollback cannot be
+    /// abused to downgrade the trust floor; marks the running load as
+    /// [`Load::Previous`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when the cache is unenrolled, no verified
+    /// `previous` bundle exists, or compilation fails.
+    pub fn rollback_to_previous(&self, now: Timestamp) -> Result<u64, String> {
+        let setup = self
+            .setup
+            .get()
+            .ok_or_else(|| "policy cache is not enrolled".to_owned())?;
+        let mut locked = self.lock();
+        let _transaction = setup
+            .store
+            .transaction()
+            .map_err(|e| format!("policy store lock failed: {e}"))?;
+        let bytes = setup
+            .store
+            .read(CacheFile::Previous)
+            .map_err(|e| format!("could not read previous policy bundle: {e}"))?
+            .ok_or_else(|| "no previous policy bundle is cached".to_owned())?;
+        let mut candidate = Candidate::from_bytes(Arc::from(bytes), setup, now, setup.mode);
+        let palisade_proto::policy_bundle::Examined::Parsed {
+            meta,
+            signature_valid,
+            agent_supported,
+            schema_supported,
+        } = candidate.examination.examined
+        else {
+            return Err("previous policy bundle is unreadable".to_owned());
+        };
+        if !signature_valid || !agent_supported || !schema_supported || meta.target != setup.target
+        {
+            return Err("previous policy bundle failed verification".to_owned());
+        }
+        let compiled = candidate
+            .compile(self.engine, setup.facts.baseline.as_ref())
+            .map_err(|()| "previous policy bundle failed to compile".to_owned())?;
+        let next = compiled.into_active(Load::Previous(meta), candidate.clone_file());
+        let prev = self.active.swap(Arc::new(next));
+        self.notify_signature(setup, Load::Previous(meta));
+        if let Some(final_report) = prev.hit_report(now) {
+            if locked.pending_hits.len() >= MAX_PENDING_HIT_REPORTS {
+                locked.pending_hits.pop_front();
+            }
+            locked.pending_hits.push_back(final_report);
+        }
+        drop(locked);
+        self.emit(Detail::Finding(Finding::LkgLoaded));
+        Ok(meta.version)
     }
 
     /// Periodic rule-hit upload interval from active policy governance
@@ -903,10 +978,14 @@ impl PolicyCache {
                 self.engine,
             ),
         };
+        let active_file = matches!(selection.load, Load::Active { .. })
+            .then(|| next.file.as_ref().map(|(bytes, _)| Arc::clone(bytes)))
+            .flatten();
         *locked = Locked {
             storage_failure: None,
             record: Some(selection.record),
             loadable_active: selection.loadable_active(),
+            active_file,
             last_received: next.header.map(|h| clamp_timestamp(h.generated_at)),
             last_rejection: None,
             advertised: locked.advertised,
@@ -990,8 +1069,40 @@ impl PolicyCache {
         .map_err(ActivateError::Rejected)?
         {
             PendingOutcome::AlreadyCurrent => {
+                // If an operator temporarily rolled back in-memory to `Previous`,
+                // redelivering the on-disk `Active` bundle ends the rollback and
+                // reinstates `Active` instead of falsely reporting it as running.
+                let running_matches_active = matches!(
+                    self.current().load(),
+                    Load::Active { bundle, .. } if Some(bundle) == locked.loadable_active
+                );
+                if running_matches_active {
+                    locked.last_received = Some(now);
+                    return Ok(Activated::AlreadyCurrent);
+                }
+                let Some(bundle) = locked.loadable_active else {
+                    locked.last_received = Some(now);
+                    return Ok(Activated::AlreadyCurrent);
+                };
+                let compiled = candidate
+                    .compile(self.engine, setup.facts.baseline.as_ref())
+                    .map_err(|()| ActivateError::Rejected(Rejection::SchemaUnsupported))?;
+                let load = Load::Active {
+                    bundle,
+                    signed: true,
+                };
+                let active = compiled.into_active(load, candidate.clone_file());
+                let prev = self.active.swap(Arc::new(active));
+                if let Some(final_report) = prev.hit_report(now) {
+                    if locked.pending_hits.len() >= MAX_PENDING_HIT_REPORTS {
+                        locked.pending_hits.pop_front();
+                    }
+                    locked.pending_hits.push_back(final_report);
+                }
+                self.notify_signature(setup, load);
+                locked.active_file = candidate.clone_file().map(|(bytes, _)| bytes);
                 locked.last_received = Some(now);
-                return Ok(Activated::AlreadyCurrent);
+                return Ok(Activated::Activated(bundle));
             }
             PendingOutcome::Activate(plan) => plan,
         };
@@ -1016,13 +1127,15 @@ impl PolicyCache {
             let _ = setup.store.remove(CacheFile::Pending);
             io(e)
         };
-        // Step 2: the verified bytes of the running `active`, not whatever
-        // is on disk now.
+        // Step 2: the verified bytes of the on-disk `active` bundle named by
+        // `plan.record_after_rename` (even if an in-memory rollback is active).
         if plan.copy_active_to_previous {
             let current = self.current();
-            let Some((bytes, _)) = current.file.as_ref() else {
-                return Err(undo(io::Error::other("the active bundle is not in memory")));
-            };
+            let bytes = locked
+                .active_file
+                .as_deref()
+                .or_else(|| current.file.as_ref().map(|(b, _)| b.as_ref()))
+                .ok_or_else(|| undo(io::Error::other("the active bundle is not in memory")))?;
             setup
                 .store
                 .write(CacheFile::Previous, bytes)
@@ -1072,6 +1185,10 @@ impl PolicyCache {
         }
         locked.record = Some(plan.record_after_rename);
         locked.loadable_active = plan.signed.then_some(plan.bundle);
+        locked.active_file = plan
+            .signed
+            .then(|| candidate.clone_file().map(|(bytes, _)| bytes))
+            .flatten();
         locked.last_received = Some(now);
         Ok(Activated::Activated(plan.bundle))
     }

@@ -484,8 +484,13 @@ impl Subsystem for ConfigSubsystem {
 /// The service and console select the platform inventory in [`agent_supervisor_with`].
 pub fn builtin_subsystems(loaded: &LoadedConfig) -> Vec<Arc<dyn Subsystem>> {
     let inventory = InventorySubsystem::new(Default::default(), Arc::new(NoVolumes));
-    with_events(loaded, None, inventory, false, None, |_, _| Vec::new())
+    with_events(loaded, None, inventory, false, None, |_, _, _| Vec::new())
 }
+
+#[cfg(any(windows, test))]
+pub(crate) type HostAdminRuntime = crate::ipc::AdminRuntime;
+#[cfg(not(any(windows, test)))]
+pub(crate) type HostAdminRuntime = ();
 
 /// The service and console use the platform inventory and attach the OS monitor
 /// to the same policy cache, mode controller and event pipeline as check-in.
@@ -498,6 +503,7 @@ fn with_events(
     extra: impl FnOnce(
         &Arc<crate::policy_cache::PolicyCache>,
         watch::Receiver<LoadedConfig>,
+        HostAdminRuntime,
     ) -> Vec<Arc<dyn Subsystem>>,
 ) -> Vec<Arc<dyn Subsystem>> {
     let config = Arc::new(ConfigSubsystem::new(loaded.clone()));
@@ -675,13 +681,57 @@ fn with_events(
         selftest_probe.etw_hook = Some(Arc::new(move || live.etw_liveness()));
         monitor
     });
+    let events_for_health = Arc::clone(&events);
+    let profile_flags = format!(
+        "class={:?} arch={} server_core={} multi_session={} session_host={} version={}",
+        profile.device_class(),
+        std::env::consts::ARCH,
+        profile.server_core,
+        profile.multi_session_edition,
+        profile.session_host,
+        env!("CARGO_PKG_VERSION"),
+    );
+    let health_extra: crate::health::subsystem::ExtraHealthRows = Arc::new(move || {
+        use palisade_proto::comms::health::{CheckStatus, SubsystemHealth, clip};
+        let mut rows = Vec::new();
+        let (pstats, sstats) = events_for_health.stats();
+        let spool_status = if pstats.lost > 0 {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Ok
+        };
+        let spool_msg = format!(
+            "bytes={} pending={} lost={}",
+            sstats.bytes,
+            sstats.total_pending(),
+            pstats.lost
+        );
+        if let Some(name) = clip("event_spool") {
+            rows.push(SubsystemHealth {
+                name,
+                status: spool_status,
+                message: clip(&spool_msg),
+                restarts: 0,
+            });
+        }
+        if let Some(name) = clip("platform_flags") {
+            rows.push(SubsystemHealth {
+                name,
+                status: CheckStatus::Ok,
+                message: clip(&profile_flags),
+                restarts: 0,
+            });
+        }
+        rows
+    });
     let health = crate::health::subsystem::HealthSubsystem::new(
         Some(Arc::clone(&cache)),
         Arc::new(SystemClock),
-        data_dir,
+        data_dir.clone(),
         Arc::clone(&nudge),
     )
-    .with_selftest_probe(Arc::new(selftest_probe));
+    .with_selftest_probe(Arc::new(selftest_probe))
+    .with_extra_rows(health_extra);
     #[cfg(windows)]
     let health = {
         let eventlog_cfg = loaded.config.eventlog;
@@ -703,6 +753,16 @@ fn with_events(
         health
     });
     let events_for_comms = Arc::clone(&events);
+    #[cfg(any(windows, test))]
+    let admin_intake = events.intake();
+    #[cfg(any(windows, test))]
+    let admin_nudge = Arc::clone(&nudge);
+    #[cfg(any(windows, test))]
+    let admin_inventory_files = inventory.files();
+    #[cfg(any(windows, test))]
+    let mut admin_comms_status: Option<
+        Arc<std::sync::Mutex<crate::comms::subsystem::CommsStatusSnapshot>>,
+    > = None;
     let mut subsystems: Vec<Arc<dyn Subsystem>> = vec![
         config,
         clock,
@@ -713,6 +773,8 @@ fn with_events(
         mode,
         health,
     ];
+    #[cfg(windows)]
+    let admin_monitor = monitor.clone();
     #[cfg(windows)]
     if let Some(monitor) = monitor {
         subsystems.push(monitor);
@@ -765,6 +827,10 @@ fn with_events(
             };
             #[cfg(windows)]
             let comms = comms.with_native(native);
+            #[cfg(any(windows, test))]
+            {
+                admin_comms_status = Some(comms.status_handle());
+            }
             subsystems.push(Arc::new(comms));
         }
         Ok(None) => {}
@@ -772,7 +838,58 @@ fn with_events(
             tracing::error!(error = %e, "server communication is misconfigured; it stays off")
         }
     }
-    subsystems.extend(extra(&cache, extra_config_rx));
+    #[cfg(any(windows, test))]
+    {
+        #[cfg(windows)]
+        let processes = admin_monitor.as_ref().map(|m| {
+            let m = Arc::clone(m);
+            Arc::new(move |tree: bool| m.snapshot_processes(tree))
+                as Arc<
+                    dyn Fn(bool) -> Option<Vec<crate::telemetry::tree::ProcessSnapshot>>
+                        + Send
+                        + Sync,
+                >
+        });
+        #[cfg(not(windows))]
+        let processes = None;
+        #[cfg(windows)]
+        let on_groups_refresh = admin_monitor.as_ref().map(|m| {
+            let m = Arc::clone(m);
+            Arc::new(move || m.refresh_directory_groups())
+                as Arc<dyn Fn() -> Result<usize, String> + Send + Sync>
+        });
+        #[cfg(not(windows))]
+        let on_groups_refresh = None;
+        let admin_runtime = crate::ipc::AdminRuntime {
+            data_dir,
+            policy_cache: Some(Arc::clone(&cache)),
+            inventory: Some(Arc::clone(&inventory)),
+            inventory_files: Some(admin_inventory_files),
+            nudge: Some(admin_nudge),
+            comms_status: admin_comms_status.map(|h| {
+                Arc::new(move || {
+                    h.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                })
+                    as Arc<dyn Fn() -> crate::comms::subsystem::CommsStatusSnapshot + Send + Sync>
+            }),
+            processes,
+            on_groups_refresh,
+            #[cfg(test)]
+            group_cache: None,
+            intake: Some(admin_intake),
+            config: Some(loaded.clone()),
+            on_cache_flush: None,
+            on_service_restart: None,
+        };
+        subsystems.extend(extra(&cache, extra_config_rx, admin_runtime));
+    }
+    #[cfg(not(any(windows, test)))]
+    {
+        let _ = data_dir;
+        subsystems.extend(extra(&cache, extra_config_rx, ()));
+    }
     subsystems
 }
 
@@ -952,7 +1069,7 @@ pub fn agent_supervisor_with_guard(
     extra: Vec<Arc<dyn Subsystem>>,
     guard: Option<Arc<crate::tamper::Guard>>,
 ) -> Result<Supervisor, SupervisorError> {
-    agent_supervisor_with_cache(loaded, guard, |_, _| extra)
+    agent_supervisor_with_cache(loaded, guard, |_, _, _| extra)
 }
 
 pub(crate) fn agent_supervisor_with_cache(
@@ -961,6 +1078,7 @@ pub(crate) fn agent_supervisor_with_cache(
     extra: impl FnOnce(
         &Arc<crate::policy_cache::PolicyCache>,
         watch::Receiver<LoadedConfig>,
+        HostAdminRuntime,
     ) -> Vec<Arc<dyn Subsystem>>,
 ) -> Result<Supervisor, SupervisorError> {
     let spool_dir = crate::pipeline::subsystem::spool_dir().unwrap_or_else(|e| {

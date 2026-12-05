@@ -27,12 +27,18 @@ use crate::update::{TransactionJournal, journal::CommitWindow};
 /// How often health is checked (#67: every 60 s).
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Producer of supplemental bounded [`palisade_proto::comms::health::SubsystemHealth`]
+/// rows attached to each periodic health check (#67).
+pub type ExtraHealthRows =
+    Arc<dyn Fn() -> Vec<palisade_proto::comms::health::SubsystemHealth> + Send + Sync>;
+
 /// The `health` subsystem.
 pub struct HealthSubsystem {
     #[cfg(windows)]
     native: Option<Arc<crate::eventlog::reconcile::windows::Probe>>,
     audit_checker: Option<AuditConfigChecker>,
     last_audit_config: Mutex<Option<AuditConfigReport>>,
+    extra_rows: Vec<ExtraHealthRows>,
     cache: Option<Arc<PolicyCache>>,
     clock: Arc<dyn Clock + Send + Sync>,
     dir: Option<PathBuf>,
@@ -93,6 +99,7 @@ impl HealthSubsystem {
             native: None,
             audit_checker: None,
             last_audit_config: Mutex::new(None),
+            extra_rows: Vec::new(),
             cache,
             clock,
             dir,
@@ -121,6 +128,14 @@ impl HealthSubsystem {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Attaches a supplemental [`ExtraHealthRows`] provider whose rows are
+    /// appended to [`HealthDetail::subsystems`] on every health check (#67).
+    #[must_use]
+    pub fn with_extra_rows(mut self, source: ExtraHealthRows) -> Self {
+        self.extra_rows.push(source);
+        self
     }
 
     /// Attaches a [`SelftestProbe`] executed on the daily schedule
@@ -236,6 +251,18 @@ impl HealthSubsystem {
                 }
                 next.subsystems = palisade_proto::events::BoundedVec::new(rows).unwrap_or_default();
             }
+        }
+        if !self.extra_rows.is_empty() {
+            let mut rows: Vec<_> = next.subsystems.iter().cloned().collect();
+            for provider in &self.extra_rows {
+                for row in provider() {
+                    if rows.len() >= palisade_proto::comms::health::MAX_HEALTH_ITEMS {
+                        break;
+                    }
+                    rows.push(row);
+                }
+            }
+            next.subsystems = palisade_proto::events::BoundedVec::new(rows).unwrap_or_default();
         }
         #[cfg(windows)]
         let next = HealthDetail {

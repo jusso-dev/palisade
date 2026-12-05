@@ -311,27 +311,55 @@ pub fn support_bundle(
     inputs: &BundleInputs<'_>,
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<Bundle, String> {
-    collect_bundle(out, inputs, var, MAX_SUPPORT_BUNDLE_BYTES)
+    collect_bundle(out, inputs, false, var, MAX_SUPPORT_BUNDLE_BYTES)
+}
+
+/// Collects a local directory support bundle with optional PII pseudonymisation (#67).
+///
+/// # Errors
+///
+/// Returns an error message if the output directory cannot be created or redaction fails.
+#[cfg(any(windows, test))]
+pub(crate) fn support_bundle_with_options(
+    out: &Path,
+    inputs: &BundleInputs<'_>,
+    redact_pii: bool,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<Bundle, String> {
+    collect_bundle(out, inputs, redact_pii, var, MAX_SUPPORT_BUNDLE_BYTES)
 }
 
 fn collect_bundle(
     out: &Path,
     inputs: &BundleInputs<'_>,
+    redact_pii: bool,
     var: impl Fn(&str) -> Option<String>,
     limit: usize,
 ) -> Result<Bundle, String> {
-    use crate::policy_cache::trace_store::{DecisionTraceStore, TRACES_FILE, redact_json_value};
+    use crate::admin::bundle_collect::{PiiPseudonymiser, scrub_json_value, scrub_string};
+    use crate::policy_cache::trace_store::{DecisionTraceStore, TRACES_FILE};
     let redactor = redactor()?;
+    let now = palisade_proto::events::Timestamp::from_unix_micros(now_micros())
+        .unwrap_or(palisade_proto::events::Timestamp::MAX);
+    let pii = redact_pii.then(|| PiiPseudonymiser::new(now));
     create_private_dir(out)?;
     let mut bundle = bundle_output::BundleOutput::new(out, limit);
     bundle.write("versions.json", &versions_text())?;
     bundle.write(
         "config.txt",
-        &redact(&redactor, &config_text(inputs.loaded, &var)),
+        &scrub_string(&redactor, pii.as_ref(), &config_text(inputs.loaded, &var)),
     )?;
     match inputs.data_dir.as_deref().map(crate::health::read_snapshot) {
-        Some(Ok(Some(snapshot))) => match serde_json::to_string_pretty(&snapshot) {
-            Ok(json) => bundle.write("health.json", &json)?,
+        Some(Ok(Some(snapshot))) => match serde_json::to_value(&snapshot) {
+            Ok(mut value) => {
+                scrub_json_value(&mut value, &redactor, pii.as_ref());
+                match serde_json::to_string_pretty(&value) {
+                    Ok(json) => bundle.write("health.json", &json)?,
+                    Err(_) => bundle
+                        .skipped
+                        .push("health.json: cannot serialise snapshot".to_owned()),
+                }
+            }
             Err(_) => bundle
                 .skipped
                 .push("health.json: cannot serialise snapshot".to_owned()),
@@ -346,14 +374,12 @@ fn collect_bundle(
             .push("health.json: no data directory on this OS".to_owned()),
     }
     if let Some(dir) = inputs.data_dir.as_deref() {
-        let now = palisade_proto::events::Timestamp::from_unix_micros(now_micros())
-            .unwrap_or(palisade_proto::events::Timestamp::MAX);
         match DecisionTraceStore::pruned_snapshot(dir, now) {
             Ok(Some(store)) => {
                 let mut lines = String::new();
                 for row in store.recent(store.len(), now).into_iter().rev() {
                     let mut value = serde_json::to_value(row).map_err(|e| e.to_string())?;
-                    redact_json_value(&mut value, &redactor);
+                    scrub_json_value(&mut value, &redactor, pii.as_ref());
                     let line = serde_json::to_string(&value).map_err(|e| e.to_string())?;
                     lines.push_str(&line);
                     lines.push('\n');
@@ -375,8 +401,14 @@ fn collect_bundle(
                 );
                 match bundle.read_log(&path) {
                     Ok(Some(bytes)) => {
-                        bundle
-                            .write(&name, &redact(&redactor, &String::from_utf8_lossy(&bytes)))?;
+                        bundle.write(
+                            &name,
+                            &scrub_string(
+                                &redactor,
+                                pii.as_ref(),
+                                &String::from_utf8_lossy(&bytes),
+                            ),
+                        )?;
                     }
                     Ok(None) => bundle.skip_for_limit(&name),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

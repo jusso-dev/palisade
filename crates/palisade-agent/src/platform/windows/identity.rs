@@ -94,6 +94,25 @@ impl WindowsIdentity {
         .map_err(|e| os_error(&e, "persist directory groups"))?;
         Ok(())
     }
+
+    /// Clears cached directory group memberships in memory and on disk so
+    /// subsequent lookups reflect fresh directory sync state (#67).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the protected store cannot be cleared.
+    pub fn refresh_directory_cache(&self) -> Result<usize> {
+        let mut cache = self
+            .directory
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cleared = cache.len();
+        if let Some(dir) = self.store_dir.as_deref() {
+            DirectorySnapshot::clear(dir).map_err(|e| os_error(&e, "clear directory groups"))?;
+        }
+        *cache = DirectorySnapshot::default();
+        Ok(cleared)
+    }
 }
 
 impl Default for WindowsIdentity {

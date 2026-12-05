@@ -89,6 +89,7 @@ fn diagnostics_read_committed_counts_from_the_installed_or_legacy_inventory() {
     );
     let platform = crate::admin::bundle_collect::LocalPlatformCollector {
         data_dir: Some(temp.0.clone()),
+        policy_cache: None,
     };
     let bundle = crate::admin::bundle_collect::PlatformCollector::store_stats(&platform).unwrap();
     assert_eq!(bundle.inventory_entries, 4);
