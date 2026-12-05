@@ -38,10 +38,97 @@ pub mod watch;
 #[cfg(windows)]
 mod windows;
 
+use palisade_fileid::authenticode::{RevocationSet, TrustConfig, ValidityPolicy};
+use palisade_fileid::fsctx::AdminSids;
 use palisade_fileid::fsctx::ntfs::{JournalRecord, reason};
+use palisade_fileid::hash::{AlgorithmSet, HashOptions};
+use palisade_fileid::identity::{IdentityContext, MAX_IN_MEMORY, ProtectedList};
 
 use entry::EntryKey;
 use track::{Change, ChangeFlags};
+
+/// Owned trust anchors, revocation, admin SIDs, and hash limits snapshotted
+/// from the active [`crate::policy_cache::PolicyCache`] for inventory file
+/// identification (#60, #61).
+pub(crate) struct ResolvedIdentityEnv {
+    code_trust: TrustConfig,
+    tsa_trust: TrustConfig,
+    revocation: RevocationSet,
+    validity: ValidityPolicy,
+    protected: ProtectedList,
+    admin_sids: Option<AdminSids>,
+    hash_options: HashOptions,
+    now_secs: i64,
+}
+
+impl ResolvedIdentityEnv {
+    /// Snapshots active policy trust anchors, admin SIDs, and hash size limits.
+    /// When `cache` is `None` (or the policy defines no `file_signing` roots),
+    /// trust anchors remain empty (fail closed).
+    pub(crate) fn from_cache(
+        cache: Option<&crate::policy_cache::PolicyCache>,
+        now_secs: i64,
+    ) -> Self {
+        let mut code_trust = TrustConfig::default();
+        let mut tsa_trust = TrustConfig::default();
+        let mut revocation = RevocationSet::default();
+        let mut validity = ValidityPolicy::default();
+        let mut admin_sids = None;
+        let mut hash_options = HashOptions::default();
+
+        if let Some(cache) = cache {
+            let active = cache.current();
+            if let Some(sig) = active.file_signing.as_deref() {
+                code_trust = sig.trust.clone();
+                tsa_trust = sig.tsa_trust.clone();
+                revocation = sig.revocation.clone();
+                validity = sig.policy.clone();
+            }
+            let snapshot = active.policy();
+            let settings = &snapshot.policy().document().policy.settings;
+            if let Ok(sids) = crate::facts::admin_sids_from_policy(settings) {
+                admin_sids = Some(sids);
+            }
+            if let Some(max_size) = settings
+                .inventory
+                .as_ref()
+                .and_then(|inv| inv.max_file_size_for_hash)
+            {
+                hash_options.max_hash_size = max_size;
+            }
+        }
+
+        Self {
+            code_trust,
+            tsa_trust,
+            revocation,
+            validity,
+            protected: ProtectedList::default(),
+            admin_sids,
+            hash_options,
+            now_secs,
+        }
+    }
+
+    pub(crate) fn context(&self) -> IdentityContext<'_> {
+        IdentityContext {
+            code_trust: &self.code_trust,
+            tsa_trust: &self.tsa_trust,
+            catalogs: None,
+            revocation: &self.revocation,
+            validity: &self.validity,
+            now: self.now_secs,
+            clock_floor: None,
+            protected: &self.protected,
+            known_folders: None,
+            flat_algorithms: AlgorithmSet::default(),
+            hash_options: self.hash_options,
+            max_in_memory: MAX_IN_MEMORY,
+            content_rules: None,
+            admin_sids: self.admin_sids.as_ref(),
+        }
+    }
+}
 
 /// The change one journal record reports, on the volume `volume_serial`.
 /// The path is left for the caller to resolve from the parent reference,

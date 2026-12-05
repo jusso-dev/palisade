@@ -6,16 +6,93 @@
 use std::collections::HashMap;
 use std::io;
 
-use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HANDLE, HMODULE};
 use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
-use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
+use windows_sys::Win32::System::ProcessStatus::{
+    K32EnumProcessModulesEx, K32EnumProcesses, K32GetModuleFileNameExW, LIST_MODULES_ALL,
+};
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
     SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE, SERVICE_WIN32,
 };
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+};
 
 /// The most process IDs [`process_ids`] returns.
 const MAX_PROCESSES: usize = 1 << 20;
+/// Maximum loaded module paths enumerated per process at startup (#59).
+const MAX_MODULES: usize = 2048;
+
+/// Owned Win32 handle, closed on drop.
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid process handle returned by `OpenProcess`
+        // and closed exactly once on drop.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Enumerates the loaded module paths for a running process (#59 startup snapshot).
+pub(crate) fn process_modules(pid: u32) -> io::Result<Vec<String>> {
+    // SAFETY: `OpenProcess` is called with read-only query/VM-read access for
+    // `pid`; the returned handle is checked for null and wrapped in `OwnedHandle`.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let handle = OwnedHandle(raw);
+
+    let mut cap = 256_usize;
+    let modules = loop {
+        let mut list: Vec<HMODULE> = vec![std::ptr::null_mut(); cap];
+        let bytes_cap = u32::try_from(list.len() * size_of::<HMODULE>()).unwrap_or(u32::MAX);
+        let mut needed = 0_u32;
+        // SAFETY: `handle.0` is an open process handle with query and VM-read
+        // rights; `list` is a live writable buffer of `bytes_cap` bytes; `needed`
+        // is a live local the OS writes.
+        let ok = unsafe {
+            K32EnumProcessModulesEx(
+                handle.0,
+                list.as_mut_ptr(),
+                bytes_cap,
+                &raw mut needed,
+                LIST_MODULES_ALL,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let needed_count = usize::try_from(needed).unwrap_or(0) / size_of::<HMODULE>();
+        if needed_count <= list.len() || cap >= MAX_MODULES {
+            list.truncate(needed_count.min(list.len()));
+            break list;
+        }
+        cap = needed_count.min(MAX_MODULES);
+    };
+
+    let mut out = Vec::with_capacity(modules.len());
+    let mut name_buf = vec![0_u16; 1024];
+    let name_cap = u32::try_from(name_buf.len()).unwrap_or(0);
+    for module in modules {
+        // SAFETY: `handle.0` is open, `module` was returned by
+        // `K32EnumProcessModulesEx` for this process, and `name_buf` is a live
+        // writable UTF-16 buffer of `name_cap` units.
+        let len =
+            unsafe { K32GetModuleFileNameExW(handle.0, module, name_buf.as_mut_ptr(), name_cap) };
+        if len > 0 {
+            let n = usize::try_from(len).unwrap_or(0).min(name_buf.len());
+            if let Ok(path) = String::from_utf16(&name_buf[..n])
+                && !path.is_empty()
+            {
+                out.push(path);
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// The IDs of every running process.
 pub(crate) fn process_ids() -> io::Result<Vec<u32>> {

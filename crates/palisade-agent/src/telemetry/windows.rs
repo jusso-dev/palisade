@@ -281,11 +281,13 @@ fn startup_snapshot(enricher: &OsEnricher) -> Vec<SnapshotProcess> {
             let record = enricher.processes.by_pid(pid).ok()?;
             let token = token_facts(&enricher.identity, record.key);
             let (is_service, service_name) = enricher.service_for(pid, false);
+            let loaded_modules = snapshot::process_modules(pid).unwrap_or_default();
             Some(SnapshotProcess {
                 record,
                 token,
                 is_service,
                 service_name,
+                loaded_modules,
             })
         })
         .collect()

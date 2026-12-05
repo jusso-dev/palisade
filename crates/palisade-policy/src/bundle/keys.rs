@@ -199,6 +199,9 @@ pub const KEYS: &[Key] = &[
     k2(710, "initial_learning_hours"), k2(711, "wait_for_baseline"), k2(712, "implicit_baseline_on_enforce"), k2(713, "existing_at_install"), k2(714, "seen_during_learning"),
     k2(715, "auto_promote"), k2(716, "daily"), k2(717, "on_window_end"), k2(718, "policy_apply_window"), k2(719, "jitter_s"),
     k2(720, "scan_priority"), k2(721, "file_signing"), k2(722, "code_roots"), k2(723, "tsa_roots"), k2(724, "crls"),
+    k2(725, "volumes"), k2(726, "os_only"), k2(727, "all_fixed"), k2(728, "all_fixed_and_removable"), k2(729, "custom_volumes"),
+    k2(730, "network_paths"), k2(731, "include_archives"), k2(732, "skip_os_vendor_signed_in_windir"), k2(733, "max_file_size_for_hash"), k2(734, "ads_scan"),
+    k2(735, "sniff_unknown_extensions"),
     k(-1, "description"), k(-2, "hidden"), k(-3, "category_path"), k(-4, "version"), k(-5, "allow_child_suppress"),
 ];
 

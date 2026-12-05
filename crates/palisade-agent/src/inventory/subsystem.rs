@@ -30,9 +30,9 @@ use super::consistency::{
 };
 use super::engine::{
     CatalogChangeSink, Engine, Identifier, PollOutcome, Throttle, VolumeSource,
-    record_execution_by_path, record_writer_by_path,
+    record_execution_by_path, record_policy_eval_by_path, record_writer_by_path,
 };
-use super::entry::{Discovery, WriterProcess};
+use super::entry::{Discovery, PolicyEvalSummary, WriterProcess};
 use super::scope::{InventoryScope, ScanPriority, VolumeScope};
 use super::software::SoftwareInventory;
 use super::store::{InventoryStore, MemoryStore};
@@ -77,6 +77,27 @@ pub trait VolumeProvider: Send + Sync + 'static {
     /// not in scope.
     fn volume_for_root(&self, _root: &str, _scope: &InventoryScope) -> Option<Volume> {
         None
+    }
+
+    /// Lists the volumes in scope, passing the active [`crate::policy_cache::PolicyCache`]
+    /// so volume identifiers use policy-delivered trust anchors and admin SIDs (#60, #61).
+    fn volumes_with_policy(
+        &self,
+        scope: &InventoryScope,
+        _policy_cache: Option<Arc<crate::policy_cache::PolicyCache>>,
+    ) -> Vec<Volume> {
+        self.volumes(scope)
+    }
+
+    /// Opens one volume by its root path with the active [`crate::policy_cache::PolicyCache`]
+    /// (#56, #60, #61).
+    fn volume_for_root_with_policy(
+        &self,
+        root: &str,
+        scope: &InventoryScope,
+        _policy_cache: Option<Arc<crate::policy_cache::PolicyCache>>,
+    ) -> Option<Volume> {
+        self.volume_for_root(root, scope)
     }
 }
 
@@ -159,7 +180,7 @@ pub struct InventorySubsystem {
     baseline_complete: Arc<AtomicBool>,
     budget: Option<Budget>,
     software_reader: Option<Arc<dyn SoftwareInventoryReader>>,
-    catalog_sink: Option<Arc<dyn CatalogChangeSink>>,
+    catalog_sink: Mutex<Option<Arc<dyn CatalogChangeSink>>>,
     pending_consistency: Arc<Mutex<Option<ConsistencyOptions>>>,
     pending_volume_events: Arc<Mutex<Vec<VolumeChange>>>,
     policy_cache: Option<Arc<crate::policy_cache::PolicyCache>>,
@@ -197,7 +218,7 @@ impl InventorySubsystem {
             baseline_complete: Arc::new(AtomicBool::new(false)),
             budget: None,
             software_reader: None,
-            catalog_sink: None,
+            catalog_sink: Mutex::new(None),
             pending_consistency: Arc::new(Mutex::new(None)),
             pending_volume_events: Arc::new(Mutex::new(Vec::new())),
             policy_cache: None,
@@ -233,9 +254,17 @@ impl InventorySubsystem {
 
     /// Forwards catalog-directory changes to `sink` (#51, #60).
     #[must_use]
-    pub fn with_catalog_sink(mut self, sink: Arc<dyn CatalogChangeSink>) -> Self {
-        self.catalog_sink = Some(sink);
+    pub fn with_catalog_sink(self, sink: Arc<dyn CatalogChangeSink>) -> Self {
+        self.attach_catalog_sink(sink);
         self
+    }
+
+    /// Attaches or replaces the catalog-directory change sink after construction (#51, #60).
+    pub fn attach_catalog_sink(&self, sink: Arc<dyn CatalogChangeSink>) {
+        *self
+            .catalog_sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
     }
 
     /// Schedules an on-demand consistency check with `options` on the next tick (#60).
@@ -265,6 +294,13 @@ impl InventorySubsystem {
     pub fn record_writer(&self, path: &str, writer: &WriterProcess) -> usize {
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         record_writer_by_path(&mut *store, path, writer).unwrap_or(0)
+    }
+
+    /// Joins a policy evaluation summary (#60) by path onto matching inventory
+    /// entries.
+    pub fn record_policy_eval(&self, path: &str, eval: &PolicyEvalSummary) -> usize {
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        record_policy_eval_by_path(&mut *store, path, eval).unwrap_or(0)
     }
 
     /// Configures whether Hyper-V Cluster Shared Volumes (`OtherFixed`) are
@@ -516,7 +552,12 @@ impl Worker {
         }
     }
 
-    fn apply_volume_change(&mut self, change: VolumeChange, provider: &dyn VolumeProvider) {
+    fn apply_volume_change(
+        &mut self,
+        change: VolumeChange,
+        provider: &dyn VolumeProvider,
+        policy_cache: Option<Arc<crate::policy_cache::PolicyCache>>,
+    ) {
         match change {
             VolumeChange::Arrival {
                 unit_mask: drive_mask,
@@ -529,7 +570,11 @@ impl Worker {
                 }
                 for letter in drive_letters_from_mask(drive_mask) {
                     let root = format!(r"{letter}:\");
-                    if let Some(mut volume) = provider.volume_for_root(&root, &self.scope) {
+                    if let Some(mut volume) = provider.volume_for_root_with_policy(
+                        &root,
+                        &self.scope,
+                        policy_cache.clone(),
+                    ) {
                         volume.drive_letter = Some(letter);
                         volume.initial_discovery = Discovery::Removable;
                         self.add_volume(volume);
@@ -846,9 +891,35 @@ fn mark(
 /// One tick of the work, on a blocking thread: the worker is created on
 /// the first, so listing the volumes stays off the async workers too.
 fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &Arc<AtomicBool>) {
+    let policy_inv = this.policy_cache.as_ref().and_then(|c| {
+        c.current()
+            .policy()
+            .policy()
+            .document()
+            .policy
+            .settings
+            .inventory
+            .clone()
+    });
+    let extra_excludes = this
+        .budget
+        .as_ref()
+        .and_then(|b| b.exclusions.as_ref())
+        .map(|ex| {
+            let now = SystemClock.now_utc().0.div_euclid(1_000_000);
+            ex.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .inventory_paths(now)
+        })
+        .unwrap_or_default();
+    let mut effective_scope = this.scope.clone();
+    effective_scope.apply_policy(&this.scope, policy_inv.as_ref(), &extra_excludes);
+
     let mut slot = worker.lock().unwrap_or_else(PoisonError::into_inner);
     let w = slot.get_or_insert_with(|| {
-        let mut volumes = this.provider.volumes(&this.scope);
+        let mut volumes = this
+            .provider
+            .volumes_with_policy(&effective_scope, this.policy_cache.clone());
         if let Some(b) = &this.budget {
             for v in &mut volumes {
                 let meter = b.io_queues.meter_for(VolumeId::serial(v.source.serial()));
@@ -856,13 +927,28 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
                 v.identifier = Box::new(Metered::new(inner, meter));
             }
         }
+        let catalog_sink = this
+            .catalog_sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         Worker::with_hooks(
-            &this.scope,
+            &effective_scope,
             volumes,
             this.software_reader.clone(),
-            this.catalog_sink.clone(),
+            catalog_sink,
         )
     });
+    w.scope = effective_scope.clone();
+    let live_catalog_sink = this
+        .catalog_sink
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    w.catalog_sink = live_catalog_sink.clone();
+    for engine in &mut w.engines {
+        engine.set_catalog_sink(live_catalog_sink.clone());
+    }
     // Deliver any queued on-demand consistency check or volume arrival/removal.
     if let Some(opts) = this
         .pending_consistency
@@ -880,7 +966,7 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
         std::mem::take(&mut *q)
     };
     for change in volume_events {
-        w.apply_volume_change(change, this.provider.as_ref());
+        w.apply_volume_change(change, this.provider.as_ref(), this.policy_cache.clone());
     }
     if w.volumes.is_empty() && this.expect_volumes {
         *slot = None;
@@ -891,40 +977,13 @@ fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &A
         );
         return;
     }
-    let scan_csv = this
-        .policy_cache
-        .as_ref()
-        .and_then(|c| {
-            c.current()
-                .policy()
-                .policy()
-                .document()
-                .policy
-                .settings
-                .inventory
-                .as_ref()
-                .map(|inv| inv.scan_cluster_shared_volumes)
-        })
-        .unwrap_or(this.scope.scan_cluster_shared_volumes);
     for engine in &mut w.engines {
-        engine.set_scan_cluster_shared_volumes(scan_csv);
+        engine.apply_policy_scope(&this.scope, policy_inv.as_ref(), &extra_excludes);
     }
     let h = {
         let mut s = this.store.lock().unwrap_or_else(PoisonError::into_inner);
         match &this.budget {
             Some(b) => {
-                if let Some(ex) = &b.exclusions {
-                    let now = SystemClock.now_utc().0.div_euclid(1_000_000);
-                    let mut paths = this.scope.exclude_paths.clone();
-                    let extra = ex
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .inventory_paths(now);
-                    paths.extend(extra);
-                    for engine in &mut w.engines {
-                        engine.set_exclude_paths(paths.clone());
-                    }
-                }
                 let _background = BackgroundThread::enter();
                 let paused: Arc<Mutex<Option<PauseReason>>> = Arc::new(Mutex::new(None));
                 struct ObservedBudget<'a> {
@@ -1408,6 +1467,7 @@ mod tests {
                 flags: 0,
             },
             &UsbProvider,
+            None,
         );
         assert_eq!(worker.volumes.len(), 1);
         assert_eq!(
@@ -1432,6 +1492,7 @@ mod tests {
                 flags: 0,
             },
             &UsbProvider,
+            None,
         );
         assert!(worker.volumes.is_empty());
         assert!(store.get(&usb_key).unwrap().is_some());

@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use palisade_fileid::filetype::{ExtensionKind, FileKind, classify_bytes};
 use palisade_fileid::fsctx::fold_case;
 use palisade_fileid::fsctx::volume::{FsType, LocationClass};
-pub use palisade_policy::model::ScanPriority;
+pub use palisade_policy::model::{ScanPriority, VolumeScope};
 
 use super::entry::IdentitySummary;
 use crate::profile::os_ids::OS_VENDOR_PUBLISHERS;
@@ -27,20 +27,6 @@ pub const DEFAULT_FULL_SYNC_DAYS: u32 = 7;
 
 /// Default days between scheduled consistency checks (#60).
 pub const DEFAULT_CONSISTENCY_CHECK_DAYS: u32 = 7;
-
-/// Which volumes the inventory scans.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum VolumeScope {
-    /// The volume holding the Windows directory only.
-    OsOnly,
-    /// Every fixed volume.
-    #[default]
-    AllFixed,
-    /// Every fixed and removable volume.
-    AllFixedAndRemovable,
-    /// The volumes listed in [`InventoryScope::custom_volumes`].
-    Custom,
-}
 
 /// The inventory's scope settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +193,59 @@ pub enum Candidate {
 }
 
 impl InventoryScope {
+    /// Applies policy-delivered `settings.inventory.*` overrides on top of
+    /// `base` (preserving built-in OS exclusions plus any governor exclusions) (#60).
+    pub fn apply_policy(
+        &mut self,
+        base: &Self,
+        policy: Option<&palisade_policy::model::InventorySettings>,
+        extra_excludes: &[String],
+    ) {
+        self.volumes = policy.map_or(base.volumes, |p| p.volumes);
+        self.custom_volumes = policy.map_or_else(
+            || base.custom_volumes.clone(),
+            |p| {
+                if p.custom_volumes.is_empty() {
+                    base.custom_volumes.clone()
+                } else {
+                    p.custom_volumes.clone()
+                }
+            },
+        );
+        self.network_paths = policy.map_or_else(
+            || base.network_paths.clone(),
+            |p| {
+                if p.network_paths.is_empty() {
+                    base.network_paths.clone()
+                } else {
+                    p.network_paths.clone()
+                }
+            },
+        );
+        self.include_archives = policy.map_or(base.include_archives, |p| p.include_archives);
+        self.skip_os_vendor_signed_in_windir = policy
+            .map_or(base.skip_os_vendor_signed_in_windir, |p| {
+                p.skip_os_vendor_signed_in_windir
+            });
+        self.max_file_size_for_hash = policy
+            .and_then(|p| p.max_file_size_for_hash)
+            .unwrap_or(base.max_file_size_for_hash);
+        self.ads_scan = policy.and_then(|p| p.ads_scan).unwrap_or(base.ads_scan);
+        self.sniff_unknown_extensions = policy
+            .and_then(|p| p.sniff_unknown_extensions)
+            .unwrap_or(base.sniff_unknown_extensions);
+        self.scan_priority = policy.map_or(base.scan_priority, |p| p.scan_priority);
+        self.scan_cluster_shared_volumes = policy.map_or(base.scan_cluster_shared_volumes, |p| {
+            p.scan_cluster_shared_volumes
+        });
+        let mut excludes = base.exclude_paths.clone();
+        if let Some(p) = policy {
+            excludes.extend(p.exclude_paths.iter().cloned());
+        }
+        excludes.extend(extra_excludes.iter().cloned());
+        self.exclude_paths = excludes;
+    }
+
     /// Whether `path` (a Win32 path, with its volume root) is left out.
     #[must_use]
     pub fn excludes(&self, path: &str) -> bool {
@@ -522,5 +561,39 @@ mod tests {
             should_scan_volume(&opted_in, LocationClass::Unknown, Some(&csv_fs), false),
             (true, true)
         );
+    }
+
+    #[test]
+    fn apply_policy_updates_inventory_knobs_and_preserves_builtin_excludes() {
+        let base = InventoryScope::default();
+        let mut scope = base.clone();
+        let policy = palisade_policy::model::InventorySettings {
+            scan_priority: ScanPriority::High,
+            scan_cluster_shared_volumes: true,
+            volumes: VolumeScope::AllFixedAndRemovable,
+            custom_volumes: vec![r"E:\".into()],
+            network_paths: vec![r"\\files\share".into()],
+            include_archives: true,
+            exclude_paths: vec![r"\Scratch".into()],
+            skip_os_vendor_signed_in_windir: true,
+            max_file_size_for_hash: Some(128 << 20),
+            ads_scan: Some(false),
+            sniff_unknown_extensions: Some(false),
+        };
+        scope.apply_policy(&base, Some(&policy), &[r"C:\PerfSkip".into()]);
+        assert_eq!(scope.scan_priority, ScanPriority::High);
+        assert!(scope.scan_cluster_shared_volumes);
+        assert_eq!(scope.volumes, VolumeScope::AllFixedAndRemovable);
+        assert_eq!(scope.custom_volumes, vec![r"E:\".to_owned()]);
+        assert_eq!(scope.network_paths, vec![r"\\files\share".to_owned()]);
+        assert!(scope.include_archives);
+        assert!(scope.skip_os_vendor_signed_in_windir);
+        assert_eq!(scope.max_file_size_for_hash, 128 << 20);
+        assert!(!scope.ads_scan);
+        assert!(!scope.sniff_unknown_extensions);
+        // Built-in OS exclusions plus policy and governor exclusions all apply.
+        assert!(scope.excludes(r"C:\System Volume Information\data.exe"));
+        assert!(scope.excludes(r"C:\Scratch\tool.exe"));
+        assert!(scope.excludes(r"C:\PerfSkip\tmp.exe"));
     }
 }

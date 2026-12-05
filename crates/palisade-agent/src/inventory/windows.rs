@@ -20,13 +20,14 @@ use palisade_fileid::fsctx::streams::{FsStreams, sniff_stream};
 use palisade_fileid::fsctx::volume::LocationClass;
 use palisade_fileid::hash::{HashPurpose, skip_for_inventory};
 use palisade_fileid::identity::{
-    ContentReadBudget, Field, IdentifyError, IdentityContext, Tier, Tiers, identify_open,
+    ContentReadBudget, Field, IdentifyError, Tier, Tiers, identify_open,
     identify_open_with_read_budget,
 };
 use palisade_fileid::win::file::list_streams;
 use palisade_fileid::win::journal::JournalVolume;
 use palisade_fileid::win::links::{final_path_of, open_link_itself, read_meta};
 
+use super::ResolvedIdentityEnv;
 use super::changes_from_journal;
 use super::engine::{Identified, Identifier, Listed, SourceError, VolumeSource};
 use super::entry::{Discovery, EntryKey, IdentitySummary, StreamSummary};
@@ -36,6 +37,7 @@ use super::subsystem::{Volume, VolumeProvider};
 use super::track::Change;
 use super::watch::{DirectoryVolumeSource, PathIdentifier, WindowsDirectoryWatcher};
 use crate::platform::SystemClock;
+use crate::policy_cache::PolicyCache;
 
 #[cfg(test)]
 mod tests;
@@ -56,6 +58,7 @@ impl FixedVolumes {
         root: &str,
         drive_letter: Option<char>,
         initial_discovery: Discovery,
+        policy_cache: Option<std::sync::Arc<PolicyCache>>,
     ) -> Option<Volume> {
         let dir = open_link_itself(Path::new(root)).ok()?;
         let info = palisade_fileid::win::volume::read_volume(&dir);
@@ -78,7 +81,10 @@ impl FixedVolumes {
                     fixed_volume: fixed,
                     location_class: location,
                 }),
-                identifier: Box::new(FileidIdentifier { volume: v }),
+                identifier: Box::new(FileidIdentifier {
+                    volume: v,
+                    policy_cache,
+                }),
                 watcher: None,
                 drive_letter,
                 initial_discovery,
@@ -93,16 +99,19 @@ impl FixedVolumes {
                 Some(fixed),
                 location,
             )),
-            identifier: Box::new(PathIdentifier::new(root.to_owned())),
+            identifier: Box::new(
+                PathIdentifier::new(root.to_owned()).with_policy_cache(policy_cache),
+            ),
             watcher: Some(Box::new(WindowsDirectoryWatcher::open(root.to_owned()))),
             drive_letter,
             initial_discovery,
         })
     }
-}
 
-impl VolumeProvider for FixedVolumes {
-    fn volumes(&self, scope: &InventoryScope) -> Vec<Volume> {
+    fn collect_volumes(
+        scope: &InventoryScope,
+        policy_cache: Option<std::sync::Arc<PolicyCache>>,
+    ) -> Vec<Volume> {
         let mut usn_roots = BTreeMap::new();
         let mut out = Vec::new();
         for letter in 'A'..='Z' {
@@ -151,7 +160,9 @@ impl VolumeProvider for FixedVolumes {
                         Some(fixed),
                         location,
                     )),
-                    identifier: Box::new(PathIdentifier::new(root.clone())),
+                    identifier: Box::new(
+                        PathIdentifier::new(root.clone()).with_policy_cache(policy_cache.clone()),
+                    ),
                     watcher: Some(Box::new(WindowsDirectoryWatcher::open(root))),
                     drive_letter: Some(letter),
                     initial_discovery: if location == LocationClass::Removable {
@@ -172,7 +183,10 @@ impl VolumeProvider for FixedVolumes {
                         fixed_volume,
                         location_class,
                     }),
-                    identifier: Box::new(FileidIdentifier { volume: v }),
+                    identifier: Box::new(FileidIdentifier {
+                        volume: v,
+                        policy_cache: policy_cache.clone(),
+                    }),
                     watcher: None,
                     drive_letter: Some(letter),
                     initial_discovery: if location_class == LocationClass::Removable {
@@ -196,7 +210,9 @@ impl VolumeProvider for FixedVolumes {
                     Some(false),
                     LocationClass::Network,
                 )),
-                identifier: Box::new(PathIdentifier::new(trimmed.to_owned())),
+                identifier: Box::new(
+                    PathIdentifier::new(trimmed.to_owned()).with_policy_cache(policy_cache.clone()),
+                ),
                 watcher: Some(Box::new(WindowsDirectoryWatcher::open(trimmed.to_owned()))),
                 drive_letter: None,
                 initial_discovery: Discovery::InitialScan,
@@ -204,10 +220,34 @@ impl VolumeProvider for FixedVolumes {
         }
         out
     }
+}
+
+impl VolumeProvider for FixedVolumes {
+    fn volumes(&self, scope: &InventoryScope) -> Vec<Volume> {
+        Self::collect_volumes(scope, None)
+    }
+
+    fn volumes_with_policy(
+        &self,
+        scope: &InventoryScope,
+        policy_cache: Option<std::sync::Arc<PolicyCache>>,
+    ) -> Vec<Volume> {
+        Self::collect_volumes(scope, policy_cache)
+    }
 
     fn volume_for_root(&self, root: &str, _scope: &InventoryScope) -> Option<Volume> {
         let letter = root.chars().next().filter(char::is_ascii_alphabetic);
-        Self::open_root(root, letter, Discovery::Removable)
+        Self::open_root(root, letter, Discovery::Removable, None)
+    }
+
+    fn volume_for_root_with_policy(
+        &self,
+        root: &str,
+        _scope: &InventoryScope,
+        policy_cache: Option<std::sync::Arc<PolicyCache>>,
+    ) -> Option<Volume> {
+        let letter = root.chars().next().filter(char::is_ascii_alphabetic);
+        Self::open_root(root, letter, Discovery::Removable, policy_cache)
     }
 }
 
@@ -315,6 +355,7 @@ impl VolumeSource for JournalSource {
 /// Identifies files through `palisade_fileid`, after opening them by ID.
 struct FileidIdentifier {
     volume: std::sync::Arc<JournalVolume>,
+    policy_cache: Option<std::sync::Arc<PolicyCache>>,
 }
 
 impl Identifier for FileidIdentifier {
@@ -381,9 +422,11 @@ impl FileidIdentifier {
             Ok(p) => p.to_win32_string(),
             Err(e) => return Some(Identified::Unreadable(e.to_string())),
         };
-        // The trust anchors and catalogs come with the policy cache (#61);
-        // until then nothing is trusted, which only fails closed.
-        let ctx = IdentityContext::untrusted(SystemClock.now_utc().unix_secs());
+        let env = ResolvedIdentityEnv::from_cache(
+            self.policy_cache.as_deref(),
+            SystemClock.now_utc().unix_secs(),
+        );
+        let ctx = env.context();
         let tiers = Tiers::only(Tier::Classify)
             .union(Tiers::only(Tier::Hash))
             .union(Tiers::only(Tier::Trust))
