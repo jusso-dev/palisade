@@ -735,18 +735,10 @@ pub(crate) fn handle_admin_action_with_runtime(
             let diag_dir = dir.join("diagnostics");
             let _ = std::fs::create_dir_all(&diag_dir);
             let stamp = now.unix_micros().max(0);
-            let recipient_pk = match std::env::var("PALISADE_SUPPORT_PUBLIC_KEY") {
-                Ok(raw) if !raw.trim().is_empty() => {
-                    let pk = palisade_proto::support_bundle::SupportPublicKey::parse_text(&raw)
-                        .map_err(|_| Outcome::InvalidRequest)?;
-                    Some(pk)
-                }
-                _ => loaded
-                    .config
-                    .support_bundle
-                    .as_ref()
-                    .map(|pin| pin.public_key),
-            };
+            let recipient_pk = resolve_support_public_key(
+                std::env::var_os("PALISADE_SUPPORT_PUBLIC_KEY"),
+                loaded.config.support_bundle.as_ref(),
+            )?;
             if let Some(pk) = recipient_pk {
                 let mut opts =
                     crate::admin::bundle_collect::EncryptedBundleOptions::for_public_key(pk);
@@ -838,6 +830,25 @@ pub(crate) fn handle_admin_action_with_runtime(
             .to_string())
         }
         _ => Err(Outcome::InvalidRequest),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn resolve_support_public_key(
+    env_value: Option<std::ffi::OsString>,
+    configured: Option<&crate::config::SupportBundleRecipient>,
+) -> Result<Option<palisade_proto::support_bundle::SupportPublicKey>, Outcome> {
+    match env_value {
+        Some(raw_os) => {
+            let raw = raw_os.into_string().map_err(|_| Outcome::InvalidRequest)?;
+            if raw.trim().is_empty() {
+                return Err(Outcome::InvalidRequest);
+            }
+            let pk = palisade_proto::support_bundle::SupportPublicKey::parse_text(&raw)
+                .map_err(|_| Outcome::InvalidRequest)?;
+            Ok(Some(pk))
+        }
+        None => Ok(configured.map(|pin| pin.public_key)),
     }
 }
 
@@ -1478,7 +1489,56 @@ pub(crate) mod tests {
         assert_eq!(enc_diag["encrypted"], true);
         assert!(enc_diag["path"].as_str().unwrap().ends_with(".plsb"));
 
-        // Directory-mode DiagCollect honours redact_pii on usernames & SIDs.
+        // Support recipient resolution distinguishes unset from empty/whitespace/malformed/non-UTF-8.
+        assert_eq!(resolve_support_public_key(None, None), Ok(None));
+        assert_eq!(
+            resolve_support_public_key(Some(std::ffi::OsString::from("")), None),
+            Err(Outcome::InvalidRequest)
+        );
+        assert_eq!(
+            resolve_support_public_key(Some(std::ffi::OsString::from("   \t\n")), None),
+            Err(Outcome::InvalidRequest)
+        );
+        assert_eq!(
+            resolve_support_public_key(Some(std::ffi::OsString::from("not-a-valid-key")), None),
+            Err(Outcome::InvalidRequest)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            assert_eq!(
+                resolve_support_public_key(Some(bad), None),
+                Err(Outcome::InvalidRequest)
+            );
+        }
+
+        // Directory-mode DiagCollect honours redact_pii on usernames & SIDs in both logs and health.json.
+        let health_snap = crate::health::Snapshot {
+            written_at: palisade_proto::events::Timestamp::from_unix_micros(1_700_000_000_000_000)
+                .unwrap(),
+            agent_version: "0.1.0".to_owned(),
+            detail: palisade_proto::comms::health::HealthDetail {
+                native_policies: None,
+                state: palisade_proto::comms::health::AgentStatus::Degraded,
+                protection: palisade_proto::comms::health::ProtectionStatus::AuditOnly,
+                degraded_reasons: palisade_proto::events::BoundedVec::default(),
+                subsystems: palisade_proto::events::BoundedVec::new(vec![
+                    palisade_proto::comms::health::SubsystemHealth {
+                        name: palisade_proto::comms::health::clip("monitor").unwrap(),
+                        status: palisade_proto::comms::health::CheckStatus::Warn,
+                        message: palisade_proto::comms::health::clip(
+                            r"path C:\Users\alice\app.exe",
+                        ),
+                        restarts: 0,
+                    },
+                ])
+                .unwrap(),
+                selftest: None,
+            },
+        };
+        crate::health::write_snapshot(&tmp.0, &health_snap).unwrap();
+
         let log_dir = tmp.0.join("logs");
         std::fs::create_dir_all(&log_dir).unwrap();
         let log_path = crate::logfile::RotatingFile::path(&log_dir, 0);
@@ -1499,5 +1559,10 @@ pub(crate) mod tests {
         let scrubbed_log = std::fs::read_to_string(pii_out.join("logs").join(log_name)).unwrap();
         assert!(!scrubbed_log.contains("alice"));
         assert!(!scrubbed_log.contains("S-1-5-21-100-200-300-1001"));
+        let scrubbed_health = std::fs::read_to_string(pii_out.join("health.json")).unwrap();
+        assert!(
+            !scrubbed_health.contains("alice"),
+            "health.json leaked Windows profile username: {scrubbed_health}"
+        );
     }
 }

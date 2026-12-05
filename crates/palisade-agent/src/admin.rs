@@ -350,9 +350,15 @@ fn collect_bundle(
         &scrub_string(&redactor, pii.as_ref(), &config_text(inputs.loaded, &var)),
     )?;
     match inputs.data_dir.as_deref().map(crate::health::read_snapshot) {
-        Some(Ok(Some(snapshot))) => match serde_json::to_string_pretty(&snapshot) {
-            Ok(json) => {
-                bundle.write("health.json", &scrub_string(&redactor, pii.as_ref(), &json))?
+        Some(Ok(Some(snapshot))) => match serde_json::to_value(&snapshot) {
+            Ok(mut value) => {
+                scrub_json_value(&mut value, &redactor, pii.as_ref());
+                match serde_json::to_string_pretty(&value) {
+                    Ok(json) => bundle.write("health.json", &json)?,
+                    Err(_) => bundle
+                        .skipped
+                        .push("health.json: cannot serialise snapshot".to_owned()),
+                }
             }
             Err(_) => bundle
                 .skipped

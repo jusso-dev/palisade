@@ -33,7 +33,7 @@ fn native_spawn_storm() {
     let capture = std::thread::spawn(move || consumer(&name, tx, &cc));
     let volumes = volume_map();
     let (sink, outlet) = audit_sink(parent.key.pid, volumes.clone());
-    let enricher = OsEnricher::new();
+    let enricher = OsEnricher::new(Arc::new(WindowsIdentity::new()));
     let mut monitor = ProcessMonitor::new(
         ProcessTree::new(DEFAULT_CAPACITY, DEFAULT_RETENTION),
         MonitorSettings::default(),
