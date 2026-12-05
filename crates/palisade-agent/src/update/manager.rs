@@ -184,6 +184,7 @@ pub trait DeviceStateProbe: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultDeviceProbe;
 
+#[cfg(any(not(windows), test))]
 fn device_state(local_time: Option<(u8, u8)>) -> DeviceState {
     DeviceState {
         local_time,
@@ -210,18 +211,54 @@ fn time_in_zone(zone: &jiff::tz::TimeZone, now: Timestamp) -> Option<(u8, u8)> {
 }
 
 impl DeviceStateProbe for DefaultDeviceProbe {
-    fn probe(&self, _data_dir: &Path, now: Timestamp) -> DeviceState {
+    fn probe(&self, data_dir: &Path, now: Timestamp) -> DeviceState {
         #[cfg(windows)]
-        let local = crate::ffi::local_weekday_hour(now);
+        {
+            use palisade_core::platform::{Hive, Registry, RegistryValue};
+            let local = crate::ffi::local_weekday_hour(now);
+            let sample = crate::ffi::resource_sample(Some(data_dir));
+            let reg = crate::platform::windows::WindowsRegistry;
+            let pending_rename = matches!(
+                reg.value(
+                    Hive::LocalMachine,
+                    crate::profile::os_ids::SESSION_MANAGER,
+                    "PendingFileRenameOperations",
+                ),
+                Ok(Some(RegistryValue::MultiString(v))) if !v.is_empty()
+            );
+            let cbs_reboot = reg
+                .key_exists(
+                    Hive::LocalMachine,
+                    crate::profile::os_ids::CBS_REBOOT_PENDING,
+                )
+                .unwrap_or(false);
+            let wu_reboot = reg
+                .key_exists(
+                    Hive::LocalMachine,
+                    crate::profile::os_ids::WU_REBOOT_REQUIRED,
+                )
+                .unwrap_or(false);
+            DeviceState {
+                local_time: local,
+                free_disk: sample.free_disk_bytes.unwrap_or(1 << 30),
+                battery_pct: sample.battery_pct,
+                on_mains: sample.battery_pct.is_none(),
+                reboot_pending: pending_rename || cbs_reboot || wu_reboot,
+                do_not_disturb: sample.presentation.unwrap_or(false),
+            }
+        }
         #[cfg(not(windows))]
-        let local = {
+        {
+            let _ = data_dir;
             // The device zone may have changed since preflight.
             jiff::tz::reset_system_time_zone_cache();
-            jiff::tz::TimeZone::try_system()
+            let local = jiff::tz::TimeZone::try_system()
                 .ok()
-                .and_then(|zone| time_in_zone(&zone, now))
-        };
-        device_state(local)
+                .and_then(|zone| time_in_zone(&zone, now));
+            let mut state = device_state(local);
+            state.reboot_pending = Path::new("/run/reboot-required").exists();
+            state
+        }
     }
 }
 

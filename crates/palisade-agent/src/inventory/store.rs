@@ -96,6 +96,11 @@ pub trait InventoryStore: Send {
     /// Removes deleted entries whose `deleted_at` is before `before`.
     /// Returns how many went.
     fn purge_deleted(&mut self, before: UtcTime) -> Result<usize, StoreError>;
+
+    /// Removes all inventory entries, journal cursors, and scan checkpoints
+    /// across all volumes (for example under `clone_mode = "full_rescan"`, #68).
+    /// Returns the number of entries removed.
+    fn reset(&mut self) -> Result<usize, StoreError>;
 }
 
 /// The in-memory store.
@@ -189,6 +194,14 @@ impl InventoryStore for MemoryStore {
             !(e.state == EntryState::Deleted && e.deleted_at.is_some_and(|d| d < before))
         });
         Ok(n - self.entries.len())
+    }
+
+    fn reset(&mut self) -> Result<usize, StoreError> {
+        let removed = self.entries.len();
+        self.entries.clear();
+        self.cursors.clear();
+        self.checkpoints.clear();
+        Ok(removed)
     }
 }
 

@@ -66,7 +66,8 @@ pub(crate) fn evaluating_monitor(
     mode: Arc<crate::mode::ModeController>,
     decision_feed: Arc<crate::eventlog::ingest::EngineDecisionFeed>,
     inventory: Arc<crate::inventory::subsystem::InventorySubsystem>,
-) -> windows::EtwProcessMonitor {
+    exclusions: Arc<std::sync::Mutex<crate::perf::exclusions::Exclusions>>,
+) -> (windows::EtwProcessMonitor, Arc<eval::ExecutionEvaluator>) {
     use crate::platform::SystemClock;
 
     let clock: Arc<dyn palisade_core::platform::Clock + Send + Sync> = Arc::new(SystemClock);
@@ -99,10 +100,10 @@ pub(crate) fn evaluating_monitor(
     inventory.attach_catalog_sink(
         Arc::clone(&evaluator) as Arc<dyn crate::inventory::engine::CatalogChangeSink>
     );
-    windows::EtwProcessMonitor::new(
-        Arc::new(eval::EvaluatingSink::new(evaluator, intake)),
-        settings,
-    )
+    let sink = Arc::new(
+        eval::EvaluatingSink::new(Arc::clone(&evaluator), intake).with_exclusions(exclusions),
+    );
+    (windows::EtwProcessMonitor::new(sink, settings), evaluator)
 }
 
 /// Like [`os_subsystems`], wiring any [`output::TelemetrySink`] (such as

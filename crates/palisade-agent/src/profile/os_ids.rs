@@ -114,3 +114,11 @@ pub const USER_SHELL_FOLDERS: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
 /// Expanded shell folders under a user hive or the machine hive.
 pub const SHELL_FOLDERS: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders";
+/// Session Manager key holding `PendingFileRenameOperations` (#66).
+pub const SESSION_MANAGER: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
+/// Component Based Servicing pending reboot marker key (#66).
+pub const CBS_REBOOT_PENDING: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending";
+/// Windows Update pending reboot marker key (#66).
+pub const WU_REBOOT_REQUIRED: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired";

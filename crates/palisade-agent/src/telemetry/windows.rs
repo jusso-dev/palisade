@@ -509,7 +509,12 @@ impl Subsystem for EtwProcessMonitor {
             let consumer_counters = Arc::clone(&counters);
             let consumer = std::thread::Builder::new()
                 .name("palisade-etw".into())
-                .spawn(move || consumer(&active_name, tx, &consumer_counters))
+                .spawn(move || {
+                    if let Err(error) = crate::ffi::set_etw_consumer_priority() {
+                        tracing::debug!(%error, "could not raise ETW consumer thread priority");
+                    }
+                    consumer(&active_name, tx, &consumer_counters)
+                })
                 .map_err(|e| SubsystemError::new(format!("ETW consumer thread: {e}")))?;
 
             // Reconcile the shared tree before seeding a fresh snapshot so

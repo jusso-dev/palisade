@@ -303,3 +303,50 @@ fn sqlite_migrates_v2_database_to_v3_with_policy_eval() {
         Some("allowed_audit")
     );
 }
+
+#[test]
+fn reset_purges_recovery_backups_and_recovers_from_autocommit() {
+    let temp = TestDb::new("reset-purges-backups");
+    let path = temp.path();
+    let mut store = SqliteStore::open(&path).unwrap();
+    let key = EntryKey {
+        volume_serial: 7,
+        file_id: [9; 16],
+    };
+    store
+        .put(InvEntry::new(
+            key,
+            r"C:\Apps\template.exe".into(),
+            UtcTime(10),
+            Discovery::InitialScan,
+        ))
+        .unwrap();
+    store
+        .set_cursor(
+            7,
+            JournalCursor {
+                journal_id: 1,
+                next_usn: 55,
+            },
+        )
+        .unwrap();
+
+    // Create both recovery snapshots (.latest and .previous) simulating a
+    // sealed template image with backup snapshots.
+    store.db.execute_batch("COMMIT").unwrap();
+    backup::save(&store.db, &store.path).unwrap();
+    backup::save(&store.db, &store.path).unwrap();
+    // Leave the connection in autocommit mode (simulating an aborted
+    // transaction after SQLITE_FULL/SQLITE_IOERR) and verify reset() recovers.
+    assert!(store.db.is_autocommit());
+    assert!(backup::latest(&path).exists());
+    assert!(path.with_added_extension("previous").exists());
+
+    let removed = store.reset().unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(store.len().unwrap(), 0);
+    assert!(store.cursor(7).unwrap().is_none());
+    assert!(!backup::latest(&path).exists());
+    assert!(!path.with_added_extension("previous").exists());
+    assert!(!store.db.is_autocommit());
+}

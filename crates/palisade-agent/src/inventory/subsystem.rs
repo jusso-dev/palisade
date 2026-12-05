@@ -184,6 +184,9 @@ pub struct InventorySubsystem {
     pending_consistency: Arc<Mutex<Option<ConsistencyOptions>>>,
     pending_volume_events: Arc<Mutex<Vec<VolumeChange>>>,
     policy_cache: Option<Arc<crate::policy_cache::PolicyCache>>,
+    clone_mode: crate::config::CloneInventoryMode,
+    pending_clone_reset: Mutex<Option<std::path::PathBuf>>,
+    clone_reset_pending: Arc<AtomicBool>,
 }
 
 /// The resource budget a scan follows (#65, #446).
@@ -222,6 +225,9 @@ impl InventorySubsystem {
             pending_consistency: Arc::new(Mutex::new(None)),
             pending_volume_events: Arc::new(Mutex::new(Vec::new())),
             policy_cache: None,
+            clone_mode: crate::config::CloneInventoryMode::InheritTemplate,
+            pending_clone_reset: Mutex::new(None),
+            clone_reset_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -309,6 +315,91 @@ impl InventorySubsystem {
     pub const fn with_scan_cluster_shared_volumes(mut self, enabled: bool) -> Self {
         self.scope.scan_cluster_shared_volumes = enabled;
         self
+    }
+
+    /// Configures how a cloned golden-image host treats its inherited
+    /// inventory database on boot (#68).
+    #[must_use]
+    pub const fn with_clone_mode(mut self, mode: crate::config::CloneInventoryMode) -> Self {
+        self.clone_mode = mode;
+        self
+    }
+
+    /// Discards all inherited inventory entries, journal cursors, and scan
+    /// checkpoints across every volume (including volumes with saved positions
+    /// but zero entries) so the next worker pass performs a fresh baseline scan
+    /// (#68).
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`super::store::StoreError`] from resetting the store.
+    pub fn discard_inherited_inventory(&self) -> Result<usize, super::store::StoreError> {
+        if let Some(reason) = &self.store_error {
+            return Err(super::store::StoreError(format!(
+                "persistent inventory store unavailable: {reason}"
+            )));
+        }
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let removed = store.reset()?;
+        self.baseline_complete.store(false, Ordering::Release);
+        Ok(removed)
+    }
+
+    /// Shared flag set while a `full_rescan` clone reset failed at startup and
+    /// is still pending retry before scanning resumes (#68).
+    #[must_use]
+    pub fn clone_reset_pending(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.clone_reset_pending)
+    }
+
+    /// Applies [`Self::with_clone_mode`] during clone boot startup (#68).
+    ///
+    /// Under [`crate::config::CloneInventoryMode::FullRescan`], resets the
+    /// inherited template inventory store (entries, cursors, and checkpoints)
+    /// and clears `pending_marker` only if the reset succeeds. If the reset
+    /// fails, the subsystem records the pending reset so the inventory worker
+    /// retries it before scanning any volume and preserves `pending_marker`.
+    pub fn apply_clone_mode(&self, pending_marker: Option<&std::path::Path>) -> usize {
+        if self.clone_mode != crate::config::CloneInventoryMode::FullRescan {
+            return 0;
+        }
+        let Some(marker) = pending_marker else {
+            return 0;
+        };
+        let discarded = match self.discard_inherited_inventory() {
+            Ok(discarded) => discarded,
+            Err(err) => {
+                *self
+                    .pending_clone_reset
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(marker.to_path_buf());
+                self.clone_reset_pending.store(true, Ordering::Release);
+                set(
+                    &self.health,
+                    Health::Degraded(format!("clone full_rescan reset failed: {err}")),
+                );
+                tracing::warn!(
+                    %err,
+                    "clone_mode=full_rescan failed to reset inherited inventory; blocking scans until retry succeeds"
+                );
+                return 0;
+            }
+        };
+        *self
+            .pending_clone_reset
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.clone_reset_pending.store(false, Ordering::Release);
+        if let Err(err) = std::fs::remove_file(marker)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%err, "cannot clear clone inventory marker after full_rescan discard");
+        }
+        tracing::info!(
+            discarded,
+            "clone_mode=full_rescan discarded inherited inventory for fresh baseline scan"
+        );
+        discarded
     }
 
     /// Reads policy-delivered inventory settings (such as
@@ -891,6 +982,49 @@ fn mark(
 /// One tick of the work, on a blocking thread: the worker is created on
 /// the first, so listing the volumes stays off the async workers too.
 fn tick_once(this: &InventorySubsystem, worker: &Mutex<Option<Worker>>, stop: &Arc<AtomicBool>) {
+    // Never scan or poll using inherited template positions if a full_rescan
+    // reset failed at startup: retry the reset first and stay Degraded until
+    // it succeeds (#68).
+    let pending_reset = this
+        .pending_clone_reset
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(marker) = pending_reset {
+        match this.discard_inherited_inventory() {
+            Ok(discarded) => {
+                *this
+                    .pending_clone_reset
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                this.clone_reset_pending.store(false, Ordering::Release);
+                if let Err(err) = std::fs::remove_file(&marker)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(
+                        %err,
+                        "cannot clear clone inventory marker after full_rescan retry"
+                    );
+                }
+                tracing::info!(
+                    discarded,
+                    "clone_mode=full_rescan retry discarded inherited inventory"
+                );
+            }
+            Err(err) => {
+                set(
+                    &this.health,
+                    Health::Degraded(format!("clone full_rescan reset failed: {err}")),
+                );
+                tracing::warn!(
+                    %err,
+                    "clone_mode=full_rescan retry failed; deferring inventory scan"
+                );
+                return;
+            }
+        }
+    }
+
     let policy_inv = this.policy_cache.as_ref().and_then(|c| {
         c.current()
             .policy()
@@ -1546,5 +1680,203 @@ mod tests {
         assert!(calls.load(Ordering::SeqCst) > before);
         ctrl.stop();
         task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn full_rescan_clone_mode_discards_inherited_inventory_and_clears_marker() {
+        use crate::config::CloneInventoryMode;
+        use crate::inventory::entry::{Discovery, EntryKey, InvEntry};
+        use crate::inventory::store::JournalCursor;
+
+        let sub = InventorySubsystem::new(InventoryScope::default(), Arc::new(NoVolumes))
+            .with_clone_mode(CloneInventoryMode::FullRescan);
+        let entry_key = EntryKey {
+            volume_serial: 7,
+            file_id: [1; 16],
+        };
+        {
+            let mut store = sub.store.lock().unwrap();
+            store
+                .put(InvEntry::new(
+                    entry_key,
+                    r"C:\old.exe".into(),
+                    UtcTime(1),
+                    Discovery::InitialScan,
+                ))
+                .unwrap();
+            store
+                .set_cursor(
+                    7,
+                    JournalCursor {
+                        journal_id: 1,
+                        next_usn: 42,
+                    },
+                )
+                .unwrap();
+            // Saved cursor and checkpoint on an empty volume (no entries) must
+            // also be cleared by reset().
+            let empty_vol_cursor = JournalCursor {
+                journal_id: 2,
+                next_usn: 7,
+            };
+            store.set_cursor(99, empty_vol_cursor).unwrap();
+            store
+                .set_checkpoint(
+                    99,
+                    Some(crate::inventory::store::ScanCheckpoint {
+                        reconcile: false,
+                        next_reference: 3,
+                        start: empty_vol_cursor,
+                        files_seen: 0,
+                    }),
+                )
+                .unwrap();
+        }
+        sub.baseline_complete.store(true, Ordering::Release);
+
+        let dir =
+            std::env::temp_dir().join(format!("palisade-clone-rescan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("image.inventory-pending");
+        std::fs::write(&marker, "pending").unwrap();
+
+        let discarded = sub.apply_clone_mode(Some(&marker));
+        assert_eq!(discarded, 1);
+        assert_eq!(sub.len(), 0);
+        assert!(!sub.baseline_complete.load(Ordering::Acquire));
+        assert!(sub.store.lock().unwrap().cursor(7).unwrap().is_none());
+        assert!(sub.store.lock().unwrap().cursor(99).unwrap().is_none());
+        assert!(sub.store.lock().unwrap().checkpoint(99).unwrap().is_none());
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_rescan_reset_failure_blocks_worker_until_reset_succeeds() {
+        use crate::config::CloneInventoryMode;
+        use crate::inventory::entry::{Discovery, EntryKey, InvEntry};
+        use crate::inventory::store::{JournalCursor, ScanCheckpoint, StoreError};
+
+        struct FlakyResetStore {
+            inner: MemoryStore,
+            fail_reset: Arc<AtomicBool>,
+        }
+        impl InventoryStore for FlakyResetStore {
+            fn get(&self, key: &EntryKey) -> Result<Option<InvEntry>, StoreError> {
+                self.inner.get(key)
+            }
+            fn put(&mut self, entry: InvEntry) -> Result<(), StoreError> {
+                self.inner.put(entry)
+            }
+            fn remove(&mut self, key: &EntryKey) -> Result<(), StoreError> {
+                self.inner.remove(key)
+            }
+            fn keys_on(&self, volume_serial: u64) -> Result<Vec<EntryKey>, StoreError> {
+                self.inner.keys_on(volume_serial)
+            }
+            fn entries_after(
+                &self,
+                after: Option<&EntryKey>,
+                max: usize,
+            ) -> Result<Vec<InvEntry>, StoreError> {
+                self.inner.entries_after(after, max)
+            }
+            fn len(&self) -> Result<usize, StoreError> {
+                self.inner.len()
+            }
+            fn cursor(&self, volume_serial: u64) -> Result<Option<JournalCursor>, StoreError> {
+                self.inner.cursor(volume_serial)
+            }
+            fn set_cursor(
+                &mut self,
+                volume_serial: u64,
+                cursor: JournalCursor,
+            ) -> Result<(), StoreError> {
+                self.inner.set_cursor(volume_serial, cursor)
+            }
+            fn clear_cursor(&mut self, volume_serial: u64) -> Result<(), StoreError> {
+                self.inner.clear_cursor(volume_serial)
+            }
+            fn checkpoint(&self, volume_serial: u64) -> Result<Option<ScanCheckpoint>, StoreError> {
+                self.inner.checkpoint(volume_serial)
+            }
+            fn set_checkpoint(
+                &mut self,
+                volume_serial: u64,
+                checkpoint: Option<ScanCheckpoint>,
+            ) -> Result<(), StoreError> {
+                self.inner.set_checkpoint(volume_serial, checkpoint)
+            }
+            fn purge_deleted(&mut self, before: UtcTime) -> Result<usize, StoreError> {
+                self.inner.purge_deleted(before)
+            }
+            fn reset(&mut self) -> Result<usize, StoreError> {
+                if self.fail_reset.load(Ordering::Acquire) {
+                    return Err(StoreError("database is locked".into()));
+                }
+                self.inner.reset()
+            }
+        }
+
+        struct CountingProvider(Arc<std::sync::atomic::AtomicUsize>);
+        impl VolumeProvider for CountingProvider {
+            fn volumes(&self, _scope: &InventoryScope) -> Vec<Volume> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }
+        }
+
+        let fail_reset = Arc::new(AtomicBool::new(true));
+        let provider_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut sub = InventorySubsystem::new(
+            InventoryScope::default(),
+            Arc::new(CountingProvider(Arc::clone(&provider_calls))),
+        )
+        .with_clone_mode(CloneInventoryMode::FullRescan);
+        let mut inner = MemoryStore::default();
+        inner
+            .put(InvEntry::new(
+                EntryKey {
+                    volume_serial: 7,
+                    file_id: [2; 16],
+                },
+                r"C:\inherited.exe".into(),
+                UtcTime(1),
+                Discovery::InitialScan,
+            ))
+            .unwrap();
+        sub.store = Arc::new(Mutex::new(FlakyResetStore {
+            inner,
+            fail_reset: Arc::clone(&fail_reset),
+        }));
+
+        let dir =
+            std::env::temp_dir().join(format!("palisade-clone-rescan-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("image.inventory-pending");
+        std::fs::write(&marker, "pending").unwrap();
+
+        // Startup reset fails: marker preserved, flag set, worker blocked.
+        assert_eq!(sub.apply_clone_mode(Some(&marker)), 0);
+        assert!(marker.exists());
+        assert!(sub.clone_reset_pending().load(Ordering::Acquire));
+        assert!(matches!(sub.health(), Health::Degraded(_)));
+
+        let worker = Mutex::new(None);
+        let stop = Arc::new(AtomicBool::new(false));
+        tick_once(&sub, &worker, &stop);
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
+        assert!(marker.exists());
+        assert_eq!(sub.len(), 1);
+
+        // Once the store recovers, the next tick resets the inherited state,
+        // removes the marker, clears the pending flag, and proceeds to scan.
+        fail_reset.store(false, Ordering::Release);
+        tick_once(&sub, &worker, &stop);
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+        assert!(!marker.exists());
+        assert!(!sub.clone_reset_pending().load(Ordering::Acquire));
+        assert_eq!(sub.len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

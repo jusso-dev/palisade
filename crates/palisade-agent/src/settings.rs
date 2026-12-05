@@ -337,10 +337,14 @@ pub fn resolve(
             Ok(layer)
                 if layer.policy.is_some()
                     || layer.tamper.is_some()
-                    || layer.offline.is_some() =>
+                    || layer.offline.is_some()
+                    || layer
+                        .inventory
+                        .as_ref()
+                        .is_some_and(|i| i.clone_mode.is_some()) =>
             {
                 OverrideStatus::Invalid(
-                    "policy cache protection and offline mode must be set in the install configuration".into(),
+                    "policy cache protection, offline mode, and inventory clone_mode must be set in the install configuration".into(),
                 )
             }
             Ok(layer) => {
@@ -1211,5 +1215,25 @@ mod tests {
             let mock = MockFileSystem::new();
             assert_eq!(OverrideSource::read(&mock, &file, &folders).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn overrides_reject_inventory_clone_mode() {
+        let base = LoadedConfig::default();
+        let policy = PolicySettings {
+            allow_local_overrides: true,
+            ..PolicySettings::default()
+        };
+        let overrides = OverrideSource {
+            path: PathBuf::from("overrides.toml"),
+            text: "[inventory]\nclone_mode = \"delta_only\"\n".into(),
+            protected: true,
+        };
+        let eff = resolve(&base, Some(&policy), Some(&overrides));
+        assert!(matches!(eff.overrides, OverrideStatus::Invalid(_)));
+        assert_eq!(
+            eff.config.inventory.clone_mode,
+            crate::config::CloneInventoryMode::InheritTemplate
+        );
     }
 }

@@ -3839,6 +3839,23 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
             palisade_core::platform::MonotonicTime(1_000)
         }
     }
+    struct ReadyProbe;
+    impl crate::update::DeviceStateProbe for ReadyProbe {
+        fn probe(
+            &self,
+            _data_dir: &std::path::Path,
+            _now: Timestamp,
+        ) -> crate::update::DeviceState {
+            crate::update::DeviceState {
+                local_time: Some((2, 14)),
+                free_disk: 1 << 30,
+                battery_pct: None,
+                on_mains: true,
+                reboot_pending: false,
+                do_not_disturb: false,
+            }
+        }
+    }
     let clock = Arc::new(FixedClock(now().unix_micros()));
     let mgr =
         crate::update::UpdateManager::new(&dir, identity.device, "0.1.0".parse().unwrap(), clock)
@@ -3849,7 +3866,8 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
             )
             .with_arch(Some(Arch::X86_64))
             .with_verifier(Box::new(AcceptVerifier))
-            .with_installer(Box::new(RecordingInstaller(Arc::clone(&installed))));
+            .with_installer(Box::new(RecordingInstaller(Arc::clone(&installed))))
+            .with_device_probe(Box::new(ReadyProbe));
     ctx.update = Some(mgr);
 
     // First check-in activates signed Auto policy. The corrupt rollback MSI blocks handoff.

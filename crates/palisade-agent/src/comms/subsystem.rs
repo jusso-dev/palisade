@@ -95,6 +95,8 @@ pub struct CommsSubsystem {
     mode: Option<Arc<ModeController>>,
     files: Option<Arc<dyn FileAccess>>,
     inventory: Option<Arc<dyn InventorySource>>,
+    clone_mode: crate::config::CloneInventoryMode,
+    clone_reset_pending: Option<Arc<std::sync::atomic::AtomicBool>>,
     template_inventory: Mutex<Option<(std::path::PathBuf, super::inventory::InventoryListing)>>,
     /// The cache whose state the health report describes (#67). Read
     /// only: bundles are delivered to [`Self::cache`].
@@ -153,6 +155,8 @@ impl CommsSubsystem {
             mode: None,
             files: None,
             inventory: None,
+            clone_mode: crate::config::CloneInventoryMode::InheritTemplate,
+            clone_reset_pending: None,
             template_inventory: Mutex::new(None),
             reported: None,
             nudge: None,
@@ -218,6 +222,23 @@ impl CommsSubsystem {
         self
     }
 
+    /// Configures how a cloned golden-image host handles its inherited
+    /// inventory baseline (#68). Call before [`Self::with_inventory`].
+    #[must_use]
+    pub const fn with_clone_mode(mut self, mode: crate::config::CloneInventoryMode) -> Self {
+        self.clone_mode = mode;
+        self
+    }
+
+    /// Shares the inventory subsystem's pending-reset flag so first-boot
+    /// `full_rescan` enrolment only clears the handoff marker once the local
+    /// inventory store has actually been reset (#68).
+    #[must_use]
+    pub fn with_clone_reset_pending(mut self, pending: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.clone_reset_pending = Some(pending);
+        self
+    }
+
     /// Uploads full per-device file inventories (#480) from `source`.
     #[must_use]
     pub fn with_inventory(mut self, source: Arc<dyn InventorySource>) -> Self {
@@ -225,7 +246,7 @@ impl CommsSubsystem {
         // the inherited inventory database while it still describes the sealed
         // image, before the local journal adds the clone's changes.
         #[cfg(windows)]
-        {
+        if self.clone_mode != crate::config::CloneInventoryMode::FullRescan {
             let binding = crate::image::DeviceBinding::installed(&self.config.data_dir);
             self.template_inventory = Mutex::new(capture_template(&binding, source.as_ref()));
         }
@@ -590,6 +611,15 @@ impl CommsSubsystem {
             );
             repo.set_diagnostics(collector);
         }
+        #[cfg(windows)]
+        {
+            let reset_pending = self
+                .clone_reset_pending
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+            let binding = crate::image::DeviceBinding::installed(&self.config.data_dir);
+            finalize_clone_inventory_marker(self.clone_mode, reset_pending, &binding);
+        }
         if let Some(source) = self.inventory.clone() {
             // Seed a fresh monotonic generation from the current clock so a
             // restarted agent never reuses a prior snapshot generation after
@@ -600,13 +630,43 @@ impl CommsSubsystem {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
+            let delta_baseline_path = self
+                .config
+                .data_dir
+                .join("inventory")
+                .join("delta-only-baseline.json");
             ctx.inventory = Some(
                 InventorySync::new(source)
                     .with_initial_generation(gen_seed)
+                    .with_clone_mode(self.clone_mode)
+                    .with_delta_only_baseline_path(delta_baseline_path)
                     .with_captured_template(captured),
             );
         }
         Ok(ctx)
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn finalize_clone_inventory_marker(
+    mode: crate::config::CloneInventoryMode,
+    reset_pending: bool,
+    binding: &crate::image::DeviceBinding,
+) {
+    if mode != crate::config::CloneInventoryMode::FullRescan {
+        if let Err(err) = binding.clear_unregistered_clone_reset() {
+            tracing::warn!(%err, "cannot clear unregistered clone reset marker");
+        }
+        return;
+    }
+    if reset_pending {
+        return;
+    }
+    if let Some(marker) = binding.pending_clone_reset()
+        && let Err(err) = std::fs::remove_file(&marker)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%err, "cannot clear clone inventory marker after first-boot enrolment");
     }
 }
 
@@ -757,5 +817,127 @@ impl Subsystem for CommsSubsystem {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod clone_mode_tests {
+    use super::finalize_clone_inventory_marker;
+    use crate::config::CloneInventoryMode;
+    use crate::image::DeviceBinding;
+    use crate::inventory::scope::InventoryScope;
+    use crate::inventory::subsystem::{InventorySubsystem, NoVolumes};
+    use palisade_core::platform::{Hive, PlatformError, Registry, RegistryValue};
+    use std::sync::Arc;
+
+    struct StaticGuid(&'static str);
+    impl Registry for StaticGuid {
+        fn key_exists(&self, _hive: Hive, _key: &str) -> Result<bool, PlatformError> {
+            Ok(true)
+        }
+        fn value(
+            &self,
+            _hive: Hive,
+            _key: &str,
+            _value: &str,
+        ) -> Result<Option<RegistryValue>, PlatformError> {
+            Ok(Some(RegistryValue::String(self.0.to_owned())))
+        }
+        fn subkeys(&self, _hive: Hive, _key: &str) -> Result<Vec<String>, PlatformError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn full_rescan_first_boot_enrolment_clears_handoff_marker_without_second_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "palisade-full-rescan-first-boot-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Simulate a sealed golden image with template origin.
+        std::fs::write(dir.join("image.sealed"), "template-guid").unwrap();
+        let origin =
+            palisade_proto::comms::ImageOrigin::parse("018f0000-0000-7000-8000-000000000001")
+                .unwrap();
+        std::fs::write(
+            dir.join("image.template"),
+            format!("template-guid\n{origin}"),
+        )
+        .unwrap();
+
+        let clone_reg = StaticGuid("clone-guid");
+        let binding = DeviceBinding::new(&dir, &clone_reg);
+
+        // 1. Host startup before enrolment: FirstBootClone has no
+        //    image.inventory-pending file yet, but pending_template_inventory
+        //    returns its path and FullRescan resets the store.
+        let inv = InventorySubsystem::new(InventoryScope::default(), Arc::new(NoVolumes))
+            .with_clone_mode(CloneInventoryMode::FullRescan);
+        let pending = binding.pending_template_inventory();
+        assert!(pending.is_some());
+        assert!(!pending.as_ref().unwrap().exists());
+        inv.apply_clone_mode(pending.as_deref());
+        assert!(
+            !inv.clone_reset_pending()
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+
+        // 2. First-boot enrolment claims the clone and renames image.sealed ->
+        //    image.inventory-pending.
+        binding.prepare(&dir.join("identity.sealed")).unwrap();
+        binding.finish().unwrap();
+        assert!(dir.join("image.inventory-pending").is_file());
+
+        // 3. If a reset were still pending, finalize_clone_inventory_marker
+        //    must keep the marker for retry on restart.
+        finalize_clone_inventory_marker(CloneInventoryMode::FullRescan, true, &binding);
+        assert!(dir.join("image.inventory-pending").is_file());
+
+        // 4. With reset already completed, finalize_clone_inventory_marker
+        //    clears image.inventory-pending so the next restart does NOT wipe
+        //    the clone's freshly scanned baseline inventory a second time.
+        finalize_clone_inventory_marker(CloneInventoryMode::FullRescan, false, &binding);
+        assert!(!dir.join("image.inventory-pending").exists());
+        assert!(binding.pending_template_inventory().is_none());
+        assert!(binding.pending_clone_reset().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_rescan_applies_to_unregistered_golden_image_after_pre_service_enrol() {
+        let dir = std::env::temp_dir().join(format!(
+            "palisade-full-rescan-unregistered-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("image.sealed"), "template-guid").unwrap();
+        std::fs::write(dir.join("image.template"), "template-guid\nunregistered").unwrap();
+
+        let clone_reg = StaticGuid("clone-guid");
+        let binding = DeviceBinding::new(&dir, &clone_reg);
+
+        // Pre-service `--enrol` claims the clone and renames image.sealed ->
+        // image.clone-reset-pending; template seeding stays disabled.
+        binding.prepare(&dir.join("identity.sealed")).unwrap();
+        binding.finish().unwrap();
+        assert!(binding.pending_template_inventory().is_none());
+        assert!(dir.join("image.clone-reset-pending").is_file());
+        let reset_marker = binding.pending_clone_reset();
+        assert_eq!(
+            reset_marker.as_deref(),
+            Some(dir.join("image.clone-reset-pending").as_path())
+        );
+
+        let inv = InventorySubsystem::new(InventoryScope::default(), Arc::new(NoVolumes))
+            .with_clone_mode(CloneInventoryMode::FullRescan);
+        inv.apply_clone_mode(reset_marker.as_deref());
+        assert!(!dir.join("image.clone-reset-pending").exists());
+        assert!(binding.pending_clone_reset().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

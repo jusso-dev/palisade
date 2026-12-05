@@ -1,4 +1,4 @@
-//! Portable replay of interleaved process starts across 50 synthetic sessions (#68).
+//! Portable replay of interleaved process starts across 100 synthetic sessions (#68).
 //! Encoded ETW records pass through the monitor, policy evaluator and event intake.
 //! Client metadata comes from a fixture. Live WTS attribution and RDS host CPU
 //! require a separate Windows measurement.
@@ -55,7 +55,7 @@ use palisade_proto::policy_bundle::{EffectiveMode, Scope, Target};
 const Y2030_SECS: i64 = 1_893_456_000;
 const Y2030_MICROS: i64 = Y2030_SECS * 1_000_000;
 const DAY_MICROS: i64 = 86_400 * 1_000_000;
-const SESSIONS: u32 = 50;
+const SESSIONS: u32 = 100;
 const STARTS_PER_SESSION: u32 = 50;
 const TOTAL_STARTS: usize = (SESSIONS * STARTS_PER_SESSION) as usize;
 const MIN_STARTS_PER_SEC: f64 = 500.0;
@@ -261,16 +261,16 @@ struct RdsSessionMeta {
 }
 
 fn session_meta(session_id: u32) -> RdsSessionMeta {
-    let corp = session_id <= 25;
+    let corp = session_id <= SESSIONS / 2;
     let client_hostname = if corp {
-        format!("RDS-CORP-{session_id:02}")
+        format!("RDS-CORP-{session_id:03}")
     } else {
-        format!("RDS-EXT-{session_id:02}")
+        format!("RDS-EXT-{session_id:03}")
     };
     let last_octet = if corp {
         u8::try_from(session_id).unwrap()
     } else {
-        u8::try_from(128 + session_id).unwrap()
+        u8::try_from(128 + (session_id - SESSIONS / 2)).unwrap()
     };
     let client_ip: IpAddr = format!("198.51.100.{last_octet}").parse().unwrap();
     RdsSessionMeta {

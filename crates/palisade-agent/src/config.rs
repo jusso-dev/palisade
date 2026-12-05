@@ -357,6 +357,19 @@ pub struct LocalEventsLayer {
     pub max_file_bytes: Option<u64>,
 }
 
+/// How a cloned or golden-image VM handles its inherited file inventory (#68).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloneInventoryMode {
+    /// Inherit the sealed template's baseline inventory and upload only deltas.
+    #[default]
+    InheritTemplate,
+    /// Skip template upload and track only changes observed after clone boot.
+    DeltaOnly,
+    /// Discard any inherited inventory and run a full baseline scan on first boot.
+    FullRescan,
+}
+
 /// Inventory scanning settings (#60, #68).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -365,6 +378,9 @@ pub struct InventoryConfig {
     /// during inventory scans. Off by default so failover clusters are not
     /// disturbed unless opted in.
     pub scan_cluster_shared_volumes: bool,
+    /// How a clone booted from a sealed golden image handles its inherited
+    /// inventory database (#68).
+    pub clone_mode: CloneInventoryMode,
 }
 
 /// Install-time public recipient for diagnostics from a single enrolled tenant.
@@ -499,6 +515,9 @@ pub struct EventLogLayer {
 pub struct InventoryLayer {
     /// Include Hyper-V Cluster Shared Volumes (`OtherFixed`) in inventory scans.
     pub scan_cluster_shared_volumes: Option<bool>,
+    /// How a clone booted from a sealed golden image handles its inherited
+    /// inventory database (#68).
+    pub clone_mode: Option<CloneInventoryMode>,
 }
 
 /// The install-time `[policy]` table.
@@ -600,13 +619,15 @@ impl ConfigLayer {
                 set("eventlog.ci_channel_min_size_mb");
             }
         }
-        if let Some(scan_csv) = self
-            .inventory
-            .as_ref()
-            .and_then(|s| s.scan_cluster_shared_volumes)
-        {
-            config.inventory.scan_cluster_shared_volumes = scan_csv;
-            set("inventory.scan_cluster_shared_volumes");
+        if let Some(inventory) = &self.inventory {
+            if let Some(scan_csv) = inventory.scan_cluster_shared_volumes {
+                config.inventory.scan_cluster_shared_volumes = scan_csv;
+                set("inventory.scan_cluster_shared_volumes");
+            }
+            if let Some(clone_mode) = inventory.clone_mode {
+                config.inventory.clone_mode = clone_mode;
+                set("inventory.clone_mode");
+            }
         }
         if let Some(policy) = &self.policy {
             if let Some(strategy) = policy.enforcement_strategy {
@@ -1314,5 +1335,18 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn inventory_clone_mode_parses_through_config_layers() {
+        for (raw, expected) in [
+            ("inherit_template", CloneInventoryMode::InheritTemplate),
+            ("delta_only", CloneInventoryMode::DeltaOnly),
+            ("full_rescan", CloneInventoryMode::FullRescan),
+        ] {
+            let parsed =
+                AgentConfig::from_toml(&format!("[inventory]\nclone_mode = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.inventory.clone_mode, expected);
+        }
     }
 }

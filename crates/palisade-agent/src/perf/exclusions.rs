@@ -5,7 +5,7 @@
 //! |---|---|
 //! | [`ExclusionKind::Inventory`] | Paths the inventory and consistency scans do not visit. |
 //! | [`ExclusionKind::HashSkip`] | Large data paths whose files are classified by extension only. A file whose extension is executable content is still hashed. |
-//! | [`ExclusionKind::Monitoring`] | Processes whose child activity and image loads are not identity-resolved *for events*. |
+//! | [`ExclusionKind::Monitoring`] | Processes whose own raw `process.created` telemetry event is omitted after execution evaluation. |
 //!
 //! **No exclusion bypasses a decision (M1).** The kinds above are the only
 //! ones, and each is consulted only by background work. Every process
@@ -291,7 +291,7 @@ impl Exclusion {
         let weakens = match self.kind {
             ExclusionKind::Inventory => "inventory visibility",
             ExclusionKind::HashSkip => "content hashing of non-executable files",
-            ExclusionKind::Monitoring => "event visibility of child activity",
+            ExclusionKind::Monitoring => "raw process-start event telemetry",
         };
         format!(
             "{} {} weakens {weakens}; owner {}; reason {}; expires {}",
@@ -358,10 +358,18 @@ impl Exclusions {
                 .any(|e| e.kind == ExclusionKind::HashSkip && e.covers(path, now))
     }
 
-    /// Whether the child activity of a process with this image path or
-    /// SHA-256 is left out of event enrichment at `now`. Never consulted
-    /// by enforcement: the process's own starts, loads and scripts are
-    /// always decided.
+    /// Whether any active monitoring exclusion at `now` matches by `sha256:`.
+    #[must_use]
+    pub fn has_sha256_monitoring_exclusion(&self, now: i64) -> bool {
+        self.items.iter().any(|e| {
+            e.kind == ExclusionKind::Monitoring && now < e.expires_at && is_sha256(&e.pattern)
+        })
+    }
+
+    /// Whether raw `process.created` telemetry emission for a process with this
+    /// image path or SHA-256 is suppressed at `now`. Never consulted by
+    /// enforcement: every process start, child process, image load, and script
+    /// is still evaluated and tracked.
     #[must_use]
     pub fn skip_monitoring(&self, image: &str, sha256: Option<&str>, now: i64) -> bool {
         self.items.iter().any(|e| {

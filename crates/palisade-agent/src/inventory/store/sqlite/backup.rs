@@ -32,6 +32,20 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Removes all persisted recovery snapshots so a discarded inventory database
+/// (e.g. under `clone_mode = "full_rescan"`, #68) cannot be resurrected by
+/// corruption recovery.
+pub(super) fn purge(path: &Path) -> Result<(), StoreError> {
+    for candidate in [
+        latest(path),
+        previous(path),
+        path.with_added_extension("snapshot.tmp"),
+    ] {
+        remove_if_present(&candidate).map_err(err)?;
+    }
+    Ok(())
+}
+
 pub(super) fn save(db: &Connection, path: &Path) -> Result<(), StoreError> {
     let tmp = path.with_added_extension("snapshot.tmp");
     remove_if_present(&tmp).map_err(err)?;
