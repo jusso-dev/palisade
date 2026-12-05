@@ -196,6 +196,7 @@ impl BoundedPathMap {
 /// The process monitor.
 pub struct ProcessMonitor<S: TelemetrySink> {
     tree: ProcessTree,
+    shared_tree: Option<Arc<std::sync::RwLock<ProcessTree>>>,
     settings: MonitorSettings,
     volumes: VolumeMap,
     sink: S,
@@ -225,6 +226,7 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
     ) -> Self {
         Self {
             tree,
+            shared_tree: None,
             settings,
             volumes,
             sink,
@@ -234,6 +236,15 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             file_keys: BoundedPathMap::default(),
             reported_write_layout: false,
         }
+    }
+
+    /// Mirrors process-tree mutations into `shared` so concurrent consumers
+    /// (such as OS event-log ingestion, #58) can resolve process ancestry and
+    /// command lines without blocking the ETW callback thread.
+    #[must_use]
+    pub fn with_shared_tree(mut self, shared: Arc<std::sync::RwLock<ProcessTree>>) -> Self {
+        self.shared_tree = Some(shared);
+        self
     }
 
     /// Updates whether `Kernel-File` file-write events are emitted (#59).
@@ -304,6 +315,12 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
                 info.session_id = token.session_id;
                 info.app_container = token.app_container;
                 info.token = token;
+            }
+            if let Some(shared) = &self.shared_tree {
+                shared
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(info.clone());
             }
             self.tree.insert(info);
         }
@@ -475,6 +492,12 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
         let Some(recorded) = self.tree.get(key) else {
             return;
         };
+        if let Some(shared) = &self.shared_tree {
+            let _ = shared
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .try_insert(recorded.clone());
+        }
         if let Some(action) = &self.post_start {
             action.on_start(recorded);
         }
@@ -496,10 +519,22 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             created: s.created,
         };
         let info = if let Some(info) = self.tree.exit(key, s.exited, s.exit_code) {
+            if let Some(shared) = &self.shared_tree {
+                let _ = shared
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .exit(key, s.exited, s.exit_code);
+            }
             info
         } else if s.created == UtcTime(0)
             && let Some(info) = self.tree.exit_running_by_pid(s.pid, s.exited, s.exit_code)
         {
+            if let Some(shared) = &self.shared_tree {
+                let _ = shared
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .exit_running_by_pid(s.pid, s.exited, s.exit_code);
+            }
             info
         } else {
             return;
@@ -718,6 +753,12 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
 
     /// Evicts exited processes whose retention has passed.
     pub fn tick(&mut self, now: UtcTime) -> usize {
+        if let Some(shared) = &self.shared_tree {
+            shared
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .evict_expired(now);
+        }
         self.tree.evict_expired(now)
     }
 
@@ -1255,5 +1296,41 @@ mod tests {
         assert_eq!(p.command_line, CommandLine::Unavailable);
         assert_eq!(cmdline_text(&p.command_line), "");
         let _ = Duration::ZERO;
+    }
+
+    #[test]
+    fn shared_tree_mirrors_start_exit_and_eviction() {
+        let shared = Arc::new(std::sync::RwLock::new(ProcessTree::new(
+            100,
+            DEFAULT_RETENTION,
+        )));
+        let sink = Collect::default();
+        let mut m =
+            monitor(&sink, MonitorSettings::default()).with_shared_tree(Arc::clone(&shared));
+        m.handle_decoded(
+            KernelEvent::ProcessStart(start(42, 10, 0, 0)),
+            &NoEnrichment,
+        );
+        {
+            let guard = shared.read().unwrap();
+            assert!(guard.get(key(42, 10)).is_some());
+        }
+        m.handle_decoded(
+            KernelEvent::ProcessStop(ProcessStop {
+                pid: 42,
+                sequence: None,
+                created: UtcTime(10),
+                exited: UtcTime(20),
+                exit_code: 0,
+                image_name: String::new(),
+            }),
+            &NoEnrichment,
+        );
+        {
+            let guard = shared.read().unwrap();
+            assert_eq!(guard.get(key(42, 10)).unwrap().end_time, Some(UtcTime(20)));
+        }
+        m.tick(UtcTime(i64::MAX));
+        assert!(shared.read().unwrap().get(key(42, 10)).is_none());
     }
 }

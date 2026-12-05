@@ -599,6 +599,7 @@ impl Journal {
         group: Group,
         ingest: &mut Ingest,
         envelopes: &mut dyn EnvelopeSource,
+        tree: Option<&crate::telemetry::tree::ProcessTree>,
     ) -> io::Result<()> {
         #[derive(Default)]
         struct Output(Vec<Event>);
@@ -613,7 +614,7 @@ impl Journal {
         let prior = ingest.correlator_stats();
         let mut ctx = Context {
             now: 0,
-            tree: None,
+            tree,
             envelopes,
             sink: &mut output,
         };
@@ -694,7 +695,12 @@ impl Journal {
     }
 
     /// Prepare exact chain bytes before append. A crash on either side of the segment sync is recoverable.
-    fn deliver(&mut self, pipeline: &mut Pipeline, mono: u64) -> io::Result<bool> {
+    fn deliver(
+        &mut self,
+        pipeline: &mut Pipeline,
+        mono: u64,
+        enricher: Option<&super::enrich::AsyncCiEnricher>,
+    ) -> io::Result<bool> {
         let Some((id, body, prepared)) = self
             .db
             .query_row(
@@ -728,7 +734,19 @@ impl Journal {
                 payload,
             }
         } else {
-            let record = match pipeline.prepare_native(event(&body, MAPPED)?, mono)? {
+            let mapped = event(&body, MAPPED)?;
+            let mapped = if let Some(enr) = enricher {
+                match enr.try_submit_ci(mapped) {
+                    Ok(_) => {
+                        Self::remove(self.db.transaction().map_err(err)?, id, None)?;
+                        return Ok(true);
+                    }
+                    Err(ev) => ev,
+                }
+            } else {
+                mapped
+            };
+            let record = match pipeline.prepare_native(mapped, mono)? {
                 Ok(r) => r,
                 Err(reason) => {
                     Self::remove(self.db.transaction().map_err(err)?, id, Some(reason))?;
@@ -756,12 +774,13 @@ impl Journal {
     #[cfg(windows)]
     pub(super) fn finish_prepared(&mut self, pipeline: &mut Pipeline, mono: u64) -> io::Result<()> {
         if self.has_prepared()? {
-            self.deliver(pipeline, mono)?;
+            self.deliver(pipeline, mono, None)?;
         }
         Ok(())
     }
 
     /// The event pipeline is the sole consumer and pumps this before a later append or upload.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pump(
         &mut self,
         pipeline: &mut Pipeline,
@@ -771,18 +790,36 @@ impl Journal {
         mono: u64,
         stopping: impl Fn() -> bool,
     ) -> io::Result<()> {
+        self.pump_with_enrichment(pipeline, ingest, envelopes, None, None, utc, mono, stopping)
+    }
+
+    /// Like [`Self::pump`], enriching projected records with a live
+    /// [`ProcessTree`] and routing eligible `OsCiDecision` events through
+    /// [`AsyncCiEnricher`] (#58).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pump_with_enrichment(
+        &mut self,
+        pipeline: &mut Pipeline,
+        ingest: &mut Ingest,
+        envelopes: &mut dyn EnvelopeSource,
+        tree: Option<&crate::telemetry::tree::ProcessTree>,
+        enricher: Option<&super::enrich::AsyncCiEnricher>,
+        utc: i64,
+        mono: u64,
+        stopping: impl Fn() -> bool,
+    ) -> io::Result<()> {
         for _ in 0..64 {
             // Between transactions raw records and outbox rows are replayable.
             if stopping() {
                 break;
             }
-            if self.deliver(pipeline, mono)? {
+            if self.deliver(pipeline, mono, enricher)? {
                 continue;
             }
             let Some(group) = self.next_group(utc)? else {
                 break;
             };
-            self.project(group, ingest, envelopes)?;
+            self.project(group, ingest, envelopes, tree)?;
         }
         Ok(())
     }

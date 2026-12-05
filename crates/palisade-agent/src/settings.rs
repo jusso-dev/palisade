@@ -543,6 +543,16 @@ impl Effective {
                 c.eventlog.powershell_operational.to_string(),
             ),
             (
+                "eventlog.powershell_analytic",
+                c.eventlog.powershell_analytic.to_string(),
+            ),
+            ("eventlog.security_log", c.eventlog.security_log.to_string()),
+            ("eventlog.system_log", c.eventlog.system_log.to_string()),
+            (
+                "eventlog.keep_os_duplicates",
+                c.eventlog.keep_os_duplicates.to_string(),
+            ),
+            (
                 "eventlog.ci_channel_min_size_mb",
                 c.eventlog.ci_channel_min_size_mb.to_string(),
             ),

@@ -91,6 +91,47 @@ struct EngineDecisionKey {
     at_utc_micros: i64,
 }
 
+/// Thread-safe bounded feed forwarding Palisade engine decisions from
+/// [`crate::telemetry::eval::ExecutionEvaluator`] into [`Ingest`] so matching
+/// OS-native log decisions within ±2 s are deduplicated or linked (#207).
+#[derive(Debug, Default)]
+pub struct EngineDecisionFeed {
+    pending: std::sync::Mutex<VecDeque<EngineDecisionKey>>,
+}
+
+impl EngineDecisionFeed {
+    /// Records an engine decision `(pid, sha256, at_utc_micros)` without
+    /// blocking; oldest entries are dropped if the bounded buffer is full.
+    pub fn record(&self, pid: u32, sha256: Sha256Hex, at_utc_micros: i64) {
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_RECENT_ENGINE_DECISIONS {
+            guard.pop_front();
+        }
+        guard.push_back(EngineDecisionKey {
+            pid,
+            sha256,
+            at_utc_micros,
+        });
+    }
+
+    /// Drains all buffered engine decisions into `ingest`.
+    pub fn drain_into(&self, ingest: &mut Ingest) {
+        let drained: Vec<EngineDecisionKey> = {
+            let mut guard = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.drain(..).collect()
+        };
+        for item in drained {
+            ingest.record_engine_decision(item.pid, item.sha256, item.at_utc_micros);
+        }
+    }
+}
+
 struct PendingEmit {
     kind: SourceKind,
     group: Group,
@@ -1492,5 +1533,36 @@ mod tests {
             tamper_events[1].kind,
             crate::tamper::TamperEventKind::EventLogCleared { event_id: 104 }
         );
+    }
+
+    #[test]
+    fn engine_decision_feed_drains_into_ingest_and_suppresses_matching_os_duplicate() {
+        let feed = EngineDecisionFeed::default();
+        let sha: Sha256Hex = "a".repeat(64).parse().unwrap();
+        // Matches 2026-11-24T03:15:22Z (1795403722_000_000 micros).
+        let at_micros = Timestamp::parse_utc("2026-11-24T03:15:22Z")
+            .unwrap()
+            .unix_micros();
+        feed.record(4242, sha, at_micros);
+
+        let ci_3076 = format!(
+            r#"<Event xmlns="{EVENT_NS}"><System><EventID>3076</EventID><EventRecordID>10</EventRecordID><Channel>X-Windows-CodeIntegrity/Operational</Channel><TimeCreated SystemTime="2026-11-24T03:15:22Z"/><Execution ProcessID="4242" ThreadID="1"/></System><EventData><Data Name="File Name">\Device\HarddiskVolume3\Temp\tool.exe</Data><Data Name="Process Name">\Device\HarddiskVolume3\Windows\explorer.exe</Data><Data Name="SHA256 Flat Hash">{}</Data></EventData></Event>"#,
+            "A".repeat(64),
+        );
+
+        let mut ingest = Ingest::new().unwrap();
+        feed.drain_into(&mut ingest);
+        let mut env = Envelopes(0);
+        let mut out = Sink(Vec::new(), true);
+        let mut ctx = Context {
+            now: 1,
+            tree: None,
+            envelopes: &mut env,
+            sink: &mut out,
+        };
+        ingest.push(Source::CodeIntegrity, ci_3076.as_bytes(), &mut ctx);
+        ingest.flush(&mut ctx);
+        assert_eq!(ingest.stats().suppressed_duplicates, 1);
+        assert!(out.0.is_empty());
     }
 }

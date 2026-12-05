@@ -586,6 +586,7 @@ pub struct ExecutionEvaluator {
     volumes: VolumeMap,
     variables: PathVariables,
     user_folders: Option<Arc<dyn UserFolderResolver>>,
+    decision_feed: Option<Arc<crate::eventlog::ingest::EngineDecisionFeed>>,
     cache: Mutex<IdentityCache>,
     processes: Mutex<BTreeMap<ProcessKey, TrackedProcess>>,
     file_writers: Mutex<WriterTracker>,
@@ -622,6 +623,7 @@ impl ExecutionEvaluator {
             volumes,
             variables,
             user_folders: None,
+            decision_feed: None,
             cache: Mutex::new(IdentityCache::new(DEFAULT_IDENTITY_CACHE_CAPACITY)),
             processes: Mutex::new(BTreeMap::new()),
             file_writers: Mutex::new(WriterTracker::default()),
@@ -660,6 +662,17 @@ impl ExecutionEvaluator {
     #[must_use]
     pub fn with_user_folders(mut self, resolver: Arc<dyn UserFolderResolver>) -> Self {
         self.user_folders = Some(resolver);
+        self
+    }
+
+    /// Forwards Palisade execution/library/driver decisions `(pid, sha256, ts)`
+    /// into the OS event-log ingestor's duplicate-suppression window (#207).
+    #[must_use]
+    pub fn with_decision_feed(
+        mut self,
+        feed: Arc<crate::eventlog::ingest::EngineDecisionFeed>,
+    ) -> Self {
+        self.decision_feed = Some(feed);
         self
     }
 
@@ -973,6 +986,11 @@ impl ExecutionEvaluator {
             }
             ev.process = Some(start_with_ancestry(process, ancestry));
             ev.user = user.clone();
+            if let Some(feed) = &self.decision_feed
+                && let Some(sha256) = ev.file.as_ref().and_then(|f| f.hashes.sha256)
+            {
+                feed.record(process.key.pid, sha256, ev.ts.unix_micros());
+            }
             out.events.push(ev);
         }
 
@@ -1212,6 +1230,12 @@ impl ExecutionEvaluator {
                 ..Default::default()
             });
             ev.user = load.user.as_deref().cloned();
+            if let Some(feed) = &self.decision_feed
+                && let Some(key) = load.process
+                && let Some(sha256) = ev.file.as_ref().and_then(|f| f.hashes.sha256)
+            {
+                feed.record(key.pid, sha256, ev.ts.unix_micros());
+            }
             out.events.push(ev);
         }
         out.decision = decision;

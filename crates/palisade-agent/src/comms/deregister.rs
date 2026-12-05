@@ -153,6 +153,7 @@ pub fn run_deregister_uninstall() -> std::process::ExitCode {
     let Ok(data_dir) = super::data_dir(|k| std::env::var(k).ok()) else {
         return ExitCode::SUCCESS;
     };
+    restore_eventlog_channels(&data_dir);
     let now_micros = crate::platform::SystemClock.now_utc().0;
     let now = Timestamp::from_unix_micros(now_micros).unwrap_or(Timestamp::MIN);
     let state_store = match StateStore::in_dir(&data_dir, crate::policy_cache::protect::platform())
@@ -234,4 +235,37 @@ fn configured_proxy(data_dir: &Path) -> Option<Proxy> {
         proxy.authorization = Some(creds.basic_header().to_string());
     }
     Some(proxy)
+}
+
+/// Best-effort restore of pre-Palisade OS Code Integrity event-log channel
+/// enablement and max-size settings during uninstall (#58).
+#[cfg(windows)]
+fn restore_eventlog_channels(data_dir: &Path) {
+    let install_root = crate::config::default_path()
+        .ok()
+        .flatten()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| data_dir.to_path_buf());
+    let state_path = install_root.join("channel-state.json");
+    match crate::eventlog::channel_mgmt::ChannelManager::restore_saved(
+        &state_path,
+        &crate::eventlog::channel_mgmt::WindowsChannelConfigBackend,
+    ) {
+        Ok(report) => {
+            if !report.restored.is_empty() {
+                println!(
+                    "palisade-agent: restored {} event-log channel(s) to pre-install settings",
+                    report.restored.len()
+                );
+            }
+            for (channel, reason) in &report.failed {
+                eprintln!(
+                    "palisade-agent: could not restore event-log channel `{channel}`: {reason}"
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("palisade-agent: could not restore pre-install event-log channel state: {e}");
+        }
+    }
 }

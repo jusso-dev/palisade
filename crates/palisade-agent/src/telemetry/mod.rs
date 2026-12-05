@@ -64,6 +64,7 @@ pub(crate) fn evaluating_monitor(
     intake: crate::pipeline::intake::Intake,
     cache: Arc<crate::policy_cache::PolicyCache>,
     mode: Arc<crate::mode::ModeController>,
+    decision_feed: Arc<crate::eventlog::ingest::EngineDecisionFeed>,
 ) -> windows::EtwProcessMonitor {
     use crate::platform::SystemClock;
 
@@ -87,7 +88,8 @@ pub(crate) fn evaluating_monitor(
     )
     .with_mode(mode)
     .with_learning(learning)
-    .with_user_folders(Arc::new(crate::platform::windows::user_folder_resolver()));
+    .with_user_folders(Arc::new(crate::platform::windows::user_folder_resolver()))
+    .with_decision_feed(decision_feed);
     windows::EtwProcessMonitor::new(
         Arc::new(eval::EvaluatingSink::new(Arc::new(evaluator), intake)),
         settings,
