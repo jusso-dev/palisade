@@ -425,7 +425,6 @@ impl CommsSubsystem {
                 Health::Healthy => {
                     st.healthy = true;
                     st.detail = None;
-                    st.last_success = Some(self.now());
                 }
                 Health::Degraded(msg) | Health::Unhealthy(msg) => {
                     st.healthy = false;
@@ -570,13 +569,21 @@ impl CommsSubsystem {
             }
             let data_dir = Some(self.config.data_dir.clone());
             let log_dir = crate::config::log_dir().ok().flatten();
+            let live_cache = self
+                .cache
+                .clone()
+                .or_else(|| self.enrolling_cache.clone())
+                .or_else(|| self.reported.clone());
             let collector = Arc::new(
                 crate::admin::bundle_collect::AgentDiagnosticsCollector::new(
                     self.diagnostics_config.clone(),
                     identity.tenant,
                     data_dir.clone(),
                     log_dir,
-                    Arc::new(crate::admin::bundle_collect::LocalPlatformCollector { data_dir }),
+                    Arc::new(crate::admin::bundle_collect::LocalPlatformCollector {
+                        data_dir,
+                        policy_cache: live_cache,
+                    }),
                     Arc::clone(&self.clock),
                     |k| std::env::var(k).ok(),
                 ),
@@ -697,6 +704,13 @@ impl Subsystem for CommsSubsystem {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .endpoint = Some(endpoint);
+            }));
+            let success_status = Arc::clone(&self.status);
+            check_in.on_round_success = Some(Arc::new(move |ts| {
+                success_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .last_success = Some(ts);
             }));
             let offline_sub = Arc::clone(&self);
             check_in.on_offline_change = Some(Box::new(move |elapsed| match elapsed {

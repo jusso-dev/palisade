@@ -649,7 +649,10 @@ fn support_bundle(args: &cli::Args) -> ExitCode {
         encryption,
         max_bytes: palisade_agent::admin::MAX_SUPPORT_BUNDLE_BYTES,
     };
-    let collector = LocalPlatformCollector { data_dir };
+    let collector = LocalPlatformCollector {
+        data_dir,
+        policy_cache: None,
+    };
     match collect_encrypted_bundle(
         &inputs,
         &collector,

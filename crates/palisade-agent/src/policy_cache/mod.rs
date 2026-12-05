@@ -733,6 +733,7 @@ impl PolicyCache {
             .map_err(|()| "previous policy bundle failed to compile".to_owned())?;
         let next = compiled.into_active(Load::Previous(meta), candidate.clone_file());
         let prev = self.active.swap(Arc::new(next));
+        self.notify_signature(setup, Load::Previous(meta));
         if let Some(final_report) = prev.hit_report(now) {
             if locked.pending_hits.len() >= MAX_PENDING_HIT_REPORTS {
                 locked.pending_hits.pop_front();

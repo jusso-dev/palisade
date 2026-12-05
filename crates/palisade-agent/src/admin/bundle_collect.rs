@@ -169,10 +169,13 @@ pub trait PlatformCollector: Send + Sync {
 }
 
 /// Default portable [`PlatformCollector`] reading local on-disk agent state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LocalPlatformCollector {
     /// Agent data directory, if configured.
     pub data_dir: Option<PathBuf>,
+    /// Live in-memory policy cache, if available; preferred over reopening from disk
+    /// so in-memory rollbacks are reflected accurately (#67).
+    pub policy_cache: Option<std::sync::Arc<crate::policy_cache::PolicyCache>>,
 }
 
 impl PlatformCollector for LocalPlatformCollector {
@@ -314,7 +317,7 @@ impl PlatformCollector for LocalPlatformCollector {
 
     fn policy_section(&self, include_policy: bool) -> Result<PolicyBundleSection, String> {
         let now = crate::policy_cache::clamp_now(&crate::platform::SystemClock);
-        if let Ok(cache) = crate::admin::open_local_policy_cache(self.data_dir.as_deref(), now) {
+        let from_cache = |cache: &crate::policy_cache::PolicyCache| {
             let status = cache.status(now);
             let active = cache.current();
             let rules = if include_policy {
@@ -322,13 +325,19 @@ impl PlatformCollector for LocalPlatformCollector {
             } else {
                 None
             };
-            return Ok(PolicyBundleSection {
+            PolicyBundleSection {
                 version: active.policy_version(),
                 bundle_sha256: active.bundle_sha256().map(|h| h.to_string()),
                 mode: format!("{:?}", status.mode).to_ascii_lowercase(),
                 rules_included: include_policy,
                 rules,
-            });
+            }
+        };
+        if let Some(live) = &self.policy_cache {
+            return Ok(from_cache(live));
+        }
+        if let Ok(cache) = crate::admin::open_local_policy_cache(self.data_dir.as_deref(), now) {
+            return Ok(from_cache(&cache));
         }
         Ok(PolicyBundleSection {
             version: 0,
@@ -479,14 +488,18 @@ impl PiiPseudonymiser {
 
     fn scrub_line(&self, line: &str) -> String {
         let mut s = line.to_owned();
-        // Pseudonymise Windows/Unix home directory usernames (`\Users\<name>\`, `/Users/<name>/`, `/home/<name>/`).
-        for prefix in [r"\Users\", "/Users/", "/home/"] {
+        // Pseudonymise Windows/Unix home directory usernames regardless of case or path
+        // separator (`\Users\<name>\`, `/users/<name>/`, `/Users/<name>/`, `/home/<name>/`).
+        for prefix in [r"\users\", "/users/", "/home/"] {
             let mut search_from = 0;
-            while let Some(rel) = s[search_from..].find(prefix) {
+            loop {
+                let lower = s.to_ascii_lowercase();
+                let Some(rel) = lower[search_from..].find(prefix) else {
+                    break;
+                };
                 let start = search_from + rel + prefix.len();
-                let sep = if prefix.starts_with('\\') { '\\' } else { '/' };
                 let end = s[start..]
-                    .find(|c: char| c == sep || c.is_whitespace() || matches!(c, '"' | '\'' | ','))
+                    .find(|c: char| matches!(c, '\\' | '/' | '"' | '\'' | ',') || c.is_whitespace())
                     .map_or(s.len(), |idx| start + idx);
                 if end > start {
                     let uname = &s[start..end];

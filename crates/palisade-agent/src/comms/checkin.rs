@@ -195,6 +195,8 @@ pub struct CheckInContext {
     pub on_push_state: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     /// Optional observer invoked with the active server endpoint after each check-in (#67).
     pub on_endpoint_change: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    /// Optional observer invoked with the current timestamp after a successful server round (#67).
+    pub on_round_success: Option<Arc<dyn Fn(Timestamp) + Send + Sync>>,
     /// Cached hardware facts (hardware UUID, serial, MACs) reported on check-in (#57, #223).
     pub hardware_facts: super::DeviceHardwareFacts,
     /// Monotonic instant of the most recent successful authenticated check-in (#62).

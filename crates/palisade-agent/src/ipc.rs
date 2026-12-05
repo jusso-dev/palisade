@@ -479,6 +479,7 @@ pub(crate) fn handle_admin_action_with_runtime(
         Request::InventoryStats => {
             let collector = crate::admin::bundle_collect::LocalPlatformCollector {
                 data_dir: data_dir.map(std::path::Path::to_path_buf),
+                policy_cache: runtime.policy_cache.clone(),
             };
             let stats = crate::admin::bundle_collect::PlatformCollector::store_stats(&collector)
                 .map_err(|_| Outcome::Unavailable)?;
@@ -546,12 +547,7 @@ pub(crate) fn handle_admin_action_with_runtime(
             let Some(processes) = runtime.processes.as_ref().and_then(|hook| hook(*tree)) else {
                 return Err(Outcome::Unavailable);
             };
-            Ok(serde_json::json!({
-                "tree": tree,
-                "count": processes.len(),
-                "processes": processes,
-            })
-            .to_string())
+            Ok(encode_processes_payload(*tree, &processes))
         }
         Request::CommsStatus => {
             if let Some(hook) = &runtime.comms_status {
@@ -731,6 +727,7 @@ pub(crate) fn handle_admin_action_with_runtime(
             };
             let collector = crate::admin::bundle_collect::LocalPlatformCollector {
                 data_dir: Some(dir.to_path_buf()),
+                policy_cache: runtime.policy_cache.clone(),
             };
             let diag_dir = dir.join("diagnostics");
             let _ = std::fs::create_dir_all(&diag_dir);
@@ -772,19 +769,40 @@ pub(crate) fn handle_admin_action_with_runtime(
                 .to_string());
             }
             let out_dir = diag_dir.join(format!("support-{stamp}"));
-            let report =
+            let mut report =
                 crate::admin::support_bundle_with_options(&out_dir, &inputs, *redact_pii, |k| {
                     std::env::var(k).ok()
                 })
                 .map_err(|_| Outcome::Unavailable)?;
+            let mut etl_collected = false;
+            if *etl {
+                let dur = (*duration_secs).clamp(1, 600);
+                match crate::admin::bundle_collect::PlatformCollector::capture_etl(&collector, dur)
+                {
+                    Ok(Some(bytes)) if !bytes.is_empty() => {
+                        if std::fs::write(out_dir.join("trace.etl"), &bytes).is_ok() {
+                            report.files.push("trace.etl".to_owned());
+                            etl_collected = true;
+                        } else {
+                            report
+                                .skipped
+                                .push("trace.etl: failed writing capture".to_owned());
+                        }
+                    }
+                    Ok(_) => report
+                        .skipped
+                        .push("trace.etl: ETL capture unavailable".to_owned()),
+                    Err(e) => report.skipped.push(format!("trace.etl: {e}")),
+                }
+            }
             Ok(serde_json::json!({
                 "status": "collected",
                 "encrypted": false,
                 "path": out_dir.display().to_string(),
                 "files": report.files,
                 "skipped": report.skipped,
-                "etl": etl,
-                "duration_secs": duration_secs,
+                "etl": etl_collected,
+                "duration_secs": if etl_collected { *duration_secs } else { 0 },
                 "include_policy": include_policy,
                 "redact_pii": redact_pii,
             })
@@ -831,6 +849,48 @@ pub(crate) fn handle_admin_action_with_runtime(
         }
         _ => Err(Outcome::InvalidRequest),
     }
+}
+
+#[cfg(any(windows, test))]
+fn encode_processes_payload(
+    tree: bool,
+    processes: &[crate::telemetry::tree::ProcessSnapshot],
+) -> String {
+    // Keep snapshots strictly within the IPC payload JSON limit (#67).
+    let total = processes.len();
+    let full = serde_json::json!({
+        "tree": tree,
+        "count": total,
+        "processes": processes,
+    })
+    .to_string();
+    if full.len() <= palisade_proto::local::MAX_PAYLOAD_JSON_BYTES {
+        return full;
+    }
+    // Reserve headroom for the wrapper fields (`tree`, `count`, `total_count`, `truncated`).
+    let wrapper_overhead = 128;
+    let budget = palisade_proto::local::MAX_PAYLOAD_JSON_BYTES.saturating_sub(wrapper_overhead);
+    let mut kept: Vec<&crate::telemetry::tree::ProcessSnapshot> = Vec::new();
+    let mut used = 2usize; // `[]`
+    for proc in processes {
+        let Ok(encoded) = serde_json::to_string(proc) else {
+            continue;
+        };
+        let extra = encoded.len() + usize::from(!kept.is_empty());
+        if used.saturating_add(extra) > budget {
+            break;
+        }
+        used = used.saturating_add(extra);
+        kept.push(proc);
+    }
+    serde_json::json!({
+        "tree": tree,
+        "count": kept.len(),
+        "total_count": total,
+        "truncated": true,
+        "processes": kept,
+    })
+    .to_string()
 }
 
 #[cfg(any(windows, test))]
@@ -1405,6 +1465,7 @@ pub(crate) mod tests {
         // LocalPlatformCollector reports policy section & perf counters cleanly.
         let collector = LocalPlatformCollector {
             data_dir: Some(tmp.0.clone()),
+            policy_cache: None,
         };
         let pol = collector.policy_section(true).unwrap();
         assert!(pol.rules_included);
@@ -1545,7 +1606,7 @@ pub(crate) mod tests {
         let log_name = log_path.file_name().unwrap().to_string_lossy().into_owned();
         std::fs::write(
             &log_path,
-            r"user C:\Users\alice\app.exe sid S-1-5-21-100-200-300-1001",
+            "user C:\\Users\\alice\\app.exe norm c:/users/alice.smith/tool.exe sid S-1-5-21-100-200-300-1001",
         )
         .unwrap();
         let pii_out = tmp.0.join("pii-dir-bundle");
@@ -1558,11 +1619,61 @@ pub(crate) mod tests {
         crate::admin::support_bundle_with_options(&pii_out, &pii_inputs, true, |_| None).unwrap();
         let scrubbed_log = std::fs::read_to_string(pii_out.join("logs").join(log_name)).unwrap();
         assert!(!scrubbed_log.contains("alice"));
+        assert!(!scrubbed_log.contains("alice.smith"));
         assert!(!scrubbed_log.contains("S-1-5-21-100-200-300-1001"));
         let scrubbed_health = std::fs::read_to_string(pii_out.join("health.json")).unwrap();
         assert!(
             !scrubbed_health.contains("alice"),
             "health.json leaked Windows profile username: {scrubbed_health}"
         );
+
+        // Directory-mode DiagCollect with etl=true reports etl=false and records trace.etl in skipped.
+        let dir_etl: serde_json::Value = serde_json::from_str(
+            &handle_admin_action_with_runtime(
+                &Request::DiagCollect {
+                    etl: true,
+                    duration_secs: 30,
+                    include_policy: false,
+                    redact_pii: true,
+                    auth_code: "ok".into(),
+                },
+                &bare,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dir_etl["encrypted"], false);
+        assert_eq!(dir_etl["etl"], false);
+        assert!(
+            dir_etl["skipped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").contains("trace.etl"))
+        );
+
+        // Large process snapshots are bounded to MAX_PAYLOAD_JSON_BYTES with explicit truncation metadata.
+        let big_procs: Vec<crate::telemetry::tree::ProcessSnapshot> = (0..512u32)
+            .map(|i| crate::telemetry::tree::ProcessSnapshot {
+                process_key: format!("{}:1000", 1000 + i),
+                pid: 1000 + i,
+                parent_pid: 4,
+                image_path: format!(
+                    r"C:\Program Files\Contoso\Subdirectory\Component{i:04}\service-worker-{i:04}.exe"
+                ),
+                command_line: Some(format!("service-worker.exe --instance {i} --config path")),
+                ancestry: vec!["4:1".to_owned(), "100:2".to_owned(), "200:3".to_owned()],
+                alive: true,
+            })
+            .collect();
+        let encoded = encode_processes_payload(true, &big_procs);
+        assert!(encoded.len() <= palisade_proto::local::MAX_PAYLOAD_JSON_BYTES);
+        let wire = Reply::json_ok(encoded.clone()).payload().unwrap();
+        let reply = Reply::from_payload(&wire, &Request::Processes { tree: true }).unwrap();
+        assert_eq!(reply.outcome, Outcome::Ok as i32);
+        let parsed: serde_json::Value = serde_json::from_str(&reply.payload_json).unwrap();
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["total_count"], 512);
+        assert!(parsed["count"].as_u64().unwrap() < 512);
     }
 }
