@@ -334,6 +334,11 @@ impl InventorySubsystem {
     ///
     /// Returns any [`super::store::StoreError`] from resetting the store.
     pub fn discard_inherited_inventory(&self) -> Result<usize, super::store::StoreError> {
+        if let Some(reason) = &self.store_error {
+            return Err(super::store::StoreError(format!(
+                "persistent inventory store unavailable: {reason}"
+            )));
+        }
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         let removed = store.reset()?;
         self.baseline_complete.store(false, Ordering::Release);

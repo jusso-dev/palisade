@@ -555,10 +555,16 @@ impl CommsSubsystem {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
+            let delta_baseline_path = self
+                .config
+                .data_dir
+                .join("inventory")
+                .join("delta-only-baseline.json");
             ctx.inventory = Some(
                 InventorySync::new(source)
                     .with_initial_generation(gen_seed)
                     .with_clone_mode(self.clone_mode)
+                    .with_delta_only_baseline_path(delta_baseline_path)
                     .with_captured_template(captured),
             );
         }
@@ -572,10 +578,16 @@ pub(super) fn finalize_clone_inventory_marker(
     reset_pending: bool,
     binding: &crate::image::DeviceBinding,
 ) {
-    if mode != crate::config::CloneInventoryMode::FullRescan || reset_pending {
+    if mode != crate::config::CloneInventoryMode::FullRescan {
+        if let Err(err) = binding.clear_unregistered_clone_reset() {
+            tracing::warn!(%err, "cannot clear unregistered clone reset marker");
+        }
         return;
     }
-    if let Some(marker) = binding.pending_template_inventory()
+    if reset_pending {
+        return;
+    }
+    if let Some(marker) = binding.pending_clone_reset()
         && let Err(err) = std::fs::remove_file(&marker)
         && err.kind() != std::io::ErrorKind::NotFound
     {
@@ -782,6 +794,42 @@ mod clone_mode_tests {
         finalize_clone_inventory_marker(CloneInventoryMode::FullRescan, false, &binding);
         assert!(!dir.join("image.inventory-pending").exists());
         assert!(binding.pending_template_inventory().is_none());
+        assert!(binding.pending_clone_reset().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_rescan_applies_to_unregistered_golden_image_after_pre_service_enrol() {
+        let dir = std::env::temp_dir().join(format!(
+            "palisade-full-rescan-unregistered-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("image.sealed"), "template-guid").unwrap();
+        std::fs::write(dir.join("image.template"), "template-guid\nunregistered").unwrap();
+
+        let clone_reg = StaticGuid("clone-guid");
+        let binding = DeviceBinding::new(&dir, &clone_reg);
+
+        // Pre-service `--enrol` claims the clone and renames image.sealed ->
+        // image.clone-reset-pending; template seeding stays disabled.
+        binding.prepare(&dir.join("identity.sealed")).unwrap();
+        binding.finish().unwrap();
+        assert!(binding.pending_template_inventory().is_none());
+        assert!(dir.join("image.clone-reset-pending").is_file());
+        let reset_marker = binding.pending_clone_reset();
+        assert_eq!(
+            reset_marker.as_deref(),
+            Some(dir.join("image.clone-reset-pending").as_path())
+        );
+
+        let inv = InventorySubsystem::new(InventoryScope::default(), Arc::new(NoVolumes))
+            .with_clone_mode(CloneInventoryMode::FullRescan);
+        inv.apply_clone_mode(reset_marker.as_deref());
+        assert!(!dir.join("image.clone-reset-pending").exists());
+        assert!(binding.pending_clone_reset().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

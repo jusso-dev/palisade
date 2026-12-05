@@ -64,6 +64,8 @@ pub const SEAL_FILE: &str = "image.sealed";
 const SEAL_IN_PROGRESS: &str = "image.sealing";
 /// A registered clone enrolled before its inventory worker took over.
 const INVENTORY_PENDING: &str = "image.inventory-pending";
+/// An unregistered clone enrolled before its inventory worker checked `clone_mode` (#68).
+const CLONE_RESET_PENDING: &str = "image.clone-reset-pending";
 /// Retained along with the template baseline on its clones.
 pub(crate) const TEMPLATE_FILE: &str = "image.template";
 /// The machine GUID the device identity was created on, in the data
@@ -243,6 +245,30 @@ impl DeviceBinding {
         (pending && matches!(self.origin(), Ok(Some(ImageOrigin::Template(_))))).then_some(marker)
     }
 
+    /// Pending clone inventory reset handoff marker for `clone_mode = "full_rescan"`
+    /// (#68), covering both registered templates (`image.inventory-pending`) and
+    /// unregistered golden images (`image.clone-reset-pending`).
+    #[cfg(any(windows, test))]
+    pub(crate) fn pending_clone_reset(&self) -> Option<PathBuf> {
+        if let Some(marker) = self.pending_template_inventory() {
+            return Some(marker);
+        }
+        let marker = self.dir.join(CLONE_RESET_PENDING);
+        let pending = match state_for_guid(&self.guid, &self.dir).ok()? {
+            IdentityState::FirstBootClone => true,
+            IdentityState::Normal => marker.is_file(),
+            _ => false,
+        };
+        (pending && matches!(self.origin(), Ok(Some(ImageOrigin::Unregistered)))).then_some(marker)
+    }
+
+    /// Removes the unregistered-clone reset handoff marker if present (used by
+    /// modes that do not discard inherited inventory).
+    #[cfg(any(windows, test))]
+    pub(crate) fn clear_unregistered_clone_reset(&self) -> io::Result<()> {
+        remove_if_exists(&self.dir.join(CLONE_RESET_PENDING))
+    }
+
     pub(crate) fn origin(&self) -> io::Result<Option<ImageOrigin>> {
         let (Ok(guid), Some(marker)) = (&self.guid, read_marker(&self.dir.join(TEMPLATE_FILE))?)
         else {
@@ -289,15 +315,25 @@ impl DeviceBinding {
 
     pub(crate) fn finish(&self) -> io::Result<()> {
         let seal = self.dir.join(SEAL_FILE);
-        if matches!(self.origin(), Ok(Some(ImageOrigin::Template(_)))) {
-            // --enrol and the service can run in separate processes. Finishing
-            // the identity claim must not also finish the inventory handoff.
-            match fs::rename(seal, self.dir.join(INVENTORY_PENDING)) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                result => result,
+        match self.origin() {
+            Ok(Some(ImageOrigin::Template(_))) => {
+                // --enrol and the service can run in separate processes. Finishing
+                // the identity claim must not also finish the inventory handoff.
+                match fs::rename(seal, self.dir.join(INVENTORY_PENDING)) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    result => result,
+                }
             }
-        } else {
-            remove_if_exists(&seal)
+            Ok(Some(ImageOrigin::Unregistered)) => {
+                // Preserve a clone-reset handoff for unregistered golden images
+                // (`GOLDENIMAGE=1`) so `clone_mode = "full_rescan"` still resets
+                // inherited inventory even when `--enrol` ran before service start.
+                match fs::rename(seal, self.dir.join(CLONE_RESET_PENDING)) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    result => result,
+                }
+            }
+            _ => remove_if_exists(&seal),
         }
     }
 }

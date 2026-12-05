@@ -562,6 +562,13 @@ impl InventoryStore for SqliteStore {
     }
 
     fn reset(&mut self) -> Result<usize, StoreError> {
+        // A prior SQLite storage error (e.g. SQLITE_FULL/SQLITE_IOERR) can
+        // roll back the open transaction and return the connection to
+        // autocommit mode; ensure a transaction is active before deleting so
+        // retries commit cleanly (#68).
+        if self.db.is_autocommit() {
+            self.db.execute_batch("BEGIN").map_err(err)?;
+        }
         let removed = self.len()?;
         self.db.execute("DELETE FROM files", []).map_err(err)?;
         self.db
@@ -569,6 +576,9 @@ impl InventoryStore for SqliteStore {
             .map_err(err)?;
         self.db.execute("DELETE FROM positions", []).map_err(err)?;
         self.commit()?;
+        // Invalidate recovery snapshots before reporting success so recovery
+        // cannot resurrect the discarded template inventory (#68).
+        backup::purge(&self.path)?;
         Ok(removed)
     }
 }

@@ -639,7 +639,7 @@ fn with_events(
     #[cfg(windows)]
     if let Some(dir) = &data_dir {
         let binding = crate::image::DeviceBinding::installed(dir);
-        inventory.apply_clone_mode(binding.pending_template_inventory().as_deref());
+        inventory.apply_clone_mode(binding.pending_clone_reset().as_deref());
     }
     // The device's mode over time (#69, #447), from the running policy.
     let mode_controller = Arc::new(

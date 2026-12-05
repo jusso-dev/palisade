@@ -208,7 +208,7 @@ pub struct SyncOutcome {
     pub complete: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct SyncedEntry {
     path: String,
     sha256: Sha256Hex,
@@ -255,6 +255,45 @@ type DeltaChange = (String, Option<SyncedEntry>, InventoryDelta);
 struct PendingDeltaBatch {
     batch: InventoryBatch,
     changes: Vec<(String, Option<SyncedEntry>)>,
+}
+
+fn project_for_server(
+    current: BTreeMap<String, SyncedEntry>,
+    baseline: Option<&BTreeMap<String, SyncedEntry>>,
+) -> BTreeMap<String, SyncedEntry> {
+    match baseline {
+        Some(base) => current
+            .into_iter()
+            .filter(|(k, v)| base.get(k) != Some(v))
+            .collect(),
+        None => current,
+    }
+}
+
+fn load_delta_only_baseline(path: &std::path::Path) -> Option<BTreeMap<String, SyncedEntry>> {
+    let bytes = std::fs::read(path).ok()?;
+    match serde_json::from_slice::<BTreeMap<String, SyncedEntry>>(&bytes) {
+        Ok(map) => Some(map),
+        Err(err) => {
+            tracing::warn!(%err, path = %path.display(), "ignoring unreadable delta-only baseline");
+            None
+        }
+    }
+}
+
+fn save_delta_only_baseline(
+    path: &std::path::Path,
+    baseline: &BTreeMap<String, SyncedEntry>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create delta-only baseline dir: {e}"))?;
+    }
+    let tmp = path.with_added_extension("tmp");
+    let bytes = serde_json::to_vec(baseline)
+        .map_err(|e| format!("cannot encode delta-only baseline: {e}"))?;
+    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write delta-only baseline: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot commit delta-only baseline: {e}"))
 }
 
 fn path_key(path: &str) -> String {
@@ -343,15 +382,22 @@ pub struct InventorySync {
     /// Last state acknowledged by the server, keyed by normalised path.
     synced: BTreeMap<String, SyncedEntry>,
     /// The pre-scan inventory inherited on a clone's first boot.
-    template: Option<(TemplateInventory, BTreeMap<String, SyncedEntry>)>,
+    /// `Offer` is `None` when the captured template listing was empty (valid
+    /// for `DeltaOnly`, not offered to `seed_template` under `InheritTemplate`).
+    template: Option<(Option<TemplateInventory>, BTreeMap<String, SyncedEntry>)>,
     template_marker: Option<std::path::PathBuf>,
     /// How a clone handles its inherited inventory baseline (#68).
     clone_mode: crate::config::CloneInventoryMode,
-    /// Inherited/pre-existing entries adopted locally in `DeltaOnly` mode so
-    /// periodic Merkle reconciliation skips unchanged baseline entries (#68).
-    delta_only_baseline: BTreeMap<String, SyncedEntry>,
+    /// Immutable template baseline adopted by a `DeltaOnly` clone (and persisted
+    /// to `delta_only_baseline_path` across restarts) so unchanged template
+    /// entries stay excluded from server uploads while post-boot entries remain
+    /// reported across restarts and Merkle reconciliations (#68).
+    /// `None` on non-clone devices so initial inventory still uploads in full.
+    delta_only_baseline: Option<BTreeMap<String, SyncedEntry>>,
+    /// Optional path to persist `delta_only_baseline` across agent restarts (#68).
+    delta_only_baseline_path: Option<std::path::PathBuf>,
     /// Set when the server explicitly requests a full resync via `PullInventory`
-    /// (`PendingPull::Full`), overriding `DeltaOnly` empty-baseline seeding.
+    /// (`PendingPull::Full`), overriding `DeltaOnly` template exclusion.
     explicit_full_resync: bool,
     /// Days between periodic Merkle-style full reconciliations (#60).
     full_sync_days: u32,
@@ -379,7 +425,8 @@ impl InventorySync {
             template: None,
             template_marker: None,
             clone_mode: crate::config::CloneInventoryMode::InheritTemplate,
-            delta_only_baseline: BTreeMap::new(),
+            delta_only_baseline: None,
+            delta_only_baseline_path: None,
             explicit_full_resync: false,
             full_sync_days: DEFAULT_FULL_SYNC_DAYS,
             last_full_sync: None,
@@ -392,6 +439,24 @@ impl InventorySync {
     #[must_use]
     pub const fn with_clone_mode(mut self, mode: crate::config::CloneInventoryMode) -> Self {
         self.clone_mode = mode;
+        self
+    }
+
+    /// Configures the persistence file for a `DeltaOnly` clone's immutable
+    /// template baseline so restarts preserve reported post-boot files while
+    /// keeping unchanged template files excluded (#68).
+    ///
+    /// If the file already exists and `clone_mode == DeltaOnly`, its baseline
+    /// is loaded immediately; non-clone devices have no file and keep
+    /// `delta_only_baseline = None`.
+    #[must_use]
+    pub fn with_delta_only_baseline_path(mut self, path: std::path::PathBuf) -> Self {
+        if self.clone_mode == crate::config::CloneInventoryMode::DeltaOnly
+            && let Some(loaded) = load_delta_only_baseline(&path)
+        {
+            self.delta_only_baseline = Some(loaded);
+        }
+        self.delta_only_baseline_path = Some(path);
         self
     }
 
@@ -458,26 +523,38 @@ impl InventorySync {
             .filter(|f| !f.path.trim().is_empty())
             .map(|f| (path_key(&f.path), SyncedEntry::from_item(f)))
             .collect();
-        if !entries.is_empty() && entries.len() <= MAX_DEVICE_FILES {
-            let fingerprint = template_fingerprint(entries.values().map(|f| {
-                (
-                    f.path.as_str(),
-                    f.sha256,
-                    f.authenticode_sha256,
-                    f.size,
-                    f.fixed_volume,
-                    f.user_writable,
-                )
-            }));
-            self.template = Some((
+        if entries.len() <= MAX_DEVICE_FILES {
+            let offer = (!entries.is_empty()).then(|| {
+                let fingerprint = template_fingerprint(entries.values().map(|f| {
+                    (
+                        f.path.as_str(),
+                        f.sha256,
+                        f.authenticode_sha256,
+                        f.size,
+                        f.fixed_volume,
+                        f.user_writable,
+                    )
+                }));
                 TemplateInventory {
                     generation: self.generation,
                     fingerprint,
-                },
-                entries,
-            ));
+                }
+            });
+            if offer.is_some() || self.clone_mode == crate::config::CloneInventoryMode::DeltaOnly {
+                self.template = Some((offer, entries));
+            }
         }
         self
+    }
+
+    fn active_delta_only_baseline(&self) -> Option<&BTreeMap<String, SyncedEntry>> {
+        if self.clone_mode == crate::config::CloneInventoryMode::DeltaOnly
+            && !self.explicit_full_resync
+        {
+            self.delta_only_baseline.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Overrides the per-batch entry count (clamped to `1..=MAX_INVENTORY_BATCH`).
@@ -558,7 +635,6 @@ impl InventorySync {
         if matches!(self.pending_pull, Some(PendingPull::Full)) {
             self.pending_pull = None;
             self.explicit_full_resync = true;
-            self.delta_only_baseline.clear();
             if self.snapshot_complete || self.pending_snapshot.is_some() {
                 self.reset_for_resync(self.generation);
             }
@@ -567,51 +643,41 @@ impl InventorySync {
         if let Some((offer, _)) = self.template.as_ref() {
             match self.clone_mode {
                 crate::config::CloneInventoryMode::InheritTemplate => {
-                    let accepted = transport.seed_template(offer).await?;
-                    if let Some((_, baseline)) = self.template.take() {
-                        if accepted {
-                            self.synced = baseline;
-                            self.snapshot_complete = true;
-                            self.next_seq = 2;
-                            self.last_full_sync = Some(now);
-                            outcome.complete = true;
-                        } else {
-                            // The server may have committed a seed whose reply was lost.
-                            // A full snapshot must then use a distinct generation.
-                            self.reset_for_resync(self.generation);
+                    if self.explicit_full_resync {
+                        self.template = None;
+                    } else if let Some(offer) = offer {
+                        let accepted = transport.seed_template(offer).await?;
+                        if let Some((_, baseline)) = self.template.take() {
+                            if accepted {
+                                self.synced = baseline;
+                                self.snapshot_complete = true;
+                                self.next_seq = 2;
+                                self.last_full_sync = Some(now);
+                                outcome.complete = true;
+                            } else {
+                                // The server may have committed a seed whose reply was lost.
+                                // A full snapshot must then use a distinct generation.
+                                self.reset_for_resync(self.generation);
+                            }
                         }
+                    } else {
+                        self.template = None;
                     }
                 }
                 crate::config::CloneInventoryMode::DeltaOnly => {
-                    // Commit an empty snapshot generation on the server so
-                    // subsequent BatchKind::Delta uploads are accepted without
-                    // triggering a full-baseline resync, while adopting the
-                    // inherited template files locally as the baseline so only
-                    // post-boot changes upload (#68).
-                    let batch = InventoryBatch {
-                        generation: self.generation,
-                        seq: 1,
-                        kind: BatchKind::Snapshot { final_batch: true },
-                        entries: BoundedVec::default(),
-                    };
-                    let reply = transport.post_batch(&batch).await?;
-                    outcome.batches_sent += 1;
-                    if reply.resync_required
-                        || reply.generation != self.generation
-                        || !reply.complete
+                    // Adopt the immutable first-boot template baseline (even if
+                    // empty) and persist it so subsequent restarts and Merkle
+                    // reconciliations keep unchanged template entries excluded
+                    // while preserving post-boot entries. If an explicit full
+                    // pull is active, `active_delta_only_baseline()` returns
+                    // `None` so the snapshot phase uploads the full listing (#68).
+                    if let Some((_, baseline)) = self.template.as_ref()
+                        && let Some(path) = &self.delta_only_baseline_path
                     {
-                        self.generation = self.generation.max(reply.generation).saturating_add(1);
-                        self.next_seq = 1;
-                        outcome.complete = false;
-                        return Ok(outcome);
+                        save_delta_only_baseline(path, baseline)?;
                     }
                     if let Some((_, baseline)) = self.template.take() {
-                        self.delta_only_baseline = baseline.clone();
-                        self.synced = baseline;
-                        self.snapshot_complete = true;
-                        self.next_seq = reply.acked_seq.saturating_add(1);
-                        self.last_full_sync = Some(now);
-                        outcome.complete = true;
+                        self.delta_only_baseline = Some(baseline);
                     }
                 }
                 crate::config::CloneInventoryMode::FullRescan => {
@@ -631,43 +697,6 @@ impl InventorySync {
 
         // 1. Initial or resync snapshot phase.
         if !self.snapshot_complete {
-            // In DeltaOnly mode (including after an agent restart where no
-            // first-boot template handoff remains), adopt the current local
-            // inventory as the delta-only baseline and commit an empty snapshot
-            // generation so only subsequent changes upload, unless the server
-            // explicitly asked for a full resync (#68).
-            if self.clone_mode == crate::config::CloneInventoryMode::DeltaOnly
-                && !self.explicit_full_resync
-            {
-                let listing = self.source.snapshot()?;
-                let mut baseline: BTreeMap<String, SyncedEntry> = BTreeMap::new();
-                for item in listing.identified {
-                    if !item.path.trim().is_empty() {
-                        baseline.insert(path_key(&item.path), SyncedEntry::from_item(&item));
-                    }
-                }
-                let batch = InventoryBatch {
-                    generation: self.generation,
-                    seq: 1,
-                    kind: BatchKind::Snapshot { final_batch: true },
-                    entries: BoundedVec::default(),
-                };
-                let reply = transport.post_batch(&batch).await?;
-                outcome.batches_sent += 1;
-                if reply.resync_required || reply.generation != self.generation || !reply.complete {
-                    self.generation = self.generation.max(reply.generation).saturating_add(1);
-                    self.next_seq = 1;
-                    outcome.complete = false;
-                    return Ok(outcome);
-                }
-                self.delta_only_baseline = baseline.clone();
-                self.synced = baseline;
-                self.snapshot_complete = true;
-                self.next_seq = reply.acked_seq.saturating_add(1);
-                self.last_full_sync = Some(now);
-                outcome.complete = true;
-                return Ok(outcome);
-            }
             if self.pending_snapshot.is_none() {
                 let listing = self.source.snapshot()?;
                 let mut dedup: BTreeMap<String, SyncedEntry> = BTreeMap::new();
@@ -676,6 +705,7 @@ impl InventorySync {
                         dedup.insert(path_key(&item.path), SyncedEntry::from_item(&item));
                     }
                 }
+                let dedup = project_for_server(dedup, self.active_delta_only_baseline());
                 if dedup.len() > MAX_DEVICE_FILES {
                     // Fail fast without freezing an unaccepted snapshot that
                     // would stall every subsequent round. Do not truncate: an
@@ -822,6 +852,7 @@ impl InventorySync {
                     }
                 }
             }
+            let current = project_for_server(current, self.active_delta_only_baseline());
             let present_unidentified: BTreeSet<String> = listing
                 .present_unidentified
                 .iter()
@@ -884,6 +915,7 @@ impl InventorySync {
                 current.insert(path_key(&item.path), SyncedEntry::from_item(&item));
             }
         }
+        let current = project_for_server(current, self.active_delta_only_baseline());
         let present_unidentified: BTreeSet<String> = listing
             .present_unidentified
             .iter()
@@ -948,17 +980,13 @@ impl InventorySync {
             return Ok(ReconcileOutcome::default());
         }
         let listing = self.source.snapshot()?;
-        let mut current: BTreeMap<String, SyncedEntry> = BTreeMap::new();
+        let mut local_present: BTreeMap<String, SyncedEntry> = BTreeMap::new();
         for item in listing.identified {
             if !item.path.trim().is_empty() {
-                current.insert(path_key(&item.path), SyncedEntry::from_item(&item));
+                local_present.insert(path_key(&item.path), SyncedEntry::from_item(&item));
             }
         }
-        if self.clone_mode == crate::config::CloneInventoryMode::DeltaOnly
-            && !self.delta_only_baseline.is_empty()
-        {
-            current.retain(|k, v| self.delta_only_baseline.get(k) != Some(v));
-        }
+        let current = project_for_server(local_present, self.active_delta_only_baseline());
         let present_unidentified: BTreeSet<String> = listing
             .present_unidentified
             .iter()
@@ -1858,23 +1886,35 @@ mod tests {
         }
 
         let baseline = InventoryListing {
-            identified: vec![item(r"C:\Windows\System32\base.exe", 1)],
+            identified: vec![
+                item(r"C:\Windows\System32\base.exe", 1),
+                item(r"C:\App\base.exe", 10),
+            ],
             present_unidentified: Vec::new(),
             suppressed_os_vendor_count: 0,
         };
         let after_boot = vec![
             item(r"C:\Windows\System32\base.exe", 1),
+            item(r"C:\App\base.exe", 10),
             item(r"C:\App\added.exe", 2),
         ];
 
-        // DeltaOnly: commits an empty final snapshot generation without
-        // uploading inherited template files, then sends ONLY the post-boot
-        // delta, which the strict server accepts without resync.
+        // DeltaOnly: persists the immutable template baseline and commits a
+        // snapshot containing ONLY post-boot additions (never uploading
+        // unchanged template files).
+        let baseline_dir = std::env::temp_dir().join(format!(
+            "palisade-delta-only-baseline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&baseline_dir);
+        let baseline_path = baseline_dir.join("delta-only-baseline.json");
+
         let delta_source = Arc::new(FakeSource::with_items(after_boot.clone()));
         let delta_transport = StrictServerTransport::new();
         let mut delta_sync =
             InventorySync::new(Arc::clone(&delta_source) as Arc<dyn InventorySource>)
                 .with_clone_mode(CloneInventoryMode::DeltaOnly)
+                .with_delta_only_baseline_path(baseline_path.clone())
                 .with_full_sync_days(1)
                 .with_template(baseline.clone());
         let delta_out = delta_sync
@@ -1884,23 +1924,22 @@ mod tests {
         assert!(delta_out.complete);
         assert_eq!(delta_transport.seed_calls.load(Ordering::Relaxed), 0);
         {
-            let delta_calls = delta_transport.calls.lock().unwrap();
-            assert_eq!(delta_calls.len(), 2);
-            assert_eq!(
-                delta_calls[0].kind,
-                BatchKind::Snapshot { final_batch: true }
-            );
-            assert!(delta_calls[0].entries.as_slice().is_empty());
-            assert_eq!(delta_calls[1].kind, BatchKind::Delta);
-            assert_eq!(delta_calls[1].entries.as_slice().len(), 1);
-            assert_eq!(
-                delta_calls[1].entries.as_slice()[0].path.as_str(),
-                r"C:\App\added.exe"
-            );
+            let server = delta_transport.server_files.lock().unwrap();
+            assert_eq!(server.len(), 1);
+            assert!(server.contains_key(&path_key(r"C:\App\added.exe")));
+            assert!(!server.contains_key(&path_key(r"C:\App\base.exe")));
         }
 
-        // Periodic Merkle reconciliation in DeltaOnly mode must stay in sync
-        // and NEVER upload unchanged template files.
+        // Periodic Merkle reconciliation when C:\App\new.exe appears beside
+        // unchanged template file C:\App\base.exe: repairs differing directory
+        // `c:\app` with projected files (`added.exe`, `new.exe`) and NEVER
+        // emits a Removed tombstone or uploads `base.exe`.
+        *delta_source.items.lock().unwrap() = vec![
+            item(r"C:\Windows\System32\base.exe", 1),
+            item(r"C:\App\base.exe", 10),
+            item(r"C:\App\added.exe", 2),
+            item(r"C:\App\new.exe", 11),
+        ];
         let later = Timestamp::from_unix_micros(ts().unix_micros() + 2 * 86_400_000_000).unwrap();
         let merkle_out = delta_sync
             .sync(&delta_transport, later, false)
@@ -1908,46 +1947,97 @@ mod tests {
             .unwrap();
         assert!(merkle_out.complete);
         assert_eq!(delta_transport.reconcile_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(merkle_out.batches_sent, 0);
-        assert_eq!(merkle_out.entries_sent, 0);
+        assert_eq!(merkle_out.entries_sent, 2);
+        {
+            let calls = delta_transport.calls.lock().unwrap();
+            for batch in calls.iter() {
+                for entry in batch.entries.as_slice() {
+                    assert_ne!(entry.op, DeltaOp::Removed);
+                    assert_ne!(path_key(entry.path.as_str()), path_key(r"C:\App\base.exe"));
+                }
+            }
+            let server = delta_transport.server_files.lock().unwrap();
+            assert_eq!(server.len(), 2);
+            assert!(server.contains_key(&path_key(r"C:\App\added.exe")));
+            assert!(server.contains_key(&path_key(r"C:\App\new.exe")));
+            assert!(!server.contains_key(&path_key(r"C:\App\base.exe")));
+        }
 
-        // Agent restart in DeltaOnly mode (fresh InventorySync, no template
-        // handoff): commits an empty snapshot generation instead of uploading
-        // pre-existing files, then uploads ONLY post-restart changes.
-        let restart_transport = StrictServerTransport::new();
+        // Agent restart in DeltaOnly mode against the SAME server: reloads the
+        // persisted template baseline so previously reported files (added.exe,
+        // new.exe) stay on the server, unchanged template files stay excluded,
+        // and post-restart files upload as deltas.
         let mut restarted =
             InventorySync::new(Arc::clone(&delta_source) as Arc<dyn InventorySource>)
                 .with_initial_generation(2)
-                .with_clone_mode(CloneInventoryMode::DeltaOnly);
-        let first_after_restart = restarted
-            .sync(&restart_transport, ts(), false)
-            .await
-            .unwrap();
+                .with_clone_mode(CloneInventoryMode::DeltaOnly)
+                .with_delta_only_baseline_path(baseline_path);
+        let first_after_restart = restarted.sync(&delta_transport, ts(), false).await.unwrap();
         assert!(first_after_restart.complete);
-        assert_eq!(first_after_restart.batches_sent, 1);
-        assert_eq!(first_after_restart.entries_sent, 0);
+        assert_eq!(first_after_restart.entries_sent, 2);
+        {
+            let server = delta_transport.server_files.lock().unwrap();
+            assert_eq!(server.len(), 2);
+            assert!(server.contains_key(&path_key(r"C:\App\added.exe")));
+            assert!(server.contains_key(&path_key(r"C:\App\new.exe")));
+            assert!(!server.contains_key(&path_key(r"C:\App\base.exe")));
+        }
         *delta_source.items.lock().unwrap() = vec![
             item(r"C:\Windows\System32\base.exe", 1),
+            item(r"C:\App\base.exe", 10),
             item(r"C:\App\added.exe", 2),
+            item(r"C:\App\new.exe", 11),
             item(r"C:\App\after-restart.exe", 3),
         ];
-        let post_restart_delta = restarted
-            .sync(&restart_transport, ts(), false)
-            .await
-            .unwrap();
+        let post_restart_delta = restarted.sync(&delta_transport, ts(), false).await.unwrap();
         assert!(post_restart_delta.complete);
-        assert_eq!(post_restart_delta.batches_sent, 1);
         assert_eq!(post_restart_delta.entries_sent, 1);
         {
-            let calls = restart_transport.calls.lock().unwrap();
-            assert_eq!(calls.len(), 2);
-            assert!(calls[0].entries.as_slice().is_empty());
-            assert_eq!(calls[1].kind, BatchKind::Delta);
-            assert_eq!(
-                calls[1].entries.as_slice()[0].path.as_str(),
-                r"C:\App\after-restart.exe"
-            );
+            let server = delta_transport.server_files.lock().unwrap();
+            assert_eq!(server.len(), 3);
+            assert!(server.contains_key(&path_key(r"C:\App\after-restart.exe")));
+            assert!(!server.contains_key(&path_key(r"C:\App\base.exe")));
         }
+        let _ = std::fs::remove_dir_all(&baseline_dir);
+
+        // Non-clone device with clone_mode = DeltaOnly (no template and no
+        // baseline file): uploads the full initial inventory.
+        let non_clone_source = Arc::new(FakeSource::with_items(after_boot.clone()));
+        let non_clone_transport = StrictServerTransport::new();
+        let mut non_clone_sync =
+            InventorySync::new(non_clone_source).with_clone_mode(CloneInventoryMode::DeltaOnly);
+        let non_clone_out = non_clone_sync
+            .sync(&non_clone_transport, ts(), false)
+            .await
+            .unwrap();
+        assert!(non_clone_out.complete);
+        assert_eq!(non_clone_out.entries_sent, 3);
+
+        // Empty captured template in DeltaOnly mode: post-boot addition is
+        // still uploaded rather than absorbed as baseline.
+        let empty_tpl_source = Arc::new(FakeSource::with_items(vec![item(r"C:\App\new.exe", 4)]));
+        let empty_tpl_transport = StrictServerTransport::new();
+        let mut empty_tpl_sync = InventorySync::new(empty_tpl_source)
+            .with_clone_mode(CloneInventoryMode::DeltaOnly)
+            .with_template(InventoryListing::default());
+        let empty_tpl_out = empty_tpl_sync
+            .sync(&empty_tpl_transport, ts(), false)
+            .await
+            .unwrap();
+        assert!(empty_tpl_out.complete);
+        assert_eq!(empty_tpl_out.entries_sent, 1);
+
+        // PullInventory(None) arriving before first DeltaOnly sync bypasses
+        // template exclusion and uploads the full live listing.
+        let pull_source = Arc::new(FakeSource::with_items(after_boot.clone()));
+        let pull_transport = StrictServerTransport::new();
+        let mut pull_sync = InventorySync::new(pull_source)
+            .with_clone_mode(CloneInventoryMode::DeltaOnly)
+            .with_template(baseline.clone());
+        pull_sync.request_pull(None);
+        let pull_out = pull_sync.sync(&pull_transport, ts(), true).await.unwrap();
+        assert!(pull_out.complete);
+        assert_eq!(pull_out.entries_sent, 3);
 
         // FullRescan: ignores template seeding and uploads a complete snapshot.
         let full_source = Arc::new(FakeSource::with_items(after_boot));
@@ -1964,6 +2054,6 @@ mod tests {
             full_calls[0].kind,
             BatchKind::Snapshot { final_batch: true }
         );
-        assert_eq!(full_calls[0].entries.as_slice().len(), 2);
+        assert_eq!(full_calls[0].entries.as_slice().len(), 3);
     }
 }

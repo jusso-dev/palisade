@@ -825,18 +825,63 @@ impl ExecutionEvaluator {
             .shrink()
     }
 
-    /// Resolves the lowercase SHA-256 hex digest for `path` (using cached
-    /// identity when available, otherwise Tier-1 hashing) for `sha256:`
-    /// monitoring exclusions (#65).
+    /// Current UTC timestamp in whole seconds from the evaluator's clock.
+    pub(crate) fn now_unix_secs(&self) -> i64 {
+        self.clock.now_utc().0.div_euclid(1_000_000)
+    }
+
+    /// Resolves the lowercase SHA-256 hex digest for `path`, reusing and
+    /// updating the version-validated identity cache whenever a strong file
+    /// version is available (preserving cumulative tiers), and falling back to
+    /// fresh Tier-1 hashing when no file version is available (#65).
     pub(crate) fn file_sha256(&self, path: &str) -> Option<String> {
         let admin_sids = AdminSids::default();
         let version = self.identifier.file_version(path);
-        let id = self.identifier.identify_version(
-            path,
-            Tiers::only(Tier::Hash),
-            &admin_sids,
-            version.as_ref(),
-        )?;
+        let active = self.policy_cache.current();
+        let now_secs = self.now_unix_secs();
+        let cache_key = version.as_ref().map(|stamp| IdentityCacheKey {
+            path: path.to_owned(),
+            pe_hint: None,
+            version: Some((stamp.clone(), active.policy_version(), now_secs)),
+        });
+        let cached = cache_key.as_ref().and_then(|key| {
+            self.cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key)
+        });
+        let id = match cached {
+            Some((tiers, id)) if tiers.contains(Tier::Hash) => id,
+            Some((tiers, _)) => {
+                let next_tiers = tiers.union(Tiers::only(Tier::Hash));
+                let id = self.identifier.identify_version(
+                    path,
+                    next_tiers,
+                    &admin_sids,
+                    version.as_ref(),
+                )?;
+                if let Some(key) = cache_key {
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key, next_tiers, id.clone());
+                }
+                id
+            }
+            None => {
+                let want = Tiers::only(Tier::Stat).union(Tiers::only(Tier::Hash));
+                let id =
+                    self.identifier
+                        .identify_version(path, want, &admin_sids, version.as_ref())?;
+                if let Some(key) = cache_key {
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key, want, id.clone());
+                }
+                id
+            }
+        };
         from_identity(&id, &self.volumes)
             .facts
             .get(PolicyField::HashSha256)
@@ -2097,7 +2142,7 @@ impl EvaluatingSink {
             .image_path_normalised
             .as_deref()
             .unwrap_or(&process.image_path);
-        let now_secs = process.key.created.0.div_euclid(1_000_000);
+        let now_secs = self.evaluator.now_unix_secs();
         let mut sha256 = events
             .iter()
             .find_map(|ev| ev.file.as_ref()?.hashes.sha256.map(|h| h.to_string()));
