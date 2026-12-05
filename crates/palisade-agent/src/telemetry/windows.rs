@@ -295,6 +295,7 @@ fn startup_snapshot(enricher: &OsEnricher) -> Vec<SnapshotProcess> {
 pub struct EtwProcessMonitor {
     sink: Arc<dyn TelemetrySink>,
     settings: MonitorSettings,
+    shared_tree: Arc<std::sync::RwLock<ProcessTree>>,
     live: Mutex<Option<RunningMonitor>>,
 }
 
@@ -359,8 +360,19 @@ impl EtwProcessMonitor {
         Self {
             sink,
             settings,
+            shared_tree: Arc::new(std::sync::RwLock::new(ProcessTree::new(
+                DEFAULT_CAPACITY,
+                DEFAULT_RETENTION,
+            ))),
             live: Mutex::default(),
         }
+    }
+
+    /// Returns a shared read handle to the live [`ProcessTree`] for concurrent
+    /// OS event-log process enrichment (#58).
+    #[must_use]
+    pub fn shared_tree(&self) -> Arc<std::sync::RwLock<ProcessTree>> {
+        Arc::clone(&self.shared_tree)
     }
 
     /// Query the session opened by this monitor, including the kernel logger fallback.
@@ -479,7 +491,8 @@ impl Subsystem for EtwProcessMonitor {
                 volume_map(),
                 Arc::clone(&this.sink),
                 Arc::clone(&counters),
-            );
+            )
+            .with_shared_tree(Arc::clone(&this.shared_tree));
             // The session is already running, so a process that starts
             // during the snapshot is seen by one or the other (or both,
             // and merged).

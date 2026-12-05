@@ -569,7 +569,9 @@ fn with_events(
             events.intake(),
             Arc::clone(&cache),
             Arc::clone(&mode_controller),
+            events.engine_decision_feed(),
         ));
+        events.attach_process_tree(monitor.shared_tree());
         let live = Arc::clone(&monitor);
         selftest_probe.etw_hook = Some(Arc::new(move || live.etw_liveness()));
         monitor

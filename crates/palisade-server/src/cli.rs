@@ -439,6 +439,17 @@ fn prepare_all(config: &Config, host: &[net::HostAddr]) -> Result<server::Prepar
             palisade_proto::pki::SystemClock.now(),
         ));
     }
+    if let Some(syslog) = &config.syslog
+        && syslog.tls.is_some()
+        && let Err(e) = crate::ingest::syslog::build_syslog_tls_acceptor(
+            &crate::ingest::syslog::SyslogTlsConfig {
+                tls: config.tls.clone(),
+                client_ca_file: syslog.tls_client_ca_file.clone(),
+            },
+        )
+    {
+        extra_errors.push(format!("syslog.tls: {e}"));
+    }
     match (prepared, extra_errors.is_empty()) {
         (Ok(p), true) => Ok(p),
         (Ok(_), false) => Err(extra_errors),
@@ -813,6 +824,8 @@ async fn serve_async(config: Config) -> ExitCode {
         },
     };
     let clock_settings = config.clock.clone();
+    let syslog_settings = config.syslog.clone();
+    let tls_settings = config.tls.clone();
     let enrol_stack = match &config.enrol {
         Some(enrol_cfg) => match crate::enrol::production::ProductionEnrol::load(
             enrol_cfg,
@@ -840,6 +853,43 @@ async fn serve_async(config: Config) -> ExitCode {
     if let Some(stack) = &enrol_stack {
         server = stack.mount(server);
     }
+    let syslog_runtime = match &syslog_settings {
+        Some(syslog_cfg) => {
+            let store: std::sync::Arc<dyn crate::enrol::EventStore> = match &syslog_cfg.output_file
+            {
+                Some(file) => {
+                    std::sync::Arc::new(crate::enrol::MemoryEvents::with_file(file.clone()))
+                }
+                None => std::sync::Arc::new(crate::enrol::MemoryEvents::default()),
+            };
+            match crate::ingest::syslog::start_syslog_listeners(
+                syslog_cfg,
+                &tls_settings,
+                store,
+                std::sync::Arc::new(palisade_proto::pki::SystemClock),
+            )
+            .await
+            {
+                Ok(rt) => {
+                    tracing::info!(
+                        udp = ?rt.udp_addr(),
+                        tcp = ?rt.tcp_addr(),
+                        tls = ?rt.tls_addr(),
+                        "inbound syslog listeners started"
+                    );
+                    Some(rt)
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "inbound syslog start-up failed; not starting");
+                    if let Some(db) = &database {
+                        db.close().await;
+                    }
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        None => None,
+    };
     let running = server.start();
     let watcher = database
         .clone()
@@ -867,6 +917,9 @@ async fn serve_async(config: Config) -> ExitCode {
     }
     if let Some(w) = clock_watcher {
         w.abort();
+    }
+    if let Some(syslog) = syslog_runtime {
+        syslog.shutdown().await;
     }
     tokio::select! {
         outcome = running.shutdown() => {

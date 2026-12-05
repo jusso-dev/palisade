@@ -568,6 +568,18 @@ impl AsyncCiEnricher {
         enricher: Arc<dyn FileIdentityEnricher>,
         queue_capacity: usize,
     ) -> (Self, mpsc::Receiver<Event>) {
+        Self::spawn_on(&tokio::runtime::Handle::current(), enricher, queue_capacity)
+    }
+
+    /// Like [`Self::spawn`], spawning the worker on an explicit Tokio runtime
+    /// `handle` so callers on dedicated blocking threads can start enrichment
+    /// without entering a runtime context (#58).
+    #[must_use]
+    pub fn spawn_on(
+        handle: &tokio::runtime::Handle,
+        enricher: Arc<dyn FileIdentityEnricher>,
+        queue_capacity: usize,
+    ) -> (Self, mpsc::Receiver<Event>) {
         let cap = queue_capacity.max(1);
         let (work_tx, mut work_rx) = mpsc::channel::<Event>(cap);
         let (out_tx, out_rx) = mpsc::channel::<Event>(cap.saturating_mul(2).max(16));
@@ -575,7 +587,7 @@ impl AsyncCiEnricher {
         let worker_stats = Arc::clone(&stats);
         let worker_out = out_tx.clone();
 
-        tokio::spawn(async move {
+        handle.spawn(async move {
             while let Some(mut event) = work_rx.recv().await {
                 if let Some(path_str) = decision_file_path(&event).map(str::to_owned) {
                     let backend = Arc::clone(&enricher);
@@ -652,6 +664,32 @@ impl AsyncCiEnricher {
                 match self.out_tx.try_send(ev) {
                     Ok(()) => SubmitOutcome::QueueFullBypassed,
                     Err(_) => SubmitOutcome::OutputUnavailable,
+                }
+            }
+        }
+    }
+
+    /// Submits an eligible `OsCiDecision` event for non-blocking background
+    /// enrichment, returning `Err(event)` untouched if the event is not a CI
+    /// decision or the downstream output channel is unavailable so callers can
+    /// fall back to direct synchronous delivery without loss (#58).
+    #[allow(clippy::result_large_err)]
+    pub fn try_submit_ci(&self, event: Event) -> Result<SubmitOutcome, Event> {
+        if !is_ci_decision(&event) {
+            return Err(event);
+        }
+        match self.work_tx.try_send(event) {
+            Ok(()) => {
+                self.stats.enqueued.fetch_add(1, Ordering::Relaxed);
+                Ok(SubmitOutcome::Enqueued)
+            }
+            Err(TrySendError::Full(ev) | TrySendError::Closed(ev)) => {
+                self.stats
+                    .queue_full_bypassed
+                    .fetch_add(1, Ordering::Relaxed);
+                match self.out_tx.try_send(ev) {
+                    Ok(()) => Ok(SubmitOutcome::QueueFullBypassed),
+                    Err(TrySendError::Full(ev) | TrySendError::Closed(ev)) => Err(ev),
                 }
             }
         }
