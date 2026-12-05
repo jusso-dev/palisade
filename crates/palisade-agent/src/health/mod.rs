@@ -97,7 +97,7 @@ pub fn protection(state: &AgentState, policy: Option<&PolicyFacts>) -> Protectio
 #[must_use]
 pub fn agent_status(state: &AgentState) -> AgentStatus {
     match state {
-        AgentState::Starting => AgentStatus::Starting,
+        AgentState::Starting | AgentState::Enrolling => AgentStatus::Starting,
         AgentState::Running => AgentStatus::Running,
         AgentState::Degraded(_) => AgentStatus::Degraded,
         AgentState::SafeMode => AgentStatus::SafeMode,

@@ -1369,6 +1369,12 @@ impl Validator {
                     1,
                     86400,
                 ),
+                (
+                    "comms/offline_threshold_s",
+                    u64::from(c.offline_threshold_s),
+                    60,
+                    2_592_000,
+                ),
             ] {
                 range(self, f, val, lo, hi);
             }

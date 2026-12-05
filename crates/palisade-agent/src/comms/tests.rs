@@ -1100,6 +1100,7 @@ async fn the_agent_enrols_checks_in_and_takes_trust_sets_and_policy() {
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         ..CommsConfig::default()
@@ -1880,6 +1881,7 @@ async fn an_unavailable_direct_endpoint_fails_over_to_the_relay_and_returns() {
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         ..CommsConfig::default()
@@ -2307,6 +2309,7 @@ async fn the_subsystem_enrols_checks_in_and_stops_cleanly() {
     let config = CommsConfig {
         data_dir: data_dir("subsystem"),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         ..CommsConfig::default()
@@ -2419,6 +2422,7 @@ async fn events_are_uploaded_over_mtls_and_resent_until_acknowledged() {
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         ..CommsConfig::default()
@@ -2789,6 +2793,7 @@ async fn check_in_uploads_identities_and_requested_files_over_mtls() {
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         ..CommsConfig::default()
@@ -2922,6 +2927,7 @@ async fn check_ins_carry_health_and_a_nudge_checks_in_early() {
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         ..CommsConfig::default()
@@ -3030,6 +3036,7 @@ async fn a_nudge_never_cuts_a_retry_wait_short() {
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         ..CommsConfig::default()
@@ -3151,6 +3158,7 @@ async fn a_non_push_agent_activates_a_publication_on_its_next_ten_second_poll() 
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         ..CommsConfig::default()
@@ -3258,6 +3266,7 @@ async fn deregister_best_effort_notifies_server_and_never_blocks_offline() {
     let cfg = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "GOODCODE1234", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         crypto_profile: tls::CryptoProfile::Default,
@@ -3365,6 +3374,7 @@ async fn checkin_propagates_durable_revocations_and_remote_lockout_reset() {
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         crypto_profile: tls::CryptoProfile::Default,
@@ -3476,6 +3486,7 @@ async fn delta_health_checkins_and_server_resync() {
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         crypto_profile: tls::CryptoProfile::Default,
@@ -3563,6 +3574,7 @@ async fn enrolment_and_checkin_report_detected_server_roles() {
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         crypto_profile: tls::CryptoProfile::Default,
@@ -3660,6 +3672,7 @@ async fn check_in_delivers_update_policy_consumes_offer_and_reports_result_over_
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         crypto_profile: tls::CryptoProfile::Default,
@@ -3972,6 +3985,7 @@ async fn multi_relay_failover_loadbalance_and_health_probe_recovery_end_to_end()
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         crypto_profile: tls::CryptoProfile::Default,
@@ -4203,6 +4217,7 @@ async fn three_http2_handshake_failures_fall_back_to_https_json_and_probe_recove
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         crypto_profile: tls::CryptoProfile::Default,
@@ -4353,6 +4368,7 @@ async fn signed_commands_accept_valid_and_reject_tampered_expired_unsigned_wrong
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         crypto_profile: tls::CryptoProfile::Default,
@@ -4550,6 +4566,7 @@ async fn policy_apply_window_defers_non_emergency_updates_and_emergency_command_
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         crypto_profile: tls::CryptoProfile::Default,
@@ -4703,6 +4720,7 @@ async fn network_monitor_interface_change_resets_routes_and_triggers_immediate_c
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         crypto_profile: tls::CryptoProfile::Default,
@@ -4818,4 +4836,229 @@ async fn network_monitor_interface_change_resets_routes_and_triggers_immediate_c
     stop.send(()).unwrap();
     service.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_config_uses_installed_msi_settings_and_ignores_pinless_server_url() {
+    let dir = data_dir("resolve-msi-settings");
+    let pin = format!("sha256/{}", "ab".repeat(32));
+    let no_env = |_: &str| None;
+
+    // Install with ServerUrl + CaPin + Proxy resolves cleanly into bootstrap + proxy.
+    let installed_full = |name: &str| match name {
+        "ServerUrl" => Ok(Some("https://ctrl.example.test:8443".into())),
+        "CaPin" => Ok(Some(pin.clone())),
+        "Proxy" => Ok(Some("http://proxy.example.test:3128".into())),
+        "PALISADE_DATA_DIR" => Ok(Some(dir.to_string_lossy().into_owned())),
+        _ => Ok(None),
+    };
+    let resolved = host_config(&Default::default(), &no_env, &installed_full)
+        .unwrap()
+        .expect("bootstrap config from MSI settings");
+    let (ep, parsed_pin) = resolved.bootstrap.expect("bootstrap tuple");
+    assert_eq!(ep.host, "ctrl.example.test");
+    assert_eq!(ep.port, 8443);
+    assert_eq!(parsed_pin.to_string(), "ab".repeat(32));
+    assert_eq!(resolved.proxy.as_ref().unwrap().host, "proxy.example.test");
+    assert!(resolved.enrol.is_none());
+
+    // Install with ServerUrl alone (no CaPin, as in packaging smoke tests) stays disabled.
+    let installed_no_pin = |name: &str| match name {
+        "ServerUrl" => Ok(Some("https://ctrl.example.test".into())),
+        "PALISADE_DATA_DIR" => Ok(Some(dir.to_string_lossy().into_owned())),
+        _ => Ok(None),
+    };
+    assert!(
+        host_config(&Default::default(), &no_env, &installed_no_pin)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn load_or_enrol_consumes_dpapi_stashed_token_and_loads_proxy_auth() {
+    let env = start("STASHED12345").await;
+    let root_dir = data_dir("dpapi-stashed-enrol");
+    let nested_data = root_dir.join("data");
+    std::fs::create_dir_all(&nested_data).unwrap();
+    let machine = Machine(Arc::new(MemoryProtector::new().unwrap()));
+
+    // Stash enroll.token.dpapi and proxy.auth.dpapi in the parent install root
+    // (%ProgramData%\Palisade) while data_dir points to ...\Palisade\data.
+    let sealed_tok = machine
+        .protect(b"STASHED12345", crate::bootstrap::TOKEN_PURPOSE)
+        .unwrap();
+    std::fs::write(root_dir.join(crate::bootstrap::PROTECTED_FILE), &sealed_tok).unwrap();
+    let creds = crate::bootstrap::ProxyCredentials::parse("svc-user:super-pass").unwrap();
+    let sealed_proxy = machine
+        .protect(
+            serde_json::to_vec(&serde_json::json!({
+                "username": creds.username(),
+                "password": creds.password(),
+            }))
+            .unwrap()
+            .as_slice(),
+            crate::bootstrap::PROXY_AUTH_PURPOSE,
+        )
+        .unwrap();
+    std::fs::write(
+        root_dir.join(crate::bootstrap::PROXY_AUTH_FILE),
+        sealed_proxy,
+    )
+    .unwrap();
+
+    let endpoint =
+        Endpoint::parse(&format!("https://localhost:{}", env.enrol_addr.port())).unwrap();
+    let config = CommsConfig {
+        data_dir: nested_data.clone(),
+        enrol: None,
+        bootstrap: Some((endpoint, env.server.pki.pin())),
+        proxy: None,
+        no_proxy: Vec::new(),
+        crypto_profile: tls::CryptoProfile::Default,
+        trust_mode: tls::TrustMode::Pinned,
+        require_hardware_key: false,
+    };
+
+    let (identity, _store) = load_or_enrol(
+        &config,
+        Box::new(machine.clone()),
+        device_facts("stashed-host").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    assert!(identity.enrolled_at_secs > Some(0));
+    assert!(
+        !root_dir.join(crate::bootstrap::PROTECTED_FILE).exists(),
+        "enroll.token.dpapi must be consumed from parent bootstrap dir after enrolment"
+    );
+
+    // Also verify recovered already-enrolled startup cleans up any leftover token.
+    std::fs::write(root_dir.join(crate::bootstrap::PROTECTED_FILE), &sealed_tok).unwrap();
+    let _ = load_or_enrol(
+        &config,
+        Box::new(machine.clone()),
+        device_facts("stashed-host").unwrap(),
+        now(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !root_dir.join(crate::bootstrap::PROTECTED_FILE).exists(),
+        "stale enroll.token.dpapi must be consumed on recovered already-enrolled startup"
+    );
+
+    // Verify Basic proxy header encoding uses the stashed credentials.
+    let mut proxy = Proxy::parse("http://proxy.example.test:3128").unwrap();
+    proxy.with_basic_auth(&creds);
+    assert_eq!(
+        proxy.authorization.as_deref(),
+        Some("Basic c3ZjLXVzZXI6c3VwZXItcGFzcw==")
+    );
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+#[test]
+fn collect_hardware_facts_and_device_facts_for_platform() {
+    use palisade_core::platform::{Hive, PlatformError, Registry, RegistryValue};
+    use std::collections::BTreeMap;
+
+    struct TestReg(BTreeMap<(String, String), RegistryValue>);
+    impl Registry for TestReg {
+        fn key_exists(&self, _hive: Hive, subkey: &str) -> Result<bool, PlatformError> {
+            Ok(self.0.keys().any(|(k, _)| k == subkey))
+        }
+        fn value(
+            &self,
+            _hive: Hive,
+            subkey: &str,
+            name: &str,
+        ) -> Result<Option<RegistryValue>, PlatformError> {
+            Ok(self.0.get(&(subkey.to_owned(), name.to_owned())).cloned())
+        }
+        fn subkeys(&self, _hive: Hive, _subkey: &str) -> Result<Vec<String>, PlatformError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let mut map = BTreeMap::new();
+    map.insert(
+        (
+            r"SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\0001".to_owned(),
+            "HwProfileGuid".to_owned(),
+        ),
+        RegistryValue::String("{12345678-1234-5678-9abc-def012345678}".into()),
+    );
+    map.insert(
+        (
+            r"HARDWARE\DESCRIPTION\System\BIOS".to_owned(),
+            "BaseBoardSerialNumber".to_owned(),
+        ),
+        RegistryValue::String("PALISADE-BOARD-01".into()),
+    );
+    let reg = TestReg(map);
+    let hw = collect_hardware_facts(Some(&reg));
+    assert_eq!(
+        hw.smbios_uuid.as_ref().map(|t| t.as_str()),
+        Some("12345678-1234-5678-9abc-def012345678")
+    );
+    assert_eq!(
+        hw.serial.as_ref().map(|t| t.as_str()),
+        Some("PALISADE-BOARD-01")
+    );
+
+    struct TestEnv;
+    impl palisade_core::platform::Environment for TestEnv {
+        fn hostname(&self) -> palisade_core::platform::Result<String> {
+            Ok("wkstn-42".into())
+        }
+        fn domain(&self) -> palisade_core::platform::Result<Option<String>> {
+            Ok(Some("corp.example.test".into()))
+        }
+        fn os_version(
+            &self,
+        ) -> palisade_core::platform::Result<palisade_core::platform::OsVersion> {
+            Ok(palisade_core::platform::OsVersion {
+                major: 10,
+                minor: 0,
+                build: 22631,
+                revision: 3527,
+            })
+        }
+        fn architecture(&self) -> palisade_core::platform::Architecture {
+            palisade_core::platform::Architecture::X64
+        }
+        fn addresses(
+            &self,
+        ) -> palisade_core::platform::Result<Vec<palisade_core::platform::InterfaceAddress>>
+        {
+            Ok(Vec::new())
+        }
+        fn connection_type(
+            &self,
+        ) -> palisade_core::platform::Result<palisade_core::platform::ConnectionType> {
+            Ok(palisade_core::platform::ConnectionType::Unknown)
+        }
+        fn var(&self, _name: &str) -> Option<String> {
+            None
+        }
+    }
+
+    let facts = device_facts_for_platform("wkstn-42", &[], &TestEnv, &hw).unwrap();
+    assert_eq!(facts.hostname.as_str(), "wkstn-42");
+    assert_eq!(
+        facts.os_build.as_ref().map(|t| t.as_str()),
+        Some("10.0.22631.3527")
+    );
+    assert_eq!(
+        facts.fqdn.as_ref().map(|t| t.as_str()),
+        Some("wkstn-42.corp.example.test")
+    );
+    assert_eq!(
+        facts.domain.as_ref().map(|t| t.as_str()),
+        Some("corp.example.test")
+    );
+    assert_eq!(facts.smbios_uuid, hw.smbios_uuid);
+    assert_eq!(facts.serial, hw.serial);
 }

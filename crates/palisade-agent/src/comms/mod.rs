@@ -117,15 +117,38 @@ fn resolve_config(
         };
         live.map_or_else(|| installed(name), |value| Ok(Some(value)))
     };
+    let resolve_pin = || -> Result<Option<String>, String> {
+        if let Some(pin) = var("PALISADE_CA_PIN") {
+            return Ok(Some(pin));
+        }
+        if let Some(pin) = installed("PALISADE_CA_PIN")? {
+            return Ok(Some(pin));
+        }
+        installed("CaPin")
+    };
     let bootstrap = match var("PALISADE_SERVER") {
         Some(server) => {
             let endpoint = Endpoint::parse(&server).map_err(|e| format!("PALISADE_SERVER: {e}"))?;
-            let pin = var("PALISADE_CA_PIN")
+            let pin = resolve_pin()?
                 .ok_or_else(|| "PALISADE_CA_PIN is required with PALISADE_SERVER".to_owned())?;
             Some((endpoint, enrol::parse_pin(&pin)?))
         }
-        None if resume_enrolled => None,
-        None => return Ok(None),
+        None => {
+            let installed_bootstrap = match installed("ServerUrl")? {
+                Some(server) => match resolve_pin()? {
+                    Some(pin) => Some((
+                        Endpoint::parse(&server).map_err(|e| format!("ServerUrl: {e}"))?,
+                        enrol::parse_pin(&pin)?,
+                    )),
+                    None => None,
+                },
+                None => None,
+            };
+            if installed_bootstrap.is_none() && !resume_enrolled {
+                return Ok(None);
+            }
+            installed_bootstrap
+        }
     };
     let data_dir = resolve_data_dir(setting("PALISADE_DATA_DIR")?, var)?;
     if bootstrap.is_none()
@@ -136,9 +159,11 @@ fn resolve_config(
     {
         return Ok(None);
     }
-    let proxy = setting("PALISADE_PROXY")?
-        .map(|p| Proxy::parse(&p))
-        .transpose()?;
+    let raw_proxy = match setting("PALISADE_PROXY")? {
+        Some(p) => Some(p),
+        None => installed("Proxy")?.filter(|p| p.starts_with("http://")),
+    };
+    let proxy = raw_proxy.map(|p| Proxy::parse(&p)).transpose()?;
     let no_proxy: Vec<String> = setting("NO_PROXY")?
         .map(|v| v.split(',').map(str::to_owned).collect())
         .unwrap_or_default();
@@ -157,15 +182,15 @@ fn resolve_config(
             return Err("PALISADE_REQUIRE_HARDWARE_KEY: expected `true` or `false`".to_owned());
         }
     };
-    let enrol = bootstrap.and_then(|(server, ca_pin)| {
+    let enrol = bootstrap.as_ref().and_then(|(server, ca_pin)| {
         let code = var("PALISADE_REGCODE")?;
         Some(EnrolConfig {
             proxy: proxy
                 .clone()
                 .filter(|_| !transport::bypasses(&no_proxy, &server.host)),
-            server,
+            server: server.clone(),
             code,
-            ca_pin,
+            ca_pin: *ca_pin,
             no_proxy: no_proxy.clone(),
             crypto_profile,
             trust_mode,
@@ -175,6 +200,7 @@ fn resolve_config(
     Ok(Some(CommsConfig {
         data_dir,
         enrol,
+        bootstrap,
         proxy,
         no_proxy,
         crypto_profile,
@@ -281,6 +307,9 @@ pub struct CommsConfig {
     pub data_dir: PathBuf,
     /// Enrolment settings, used only while the device is not enrolled.
     pub enrol: Option<EnrolConfig>,
+    /// Install-time `(server, ca_pin)` used with a DPAPI-stashed enrolment
+    /// token (`enroll.token.dpapi`) when `PALISADE_REGCODE` is unset (#57).
+    pub bootstrap: Option<(Endpoint, palisade_proto::events::Sha256Hex)>,
     /// An explicit proxy for check-in, if any.
     pub proxy: Option<Proxy>,
     /// Hosts that bypass the proxy.
@@ -320,6 +349,111 @@ impl std::fmt::Display for StartError {
 }
 
 impl std::error::Error for StartError {}
+
+/// Hardware and network identity facts reported at enrolment and check-in (#57, #223).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceHardwareFacts {
+    /// Windows hardware-configuration UUID (`SYSTEM\HardwareConfig\LastConfig`
+    /// or `HwProfileGuid`), reported in the wire `smbios_uuid` field without
+    /// requiring unsafe WMI/SMBIOS kernel-table FFI.
+    pub smbios_uuid: Option<Text<64>>,
+    /// Hardware serial or motherboard product identifier.
+    pub serial: Option<Text<128>>,
+    /// Active (`IfOperStatusUp`) non-loopback hardware MAC addresses (`aa:bb:cc:dd:ee:ff`).
+    pub macs:
+        palisade_proto::events::BoundedVec<Text<17>, { palisade_proto::comms::MAX_ADDRESSES }>,
+}
+
+/// Collects the Windows hardware-configuration UUID, BIOS serial, and active
+/// MAC addresses from the OS (using `registry` when provided so tests can
+/// exercise it portably) (#57, #223).
+#[must_use]
+pub fn collect_hardware_facts(
+    registry: Option<&dyn palisade_core::platform::Registry>,
+) -> DeviceHardwareFacts {
+    use palisade_core::platform::{Hive, RegistryValue};
+
+    let read_reg = |subkey: &str, name: &str| -> Option<String> {
+        let reg = registry?;
+        match reg.value(Hive::LocalMachine, subkey, name).ok()? {
+            Some(RegistryValue::String(s)) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            _ => None,
+        }
+    };
+    let smbios_uuid = read_reg(r"SYSTEM\HardwareConfig", "LastConfig")
+        .or_else(|| {
+            read_reg(
+                r"SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\0001",
+                "HwProfileGuid",
+            )
+        })
+        .map(|s| s.trim_matches(['{', '}']).to_ascii_lowercase())
+        .and_then(|s| Text::new(s).ok());
+    let serial = read_reg(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemSerialNumber")
+        .or_else(|| read_reg(r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardSerialNumber"))
+        .or_else(|| read_reg(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName"))
+        .and_then(|s| Text::new(s).ok());
+    #[cfg(windows)]
+    let raw_macs = crate::ffi::network::adapter_macs();
+    #[cfg(not(windows))]
+    let raw_macs: Vec<String> = Vec::new();
+    let macs_vec: Vec<Text<17>> = raw_macs
+        .into_iter()
+        .filter_map(|m| Text::new(m).ok())
+        .take(palisade_proto::comms::MAX_ADDRESSES)
+        .collect();
+    let macs = palisade_proto::events::BoundedVec::new(macs_vec).unwrap_or_default();
+    DeviceHardwareFacts {
+        smbios_uuid,
+        serial,
+        macs,
+    }
+}
+
+/// Collects hardware facts from the running platform (#57, #223).
+#[must_use]
+pub fn platform_hardware_facts() -> DeviceHardwareFacts {
+    #[cfg(windows)]
+    {
+        collect_hardware_facts(Some(&crate::platform::windows::WindowsRegistry))
+    }
+    #[cfg(not(windows))]
+    {
+        collect_hardware_facts(None)
+    }
+}
+
+/// The facts the agent reports at enrolment, enriched with OS build, DNS
+/// domain/FQDN, hardware UUID/serial, MAC addresses and Windows Server roles
+/// (#57, #68, #223).
+#[must_use]
+pub fn device_facts_for_platform(
+    hostname: &str,
+    roles: &[palisade_proto::comms::ServerRole],
+    env: &dyn palisade_core::platform::Environment,
+    hw: &DeviceHardwareFacts,
+) -> Option<DeviceFacts> {
+    let mut facts = device_facts_with_roles(hostname, roles)?;
+    if let Ok(os_ver) = env.os_version() {
+        facts.os_build = Text::new(os_ver.to_string()).ok();
+    }
+    if let Ok(Some(domain)) = env.domain()
+        && !domain.trim().is_empty()
+    {
+        let domain = domain.trim();
+        facts.domain = Text::new(domain).ok();
+        facts.fqdn = format!("{hostname}.{domain}")
+            .parse::<palisade_proto::events::DnsName>()
+            .ok();
+    }
+    facts.smbios_uuid = hw.smbios_uuid.clone();
+    facts.serial = hw.serial.clone();
+    facts.macs = hw.macs.clone();
+    Some(facts)
+}
 
 /// The facts the agent reports at enrolment. Development builds report
 /// what they can; the platform layer fills in the rest (#60, #68).
@@ -381,6 +515,51 @@ pub async fn load_or_enrol(
     load_or_enrol_with_store(config, store, facts, now, &provider).await
 }
 
+/// Candidate directories where MSI / bootstrap custom actions stash
+/// DPAPI-protected enrolment and proxy secrets: `data_dir` itself plus its
+/// parent when `data_dir` is the default `...\Palisade\data` subdirectory (#57).
+fn bootstrap_dirs(data_dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut dirs = vec![data_dir.to_path_buf()];
+    if data_dir.file_name().is_some_and(|n| n == "data")
+        && let Some(parent) = data_dir.parent()
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs
+}
+
+fn load_bootstrap_token(
+    protector: &dyn Protector,
+    data_dir: &std::path::Path,
+) -> std::io::Result<Option<crate::bootstrap::EnrollToken>> {
+    for dir in bootstrap_dirs(data_dir) {
+        if let Some(tok) = crate::bootstrap::load_token(protector, &dir)? {
+            return Ok(Some(tok));
+        }
+    }
+    Ok(None)
+}
+
+fn consume_bootstrap_tokens(data_dir: &std::path::Path) {
+    for dir in bootstrap_dirs(data_dir) {
+        if let Err(error) = crate::bootstrap::consume_token(&dir) {
+            tracing::warn!(%error, dir = %dir.display(), "could not delete consumed enrolment token file");
+        }
+    }
+}
+
+fn load_bootstrap_proxy_credentials(
+    protector: &dyn Protector,
+    data_dir: &std::path::Path,
+) -> std::io::Result<Option<crate::bootstrap::ProxyCredentials>> {
+    for dir in bootstrap_dirs(data_dir) {
+        if let Some(creds) = crate::bootstrap::load_proxy_credentials(protector, &dir)? {
+            return Ok(Some(creds));
+        }
+    }
+    Ok(None)
+}
+
 async fn load_or_enrol_with_store(
     config: &CommsConfig,
     store: IdentityStore,
@@ -410,12 +589,41 @@ async fn load_or_enrol_with_store(
     };
     if let Some(identity) = store.prepare_enrol().map_err(StartError::Identity)? {
         store.finish_enrol().map_err(StartError::Identity)?;
+        consume_bootstrap_tokens(&config.data_dir);
         return Ok((identity, store));
     }
-    let enrol = config.enrol.as_ref().ok_or(StartError::NotEnrolled)?;
+    let mut enrol = match config.enrol.clone() {
+        Some(e) => e,
+        None => {
+            let (server, ca_pin) = config.bootstrap.clone().ok_or(StartError::NotEnrolled)?;
+            let token = load_bootstrap_token(store.protector.as_ref(), &config.data_dir)
+                .map_err(StartError::Identity)?
+                .ok_or(StartError::NotEnrolled)?;
+            EnrolConfig {
+                proxy: config
+                    .proxy
+                    .clone()
+                    .filter(|_| !transport::bypasses(&config.no_proxy, &server.host)),
+                server,
+                code: token.expose().to_owned(),
+                ca_pin,
+                no_proxy: config.no_proxy.clone(),
+                crypto_profile: config.crypto_profile,
+                trust_mode: config.trust_mode,
+                require_hardware_key: config.require_hardware_key,
+            }
+        }
+    };
+    if let Some(proxy) = enrol.proxy.as_mut()
+        && proxy.authorization.is_none()
+        && let Ok(Some(creds)) =
+            load_bootstrap_proxy_credentials(store.protector.as_ref(), &config.data_dir)
+    {
+        proxy.with_basic_auth(&creds);
+    }
     let origin = origin.map_err(StartError::Identity)?;
     let (mut identity, material, head) =
-        enrol::enrol_with_policy_head(enrol, facts, now, provider, origin)
+        enrol::enrol_with_policy_head(&enrol, facts, now, provider, origin)
             .await
             .map_err(StartError::Enrol)?;
     let template = match origin {
@@ -438,6 +646,7 @@ async fn load_or_enrol_with_store(
         tracing::warn!(%error, "policy seed unavailable; preserving the issued clone identity");
     }
     store.finish_enrol().map_err(StartError::Identity)?;
+    consume_bootstrap_tokens(&config.data_dir);
     tracing::info!(
         event = "enrol.succeeded",
         device = %identity.device.0,
@@ -547,9 +756,29 @@ fn context_with_environment(
         }
         None => Arc::new(ArcSwap::from_pointee(set)),
     };
-    let (client, shared_cert) = enrolled_client(identity, config, trust.clone())?;
+    let mut effective_config = config.clone();
+    if let Some(proxy) = effective_config.proxy.as_mut()
+        && proxy.authorization.is_none()
+        && let Ok(Some(creds)) =
+            load_bootstrap_proxy_credentials(store.protector.as_ref(), &config.data_dir)
+    {
+        proxy.with_basic_auth(&creds);
+    }
+    let (client, shared_cert) = enrolled_client(identity, &effective_config, trust.clone())?;
     let store = Arc::new(store);
     let renew_store = Arc::clone(&store);
+    let replay_store = Arc::clone(&store);
+    let replay_path = config.data_dir.join("command-replay.bin");
+    let mut command_replay = palisade_proto::comms::commands::CommandReplayCache::new();
+    if let Ok(raw) = std::fs::read(&replay_path)
+        && let Ok(plain) = replay_store
+            .protector
+            .unprotect(&raw, b"palisade-command-replay-v1")
+        && let Ok(snap) = serde_json::from_slice(&plain)
+    {
+        command_replay.restore(snap, now);
+    }
+    let hardware_facts = platform_hardware_facts();
     let mut previous_trust = identity.trust_set.clone();
     let origin = store.image_origin().unwrap_or_else(|e| {
         tracing::warn!(error=%e,"cannot read clone provenance");
@@ -597,12 +826,28 @@ fn context_with_environment(
         network_monitor: Some(Arc::new(network::PlatformNetworkMonitor::new(Arc::new(
             crate::platform::StdEnvironment::for_check_in(),
         )))),
-        command_replay: palisade_proto::comms::commands::CommandReplayCache::new(),
+        command_replay,
+        on_replay_save: Some(Box::new(move |cache, now| {
+            let bytes = serde_json::to_vec(&cache.snapshot(now))
+                .map_err(|e| format!("serialize replay cache: {e}"))?;
+            let sealed = replay_store
+                .protector
+                .protect(&bytes, b"palisade-command-replay-v1")
+                .map_err(|e| format!("seal replay cache: {e}"))?;
+            let tmp = replay_path.with_extension("tmp");
+            std::fs::write(&tmp, sealed).map_err(|e| format!("write replay temp file: {e}"))?;
+            std::fs::rename(&tmp, &replay_path).map_err(|e| format!("rename replay file: {e}"))?;
+            Ok(())
+        })),
+        on_offline_change: None,
         on_command: None,
+        hardware_facts,
+        last_successful_checkin: None,
         deferred_policy: None,
         pending_emergency_refresh: false,
         pending_rapid_duration_s: None,
         pending_force_checkin: false,
+        force_renew: false,
         current_leaf_der: identity.chain.first().cloned(),
         client_cert: Some(shared_cert),
         pending_key: identity.pending_key.clone(),
@@ -717,6 +962,9 @@ pub async fn run(
 
         let wait = match &round {
             Round::Ok { interval: i, .. } => {
+                if let Some(cb) = &ctx.on_offline_change {
+                    cb(None);
+                }
                 failures = 0;
                 interval = *i;
                 if rapid_until.is_some_and(|until| until > tokio::time::Instant::now()) {
@@ -731,6 +979,9 @@ pub async fn run(
             }
             Round::Retry { reason, after } => {
                 tracing::warn!(reason, failures, "check-in failed");
+                if let Some(cb) = &ctx.on_offline_change {
+                    cb(ctx.offline_exceeded());
+                }
                 let backoff = checkin::backoff(failures, interval, checkin::random_unit());
                 failures = failures.saturating_add(1);
                 after.map_or(backoff, |a| a.max(backoff))

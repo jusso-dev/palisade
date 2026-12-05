@@ -400,6 +400,9 @@ default_struct!(
         /// When non-emergency policy updates activate after verification (#62).
         #[serde(default, skip_serializing_if = "PolicyApplyWindow::is_default")]
         policy_apply_window: PolicyApplyWindow = PolicyApplyWindow::Immediate,
+        /// Seconds without a successful server check-in before flagging prolonged offline state (#62).
+        #[schemars(range(min = 60, max = 2_592_000))]
+        offline_threshold_s: u32 = 86_400,
     }
 );
 

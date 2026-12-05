@@ -155,6 +155,7 @@ async fn signed_learning_window_expires_offline_and_reports_on_reconnect() {
     let config = CommsConfig {
         data_dir: dir.clone(),
         enrol: Some(enrol_config(&env, "ABCDEFGHJKMN", env.server.pki.pin())),
+        bootstrap: None,
         proxy: None,
         no_proxy: Vec::new(),
         crypto_profile: super::super::tls::CryptoProfile::Default,
