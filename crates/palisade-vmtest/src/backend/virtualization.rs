@@ -6,7 +6,7 @@
 //! no writable shared folders attached.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::backend::qemu::allocate_loopback_port;
@@ -24,6 +24,8 @@ pub struct VirtualizationConfig {
     pub ssh_bin: String,
     /// OpenSSH copy binary (`scp`).
     pub scp_bin: String,
+    /// Optional SSH private key used for non-interactive `BatchMode=yes` guest auth.
+    pub ssh_identity_file: Option<PathBuf>,
 }
 
 impl Default for VirtualizationConfig {
@@ -32,6 +34,7 @@ impl Default for VirtualizationConfig {
             helper_bin: "vfkit".to_owned(),
             ssh_bin: "ssh".to_owned(),
             scp_bin: "scp".to_owned(),
+            ssh_identity_file: None,
         }
     }
 }
@@ -55,10 +58,17 @@ impl VirtualizationBackend {
         Self { config }
     }
 
+    /// Per-VM isolated network socket path under `work_dir` so concurrent
+    /// `--jobs` VM instances never collide on a shared `/tmp` socket (#26).
+    #[must_use]
+    pub fn network_socket_for(work_dir: &Path, vm_name: &str) -> PathBuf {
+        work_dir.join(format!("{vm_name}-net.sock"))
+    }
+
     /// Builds launch arguments for the ARM64 desktop virtualization helper.
     ///
     /// Never emits shared directory (`virtio-fs`) arguments and configures a
-    /// host-only socket network interface without external egress.
+    /// per-VM host-only socket network interface without external egress.
     #[must_use]
     pub fn build_launch_args(
         &self,
@@ -66,6 +76,7 @@ impl VirtualizationBackend {
         clone_disk: &Path,
         efi_vars: &Path,
     ) -> Vec<String> {
+        let net_socket = Self::network_socket_for(&spec.work_dir, &spec.name);
         vec![
             "--cpus".to_owned(),
             spec.vcpus.to_string(),
@@ -76,10 +87,38 @@ impl VirtualizationBackend {
             "--device".to_owned(),
             format!("virtio-blk,path={}", clone_disk.display()),
             "--device".to_owned(),
-            "virtio-net,unixSocketPath=/tmp/palisade-vm-isolated.sock".to_owned(),
+            format!("virtio-net,unixSocketPath={}", net_socket.display()),
             "--device".to_owned(),
             "virtio-rng".to_owned(),
         ]
+    }
+
+    fn resolved_identity_file(&self, vm: &VmHandle) -> Option<PathBuf> {
+        if let Some(ref key) = self.config.ssh_identity_file {
+            return Some(key.clone());
+        }
+        let local_key = vm.work_dir.join("id_ed25519");
+        local_key.is_file().then_some(local_key)
+    }
+
+    fn ssh_common_args(&self, vm: &VmHandle) -> Vec<String> {
+        let mut args = vec![
+            "-o".to_owned(),
+            "BatchMode=yes".to_owned(),
+            "-o".to_owned(),
+            "StrictHostKeyChecking=no".to_owned(),
+            "-o".to_owned(),
+            "UserKnownHostsFile=/dev/null".to_owned(),
+        ];
+        if let Some(key) = self.resolved_identity_file(vm) {
+            args.extend([
+                "-o".to_owned(),
+                "IdentitiesOnly=yes".to_owned(),
+                "-i".to_owned(),
+                key.display().to_string(),
+            ]);
+        }
+        args
     }
 }
 
@@ -208,19 +247,15 @@ impl VmBackend for VirtualizationBackend {
             crate::backend::ExecAs::PalUser => "paluser",
             crate::backend::ExecAs::PalAdmin | crate::backend::ExecAs::System => "paladmin",
         };
+        let mut args = self.ssh_common_args(vm);
+        args.extend([
+            "-p".to_owned(),
+            vm.transport_port.to_string(),
+            format!("{user}@127.0.0.1"),
+            remote_cmd,
+        ]);
         let output = Command::new(&self.config.ssh_bin)
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-p",
-                &vm.transport_port.to_string(),
-                &format!("{user}@127.0.0.1"),
-                &remote_cmd,
-            ])
+            .args(&args)
             .output()
             .map_err(|e| VmError::backend(self.name(), "exec", e.to_string()))?;
         Ok(ExecOutput {
@@ -237,20 +272,16 @@ impl VmBackend for VirtualizationBackend {
                 host_path.display()
             )));
         }
+        let mut args = vec!["-O".to_owned()];
+        args.extend(self.ssh_common_args(vm));
+        args.extend([
+            "-P".to_owned(),
+            vm.transport_port.to_string(),
+            host_path.display().to_string(),
+            format!("paladmin@127.0.0.1:{guest_path}"),
+        ]);
         let output = Command::new(&self.config.scp_bin)
-            .args([
-                "-O",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-P",
-                &vm.transport_port.to_string(),
-                &host_path.display().to_string(),
-                &format!("paladmin@127.0.0.1:{guest_path}"),
-            ])
+            .args(&args)
             .output()
             .map_err(|e| VmError::backend(self.name(), "copy_in", e.to_string()))?;
         if !output.status.success() {
@@ -268,20 +299,16 @@ impl VmBackend for VirtualizationBackend {
             fs::create_dir_all(parent)
                 .map_err(|e| VmError::io(format!("creating {}", parent.display()), e))?;
         }
+        let mut args = vec!["-O".to_owned()];
+        args.extend(self.ssh_common_args(vm));
+        args.extend([
+            "-P".to_owned(),
+            vm.transport_port.to_string(),
+            format!("paladmin@127.0.0.1:{guest_path}"),
+            host_path.display().to_string(),
+        ]);
         let output = Command::new(&self.config.scp_bin)
-            .args([
-                "-O",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-P",
-                &vm.transport_port.to_string(),
-                &format!("paladmin@127.0.0.1:{guest_path}"),
-                &host_path.display().to_string(),
-            ])
+            .args(&args)
             .output()
             .map_err(|e| VmError::backend(self.name(), "copy_out", e.to_string()))?;
         if !output.status.success() {
@@ -303,6 +330,14 @@ impl VmBackend for VirtualizationBackend {
                     e,
                 )
             })?;
+        }
+        let net_socket = Self::network_socket_for(&vm.work_dir, &vm.id);
+        if net_socket.exists() {
+            let _ = fs::remove_file(&net_socket);
+        }
+        let efi_vars = vm.work_dir.join(format!("{}-efi.nvram", vm.id));
+        if efi_vars.exists() {
+            let _ = fs::remove_file(&efi_vars);
         }
         Ok(())
     }

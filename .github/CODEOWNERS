@@ -40,5 +40,9 @@
 /crates/palisade-fileid/src/win/ @jusso-dev
 /crates/palisade-driver/        @jusso-dev
 
+# Security documentation (threat model, key compromise runbook, secret rotation).
+/docs/security/                 @jusso-dev
+
 # Release signing (the xtask commands are covered by /xtask/ above).
+/packaging/sign/                @jusso-dev
 **/signing/                     @jusso-dev
