@@ -758,6 +758,7 @@ fn with_events(
                 .with_mode(mode_controller)
                 .with_files(Arc::clone(&files) as Arc<dyn crate::comms::repo::FileAccess>)
                 .with_clone_mode(loaded.config.inventory.clone_mode)
+                .with_clone_reset_pending(inventory.clone_reset_pending())
                 .with_inventory(files)
                 .with_cache_protection(
                     loaded.config.tamper.config_read_level == 2,

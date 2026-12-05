@@ -347,6 +347,12 @@ pub struct InventorySync {
     template_marker: Option<std::path::PathBuf>,
     /// How a clone handles its inherited inventory baseline (#68).
     clone_mode: crate::config::CloneInventoryMode,
+    /// Inherited/pre-existing entries adopted locally in `DeltaOnly` mode so
+    /// periodic Merkle reconciliation skips unchanged baseline entries (#68).
+    delta_only_baseline: BTreeMap<String, SyncedEntry>,
+    /// Set when the server explicitly requests a full resync via `PullInventory`
+    /// (`PendingPull::Full`), overriding `DeltaOnly` empty-baseline seeding.
+    explicit_full_resync: bool,
     /// Days between periodic Merkle-style full reconciliations (#60).
     full_sync_days: u32,
     /// Timestamp of the last completed snapshot or Merkle reconciliation (#60).
@@ -373,6 +379,8 @@ impl InventorySync {
             template: None,
             template_marker: None,
             clone_mode: crate::config::CloneInventoryMode::InheritTemplate,
+            delta_only_baseline: BTreeMap::new(),
+            explicit_full_resync: false,
             full_sync_days: DEFAULT_FULL_SYNC_DAYS,
             last_full_sync: None,
             pending_pull: None,
@@ -549,6 +557,8 @@ impl InventorySync {
         }
         if matches!(self.pending_pull, Some(PendingPull::Full)) {
             self.pending_pull = None;
+            self.explicit_full_resync = true;
+            self.delta_only_baseline.clear();
             if self.snapshot_complete || self.pending_snapshot.is_some() {
                 self.reset_for_resync(self.generation);
             }
@@ -596,6 +606,7 @@ impl InventorySync {
                         return Ok(outcome);
                     }
                     if let Some((_, baseline)) = self.template.take() {
+                        self.delta_only_baseline = baseline.clone();
                         self.synced = baseline;
                         self.snapshot_complete = true;
                         self.next_seq = reply.acked_seq.saturating_add(1);
@@ -620,6 +631,43 @@ impl InventorySync {
 
         // 1. Initial or resync snapshot phase.
         if !self.snapshot_complete {
+            // In DeltaOnly mode (including after an agent restart where no
+            // first-boot template handoff remains), adopt the current local
+            // inventory as the delta-only baseline and commit an empty snapshot
+            // generation so only subsequent changes upload, unless the server
+            // explicitly asked for a full resync (#68).
+            if self.clone_mode == crate::config::CloneInventoryMode::DeltaOnly
+                && !self.explicit_full_resync
+            {
+                let listing = self.source.snapshot()?;
+                let mut baseline: BTreeMap<String, SyncedEntry> = BTreeMap::new();
+                for item in listing.identified {
+                    if !item.path.trim().is_empty() {
+                        baseline.insert(path_key(&item.path), SyncedEntry::from_item(&item));
+                    }
+                }
+                let batch = InventoryBatch {
+                    generation: self.generation,
+                    seq: 1,
+                    kind: BatchKind::Snapshot { final_batch: true },
+                    entries: BoundedVec::default(),
+                };
+                let reply = transport.post_batch(&batch).await?;
+                outcome.batches_sent += 1;
+                if reply.resync_required || reply.generation != self.generation || !reply.complete {
+                    self.generation = self.generation.max(reply.generation).saturating_add(1);
+                    self.next_seq = 1;
+                    outcome.complete = false;
+                    return Ok(outcome);
+                }
+                self.delta_only_baseline = baseline.clone();
+                self.synced = baseline;
+                self.snapshot_complete = true;
+                self.next_seq = reply.acked_seq.saturating_add(1);
+                self.last_full_sync = Some(now);
+                outcome.complete = true;
+                return Ok(outcome);
+            }
             if self.pending_snapshot.is_none() {
                 let listing = self.source.snapshot()?;
                 let mut dedup: BTreeMap<String, SyncedEntry> = BTreeMap::new();
@@ -905,6 +953,11 @@ impl InventorySync {
             if !item.path.trim().is_empty() {
                 current.insert(path_key(&item.path), SyncedEntry::from_item(&item));
             }
+        }
+        if self.clone_mode == crate::config::CloneInventoryMode::DeltaOnly
+            && !self.delta_only_baseline.is_empty()
+        {
+            current.retain(|k, v| self.delta_only_baseline.get(k) != Some(v));
         }
         let present_unidentified: BTreeSet<String> = listing
             .present_unidentified
@@ -1639,6 +1692,8 @@ mod tests {
             calls: Mutex<Vec<InventoryBatch>>,
             seed_calls: AtomicUsize,
             active_gen: Mutex<Option<(u64, u64)>>,
+            server_files: Mutex<BTreeMap<String, SyncedEntry>>,
+            reconcile_calls: AtomicUsize,
         }
         impl StrictServerTransport {
             fn new() -> Self {
@@ -1646,6 +1701,8 @@ mod tests {
                     calls: Mutex::new(Vec::new()),
                     seed_calls: AtomicUsize::new(0),
                     active_gen: Mutex::new(None),
+                    server_files: Mutex::new(BTreeMap::new()),
+                    reconcile_calls: AtomicUsize::new(0),
                 }
             }
         }
@@ -1664,8 +1721,27 @@ mod tests {
             {
                 self.calls.lock().unwrap().push(batch.clone());
                 let mut active = self.active_gen.lock().unwrap();
+                let mut files = self.server_files.lock().unwrap();
                 let reply = match batch.kind {
                     BatchKind::Snapshot { final_batch } => {
+                        if batch.seq == 1 {
+                            files.clear();
+                        }
+                        for d in batch.entries.as_slice() {
+                            if d.op == DeltaOp::Present {
+                                files.insert(
+                                    path_key(d.path.as_str()),
+                                    SyncedEntry {
+                                        path: d.path.as_str().to_owned(),
+                                        sha256: d.sha256.unwrap(),
+                                        authenticode_sha256: d.authenticode_sha256,
+                                        size: d.size,
+                                        fixed_volume: d.fixed_volume,
+                                        user_writable: d.user_writable,
+                                    },
+                                );
+                            }
+                        }
                         if final_batch {
                             *active = Some((batch.generation, batch.seq));
                         }
@@ -1678,6 +1754,27 @@ mod tests {
                     }
                     BatchKind::Delta => match *active {
                         Some((g, _)) if g == batch.generation => {
+                            for d in batch.entries.as_slice() {
+                                let k = path_key(d.path.as_str());
+                                match d.op {
+                                    DeltaOp::Present => {
+                                        files.insert(
+                                            k,
+                                            SyncedEntry {
+                                                path: d.path.as_str().to_owned(),
+                                                sha256: d.sha256.unwrap(),
+                                                authenticode_sha256: d.authenticode_sha256,
+                                                size: d.size,
+                                                fixed_volume: d.fixed_volume,
+                                                user_writable: d.user_writable,
+                                            },
+                                        );
+                                    }
+                                    DeltaOp::Removed => {
+                                        files.remove(&k);
+                                    }
+                                }
+                            }
                             *active = Some((g, batch.seq));
                             InventoryReply {
                                 generation: g,
@@ -1692,6 +1789,68 @@ mod tests {
                             complete: other.is_some(),
                             resync_required: true,
                         },
+                    },
+                };
+                Box::pin(async move { Ok(reply) })
+            }
+            fn reconcile_merkle<'a>(
+                &'a self,
+                summary: &'a DirectoryMerkleSummary,
+            ) -> Pin<Box<dyn Future<Output = Result<ReconcileReply, String>> + Send + 'a>>
+            {
+                self.reconcile_calls.fetch_add(1, Ordering::Relaxed);
+                let active = *self.active_gen.lock().unwrap();
+                let files = self.server_files.lock().unwrap();
+                let reply = match active {
+                    Some((g, _)) if g == summary.generation => {
+                        let server_summary = directory_merkle_summary(
+                            g,
+                            files.values().map(|e| {
+                                (
+                                    e.path.as_str(),
+                                    e.sha256,
+                                    e.authenticode_sha256,
+                                    e.size,
+                                    e.fixed_volume,
+                                    e.user_writable,
+                                )
+                            }),
+                        )
+                        .unwrap();
+                        let diff = palisade_proto::comms::inventory::diff_merkle_summaries(
+                            summary,
+                            &server_summary,
+                        );
+                        let in_sync = diff.differing_directories.is_empty()
+                            && diff.missing_on_agent.is_empty();
+                        ReconcileReply {
+                            generation: g,
+                            in_sync,
+                            resync_required: false,
+                            differing_directories: BoundedVec::new(
+                                diff.differing_directories
+                                    .into_iter()
+                                    .map(|d| Text::new(d).unwrap())
+                                    .collect(),
+                            )
+                            .unwrap(),
+                            missing_on_agent: BoundedVec::new(
+                                diff.missing_on_agent
+                                    .into_iter()
+                                    .map(|d| Text::new(d).unwrap())
+                                    .collect(),
+                            )
+                            .unwrap(),
+                            server_paths: BoundedVec::default(),
+                        }
+                    }
+                    other => ReconcileReply {
+                        generation: other.map_or(0, |(g, _)| g),
+                        in_sync: false,
+                        resync_required: true,
+                        differing_directories: BoundedVec::default(),
+                        missing_on_agent: BoundedVec::default(),
+                        server_paths: BoundedVec::default(),
                     },
                 };
                 Box::pin(async move { Ok(reply) })
@@ -1713,9 +1872,11 @@ mod tests {
         // delta, which the strict server accepts without resync.
         let delta_source = Arc::new(FakeSource::with_items(after_boot.clone()));
         let delta_transport = StrictServerTransport::new();
-        let mut delta_sync = InventorySync::new(delta_source)
-            .with_clone_mode(CloneInventoryMode::DeltaOnly)
-            .with_template(baseline.clone());
+        let mut delta_sync =
+            InventorySync::new(Arc::clone(&delta_source) as Arc<dyn InventorySource>)
+                .with_clone_mode(CloneInventoryMode::DeltaOnly)
+                .with_full_sync_days(1)
+                .with_template(baseline.clone());
         let delta_out = delta_sync
             .sync(&delta_transport, ts(), false)
             .await
@@ -1735,6 +1896,56 @@ mod tests {
             assert_eq!(
                 delta_calls[1].entries.as_slice()[0].path.as_str(),
                 r"C:\App\added.exe"
+            );
+        }
+
+        // Periodic Merkle reconciliation in DeltaOnly mode must stay in sync
+        // and NEVER upload unchanged template files.
+        let later = Timestamp::from_unix_micros(ts().unix_micros() + 2 * 86_400_000_000).unwrap();
+        let merkle_out = delta_sync
+            .sync(&delta_transport, later, false)
+            .await
+            .unwrap();
+        assert!(merkle_out.complete);
+        assert_eq!(delta_transport.reconcile_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(merkle_out.batches_sent, 0);
+        assert_eq!(merkle_out.entries_sent, 0);
+
+        // Agent restart in DeltaOnly mode (fresh InventorySync, no template
+        // handoff): commits an empty snapshot generation instead of uploading
+        // pre-existing files, then uploads ONLY post-restart changes.
+        let restart_transport = StrictServerTransport::new();
+        let mut restarted =
+            InventorySync::new(Arc::clone(&delta_source) as Arc<dyn InventorySource>)
+                .with_initial_generation(2)
+                .with_clone_mode(CloneInventoryMode::DeltaOnly);
+        let first_after_restart = restarted
+            .sync(&restart_transport, ts(), false)
+            .await
+            .unwrap();
+        assert!(first_after_restart.complete);
+        assert_eq!(first_after_restart.batches_sent, 1);
+        assert_eq!(first_after_restart.entries_sent, 0);
+        *delta_source.items.lock().unwrap() = vec![
+            item(r"C:\Windows\System32\base.exe", 1),
+            item(r"C:\App\added.exe", 2),
+            item(r"C:\App\after-restart.exe", 3),
+        ];
+        let post_restart_delta = restarted
+            .sync(&restart_transport, ts(), false)
+            .await
+            .unwrap();
+        assert!(post_restart_delta.complete);
+        assert_eq!(post_restart_delta.batches_sent, 1);
+        assert_eq!(post_restart_delta.entries_sent, 1);
+        {
+            let calls = restart_transport.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(calls[0].entries.as_slice().is_empty());
+            assert_eq!(calls[1].kind, BatchKind::Delta);
+            assert_eq!(
+                calls[1].entries.as_slice()[0].path.as_str(),
+                r"C:\App\after-restart.exe"
             );
         }
 
