@@ -480,11 +480,7 @@ enum AgentGroupsCommand {
 #[derive(Debug, Subcommand)]
 enum AgentImageCommand {
     /// Seal a stopped agent installation before golden-image capture or Sysprep (`palisade-agent --seal-image`, #68).
-    Prepare {
-        /// Agent install-time configuration file.
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
+    Prepare,
 }
 
 #[derive(Debug, clap::Args)]
@@ -833,13 +829,9 @@ fn run_agent(command: AgentCommand) -> ExitCode {
             Request::GroupsRefresh { auth_code }
         }),
         AgentCommand::Image {
-            command: AgentImageCommand::Prepare { config },
+            command: AgentImageCommand::Prepare,
         } => {
-            let mut argv = vec![OsString::from("--seal-image")];
-            if let Some(cfg) = config {
-                argv.push(OsString::from("--config"));
-                argv.push(cfg.into_os_string());
-            }
+            let argv = vec![OsString::from("--seal-image")];
             spawn_agent(&argv).unwrap_or_else(|error| {
                 eprintln!("Cannot run the installed agent: {error}");
                 ExitCode::FAILURE

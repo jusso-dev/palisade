@@ -345,6 +345,8 @@ pub struct InventorySync {
     /// The pre-scan inventory inherited on a clone's first boot.
     template: Option<(TemplateInventory, BTreeMap<String, SyncedEntry>)>,
     template_marker: Option<std::path::PathBuf>,
+    /// How a clone handles its inherited inventory baseline (#68).
+    clone_mode: crate::config::CloneInventoryMode,
     /// Days between periodic Merkle-style full reconciliations (#60).
     full_sync_days: u32,
     /// Timestamp of the last completed snapshot or Merkle reconciliation (#60).
@@ -370,10 +372,19 @@ impl InventorySync {
             synced: BTreeMap::new(),
             template: None,
             template_marker: None,
+            clone_mode: crate::config::CloneInventoryMode::InheritTemplate,
             full_sync_days: DEFAULT_FULL_SYNC_DAYS,
             last_full_sync: None,
             pending_pull: None,
         }
+    }
+
+    /// Configures how a cloned golden-image host handles its inherited
+    /// inventory baseline (#68).
+    #[must_use]
+    pub const fn with_clone_mode(mut self, mode: crate::config::CloneInventoryMode) -> Self {
+        self.clone_mode = mode;
+        self
     }
 
     pub(super) fn with_captured_template(
@@ -544,17 +555,34 @@ impl InventorySync {
         }
 
         if let Some((offer, _)) = self.template.as_ref() {
-            let accepted = transport.seed_template(offer).await?;
-            if let Some((_, baseline)) = self.template.take() {
-                if accepted {
-                    self.synced = baseline;
-                    self.snapshot_complete = true;
-                    self.next_seq = 2;
-                    self.last_full_sync = Some(now);
-                    outcome.complete = true;
-                } else {
-                    // The server may have committed a seed whose reply was lost.
-                    // A full snapshot must then use a distinct generation.
+            match self.clone_mode {
+                crate::config::CloneInventoryMode::InheritTemplate => {
+                    let accepted = transport.seed_template(offer).await?;
+                    if let Some((_, baseline)) = self.template.take() {
+                        if accepted {
+                            self.synced = baseline;
+                            self.snapshot_complete = true;
+                            self.next_seq = 2;
+                            self.last_full_sync = Some(now);
+                            outcome.complete = true;
+                        } else {
+                            // The server may have committed a seed whose reply was lost.
+                            // A full snapshot must then use a distinct generation.
+                            self.reset_for_resync(self.generation);
+                        }
+                    }
+                }
+                crate::config::CloneInventoryMode::DeltaOnly => {
+                    if let Some((_, baseline)) = self.template.take() {
+                        self.synced = baseline;
+                        self.snapshot_complete = true;
+                        self.next_seq = 2;
+                        self.last_full_sync = Some(now);
+                        outcome.complete = true;
+                    }
+                }
+                crate::config::CloneInventoryMode::FullRescan => {
+                    self.template = None;
                     self.reset_for_resync(self.generation);
                 }
             }
@@ -1575,5 +1603,91 @@ mod tests {
         let last = calls.last().unwrap();
         assert_eq!(last.generation, 2);
         assert_eq!(last.kind, BatchKind::Snapshot { final_batch: true });
+    }
+
+    #[tokio::test]
+    async fn clone_inventory_modes_control_template_seeding_delta_only_and_full_rescan() {
+        use crate::config::CloneInventoryMode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSeedTransport {
+            inner: FakeTransport,
+            seed_calls: AtomicUsize,
+        }
+        impl CountingSeedTransport {
+            fn new() -> Self {
+                Self {
+                    inner: FakeTransport::new(),
+                    seed_calls: AtomicUsize::new(0),
+                }
+            }
+        }
+        impl InventoryTransport for CountingSeedTransport {
+            fn seed_template<'a>(
+                &'a self,
+                _offer: &'a TemplateInventory,
+            ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+                self.seed_calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok(true) })
+            }
+            fn post_batch<'a>(
+                &'a self,
+                batch: &'a InventoryBatch,
+            ) -> Pin<Box<dyn Future<Output = Result<InventoryReply, String>> + Send + 'a>>
+            {
+                self.inner.post_batch(batch)
+            }
+        }
+
+        let baseline = InventoryListing {
+            identified: vec![item(r"C:\Windows\System32\base.exe", 1)],
+            present_unidentified: Vec::new(),
+            suppressed_os_vendor_count: 0,
+        };
+        let after_boot = vec![
+            item(r"C:\Windows\System32\base.exe", 1),
+            item(r"C:\App\added.exe", 2),
+        ];
+
+        // DeltaOnly: adopts template baseline locally without calling seed_template
+        // or uploading a full snapshot, then uploads ONLY the post-boot addition.
+        let delta_source = Arc::new(FakeSource::with_items(after_boot.clone()));
+        let delta_transport = CountingSeedTransport::new();
+        let mut delta_sync = InventorySync::new(delta_source)
+            .with_clone_mode(CloneInventoryMode::DeltaOnly)
+            .with_template(baseline.clone());
+        let delta_out = delta_sync
+            .sync(&delta_transport, ts(), false)
+            .await
+            .unwrap();
+        assert!(delta_out.complete);
+        assert_eq!(delta_transport.seed_calls.load(Ordering::Relaxed), 0);
+        {
+            let delta_calls = delta_transport.inner.calls.lock().unwrap();
+            assert_eq!(delta_calls.len(), 1);
+            assert_eq!(delta_calls[0].kind, BatchKind::Delta);
+            assert_eq!(delta_calls[0].entries.as_slice().len(), 1);
+            assert_eq!(
+                delta_calls[0].entries.as_slice()[0].path.as_str(),
+                r"C:\App\added.exe"
+            );
+        }
+
+        // FullRescan: ignores template seeding and uploads a complete snapshot.
+        let full_source = Arc::new(FakeSource::with_items(after_boot));
+        let full_transport = CountingSeedTransport::new();
+        let mut full_sync = InventorySync::new(full_source)
+            .with_clone_mode(CloneInventoryMode::FullRescan)
+            .with_template(baseline);
+        let full_out = full_sync.sync(&full_transport, ts(), false).await.unwrap();
+        assert!(full_out.complete);
+        assert_eq!(full_transport.seed_calls.load(Ordering::Relaxed), 0);
+        let full_calls = full_transport.inner.calls.lock().unwrap();
+        assert_eq!(full_calls.len(), 1);
+        assert_eq!(
+            full_calls[0].kind,
+            BatchKind::Snapshot { final_batch: true }
+        );
+        assert_eq!(full_calls[0].entries.as_slice().len(), 2);
     }
 }

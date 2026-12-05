@@ -16,7 +16,7 @@
 //! operation and stay `Healthy`.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -256,7 +256,8 @@ pub struct ResourceGovernor {
     exclusions: Arc<Mutex<Exclusions>>,
     protected: Protected,
     cache: Option<Arc<PolicyCache>>,
-    on_shrink_caches: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_shrink_caches: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    memory_over_soft: AtomicBool,
     shrink_triggers: AtomicU64,
     last_sample: Mutex<Option<Sample>>,
     policy_state: Mutex<PolicyState>,
@@ -318,7 +319,8 @@ impl ResourceGovernor {
             exclusions: Arc::new(Mutex::new(Exclusions::default())),
             protected: Protected::current(&[]),
             cache: None,
-            on_shrink_caches: None,
+            on_shrink_caches: Mutex::new(Vec::new()),
+            memory_over_soft: AtomicBool::new(false),
             shrink_triggers: AtomicU64::new(0),
             last_sample: Mutex::new(None),
             policy_state: Mutex::new(PolicyState {
@@ -596,12 +598,21 @@ impl ResourceGovernor {
         }
     }
 
-    /// Attaches a cache-shrink callback invoked when memory exceeds the soft
-    /// budget (`Decision::shrink_caches`, #65).
+    /// Attaches a cache-shrink callback invoked whenever resident memory
+    /// exceeds `memory_soft_mb` (#65).
     #[must_use]
-    pub fn with_cache_shrinker(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
-        self.on_shrink_caches = Some(hook);
+    pub fn with_cache_shrinker(self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.attach_cache_shrinker(hook);
         self
+    }
+
+    /// Registers an additional cache-shrink callback after construction,
+    /// before the first sample runs (#65).
+    pub fn attach_cache_shrinker(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.on_shrink_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(hook);
     }
 
     /// Current per-subsystem resource metrics snapshot (#65).
@@ -618,13 +629,7 @@ impl ResourceGovernor {
             shrink_triggers: self.shrink_triggers.load(Ordering::Relaxed),
             io_bytes_per_sec: self.io_bytes_per_sec.load(Ordering::Relaxed),
             paused: matches!(decision, Decision::Pause(_)),
-            shrink_caches: matches!(
-                decision,
-                Decision::Run {
-                    shrink_caches: true,
-                    ..
-                } | Decision::Pause(PauseReason::MemoryHard)
-            ),
+            shrink_caches: self.memory_over_soft.load(Ordering::Relaxed),
         }
     }
 
@@ -637,31 +642,38 @@ impl ResourceGovernor {
             .last_sample
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(s);
-        let (d, signals) = self
-            .governor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .observe(&s, self.clock.monotonic());
+        let (d, signals, over_soft_memory) = {
+            let mut g = self.governor.lock().unwrap_or_else(PoisonError::into_inner);
+            let (d, signals) = g.observe(&s, self.clock.monotonic());
+            let over_soft = signals
+                .memory_mb
+                .is_some_and(|m| m > g.budgets().memory_soft_mb);
+            (d, signals, over_soft)
+        };
         let prev = self.decision.get();
         if prev != d {
             tracing::info!(decision = ?d, ?signals, "background work schedule changed");
         }
         self.decision.set(d);
-        if matches!(
-            d,
-            Decision::Run {
-                shrink_caches: true,
-                ..
-            } | Decision::Pause(PauseReason::MemoryHard)
-        ) {
-            self.shrink_triggers.fetch_add(1, Ordering::Relaxed);
-            if let Some(shrink) = &self.on_shrink_caches {
+        self.memory_over_soft
+            .store(over_soft_memory, Ordering::Relaxed);
+        if over_soft_memory {
+            let hooks = self
+                .on_shrink_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if !hooks.is_empty() {
+                self.shrink_triggers.fetch_add(1, Ordering::Relaxed);
                 tracing::info!(
                     event = "perf.shrink_caches",
                     memory_bytes = ?s.memory_bytes,
+                    hooks = hooks.len(),
                     "memory above soft budget; shrinking caches"
                 );
-                shrink();
+                for shrink in hooks {
+                    shrink();
+                }
             }
         }
         let etw_health = self.etw_probe.snapshot().map_or(Health::Healthy, |snap| {
@@ -1355,5 +1367,80 @@ mod tests {
         assert_eq!(summary.shrink_triggers, 1);
         assert!(summary.shrink_caches);
         assert_eq!(summary.memory_bytes, Some(200 * 1024 * 1024));
+    }
+
+    #[test]
+    fn memory_pressure_shrinks_caches_even_when_scans_are_paused_and_only_counts_with_callback() {
+        struct PausedMemProbe {
+            memory_bytes: u64,
+            free_disk_bytes: u64,
+            user_active: bool,
+        }
+        impl Probe for PausedMemProbe {
+            fn sample(&self) -> Sample {
+                Sample {
+                    memory_bytes: Some(self.memory_bytes),
+                    free_disk_bytes: Some(self.free_disk_bytes),
+                    interactive_idle: self.user_active.then_some(Duration::from_secs(1)),
+                    ..Sample::default()
+                }
+            }
+        }
+        // Without a registered shrink callback, memory above soft budget flags
+        // `shrink_caches` but does not increment `shrink_triggers`.
+        let no_cb = ResourceGovernor::new(
+            ws(),
+            Arc::new(PausedMemProbe {
+                memory_bytes: 200 * 1024 * 1024,
+                free_disk_bytes: 8 * 1024 * 1024 * 1024,
+                user_active: false,
+            }),
+            Arc::new(crate::platform::SystemClock),
+        );
+        no_cb.sample();
+        let no_cb_summary = no_cb.metrics_summary();
+        assert!(no_cb_summary.shrink_caches);
+        assert_eq!(no_cb_summary.shrink_triggers, 0);
+
+        // UserActive pause still invokes cache shrinking when memory > soft.
+        let shrunk_user = Arc::new(AtomicU64::new(0));
+        let shrunk_user_ref = Arc::clone(&shrunk_user);
+        let g_user = ResourceGovernor::new(
+            ws(),
+            Arc::new(PausedMemProbe {
+                memory_bytes: 200 * 1024 * 1024,
+                free_disk_bytes: 8 * 1024 * 1024 * 1024,
+                user_active: true,
+            }),
+            Arc::new(crate::platform::SystemClock),
+        )
+        .with_cache_shrinker(Arc::new(move || {
+            shrunk_user_ref.fetch_add(1, Ordering::Relaxed);
+        }));
+        assert_eq!(g_user.sample(), Decision::Pause(PauseReason::UserActive));
+        assert_eq!(shrunk_user.load(Ordering::Relaxed), 1);
+        let user_summary = g_user.metrics_summary();
+        assert!(user_summary.paused);
+        assert!(user_summary.shrink_caches);
+        assert_eq!(user_summary.shrink_triggers, 1);
+
+        // LowDisk pause also invokes cache shrinking when memory > soft.
+        let shrunk_disk = Arc::new(AtomicU64::new(0));
+        let shrunk_disk_ref = Arc::clone(&shrunk_disk);
+        let g_disk = ResourceGovernor::new(
+            ws(),
+            Arc::new(PausedMemProbe {
+                memory_bytes: 200 * 1024 * 1024,
+                free_disk_bytes: 64 * 1024 * 1024,
+                user_active: false,
+            }),
+            Arc::new(crate::platform::SystemClock),
+        )
+        .with_cache_shrinker(Arc::new(move || {
+            shrunk_disk_ref.fetch_add(1, Ordering::Relaxed);
+        }));
+        assert_eq!(g_disk.sample(), Decision::Pause(PauseReason::LowDisk));
+        assert_eq!(shrunk_disk.load(Ordering::Relaxed), 1);
+        assert_eq!(g_disk.metrics_summary().shrink_triggers, 1);
     }
 }

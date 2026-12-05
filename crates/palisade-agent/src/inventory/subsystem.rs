@@ -184,6 +184,7 @@ pub struct InventorySubsystem {
     pending_consistency: Arc<Mutex<Option<ConsistencyOptions>>>,
     pending_volume_events: Arc<Mutex<Vec<VolumeChange>>>,
     policy_cache: Option<Arc<crate::policy_cache::PolicyCache>>,
+    clone_mode: crate::config::CloneInventoryMode,
 }
 
 /// The resource budget a scan follows (#65, #446).
@@ -222,6 +223,7 @@ impl InventorySubsystem {
             pending_consistency: Arc::new(Mutex::new(None)),
             pending_volume_events: Arc::new(Mutex::new(Vec::new())),
             policy_cache: None,
+            clone_mode: crate::config::CloneInventoryMode::InheritTemplate,
         }
     }
 
@@ -309,6 +311,70 @@ impl InventorySubsystem {
     pub const fn with_scan_cluster_shared_volumes(mut self, enabled: bool) -> Self {
         self.scope.scan_cluster_shared_volumes = enabled;
         self
+    }
+
+    /// Configures how a cloned golden-image host treats its inherited
+    /// inventory database on boot (#68).
+    #[must_use]
+    pub const fn with_clone_mode(mut self, mode: crate::config::CloneInventoryMode) -> Self {
+        self.clone_mode = mode;
+        self
+    }
+
+    /// Discards all inherited inventory entries, journal cursors, and scan
+    /// checkpoints so the next worker pass performs a fresh baseline scan (#68).
+    pub fn discard_inherited_inventory(&self) -> usize {
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut keys = Vec::new();
+        let mut volumes = std::collections::BTreeSet::new();
+        let mut after = None;
+        while let Ok(page) = store.entries_after(after.as_ref(), 1024) {
+            if page.is_empty() {
+                break;
+            }
+            for entry in &page {
+                volumes.insert(entry.key.volume_serial);
+                keys.push(entry.key);
+            }
+            after = page.last().map(|e| e.key);
+        }
+        let mut removed = 0;
+        for key in &keys {
+            if store.remove(key).is_ok() {
+                removed += 1;
+            }
+        }
+        for serial in volumes {
+            let _ = store.clear_cursor(serial);
+            let _ = store.set_checkpoint(serial, None);
+        }
+        self.baseline_complete.store(false, Ordering::Release);
+        removed
+    }
+
+    /// Applies [`Self::with_clone_mode`] during clone boot startup (#68).
+    ///
+    /// Under [`crate::config::CloneInventoryMode::FullRescan`], discards the
+    /// inherited template inventory and clears `pending_marker` so the worker
+    /// runs a fresh full baseline scan instead of inheriting template entries.
+    pub fn apply_clone_mode(&self, pending_marker: Option<&std::path::Path>) -> usize {
+        if self.clone_mode != crate::config::CloneInventoryMode::FullRescan {
+            return 0;
+        }
+        let Some(marker) = pending_marker else {
+            return 0;
+        };
+        let discarded = self.discard_inherited_inventory();
+        if let Err(err) = std::fs::remove_file(marker)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%err, "cannot clear clone inventory marker after full_rescan discard");
+        }
+        tracing::info!(
+            discarded,
+            "clone_mode=full_rescan discarded inherited inventory for fresh baseline scan"
+        );
+        discarded
     }
 
     /// Reads policy-delivered inventory settings (such as
@@ -1546,5 +1612,54 @@ mod tests {
         assert!(calls.load(Ordering::SeqCst) > before);
         ctrl.stop();
         task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn full_rescan_clone_mode_discards_inherited_inventory_and_clears_marker() {
+        use crate::config::CloneInventoryMode;
+        use crate::inventory::entry::{Discovery, EntryKey, InvEntry};
+        use crate::inventory::store::JournalCursor;
+
+        let sub = InventorySubsystem::new(InventoryScope::default(), Arc::new(NoVolumes))
+            .with_clone_mode(CloneInventoryMode::FullRescan);
+        let entry_key = EntryKey {
+            volume_serial: 7,
+            file_id: [1; 16],
+        };
+        {
+            let mut store = sub.store.lock().unwrap();
+            store
+                .put(InvEntry::new(
+                    entry_key,
+                    r"C:\old.exe".into(),
+                    UtcTime(1),
+                    Discovery::InitialScan,
+                ))
+                .unwrap();
+            store
+                .set_cursor(
+                    7,
+                    JournalCursor {
+                        journal_id: 1,
+                        next_usn: 42,
+                    },
+                )
+                .unwrap();
+        }
+        sub.baseline_complete.store(true, Ordering::Release);
+
+        let dir =
+            std::env::temp_dir().join(format!("palisade-clone-rescan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("image.inventory-pending");
+        std::fs::write(&marker, "pending").unwrap();
+
+        let discarded = sub.apply_clone_mode(Some(&marker));
+        assert_eq!(discarded, 1);
+        assert_eq!(sub.len(), 0);
+        assert!(!sub.baseline_complete.load(Ordering::Acquire));
+        assert!(sub.store.lock().unwrap().cursor(7).unwrap().is_none());
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

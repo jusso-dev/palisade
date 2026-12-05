@@ -646,6 +646,11 @@ impl PolicyCache {
         self.active.load_full()
     }
 
+    /// Evicts cached evaluation decisions from the active policy engine (#65).
+    pub fn shrink_caches(&self) {
+        self.current().engine().purge_cache();
+    }
+
     /// Drains any pending rule-hit reports captured on policy changes (#40, #63).
     pub fn take_pending_hit_reports(&self) -> Vec<HitReport> {
         self.lock().pending_hits.drain(..).collect()

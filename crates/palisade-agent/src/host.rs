@@ -619,13 +619,16 @@ fn with_events(
     // (#68) picks the defaults; the policy cache overrides them and supplies
     // validated performance exclusions.
     let profile = crate::profile::Profile::current();
+    let shrink_policy = Arc::clone(&cache);
     let resources = Arc::new(
         crate::perf::governor::ResourceGovernor::for_platform(profile.device_class())
-            .with_policy_cache(Arc::clone(&cache)),
+            .with_policy_cache(Arc::clone(&cache))
+            .with_cache_shrinker(Arc::new(move || shrink_policy.shrink_caches())),
     );
     let inventory = Arc::new(
         inventory
             .with_scan_cluster_shared_volumes(loaded.config.inventory.scan_cluster_shared_volumes)
+            .with_clone_mode(loaded.config.inventory.clone_mode)
             .with_policy_cache(Arc::clone(&cache))
             .with_live_budgets(
                 resources.decision(),
@@ -633,6 +636,11 @@ fn with_events(
                 resources.exclusions(),
             ),
     );
+    #[cfg(windows)]
+    if let Some(dir) = &data_dir {
+        let binding = crate::image::DeviceBinding::installed(dir);
+        inventory.apply_clone_mode(binding.pending_template_inventory().as_deref());
+    }
     // The device's mode over time (#69, #447), from the running policy.
     let mode_controller = Arc::new(
         crate::mode::ModeController::new(Arc::new(SystemClock), Arc::new(events.mode_sink()))
@@ -663,16 +671,18 @@ fn with_events(
     selftest_probe.spool_dir = spool_dir;
     #[cfg(windows)]
     let monitor = monitor_os.then(|| {
-        let monitor = Arc::new(
-            crate::telemetry::evaluating_monitor(
-                events.intake(),
-                Arc::clone(&cache),
-                Arc::clone(&mode_controller),
-                events.engine_decision_feed(),
-                Arc::clone(&inventory),
-            )
-            .with_exclusions(resources.exclusions()),
+        let (monitor, evaluator) = crate::telemetry::evaluating_monitor(
+            events.intake(),
+            Arc::clone(&cache),
+            Arc::clone(&mode_controller),
+            events.engine_decision_feed(),
+            Arc::clone(&inventory),
+            resources.exclusions(),
         );
+        let monitor = Arc::new(monitor);
+        resources.attach_cache_shrinker(Arc::new(move || {
+            evaluator.shrink_caches();
+        }));
         events.attach_process_tree(monitor.shared_tree());
         let live = Arc::clone(&monitor);
         selftest_probe.etw_hook = Some(Arc::new(move || live.etw_liveness()));
@@ -747,6 +757,7 @@ fn with_events(
                 .with_diagnostics_config(loaded.clone())
                 .with_mode(mode_controller)
                 .with_files(Arc::clone(&files) as Arc<dyn crate::comms::repo::FileAccess>)
+                .with_clone_mode(loaded.config.inventory.clone_mode)
                 .with_inventory(files)
                 .with_cache_protection(
                     loaded.config.tamper.config_read_level == 2,

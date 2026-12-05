@@ -357,6 +357,22 @@ impl IdentityCache {
         self.entries.clear();
         self.order.clear();
     }
+
+    /// Evicts the oldest half of cached entries (at least one when non-empty)
+    /// to relieve memory pressure (#65).
+    pub fn shrink(&mut self) -> usize {
+        let to_drop = self.entries.len().div_ceil(2);
+        let mut dropped = 0;
+        while dropped < to_drop {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.remove(&oldest).is_some() {
+                dropped += 1;
+            }
+        }
+        dropped
+    }
 }
 
 /// Maps the policy engine's demanded [`FactSet`] classes to the corresponding
@@ -798,6 +814,33 @@ impl ExecutionEvaluator {
     ) -> Self {
         self.decision_feed = Some(feed);
         self
+    }
+
+    /// Evicts entries from the in-memory file-identity cache under memory
+    /// pressure (#65).
+    pub fn shrink_caches(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shrink()
+    }
+
+    /// Resolves the lowercase SHA-256 hex digest for `path` (using cached
+    /// identity when available, otherwise Tier-1 hashing) for `sha256:`
+    /// monitoring exclusions (#65).
+    pub(crate) fn file_sha256(&self, path: &str) -> Option<String> {
+        let admin_sids = AdminSids::default();
+        let version = self.identifier.file_version(path);
+        let id = self.identifier.identify_version(
+            path,
+            Tiers::only(Tier::Hash),
+            &admin_sids,
+            version.as_ref(),
+        )?;
+        from_identity(&id, &self.volumes)
+            .facts
+            .get(PolicyField::HashSha256)
+            .map(ToOwned::to_owned)
     }
 
     fn variables_for_user(&self, user_sid: Option<&str>) -> PathVariables {
@@ -2003,13 +2046,41 @@ fn build_decision_event(
 pub struct EvaluatingSink {
     evaluator: Arc<ExecutionEvaluator>,
     intake: Intake,
+    exclusions: Option<Arc<Mutex<crate::perf::exclusions::Exclusions>>>,
+    monitoring_excluded: Arc<AtomicU64>,
 }
 
 impl EvaluatingSink {
     /// Creates an evaluating sink backed by `evaluator` and `intake`.
     #[must_use]
-    pub const fn new(evaluator: Arc<ExecutionEvaluator>, intake: Intake) -> Self {
-        Self { evaluator, intake }
+    pub fn new(evaluator: Arc<ExecutionEvaluator>, intake: Intake) -> Self {
+        Self {
+            evaluator,
+            intake,
+            exclusions: None,
+            monitoring_excluded: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Attaches live validated performance exclusions (#65).
+    ///
+    /// Monitoring exclusions only suppress raw `process.created` telemetry
+    /// emission after policy evaluation and evaluator process-tree tracking
+    /// have already run; they never bypass execution evaluation.
+    #[must_use]
+    pub fn with_exclusions(
+        mut self,
+        exclusions: Arc<Mutex<crate::perf::exclusions::Exclusions>>,
+    ) -> Self {
+        self.exclusions = Some(exclusions);
+        self
+    }
+
+    /// Number of raw `process.created` telemetry events suppressed by
+    /// monitoring exclusions (#65).
+    #[must_use]
+    pub fn monitoring_excluded(&self) -> u64 {
+        self.monitoring_excluded.load(Ordering::Relaxed)
     }
 
     /// The underlying evaluator.
@@ -2017,13 +2088,45 @@ impl EvaluatingSink {
     pub fn evaluator(&self) -> &Arc<ExecutionEvaluator> {
         &self.evaluator
     }
+
+    fn is_monitoring_excluded(&self, process: &super::tree::ProcInfo, events: &[Event]) -> bool {
+        let Some(exclusions) = &self.exclusions else {
+            return false;
+        };
+        let check_path = process
+            .image_path_normalised
+            .as_deref()
+            .unwrap_or(&process.image_path);
+        let now_secs = process.key.created.0.div_euclid(1_000_000);
+        let mut sha256 = events
+            .iter()
+            .find_map(|ev| ev.file.as_ref()?.hashes.sha256.map(|h| h.to_string()));
+        let needs_hash = sha256.is_none()
+            && exclusions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .has_sha256_monitoring_exclusion(now_secs);
+        if needs_hash {
+            sha256 = self.evaluator.file_sha256(check_path);
+        }
+        let skipped = exclusions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .skip_monitoring(check_path, sha256.as_deref(), now_secs);
+        if skipped {
+            self.monitoring_excluded.fetch_add(1, Ordering::Relaxed);
+        }
+        skipped
+    }
 }
 
 impl TelemetrySink for EvaluatingSink {
     fn offer(&self, event: TelemetryEvent) -> bool {
         let output = self.evaluator.evaluate_event(&event);
         let mut all_ok = output.learning != Some(Observed::Dropped);
-        if let TelemetryEvent::ProcessStart { process, ancestry } = &event {
+        if let TelemetryEvent::ProcessStart { process, ancestry } = &event
+            && !self.is_monitoring_excluded(process, &output.events)
+        {
             if let Some(mut created) = Intake::process_created(process, ancestry) {
                 let mut description = created.description.as_str().to_owned();
                 for observation in &output.events {
@@ -2182,5 +2285,184 @@ mod tests {
         assert!(cache.get(&k2).is_some());
         assert!(cache.get(&k3).is_some());
         assert_eq!(cache.misses(), 1);
+
+        // Shrinking evicts the oldest half of entries while keeping the newest.
+        assert_eq!(cache.shrink(), 1);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k3).is_some());
+    }
+
+    #[test]
+    fn monitoring_exclusions_suppress_raw_telemetry_without_bypassing_evaluation_or_sha256() {
+        use crate::perf::exclusions::{Exclusion, ExclusionKind, Exclusions, Protected};
+        use crate::pipeline::intake::channel;
+        use crate::policy_cache::BoundedSink;
+        use crate::telemetry::tree::ProcInfo;
+        use palisade_core::platform::MonotonicTime;
+        use palisade_policy::engine::EngineConfig;
+        use palisade_proto::events::EventType;
+        use std::time::Duration;
+
+        #[derive(Debug)]
+        struct FixedClock(i64);
+        impl Clock for FixedClock {
+            fn now_utc(&self) -> UtcTime {
+                UtcTime(self.0)
+            }
+            fn monotonic(&self) -> MonotonicTime {
+                MonotonicTime(0)
+            }
+        }
+
+        #[derive(Debug)]
+        struct MapIdentifier(BTreeMap<String, Vec<u8>>);
+        impl FileIdentifier for MapIdentifier {
+            fn identify(
+                &self,
+                path: &str,
+                tiers: Tiers,
+                _admin_sids: &AdminSids,
+            ) -> Option<FileIdentity> {
+                let bytes = self.0.get(path)?;
+                let ctx = IdentityContext::untrusted(0);
+                Some(identify_bytes(bytes, Some(path), tiers, &ctx))
+            }
+        }
+
+        let worker_path = r"C:\Program Files\Build\worker.exe";
+        let hash_path = r"C:\Program Files\Build\hash-match.exe";
+        let child_path = r"C:\Program Files\Build\tool.exe";
+        let worker_bytes = b"MZworker-binary".to_vec();
+        let hash_bytes = b"MZhash-excluded-binary".to_vec();
+        let child_bytes = b"MZchild-binary".to_vec();
+        let hash_hex = palisade_proto::comms::repo::content_sha256(&hash_bytes).to_string();
+
+        let mut files = BTreeMap::new();
+        files.insert(worker_path.to_owned(), worker_bytes);
+        files.insert(hash_path.to_owned(), hash_bytes);
+        files.insert(child_path.to_owned(), child_bytes);
+
+        let policy_cache = Arc::new(PolicyCache::unenrolled(
+            EngineConfig::default(),
+            Arc::new(BoundedSink::default()),
+        ));
+        policy_cache.load_startup(Timestamp::from_unix_micros(100_000_000).unwrap());
+        let clock: Arc<dyn Clock + Send + Sync> = Arc::new(FixedClock(100_000_000));
+        let evaluator = Arc::new(ExecutionEvaluator::new(
+            policy_cache,
+            Arc::new(MapIdentifier(files)),
+            clock,
+            VolumeMap::new(),
+            PathVariables::default(),
+        ));
+        let (intake, outlet) = channel(64, 64);
+        let (ex_set, refused) = Exclusions::build(
+            vec![
+                Exclusion {
+                    kind: ExclusionKind::Monitoring,
+                    pattern: worker_path.to_owned(),
+                    owner: "admin".to_owned(),
+                    reason: "build worker".to_owned(),
+                    created_at: 0,
+                    expires_at: 86_400,
+                },
+                Exclusion {
+                    kind: ExclusionKind::Monitoring,
+                    pattern: format!("sha256:{hash_hex}"),
+                    owner: "admin".to_owned(),
+                    reason: "hashed worker".to_owned(),
+                    created_at: 0,
+                    expires_at: 86_400,
+                },
+            ],
+            &Protected::standard("C:"),
+            0,
+        );
+        assert!(refused.is_empty(), "{refused:?}");
+        let sink = EvaluatingSink::new(Arc::clone(&evaluator), intake)
+            .with_exclusions(Arc::new(Mutex::new(ex_set)));
+
+        let mk_proc = |pid: u32, parent_pid: u32, created: i64, path: &str| {
+            let mut info = ProcInfo::new(
+                ProcessKey {
+                    pid,
+                    created: UtcTime(created),
+                },
+                parent_pid,
+                path.to_owned(),
+            );
+            info.image_path_normalised = Some(path.to_owned());
+            Box::new(info)
+        };
+
+        // 1. Path-excluded process (even with empty ancestry / full-tree path):
+        // raw `process.created` is suppressed, but execution evaluation STILL runs
+        // and emits `ExecDecision`, and the evaluator tracks this parent process.
+        let worker_key = ProcessKey {
+            pid: 10,
+            created: UtcTime(100_000_000),
+        };
+        assert!(sink.offer(TelemetryEvent::ProcessStart {
+            process: mk_proc(10, 4, 100_000_000, worker_path),
+            ancestry: Vec::new(),
+        }));
+        assert_eq!(sink.monitoring_excluded(), 1);
+        let mut drained = Vec::new();
+        while let Some(ev) = outlet.recv(Duration::ZERO) {
+            drained.push(ev.event_type);
+        }
+        assert!(
+            !drained.contains(&EventType::ProcessCreated),
+            "path-excluded process must suppress raw process.created: {drained:?}"
+        );
+        assert!(
+            drained.contains(&EventType::ExecDecision),
+            "path-excluded process must still be evaluated: {drained:?}"
+        );
+
+        // 2. SHA-256-excluded process: matched by executable hash, suppressing
+        // raw `process.created` while still emitting `ExecDecision`.
+        assert!(sink.offer(TelemetryEvent::ProcessStart {
+            process: mk_proc(11, 4, 100_000_000, hash_path),
+            ancestry: Vec::new(),
+        }));
+        assert_eq!(sink.monitoring_excluded(), 2);
+        let mut hash_drained = Vec::new();
+        while let Some(ev) = outlet.recv(Duration::ZERO) {
+            hash_drained.push(ev.event_type);
+        }
+        assert!(!hash_drained.contains(&EventType::ProcessCreated));
+        assert!(hash_drained.contains(&EventType::ExecDecision));
+
+        // 3. Child of excluded parent: emits both `process.created` and
+        // `ExecDecision`, and evaluator still resolves its parent!
+        assert!(sink.offer(TelemetryEvent::ProcessStart {
+            process: mk_proc(20, 10, 100_000_100, child_path),
+            ancestry: vec![worker_key],
+        }));
+        assert_eq!(sink.monitoring_excluded(), 2);
+        let mut child_drained = Vec::new();
+        while let Some(ev) = outlet.recv(Duration::ZERO) {
+            child_drained.push(ev);
+        }
+        assert!(
+            child_drained
+                .iter()
+                .any(|e| e.event_type == EventType::ProcessCreated)
+        );
+        assert!(
+            child_drained
+                .iter()
+                .any(|e| e.event_type == EventType::ExecDecision)
+        );
+        assert!(
+            evaluator
+                .processes
+                .lock()
+                .unwrap()
+                .contains_key(&worker_key),
+            "excluded parent must remain tracked in evaluator state"
+        );
     }
 }

@@ -358,6 +358,14 @@ impl Exclusions {
                 .any(|e| e.kind == ExclusionKind::HashSkip && e.covers(path, now))
     }
 
+    /// Whether any active monitoring exclusion at `now` matches by `sha256:`.
+    #[must_use]
+    pub fn has_sha256_monitoring_exclusion(&self, now: i64) -> bool {
+        self.items.iter().any(|e| {
+            e.kind == ExclusionKind::Monitoring && now < e.expires_at && is_sha256(&e.pattern)
+        })
+    }
+
     /// Whether the child activity of a process with this image path or
     /// SHA-256 is left out of event enrichment at `now`. Never consulted
     /// by enforcement: the process's own starts, loads and scripts are

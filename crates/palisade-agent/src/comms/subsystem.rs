@@ -74,6 +74,7 @@ pub struct CommsSubsystem {
     mode: Option<Arc<ModeController>>,
     files: Option<Arc<dyn FileAccess>>,
     inventory: Option<Arc<dyn InventorySource>>,
+    clone_mode: crate::config::CloneInventoryMode,
     template_inventory: Mutex<Option<(std::path::PathBuf, super::inventory::InventoryListing)>>,
     /// The cache whose state the health report describes (#67). Read
     /// only: bundles are delivered to [`Self::cache`].
@@ -126,6 +127,7 @@ impl CommsSubsystem {
             mode: None,
             files: None,
             inventory: None,
+            clone_mode: crate::config::CloneInventoryMode::InheritTemplate,
             template_inventory: Mutex::new(None),
             reported: None,
             nudge: None,
@@ -168,6 +170,14 @@ impl CommsSubsystem {
         self
     }
 
+    /// Configures how a cloned golden-image host handles its inherited
+    /// inventory baseline (#68). Call before [`Self::with_inventory`].
+    #[must_use]
+    pub const fn with_clone_mode(mut self, mode: crate::config::CloneInventoryMode) -> Self {
+        self.clone_mode = mode;
+        self
+    }
+
     /// Uploads full per-device file inventories (#480) from `source`.
     #[must_use]
     pub fn with_inventory(mut self, source: Arc<dyn InventorySource>) -> Self {
@@ -175,7 +185,7 @@ impl CommsSubsystem {
         // the inherited inventory database while it still describes the sealed
         // image, before the local journal adds the clone's changes.
         #[cfg(windows)]
-        {
+        if self.clone_mode != crate::config::CloneInventoryMode::FullRescan {
             let binding = crate::image::DeviceBinding::installed(&self.config.data_dir);
             self.template_inventory = Mutex::new(capture_template(&binding, source.as_ref()));
         }
@@ -528,6 +538,7 @@ impl CommsSubsystem {
             ctx.inventory = Some(
                 InventorySync::new(source)
                     .with_initial_generation(gen_seed)
+                    .with_clone_mode(self.clone_mode)
                     .with_captured_template(captured),
             );
         }

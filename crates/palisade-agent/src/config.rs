@@ -515,6 +515,9 @@ pub struct EventLogLayer {
 pub struct InventoryLayer {
     /// Include Hyper-V Cluster Shared Volumes (`OtherFixed`) in inventory scans.
     pub scan_cluster_shared_volumes: Option<bool>,
+    /// How a clone booted from a sealed golden image handles its inherited
+    /// inventory database (#68).
+    pub clone_mode: Option<CloneInventoryMode>,
 }
 
 /// The install-time `[policy]` table.
@@ -616,13 +619,15 @@ impl ConfigLayer {
                 set("eventlog.ci_channel_min_size_mb");
             }
         }
-        if let Some(scan_csv) = self
-            .inventory
-            .as_ref()
-            .and_then(|s| s.scan_cluster_shared_volumes)
-        {
-            config.inventory.scan_cluster_shared_volumes = scan_csv;
-            set("inventory.scan_cluster_shared_volumes");
+        if let Some(inventory) = &self.inventory {
+            if let Some(scan_csv) = inventory.scan_cluster_shared_volumes {
+                config.inventory.scan_cluster_shared_volumes = scan_csv;
+                set("inventory.scan_cluster_shared_volumes");
+            }
+            if let Some(clone_mode) = inventory.clone_mode {
+                config.inventory.clone_mode = clone_mode;
+                set("inventory.clone_mode");
+            }
         }
         if let Some(policy) = &self.policy {
             if let Some(strategy) = policy.enforcement_strategy {
@@ -1330,5 +1335,18 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn inventory_clone_mode_parses_through_config_layers() {
+        for (raw, expected) in [
+            ("inherit_template", CloneInventoryMode::InheritTemplate),
+            ("delta_only", CloneInventoryMode::DeltaOnly),
+            ("full_rescan", CloneInventoryMode::FullRescan),
+        ] {
+            let parsed =
+                AgentConfig::from_toml(&format!("[inventory]\nclone_mode = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.inventory.clone_mode, expected);
+        }
     }
 }

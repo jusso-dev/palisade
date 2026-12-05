@@ -204,7 +204,6 @@ pub struct ProcessMonitor<S: TelemetrySink> {
     sink: S,
     counters: Arc<Counters>,
     post_start: Option<Arc<dyn PostStartAction>>,
-    exclusions: Option<Arc<std::sync::Mutex<crate::perf::exclusions::Exclusions>>>,
     file_objects: BoundedPathMap,
     file_keys: BoundedPathMap,
     reported_write_layout: bool,
@@ -235,7 +234,6 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
             sink,
             counters,
             post_start: None,
-            exclusions: None,
             file_objects: BoundedPathMap::default(),
             file_keys: BoundedPathMap::default(),
             reported_write_layout: false,
@@ -263,16 +261,6 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
     /// Sets the post-start action (off by default).
     pub fn set_post_start(&mut self, action: Arc<dyn PostStartAction>) {
         self.post_start = Some(action);
-    }
-
-    /// Attaches live validated performance exclusions so explicitly excluded
-    /// executables skip process-start telemetry emission while remaining in the
-    /// process tree for parent ancestry (#65).
-    pub fn set_exclusions(
-        &mut self,
-        exclusions: Arc<std::sync::Mutex<crate::perf::exclusions::Exclusions>>,
-    ) {
-        self.exclusions = Some(exclusions);
     }
 
     /// The tree.
@@ -516,21 +504,6 @@ impl<S: TelemetrySink> ProcessMonitor<S> {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .try_insert(recorded.clone());
-        }
-        if let Some(exclusions) = &self.exclusions {
-            let check_path = recorded
-                .image_path_normalised
-                .as_deref()
-                .unwrap_or(&recorded.image_path);
-            let now_secs = s.created.0.div_euclid(1_000_000);
-            let skipped = exclusions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .skip_monitoring(check_path, None, now_secs);
-            if skipped {
-                Counters::bump(&self.counters.monitoring_excluded);
-                return;
-            }
         }
         if let Some(action) = &self.post_start {
             action.on_start(recorded);
@@ -1472,49 +1445,5 @@ mod tests {
             assert_eq!(load.kind, ImageKind::Executable);
             assert_eq!(load.process, Some(key(50, 100)));
         }
-    }
-
-    #[test]
-    fn monitoring_exclusions_skip_emission_while_preserving_process_tree() {
-        use crate::perf::exclusions::{Exclusion, ExclusionKind, Exclusions, Protected};
-
-        let sink = Collect::default();
-        let counters = Arc::new(Counters::default());
-        let mut volumes = VolumeMap::new();
-        volumes.insert(r"\Device\HarddiskVolume1", 'C');
-        let mut m = ProcessMonitor::new(
-            ProcessTree::new(100, DEFAULT_RETENTION),
-            MonitorSettings::default(),
-            volumes,
-            &sink,
-            Arc::clone(&counters),
-        );
-        let ex = Exclusion {
-            kind: ExclusionKind::Monitoring,
-            pattern: r"C:\Program Files\Build\worker.exe".to_owned(),
-            owner: "admin".to_owned(),
-            reason: "high-frequency build worker".to_owned(),
-            created_at: 0,
-            expires_at: 86_400,
-        };
-        let (set, refused) = Exclusions::build(vec![ex], &Protected::standard("C:"), 0);
-        assert!(refused.is_empty());
-        m.set_exclusions(Arc::new(std::sync::Mutex::new(set)));
-
-        let mut excluded_start = start(10, 100, 4, 4);
-        excluded_start.image_name =
-            r"\Device\HarddiskVolume1\Program Files\Build\worker.exe".into();
-        m.handle_decoded(KernelEvent::ProcessStart(excluded_start), &NoEnrichment);
-        assert!(m.tree().get(key(10, 100)).is_some());
-        assert_eq!(Counters::get(&counters.monitoring_excluded), 1);
-        assert!(sink.0.lock().unwrap().is_empty());
-
-        // Child spawned by the excluded process still emits AND sees its parent in the tree.
-        let mut child_start = start(20, 200, 10, 10);
-        child_start.image_name = r"\Device\HarddiskVolume1\Program Files\Build\tool.exe".into();
-        m.handle_decoded(KernelEvent::ProcessStart(child_start), &NoEnrichment);
-        assert_eq!(Counters::get(&counters.monitoring_excluded), 1);
-        assert_eq!(sink.0.lock().unwrap().len(), 1);
-        assert_eq!(m.tree().ancestry(key(20, 200)), vec![key(10, 100)]);
     }
 }
