@@ -362,6 +362,7 @@ The service host is platform-independent and builds and tests on Linux, other de
 ## Feature flags
 
 - `test-util`: the fake agent (`--simulate`) and the `simulate` module, built on `palisade-core`'s platform mocks. For development builds only, never a release build ([docs/workspace.md](../../docs/workspace.md#feature-flags)). Without it, `--simulate` exits with a message saying how to build it.
+- `fault-inject`: deterministic fault-injection hooks (`enforcement::fault_inject`) for supervisor panic and restart resilience tests (#56). For development and test builds only, never enabled in release builds.
 
 ## Stability
 

@@ -10,11 +10,12 @@
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-Usage: palisade-session --session-id <id>
+Usage: palisade-session --session-id <id> [--once]
        palisade-session --version | --help
 
 Options:
   --session-id <id>  Interactive Windows session ID hosted by this helper
+  --once             Collect and print one JSON session snapshot and exit
   --version          Print version and exit
   --help             Show this help and exit";
 
@@ -34,10 +35,14 @@ fn main() -> ExitCode {
                 eprintln!("palisade-session: missing value for --session-id\n\n{USAGE}");
                 return ExitCode::from(2);
             };
-            if args.next().is_some() {
-                eprintln!("palisade-session: unexpected trailing arguments\n\n{USAGE}");
-                return ExitCode::from(2);
-            }
+            let once = match args.next().as_deref() {
+                None => false,
+                Some("--once") if args.next().is_none() => true,
+                Some(_) => {
+                    eprintln!("palisade-session: unexpected trailing arguments\n\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            };
             let Ok(session_id) = raw.parse::<u32>() else {
                 eprintln!("palisade-session: invalid session id `{raw}`");
                 return ExitCode::from(2);
@@ -45,6 +50,19 @@ fn main() -> ExitCode {
             if session_id == 0 {
                 eprintln!("palisade-session: session 0 is non-interactive");
                 return ExitCode::from(2);
+            }
+            if once {
+                let snap = palisade_agent::session::collect_session_snapshot(session_id);
+                match serde_json::to_string(&snap) {
+                    Ok(json) => {
+                        println!("{json}");
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("palisade-session: failed to serialize snapshot: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
             run_session(session_id)
         }
@@ -78,8 +96,33 @@ fn run_session(session_id: u32) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        tracing::info!(session_id, "per-session helper started");
-        let _ = signals.recv().await;
+        let initial = palisade_agent::session::collect_session_snapshot(session_id);
+        tracing::info!(
+            session_id,
+            mapped_drives = initial.mapped_drives.len(),
+            idle_secs = ?initial.idle_secs,
+            presentation = ?initial.presentation_active,
+            "per-session helper started"
+        );
+        let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(30));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let stop = signals.recv();
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                _ = heartbeat.tick() => {
+                    let snap = palisade_agent::session::collect_session_snapshot(session_id);
+                    tracing::debug!(
+                        session_id,
+                        mapped_drives = snap.mapped_drives.len(),
+                        idle_secs = ?snap.idle_secs,
+                        presentation = ?snap.presentation_active,
+                        "per-session context refreshed"
+                    );
+                }
+            }
+        }
         tracing::info!(session_id, "per-session helper exiting");
         ExitCode::SUCCESS
     })

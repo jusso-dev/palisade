@@ -32,6 +32,8 @@ path = "src/bin/updater.rs"
 test-util = [
     "palisade-core/test-util",
 ]
+# Deterministic fault-injection hooks for supervisor crash-recovery tests (#56).
+fault-inject = []
 
 [dependencies]
 # The platform traits (#29).

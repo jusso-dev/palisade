@@ -225,7 +225,9 @@
       <ComponentRef Id="InstallDirAcl" />
       <ComponentRef Id="Agent" />
       <ComponentRef Id="SafeBootAgent" />
+      <ComponentRef Id="EventLogManifest" />
       <ComponentRef Id="Updater" />
+      <ComponentRef Id="SessionHelper" />
 <?if $(var.Watchdog) = "yes" ?>
       <ComponentRef Id="Watchdog" />
       <ComponentRef Id="SafeBootWatchdog" />
@@ -304,6 +306,17 @@
       <File Id="UpdaterExe" Source="$(var.BinDir)\palisade-updater.exe" KeyPath="yes" />
     </Component>
 
+    <!-- Per-session interactive helper (#56): launched inside active desktop
+         sessions by PalisadeAgent via WTSQueryUserToken + CreateProcessAsUserW. -->
+    <Component Id="SessionHelper" Directory="INSTALLFOLDER">
+      <File Id="SessionExe" Source="$(var.BinDir)\palisade-session.exe" KeyPath="yes" />
+    </Component>
+
+    <!-- Windows Event Log instrumentation manifest for Palisade-Agent/Operational (#56, #220). -->
+    <Component Id="EventLogManifest" Directory="INSTALLFOLDER">
+      <File Id="EventLogManifestFile" Source="$(var.RepoRoot)\packaging\eventlog\Palisade-Agent.man" KeyPath="yes" />
+    </Component>
+
     <!-- Recovery: restart after 1, 5 and 30 seconds (the owner's decision
          on #56 and #220), and the failure count resets after a day. The
          restarts also apply when the service stops itself with an error
@@ -312,14 +325,25 @@
          actions (it opens the service without the start right they need,
          and fails with error 5), so the operating system's service-control
          tool sets them, as SYSTEM, right after the service is installed.
-         On removal the service, and its settings, go. -->
+         RequiredPrivileges are restricted to the documented set in
+         docs/security/tamper-protection.md. On removal the service, and its
+         settings, go. -->
     <CustomAction Id="ConfigureRecovery" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check"
                   ExeCommand="&quot;[System64Folder]sc.exe&quot; failure PalisadeAgent reset= 86400 actions= restart/1000/restart/5000/restart/30000" />
     <CustomAction Id="ConfigureRecoveryFlag" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check"
                   ExeCommand="&quot;[System64Folder]sc.exe&quot; failureflag PalisadeAgent 1" />
+    <CustomAction Id="ConfigurePrivileges" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="&quot;[System64Folder]sc.exe&quot; privs PalisadeAgent SeSecurityPrivilege/SeBackupPrivilege/SeSystemProfilePrivilege/SeDebugPrivilege/SeTcbPrivilege/SeAssignPrimaryTokenPrivilege/SeIncreaseQuotaPrivilege/SeChangeNotifyPrivilege/SeTakeOwnershipPrivilege" />
+    <CustomAction Id="RegisterEventLogManifest" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[System64Folder]wevtutil.exe&quot; im &quot;[INSTALLFOLDER]Palisade-Agent.man&quot; &quot;/rf:[INSTALLFOLDER]palisade-agent.exe&quot; &quot;/mf:[INSTALLFOLDER]palisade-agent.exe&quot;" />
+    <CustomAction Id="UnregisterEventLogManifest" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[System64Folder]wevtutil.exe&quot; um &quot;[INSTALLFOLDER]Palisade-Agent.man&quot;" />
     <InstallExecuteSequence>
       <Custom Action="ConfigureRecovery" After="InstallServices" Condition="NOT (REMOVE ~= &quot;ALL&quot;)" />
       <Custom Action="ConfigureRecoveryFlag" After="ConfigureRecovery" Condition="NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="ConfigurePrivileges" After="ConfigureRecoveryFlag" Condition="NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="RegisterEventLogManifest" After="ConfigurePrivileges" Condition="NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="UnregisterEventLogManifest" Before="RemoveFiles" Condition="REMOVE ~= &quot;ALL&quot;" />
     </InstallExecuteSequence>
 
     <!-- The watchdog service (#56, #220), registered only
@@ -349,9 +373,12 @@
                   ExeCommand="&quot;[System64Folder]sc.exe&quot; failure PalisadeWatchdog reset= 86400 actions= restart/1000/restart/5000/restart/30000" />
     <CustomAction Id="ConfigureWatchdogRecoveryFlag" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check"
                   ExeCommand="&quot;[System64Folder]sc.exe&quot; failureflag PalisadeWatchdog 1" />
+    <CustomAction Id="ConfigureWatchdogPrivileges" Directory="INSTALLFOLDER" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="&quot;[System64Folder]sc.exe&quot; privs PalisadeWatchdog SeChangeNotifyPrivilege" />
     <InstallExecuteSequence>
-      <Custom Action="ConfigureWatchdogRecovery" After="ConfigureRecoveryFlag" Condition="NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="ConfigureWatchdogRecovery" After="ConfigurePrivileges" Condition="NOT (REMOVE ~= &quot;ALL&quot;)" />
       <Custom Action="ConfigureWatchdogRecoveryFlag" After="ConfigureWatchdogRecovery" Condition="NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="ConfigureWatchdogPrivileges" After="ConfigureWatchdogRecoveryFlag" Condition="NOT (REMOVE ~= &quot;ALL&quot;)" />
     </InstallExecuteSequence>
 <?endif?>
 

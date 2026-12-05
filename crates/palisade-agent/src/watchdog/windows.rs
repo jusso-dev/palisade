@@ -95,6 +95,35 @@ impl ServiceController for WinServiceController {
         svc.start(&[] as &[&OsStr])
             .map_err(|e| format!("start {service_name}: {e}"))
     }
+
+    fn restart_service(&self, service_name: &str) -> Result<(), String> {
+        let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+            .map_err(|e| format!("open SCM: {e}"))?;
+        let svc = mgr
+            .open_service(
+                service_name,
+                ServiceAccess::STOP | ServiceAccess::START | ServiceAccess::QUERY_STATUS,
+            )
+            .map_err(|e| format!("open {service_name} for restart: {e}"))?;
+        if let Err(e) = svc.stop() {
+            tracing::warn!(
+                service = service_name,
+                error = %e,
+                "could not stop unresponsive peer via SCM before restart"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Ok(st) = svc.query_status()
+                && matches!(st.current_state, ServiceState::Stopped)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        svc.start(&[] as &[&OsStr])
+            .map_err(|e| format!("restart {service_name}: {e}"))
+    }
 }
 
 /// Mutual watchdog check invoked from `PalisadeAgent`'s periodic tamper pass:

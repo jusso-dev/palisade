@@ -8,6 +8,7 @@ pub(crate) mod diagnostics;
 use std::{
     future::Future,
     io,
+    path::PathBuf,
     process::ExitCode,
     sync::{Arc, Once, OnceLock},
     time::Duration,
@@ -212,13 +213,47 @@ pub fn install_panic_hook() {
 /// reload that fails keeps the current configuration and logs the error;
 /// it never falls back to the defaults, which could be weaker (ADR 0018).
 /// The log level applies at once. Runtime sizes apply at the next start.
-#[derive(Debug)]
+type OverrideLoader = Arc<dyn Fn() -> Option<crate::settings::OverrideSource> + Send + Sync>;
+
+fn default_override_loader() -> OverrideLoader {
+    Arc::new(|| {
+        let path = config::overrides_path().ok()??;
+        let ancestors: Vec<PathBuf> = path
+            .ancestors()
+            .skip(1)
+            .map(std::path::Path::to_path_buf)
+            .collect();
+        match crate::settings::OverrideSource::read(
+            &crate::platform::StdFileSystem,
+            &path,
+            &ancestors,
+        ) {
+            Ok(src) => src,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "could not read local overrides file");
+                None
+            }
+        }
+    })
+}
+
+/// The `config` subsystem: publishes the effective configuration, watches
+/// policy activations, and reloads on `PARAMCHANGE`.
 pub struct ConfigSubsystem {
     base: std::sync::Mutex<LoadedConfig>,
     current: watch::Sender<LoadedConfig>,
     effective: watch::Sender<crate::settings::Effective>,
     last_policy: std::sync::Mutex<Option<crate::settings::PolicySettings>>,
     policy_cache: std::sync::Mutex<Option<Arc<crate::policy_cache::PolicyCache>>>,
+    override_loader: OverrideLoader,
+}
+
+impl std::fmt::Debug for ConfigSubsystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigSubsystem")
+            .field("effective", &*self.effective.borrow())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ConfigSubsystem {
@@ -227,13 +262,25 @@ impl ConfigSubsystem {
 
     /// Wraps a loaded configuration.
     pub fn new(loaded: LoadedConfig) -> Self {
-        let eff = crate::settings::resolve(&loaded, None, None);
+        Self::with_override_loader(loaded, default_override_loader())
+    }
+
+    /// Wraps a loaded configuration with a custom `overrides.toml` loader
+    /// (used in tests to inject protected or untrusted local overrides, #56).
+    pub fn with_override_loader(loaded: LoadedConfig, override_loader: OverrideLoader) -> Self {
+        let overrides = (override_loader)();
+        let eff = crate::settings::resolve(&loaded, None, overrides.as_ref());
+        let initial = LoadedConfig {
+            config: eff.config.clone(),
+            source: loaded.source.clone(),
+        };
         Self {
-            base: std::sync::Mutex::new(loaded.clone()),
-            current: watch::channel(loaded).0,
+            base: std::sync::Mutex::new(loaded),
+            current: watch::channel(initial).0,
             effective: watch::channel(eff).0,
             last_policy: std::sync::Mutex::new(None),
             policy_cache: std::sync::Mutex::new(None),
+            override_loader,
         }
     }
 
@@ -278,7 +325,8 @@ impl ConfigSubsystem {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let next_eff = crate::settings::resolve(&base, Some(&mapped), None);
+        let overrides = (self.override_loader)();
+        let next_eff = crate::settings::resolve(&base, Some(&mapped), overrides.as_ref());
         *self
             .last_policy
             .lock()
@@ -333,7 +381,8 @@ impl ConfigSubsystem {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let next_eff = crate::settings::resolve(&next_base, policy.as_ref(), None);
+        let overrides = (self.override_loader)();
+        let next_eff = crate::settings::resolve(&next_base, policy.as_ref(), overrides.as_ref());
         let next = LoadedConfig {
             config: next_eff.config.clone(),
             source: next_base.source.clone(),
@@ -615,6 +664,25 @@ fn with_events(
     if let Some(monitor) = monitor {
         subsystems.push(monitor);
     }
+    if monitor_os && profile.interactive_helpers() {
+        let helper_name = if cfg!(windows) {
+            "palisade-session.exe"
+        } else {
+            "palisade-session"
+        };
+        let helper_exe = std::env::current_exe()
+            .map(|p| p.with_file_name(helper_name))
+            .unwrap_or_else(|_| PathBuf::from(helper_name));
+        #[cfg(windows)]
+        let launcher: Arc<dyn crate::session::SessionLauncher> =
+            Arc::new(crate::session::WindowsSessionLauncher);
+        #[cfg(not(windows))]
+        let launcher: Arc<dyn crate::session::SessionLauncher> =
+            Arc::new(crate::session::NoopSessionLauncher);
+        subsystems.push(Arc::new(crate::session::SessionSubsystem::new(
+            helper_exe, launcher,
+        )));
+    }
     // A configuration error disables comms while other subsystems keep running.
     match comms {
         Ok(Some(c)) => {
@@ -688,28 +756,73 @@ pub async fn serve_controls(
     let mut permission = guard.stop_permission();
     on_permission(*permission.borrow_and_update());
     let mut guard_open = true;
+    #[cfg(windows)]
+    let mut last_drive_mask = crate::ffi::logical_drives_mask();
+    #[cfg(windows)]
+    let mut volume_poll = tokio::time::interval(Duration::from_secs(5));
+    #[cfg(windows)]
+    volume_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
-            control = controls.recv() => match control {
-                Some(Control::Stop(request)) => return request,
-                Some(Control::Event(event)) => {
-                    events.publish(event);
+        #[cfg(windows)]
+        {
+            tokio::select! {
+                control = controls.recv() => match control {
+                    Some(Control::Stop(request)) => return request,
+                    Some(Control::Event(event)) => {
+                        events.publish(event);
+                    }
+                    None => {
+                        return StopRequest {
+                            reason: StopReason::ChannelClosed,
+                            budget: STOP_BUDGET,
+                        };
+                    }
+                },
+                changed = permission.changed(), if guard_open => {
+                    if changed.is_ok() {
+                        let allowed = *permission.borrow_and_update();
+                        tracing::info!(allowed, "service stop permission changed");
+                        on_permission(allowed);
+                    } else {
+                        tracing::warn!("the tamper guard has gone away; keeping the last stop permission");
+                        guard_open = false;
+                    }
                 }
-                None => {
-                    return StopRequest {
-                        reason: StopReason::ChannelClosed,
-                        budget: STOP_BUDGET,
-                    };
+                _ = volume_poll.tick() => {
+                    let curr = crate::ffi::logical_drives_mask();
+                    if curr != last_drive_mask {
+                        for change in crate::control::volume_changes_between(last_drive_mask, curr) {
+                            events.publish(HostEvent::Device(change));
+                        }
+                        last_drive_mask = curr;
+                    }
                 }
-            },
-            changed = permission.changed(), if guard_open => {
-                if changed.is_ok() {
-                    let allowed = *permission.borrow_and_update();
-                    tracing::info!(allowed, "service stop permission changed");
-                    on_permission(allowed);
-                } else {
-                    tracing::warn!("the tamper guard has gone away; keeping the last stop permission");
-                    guard_open = false;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            tokio::select! {
+                control = controls.recv() => match control {
+                    Some(Control::Stop(request)) => return request,
+                    Some(Control::Event(event)) => {
+                        events.publish(event);
+                    }
+                    None => {
+                        return StopRequest {
+                            reason: StopReason::ChannelClosed,
+                            budget: STOP_BUDGET,
+                        };
+                    }
+                },
+                changed = permission.changed(), if guard_open => {
+                    if changed.is_ok() {
+                        let allowed = *permission.borrow_and_update();
+                        tracing::info!(allowed, "service stop permission changed");
+                        on_permission(allowed);
+                    } else {
+                        tracing::warn!("the tamper guard has gone away; keeping the last stop permission");
+                        guard_open = false;
+                    }
                 }
             }
         }
@@ -965,5 +1078,53 @@ pub fn run_console(args: &Args) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod override_wiring_tests {
+    use super::*;
+    use crate::settings::{OverrideSource, OverrideStatus};
+
+    #[test]
+    fn config_subsystem_applies_protected_overrides_only_when_policy_allows() {
+        let base = LoadedConfig {
+            config: AgentConfig::default(),
+            source: None,
+        };
+        let protected = OverrideSource {
+            path: PathBuf::from("overrides.toml"),
+            text: "[log]\nlevel = \"debug\"\n".to_owned(),
+            protected: true,
+        };
+        let sub = ConfigSubsystem::with_override_loader(
+            base.clone(),
+            Arc::new(move || Some(protected.clone())),
+        );
+        // Without a policy setting allow_local_overrides = true, overrides stay inactive.
+        assert_eq!(sub.effective().overrides, OverrideStatus::NotAllowed);
+        assert_eq!(sub.config().log_level, config::LogLevel::Info);
+
+        // Policy enabling allow_local_overrides activates the protected override.
+        let mut policy = palisade_policy::model::PolicySettings::default();
+        policy.advanced.insert(
+            "allow_local_overrides".to_owned(),
+            palisade_policy::model::AdvancedValue::Bool(true),
+        );
+        assert!(sub.apply_policy(&policy));
+        assert_eq!(sub.effective().overrides, OverrideStatus::Applied);
+        assert_eq!(sub.config().log_level, config::LogLevel::Debug);
+
+        // Unprotected overrides are rejected even when policy allows overrides.
+        let untrusted = OverrideSource {
+            path: PathBuf::from("overrides.toml"),
+            text: "[log]\nlevel = \"trace\"\n".to_owned(),
+            protected: false,
+        };
+        let sub2 =
+            ConfigSubsystem::with_override_loader(base, Arc::new(move || Some(untrusted.clone())));
+        let _ = sub2.apply_policy(&policy);
+        assert_eq!(sub2.effective().overrides, OverrideStatus::Untrusted);
+        assert_eq!(sub2.config().log_level, config::LogLevel::Info);
     }
 }
