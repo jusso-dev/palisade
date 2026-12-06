@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_EXIT_GRACE_MS","DEFAULT_MAX_LINEAGE_NODES","MAX_EXEMPTION_DURATION_MS","OUT_OF_TREE_BROKERS"],"enum":["LolbinExemptionError","LolbinGuardOutcome"],"struct":["LineageTracker","LolbinGuardVerdict","LolbinPackExemption","LolbinRuntimeGuard","ProcessCreationEvent","ProcessLineageKey","ResolvedLineage","TrackedProcess"]};

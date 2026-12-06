@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ScriptDecisionOutcome"],"fn":["build_script_evaluation_context","build_script_object_facts","default_guard_severity","object_type_for_script_type"],"struct":["ScriptAdapterDecision","ScriptAttribution","ScriptFactsBridge","TargetEvaluationVerdict","TargetIdentityOverride"]};
