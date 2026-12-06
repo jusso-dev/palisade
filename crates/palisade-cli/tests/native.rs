@@ -232,3 +232,195 @@ fn native_rulecoll_emit_baseline_fragment_and_validate() {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+#[test]
+fn native_plan_lint_simulate_sign_blocklist_and_export() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let policy_path = root.join("../../docs/examples/policies/minimal.yaml");
+    let work = temp_dir("plan-lint-export");
+    let plan_dir = work.join("plan");
+    let xml_path = work.join("base.xml");
+    let signed_cip = work.join("signed.cip");
+    let inventory_json = work.join("inventory.json");
+    let mdm_out = work.join("mdm-syncml.xml");
+    let gpo_out = work.join("gpo");
+    let offline_out = work.join("offline");
+
+    // 1. pal native plan
+    let out = pal()
+        .args([
+            "native",
+            "plan",
+            policy_path.to_str().unwrap(),
+            "--target",
+            "win11-24h2",
+            "--mode",
+            "audit",
+            "--out-dir",
+            plan_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "plan failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plan_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!plan_json["units"].as_array().unwrap().is_empty());
+    assert!(plan_dir.join("plan.json").exists());
+
+    // 2. pal native lint (audit mode policy passes without NAT0xx errors)
+    let out = pal()
+        .args([
+            "native",
+            "lint",
+            policy_path.to_str().unwrap(),
+            "--target",
+            "win11-24h2",
+            "--mode",
+            "audit",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "lint failed: {} / {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lint_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(lint_json["findings"].is_array());
+
+    // 3. pal native simulate
+    fs::write(
+        &inventory_json,
+        r#"[{"path":"C:\\Temp\\unknown.exe","hashes":[]}]"#,
+    )
+    .unwrap();
+    let out = pal()
+        .args([
+            "native",
+            "simulate",
+            policy_path.to_str().unwrap(),
+            "--inventory",
+            inventory_json.to_str().unwrap(),
+            "--mode",
+            "audit",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "simulate failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sim_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sim_json.as_array().unwrap().len(), 1);
+
+    // 4. pal native ci emit -> pal native sign -> pal native sign --verify
+    let out = pal()
+        .args([
+            "native",
+            "ci",
+            "emit",
+            policy_path.to_str().unwrap(),
+            "--mode",
+            "audit",
+            "-o",
+            xml_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let out = pal()
+        .args([
+            "native",
+            "sign",
+            xml_path.to_str().unwrap(),
+            "-o",
+            signed_cip.to_str().unwrap(),
+            "--approvers",
+            "alice,bob",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sign failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sign_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(sign_json["bytes"].as_u64().unwrap() > 100);
+
+    let out = pal()
+        .args([
+            "native",
+            "sign",
+            "--verify",
+            signed_cip.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sign --verify failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let verify_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(verify_json["verified"], Value::Bool(true));
+
+    // 5. pal native blocklist inspect & merge
+    let out = pal()
+        .args([
+            "native",
+            "blocklist",
+            "inspect",
+            xml_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "blocklist inspect failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 6. pal native export (mdm, gpo, offline)
+    for (fmt, target) in [
+        ("mdm", mdm_out.to_str().unwrap()),
+        ("gpo", gpo_out.to_str().unwrap()),
+        ("offline", offline_out.to_str().unwrap()),
+    ] {
+        let out = pal()
+            .args([
+                "native",
+                "export",
+                policy_path.to_str().unwrap(),
+                "--format",
+                fmt,
+                "-o",
+                target,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "export {fmt} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(mdm_out.exists());
+    assert!(gpo_out.join("SiPolicy.p7b").exists());
+    assert!(offline_out.join("manifest.json").exists());
+
+    let _ = fs::remove_dir_all(&work);
+}

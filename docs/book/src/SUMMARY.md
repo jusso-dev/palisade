@@ -199,6 +199,7 @@
     - [Tamper protection and service privileges](../../security/tamper-protection.md)
     - [Key compromise runbook](../../security/key-compromise-runbook.md)
     - [Secret rotation runbook](../../security/secret-rotation.md)
+    - [Native code integrity recovery runbook](../../runbooks/native-ci-recovery.md)
     - [AV and EDR coexistence](../../security/av-edr-coexistence.md)
     - [Hardening guide](security/hardening.md)
     - [Reporting a vulnerability](../../../SECURITY.md)

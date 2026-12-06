@@ -1,10 +1,17 @@
-//! OS-native code integrity policy IR, translator, XML emitter/parser and
-//! pure-Rust `.cip` binary compiler/decompiler (#80, #81, #82, #84).
+//! OS-native code integrity policy IR, translator, XML emitter/parser,
+//! pure-Rust `.cip` binary compiler/decompiler, multi-policy planner, PKCS#7
+//! signing, blocklist ingestion, managed installer, and build-host adapter
+//! (#80, #81, #82, #83, #84, #85, #87, #88).
 
 #![forbid(unsafe_code)]
 
 pub mod bin;
+pub mod blocklist;
+pub mod build_host;
 pub mod ir;
+pub mod managed_installer;
+pub mod multi;
+pub mod signing;
 pub mod translate;
 pub mod xml;
 
