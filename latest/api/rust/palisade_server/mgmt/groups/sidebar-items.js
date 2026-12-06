@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_GROUP_DEPTH"],"enum":["EnforcementMode","GroupError","GroupKind","Platform","PolicySyncState"],"struct":["AssignmentMovePreview","AssignmentRule","ComputerGroup","EffectivePolicySource","EffectivePolicySummary","GroupStore","ManagedComputer","NewGroupSpec"]};

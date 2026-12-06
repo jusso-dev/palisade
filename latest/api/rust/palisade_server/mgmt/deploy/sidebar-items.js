@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DeployError","DeploymentState","GateFailureAction","RingState","RolloutStrategy"],"fn":["canary_bucket","evaluate_ring_gate","select_canary_computers"],"struct":["DeployItem","DeployStore","DeploymentRingState","EmergencyLockdown","GateEvaluation","PendingQueueItem","PolicyDeployment","RingDefinition","RingGateConfig","RingMetrics"]};

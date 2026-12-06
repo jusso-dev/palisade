@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["EXCLUDED_FROM_SUPER_ADMIN","PERMISSION_CATALOGUE"],"enum":["AuthzDecision","BindingSource","RbacError","RoleKind","ScopeKind"],"fn":["builtin_roles","check_separation_of_duties","lookup_permission","redact_record_fields"],"struct":["PermSet","PermissionDef","PermissionExplanation","RbacStore","ResourceRef","Role","RoleBinding","RoleScope"]};

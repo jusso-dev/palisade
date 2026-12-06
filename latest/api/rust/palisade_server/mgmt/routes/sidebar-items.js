@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ROUTE_SPECS"],"enum":["RouteAccess"],"fn":["generate_openapi_spec","router"],"struct":["AboutResponse","RouteSpec"]};
